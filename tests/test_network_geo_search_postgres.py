@@ -671,7 +671,9 @@ async def test_geo_search_taxonomy_siglen_and_compact_gn_profile_acceptance(sear
     assert "canonical_network_ids public.gist__intbig_ops (siglen='120')" in gn_def
     tax_def = records_by_name[search._TAXONOMY_SCORE_INDEX]["definition"]
     assert "taxonomy_array public.gist__intbig_ops (siglen='56')" in tax_def
-    assert "canonical_network_ids public.gist__intbig_ops," in tax_def
+    assert "canonical_network_ids public.gist__intbig_ops (siglen='120')," in tax_def
+    default_def = records_by_name[search._DEFAULT_SCORE_INDEX]["definition"]
+    assert "canonical_network_ids public.gist__intbig_ops (siglen='120')" in default_def
 
     for search_path in ("pg_catalog", "public, pg_catalog"):
         index_entries = await _fetch_raw_index_entries(db.connection, relation, search_path)

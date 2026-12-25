@@ -7,8 +7,9 @@ import asyncio
 import contextlib
 import re
 import time
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from typing import Any
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
@@ -1138,13 +1139,13 @@ def lpt_geo_index_jobs(
     network_index: str,
 ) -> tuple[GeoIndexJob, ...]:
     """Return the six geo-search indexes ordered largest-processing-time first with per-index memory budgets."""
-    gist_base = "USING gist (geo,canonical_network_ids public.gist__intbig_ops"
+    gist_base = f"USING gist (geo,canonical_network_ids public.gist__intbig_ops(siglen={GIST_GN_COMPACT_SIGLEN})"
     gist_settings = (("maintenance_work_mem", "1GB"),)
     btree_settings = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
     specs = (
         (
             f"{table_name}_gn",
-            f"{gist_base}(siglen={GIST_GN_COMPACT_SIGLEN})) INCLUDE (max_network_score) WHERE {predicate}",
+            f"{gist_base}) INCLUDE (max_network_score) WHERE {predicate}",
             gist_settings,
         ),
         (
@@ -1181,29 +1182,104 @@ def lpt_geo_index_jobs(
     )
 
 
+@dataclass
+class _DynamicIndexChannel:
+    """Bounded follow-up job channel allowing idle geo-index workers to absorb committed stats indexes."""
+
+    extra_queue: asyncio.Queue[GeoIndexJob | None] = field(default_factory=asyncio.Queue)
+    submitted_extra_names: list[str] = field(default_factory=list)
+    completed_extra_names: list[str] = field(default_factory=list)
+    attached: bool = False
+    is_closed: bool = False
+    verified_extra_complete: bool = False
+
+    def close(self, worker_count: int) -> None:
+        """Close the follow-up queue idempotently and wake every worker with sentinel items."""
+        if self.is_closed:
+            return
+        self.is_closed = True
+        for _ in range(max(1, int(worker_count))):
+            self.extra_queue.put_nowait(None)
+
+    def has_all_extra_completed(self) -> bool:
+        """Return True when the active index queue attached and completed every submitted follow-up job."""
+        return (
+            self.attached
+            and bool(self.submitted_extra_names)
+            and len(self.completed_extra_names) == len(self.submitted_extra_names)
+            and set(self.completed_extra_names) == set(self.submitted_extra_names)
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SubmittedIndexBatch:
+    """Handle reporting whether a dynamically submitted follow-up index batch completed in the active pool."""
+
+    _channel: _DynamicIndexChannel
+    _job_names: frozenset[str]
+
+    def is_completed(self) -> bool:
+        """Return True only when the active index pool ran and verified every job in this batch."""
+        return self._channel.verified_extra_complete and self._job_names <= set(self._channel.completed_extra_names)
+
+
+_INDEX_QUEUE_CHANNEL: ContextVar[_DynamicIndexChannel | None] = ContextVar(
+    "network_geo_index_queue_channel", default=None
+)
+_INDEX_JOB_SUBMITTER: ContextVar[Callable[[Sequence[GeoIndexJob]], Awaitable[SubmittedIndexBatch | None]] | None] = (
+    ContextVar("network_geo_index_job_submitter", default=None)
+)
+
+
+def current_index_job_submitter() -> Callable[[Sequence[GeoIndexJob]], Awaitable[SubmittedIndexBatch | None]] | None:
+    """Return the active coordinator follow-up index job submitter, or None outside overlapped indexing."""
+    return _INDEX_JOB_SUBMITTER.get()
+
+
+async def _execute_index_job(worker_conn, job: GeoIndexJob) -> None:
+    started = time.monotonic()
+    async with worker_conn.transaction():
+        await disable_coordinator_timeouts(worker_conn)
+        await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
+        async with build_settings_scope(worker_conn, extra_settings=job.extra_settings):
+            await worker_conn.execute(job.statement)
+    log_substep_elapsed(f"index:{job.name}", time.monotonic() - started)
+
+
+async def _drain_dynamic_index_jobs(pool, channel: _DynamicIndexChannel) -> None:
+    while True:
+        extra_job = await channel.extra_queue.get()
+        if extra_job is None:
+            return
+        async with pool.acquire() as worker_conn:
+            await _execute_index_job(worker_conn, extra_job)
+        channel.completed_extra_names.append(extra_job.name)
+
+
 async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: int) -> None:
     """Build committed-table indexes across a fixed worker queue with completion verification."""
+    channel = _INDEX_QUEUE_CHANNEL.get()
+    if channel is not None:
+        channel.attached = True
     queue: asyncio.Queue[GeoIndexJob] = asyncio.Queue()
     for job in jobs:
         queue.put_nowait(job)
     completed_jobs: list[str] = []
-    effective_workers = min(clamped_pool_workers(worker_count, pool), len(jobs))
+    clamped_workers = clamped_pool_workers(worker_count, pool)
+    effective_workers = clamped_workers if channel is not None else min(clamped_workers, len(jobs))
 
     async def _worker() -> None:
-        async with pool.acquire() as worker_conn:
-            while True:
-                try:
-                    job = queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    return
-                started = time.monotonic()
-                async with worker_conn.transaction():
-                    await disable_coordinator_timeouts(worker_conn)
-                    await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
-                    async with build_settings_scope(worker_conn, extra_settings=job.extra_settings):
-                        await worker_conn.execute(job.statement)
-                log_substep_elapsed(f"index:{job.name}", time.monotonic() - started)
-                completed_jobs.append(job.name)
+        if jobs:
+            async with pool.acquire() as worker_conn:
+                while True:
+                    try:
+                        job = queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
+                    await _execute_index_job(worker_conn, job)
+                    completed_jobs.append(job.name)
+        if channel is not None:
+            await _drain_dynamic_index_jobs(pool, channel)
 
     tasks: list[asyncio.Task[None]] = []
     failure: Exception | None = None
@@ -1218,6 +1294,11 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
         task.result()
     if len(completed_jobs) != len(jobs):
         raise RuntimeError(f"Parallel index queue built {len(completed_jobs)} of {len(jobs)} indexes")
+    if channel is not None and len(channel.completed_extra_names) != len(channel.submitted_extra_names):
+        raise RuntimeError(
+            f"Parallel index queue built {len(channel.completed_extra_names)} "
+            f"of {len(channel.submitted_extra_names)} follow-up indexes"
+        )
 
 
 async def parallel_index_job_count(
@@ -1248,6 +1329,37 @@ async def parallel_index_job_count(
     return len(jobs)
 
 
+def _make_extra_job_submitter(
+    connection,
+    channel: _DynamicIndexChannel,
+    initial_job_names: frozenset[str],
+    raise_if_failed: Callable[[], None],
+) -> Callable[[Sequence[GeoIndexJob]], Awaitable[SubmittedIndexBatch | None]]:
+    async def _submit_extra_jobs(extra_jobs: Sequence[GeoIndexJob]) -> SubmittedIndexBatch | None:
+        raise_if_failed()
+        if channel.is_closed or not extra_jobs:
+            return None
+        batch_names = frozenset(job.name for job in extra_jobs)
+        if len(batch_names) != len(extra_jobs) or batch_names & (
+            initial_job_names | set(channel.submitted_extra_names)
+        ):
+            raise ValueError("Duplicate follow-up index job name submitted to parallel index queue")
+        if not await commit_phase_delta(connection):
+            return None
+        await disable_coordinator_timeouts(connection)
+        raise_if_failed()
+        if channel.is_closed:
+            return None
+        if batch_names & set(channel.submitted_extra_names):
+            raise ValueError("Duplicate follow-up index job name submitted to parallel index queue")
+        for job in extra_jobs:
+            channel.submitted_extra_names.append(job.name)
+            channel.extra_queue.put_nowait(job)
+        return SubmittedIndexBatch(channel, batch_names)
+
+    return _submit_extra_jobs
+
+
 async def _run_index_queue_with_coordinator(
     connection,
     pool,
@@ -1257,7 +1369,12 @@ async def _run_index_queue_with_coordinator(
     coordinator_work,
 ) -> None:
     """Run index workers concurrently with coordinator-owned work, preserving primary errors."""
-    index_task = asyncio.create_task(_run_index_queue(pool, jobs, worker_count=worker_count))
+    channel = _DynamicIndexChannel()
+    channel_token = _INDEX_QUEUE_CHANNEL.set(channel)
+    try:
+        index_task = asyncio.create_task(_run_index_queue(pool, jobs, worker_count=worker_count))
+    finally:
+        _INDEX_QUEUE_CHANNEL.reset(channel_token)
 
     def _raise_if_index_failed() -> None:
         if not index_task.done():
@@ -1269,13 +1386,21 @@ async def _run_index_queue_with_coordinator(
         index_task.result()
 
     async def _cancel_and_drain_index_task() -> None:
+        channel.close(worker_count)
         if not index_task.done():
             index_task.cancel()
         with contextlib.suppress(BaseException):
             await index_task
 
+    submitter_token = _INDEX_JOB_SUBMITTER.set(
+        _make_extra_job_submitter(connection, channel, frozenset(job.name for job in jobs), _raise_if_index_failed)
+    )
     try:
-        await coordinator_work(_raise_if_index_failed)
+        try:
+            await coordinator_work(_raise_if_index_failed)
+        finally:
+            _INDEX_JOB_SUBMITTER.reset(submitter_token)
+            channel.close(worker_count)
         _raise_if_index_failed()
         if not index_task.done():
             # Release coordinator locks/xmin and protect the waiting transaction while remaining indexes finish.
@@ -1283,6 +1408,7 @@ async def _run_index_queue_with_coordinator(
             await disable_coordinator_timeouts(connection)
         await index_task
         _raise_if_index_failed()
+        channel.verified_extra_complete = channel.has_all_extra_completed()
     except BaseException as exc:
         await drain_operation(_cancel_and_drain_index_task(), preserve_cancellation=True)
         if isinstance(exc, asyncio.CancelledError):

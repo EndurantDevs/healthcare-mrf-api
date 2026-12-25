@@ -174,20 +174,27 @@ async def _validated_slices(
 
 
 async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, control_schema, has_independent_stats):
-    """Build geo-search projection and independent stats, overlapping stats population during geo indexing."""
+    """Build geo-search projection and independent stats, overlapping stats population and indexes with geo indexing."""
     from process.network_geo_search import prepare_network_geo_search
 
     overlapped_stats_layouts = []
+    overlapped_stats_batches = []
     geo_options_by_name = {"control_schema": control_schema}
     if has_independent_stats and current_worker_pool_factory() is not None and can_commit_phase(connection):
 
         async def _populate_overlapped_stats(check_abort) -> None:
-            from process.network_stats import populate_network_stats_tables
+            from process.network_geo_search_parallel import current_index_job_submitter
+            from process.network_stats import populate_network_stats_tables, stats_index_jobs
 
             await populate_network_stats_tables(
                 connection, copy_target, layout, is_overlapped=True, check_abort=check_abort
             )
             overlapped_stats_layouts.append(layout)
+            submit_jobs = current_index_job_submitter()
+            if submit_jobs is not None:
+                submitted_batch = await submit_jobs(stats_index_jobs(copy_target.schema_name))
+                if submitted_batch is not None:
+                    overlapped_stats_batches.append(submitted_batch)
 
         geo_options_by_name["concurrent_index_work"] = _populate_overlapped_stats
     geo_search = await prepare_network_geo_search(connection, copy_target, layout, **geo_options_by_name)
@@ -196,8 +203,13 @@ async def _prepare_geo_search_and_stats(connection, copy_target, layout, *, cont
         from process.network_stats import finalize_network_stats, prepare_network_stats
 
         if overlapped_stats_layouts:
+            has_prebuilt_indexes = bool(overlapped_stats_batches and overlapped_stats_batches[0].is_completed())
             network_stats = await finalize_network_stats(
-                connection, copy_target, overlapped_stats_layouts[0], is_overlapped=True
+                connection,
+                copy_target,
+                overlapped_stats_layouts[0],
+                is_overlapped=True,
+                **({"has_prebuilt_indexes": True} if has_prebuilt_indexes else {}),
             )
         else:
             network_stats = await prepare_network_stats(connection, copy_target, layout)
