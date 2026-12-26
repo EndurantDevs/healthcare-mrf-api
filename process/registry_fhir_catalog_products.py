@@ -511,10 +511,20 @@ _PRODUCT_SCOPE = """document_json->>'namespace'='source_binding' AND document_js
 
 async def clear_reviewed_fhir_catalog_product_rows(connection, *, binding_relation, relationship_relation):
     """Remove only established derived product bindings and their linked relationships atomically."""
+    import asyncpg
+
     bindings, relationships = _relation(binding_relation), _relation(relationship_relation)
     if not connection.is_in_transaction():
         _fail()
     predicate = _PRODUCT_SCOPE.format()
+    if isinstance(connection, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):
+        deleted_rows = await connection.fetch(f"DELETE FROM {bindings} WHERE {predicate} RETURNING binding_id")
+        if deleted_rows:
+            await connection.execute(
+                f"DELETE FROM {relationships} WHERE binding_id = ANY($1::uuid[])",
+                [row["binding_id"] for row in deleted_rows],
+            )
+        return
     selection = f"SELECT binding_id FROM {bindings} WHERE {predicate}"
     await connection.execute(f"DELETE FROM {relationships} WHERE binding_id IN ({selection})")
     await connection.execute(f"DELETE FROM {bindings} WHERE {predicate}")

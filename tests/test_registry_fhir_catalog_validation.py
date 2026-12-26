@@ -438,9 +438,10 @@ async def test_parallel_catalog_validation_caps_workers_and_runs_all_specs():
                 invalid_fn=validation._invalid,
             )
     assert current_catalog_validation_pool_factory() is None
-    assert seen_limits == [3, 3]
+    assert seen_limits == [6, 6]
     assert "SET LOCAL work_mem = '256MB'" in executed_queries
     assert "SET LOCAL lock_timeout = '10s'" in executed_queries
+    assert "SET LOCAL max_parallel_workers_per_gather = 4" in executed_queries
 
 
 @pytest.mark.asyncio
