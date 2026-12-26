@@ -818,59 +818,79 @@ def _probe_dsn() -> str:
     return raw_dsn.replace("postgresql+asyncpg://", "postgresql://", 1)
 
 
+async def _seed_orphan_sweep_schemas(connection, schema_names_by_kind: dict[str, str], parent_name: str) -> None:
+    """Create valid, indexed, unexpected, partitioned, and legacy schemas for orphan sweep tests."""
+    for schema_name in schema_names_by_kind.values():
+        await connection.execute(f"CREATE SCHEMA {lookup._identifier(schema_name)}")
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {lookup._identifier(schema_names_by_kind['orphan_table'])}.requested "
+        "(provider_id text, address_key uuid)"
+    )
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {lookup._identifier(schema_names_by_kind['orphan_indexed'])}.requested "
+        "(seq bigint NOT NULL, npi bigint NOT NULL, provider_id text NOT NULL, address_key uuid NOT NULL)"
+    )
+    await connection.execute(
+        f"CREATE UNIQUE INDEX requested_seq_idx ON {lookup._identifier(schema_names_by_kind['orphan_indexed'])}.requested (seq)"
+    )
+    await connection.execute(
+        f"CREATE TABLE {lookup._identifier(schema_names_by_kind['unexpected'])}.other (id integer)"
+    )
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {lookup._identifier(schema_names_by_kind['unexpected_idx'])}.requested "
+        "(seq bigint NOT NULL, provider_id text NOT NULL, address_key uuid NOT NULL)"
+    )
+    await connection.execute(
+        f"CREATE INDEX rogue_idx ON {lookup._identifier(schema_names_by_kind['unexpected_idx'])}.requested (provider_id)"
+    )
+    await connection.execute(f"CREATE SCHEMA {lookup._identifier(parent_name)}")
+    await connection.execute(f"CREATE TABLE {lookup._identifier(parent_name)}.p (id integer) PARTITION BY RANGE (id)")
+    await connection.execute(
+        f"CREATE UNLOGGED TABLE {lookup._identifier(schema_names_by_kind['partition'])}.requested "
+        f"PARTITION OF {lookup._identifier(parent_name)}.p FOR VALUES FROM (0) TO (10)"
+    )
+
+
 async def test_sweep_orphaned_parallel_lookup_schemas_drops_only_unlocked_valid_orphans(serving_schema):
+    """Verify orphan sweep drops unlocked empty, plain, and seq-indexed scratch schemas while sparing live/unexpected ones."""
     from uuid import uuid4
 
     connection, _, _ = serving_schema
     probe_connection = await asyncpg.connect(_probe_dsn())
     prefix = lookup._PARALLEL_LOOKUP_SCHEMA_PREFIX
-    live_name = f"{prefix}00000000{uuid4().hex[8:]}"
-    orphan_empty_name = f"{prefix}11111111{uuid4().hex[8:]}"
-    orphan_table_name = f"{prefix}22222222{uuid4().hex[8:]}"
-    unexpected_name = f"{prefix}33333333{uuid4().hex[8:]}"
-    partition_name = f"{prefix}44444444{uuid4().hex[8:]}"
+    schema_names_by_kind = {
+        "live": f"{prefix}00000000{uuid4().hex[8:]}",
+        "orphan_empty": f"{prefix}11111111{uuid4().hex[8:]}",
+        "orphan_table": f"{prefix}22222222{uuid4().hex[8:]}",
+        "orphan_indexed": f"{prefix}25252525{uuid4().hex[8:]}",
+        "unexpected": f"{prefix}33333333{uuid4().hex[8:]}",
+        "unexpected_idx": f"{prefix}35353535{uuid4().hex[8:]}",
+        "partition": f"{prefix}44444444{uuid4().hex[8:]}",
+        "legacy": f"typed_lookup_scratch_{uuid4().hex}",
+    }
     parent_name = f"scratch_parent_{uuid4().hex}"
-    legacy_name = f"typed_lookup_scratch_{uuid4().hex}"
-    all_names = (live_name, orphan_empty_name, orphan_table_name, unexpected_name, partition_name, legacy_name)
-    live_lock_key = lookup._PARALLEL_LOOKUP_LOCK_PREFIX + live_name
+    live_lock_key = lookup._PARALLEL_LOOKUP_LOCK_PREFIX + schema_names_by_kind["live"]
     try:
-        for schema_name in all_names:
-            await connection.execute(f"CREATE SCHEMA {lookup._identifier(schema_name)}")
-        await connection.execute(
-            f"CREATE UNLOGGED TABLE {lookup._identifier(orphan_table_name)}.requested "
-            "(provider_id text, address_key uuid)"
-        )
-        await connection.execute(f"CREATE TABLE {lookup._identifier(unexpected_name)}.other (id integer)")
-        await connection.execute(f"CREATE SCHEMA {lookup._identifier(parent_name)}")
-        await connection.execute(
-            f"CREATE TABLE {lookup._identifier(parent_name)}.p (id integer) PARTITION BY RANGE (id)"
-        )
-        await connection.execute(
-            f"CREATE UNLOGGED TABLE {lookup._identifier(partition_name)}.requested "
-            f"PARTITION OF {lookup._identifier(parent_name)}.p FOR VALUES FROM (0) TO (10)"
-        )
+        await _seed_orphan_sweep_schemas(connection, schema_names_by_kind, parent_name)
         assert (
             await probe_connection.fetchval(
                 "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))", live_lock_key
             )
             is True
         )
-        first_dropped = await lookup.sweep_orphaned_parallel_lookup_schemas(connection, max_drops=1)
-        assert first_dropped == 1
-        assert await _is_schema_removed(connection, lookup._identifier(live_name)) is False
-        assert await _is_schema_removed(connection, lookup._identifier(orphan_empty_name)) is True
-        assert await _is_schema_removed(connection, lookup._identifier(orphan_table_name)) is False
+        assert await lookup.sweep_orphaned_parallel_lookup_schemas(connection, max_drops=1) == 1
+        assert await _is_schema_removed(connection, lookup._identifier(schema_names_by_kind["live"])) is False
+        assert await _is_schema_removed(connection, lookup._identifier(schema_names_by_kind["orphan_empty"])) is True
+        assert await _is_schema_removed(connection, lookup._identifier(schema_names_by_kind["orphan_table"])) is False
 
-        second_dropped = await lookup.sweep_orphaned_parallel_lookup_schemas(connection, max_drops=8)
-        assert second_dropped == 1
-        assert await _is_schema_removed(connection, lookup._identifier(orphan_table_name)) is True
-        assert await _is_schema_removed(connection, lookup._identifier(live_name)) is False
-        assert await _is_schema_removed(connection, lookup._identifier(unexpected_name)) is False
-        assert await _is_schema_removed(connection, lookup._identifier(partition_name)) is False
-        assert await _is_schema_removed(connection, lookup._identifier(legacy_name)) is False
+        assert await lookup.sweep_orphaned_parallel_lookup_schemas(connection, max_drops=8) == 2
+        for removed_key in ("orphan_table", "orphan_indexed"):
+            assert await _is_schema_removed(connection, lookup._identifier(schema_names_by_kind[removed_key])) is True
+        for kept_key in ("live", "unexpected", "unexpected_idx", "partition", "legacy"):
+            assert await _is_schema_removed(connection, lookup._identifier(schema_names_by_kind[kept_key])) is False
     finally:
         await probe_connection.close()
-        for schema_name in (*all_names, parent_name):
+        for schema_name in (*schema_names_by_kind.values(), parent_name):
             await connection.execute(f"DROP SCHEMA IF EXISTS {lookup._identifier(schema_name)} CASCADE")
 
 

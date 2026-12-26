@@ -18,6 +18,7 @@ from process.network_phase_transactions import (
     commit_phase,
     commit_phase_delta,
     current_phase_age_seconds,
+    current_worker_pool_factory,
     is_phase_owner,
     optional_build_settings_scope,
     phase_address_descriptor,
@@ -38,7 +39,10 @@ _PARALLEL_LOOKUP_SWEEP_SCAN_LIMIT = 256
 _PARALLEL_LOOKUP_SWEEP_MAX_DROPS = 8
 
 _REQUEST_PAGE_ROWS = 100_000
-_ADDRESS_SCAN_THRESHOLD = 1_000_000
+_DEFAULT_ADDRESS_SCAN_THRESHOLD = 1_000_000
+_ADDRESS_SCAN_THRESHOLD = _DEFAULT_ADDRESS_SCAN_THRESHOLD
+_PARALLEL_ADDRESS_SCAN_THRESHOLD = 3_000_000
+_PARALLEL_PAGED_MIN_ROWS = 50_000
 _ADDRESS_SCAN_CHUNK_BLOCKS = 1_048_576
 # Chunked native verifiers with bounded scan-arena flushing stream verified rows in 8 MiB export chunks
 # and pre-size to at most 2^26 hash buckets (~47M load limit), allowing full national batches to scan in one pass
@@ -68,7 +72,7 @@ async def copy_bytes_chunks(copy_bytes, *, chunk_bytes=None):
         yield view[offset : offset + limit]
 
 
-_COPY_CONSUMER_BUFFER_BYTES = 512 * 1024
+_COPY_CONSUMER_BUFFER_BYTES = 2 * 1024 * 1024
 
 
 class _BufferedCopyConsumer:
@@ -184,6 +188,16 @@ def _supports_chunked_scan(verifier_cls) -> bool:
 def _supports_bounded_scan_flush(verifier_cls) -> bool:
     probe = getattr(verifier_cls, "supports_bounded_scan_flush", None)
     return bool(callable(probe) and probe())
+
+
+def _supports_parallel_scan_shards(verifier_cls) -> bool:
+    probe = getattr(verifier_cls, "supports_parallel_scan_shards", None)
+    return bool(
+        callable(probe)
+        and probe()
+        and hasattr(verifier_cls, "new_scan_shard")
+        and hasattr(verifier_cls, "merge_scan_shard")
+    )
 
 
 def _scan_partition_rows(verifier_cls) -> int:
@@ -440,13 +454,21 @@ async def _run_address_scan_chunk(
 
 
 async def _scan_address_partition(
-    connection, address_source, ranges, address_cols, verifier, requested, bounds, *, partition_index: int = 0
+    context: _AddressScanContext,
+    verifier,
+    requested: str,
+    bounds,
+    *,
+    ranges: list,
+    partition_index: int = 0,
+    use_preparsed_npi: bool = False,
 ):
     """Stream matched Tid Range chunks via an in-PostgreSQL Hash Join against the requested partition."""
+    npi_join_expr = "req.npi" if use_preparsed_npi else "btrim(req.provider_id)::bigint"
     if bounds is None:
         join_sql = (
             f"JOIN {requested} req "
-            "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
+            f"ON a.address_key=req.address_key AND a.npi={npi_join_expr} AND a.entity_id=req.provider_id"
         )
         arguments = ()
     else:
@@ -454,19 +476,19 @@ async def _scan_address_partition(
             f"JOIN (SELECT provider_id,address_key FROM {requested} "
             "WHERE (provider_id,address_key)>($1::text,$2::uuid) "
             "AND (provider_id,address_key)<=($3::text,$4::uuid)) req "
-            "ON a.address_key=req.address_key AND a.npi=btrim(req.provider_id)::bigint AND a.entity_id=req.provider_id"
+            f"ON a.address_key=req.address_key AND a.npi={npi_join_expr} AND a.entity_id=req.provider_id"
         )
         arguments = bounds
     async with optional_build_settings_scope(
-        connection, extra_settings=(("enable_nestloop", "off"), ("hash_mem_multiplier", "4.0"))
+        context.connection, extra_settings=(("enable_nestloop", "off"), ("hash_mem_multiplier", "4.0"))
     ):
         for chunk_idx, range_pair in enumerate(ranges, 1):
             await _run_address_scan_chunk(
-                connection,
-                address_source,
+                context.connection,
+                context.address_source,
                 join_sql,
                 arguments,
-                address_cols,
+                context.address_cols,
                 verifier,
                 meta={"partition": partition_index, "chunk": chunk_idx, "chunks": len(ranges)},
                 range_pair=range_pair,
@@ -573,14 +595,29 @@ async def _cap_sweep_lock_timeout(connection) -> None:
     )
 
 
+_ALLOWED_REQUESTED_INDEX_NAMES = frozenset({"requested_seq_idx", "requested_pkey"})
+
+
 def _is_only_unlogged_requested(rel_rows) -> bool:
-    return (
-        len(rel_rows) == 1
-        and rel_rows[0]["relname"] == "requested"
-        and rel_rows[0]["relkind"] == "r"
-        and rel_rows[0]["relpersistence"] == "u"
-        and rel_rows[0]["relispartition"] is False
-    )
+    table_rows = [row for row in rel_rows if row["relkind"] == "r"]
+    if len(table_rows) != 1:
+        return False
+    req_row = table_rows[0]
+    if req_row["relname"] != "requested" or req_row["relpersistence"] != "u" or req_row["relispartition"] is not False:
+        return False
+    req_oid = req_row["oid"]
+    for row in rel_rows:
+        if row is req_row:
+            continue
+        if (
+            row["relkind"] != "i"
+            or row["relpersistence"] != "u"
+            or row["relispartition"] is not False
+            or row["indrelid"] != req_oid
+            or row["relname"] not in _ALLOWED_REQUESTED_INDEX_NAMES
+        ):
+            return False
+    return True
 
 
 async def _has_dropped_orphan_scratch_schema(connection, schema_name: str) -> bool:
@@ -600,8 +637,11 @@ async def _has_dropped_orphan_scratch_schema(connection, schema_name: str) -> bo
             if namespace_oid is None:
                 return False
             rel_sql = (
-                "SELECT relname, relkind::text AS relkind, relpersistence::text AS relpersistence, relispartition "
-                "FROM pg_catalog.pg_class WHERE relnamespace = $1"
+                "SELECT c.oid, c.relname, c.relkind::text AS relkind, "
+                "c.relpersistence::text AS relpersistence, c.relispartition, ix.indrelid "
+                "FROM pg_catalog.pg_class c "
+                "LEFT JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid "
+                "WHERE c.relnamespace = $1"
             )
             rel_rows = await connection.fetch(rel_sql, namespace_oid)
             if rel_rows and not _is_only_unlogged_requested(rel_rows):
@@ -698,9 +738,15 @@ async def _parallel_lookup_schema(connection):
 
 
 async def _materialize_parallel_requested(
-    connection, parallel_schema: str, requested: str, bounds, *, row_count: int | None = None
+    connection,
+    parallel_schema: str,
+    requested: str,
+    bounds,
+    *,
+    row_count: int | None = None,
+    with_seq_index: bool = False,
 ) -> str:
-    """Copy one scan partition into an UNLOGGED non-temp relation so workers run Parallel Hash Join."""
+    """Copy one scan or paged partition into an UNLOGGED non-temp relation with pre-parsed npi bigint."""
     target_rel = f"{parallel_schema}.requested"
     where_sql = ""
     arguments = ()
@@ -712,13 +758,32 @@ async def _materialize_parallel_requested(
     started = time.monotonic()
     await connection.execute(f"DROP TABLE IF EXISTS {target_rel}")
     async with optional_build_settings_scope(connection):
-        await connection.execute(
-            f"CREATE UNLOGGED TABLE {target_rel} WITH (autovacuum_enabled = false) AS "
-            f"SELECT provider_id,address_key FROM {requested}{where_sql}",
-            *arguments,
-        )
+        if with_seq_index:
+            await connection.execute(
+                f"CREATE UNLOGGED TABLE {target_rel} ("
+                "seq bigint NOT NULL, npi bigint NOT NULL, provider_id text NOT NULL, address_key uuid NOT NULL"
+                ") WITH (autovacuum_enabled = false)"
+            )
+            await connection.execute(
+                f"INSERT INTO {target_rel}(seq, npi, provider_id, address_key) "
+                "SELECT row_number() OVER (ORDER BY address_key)::bigint, "
+                f"provider_id::bigint, provider_id, address_key FROM {requested}{where_sql}",
+                *arguments,
+            )
+            await connection.execute(f"CREATE UNIQUE INDEX requested_seq_idx ON {target_rel} (seq)")
+        else:
+            await connection.execute(
+                f"CREATE UNLOGGED TABLE {target_rel} ("
+                "npi bigint NOT NULL, provider_id text NOT NULL, address_key uuid NOT NULL"
+                ") WITH (autovacuum_enabled = false)"
+            )
+            await connection.execute(
+                f"INSERT INTO {target_rel}(npi, provider_id, address_key) "
+                f"SELECT provider_id::bigint, provider_id, address_key FROM {requested}{where_sql}",
+                *arguments,
+            )
         await connection.execute(f"ANALYZE {target_rel}")
-    metrics = None if row_count is None else {"rows": row_count}
+    metrics = None if row_count is None else {"rows": row_count, "seq_idx": int(with_seq_index)}
     log_substep_elapsed("address_scan_materialize", time.monotonic() - started, metrics=metrics)
     return target_rel
 
@@ -732,19 +797,19 @@ def _address_scan_block_ranges(total_blocks: int) -> list:
     ]
 
 
-async def _run_address_scan_partition(
-    context: _AddressScanContext, *, partition_count: int, bounds, partition_index: int = 1
-) -> None:
-    verifier = context.verifier_cls()
-    if hasattr(verifier, "reserve_requested"):
-        verifier.reserve_requested(partition_count)
+async def _load_requested_into_verifier(
+    context: _AddressScanContext, verifier, bounds, *, partition_count: int
+) -> tuple[str, tuple | None, bool]:
+    """Materialize optional UNLOGGED requested rows and stream this partition's keys into verifier."""
     scan_requested = context.requested
     scan_bounds = bounds
+    use_preparsed_npi = False
     if context.parallel_schema is not None:
         scan_requested = await _materialize_parallel_requested(
             context.connection, context.parallel_schema, context.requested, bounds, row_count=partition_count
         )
         scan_bounds = None
+        use_preparsed_npi = True
     req_sql = f"SELECT provider_id::text,address_key::uuid FROM {scan_requested}"
     req_args = ()
     if scan_bounds is not None:
@@ -757,16 +822,62 @@ async def _run_address_scan_partition(
             context.connection, req_sql, *req_args, consume=verifier.feed_requested_copy_bytes
         )
     verifier.finish_requested()
-    await _scan_address_partition(
-        context.connection,
-        context.address_source,
-        context.ranges,
-        context.address_cols,
-        verifier,
-        scan_requested,
-        scan_bounds,
-        partition_index=partition_index,
+    return scan_requested, scan_bounds, use_preparsed_npi
+
+
+async def _run_address_scan_partition(
+    context: _AddressScanContext, *, partition_count: int, bounds, partition_index: int = 1
+) -> None:
+    """Scan one requested-key partition via parallel waves when eligible or serial Tid-Range chunks."""
+    from process.network_fhir_typed_office_lookup_parallel import (
+        ParallelAddressScanRequest,
+        can_use_parallel_address_lookup,
+        has_run_parallel_address_scan_waves,
     )
+
+    verifier = context.verifier_cls()
+    if hasattr(verifier, "reserve_requested"):
+        verifier.reserve_requested(partition_count)
+    scan_requested, scan_bounds, use_preparsed_npi = await _load_requested_into_verifier(
+        context, verifier, bounds, partition_count=partition_count
+    )
+    pool_factory = current_worker_pool_factory()
+    has_run_parallel_waves = False
+    if (
+        use_preparsed_npi
+        and _supports_parallel_scan_shards(context.verifier_cls)
+        and can_use_parallel_address_lookup(
+            context.connection, context.address_source, context.parallel_schema, pool_factory
+        )
+    ):
+        scan_request = ParallelAddressScanRequest(
+            address_source=context.address_source,
+            scan_requested=scan_requested,
+            address_cols=context.address_cols,
+            partition_count=partition_count,
+            partition_index=partition_index,
+            base_chunk_blocks=_ADDRESS_SCAN_CHUNK_BLOCKS,
+            block_count_fn=_relation_block_count,
+            chunk_clause_fn=_address_chunk_clause,
+            copy_fn=copy_from_query_to_consumer,
+        )
+        has_run_parallel_waves = await has_run_parallel_address_scan_waves(
+            context.connection, scan_request, verifier=verifier, pool_factory=pool_factory
+        )
+    if not has_run_parallel_waves:
+        ranges = context.ranges
+        if ranges is None:
+            initial_address = await phase_source_sql(context.connection, context.address_source)
+            ranges = _address_scan_block_ranges(await _relation_block_count(context.connection, initial_address))
+        await _scan_address_partition(
+            context,
+            verifier,
+            scan_requested,
+            scan_bounds,
+            ranges=ranges,
+            partition_index=partition_index,
+            use_preparsed_npi=use_preparsed_npi,
+        )
     await _drain_verified_scan_matches(
         context.connection, context.verified_name, verifier, supports_chunked=context.supports_chunked
     )
@@ -798,13 +909,23 @@ async def _verified_address_matches_scan(
     connection, address_source, requested, verified_name, verifier_cls, *, requested_count: int
 ):
     """Scan a large address heap in bounded Tid Range chunks across bounded requested-key partitions."""
+    from process.network_fhir_typed_office_lookup_parallel import can_use_parallel_address_lookup
+
     address_cols = ",".join(f"a.{field}::text" for field in ADDRESS_FIELDS)
-    initial_address = await phase_source_sql(connection, address_source)
-    ranges = _address_scan_block_ranges(await _relation_block_count(connection, initial_address))
     supports_chunked = _supports_chunked_scan(verifier_cls)
     partition_rows = _scan_partition_rows(verifier_cls)
     scan_started = time.monotonic()
     async with _parallel_lookup_schema(connection) as parallel_schema:
+        should_defer_ranges = _supports_parallel_scan_shards(verifier_cls) and can_use_parallel_address_lookup(
+            connection, address_source, parallel_schema, current_worker_pool_factory()
+        )
+        ranges = (
+            None
+            if should_defer_ranges
+            else _address_scan_block_ranges(
+                await _relation_block_count(connection, await phase_source_sql(connection, address_source))
+            )
+        )
         context = _AddressScanContext(
             connection,
             address_source,
@@ -817,17 +938,67 @@ async def _verified_address_matches_scan(
             parallel_schema,
         )
         partition_count_seen = await _scan_all_address_partitions(context, requested_count, partition_rows)
+        chunk_count = 0 if ranges is None else len(ranges)
         log_substep_elapsed(
             "address_scan",
             time.monotonic() - scan_started,
             metrics={
                 "rows": requested_count,
                 "partitions": partition_count_seen,
-                "chunks_per_partition": len(ranges),
-                "total_scans": partition_count_seen * len(ranges),
+                "chunks_per_partition": chunk_count,
+                "total_scans": partition_count_seen * chunk_count,
                 "parallel_req": int(parallel_schema is not None),
             },
         )
+
+
+async def _has_run_parallel_paged_lookup(
+    connection, address_source, requested, verified_name, verifier_cls, *, requested_count: int
+) -> bool:
+    """Run parallel seq-indexed B-tree probes when phased pool workers and an UNLOGGED scratch schema are available."""
+    from process.network_fhir_typed_office_lookup_parallel import (
+        ParallelPagedLookupRequest,
+        can_use_parallel_address_lookup,
+        has_run_parallel_paged_address_lookup,
+    )
+
+    pool_factory = current_worker_pool_factory()
+    if requested_count < _PARALLEL_PAGED_MIN_ROWS or pool_factory is None:
+        return False
+    async with _parallel_lookup_schema(connection) as parallel_schema:
+        if not can_use_parallel_address_lookup(connection, address_source, parallel_schema, pool_factory):
+            return False
+        paged_requested = await _materialize_parallel_requested(
+            connection,
+            parallel_schema,
+            requested,
+            None,
+            row_count=requested_count,
+            with_seq_index=True,
+        )
+        paged_request = ParallelPagedLookupRequest(
+            address_source=address_source,
+            paged_requested=paged_requested,
+            verified_name=verified_name,
+            address_cols=",".join(f"a.{field}::text" for field in ADDRESS_FIELDS),
+            address_fields=ADDRESS_FIELDS,
+            verifier_cls=verifier_cls,
+            requested_count=requested_count,
+            copy_from_fn=copy_from_query_to_consumer,
+            copy_verified_fn=_copy_verified_bytes,
+        )
+        return await has_run_parallel_paged_address_lookup(connection, paged_request, pool_factory=pool_factory)
+
+
+def _effective_address_scan_threshold(connection, address_source) -> int:
+    """Use the higher parallel-paged scan threshold unless a caller explicitly overrode _ADDRESS_SCAN_THRESHOLD."""
+    from process.network_fhir_typed_office_lookup_parallel import can_use_parallel_address_lookup
+
+    if _ADDRESS_SCAN_THRESHOLD != _DEFAULT_ADDRESS_SCAN_THRESHOLD:
+        return _ADDRESS_SCAN_THRESHOLD
+    if can_use_parallel_address_lookup(connection, address_source, "probe", current_worker_pool_factory()):
+        return _PARALLEL_ADDRESS_SCAN_THRESHOLD
+    return _ADDRESS_SCAN_THRESHOLD
 
 
 async def _can_use_verified_lookup(connection, owned_workspace):
@@ -836,6 +1007,73 @@ async def _can_use_verified_lookup(connection, owned_workspace):
     if _native_office_verifier_cls() is None:
         return False
     return await connection.fetchval("SHOW transaction_read_only") != "on"
+
+
+async def _has_requested_pk_after_verified_scan(
+    connection,
+    address_source,
+    requested: str,
+    verified_name: str,
+    verifier_cls,
+    *,
+    requested_count: int,
+    has_requested_pk: bool,
+) -> bool:
+    """Populate verified matches via address heap scan, building requested PK only for multi-partition scans."""
+    if not has_requested_pk and requested_count > _scan_partition_rows(verifier_cls):
+        await _ensure_requested_primary_key(connection, requested)
+        has_requested_pk = True
+    await _verified_address_matches_scan(
+        connection, address_source, requested, verified_name, verifier_cls, requested_count=requested_count
+    )
+    return has_requested_pk
+
+
+async def _has_requested_pk_after_verified_lookup(
+    connection,
+    address_source,
+    requested: str,
+    verified_name: str,
+    verifier_cls,
+    *,
+    requested_count: int,
+    has_requested_pk: bool,
+) -> bool:
+    """Populate verified office matches via scan or paged lookup and return whether requested PK exists."""
+    scan_threshold = _effective_address_scan_threshold(connection, address_source)
+    if requested_count >= scan_threshold:
+        return await _has_requested_pk_after_verified_scan(
+            connection,
+            address_source,
+            requested,
+            verified_name,
+            verifier_cls,
+            requested_count=requested_count,
+            has_requested_pk=has_requested_pk,
+        )
+    if requested_count <= 0:
+        return has_requested_pk
+    if await _has_run_parallel_paged_lookup(
+        connection, address_source, requested, verified_name, verifier_cls, requested_count=requested_count
+    ):
+        return has_requested_pk
+    if requested_count >= _ADDRESS_SCAN_THRESHOLD:
+        return await _has_requested_pk_after_verified_scan(
+            connection,
+            address_source,
+            requested,
+            verified_name,
+            verifier_cls,
+            requested_count=requested_count,
+            has_requested_pk=has_requested_pk,
+        )
+    if not has_requested_pk:
+        await _ensure_requested_primary_key(connection, requested)
+        has_requested_pk = True
+    paged_started = time.monotonic()
+    await _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier_cls())
+    log_substep_elapsed("address_paged", time.monotonic() - paged_started, metrics={"rows": requested_count})
+    return has_requested_pk
 
 
 @asynccontextmanager
@@ -847,8 +1085,9 @@ async def _verified_office_lookup(
     matches,
     *,
     requested_count: int,
-    restore_requested_pk: bool = False,
+    has_deferred_requested_pk: bool = False,
 ):
+    """Build, index, yield, and clean up the temporary verified office match table for one batch."""
     verified_name = office_names[0] + "_verified"
     verified_relation = "pg_temp." + _identifier(verified_name)
     verifier_cls = _native_office_verifier_cls()
@@ -859,14 +1098,15 @@ async def _verified_office_lookup(
     )
     has_failed = False
     try:
-        if requested_count >= _ADDRESS_SCAN_THRESHOLD:
-            await _verified_address_matches_scan(
-                connection, address_source, requested, verified_name, verifier_cls, requested_count=requested_count
-            )
-        elif requested_count > 0:
-            paged_started = time.monotonic()
-            await _verified_address_matches_paged(connection, address_source, requested, verified_name, verifier_cls())
-            log_substep_elapsed("address_paged", time.monotonic() - paged_started, metrics={"rows": requested_count})
+        has_requested_pk = await _has_requested_pk_after_verified_lookup(
+            connection,
+            address_source,
+            requested,
+            verified_name,
+            verifier_cls,
+            requested_count=requested_count,
+            has_requested_pk=not has_deferred_requested_pk,
+        )
         pk_started = time.monotonic()
         async with optional_build_settings_scope(connection):
             await connection.execute(f"ALTER TABLE {verified_relation} ADD PRIMARY KEY(provider_id,address_key)")
@@ -874,7 +1114,7 @@ async def _verified_office_lookup(
         log_substep_elapsed("verified_pk", time.monotonic() - pk_started, metrics={"requested_rows": requested_count})
         yield VerifiedOfficeMatches(verified_relation)
         await connection.execute(f"TRUNCATE {matches},{requested}")
-        if restore_requested_pk:
+        if not has_requested_pk:
             # Restore the empty lookup table PK so subsequent callers observe the initial workspace schema.
             await connection.execute(f"ALTER TABLE {requested} ADD PRIMARY KEY(provider_id,address_key)")
     except BaseException:
@@ -882,10 +1122,11 @@ async def _verified_office_lookup(
         raise
     finally:
         if has_failed:
-            with suppress(asyncpg.PostgresError):
-                await drain_operation(
-                    connection.execute(f"DROP TABLE IF EXISTS {verified_relation}"), preserve_cancellation=True
-                )
+            if not (hasattr(connection, "is_closed") and connection.is_closed()):
+                with suppress(asyncpg.PostgresError, asyncpg.InterfaceError):
+                    await drain_operation(
+                        connection.execute(f"DROP TABLE IF EXISTS {verified_relation}"), preserve_cancellation=True
+                    )
         else:
             await drain_operation(
                 connection.execute(f"DROP TABLE IF EXISTS {verified_relation}"), preserve_cancellation=True
@@ -920,13 +1161,6 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
         )
         await connection.execute(f"ANALYZE {requested}")
         if await _can_use_verified_lookup(connection, owned_workspace):
-            verifier_cls = _native_office_verifier_cls()
-            skip_requested_pk = (
-                can_defer_primary_key
-                and _ADDRESS_SCAN_THRESHOLD <= requested_count <= _scan_partition_rows(verifier_cls)
-            )
-            if can_defer_primary_key and not skip_requested_pk:
-                await _ensure_requested_primary_key(connection, requested)
             async with _verified_office_lookup(
                 connection,
                 office_names,
@@ -934,7 +1168,7 @@ async def typed_office_lookup(connection, office_names, address_source, *, owned
                 requested,
                 matches,
                 requested_count=requested_count,
-                restore_requested_pk=skip_requested_pk,
+                has_deferred_requested_pk=can_defer_primary_key,
             ) as verified:
                 yield verified
             return

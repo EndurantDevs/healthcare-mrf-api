@@ -1,171 +1,29 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 //! Parallel address canonicalization and ambiguity filtering for shared office matches.
 
-use super::{
-    hash_provider_uuid, next_field_slice, parse_uuid_str, read_be_i16, require_i64_field,
-    require_non_null_field, require_uuid_field, write_field, CopyStreamState, FastHashMap,
-    EMPTY_SLOT,
+pub use super::office_verifier_shard::TypedOfficeScanShard;
+use super::office_verifier_shard::{
+    append_verified_span, canonicalize_candidate, decode_scan_copy_row, push_candidate_row,
+    CandidateAddressRow, RequestedLookup, RequestedOfficeIndex, RequestedOfficeKey, ShardSlotState,
+    VerifiedSpan, DEFAULT_SHARD_SCAN_FLUSH_BYTES,
 };
-use crate::address_canon::canonicalize_address;
+use super::{
+    hash_provider_uuid, next_field_slice, read_be_i16, require_non_null_field, require_uuid_field,
+    write_field, CopyStreamState, FastHashMap, EMPTY_SLOT,
+};
 use crate::network_membership_codec::COPY_HEADER;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 const DEFAULT_SCAN_FLUSH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-struct AddressFieldSpan {
-    off: u32,
-    len: u32,
-}
-
-impl AddressFieldSpan {
-    const NONE: Self = Self {
-        off: 0,
-        len: u32::MAX,
-    };
-
-    #[inline]
-    fn as_str(self, arena: &[u8]) -> Option<&str> {
-        if self.len == u32::MAX {
-            return None;
-        }
-        let start = self.off as usize;
-        std::str::from_utf8(&arena[start..start + self.len as usize]).ok()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct CandidateAddressRow {
-    provider_off: u32,
-    provider_len: u32,
-    address_key: [u8; 16],
-    location_off: u32,
-    location_len: u32,
-    fields: [AddressFieldSpan; 6],
-}
-
-#[derive(Clone, Copy)]
-struct VerifiedSpan {
-    loc_off: u64,
-    loc_len: u32,
-    ident_off: u64,
-    ident_len: u32,
-}
-
 enum RequestedSlotState {
     Empty,
     PendingChunk,
     Verified(VerifiedSpan),
     RejectedSingle,
     Ambiguous,
-}
-
-struct RequestedOfficeSlot {
-    provider_off: u32,
-    provider_len: u32,
-    provider_npi: i64,
-    address_key: [u8; 16],
-    state: RequestedSlotState,
-}
-
-struct RequestedOfficeIndex {
-    heads: Vec<u32>,
-    next: Vec<u32>,
-}
-
-impl RequestedOfficeIndex {
-    fn new() -> Self {
-        Self {
-            heads: vec![EMPTY_SLOT; 1024],
-            next: Vec::new(),
-        }
-    }
-
-    fn reserve(&mut self, expected_slots: usize) {
-        if expected_slots == 0 {
-            return;
-        }
-        self.next.reserve(expected_slots);
-        if !self.next.is_empty() {
-            return;
-        }
-        let target_buckets = expected_slots
-            .saturating_mul(10)
-            .div_ceil(7)
-            .max(1024)
-            .checked_next_power_of_two()
-            .unwrap_or(1 << 28);
-        if target_buckets > self.heads.len() {
-            self.heads = vec![EMPTY_SLOT; target_buckets];
-        }
-    }
-
-    fn ensure_capacity(&mut self, slots: &[RequestedOfficeSlot], arena: &[u8]) {
-        if (slots.len() + 1) * 10 <= self.heads.len() * 7 {
-            return;
-        }
-        let new_cap = (self.heads.len() * 2).max(1024);
-        let mask = new_cap - 1;
-        let mut heads = vec![EMPTY_SLOT; new_cap];
-        self.next.resize(slots.len(), EMPTY_SLOT);
-        for (idx, slot) in slots.iter().enumerate() {
-            let p_bytes = &arena[slot.provider_off as usize
-                ..slot.provider_off as usize + slot.provider_len as usize];
-            let bucket = (hash_provider_uuid(p_bytes, &slot.address_key) as usize) & mask;
-            self.next[idx] = heads[bucket];
-            heads[bucket] = idx as u32;
-        }
-        self.heads = heads;
-    }
-
-    #[inline]
-    fn find(
-        &self,
-        slots: &[RequestedOfficeSlot],
-        arena: &[u8],
-        provider_id: &[u8],
-        address_key: &[u8; 16],
-        hash: u64,
-    ) -> Option<usize> {
-        let mask = self.heads.len() - 1;
-        let mut cursor = self.heads[(hash as usize) & mask];
-        while cursor != EMPTY_SLOT {
-            let idx = cursor as usize;
-            let slot = &slots[idx];
-            if slot.address_key == *address_key && slot.provider_len as usize == provider_id.len() {
-                let start = slot.provider_off as usize;
-                if &arena[start..start + provider_id.len()] == provider_id {
-                    return Some(idx);
-                }
-            }
-            cursor = self.next[idx];
-        }
-        None
-    }
-
-    fn insert(&mut self, slot_idx: usize, hash: u64) {
-        let mask = self.heads.len() - 1;
-        let bucket = (hash as usize) & mask;
-        debug_assert_eq!(self.next.len(), slot_idx);
-        self.next.push(self.heads[bucket]);
-        self.heads[bucket] = slot_idx as u32;
-    }
-}
-
-fn push_optional_field(
-    arena: &mut Vec<u8>,
-    field: Option<&[u8]>,
-) -> Result<AddressFieldSpan, &'static str> {
-    let Some(bytes) = field else {
-        return Ok(AddressFieldSpan::NONE);
-    };
-    if std::str::from_utf8(bytes).is_err() {
-        return Err("non-UTF8 address field in PostgreSQL binary COPY stream");
-    }
-    let off = u32::try_from(arena.len()).map_err(|_| "address arena capacity exceeded")?;
-    let len = u32::try_from(bytes.len()).map_err(|_| "address field length overflow")?;
-    arena.extend_from_slice(bytes);
-    Ok(AddressFieldSpan { off, len })
 }
 
 fn canonicalize_and_encode_verified_rows(
@@ -178,26 +36,8 @@ fn canonicalize_and_encode_verified_rows(
     let mut accepted: Vec<(usize, String)> = candidates
         .par_iter()
         .enumerate()
-        .filter_map(|(idx, candidate)| {
-            let canonical = canonicalize_address(
-                candidate.fields[0].as_str(arena),
-                candidate.fields[1].as_str(arena),
-                candidate.fields[2].as_str(arena),
-                candidate.fields[3].as_str(arena),
-                candidate.fields[4].as_str(arena),
-                candidate.fields[5].as_str(arena),
-            );
-            let addr_key_str = canonical.address_key.as_deref()?;
-            let identity = canonical.identity_key?;
-            let parsed_uuid = parse_uuid_str(addr_key_str)?;
-            if parsed_uuid == candidate.address_key {
-                Some((idx, identity))
-            } else {
-                None
-            }
-        })
+        .filter_map(|(idx, &candidate)| Some((idx, canonicalize_candidate(candidate, arena)?)))
         .collect();
-
     if accepted.is_empty() {
         return (Vec::new(), 0);
     }
@@ -232,10 +72,53 @@ fn canonicalize_and_encode_verified_rows(
     (out, accepted.len())
 }
 
+fn flush_pending_scan_rows_parts(
+    scan_rows: &mut Vec<(usize, CandidateAddressRow)>,
+    scan_arena: &mut Vec<u8>,
+    requested_states: &mut [RequestedSlotState],
+    verified_arena: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    if scan_rows.is_empty() {
+        scan_arena.clear();
+        return Ok(());
+    }
+    let arena: &[u8] = scan_arena;
+    let states: &[RequestedSlotState] = requested_states;
+    let resolved: Vec<_> = scan_rows
+        .par_iter()
+        .filter_map(|&(slot_idx, candidate)| {
+            if !matches!(states[slot_idx], RequestedSlotState::PendingChunk) {
+                return None;
+            }
+            let payload = canonicalize_candidate(candidate, arena)
+                .map(|identity| (candidate.location_off, candidate.location_len, identity));
+            Some((slot_idx, payload))
+        })
+        .collect();
+
+    for (slot_idx, maybe_payload) in resolved {
+        requested_states[slot_idx] = match maybe_payload {
+            Some((loc_start, loc_len, identity)) => {
+                let loc_bytes =
+                    &scan_arena[loc_start as usize..loc_start as usize + loc_len as usize];
+                RequestedSlotState::Verified(append_verified_span(
+                    verified_arena,
+                    loc_bytes,
+                    identity.as_bytes(),
+                )?)
+            }
+            None => RequestedSlotState::RejectedSingle,
+        };
+    }
+    scan_rows.clear();
+    scan_arena.clear();
+    Ok(())
+}
+
 /// Parallel verifier for unique `(provider_id, address_key)` matches from `entity_address_unified`.
 ///
-/// Supports both bounded keyset page streams (9 columns) and full `Tid Range Scan` streams (10 columns)
-/// filtered against a preloaded `(provider_id, address_key)` set.
+/// Supports bounded keyset page streams (9 columns), sequential `Tid Range Scan` streams (10 columns),
+/// and concurrent worker `TypedOfficeScanShard` waves sharing an immutable requested-key lookup.
 #[cfg_attr(feature = "python", pyo3::pyclass(module = "ptg2_address_canon"))]
 pub struct TypedOfficeMatchVerifier {
     page_stream: CopyStreamState,
@@ -247,9 +130,12 @@ pub struct TypedOfficeMatchVerifier {
     scan_chunk_open: bool,
     scan_failed: bool,
     scan_finalized: bool,
+    outstanding_shards: usize,
     requested_arena: Vec<u8>,
-    requested_slots: Vec<RequestedOfficeSlot>,
+    requested_keys: Vec<RequestedOfficeKey>,
     requested_index: RequestedOfficeIndex,
+    requested_lookup: Option<Arc<RequestedLookup>>,
+    requested_states: Vec<RequestedSlotState>,
     scan_arena: Vec<u8>,
     scan_rows: Vec<(usize, CandidateAddressRow)>,
     scan_flush_bytes: usize,
@@ -264,72 +150,6 @@ impl Default for TypedOfficeMatchVerifier {
     }
 }
 
-fn flush_pending_scan_rows_parts(
-    scan_rows: &mut Vec<(usize, CandidateAddressRow)>,
-    scan_arena: &mut Vec<u8>,
-    requested_slots: &mut [RequestedOfficeSlot],
-    verified_arena: &mut Vec<u8>,
-) -> Result<(), &'static str> {
-    if scan_rows.is_empty() {
-        scan_arena.clear();
-        return Ok(());
-    }
-    let arena: &[u8] = scan_arena;
-    let slots: &[RequestedOfficeSlot] = requested_slots;
-    let resolved: Vec<_> = scan_rows
-        .par_iter()
-        .filter_map(|&(slot_idx, candidate)| {
-            if !matches!(slots[slot_idx].state, RequestedSlotState::PendingChunk) {
-                return None;
-            }
-            let canonical = canonicalize_address(
-                candidate.fields[0].as_str(arena),
-                candidate.fields[1].as_str(arena),
-                candidate.fields[2].as_str(arena),
-                candidate.fields[3].as_str(arena),
-                candidate.fields[4].as_str(arena),
-                candidate.fields[5].as_str(arena),
-            );
-            let payload = canonical
-                .address_key
-                .as_deref()
-                .and_then(parse_uuid_str)
-                .filter(|&parsed| parsed == candidate.address_key)
-                .and(canonical.identity_key)
-                .map(|identity| (candidate.location_off, candidate.location_len, identity));
-            Some((slot_idx, payload))
-        })
-        .collect();
-
-    for (slot_idx, maybe_payload) in resolved {
-        requested_slots[slot_idx].state = match maybe_payload {
-            Some((loc_start, loc_len, identity)) => {
-                let loc_bytes =
-                    &scan_arena[loc_start as usize..loc_start as usize + loc_len as usize];
-                let loc_off = u64::try_from(verified_arena.len())
-                    .map_err(|_| "verified arena capacity exceeded")?;
-                verified_arena.extend_from_slice(loc_bytes);
-                let ident_bytes = identity.as_bytes();
-                let ident_off = u64::try_from(verified_arena.len())
-                    .map_err(|_| "verified arena capacity exceeded")?;
-                let ident_len = u32::try_from(ident_bytes.len())
-                    .map_err(|_| "canonical_identity length overflow")?;
-                verified_arena.extend_from_slice(ident_bytes);
-                RequestedSlotState::Verified(VerifiedSpan {
-                    loc_off,
-                    loc_len,
-                    ident_off,
-                    ident_len,
-                })
-            }
-            None => RequestedSlotState::RejectedSingle,
-        };
-    }
-    scan_rows.clear();
-    scan_arena.clear();
-    Ok(())
-}
-
 impl TypedOfficeMatchVerifier {
     pub fn new_inner() -> Self {
         Self {
@@ -341,9 +161,12 @@ impl TypedOfficeMatchVerifier {
             scan_chunk_open: false,
             scan_failed: false,
             scan_finalized: false,
+            outstanding_shards: 0,
             requested_arena: Vec::new(),
-            requested_slots: Vec::new(),
+            requested_keys: Vec::new(),
             requested_index: RequestedOfficeIndex::new(),
+            requested_lookup: None,
+            requested_states: Vec::new(),
             scan_arena: Vec::new(),
             scan_rows: Vec::new(),
             scan_flush_bytes: DEFAULT_SCAN_FLUSH_BYTES,
@@ -364,11 +187,11 @@ impl TypedOfficeMatchVerifier {
     }
 
     pub fn reserve_requested_inner(&mut self, count: usize) -> Result<(), &'static str> {
-        if self.scan_finalized {
-            return Err("address scan already finalized");
+        if self.scan_finalized || self.requested_lookup.is_some() {
+            return Err("address scan requested keys already finalized");
         }
         let capped = count.min(40_000_000);
-        self.requested_slots.reserve(capped);
+        self.requested_keys.reserve(capped);
         self.requested_arena.reserve(capped.saturating_mul(10));
         self.requested_index.reserve(capped);
         Ok(())
@@ -426,28 +249,14 @@ impl TypedOfficeMatchVerifier {
                     *pos = start;
                     break;
                 }
-                let provider_off =
-                    u32::try_from(arena.len()).map_err(|_| "page arena capacity exceeded")?;
-                let provider_len =
-                    u32::try_from(provider_id.len()).map_err(|_| "provider_id length overflow")?;
-                arena.extend_from_slice(provider_id);
-                let location_off =
-                    u32::try_from(arena.len()).map_err(|_| "page arena capacity exceeded")?;
-                let location_len = u32::try_from(location_key.len())
-                    .map_err(|_| "location_key length overflow")?;
-                arena.extend_from_slice(location_key);
-                let mut spans = [AddressFieldSpan::NONE; 6];
-                for (dst, raw) in spans.iter_mut().zip(raw_fields.iter()) {
-                    *dst = push_optional_field(arena, *raw)?;
-                }
-                rows.push(CandidateAddressRow {
-                    provider_off,
-                    provider_len,
+                rows.push(push_candidate_row(
+                    arena,
+                    provider_id,
                     address_key,
-                    location_off,
-                    location_len,
-                    fields: spans,
-                });
+                    location_key,
+                    &raw_fields,
+                    "page arena capacity exceeded",
+                )?);
             }
             Ok(())
         })
@@ -487,11 +296,11 @@ impl TypedOfficeMatchVerifier {
     }
 
     pub fn feed_requested_inner(&mut self, chunk: &[u8]) -> Result<(), &'static str> {
-        if self.scan_finalized {
-            return Err("address scan already finalized");
+        if self.scan_finalized || self.requested_lookup.is_some() {
+            return Err("address scan requested keys already finalized");
         }
         let arena = &mut self.requested_arena;
-        let slots = &mut self.requested_slots;
+        let keys = &mut self.requested_keys;
         let index = &mut self.requested_index;
         self.requested_stream.feed(chunk, |buf, pos, eof| {
             while !*eof {
@@ -519,7 +328,7 @@ impl TypedOfficeMatchVerifier {
                 };
                 let hash = hash_provider_uuid(provider_id, &address_key);
                 if index
-                    .find(slots, arena, provider_id, &address_key, hash)
+                    .find(keys, arena, provider_id, &address_key, hash)
                     .is_some()
                 {
                     continue;
@@ -530,19 +339,21 @@ impl TypedOfficeMatchVerifier {
                     .trim()
                     .parse::<i64>()
                     .map_err(|_| "invalid integer provider_id in requested keys")?;
+                if keys.len() >= EMPTY_SLOT as usize {
+                    return Err("requested office key capacity exceeded");
+                }
                 let provider_off =
                     u32::try_from(arena.len()).map_err(|_| "requested arena capacity exceeded")?;
                 let provider_len =
                     u32::try_from(provider_id.len()).map_err(|_| "provider_id length overflow")?;
                 arena.extend_from_slice(provider_id);
-                index.ensure_capacity(slots, arena);
-                let slot_idx = slots.len();
-                slots.push(RequestedOfficeSlot {
+                index.ensure_capacity(keys, arena);
+                let slot_idx = keys.len();
+                keys.push(RequestedOfficeKey {
+                    provider_npi,
                     provider_off,
                     provider_len,
-                    provider_npi,
                     address_key,
-                    state: RequestedSlotState::Empty,
                 });
                 index.insert(slot_idx, hash);
             }
@@ -550,13 +361,153 @@ impl TypedOfficeMatchVerifier {
         })
     }
 
-    pub fn finish_requested_inner(&self) -> Result<(), &'static str> {
-        self.requested_stream.require_complete()
+    pub fn finish_requested_inner(&mut self) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
+        self.requested_stream.require_complete()?;
+        if self.requested_lookup.is_some() {
+            return Ok(());
+        }
+        let keys = std::mem::take(&mut self.requested_keys);
+        let key_count = keys.len();
+        let arena = std::mem::take(&mut self.requested_arena);
+        let index = std::mem::replace(&mut self.requested_index, RequestedOfficeIndex::new());
+        self.requested_lookup = Some(Arc::new(RequestedLookup { arena, keys, index }));
+        self.requested_states = vec![RequestedSlotState::Empty; key_count];
+        Ok(())
+    }
+
+    fn ensure_requested_lookup(&mut self) -> Result<&Arc<RequestedLookup>, &'static str> {
+        if self.requested_lookup.is_none() {
+            self.finish_requested_inner()?;
+        }
+        self.requested_lookup
+            .as_ref()
+            .ok_or("requested office keys have not been finalized")
+    }
+
+    pub fn new_scan_shard_inner(&mut self) -> Result<TypedOfficeScanShard, &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
+        if self.scan_failed {
+            return Err("address scan failed on an earlier chunk");
+        }
+        if self.scan_chunk_open {
+            return Err("cannot allocate scan shard while sequential scan chunk is open");
+        }
+        let lookup = Arc::clone(self.ensure_requested_lookup()?);
+        self.outstanding_shards = self
+            .outstanding_shards
+            .checked_add(1)
+            .ok_or("address scan shard count overflow")?;
+        let shard_flush = self.scan_flush_bytes.min(DEFAULT_SHARD_SCAN_FLUSH_BYTES);
+        Ok(TypedOfficeScanShard::new(lookup, shard_flush))
+    }
+
+    pub fn merge_scan_shard_inner(
+        &mut self,
+        shard: &mut TypedOfficeScanShard,
+    ) -> Result<(), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
+        if self.scan_failed {
+            return Err("address scan failed on an earlier chunk");
+        }
+        if self.scan_chunk_open {
+            return Err("cannot merge scan shard while sequential scan chunk is open");
+        }
+        if shard.merged {
+            return Err("address scan shard already merged");
+        }
+        if shard.scan_failed || shard.scan_stream.is_failed() {
+            self.scan_failed = true;
+            return Err("address scan shard failed on an earlier chunk");
+        }
+        if !shard.has_completed_chunk || shard.scan_chunk_open || !shard.scan_rows.is_empty() {
+            return Err("incomplete address scan shard chunk");
+        }
+        let Some(self_lookup) = self.requested_lookup.as_ref() else {
+            return Err("requested office keys have not been finalized");
+        };
+        let Some(shard_lookup) = shard.lookup.as_ref() else {
+            return Err("address scan shard lookup already released");
+        };
+        if !Arc::ptr_eq(self_lookup, shard_lookup) {
+            return Err("address scan shard belongs to a different verifier");
+        }
+        let shard_states = std::mem::take(&mut shard.slot_states);
+        let shard_verified_arena = std::mem::take(&mut shard.local_verified_arena);
+        shard.merged = true;
+        shard.lookup = None;
+        self.outstanding_shards = self.outstanding_shards.saturating_sub(1);
+        for (slot_u32, shard_state) in shard_states {
+            let slot_idx = slot_u32 as usize;
+            let Some(dst) = self.requested_states.get_mut(slot_idx) else {
+                self.scan_failed = true;
+                return Err("address scan shard slot index out of bounds");
+            };
+            match (*dst, shard_state) {
+                (_, ShardSlotState::PendingChunk) => {
+                    self.scan_failed = true;
+                    return Err("incomplete address scan shard slot state");
+                }
+                (RequestedSlotState::Empty, ShardSlotState::Verified(span)) => {
+                    let loc_start = span.loc_off as usize;
+                    let loc_bytes =
+                        &shard_verified_arena[loc_start..loc_start + span.loc_len as usize];
+                    let ident_start = span.ident_off as usize;
+                    let ident_bytes =
+                        &shard_verified_arena[ident_start..ident_start + span.ident_len as usize];
+                    let verified_span = match append_verified_span(
+                        &mut self.verified_arena,
+                        loc_bytes,
+                        ident_bytes,
+                    ) {
+                        Ok(span) => span,
+                        Err(err) => {
+                            self.scan_failed = true;
+                            return Err(err);
+                        }
+                    };
+                    *dst = RequestedSlotState::Verified(verified_span);
+                }
+                (RequestedSlotState::Empty, ShardSlotState::RejectedSingle) => {
+                    *dst = RequestedSlotState::RejectedSingle;
+                }
+                (RequestedSlotState::Empty, ShardSlotState::Ambiguous) => {
+                    *dst = RequestedSlotState::Ambiguous;
+                }
+                (RequestedSlotState::PendingChunk, _) => {
+                    self.scan_failed = true;
+                    return Err("cannot merge into pending sequential scan slot");
+                }
+                (
+                    RequestedSlotState::Verified(_)
+                    | RequestedSlotState::RejectedSingle
+                    | RequestedSlotState::Ambiguous,
+                    ShardSlotState::Verified(_)
+                    | ShardSlotState::RejectedSingle
+                    | ShardSlotState::Ambiguous,
+                ) => {
+                    *dst = RequestedSlotState::Ambiguous;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn reset_scan_chunk_inner(&mut self) -> Result<(), &'static str> {
         if self.scan_finalized {
             return Err("address scan already finalized");
+        }
+        if self.scan_failed {
+            return Err("address scan failed on an earlier chunk");
+        }
+        if self.outstanding_shards > 0 {
+            return Err("unmerged address scan shards remain");
         }
         if self.scan_chunk_open {
             self.scan_failed = true;
@@ -575,107 +526,48 @@ impl TypedOfficeMatchVerifier {
         if self.scan_failed {
             return Err("address scan failed on an earlier chunk");
         }
+        if self.outstanding_shards > 0 {
+            return Err("unmerged address scan shards remain");
+        }
         if !chunk.is_empty() {
-            self.requested_stream.require_complete()?;
+            self.ensure_requested_lookup()?;
             self.scan_chunk_open = true;
         }
-        let req_arena = &self.requested_arena;
-        let req_slots = &mut self.requested_slots;
-        let req_index = &self.requested_index;
+        let Some(lookup) = self.requested_lookup.as_ref() else {
+            return Ok(());
+        };
+        let req_states = &mut self.requested_states;
         let scan_arena = &mut self.scan_arena;
         let scan_rows = &mut self.scan_rows;
         let verified_arena = &mut self.verified_arena;
         let scan_flush_bytes = self.scan_flush_bytes;
         let result = self.scan_stream.feed(chunk, |buf, pos, eof| {
             while !*eof {
-                if buf.len() - *pos < 2 {
-                    break;
-                }
-                let start = *pos;
-                let field_count = read_be_i16(buf, *pos);
-                if field_count == -1 {
-                    *pos += 2;
-                    *eof = true;
-                    break;
-                }
-                if field_count != 10 {
-                    return Err("expected 10 columns in address scan COPY stream");
-                }
-                *pos += 2;
-                let Some(entity_id) = require_non_null_field(buf, pos)? else {
-                    *pos = start;
-                    break;
-                };
-                let Some(npi) = require_i64_field(buf, pos)? else {
-                    *pos = start;
-                    break;
-                };
-                let Some(address_key) = require_uuid_field(buf, pos)? else {
-                    *pos = start;
-                    break;
-                };
-                let Some(location_key) = require_non_null_field(buf, pos)? else {
-                    *pos = start;
-                    break;
-                };
-                let mut raw_fields: [Option<&[u8]>; 6] = [None; 6];
-                let mut incomplete = false;
-                for slot in &mut raw_fields {
-                    match next_field_slice(buf, pos)? {
-                        None => {
-                            incomplete = true;
-                            break;
-                        }
-                        Some(val) => *slot = val,
-                    }
-                }
-                if incomplete {
-                    *pos = start;
-                    break;
-                }
-                let hash = hash_provider_uuid(entity_id, &address_key);
-                let Some(slot_idx) =
-                    req_index.find(req_slots, req_arena, entity_id, &address_key, hash)
+                let Some((entity_id, npi, address_key, location_key, raw_fields)) =
+                    decode_scan_copy_row(buf, pos, eof)?
                 else {
+                    break;
+                };
+                let Some(slot_idx) = lookup.find_matching_slot(entity_id, npi, &address_key) else {
                     continue;
                 };
-                let slot = &mut req_slots[slot_idx];
-                if slot.provider_npi != npi {
-                    continue;
-                }
-                match slot.state {
+                match req_states[slot_idx] {
                     RequestedSlotState::Empty => {
-                        let provider_off = u32::try_from(scan_arena.len())
-                            .map_err(|_| "scan arena capacity exceeded")?;
-                        let provider_len = u32::try_from(entity_id.len())
-                            .map_err(|_| "entity_id length overflow")?;
-                        scan_arena.extend_from_slice(entity_id);
-                        let location_off = u32::try_from(scan_arena.len())
-                            .map_err(|_| "scan arena capacity exceeded")?;
-                        let location_len = u32::try_from(location_key.len())
-                            .map_err(|_| "location_key length overflow")?;
-                        scan_arena.extend_from_slice(location_key);
-                        let mut spans = [AddressFieldSpan::NONE; 6];
-                        for (dst, raw) in spans.iter_mut().zip(raw_fields.iter()) {
-                            *dst = push_optional_field(scan_arena, *raw)?;
-                        }
-                        scan_rows.push((
-                            slot_idx,
-                            CandidateAddressRow {
-                                provider_off,
-                                provider_len,
-                                address_key,
-                                location_off,
-                                location_len,
-                                fields: spans,
-                            },
-                        ));
-                        slot.state = RequestedSlotState::PendingChunk;
+                        let candidate = push_candidate_row(
+                            scan_arena,
+                            entity_id,
+                            address_key,
+                            location_key,
+                            &raw_fields,
+                            "scan arena capacity exceeded",
+                        )?;
+                        scan_rows.push((slot_idx, candidate));
+                        req_states[slot_idx] = RequestedSlotState::PendingChunk;
                         if scan_arena.len() >= scan_flush_bytes {
                             flush_pending_scan_rows_parts(
                                 scan_rows,
                                 scan_arena,
-                                req_slots,
+                                req_states,
                                 verified_arena,
                             )?;
                         }
@@ -683,7 +575,7 @@ impl TypedOfficeMatchVerifier {
                     RequestedSlotState::PendingChunk
                     | RequestedSlotState::Verified(_)
                     | RequestedSlotState::RejectedSingle => {
-                        slot.state = RequestedSlotState::Ambiguous;
+                        req_states[slot_idx] = RequestedSlotState::Ambiguous;
                     }
                     RequestedSlotState::Ambiguous => {}
                 }
@@ -710,7 +602,7 @@ impl TypedOfficeMatchVerifier {
         if let Err(err) = flush_pending_scan_rows_parts(
             &mut self.scan_rows,
             &mut self.scan_arena,
-            &mut self.requested_slots,
+            &mut self.requested_states,
             &mut self.verified_arena,
         ) {
             self.scan_failed = true;
@@ -723,8 +615,11 @@ impl TypedOfficeMatchVerifier {
     fn release_scan_export_storage(&mut self) {
         self.export_indices = Vec::new();
         self.export_cursor = 0;
-        self.requested_slots = Vec::new();
+        self.requested_lookup = None;
+        self.requested_states = Vec::new();
+        self.requested_keys = Vec::new();
         self.requested_arena = Vec::new();
+        self.requested_index = RequestedOfficeIndex::new();
         self.verified_arena = Vec::new();
         self.scan_rows = Vec::new();
         self.scan_arena = Vec::new();
@@ -734,38 +629,48 @@ impl TypedOfficeMatchVerifier {
         if self.scan_finalized {
             return Err("address scan already finalized");
         }
-        self.requested_stream.require_complete()?;
+        self.ensure_requested_lookup()?;
         if self.scan_failed || self.scan_stream.is_failed() {
             return Err("address scan failed on an earlier chunk");
         }
         if self.scan_chunk_open {
             return Err("incomplete address scan chunk");
         }
-        self.requested_index.heads = Vec::new();
-        self.requested_index.next = Vec::new();
+        if self.outstanding_shards > 0 {
+            return Err("unmerged address scan shards remain");
+        }
         self.scan_rows = Vec::new();
         self.scan_arena = Vec::new();
-        let req_arena = &self.requested_arena;
-        let slots = &self.requested_slots;
-        let mut verified_indices: Vec<u32> = slots
+        if let Some(lookup_mut) = self.requested_lookup.as_mut().and_then(Arc::get_mut) {
+            lookup_mut.index.heads = Vec::new();
+            lookup_mut.index.next = Vec::new();
+        }
+        let lookup = self
+            .requested_lookup
+            .as_ref()
+            .ok_or("requested office keys have not been finalized")?;
+        let req_arena = &lookup.arena;
+        let keys = &lookup.keys;
+        let mut verified_indices: Vec<u32> = self
+            .requested_states
             .iter()
             .enumerate()
-            .filter_map(|(idx, slot)| {
-                matches!(slot.state, RequestedSlotState::Verified(_)).then_some(idx as u32)
+            .filter_map(|(idx, state)| {
+                matches!(state, RequestedSlotState::Verified(_)).then_some(idx as u32)
             })
             .collect();
         let verified_count = verified_indices.len();
         if verified_count > 1 {
             verified_indices.par_sort_unstable_by(|&left, &right| {
-                let l_slot = &slots[left as usize];
-                let r_slot = &slots[right as usize];
-                let l_prov = &req_arena[l_slot.provider_off as usize
-                    ..l_slot.provider_off as usize + l_slot.provider_len as usize];
-                let r_prov = &req_arena[r_slot.provider_off as usize
-                    ..r_slot.provider_off as usize + r_slot.provider_len as usize];
+                let l_key = &keys[left as usize];
+                let r_key = &keys[right as usize];
+                let l_prov = &req_arena[l_key.provider_off as usize
+                    ..l_key.provider_off as usize + l_key.provider_len as usize];
+                let r_prov = &req_arena[r_key.provider_off as usize
+                    ..r_key.provider_off as usize + r_key.provider_len as usize];
                 l_prov
                     .cmp(r_prov)
-                    .then_with(|| l_slot.address_key.cmp(&r_slot.address_key))
+                    .then_with(|| l_key.address_key.cmp(&r_key.address_key))
             });
         }
         self.scan_finalized = true;
@@ -803,9 +708,14 @@ impl TypedOfficeMatchVerifier {
         };
         let mut buf = Vec::with_capacity(est_cap);
         buf.extend_from_slice(COPY_HEADER);
-        let req_arena = &self.requested_arena;
+        let lookup = self
+            .requested_lookup
+            .as_ref()
+            .ok_or("requested office keys already released")?;
+        let req_arena = &lookup.arena;
+        let keys = &lookup.keys;
         let verified_arena = &self.verified_arena;
-        let slots = &self.requested_slots;
+        let states = &self.requested_states;
         let mut emitted = 0usize;
         while self.export_cursor < self.export_indices.len() {
             if emitted > 0 && buf.len() >= budget {
@@ -813,10 +723,10 @@ impl TypedOfficeMatchVerifier {
             }
             let slot_idx = self.export_indices[self.export_cursor] as usize;
             self.export_cursor += 1;
-            let slot = &slots[slot_idx];
-            if let RequestedSlotState::Verified(span) = slot.state {
-                let provider = &req_arena[slot.provider_off as usize
-                    ..slot.provider_off as usize + slot.provider_len as usize];
+            if let RequestedSlotState::Verified(span) = states[slot_idx] {
+                let key = &keys[slot_idx];
+                let provider = &req_arena[key.provider_off as usize
+                    ..key.provider_off as usize + key.provider_len as usize];
                 let loc_start = span.loc_off as usize;
                 let location_key = &verified_arena[loc_start..loc_start + span.loc_len as usize];
                 let ident_start = span.ident_off as usize;
@@ -824,7 +734,7 @@ impl TypedOfficeMatchVerifier {
                     &verified_arena[ident_start..ident_start + span.ident_len as usize];
                 buf.extend_from_slice(&4i16.to_be_bytes());
                 write_field(&mut buf, provider);
-                write_field(&mut buf, &slot.address_key);
+                write_field(&mut buf, &key.address_key);
                 write_field(&mut buf, location_key);
                 write_field(&mut buf, canonical_identity);
                 emitted += 1;
@@ -843,108 +753,5 @@ impl TypedOfficeMatchVerifier {
             return Ok((Vec::new(), 0));
         }
         self.take_scan_copy_chunk_inner(usize::MAX)
-    }
-}
-
-#[cfg(feature = "python")]
-#[pyo3::pymethods]
-impl TypedOfficeMatchVerifier {
-    #[new]
-    fn py_new() -> Self {
-        Self::new_inner()
-    }
-
-    #[staticmethod]
-    fn supports_bounded_scan_flush() -> bool {
-        true
-    }
-
-    fn reserve_requested(&mut self, count: usize) -> pyo3::PyResult<()> {
-        self.reserve_requested_inner(count)
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn reset_page(&mut self) {
-        self.reset_page_inner();
-    }
-
-    fn feed_page_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        super::feed_py_chunk(py, chunk, |bytes| self.feed_page_inner(bytes))
-    }
-
-    fn finish_page_copy_bytes<'py>(
-        &mut self,
-        py: pyo3::Python<'py>,
-    ) -> pyo3::PyResult<(pyo3::Py<pyo3::types::PyBytes>, usize, usize)> {
-        let (bytes, accepted, raw) = py
-            .detach(|| self.finish_page_copy_bytes_inner())
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok((
-            pyo3::types::PyBytes::new(py, &bytes).unbind(),
-            accepted,
-            raw,
-        ))
-    }
-
-    fn feed_requested_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        super::feed_py_chunk(py, chunk, |bytes| self.feed_requested_inner(bytes))
-    }
-
-    fn finish_requested(&self) -> pyo3::PyResult<()> {
-        self.finish_requested_inner()
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn reset_scan_chunk(&mut self) -> pyo3::PyResult<()> {
-        self.reset_scan_chunk_inner()
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn feed_address_scan_copy_bytes(
-        &mut self,
-        py: pyo3::Python<'_>,
-        chunk: &pyo3::Bound<'_, pyo3::PyAny>,
-    ) -> pyo3::PyResult<()> {
-        super::feed_py_chunk(py, chunk, |bytes| self.feed_address_scan_inner(bytes))
-    }
-
-    fn finish_scan_chunk(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
-        py.detach(|| self.finish_scan_chunk_inner())
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    fn finish_scan(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<usize> {
-        py.detach(|| self.finish_scan_inner())
-            .map_err(pyo3::exceptions::PyValueError::new_err)
-    }
-
-    #[pyo3(signature = (max_bytes=8 * 1024 * 1024))]
-    fn take_scan_copy_chunk<'py>(
-        &mut self,
-        py: pyo3::Python<'py>,
-        max_bytes: usize,
-    ) -> pyo3::PyResult<(pyo3::Py<pyo3::types::PyBytes>, usize)> {
-        let (bytes, count) = py
-            .detach(|| self.take_scan_copy_chunk_inner(max_bytes))
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok((pyo3::types::PyBytes::new(py, &bytes).unbind(), count))
-    }
-
-    fn finish_scan_copy_bytes<'py>(
-        &mut self,
-        py: pyo3::Python<'py>,
-    ) -> pyo3::PyResult<(pyo3::Py<pyo3::types::PyBytes>, usize)> {
-        let (bytes, accepted) = py
-            .detach(|| self.finish_scan_copy_bytes_inner())
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        Ok((pyo3::types::PyBytes::new(py, &bytes).unbind(), accepted))
     }
 }

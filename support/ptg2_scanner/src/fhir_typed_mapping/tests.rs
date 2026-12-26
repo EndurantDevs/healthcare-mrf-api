@@ -897,3 +897,192 @@ fn office_verifier_bounded_scan_flush_preserves_cross_batch_ambiguity() {
     assert_eq!(flushed_count, unflushed_count);
     assert_eq!(flushed_bytes, unflushed_bytes);
 }
+
+#[test]
+fn office_verifier_parallel_scan_shards_match_sequential_and_reject_invalid_merges() {
+    let real_canon = canonicalize_address(
+        Some("123 Main St"),
+        None,
+        Some("Boston"),
+        Some("MA"),
+        Some("02101"),
+        Some("US"),
+    );
+    let real_uuid = parse_uuid_str(real_canon.address_key.as_deref().unwrap()).unwrap();
+
+    let mut req_bytes = Vec::from(COPY_HEADER);
+    for (prov, akey) in [
+        ("1234567890", real_uuid), // unique in shard 1
+        ("1245319599", real_uuid), // verified in shard 1 + verified in shard 2 -> ambiguous
+        ("1679576722", real_uuid), // rejected in shard 1 + verified in shard 2 -> ambiguous
+        ("1558345678", real_uuid), // verified in shard 1 + rejected in shard 2 -> ambiguous
+        ("1999999999", real_uuid), // unique in shard 2
+        ("1888888888", real_uuid), // intra-shard duplicate -> ambiguous
+    ] {
+        req_bytes.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut req_bytes, prov.as_bytes());
+        write_field(&mut req_bytes, &akey);
+    }
+    req_bytes.extend_from_slice(&(-1i16).to_be_bytes());
+
+    let encode_scan_chunk = |rows: &[(&str, i64, [u8; 16], &str, &str)]| {
+        let mut buf = Vec::from(COPY_HEADER);
+        for &(prov, npi, akey, lkey, street) in rows {
+            buf.extend_from_slice(&10i16.to_be_bytes());
+            write_field(&mut buf, prov.as_bytes());
+            write_field(&mut buf, &npi.to_be_bytes());
+            write_field(&mut buf, &akey);
+            write_field(&mut buf, lkey.as_bytes());
+            write_opt_field(&mut buf, Some(street.as_bytes()));
+            write_opt_field(&mut buf, None);
+            write_opt_field(&mut buf, Some(b"Boston"));
+            write_opt_field(&mut buf, Some(b"MA"));
+            write_opt_field(&mut buf, Some(b"02101"));
+            write_opt_field(&mut buf, Some(b"US"));
+        }
+        buf.extend_from_slice(&(-1i16).to_be_bytes());
+        buf
+    };
+
+    let chunk_a = encode_scan_chunk(&[
+        ("1234567890", 1234567890, real_uuid, "loc-u1", "123 Main St"),
+        (
+            "1245319599",
+            1245319599,
+            real_uuid,
+            "loc-vv1",
+            "123 Main St",
+        ),
+        (
+            "1679576722",
+            1679576722,
+            real_uuid,
+            "loc-rv1",
+            "999 Other Rd",
+        ),
+        (
+            "1558345678",
+            1558345678,
+            real_uuid,
+            "loc-vr1",
+            "123 Main St",
+        ),
+        (
+            "1888888888",
+            1888888888,
+            real_uuid,
+            "loc-dup1",
+            "123 Main St",
+        ),
+        (
+            "1888888888",
+            1888888888,
+            real_uuid,
+            "loc-dup2",
+            "123 Main St",
+        ),
+    ]);
+    let chunk_b = encode_scan_chunk(&[
+        (
+            "1245319599",
+            1245319599,
+            real_uuid,
+            "loc-vv2",
+            "123 Main St",
+        ),
+        (
+            "1679576722",
+            1679576722,
+            real_uuid,
+            "loc-rv2",
+            "123 Main St",
+        ),
+        (
+            "1558345678",
+            1558345678,
+            real_uuid,
+            "loc-vr2",
+            "999 Other Rd",
+        ),
+        ("1999999999", 1999999999, real_uuid, "loc-u2", "123 Main St"),
+    ]);
+
+    // Sequential reference across both chunks.
+    let mut seq = TypedOfficeMatchVerifier::new_inner();
+    seq.feed_requested_inner(&req_bytes).unwrap();
+    seq.finish_requested_inner().unwrap();
+    for chunk in [&chunk_a, &chunk_b] {
+        seq.reset_scan_chunk_inner().unwrap();
+        seq.feed_address_scan_inner(chunk).unwrap();
+        seq.finish_scan_chunk_inner().unwrap();
+    }
+    let (seq_bytes, seq_count) = seq.finish_scan_copy_bytes_inner().unwrap();
+    assert_eq!(seq_count, 2);
+
+    // Parallel shards merged in both forward and reverse order with forced 1-byte shard flush.
+    for reverse in [false, true] {
+        let mut par = TypedOfficeMatchVerifier::new_inner();
+        par.feed_requested_inner(&req_bytes).unwrap();
+        par.finish_requested_inner().unwrap();
+        let mut s1 = par.new_scan_shard_inner().unwrap();
+        let mut s2 = par.new_scan_shard_inner().unwrap();
+        s1.set_scan_flush_bytes_for_test(1);
+        s2.set_scan_flush_bytes_for_test(1);
+        s1.reset_scan_chunk_inner().unwrap();
+        s1.feed_address_scan_inner(&chunk_a).unwrap();
+        s1.finish_scan_chunk_inner().unwrap();
+        s2.reset_scan_chunk_inner().unwrap();
+        s2.feed_address_scan_inner(&chunk_b).unwrap();
+        s2.finish_scan_chunk_inner().unwrap();
+        if reverse {
+            par.merge_scan_shard_inner(&mut s2).unwrap();
+            par.merge_scan_shard_inner(&mut s1).unwrap();
+        } else {
+            par.merge_scan_shard_inner(&mut s1).unwrap();
+            par.merge_scan_shard_inner(&mut s2).unwrap();
+        }
+        // Double merge is rejected.
+        assert!(par.merge_scan_shard_inner(&mut s1).is_err());
+        let (par_bytes, par_count) = par.finish_scan_copy_bytes_inner().unwrap();
+        assert_eq!(par_count, seq_count);
+        assert_eq!(par_bytes, seq_bytes);
+    }
+
+    // Valid empty 0-row shard merges cleanly alongside populated shards.
+    let empty_chunk = encode_scan_chunk(&[]);
+    let mut v_empty = TypedOfficeMatchVerifier::new_inner();
+    v_empty.feed_requested_inner(&req_bytes).unwrap();
+    v_empty.finish_requested_inner().unwrap();
+    let mut s_empty = v_empty.new_scan_shard_inner().unwrap();
+    s_empty.reset_scan_chunk_inner().unwrap();
+    s_empty.feed_address_scan_inner(&empty_chunk).unwrap();
+    s_empty.finish_scan_chunk_inner().unwrap();
+    v_empty.merge_scan_shard_inner(&mut s_empty).unwrap();
+    assert_eq!(v_empty.finish_scan_inner().unwrap(), 0);
+
+    // Wrong-verifier, un-scanned, reset-only, unfinished, and unmerged shards are rejected.
+    let mut v1 = TypedOfficeMatchVerifier::new_inner();
+    v1.feed_requested_inner(&req_bytes).unwrap();
+    v1.finish_requested_inner().unwrap();
+    let mut v2 = TypedOfficeMatchVerifier::new_inner();
+    v2.feed_requested_inner(&req_bytes).unwrap();
+    v2.finish_requested_inner().unwrap();
+    let mut foreign_shard = v2.new_scan_shard_inner().unwrap();
+    foreign_shard.reset_scan_chunk_inner().unwrap();
+    foreign_shard.feed_address_scan_inner(&chunk_a).unwrap();
+    foreign_shard.finish_scan_chunk_inner().unwrap();
+    assert!(v1.merge_scan_shard_inner(&mut foreign_shard).is_err());
+
+    let mut unscanned = v1.new_scan_shard_inner().unwrap();
+    assert!(v1.merge_scan_shard_inner(&mut unscanned).is_err());
+
+    let mut reset_only = v1.new_scan_shard_inner().unwrap();
+    reset_only.reset_scan_chunk_inner().unwrap();
+    assert!(v1.merge_scan_shard_inner(&mut reset_only).is_err());
+
+    let mut unfinished = v1.new_scan_shard_inner().unwrap();
+    unfinished.reset_scan_chunk_inner().unwrap();
+    unfinished.feed_address_scan_inner(&chunk_a[..20]).unwrap();
+    assert!(v1.merge_scan_shard_inner(&mut unfinished).is_err());
+    assert!(v1.finish_scan_inner().is_err());
+}

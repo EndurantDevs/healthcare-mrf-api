@@ -99,7 +99,7 @@ async def test_copy_consumer_buffers_off_loop_and_preserves_order_and_errors():
             for packet in self.packets:
                 await output(packet)
 
-    chunk = b"x" * (300 * 1024)
+    chunk = b"x" * ((office_lookup._COPY_CONSUMER_BUFFER_BYTES * 3) // 5)
     await office_lookup.copy_from_query_to_consumer(
         _FakeConn([chunk, chunk, b"tail"]), "SELECT 1", consume=received_chunks.append
     )
@@ -220,7 +220,7 @@ async def test_copy_consumer_drains_in_flight_thread_on_copy_error():
 
     class _FailingConn:
         async def copy_from_query(self, _query, *_args, output, **_options):
-            await output(b"x" * (600 * 1024))
+            await output(b"x" * (office_lookup._COPY_CONSUMER_BUFFER_BYTES + 100 * 1024))
             raise RuntimeError("copy_failed")
 
     with pytest.raises(RuntimeError, match="copy_failed"):
