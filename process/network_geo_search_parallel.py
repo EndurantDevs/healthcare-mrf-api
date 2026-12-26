@@ -1011,14 +1011,21 @@ async def materialize_npi_enrichment_on_worker(
                 await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
                 await worker_conn.execute(f"LOCK TABLE {locked_sql} IN ACCESS SHARE MODE")
                 await disable_coordinator_timeouts(worker_conn)
-                async with build_settings_scope(
-                    worker_conn, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
-                ):
+                is_small_filter = bool(
+                    npi_filter_table and await _heap_page_count(worker_conn, npi_filter_table) <= 4096
+                )
+                extra_settings = (
+                    (("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"), ("enable_nestloop", "on"))
+                    if is_small_filter
+                    else (("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
+                )
+                async with build_settings_scope(worker_conn, extra_settings=extra_settings):
                     await worker_conn.execute(
                         render_npi_enrichment_table_sql(enrichment_table, enrichment, npi_filter_table=npi_filter_table)
                     )
                     await worker_conn.execute(f"ANALYZE {enrichment_table}")
                 npi_input_during = await _read_npi_generation_key(worker_conn, enrichment.npi_generation_table)
+                await record_snapshot_ref_generations(worker_conn)
     log_substep_elapsed(
         "geo_npi_enrichment",
         time.monotonic() - started,
@@ -1246,9 +1253,29 @@ class _DynamicIndexChannel:
     extra_queue: asyncio.Queue[GeoIndexJob | None] = field(default_factory=asyncio.Queue)
     submitted_extra_names: list[str] = field(default_factory=list)
     completed_extra_names: list[str] = field(default_factory=list)
+    completed_initial_names: set[str] = field(default_factory=set)
     attached: bool = False
     is_closed: bool = False
     verified_extra_complete: bool = False
+    has_queue_exited: bool = False
+    abort_error: BaseException | None = None
+    state_changed: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def notify_change(self) -> None:
+        """Wake waiters observing initial or follow-up index job completion."""
+        self.state_changed.set()
+
+    def mark_queue_exited(self) -> None:
+        """Record queue termination and wake any blocked completion waiters."""
+        self.has_queue_exited = True
+        self.state_changed.set()
+
+    def mark_queue_aborted(self, error: BaseException) -> None:
+        """Record the first worker failure or cancellation and wake all waiters immediately."""
+        if self.abort_error is None:
+            self.abort_error = error
+        self.has_queue_exited = True
+        self.state_changed.set()
 
     def close(self, worker_count: int) -> None:
         """Close the follow-up queue idempotently and wake every worker with sentinel items."""
@@ -1267,6 +1294,30 @@ class _DynamicIndexChannel:
             and set(self.completed_extra_names) == set(self.submitted_extra_names)
         )
 
+    async def has_completed_jobs(
+        self, job_names: frozenset[str], raise_if_failed: Callable[[], None], *, is_initial: bool = False
+    ) -> bool:
+        """Wait until all named jobs commit or the queue exits, propagating index failures immediately."""
+        while True:
+            raise_if_failed()
+            if self.abort_error is not None:
+                raise self.abort_error
+            completed = self.completed_initial_names if is_initial else set(self.completed_extra_names)
+            if job_names <= completed:
+                return True
+            if self.has_queue_exited:
+                return False
+            self.state_changed.clear()
+            raise_if_failed()
+            if self.abort_error is not None:
+                raise self.abort_error
+            completed = self.completed_initial_names if is_initial else set(self.completed_extra_names)
+            if job_names <= completed:
+                return True
+            if self.has_queue_exited:
+                return False
+            await self.state_changed.wait()
+
 
 @dataclass(frozen=True, slots=True)
 class SubmittedIndexBatch:
@@ -1274,10 +1325,15 @@ class SubmittedIndexBatch:
 
     _channel: _DynamicIndexChannel
     _job_names: frozenset[str]
+    _raise_if_failed: Callable[[], None] = field(default=lambda: None)
 
     def is_completed(self) -> bool:
         """Return True only when the active index pool ran and verified every job in this batch."""
         return self._channel.verified_extra_complete and self._job_names <= set(self._channel.completed_extra_names)
+
+    async def has_completed_batch(self) -> bool:
+        """Wait for every job in this batch to commit while sibling initial index jobs may still run."""
+        return await self._channel.has_completed_jobs(self._job_names, self._raise_if_failed, is_initial=False)
 
 
 _INDEX_QUEUE_CHANNEL: ContextVar[_DynamicIndexChannel | None] = ContextVar(
@@ -1286,11 +1342,44 @@ _INDEX_QUEUE_CHANNEL: ContextVar[_DynamicIndexChannel | None] = ContextVar(
 _INDEX_JOB_SUBMITTER: ContextVar[Callable[[Sequence[GeoIndexJob]], Awaitable[SubmittedIndexBatch | None]] | None] = (
     ContextVar("network_geo_index_job_submitter", default=None)
 )
+_INITIAL_INDEX_WAITER: ContextVar[Callable[[str], Awaitable[bool]] | None] = ContextVar(
+    "network_geo_initial_index_waiter", default=None
+)
+_REF_GEN_OBSERVATIONS: ContextVar[tuple[str, list[dict[str, list[object]]]] | None] = ContextVar(
+    "network_geo_ref_gen_observations", default=None
+)
+
+
+@contextlib.contextmanager
+def ref_generation_observation_scope(schema_name: str):
+    """Collect logical reference-family generation markers observed inside consumption snapshots."""
+    observations: list[dict[str, list[object]]] = []
+    token = _REF_GEN_OBSERVATIONS.set((schema_name, observations))
+    try:
+        yield observations
+    finally:
+        _REF_GEN_OBSERVATIONS.reset(token)
+
+
+async def record_snapshot_ref_generations(connection) -> None:
+    """Capture logical nucc/tiger reference generations in the caller's active REPEATABLE READ snapshot."""
+    target = _REF_GEN_OBSERVATIONS.get()
+    if target is None:
+        return
+    from process.network_geo_search_delta import read_geo_ref_generations
+
+    ref_schema, observations = target
+    observations.append(await read_geo_ref_generations(connection, ref_schema))
 
 
 def current_index_job_submitter() -> Callable[[Sequence[GeoIndexJob]], Awaitable[SubmittedIndexBatch | None]] | None:
     """Return the active coordinator follow-up index job submitter, or None outside overlapped indexing."""
     return _INDEX_JOB_SUBMITTER.get()
+
+
+def current_initial_index_waiter() -> Callable[[str], Awaitable[bool]] | None:
+    """Return the active initial-index completion waiter, or None outside overlapped indexing."""
+    return _INITIAL_INDEX_WAITER.get()
 
 
 async def _execute_index_job(worker_conn, job: GeoIndexJob) -> None:
@@ -1311,6 +1400,26 @@ async def _drain_dynamic_index_jobs(pool, channel: _DynamicIndexChannel) -> None
         async with pool.acquire() as worker_conn:
             await _execute_index_job(worker_conn, extra_job)
         channel.completed_extra_names.append(extra_job.name)
+        channel.notify_change()
+
+
+async def _drain_initial_index_jobs(
+    pool,
+    queue: asyncio.Queue[GeoIndexJob],
+    completed_jobs: list[str],
+    channel: _DynamicIndexChannel | None,
+) -> None:
+    async with pool.acquire() as worker_conn:
+        while True:
+            try:
+                job = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            await _execute_index_job(worker_conn, job)
+            completed_jobs.append(job.name)
+            if channel is not None:
+                channel.completed_initial_names.add(job.name)
+                channel.notify_change()
 
 
 async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: int) -> None:
@@ -1324,19 +1433,28 @@ async def _run_index_queue(pool, jobs: Sequence[GeoIndexJob], *, worker_count: i
     completed_jobs: list[str] = []
     clamped_workers = clamped_pool_workers(worker_count, pool)
     effective_workers = clamped_workers if channel is not None else min(clamped_workers, len(jobs))
+    parent_task = asyncio.current_task()
+    worker_failures: list[BaseException] = []
 
     async def _worker() -> None:
-        if jobs:
-            async with pool.acquire() as worker_conn:
-                while True:
-                    try:
-                        job = queue.get_nowait()
-                    except asyncio.QueueEmpty:
-                        break
-                    await _execute_index_job(worker_conn, job)
-                    completed_jobs.append(job.name)
-        if channel is not None:
-            await _drain_dynamic_index_jobs(pool, channel)
+        try:
+            if jobs:
+                await _drain_initial_index_jobs(pool, queue, completed_jobs, channel)
+            if channel is not None:
+                await _drain_dynamic_index_jobs(pool, channel)
+        except asyncio.CancelledError as exc:
+            is_parent_cancelling = parent_task is not None and parent_task.cancelling() > 0
+            if not is_parent_cancelling and not worker_failures:
+                err = RuntimeError("Parallel geo-search index worker was cancelled")
+                if channel is not None:
+                    channel.mark_queue_aborted(err)
+                raise err from exc
+            raise
+        except BaseException as exc:
+            worker_failures.append(exc)
+            if channel is not None:
+                channel.mark_queue_aborted(exc)
+            raise
 
     tasks: list[asyncio.Task[None]] = []
     failure: Exception | None = None
@@ -1412,9 +1530,29 @@ def _make_extra_job_submitter(
         for job in extra_jobs:
             channel.submitted_extra_names.append(job.name)
             channel.extra_queue.put_nowait(job)
-        return SubmittedIndexBatch(channel, batch_names)
+        return SubmittedIndexBatch(channel, batch_names, raise_if_failed)
 
     return _submit_extra_jobs
+
+
+def _check_index_task_result(index_task: asyncio.Task[None]) -> None:
+    if not index_task.done():
+        return
+    if index_task.cancelled():
+        current = asyncio.current_task()
+        if current is None or current.cancelling() == 0:
+            raise RuntimeError("Parallel geo-search index queue was cancelled")
+    index_task.result()
+
+
+async def _cancel_and_drain_index_queue(
+    channel: _DynamicIndexChannel, index_task: asyncio.Task[None], worker_count: int
+) -> None:
+    channel.close(worker_count)
+    if not index_task.done():
+        index_task.cancel()
+    with contextlib.suppress(BaseException):
+        await index_task
 
 
 async def _run_index_queue_with_coordinator(
@@ -1432,42 +1570,34 @@ async def _run_index_queue_with_coordinator(
         index_task = asyncio.create_task(_run_index_queue(pool, jobs, worker_count=worker_count))
     finally:
         _INDEX_QUEUE_CHANNEL.reset(channel_token)
+    index_task.add_done_callback(lambda _task: channel.mark_queue_exited())
+    raise_if_failed = lambda: _check_index_task_result(index_task)
 
-    def _raise_if_index_failed() -> None:
-        if not index_task.done():
-            return
-        if index_task.cancelled():
-            current = asyncio.current_task()
-            if current is None or current.cancelling() == 0:
-                raise RuntimeError("Parallel geo-search index queue was cancelled")
-        index_task.result()
-
-    async def _cancel_and_drain_index_task() -> None:
-        channel.close(worker_count)
-        if not index_task.done():
-            index_task.cancel()
-        with contextlib.suppress(BaseException):
-            await index_task
+    async def _has_initial_job_completed(job_name: str) -> bool:
+        return await channel.has_completed_jobs(frozenset((job_name,)), raise_if_failed, is_initial=True)
 
     submitter_token = _INDEX_JOB_SUBMITTER.set(
-        _make_extra_job_submitter(connection, channel, frozenset(job.name for job in jobs), _raise_if_index_failed)
+        _make_extra_job_submitter(connection, channel, frozenset(job.name for job in jobs), raise_if_failed)
     )
+    waiter_token = _INITIAL_INDEX_WAITER.set(_has_initial_job_completed)
     try:
         try:
-            await coordinator_work(_raise_if_index_failed)
+            await coordinator_work(raise_if_failed)
         finally:
+            _INITIAL_INDEX_WAITER.reset(waiter_token)
             _INDEX_JOB_SUBMITTER.reset(submitter_token)
             channel.close(worker_count)
-        _raise_if_index_failed()
+        raise_if_failed()
         if not index_task.done():
-            # Release coordinator locks/xmin and protect the waiting transaction while remaining indexes finish.
             await commit_phase(connection)
             await disable_coordinator_timeouts(connection)
         await index_task
-        _raise_if_index_failed()
+        raise_if_failed()
         channel.verified_extra_complete = channel.has_all_extra_completed()
     except BaseException as exc:
-        await drain_operation(_cancel_and_drain_index_task(), preserve_cancellation=True)
+        await drain_operation(
+            _cancel_and_drain_index_queue(channel, index_task, worker_count), preserve_cancellation=True
+        )
         if isinstance(exc, asyncio.CancelledError):
             current = asyncio.current_task()
             if current is None or current.cancelling() == 0:
@@ -1495,8 +1625,8 @@ async def build_geo_search_indexes_parallel(
         pool_factory = current_worker_pool_factory() if index_pool is None else None
         if not jobs or (index_pool is None and pool_factory is None) or not can_commit_phase(connection):
             return 0
-        # Populate planner statistics before taking SHARE locks so overlapped readers get accurate plans.
-        await connection.execute(f"ANALYZE {qualified_table}")
+        # Populate key planner statistics before SHARE locks; full 36-column ANALYZE runs after indexing.
+        await connection.execute(f"ANALYZE {qualified_table} (location_key, type, taxonomy_array)")
         if not await commit_phase_delta(connection):
             return 0
         await disable_coordinator_timeouts(connection)

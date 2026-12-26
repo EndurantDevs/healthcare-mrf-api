@@ -299,6 +299,9 @@ async def _try_dual_worker_copy_freeze(
         copied_rows = await _run_dual_worker_copy_freeze(
             pool, snapshot_id, target_schema, target_table, public_columns, stream_specs
         )
+    from process.network_geo_search_parallel import record_snapshot_ref_generations
+
+    await record_snapshot_ref_generations(connection)
     await commit_phase(connection)
     return copied_rows
 
@@ -318,6 +321,9 @@ async def _populate_target_insert_fallback(
         async with optional_build_settings_scope(connection, extra_settings=spec.extra_settings):
             status = await connection.execute(f"INSERT INTO {qualified_target} ({cols_sql})\n{spec.select_sql}")
         total_rows += int(status.removeprefix("INSERT 0 "))
+    from process.network_geo_search_parallel import record_snapshot_ref_generations
+
+    await record_snapshot_ref_generations(connection)
     return total_rows
 
 

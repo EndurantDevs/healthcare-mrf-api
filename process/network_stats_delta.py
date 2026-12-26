@@ -7,6 +7,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -19,11 +20,12 @@ from process.network_geo_search import TABLE as GEO_SEARCH_TABLE
 from process.network_geo_search import geo_search_receipt
 from process.network_geo_search_delta import (
     GeoDeltaPredecessorContext,
+    custom_office_diff_lks_sql,
     read_geo_ref_generations,
     validate_ref_generations_summary,
 )
 from process.network_geo_search_loo import _read_npi_generation_key
-from process.network_geo_search_parallel import table_column_signature
+from process.network_geo_search_parallel import current_initial_index_waiter, table_column_signature
 from process.network_membership_validation import _json_object
 from process.network_phase_transactions import (
     commit_phase_delta,
@@ -67,6 +69,7 @@ _LOGGER = logging.getLogger(__name__)
 STATS_DELTA_CHAIN_MAX_DEPTH = 16
 _DIRTY_EDGE_BAILOUT_FLOOR = 500_000
 _DIRTY_EDGE_BAILOUT_RATIO = 0.35
+_DIRTY_OFFICE_PKEY_PROBE_MAX = 50_000
 _DATA_TABLES: tuple[str, ...] = (SUMMARY_TABLE, STATE_TABLE, SPECIALTY_TABLE, STATE_SPECIALTY_TABLE)
 _VALID_PO_NPI_PRED = (
     "provider_system = 'npi' AND provider_id IS NOT NULL "
@@ -448,7 +451,8 @@ async def _verify_schema_and_dim_parity(
         raise _StatsDeltaFallback("specialty_dim_changed")
 
 
-def _dirty_networks_union_sql(
+async def _dirty_networks_union_sql(
+    connection: Any,
     schema_name: str,
     layout: CompactNetworkLayout,
     pred: _VerifiedStatsPredecessor,
@@ -468,13 +472,11 @@ def _dirty_networks_union_sql(
               OR c.row_count IS DISTINCT FROM p.row_count
               OR c.content_sha256 IS DISTINCT FROM p.content_sha256"""
     ]
-    for custom_rel in (pred.custom_relation, layout.custom):
-        if custom_rel is None:
-            continue
-        custom_sql = _qualified(custom_rel.schema_name, custom_rel.table_name)
+    custom_diff_arms = await custom_office_diff_lks_sql(connection, pred.custom_relation, layout.custom)
+    for diff_arm in custom_diff_arms:
         for dict_sql in (pred.office_dict_table, curr_dict):
             arms.append(
-                f"SELECT u.network_id FROM ONLY {custom_sql} c "
+                f"SELECT u.network_id FROM ({diff_arm}) c "
                 f"JOIN ONLY {dict_sql} d ON d.location_key = c.location_key "
                 f"CROSS JOIN LATERAL unnest(d.network_ids) AS u(network_id)"
             )
@@ -529,7 +531,9 @@ async def _plan_and_carry_unchanged_stats(
     dirty_nets = _qualified(schema_name, DIRTY_NETWORKS_STAGE)
     curr_ref = _qualified(schema_name, "network_slice_ref")
     curr_po = _qualified(schema_name, PROVIDER_ONLY_TABLE)
-    union_sql = _dirty_networks_union_sql(schema_name, layout, pred, has_curr_po=has_curr_po, has_pred_po=has_pred_po)
+    union_sql = await _dirty_networks_union_sql(
+        connection, schema_name, layout, pred, has_curr_po=has_curr_po, has_pred_po=has_pred_po
+    )
     await connection.execute(
         f"CREATE UNLOGGED TABLE {dirty_nets} WITH (autovacuum_enabled = false) AS "
         f"SELECT DISTINCT network_id::integer AS network_id FROM ({union_sql}) dirty_union"
@@ -591,6 +595,36 @@ async def _materialize_dirty_offices(connection: Any, schema_name: str, dirty_ne
     return dirty_offices, dirty_office_count
 
 
+@asynccontextmanager
+async def _temporary_enable_nestloop(connection: Any):
+    if not hasattr(connection, "fetchval"):
+        yield
+        return
+    prev_nestloop = await connection.fetchval("SELECT pg_catalog.current_setting('enable_nestloop')")
+    await connection.execute("SELECT pg_catalog.set_config('enable_nestloop', 'on', true)")
+    has_failed = False
+    is_cancelled = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        is_cancelled = True
+        raise
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        if prev_nestloop is not None and not is_cancelled:
+            if not has_failed:
+                await connection.execute(
+                    "SELECT pg_catalog.set_config('enable_nestloop', $1, true)", str(prev_nestloop)
+                )
+            else:
+                with suppress(asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+                    await connection.execute(
+                        "SELECT pg_catalog.set_config('enable_nestloop', $1, true)", str(prev_nestloop)
+                    )
+
+
 async def _stream_dirty_offices_and_po(
     connection: Any,
     schema_name: str,
@@ -608,11 +642,20 @@ async def _stream_dirty_offices_and_po(
     await copy_stats_stream(
         connection, f"SELECT int_code, code_key, specialty_ids FROM {tax_map}", consume=aggregator.feed_tax_full_bytes
     )
-    await copy_stats_stream(
-        connection,
-        office_indexed_v2_stream_sql(curr_geo, "g.county_fips::text", "", dirty_offices_table=dirty_offices),
-        consume=aggregator.feed_office_indexed_v2_bytes,
-    )
+    use_pkey_probe = False
+    if 0 < dirty_office_count <= _DIRTY_OFFICE_PKEY_PROBE_MAX:
+        wait_initial = current_initial_index_waiter()
+        if wait_initial is None:
+            use_pkey_probe = True
+        elif await wait_initial(f"{GEO_SEARCH_TABLE}_pkey") and await commit_phase_delta(connection):
+            await disable_coordinator_timeouts(connection)
+            use_pkey_probe = True
+    office_query = office_indexed_v2_stream_sql(curr_geo, "g.county_fips::text", "", dirty_offices_table=dirty_offices)
+    if use_pkey_probe:
+        async with _temporary_enable_nestloop(connection):
+            await copy_stats_stream(connection, office_query, consume=aggregator.feed_office_indexed_v2_bytes)
+    else:
+        await copy_stats_stream(connection, office_query, consume=aggregator.feed_office_indexed_v2_bytes)
     if aggregator.missing_geo_tax_codes():
         raise _StatsDeltaFallback("dirty_office_unknown_taxonomy_code")
     if not has_curr_po:

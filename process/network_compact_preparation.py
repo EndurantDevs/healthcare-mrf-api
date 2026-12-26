@@ -200,6 +200,29 @@ def _delta_options_by_name(predecessor_context, readiness_extras) -> dict[str, o
     return options_by_name
 
 
+async def _finalize_overlapped_stats_if_ready(
+    connection, copy_target, layout, submitted_batch, check_abort, receipts_out
+) -> None:
+    from process.network_phase_transactions import commit_phase_delta, disable_coordinator_timeouts
+    from process.network_stats import finalize_network_stats
+
+    if not await submitted_batch.has_completed_batch():
+        return
+    if not await commit_phase_delta(connection):
+        return
+    await disable_coordinator_timeouts(connection)
+    check_abort()
+    receipts_out.append(
+        await finalize_network_stats(
+            connection,
+            copy_target,
+            layout,
+            is_overlapped=True,
+            has_prebuilt_indexes=True,
+        )
+    )
+
+
 async def _prepare_geo_search_and_stats(
     connection,
     copy_target,
@@ -215,6 +238,7 @@ async def _prepare_geo_search_and_stats(
 
     overlapped_stats_layouts = []
     overlapped_stats_batches = []
+    overlapped_stats_receipts = []
     delta_options_by_name = _delta_options_by_name(predecessor_context, readiness_extras)
     geo_options_by_name = {"control_schema": control_schema, **delta_options_by_name}
     if has_independent_stats and current_worker_pool_factory() is not None and can_commit_phase(connection):
@@ -232,6 +256,9 @@ async def _prepare_geo_search_and_stats(
                 submitted_batch = await submit_jobs(stats_index_jobs(copy_target.schema_name))
                 if submitted_batch is not None:
                     overlapped_stats_batches.append(submitted_batch)
+                    await _finalize_overlapped_stats_if_ready(
+                        connection, copy_target, layout, submitted_batch, check_abort, overlapped_stats_receipts
+                    )
 
         geo_options_by_name["concurrent_index_work"] = _populate_overlapped_stats
     geo_search = await prepare_network_geo_search(connection, copy_target, layout, **geo_options_by_name)
@@ -239,7 +266,12 @@ async def _prepare_geo_search_and_stats(
     if geo_search is not None and has_independent_stats:
         from process.network_stats import finalize_network_stats, prepare_network_stats
 
-        if overlapped_stats_layouts:
+        if overlapped_stats_receipts:
+            from process.registry_network_import_progress import network_publication_step
+
+            await network_publication_step("Building network statistics")
+            network_stats = overlapped_stats_receipts[0]
+        elif overlapped_stats_layouts:
             has_prebuilt_indexes = bool(overlapped_stats_batches and overlapped_stats_batches[0].is_completed())
             network_stats = await finalize_network_stats(
                 connection,
