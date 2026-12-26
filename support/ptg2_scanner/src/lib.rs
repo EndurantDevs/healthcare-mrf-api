@@ -1135,6 +1135,7 @@ mod python_api {
         m.add_class::<crate::network_stats::NetworkStatsAggregator>()?;
         m.add_class::<crate::native_provider_mapping::AcaBinaryDemuxer>()?;
         m.add_class::<crate::native_provider_mapping::AcaDemuxSlotReader>()?;
+        m.add_class::<crate::native_provider_mapping::AcaSortedCapture>()?;
         m.add_class::<crate::native_provider_mapping::NativeProviderFactMapper>()?;
         m.add_class::<crate::native_provider_mapping::NativeFactWorkerMapper>()?;
         m.add_class::<crate::native_provider_mapping::ProviderOnlySortedSpool>()?;
@@ -1322,6 +1323,7 @@ mod python_api {
                 assert!(module.hasattr("NetworkStatsAggregator").unwrap());
                 assert!(module.hasattr("AcaBinaryDemuxer").unwrap());
                 assert!(module.hasattr("AcaDemuxSlotReader").unwrap());
+                assert!(module.hasattr("AcaSortedCapture").unwrap());
                 assert!(module.hasattr("NativeProviderFactMapper").unwrap());
                 assert!(module.hasattr("NativeFactWorkerMapper").unwrap());
                 assert!(module.hasattr("ProviderOnlySortedSpool").unwrap());

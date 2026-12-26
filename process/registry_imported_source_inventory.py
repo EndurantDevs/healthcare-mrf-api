@@ -3,6 +3,7 @@
 
 import asyncio
 import json
+import re
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -349,15 +350,28 @@ async def _catalog_observations(connection, schema):
     return tuple(descriptors)
 
 
+def current_source_reader_concurrency() -> int:
+    """Return the configured Source reader pool concurrency, or 1 outside an installed runtime."""
+    runtime = _RUNTIME.get()
+    return 1 if runtime is None else max(1, int(runtime.reader_concurrency))
+
+
+_PG_SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+$")
+
+
 @asynccontextmanager
-async def native_imported_source_reader():
+async def native_imported_source_reader(*, snapshot_id: str | None = None):
     """Use the installed ordinary Source reader and close its pinned snapshot on every exit."""
     runtime = _RUNTIME.get()
     if runtime is None:
         raise ValueError("registry_imported_native_inventory_required")
+    if snapshot_id is not None and not _PG_SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise ValueError("registry_imported_source_snapshot_invalid")
     async with runtime.reader_semaphore(), runtime.source_reader_sessions() as session, session.begin():
         connection = await native_driver(session)
         await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        if snapshot_id is not None:
+            await connection.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
         await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
         yield connection
 

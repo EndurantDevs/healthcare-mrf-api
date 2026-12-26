@@ -288,39 +288,19 @@ async def _prepare_standalone_native_descriptors(
     capture_transaction, runtime, pending_descriptors, max_writers: int, prepared_by_index: dict
 ) -> None:
     """Prepare non-batched native descriptors concurrently when multiple writer slots are available."""
-    from process.registry_native_provider_source import prepare_native_provider_recipe
+    if not pending_descriptors:
+        return
+    from process import registry_native_provider_source as providers
 
     worker_count = min(max_writers, _MAX_SERIAL_NATIVE_WORKERS, len(pending_descriptors))
-    if worker_count <= 1:
-        for index, descriptor in pending_descriptors:
-            async with capture_transaction() as connection:
-                prepared_by_index[index] = await prepare_native_provider_recipe(
-                    connection,
-                    descriptor,
-                    owner_role=runtime.capture_owner_role,
-                    runtime_roles=runtime.runtime_roles,
-                )
-        return
-    pending_queue = deque(pending_descriptors)
-
-    async def _native_worker() -> None:
-        while pending_queue:
-            index, descriptor = pending_queue.popleft()
-            async with capture_transaction() as connection:
-                prepared_by_index[index] = await prepare_native_provider_recipe(
-                    connection,
-                    descriptor,
-                    owner_role=runtime.capture_owner_role,
-                    runtime_roles=runtime.runtime_roles,
-                )
-
-    workers = [asyncio.create_task(_native_worker()) for _ in range(worker_count)]
-    try:
-        await asyncio.gather(*(asyncio.shield(worker) for worker in workers))
-    except BaseException:
-        pending_queue.clear()
-        await drain_operation(_cancel_capture_workers(workers), preserve_cancellation=True)
-        raise
+    prepared = await providers.prepare_standalone_native_provider_batch(
+        capture_transaction,
+        pending_descriptors,
+        owner_role=runtime.capture_owner_role,
+        runtime_roles=runtime.runtime_roles,
+        max_writers=worker_count,
+    )
+    prepared_by_index.update(prepared)
 
 
 async def _prepare_native_recipes(capture_transaction, runtime, generation, previous, *, memory_budget=None):
