@@ -876,13 +876,13 @@ async def test_parallel_v2_slices_failure_cleans_up_partial_commits_and_resumes(
             created_schemas.append(copy_target.schema_name)
 
         orig_copy = slice_parallel._copy_one_raw_table
-        copy_call_counts = [0]
 
         async def _fail_midway(worker_conn, schema_name, table_name, columns, chunks):
-            copy_call_counts[0] += 1
-            if copy_call_counts[0] == 8:
+            copied = await orig_copy(worker_conn, schema_name, table_name, columns, chunks)
+            if table_name == "network_slice_ref":
+                await asyncio.sleep(0)
                 raise RuntimeError("synthetic mid-copy worker failure")
-            return await orig_copy(worker_conn, schema_name, table_name, columns, chunks)
+            return copied
 
         with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="synthetic mid-copy worker failure"):
             patch.setattr(slice_parallel, "_copy_one_raw_table", _fail_midway)
@@ -1033,6 +1033,64 @@ async def test_parallel_v2_slices_serial_index_fallback_refreshes_snapshot(monke
             "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname=$1 AND indexname='network_office_dict_pkey')",
             copy_target.schema_name,
         )
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def _run_capped_v2_slices(conn, dsn, case, *, max_cap: int):
+    from process import network_compact_preparation as compact_preparation
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+
+    control, addr_src, copy_target, candidate_record = case
+    with phases.network_worker_pool_factory(_parallel_v2_pool_factory(dsn, max_cap=max_cap)):
+        async with phases.phased_transaction(conn, isolation="repeatable_read"):
+            _rep, receipt = await compact_preparation._validated_slices(
+                conn, copy_target, addr_src, candidate_record, control, CompactOfficeSources(addr_src)
+            )
+    return control, copy_target, candidate_record, receipt
+
+
+@pytest.mark.asyncio
+async def test_parallel_v2_slices_single_worker_and_compiler_error_cleanup(monkeypatch):
+    """Single-worker pool matches asymmetric 3-worker output, and mid-COPY compiler errors drop tables."""
+    from process import network_factored_slice_parallel as slice_parallel
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    controls = [f"v2{tag}_ctl_{uuid4().hex[:10]}" for tag in ("one", "tri", "err")]
+    created_schemas = list(controls)
+    try:
+        cases = []
+        for control in controls:
+            async with conn.transaction():
+                addr_src, copy_target, cand = await _seed_multi_bucket_v2_candidate(conn, control)
+                created_schemas.append(copy_target.schema_name)
+                cases.append((control, addr_src, copy_target, cand))
+
+        one_result = await _run_capped_v2_slices(conn, dsn, cases[0], max_cap=1)
+        three_result = await _run_capped_v2_slices(conn, dsn, cases[1], max_cap=3)
+        await _assert_parallel_v2_matches_serial(conn, three_result, one_result)
+
+        orig_compile = slice_parallel._compile_bucket_off_loop
+        compile_calls = [0]
+
+        async def _boom_mid_pipeline(state, bucket_idx):
+            compile_calls[0] += 1
+            if compile_calls[0] == 5:
+                raise RuntimeError("synthetic bucket compiler failure")
+            return await orig_compile(state, bucket_idx)
+
+        ctrl_err, addr_err, target_err, cand_err = cases[2]
+        with monkeypatch.context() as patch, pytest.raises(RuntimeError, match="synthetic bucket compiler failure"):
+            patch.setattr(slice_parallel, "_compile_bucket_off_loop", _boom_mid_pipeline)
+            await _run_validated_v2_slices(conn, dsn, target_err, addr_err, cand_err, ctrl_err)
+        for table_name in ("network_office_dict", "network_slice_ref"):
+            assert await conn.fetchval("SELECT to_regclass($1)", f'"{target_err.schema_name}".{table_name}') is None
     finally:
         for schema in reversed(created_schemas):
             await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
