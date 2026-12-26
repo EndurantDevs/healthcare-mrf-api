@@ -793,12 +793,7 @@ async def _drop_and_commit_audit_scratch(
         await disable_coordinator_timeouts(connection)
 
 
-async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str, repin) -> tuple[int, bool] | None:
-    """Audit binding orphans and 1:1 multiplicity via synchronized ctid waves, or return None."""
-    audit_run = await _resolve_audit_eligibility(connection, bindings, addresses, repin)
-    if audit_run is None:
-        return None
-    # Release address-table ACCESS SHARE before candidate-only target grouping, indexing, and VACUUM.
+async def _run_full_parallel_audit(connection, audit_run: _AuditRun, bindings: str) -> tuple[int, bool] | None:
     if not await commit_phase_delta(connection):
         return None
     await disable_coordinator_timeouts(connection)
@@ -849,3 +844,21 @@ async def audit_bindings_parallel_ctid(connection, bindings: str, addresses: str
     )
     await _drop_and_commit_audit_scratch(connection, audit_hits_table, audit_targets_table, cleanup_state)
     return audit_outcome
+
+
+async def audit_bindings_parallel_ctid(
+    connection, bindings: str, addresses: str, repin, *, candidate=None, control_schema=None
+) -> tuple[int, bool] | None:
+    """Audit binding orphans and 1:1 multiplicity via synchronized ctid waves, or return None."""
+    audit_run = await _resolve_audit_eligibility(connection, bindings, addresses, repin)
+    if audit_run is None:
+        return None
+    from process.network_binding_audit_delta import try_audit_bindings_scoped_delta
+
+    delta_outcome = await try_audit_bindings_scoped_delta(
+        connection, audit_run, candidate=candidate, control_schema=control_schema
+    )
+    if delta_outcome is not None:
+        return delta_outcome
+    # Release address-table ACCESS SHARE before candidate-only target grouping, indexing, and VACUUM.
+    return await _run_full_parallel_audit(connection, audit_run, bindings)

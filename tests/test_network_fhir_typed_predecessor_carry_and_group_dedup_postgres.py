@@ -365,6 +365,8 @@ def _build_predecessor_metadata(
         "source_generations": dict(manifest.source_generations),
         "validation_json": json.dumps(
             {
+                "valid": True,
+                "orphan_bindings": 0,
                 "compact_custom_offices": {"custom_pair_count": 0},
                 "compact_address_carriers": {"selected_binding_rows": 0, "materialized_address_rows": 0},
                 "registry_network_preservation": {
@@ -918,6 +920,18 @@ def _assert_direct_factored_insert_guards(conn: asyncpg.Connection) -> None:
     )
 
 
+def _mutated_predecessor_reports(report_by_field: dict) -> tuple[dict, ...]:
+    pres = report_by_field["registry_network_preservation"]
+    return (
+        {**report_by_field, "valid": False},
+        {**report_by_field, "orphan_bindings": 1},
+        {**report_by_field, "registry_network_preservation": {**pres, "carried_office_rows": 1}},
+        {**report_by_field, "registry_network_preservation": {**pres, "carried_binding_rows": 1}},
+        {**report_by_field, "compact_address_carriers": {"selected_binding_rows": 1, "materialized_address_rows": 0}},
+        {**report_by_field, "compact_custom_offices": {"custom_pair_count": 1}},
+    )
+
+
 async def test_carry_eligibility_rejects_modified_predecessors_and_bijection_fallback_unlocks(monkeypatch):
     """Eligibility rejects carried preservation/carriers; direct factored guards reject mutated or overlapping sets."""
     manifest = PinnedNetworkServingManifest(
@@ -944,6 +958,8 @@ async def test_carry_eligibility_rejects_modified_predecessors_and_bijection_fal
     monkeypatch.setattr(carry, "verify_registry_source_retention", lambda _cand: retention_by_field)
     monkeypatch.setattr(carry, "verify_fhir_serving_preservation", lambda _cand: None)
     report_by_field = {
+        "valid": True,
+        "orphan_bindings": 0,
         "compact_custom_offices": {"custom_pair_count": 0},
         "compact_address_carriers": {"selected_binding_rows": 0, "materialized_address_rows": 0},
         "registry_network_preservation": {
@@ -954,24 +970,7 @@ async def test_carry_eligibility_rejects_modified_predecessors_and_bijection_fal
         },
     }
     assert carry._eligible_predecessor_effective_rows(manifest, {"validation_json": json.dumps(report_by_field)}) == 10
-    for mutated in (
-        {
-            **report_by_field,
-            "registry_network_preservation": {
-                **report_by_field["registry_network_preservation"],
-                "carried_office_rows": 1,
-            },
-        },
-        {
-            **report_by_field,
-            "registry_network_preservation": {
-                **report_by_field["registry_network_preservation"],
-                "carried_binding_rows": 1,
-            },
-        },
-        {**report_by_field, "compact_address_carriers": {"selected_binding_rows": 1, "materialized_address_rows": 0}},
-        {**report_by_field, "compact_custom_offices": {"custom_pair_count": 1}},
-    ):
+    for mutated in _mutated_predecessor_reports(report_by_field):
         assert carry._eligible_predecessor_effective_rows(manifest, {"validation_json": json.dumps(mutated)}) is None
     conn = await asyncpg.connect(_test_dsn())
     try:

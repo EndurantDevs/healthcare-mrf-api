@@ -1147,3 +1147,116 @@ async def test_parallel_v2_slices_verification_mismatch_and_guard_fallbacks(monk
         for schema in reversed(created_schemas):
             await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
+
+
+async def _assert_v2_slice_digest_parity(conn, dsn, case, *, use_parallel: bool, monkeypatch) -> str:
+    from process import network_compact_dependencies as compact_deps
+    from process import network_compact_preparation as compact_preparation
+    from process import network_factored_slice_parallel as slice_parallel
+    from process import network_phase_transactions as phases
+    from process.network_compact_offices import CompactOfficeSources
+
+    control, addr_src, copy_target, cand = case
+    digest_values: list[str] = []
+    if use_parallel:
+        with phases.network_worker_pool_factory(_parallel_v2_pool_factory(dsn, max_cap=6)):
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await compact_preparation._validated_slices(
+                    conn,
+                    copy_target,
+                    addr_src,
+                    cand,
+                    control,
+                    CompactOfficeSources(addr_src),
+                    slice_digest_sink=digest_values,
+                )
+    else:
+        with monkeypatch.context() as patch:
+            patch.setattr(slice_parallel, "can_compile_v2_slices_parallel", lambda _hasher: False)
+            async with phases.phased_transaction(conn, isolation="repeatable_read"):
+                await compact_preparation._validated_slices(
+                    conn,
+                    copy_target,
+                    addr_src,
+                    cand,
+                    control,
+                    CompactOfficeSources(addr_src),
+                    slice_digest_sink=digest_values,
+                )
+    assert len(digest_values) == 1
+    pg_digest = await compact_deps.compact_slice_ref_digest(conn, copy_target.schema_name, include_reuse_keys=True)
+    assert digest_values[0] == pg_digest
+    return digest_values[0]
+
+
+async def _assert_readiness_digest_skip_and_fallback(conn, case, par_digest: str, monkeypatch) -> None:
+    from process import network_compact_preparation as compact_preparation
+    from process.network_compact_layout import CompactAddressRelation
+
+    par_ctrl, par_addr, par_target, par_cand = case
+    copy_calls = [0]
+    orig_digest = compact_preparation.compact_slice_ref_digest
+
+    async def _spied_digest(*args, **kwargs):
+        copy_calls[0] += 1
+        return await orig_digest(*args, **kwargs)
+
+    readiness_inputs = (
+        {},
+        {"kind": "synthetic"},
+        ([], None, None),
+        CompactAddressRelation(par_addr.schema_name, par_addr.table_name),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(compact_preparation, "is_typed_candidate", lambda _cand: True)
+        patch.setattr(compact_preparation, "compact_slice_ref_digest", _spied_digest)
+        doc_precomputed = await compact_preparation._serving_readiness_document(
+            conn,
+            par_target,
+            par_cand,
+            readiness_inputs,
+            par_ctrl,
+            slice_version=2,
+            precomputed_slice_ref_sha256=par_digest,
+        )
+        assert copy_calls[0] == 0
+        doc_fallback = await compact_preparation._serving_readiness_document(
+            conn,
+            par_target,
+            par_cand,
+            readiness_inputs,
+            par_ctrl,
+            slice_version=2,
+            precomputed_slice_ref_sha256=None,
+        )
+        assert copy_calls[0] == 1
+    assert doc_precomputed == doc_fallback
+
+
+@pytest.mark.asyncio
+async def test_native_slice_digest_matches_postgres_and_fallback(monkeypatch):
+    """Native Rust slice_ref_sha256 matches PostgreSQL COPY binary digest in parallel, serial, and fallback paths."""
+    from tests.test_network_factored_stage6_postgres import _test_dsn
+
+    _require_parallel_v2_wheel()
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    controls = [f"v2dig_{tag}_{uuid4().hex[:8]}" for tag in ("par", "ser")]
+    created_schemas = list(controls)
+    try:
+        cases = []
+        for control in controls:
+            async with conn.transaction():
+                addr_src, copy_target, cand = await _seed_multi_bucket_v2_candidate(conn, control)
+                created_schemas.append(copy_target.schema_name)
+                cases.append((control, addr_src, copy_target, cand))
+
+        par_digest = await _assert_v2_slice_digest_parity(
+            conn, dsn, cases[0], use_parallel=True, monkeypatch=monkeypatch
+        )
+        await _assert_v2_slice_digest_parity(conn, dsn, cases[1], use_parallel=False, monkeypatch=monkeypatch)
+        await _assert_readiness_digest_skip_and_fallback(conn, cases[0], par_digest, monkeypatch)
+    finally:
+        for schema in reversed(created_schemas):
+            await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()

@@ -835,9 +835,22 @@ async def _stage_typed_source_recipes(
         )
 
 
-async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id, recipe_hash, approved):
-    from process.network_factored_membership import fold_flat_rows_into_factored_stage, is_factored_source_stage
+async def _copy_legacy_bindings_into_stage(
+    connection, legacy_stage, matches, scratch, target_schema: str, *, has_legacy_pages: bool
+) -> None:
     from process.registry_source_office_custody import _copy_verified_binding_pages
+
+    await _copy_verified_binding_pages(
+        connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+    )
+    if has_legacy_pages and scratch is not None:
+        scratch.needs_analyze = True
+        scratch.has_untracked_writes = True
+
+
+async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id, recipe_hash, approved):
+    """Combine legacy stage memberships and bindings into the typed stage workspace."""
+    from process.network_factored_membership import fold_flat_rows_into_factored_stage, is_factored_source_stage
     from process.registry_source_retention import registry_source_stage_projection
 
     matches = typed_stage.office_matches
@@ -849,11 +862,9 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
     if has_legacy_pages:
         await ensure_typed_office_bindings_pk(connection, typed_office_bindings_relation(matches))
     if legacy_stage.membership_rows == 0:
-        await _copy_verified_binding_pages(
-            connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+        await _copy_legacy_bindings_into_stage(
+            connection, legacy_stage, matches, scratch, target_schema, has_legacy_pages=has_legacy_pages
         )
-        if has_legacy_pages and scratch is not None:
-            scratch.needs_analyze = True
         return typed_stage.table_name
     if is_factored_source_stage(typed_stage):
         folded = await fold_flat_rows_into_factored_stage(
@@ -864,11 +875,9 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
             stage=typed_stage,
         )
         require(folded == legacy_stage.membership_rows, "mixed_stage")
-        await _copy_verified_binding_pages(
-            connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+        await _copy_legacy_bindings_into_stage(
+            connection, legacy_stage, matches, scratch, target_schema, has_legacy_pages=has_legacy_pages
         )
-        if has_legacy_pages and scratch is not None:
-            scratch.needs_analyze = True
         return typed_stage.table_name
     name = "registry_source_page_" + uuid5(request_id, "mixed:" + recipe_hash + approved.generation_id).hex
 
@@ -887,11 +896,9 @@ async def _copy_combined_stage(connection, typed_stage, legacy_stage, request_id
         + " UNION ALL "
         + registry_source_stage_projection("pg_temp." + _identifier(legacy_stage.table_name))
     )
-    await _copy_verified_binding_pages(
-        connection, legacy_stage.office_matches, matches.table_name, schema_name=target_schema
+    await _copy_legacy_bindings_into_stage(
+        connection, legacy_stage, matches, scratch, target_schema, has_legacy_pages=has_legacy_pages
     )
-    if has_legacy_pages and scratch is not None:
-        scratch.needs_analyze = True
     return name
 
 

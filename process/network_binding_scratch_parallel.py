@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections.abc import Sequence
@@ -37,10 +38,14 @@ _SCRATCH_SCHEMA_PATTERN = r"^binding_build_scratch_[0-9a-f]{32}$"
 _SCRATCH_LOCK_PREFIX = "binding_build_scratch:"
 _SCRATCH_MARKER_TABLE = "_binding_build_scratch_v1"
 _SCRATCH_REBUILD_TABLE = "_binding_grouped_rebuild"
+_SCRATCH_DELTA_TABLE = "_binding_audit_delta"
+_MAX_DELTA_AUDIT_GROUPS = 250_000
 BINDING_TABLE_NAME = "provider_location_binding"
 BINDING_PK_INDEX_NAME = "provider_location_binding_pkey"
 BINDING_LOC_INDEX_NAME = "typed_office_location_idx"
-_ALLOWED_SCRATCH_TABLES = frozenset({_SCRATCH_MARKER_TABLE, BINDING_TABLE_NAME, _SCRATCH_REBUILD_TABLE})
+_ALLOWED_SCRATCH_TABLES = frozenset(
+    {_SCRATCH_MARKER_TABLE, BINDING_TABLE_NAME, _SCRATCH_REBUILD_TABLE, _SCRATCH_DELTA_TABLE}
+)
 _ALLOWED_SCRATCH_INDEXES = frozenset({BINDING_PK_INDEX_NAME, BINDING_LOC_INDEX_NAME})
 _MAX_LOCK_ATTEMPTS = 4
 _SWEEP_SCAN_LIMIT = 256
@@ -52,6 +57,9 @@ _INDEX_MAINTENANCE_WORKERS = "4"
 _BINDING_TABLE_DDL = (
     "provider_system text NOT NULL,provider_id text NOT NULL,location_id uuid NOT NULL,"
     "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL"
+)
+_DELTA_TABLE_DDL = (
+    "location_key varchar(64) NOT NULL,entity_type text NOT NULL,entity_id text NOT NULL,binding_rows bigint NOT NULL"
 )
 
 
@@ -68,6 +76,11 @@ class PrebuiltBindingScratch:
     is_adopted: bool = False
     is_released: bool = False
     is_unlocked: bool = False
+    carried_predecessor_generation: int | None = None
+    carried_predecessor_candidate_id: str | None = None
+    carried_predecessor_schema: str | None = None
+    has_delta_targets: bool = False
+    has_untracked_writes: bool = False
 
     def relation_sql(self) -> str:
         """Return the schema-qualified SQL identifier for the live binding table."""
@@ -223,6 +236,7 @@ async def _drop_binding_scratch_safely(connection, schema_name: str) -> None:
     with contextlib.suppress(Exception):
         async with connection.transaction(isolation="read_committed"):
             await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_DELTA_TABLE} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_REBUILD_TABLE} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{BINDING_TABLE_NAME} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_MARKER_TABLE} RESTRICT")
@@ -568,6 +582,102 @@ async def _populate_initial_scratch_bindings(
         )
 
 
+def _delta_audit_insert_sql(
+    delta_rel: str,
+    active_groups: Sequence[Sequence[str]],
+    columns: str,
+    *,
+    has_duplicate: bool,
+) -> str:
+    if has_duplicate:
+        dedup_relations = tuple(dict.fromkeys(relation for group in active_groups for relation in group))
+        union_sql = " UNION ALL ".join(f"SELECT {columns} FROM {relation}" for relation in dedup_relations)
+        return (
+            f"INSERT INTO {delta_rel}(location_key,entity_type,entity_id,binding_rows) "
+            "SELECT location_key,entity_type,entity_id,count(*)::bigint "
+            "FROM (SELECT provider_system,provider_id,location_id,"
+            "min(location_key)::varchar(64) AS location_key,"
+            "min(entity_type) AS entity_type,min(entity_id) AS entity_id "
+            f"FROM ({union_sql}) raw_delta "
+            "GROUP BY provider_system,provider_id,location_id) dedup_delta "
+            "GROUP BY location_key,entity_type,entity_id"
+        )
+    arm_sql = " UNION ALL ".join(_grouped_binding_arm_sql(group, columns) for group in active_groups)
+    return (
+        f"INSERT INTO {delta_rel}(location_key,entity_type,entity_id,binding_rows) "
+        "SELECT location_key::varchar(64),entity_type,entity_id,count(*)::bigint "
+        f"FROM ({arm_sql}) delta_src "
+        "GROUP BY location_key,entity_type,entity_id"
+    )
+
+
+async def _stamp_delta_audit_metadata(
+    connection, scratch: PrebuiltBindingScratch, delta_rel: str, delta_groups: int
+) -> None:
+    delta_rows = (
+        0
+        if delta_groups == 0
+        else int(await connection.fetchval(f"SELECT COALESCE(sum(binding_rows), 0)::bigint FROM ONLY {delta_rel}") or 0)
+    )
+    if delta_groups > 0:
+        await connection.execute(f"ANALYZE {delta_rel}")
+    comment_payload = json.dumps(
+        {
+            "v": 1,
+            "predecessor_generation": scratch.carried_predecessor_generation,
+            "predecessor_candidate_id": scratch.carried_predecessor_candidate_id,
+            "predecessor_schema": scratch.carried_predecessor_schema,
+            "delta_target_groups": delta_groups,
+            "delta_binding_rows": delta_rows,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    comment_sql = await connection.fetchval(
+        "SELECT pg_catalog.format('COMMENT ON TABLE %I.%I IS %L', $1::text, $2::text, $3::text)",
+        scratch.schema_name,
+        _SCRATCH_DELTA_TABLE,
+        comment_payload,
+    )
+    await connection.execute(comment_sql)
+    scratch.has_delta_targets = True
+
+
+async def _build_delta_audit_targets(
+    connection,
+    scratch: PrebuiltBindingScratch,
+    scratch_ns: str,
+    active_groups: Sequence[Sequence[str]],
+    columns: str,
+    *,
+    has_duplicate: bool,
+) -> None:
+    """Persist compact deduplicated delta binding groups and authenticated comment metadata in scratch."""
+    if (
+        scratch.carried_predecessor_schema is None
+        or scratch.carried_predecessor_generation is None
+        or not scratch.carried_predecessor_candidate_id
+        or scratch.has_untracked_writes
+    ):
+        return
+    delta_rel = f"{scratch_ns}.{_SCRATCH_DELTA_TABLE}"
+    await disable_coordinator_timeouts(connection)
+    await connection.execute(f"DROP TABLE IF EXISTS {delta_rel} RESTRICT")
+    await connection.execute(f"CREATE TABLE {delta_rel}({_DELTA_TABLE_DDL}) WITH (autovacuum_enabled = false)")
+    delta_groups = 0
+    if active_groups:
+        insert_sql = _delta_audit_insert_sql(delta_rel, active_groups, columns, has_duplicate=has_duplicate)
+        async with build_settings_scope(connection, extra_settings=(("hash_mem_multiplier", "4.0"),)):
+            status = await connection.execute(insert_sql)
+        delta_groups = int(status.rsplit(" ", 1)[-1])
+    if delta_groups > _MAX_DELTA_AUDIT_GROUPS:
+        await connection.execute(f"DROP TABLE {delta_rel} RESTRICT")
+        scratch.has_delta_targets = False
+        return
+    await _stamp_delta_audit_metadata(connection, scratch, delta_rel, delta_groups)
+
+
 async def _finalize_scratch_bindings(connection, scratch_ns: str, source_relations: Sequence[str]) -> None:
     target_rel = f"{scratch_ns}.{BINDING_TABLE_NAME}"
     await disable_coordinator_timeouts(connection)
@@ -577,6 +687,34 @@ async def _finalize_scratch_bindings(connection, scratch_ns: str, source_relatio
     log_substep_elapsed("bindings_analyze", time.monotonic() - analyze_started)
     for source_relation in source_relations:
         await connection.execute("TRUNCATE " + source_relation)
+
+
+async def _has_duplicate_after_index_build(
+    connection,
+    pool_factory,
+    scratch: PrebuiltBindingScratch,
+    source_relations: Sequence[str],
+    columns: str,
+    *,
+    is_prepopulated: bool,
+) -> bool:
+    scratch_ns = _identifier(scratch.schema_name)
+    should_allow_duplicate = (len(source_relations) + int(is_prepopulated)) > 1
+    outcome = await _build_binding_indexes_parallel(
+        pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=should_allow_duplicate
+    )
+    has_duplicate = outcome == "duplicate_fallback"
+    if has_duplicate:
+        await _rebuild_scratch_bindings_grouped(
+            connection, scratch_ns, source_relations, columns, is_prepopulated=is_prepopulated
+        )
+        await commit_phase(connection)
+        fallback_outcome = await _build_binding_indexes_parallel(
+            pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=False
+        )
+        if fallback_outcome != "ok":
+            raise RuntimeError(f"Unexpected fallback binding index outcome: {fallback_outcome}")
+    return has_duplicate
 
 
 async def build_scratch_typed_bindings(
@@ -615,21 +753,13 @@ async def build_scratch_typed_bindings(
         is_prepopulated=is_prepopulated,
     )
     await commit_phase(connection)
-    should_allow_duplicate = (len(source_relations) + int(is_prepopulated)) > 1
-    outcome = await _build_binding_indexes_parallel(
-        pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=should_allow_duplicate
+    has_duplicate = await _has_duplicate_after_index_build(
+        connection, pool_factory, scratch, source_relations, columns, is_prepopulated=is_prepopulated
     )
-    has_duplicate = outcome == "duplicate_fallback"
-    if has_duplicate:
-        await _rebuild_scratch_bindings_grouped(
-            connection, scratch_ns, source_relations, columns, is_prepopulated=is_prepopulated
+    if is_prepopulated:
+        await _build_delta_audit_targets(
+            connection, scratch, scratch_ns, active_groups, columns, has_duplicate=has_duplicate
         )
-        await commit_phase(connection)
-        fallback_outcome = await _build_binding_indexes_parallel(
-            pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=False
-        )
-        if fallback_outcome != "ok":
-            raise RuntimeError(f"Unexpected fallback binding index outcome: {fallback_outcome}")
     await _finalize_scratch_bindings(connection, scratch_ns, source_relations)
     log_substep_elapsed(
         "bindings_consolidate",
@@ -661,6 +791,18 @@ async def has_adopted_scratch_typed_bindings(connection, copy_target, matches) -
         return False
     started = time.monotonic()
     await connection.execute(f"ALTER TABLE {scratch_ns}.{BINDING_TABLE_NAME} SET SCHEMA {candidate_ns}")
+    scratch_delta_rel = f"{scratch_ns}.{_SCRATCH_DELTA_TABLE}"
+    if await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", scratch_delta_rel):
+        target_delta_rel = f"{candidate_ns}.{_SCRATCH_DELTA_TABLE}"
+        can_adopt_delta = (
+            scratch.has_delta_targets
+            and not scratch.has_untracked_writes
+            and not await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", target_delta_rel)
+        )
+        if can_adopt_delta:
+            await connection.execute(f"ALTER TABLE {scratch_delta_rel} SET SCHEMA {candidate_ns}")
+        else:
+            await connection.execute(f"DROP TABLE {scratch_delta_rel} RESTRICT")
     await connection.execute(f"DROP TABLE {scratch_ns}.{_SCRATCH_MARKER_TABLE} RESTRICT")
     await connection.execute(f"DROP SCHEMA {scratch_ns} RESTRICT")
     if scratch.needs_analyze:
@@ -684,6 +826,7 @@ async def drop_binding_scratch_in_tx(connection, matches) -> None:
         await _cleanup_and_unlock_binding_scratch(connection, scratch)
         return
     scratch_ns = _identifier(scratch.schema_name)
+    await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_DELTA_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_REBUILD_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{BINDING_TABLE_NAME} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_MARKER_TABLE} RESTRICT")

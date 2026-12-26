@@ -16,6 +16,7 @@ use crate::network_slice_hasher::{
     NetworkSliceRefHasher, BUCKET_COUNT, MAX_KEY_BYTES,
 };
 use crate::network_slice_hasher_factored_shards::FactoredOfficeShard;
+use crate::network_slice_hasher_ref_digest::{merge_and_hash_v2_slice_refs, CompactRefDigestEntry};
 use crate::network_stats::decode_pg_int4_array;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
@@ -297,6 +298,8 @@ pub(crate) struct FactoredSliceState {
     pub(crate) dense_net_cap: usize,
     pub(crate) bucket_accumulators: Box<[Mutex<BucketAccumulator>; BUCKET_COUNT]>,
     prepared_buckets: Mutex<Vec<PreparedBucketSlot>>,
+    compiled_ref_digests: Mutex<Vec<Option<Vec<CompactRefDigestEntry>>>>,
+    compiled_artifact_uuid: Mutex<Option<[u8; 16]>>,
     bucket_edge_counts: [i64; BUCKET_COUNT],
     pub(crate) checked_totals: Mutex<CheckedTotals>,
     serial_last_key: SerialLastKeyCache,
@@ -316,6 +319,8 @@ impl FactoredSliceState {
             dense_net_cap: 0,
             bucket_accumulators: new_bucket_accumulators(),
             prepared_buckets: Mutex::new(Vec::new()),
+            compiled_ref_digests: Mutex::new(Vec::new()),
+            compiled_artifact_uuid: Mutex::new(None),
             bucket_edge_counts: [0; BUCKET_COUNT],
             checked_totals: Mutex::new(CheckedTotals::default()),
             serial_last_key: SerialLastKeyCache::new(),
@@ -971,6 +976,16 @@ impl NetworkSliceRefHasher {
             .prepared_buckets
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = prepared_slots;
+        *self
+            .factored
+            .compiled_ref_digests
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = vec![None; BUCKET_COUNT];
+        *self
+            .factored
+            .compiled_artifact_uuid
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = None;
         let max_net_id = self
             .factored
             .sets
@@ -1042,6 +1057,20 @@ impl NetworkSliceRefHasher {
         if artifact_uuid == [0u8; 16] {
             return Err("artifact_candidate_id must be non-nil");
         }
+        {
+            let mut uuid_guard = self
+                .factored
+                .compiled_artifact_uuid
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(existing) = *uuid_guard {
+                if existing != artifact_uuid {
+                    return Err("conflicting artifact_candidate_id across compiled buckets");
+                }
+            } else {
+                *uuid_guard = Some(artifact_uuid);
+            }
+        }
         let mut bucket = {
             let mut guard = self
                 .factored
@@ -1054,6 +1083,14 @@ impl NetworkSliceRefHasher {
                 .ok_or("office_bucket already compiled")?
         };
         if bucket.entries.is_empty() {
+            let mut digest_guard = self
+                .factored
+                .compiled_ref_digests
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(slot) = digest_guard.get_mut(bucket_idx) {
+                *slot = Some(Vec::new());
+            }
             return Ok((Vec::new(), Vec::new(), 0, 0, 0));
         }
 
@@ -1107,6 +1144,7 @@ impl NetworkSliceRefHasher {
         let mut ref_writer = CopyChunkWriter::new(budget, raw_tuples);
         let mut slice_count = 0i64;
         let mut edge_count = 0i64;
+        let mut digest_entries = Vec::with_capacity(net_order.len());
 
         let bucket_ref = &bucket;
         for order_chunk in net_order.chunks(64) {
@@ -1119,7 +1157,7 @@ impl NetworkSliceRefHasher {
                     )
                 })
                 .collect();
-            let built_rows: Vec<(Vec<u8>, i64)> = batch
+            let built_rows: Vec<(Vec<u8>, CompactRefDigestEntry)> = batch
                 .into_par_iter()
                 .map(|(net_u32, mut office_ids)| {
                     let mut hasher = domain_hasher.clone();
@@ -1146,18 +1184,72 @@ impl NetworkSliceRefHasher {
                         content_sha256: &content_sha256,
                         office_ids: &office_ids,
                     });
-                    (encoded, row_count)
+                    let mut content_digest = [0u8; 32];
+                    content_digest.copy_from_slice(&digest);
+                    (
+                        encoded,
+                        CompactRefDigestEntry {
+                            network_id: net_u32 as i32,
+                            row_count,
+                            slice_id,
+                            content_digest,
+                        },
+                    )
                 })
                 .collect();
-            for (encoded, row_count) in built_rows {
+            for (encoded, digest_entry) in built_rows {
                 ref_writer.append_preencoded_row(&encoded);
                 slice_count += 1;
-                edge_count += row_count;
+                edge_count += digest_entry.row_count;
+                digest_entries.push(digest_entry);
+            }
+        }
+        {
+            let mut digest_guard = self
+                .factored
+                .compiled_ref_digests
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(slot) = digest_guard.get_mut(bucket_idx) {
+                *slot = Some(digest_entries);
             }
         }
         let ref_chunks = ref_writer.finish();
 
         Ok((dict_chunks, ref_chunks, dict_rows, slice_count, edge_count))
+    }
+
+    pub fn finish_v2_slice_ref_sha256_inner(
+        &self,
+        artifact_uuid: [u8; 16],
+    ) -> Result<String, &'static str> {
+        if self.factored.released {
+            return Err("slice ref hasher already released");
+        }
+        if !self.factored.prepared {
+            return Err("factored slice compiler has not been prepared");
+        }
+        if artifact_uuid == [0u8; 16] {
+            return Err("artifact_candidate_id must be non-nil");
+        }
+        {
+            let uuid_guard = self
+                .factored
+                .compiled_artifact_uuid
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(existing) = *uuid_guard
+                && existing != artifact_uuid
+            {
+                return Err("artifact_candidate_id mismatch in compiled slice digest");
+            }
+        }
+        let guard = self
+            .factored
+            .compiled_ref_digests
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        merge_and_hash_v2_slice_refs(&guard, &artifact_uuid)
     }
 
     pub fn release_v2_factored_inner(&mut self) {
@@ -1175,6 +1267,16 @@ impl NetworkSliceRefHasher {
             .prepared_buckets
             .get_mut()
             .unwrap_or_else(|err| err.into_inner()) = Vec::new();
+        *self
+            .factored
+            .compiled_ref_digests
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner()) = Vec::new();
+        *self
+            .factored
+            .compiled_artifact_uuid
+            .get_mut()
+            .unwrap_or_else(|err| err.into_inner()) = None;
         self.factored.bucket_edge_counts = [0; BUCKET_COUNT];
         self.factored.serial_last_key = SerialLastKeyCache::new();
         *self
@@ -2007,5 +2109,68 @@ mod tests {
                 assert_eq!(decode_ref_chunks(&[wr]), decode_ref_chunks(&sr));
             }
         }
+        assert_eq!(
+            f_raw.finish_v2_slice_ref_sha256_inner(artifact).unwrap(),
+            f_std.finish_v2_slice_ref_sha256_inner(artifact).unwrap()
+        );
+    }
+
+    #[test]
+    fn finish_v2_slice_ref_sha256_is_order_independent_and_fails_closed() {
+        let domain = b"network-office-slice-v1\0";
+        let artifact = [0x3cu8; 16];
+        let set_payload = encode_set_dict_stream(&[(1, &[1, 7, 900]), (2, &[7, 42])]);
+        let office_payload = encode_factored_offices_stream(&[
+            ("loc-001", 1),
+            ("loc-002", 2),
+            ("loc-003", 1),
+            ("loc-004", 2),
+            ("loc-005", 1),
+        ]);
+        let (mut fwd, mut rev) = (
+            NetworkSliceRefHasher::new_inner(),
+            NetworkSliceRefHasher::new_inner(),
+        );
+        for hasher in [&mut fwd, &mut rev] {
+            hasher
+                .feed_network_set_dict_bytes_inner(&set_payload)
+                .unwrap();
+            hasher
+                .feed_factored_office_bytes_inner(&office_payload)
+                .unwrap();
+            hasher.prepare_v2_factored_inner().unwrap();
+        }
+        assert!(fwd.finish_v2_slice_ref_sha256_inner(artifact).is_err());
+        for bucket in 0..BUCKET_COUNT {
+            fwd.compile_v2_bucket_inner(bucket, domain, artifact, 1024)
+                .unwrap();
+        }
+        for bucket in (0..BUCKET_COUNT).rev() {
+            rev.compile_v2_bucket_raw_inner(bucket, domain, artifact, 1024)
+                .unwrap();
+        }
+        let digest_fwd = fwd.finish_v2_slice_ref_sha256_inner(artifact).unwrap();
+        let digest_rev = rev.finish_v2_slice_ref_sha256_inner(artifact).unwrap();
+        assert_eq!(digest_fwd, digest_rev);
+        assert!(fwd.finish_v2_slice_ref_sha256_inner([0x99u8; 16]).is_err());
+        assert!(fwd.finish_v2_slice_ref_sha256_inner([0u8; 16]).is_err());
+        fwd.release_v2_factored_inner();
+        assert!(fwd.finish_v2_slice_ref_sha256_inner(artifact).is_err());
+
+        // Empty 0-office hasher still produces the exact 21-byte empty binary COPY SHA-256.
+        let mut empty = NetworkSliceRefHasher::new_inner();
+        empty.prepare_v2_factored_inner().unwrap();
+        for bucket in 0..BUCKET_COUNT {
+            empty
+                .compile_v2_bucket_inner(bucket, domain, artifact, 1024)
+                .unwrap();
+        }
+        let mut empty_stream = Vec::new();
+        push_copy_header(&mut empty_stream);
+        push_copy_trailer(&mut empty_stream);
+        assert_eq!(
+            empty.finish_v2_slice_ref_sha256_inner(artifact).unwrap(),
+            hex_digest(&Sha256::digest(&empty_stream))
+        );
     }
 }
