@@ -7,7 +7,8 @@ import math
 from urllib.parse import parse_qs
 
 from sanic.exceptions import InvalidUsage, ServiceUnavailable
-from sqlalchemy import Float, String, and_, case, cast, column, func, literal, or_, select, table
+from sqlalchemy import Float, String, and_, any_, bindparam, case, cast, column, func, literal, or_, select, table
+from sqlalchemy.dialects.postgresql import ARRAY, INTEGER
 
 from api.address_source_filter import address_source_filter, parse_min_address_sources
 from api.custom_import_provider_service_sql import ProviderServiceImportQuery
@@ -168,16 +169,89 @@ def _procedure_office_document(addresses, bindings):
     return case((valid_fields, document), else_=None)
 
 
+def _procedure_office_binding_membership_exists(scope, bindings):
+    """Match the pinned generation's membership predicate for selected networks."""
+    selected_network_ids = bindparam(
+        "_procedure_office_network_ids", value=list(scope.network_ids), type_=ARRAY(INTEGER)
+    )
+    if scope.manifest.is_factored_membership:
+        member = table(
+            "network_office_membership",
+            *(column(name) for name in ("provider_system", "provider_id", "location_id", "network_set_id")),
+            schema=scope.manifest.schema_name,
+        )
+        nset = table(
+            "network_set_dict",
+            *(column(name) for name in ("network_set_id", "network_ids")),
+            schema=scope.manifest.schema_name,
+        )
+        return (
+            select(literal(1))
+            .select_from(member.join(nset, nset.c.network_set_id == member.c.network_set_id))
+            .where(
+                member.c.provider_system == bindings.c.provider_system,
+                member.c.provider_id == bindings.c.provider_id,
+                member.c.location_id == bindings.c.location_id,
+                nset.c.network_ids.op("&&")(selected_network_ids),
+            )
+            .exists()
+        )
+    member = table(
+        "network_membership",
+        *(column(name) for name in ("provider_system", "provider_id", "location_id", "network_id")),
+        schema=scope.manifest.schema_name,
+    )
+    return (
+        select(literal(1))
+        .select_from(member)
+        .where(
+            member.c.provider_system == bindings.c.provider_system,
+            member.c.provider_id == bindings.c.provider_id,
+            member.c.location_id == bindings.c.location_id,
+            member.c.network_id == any_(selected_network_ids),
+        )
+        .exists()
+    )
+
+
+def _procedure_office_binding_lateral(scope, addresses):
+    """Pick one deterministic bound location_id per canonical office."""
+    bindings = table(
+        "provider_location_binding",
+        *(
+            column(name)
+            for name in ("provider_system", "provider_id", "location_id", "location_key", "entity_type", "entity_id")
+        ),
+        schema=scope.manifest.schema_name,
+    )
+    where_clauses = [
+        bindings.c.location_key == addresses.c.location_key,
+        bindings.c.entity_type == addresses.c.entity_type,
+        bindings.c.entity_id == addresses.c.entity_id,
+    ]
+    order_clauses = [bindings.c.location_id]
+    if scope.network_ids is not None and scope.legacy_checksums is None:
+        membership_exists = _procedure_office_binding_membership_exists(scope, bindings)
+        if scope.has_provider_only:
+            order_clauses = [case((membership_exists, 0), else_=1), bindings.c.location_id]
+        else:
+            where_clauses.append(membership_exists)
+    return (
+        select(bindings.c.location_id.label("location_id"))
+        .select_from(bindings)
+        .where(*where_clauses)
+        .order_by(*order_clauses)
+        .limit(1)
+        .lateral("selected_procedure_office_binding")
+    )
+
+
 def _procedure_office_rows(scope, provider_npis, location_filter):
     """Select a complete bounded office prefix from the same pinned relation."""
     from api.network_provider_read import MAX_LOCATIONS
 
     addresses = scope.address_relation
-    bindings = table(
-        "provider_location_binding",
-        *(column(name) for name in ("location_key", "entity_type", "entity_id", "location_id")),
-        schema=scope.manifest.schema_name,
-    )
+    bindings = _procedure_office_binding_lateral(scope, addresses)
     provider = func.coalesce(addresses.c.npi, addresses.c.inferred_npi)
     locations = (
         select(
@@ -185,16 +259,7 @@ def _procedure_office_rows(scope, provider_npis, location_filter):
             addresses.c.location_key.label("location_key"),
             _procedure_office_document(addresses, bindings).label("location"),
         )
-        .select_from(
-            addresses.outerjoin(
-                bindings,
-                and_(
-                    bindings.c.location_key == addresses.c.location_key,
-                    bindings.c.entity_type == addresses.c.entity_type,
-                    bindings.c.entity_id == addresses.c.entity_id,
-                ),
-            )
-        )
+        .select_from(addresses.outerjoin(bindings, literal(True)))
         .where(provider.in_(provider_npis), location_filter)
         .order_by(provider, addresses.c.location_key)
         .limit(MAX_LOCATIONS + 1)

@@ -7960,22 +7960,23 @@ async def list_providers(
             parsed_q=filters_by_name.get("parsed_q"),
         )
         use_taxonomy_filter = bool(taxonomy_filters)
-        use_location_first_taxonomy = provider_search_sql.is_location_first_taxonomy_filter(
-            use_taxonomy_filter,
-            (
-                npi_where,
-                city,
-                state,
-                zip_code,
-                phone_digits,
-                address_key,
-                address_site_key,
-                exact_npi,
-            ),
-        )
         # Unified rows represent independently usable service locations. Search
         # providers across that complete set, then rank at most three per NPI.
         include_service_locations = is_unified_search
+        use_plan_first_count, use_location_first_taxonomy, use_taxonomy_first_count = (
+            provider_search_sql.location_taxonomy_strategy(
+                filters_by_name,
+                provider_search_sql.LocationTaxonomyContext(
+                    is_ordinary_provider_query,
+                    include_service_locations,
+                    network_scope,
+                    plan_member_sql,
+                    npi_where,
+                    address_site_key,
+                    native_npis,
+                ),
+            )
+        )
         address_clauses = [
             _provider_list_address_type_clause(
                 "c",
@@ -8077,14 +8078,7 @@ async def list_providers(
                 provider_npi_sql=provider_npi_sql,
                 primary_only=True,
             )
-        use_plan_first_count = provider_search_sql.can_use_plan_first_search(
-            plan_member_sql=plan_member_sql,
-            is_unified_search=include_service_locations,
-            npi_where=npi_where,
-            order_by="npi",
-            selective_locators=(zip_code, phone_digits, address_key, address_site_key, exact_npi, native_npis),
-        )
-        if (use_location_first_taxonomy or use_plan_first_count) and not npi_where:
+        if (use_location_first_taxonomy or use_plan_first_count or use_taxonomy_first_count) and not npi_where:
             if codes and len(taxonomy_filters) == 1:
                 taxonomy_parameters_by_name, taxonomy_code_placeholders = (
                     provider_search_sql.provider_taxonomy_code_parameters(
@@ -8130,17 +8124,17 @@ async def list_providers(
                     is_projection_enabled=ENABLE_NPI_SEARCH_TAXONOMY_PROJECTION,
                 )
 
-        if use_plan_first_count:
+        if use_plan_first_count or use_taxonomy_first_count:
             tax_spec = (taxonomy_conditions, taxonomy_code_placeholders, primary_only) if use_taxonomy_filter else None
-            plan_sql = provider_search_sql.build_plan_first_count_sql(
-                plan_member_sql,
+            driven_sql = provider_search_sql.build_driven_count_sql(
+                plan_member_sql if use_plan_first_count else None,
                 address_table_sql,
                 provider_npi_sql,
                 address_clauses,
                 taxonomy_spec=tax_spec,
                 prefix_cte=import_relation_cte,
             )
-            query = _provider_list_statement(plan_sql, import_context, native_npis=native_npis)
+            query = _provider_list_statement(driven_sql, import_context, native_npis=native_npis)
         elif npi_where:
             tax_cte = taxonomy_matched_npi_cte if use_taxonomy_filter else None
             name_spec = po_npi.CombinedNameQuerySpec(
@@ -8613,31 +8607,27 @@ async def list_providers(
         phone_candidates_join = ""
         use_taxonomy_filter = bool(taxonomy_clauses)
         taxonomy_filter = " and ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
-        use_location_first_taxonomy = provider_search_sql.is_location_first_taxonomy_filter(
-            use_taxonomy_filter,
-            (
-                npi_where,
-                city,
-                state,
-                zip_code,
-                phone_digits,
-                address_key,
-                address_site_key,
-                exact_npi,
-            ),
-        )
-        use_plan_first_page = provider_search_sql.can_use_plan_first_search(
-            plan_member_sql=plan_member_sql,
-            is_unified_search=is_unified_search,
-            npi_where=npi_where,
-            order_by=order_by,
-            selective_locators=(zip_code, phone_digits, address_key, address_site_key, exact_npi, native_npis),
+        use_plan_first_page, use_location_first_taxonomy, use_taxonomy_first_page = (
+            provider_search_sql.location_taxonomy_strategy(
+                filters_by_name,
+                provider_search_sql.LocationTaxonomyContext(
+                    is_ordinary_provider_query,
+                    is_unified_search,
+                    network_scope,
+                    plan_member_sql,
+                    npi_where,
+                    address_site_key,
+                    native_npis,
+                    order_by,
+                ),
+            )
         )
         resolve_taxonomy_id = (
             is_ordinary_provider_query
             and is_unified_search
             and not use_location_first_taxonomy
             and not use_plan_first_page
+            and not use_taxonomy_first_page
             and len(codes or ()) == len(taxonomy_clauses) == 1
         )
         if use_taxonomy_filter and not use_location_first_taxonomy:
@@ -8795,7 +8785,7 @@ async def list_providers(
                 provider_npi_sql=provider_npi_sql,
                 primary_only=True,
             )
-        if (use_location_first_taxonomy or use_plan_first_page) and not npi_where:
+        if (use_location_first_taxonomy or use_plan_first_page or use_taxonomy_first_page) and not npi_where:
             if codes and len(taxonomy_clauses) == 1:
                 taxonomy_parameters_by_name, taxonomy_code_placeholders = (
                     provider_search_sql.provider_taxonomy_code_parameters(
@@ -8906,11 +8896,15 @@ async def list_providers(
                 npi_where, address_table_sql, provider_npi_sql, address_clauses
             )
             page_order_sql = "ORDER BY b.npi"
-        elif use_plan_first_page and network_page is None:
+        elif (use_plan_first_page or use_taxonomy_first_page) and network_page is None:
             tax_spec = (taxonomy_filter, taxonomy_code_placeholders, primary_only) if use_taxonomy_filter else None
-            build_sql = provider_search_sql.plan_first_page_builder(ordered=not scope_native_query)
-            eligible_npis_sql = build_sql(
-                plan_member_sql, address_table_sql, provider_npi_sql, eligible_address_clauses, taxonomy_spec=tax_spec
+            eligible_npis_sql = provider_search_sql.build_driven_page_sql(
+                plan_member_sql if use_plan_first_page else None,
+                address_table_sql,
+                provider_npi_sql,
+                eligible_address_clauses,
+                taxonomy_spec=tax_spec,
+                ordered=not scope_native_query,
             )
             hydration_source = f"{address_table_sql} as c"
             page_order_sql = "ORDER BY npi"
@@ -8922,7 +8916,9 @@ async def list_providers(
             )
             page_order_sql = "ORDER BY npi + 0" if use_computed_page_order else "ORDER BY npi"
         hydration_clauses = provider_search_sql.strip_plan_first_clauses(
-            address_clauses, plan_predicate, strip_taxonomy=use_plan_first_page and network_page is None
+            address_clauses,
+            plan_predicate,
+            strip_taxonomy=(use_plan_first_page or use_taxonomy_first_page) and network_page is None,
         )
         native_eligible_cte = None
         if scope_native_query:
@@ -8931,7 +8927,7 @@ async def list_providers(
             page_import_context = await native_scope_preparer(_provider_native_entity_scope())
             import_relation_cte = _provider_import_relation_cte(page_import_context)
         page_npis_sql = eligible_npis_sql
-        if inline_name_taxonomy_total or use_computed_page_order:
+        if inline_name_taxonomy_total or (use_computed_page_order and not use_taxonomy_first_page):
             page_projection = (
                 "eligible_npi.*, COUNT(*) OVER () AS provider_total" if inline_name_taxonomy_total else "*"
             )

@@ -1709,13 +1709,13 @@ _PTG2_PROVIDER_DIRECTORY_CORROBORATION_SQL = """
     WHERE provider_directory_active_match IS TRUE
       AND npi = ANY(CAST(:npis AS bigint[]))
       AND address_key = ANY(CAST(:address_keys AS uuid[]))
-      AND (:source_key IS NULL OR source_key IS NULL OR source_key = :source_key)
-      AND (:snapshot_id IS NULL OR snapshot_id IS NULL OR snapshot_id = :snapshot_id)
+      AND (CAST(:source_key AS text) IS NULL OR source_key IS NULL OR source_key = CAST(:source_key AS text))
+      AND (CAST(:snapshot_id AS text) IS NULL OR snapshot_id IS NULL OR snapshot_id = CAST(:snapshot_id AS text))
       AND (
-            :plan_id IS NULL
+            CAST(:plan_id AS text) IS NULL
          OR (plan_id IS NULL AND ptg_plan_id IS NULL)
-         OR plan_id = :plan_id
-         OR ptg_plan_id = :plan_id
+         OR plan_id = CAST(:plan_id AS text)
+         OR ptg_plan_id = CAST(:plan_id AS text)
       )
     ORDER BY npi, address_key::text,
              provider_directory_observed_at DESC NULLS LAST,
