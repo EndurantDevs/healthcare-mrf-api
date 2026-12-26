@@ -17,19 +17,28 @@ use crate::network_membership_codec::COPY_HEADER;
 
 pub(crate) fn encode_pg_i32_array(out: &mut Vec<u8>, ids: &[i32]) {
     let count = i32::try_from(ids.len()).expect("int4[] length overflow");
+    let payload_bytes = ids.len().checked_mul(8).expect("int4[] byte size overflow");
     let array_len = 20usize
-        .checked_add(ids.len().checked_mul(8).expect("int4[] byte size overflow"))
+        .checked_add(payload_bytes)
         .and_then(|n| i32::try_from(n).ok())
         .expect("int4[] field size overflow");
-    out.extend_from_slice(&array_len.to_be_bytes());
-    out.extend_from_slice(&1i32.to_be_bytes());
-    out.extend_from_slice(&0i32.to_be_bytes());
-    out.extend_from_slice(&23i32.to_be_bytes());
-    out.extend_from_slice(&count.to_be_bytes());
-    out.extend_from_slice(&1i32.to_be_bytes());
-    for &id in ids {
-        out.extend_from_slice(&4i32.to_be_bytes());
-        out.extend_from_slice(&id.to_be_bytes());
+    let total_bytes = 24usize
+        .checked_add(payload_bytes)
+        .expect("int4[] total size overflow");
+    let base = out.len();
+    out.resize(base + total_bytes, 0);
+    let dst = &mut out[base..];
+    dst[0..4].copy_from_slice(&array_len.to_be_bytes());
+    dst[4..8].copy_from_slice(&1i32.to_be_bytes());
+    dst[8..12].copy_from_slice(&0i32.to_be_bytes());
+    dst[12..16].copy_from_slice(&23i32.to_be_bytes());
+    dst[16..20].copy_from_slice(&count.to_be_bytes());
+    dst[20..24].copy_from_slice(&1i32.to_be_bytes());
+    let (slots, remainder) = dst[24..].as_chunks_mut::<8>();
+    debug_assert!(remainder.is_empty());
+    for (slot, &id) in slots.iter_mut().zip(ids.iter()) {
+        let packed = (4u64 << 32) | (id as u32 as u64);
+        *slot = packed.to_be_bytes();
     }
 }
 

@@ -7,7 +7,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterable, Sequence
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -101,7 +101,18 @@ class _ParallelV2WorkerState:
     compile_semaphore: asyncio.Semaphore
     queue: asyncio.Queue[int]
     completed_flags: list[bool]
-    bucket_totals: list[tuple[int, int, int, int, int] | None]
+    bucket_totals: list[tuple[int, int, int] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _PersistentTableWorkerSpec:
+    """Target table, COPY columns, chunk queue, and count slot for one persistent COPY worker."""
+
+    table_name: str
+    columns: tuple[str, ...]
+    chunk_queue: asyncio.Queue[Sequence[bytes] | None]
+    copied_counts: list[int]
+    worker_idx: int
 
 
 def can_compile_v2_slices_parallel(hasher) -> bool:
@@ -152,12 +163,34 @@ def _parse_copy_row_count(status: object) -> int:
     return int(tail)
 
 
-async def _wrap_raw_copy_chunks(chunks: Sequence[bytes]):
+async def _wrap_raw_copy_chunks(chunks: Sequence[bytes] | AsyncIterable[bytes]):
     yield _PGCOPY_HEADER
-    for chunk in chunks:
-        if chunk:
-            yield chunk
+    if isinstance(chunks, AsyncIterable):
+        async for chunk in chunks:
+            if chunk:
+                yield chunk
+    else:
+        for chunk in chunks:
+            if chunk:
+                yield chunk
     yield _PGCOPY_TRAILER
+
+
+async def _iter_queued_chunks(
+    initial_batches: list[Sequence[bytes]], chunk_queue: asyncio.Queue[Sequence[bytes] | None]
+) -> AsyncIterable[bytes]:
+    pending_chunks: Sequence[bytes] = initial_batches.pop()
+    while True:
+        for chunk in pending_chunks:
+            if chunk:
+                yield chunk
+        chunk = b""
+        pending_chunks = ()
+        next_chunks = await chunk_queue.get()
+        if next_chunks is None:
+            return
+        pending_chunks = next_chunks
+        next_chunks = None
 
 
 async def _rollback_or_terminate_worker(worker_conn) -> None:
@@ -265,7 +298,7 @@ async def _copy_one_raw_table(
     schema_name: str,
     table_name: str,
     columns: tuple[str, ...],
-    chunks: Sequence[bytes],
+    chunks: Sequence[bytes] | AsyncIterable[bytes],
 ) -> int:
     """Stream raw binary COPY chunks while racing against connection termination under backpressure."""
     terminated_event = asyncio.Event()
@@ -325,13 +358,13 @@ async def _compile_bucket_off_loop(state: _ParallelV2WorkerState, bucket_idx: in
             raise
 
 
-async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState) -> None:
-    """Lock both committed output tables NOWAIT, compile and COPY LPT buckets in one transaction."""
+async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState, copied_totals: list[int]) -> None:
+    """Fallback single-worker path locking both output tables and copying buckets sequentially."""
     from process.network_membership_slices import NetworkMembershipSliceError
 
     async with pool.acquire() as worker_conn:
-        await worker_conn.execute("BEGIN")
         try:
+            await worker_conn.execute("BEGIN")
             await disable_coordinator_timeouts(worker_conn)
             await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
             await worker_conn.execute(
@@ -346,28 +379,102 @@ async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState) -> None:
                 dict_chunks, ref_chunks, dict_rows, bucket_slices, bucket_edges = await _compile_bucket_off_loop(
                     state, bucket_idx
                 )
-                copied_dict = 0
-                if dict_chunks:
-                    copied_dict = await _copy_one_raw_table(
+                copied_dict = (
+                    await _copy_one_raw_table(
                         worker_conn, state.schema_name, "network_office_dict", _DICT_COLUMNS, dict_chunks
                     )
+                    if dict_chunks
+                    else 0
+                )
                 dict_chunks = ()
-                copied_refs = 0
-                if ref_chunks:
-                    copied_refs = await _copy_one_raw_table(
+                copied_refs = (
+                    await _copy_one_raw_table(
                         worker_conn, state.schema_name, "network_slice_ref", _REF_COLUMNS, ref_chunks
                     )
+                    if ref_chunks
+                    else 0
+                )
                 ref_chunks = ()
                 if copied_dict != int(dict_rows) or copied_refs != int(bucket_slices):
                     raise NetworkMembershipSliceError("Slice v2 parallel COPY row count differs")
-                state.bucket_totals[bucket_idx] = (
-                    copied_dict,
-                    int(dict_rows),
-                    copied_refs,
-                    int(bucket_slices),
-                    int(bucket_edges),
-                )
+                copied_totals[0] += copied_dict
+                copied_totals[1] += copied_refs
+                state.bucket_totals[bucket_idx] = (int(dict_rows), int(bucket_slices), int(bucket_edges))
                 state.completed_flags[bucket_idx] = True
+            await worker_conn.execute("COMMIT")
+        except BaseException:
+            await _rollback_or_terminate_worker(worker_conn)
+            raise
+
+
+async def _compile_and_enqueue_buckets(
+    state: _ParallelV2WorkerState,
+    dict_queue: asyncio.Queue[Sequence[bytes] | None],
+    ref_queue: asyncio.Queue[Sequence[bytes] | None],
+) -> None:
+    """Compile LPT buckets off-loop and dispatch dict/ref chunks concurrently to persistent COPY queues."""
+    while True:
+        try:
+            bucket_idx = state.queue.get_nowait()
+        except asyncio.QueueEmpty:
+            return
+        dict_chunks, ref_chunks, dict_rows, bucket_slices, bucket_edges = await _compile_bucket_off_loop(
+            state, bucket_idx
+        )
+        state.bucket_totals[bucket_idx] = (int(dict_rows), int(bucket_slices), int(bucket_edges))
+        state.completed_flags[bucket_idx] = True
+        enqueue_coros = []
+        if dict_chunks:
+            enqueue_coros.append(dict_queue.put(dict_chunks))
+            dict_chunks = ()
+        if ref_chunks:
+            enqueue_coros.append(ref_queue.put(ref_chunks))
+            ref_chunks = ()
+        if enqueue_coros:
+            await asyncio.gather(*enqueue_coros)
+
+
+async def _produce_compiled_buckets(
+    state: _ParallelV2WorkerState,
+    dict_queue: asyncio.Queue[Sequence[bytes] | None],
+    ref_queue: asyncio.Queue[Sequence[bytes] | None],
+    *,
+    compiler_count: int,
+    dict_workers: int,
+    ref_workers: int,
+) -> None:
+    """Run bounded bucket compiler coroutines and emit EOF sentinels once all buckets are compiled."""
+    compilers = [
+        asyncio.create_task(_compile_and_enqueue_buckets(state, dict_queue, ref_queue)) for _ in range(compiler_count)
+    ]
+    await _await_pipeline_tasks(compilers)
+    for _ in range(dict_workers):
+        await dict_queue.put(None)
+    for _ in range(ref_workers):
+        await ref_queue.put(None)
+
+
+async def _run_persistent_table_worker(pool, state: _ParallelV2WorkerState, spec: _PersistentTableWorkerSpec) -> None:
+    """Stream all assigned buckets for one table through a single persistent binary COPY transaction."""
+    async with pool.acquire() as worker_conn:
+        try:
+            await worker_conn.execute("BEGIN")
+            await disable_coordinator_timeouts(worker_conn)
+            await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
+            await worker_conn.execute(
+                f"LOCK TABLE ONLY {state.quoted_schema}.{spec.table_name} IN ROW EXCLUSIVE MODE NOWAIT"
+            )
+            first_chunks = await spec.chunk_queue.get()
+            if first_chunks is not None:
+                initial_batches = [first_chunks]
+                first_chunks = None
+                spec.copied_counts[spec.worker_idx] = await _copy_one_raw_table(
+                    worker_conn,
+                    state.schema_name,
+                    spec.table_name,
+                    spec.columns,
+                    _iter_queued_chunks(initial_batches, spec.chunk_queue),
+                )
             await worker_conn.execute("COMMIT")
         except BaseException:
             await _rollback_or_terminate_worker(worker_conn)
@@ -387,8 +494,8 @@ async def _verify_committed_parallel_v2_outputs(
     from process.network_membership_slices import NetworkMembershipSliceError
 
     async with pool.acquire() as verify_conn:
-        await verify_conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
         try:
+            await verify_conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
             await verify_conn.execute(
                 f"LOCK TABLE ONLY {quoted_schema}.network_office_dict, "
                 f"ONLY {quoted_schema}.network_slice_ref IN ACCESS SHARE MODE NOWAIT"
@@ -419,24 +526,78 @@ async def _verify_committed_parallel_v2_outputs(
     return int(ref_counts["distinct_memberships"])
 
 
-def _sum_completed_bucket_totals(state: _ParallelV2WorkerState) -> tuple[int, int, int, int, int]:
+def _sum_compiled_bucket_totals(state: _ParallelV2WorkerState) -> tuple[int, int, int]:
     from process.network_membership_slices import NetworkMembershipSliceError
 
     if not all(state.completed_flags) or any(item is None for item in state.bucket_totals):
         raise NetworkMembershipSliceError("Slice v2 parallel compilation ended with incomplete buckets")
-    copied_dict = 0
     compiled_dict = 0
-    copied_refs = 0
     compiled_slices = 0
     compiled_edges = 0
     for item in state.bucket_totals:
         assert item is not None
-        copied_dict += item[0]
-        compiled_dict += item[1]
-        copied_refs += item[2]
-        compiled_slices += item[3]
-        compiled_edges += item[4]
-    return copied_dict, compiled_dict, copied_refs, compiled_slices, compiled_edges
+        compiled_dict += item[0]
+        compiled_slices += item[1]
+        compiled_edges += item[2]
+    return compiled_dict, compiled_slices, compiled_edges
+
+
+async def _await_pipeline_tasks(tasks: Sequence[asyncio.Task[None]]) -> None:
+    try:
+        pending_tasks: set[asyncio.Task[None]] = set(tasks)
+        while pending_tasks:
+            done_tasks, pending_tasks = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_COMPLETED)
+            for finished in done_tasks:
+                finished.result()
+    except BaseException:
+        await _cancel_and_drain_tasks(tasks)
+        raise
+
+
+async def _run_split_persistent_workers(
+    pool, state: _ParallelV2WorkerState, *, worker_count: int, compile_slots: int
+) -> tuple[int, int]:
+    """Run decoupled bucket compilers feeding split persistent dict and ref COPY workers."""
+    dict_workers = max(1, worker_count // 2)
+    ref_workers = max(1, worker_count - dict_workers)
+    dict_queue: asyncio.Queue[Sequence[bytes] | None] = asyncio.Queue(maxsize=max(2, dict_workers))
+    ref_queue: asyncio.Queue[Sequence[bytes] | None] = asyncio.Queue(maxsize=max(2, ref_workers))
+    dict_counts = [0] * dict_workers
+    ref_counts = [0] * ref_workers
+    all_tasks = [
+        asyncio.create_task(
+            _produce_compiled_buckets(
+                state,
+                dict_queue,
+                ref_queue,
+                compiler_count=compile_slots,
+                dict_workers=dict_workers,
+                ref_workers=ref_workers,
+            )
+        ),
+        *(
+            asyncio.create_task(
+                _run_persistent_table_worker(
+                    pool,
+                    state,
+                    _PersistentTableWorkerSpec("network_office_dict", _DICT_COLUMNS, dict_queue, dict_counts, idx),
+                )
+            )
+            for idx in range(dict_workers)
+        ),
+        *(
+            asyncio.create_task(
+                _run_persistent_table_worker(
+                    pool,
+                    state,
+                    _PersistentTableWorkerSpec("network_slice_ref", _REF_COLUMNS, ref_queue, ref_counts, idx),
+                )
+            )
+            for idx in range(ref_workers)
+        ),
+    ]
+    await _await_pipeline_tasks(all_tasks)
+    return sum(dict_counts), sum(ref_counts)
 
 
 async def _run_parallel_v2_worker_pool(
@@ -448,6 +609,7 @@ async def _run_parallel_v2_worker_pool(
     worker_count: int,
     compile_slots: int,
 ) -> tuple[int, int, int, int, int]:
+    """Dispatch LPT v2 buckets across persistent split workers (or single-worker fallback) and sum totals."""
     queue: asyncio.Queue[int] = asyncio.Queue()
     for bucket_idx in ordered_buckets:
         queue.put_nowait(bucket_idx)
@@ -461,17 +623,16 @@ async def _run_parallel_v2_worker_pool(
         completed_flags=[False] * _V2_BUCKET_COUNT,
         bucket_totals=[None] * _V2_BUCKET_COUNT,
     )
-    worker_tasks = [asyncio.create_task(_run_single_slice_worker(pool, state)) for _ in range(worker_count)]
-    try:
-        pending_tasks: set[asyncio.Task[None]] = set(worker_tasks)
-        while pending_tasks:
-            done_tasks, pending_tasks = await asyncio.wait(pending_tasks, return_when=asyncio.FIRST_COMPLETED)
-            for finished in done_tasks:
-                finished.result()
-    except BaseException:
-        await _cancel_and_drain_tasks(worker_tasks)
-        raise
-    return _sum_completed_bucket_totals(state)
+    if worker_count < 2:
+        copied_totals = [0, 0]
+        await _await_pipeline_tasks([asyncio.create_task(_run_single_slice_worker(pool, state, copied_totals))])
+        copied_dict, copied_refs = copied_totals[0], copied_totals[1]
+    else:
+        copied_dict, copied_refs = await _run_split_persistent_workers(
+            pool, state, worker_count=worker_count, compile_slots=compile_slots
+        )
+    compiled_dict, compiled_slices, compiled_edges = _sum_compiled_bucket_totals(state)
+    return copied_dict, compiled_dict, copied_refs, compiled_slices, compiled_edges
 
 
 def _plan_parallel_v2_buckets(hasher, expected_edges: int) -> tuple[list[int], int]:

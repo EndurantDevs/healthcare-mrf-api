@@ -177,9 +177,14 @@ impl PreparedFactoredBucket {
     }
 
     #[inline]
-    pub(crate) fn key_slice(&self, local_rank: usize) -> &[u8] {
+    pub(crate) fn framed_slice(&self, local_rank: usize) -> &[u8] {
         &self.sorted_arena
             [self.sorted_offsets[local_rank] as usize..self.sorted_offsets[local_rank + 1] as usize]
+    }
+
+    #[inline]
+    pub(crate) fn key_slice(&self, local_rank: usize) -> &[u8] {
+        &self.framed_slice(local_rank)[4..]
     }
 
     fn partition_point(&self, splitter: &[u8]) -> usize {
@@ -421,6 +426,13 @@ impl CopyChunkWriter {
         }
         self.chunks
     }
+
+    #[inline]
+    fn append_preencoded_row(&mut self, encoded: &[u8]) {
+        self.prepare(encoded.len());
+        self.current.extend_from_slice(encoded);
+        self.emitted += 1;
+    }
 }
 
 struct RefRowInput<'a> {
@@ -436,51 +448,40 @@ struct RefRowInput<'a> {
 fn append_dict_row(
     writer: &mut CopyChunkWriter,
     office_id: i32,
-    key_bytes: &[u8],
+    framed_key: &[u8],
     net_ids: &[i32],
 ) {
     let array_bytes = 20 + 8 * net_ids.len();
-    let row_bytes = 2 + 8 + 4 + key_bytes.len() + 4 + array_bytes;
+    let row_bytes = 2 + 8 + framed_key.len() + 4 + array_bytes;
     writer.prepare(row_bytes);
     writer.current.extend_from_slice(&3i16.to_be_bytes());
     writer.current.extend_from_slice(&4i32.to_be_bytes());
     writer.current.extend_from_slice(&office_id.to_be_bytes());
-    writer
-        .current
-        .extend_from_slice(&(key_bytes.len() as i32).to_be_bytes());
-    writer.current.extend_from_slice(key_bytes);
+    writer.current.extend_from_slice(framed_key);
     encode_pg_i32_array(&mut writer.current, net_ids);
     writer.emitted += 1;
 }
 
-fn append_ref_row(writer: &mut CopyChunkWriter, row: RefRowInput<'_>) {
+fn encode_ref_row_bytes(row: RefRowInput<'_>) -> Vec<u8> {
     let array_bytes = 20 + 8 * row.office_ids.len();
     let row_bytes = 2 + 8 + 8 + 20 + 20 + 12 + 4 + row.content_sha256.len() + 4 + array_bytes;
-    writer.prepare(row_bytes);
-    writer.current.extend_from_slice(&7i16.to_be_bytes());
-    writer.current.extend_from_slice(&4i32.to_be_bytes());
-    writer
-        .current
-        .extend_from_slice(&row.network_id.to_be_bytes());
-    writer.current.extend_from_slice(&4i32.to_be_bytes());
-    writer
-        .current
-        .extend_from_slice(&row.office_bucket.to_be_bytes());
-    writer.current.extend_from_slice(&16i32.to_be_bytes());
-    writer.current.extend_from_slice(row.artifact_uuid);
-    writer.current.extend_from_slice(&16i32.to_be_bytes());
-    writer.current.extend_from_slice(row.slice_id);
-    writer.current.extend_from_slice(&8i32.to_be_bytes());
-    writer
-        .current
-        .extend_from_slice(&row.row_count.to_be_bytes());
+    let mut out = Vec::with_capacity(row_bytes);
+    out.extend_from_slice(&7i16.to_be_bytes());
+    out.extend_from_slice(&4i32.to_be_bytes());
+    out.extend_from_slice(&row.network_id.to_be_bytes());
+    out.extend_from_slice(&4i32.to_be_bytes());
+    out.extend_from_slice(&row.office_bucket.to_be_bytes());
+    out.extend_from_slice(&16i32.to_be_bytes());
+    out.extend_from_slice(row.artifact_uuid);
+    out.extend_from_slice(&16i32.to_be_bytes());
+    out.extend_from_slice(row.slice_id);
+    out.extend_from_slice(&8i32.to_be_bytes());
+    out.extend_from_slice(&row.row_count.to_be_bytes());
     let digest_bytes = row.content_sha256.as_bytes();
-    writer
-        .current
-        .extend_from_slice(&(digest_bytes.len() as i32).to_be_bytes());
-    writer.current.extend_from_slice(digest_bytes);
-    encode_pg_i32_array(&mut writer.current, row.office_ids);
-    writer.emitted += 1;
+    out.extend_from_slice(&(digest_bytes.len() as i32).to_be_bytes());
+    out.extend_from_slice(digest_bytes);
+    encode_pg_i32_array(&mut out, row.office_ids);
+    out
 }
 
 fn merge_partition_global_ids(
@@ -907,14 +908,29 @@ impl NetworkSliceRefHasher {
                             .cmp(&arena[offsets[ri] as usize..offsets[ri + 1] as usize])
                     });
                 }
-                let mut sorted_arena = Vec::with_capacity(acc.interner.arena.len());
+                let framed_cap = acc
+                    .interner
+                    .arena
+                    .len()
+                    .checked_add(
+                        key_count
+                            .checked_mul(4)
+                            .ok_or("slice location key arena capacity exceeded")?,
+                    )
+                    .ok_or("slice location key arena capacity exceeded")?;
+                if framed_cap > u32::MAX as usize {
+                    return Err("slice location key arena capacity exceeded");
+                }
+                let mut sorted_arena = Vec::with_capacity(framed_cap);
                 let mut sorted_offsets = Vec::with_capacity(key_count + 1);
                 sorted_offsets.push(0u32);
                 let mut rank_by_old = vec![0u32; key_count];
                 for (local_rank, &old_id) in sorted_old_ids.iter().enumerate() {
                     let old_idx = old_id as usize;
                     rank_by_old[old_idx] = local_rank as u32;
-                    sorted_arena.extend_from_slice(acc.interner.key_slice(old_idx));
+                    let key_bytes = acc.interner.key_slice(old_idx);
+                    sorted_arena.extend_from_slice(&(key_bytes.len() as u32).to_be_bytes());
+                    sorted_arena.extend_from_slice(key_bytes);
                     sorted_offsets.push(sorted_arena.len() as u32);
                 }
                 drop(sorted_old_ids);
@@ -1068,9 +1084,9 @@ impl NetworkSliceRefHasher {
                 &mut scratch,
             )?;
             debug_assert!(net_ids.windows(2).all(|w| w[0] < w[1]));
-            let key_bytes = bucket.key_slice(local_rank as usize);
+            let framed_key = bucket.framed_slice(local_rank as usize);
             let office_id = bucket.global_office_ids[local_rank as usize];
-            append_dict_row(&mut dict_writer, office_id, key_bytes, net_ids);
+            append_dict_row(&mut dict_writer, office_id, framed_key, net_ids);
             dict_rows += 1;
 
             for &net_id in net_ids {
@@ -1092,31 +1108,36 @@ impl NetworkSliceRefHasher {
         let mut slice_count = 0i64;
         let mut edge_count = 0i64;
 
-        if raw_tuples {
-            // Concurrent bucket callers parallelize across buckets; read sequentially from this
-            // bucket's sorted arena and rewrite local_rank -> global office_id in place.
-            for &(net_u32, slot_u32) in &net_order {
-                let mut office_ids = std::mem::take(&mut office_ids_by_slot[slot_u32 as usize]);
-                let mut hasher = domain_hasher.clone();
-                for slot_val in &mut office_ids {
-                    let local_rank = *slot_val as usize;
-                    let key_bytes = bucket.key_slice(local_rank);
-                    hasher.update((key_bytes.len() as u32).to_be_bytes());
-                    hasher.update(key_bytes);
-                    *slot_val = bucket.global_office_ids[local_rank];
-                }
-                let digest = hasher.finalize();
-                let row_count = office_ids.len() as i64;
-                let slice_id = deterministic_slice_uuid_v2(
-                    &artifact_uuid,
-                    net_u32 as i32,
-                    bucket_idx as i32,
-                    &digest,
-                );
-                let content_sha256 = hex_digest(&digest);
-                append_ref_row(
-                    &mut ref_writer,
-                    RefRowInput {
+        let bucket_ref = &bucket;
+        for order_chunk in net_order.chunks(64) {
+            let batch: Vec<(u32, Vec<i32>)> = order_chunk
+                .iter()
+                .map(|&(net_u32, slot_u32)| {
+                    (
+                        net_u32,
+                        std::mem::take(&mut office_ids_by_slot[slot_u32 as usize]),
+                    )
+                })
+                .collect();
+            let built_rows: Vec<(Vec<u8>, i64)> = batch
+                .into_par_iter()
+                .map(|(net_u32, mut office_ids)| {
+                    let mut hasher = domain_hasher.clone();
+                    for slot_val in &mut office_ids {
+                        let local_rank = *slot_val as usize;
+                        hasher.update(bucket_ref.framed_slice(local_rank));
+                        *slot_val = bucket_ref.global_office_ids[local_rank];
+                    }
+                    let digest = hasher.finalize();
+                    let row_count = office_ids.len() as i64;
+                    let slice_id = deterministic_slice_uuid_v2(
+                        &artifact_uuid,
+                        net_u32 as i32,
+                        bucket_idx as i32,
+                        &digest,
+                    );
+                    let content_sha256 = hex_digest(&digest);
+                    let encoded = encode_ref_row_bytes(RefRowInput {
                         network_id: net_u32 as i32,
                         office_bucket: bucket_idx as i32,
                         artifact_uuid: &artifact_uuid,
@@ -1124,70 +1145,14 @@ impl NetworkSliceRefHasher {
                         row_count,
                         content_sha256: &content_sha256,
                         office_ids: &office_ids,
-                    },
-                );
+                    });
+                    (encoded, row_count)
+                })
+                .collect();
+            for (encoded, row_count) in built_rows {
+                ref_writer.append_preencoded_row(&encoded);
                 slice_count += 1;
                 edge_count += row_count;
-            }
-        } else {
-            struct CompiledBucketRow {
-                network_id: i32,
-                slice_id: [u8; 16],
-                row_count: i64,
-                content_sha256: String,
-                slot_u32: u32,
-            }
-
-            let bucket_ref = &bucket;
-            for order_chunk in net_order.chunks(256) {
-                let built_rows: Vec<CompiledBucketRow> = order_chunk
-                    .par_iter()
-                    .map(|&(net_u32, slot_u32)| {
-                        let local_ranks = &office_ids_by_slot[slot_u32 as usize];
-                        let mut hasher = domain_hasher.clone();
-                        for &local_rank_i32 in local_ranks {
-                            let key_bytes = bucket_ref.key_slice(local_rank_i32 as usize);
-                            hasher.update((key_bytes.len() as u32).to_be_bytes());
-                            hasher.update(key_bytes);
-                        }
-                        let digest = hasher.finalize();
-                        let row_count = local_ranks.len() as i64;
-                        let slice_id = deterministic_slice_uuid_v2(
-                            &artifact_uuid,
-                            net_u32 as i32,
-                            bucket_idx as i32,
-                            &digest,
-                        );
-                        CompiledBucketRow {
-                            network_id: net_u32 as i32,
-                            slice_id,
-                            row_count,
-                            content_sha256: hex_digest(&digest),
-                            slot_u32,
-                        }
-                    })
-                    .collect();
-                for row in &built_rows {
-                    let mut office_ids =
-                        std::mem::take(&mut office_ids_by_slot[row.slot_u32 as usize]);
-                    for slot_val in &mut office_ids {
-                        *slot_val = bucket.global_office_ids[*slot_val as usize];
-                    }
-                    append_ref_row(
-                        &mut ref_writer,
-                        RefRowInput {
-                            network_id: row.network_id,
-                            office_bucket: bucket_idx as i32,
-                            artifact_uuid: &artifact_uuid,
-                            slice_id: &row.slice_id,
-                            row_count: row.row_count,
-                            content_sha256: &row.content_sha256,
-                            office_ids: &office_ids,
-                        },
-                    );
-                    slice_count += 1;
-                    edge_count += row.row_count;
-                }
             }
         }
         let ref_chunks = ref_writer.finish();
@@ -1995,5 +1960,52 @@ mod tests {
             s3
         );
         assert_eq!(net_order, vec![(3, 0), (7, 1), (999_999, 2)]);
+    }
+
+    #[test]
+    fn encode_pg_i32_array_and_multi_chunk_rayon_compile_match_flat() {
+        for sample in [&[][..], &[0], &[-1, i32::MIN, 42, i32::MAX]] {
+            let mut encoded = Vec::new();
+            encode_pg_i32_array(&mut encoded, sample);
+            let field_len = i32::from_be_bytes(encoded[0..4].try_into().unwrap()) as usize;
+            assert_eq!(field_len + 4, encoded.len());
+            let mut decoded = Vec::new();
+            decode_pg_int4_array(&encoded[4..], &mut decoded).unwrap();
+            assert_eq!(decoded.as_slice(), sample);
+        }
+        let nets: Vec<i32> = (1..=140).collect();
+        let set_payload = encode_set_dict_stream(&[(1, &nets)]);
+        let office_payload = encode_factored_offices_stream(&[("loc-a", 1), ("loc-b", 1)]);
+        let domain = b"network-office-slice-v1\0";
+        let artifact = [9u8; 16];
+        let (mut f_raw, mut f_std) = (
+            NetworkSliceRefHasher::new_inner(),
+            NetworkSliceRefHasher::new_inner(),
+        );
+        for h in [&mut f_raw, &mut f_std] {
+            h.feed_network_set_dict_bytes_inner(&set_payload).unwrap();
+            h.feed_factored_office_bytes_inner(&office_payload).unwrap();
+            assert_eq!(h.prepare_v2_factored_inner().unwrap(), (280, 2));
+        }
+        for b in 0..BUCKET_COUNT {
+            let (rd, rr, _, rs, re) = f_raw
+                .compile_v2_bucket_raw_inner(b, domain, artifact, 512)
+                .unwrap();
+            let (sd, sr, ss, se) = f_std
+                .compile_v2_bucket_inner(b, domain, artifact, 512)
+                .unwrap();
+            assert_eq!((rs, re), (ss, se));
+            if !rd.is_empty() {
+                let (mut wd, mut wr) = (Vec::new(), Vec::new());
+                push_copy_header(&mut wd);
+                wd.extend(rd.into_iter().flatten());
+                push_copy_trailer(&mut wd);
+                push_copy_header(&mut wr);
+                wr.extend(rr.into_iter().flatten());
+                push_copy_trailer(&mut wr);
+                assert_eq!(decode_dict_chunks(&[wd]), decode_dict_chunks(&sd));
+                assert_eq!(decode_ref_chunks(&[wr]), decode_ref_chunks(&sr));
+            }
+        }
     }
 }
