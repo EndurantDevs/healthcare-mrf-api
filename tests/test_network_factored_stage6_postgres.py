@@ -490,6 +490,8 @@ async def _assert_factored_metadata_isolation(connection, control, schema_name, 
 
 async def _assert_factored_index_layout(conn, schema_name):
     """Verify factored membership and set-dictionary index names and storage options."""
+    from process.network_factored_membership import has_c_default_database_collation
+
     index_rows = await conn.fetch(
         "SELECT c.relname AS indexname, c.reloptions "
         "FROM pg_catalog.pg_index i "
@@ -499,14 +501,18 @@ async def _assert_factored_index_layout(conn, schema_name):
         schema_name,
     )
     index_opts_by_name = {entry["indexname"]: set(entry["reloptions"] or ()) for entry in index_rows}
+    db_is_c = await has_c_default_database_collation(conn)
     assert f"{FACTORED_SET_DICT_TABLE}_network_ids_idx" in index_opts_by_name
     assert f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx" in index_opts_by_name
-    assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in index_opts_by_name
     assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_pkey"]
     assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx"]
-    assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx"]
     assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_SET_DICT_TABLE}_pkey"]
     assert "fastupdate=off" in index_opts_by_name[f"{FACTORED_SET_DICT_TABLE}_network_ids_idx"]
+    if db_is_c:
+        assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" not in index_opts_by_name
+    else:
+        assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in index_opts_by_name
+        assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx"]
 
 
 async def _assert_provider_page_isolation(conn, control, schema_name, expected_npi, other_npi, expected_loc):
@@ -595,10 +601,43 @@ async def _assert_default_c_db_uses_pkey(conn, fast_sql: str) -> None:
         assert not any(node.get("Node Type") in ("Sort", "Incremental Sort") for node in prefix_subtree)
 
 
+async def _assert_prefix_mode_transitions(conn, schema_name, fake_manifest, *, is_c_db: bool) -> None:
+    """Verify prefix-mode transitions when adding or dropping legacy provider_c_set_idx."""
+    from api import network_provider_read as provider_read
+
+    create_sql = (
+        f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
+        f'ON "{schema_name}".{FACTORED_MEMBERSHIP_TABLE} '
+        '(provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) WITH (fillfactor = 100)'
+    )
+    drop_sql = f'DROP INDEX "{schema_name}".{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx'
+    async with conn.transaction():
+        if is_c_db:
+            await conn.execute(create_sql)
+            assert (
+                await provider_read._factored_large_page_prefix_mode(conn, fake_manifest, can_use_fast_page=True)
+                == "c_index"
+            )
+            await conn.execute(drop_sql)
+            assert (
+                await provider_read._factored_large_page_prefix_mode(conn, fake_manifest, can_use_fast_page=True)
+                == "default_c_db"
+            )
+        else:
+            await conn.execute(drop_sql)
+            assert (
+                await provider_read._factored_large_page_prefix_mode(conn, fake_manifest, can_use_fast_page=True)
+                is None
+            )
+            await conn.execute(create_sql)
+
+
 async def _assert_factored_large_page_parity(conn, control, schema_name, expected_providers):
+    """Verify fast large-page parity and prefix-mode selection across default_c_db and c_index."""
     from types import SimpleNamespace
 
     from api import network_provider_read as provider_read
+    from process.network_factored_membership import has_c_default_database_collation
 
     await conn.execute(
         f'CREATE TABLE "{schema_name}".network_stats_summary '
@@ -606,16 +645,9 @@ async def _assert_factored_large_page_parity(conn, control, schema_name, expecte
     )
     await conn.execute(f'INSERT INTO "{schema_name}".network_stats_summary VALUES (40, 1)')
     fake_manifest = SimpleNamespace(schema_name=schema_name)
-    db_is_c = bool(
-        await conn.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_database "
-            "WHERE datname = current_database() AND ("
-            "(datlocprovider = 'c' AND datcollate IN ('C', 'POSIX')) "
-            "OR (datlocprovider = 'b' AND datlocale = 'C')))"
-        )
-    )
-    assert (
-        await provider_read._factored_large_page_prefix_mode(conn, fake_manifest, can_use_fast_page=True) == "c_index"
+    is_c_db = await has_c_default_database_collation(conn)
+    assert await provider_read._factored_large_page_prefix_mode(conn, fake_manifest, can_use_fast_page=True) == (
+        "default_c_db" if is_c_db else "c_index"
     )
     old_threshold = provider_read._LARGE_PROVIDER_STATS_THRESHOLD
     provider_read._LARGE_PROVIDER_STATS_THRESHOLD = 1
@@ -637,20 +669,11 @@ async def _assert_factored_large_page_parity(conn, control, schema_name, expecte
                 assert fast_entry["valid"] is True and fast_entry["bounded"] is True
                 decoded_fast = json.loads(fast_entry["result"])
                 assert decoded_fast["total_count"] == 1 and decoded_fast["providers"] == expected_providers
-            if mode == "default_c_db" and db_is_c:
+            if mode == "default_c_db" and is_c_db:
                 await _assert_default_c_db_uses_pkey(conn, fast_sql)
     finally:
         provider_read._LARGE_PROVIDER_STATS_THRESHOLD = old_threshold
-    async with conn.transaction():
-        await conn.execute(f'DROP INDEX "{schema_name}".{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx')
-        detected_no_c_idx = await provider_read._factored_large_page_prefix_mode(
-            conn, fake_manifest, can_use_fast_page=True
-        )
-        assert detected_no_c_idx == ("default_c_db" if db_is_c else None)
-        await conn.execute(
-            f'CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx ON "{schema_name}".{FACTORED_MEMBERSHIP_TABLE} '
-            '(provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) WITH (fillfactor = 100)'
-        )
+    await _assert_prefix_mode_transitions(conn, schema_name, fake_manifest, is_c_db=is_c_db)
 
 
 @pytest.mark.asyncio
@@ -1356,6 +1379,95 @@ async def test_factored_mixed_collation_scope_and_pool_proxy_copy_freeze():
             _assert_pk_provider_cond(await conn.fetchval(f"EXPLAIN (FORMAT JSON) {mixed_sql}"))
         baseline = await preservation._load_baseline_from_tables(conn, f'"{schema}"')
         assert baseline[10].office_npi_count == 1 and baseline[10].provider_only_npi_count == 2
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+def _parse_mb(setting: str) -> int:
+    return int(setting[:-2]) * 1024 if setting.endswith("GB") else int(setting[:-2])
+
+
+def test_factored_index_job_budgets():
+    """C-collated DBs omit provider_c_set_idx and keep peak parallel index budget at 4 GiB / 10 workers."""
+    from process import network_factored_composition_parallel as parallel_mod
+
+    c_jobs_by_name = {
+        job.name: job
+        for job in parallel_mod._factored_index_jobs(
+            '"scratch"', has_int_gin=True, should_include_sets=True, should_build_provider_c_index=False
+        )
+    }
+    assert set(c_jobs_by_name) == {"factored_mem_pk", "factored_mem_set_idx", "factored_sets_pk", "factored_sets_gin"}
+    assert c_jobs_by_name["factored_mem_pk"].extra_settings == (
+        ("maintenance_work_mem", "2GB"),
+        ("max_parallel_maintenance_workers", "5"),
+    )
+    assert c_jobs_by_name["factored_mem_set_idx"].extra_settings == (
+        ("maintenance_work_mem", "1536MB"),
+        ("max_parallel_maintenance_workers", "4"),
+    )
+    peak_c_jobs = (
+        c_jobs_by_name["factored_mem_pk"],
+        c_jobs_by_name["factored_mem_set_idx"],
+        c_jobs_by_name["factored_sets_gin"],
+    )
+    assert sum(_parse_mb(dict(job.extra_settings)["maintenance_work_mem"]) for job in peak_c_jobs) == 4096
+    assert sum(int(dict(job.extra_settings)["max_parallel_maintenance_workers"]) for job in peak_c_jobs) == 10
+
+    non_c_jobs_by_name = {
+        job.name: job
+        for job in parallel_mod._factored_index_jobs(
+            '"scratch"', has_int_gin=True, should_include_sets=True, should_build_provider_c_index=True
+        )
+    }
+    assert set(non_c_jobs_by_name) == {
+        "factored_mem_pk",
+        "factored_mem_set_idx",
+        "factored_mem_prov_idx",
+        "factored_sets_pk",
+        "factored_sets_gin",
+    }
+    assert non_c_jobs_by_name["factored_mem_pk"].extra_settings == (
+        ("maintenance_work_mem", "2GB"),
+        ("max_parallel_maintenance_workers", "4"),
+    )
+    assert non_c_jobs_by_name["factored_mem_set_idx"].extra_settings == (
+        ("maintenance_work_mem", "1GB"),
+        ("max_parallel_maintenance_workers", "3"),
+    )
+    assert non_c_jobs_by_name["factored_mem_prov_idx"].extra_settings == (
+        ("maintenance_work_mem", "1GB"),
+        ("max_parallel_maintenance_workers", "3"),
+    )
+
+
+@pytest.mark.parametrize("is_c_db", [True, False])
+@pytest.mark.asyncio
+async def test_provider_c_index_collation_gate(monkeypatch, is_c_db: bool):
+    """Serial factored indexing omits provider_c_set_idx on C/POSIX DBs and retains it on non-C DBs."""
+    from process import network_factored_composition_parallel as parallel_mod
+    from process import network_factored_membership as mem_mod
+
+    conn = await asyncpg.connect(_test_dsn())
+    schema = f"factored_col_idx_{uuid4().hex[:10]}"
+    try:
+        await conn.execute(f'CREATE SCHEMA "{schema}"')
+        await mem_mod.create_factored_membership_tables(conn, f'"{schema}"')
+
+        async def _has_c_default(_conn) -> bool:
+            return is_c_db
+
+        monkeypatch.setattr(mem_mod, "has_c_default_database_collation", _has_c_default)
+        await mem_mod._create_factored_indexes(
+            conn, f'"{schema}".{FACTORED_SET_DICT_TABLE}', f'"{schema}".{FACTORED_MEMBERSHIP_TABLE}'
+        )
+        index_names = {
+            entry["indexname"]
+            for entry in await conn.fetch("SELECT indexname FROM pg_catalog.pg_indexes WHERE schemaname = $1", schema)
+        }
+        assert (f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in index_names) is (not is_c_db)
+        assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in parallel_mod._ALLOWED_SCRATCH_INDEXES
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

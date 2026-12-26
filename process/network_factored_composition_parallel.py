@@ -27,6 +27,7 @@ from process.network_factored_membership import (
     create_factored_office_table,
     factored_stage_membership_relation,
     factored_stage_sets_relation,
+    has_c_default_database_collation,
     is_factored_source_stage,
 )
 from process.network_factored_stage_scratch import (
@@ -124,6 +125,7 @@ class _OverlapPlan:
     direct_insert_elapsed: float
     direct_inserted_rows: int | None
     is_reusing_stage_scratch: bool = False
+    should_build_provider_c_index: bool = False
     provider_only_settings: tuple[tuple[str, str], ...] = _PROVIDER_ONLY_OVERLAP_SETTINGS
 
 
@@ -418,11 +420,18 @@ def _set_dict_index_jobs(target_sets: str, *, has_int_gin: bool) -> tuple[_Index
 
 
 def _factored_index_jobs(
-    scratch_namespace: str, *, has_int_gin: bool, should_include_sets: bool
+    scratch_namespace: str,
+    *,
+    has_int_gin: bool,
+    should_include_sets: bool,
+    should_build_provider_c_index: bool = False,
 ) -> tuple[_IndexBuildJob, ...]:
     """Return factored membership and optional set-dictionary index build jobs."""
     target_mem = f"{scratch_namespace}.{FACTORED_MEMBERSHIP_TABLE}"
     target_sets = f"{scratch_namespace}.{FACTORED_SET_DICT_TABLE}"
+    pk_workers = "4" if should_build_provider_c_index else "5"
+    set_mem = "1GB" if should_build_provider_c_index else "1536MB"
+    set_workers = "3" if should_build_provider_c_index else "4"
     jobs: list[_IndexBuildJob] = [
         _IndexBuildJob(
             name="factored_mem_pk",
@@ -431,7 +440,7 @@ def _factored_index_jobs(
                 f"CREATE UNIQUE INDEX {FACTORED_MEMBERSHIP_TABLE}_pkey "
                 f"ON {target_mem} (provider_system,provider_id,location_id,network_set_id) WITH (fillfactor = 100)"
             ),
-            extra_settings=(("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", "4")),
+            extra_settings=(("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", pk_workers)),
             table_name=FACTORED_MEMBERSHIP_TABLE,
             is_mem_pk=True,
         ),
@@ -442,21 +451,24 @@ def _factored_index_jobs(
                 f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_set_provider_idx "
                 f"ON {target_mem} (network_set_id, provider_system, provider_id) WITH (fillfactor = 100)"
             ),
-            extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
-            table_name=FACTORED_MEMBERSHIP_TABLE,
-        ),
-        _IndexBuildJob(
-            name="factored_mem_prov_idx",
-            index_name=f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx",
-            statement=(
-                f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
-                f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) '
-                "WITH (fillfactor = 100)"
-            ),
-            extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
+            extra_settings=(("maintenance_work_mem", set_mem), ("max_parallel_maintenance_workers", set_workers)),
             table_name=FACTORED_MEMBERSHIP_TABLE,
         ),
     ]
+    if should_build_provider_c_index:
+        jobs.append(
+            _IndexBuildJob(
+                name="factored_mem_prov_idx",
+                index_name=f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx",
+                statement=(
+                    f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
+                    f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) '
+                    "WITH (fillfactor = 100)"
+                ),
+                extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
+                table_name=FACTORED_MEMBERSHIP_TABLE,
+            )
+        )
     if should_include_sets:
         jobs.extend(_set_dict_index_jobs(target_sets, has_int_gin=has_int_gin))
     return tuple(jobs)
@@ -745,6 +757,7 @@ async def _rebuild_scratch_factored_offices_after_duplicate(
     *,
     has_int_gin: bool,
     is_reusing_stage_scratch: bool = False,
+    should_build_provider_c_index: bool = False,
 ) -> None:
     scratch_namespace = _identifier(scratch_schema)
     target_mem = f"{scratch_namespace}.{FACTORED_MEMBERSHIP_TABLE}"
@@ -771,7 +784,12 @@ async def _rebuild_scratch_factored_offices_after_duplicate(
         ready_sets_indexes = await _existing_valid_sets_indexes(connection, scratch_namespace)
     remaining_jobs = tuple(
         job
-        for job in _factored_index_jobs(scratch_namespace, has_int_gin=has_int_gin, should_include_sets=True)
+        for job in _factored_index_jobs(
+            scratch_namespace,
+            has_int_gin=has_int_gin,
+            should_include_sets=True,
+            should_build_provider_c_index=should_build_provider_c_index,
+        )
         if job.table_name == FACTORED_MEMBERSHIP_TABLE or job.index_name not in ready_sets_indexes
     )
     outcome = await _run_factored_index_pool(
@@ -842,7 +860,12 @@ async def _run_overlapped_indexes_and_provider_only(connection, pool, plan: _Ove
     from process.network_provider_only_projection import prepare_scratch_typed_provider_only
 
     scratch_namespace = _identifier(plan.scratch_schema)
-    jobs = _factored_index_jobs(scratch_namespace, has_int_gin=plan.has_int_gin, should_include_sets=True)
+    jobs = _factored_index_jobs(
+        scratch_namespace,
+        has_int_gin=plan.has_int_gin,
+        should_include_sets=True,
+        should_build_provider_c_index=plan.should_build_provider_c_index,
+    )
 
     async def _run_provider_only() -> None:
         async with connection.transaction(isolation="repeatable_read"):
@@ -867,6 +890,7 @@ async def _run_overlapped_indexes_and_provider_only(connection, pool, plan: _Ove
             plan.source_stage,
             has_int_gin=plan.has_int_gin,
             is_reusing_stage_scratch=plan.is_reusing_stage_scratch,
+            should_build_provider_c_index=plan.should_build_provider_c_index,
         )
     elif plan.is_direct_insert:
         metrics_by_name = {
@@ -1001,6 +1025,7 @@ async def prebuild_factored_composition_scratch(
             direct_elapsed,
             direct_rows,
             is_reusing_stage_scratch=is_reusing_stage_scratch,
+            should_build_provider_c_index=not await has_c_default_database_collation(connection),
         )
         await _run_overlap_and_finalize(connection, pool_factory, overlap_plan)
     except BaseException:
