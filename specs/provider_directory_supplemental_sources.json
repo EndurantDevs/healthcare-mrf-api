@@ -7275,5 +7275,33 @@
       "provider_directory_manual_only": false,
       "provider_directory_acquisition_enabled": true
     }
+  },
+  {
+    "id": "molina-healthcare-provider-directory",
+    "org_tin": "13-4204626",
+    "org_name": "Affinity Health Plan (Molina NY)",
+    "plan_name": "Medicaid MCO",
+    "portal_url": "https://developer.interop.molinahealthcare.com",
+    "api_base": "https://api.interop.molinahealthcare.com/providerdirectory",
+    "endpoint_insurance_plan": "https://api.interop.molinahealthcare.com/providerdirectory/InsurancePlan?status:not=entered-in-error",
+    "endpoint_practitioner": "https://api.interop.molinahealthcare.com/providerdirectory/Practitioner",
+    "endpoint_practitioner_role": "https://api.interop.molinahealthcare.com/providerdirectory/PractitionerRole",
+    "endpoint_organization": "https://api.interop.molinahealthcare.com/providerdirectory/Organization",
+    "endpoint_organization_affiliation": "https://api.interop.molinahealthcare.com/providerdirectory/OrganizationAffiliation",
+    "endpoint_location": "https://api.interop.molinahealthcare.com/providerdirectory/Location",
+    "endpoint_healthcare_service": "https://api.interop.molinahealthcare.com/providerdirectory/HealthcareService?name:missing=false",
+    "endpoint_endpoint": "https://api.interop.molinahealthcare.com/providerdirectory/Endpoint?_id:missing=false",
+    "fhir_version": "4.0.1",
+    "is_medicare_advantage": false,
+    "is_medicaid_mco": true,
+    "is_chip": false,
+    "is_qhp": false,
+    "requires_registration": false,
+    "requires_api_key": false,
+    "auth_type": "none",
+    "last_validated_status": "valid",
+    "source": "cms_universe_expansion",
+    "source_url": "https://data.medicaid.gov/dataset/e2ce0d2f-07c5-5213-947a-31e19bc649f6",
+    "source_detail": "Molina Healthcare public Provider Directory FHIR R4 endpoint"
   }
 ]
