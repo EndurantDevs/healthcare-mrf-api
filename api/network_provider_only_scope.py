@@ -276,7 +276,6 @@ _PO_BBOX_INDEX_CACHE: dict[tuple[str, str], bool] = {}
 _PO_BBOX_INDEX_CACHE_LIMIT = 64
 _PO_BASE_INDEX_CAPABILITIES_CACHE: dict[tuple[str, str], tuple[bool, bool, bool]] = {}
 _PO_EVIDENCE_PROBE_LIMIT = 15_000
-_PO_SMALL_UPPER_BOUND_SKIP_PROBE = 2_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -386,13 +385,10 @@ async def _probe_po_evidence_upper_bound(
     driver: Any,
     manifest: Any,
     po_network_ids: list[int],
-    stats_upper_bound: int | None,
 ) -> int | None:
     """Bound raw provider-only evidence row count via an O(limit) index-only PK probe."""
     if not po_network_ids:
         return None
-    if type(stats_upper_bound) is int and 0 <= stats_upper_bound <= _PO_SMALL_UPPER_BOUND_SKIP_PROBE:
-        return stats_upper_bound
     evidence_sql = f"ONLY {compact_identifier(manifest.schema_name)}.{compact_identifier(PROVIDER_ONLY_EVIDENCE_TABLE)}"
     try:
         probed = await driver.fetchval(
@@ -458,11 +454,9 @@ def _stats_po_upper_bound(classification_entries: Sequence[Mapping[str, Any]]) -
 
 
 def _merge_po_upper_bound(stats_upper: int | None, probed_count: int | None) -> int | None:
-    if probed_count is None:
-        return stats_upper
-    if probed_count <= _PO_EVIDENCE_PROBE_LIMIT:
-        return min(stats_upper, probed_count) if stats_upper is not None else probed_count
-    return stats_upper if stats_upper is not None else probed_count
+    if probed_count is not None:
+        return probed_count
+    return stats_upper
 
 
 def _build_po_scope_from_entries(
@@ -551,8 +545,6 @@ async def _resolve_po_scope_capabilities(
     layout: Any,
     approved_schema: str | None,
     po_network_ids: list[int],
-    *,
-    stats_upper_bound: int | None = None,
 ) -> _PoScopeCapabilities:
     if not po_network_ids:
         return _PoScopeCapabilities()
@@ -561,7 +553,7 @@ async def _resolve_po_scope_capabilities(
         driver, layout.base.schema_name, layout.base.table_name
     )
     membership_collation_sql = await _resolve_membership_collation_sql(driver, manifest)
-    probed_count = await _probe_po_evidence_upper_bound(driver, manifest, po_network_ids, stats_upper_bound)
+    probed_count = await _probe_po_evidence_upper_bound(driver, manifest, po_network_ids)
     return _PoScopeCapabilities(
         location_policy=location_policy,
         has_bbox_indexes=has_bbox,
@@ -623,7 +615,6 @@ async def resolve_network_provider_only_scope(
         layout,
         approved_schema,
         po_network_ids,
-        stats_upper_bound=_stats_po_upper_bound(classification_entries),
     )
     return _build_po_scope_from_entries(
         manifest,
