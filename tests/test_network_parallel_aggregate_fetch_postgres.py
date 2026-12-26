@@ -901,9 +901,37 @@ async def test_factored_parallel_prebuild_adoption_and_catalog_parity():
         await connection.close()
 
 
+async def _assert_adopted_provider_c_index(connection, schema_name: str, *, is_c_db: bool) -> None:
+    """Verify provider_c_set_idx absence on C/POSIX DBs and packed presence on non-C DBs."""
+    from process.network_factored_membership import FACTORED_MEMBERSHIP_TABLE
+
+    index_rows = await connection.fetch(
+        "SELECT c.relname AS indexname, c.reloptions "
+        "FROM pg_catalog.pg_index i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1",
+        schema_name,
+    )
+    opts_by_name = {entry["indexname"]: set(entry["reloptions"] or ()) for entry in index_rows}
+    c_idx = f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx"
+    assert (c_idx in opts_by_name) is (not is_c_db)
+    if not is_c_db:
+        assert "fillfactor=100" in opts_by_name[c_idx]
+
+
+@pytest.mark.parametrize("is_c_db", [True, False])
 @pytest.mark.asyncio
-async def test_factored_parallel_prebuild_duplicate_fallback_and_provider_only_distinct(caplog):
-    """Concurrent factored PK 23505 fallback and provider-only DISTINCT fallback recover even with sets PK prebuilt."""
+async def test_factored_parallel_prebuild_duplicate_fallback_and_provider_only_distinct(
+    monkeypatch, caplog, is_c_db: bool
+):
+    """Concurrent factored PK 23505 fallback and provider-only DISTINCT fallback recover across C and non-C DBs."""
+    from process import network_factored_composition_parallel as parallel_mod
+
+    async def _has_c_default(_conn) -> bool:
+        return is_c_db
+
+    monkeypatch.setattr(parallel_mod, "has_c_default_database_collation", _has_c_default)
     connection = await asyncpg.connect(_test_dsn())
     control_schema = f"fdup_ctrl_{uuid4().hex[:10]}"
     approved_gen = "a" * 64
@@ -937,6 +965,7 @@ async def test_factored_parallel_prebuild_duplicate_fallback_and_provider_only_d
             "label='provider_only_pk'" in message and "outcome=duplicate_fallback" in message
             for message in caplog.messages
         )
+        await _assert_adopted_provider_c_index(connection, copy_target.schema_name, is_c_db=is_c_db)
     finally:
         for schema_name in created_schemas:
             await connection.execute(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')

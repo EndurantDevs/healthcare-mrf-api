@@ -346,6 +346,18 @@ async def _insert_merged_factored_offices(connection, source_mem, target_mem) ->
     log_substep_elapsed("factored_merge", time.monotonic() - started, metrics=metrics_by_name)
 
 
+async def has_c_default_database_collation(connection) -> bool:
+    """Return True when the current database default collation uses C/POSIX byte order."""
+    return bool(
+        await connection.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_database "
+            "WHERE datname = current_database() AND ("
+            "(datlocprovider = 'c' AND datcollate IN ('C', 'POSIX')) "
+            "OR (datlocprovider = 'b' AND datlocale = 'C')))"
+        )
+    )
+
+
 async def _create_factored_indexes(connection, target_sets: str, target_mem: str, *, has_mem_pk: bool = False) -> None:
     """Create primary keys and serving indexes on factored membership tables."""
     from process.registry_network_import_progress import log_substep_elapsed
@@ -377,13 +389,14 @@ async def _create_factored_indexes(connection, target_sets: str, target_mem: str
         f"ON {target_mem} (network_set_id, provider_system, provider_id) WITH (fillfactor = 100)"
     )
     log_substep_elapsed("factored_mem_set_idx", time.monotonic() - started)
-    started = time.monotonic()
-    await connection.execute(
-        f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
-        f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) '
-        "WITH (fillfactor = 100)"
-    )
-    log_substep_elapsed("factored_mem_prov_idx", time.monotonic() - started)
+    if not await has_c_default_database_collation(connection):
+        started = time.monotonic()
+        await connection.execute(
+            f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
+            f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) '
+            "WITH (fillfactor = 100)"
+        )
+        log_substep_elapsed("factored_mem_prov_idx", time.monotonic() - started)
 
 
 async def _verify_factored_composition(connection, target_mem: str, target_sets: str, receipt) -> None:
