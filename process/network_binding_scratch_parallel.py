@@ -777,6 +777,79 @@ async def build_scratch_typed_bindings(
     return scratch
 
 
+async def _has_frozen_copied_binding_chunks(
+    connection, scratch: PrebuiltBindingScratch, next_chunk_fn, *, expected_count: int
+) -> bool:
+    """Copy deduplicated binding chunks into scratch with COPY FREEZE when permitted."""
+    from process.network_fhir_typed_office_lookup import copy_bytes_chunks
+    from process.network_phase_transactions import has_truncated_for_copy_freeze
+
+    if expected_count <= 0:
+        return False
+    can_freeze = await has_truncated_for_copy_freeze(
+        connection, scratch.schema_name, (BINDING_TABLE_NAME,), BINDING_COLUMNS
+    )
+    copy_kwargs = {"freeze": True} if can_freeze else {}
+    copied_total = 0
+    while True:
+        chunk_batch = await drain_operation(asyncio.to_thread(next_chunk_fn), preserve_cancellation=True)
+        if chunk_batch is None:
+            break
+        chunk_bytes, chunk_rows = chunk_batch
+        status = await drain_operation(
+            connection.copy_to_table(
+                BINDING_TABLE_NAME,
+                schema_name=scratch.schema_name,
+                columns=BINDING_COLUMNS,
+                source=copy_bytes_chunks(chunk_bytes),
+                format="binary",
+                **copy_kwargs,
+            ),
+            preserve_cancellation=True,
+        )
+        chunk_bytes = None
+        require(status == f"COPY {chunk_rows}", "office_lookup_counts")
+        copied_total += chunk_rows
+    require(copied_total == expected_count, "office_lookup_counts")
+    return can_freeze
+
+
+async def build_scratch_bindings_from_chunks(
+    connection,
+    next_chunk_fn,
+    *,
+    expected_count: int,
+    source_count: int,
+) -> PrebuiltBindingScratch | None:
+    """Stream already-deduplicated binary COPY chunks directly into scratch with COPY FREEZE and parallel indexing."""
+    if not await _can_use_binding_scratch(connection, (), allow_empty=True):
+        return None
+    pool_factory = current_worker_pool_factory()
+    scratch = await drain_operation(_acquire_binding_scratch_lock(connection), preserve_cancellation=True)
+    if scratch is None:
+        return None
+    scratch_ns = _identifier(scratch.schema_name)
+    started = time.monotonic()
+    await commit_phase(connection)
+    await create_binding_scratch_table(connection, scratch)
+    can_freeze = await _has_frozen_copied_binding_chunks(
+        connection, scratch, next_chunk_fn, expected_count=expected_count
+    )
+    await commit_phase(connection)
+    outcome = await _build_binding_indexes_parallel(
+        pool_factory, scratch.schema_name, scratch_ns, should_allow_duplicate=False
+    )
+    if outcome != "ok":
+        raise RuntimeError(f"Unexpected pre-deduplicated binding index outcome: {outcome}")
+    await _finalize_scratch_bindings(connection, scratch_ns, ())
+    log_substep_elapsed(
+        "bindings_consolidate",
+        time.monotonic() - started,
+        metrics={"sources": source_count, "scratch": 1, "direct": 1, "copy_freeze": int(can_freeze)},
+    )
+    return scratch
+
+
 async def has_adopted_scratch_typed_bindings(connection, copy_target, matches) -> bool:
     """Atomically adopt prebuilt logged bindings into the candidate schema via SET SCHEMA."""
     scratch = getattr(matches, "binding_scratch", None)

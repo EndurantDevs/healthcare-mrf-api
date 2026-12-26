@@ -89,6 +89,8 @@ class TypedGraphMapping:
     membership_schema: str = "pg_temp"
     is_carried_from_predecessor: bool = False
     is_factored_source_group_merged: bool = False
+    preconsolidated_binding_scratch: object = None
+    is_preconsolidated_bindings_shared: bool = False
 
     def relation(self, kind):
         """Resolve a declared mapping relation in the current temporary or staged scratch workspace."""
@@ -2091,23 +2093,46 @@ async def _require_empty_membership_table(connection, membership_schema: str, me
     require(await connection.fetchval("SELECT NOT EXISTS(SELECT FROM " + mem_rel + ")"), "restart_from_zero")
 
 
-async def map_typed_graph_batch(
+async def _try_map_typed_graph_batch_unified(
+    connection, inputs, *, address_source, control_schema, membership_table, factored_interner, predecessor_reuse
+):
+    from process.network_fhir_typed_batch_resolver import (
+        can_use_batch_office_resolver,
+        map_typed_graph_batch_unified,
+    )
+
+    if not await can_use_batch_office_resolver(
+        connection,
+        inputs,
+        membership_table=membership_table,
+        factored_interner=factored_interner,
+        predecessor_reuse=predecessor_reuse,
+    ):
+        return None
+    return await map_typed_graph_batch_unified(
+        connection,
+        inputs,
+        address_source=address_source,
+        control_schema=control_schema,
+        membership_table=membership_table,
+        factored_interner=factored_interner,
+    )
+
+
+async def _map_typed_graph_batch_legacy(
     connection,
     inputs,
     *,
     address_source,
-    runtime_roles,
-    control_schema=None,
-    membership_table=None,
-    factored_interner=None,
-    predecessor_reuse=None,
+    control_schema,
+    membership_table,
+    factored_interner,
+    predecessor_reuse,
 ):
-    """Resolve every approved office before scanning the pinned address snapshot once for this batch."""
     from process.network_fhir_typed_office_lookup import typed_office_lookup
     from process.network_fhir_typed_predecessor_offices import delta_lookup_office_names
     from process.registry_network_import_progress import log_substep_elapsed
 
-    require(bool(inputs), "mapping_inputs")
     has_membership_stage = membership_table is not None
     async with phase_savepoint(connection):
         if has_membership_stage and not (factored_interner is not None and factored_interner.set_count() > 0):
@@ -2148,3 +2173,38 @@ async def map_typed_graph_batch(
             return await _finish_mapping_batch(
                 connection, prepared_mappings, address_source, matches, control_schema, **finish_options_by_name
             )
+
+
+async def map_typed_graph_batch(
+    connection,
+    inputs,
+    *,
+    address_source,
+    runtime_roles,
+    control_schema=None,
+    membership_table=None,
+    factored_interner=None,
+    predecessor_reuse=None,
+):
+    """Resolve every approved office before scanning the pinned address snapshot once for this batch."""
+    require(bool(inputs), "mapping_inputs")
+    unified = await _try_map_typed_graph_batch_unified(
+        connection,
+        inputs,
+        address_source=address_source,
+        control_schema=control_schema,
+        membership_table=membership_table,
+        factored_interner=factored_interner,
+        predecessor_reuse=predecessor_reuse,
+    )
+    if unified is not None:
+        return unified
+    return await _map_typed_graph_batch_legacy(
+        connection,
+        inputs,
+        address_source=address_source,
+        control_schema=control_schema,
+        membership_table=membership_table,
+        factored_interner=factored_interner,
+        predecessor_reuse=predecessor_reuse,
+    )

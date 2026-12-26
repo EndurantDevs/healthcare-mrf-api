@@ -43,7 +43,7 @@ pub(crate) fn encode_pg_i32_array(out: &mut Vec<u8>, ids: &[i32]) {
 }
 
 #[derive(Clone, Default)]
-enum OfficeNetSets {
+pub(super) enum OfficeNetSets {
     #[default]
     Empty,
     One(u32, u32),
@@ -53,7 +53,7 @@ enum OfficeNetSets {
 
 impl OfficeNetSets {
     #[inline]
-    fn insert(&mut self, net_set_id: u32) -> Result<(), &'static str> {
+    pub(super) fn insert(&mut self, net_set_id: u32) -> Result<(), &'static str> {
         match self {
             Self::Empty => *self = Self::One(net_set_id, 1),
             Self::One(existing, count) => {
@@ -91,7 +91,7 @@ impl OfficeNetSets {
 }
 
 #[derive(Clone, Copy)]
-enum LocalNetSetCache {
+pub(super) enum LocalNetSetCache {
     Uncomputed,
     Uniform { local_set_idx: u32, len: i64 },
     Weighted,
@@ -106,13 +106,13 @@ enum FactoredPhase {
 }
 
 #[derive(Default)]
-struct LocalNetworkSetInterner {
-    sets: Vec<Box<[i32]>>,
+pub(super) struct LocalNetworkSetInterner {
+    pub(super) sets: Vec<Box<[i32]>>,
     by_set: FastHashMap<Box<[i32]>, u32>,
 }
 
 impl LocalNetworkSetInterner {
-    fn intern_sorted_unique(&mut self, ids: &[i32]) -> Result<u32, &'static str> {
+    pub(super) fn intern_sorted_unique(&mut self, ids: &[i32]) -> Result<u32, &'static str> {
         if ids.is_empty() {
             return Err("network_ids set must not be empty");
         }
@@ -135,7 +135,7 @@ impl LocalNetworkSetInterner {
     }
 }
 
-fn emit_weighted_office_sets<S: Copy, F>(
+pub(super) fn emit_weighted_office_sets<S: Copy, F>(
     office_idx: u32,
     expected_rows: i64,
     counts: &mut [(i32, i64)],

@@ -8,6 +8,13 @@
 //!   evidence hashing, and binary COPY membership encoding across bounded `Tid Range Scan` chunks.
 
 mod array_codec;
+mod batch_graph_scanner;
+mod batch_office_resolver;
+mod batch_office_resolver_emit;
+#[cfg(feature = "python")]
+mod batch_office_resolver_py;
+#[cfg(test)]
+mod batch_resolver_tests;
 mod compact_v2_stream;
 #[cfg(test)]
 mod compact_v2_stream_tests;
@@ -33,6 +40,8 @@ mod streaming_capture_tests;
 #[cfg(test)]
 mod tests;
 
+pub use batch_graph_scanner::TypedBatchGraphScanner;
+pub use batch_office_resolver::TypedBatchOfficeResolver;
 pub use factored_mapper::FactoredNetworkSetInterner;
 pub use hyperedge_mapper::TypedHyperedgeMapper;
 pub use hyperedge_producer::TypedHyperedgeProducer;

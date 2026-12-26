@@ -44,11 +44,11 @@ pub(super) struct CandidateAddressRow {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct VerifiedSpan {
-    pub(super) loc_off: u64,
-    pub(super) loc_len: u32,
-    pub(super) ident_off: u64,
-    pub(super) ident_len: u32,
+pub(crate) struct VerifiedSpan {
+    pub(crate) loc_off: u64,
+    pub(crate) loc_len: u32,
+    pub(crate) ident_off: u64,
+    pub(crate) ident_len: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -60,27 +60,27 @@ pub(super) enum ShardSlotState {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct RequestedOfficeKey {
-    pub(super) provider_npi: i64,
-    pub(super) provider_off: u32,
-    pub(super) provider_len: u32,
-    pub(super) address_key: [u8; 16],
+pub(crate) struct RequestedOfficeKey {
+    pub(crate) provider_npi: i64,
+    pub(crate) provider_off: u32,
+    pub(crate) provider_len: u32,
+    pub(crate) address_key: [u8; 16],
 }
 
-pub(super) struct RequestedOfficeIndex {
-    pub(super) heads: Vec<u32>,
-    pub(super) next: Vec<u32>,
+pub(crate) struct RequestedOfficeIndex {
+    pub(crate) heads: Vec<u32>,
+    pub(crate) next: Vec<u32>,
 }
 
 impl RequestedOfficeIndex {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             heads: vec![EMPTY_SLOT; 1024],
             next: Vec::new(),
         }
     }
 
-    pub(super) fn reserve(&mut self, expected_slots: usize) {
+    pub(crate) fn reserve(&mut self, expected_slots: usize) {
         if expected_slots == 0 {
             return;
         }
@@ -99,7 +99,7 @@ impl RequestedOfficeIndex {
         }
     }
 
-    pub(super) fn ensure_capacity(&mut self, keys: &[RequestedOfficeKey], arena: &[u8]) {
+    pub(crate) fn ensure_capacity(&mut self, keys: &[RequestedOfficeKey], arena: &[u8]) {
         if (keys.len() + 1) * 10 <= self.heads.len() * 7 {
             return;
         }
@@ -118,7 +118,7 @@ impl RequestedOfficeIndex {
     }
 
     #[inline]
-    pub(super) fn find(
+    pub(crate) fn find(
         &self,
         keys: &[RequestedOfficeKey],
         arena: &[u8],
@@ -126,7 +126,7 @@ impl RequestedOfficeIndex {
         address_key: &[u8; 16],
         hash: u64,
     ) -> Option<usize> {
-        let mask = self.heads.len() - 1;
+        let mask = self.heads.len().checked_sub(1)?;
         let mut cursor = self.heads[(hash as usize) & mask];
         while cursor != EMPTY_SLOT {
             let idx = cursor as usize;
@@ -142,7 +142,7 @@ impl RequestedOfficeIndex {
         None
     }
 
-    pub(super) fn insert(&mut self, slot_idx: usize, hash: u64) {
+    pub(crate) fn insert(&mut self, slot_idx: usize, hash: u64) {
         let mask = self.heads.len() - 1;
         let bucket = (hash as usize) & mask;
         debug_assert_eq!(self.next.len(), slot_idx);
@@ -151,15 +151,15 @@ impl RequestedOfficeIndex {
     }
 }
 
-pub(super) struct RequestedLookup {
-    pub(super) arena: Vec<u8>,
-    pub(super) keys: Vec<RequestedOfficeKey>,
-    pub(super) index: RequestedOfficeIndex,
+pub(crate) struct RequestedLookup {
+    pub(crate) arena: Vec<u8>,
+    pub(crate) keys: Vec<RequestedOfficeKey>,
+    pub(crate) index: RequestedOfficeIndex,
 }
 
 impl RequestedLookup {
     #[inline]
-    pub(super) fn find_matching_slot(
+    pub(crate) fn find_matching_slot(
         &self,
         entity_id: &[u8],
         npi: i64,
@@ -170,6 +170,13 @@ impl RequestedLookup {
             .index
             .find(&self.keys, &self.arena, entity_id, address_key, hash)?;
         (self.keys[slot_idx].provider_npi == npi).then_some(slot_idx)
+    }
+
+    #[inline]
+    pub(crate) fn find_slot(&self, provider_id: &[u8], address_key: &[u8; 16]) -> Option<usize> {
+        let hash = hash_provider_uuid(provider_id, address_key);
+        self.index
+            .find(&self.keys, &self.arena, provider_id, address_key, hash)
     }
 }
 
