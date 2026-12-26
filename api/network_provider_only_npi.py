@@ -31,6 +31,7 @@ from api.network_provider_only_scope import (
     custom_shadow_exclusion_sql,
     eligible_provider_only_npi_sql,
     merge_address_rows_by_location,
+    provider_only_evidence_npis_sql,
     provider_only_evidence_probe_sql,
     public_base_address_relation_sql,
     pure_provider_only_npi_probe_sql,
@@ -1088,6 +1089,82 @@ def prepare_nearby_po_filters(
 
 _SMALL_MIXED_PO_NPI_LIMIT = 2_000
 _PO_BBOX_MAX_RADIUS_MILES = 25.0
+_PO_EVIDENCE_PREFILTER_MAX_ROWS = 4_000
+_PO_EVIDENCE_PREFILTER_FILTERED_MAX_ROWS = 15_000
+_PO_EVIDENCE_NPI_FILTERS = (
+    ("d.entity_type_code = :entity_type_code", "d.entity_type_code = :entity_type_code"),
+    ("sex_provider.provider_sex_code = :provider_sex_code", "d.provider_sex_code = :provider_sex_code"),
+)
+
+
+def _po_evidence_npi_filter_sql(base_extra_filters: Sequence[str]) -> str:
+    matched_clauses: list[str] = []
+    for clause in base_extra_filters:
+        stripped = clause.strip()
+        for needle, rendered in _PO_EVIDENCE_NPI_FILTERS:
+            if needle in stripped and rendered not in matched_clauses:
+                matched_clauses.append(rendered)
+    return "".join(f"\n       AND {clause}" for clause in matched_clauses)
+
+
+def _po_evidence_prefilter(
+    context: CombinedPoGeoContext,
+    po_member_sql: str | None,
+    geo_type_clause: str,
+) -> Any | None:
+    """Build an NPI-first evidence prefilter for bounded retained-base PO geo scans."""
+    from api.provider_geo_sql import PoEvidencePrefilter
+
+    if context.provider_search is not None or po_member_sql is not None:
+        return None
+    upper_bound = getattr(context.po_scope, "po_raw_npi_upper_bound", None)
+    if type(upper_bound) is not int or upper_bound < 0:
+        return None
+    has_primary_taxonomy = bool(context.query_flags[0]) and bool(context.query_flags[1])
+    npi_filter_sql = _po_evidence_npi_filter_sql(context.base_extra_filters)
+    max_rows = (
+        _PO_EVIDENCE_PREFILTER_FILTERED_MAX_ROWS
+        if (has_primary_taxonomy or bool(npi_filter_sql))
+        else _PO_EVIDENCE_PREFILTER_MAX_ROWS
+    )
+    if upper_bound > max_rows:
+        return None
+    min_score = int(context.score_and_geo[0]) if context.score_and_geo else 45
+    has_confidence_col = not context.unified_cols or "confidence_score" in context.unified_cols
+    can_use_scored_index = (
+        min_score >= 45
+        and has_confidence_col
+        and "'primary'" in geo_type_clause
+        and bool(getattr(context.po_scope, "has_inferred_npi", True))
+        and bool(getattr(context.po_scope, "has_npi_score_index", False))
+    )
+    if can_use_scored_index:
+        npi_expr = context.po_scope.effective_npi_expr("a")
+        lookup_predicate = (
+            f"{npi_expr} = _pk.npi\n"
+            "             AND a.type IN ('primary', 'secondary', 'practice', 'site')\n"
+            "             AND (a.confidence_score IS NULL OR a.confidence_score >= 45)"
+        )
+    elif bool(getattr(context.po_scope, "has_npi_index", False)):
+        lookup_predicate = "a.npi = _pk.npi"
+    else:
+        return None
+    return PoEvidencePrefilter(
+        evidence_npis_sql=provider_only_evidence_npis_sql(context.po_scope),
+        npi_lookup_predicate_sql=lookup_predicate,
+        npi_filter_sql=npi_filter_sql,
+    )
+
+
+def _strip_redundant_po_evidence_probe(po_extra_clause: str, po_scope: Any) -> str:
+    for probe in (
+        provider_only_evidence_probe_sql(po_scope, npi_expr="a.npi"),
+        pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"),
+    ):
+        clause = f"\n          AND {probe}"
+        if clause in po_extra_clause:
+            return po_extra_clause.replace(clause, "", 1)
+    return po_extra_clause
 
 
 _PO_BBOX_REQUIRED_COLS = frozenset({"lat", "long", "npi", "address_key", "address_precision", "type"})
@@ -1269,17 +1346,26 @@ def _build_po_branch_query(
         geo_precision_clause=exact_geo_precision(po_address_table_sql),
         provider_search=context.provider_search,
     )
-    prefilter = _po_bbox_prefilter(
-        context,
-        po_member_sql,
-        base_query.geo_precision_clause,
-        base_query.geo_type_clause,
-    )
+    evidence_prefilter = _po_evidence_prefilter(context, po_member_sql, base_query.geo_type_clause)
+    if evidence_prefilter is not None:
+        base_query = replace(
+            base_query,
+            extra_clause=_strip_redundant_po_evidence_probe(base_query.extra_clause, context.po_scope),
+        )
+        bbox_prefilter = None
+    else:
+        bbox_prefilter = _po_bbox_prefilter(
+            context,
+            po_member_sql,
+            base_query.geo_precision_clause,
+            base_query.geo_type_clause,
+        )
     return replace(
         base_query,
         plan_member_sql=po_member_sql,
         po_spatial_scope=context.po_scope if (context.po_scope.mixed_network_ids and po_member_sql is None) else None,
-        po_bbox_prefilter=prefilter,
+        po_bbox_prefilter=bbox_prefilter,
+        po_evidence_prefilter=evidence_prefilter,
         use_resolved_taxonomy_arrays=has_resolved,
         name_has_trigram=has_trigram,
         include_total=False,
