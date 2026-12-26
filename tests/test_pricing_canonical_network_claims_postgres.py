@@ -300,3 +300,78 @@ async def test_native_import_relation_intersects_exact_network_offices_before_co
     assert hidden["pagination"]["total"] == 0 and hidden["items"] == []
     beyond = await _claims(claims_offices, import_context=imported, offset="1")
     assert beyond["pagination"]["total"] == 1 and beyond["items"] == []
+
+
+async def test_native_multi_binding_office_selects_in_network_location_id_without_fanout(claims_offices):
+    """Multiple bindings per canonical office never fan out or select an out-of-network UUID."""
+    context = claims_offices
+    fixture = context.fixture
+    schema = fixture.copy_target.schema_name
+    other_network_location = UUID("00000000-0000-4000-8000-000000000001")
+    extra_selected_location = UUID("ffffffff-ffff-4fff-8fff-ffffffffffff")
+    await fixture.connection.execute(
+        f'INSERT INTO "{schema}".provider_location_binding '
+        "(provider_system,provider_id,location_id,location_key,entity_type,entity_id) "
+        "VALUES ('npi','provider-a',$1,$3,'npi','provider-a'), ('npi','provider-a',$2,$3,'npi','provider-a')",
+        other_network_location,
+        extra_selected_location,
+        "a" * 64,
+    )
+    await fixture.connection.execute(
+        f'INSERT INTO "{schema}".network_membership '
+        "(network_id,provider_system,provider_id,location_id,evidence_id) "
+        "VALUES (88,'npi','provider-a',$1,'other-net-binding'), (42,'npi','provider-a',$2,'extra-net-binding')",
+        other_network_location,
+        extra_selected_location,
+    )
+    page = await _claims(context, selected_network_ids=(42,), state="NY", city="Selected City")
+    assert page["pagination"]["total"] == 1
+    selected_locations = page["items"][0]["locations"]
+    assert [office["location_key"] for office in selected_locations] == ["a" * 64]
+    assert selected_locations[0]["location_id"] == str(fixture.location_ids[0])
+
+
+async def test_native_factored_multi_binding_office_selects_in_network_location_id(claims_offices):
+    """Factored membership generations pick the deterministic in-network binding per office."""
+    context = claims_offices
+    fixture = context.fixture
+    schema = fixture.copy_target.schema_name
+    reader_role = fixture.writer_roles["reader"]
+    other_network_location = UUID("00000000-0000-4000-8000-000000000001")
+    extra_selected_location = UUID("ffffffff-ffff-4fff-8fff-ffffffffffff")
+    await fixture.connection.execute(
+        f'INSERT INTO "{schema}".provider_location_binding '
+        "(provider_system,provider_id,location_id,location_key,entity_type,entity_id) "
+        "VALUES ('npi','provider-a',$1,$3,'npi','provider-a'), ('npi','provider-a',$2,$3,'npi','provider-a')",
+        other_network_location,
+        extra_selected_location,
+        "a" * 64,
+    )
+    await fixture.connection.execute(
+        f'CREATE TABLE "{schema}".network_set_dict (network_set_id integer PRIMARY KEY, network_ids integer[] NOT NULL)'
+    )
+    await fixture.connection.execute(
+        f'CREATE TABLE "{schema}".network_office_membership ('
+        "provider_system text NOT NULL, provider_id text NOT NULL, "
+        "location_id uuid NOT NULL, network_set_id integer NOT NULL)"
+    )
+    await fixture.connection.execute(f'INSERT INTO "{schema}".network_set_dict VALUES (1, ARRAY[42]), (2, ARRAY[88])')
+    await fixture.connection.execute(
+        f'INSERT INTO "{schema}".network_office_membership VALUES '
+        "('npi','provider-a',$1,2), ('npi','provider-a',$2,1), ('npi','provider-a',$3,1)",
+        other_network_location,
+        fixture.location_ids[0],
+        extra_selected_location,
+    )
+    await fixture.connection.execute(
+        f'GRANT SELECT ON "{schema}".network_set_dict, "{schema}".network_office_membership TO "{reader_role}"'
+    )
+    object.__setattr__(context.pin, "_factored_membership", True)
+    try:
+        page = await _claims(context, selected_network_ids=(42,), state="NY", city="Selected City")
+    finally:
+        object.__setattr__(context.pin, "_factored_membership", False)
+    assert page["pagination"]["total"] == 1
+    selected_locations = page["items"][0]["locations"]
+    assert [office["location_key"] for office in selected_locations] == ["a" * 64]
+    assert selected_locations[0]["location_id"] == str(fixture.location_ids[0])

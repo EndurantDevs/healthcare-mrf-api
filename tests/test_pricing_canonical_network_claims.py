@@ -522,3 +522,35 @@ def test_plan_pricing_annotation_does_not_overwrite_existing_query_contract():
     payload = {"query": {"plan_id_type": "existing", "ignored_params": ["year"], "year_semantics": "existing"}}
     pricing_module._annotate_ptg2_query_payload(payload, plan_id_type="external", year=2026, has_plan_scope=True)
     assert payload == {"query": {"plan_id_type": "existing", "ignored_params": ["year"], "year_semantics": "existing"}}
+
+
+@pytest.mark.parametrize("factored", [False, True])
+def test_procedure_office_hydration_picks_single_lateral_binding_per_office(factored):
+    from sqlalchemy import literal
+
+    from api.provider_service_scope import _procedure_office_query, _procedure_office_rows
+
+    manifest = PinnedNetworkServingManifest(
+        7,
+        "00000000-0000-0000-0000-000000000001",
+        "network_candidate_00000000000000000000000000000001",
+        1,
+        {},
+        4,
+        "c" * 64,
+        CompactAddressRelation("network_candidate_00000000000000000000000000000001", "entity_address_unified"),
+    )
+    if factored:
+        object.__setattr__(manifest, "_factored_membership", True)
+    with scope_module.network_address_read_scope(manifest, (42, 88)) as scope:
+        locations = _procedure_office_rows(scope, [1000000012], literal(True))
+        compiled = _procedure_office_query(scope, locations).compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert "LEFT OUTER JOIN LATERAL" in sql
+    assert "provider_location_binding" in sql
+    assert "LIMIT" in sql
+    assert compiled.params["_procedure_office_network_ids"] == [42, 88]
+    if factored:
+        assert "network_office_membership" in sql and "network_set_dict" in sql
+    else:
+        assert "network_membership" in sql

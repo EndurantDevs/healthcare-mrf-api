@@ -3027,3 +3027,72 @@ def test_overlay_row_merges_by_key():
         "provider_directory_fhir:organization_address:pdfhir_source:org-1:1"
     ]
     assert merged_addresses[0]["multi_source_confirmed"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("location_args", "primary_only"),
+    [
+        ({"city": "Chicago", "state": "IL"}, "true"),
+        ({"city": "Chicago", "state": "IL"}, "false"),
+        ({"state": "IL"}, "true"),
+    ],
+)
+async def test_get_all_ordinary_city_state_code_uses_taxonomy_first_plan(monkeypatch, location_args, primary_only):
+    conn = RecordingConnection()
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+
+    await get_all(
+        types.SimpleNamespace(
+            args={
+                **location_args,
+                "codes": "207X00000X",
+                "primary_only": primary_only,
+                "include_total": "true",
+                "limit": "20",
+                "start": "0",
+            }
+        )
+    )
+
+    page_sql, page_params = next((sql, params) for sql, params in conn.sql_calls if "page_npis AS" in sql)
+    count_sql, count_params = next((sql, params) for sql, params in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
+    assert not any(sql.startswith("SELECT int_code FROM") for sql, _params in conn.sql_calls)
+    primary_predicate = "provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'"
+    for sql, param_key, params in (
+        (page_sql, "page_provider_taxonomy_code_0", page_params),
+        (count_sql, "count_provider_taxonomy_code_0", count_params),
+    ):
+        assert "FROM mrf.npi_taxonomy AS provider_taxonomy" in sql
+        assert "AND EXISTS (" in sql
+        assert f"provider_taxonomy.healthcare_provider_taxonomy_code IN (:{param_key})" in sql
+        assert "AS provider_taxonomy_match ON TRUE" not in sql
+        assert "c.taxonomy_array &&" not in sql
+        assert params[param_key] == "207X00000X"
+        assert (primary_predicate in sql) is (primary_only == "true")
+
+
+@pytest.mark.asyncio
+async def test_get_all_ordinary_city_state_classification_keeps_taxonomy_array_filter(monkeypatch):
+    conn = RecordingConnection()
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+
+    await get_all(
+        types.SimpleNamespace(
+            args={
+                "city": "Chicago",
+                "state": "IL",
+                "classification": "Orthopaedic Surgery",
+                "include_total": "true",
+                "limit": "20",
+                "start": "0",
+            }
+        )
+    )
+
+    page_sql = next(sql for sql, _params in conn.sql_calls if "page_npis AS" in sql)
+    count_sql = next(sql for sql, _params in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
+    assert "c.taxonomy_array && q.int_codes" in page_sql
+    assert "c.taxonomy_array && q.int_codes" in count_sql

@@ -637,6 +637,169 @@ def is_location_first_taxonomy_filter(
     return use_taxonomy_filter and any(candidate not in (None, "", (), [], {}) for candidate in candidate_filters)
 
 
+class LocationTaxonomyContext(NamedTuple):
+    """Execution flags deciding plan-first, location-first, or taxonomy-first search."""
+
+    is_ordinary: bool
+    is_unified_search: bool
+    network_scope: Any
+    plan_member_sql: str | None
+    npi_where: str = ""
+    address_site_key: Any = None
+    native_npis: Any = None
+    order_by: str = "npi"
+
+
+def location_taxonomy_strategy(
+    filters_by_name: Mapping[str, Any],
+    context: LocationTaxonomyContext,
+) -> tuple[bool, bool, bool]:
+    """Return (use_plan_first, use_location_first_taxonomy, use_taxonomy_first_location)."""
+
+    zip_code = filters_by_name.get("zip_code")
+    phone_digits = filters_by_name.get("phone_digits")
+    address_key = filters_by_name.get("address_key")
+    exact_npi = filters_by_name.get("npi")
+    use_plan_first = can_use_plan_first_search(
+        plan_member_sql=context.plan_member_sql,
+        is_unified_search=context.is_unified_search,
+        npi_where=context.npi_where,
+        order_by=context.order_by,
+        selective_locators=(
+            zip_code,
+            phone_digits,
+            address_key,
+            context.address_site_key,
+            exact_npi,
+            context.native_npis,
+        ),
+    )
+    taxonomy_clauses = provider_taxonomy_clauses(filters_by_name)
+    use_taxonomy_filter = bool(taxonomy_clauses)
+    is_compact_network = context.network_scope is not None and context.network_scope.is_compact_network_selection
+    has_indexed_city_state = (not context.is_unified_search) or is_compact_network
+    city = filters_by_name.get("city")
+    state = filters_by_name.get("state")
+    use_location_first = is_location_first_taxonomy_filter(
+        use_taxonomy_filter,
+        (
+            context.npi_where,
+            city if has_indexed_city_state else None,
+            state if has_indexed_city_state else None,
+            zip_code,
+            phone_digits,
+            address_key,
+            context.address_site_key,
+            exact_npi,
+        ),
+    )
+    use_taxonomy_first = (
+        context.is_ordinary
+        and context.is_unified_search
+        and use_taxonomy_filter
+        and bool(filters_by_name.get("codes"))
+        and len(taxonomy_clauses) == 1
+        and not context.npi_where
+        and not use_location_first
+        and not use_plan_first
+        and bool(city or state)
+        and context.order_by == "npi"
+    )
+    return use_plan_first, use_location_first, use_taxonomy_first
+
+
+def build_taxonomy_first_location_sql(
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    code_placeholders: Sequence[str],
+    *,
+    primary_only: bool,
+    count_only: bool = False,
+    prefix_cte: str | None = None,
+) -> str:
+    """Build an NPI-ordered taxonomy-driven query with correlated address EXISTS."""
+
+    clauses = strip_plan_first_clauses(address_clauses, None, strip_taxonomy=True)
+    primary_predicate = primary_taxonomy_predicate("       ") if primary_only else ""
+    address_filter = " AND ".join(clauses)
+    select_expr = "COUNT(DISTINCT provider_taxonomy.npi)" if count_only else "DISTINCT provider_taxonomy.npi AS npi"
+    with_prefix = f"WITH {prefix_cte}\n    " if prefix_cte else ""
+    return f"""
+    {with_prefix}SELECT {select_expr}
+      FROM mrf.npi_taxonomy AS provider_taxonomy
+     WHERE provider_taxonomy.healthcare_provider_taxonomy_code IN ({", ".join(code_placeholders)}){primary_predicate}
+       AND EXISTS (
+           SELECT 1
+             FROM {address_table_sql} AS c
+            WHERE {provider_npi_sql} = provider_taxonomy.npi
+              AND {address_filter}
+       )
+    """
+
+
+def build_driven_count_sql(
+    plan_member_sql: str | None,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_spec: tuple[str, Sequence[str], bool] | None = None,
+    prefix_cte: str | None = None,
+) -> str:
+    """Build either a plan-first or taxonomy-first count query."""
+
+    if plan_member_sql is not None:
+        return build_plan_first_count_sql(
+            plan_member_sql,
+            address_table_sql,
+            provider_npi_sql,
+            address_clauses,
+            taxonomy_spec=taxonomy_spec,
+            prefix_cte=prefix_cte,
+        )
+    _, code_placeholders, primary_only = taxonomy_spec
+    return build_taxonomy_first_location_sql(
+        address_table_sql,
+        provider_npi_sql,
+        address_clauses,
+        code_placeholders,
+        primary_only=primary_only,
+        count_only=True,
+        prefix_cte=prefix_cte,
+    )
+
+
+def build_driven_page_sql(
+    plan_member_sql: str | None,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+    *,
+    taxonomy_spec: tuple[str, Sequence[str], bool] | None = None,
+    ordered: bool = True,
+) -> str:
+    """Build either a plan-first or taxonomy-first provider page query."""
+
+    if plan_member_sql is not None:
+        return build_plan_first_page_sql(
+            plan_member_sql,
+            address_table_sql,
+            provider_npi_sql,
+            address_clauses,
+            taxonomy_spec=taxonomy_spec,
+            ordered=ordered,
+        )
+    _, code_placeholders, primary_only = taxonomy_spec
+    return build_taxonomy_first_location_sql(
+        address_table_sql,
+        provider_npi_sql,
+        address_clauses,
+        code_placeholders,
+        primary_only=primary_only,
+    )
+
+
 def taxonomy_classification_subquery(conditions: str) -> str:
     """Build a NUCC classification subquery for grouped counts."""
 
