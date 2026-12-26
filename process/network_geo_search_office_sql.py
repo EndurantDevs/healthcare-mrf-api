@@ -263,6 +263,7 @@ def render_base_extract_sql(
     *,
     has_nonempty_custom: bool,
     ctid_clause: str = "",
+    raw_npis_clause: str = "",
 ) -> str:
     """Build single-scan SQL over layout.base (or a repinned override) for site rows and conflict witnesses."""
     base_rel = stage_rels.base_rel_override or qualified_relation(layout.base)
@@ -278,6 +279,7 @@ def render_base_extract_sql(
     opt_sql = _gated_optional_columns_sql("a", base_cols, is_inferred_expr=is_inferred_expr)
     sv_target = _sv_join_target(stage_rels)
     ctid_prefix = f"{ctid_clause} AND " if ctid_clause else ""
+    raw_npis_prefix = f"{raw_npis_clause} AND " if raw_npis_clause else ""
     return (
         f"SELECT ({eff_npi})::bigint AS npi, "
         f"CASE WHEN cs.npi IS NOT NULL THEN a.premise_key::uuid END AS premise_key, "
@@ -297,7 +299,7 @@ def render_base_extract_sql(
         f"  ON vca.npi = {eff_npi} AND vca.address_key = a.address_key "
         f" AND a.premise_key IS DISTINCT FROM vca.premise_key "
         f"LEFT JOIN {sv_target} AS sv ON sv.location_key = a.location_key "
-        f"WHERE {ctid_prefix}{npi_where} AND a.address_key IS NOT NULL AND a.type IN {SERVICE_TYPES_SQL}"
+        f"WHERE {raw_npis_prefix}{ctid_prefix}{npi_where} AND a.address_key IS NOT NULL AND a.type IN {SERVICE_TYPES_SQL}"
         f"{base_origin_filter}{custom_shadow_sql} "
         f"AND (cs.npi IS NOT NULL OR vca.npi IS NOT NULL)"
     )

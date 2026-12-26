@@ -601,8 +601,9 @@ HAVING min(address_key::text COLLATE "C") <> max(address_key::text COLLATE "C")"
     await connection.execute(f"ANALYZE {raw_sites_rel}")
     await connection.execute(
         f"CREATE UNLOGGED TABLE {raw_npis_rel} WITH (autovacuum_enabled = false) AS "
-        f"SELECT DISTINCT npi FROM {raw_sites_rel}"
+        f"SELECT DISTINCT npi FROM {raw_sites_rel} ORDER BY npi"
     )
+    await connection.execute(f"ALTER TABLE {raw_npis_rel} ADD PRIMARY KEY (npi)")
     await connection.execute(f"ANALYZE {raw_npis_rel}")
     await connection.execute(
         f"""CREATE UNLOGGED TABLE {vis_aks_rel} WITH (autovacuum_enabled = false) AS

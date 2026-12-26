@@ -48,6 +48,8 @@ _STAGED_WAVE_CONFIG = CtidWaveConfig(
     min_pages=64,
     work_mem="256MB",
     extra_worker_settings=(("enable_hashjoin", "off"), ("enable_mergejoin", "off")),
+    target_blocks_per_shard=131_072,
+    commit_interval_seconds=15.0,
 )
 
 
