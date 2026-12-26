@@ -36,7 +36,6 @@ from process.network_phase_transactions import (
     optional_build_settings_scope,
     phase_address_heap,
     register_phase_rollback_cleanup,
-    with_build_settings,
 )
 from process.registry_network_import_progress import log_substep_elapsed
 
@@ -174,6 +173,45 @@ def build_geo_delta_predecessor_context(
     )
 
 
+def render_delta_geo_streams(
+    delta_inputs: DeltaGeoCtasInputs,
+    public_columns: Sequence[str],
+    enrichment: Any,
+    *,
+    default_min_score: int = 45,
+) -> tuple[Any, ...]:
+    """Return ordered COPY FREEZE stream specs: serial ctid-ordered carry first, then GeoHash-sorted delta."""
+    from process.network_geo_search_copy_freeze import GeoCopyStreamSpec
+
+    pred_cols_sql = ",\n        ".join(f"p.{compact_identifier(col)}" for col in public_columns)
+    pred_where = (
+        f"\n     WHERE NOT EXISTS ("
+        f"SELECT 1 FROM ONLY {delta_inputs.exclude_pred_table} ex WHERE ex.location_key = p.location_key)"
+        if delta_inputs.exclude_pred_table
+        else ""
+    )
+    carried_select = f"SELECT\n        {pred_cols_sql}\n      FROM ONLY {delta_inputs.pred_geo_table} AS p{pred_where}"
+    carried_spec = GeoCopyStreamSpec(
+        carried_select,
+        extra_settings=(
+            ("max_parallel_workers_per_gather", "0"),
+            ("synchronize_seqscans", "off"),
+            ("enable_mergejoin", "off"),
+            ("work_mem", "512MB"),
+        ),
+    )
+    if not delta_inputs.staged_table:
+        return (carried_spec,)
+    delta_select = _render_delta_recompute_select(
+        delta_inputs, public_columns, enrichment, default_min_score=default_min_score
+    )
+    delta_spec = GeoCopyStreamSpec(
+        delta_select,
+        extra_settings=(("work_mem", "1GB"), ("enable_nestloop", "off")),
+    )
+    return (carried_spec, delta_spec)
+
+
 def render_delta_geo_ctas_sql(
     target_table: str,
     delta_inputs: DeltaGeoCtasInputs,
@@ -183,22 +221,12 @@ def render_delta_geo_ctas_sql(
     default_min_score: int = 45,
 ) -> str:
     """Render CTAS streaming unchanged predecessor rows plus optional GeoHash-sorted recomputed delta rows."""
-    pred_cols_sql = ",\n        ".join(f"p.{compact_identifier(col)}" for col in public_columns)
-    pred_where = (
-        f"\n     WHERE NOT EXISTS ("
-        f"SELECT 1 FROM ONLY {delta_inputs.exclude_pred_table} ex WHERE ex.location_key = p.location_key)"
-        if delta_inputs.exclude_pred_table
-        else ""
-    )
-    carried_select = f"SELECT\n        {pred_cols_sql}\n      FROM ONLY {delta_inputs.pred_geo_table} AS p{pred_where}"
-    if not delta_inputs.staged_table:
-        return f"CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS\n{carried_select}"
-    delta_select = _render_delta_recompute_select(
-        delta_inputs, public_columns, enrichment, default_min_score=default_min_score
-    )
+    streams = render_delta_geo_streams(delta_inputs, public_columns, enrichment, default_min_score=default_min_score)
+    if len(streams) == 1:
+        return f"CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS\n{streams[0].select_sql}"
     return (
         f"CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS\n"
-        f"({carried_select})\nUNION ALL\n({delta_select})"
+        f"({streams[0].select_sql})\nUNION ALL\n({streams[1].select_sql})"
     )
 
 
@@ -906,19 +934,178 @@ async def _expand_dirty_npis_and_recompute_set(
     return recompute_count, excluded_existing
 
 
+_PARALLEL_DELTA_STAGE_MIN_ROWS = 4_096
+_PARALLEL_DELTA_STAGE_SHARDS = 24
+_PARALLEL_DELTA_STAGE_WORKERS = 6
+
+
+def _delta_stage_shard_sql(target_table: str, recompute_table: str, layout: CompactNetworkLayout) -> str:
+    from process.network_geo_search import (
+        _GEO,
+        _LOCATION_COLUMNS,
+        _STAGED_COLUMNS,
+        _office_page_arms,
+    )
+    from process.network_geo_search_parallel import LOO_CARRY_COLUMNS, OFFICE_STAGED_CARRY_COLUMNS
+
+    columns = ",".join(
+        "a." + compact_identifier(name)
+        for name in (*_LOCATION_COLUMNS, *LOO_CARRY_COLUMNS, *OFFICE_STAGED_CARRY_COLUMNS)
+    )
+    target_columns = ",".join(compact_identifier(name) for name in _STAGED_COLUMNS)
+    office_arms = _office_page_arms(layout)
+    return f"""WITH networks AS MATERIALIZED (
+      SELECT location_key, network_ids AS canonical_network_ids
+      FROM ONLY {recompute_table}
+      WHERE location_key COLLATE "C" >= $1::text COLLATE "C"
+        AND location_key COLLATE "C" <= $2::text COLLATE "C"
+    ), key_arr AS MATERIALIZED (
+      SELECT coalesce(array_agg(location_key ORDER BY location_key),'{{}}'::text[]) AS keys FROM networks
+    ), addr_page AS (
+      SELECT {columns} FROM key_arr ka CROSS JOIN LATERAL ({office_arms}) a
+    ), expected AS MATERIALIZED (
+      SELECT {columns},{_GEO} AS geo,networks.canonical_network_ids,
+             COALESCE(a.confidence_score,0)::smallint AS max_network_score,
+             array_fill(COALESCE(a.confidence_score,0)::smallint,ARRAY[cardinality(networks.canonical_network_ids)]) AS network_scores
+      FROM networks JOIN addr_page a ON a.location_key=networks.location_key
+    ), inserted AS (
+      INSERT INTO {target_table} ({target_columns}) SELECT {target_columns} FROM expected RETURNING 1
+    )
+    SELECT (SELECT count(*)::bigint FROM inserted) AS row_count,
+           (SELECT count(*)::bigint FROM inserted) <> (SELECT count(*)::bigint FROM expected) AS differs"""
+
+
+async def _run_delta_stage_shard(
+    pool: Any,
+    snapshot_id: str,
+    shard_sql: str,
+    lo_key: str,
+    hi_key: str,
+) -> int:
+    async with pool.acquire() as worker_conn:
+        async with worker_conn.transaction(isolation="repeatable_read"):
+            await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+            await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
+            await disable_coordinator_timeouts(worker_conn)
+            await worker_conn.execute("SET LOCAL work_mem = '256MB'")
+            await worker_conn.execute("SET LOCAL enable_nestloop = on")
+            outcome = await worker_conn.fetchrow(shard_sql, lo_key, hi_key)
+            if outcome is None or outcome["differs"] is not False:
+                raise _GeoDeltaFallback("parallel_delta_stage_shard_differs")
+            return int(outcome["row_count"])
+
+
+def _select_delta_group_error(exc_group: ExceptionGroup) -> BaseException:
+    leaves: list[BaseException] = []
+    pending_errors: list[BaseException] = list(exc_group.exceptions)
+    while pending_errors:
+        current = pending_errors.pop(0)
+        if isinstance(current, BaseExceptionGroup):
+            pending_errors[:0] = list(current.exceptions)
+        else:
+            leaves.append(current)
+    for error in leaves:
+        if isinstance(error, _GeoDeltaFallback):
+            return error
+    for error in leaves:
+        if getattr(error, "sqlstate", None) != "22023":
+            return error
+    return leaves[0]
+
+
+async def _run_delta_stage_wave(
+    pool: Any, snapshot_id: str, shard_sql: str, wave_ranges: list[tuple[str, str]]
+) -> tuple[int, BaseException | None]:
+    import asyncio
+
+    tasks: list[asyncio.Task[int]] = []
+    try:
+        async with asyncio.TaskGroup() as group:
+            for lo_key, hi_key in wave_ranges:
+                tasks.append(group.create_task(_run_delta_stage_shard(pool, snapshot_id, shard_sql, lo_key, hi_key)))
+    except ExceptionGroup as exc_group:
+        return 0, _select_delta_group_error(exc_group)
+    return sum(task.result() for task in tasks), None
+
+
+async def _pin_delta_stage_wave_snapshot(
+    connection: Any, stage_ctx: _DeltaStageContext, base_rel: CompactAddressRelation
+) -> tuple[CompactAddressRelation, str]:
+    import re
+
+    pinned_base = await phase_address_heap(connection, base_rel)
+    lock_targets = [f"ONLY {qualified_relation(pinned_base)}", f"ONLY {stage_ctx.recompute_table}"]
+    if stage_ctx.layout.custom is not None:
+        lock_targets.append(f"ONLY {qualified_relation(stage_ctx.layout.custom)}")
+    await connection.execute(f"LOCK TABLE {', '.join(lock_targets)} IN ACCESS SHARE MODE")
+    snapshot_id = str(await connection.fetchval("SELECT pg_catalog.pg_export_snapshot()") or "")
+    if not re.fullmatch(r"[0-9A-Fa-f-]+", snapshot_id):
+        raise RuntimeError(f"Invalid PostgreSQL exported snapshot identifier: {snapshot_id!r}")
+    return pinned_base, snapshot_id
+
+
+async def _try_stage_delta_rows_parallel(connection: Any, stage_ctx: _DeltaStageContext) -> int | None:
+    from process.network_ctid_waves import clamped_pool_workers, is_transaction_read_only
+    from process.network_phase_transactions import can_commit_phase, current_worker_pool_factory
+
+    pool_factory = current_worker_pool_factory()
+    if (
+        stage_ctx.recompute_count < _PARALLEL_DELTA_STAGE_MIN_ROWS
+        or pool_factory is None
+        or not can_commit_phase(connection)
+        or await is_transaction_read_only(connection)
+    ):
+        return None
+    range_rows = await connection.fetch(
+        f'SELECT min(location_key COLLATE "C")::text AS lo_key, max(location_key COLLATE "C")::text AS hi_key '
+        f'FROM (SELECT location_key, ntile($1::integer) OVER (ORDER BY location_key COLLATE "C") AS bucket '
+        f"FROM ONLY {stage_ctx.recompute_table}) b GROUP BY bucket ORDER BY bucket",
+        min(_PARALLEL_DELTA_STAGE_SHARDS, stage_ctx.recompute_count),
+    )
+    key_ranges = [(str(entry["lo_key"]), str(entry["hi_key"])) for entry in range_rows]
+    if len(key_ranges) <= 1 or not await commit_phase_delta(connection):
+        return None
+    await disable_coordinator_timeouts(connection)
+    requested_workers = min(_PARALLEL_DELTA_STAGE_WORKERS, len(key_ranges))
+    total_staged = 0
+    selected_error: BaseException | None = None
+    async with pool_factory(max_workers=requested_workers) as pool:
+        worker_count = min(clamped_pool_workers(requested_workers, pool), len(key_ranges))
+        if worker_count < 2:
+            return None
+        pinned_base, snapshot_id = await _pin_delta_stage_wave_snapshot(connection, stage_ctx, stage_ctx.layout.base)
+        for wave_start in range(0, len(key_ranges), worker_count):
+            if wave_start > 0 and await commit_phase_delta(connection, after_seconds=15.0):
+                await disable_coordinator_timeouts(connection)
+                pinned_base, snapshot_id = await _pin_delta_stage_wave_snapshot(connection, stage_ctx, pinned_base)
+            wave_layout = replace_compact_layout_base(stage_ctx.layout, pinned_base)
+            shard_sql = _delta_stage_shard_sql(stage_ctx.staged_table, stage_ctx.recompute_table, wave_layout)
+            wave_staged, selected_error = await _run_delta_stage_wave(
+                pool, snapshot_id, shard_sql, key_ranges[wave_start : wave_start + worker_count]
+            )
+            if selected_error is not None:
+                break
+            total_staged += wave_staged
+    if selected_error is not None:
+        raise selected_error
+    return total_staged
+
+
 async def _stage_and_check_delta_rows(
     connection: Any, stage_ctx: _DeltaStageContext
 ) -> tuple[CompactNetworkLayout, bool]:
     from process.network_geo_search import _has_staged_populated_scores, _page_single_artifact_relation
 
-    async with optional_build_settings_scope(connection):
-        staged_rows = await _page_single_artifact_relation(
-            connection,
-            stage_ctx.staged_table,
-            stage_ctx.recompute_table,
-            stage_ctx.layout,
-            networks_column="network_ids",
-        )
+    staged_rows = await _try_stage_delta_rows_parallel(connection, stage_ctx)
+    if staged_rows is None:
+        async with optional_build_settings_scope(connection):
+            staged_rows = await _page_single_artifact_relation(
+                connection,
+                stage_ctx.staged_table,
+                stage_ctx.recompute_table,
+                stage_ctx.layout,
+                networks_column="network_ids",
+            )
     if staged_rows != stage_ctx.recompute_count:
         raise _GeoDeltaFallback(f"staged_delta_count_mismatch:{staged_rows}!={stage_ctx.recompute_count}")
     await commit_phase(connection)
@@ -1110,6 +1297,26 @@ async def _verify_post_ctas_inputs(
     return verified_npi_input
 
 
+def _delta_ctas_lock_tables(
+    pred: _VerifiedGeoPredecessor, delta_inputs: DeltaGeoCtasInputs, plan: _DeltaPlanMetrics, ctas_enrichment: Any
+) -> list[str]:
+    has_recompute = plan.recompute_count > 0 and ctas_enrichment is not None
+    needs_raw_npi = has_recompute and not delta_inputs.npi_enrichment_table
+    lock_tables = [
+        pred.geo_table,
+        delta_inputs.exclude_pred_table,
+        delta_inputs.staged_table,
+        delta_inputs.loo_scores_table,
+        delta_inputs.office_map_table,
+        delta_inputs.npi_enrichment_table,
+        ctas_enrichment.zcta_table if has_recompute else None,
+        ctas_enrichment.npi_table if needs_raw_npi else None,
+        ctas_enrichment.npi_taxonomy_table if needs_raw_npi else None,
+        ctas_enrichment.nucc_table if needs_raw_npi else None,
+    ]
+    return [rel for rel in lock_tables if rel]
+
+
 async def _materialize_and_verify_delta_ctas(
     connection: Any,
     schema_name: str,
@@ -1119,17 +1326,16 @@ async def _materialize_and_verify_delta_ctas(
     *,
     verified: _VerifiedInputs,
 ) -> tuple[int, Any]:
-    """Run zero-sort carry-forward + delta CTAS, clean up scratch tables, and validate constraints."""
+    """Run ordered carry-forward + delta COPY FREEZE, clean up scratch tables, and verify schema."""
     from process.network_geo_search import DEFAULT_MIN_ADDRESS_SCORE, TABLE
-    from process.network_geo_search_loo import (
-        _confirm_ctas_zcta_enrichment,
-        _drop_geo_ctas_scratch_tables,
-        _validate_geo_search_constraints,
-    )
+    from process.network_geo_search_copy_freeze import populate_geo_target_copy_freeze
+    from process.network_geo_search_loo import _confirm_ctas_zcta_enrichment, _drop_geo_ctas_scratch_tables
 
     table = compact_identifier(schema_name) + "." + compact_identifier(TABLE)
     staged = compact_identifier(schema_name) + "." + compact_identifier(TABLE + "_staged")
     tables_by_name = _delta_table_names(schema_name)
+    if await commit_phase_delta(connection):
+        await disable_coordinator_timeouts(connection)
     await _lock_predecessor_relations(connection, pred, full=False)
     ctas_enrichment = await _confirm_ctas_zcta_enrichment(connection, verified.enrichment)
     if bool(ctas_enrichment.zcta_table) != bool(pred.geo_receipt_by_field.get("zip5_valid_populated", False)):
@@ -1142,16 +1348,18 @@ async def _materialize_and_verify_delta_ctas(
         office_map_table=staged_outputs.office_map_table,
         npi_enrichment_table=staged_outputs.npi_enrichment_table,
     )
-    ctas_sql = render_delta_geo_ctas_sql(
-        table, delta_inputs, plan.public_columns, ctas_enrichment, default_min_score=DEFAULT_MIN_ADDRESS_SCORE
+    streams = render_delta_geo_streams(
+        delta_inputs, plan.public_columns, ctas_enrichment, default_min_score=DEFAULT_MIN_ADDRESS_SCORE
     )
-    await connection.execute(f"DROP TABLE {table}")
-    ctas_started = time.monotonic()
-    status = await with_build_settings(
-        connection, ctas_sql, extra_settings=(("work_mem", "1GB"), ("enable_nestloop", "off"))
+    ctas_rows = await populate_geo_target_copy_freeze(
+        connection,
+        schema_name,
+        TABLE,
+        plan.public_columns,
+        streams,
+        input_lock_tables=_delta_ctas_lock_tables(pred, delta_inputs, plan, ctas_enrichment),
+        log_label="geo_delta_ctas",
     )
-    log_substep_elapsed("geo_delta_ctas", time.monotonic() - ctas_started)
-    ctas_rows = int(status.removeprefix("SELECT "))
     if ctas_rows != plan.curr_dict_count:
         raise _GeoDeltaFallback(f"delta_ctas_row_count_mismatch:{ctas_rows}!={plan.curr_dict_count}")
     await _drop_geo_ctas_scratch_tables(
@@ -1164,7 +1372,9 @@ async def _materialize_and_verify_delta_ctas(
             staged,
         ),
     )
-    await _validate_geo_search_constraints(connection, table, plan.public_columns, plan.expected_signature)
+    actual_signature = await table_column_signature(connection, table)
+    if plan.expected_signature and actual_signature != plan.expected_signature:
+        raise ValueError("Network geo search delta COPY column signature differs")
     return ctas_rows, ctas_enrichment
 
 

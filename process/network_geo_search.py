@@ -245,7 +245,13 @@ def _normalize_geo_index_definition(definition: str) -> str:
         r"\1",
         normalized,
     )
-    return re.sub(r'[()\s"]+', "", normalized.replace("public.gist__intbig_ops", "gist__intbig_ops"))
+    return re.sub(
+        r'[()\s"]+',
+        "",
+        normalized.replace("public.gist__intbig_ops", "gist__intbig_ops").replace(
+            "public.gin__int_ops", "gin__int_ops"
+        ),
+    )
 
 
 def _is_matching_index_definition(actual: str, expected: str) -> bool:
@@ -265,6 +271,9 @@ def _require_index_profile(descriptor):
             f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids "
             f"gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
             f"INCLUDE(max_network_score) WHERE {_INDEX_PREDICATE_PROFILE}",
+            f"CREATE INDEX {TABLE}_gn ON {table} USING gist(geo,canonical_network_ids "
+            f"gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
+            f"INCLUDE(max_network_score) WITH (buffering=off, fillfactor='100') WHERE {_INDEX_PREDICATE_PROFILE}",
         )
     else:
         gn_allowed = (
@@ -272,7 +281,10 @@ def _require_index_profile(descriptor):
             f"WHERE {_INDEX_PREDICATE_PROFILE}",
         )
     allowed_by_name = {
-        TABLE + "_pkey": (f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key)",),
+        TABLE + "_pkey": (
+            f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key)",
+            f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key) WITH (fillfactor='100')",
+        ),
         TABLE + "_gn": gn_allowed,
     }
     for index in descriptor["indexes"]:
@@ -280,7 +292,7 @@ def _require_index_profile(descriptor):
 
 
 def _require_built_geo_indexes(indexes, schema_name: str) -> None:
-    """Verify all six newly built geo-search indexes exist, are valid, and carry expected siglen profiles."""
+    """Verify all six newly built geo-search indexes exist, are valid, and carry expected siglen/storage profiles."""
     expected_names = {
         TABLE + "_pkey",
         TABLE + "_gn",
@@ -295,25 +307,32 @@ def _require_built_geo_indexes(indexes, schema_name: str) -> None:
         actual = by_name[name]
         _require(all(actual.get(flag) is True for flag in ("indisvalid", "indisready", "indislive")))
     table = schema_name + "." + TABLE
+    gist_opts = "WITH (buffering=off, fillfactor='100')"
     expected_gn = (
         f"CREATE INDEX {TABLE}_gn ON {table} USING gist("
         f"geo,canonical_network_ids gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
-        f"INCLUDE(max_network_score) WHERE {_INDEX_PREDICATE_PROFILE}"
+        f"INCLUDE(max_network_score) {gist_opts} WHERE {_INDEX_PREDICATE_PROFILE}"
     )
     _require(_is_matching_index_definition(by_name[TABLE + "_gn"]["definition"], expected_gn))
     expected_tax = (
         f"CREATE INDEX {_TAXONOMY_SCORE_INDEX} ON {table} USING gist("
         f"geo,canonical_network_ids gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}'),"
         f"taxonomy_array gist__intbig_ops (siglen='{GIST_TAXONOMY_SIGLEN}')) "
-        f"WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
+        f"{gist_opts} WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
     )
     _require(_is_matching_index_definition(by_name[_TAXONOMY_SCORE_INDEX]["definition"], expected_tax))
     expected_default = (
         f"CREATE INDEX {_DEFAULT_SCORE_INDEX} ON {table} USING gist("
         f"geo,canonical_network_ids gist__intbig_ops (siglen='{GIST_GN_COMPACT_SIGLEN}')) "
-        f"WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
+        f"{gist_opts} WHERE {_INDEX_PREDICATE_PROFILE} AND max_network_score>={DEFAULT_MIN_ADDRESS_SCORE}"
     )
     _require(_is_matching_index_definition(by_name[_DEFAULT_SCORE_INDEX]["definition"], expected_default))
+    expected_pkey = f"CREATE UNIQUE INDEX {TABLE}_pkey ON {table} USING btree(location_key) WITH (fillfactor='100')"
+    _require(_is_matching_index_definition(by_name[TABLE + "_pkey"]["definition"], expected_pkey))
+    expected_gin = (
+        f"CREATE INDEX {_NETWORK_INDEX} ON {table} USING gin(canonical_network_ids gin__int_ops) WITH (fastupdate=off)"
+    )
+    _require(_is_matching_index_definition(by_name[_NETWORK_INDEX]["definition"], expected_gin))
 
 
 async def _index_records(connection, relation_name):

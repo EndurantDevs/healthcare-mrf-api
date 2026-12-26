@@ -1169,30 +1169,41 @@ async def _seed_enrichment_source_tables(conn: asyncpg.Connection, base_schema: 
 
 @pytest.mark.asyncio
 async def test_phased_ctas_lock_release_and_scratch_reclaim(compact_db, monkeypatch):
-    """Phased CTAS releases NPI locks before CTAS, reclaims scratch before ALTER, and restores settings."""
+    """Phased target load releases NPI locks before load, reclaims scratch before signature check, and restores GUCs."""
+    from process import network_geo_search_copy_freeze as copy_freeze
+
     conn, probe = compact_db.connection, await asyncpg.connect(_test_dsn())
     copy_target, layout = await _target_for_compact_db(conn, compact_db), compact_db.second_layout
     base_schema, cand_schema = layout.base.schema_name, copy_target.schema_name
     enr_qualified = f'"{cand_schema}"."{geo_parallel.NPI_ENRICHMENT_TABLE}"'
     staged_qualified = f'"{cand_schema}".{search.TABLE}_staged'
     npi_qualified = f'"{base_schema}".npi'
-    target_prefix = f'CREATE TABLE "{cand_schema}"."{search.TABLE}"'
     await _seed_enrichment_source_tables(conn, base_schema)
 
     npi_lock_release_events: list[bool] = []
     reclaim_events: list[tuple[bool, bool]] = []
-    real_with_build, real_drop_scratch = loo.with_build_settings, loo._drop_geo_ctas_scratch_tables
+    real_populate, real_drop_scratch = copy_freeze.populate_geo_target_copy_freeze, loo._drop_geo_ctas_scratch_tables
 
-    async def probe_npi_lock_on_ctas(connection, statement, *, extra_settings=()):
-        if statement.lstrip().startswith(target_prefix):
-            assert geo_parallel.NPI_ENRICHMENT_TABLE in statement and npi_qualified not in statement
-            assert await connection.fetchval("SELECT to_regclass($1)", enr_qualified) is not None
-            if phases.can_commit_phase(connection):
-                assert await probe.fetchval("SELECT to_regclass($1)", enr_qualified) is not None
-                async with probe.transaction():
-                    await probe.execute(f"LOCK TABLE {npi_qualified} IN ACCESS EXCLUSIVE MODE NOWAIT")
-                npi_lock_release_events.append(True)
-        return await real_with_build(connection, statement, extra_settings=extra_settings)
+    async def probe_npi_lock_on_populate(
+        connection, target_schema, target_table, public_columns, stream_specs, *, input_lock_tables, log_label
+    ):
+        select_sql = stream_specs[0].select_sql
+        assert geo_parallel.NPI_ENRICHMENT_TABLE in select_sql and npi_qualified not in select_sql
+        assert await connection.fetchval("SELECT to_regclass($1)", enr_qualified) is not None
+        if phases.can_commit_phase(connection):
+            assert await probe.fetchval("SELECT to_regclass($1)", enr_qualified) is not None
+            async with probe.transaction():
+                await probe.execute(f"LOCK TABLE {npi_qualified} IN ACCESS EXCLUSIVE MODE NOWAIT")
+            npi_lock_release_events.append(True)
+        return await real_populate(
+            connection,
+            target_schema,
+            target_table,
+            public_columns,
+            stream_specs,
+            input_lock_tables=input_lock_tables,
+            log_label=log_label,
+        )
 
     async def probe_scratch_reclaimed(connection, scratch_tables):
         await real_drop_scratch(connection, scratch_tables)
@@ -1201,7 +1212,7 @@ async def test_phased_ctas_lock_release_and_scratch_reclaim(compact_db, monkeypa
         reclaim_events.append((is_enr_dropped, is_staged_dropped))
 
     try:
-        monkeypatch.setattr(loo, "with_build_settings", probe_npi_lock_on_ctas)
+        monkeypatch.setattr(copy_freeze, "populate_geo_target_copy_freeze", probe_npi_lock_on_populate)
         monkeypatch.setattr(loo, "_drop_geo_ctas_scratch_tables", probe_scratch_reclaimed)
         async with phases.phased_transaction(conn, isolation="repeatable_read"):
             descriptor = await search.prepare_network_geo_search(conn, copy_target, layout)
@@ -1216,7 +1227,9 @@ async def test_phased_ctas_lock_release_and_scratch_reclaim(compact_db, monkeypa
 
 @pytest.mark.asyncio
 async def test_ctas_error_cleans_committed_enrichment_and_allows_rebuild(compact_db, monkeypatch):
-    """CTAS and post-drop ALTER failures clean up committed enrichment scratch and allow clean rebuild."""
+    """Target load and post-drop verification failures clean up committed enrichment scratch and allow rebuild."""
+    from process import network_geo_search_copy_freeze as copy_freeze
+
     conn, copy_target, layout = (
         compact_db.connection,
         await _target_for_compact_db(compact_db.connection, compact_db),
@@ -1224,31 +1237,35 @@ async def test_ctas_error_cleans_committed_enrichment_and_allows_rebuild(compact
     )
     cand_schema = copy_target.schema_name
     enr_qualified = f'"{cand_schema}"."{geo_parallel.NPI_ENRICHMENT_TABLE}"'
-    target_prefix = f'CREATE TABLE "{cand_schema}"."{search.TABLE}"'
     await _seed_enrichment_source_tables(conn, layout.base.schema_name)
-    real_with_build, real_validate = loo.with_build_settings, loo._validate_geo_search_constraints
+    real_populate = copy_freeze.populate_geo_target_copy_freeze
+    real_sig = geo_parallel.table_column_signature
 
-    async def fail_on_ctas(connection, statement, *, extra_settings=()):
-        bad_sql = "SELECT 1 / 0" if statement.lstrip().startswith(target_prefix) else statement
-        return await real_with_build(connection, bad_sql, extra_settings=extra_settings)
+    async def fail_on_populate(connection, *_args, **_kwargs):
+        await connection.execute("SELECT 1 / 0")
+        return 0
 
-    monkeypatch.setattr(loo, "with_build_settings", fail_on_ctas)
+    monkeypatch.setattr(copy_freeze, "populate_geo_target_copy_freeze", fail_on_populate)
     with pytest.raises(asyncpg.DivisionByZeroError):
         async with phases.phased_transaction(conn, isolation="repeatable_read"):
             await search.prepare_network_geo_search(conn, copy_target, layout)
     assert await conn.fetchval("SELECT to_regclass($1)", enr_qualified) is None
 
-    monkeypatch.setattr(loo, "with_build_settings", real_with_build)
+    monkeypatch.setattr(copy_freeze, "populate_geo_target_copy_freeze", real_populate)
+    sig_calls = [0]
 
-    async def fail_alter(*_args, **_kwargs):
-        raise RuntimeError("synthetic_alter_boom")
+    async def fail_second_sig(connection, table_name):
+        sig_calls[0] += 1
+        if sig_calls[0] == 2:
+            raise RuntimeError("synthetic_alter_boom")
+        return await real_sig(connection, table_name)
 
-    monkeypatch.setattr(loo, "_validate_geo_search_constraints", fail_alter)
+    monkeypatch.setattr(geo_parallel, "table_column_signature", fail_second_sig)
     with pytest.raises(RuntimeError, match="synthetic_alter_boom"):
         async with phases.phased_transaction(conn, isolation="repeatable_read"):
             await search.prepare_network_geo_search(conn, copy_target, layout)
 
-    monkeypatch.setattr(loo, "_validate_geo_search_constraints", real_validate)
+    monkeypatch.setattr(geo_parallel, "table_column_signature", real_sig)
     async with phases.phased_transaction(conn, isolation="repeatable_read"):
         recovered = await search.prepare_network_geo_search(conn, copy_target, layout)
     assert recovered is not None and recovered["row_count"] == 2
@@ -1266,9 +1283,9 @@ async def test_ctas_detects_npi_aba_rollback_and_zcta_truncation(compact_db, mon
     real_materialize = loo._materialize_npi_enrichment_table
     real_confirm_zcta = loo._confirm_ctas_zcta_enrichment
 
-    async def flip_npi_aba_before_materialize(connection, schema_name, enrichment):
+    async def flip_npi_aba_before_materialize(connection, schema_name, enrichment, **kwargs):
         await probe.execute(f'UPDATE "{base_schema}".npi_result_generation SET origin_generation = 2')
-        materialized = await real_materialize(connection, schema_name, enrichment)
+        materialized = await real_materialize(connection, schema_name, enrichment, **kwargs)
         await probe.execute(f'UPDATE "{base_schema}".npi_result_generation SET origin_generation = 1')
         return materialized
 

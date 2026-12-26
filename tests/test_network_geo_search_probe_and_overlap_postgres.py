@@ -400,12 +400,12 @@ def _install_real_parallel_overlap_sync(monkeypatch, pool_events: list[str]):
         coordinator_snapshotted.set()
         await orig_post(connection, ctx, rel_by_stage)
 
-    async def _synced_worker(pool_factory, target_schema, target_enrichment):
+    async def _synced_worker(pool_factory, target_schema, target_enrichment, **kwargs):
         assert pool_events[:2] == ["pool_open:1", "pool_close:1"]
         pool_events.append("worker_entered")
         worker_started.set()
         await asyncio.wait_for(coordinator_snapshotted.wait(), timeout=5.0)
-        return await orig_worker(pool_factory, target_schema, target_enrichment)
+        return await orig_worker(pool_factory, target_schema, target_enrichment, **kwargs)
 
     monkeypatch.setattr(
         office_parallel,
@@ -453,7 +453,7 @@ async def test_overlapped_npi_enrichment_real_parallel_extract_boundary_and_snap
             "pool_open:1",
             "pool_close:1",
         ]
-        assert [tuple(entry) for entry in enrichment_rows] == [(1000000001, 1, [11], True), (1000000002, 2, None, True)]
+        assert [tuple(entry) for entry in enrichment_rows] == [(1000000001, 1, [11], True)]
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
@@ -507,8 +507,8 @@ async def test_overlapped_npi_enrichment_rollback_drops_worker_committed_table(m
         staged, layout = await _seed_real_office_overlap_tables(conn, schema)
         enr_rel = f'"{schema}"."{geo_parallel.NPI_ENRICHMENT_TABLE}"'
 
-        async def _signaling_worker(pool_factory, target_schema, target_enrichment):
-            built = await orig_worker(pool_factory, target_schema, target_enrichment)
+        async def _signaling_worker(pool_factory, target_schema, target_enrichment, **kwargs):
+            built = await orig_worker(pool_factory, target_schema, target_enrichment, **kwargs)
             worker_committed.set()
             return built
 
@@ -556,7 +556,7 @@ async def test_overlapped_npi_enrichment_cancels_inflight_worker_and_drains_pool
         enrichment = await _seed_npi_enrichment_schema(conn, schema)
         staged, layout = await _seed_real_office_overlap_tables(conn, schema)
 
-        async def _blocking_worker(pool_factory, _target_schema, _target_enrichment):
+        async def _blocking_worker(pool_factory, _target_schema, _target_enrichment, **_kwargs):
             try:
                 async with pool_factory(max_workers=1) as pool:
                     async with pool.acquire() as worker_conn:
@@ -622,12 +622,13 @@ async def test_overlapped_npi_enrichment_skips_when_extract_empty():
         await conn.close()
 
 
-def _minimal_aba_ctas_sql(target_table, staged_table, _loo, _cols, _enr, **kw) -> str:
+def _minimal_aba_select_sql(staged_table, _loo, _cols, _enr, **kw) -> str:
     enr_tbl = kw["npi_enrichment_table"]
     om_tbl = kw["office_map_table"]
     return (
-        f"CREATE TABLE {target_table} AS SELECT g.location_key, g.address_key, "
-        "ARRAY[1]::integer[] AS canonical_network_ids, COALESCE(_enr.npi_exists, false) AS npi_exists, "
+        "SELECT g.location_key, g.address_key, "
+        "ARRAY[1]::integer[] AS canonical_network_ids, _enr.entity_type_code, _enr.primary_taxonomy_array, "
+        "COALESCE(_enr.npi_exists, false) AS npi_exists, "
         "true AS zip5_valid, COALESCE(om.office_key, g.address_key) AS office_key, "
         "(om.npi IS NOT NULL) AS shares_office, om.office_location_keys::text[] AS office_location_keys "
         f"FROM {staged_table} g "
@@ -651,18 +652,19 @@ async def test_overlapped_npi_enrichment_catches_aba_generation_drift(monkeypatc
         await conn.execute(
             f"CREATE TABLE {target_table} ("
             "location_key text NOT NULL, address_key uuid, canonical_network_ids integer[] NOT NULL, "
+            "entity_type_code integer, primary_taxonomy_array integer[], "
             "npi_exists boolean NOT NULL, zip5_valid boolean NOT NULL, "
             "office_key uuid, shares_office boolean NOT NULL, office_location_keys text[])"
         )
 
-        async def _aba_worker(pool_factory, target_schema, target_enrichment):
+        async def _aba_worker(pool_factory, target_schema, target_enrichment, **kwargs):
             await side_conn.execute(f'UPDATE "{schema}".npi_result_generation SET origin_generation = 8')
-            built_enrichment = await orig_worker(pool_factory, target_schema, target_enrichment)
+            built_enrichment = await orig_worker(pool_factory, target_schema, target_enrichment, **kwargs)
             await side_conn.execute(f'UPDATE "{schema}".npi_result_generation SET origin_generation = 7')
             return built_enrichment
 
         monkeypatch.setattr(geo_parallel, "materialize_npi_enrichment_on_worker", _aba_worker)
-        monkeypatch.setattr(geo_parallel, "render_parallel_geo_ctas_sql", _minimal_aba_ctas_sql)
+        monkeypatch.setattr(geo_parallel, "render_parallel_geo_select_sql", _minimal_aba_select_sql)
         monkeypatch.setattr(
             geo_loo,
             "_resolve_staged_loo_context",

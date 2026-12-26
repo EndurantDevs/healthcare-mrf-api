@@ -153,29 +153,47 @@ def _with_rehashed_gn_definition(case, *, definition: str, contract: str | None 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("contract", "opclass", "include_clause"),
+    ("contract", "opclass", "include_clause", "storage_clause"),
     [
-        (search.CONTRACT, "gist__intbig_ops", " INCLUDE(max_network_score)"),
-        (search.CONTRACT, "public.gist__intbig_ops", " INCLUDE(max_network_score)"),
-        (search.CONTRACT, "gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)"),
-        (search.CONTRACT, "public.gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)"),
-        (search.V2_CONTRACT, "gist__intbig_ops", " INCLUDE(max_network_score)"),
-        (search.V2_CONTRACT, "public.gist__intbig_ops", " INCLUDE(max_network_score)"),
-        (search.V2_CONTRACT, "gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)"),
-        (search.V2_CONTRACT, "public.gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)"),
-        (search.LEGACY_CONTRACT, "gist__intbig_ops", ""),
-        (search.LEGACY_CONTRACT, "public.gist__intbig_ops", ""),
+        (search.CONTRACT, "gist__intbig_ops", " INCLUDE(max_network_score)", ""),
+        (search.CONTRACT, "public.gist__intbig_ops", " INCLUDE(max_network_score)", ""),
+        (search.CONTRACT, "gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)", ""),
+        (search.CONTRACT, "public.gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)", ""),
+        (
+            search.CONTRACT,
+            "gist__intbig_ops (siglen='120')",
+            " INCLUDE(max_network_score)",
+            " WITH (buffering=off, fillfactor='100')",
+        ),
+        (
+            search.CONTRACT,
+            "public.gist__intbig_ops (siglen='120')",
+            " INCLUDE(max_network_score)",
+            " WITH (buffering=off, fillfactor='100')",
+        ),
+        (search.V2_CONTRACT, "gist__intbig_ops", " INCLUDE(max_network_score)", ""),
+        (search.V2_CONTRACT, "public.gist__intbig_ops", " INCLUDE(max_network_score)", ""),
+        (search.V2_CONTRACT, "gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)", ""),
+        (search.V2_CONTRACT, "public.gist__intbig_ops (siglen='120')", " INCLUDE(max_network_score)", ""),
+        (
+            search.V2_CONTRACT,
+            "gist__intbig_ops (siglen='120')",
+            " INCLUDE(max_network_score)",
+            " WITH (buffering=off, fillfactor='100')",
+        ),
+        (search.LEGACY_CONTRACT, "gist__intbig_ops", "", ""),
+        (search.LEGACY_CONTRACT, "public.gist__intbig_ops", "", ""),
     ],
 )
 async def test_compact_catalog_accepts_legacy_and_compact_gn_siglen(
-    compact_geo_catalog, contract, opclass, include_clause
+    compact_geo_catalog, contract, opclass, include_clause, storage_clause
 ):
     case = compact_geo_catalog
     table = case.target.schema_name + ".network_geo_search"
     predicate = "type=ANY ARRAY['primary','secondary','practice','site'] AND COALESCE(address_precision,'')<>'city_zip' AND lat IS NOT NULL AND long IS NOT NULL"
     definition = (
         f"CREATE INDEX network_geo_search_gn ON {table} USING gist(geo,canonical_network_ids {opclass})"
-        f"{include_clause} WHERE {predicate}"
+        f"{include_clause}{storage_clause} WHERE {predicate}"
     )
     _with_rehashed_gn_definition(case, definition=definition, contract=contract)
     connection = SimpleNamespace(fetchval=AsyncMock(return_value=case.records))
@@ -236,21 +254,28 @@ def _built_geo_index_fixture(schema_name: str) -> list[dict]:
         "AND (lat IS NOT NULL) AND (long IS NOT NULL))"
     )
     definitions_by_name = {
+        search.TABLE + "_pkey": (
+            f"CREATE UNIQUE INDEX {search.TABLE}_pkey ON {table} USING btree (location_key) WITH (fillfactor='100')"
+        ),
         search.TABLE + "_gn": (
             f"CREATE INDEX {search.TABLE}_gn ON {table} USING gist "
             f"(geo, canonical_network_ids public.gist__intbig_ops (siglen='120')) "
-            f"INCLUDE (max_network_score) WHERE {predicate}"
+            f"INCLUDE (max_network_score) WITH (buffering=off, fillfactor='100') WHERE {predicate}"
         ),
         search._TAXONOMY_SCORE_INDEX: (
             f"CREATE INDEX {search._TAXONOMY_SCORE_INDEX} ON {table} USING gist "
             f"(geo, canonical_network_ids public.gist__intbig_ops (siglen='120'), "
             f"taxonomy_array public.gist__intbig_ops (siglen='56')) "
-            f"WHERE ({predicate} AND (max_network_score >= 45))"
+            f"WITH (buffering=off, fillfactor='100') WHERE ({predicate} AND (max_network_score >= 45))"
         ),
         search._DEFAULT_SCORE_INDEX: (
             f"CREATE INDEX {search._DEFAULT_SCORE_INDEX} ON {table} USING gist "
             f"(geo, canonical_network_ids public.gist__intbig_ops (siglen='120')) "
-            f"WHERE ({predicate} AND (max_network_score >= 45))"
+            f"WITH (buffering=off, fillfactor='100') WHERE ({predicate} AND (max_network_score >= 45))"
+        ),
+        search._NETWORK_INDEX: (
+            f"CREATE INDEX {search._NETWORK_INDEX} ON {table} USING gin "
+            "(canonical_network_ids public.gin__int_ops) WITH (fastupdate=off)"
         ),
     }
     return [

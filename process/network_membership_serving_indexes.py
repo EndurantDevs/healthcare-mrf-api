@@ -164,7 +164,23 @@ def _serving_plan(schema_name):
     return index_statements
 
 
+async def _drop_serving_indexes_on_rollback(connection, schema_name: str, index_names: tuple[str, ...]) -> None:
+    if not index_names or (callable(getattr(connection, "is_closed", None)) and connection.is_closed()):
+        return
+    quoted_schema = _identifier(schema_name)
+    async with connection.transaction():
+        await connection.execute("SET LOCAL lock_timeout = '5s'")
+        for index_name in index_names:
+            await connection.execute(f"DROP INDEX IF EXISTS {quoted_schema}.{_identifier(index_name)}")
+
+
 async def _build_serving_indexes(connection, schema_name, index_plan):
+    from process.network_geo_search_parallel import GeoIndexJob, parallel_index_job_count
+    from process.network_phase_transactions import (
+        can_commit_phase,
+        current_worker_pool_factory,
+        register_phase_rollback_cleanup,
+    )
     from process.registry_network_import_progress import network_publication_step
 
     collisions = await connection.fetch(
@@ -177,6 +193,20 @@ async def _build_serving_indexes(connection, schema_name, index_plan):
         raise NetworkServingIndexesError("Planned serving index name already exists in candidate schema")
     total = len(index_plan)
     await network_publication_step("Building serving indexes", unit="index", total=total)
+    if current_worker_pool_factory() is not None and can_commit_phase(connection) and total > 1:
+        planned_names = tuple(index_name for index_name, _ in index_plan)
+        register_phase_rollback_cleanup(
+            connection, lambda: _drop_serving_indexes_on_rollback(connection, schema_name, planned_names)
+        )
+        serving_settings = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "2"))
+        jobs = tuple(
+            GeoIndexJob(name=index_name, statement=statement, extra_settings=serving_settings)
+            for index_name, statement in index_plan
+        )
+        built = await parallel_index_job_count(connection, jobs, max_workers=6)
+        if built == total:
+            await network_publication_step("Building serving indexes", unit="index", done=total, total=total)
+            return
     for done, (_, statement) in enumerate(index_plan, 1):
         await connection.execute(statement)
         await network_publication_step("Building serving indexes", unit="index", done=done, total=total)
@@ -425,14 +455,17 @@ async def prepare_network_serving_indexes(connection, copy_target, source, *, co
         raise NetworkServingIndexesError("Serving readiness requires a caller-owned transaction")
     if source.schema_name == copy_target.schema_name:
         raise NetworkServingIndexesError("Pinned source must be outside the candidate")
+    from process.network_phase_transactions import held_phase
+
     try:
-        async with connection.transaction():
-            return await _prepare_with_search_path(
-                connection,
-                copy_target,
-                source,
-                control_schema if control_schema is not None else registry_schema(),
-            )
+        with held_phase(connection):
+            async with connection.transaction():
+                return await _prepare_with_search_path(
+                    connection,
+                    copy_target,
+                    source,
+                    control_schema if control_schema is not None else registry_schema(),
+                )
     except ValueError as error:
         if isinstance(error, NetworkServingIndexesError):
             raise

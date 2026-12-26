@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from process.network_compact_layout import CompactAddressRelation, CompactNetworkLayout, compact_identifier
-from process.network_phase_transactions import with_build_settings
+from process.network_phase_transactions import commit_phase_delta, disable_coordinator_timeouts, with_build_settings
 
 _DEFAULT_MIN_ADDRESS_SCORE = 45
 _NPI_GENERATION_KEY = (
@@ -982,56 +982,44 @@ async def _drop_geo_ctas_scratch_tables(connection, scratch_tables: Sequence[str
         await disable_coordinator_timeouts(connection)
 
 
-async def _validate_geo_search_constraints(
-    connection,
-    target_table: str,
-    public_columns: Sequence[str],
-    expected_signature: Sequence[tuple[str, str, bool]],
-) -> None:
-    """Apply NOT NULL and CHECK constraints to the CTAS table and verify exact column signature parity."""
-    from process.network_geo_search_parallel import table_column_signature
-    from process.registry_network_import_progress import log_substep_elapsed
-
-    office_constraints = (
-        "ALTER COLUMN shares_office SET NOT NULL, ADD CHECK(address_key IS NULL OR office_key IS NOT NULL), "
-        if "office_key" in public_columns
-        else ""
-    )
-    alter_started = time.monotonic()
-    await connection.execute(
-        f"ALTER TABLE {target_table} "
-        "ALTER COLUMN location_key SET NOT NULL, "
-        "ALTER COLUMN canonical_network_ids SET NOT NULL, "
-        "ALTER COLUMN npi_exists SET NOT NULL, "
-        "ALTER COLUMN zip5_valid SET NOT NULL, "
-        f"{office_constraints}"
-        "ADD CHECK(cardinality(canonical_network_ids)>0 AND array_position(canonical_network_ids,NULL) IS NULL)"
-    )
-    log_substep_elapsed("geo_validate_constraints", time.monotonic() - alter_started)
-    actual_signature = await table_column_signature(connection, target_table)
-    if expected_signature and actual_signature != expected_signature:
-        raise ValueError("Network geo search parallel CTAS column signature differs")
+def _geo_ctas_lock_tables(spec: _GeoTargetCopySpec, ctas_enrichment, npi_enrichment_table: str | None) -> list[str]:
+    lock_tables = [
+        spec.staged_table,
+        spec.loo_scores_table,
+        spec.office_map_table,
+        npi_enrichment_table,
+        ctas_enrichment.zcta_table if ctas_enrichment else None,
+        ctas_enrichment.npi_table if (ctas_enrichment and not npi_enrichment_table) else None,
+        ctas_enrichment.npi_taxonomy_table if (ctas_enrichment and not npi_enrichment_table) else None,
+        ctas_enrichment.nucc_table if (ctas_enrichment and not npi_enrichment_table) else None,
+    ]
+    return [table for table in lock_tables if table]
 
 
 async def _execute_parallel_geo_ctas(connection, spec: _GeoTargetCopySpec) -> str:
-    """Create the sorted final geo-search table via parallel Gather-Merge CTAS with exact schema verification."""
-    from process.network_geo_search_parallel import render_parallel_geo_ctas_sql, table_column_signature
-    from process.registry_network_import_progress import log_substep_elapsed
+    """Populate pre-constrained network_geo_search via dual-worker COPY FREEZE or ordered INSERT fallback."""
+    from process.network_geo_search_copy_freeze import (
+        GeoCopyStreamSpec,
+        populate_geo_target_copy_freeze,
+        resolve_qualified_target_name,
+    )
+    from process.network_geo_search_parallel import render_parallel_geo_select_sql, table_column_signature
 
     expected_signature = await table_column_signature(connection, spec.target_table)
     if spec.prebuilt_npi_enrichment is not None:
         npi_enrichment_table, npi_input_during = spec.prebuilt_npi_enrichment
     else:
         npi_enrichment_table, npi_input_during = await _materialize_npi_enrichment_table(
-            connection, spec.layout.ref_map.schema_name, spec.enrichment
+            connection, spec.layout.ref_map.schema_name, spec.enrichment, npi_filter_table=spec.staged_table
         )
+    if await commit_phase_delta(connection):
+        await disable_coordinator_timeouts(connection)
     ctas_enrichment = await _confirm_ctas_zcta_enrichment(connection, spec.enrichment)
     if spec.enrichment_receipt is not None:
         spec.enrichment_receipt["has_materialized_npi"] = npi_enrichment_table is not None
         spec.enrichment_receipt["npi_input_during"] = npi_input_during
         spec.enrichment_receipt["zip5_valid_populated"] = bool(ctas_enrichment.zcta_table)
-    ctas_sql = render_parallel_geo_ctas_sql(
-        spec.target_table,
+    select_sql = render_parallel_geo_select_sql(
         spec.staged_table,
         spec.loo_scores_table,
         spec.public_columns,
@@ -1040,13 +1028,16 @@ async def _execute_parallel_geo_ctas(connection, spec: _GeoTargetCopySpec) -> st
         office_map_table=spec.office_map_table,
         npi_enrichment_table=npi_enrichment_table,
     )
-    await connection.execute(f"DROP TABLE {spec.target_table}")
-    ctas_started = time.monotonic()
-    status = await with_build_settings(
-        connection, ctas_sql, extra_settings=(("work_mem", "1GB"), ("enable_nestloop", "off"))
+    target_schema, target_table_name = await resolve_qualified_target_name(connection, spec.target_table)
+    row_count = await populate_geo_target_copy_freeze(
+        connection,
+        target_schema,
+        target_table_name,
+        spec.public_columns,
+        (GeoCopyStreamSpec(select_sql, extra_settings=(("work_mem", "1GB"), ("enable_nestloop", "off"))),),
+        input_lock_tables=_geo_ctas_lock_tables(spec, ctas_enrichment, npi_enrichment_table),
+        log_label="geo_ctas",
     )
-    log_substep_elapsed("geo_ctas", time.monotonic() - ctas_started)
-    row_count = int(status.removeprefix("SELECT "))
     if spec.expected_staged_rows is not None and row_count != spec.expected_staged_rows:
         raise ValueError("Network geo search parallel CTAS row count differs")
     await _drop_geo_ctas_scratch_tables(
@@ -1058,7 +1049,9 @@ async def _execute_parallel_geo_ctas(connection, spec: _GeoTargetCopySpec) -> st
             spec.staged_table if spec.drop_staged_after_copy else None,
         ),
     )
-    await _validate_geo_search_constraints(connection, spec.target_table, spec.public_columns, expected_signature)
+    actual_signature = await table_column_signature(connection, spec.target_table)
+    if expected_signature and actual_signature != expected_signature:
+        raise ValueError("Network geo search parallel CTAS column signature differs")
     return f"INSERT 0 {row_count}"
 
 

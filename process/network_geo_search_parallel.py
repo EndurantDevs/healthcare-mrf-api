@@ -84,7 +84,7 @@ class GeoIndexJob:
 
     name: str
     statement: str
-    extra_settings: tuple[tuple[str, str], ...]
+    extra_settings: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -992,7 +992,7 @@ def render_npi_enrichment_table_sql(enrichment_table: str, enrichment, *, npi_fi
 
 
 async def materialize_npi_enrichment_on_worker(
-    pool_factory, schema_name: str, enrichment
+    pool_factory, schema_name: str, enrichment, *, npi_filter_table: str | None = None
 ) -> tuple[str, dict[str, object] | None]:
     """Materialize NPI and primary-taxonomy facts on one pooled worker in a locked REPEATABLE READ snapshot."""
     from process.network_geo_search_loo import _read_npi_generation_key
@@ -1001,7 +1001,9 @@ async def materialize_npi_enrichment_on_worker(
     lock_tables = [enrichment.npi_table, enrichment.npi_taxonomy_table, enrichment.nucc_table]
     if enrichment.npi_generation_table:
         lock_tables.append(enrichment.npi_generation_table)
-    locked_sql = ", ".join(table for table in lock_tables if table)
+    if npi_filter_table:
+        lock_tables.append(npi_filter_table)
+    locked_sql = ", ".join(dict.fromkeys(table for table in lock_tables if table))
     started = time.monotonic()
     async with pool_factory(max_workers=1) as pool:
         async with pool.acquire() as worker_conn:
@@ -1012,10 +1014,16 @@ async def materialize_npi_enrichment_on_worker(
                 async with build_settings_scope(
                     worker_conn, extra_settings=(("work_mem", "1GB"), ("hash_mem_multiplier", "4.0"))
                 ):
-                    await worker_conn.execute(render_npi_enrichment_table_sql(enrichment_table, enrichment))
+                    await worker_conn.execute(
+                        render_npi_enrichment_table_sql(enrichment_table, enrichment, npi_filter_table=npi_filter_table)
+                    )
                     await worker_conn.execute(f"ANALYZE {enrichment_table}")
                 npi_input_during = await _read_npi_generation_key(worker_conn, enrichment.npi_generation_table)
-    log_substep_elapsed("geo_npi_enrichment", time.monotonic() - started, metrics={"overlapped": 1})
+    log_substep_elapsed(
+        "geo_npi_enrichment",
+        time.monotonic() - started,
+        metrics={"overlapped": 1, "scoped": int(bool(npi_filter_table))},
+    )
     return enrichment_table, npi_input_during
 
 
@@ -1090,8 +1098,7 @@ def _parallel_ctas_column_expr(
     return f"g.{compact_identifier(col)}"
 
 
-def render_parallel_geo_ctas_sql(
-    target_table: str,
+def render_parallel_geo_select_sql(
     staged_table: str,
     loo_scores_table: str | None,
     public_columns: Sequence[str],
@@ -1101,7 +1108,7 @@ def render_parallel_geo_ctas_sql(
     office_map_table: str | None = None,
     npi_enrichment_table: str | None = None,
 ) -> str:
-    """Render a parallel-safe Gather-Merge CTAS joining staged, precomputed LOO scores, office map, and enrichment."""
+    """Render the sorted parallel-safe SELECT joining staged, LOO scores, office map, and enrichment."""
     from process.network_geo_search_office import office_map_select_expressions
 
     enrichment_joins, expr_by_col = _parallel_enrichment_joins_and_exprs(
@@ -1128,13 +1135,36 @@ def render_parallel_geo_ctas_sql(
         f"CASE WHEN {order_score} IS NULL THEN '0' WHEN {order_score} >= {int(default_min_score)} THEN '1' ELSE '2' END"
     )
     return f"""
-    CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS
     SELECT
         {",\n        ".join(select_exprs)}
       FROM {staged_table} AS g{loo_join}{office_join}{join_suffix}
      ORDER BY ({order_band} || COALESCE(public.ST_GeoHash(g.geo::public.geometry), '~')) COLLATE "C",
               g.location_key COLLATE "C"
     """
+
+
+def render_parallel_geo_ctas_sql(
+    target_table: str,
+    staged_table: str,
+    loo_scores_table: str | None,
+    public_columns: Sequence[str],
+    enrichment,
+    *,
+    default_min_score: int = 45,
+    office_map_table: str | None = None,
+    npi_enrichment_table: str | None = None,
+) -> str:
+    """Render a parallel-safe Gather-Merge CTAS joining staged, precomputed LOO scores, office map, and enrichment."""
+    select_sql = render_parallel_geo_select_sql(
+        staged_table,
+        loo_scores_table,
+        public_columns,
+        enrichment,
+        default_min_score=default_min_score,
+        office_map_table=office_map_table,
+        npi_enrichment_table=npi_enrichment_table,
+    )
+    return f"CREATE TABLE {target_table} WITH (autovacuum_enabled = false) AS\n{select_sql}"
 
 
 async def table_column_signature(connection, qualified_table: str) -> list[tuple[str, str, bool]]:
@@ -1166,35 +1196,36 @@ def lpt_geo_index_jobs(
 ) -> tuple[GeoIndexJob, ...]:
     """Return the six geo-search indexes ordered largest-processing-time first with per-index memory budgets."""
     gist_base = f"USING gist (geo,canonical_network_ids public.gist__intbig_ops(siglen={GIST_GN_COMPACT_SIGLEN})"
+    gist_opts = "WITH (buffering = off, fillfactor = 100)"
     gist_settings = (("maintenance_work_mem", "2GB"), ("effective_cache_size", "64GB"))
-    btree_settings = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
+    btree_settings = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "2"))
     specs = (
         (
             f"{table_name}_gn",
-            f"{gist_base}) INCLUDE (max_network_score) WHERE {predicate}",
+            f"{gist_base}) INCLUDE (max_network_score) {gist_opts} WHERE {predicate}",
             gist_settings,
         ),
         (
             taxonomy_score_index,
             f"{gist_base},taxonomy_array public.gist__intbig_ops(siglen={GIST_TAXONOMY_SIGLEN})) "
-            f"WHERE {predicate} AND max_network_score >= {default_min_score}",
+            f"{gist_opts} WHERE {predicate} AND max_network_score >= {default_min_score}",
             gist_settings,
         ),
         (
             network_index,
-            "USING gin (canonical_network_ids public.gin__int_ops)",
-            (("maintenance_work_mem", "4GB"), ("max_parallel_maintenance_workers", "3")),
+            "USING gin (canonical_network_ids public.gin__int_ops) WITH (fastupdate = off)",
+            (("maintenance_work_mem", "4GB"), ("max_parallel_maintenance_workers", "2")),
         ),
         (
             default_score_index,
-            f"{gist_base}) WHERE {predicate} AND max_network_score >= {default_min_score}",
+            f"{gist_base}) {gist_opts} WHERE {predicate} AND max_network_score >= {default_min_score}",
             gist_settings,
         ),
-        (f"{table_name}_pkey", "(location_key)", btree_settings),
+        (f"{table_name}_pkey", "(location_key) WITH (fillfactor = 100)", btree_settings),
         (
             city_index,
             "(state_name,city_name,(coalesce(npi,inferred_npi))) INCLUDE (max_network_score) "
-            "WHERE type IN ('primary','secondary','practice','site')",
+            "WITH (fillfactor = 100) WHERE type IN ('primary','secondary','practice','site')",
             btree_settings,
         ),
     )

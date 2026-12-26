@@ -430,40 +430,47 @@ async def _persist_capture(connection, receipt):
     return receipt
 
 
+async def _prepare_bootstrap_in_savepoint(connection, specification, schema_name, owner_role, runtime_roles):
+    stored = await connection.fetchval(
+        "SELECT obj_description(oid,'pg_namespace') FROM pg_namespace WHERE nspname=$1", schema_name
+    )
+    if stored is not None:
+        receipt = _decode(stored)
+        if receipt.specification != specification:
+            raise NetworkBootstrapSourceError("Retained bootstrap recipe differs")
+        return await verify_network_bootstrap_sources(connection, receipt)
+    parents = (
+        await _parent(connection, specification.address_schema, "entity_address_unified"),
+        await _parent(connection, specification.npi_schema, "npi"),
+    )
+    captured_at = await connection.fetchval("SELECT transaction_timestamp()::text")
+    await connection.execute(f"CREATE SCHEMA {_identifier(schema_name)}")
+    await _copy_parent_heaps(connection, schema_name, parents)
+    receipt = await _persist_capture(connection, NetworkBootstrapSourceReceipt(specification, parents, captured_at, ""))
+    await _verify_capture(connection, receipt, verify_content=False)
+    await freeze_fhir_source_snapshot(
+        connection,
+        schema_name,
+        namespace_owner=owner_role,
+        # The owner later administers reader grants by qualified name, so it keeps read access only.
+        reader_roles=(owner_role, *runtime_roles),
+        application_roles=runtime_roles,
+    )
+    return receipt
+
+
 async def prepare_network_bootstrap_sources(connection, specification, *, owner_role, runtime_roles):
     """Copy once, freeze with native DCL, or replay the existing named edition."""
+    from process.network_phase_transactions import held_phase
+
     schema_name = _schema_name(specification)
     _roles(owner_role, runtime_roles)
     await _transaction(connection)
     try:
-        async with connection.transaction():
-            stored = await connection.fetchval(
-                "SELECT obj_description(oid,'pg_namespace') FROM pg_namespace WHERE nspname=$1", schema_name
-            )
-            if stored is not None:
-                receipt = _decode(stored)
-                if receipt.specification != specification:
-                    raise NetworkBootstrapSourceError("Retained bootstrap recipe differs")
-                return await verify_network_bootstrap_sources(connection, receipt)
-            parents = (
-                await _parent(connection, specification.address_schema, "entity_address_unified"),
-                await _parent(connection, specification.npi_schema, "npi"),
-            )
-            captured_at = await connection.fetchval("SELECT transaction_timestamp()::text")
-            await connection.execute(f"CREATE SCHEMA {_identifier(schema_name)}")
-            await _copy_parent_heaps(connection, schema_name, parents)
-            receipt = await _persist_capture(
-                connection, NetworkBootstrapSourceReceipt(specification, parents, captured_at, "")
-            )
-            await _verify_capture(connection, receipt, verify_content=False)
-            await freeze_fhir_source_snapshot(
-                connection,
-                schema_name,
-                namespace_owner=owner_role,
-                # The owner later administers reader grants by qualified name, so it keeps read access only.
-                reader_roles=(owner_role, *runtime_roles),
-                application_roles=runtime_roles,
-            )
-            return receipt
+        with held_phase(connection):
+            async with connection.transaction():
+                return await _prepare_bootstrap_in_savepoint(
+                    connection, specification, schema_name, owner_role, runtime_roles
+                )
     except asyncpg.PostgresError, OSError:
         raise NetworkBootstrapSourceError("Native bootstrap preparation failed") from None
