@@ -407,11 +407,14 @@ async def native_network_import_runtime(worker_config, cleanup):
     catalog = parse_fhir_catalog_sync_config(os.environ.get(CATALOG_CONFIG_ENV), source_export=factory)
     if catalog.source_endpoint_ids is not None or catalog.consumer.control_schema != settings.control_schema:
         raise ValueError("registry_imported_catalog_configuration_invalid")
+    from process.registry_source_recipe_composition import IMPORTED_FHIR_CAPTURE_WORKERS
+
     runtime = ImportedSourceInventoryRuntime(
         settings.inventory_sources,
-        _worker_sessions(worker_config, cleanup, settings.source_reader_url),
+        _worker_sessions(worker_config, cleanup, settings.source_reader_url, pool_size=IMPORTED_FHIR_CAPTURE_WORKERS),
         factory,
         control_schema=settings.control_schema,
+        reader_concurrency=IMPORTED_FHIR_CAPTURE_WORKERS,
     )
     with imported_source_inventory_runtime(runtime):
         yield catalog, NativeNetworkImportRuntime(runtime, capabilities["freeze_preparation"])

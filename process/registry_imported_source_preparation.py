@@ -281,15 +281,54 @@ async def _prepare_aca_groups(
     return singleton_descriptors
 
 
+_MAX_SERIAL_NATIVE_WORKERS = 4
+
+
+async def _prepare_standalone_native_descriptors(
+    capture_transaction, runtime, pending_descriptors, max_writers: int, prepared_by_index: dict
+) -> None:
+    """Prepare non-batched native descriptors concurrently when multiple writer slots are available."""
+    from process.registry_native_provider_source import prepare_native_provider_recipe
+
+    worker_count = min(max_writers, _MAX_SERIAL_NATIVE_WORKERS, len(pending_descriptors))
+    if worker_count <= 1:
+        for index, descriptor in pending_descriptors:
+            async with capture_transaction() as connection:
+                prepared_by_index[index] = await prepare_native_provider_recipe(
+                    connection,
+                    descriptor,
+                    owner_role=runtime.capture_owner_role,
+                    runtime_roles=runtime.runtime_roles,
+                )
+        return
+    pending_queue = deque(pending_descriptors)
+
+    async def _native_worker() -> None:
+        while pending_queue:
+            index, descriptor = pending_queue.popleft()
+            async with capture_transaction() as connection:
+                prepared_by_index[index] = await prepare_native_provider_recipe(
+                    connection,
+                    descriptor,
+                    owner_role=runtime.capture_owner_role,
+                    runtime_roles=runtime.runtime_roles,
+                )
+
+    workers = [asyncio.create_task(_native_worker()) for _ in range(worker_count)]
+    try:
+        await asyncio.gather(*(asyncio.shield(worker) for worker in workers))
+    except BaseException:
+        pending_queue.clear()
+        await drain_operation(_cancel_capture_workers(workers), preserve_cancellation=True)
+        raise
+
+
 async def _prepare_native_recipes(capture_transaction, runtime, generation, previous, *, memory_budget=None):
     """Reuse unchanged native captures and checkpoint changed ACA/PTG provider-fact editions."""
     from process.network_fhir_source_witness_contract import digest
     from process.registry_imported_source_inventory import current_imported_source_inventory
     from process.registry_native_network_catalog import native_catalog_descriptor
-    from process.registry_native_provider_source import (
-        PinnedNativeProviderMembershipSource,
-        prepare_native_provider_recipe,
-    )
+    from process.registry_native_provider_source import PinnedNativeProviderMembershipSource
 
     if runtime.catalog_bindings.prepared_inventory_token is None:
         return ()
@@ -324,14 +363,9 @@ async def _prepare_native_recipes(capture_transaction, runtime, generation, prev
             capture_transaction, aca_groups_by_edition, runtime, max_writers, budget, prepared_by_index
         )
     )
-    for index, descriptor in serial_descriptors:
-        async with capture_transaction() as connection:
-            prepared_by_index[index] = await prepare_native_provider_recipe(
-                connection,
-                descriptor,
-                owner_role=runtime.capture_owner_role,
-                runtime_roles=runtime.runtime_roles,
-            )
+    await _prepare_standalone_native_descriptors(
+        capture_transaction, runtime, serial_descriptors, max_writers, prepared_by_index
+    )
     return tuple(prepared_by_index[index] for index in range(len(inventory.native_sources)))
 
 

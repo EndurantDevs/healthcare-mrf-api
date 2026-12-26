@@ -88,7 +88,7 @@ def configured_source_runtime(monkeypatch):
         source_reader_url=object(),
     )
     monkeypatch.setattr(runtime, "_settings", lambda configured: settings)
-    monkeypatch.setattr(worker, "_worker_sessions", lambda *args: lambda: None)
+    monkeypatch.setattr(worker, "_worker_sessions", lambda *args, **_kwargs: lambda: None)
     catalog = SimpleNamespace(source_endpoint_ids=None, consumer=SimpleNamespace(control_schema="registry"))
     monkeypatch.setattr(catalog_worker, "parse_fhir_catalog_sync_config", lambda *args, **kwargs: catalog)
     return SimpleNamespace(events=events, capability_by_name=capability_by_name, settings=settings, catalog=catalog)

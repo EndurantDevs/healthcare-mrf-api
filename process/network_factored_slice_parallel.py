@@ -29,8 +29,8 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _LOGGER = logging.getLogger(__name__)
 _V2_BUCKET_COUNT = 64
-_V2_COPY_WORKERS = 6
-_V2_COMPILE_CONCURRENCY = 3
+_V2_COPY_WORKERS = 2
+_V2_COMPILE_CONCURRENCY = 4
 _MIN_PARALLEL_BUCKETS = 2
 _V2_COPY_CHUNK_BYTES = 16 * 1024 * 1024
 _DOMAIN = b"network-office-slice-v1\0"
@@ -583,13 +583,15 @@ async def _await_pipeline_tasks(tasks: Sequence[asyncio.Task[None]]) -> None:
 async def _run_split_persistent_workers(
     pool, state: _ParallelV2WorkerState, *, worker_count: int, compile_slots: int
 ) -> tuple[int, int]:
-    """Run decoupled bucket compilers feeding split persistent dict and ref COPY workers."""
-    dict_workers = max(1, worker_count // 2)
-    ref_workers = max(1, worker_count - dict_workers)
-    dict_queue: asyncio.Queue[Sequence[bytes] | None] = asyncio.Queue(maxsize=max(2, dict_workers))
-    ref_queue: asyncio.Queue[Sequence[bytes] | None] = asyncio.Queue(maxsize=max(2, ref_workers))
-    dict_counts = [0] * dict_workers
-    ref_counts = [0] * ref_workers
+    """Run decoupled bucket compilers feeding sole-writer COPY FREEZE dict and ref workers."""
+    del worker_count
+    dict_workers = 1
+    ref_workers = 1
+    queue_depth = max(2, compile_slots)
+    dict_queue: asyncio.Queue[Sequence[bytes] | None] = asyncio.Queue(maxsize=queue_depth)
+    ref_queue: asyncio.Queue[Sequence[bytes] | None] = asyncio.Queue(maxsize=queue_depth)
+    dict_counts = [0]
+    ref_counts = [0]
     all_tasks = [
         asyncio.create_task(
             _produce_compiled_buckets(
@@ -601,43 +603,37 @@ async def _run_split_persistent_workers(
                 ref_workers=ref_workers,
             )
         ),
-        *(
-            asyncio.create_task(
-                _run_persistent_table_worker(
-                    pool,
-                    state,
-                    _PersistentTableWorkerSpec(
-                        "network_office_dict",
-                        _DICT_COLUMNS,
-                        dict_queue,
-                        dict_counts,
-                        idx,
-                        is_sole_writer=(dict_workers == 1),
-                    ),
-                )
+        asyncio.create_task(
+            _run_persistent_table_worker(
+                pool,
+                state,
+                _PersistentTableWorkerSpec(
+                    "network_office_dict",
+                    _DICT_COLUMNS,
+                    dict_queue,
+                    dict_counts,
+                    0,
+                    is_sole_writer=True,
+                ),
             )
-            for idx in range(dict_workers)
         ),
-        *(
-            asyncio.create_task(
-                _run_persistent_table_worker(
-                    pool,
-                    state,
-                    _PersistentTableWorkerSpec(
-                        "network_slice_ref",
-                        _REF_COLUMNS,
-                        ref_queue,
-                        ref_counts,
-                        idx,
-                        is_sole_writer=(ref_workers == 1),
-                    ),
-                )
+        asyncio.create_task(
+            _run_persistent_table_worker(
+                pool,
+                state,
+                _PersistentTableWorkerSpec(
+                    "network_slice_ref",
+                    _REF_COLUMNS,
+                    ref_queue,
+                    ref_counts,
+                    0,
+                    is_sole_writer=True,
+                ),
             )
-            for idx in range(ref_workers)
         ),
     ]
     await _await_pipeline_tasks(all_tasks)
-    return sum(dict_counts), sum(ref_counts)
+    return dict_counts[0], ref_counts[0]
 
 
 async def _run_parallel_v2_worker_pool(
@@ -741,7 +737,7 @@ async def prepare_v2_slices_factored_parallel(
         await disable_coordinator_timeouts(connection)
         async with pool_factory(max_workers=requested_workers) as pool:
             worker_count = min(_clamped_pool_workers(requested_workers, pool), nonempty_buckets)
-            compile_slots = max(1, min(_V2_COMPILE_CONCURRENCY, worker_count))
+            compile_slots = max(1, min(_V2_COMPILE_CONCURRENCY, nonempty_buckets)) if worker_count >= 2 else 1
             totals = await _run_parallel_v2_worker_pool(
                 pool, copy_target, hasher, ordered_buckets, worker_count=worker_count, compile_slots=compile_slots
             )

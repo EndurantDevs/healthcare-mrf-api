@@ -346,7 +346,9 @@ async def _populate_typed_capture_stage(
 
     async with optional_build_settings_scope(writer):
         if streamed is not None:
-            return await materialize_streaming_typed_source_graph(writer, stage, streamed[0], streamed[1])
+            return await materialize_streaming_typed_source_graph(
+                writer, stage, streamed[0], streamed[1], should_freeze=True
+            )
         return await produce_typed_source_graph(
             source_export,
             writer,

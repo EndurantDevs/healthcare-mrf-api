@@ -1382,15 +1382,15 @@ async def _require_automatic_binding_limits(connection, schema_name, *, survivin
 
 
 async def _update_binding_statuses(loader, copy_target, current_by_generation):
-    status = (
-        "to_jsonb(CASE WHEN NOT(document_json->'source_scope' ? 'insurance_plan_id') "
+    status_text = (
+        "(CASE WHEN NOT(document_json->'source_scope' ? 'insurance_plan_id') "
         "AND split_part(document_json->>'evidence_id',':',1)=ANY($1::text[]) "
         "THEN 'current'::text ELSE 'last_good'::text END)"
     )
     return await loader.execute(
         f"UPDATE {storage_identifier(copy_target.schema_name)}.registry_fhir_catalog_binding "
-        f"SET document_json=jsonb_set(document_json,'{{status}}',{status}) "
-        f"WHERE document_json->'status' IS DISTINCT FROM {status}",
+        f"SET document_json=jsonb_set(document_json,'{{status}}',to_jsonb({status_text})) "
+        f"WHERE (document_json->>'status') IS DISTINCT FROM {status_text}",
         [
             key
             for key, disposition in current_by_generation.items()
