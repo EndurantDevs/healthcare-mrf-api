@@ -117,3 +117,55 @@ async def test_private_scoped_capture_export(tmp_path):
     metrics_by_name = await _capture(capture, check, fetch_page=unexpected_egress)
     assert metrics_by_name["card_observations"] == 2
     assert metrics_by_name["office_observations"] == 1
+
+
+@pytest.mark.asyncio
+async def test_delta_observed_authorizes_compact_v2_and_shared_body_storage(tmp_path):
+    from datetime import date
+    from types import SimpleNamespace
+
+    from process import delta_dental_directory_producer as producer
+    from process import provider_directory_generic_source_policy as source_policy
+    from process.provider_directory_source_storage_binding import (
+        CompactV2FHIRSourceStorage,
+        NamedFHIRSourceStorage,
+        SharedBodyFHIRSourceStorage,
+    )
+
+    db_path = tmp_path / "capture.sqlite3"
+    db_path.touch()
+    expected_scope = producer.DeltaObservedSourceScope(
+        database=db_path,
+        edition="a" * 64,
+        lineages=("pilot",),
+        reviewed_products=frozenset({"Delta Dental PPO"}),
+        endpoint_id=producer.DELTA_OBSERVED_ENDPOINT_ID,
+        semantic_projection_as_of=date(2026, 1, 1),
+    )
+
+    class _CustomNamedStorage(NamedFHIRSourceStorage):
+        pass
+
+    async def authorize(_context, _task):
+        return expected_scope
+
+    for binding_cls in (NamedFHIRSourceStorage, SharedBodyFHIRSourceStorage, CompactV2FHIRSourceStorage):
+        factory = SimpleNamespace(
+            transaction=lambda *args, **kwargs: None,
+            storage_binding=binding_cls("mrf", "fhir_delta_test"),
+            authorize_delta_observed_source=authorize,
+            require_source_selection=lambda rows: None,
+        )
+        async with source_policy.bind_generic_source_transaction_factory(factory):
+            scope = await producer._authorized_scope({}, {})
+            assert scope == expected_scope
+
+    rejected_factory = SimpleNamespace(
+        transaction=lambda *args, **kwargs: None,
+        storage_binding=_CustomNamedStorage("mrf", "fhir_delta_test"),
+        authorize_delta_observed_source=authorize,
+        require_source_selection=lambda rows: None,
+    )
+    async with source_policy.bind_generic_source_transaction_factory(rejected_factory):
+        with pytest.raises(ValueError, match="delta_observed_named_source_authorization_required"):
+            await producer._authorized_scope({}, {})
