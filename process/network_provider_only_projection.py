@@ -213,7 +213,8 @@ async def _add_provider_only_primary_key(connection, relation, *, metrics=None):
 
     pk_started = time.monotonic()
     await connection.execute(
-        f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
+        f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id) "
+        "WITH (fillfactor = 100)"
     )
     log_substep_elapsed("provider_only_pk", time.monotonic() - pk_started, metrics=metrics)
 
@@ -260,7 +261,8 @@ async def _try_direct_provider_only_union_all(
             pk_started = time.monotonic()
             try:
                 await connection.execute(
-                    f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id)"
+                    f"ALTER TABLE {relation} ADD PRIMARY KEY(network_id,provider_system,provider_id,evidence_id) "
+                    "WITH (fillfactor = 100)"
                 )
             except Exception as error:
                 if _is_candidate_pk_duplicate(error, target_schema):
@@ -378,11 +380,9 @@ async def _copy_spool_batches_to_table(connection, spool, target_schema: str, *,
     if await asyncio.to_thread(spool.is_empty):
         return 0
     await drain_operation(asyncio.to_thread(spool.begin_drain), preserve_cancellation=True)
-    copy_kwargs = (
-        {"freeze": True}
-        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
-        else {}
-    )
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction
+
+    copy_kwargs = {"freeze": True} if should_freeze and is_live_asyncpg_in_transaction(connection) else {}
 
     async def _await_batch(task):
         return await task
@@ -606,11 +606,9 @@ async def _stream_clean_predecessor_copy(
     packet_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4)
     stop_event = asyncio.Event()
     producer_errors: list[BaseException] = []
-    copy_kwargs = (
-        {"freeze": True}
-        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
-        else {}
-    )
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction
+
+    copy_kwargs = {"freeze": True} if should_freeze and is_live_asyncpg_in_transaction(connection) else {}
 
     async def _iter_packets():
         while (packet := await packet_queue.get()) is not None:

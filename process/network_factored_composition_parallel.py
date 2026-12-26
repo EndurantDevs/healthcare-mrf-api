@@ -132,13 +132,15 @@ class _PoolDuplicateDetected(Exception):
 
 
 def _is_idle_asyncpg(connection) -> bool:
-    return (
-        isinstance(connection, asyncpg.Connection) and not connection.is_closed() and not connection.is_in_transaction()
-    )
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction, is_open_live_asyncpg_connection
+
+    return is_open_live_asyncpg_connection(connection) and not is_live_asyncpg_in_transaction(connection)
 
 
 async def _reset_aborted_transaction(connection) -> None:
-    if isinstance(connection, asyncpg.Connection) and not connection.is_closed() and connection.is_in_transaction():
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction
+
+    if is_live_asyncpg_in_transaction(connection):
         with contextlib.suppress(Exception):
             await connection.execute("ROLLBACK")
 
@@ -273,7 +275,9 @@ async def sweep_orphaned_factored_build_schemas(
 
 
 async def _unlock_advisory_key(connection, lock_key: str) -> None:
-    if not isinstance(connection, asyncpg.Connection) or connection.is_closed():
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
+
+    if not is_open_live_asyncpg_connection(connection):
         return
     await _reset_aborted_transaction(connection)
     try:
@@ -352,7 +356,9 @@ async def cleanup_factored_build_scratch(
     """Drop only known attempt scratch tables and schema, then release both session advisory locks."""
 
     async def _drop_and_unlock() -> None:
-        if not isinstance(connection, asyncpg.Connection) or connection.is_closed():
+        from process.network_phase_transactions import is_open_live_asyncpg_connection
+
+        if not is_open_live_asyncpg_connection(connection):
             return
         await _reset_aborted_transaction(connection)
         try:
@@ -391,7 +397,10 @@ def _set_dict_index_jobs(target_sets: str, *, has_int_gin: bool) -> tuple[_Index
         _IndexBuildJob(
             name="factored_sets_pk",
             index_name=f"{FACTORED_SET_DICT_TABLE}_pkey",
-            statement=f"CREATE UNIQUE INDEX {FACTORED_SET_DICT_TABLE}_pkey ON {target_sets} (network_set_id)",
+            statement=(
+                f"CREATE UNIQUE INDEX {FACTORED_SET_DICT_TABLE}_pkey "
+                f"ON {target_sets} (network_set_id) WITH (fillfactor = 100)"
+            ),
             extra_settings=(("maintenance_work_mem", "256MB"), ("max_parallel_maintenance_workers", "0")),
             table_name=FACTORED_SET_DICT_TABLE,
         ),
@@ -400,7 +409,7 @@ def _set_dict_index_jobs(target_sets: str, *, has_int_gin: bool) -> tuple[_Index
             index_name=f"{FACTORED_SET_DICT_TABLE}_network_ids_idx",
             statement=(
                 f"CREATE INDEX {FACTORED_SET_DICT_TABLE}_network_ids_idx "
-                f"ON {target_sets} USING gin (network_ids{gin_opclass})"
+                f"ON {target_sets} USING gin (network_ids{gin_opclass}) WITH (fastupdate = off)"
             ),
             extra_settings=(("maintenance_work_mem", "512MB"), ("max_parallel_maintenance_workers", "1")),
             table_name=FACTORED_SET_DICT_TABLE,
@@ -420,7 +429,7 @@ def _factored_index_jobs(
             index_name=f"{FACTORED_MEMBERSHIP_TABLE}_pkey",
             statement=(
                 f"CREATE UNIQUE INDEX {FACTORED_MEMBERSHIP_TABLE}_pkey "
-                f"ON {target_mem} (provider_system,provider_id,location_id,network_set_id)"
+                f"ON {target_mem} (provider_system,provider_id,location_id,network_set_id) WITH (fillfactor = 100)"
             ),
             extra_settings=(("maintenance_work_mem", "2GB"), ("max_parallel_maintenance_workers", "4")),
             table_name=FACTORED_MEMBERSHIP_TABLE,
@@ -431,7 +440,7 @@ def _factored_index_jobs(
             index_name=f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx",
             statement=(
                 f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_set_provider_idx "
-                f"ON {target_mem} (network_set_id, provider_system, provider_id)"
+                f"ON {target_mem} (network_set_id, provider_system, provider_id) WITH (fillfactor = 100)"
             ),
             extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
             table_name=FACTORED_MEMBERSHIP_TABLE,
@@ -441,7 +450,8 @@ def _factored_index_jobs(
             index_name=f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx",
             statement=(
                 f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
-                f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id)'
+                f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) '
+                "WITH (fillfactor = 100)"
             ),
             extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "3")),
             table_name=FACTORED_MEMBERSHIP_TABLE,
@@ -1049,7 +1059,9 @@ async def has_adopted_prebuilt_factored_composition(
     await connection.execute(f"DROP TABLE {target_mem}, {target_sets} RESTRICT")
     await connection.execute(f"ALTER TABLE {scratch_ns}.{FACTORED_SET_DICT_TABLE} SET SCHEMA {candidate_ns}")
     await connection.execute(f"ALTER TABLE {scratch_ns}.{FACTORED_MEMBERSHIP_TABLE} SET SCHEMA {candidate_ns}")
-    if isinstance(connection, asyncpg.Connection) and not await _has_unique_network_set_id_pk(connection, target_sets):
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
+
+    if is_open_live_asyncpg_connection(connection) and not await _has_unique_network_set_id_pk(connection, target_sets):
         raise RegistrySourceRetentionError("registry_composition_command_accounting_invalid")
     async with build_settings_scope(connection):
         await _verify_factored_composition(connection, target_mem, target_sets, receipt)

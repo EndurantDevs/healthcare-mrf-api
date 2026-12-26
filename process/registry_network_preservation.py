@@ -93,7 +93,8 @@ def _baseline_table_ctes(prev_ns: str, has_factored: bool, has_flat: bool, has_p
             "NULL::text AS provider_id, NULL::uuid AS location_id WHERE FALSE"
         )
     po_cte = (
-        f"SELECT DISTINCT network_id, provider_system, provider_id FROM ONLY {prev_ns}.{PO_TABLE}"
+        f'SELECT DISTINCT network_id, provider_system COLLATE "default" AS provider_system, '
+        f'provider_id COLLATE "default" AS provider_id FROM ONLY {prev_ns}.{PO_TABLE}'
         if has_po
         else "SELECT NULL::integer AS network_id, NULL::text AS provider_system, NULL::text AS provider_id WHERE FALSE"
     )
@@ -387,7 +388,9 @@ async def _spool_exact_suspect_po_sql(source_stage, suspect_ids: list[int]) -> t
             extra_params.append(clean_suspects)
             pred_ns = _identifier(carry_plan.predecessor_schema)
             arms.append(
-                f"SELECT network_id, provider_system, provider_id FROM ONLY {pred_ns}.{PO_TABLE} "
+                'SELECT network_id, provider_system COLLATE "default" AS provider_system, '
+                'provider_id COLLATE "default" AS provider_id '
+                f"FROM ONLY {pred_ns}.{PO_TABLE} "
                 f"WHERE network_id = ANY(${idx}::integer[])"
             )
     if not arms:

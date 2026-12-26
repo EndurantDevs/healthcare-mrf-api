@@ -369,17 +369,25 @@ async def _finish_slice_relations(
         dict_jobs = (
             GeoIndexJob(
                 name="network_office_dict_pkey",
-                statement=f"CREATE UNIQUE INDEX network_office_dict_pkey ON {dict_table} (office_id)",
+                statement=(
+                    f"CREATE UNIQUE INDEX network_office_dict_pkey ON {dict_table} (office_id) WITH (fillfactor = 100)"
+                ),
                 extra_settings=index_settings,
             ),
             GeoIndexJob(
                 name="network_office_dict_location_idx",
-                statement=f"CREATE UNIQUE INDEX network_office_dict_location_idx ON {dict_table} (location_key)",
+                statement=(
+                    f"CREATE UNIQUE INDEX network_office_dict_location_idx "
+                    f"ON {dict_table} (location_key) WITH (fillfactor = 100)"
+                ),
                 extra_settings=index_settings,
             ),
             GeoIndexJob(
                 name="network_slice_ref_pkey",
-                statement=f"CREATE UNIQUE INDEX network_slice_ref_pkey ON {ref_table} (network_id,office_bucket)",
+                statement=(
+                    f"CREATE UNIQUE INDEX network_slice_ref_pkey "
+                    f"ON {ref_table} (network_id,office_bucket) WITH (fillfactor = 100)"
+                ),
                 extra_settings=index_settings,
             ),
         )

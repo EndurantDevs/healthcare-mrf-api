@@ -488,7 +488,29 @@ async def _assert_factored_metadata_isolation(connection, control, schema_name, 
     )
 
 
+async def _assert_factored_index_layout(conn, schema_name):
+    """Verify factored membership and set-dictionary index names and storage options."""
+    index_rows = await conn.fetch(
+        "SELECT c.relname AS indexname, c.reloptions "
+        "FROM pg_catalog.pg_index i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid "
+        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1",
+        schema_name,
+    )
+    index_opts_by_name = {entry["indexname"]: set(entry["reloptions"] or ()) for entry in index_rows}
+    assert f"{FACTORED_SET_DICT_TABLE}_network_ids_idx" in index_opts_by_name
+    assert f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx" in index_opts_by_name
+    assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in index_opts_by_name
+    assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_pkey"]
+    assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx"]
+    assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx"]
+    assert "fillfactor=100" in index_opts_by_name[f"{FACTORED_SET_DICT_TABLE}_pkey"]
+    assert "fastupdate=off" in index_opts_by_name[f"{FACTORED_SET_DICT_TABLE}_network_ids_idx"]
+
+
 async def _assert_provider_page_isolation(conn, control, schema_name, expected_npi, other_npi, expected_loc):
+    """Verify factored provider API SQL rewriting, index layout, large-page parity, and detail isolation."""
     from api.network_provider_read import (
         _MEMBERSHIP_PROVIDERS_SQL,
         _PROVIDER_DETAIL_SQL,
@@ -506,13 +528,7 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
         assert "network_slice_ref" not in rewritten and "network_office_dict" not in rewritten
         assert "network_office_membership" in rewritten and "network_set_dict" in rewritten
         assert "network_set_id=ANY(ARRAY(" in rewritten
-    index_names = {
-        index_row["indexname"]
-        for index_row in await conn.fetch("SELECT indexname FROM pg_indexes WHERE schemaname=$1", schema_name)
-    }
-    assert f"{FACTORED_SET_DICT_TABLE}_network_ids_idx" in index_names
-    assert f"{FACTORED_MEMBERSHIP_TABLE}_set_provider_idx" in index_names
-    assert f"{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx" in index_names
+    await _assert_factored_index_layout(conn, schema_name)
     page_sql = _factored_query(_MEMBERSHIP_PROVIDERS_SQL).format(
         namespace=f'"{schema_name}"',
         addresses=f'"{control}".api_addresses',
@@ -546,7 +562,42 @@ async def _assert_provider_page_isolation(conn, control, schema_name, expected_n
             assert [loc["location_id"] for loc in decoded["providers"][0]["locations"]] == [str(expected_loc)]
 
 
+def _find_plan_subtrees(node: dict, *, subplan_name: str | None = None) -> list[dict]:
+    matches = [node] if (subplan_name is None or node.get("Subplan Name") == subplan_name) else []
+    for child in node.get("Plans") or ():
+        matches.extend(_find_plan_subtrees(child, subplan_name=subplan_name))
+    return matches
+
+
+async def _assert_default_c_db_uses_pkey(conn, fast_sql: str) -> None:
+    async with conn.transaction():
+        await conn.execute("SET LOCAL enable_seqscan = off")
+        plan_json = await conn.fetchval(
+            f"EXPLAIN (FORMAT JSON) {fast_sql}",
+            "{40}",
+            None,
+            None,
+            10,
+            0,
+            100,
+            1024 * 1024,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+        root_plan = json.loads(plan_json)[0]["Plan"]
+        prefix_nodes = _find_plan_subtrees(root_plan, subplan_name="CTE prefix_page")
+        assert len(prefix_nodes) == 1
+        prefix_subtree = _find_plan_subtrees(prefix_nodes[0])
+        assert any(node.get("Index Name") == f"{FACTORED_MEMBERSHIP_TABLE}_pkey" for node in prefix_subtree)
+        assert not any(node.get("Node Type") in ("Sort", "Incremental Sort") for node in prefix_subtree)
+
+
 async def _assert_factored_large_page_parity(conn, control, schema_name, expected_providers):
+    from types import SimpleNamespace
+
     from api import network_provider_read as provider_read
 
     await conn.execute(
@@ -554,25 +605,52 @@ async def _assert_factored_large_page_parity(conn, control, schema_name, expecte
         "(network_id integer PRIMARY KEY, office_npi_count integer NOT NULL)"
     )
     await conn.execute(f'INSERT INTO "{schema_name}".network_stats_summary VALUES (40, 1)')
+    fake_manifest = SimpleNamespace(schema_name=schema_name)
+    db_is_c = bool(
+        await conn.fetchval(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_database "
+            "WHERE datname = current_database() AND ("
+            "(datlocprovider = 'c' AND datcollate IN ('C', 'POSIX')) "
+            "OR (datlocprovider = 'b' AND datlocale = 'C')))"
+        )
+    )
+    assert (
+        await provider_read._factored_large_page_prefix_mode(conn, fake_manifest, can_use_fast_page=True) == "c_index"
+    )
     old_threshold = provider_read._LARGE_PROVIDER_STATS_THRESHOLD
     provider_read._LARGE_PROVIDER_STATS_THRESHOLD = 1
     try:
-        fast_sql = provider_read._factored_large_page_query(
-            provider_read._factored_query(provider_read._MEMBERSHIP_PROVIDERS_SQL), schema_name
-        ).format(
-            namespace=f'"{schema_name}"',
-            addresses=f'"{control}".api_addresses',
-            address_membership="TRUE",
-        )
+        for mode in ("default_c_db", "c_index"):
+            fast_sql = provider_read._factored_large_page_query(
+                provider_read._factored_query(provider_read._MEMBERSHIP_PROVIDERS_SQL),
+                schema_name,
+                prefix_mode=mode,
+            ).format(
+                namespace=f'"{schema_name}"',
+                addresses=f'"{control}".api_addresses',
+                address_membership="TRUE",
+            )
+            for req_limit in (1, 10):
+                fast_entry = await conn.fetchrow(
+                    fast_sql, "{40}", None, None, req_limit, 0, 100, 1024 * 1024, 100, None, None, None, None
+                )
+                assert fast_entry["valid"] is True and fast_entry["bounded"] is True
+                decoded_fast = json.loads(fast_entry["result"])
+                assert decoded_fast["total_count"] == 1 and decoded_fast["providers"] == expected_providers
+            if mode == "default_c_db" and db_is_c:
+                await _assert_default_c_db_uses_pkey(conn, fast_sql)
     finally:
         provider_read._LARGE_PROVIDER_STATS_THRESHOLD = old_threshold
-    for req_limit in (1, 10):
-        fast_entry = await conn.fetchrow(
-            fast_sql, "{40}", None, None, req_limit, 0, 100, 1024 * 1024, 100, None, None, None, None
+    async with conn.transaction():
+        await conn.execute(f'DROP INDEX "{schema_name}".{FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx')
+        detected_no_c_idx = await provider_read._factored_large_page_prefix_mode(
+            conn, fake_manifest, can_use_fast_page=True
         )
-        assert fast_entry["valid"] is True and fast_entry["bounded"] is True
-        decoded_fast = json.loads(fast_entry["result"])
-        assert decoded_fast["total_count"] == 1 and decoded_fast["providers"] == expected_providers
+        assert detected_no_c_idx == ("default_c_db" if db_is_c else None)
+        await conn.execute(
+            f'CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx ON "{schema_name}".{FACTORED_MEMBERSHIP_TABLE} '
+            '(provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) WITH (fillfactor = 100)'
+        )
 
 
 @pytest.mark.asyncio
@@ -1166,4 +1244,118 @@ async def test_factored_source_selection_receipt_and_validated_candidate_postgre
     finally:
         for schema in reversed(created_schemas):
             await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def _find_non_c_deterministic_collation(conn: asyncpg.Connection) -> str | None:
+    return await conn.fetchval(
+        """SELECT collname FROM pg_catalog.pg_collation
+           WHERE collisdeterministic
+             AND collname IN ('en_US.utf8', 'en_US.UTF-8', 'en_US', 'en-x-icu')
+           ORDER BY CASE collname
+             WHEN 'en_US.utf8' THEN 1 WHEN 'en_US.UTF-8' THEN 2 WHEN 'en_US' THEN 3 ELSE 4 END
+           LIMIT 1"""
+    )
+
+
+async def _assert_pool_proxy_freeze(dsn: str, schema: str) -> None:
+    from process import network_phase_transactions as phases
+
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=1)
+    released_proxy = None
+    try:
+        async with pool.acquire() as proxy:
+            released_proxy = proxy
+            assert phases.is_open_live_asyncpg_connection(proxy) is True
+            assert phases.is_live_asyncpg_in_transaction(proxy) is False
+            async with proxy.transaction():
+                assert phases.is_live_asyncpg_in_transaction(proxy) is True
+                before_wm = await proxy.fetchval("SHOW work_mem")
+                async with phases.optional_build_settings_scope(proxy, extra_settings=(("work_mem", "64MB"),)):
+                    assert await proxy.fetchval("SHOW work_mem") == "64MB"
+                assert await proxy.fetchval("SHOW work_mem") == before_wm
+                await proxy.execute(f'CREATE TABLE "{schema}".freeze_probe (id integer NOT NULL)')
+                assert await phases.has_truncated_for_copy_freeze(proxy, schema, ("freeze_probe",), ("id",)) is True
+        assert released_proxy is not None
+        assert phases.is_open_live_asyncpg_connection(released_proxy) is False
+        assert phases.is_live_asyncpg_in_transaction(released_proxy) is False
+    finally:
+        await pool.close()
+
+
+def _assert_pk_provider_cond(plan_json: str) -> None:
+    nodes = _find_plan_subtrees(json.loads(plan_json)[0]["Plan"])
+    pk_scans = [node for node in nodes if node.get("Index Name") == "network_office_membership_pkey"]
+    assert pk_scans, f"Expected network_office_membership_pkey scan in plan: {plan_json}"
+    index_cond = str(pk_scans[0].get("Index Cond", ""))
+    assert "provider_system" in index_cond and "provider_id" in index_cond
+
+
+async def _seed_mixed_collation_tables(conn: asyncpg.Connection, schema: str, non_c_coll: str) -> None:
+    coll_clause = f'COLLATE "{non_c_coll}"'
+    await conn.execute(
+        f'CREATE TABLE "{schema}".network_set_dict (network_set_id integer PRIMARY KEY, network_ids integer[] NOT NULL);'
+        f'CREATE TABLE "{schema}".network_office_membership ('
+        f"provider_system text NOT NULL, provider_id text {coll_clause} NOT NULL, "
+        "location_id uuid NOT NULL, network_set_id integer NOT NULL, membership_rows bigint NOT NULL, "
+        "PRIMARY KEY (provider_system, provider_id, location_id, network_set_id));"
+        f'CREATE TABLE "{schema}".network_provider_only_evidence ('
+        'network_id integer NOT NULL, provider_system text COLLATE "C" NOT NULL, '
+        'provider_id text COLLATE "C" NOT NULL, evidence_id text COLLATE "C" NOT NULL, '
+        "PRIMARY KEY (network_id, provider_system, provider_id, evidence_id));"
+        f'INSERT INTO "{schema}".network_set_dict VALUES (1, ARRAY[10]);'
+        f"INSERT INTO \"{schema}\".network_office_membership VALUES ('npi', '1000000001', '{uuid4()}', 1, 1);"
+        f'INSERT INTO "{schema}".network_provider_only_evidence VALUES '
+        f"(10, 'npi', '1000000001', repeat('a', 64)), (10, 'npi', '1000000002', repeat('b', 64));"
+    )
+
+
+@pytest.mark.asyncio
+async def test_factored_mixed_collation_scope_and_pool_proxy_copy_freeze():
+    """Mixed non-C/C collation scope queries qualify both PK keys without 42P21, and pool proxies freeze safely."""
+    from api import network_provider_only_scope as po_scope_mod
+    from process import registry_network_preservation as preservation
+
+    dsn = _test_dsn()
+    conn = await asyncpg.connect(dsn)
+    schema = f"factored_mixcol_{uuid4().hex[:10]}"
+    try:
+        await conn.execute(f'CREATE SCHEMA "{schema}"')
+        await _assert_pool_proxy_freeze(dsn, schema)
+        non_c_coll = await _find_non_c_deterministic_collation(conn)
+        assert non_c_coll is not None
+        await _seed_mixed_collation_tables(conn, schema, non_c_coll)
+        resolved_coll = await po_scope_mod._resolve_membership_collation_sql(
+            conn, SimpleNamespace(schema_name=schema, is_factored_membership=True)
+        )
+        assert non_c_coll in resolved_coll
+        quoted_escaped = f"{po_scope_mod._quote_pg_ident('pg_catalog')}.{po_scope_mod._quote_pg_ident('c"copy')}"
+        assert po_scope_mod._SAFE_COLLATION_SQL_RE.fullmatch(quoted_escaped) is not None
+        assert po_scope_mod._SAFE_COLLATION_SQL_RE.fullmatch('"c"copy"') is None
+        scope = po_scope_mod.NetworkProviderOnlyScope(
+            schema_name=schema,
+            office_network_ids=(10,),
+            pure_po_network_ids=(),
+            mixed_network_ids=(10,),
+            base_schema=schema,
+            base_table="network_office_membership",
+            is_factored_membership=True,
+            membership_collation_sql=resolved_coll,
+        )
+        mixed_sql = po_scope_mod._factored_mixed_po_npi_sql(scope, f'"{schema}"').replace(
+            "CAST(:_po_mixed_network_ids AS integer[])", "ARRAY[10]::integer[]"
+        )
+        assert [int(entry["npi"]) for entry in await conn.fetch(mixed_sql)] == [1000000002]
+        exists_sql = po_scope_mod._factored_mixed_office_exists_sql(
+            scope, provider_id_expr="'1000000001' COLLATE \"C\"", network_id_expr="10"
+        )
+        assert await conn.fetchval(f"SELECT {exists_sql}") is True
+        async with conn.transaction():
+            await conn.execute("SET LOCAL enable_seqscan = off")
+            _assert_pk_provider_cond(await conn.fetchval(f"EXPLAIN (FORMAT JSON) SELECT {exists_sql}"))
+            _assert_pk_provider_cond(await conn.fetchval(f"EXPLAIN (FORMAT JSON) {mixed_sql}"))
+        baseline = await preservation._load_baseline_from_tables(conn, f'"{schema}"')
+        assert baseline[10].office_npi_count == 1 and baseline[10].provider_only_npi_count == 2
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
