@@ -218,12 +218,12 @@ async def _authorized_scope(context, task):
         require_source_selection,
         source_transaction_available,
     )
-    from process.provider_directory_source_storage_binding import NamedFHIRSourceStorage
+    from process.provider_directory_source_storage_binding import is_named_source_storage
 
     source_transaction_available()
     factory = _FACTORY.get()
     authorize = getattr(factory, "authorize_delta_observed_source", None)
-    if type(getattr(factory, "storage_binding", None)) is not NamedFHIRSourceStorage or not callable(authorize):
+    if not is_named_source_storage(getattr(factory, "storage_binding", None)) or not callable(authorize):
         raise ValueError("delta_observed_named_source_authorization_required")
     scope = await authorize(context, task)
     if (
