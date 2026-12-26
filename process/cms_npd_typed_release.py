@@ -7,10 +7,13 @@ both pointers in one transaction, and the schema that falls out is dropped only 
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import os
 import re
+
+import asyncpg
 
 from process.cms_npd_typed_schema import (
     FINISH_STATEMENTS,
@@ -24,6 +27,10 @@ from process.cms_npd_typed_stage import CmsNpdTypedImportError
 MAX_ROW_DROP = 0.20  # fail when a table shrinks by more than this fraction against the current release
 MAINTENANCE_WORK_MEM = "1GB"
 MAINTENANCE_WORKERS = 4
+DROP_LOCK_TIMEOUT = "250ms"
+DROP_MAX_ATTEMPTS = 20
+LOCK_RETRY_BASE_SECONDS = 0.05
+LOCK_RETRY_MAX_SECONDS = 0.5
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 RESOURCE_TABLES = tuple(main_table for _, _, main_table, _ in RESOURCE_FILES)
 
@@ -188,6 +195,50 @@ async def publish(connection, control, release):
     return None if dropped is None else dict(dropped)
 
 
-async def drop_schema(connection, schema):
-    """Drop one release schema and everything in it."""
-    await connection.execute(f"DROP SCHEMA IF EXISTS {quoted(schema)} CASCADE")
+def is_lock_not_available(error: BaseException) -> bool:
+    """True when PostgreSQL canceled a lock wait under lock_timeout or NOWAIT (SQLSTATE 55P03)."""
+    if isinstance(error, asyncpg.exceptions.LockNotAvailableError):
+        return True
+    for candidate in (error, getattr(error, "__cause__", None), getattr(error, "orig", None)):
+        if candidate is None:
+            continue
+        if (getattr(candidate, "sqlstate", None) or getattr(candidate, "pgcode", None)) == "55P03":
+            return True
+    return False
+
+
+async def run_with_lock_retry(
+    operation,
+    *,
+    max_attempts: int = DROP_MAX_ATTEMPTS,
+    base_delay: float = LOCK_RETRY_BASE_SECONDS,
+    max_delay: float = LOCK_RETRY_MAX_SECONDS,
+):
+    """Retry one transaction body on lock_timeout or NOWAIT (SQLSTATE 55P03) with bounded backoff."""
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await operation()
+        except Exception as error:
+            if not is_lock_not_available(error) or attempt >= max_attempts:
+                raise
+            delay = min(max_delay, base_delay * (2 ** min(attempt - 1, 4)))
+            await asyncio.sleep(delay)
+
+
+async def drop_schema(
+    connection,
+    schema,
+    *,
+    max_attempts: int = DROP_MAX_ATTEMPTS,
+    base_delay: float = LOCK_RETRY_BASE_SECONDS,
+    max_delay: float = LOCK_RETRY_MAX_SECONDS,
+):
+    """Drop one release schema and everything in it under a sub-second lock_timeout with bounded retry."""
+    target = quoted(schema)
+
+    async def _drop():
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout = '{DROP_LOCK_TIMEOUT}'")
+            await connection.execute(f"DROP SCHEMA IF EXISTS {target} CASCADE")
+
+    await run_with_lock_retry(_drop, max_attempts=max_attempts, base_delay=base_delay, max_delay=max_delay)

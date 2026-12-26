@@ -1,8 +1,10 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """The typed CMS NPD import run and its release SQL against recording asyncpg-style connections."""
 
+import asyncio
 import json
 
+import asyncpg
 import pytest
 from sqlalchemy.engine import URL
 
@@ -229,7 +231,16 @@ async def test_failed_candidate_is_dropped_on_a_fresh_connection(harness, monkey
     expected = "cms_npd_typed_scanner_failed" if failure == "stage" else "cms_npd_typed_table_empty"
     assert caught.value.control_error_code == expected
     schema = release_schema_name(harness["observed"].vector_sha256)
-    assert cleanup.statements == [f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'] and cleanup.closed
+    assert (
+        cleanup.statements
+        == [
+            "BEGIN",
+            "SET LOCAL lock_timeout = '250ms'",
+            f'DROP SCHEMA IF EXISTS "{schema}" CASCADE',
+            "COMMIT",
+        ]
+        and cleanup.closed
+    )
     assert lock.closed and not any("IN SCHEMA" in statement for statement in lock.statements)
     assert not any(statement.startswith("INSERT") for statement in lock.statements)
 
@@ -396,3 +407,47 @@ async def test_catalog_names_are_quoted(monkeypatch):
     monkeypatch.setenv("HLTHPRT_DB_READER_USER", "web-reader")  # already granted: not validated again
     connection = FakeConnection(grantees=["web-reader", 'odd"name'])
     assert await release_sql.api_readers(connection, "mrf") == ['"web-reader"', '"odd""name"']
+
+
+class _ContendedDropConnection(FakeConnection):
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = list(failures)
+
+    async def execute(self, sql, *args):
+        await super().execute(sql, *args)
+        if sql.startswith("DROP SCHEMA") and self.failures:
+            raise self.failures.pop(0)
+
+
+async def test_drop_schema_uses_subsecond_lock_timeout_and_bounded_retry(monkeypatch):
+    assert release_sql.DROP_LOCK_TIMEOUT == "250ms"
+    sleep_delays = []
+
+    async def fake_sleep(delay):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    connection = _ContendedDropConnection([asyncpg.exceptions.LockNotAvailableError("lock timeout")])
+    await release_sql.drop_schema(connection, "cms_npd_0123456789abcdef", max_attempts=3, base_delay=0.05)
+    assert connection.statements == [
+        "BEGIN",
+        "SET LOCAL lock_timeout = '250ms'",
+        'DROP SCHEMA IF EXISTS "cms_npd_0123456789abcdef" CASCADE',
+        "ROLLBACK",
+        "BEGIN",
+        "SET LOCAL lock_timeout = '250ms'",
+        'DROP SCHEMA IF EXISTS "cms_npd_0123456789abcdef" CASCADE',
+        "COMMIT",
+    ]
+    assert sleep_delays == [0.05]
+
+    exhausted = _ContendedDropConnection([asyncpg.exceptions.LockNotAvailableError("lock timeout")] * 2)
+    with pytest.raises(asyncpg.exceptions.LockNotAvailableError):
+        await release_sql.drop_schema(exhausted, "cms_npd_0123456789abcdef", max_attempts=2, base_delay=0.05)
+    assert sleep_delays == [0.05, 0.05]
+
+    other = _ContendedDropConnection([RuntimeError("unrelated")])
+    with pytest.raises(RuntimeError, match="unrelated"):
+        await release_sql.drop_schema(other, "cms_npd_0123456789abcdef", max_attempts=3, base_delay=0.05)
+    assert other.statements.count("SET LOCAL lock_timeout = '250ms'") == 1
