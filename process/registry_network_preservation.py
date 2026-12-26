@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -269,7 +270,47 @@ def _provider_only_stage_arms(source_stage) -> tuple[list[str], list[bytes] | No
     return arms, None
 
 
-async def _collect_coarse_candidate_counts(connection, source_stage) -> tuple[dict[int, int], dict[int, int]]:
+async def _in_memory_coarse_po_counts(connection, source_stage) -> dict[int, int] | None:
+    """Compute coarse provider-only row counts from Rust spool, FHIR map counts, and clean predecessor PK."""
+    spool_bundle = getattr(source_stage, "provider_only_spool", None)
+    if spool_bundle is None:
+        return None
+    matches = source_stage.office_matches
+    if matches is not None and any(
+        getattr(mapping, "provider_only_counts_by_network", None) is None for mapping in matches.mappings
+    ):
+        return None
+    po_by_network: dict[int, int] = {
+        int(net_id): int(cnt)
+        for net_id, cnt in (getattr(source_stage, "native_po_counts_by_network", None) or {}).items()
+    }
+    if matches is not None:
+        for mapping in matches.mappings:
+            for net_id, cnt in (mapping.provider_only_counts_by_network or {}).items():
+                po_by_network[net_id] = po_by_network.get(net_id, 0) + int(cnt)
+    carry_plan = getattr(source_stage, "provider_only_carry", None)
+    if carry_plan is not None:
+        pred_ns = _identifier(carry_plan.predecessor_schema)
+        excluded = sorted(carry_plan.excluded_clean_network_ids)
+        if excluded:
+            clean_entries = await connection.fetch(
+                f"SELECT network_id, count(*)::bigint AS cnt FROM ONLY {pred_ns}.{PO_TABLE} "
+                "WHERE NOT (network_id = ANY($1::integer[])) GROUP BY network_id",
+                excluded,
+            )
+        else:
+            clean_entries = await connection.fetch(
+                f"SELECT network_id, count(*)::bigint AS cnt FROM ONLY {pred_ns}.{PO_TABLE} GROUP BY network_id"
+            )
+        for entry in clean_entries:
+            net_id = int(entry["network_id"])
+            po_by_network[net_id] = po_by_network.get(net_id, 0) + int(entry["cnt"])
+    return po_by_network
+
+
+async def _collect_coarse_candidate_counts(
+    connection, source_stage, *, baseline_map: dict[int, NetworkBaselineCounts] | None = None
+) -> tuple[dict[int, int], dict[int, int]]:
     """Stage-1 parallel coarse counts per network without expanding factored rows or sorting DISTINCT."""
     if is_factored_source_stage(source_stage):
         stage_mem = factored_stage_membership_relation(source_stage)
@@ -293,6 +334,10 @@ async def _collect_coarse_candidate_counts(connection, source_stage) -> tuple[di
         )
     office_by_network = {entry["network_id"]: int(entry["office_rows"]) for entry in office_entries}
 
+    in_mem_po = await _in_memory_coarse_po_counts(connection, source_stage)
+    if in_mem_po is not None:
+        return office_by_network, in_mem_po
+
     po_arms, native_ids = _provider_only_stage_arms(source_stage)
     if not po_arms:
         return office_by_network, {}
@@ -303,6 +348,57 @@ async def _collect_coarse_candidate_counts(connection, source_stage) -> tuple[di
     )
     po_by_network = {entry["network_id"]: int(entry["po_rows"]) for entry in po_entries}
     return office_by_network, po_by_network
+
+
+async def _spool_exact_suspect_po_sql(source_stage, suspect_ids: list[int]) -> tuple[str, list]:
+    """Build exact suspect provider-only CTE from Rust spool, non-empty FHIR temp tables, and clean carry."""
+    spool_bundle = source_stage.provider_only_spool
+    arms: list[str] = []
+    extra_params: list = []
+    matches = source_stage.office_matches
+    if matches is not None:
+        for po_rel in dict.fromkeys(
+            mapping.relation("provider_only")
+            for mapping in matches.mappings
+            if getattr(mapping, "provider_only_rows", None) != 0
+        ):
+            arms.append(
+                f"SELECT network_id, provider_system, provider_id FROM {po_rel} WHERE network_id = ANY($1::integer[])"
+            )
+    spool_provs = await asyncio.to_thread(spool_bundle.spool.distinct_providers_for_networks, suspect_ids)
+    if spool_provs:
+        idx = 2 + len(extra_params)
+        extra_params.extend(
+            (
+                [prov_entry[0] for prov_entry in spool_provs],
+                [prov_entry[1] for prov_entry in spool_provs],
+                [prov_entry[2] for prov_entry in spool_provs],
+            )
+        )
+        arms.append(
+            f"SELECT network_id, provider_system, provider_id FROM unnest(${idx}::integer[], ${idx + 1}::text[], "
+            f"${idx + 2}::text[]) AS sp(network_id, provider_system, provider_id)"
+        )
+    carry_plan = getattr(source_stage, "provider_only_carry", None)
+    if carry_plan is not None:
+        clean_suspects = [nid for nid in suspect_ids if nid not in carry_plan.excluded_clean_network_ids]
+        if clean_suspects:
+            idx = 2 + len(extra_params)
+            extra_params.append(clean_suspects)
+            pred_ns = _identifier(carry_plan.predecessor_schema)
+            arms.append(
+                f"SELECT network_id, provider_system, provider_id FROM ONLY {pred_ns}.{PO_TABLE} "
+                f"WHERE network_id = ANY(${idx}::integer[])"
+            )
+    if not arms:
+        return (
+            "SELECT NULL::integer AS network_id, NULL::text AS provider_system, NULL::text AS provider_id WHERE FALSE",
+            extra_params,
+        )
+    return (
+        f"SELECT DISTINCT network_id, provider_system, provider_id FROM ({' UNION ALL '.join(arms)}) po",
+        extra_params,
+    )
 
 
 async def _collect_exact_suspect_counts(
@@ -324,17 +420,21 @@ async def _collect_exact_suspect_counts(
     else:
         stage_mem = "pg_temp." + _identifier(source_stage.table_name)
         office_sql = f"SELECT DISTINCT network_id, provider_system, provider_id FROM {stage_mem} WHERE network_id = ANY($1::integer[])"
-    po_arms, native_ids = _provider_only_stage_arms(source_stage)
-    if po_arms:
-        shifted_arms = [arm.replace("$1::bytea[]", "$2::bytea[]") for arm in po_arms]
-        po_sql = (
-            "SELECT DISTINCT network_id, provider_system, provider_id "
-            f"FROM ({' UNION ALL '.join(shifted_arms)}) po WHERE network_id = ANY($1::integer[])"
-        )
+    extra_params: list = []
+    if getattr(source_stage, "provider_only_spool", None) is not None:
+        po_sql, extra_params = await _spool_exact_suspect_po_sql(source_stage, suspect_ids)
     else:
-        po_sql = (
-            "SELECT NULL::integer AS network_id, NULL::text AS provider_system, NULL::text AS provider_id WHERE FALSE"
-        )
+        po_arms, native_ids = _provider_only_stage_arms(source_stage)
+        if po_arms:
+            shifted_arms = [arm.replace("$1::bytea[]", "$2::bytea[]") for arm in po_arms]
+            po_sql = (
+                "SELECT DISTINCT network_id, provider_system, provider_id "
+                f"FROM ({' UNION ALL '.join(shifted_arms)}) po WHERE network_id = ANY($1::integer[])"
+            )
+            if native_ids is not None:
+                extra_params.append(native_ids)
+        else:
+            po_sql = "SELECT NULL::integer AS network_id, NULL::text AS provider_system, NULL::text AS provider_id WHERE FALSE"
     query = f"""WITH office_provs AS ({office_sql}),
       po_provs AS ({po_sql}),
       all_provs AS (
@@ -353,11 +453,7 @@ async def _collect_exact_suspect_counts(
     LEFT JOIN a_cnt USING (network_id)
     LEFT JOIN o_cnt USING (network_id)
     LEFT JOIN p_cnt USING (network_id)"""
-    fetched_exact = (
-        await connection.fetch(query, suspect_ids, native_ids)
-        if native_ids is not None
-        else await connection.fetch(query, suspect_ids)
-    )
+    fetched_exact = await connection.fetch(query, suspect_ids, *extra_params)
     return {
         entry["network_id"]: (entry["total_npi_count"], entry["office_npi_count"], entry["po_npi_count"])
         for entry in fetched_exact
@@ -511,8 +607,10 @@ async def _strip_broken_flat_stage(connection, source_stage, broken_ids: list[in
     return removed_rows
 
 
-async def _strip_broken_provider_only_tables(connection, source_stage, broken_ids: list[int]) -> int:
-    """Delete broken provider-only rows from staged temp tables by network_id."""
+async def _strip_broken_provider_only_tables(
+    connection, source_stage, broken_ids: list[int], *, carried_ids: list[int] = ()
+) -> int:
+    """Delete broken provider-only rows from staged temp tables or Rust spool by network_id."""
     removed_po = 0
     seen_relations: set[str] = set()
     matches = source_stage.office_matches
@@ -521,10 +619,32 @@ async def _strip_broken_provider_only_tables(connection, source_stage, broken_id
             po_rel = mapping.relation("provider_only")
             if po_rel not in seen_relations:
                 seen_relations.add(po_rel)
+                if getattr(mapping, "provider_only_rows", None) == 0:
+                    continue
                 status = await connection.execute(
                     f"DELETE FROM {po_rel} WHERE network_id = ANY($1::integer[])", broken_ids
                 )
                 removed_po += int(status.rsplit(" ", 1)[-1])
+    spool_bundle = getattr(source_stage, "provider_only_spool", None)
+    if spool_bundle is not None:
+        if broken_ids:
+            removed_po += await asyncio.to_thread(spool_bundle.spool.exclude_networks, broken_ids)
+        extra_carried_ids = [nid for nid in carried_ids if nid not in set(broken_ids)]
+        if extra_carried_ids:
+            await asyncio.to_thread(spool_bundle.spool.exclude_networks, extra_carried_ids)
+        carry_plan = getattr(source_stage, "provider_only_carry", None)
+        if carry_plan is not None and broken_ids:
+            clean_broken_ids = [nid for nid in broken_ids if nid not in carry_plan.excluded_clean_network_ids]
+            if clean_broken_ids:
+                pred_ns = _identifier(carry_plan.predecessor_schema)
+                removed_po += int(
+                    await connection.fetchval(
+                        f"SELECT count(*)::bigint FROM ONLY {pred_ns}.{PO_TABLE} WHERE network_id = ANY($1::integer[])",
+                        clean_broken_ids,
+                    )
+                    or 0
+                )
+        return removed_po
     for native in getattr(source_stage, "native_provider_stages", ()):
         po_rel = native.provider_only_table
         if po_rel not in seen_relations:
@@ -991,7 +1111,11 @@ async def _execute_stage_carry(
             removed_office_rows = await _strip_broken_factored_stage(connection, source_stage, broken_ids)
         else:
             removed_office_rows = await _strip_broken_flat_stage(connection, source_stage, broken_ids)
-        removed_po_rows = await _strip_broken_provider_only_tables(connection, source_stage, broken_ids)
+        removed_po_rows = await _strip_broken_provider_only_tables(
+            connection, source_stage, broken_ids, carried_ids=carried_ids
+        )
+    elif carried_ids and getattr(source_stage, "provider_only_spool", None) is not None:
+        await _strip_broken_provider_only_tables(connection, source_stage, [], carried_ids=carried_ids)
 
     has_prev_factored = await _has_relation(
         connection, f"{prev_ns}.{FACTORED_MEMBERSHIP_TABLE}"
@@ -1041,7 +1165,9 @@ async def _detect_carry_decisions(
     )
     excluded_ids = archived_ids | source_excluded_ids
     prior_carry_map = await _load_prior_carry_map(connection, source_manifest, control_schema)
-    cand_office_rows, cand_po_rows = await _collect_coarse_candidate_counts(connection, source_stage)
+    cand_office_rows, cand_po_rows = await _collect_coarse_candidate_counts(
+        connection, source_stage, baseline_map=baseline_map
+    )
     suspect_ids, suspect_nonzero_ids = _select_suspect_networks(
         baseline_map, cand_office_rows, cand_po_rows, current_catalog_ids, excluded_ids, active_policy
     )
@@ -1086,6 +1212,24 @@ def _log_preservation_summary(
         elapsed_seconds,
         ", ".join(sample_summaries),
     )
+
+
+def _preservation_stage_extras(source_stage, broken_ids: list[int], carried_ids: tuple[int, ...]) -> dict:
+    """Update provider-only carry exclusions and coarse count map for preserved or broken networks."""
+    updates_by_field: dict = {}
+    dropped_net_ids = frozenset(broken_ids) | frozenset(carried_ids)
+    po_carry = getattr(source_stage, "provider_only_carry", None)
+    if po_carry is not None:
+        updates_by_field["provider_only_carry"] = replace(
+            po_carry,
+            excluded_clean_network_ids=po_carry.excluded_clean_network_ids | dropped_net_ids,
+        )
+    native_po_counts = getattr(source_stage, "native_po_counts_by_network", None)
+    if native_po_counts is not None:
+        updates_by_field["native_po_counts_by_network"] = {
+            net_id: cnt for net_id, cnt in native_po_counts.items() if net_id not in dropped_net_ids
+        }
+    return updates_by_field
 
 
 def _wrap_stage_with_preservation(
@@ -1142,6 +1286,7 @@ def _wrap_stage_with_preservation(
         generation_sha256=updated_generation,
         selected_stage=source_stage.selected_stage or source_stage,
         network_preservation=preservation,
+        **_preservation_stage_extras(source_stage, broken_ids, carried_ids),
     )
 
 

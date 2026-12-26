@@ -152,6 +152,13 @@ def _source_stage_identity(source_stage) -> tuple:
     )
     carried_po = getattr(getattr(source_stage, "network_preservation", None), "provider_only_table", None)
     scratch_schema = getattr(getattr(source_stage, "factored_scratch", None), "schema_name", None)
+    po_spool_token = getattr(getattr(source_stage, "provider_only_spool", None), "token", None)
+    po_carry = getattr(source_stage, "provider_only_carry", None)
+    po_carry_id = (
+        None
+        if po_carry is None
+        else (po_carry.predecessor_generation, po_carry.predecessor_candidate_id, po_carry.excluded_clean_network_ids)
+    )
     return (
         source_stage.table_name,
         source_stage.factored_sets_table,
@@ -159,6 +166,8 @@ def _source_stage_identity(source_stage) -> tuple:
         provider_only_relations,
         native_identities,
         carried_po,
+        po_spool_token,
+        po_carry_id,
     )
 
 

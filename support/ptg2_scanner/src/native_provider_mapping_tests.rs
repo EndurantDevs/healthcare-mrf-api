@@ -1,7 +1,7 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 use super::*;
-use crate::fhir_typed_mapping::write_field;
+use crate::fhir_typed_mapping::{write_field, COPY_SIGNATURE};
 
 fn encode_three_col_stream(entries: &[(i32, &str, i64)]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -238,4 +238,416 @@ fn ordered_single_file_demuxer_matches_interleaved_and_concurrent_reads() {
     let capped_stream =
         encode_three_col_stream(&[(0, "ACA/100/very_long_key_exceeding_cap", 1234567893)]);
     assert!(capped_demux.feed_bytes_inner(&capped_stream).is_err());
+}
+
+fn encode_four_col_stream(entries: &[(i32, &str, &str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&COPY_HEADER_FULL);
+    for &(net_id, sys, pid, ev_id) in entries {
+        out.extend_from_slice(&4i16.to_be_bytes());
+        write_field(&mut out, &net_id.to_be_bytes());
+        write_field(&mut out, sys.as_bytes());
+        write_field(&mut out, pid.as_bytes());
+        write_field(&mut out, ev_id.as_bytes());
+    }
+    out.extend_from_slice(&COPY_TRAILER);
+    out
+}
+
+fn decode_four_col_stream(bytes: &[u8]) -> Vec<(i32, String, String, String)> {
+    assert_eq!(&bytes[..19], &COPY_HEADER_FULL);
+    let mut pos = 19usize;
+    let mut out = Vec::new();
+    loop {
+        let ncols = read_be_i16(bytes, pos);
+        pos += 2;
+        if ncols == -1 {
+            assert_eq!(pos, bytes.len());
+            break;
+        }
+        assert_eq!(ncols, 4);
+        assert_eq!(read_be_i32(bytes, pos), 4);
+        let net_id = read_be_i32(bytes, pos + 4);
+        pos += 8;
+        let sys_len = read_be_i32(bytes, pos) as usize;
+        let sys = std::str::from_utf8(&bytes[pos + 4..pos + 4 + sys_len])
+            .unwrap()
+            .to_string();
+        pos += 4 + sys_len;
+        let pid_len = read_be_i32(bytes, pos) as usize;
+        let pid = std::str::from_utf8(&bytes[pos + 4..pos + 4 + pid_len])
+            .unwrap()
+            .to_string();
+        pos += 4 + pid_len;
+        let ev_len = read_be_i32(bytes, pos) as usize;
+        let ev = std::str::from_utf8(&bytes[pos + 4..pos + 4 + ev_len])
+            .unwrap()
+            .to_string();
+        pos += 4 + ev_len;
+        out.push((net_id, sys, pid, ev));
+    }
+    out
+}
+
+#[test]
+fn sorted_spool_orders_compact_and_general_rows_matching_collate_c_across_spill_runs() {
+    let gen_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let gen_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+    // Tiny spill threshold (3 rows) forces multiple sorted spill runs on disk.
+    let mut spool = ProviderOnlySortedSpool::new_inner(3);
+    spool.register_binding_inner(0, "K0", 20, gen_a).unwrap();
+    spool.register_binding_inner(0, "K0", 10, gen_a).unwrap();
+    spool.register_binding_inner(1, "K1", 10, gen_b).unwrap();
+    spool.register_binding_inner(1, "K1", 30, gen_b).unwrap();
+
+    // Valid Luhn NPIs spanning 1xxx..2xxx; 1234567890 fails Luhn.
+    let stream_a = encode_three_col_stream(&[
+        (0, "K0", 2999999990),
+        (0, "K0", 1000000004),
+        (0, "K0", 1234567890),
+        (0, "K0", 1234567893),
+    ]);
+    let stream_b = encode_three_col_stream(&[
+        (1, "K1", 1234567893),
+        (1, "K1", 1000000004),
+        (1, "K1", 1999999984),
+        // Duplicate of stream_a binding? No, different gen_b, but repeat exact row to test dedup:
+        (1, "K1", 1999999984),
+    ]);
+    let stream_a_dup = encode_three_col_stream(&[(0, "K0", 1000000004)]);
+
+    let mut worker_a = spool.new_worker_mapper_inner();
+    let mut worker_b = spool.new_worker_mapper_inner();
+    let mut worker_c = spool.new_worker_mapper_inner();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            worker_a.begin_stream_inner().unwrap();
+            for chunk in stream_a.chunks(11) {
+                worker_a.feed_bytes_inner(chunk).unwrap();
+            }
+            worker_a.flush_into_spool_inner(true).unwrap();
+        });
+        scope.spawn(move || {
+            worker_b.begin_stream_inner().unwrap();
+            worker_b.feed_bytes_inner(&stream_b).unwrap();
+            worker_b.flush_into_spool_inner(true).unwrap();
+        });
+        scope.spawn(move || {
+            worker_c.begin_stream_inner().unwrap();
+            worker_c.feed_bytes_inner(&stream_a_dup).unwrap();
+            worker_c.flush_into_spool_inner(true).unwrap();
+        });
+    });
+
+    // Feed 4-column FHIR provider-only rows: compact npi, provider_directory, non-10-digit, and hex edges.
+    let hex_09 = "0909090909090909090909090909090909090909090909090909090909090909";
+    let hex_af = "afafafafafafafafafafafafafafafafafafafafafafafafafafafafafafafaf";
+    let dup_ev_bytes =
+        native_provider_evidence_id(gen_a.as_bytes(), b"K0", b"1000000004", 10, &mut Vec::new());
+    let dup_ev = std::str::from_utf8(&dup_ev_bytes).unwrap();
+    let four_col = encode_four_col_stream(&[
+        (10, "provider_directory", "dir-z", hex_af),
+        (10, "provider_directory", "dir-a", hex_09),
+        (10, "npi", "1000000004", dup_ev), // exact duplicate of native row
+        (10, "npi", "1000000004", hex_09),
+        (10, "npi", "1000000004", hex_af),
+        (20, "npi", "custom-npi-id", hex_09),
+        (20, "provider_directory", "dir-20", hex_af),
+    ]);
+    spool.begin_po_4col_stream_inner().unwrap();
+    for chunk in four_col.chunks(13) {
+        spool.feed_po_4col_bytes_inner(chunk).unwrap();
+    }
+    spool.finish_po_4col_stream_inner().unwrap();
+
+    // Build expected deduplicated & COLLATE "C" sorted rows independently.
+    let mut expected = Vec::new();
+    let mut scratch = Vec::new();
+    for &(npi, net_id, gen_id, key) in &[
+        (2999999990u32, 20, gen_a, "K0"),
+        (1000000004u32, 20, gen_a, "K0"),
+        (1234567893u32, 20, gen_a, "K0"),
+        (2999999990u32, 10, gen_a, "K0"),
+        (1000000004u32, 10, gen_a, "K0"),
+        (1234567893u32, 10, gen_a, "K0"),
+        (1234567893u32, 10, gen_b, "K1"),
+        (1000000004u32, 10, gen_b, "K1"),
+        (1999999984u32, 10, gen_b, "K1"),
+        (1234567893u32, 30, gen_b, "K1"),
+        (1000000004u32, 30, gen_b, "K1"),
+        (1999999984u32, 30, gen_b, "K1"),
+    ] {
+        let npi_str = npi.to_string();
+        let ev = native_provider_evidence_id(
+            gen_id.as_bytes(),
+            key.as_bytes(),
+            npi_str.as_bytes(),
+            net_id,
+            &mut scratch,
+        );
+        expected.push((
+            net_id,
+            "npi".to_string(),
+            npi_str,
+            std::str::from_utf8(&ev).unwrap().to_string(),
+        ));
+    }
+    for &(net_id, sys, pid, ev) in &[
+        (10, "provider_directory", "dir-z", hex_af),
+        (10, "provider_directory", "dir-a", hex_09),
+        (10, "npi", "1000000004", hex_09),
+        (10, "npi", "1000000004", hex_af),
+        (20, "npi", "custom-npi-id", hex_09),
+        (20, "provider_directory", "dir-20", hex_af),
+    ] {
+        expected.push((net_id, sys.to_string(), pid.to_string(), ev.to_string()));
+    }
+    expected.sort();
+    expected.dedup();
+
+    // Verify coarse counts and distinct providers query.
+    let coarse = spool.coarse_counts_by_network_inner().unwrap();
+    assert!(coarse[&10] >= 6);
+    assert!(coarse[&20] >= 5);
+    assert!(coarse[&30] >= 3);
+
+    let distinct_10_20 = spool
+        .distinct_providers_for_networks_inner(&[20, 10, 20])
+        .unwrap();
+    let mut expected_distinct: Vec<(i32, String, String)> = expected
+        .iter()
+        .filter(|r| r.0 == 10 || r.0 == 20)
+        .map(|r| (r.0, r.1.clone(), r.2.clone()))
+        .collect();
+    expected_distinct.sort();
+    expected_distinct.dedup();
+    assert_eq!(distinct_10_20, expected_distinct);
+
+    // Drain in small 4-row batches and verify exact COLLATE "C" order & dedup.
+    let mut drained = Vec::new();
+    loop {
+        let (bytes, count) = spool.drain_sorted_copy_batch_inner(4).unwrap();
+        if count == 0 {
+            assert!(bytes.is_empty());
+            break;
+        }
+        let rows = decode_four_col_stream(&bytes);
+        assert_eq!(rows.len(), count);
+        drained.extend(rows);
+    }
+    assert_eq!(drained, expected);
+
+    // Verify rewindability via begin_drain_inner().
+    spool.begin_drain_inner().unwrap();
+    let (all_bytes, all_count) = spool.drain_sorted_copy_batch_inner(100).unwrap();
+    assert_eq!(all_count, expected.len());
+    assert_eq!(decode_four_col_stream(&all_bytes), expected);
+
+    // Exclude network 20 and verify exact removed unique row count and filtered outputs.
+    let expected_removed = expected.iter().filter(|r| r.0 == 20).count();
+    assert_eq!(
+        spool.exclude_networks_inner(&[20, 20]).unwrap(),
+        expected_removed
+    );
+    assert_eq!(spool.exclude_networks_inner(&[20]).unwrap(), 0);
+    assert!(!spool
+        .coarse_counts_by_network_inner()
+        .unwrap()
+        .contains_key(&20));
+
+    let after_excl_expected: Vec<_> = expected.into_iter().filter(|r| r.0 != 20).collect();
+    spool.begin_drain_inner().unwrap();
+    let (filtered_bytes, filtered_count) = spool.drain_sorted_copy_batch_inner(100).unwrap();
+    assert_eq!(filtered_count, after_excl_expected.len());
+    assert_eq!(decode_four_col_stream(&filtered_bytes), after_excl_expected);
+
+    // Point-in-time exclude_networks allows subsequent replacement rows for network 20 to survive.
+    let replacement_rows = vec![
+        (20, "npi", "1000000004", "44".repeat(32)),
+        (20, "aaa", "0999999999", "55".repeat(32)),
+        (20, "npi", "5000000000", "66".repeat(32)),
+        (20, "npi", "9999999999", "77".repeat(32)),
+        (20, "npi", "100000000", "88".repeat(32)),
+        (20, "npi", "10000000040", "99".repeat(32)),
+        (20, "npi", "caf\u{00e9}", "aa".repeat(32)),
+    ];
+    let replacement_refs: Vec<(i32, &str, &str, &str)> = replacement_rows
+        .iter()
+        .map(|(n, s, p, e)| (*n, *s, *p, e.as_str()))
+        .collect();
+    let repl_stream = encode_four_col_stream(&replacement_refs);
+    spool.begin_po_4col_stream_inner().unwrap();
+    spool.feed_po_4col_bytes_inner(&repl_stream).unwrap();
+    // Unfinished 4-col stream must reject drain/query fail-closed.
+    assert!(spool.begin_drain_inner().is_err());
+    assert!(spool.coarse_counts_by_network_inner().is_err());
+    spool.finish_po_4col_stream_inner().unwrap();
+    assert_eq!(
+        spool.coarse_counts_by_network_inner().unwrap().get(&20),
+        Some(&(replacement_rows.len() as u64))
+    );
+    let distinct_20 = spool.distinct_providers_for_networks_inner(&[20]).unwrap();
+    assert_eq!(distinct_20.len(), replacement_rows.len());
+
+    let mut combined_expected = after_excl_expected;
+    for (n, s, p, e) in replacement_rows {
+        combined_expected.push((n, s.to_string(), p.to_string(), e));
+    }
+    combined_expected.sort();
+    combined_expected.dedup();
+    spool.begin_drain_inner().unwrap();
+    let (combined_bytes, combined_count) = spool.drain_sorted_copy_batch_inner(100).unwrap();
+    assert_eq!(combined_count, combined_expected.len());
+    assert_eq!(decode_four_col_stream(&combined_bytes), combined_expected);
+
+    // clear_bindings allows re-registering fresh bindings cleanly, and conflicting generation_id fails closed.
+    spool.clear_bindings_inner().unwrap();
+    spool
+        .register_binding_inner(0, "k-new", 30, "gen-new")
+        .unwrap();
+    assert!(spool
+        .register_binding_inner(0, "k-new", 30, "gen-other")
+        .is_err());
+
+    // Invalid 4-column hex evidence_id fails closed and poisons subsequent drains.
+    let bad_four = encode_four_col_stream(&[(10, "npi", "1000000004", &"A".repeat(64))]);
+    spool.begin_po_4col_stream_inner().unwrap();
+    assert!(spool.feed_po_4col_bytes_inner(&bad_four).is_err());
+    assert!(spool.begin_drain_inner().is_err());
+
+    spool.close_inner();
+    assert!(spool.begin_drain_inner().is_err());
+    assert!(spool.coarse_counts_by_network_inner().is_err());
+    assert!(spool.is_empty_inner().is_err());
+
+    // Empty 0-byte streams fail closed on both 4-col spool and worker mapper.
+    let mut empty_spool = ProviderOnlySortedSpool::new_inner(10);
+    empty_spool.begin_po_4col_stream_inner().unwrap();
+    assert!(empty_spool.finish_po_4col_stream_inner().is_err());
+    let empty_spool2 = ProviderOnlySortedSpool::new_inner(10);
+    let mut w_empty = empty_spool2.new_worker_mapper_inner();
+    w_empty.begin_stream_inner().unwrap();
+    assert!(w_empty.flush_into_spool_inner(true).is_err());
+    assert!(empty_spool2.begin_drain_inner().is_err());
+
+    // Non-UTF-8 provider_id fails closed during 4-col ingestion.
+    let mut utf8_spool = ProviderOnlySortedSpool::new_inner(10);
+    let mut bad_utf8 = Vec::new();
+    bad_utf8.extend_from_slice(COPY_SIGNATURE);
+    bad_utf8.extend_from_slice(&0u32.to_be_bytes());
+    bad_utf8.extend_from_slice(&0u32.to_be_bytes());
+    bad_utf8.extend_from_slice(&4i16.to_be_bytes());
+    write_field(&mut bad_utf8, &10i32.to_be_bytes());
+    write_field(&mut bad_utf8, b"provider_directory");
+    write_field(&mut bad_utf8, &[0xff, 0xfe]);
+    write_field(&mut bad_utf8, "ab".repeat(32).as_bytes());
+    bad_utf8.extend_from_slice(&(-1i16).to_be_bytes());
+    utf8_spool.begin_po_4col_stream_inner().unwrap();
+    assert!(utf8_spool.feed_po_4col_bytes_inner(&bad_utf8).is_err());
+}
+
+#[test]
+fn general_rows_spill_merge_query_exclude_and_replace_under_row_limit() {
+    let mut spool = ProviderOnlySortedSpool::new_inner(3);
+    let h1 = "11".repeat(32);
+    let h2 = "22".repeat(32);
+    let h3 = "33".repeat(32);
+    let h4 = "44".repeat(32);
+    let h5 = "55".repeat(32);
+    let batch1 = vec![
+        (30, "provider_directory", "prov-z", h1.as_str()),
+        (10, "provider_directory", "prov-b", h2.as_str()),
+        (20, "aaa", "0999999999", h3.as_str()),
+        (20, "npi", "5000000000", h4.as_str()),
+        (10, "provider_directory", "prov-a", h1.as_str()),
+    ];
+    let batch2 = vec![
+        (20, "npi", "9999999999", h5.as_str()),
+        (10, "provider_directory", "prov-b", h2.as_str()), // cross-run duplicate
+        (10, "provider_directory", "prov-b", h3.as_str()),
+        (20, "provider_directory", "caf\u{00e9}", h2.as_str()),
+        (30, "provider_directory", "prov-a", h4.as_str()),
+    ];
+    for batch in [&batch1, &batch2] {
+        let encoded = encode_four_col_stream(batch);
+        spool.begin_po_4col_stream_inner().unwrap();
+        spool.feed_po_4col_bytes_inner(&encoded).unwrap();
+        spool.finish_po_4col_stream_inner().unwrap();
+    }
+
+    let mut expected: Vec<(i32, String, String, String)> = batch1
+        .iter()
+        .chain(batch2.iter())
+        .map(|&(n, s, p, e)| (n, s.to_string(), p.to_string(), e.to_string()))
+        .collect();
+    expected.sort();
+    expected.dedup();
+
+    // Drain in 3-row batches across spilled general runs and verify exact COLLATE "C" order & dedup.
+    let mut drained = Vec::new();
+    loop {
+        let (bytes, count) = spool.drain_sorted_copy_batch_inner(3).unwrap();
+        if count == 0 {
+            break;
+        }
+        let rows = decode_four_col_stream(&bytes);
+        assert_eq!(rows.len(), count);
+        drained.extend(rows);
+    }
+    assert_eq!(drained, expected);
+
+    // Distinct providers across spilled general runs.
+    let distinct_10_20 = spool
+        .distinct_providers_for_networks_inner(&[20, 10])
+        .unwrap();
+    let mut exp_distinct: Vec<(i32, String, String)> = expected
+        .iter()
+        .filter(|r| r.0 == 10 || r.0 == 20)
+        .map(|r| (r.0, r.1.clone(), r.2.clone()))
+        .collect();
+    exp_distinct.sort();
+    exp_distinct.dedup();
+    assert_eq!(distinct_10_20, exp_distinct);
+
+    // Exclude network 20 across spilled general runs, verify exact unique removed count, then ingest replacement.
+    let expected_removed = expected.iter().filter(|r| r.0 == 20).count();
+    assert_eq!(
+        spool.exclude_networks_inner(&[20, 20]).unwrap(),
+        expected_removed
+    );
+    assert_eq!(spool.exclude_networks_inner(&[20]).unwrap(), 0);
+    assert!(!spool
+        .coarse_counts_by_network_inner()
+        .unwrap()
+        .contains_key(&20));
+
+    let repl = vec![
+        (20, "provider_directory", "prov-repl-1", h1.as_str()),
+        (20, "provider_directory", "prov-repl-2", h2.as_str()),
+        (20, "provider_directory", "prov-repl-3", h3.as_str()),
+        (20, "provider_directory", "prov-repl-4", h4.as_str()),
+    ];
+    let repl_encoded = encode_four_col_stream(&repl);
+    spool.begin_po_4col_stream_inner().unwrap();
+    spool.feed_po_4col_bytes_inner(&repl_encoded).unwrap();
+    spool.finish_po_4col_stream_inner().unwrap();
+
+    let mut after_expected: Vec<_> = expected.into_iter().filter(|r| r.0 != 20).collect();
+    for &(n, s, p, e) in &repl {
+        after_expected.push((n, s.to_string(), p.to_string(), e.to_string()));
+    }
+    after_expected.sort();
+    after_expected.dedup();
+
+    spool.begin_drain_inner().unwrap();
+    let (all_bytes, all_count) = spool.drain_sorted_copy_batch_inner(100).unwrap();
+    assert_eq!(all_count, after_expected.len());
+    assert_eq!(decode_four_col_stream(&all_bytes), after_expected);
+
+    // Rewind verify after general spill replacement.
+    spool.begin_drain_inner().unwrap();
+    let (rewind_bytes, rewind_count) = spool.drain_sorted_copy_batch_inner(100).unwrap();
+    assert_eq!(rewind_count, after_expected.len());
+    assert_eq!(decode_four_col_stream(&rewind_bytes), after_expected);
+    spool.close_inner();
 }

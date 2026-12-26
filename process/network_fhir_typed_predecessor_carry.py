@@ -687,9 +687,11 @@ async def _populate_carried_provider_only(
     control_schema,
     *,
     has_known_empty_po: bool,
+    allowed_network_ids: tuple[int, ...] | None = None,
 ) -> int | None:
     """Verify manual approval scope when needed and populate provider_only_roles for carried recipes."""
     if approval.catalog_bindings is not None and has_known_empty_po:
+        mapping.provider_only_counts_by_network = {}
         return 0
     arguments = (approval.approved_source.approved_revision, *approval.binding_coordinates.sql_parameters, generation)
     is_plan_tier = stage.document["contract"] == PLAN_TIER_CONTRACT
@@ -702,8 +704,11 @@ async def _populate_carried_provider_only(
     else:
         await _approved_graph_keys(connection, bindings, arguments, allow_empty=False, plan_tiers=is_plan_tier)
     if has_known_empty_po:
+        mapping.provider_only_counts_by_network = {}
         return 0
-    po_rows = await _map_provider_rows(connection, stage, mapping, bindings, arguments)
+    po_rows = await _map_provider_rows(
+        connection, stage, mapping, bindings, arguments, allowed_network_ids=allowed_network_ids
+    )
     if isinstance(bindings, _PreparedBindingRows) and bindings.owned_table is not None and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.owned_table)
     return po_rows
@@ -728,7 +733,10 @@ async def _build_carried_mappings(
             stage, approval, contribution, derivation, context.address_source
         )
         has_known_empty_po = _has_known_empty_provider_only_roles(stage)
-        if has_known_empty_po:
+        po_directive = approval.po_carry_directive
+        should_skip_po, dirty_filter = po_directive if po_directive is not None else (False, None)
+        is_empty_target = has_known_empty_po or should_skip_po
+        if is_empty_target:
             po_table = empty_po
         else:
             po_table = "typed_map_provider_only_" + uuid4().hex
@@ -746,6 +754,8 @@ async def _build_carried_mappings(
             metadata=metadata,
             membership_schema=context.membership_schema,
             is_carried_from_predecessor=True,
+            is_provider_only_carry_skipped=should_skip_po and not has_known_empty_po,
+            provider_only_dirty_filter=None if is_empty_target else dirty_filter,
         )
         mapped.provider_only_rows = await _populate_carried_provider_only(
             connection,
@@ -754,7 +764,8 @@ async def _build_carried_mappings(
             generation,
             mapped,
             context.control_schema,
-            has_known_empty_po=has_known_empty_po,
+            has_known_empty_po=is_empty_target,
+            allowed_network_ids=dirty_filter,
         )
         mapped.require_ready()
         carried_by_idx[idx] = mapped

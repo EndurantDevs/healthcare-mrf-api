@@ -6,10 +6,11 @@ the complete source inventory, close both heaps under independent custody, bind
 the returned receipt to that closure, and pin the approved revision before reads.
 """
 
+import asyncio
 import hashlib
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
 from uuid import UUID, uuid4
 
@@ -67,6 +68,8 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 TABLE_NAME = "network_provider_only_evidence"
 INVENTORY_TABLE = "network_source_inventory"
 COLUMNS = "network_id,provider_system,provider_id,evidence_id"
+_COPY_COLUMNS = ("network_id", "provider_system", "provider_id", "evidence_id")
+_SPOOL_DRAIN_BATCH_ROWS = 250_000
 _DISTINCT_COLUMNS_C = (
     'network_id,provider_system COLLATE "C" AS provider_system,'
     'provider_id COLLATE "C" AS provider_id,evidence_id COLLATE "C" AS evidence_id'
@@ -349,6 +352,338 @@ async def _create_direct_provider_only_target(connection, copy_target, control_s
         await _create_evidence_heap(connection, _relation(destination_schema), unindexed=True)
 
 
+async def _ingest_temp_po_into_spool(connection, spool_bundle, relation: str) -> None:
+    """Stream one non-empty temporary provider-only relation into ProviderOnlySortedSpool once."""
+    if relation in spool_bundle.ingested_relations:
+        return
+    from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
+
+    spool = spool_bundle.spool
+    spool.begin_po_4col_stream()
+    await copy_from_query_to_consumer(
+        connection,
+        f"SELECT network_id, provider_system, provider_id, evidence_id FROM {relation}",
+        consume=spool.feed_po_4col_copy_bytes,
+    )
+    await drain_operation(asyncio.to_thread(spool.finish_po_4col_stream), preserve_cancellation=True)
+    spool_bundle.ingested_relations.add(relation)
+
+
+async def _copy_spool_batches_to_table(connection, spool, target_schema: str) -> int:
+    """Double-buffer sorted binary COPY batches from ProviderOnlySortedSpool into target_schema."""
+    from process.network_fhir_typed_office_lookup import copy_bytes_chunks
+
+    if await asyncio.to_thread(spool.is_empty):
+        return 0
+    await drain_operation(asyncio.to_thread(spool.begin_drain), preserve_cancellation=True)
+
+    async def _await_batch(task):
+        return await task
+
+    total_rows = 0
+    pending_task = asyncio.create_task(asyncio.to_thread(spool.drain_sorted_copy_batch, _SPOOL_DRAIN_BATCH_ROWS))
+    try:
+        while True:
+            current_task = pending_task
+            pending_task = None
+            copy_bytes, batch_rows = await drain_operation(_await_batch(current_task), preserve_cancellation=True)
+            if not batch_rows:
+                break
+            pending_task = asyncio.create_task(
+                asyncio.to_thread(spool.drain_sorted_copy_batch, _SPOOL_DRAIN_BATCH_ROWS)
+            )
+            status = await drain_operation(
+                connection.copy_to_table(
+                    TABLE_NAME,
+                    schema_name=target_schema,
+                    columns=_COPY_COLUMNS,
+                    source=copy_bytes_chunks(copy_bytes),
+                    format="binary",
+                ),
+                preserve_cancellation=True,
+            )
+            copy_bytes = None
+            if status != f"COPY {batch_rows}":
+                raise ProviderOnlyProjectionError("network_provider_only_projection_differs")
+            total_rows += batch_rows
+    finally:
+        if pending_task is not None:
+            with suppress(BaseException):
+                await drain_operation(_await_batch(pending_task), preserve_cancellation=True)
+    return total_rows
+
+
+async def _reverify_fallback_typed_read(connection, source_stage, catalog_scope):
+    """Re-verify the frozen typed capture in the current transaction before reading clean FHIR PO rows."""
+    from process.network_fhir_typed_capture import (
+        TypedGraphRead,
+        load_typed_graph_capture,
+        require_frozen_typed_capture,
+    )
+
+    base_read = getattr(source_stage, "loaded", getattr(source_stage, "read", source_stage))
+    if type(base_read) is not TypedGraphRead:
+        return source_stage
+    if catalog_scope is not None and catalog_scope.prepared_inventory_token is not None:
+        await require_frozen_typed_capture(connection, base_read.capture, base_read.anchor)
+        return source_stage
+    reloaded = await load_typed_graph_capture(connection, base_read.capture, expected_anchor=base_read.anchor)
+    return reloaded if base_read is source_stage else replace(source_stage, loaded=reloaded)
+
+
+async def _remap_one_clean_fhir_po(connection, recipe, mapping, approved, catalog_scope, control_schema, spool_bundle):
+    """Re-map one clean FHIR recipe's provider-only rows into spool and release its scratch tables."""
+    from process.network_fhir_typed_contract import PLAN_TIER_CONTRACT
+    from process.network_fhir_typed_mapping import (
+        _MAPPING_DDL,
+        TypedGraphApproval,
+        _map_provider_rows,
+        _prepare_mapping_bindings,
+        _PreparedBindingRows,
+        require_catalog_graph_scope,
+        typed_graph_bindings,
+    )
+    from process.registry_imported_catalog_bindings import current_catalog_descriptor
+
+    source_stage = await _reverify_fallback_typed_read(connection, mapping.source_stage, catalog_scope)
+    base_read = getattr(source_stage, "loaded", getattr(source_stage, "read", source_stage))
+    _require(base_read.capture["capture_sha256"] == recipe.source_pin.generation_id)
+    descriptor = recipe.source_pin.catalog_descriptor
+    if catalog_scope is not None:
+        descriptor = await current_catalog_descriptor(
+            connection, catalog_scope, approved, descriptor, control_schema=control_schema
+        )
+    approval = TypedGraphApproval(
+        approved_source=approved,
+        binding_coordinates=recipe.binding_coordinates,
+        catalog_descriptor=descriptor,
+        catalog_generation=recipe.source_pin.catalog_generation,
+        catalog_bindings=catalog_scope,
+    )
+    generation = require_catalog_graph_scope(source_stage, approval.binding_coordinates, approval.catalog_descriptor)
+    arguments = (approved.approved_revision, *recipe.binding_coordinates.sql_parameters, generation)
+    is_plan_tier = source_stage.document["contract"] == PLAN_TIER_CONTRACT
+    use_typed = catalog_scope is not None and not is_plan_tier
+    bindings = await typed_graph_bindings(connection, approval, control_schema=control_schema, typed=use_typed)
+    owned_binding_table = None
+    tmp_rel = None
+    try:
+        if catalog_scope is not None:
+            bindings, arguments = await _prepare_mapping_bindings(
+                connection, bindings, arguments, typed=use_typed, catalog_slot=None
+            )
+            if isinstance(bindings, _PreparedBindingRows):
+                owned_binding_table = bindings.owned_table
+        tmp_name = "po_carry_fallback_" + uuid4().hex
+        tmp_rel = "pg_temp." + _identifier(tmp_name)
+        await connection.execute(
+            f"CREATE TEMP TABLE {_identifier(tmp_name)}({_MAPPING_DDL['provider_only']}) ON COMMIT DROP"
+        )
+        tmp_mapping = replace(mapping, table_names={**mapping.table_names, "provider_only": tmp_name})
+        mapped_row_count = await _map_provider_rows(connection, source_stage, tmp_mapping, bindings, arguments)
+        if mapped_row_count:
+            await _ingest_temp_po_into_spool(connection, spool_bundle, tmp_rel)
+    finally:
+        if tmp_rel is not None:
+            await connection.execute(f"DROP TABLE IF EXISTS {tmp_rel}")
+        if owned_binding_table is not None:
+            await connection.execute(f"DROP TABLE IF EXISTS {owned_binding_table}")
+
+
+async def _remap_clean_fhir_po_for_fallback(connection, recipes, stage, approved, control_schema, spool_bundle) -> None:
+    """Re-map any clean FHIR PO-bearing recipes skipped or dirty-filtered during provider-only carry."""
+    from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
+    from process.registry_source_recipe_composition import _source_stage_recipes
+
+    ordered_recipes, _ = _source_stage_recipes(recipes, True)
+    fhir_recipes = [recipe for recipe in ordered_recipes if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource]
+    catalog_scope = stage.native_provider_stages[0].catalog_scope if stage.native_provider_stages else None
+    for recipe, mapping in zip(fhir_recipes, stage.office_matches.mappings, strict=True):
+        if not mapping.is_provider_only_carry_skipped and mapping.provider_only_dirty_filter is None:
+            continue
+        await _remap_one_clean_fhir_po(
+            connection, recipe, mapping, approved, catalog_scope, control_schema, spool_bundle
+        )
+
+
+async def _rebuild_clean_sources_into_spool(connection, recipes, stage, approved, control_schema, spool_bundle) -> None:
+    """Fail-closed fallback populating clean native and FHIR PO rows into spool when predecessor reverify fails."""
+    from process.network_phase_transactions import current_worker_pool_factory
+    from process.registry_native_provider_source import stream_native_facts_into_spool
+
+    if spool_bundle.clean_native_triples:
+        await stream_native_facts_into_spool(
+            connection,
+            spool_bundle.spool,
+            spool_bundle.native_recipes,
+            spool_bundle.clean_native_triples,
+            pool_factory=current_worker_pool_factory(),
+            reset_bindings=True,
+        )
+    await _remap_clean_fhir_po_for_fallback(connection, recipes, stage, approved, control_schema, spool_bundle)
+    preservation = getattr(stage, "network_preservation", None)
+    if preservation is not None:
+        excluded = sorted(set(preservation.broken_network_ids) | set(preservation.carried_network_ids))
+        if excluded:
+            await asyncio.to_thread(spool_bundle.spool.exclude_networks, excluded)
+    spool_bundle.is_clean_rebuilt = True
+
+
+async def _cleanup_clean_copy_producer(producer_task, packet_queue, stop_event) -> None:
+    """Cancel an active COPY OUT producer task without deadlocking on a full packet queue."""
+    stop_event.set()
+    if not producer_task.done():
+        producer_task.cancel()
+    while not packet_queue.empty():
+        with suppress(asyncio.QueueEmpty):
+            packet_queue.get_nowait()
+
+    async def _await_producer():
+        await producer_task
+
+    with suppress(BaseException):
+        await drain_operation(_await_producer(), preserve_cancellation=True)
+
+
+async def _stream_clean_predecessor_copy(
+    connection, pool_factory, select_sql: str, excluded: list[int], target_schema: str
+) -> None:
+    """Pipe binary COPY OUT from a read-only pool connection directly into coordinator COPY IN."""
+    from process.network_phase_transactions import disable_coordinator_timeouts
+
+    packet_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4)
+    stop_event = asyncio.Event()
+    producer_errors: list[BaseException] = []
+
+    async def _stream_out(pool) -> None:
+        try:
+            async with pool.acquire() as reader_conn:
+                async with reader_conn.transaction(isolation="repeatable_read", readonly=True):
+                    await disable_coordinator_timeouts(reader_conn)
+                    await reader_conn.copy_from_query(
+                        select_sql, *([excluded] if excluded else ()), output=packet_queue.put, format="binary"
+                    )
+        except BaseException as error:
+            if not (isinstance(error, asyncio.CancelledError) and stop_event.is_set()):
+                producer_errors.append(error)
+            raise
+        finally:
+            if not stop_event.is_set():
+                await packet_queue.put(None)
+
+    async def _iter_packets():
+        while (packet := await packet_queue.get()) is not None:
+            yield packet
+
+    async with pool_factory(max_workers=1) as pool:
+        producer_task = asyncio.create_task(_stream_out(pool))
+        try:
+            await drain_operation(
+                connection.copy_to_table(
+                    TABLE_NAME,
+                    schema_name=target_schema,
+                    columns=_COPY_COLUMNS,
+                    source=_iter_packets(),
+                    format="binary",
+                ),
+                preserve_cancellation=True,
+            )
+            await producer_task
+        except BaseException:
+            await _cleanup_clean_copy_producer(producer_task, packet_queue, stop_event)
+            if producer_errors:
+                raise producer_errors[0] from None
+            raise
+
+
+async def _copy_clean_predecessor_po(connection, pred_schema: str, target_schema: str, excluded: list[int]) -> None:
+    """Copy clean predecessor provider-only rows via bulk binary COPY when a worker pool is available."""
+    from process.network_phase_transactions import current_worker_pool_factory
+
+    pred_ns = _identifier(pred_schema)
+    relation = _relation(target_schema)
+    where_clause = " WHERE NOT (network_id = ANY($1::integer[]))" if excluded else ""
+    select_sql = f"SELECT {COLUMNS} FROM ONLY {pred_ns}.{TABLE_NAME}{where_clause}"
+    pool_factory = current_worker_pool_factory()
+    if pool_factory is None:
+        insert_sql = f"INSERT INTO {relation}({COLUMNS}) {select_sql}"
+        await (connection.execute(insert_sql, excluded) if excluded else connection.execute(insert_sql))
+        return
+    await _stream_clean_predecessor_copy(connection, pool_factory, select_sql, excluded, target_schema)
+
+
+async def _resolve_active_carry_and_ingest(connection, copy_target, recipes, stage, approved, control_schema):
+    """Re-verify predecessor carry (rebuilding clean sources on failure) and ingest staged FHIR PO tables."""
+    from process.network_provider_only_predecessor_carry import is_predecessor_po_verified_before_copy
+
+    spool_bundle = stage.provider_only_spool
+    native_stages = getattr(stage, "native_provider_stages", ())
+    if native_stages:
+        await _native_projection_inputs(connection, recipes, native_stages, control_schema, False)
+        _require(all(native.provider_only_table == spool_bundle.token for native in native_stages))
+    carry_plan = getattr(stage, "provider_only_carry", None)
+    active_carry = None
+    if carry_plan is not None and not spool_bundle.is_clean_rebuilt:
+        if await is_predecessor_po_verified_before_copy(
+            connection, carry_plan, control_schema, copy_target=copy_target
+        ):
+            active_carry = carry_plan
+        else:
+            await _rebuild_clean_sources_into_spool(connection, recipes, stage, approved, control_schema, spool_bundle)
+    for po_relation in dict.fromkeys(
+        mapping.relation("provider_only")
+        for mapping in stage.office_matches.mappings
+        if getattr(mapping, "provider_only_rows", None) != 0
+    ):
+        await _ingest_temp_po_into_spool(connection, spool_bundle, po_relation)
+    carried_po = getattr(getattr(stage, "network_preservation", None), "provider_only_table", None)
+    return active_carry, carried_po
+
+
+async def _prepare_spool_typed_provider_only(
+    connection,
+    copy_target,
+    recipes,
+    stage,
+    approved,
+    control_schema,
+    *,
+    destination_schema=None,
+    extra_build_settings=(),
+):
+    """Build network_provider_only_evidence from clean predecessor carry + sorted Rust binary COPY."""
+    from process.network_phase_transactions import build_settings_scope
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    target_schema = copy_target.schema_name if destination_schema is None else destination_schema
+    relation = _relation(target_schema)
+    active_carry, carried_po = await _resolve_active_carry_and_ingest(
+        connection, copy_target, recipes, stage, approved, control_schema
+    )
+    async with build_settings_scope(connection, extra_settings=extra_build_settings):
+        await _create_direct_provider_only_target(connection, copy_target, control_schema, destination_schema)
+        load_started = time.monotonic()
+        if active_carry is not None:
+            excluded_ids = sorted(active_carry.excluded_clean_network_ids)
+            await _copy_clean_predecessor_po(connection, active_carry.predecessor_schema, target_schema, excluded_ids)
+        if carried_po is not None:
+            await connection.execute(
+                f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {_DISTINCT_COLUMNS_C} FROM {carried_po}"
+            )
+        copied_rows = await _copy_spool_batches_to_table(connection, stage.provider_only_spool.spool, target_schema)
+        log_substep_elapsed(
+            "provider_only_insert",
+            time.monotonic() - load_started,
+            metrics={"spool_rows": copied_rows, "carry_active": int(active_carry is not None)},
+        )
+        await _add_provider_only_primary_key(
+            connection, relation, metrics={"distinct_fallback": 0, "spool": 1, "carry": int(active_carry is not None)}
+        )
+        analyze_started = time.monotonic()
+        await connection.execute(f"ANALYZE {relation}")
+        log_substep_elapsed("provider_only_analyze", time.monotonic() - analyze_started)
+
+
 async def _prepare_direct_typed_provider_only(
     connection,
     copy_target,
@@ -364,10 +699,22 @@ async def _prepare_direct_typed_provider_only(
     from process.network_phase_transactions import build_settings_scope
     from process.registry_network_import_progress import log_substep_elapsed
 
-    target_schema = copy_target.schema_name if destination_schema is None else destination_schema
-    relation = _relation(target_schema)
     matches = stage.office_matches
     matches.require_ready(matches.address_source, approved)
+    if getattr(stage, "provider_only_spool", None) is not None:
+        await _prepare_spool_typed_provider_only(
+            connection,
+            copy_target,
+            recipes,
+            stage,
+            approved,
+            control_schema,
+            destination_schema=destination_schema,
+            extra_build_settings=extra_build_settings,
+        )
+        return
+    target_schema = copy_target.schema_name if destination_schema is None else destination_schema
+    relation = _relation(target_schema)
     typed_arms = [
         f"SELECT {_DISTINCT_COLUMNS_C} FROM {po_relation}"
         for po_relation in dict.fromkeys(mapping.relation("provider_only") for mapping in matches.mappings)
@@ -376,20 +723,14 @@ async def _prepare_direct_typed_provider_only(
         connection, recipes, stage, control_schema, select_columns=_DISTINCT_COLUMNS_C
     )
     carried_po = getattr(getattr(stage, "network_preservation", None), "provider_only_table", None)
-    carried_arms = [f"SELECT {_DISTINCT_COLUMNS_C} FROM {carried_po}"] if carried_po is not None else []
-    all_arms = [*typed_arms, *native_arms, *carried_arms]
+    all_arms = [*typed_arms, *native_arms, *([f"SELECT {_DISTINCT_COLUMNS_C} FROM {carried_po}"] if carried_po else [])]
     async with build_settings_scope(connection, extra_settings=extra_build_settings):
         if not all_arms:
             await _create_direct_provider_only_target(connection, copy_target, control_schema, destination_schema)
             await _add_provider_only_primary_key(connection, relation, metrics={"distinct_fallback": 0})
         elif (
             await _try_direct_provider_only_union_all(
-                connection,
-                copy_target,
-                all_arms,
-                native_ids,
-                control_schema,
-                destination_schema=destination_schema,
+                connection, copy_target, all_arms, native_ids, control_schema, destination_schema=destination_schema
             )
             == "duplicate_fallback"
         ):

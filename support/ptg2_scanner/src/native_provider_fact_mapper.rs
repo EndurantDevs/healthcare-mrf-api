@@ -18,14 +18,14 @@ const PARALLEL_FACT_CHUNK_ROWS: usize = 4096;
 const SPOOLED_FACT_RECORD_BYTES: usize = 12;
 
 /// Format PostgreSQL `jsonb_build_array(generation_id, source_key, 'npi', npi_text, network_id)::text`
-/// and return its lowercase SHA-256 hex digest.
-pub fn native_provider_evidence_id(
+/// and return its raw 32-byte SHA-256 digest.
+pub fn native_provider_evidence_raw(
     generation_id: &[u8],
     source_key: &[u8],
     npi_text: &[u8],
     network_id: i32,
     scratch: &mut Vec<u8>,
-) -> [u8; 64] {
+) -> [u8; 32] {
     scratch.clear();
     scratch.push(b'[');
     write_pg_jsonb_string(scratch, generation_id);
@@ -38,22 +38,38 @@ pub fn native_provider_evidence_id(
     scratch.extend_from_slice(num_buf.format(network_id).as_bytes());
     scratch.push(b']');
     let digest = Sha256::digest(&scratch);
+    let mut raw = [0u8; 32];
+    raw.copy_from_slice(&digest);
+    raw
+}
+
+/// Format PostgreSQL `jsonb_build_array(generation_id, source_key, 'npi', npi_text, network_id)::text`
+/// and return its lowercase SHA-256 hex digest.
+pub fn native_provider_evidence_id(
+    generation_id: &[u8],
+    source_key: &[u8],
+    npi_text: &[u8],
+    network_id: i32,
+    scratch: &mut Vec<u8>,
+) -> [u8; 64] {
+    let raw =
+        native_provider_evidence_raw(generation_id, source_key, npi_text, network_id, scratch);
     let mut hex = [0u8; 64];
-    write_hex_digest(&mut hex, &digest);
+    write_hex_digest(&mut hex, &raw);
     hex
 }
 
-struct BoundNativeFactKey {
-    source_slot: i32,
-    network_id: i32,
-    generation_id: Box<[u8]>,
-    source_key: Box<[u8]>,
+pub(super) struct BoundNativeFactKey {
+    pub(super) source_slot: i32,
+    pub(super) network_id: i32,
+    pub(super) generation_id: Box<[u8]>,
+    pub(super) source_key: Box<[u8]>,
 }
 
 #[derive(Clone, Copy)]
-struct PendingNativeFact {
-    binding_idx: u32,
-    npi: i64,
+pub(super) struct PendingNativeFact {
+    pub(super) binding_idx: u32,
+    pub(super) npi: i64,
 }
 
 fn spill_pending_facts(
@@ -140,10 +156,15 @@ impl NativeProviderFactMapper {
         let key_bytes: Box<[u8]> = source_key.as_bytes().into();
         let slot_map = self.bindings_by_slot.entry(source_slot).or_default();
         let entry = slot_map.entry(key_bytes.clone()).or_default();
-        if entry
+        if let Some(&existing_idx) = entry
             .iter()
-            .any(|&idx| self.bindings[idx as usize].network_id == network_id)
+            .find(|&&idx| self.bindings[idx as usize].network_id == network_id)
         {
+            if self.bindings[existing_idx as usize].generation_id.as_ref()
+                != generation_id.as_bytes()
+            {
+                return Err("conflicting generation_id for native provider binding");
+            }
             return Ok(());
         }
         let binding_idx = next_idx as u32;
