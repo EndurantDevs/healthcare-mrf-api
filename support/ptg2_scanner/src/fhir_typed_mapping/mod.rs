@@ -20,6 +20,9 @@ mod hyperedge_py;
 mod hyperedge_tests;
 mod office_inputs;
 mod office_verifier;
+#[cfg(feature = "python")]
+mod office_verifier_py;
+mod office_verifier_shard;
 mod pair_mapper;
 mod pair_producer;
 mod streaming_capture;
@@ -34,7 +37,7 @@ pub use factored_mapper::FactoredNetworkSetInterner;
 pub use hyperedge_mapper::TypedHyperedgeMapper;
 pub use hyperedge_producer::TypedHyperedgeProducer;
 pub use office_inputs::TypedOfficeInputCollector;
-pub use office_verifier::TypedOfficeMatchVerifier;
+pub use office_verifier::{TypedOfficeMatchVerifier, TypedOfficeScanShard};
 pub use pair_mapper::{PairMappingTotals, TypedPairMapper};
 pub(crate) use pair_producer::feed_copy_rows;
 pub use pair_producer::TypedPairProducer;
