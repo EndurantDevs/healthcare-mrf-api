@@ -9,10 +9,18 @@ PAGE_SIZE = 500
 RETIRED_CURSOR_KEY = "highmark_retired_companion_cursor_v1"
 CHUNKED_PARTITIONS = frozenset({"HM", "HMDE", "HMNY", "HMWV"})
 CHUNKED_API_BASES = frozenset(f"{API_ROOT}/{partition}" for partition in CHUNKED_PARTITIONS)
-RETAINED_COMPANIONS = {
-    f"{API_ROOT}/HM": frozenset({"InsurancePlan", "HealthcareService", "OrganizationAffiliation"}),
-    f"{API_ROOT}/HMWV": frozenset({"Location", "HealthcareService"}),
-}
+COMPANION_RESOURCES = frozenset(
+    {
+        "HealthcareService",
+        "InsurancePlan",
+        "Location",
+        "Organization",
+        "OrganizationAffiliation",
+        "Practitioner",
+    }
+)
+CHUNKED_RESOURCES = frozenset({"PractitionerRole", *COMPANION_RESOURCES})
+RETAINED_COMPANIONS = {base: COMPANION_RESOURCES for base in CHUNKED_API_BASES}
 ROLE_REQUEST_TIMEOUT_SECONDS = 60
 SOURCE_URL = (
     "https://cmsapiportal.hmhs.com/api-details?Itemid=171"
@@ -30,6 +38,13 @@ PARTITIONS = {
     "BCBSWY": "Blue Cross Blue Shield of Wyoming",
 }
 API_BASES = frozenset(f"{API_ROOT}/{partition}" for partition in PARTITIONS)
+
+
+def chunked_resource_timeouts():
+    """Apply the chunked request timeout to every date-partitioned Highmark resource."""
+    return {
+        (base, resource): ROLE_REQUEST_TIMEOUT_SECONDS for base in CHUNKED_API_BASES for resource in CHUNKED_RESOURCES
+    }
 
 
 def has_exact_census_key(directory, source_record, resource, api_base):
@@ -74,10 +89,17 @@ def _date_partition_settings(*, ceiling, maximum_pages_per_window):
 def _role_partition_acquisition(partition):
     if partition not in CHUNKED_PARTITIONS:
         return {}
+    resources_by_name = {
+        "PractitionerRole": _date_partition_settings(ceiling=25000, maximum_pages_per_window=64),
+        **{
+            resource: _date_partition_settings(ceiling=10000, maximum_pages_per_window=24)
+            for resource in sorted(COMPANION_RESOURCES)
+        },
+    }
     return {
         "provider_directory_last_updated_partition_acquisition": {
             "enabled": True,
-            "resources": {"PractitionerRole": _date_partition_settings(ceiling=25000, maximum_pages_per_window=64)},
+            "resources": resources_by_name,
         },
     }
 

@@ -70,9 +70,19 @@ def test_highmark_role_chunks_use_count_only_requests_and_bounded_windows(tenant
     chunk_config_by_tenant = {}
     for tenant, tenant_source in tenant_sources.items():
         config, _ = directory._last_updated_partition_config(tenant_source, "PractitionerRole")
-        assert directory._last_updated_partition_config(tenant_source, "Organization")[0] is None
+        assert directory._last_updated_partition_config(tenant_source, "Endpoint")[0] is None
         if config is not None:
             chunk_config_by_tenant[tenant] = config
+            for companion in directory.highmark.COMPANION_RESOURCES:
+                companion_config, _ = directory._last_updated_partition_config(tenant_source, companion)
+                assert companion_config is not None
+                assert companion_config.census_mode == "unfiltered-leaf-sum-v1"
+                assert companion_config.page_count == 500 and 0 < companion_config.ceiling <= 10000
+                assert 0 < companion_config.maximum_pages_per_window <= 24
+                assert directory._source_resource_timeout(tenant_source, companion, 15) >= 60
+        else:
+            for companion in directory.highmark.COMPANION_RESOURCES:
+                assert directory._last_updated_partition_config(tenant_source, companion)[0] is None
     assert set(chunk_config_by_tenant) == {"HM", "HMDE", "HMNY", "HMWV"}
 
     tenant_source = tenant_sources["HM"]
@@ -199,7 +209,7 @@ async def test_untrusted_retained_cursor_preserves_checkpoint_without_fetching(m
     monkeypatch.setattr(directory, "_reset_pagination_checkpoint", reset)
     scan_outcome = await directory._fetch_resource_rows(
         highmark_source,
-        "InsurancePlan",
+        "Endpoint",
         per_resource_limit=0,
         page_limit=0,
         page_count=500,
@@ -209,7 +219,7 @@ async def test_untrusted_retained_cursor_preserves_checkpoint_without_fetching(m
         retain_rows=False,
         pagination_checkpoint=context,
     )
-    load.assert_awaited_once_with(context, "InsurancePlan", f"{BASE}/HM/InsurancePlan?_count=500")
+    load.assert_awaited_once_with(context, "Endpoint", f"{BASE}/HM/Endpoint?_count=500")
     assert (
         not scan_outcome.complete
         and scan_outcome.next_url_remaining
@@ -247,7 +257,7 @@ async def test_malformed_search_page_cannot_complete_or_write(
     monkeypatch.setattr(directory, "_fetch_source_json", AsyncMock(return_value=(200, payload, None, 1)))
     write = AsyncMock(return_value=1)
     result = await directory._fetch_resource_rows(
-        tenant_sources["HM"],
+        tenant_sources["HMPAMS"],
         "InsurancePlan",
         per_resource_limit=0,
         page_limit=0,
@@ -264,7 +274,7 @@ async def test_malformed_search_page_cannot_complete_or_write(
 @pytest.mark.asyncio
 async def test_missing_bundle_type_is_only_allowed_on_issued_cursor(monkeypatch, tenant_sources):
     plan_by_field = {"resourceType": "InsurancePlan", "id": "synthetic-plan"}
-    base = f"{BASE}/HM"
+    base = f"{BASE}/HMPAMS"
     cursor = f"{base}?_getpages=opaque%2btoken&_getpagesoffset=1"
     last_page_by_field = {
         "resourceType": "Bundle",
@@ -279,7 +289,7 @@ async def test_missing_bundle_type_is_only_allowed_on_issued_cursor(monkeypatch,
     fetch = AsyncMock(side_effect=[(200, first_page_by_field, None, 1), (200, last_page_by_field, None, 1)])
     monkeypatch.setattr(directory, "_fetch_source_json", fetch)
     scan_outcome = await directory._fetch_resource_rows(
-        tenant_sources["HM"],
+        tenant_sources["HMPAMS"],
         "InsurancePlan",
         per_resource_limit=0,
         page_limit=0,
@@ -291,7 +301,7 @@ async def test_missing_bundle_type_is_only_allowed_on_issued_cursor(monkeypatch,
     assert fetch.await_args.args[1] == cursor
     with pytest.raises(ValueError, match="highmark_invalid_search_bundle"):
         directory.highmark.search_next_link(
-            directory, tenant_sources["HM"], last_page_by_field, "InsurancePlan", f"{base}/InsurancePlan"
+            directory, tenant_sources["HMPAMS"], last_page_by_field, "InsurancePlan", f"{base}/InsurancePlan"
         )
 
 
@@ -370,11 +380,23 @@ def _companion_checkpoints(context, resource, fault):
     return predecessor_by_field, {} if fault == "missing_successor" else identity_by_field
 
 
+def _legacy_role_only_tenant(tenant_source):
+    role_config = tenant_source["metadata_json"]["provider_directory_last_updated_partition_acquisition"]["resources"][
+        "PractitionerRole"
+    ]
+    partition_by_field = {"enabled": True, "resources": {"PractitionerRole": role_config}}
+    metadata_by_field = {
+        **tenant_source["metadata_json"],
+        "provider_directory_last_updated_partition_acquisition": partition_by_field,
+    }
+    return {**tenant_source, "metadata_json": metadata_by_field}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fault", [None, "missing_successor", "foreign_predecessor", "foreign_cursor"])
 async def test_retained_companion_uses_admitted_plan_and_preserves_progress(monkeypatch, tenant_sources, fault):
     """Only the verified successor may fetch, with both kinds of progress accounted for."""
-    tenant = tenant_sources["HM"]
+    tenant = _legacy_role_only_tenant(tenant_sources["HM"])
     base, resource = tenant["api_base"], "InsurancePlan"
     context = directory._pagination_checkpoint_context(
         tenant, [tenant["source_id"]], run_id="current", retry_of_run_id="original", pagination_root_run_id="original"
