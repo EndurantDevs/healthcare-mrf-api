@@ -231,12 +231,23 @@ async def test_connection_failure_defers_only_the_failed_route():
 
 
 @pytest.mark.asyncio
+async def test_transient_transport_failures_recover_after_multiple_route_deferrals():
+    failure = aiohttp.ClientConnectionError("synthetic transport blip")
+    transport, session, binding, clock, _ = client([Response(error=failure) for _ in range(3)] + [Response()])
+    await transport.request("POST", SEARCH_URL, PAYLOAD)
+    assert len(session.calls) == 4 and len(binding.deferrals) == 3
+    assert clock.sleeps == [5.0, 10.0, 15.0]
+
+
+@pytest.mark.asyncio
 async def test_terminal_transport_error_does_not_expose_exception_detail():
-    responses = [Response(error=aiohttp.ClientConnectionError("synthetic private connection detail")) for _ in range(3)]
-    transport, session, binding, _, _ = client(responses)
+    responses = [Response(error=aiohttp.ClientConnectionError("synthetic private connection detail")) for _ in range(6)]
+    transport, session, binding, clock, _ = client(responses)
     with pytest.raises(VSPDirectoryError, match="^vsp_http_transport_failed$"):
         await transport.request("POST", SEARCH_URL, PAYLOAD)
-    assert len(session.calls) == 3 and len(binding.deferrals) == 2
+    assert len(session.calls) == 6 and len(binding.deferrals) == 5
+    assert [call[0] for call in session.calls] == [0.0, 5.0, 15.0, 30.0, 50.0, 75.0]
+    assert sum(clock.sleeps) == 75.0
 
 
 @pytest.mark.asyncio

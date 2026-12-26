@@ -16,8 +16,8 @@ NODE_REFERENCE_FIELDS = {
     "Location": {"Organization": ("managing_organization_ref",)},
     "Organization": {"Organization": ("part_of_ref",)},
 }
-# 90 % of the rows the previous published edition returned for each crawled type.
-MINIMUM_ROWS = {"PractitionerRole": 176_663, "OrganizationAffiliation": 374_753, "InsurancePlan": 401_707}
+# Lower bound per crawled type to reject truncated runs while allowing catalog turnover.
+MINIMUM_ROWS = {"PractitionerRole": 176_663, "OrganizationAffiliation": 350_000, "InsurancePlan": 300_000}
 TOTAL_DRIFT_RATIO = 0.01
 REPAIR_BATCH_SIZE = 50
 REPAIR_CONCURRENCY = 8

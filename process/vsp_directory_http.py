@@ -26,6 +26,10 @@ from process.vsp_directory_contract import (
     validated_url,
 )
 
+_MAX_THROTTLE_ATTEMPTS = 3
+_MAX_TRANSPORT_ATTEMPTS = 6
+_MAX_TRANSPORT_BACKOFF_SECONDS = 30.0
+
 
 def _unique_object(pairs):
     object_by_key = {}
@@ -203,7 +207,9 @@ class VSPHTTP:
         )
         key = request_key(method, url, body)
         async with self._lock:
-            for attempt in range(3):
+            throttle_attempts = 0
+            transport_attempts = 0
+            while throttle_attempts + transport_attempts < _MAX_TRANSPORT_ATTEMPTS:
                 require(self.requests < self.max_requests, "vsp_request_budget_exhausted")
                 await self.wait(max(0.0, self._last_request + MIN_REQUEST_INTERVAL - self.clock()))
                 selection = self.binding.select(url, key) if self.binding is not None else None
@@ -219,13 +225,19 @@ class VSPHTTP:
                     if reply is not None:
                         return reply
                     # The same origin delay applies across the entire proxy pool.
+                    throttle_attempts += 1
                     boundary = datetime.now(UTC) + timedelta(seconds=delay)
                     await self.pause(boundary.isoformat(), self._cooldowns())
-                    require(attempt < 2, "vsp_http_retry_exhausted")
+                    require(throttle_attempts < _MAX_THROTTLE_ATTEMPTS, "vsp_http_retry_exhausted")
                     await self.wait(delay)
                 except aiohttp.ClientError, TimeoutError:
-                    require(attempt < 2, "vsp_http_transport_failed")
-                    delay = 5.0 * (attempt + 1)
+                    transport_attempts += 1
+                    require(
+                        transport_attempts < _MAX_TRANSPORT_ATTEMPTS
+                        and throttle_attempts + transport_attempts < _MAX_TRANSPORT_ATTEMPTS,
+                        "vsp_http_transport_failed",
+                    )
+                    delay = min(_MAX_TRANSPORT_BACKOFF_SECONDS, 5.0 * transport_attempts)
                     boundary = datetime.now(UTC) + timedelta(seconds=delay)
                     if self.binding is not None:
                         self.binding.defer(selection.proxy_id, boundary.isoformat())
