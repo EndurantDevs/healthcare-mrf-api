@@ -2,6 +2,7 @@
 """Direct single-pass Rust streaming capture and replay verification for `descriptor_version = 7`."""
 
 import asyncio
+import contextlib
 import inspect
 import json
 import re
@@ -209,20 +210,39 @@ def _supports_compact_v2_stream(source_export):
     )
 
 
-async def _is_compact_v2_chunks_accepted(chunks_factory, feed_fn):
-    iterator = chunks_factory()
+async def _next_compact_v2_chunk(iterator, sentinel):
+    """Fetch the next binary chunk from a compact_v2 stream iterator or return sentinel at EOF."""
     try:
-        async for chunk in iterator:
-            try:
-                status = await drain_operation(
-                    asyncio.to_thread(feed_fn, chunk),
-                    preserve_cancellation=True,
-                )
-            except (UnicodeError, ValueError) as error:
-                _translate_native_error(error)
-            if status != "accepted":
-                return False
-        return True
+        return await anext(iterator)
+    except StopAsyncIteration:
+        return sentinel
+
+
+async def _is_compact_v2_chunks_accepted(chunks_factory, feed_fn):
+    """Overlap next compact_v2 chunk network read with native Rust ingestion."""
+    from process.network_fhir_typed_source import _STREAM_END, _drain_prefetch_task
+
+    iterator = chunks_factory()
+    prefetch_task = None
+    try:
+        try:
+            chunk = await _next_compact_v2_chunk(iterator, _STREAM_END)
+            while chunk is not _STREAM_END:
+                prefetch_task = asyncio.create_task(_next_compact_v2_chunk(iterator, _STREAM_END))
+                try:
+                    status = await drain_operation(
+                        asyncio.to_thread(feed_fn, chunk),
+                        preserve_cancellation=True,
+                    )
+                except (UnicodeError, ValueError) as error:
+                    _translate_native_error(error)
+                if status != "accepted":
+                    return False
+                chunk = await prefetch_task
+                prefetch_task = None
+            return True
+        finally:
+            await _drain_prefetch_task(prefetch_task)
     finally:
         await drain_operation(iterator.aclose(), preserve_cancellation=True)
 
@@ -432,27 +452,47 @@ async def _copy_bytes_chunks(copy_bytes):
         yield view[offset : offset + _COPY_CHUNK_BYTES]
 
 
+async def _await_prefetch_task(task: asyncio.Task):
+    """Await a background thread-pool prefetch task inside drain_operation."""
+    return await task
+
+
 async def _copy_streaming_table(connection, stage, capture, kind):
+    """Overlap next native binary-COPY batch encoding with PostgreSQL copy_to_table writes."""
     columns = _V7_COLUMNS[kind]
-    while True:
+    prefetch_task = None
+    try:
         copy_bytes, row_count = await drain_operation(
             asyncio.to_thread(capture.next_table_batch_copy_bytes, kind, _COPY_BATCH_ROWS),
             preserve_cancellation=True,
         )
-        if not row_count:
-            return
-        copied = await drain_operation(
-            connection.copy_to_table(
-                stage.names[kind],
-                schema_name=stage.schema_name,
-                columns=columns,
-                source=_copy_bytes_chunks(copy_bytes),
-                format="binary",
-            ),
-            preserve_cancellation=True,
-        )
-        copy_bytes = None
-        require(copied == "COPY " + str(row_count), "hyperedge_copy_count")
+        while row_count:
+            prefetch_task = asyncio.create_task(
+                asyncio.to_thread(capture.next_table_batch_copy_bytes, kind, _COPY_BATCH_ROWS)
+            )
+            copied = await drain_operation(
+                connection.copy_to_table(
+                    stage.names[kind],
+                    schema_name=stage.schema_name,
+                    columns=columns,
+                    source=_copy_bytes_chunks(copy_bytes),
+                    format="binary",
+                ),
+                preserve_cancellation=True,
+            )
+            copy_bytes = None
+            require(copied == "COPY " + str(row_count), "hyperedge_copy_count")
+            copy_bytes, row_count = await drain_operation(
+                _await_prefetch_task(prefetch_task), preserve_cancellation=True
+            )
+            prefetch_task = None
+    finally:
+        if prefetch_task is not None:
+            if not prefetch_task.done():
+                with contextlib.suppress(Exception):
+                    await drain_operation(_await_prefetch_task(prefetch_task), preserve_cancellation=True)
+            elif not prefetch_task.cancelled():
+                prefetch_task.exception()
 
 
 async def materialize_streaming_typed_source_graph(connection, stage, capture, document):

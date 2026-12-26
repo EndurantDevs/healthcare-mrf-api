@@ -3,6 +3,8 @@
 
 import json
 import re
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from types import SimpleNamespace
@@ -455,6 +457,71 @@ async def verify_typed_graph_capture(
     return stage
 
 
+_PREFETCHED_CAPTURE_METADATA: ContextVar[tuple[object, dict[str, str | None], list[bool], object] | None] = ContextVar(
+    "prefetched_typed_capture_metadata", default=None
+)
+
+
+@asynccontextmanager
+async def prefetched_typed_capture_metadata(connection, capture_ids):
+    """Prefetch frozen capture namespace comments in one query for a transaction's recipe batch."""
+    from process.network_phase_transactions import phase_commit_tracker
+
+    if not getattr(connection, "is_in_transaction", lambda: False)():
+        yield
+        return
+    schemas: list[str] = []
+    seen_schemas: set[str] = set()
+    for capture_id in capture_ids:
+        if type(capture_id) is not str:
+            continue
+        try:
+            schema = PREFIX + UUID(capture_id).hex
+        except ValueError:
+            continue
+        if schema not in seen_schemas:
+            seen_schemas.add(schema)
+            schemas.append(schema)
+    if len(schemas) < 2:
+        yield
+        return
+    metadata_by_schema: dict[str, str | None] = {schema: None for schema in schemas}
+    fetched_rows = await connection.fetch(
+        "SELECT n.nspname, CASE WHEN octet_length(obj_description(n.oid,'pg_namespace')) <= 262144 "
+        "THEN obj_description(n.oid,'pg_namespace') END AS metadata "
+        "FROM pg_namespace n WHERE n.nspname = ANY($1::text[])",
+        schemas,
+    )
+    for fetched_row in fetched_rows:
+        metadata_by_schema[fetched_row["nspname"]] = fetched_row["metadata"]
+    active_flags = [True]
+    commit_tracker = phase_commit_tracker(connection)
+    token = _PREFETCHED_CAPTURE_METADATA.set((connection, metadata_by_schema, active_flags, commit_tracker))
+    try:
+        yield
+    finally:
+        active_flags[0] = False
+        _PREFETCHED_CAPTURE_METADATA.reset(token)
+
+
+async def _load_capture_schema_comment(connection, schema: str) -> str | None:
+    """Read one frozen capture namespace comment from the active batch prefetch or pg_namespace."""
+    prefetched_scope = _PREFETCHED_CAPTURE_METADATA.get()
+    if (
+        prefetched_scope is not None
+        and prefetched_scope[0] is connection
+        and prefetched_scope[2][0]
+        and (prefetched_scope[3] is None or not prefetched_scope[3]())
+        and schema in prefetched_scope[1]
+    ):
+        return prefetched_scope[1][schema]
+    return await connection.fetchval(
+        "SELECT CASE WHEN octet_length(obj_description(n.oid,'pg_namespace')) <= 262144 "
+        "THEN obj_description(n.oid,'pg_namespace') END FROM pg_namespace n WHERE n.nspname=$1",
+        schema,
+    )
+
+
 async def resolve_typed_graph_capture_reference(connection, *, expected_anchor, capture_sha256, catalog_generation):
     """Load bounded edition metadata stored with the schema-qualified snapshot."""
     require(connection.is_in_transaction(), "transaction_required")
@@ -468,15 +535,11 @@ async def resolve_typed_graph_capture_reference(connection, *, expected_anchor, 
         "reference_hash",
     )
     schema = PREFIX + UUID(expected_anchor.capture_id).hex
-    metadata = await connection.fetchval(
-        "SELECT CASE WHEN octet_length(obj_description(n.oid,'pg_namespace')) <= 262144 "
-        "THEN obj_description(n.oid,'pg_namespace') END FROM pg_namespace n WHERE n.nspname=$1",
-        schema,
-    )
-    require(type(metadata) is str and metadata.startswith(COMMENT_PREFIXES), "reference_metadata")
-    prefix = next(candidate for candidate in COMMENT_PREFIXES if metadata.startswith(candidate))
+    schema_comment = await _load_capture_schema_comment(connection, schema)
+    require(type(schema_comment) is str and schema_comment.startswith(COMMENT_PREFIXES), "reference_metadata")
+    prefix = next(candidate for candidate in COMMENT_PREFIXES if schema_comment.startswith(candidate))
     try:
-        document = validate_typed_capture(json.loads(metadata[len(prefix) :]))
+        document = validate_typed_capture(json.loads(schema_comment[len(prefix) :]))
     except (TypeError, ValueError, KeyError) as error:
         raise ValueError("registry_fhir_typed_reference_invalid") from error
     require(document["capture_sha256"] == capture_sha256, "reference_context")

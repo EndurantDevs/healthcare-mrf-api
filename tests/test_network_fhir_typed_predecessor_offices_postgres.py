@@ -345,6 +345,7 @@ def _binding_doc(coords, source_key: str, source_generation: str | None) -> dict
     """Build a realistic catalog binding document_json matching production 6-coordinate predicates."""
     binding_by_field = {
         "source_system": coords.source_system,
+        "source_id": coords.source_id,
         "dataset_schema": coords.dataset_schema,
         "dataset_id": coords.dataset_id,
         "producer_id": coords.producer_id,

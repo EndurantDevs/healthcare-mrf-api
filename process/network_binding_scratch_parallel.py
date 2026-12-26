@@ -39,12 +39,19 @@ _SCRATCH_LOCK_PREFIX = "binding_build_scratch:"
 _SCRATCH_MARKER_TABLE = "_binding_build_scratch_v1"
 _SCRATCH_REBUILD_TABLE = "_binding_grouped_rebuild"
 _SCRATCH_DELTA_TABLE = "_binding_audit_delta"
+SCRATCH_EXCLUDED_LOCS_TABLE = "_binding_carry_excluded_locs"
 _MAX_DELTA_AUDIT_GROUPS = 250_000
 BINDING_TABLE_NAME = "provider_location_binding"
 BINDING_PK_INDEX_NAME = "provider_location_binding_pkey"
 BINDING_LOC_INDEX_NAME = "typed_office_location_idx"
 _ALLOWED_SCRATCH_TABLES = frozenset(
-    {_SCRATCH_MARKER_TABLE, BINDING_TABLE_NAME, _SCRATCH_REBUILD_TABLE, _SCRATCH_DELTA_TABLE}
+    {
+        _SCRATCH_MARKER_TABLE,
+        BINDING_TABLE_NAME,
+        _SCRATCH_REBUILD_TABLE,
+        _SCRATCH_DELTA_TABLE,
+        SCRATCH_EXCLUDED_LOCS_TABLE,
+    }
 )
 _ALLOWED_SCRATCH_INDEXES = frozenset({BINDING_PK_INDEX_NAME, BINDING_LOC_INDEX_NAME})
 _MAX_LOCK_ATTEMPTS = 4
@@ -236,6 +243,7 @@ async def _drop_binding_scratch_safely(connection, schema_name: str) -> None:
     with contextlib.suppress(Exception):
         async with connection.transaction(isolation="read_committed"):
             await connection.execute("SET LOCAL lock_timeout = '5s'")
+            await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{SCRATCH_EXCLUDED_LOCS_TABLE} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_DELTA_TABLE} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{_SCRATCH_REBUILD_TABLE} RESTRICT")
             await connection.execute(f"DROP TABLE IF EXISTS {quoted_schema}.{BINDING_TABLE_NAME} RESTRICT")
@@ -803,6 +811,7 @@ async def has_adopted_scratch_typed_bindings(connection, copy_target, matches) -
             await connection.execute(f"ALTER TABLE {scratch_delta_rel} SET SCHEMA {candidate_ns}")
         else:
             await connection.execute(f"DROP TABLE {scratch_delta_rel} RESTRICT")
+    await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{SCRATCH_EXCLUDED_LOCS_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE {scratch_ns}.{_SCRATCH_MARKER_TABLE} RESTRICT")
     await connection.execute(f"DROP SCHEMA {scratch_ns} RESTRICT")
     if scratch.needs_analyze:
@@ -826,6 +835,7 @@ async def drop_binding_scratch_in_tx(connection, matches) -> None:
         await _cleanup_and_unlock_binding_scratch(connection, scratch)
         return
     scratch_ns = _identifier(scratch.schema_name)
+    await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{SCRATCH_EXCLUDED_LOCS_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_DELTA_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{_SCRATCH_REBUILD_TABLE} RESTRICT")
     await connection.execute(f"DROP TABLE IF EXISTS {scratch_ns}.{BINDING_TABLE_NAME} RESTRICT")

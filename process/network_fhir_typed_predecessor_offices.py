@@ -18,6 +18,8 @@ from process.network_fhir_source_witness_contract import digest
 from process.network_fhir_typed_contract import CANONICALIZER_VERSION, POLICY
 from process.network_fhir_typed_office_lookup import copy_from_query_to_consumer
 from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
+from process.network_membership_candidate_lifecycle import _control_namespace
+from process.network_membership_copy import MAX_INPUT_BYTES
 from process.network_phase_transactions import disable_coordinator_timeouts, optional_build_settings_scope
 from process.network_serving_read import PinnedNetworkServingManifest, resolve_network_serving_manifest
 from process.registry_fhir_catalog_sources import fhir_catalog_source_generation
@@ -123,6 +125,117 @@ _CATALOG_EQUIVALENCE_SQL = """
 """
 
 
+_APPROVED_REVISION_FINGERPRINT_SQL = """
+    WITH selected AS MATERIALIZED (
+      SELECT record_kind, record_key, record_revision, custom_revision, record_json
+      FROM ONLY {control}.registry_approved_record WHERE approved_revision = $1
+    ), fingerprints AS MATERIALIZED (
+      SELECT record_kind, record_key,
+        octet_length(jsonb_build_array(record_kind, record_key, record_revision,
+          custom_revision, record_json)::text) AS document_bytes,
+        CASE WHEN octet_length(jsonb_build_array(record_kind, record_key, record_revision,
+          custom_revision, record_json)::text) <= $2 THEN
+          encode(sha256(convert_to(jsonb_build_array(record_kind, record_key, record_revision,
+            custom_revision, record_json)::text, 'UTF8')), 'hex') END AS fingerprint
+      FROM selected
+    ), bounds AS (
+      SELECT coalesce(max(document_bytes), 0) <= $2 AND count(*) * 64 +
+        octet_length(jsonb_build_array($3::text, $1::bigint, '')::text) <= $2 AS is_bounded
+      FROM fingerprints
+    ), bounded AS (
+      SELECT fingerprints.* FROM fingerprints, bounds WHERE bounds.is_bounded
+    )
+    SELECT bounds.is_bounded,
+      encode(sha256(convert_to(jsonb_build_array(
+        $3::text, $1::bigint,
+        coalesce((SELECT string_agg(fingerprint, '' ORDER BY record_kind COLLATE "C", record_key COLLATE "C") FROM bounded), '')
+      )::text, 'UTF8')), 'hex') AS generation_id
+    FROM bounds
+"""
+
+
+_EFFECTIVE_CATALOG_SIGNATURE_SQL = """
+    WITH src_inputs AS MATERIALIZED (
+      SELECT slot, source_system, source_id, dataset_schema, dataset_id, producer_id, edition_id, source_generation
+      FROM unnest($2::integer[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[])
+        AS s(slot, source_system, source_id, dataset_schema, dataset_id, producer_id, edition_id, source_generation)
+    ), catalog_bindings AS MATERIALIZED (
+      SELECT src.slot, b.binding_id, b.network_id, b.document_json,
+        (b.document_json ? 'source_id') AS has_document_source_id,
+        n.network_id IS NOT NULL AS has_catalog_network,
+        n.archived AS catalog_network_archived,
+        s.descriptor_json IS NOT NULL AS has_binding_source,
+        coalesce(s.descriptor_json->'source_aliases', jsonb_build_array(s.descriptor_json->'coordinates'->'source_id')) AS source_aliases
+      FROM src_inputs src
+      JOIN ONLY {catalog}.registry_fhir_catalog_binding b
+        ON b.metadata_generation = $10
+       AND b.source_id = src.source_id
+       AND (NOT (b.document_json ? 'source_id') OR b.document_json->>'source_id' = src.source_id)
+       AND b.document_json->>'source_system' = src.source_system
+       AND b.document_json->>'dataset_schema' = src.dataset_schema
+       AND b.document_json->>'dataset_id' = src.dataset_id
+       AND b.document_json->>'producer_id' = src.producer_id
+       AND b.document_json->>'edition_id' = src.edition_id
+      LEFT JOIN ONLY {catalog}.registry_fhir_catalog_network n
+        ON n.metadata_generation = b.metadata_generation AND n.network_id = b.network_id
+      LEFT JOIN ONLY {catalog}.registry_fhir_catalog_source s
+        ON s.source_generation = b.document_json->'source_scope'->>'source_generation'
+    ), manual_matches AS (
+      {manual_matches}
+    ), manual_bindings AS MATERIALIZED (
+      SELECT manual_matches.*, max(custom_revision) OVER(PARTITION BY slot, binding_id) AS latest FROM manual_matches
+    ), overrides AS MATERIALIZED (
+      SELECT slot, binding_id, min(manual_id::integer) AS network_id,
+        bool_or(manual_archived::boolean) AS archived,
+        count(DISTINCT (manual_id, manual_archived)) > 1 AS conflicting
+      FROM manual_bindings WHERE custom_revision = latest GROUP BY slot, binding_id
+    ), effective_bindings AS MATERIALIZED (
+      SELECT c.slot, c.document_json->>'source_key' AS source_key,
+        c.document_json->'source_scope' AS source_scope,
+        c.has_document_source_id, c.has_catalog_network, c.has_binding_source, c.catalog_network_archived,
+        coalesce(o.network_id, c.network_id) AS effective_network_id,
+        coalesce(o.archived, false) AS excluded, coalesce(o.conflicting, false) AS conflicting,
+        o.binding_id IS NOT NULL AS overridden, n.record_key AS manual_network_key,
+        n.record_json->>'archived' AS network_archived
+      FROM catalog_bindings c LEFT JOIN overrides o USING(slot, binding_id)
+      LEFT JOIN ONLY {control}.registry_approved_record n
+        ON n.approved_revision = $1 AND n.record_kind = 'network'
+       AND n.record_key = coalesce(o.network_id, c.network_id)::text
+    ), approved_network_bindings AS MATERIALIZED (
+      SELECT slot, source_key, source_scope, effective_network_id AS network_id
+      FROM effective_bindings
+      WHERE has_document_source_id AND has_catalog_network AND has_binding_source
+        AND NOT excluded AND NOT coalesce(network_archived::boolean, catalog_network_archived) AND NOT conflicting
+    ), slot_invalid AS (
+      SELECT slot FROM effective_bindings
+      WHERE NOT has_document_source_id OR NOT has_catalog_network OR NOT has_binding_source OR conflicting
+         OR (overridden AND NOT excluded AND manual_network_key IS NULL)
+      UNION
+      SELECT slot FROM approved_network_bindings GROUP BY slot, source_key HAVING count(*) > 1
+    ), slot_digests AS (
+      SELECT slot,
+        encode(sha256(convert_to(
+          coalesce(jsonb_agg(
+            jsonb_build_array(source_key, source_scope, network_id)
+            ORDER BY source_key COLLATE "C", source_scope::text COLLATE "C", network_id
+          )::text, '[]'), 'UTF8')), 'hex') AS digest
+      FROM approved_network_bindings GROUP BY slot
+    ), src_docs AS (
+      SELECT source_generation,
+        encode(sha256(convert_to(descriptor_json::text, 'UTF8')), 'hex') AS descriptor_sha
+      FROM ONLY {catalog}.registry_fhir_catalog_source
+      WHERE source_generation = ANY($9::text[]) AND profile = 'published_normalized'
+    )
+    SELECT src.slot, sd.descriptor_sha,
+      coalesce(d.digest, 'empty') AS effective_digest,
+      (inv.slot IS NOT NULL) AS is_invalid
+    FROM src_inputs src
+    JOIN src_docs sd ON sd.source_generation = src.source_generation
+    LEFT JOIN slot_digests d ON d.slot = src.slot
+    LEFT JOIN slot_invalid inv ON inv.slot = src.slot
+"""
+
+
 @dataclass(frozen=True, slots=True)
 class PredecessorOfficeReuse:
     """Verified predecessor bindings relation and per-recipe office counters eligible for reuse."""
@@ -139,6 +252,9 @@ class _ReuseCandidate:
     catalog_generation: str
     matched_offices: int
     missing_offices: int
+    prev_approved_revision: int
+    prev_approved_generation_sha256: str
+    has_approval_change: bool = False
 
 
 class _ReusedBindingCountMismatch(Exception):
@@ -214,6 +330,8 @@ def _candidate_reusable_recipes(
     inventory_by_recipe: dict[str, tuple[dict, dict]],
     approved,
     address_source,
+    *,
+    allow_approval_change: bool = False,
 ) -> list[_ReuseCandidate]:
     """Return candidates matching predecessor capture, catalog generation, policy, address, and approval metadata."""
     expected_address = _json_roundtrip(asdict(address_source))
@@ -231,6 +349,12 @@ def _candidate_reusable_recipes(
             if approval.catalog_bindings is None and approval.catalog_generation is not None
             else fhir_catalog_source_generation(approval.catalog_descriptor)
         )
+        prev_approved_rev = derivation["approved_revision"]
+        prev_approved_gen = derivation["approved_generation_sha256"]
+        has_same_rev_gen_mismatch = (
+            prev_approved_rev == approved.approved_revision and prev_approved_gen != approved.generation_id
+        )
+        has_approval_change = prev_approved_rev != approved.approved_revision
         if (
             derivation["capture_sha256"] != recipe.source_pin.generation_id
             or contribution["catalog_generation"] != recipe.source_pin.catalog_generation
@@ -238,8 +362,11 @@ def _candidate_reusable_recipes(
             or derivation["office_policy"] != POLICY
             or derivation["canonicalizer_version"] != CANONICALIZER_VERSION
             or derivation["address_source"] != expected_address
-            or derivation["approved_revision"] != approved.approved_revision
-            or derivation["approved_generation_sha256"] != approved.generation_id
+            or type(prev_approved_rev) is not int
+            or prev_approved_rev < 0
+            or type(prev_approved_gen) is not str
+            or has_same_rev_gen_mismatch
+            or (has_approval_change and (not allow_approval_change or approval.catalog_bindings is None))
         ):
             continue
         candidates.append(
@@ -249,6 +376,9 @@ def _candidate_reusable_recipes(
                 catalog_generation=current_catalog_generation,
                 matched_offices=int(derivation["matched_offices"]),
                 missing_offices=int(derivation["missing_offices"]),
+                prev_approved_revision=prev_approved_rev,
+                prev_approved_generation_sha256=prev_approved_gen,
+                has_approval_change=has_approval_change,
             )
         )
     return candidates
@@ -351,12 +481,142 @@ async def _load_predecessor_inventory_entries(connection, source_manifest, contr
     return bindings_table, entries
 
 
+async def _effective_catalog_slot_signatures(
+    connection,
+    control_namespace: str,
+    catalog_schema: str,
+    metadata_generation: str,
+    approved_revision: int,
+    candidates: Sequence[_ReuseCandidate],
+) -> dict[int, tuple[str, str, bool]]:
+    """Compute per-slot descriptor and effective approved binding digests including manual overrides."""
+    from process.registry_imported_catalog_bindings import _batch_manual_matches
+
+    column_lists = tuple([] for _ in range(8))
+    for candidate in candidates:
+        param_fields = (candidate.recipe_index, *candidate.sql_parameters, candidate.catalog_generation)
+        for column_list, param_field in zip(column_lists, param_fields, strict=True):
+            column_list.append(param_field)
+    query = _EFFECTIVE_CATALOG_SIGNATURE_SQL.format(
+        catalog=catalog_schema,
+        control=control_namespace,
+        manual_matches=_batch_manual_matches(control_namespace, fhir_only=True),
+    )
+    signature_rows = await connection.fetch(query, approved_revision, *column_lists, metadata_generation)
+    return {
+        int(entry["slot"]): (str(entry["descriptor_sha"]), str(entry["effective_digest"]), bool(entry["is_invalid"]))
+        for entry in signature_rows
+    }
+
+
+async def _resolve_effective_catalog_schemas(
+    connection, control_namespace: str, prev_metadata_generation: str, curr_catalog_bindings
+) -> tuple[str, str] | None:
+    """Resolve readable predecessor and current catalog schemas and verify registry_approved_record access."""
+    prev_schema = await _readable_catalog_schema(connection, control_namespace, prev_metadata_generation)
+    curr_schema = (
+        prev_schema
+        if prev_metadata_generation == curr_catalog_bindings.metadata_generation
+        and curr_catalog_bindings.prepared_inventory_token is None
+        else await _readable_catalog_schema(
+            connection,
+            control_namespace,
+            curr_catalog_bindings.metadata_generation,
+            prepared_token=curr_catalog_bindings.prepared_inventory_token,
+        )
+    )
+    if prev_schema is None or curr_schema is None:
+        return None
+    has_approved_table = bool(
+        await connection.fetchval(
+            "SELECT to_regclass($1::text) IS NOT NULL "
+            "AND COALESCE(has_table_privilege(to_regclass($1::text), 'SELECT'), false)",
+            f"{control_namespace}.registry_approved_record",
+        )
+    )
+    return (prev_schema, curr_schema) if has_approved_table else None
+
+
+async def _has_matching_approved_revision_fingerprint(
+    connection, control_namespace: str, approved_revision: int, expected_generation_sha256: str
+) -> bool:
+    """Confirm registry_approved_record at approved_revision reproduces expected_generation_sha256."""
+    fingerprint_row = await connection.fetchrow(
+        _APPROVED_REVISION_FINGERPRINT_SQL.format(control=control_namespace),
+        approved_revision,
+        MAX_INPUT_BYTES,
+        control_namespace[1:-1],
+    )
+    return (
+        fingerprint_row is not None
+        and fingerprint_row["is_bounded"] is True
+        and fingerprint_row["generation_id"] == expected_generation_sha256
+    )
+
+
+async def _matching_effective_catalog_slots(
+    connection,
+    control_schema: str | None,
+    prev_metadata_generation: str,
+    curr_catalog_bindings,
+    approved,
+    candidates: Sequence[_ReuseCandidate],
+) -> set[int]:
+    """Return candidate slots whose source descriptor and effective approved bindings match across approval bumps."""
+    if not candidates:
+        return set()
+    control_namespace = _control_namespace(control_schema)
+    schemas = await _resolve_effective_catalog_schemas(
+        connection, control_namespace, prev_metadata_generation, curr_catalog_bindings
+    )
+    if schemas is None:
+        return set()
+    prev_schema, curr_schema = schemas
+    curr_signatures = await _effective_catalog_slot_signatures(
+        connection,
+        control_namespace,
+        curr_schema,
+        curr_catalog_bindings.metadata_generation,
+        approved.approved_revision,
+        candidates,
+    )
+    by_prev_scope: dict[tuple[int, str], list[_ReuseCandidate]] = {}
+    for candidate in candidates:
+        scope_key = (candidate.prev_approved_revision, candidate.prev_approved_generation_sha256)
+        by_prev_scope.setdefault(scope_key, []).append(candidate)
+    matched_slots: set[int] = set()
+    for (prev_rev, prev_gen_sha), group_candidates in by_prev_scope.items():
+        if not await _has_matching_approved_revision_fingerprint(connection, control_namespace, prev_rev, prev_gen_sha):
+            continue
+        prev_signatures = await _effective_catalog_slot_signatures(
+            connection, control_namespace, prev_schema, prev_metadata_generation, prev_rev, group_candidates
+        )
+        for candidate in group_candidates:
+            prev_sig = prev_signatures.get(candidate.recipe_index)
+            curr_sig = curr_signatures.get(candidate.recipe_index)
+            if (
+                prev_sig is not None
+                and curr_sig is not None
+                and not prev_sig[2]
+                and not curr_sig[2]
+                and prev_sig[:2] == curr_sig[:2]
+            ):
+                matched_slots.add(candidate.recipe_index)
+    return matched_slots
+
+
 async def _allowed_catalog_slots(
-    connection, source_manifest, read_context, control_schema, candidates: Sequence[_ReuseCandidate]
+    connection, source_manifest, read_context, control_schema, approved, candidates: Sequence[_ReuseCandidate]
 ) -> set[int]:
     """Confirm which candidate recipes have identical effective catalog bindings to source_manifest."""
     catalog_bindings = getattr(getattr(read_context, "source_witness_runtime", None), "catalog_bindings", None)
     prev_catalog_gen = source_manifest.source_generations.get("fhir_catalog")
+    if any(candidate.has_approval_change for candidate in candidates):
+        if catalog_bindings is None or not isinstance(prev_catalog_gen, str):
+            return set()
+        return await _matching_effective_catalog_slots(
+            connection, control_schema, prev_catalog_gen, catalog_bindings, approved, candidates
+        )
     if catalog_bindings is None:
         return {candidate.recipe_index for candidate in candidates} if prev_catalog_gen is None else set()
     if prev_catalog_gen == catalog_bindings.metadata_generation:
@@ -375,6 +635,10 @@ async def resolve_predecessor_office_reuse(
     source_manifest = getattr(read_context, "source_manifest", None)
     if type(source_manifest) is not PinnedNetworkServingManifest:
         return None
+    catalog_bindings = getattr(getattr(read_context, "source_witness_runtime", None), "catalog_bindings", None)
+    allow_approval_change = catalog_bindings is not None and isinstance(
+        source_manifest.source_generations.get("fhir_catalog"), str
+    )
     try:
         async with connection.transaction():
             loaded = await _load_predecessor_inventory_entries(connection, source_manifest, control_schema)
@@ -383,11 +647,18 @@ async def resolve_predecessor_office_reuse(
             bindings_table, entries = loaded
             address_source, _roles = read_context.verified_office_inputs
             inventory_by_recipe = _index_predecessor_inventory(entries)
-            candidates = _candidate_reusable_recipes(recipes, inputs, inventory_by_recipe, approved, address_source)
+            candidates = _candidate_reusable_recipes(
+                recipes,
+                inputs,
+                inventory_by_recipe,
+                approved,
+                address_source,
+                allow_approval_change=allow_approval_change,
+            )
             if not candidates:
                 return None
             allowed_slots = await _allowed_catalog_slots(
-                connection, source_manifest, read_context, control_schema, candidates
+                connection, source_manifest, read_context, control_schema, approved, candidates
             )
     except _FATAL_POSTGRES_ERRORS:
         raise
