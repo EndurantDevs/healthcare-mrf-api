@@ -83,6 +83,9 @@ class TypedGraphMapping:
     table_names: dict
     metadata: dict
     provider_only_rows: int | None = None
+    provider_only_counts_by_network: dict[int, int] | None = None
+    is_provider_only_carry_skipped: bool = False
+    provider_only_dirty_filter: tuple[int, ...] | None = None
     membership_schema: str = "pg_temp"
     is_carried_from_predecessor: bool = False
     is_factored_source_group_merged: bool = False
@@ -1005,29 +1008,50 @@ async def _map_pair_pages(connection, stage, mapping, bindings, arguments):
             return totals_by_kind
 
 
-async def _map_provider_rows(connection, stage, mapping, bindings, arguments) -> int | None:
+async def _map_v7_provider_only_rows(
+    connection, stage, mapping, bindings, arguments, *, allowed_network_ids: tuple[int, ...] | None = None
+) -> int:
+    """Map v7 provider_only_roles into the temporary provider-only heap and record per-network counts."""
     generation_parameter = "$" + str(len(arguments)) + "::text"
-    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
-    if "provider_only_roles" in stage_names:
-        provider_only_relation = stage.relation("provider_only_roles")
-        async with optional_build_settings_scope(connection):
-            has_provider_only = await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {provider_only_relation})")
-            if not has_provider_only:
-                return 0
-            status = await connection.execute(
-                "INSERT INTO "
-                + mapping.relation("provider_only")
-                + " SELECT DISTINCT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
-                + generation_parameter
-                + ",CASE WHEN p.is_affiliation THEN 'OrganizationAffiliation' ELSE 'PractitionerRole' END,"
-                + "p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM "
-                + provider_only_relation
-                + " p JOIN "
-                + _mapping_binding_rows(bindings)
-                + " b ON b.source_key=p.network_source_key",
-                *arguments,
-            )
-        return _inserted_row_count(status)
+    provider_only_relation = stage.relation("provider_only_roles")
+    async with optional_build_settings_scope(connection):
+        if not await connection.fetchval(f"SELECT EXISTS(SELECT 1 FROM {provider_only_relation})"):
+            mapping.provider_only_counts_by_network = {}
+            return 0
+        filter_clause = f" WHERE b.network_id = ANY(${len(arguments) + 1}::integer[])" if allowed_network_ids else ""
+        extra_args = (list(allowed_network_ids),) if allowed_network_ids else ()
+        insert_sql = (
+            "INSERT INTO "
+            + mapping.relation("provider_only")
+            + " SELECT DISTINCT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
+            + generation_parameter
+            + ",CASE WHEN p.is_affiliation THEN 'OrganizationAffiliation' ELSE 'PractitionerRole' END,"
+            + "p.resource_id,p.network_source_key)::text,'UTF8')),'hex') FROM "
+            + provider_only_relation
+            + " p JOIN "
+            + _mapping_binding_rows(bindings)
+            + " b ON b.source_key=p.network_source_key"
+            + filter_clause
+        )
+        if not hasattr(connection, "fetch"):
+            status = await connection.execute(insert_sql, *arguments, *extra_args)
+            return _inserted_row_count(status)
+        count_entries = await connection.fetch(
+            f"WITH ins AS ({insert_sql} RETURNING network_id) "
+            "SELECT network_id, count(*)::bigint AS cnt FROM ins GROUP BY network_id",
+            *arguments,
+            *extra_args,
+        )
+    counts_by_net = {int(entry["network_id"]): int(entry["cnt"]) for entry in count_entries}
+    mapping.provider_only_counts_by_network = counts_by_net
+    return sum(counts_by_net.values())
+
+
+async def _map_cell_provider_only_rows(
+    connection, stage, mapping, bindings, arguments, *, allowed_network_ids: tuple[int, ...] | None = None
+) -> int:
+    """Map v5/plan-tier source_cells provider-only rows into the temporary heap and record per-network counts."""
+    generation_parameter = "$" + str(len(arguments)) + "::text"
     origin = source_origin(stage.document["origin"])
     cells_relation = stage.relation("cells")
     async with optional_build_settings_scope(connection):
@@ -1037,6 +1061,7 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments) ->
             "AND active IS DISTINCT FROM false AND cardinality(location_refs)=0 AND cardinality(network_refs)>0)"
         )
         if not has_provider_only:
+            mapping.provider_only_counts_by_network = {}
             return 0
         provider_sql = (
             PLAN_TIER_SET_PROVIDER_ONLY_SQL
@@ -1044,7 +1069,10 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments) ->
             else SET_PROVIDER_ONLY_SQL
         ).replace("{cells}", cells_relation)
         provider_sql = re.sub(r"\$(\d+)", lambda match: "$" + str(int(match[1]) + len(arguments)), provider_sql)
-        status = await connection.execute(
+        base_args = (*arguments, origin.source_uri.rstrip("/"), date.fromisoformat(stage.document["membership_as_of"]))
+        filter_clause = f" WHERE b.network_id = ANY(${len(base_args) + 1}::integer[])" if allowed_network_ids else ""
+        extra_args = (list(allowed_network_ids),) if allowed_network_ids else ()
+        insert_sql = (
             "INSERT INTO "
             + mapping.relation("provider_only")
             + " SELECT DISTINCT b.network_id,'npi',p.provider_id,encode(sha256(convert_to(jsonb_build_array('fhir-provider-only-v3',"
@@ -1053,12 +1081,41 @@ async def _map_provider_rows(connection, stage, mapping, bindings, arguments) ->
             + provider_sql
             + ") p JOIN "
             + _mapping_binding_rows(bindings)
-            + " b ON b.source_key=p.network_source_key",
-            *arguments,
-            origin.source_uri.rstrip("/"),
-            date.fromisoformat(stage.document["membership_as_of"]),
+            + " b ON b.source_key=p.network_source_key"
+            + filter_clause
         )
-    return _inserted_row_count(status)
+        if not hasattr(connection, "fetch"):
+            status = await connection.execute(insert_sql, *base_args, *extra_args)
+            return _inserted_row_count(status)
+        count_entries = await connection.fetch(
+            f"WITH ins AS ({insert_sql} RETURNING network_id) "
+            "SELECT network_id, count(*)::bigint AS cnt FROM ins GROUP BY network_id",
+            *base_args,
+            *extra_args,
+        )
+    counts_by_net = {int(entry["network_id"]): int(entry["cnt"]) for entry in count_entries}
+    mapping.provider_only_counts_by_network = counts_by_net
+    return sum(counts_by_net.values())
+
+
+async def _map_provider_rows(
+    connection,
+    stage,
+    mapping,
+    bindings,
+    arguments,
+    *,
+    allowed_network_ids: tuple[int, ...] | None = None,
+) -> int | None:
+    """Insert graph provider-only rows into mapping's temp heap, optionally restricted to dirty network_ids."""
+    stage_names = getattr(stage, "names", None) or getattr(getattr(stage, "stage", None), "names", {})
+    if "provider_only_roles" in stage_names:
+        return await _map_v7_provider_only_rows(
+            connection, stage, mapping, bindings, arguments, allowed_network_ids=allowed_network_ids
+        )
+    return await _map_cell_provider_only_rows(
+        connection, stage, mapping, bindings, arguments, allowed_network_ids=allowed_network_ids
+    )
 
 
 async def _require_mapping_counts(
@@ -1115,6 +1172,7 @@ class TypedGraphApproval:
     catalog_generation: str | None = None
     catalog_bindings: object = None
     catalog_slot: object = None
+    po_carry_directive: tuple[bool, tuple[int, ...] | None] | None = None
 
 
 async def typed_graph_bindings(connection, approval, *, control_schema, typed=False):
@@ -1276,10 +1334,20 @@ async def _finalize_mapping_record(
     """Map provider-only rows, verify counters, build mapping metadata, and release office staging."""
     mapping, approval, generation, arguments, bindings = prepared
     stage, approved_source = mapping.source_stage, approval.approved_source
+    po_carry_directive = getattr(approval, "po_carry_directive", None)
+    should_skip_po, dirty_filter = po_carry_directive if po_carry_directive is not None else (False, None)
     if _has_known_empty_provider_only_roles(stage):
         mapping.provider_only_rows = 0
+        mapping.provider_only_counts_by_network = {}
+    elif should_skip_po:
+        mapping.provider_only_rows = 0
+        mapping.provider_only_counts_by_network = {}
+        mapping.is_provider_only_carry_skipped = True
     else:
-        mapping.provider_only_rows = await _map_provider_rows(connection, stage, mapping, bindings, arguments)
+        mapping.provider_only_dirty_filter = dirty_filter
+        mapping.provider_only_rows = await _map_provider_rows(
+            connection, stage, mapping, bindings, arguments, allowed_network_ids=dirty_filter
+        )
     if isinstance(bindings, _PreparedBindingRows) and bindings.owned_table is not None and is_phase_pinned(connection):
         await connection.execute("DROP TABLE IF EXISTS " + bindings.owned_table)
     office_counts = await _require_mapping_counts(

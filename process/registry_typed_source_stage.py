@@ -344,10 +344,21 @@ async def _create_mapping_stage_target(connection, inputs, stage_id, read_contex
     return _MappingStageTarget(table, None, None, None, "pg_temp", table, None)
 
 
+def _po_carry_directive_for_recipe(recipe, po_carry) -> tuple[bool, tuple[int, ...] | None] | None:
+    """Return (should_skip_po, dirty_network_filter) for one typed FHIR recipe when PO carry is active."""
+    if po_carry is None:
+        return None
+    sha = hashlib.sha256(canonical_registry_source_recipes((recipe,)).encode()).hexdigest()
+    should_skip = po_carry.should_skip_fhir_po(sha)
+    dirty_filter = None if should_skip else po_carry.dirty_filter_for_fhir(sha)
+    return (should_skip, dirty_filter) if (should_skip or dirty_filter is not None) else None
+
+
 async def _collect_mapping_inputs(
-    connection, recipes, approved, read_context, source_reader, retained_proofs, control_schema
+    connection, recipes, approved, read_context, source_reader, retained_proofs, control_schema, *, allow_po_carry=False
 ):
     catalog_bindings = read_context.source_witness_runtime.catalog_bindings
+    po_carry = getattr(read_context, "provider_only_carry", None) if allow_po_carry else None
     slots = [None] * len(recipes)
     if catalog_bindings is not None and len(recipes) > 1:
         from process.registry_imported_catalog_bindings import prepare_published_fhir_binding_slots
@@ -377,6 +388,7 @@ async def _collect_mapping_inputs(
                 catalog_generation=recipe.source_pin.catalog_generation,
                 catalog_bindings=catalog_bindings,
                 catalog_slot=slot,
+                po_carry_directive=_po_carry_directive_for_recipe(recipe, po_carry),
             )
             inputs.append((read, approval, None))
     except BaseException:
@@ -536,7 +548,14 @@ async def _map_typed_recipes(
     from process.registry_imported_catalog_bindings import drop_published_fhir_binding_slots
 
     inputs = await _collect_mapping_inputs(
-        connection, recipes, approved, read_context, mode.source_reader, mode.retained_proofs, control_schema
+        connection,
+        recipes,
+        approved,
+        read_context,
+        mode.source_reader,
+        mode.retained_proofs,
+        control_schema,
+        allow_po_carry=mode.allow_predecessor_reuse,
     )
     batch_slots = [approval.catalog_slot for _stage, approval, _names in inputs if approval.catalog_slot is not None]
     try:

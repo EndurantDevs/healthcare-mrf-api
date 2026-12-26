@@ -14,7 +14,14 @@ use std::sync::Arc;
 #[path = "native_provider_fact_mapper.rs"]
 mod fact_mapper;
 pub use fact_mapper::{
-    native_provider_evidence_id, NativeProviderFactMapper, DEFAULT_FACT_SPILL_ROWS,
+    native_provider_evidence_id, native_provider_evidence_raw, NativeProviderFactMapper,
+    DEFAULT_FACT_SPILL_ROWS,
+};
+#[path = "provider_only_spool.rs"]
+mod po_spool;
+pub use po_spool::{
+    CompactNpiEvidenceRow, NativeFactWorkerMapper, ProviderOnlySortedSpool,
+    DEFAULT_SPOOL_IN_MEMORY_ROWS,
 };
 
 const CAPTURE_DIGEST_PREFIX: &[u8] = b"registry-native-provider-capture-v1:binary:";

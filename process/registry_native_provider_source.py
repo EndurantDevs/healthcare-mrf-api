@@ -8,18 +8,29 @@ import json
 import os
 import re
 import struct
-from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass, replace
+from contextlib import asynccontextmanager, nullcontext, suppress
+from dataclasses import dataclass, field, replace
 from tempfile import SpooledTemporaryFile, TemporaryFile
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
+import asyncpg
+
 from db.plan_release_storage import storage_identifier
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.network_fhir_source_witness_contract import digest
-from process.network_fhir_typed_office_lookup import copy_bytes_chunks, copy_from_query_to_consumer
-from process.network_phase_transactions import build_settings_scope, optional_build_settings_scope
+from process.network_fhir_typed_office_lookup import (
+    _relation_block_count,
+    copy_bytes_chunks,
+    copy_from_query_to_consumer,
+)
+from process.network_phase_transactions import (
+    build_settings_scope,
+    current_worker_pool_factory,
+    disable_coordinator_timeouts,
+    optional_build_settings_scope,
+)
 from process.provider_directory_profile import valid_npi_sql
 from process.registry_imported_catalog_bindings import (
     batch_native_binding_sql,
@@ -43,6 +54,12 @@ _EMPTY_MAPPING_SHA256 = hashlib.sha256(b"[]").hexdigest()
 _FACT_STREAM_SCHEMA_CHUNK = 32
 _FACT_DRAIN_BATCH_ROWS = 200_000
 _FACT_COPY_COLUMNS = ("network_id", "provider_system", "provider_id", "evidence_id", "source_slot")
+SPOOL_RELATION_PREFIX = "provider_only_spool:"
+_SPOOL_RELATION_PATTERN = re.compile(r"^provider_only_spool:[0-9a-f]{32}$")
+_SPOOL_FLUSH_ROWS = 500_000
+_PARALLEL_STREAM_WORKERS = 6
+_LARGE_SCHEMA_ROWS = 500_000
+_CTID_CHUNK_BLOCKS = 16_384
 
 
 @dataclass(frozen=True)
@@ -922,6 +939,30 @@ def is_native_provider_batch(relation):
     )
 
 
+def is_native_provider_spool(relation):
+    """Recognize an in-process sorted provider-only spool token."""
+    return type(relation) is str and _SPOOL_RELATION_PATTERN.fullmatch(relation) is not None
+
+
+@dataclass
+class ProviderOnlySpoolBundle:
+    """In-process sorted provider-only spool and recovery metadata owned by one native staging build."""
+
+    token: str
+    spool: Any
+    native_recipes: tuple
+    clean_native_triples: tuple[tuple[int, str, int], ...] = ()
+    ingested_relations: set[str] = field(default_factory=set)
+    is_clean_rebuilt: bool = False
+    _is_closed: bool = False
+
+    def close(self) -> None:
+        """Close the backing Rust spool idempotently."""
+        if not self._is_closed:
+            self._is_closed = True
+            self.spool.close()
+
+
 def native_provider_batch_keys(relation):
     """Return the producer-owned recipe lookup belonging to this mapped evidence batch."""
     if not is_native_provider_batch(relation):
@@ -1327,6 +1368,308 @@ async def _project_native_provider_serial(
     return mapped_stages
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeStreamJob:
+    slots: tuple[int, ...]
+    start_block: int | None = None
+    end_block: int | None = None
+
+
+async def _plan_native_fact_jobs(connection, native_recipes, active_slots: set[int]) -> list[_NativeStreamJob]:
+    """Pack active native schemas into LPT-balanced full-schema and ctid-chunk stream jobs."""
+    sorted_slots = sorted(
+        active_slots, key=lambda slot: int(native_recipes[slot].source_pin.capture["rows"]), reverse=True
+    )
+    jobs: list[_NativeStreamJob] = []
+    small_slots: list[int] = []
+    for slot in sorted_slots:
+        capture = native_recipes[slot].source_pin.capture
+        row_count = int(capture["rows"])
+        if row_count >= _LARGE_SCHEMA_ROWS:
+            blocks = await _relation_block_count(
+                connection, f"{storage_identifier(capture['schema_name'])}.provider_fact"
+            )
+            if blocks > _CTID_CHUNK_BLOCKS:
+                for start_block in range(0, blocks, _CTID_CHUNK_BLOCKS):
+                    next_block = start_block + _CTID_CHUNK_BLOCKS
+                    jobs.append(_NativeStreamJob((slot,), start_block, next_block if next_block < blocks else None))
+            else:
+                jobs.append(_NativeStreamJob((slot,)))
+        else:
+            small_slots.append(slot)
+    batch_slots: list[int] = []
+    batch_rows = 0
+    for slot in small_slots:
+        row_count = int(native_recipes[slot].source_pin.capture["rows"])
+        if batch_slots and (
+            len(batch_slots) >= _FACT_STREAM_SCHEMA_CHUNK or batch_rows + row_count > _LARGE_SCHEMA_ROWS
+        ):
+            jobs.append(_NativeStreamJob(tuple(batch_slots)))
+            batch_slots = []
+            batch_rows = 0
+        batch_slots.append(slot)
+        batch_rows += row_count
+    if batch_slots:
+        jobs.append(_NativeStreamJob(tuple(batch_slots)))
+    return jobs
+
+
+async def _verify_worker_schema_captures(worker_conn, native_recipes, slots: tuple[int, ...]) -> None:
+    """Verify frozen capture comments inside a worker snapshot before reading provider_fact."""
+    schema_names = list({native_recipes[slot].source_pin.capture["schema_name"] for slot in slots})
+    entries = await worker_conn.fetch(
+        "SELECT n.nspname, "
+        "CASE WHEN octet_length(obj_description(n.oid,'pg_namespace'))<=262144 "
+        "THEN obj_description(n.oid,'pg_namespace') END AS metadata "
+        "FROM pg_namespace n WHERE n.nspname=ANY($1::text[])",
+        schema_names,
+    )
+    meta_by_schema = {entry["nspname"]: entry["metadata"] for entry in entries}
+    for slot in slots:
+        pin = native_recipes[slot].source_pin
+        encoded = meta_by_schema.get(pin.capture["schema_name"])
+        if (
+            type(encoded) is not str
+            or not encoded.startswith(CONTRACT + ":")
+            or json.loads(encoded[len(CONTRACT) + 1 :]) != pin.capture
+        ):
+            raise ValueError("registry_native_provider_capture_changed")
+
+
+def _native_stream_job_sql(native_recipes, job: _NativeStreamJob) -> str:
+    if job.start_block is not None:
+        slot = job.slots[0]
+        ns = storage_identifier(native_recipes[slot].source_pin.capture["schema_name"])
+        upper = "" if job.end_block is None else f" AND ctid < '({job.end_block},0)'::tid"
+        return (
+            f"SELECT {slot}::integer AS source_slot, source_key, npi "
+            f"FROM ONLY {ns}.provider_fact WHERE ctid >= '({job.start_block},0)'::tid{upper}"
+        )
+    return " UNION ALL ".join(
+        f"SELECT {slot}::integer AS source_slot, source_key, npi "
+        f"FROM ONLY {storage_identifier(native_recipes[slot].source_pin.capture['schema_name'])}.provider_fact"
+        for slot in job.slots
+    )
+
+
+async def _stream_one_native_job(worker_conn, worker_mapper, native_recipes, job: _NativeStreamJob, *, verify: bool):
+    """Stream one job's provider_fact rows through worker_mapper into the shared sorted spool."""
+    if verify:
+        await _verify_worker_schema_captures(worker_conn, native_recipes, job.slots)
+    query = _native_stream_job_sql(native_recipes, job)
+    worker_mapper.begin_stream()
+
+    def _consume_and_flush(packet) -> None:
+        worker_mapper.feed_copy_bytes(packet)
+        if worker_mapper.pending_len() >= _SPOOL_FLUSH_ROWS:
+            worker_mapper.flush_into_spool(False)
+
+    await copy_from_query_to_consumer(worker_conn, query, consume=_consume_and_flush)
+    await drain_operation(asyncio.to_thread(worker_mapper.flush_into_spool, True), preserve_cancellation=True)
+
+
+async def _cancel_and_drain_stream_tasks(tasks: list[asyncio.Task]) -> None:
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def stream_native_facts_into_spool(
+    connection,
+    spool,
+    native_recipes,
+    selected_triples,
+    *,
+    pool_factory=None,
+    reset_bindings: bool = False,
+) -> dict[int, int]:
+    """Stream selected native provider facts in parallel into ProviderOnlySortedSpool."""
+    if reset_bindings:
+        spool.clear_bindings()
+    active_slots: set[int] = set()
+    for slot, source_key, network_id in selected_triples:
+        spool.register_binding(slot, source_key, network_id, native_recipes[slot].source_pin.generation_id)
+        active_slots.add(slot)
+    if not active_slots:
+        return {int(key): int(val) for key, val in spool.coarse_counts_by_network().items()}
+    jobs = await _plan_native_fact_jobs(connection, native_recipes, active_slots)
+    if pool_factory is None or len(jobs) <= 1:
+        worker_mapper = spool.new_worker_mapper()
+        async with optional_build_settings_scope(connection):
+            for job in jobs:
+                await _stream_one_native_job(connection, worker_mapper, native_recipes, job, verify=False)
+        del worker_mapper
+        return {int(key): int(val) for key, val in spool.coarse_counts_by_network().items()}
+
+    job_queue: asyncio.Queue[_NativeStreamJob] = asyncio.Queue()
+    for job in jobs:
+        job_queue.put_nowait(job)
+    worker_count = max(1, min(_PARALLEL_STREAM_WORKERS, len(jobs)))
+
+    async def _worker(pool) -> None:
+        worker_mapper = spool.new_worker_mapper()
+        try:
+            async with pool.acquire() as worker_conn:
+                while True:
+                    try:
+                        job = job_queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        return
+                    async with worker_conn.transaction(isolation="repeatable_read", readonly=True):
+                        await disable_coordinator_timeouts(worker_conn)
+                        await _stream_one_native_job(worker_conn, worker_mapper, native_recipes, job, verify=True)
+        finally:
+            del worker_mapper
+
+    async with pool_factory(max_workers=worker_count) as pool:
+        tasks = [asyncio.create_task(_worker(pool)) for _ in range(worker_count)]
+        try:
+            await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+        except BaseException:
+            await drain_operation(_cancel_and_drain_stream_tasks(tasks), preserve_cancellation=True)
+            raise
+    return {int(key): int(val) for key, val in spool.coarse_counts_by_network().items()}
+
+
+def _partition_native_triples_for_carry(selected_triples, carry_plan):
+    """Split selected native (slot, source_key, network_id) triples into active dirty vs skipped clean sets."""
+    normalized_triples = [(int(slot), str(source_key), int(net_id)) for slot, source_key, net_id in selected_triples]
+    if carry_plan is None:
+        return normalized_triples, ()
+    dirty_net_ids = carry_plan.dirty_network_ids
+    active_triples = [triple for triple in normalized_triples if triple[2] in dirty_net_ids]
+    clean_triples = tuple(triple for triple in normalized_triples if triple[2] not in dirty_net_ids)
+    return active_triples, clean_triples
+
+
+async def _build_spool_mapped_stages(native_recipes, hashes_by_slot, spool_token, catalog_scope, source_manifest):
+    from process.registry_source_recipe_store import canonical_registry_source_recipes
+
+    mapped_stages = []
+    for slot, recipe in enumerate(native_recipes):
+        pin = recipe.source_pin
+        recipe_hash = hashlib.sha256(canonical_registry_source_recipes((recipe,)).encode()).hexdigest()
+        mapping_sha256 = hashes_by_slot.get(str(slot), _EMPTY_MAPPING_SHA256)
+        mapped_stages.append(
+            NativeProviderStage(
+                recipe_hash,
+                pin.generation_id,
+                pin.catalog_generation,
+                mapping_sha256,
+                spool_token,
+                pin.capture["rows"],
+                catalog_scope,
+                source_manifest,
+            )
+        )
+        await network_source_mapped(batch=True)
+    return mapped_stages
+
+
+async def _project_native_provider_spool(
+    connection,
+    native_recipes,
+    approved,
+    read_context,
+    *,
+    control_schema,
+    retained_captures,
+    spool_cls,
+):
+    """Validate all native captures/bindings and stream dirty (or all) facts into ProviderOnlySortedSpool."""
+    catalog_scope = read_context.source_witness_runtime.catalog_bindings
+    source_manifest = read_context.source_manifest
+    descriptors = await _load_batch_native_descriptors(connection, native_recipes, catalog_scope, control_schema)
+    await _verify_batch_native_captures(
+        connection,
+        native_recipes,
+        descriptors,
+        verify_source=False,
+        source_manifest=source_manifest,
+        retained_captures=retained_captures,
+    )
+    selected_triples, hashes_by_slot = await _resolve_batch_native_bindings(
+        connection, native_recipes, descriptors, approved, catalog_scope, control_schema
+    )
+    active_triples, clean_triples = _partition_native_triples_for_carry(
+        selected_triples, getattr(read_context, "provider_only_carry", None)
+    )
+    spool_token = SPOOL_RELATION_PREFIX + uuid4().hex
+    bundle = ProviderOnlySpoolBundle(spool_token, spool_cls(), tuple(native_recipes), clean_triples)
+    try:
+        native_po_counts = await stream_native_facts_into_spool(
+            connection,
+            bundle.spool,
+            native_recipes,
+            active_triples,
+            pool_factory=current_worker_pool_factory(),
+        )
+    except BaseException:
+        bundle.close()
+        raise
+    mapped_stages = await _build_spool_mapped_stages(
+        native_recipes, hashes_by_slot, spool_token, catalog_scope, source_manifest
+    )
+    return mapped_stages, bundle, native_po_counts
+
+
+def is_native_provider_spool_enabled(connection, *, verify_source: bool) -> bool:
+    """Return True when native provider staging can stream into the in-process Rust sorted spool."""
+    return (
+        not verify_source
+        and isinstance(connection, asyncpg.Connection)
+        and _can_batch_native_provider_stages(connection)
+        and _native_extension_class("ProviderOnlySortedSpool") is not None
+    )
+
+
+def _can_spool_native_provider_stages(connection, base, *, verify_source: bool):
+    from process.registry_typed_source_stage import is_typed_source_stage
+
+    return (
+        is_native_provider_spool_enabled(connection, verify_source=verify_source)
+        and is_typed_source_stage(base)
+        and not base.office_matches.legacy_stages
+    )
+
+
+async def _stage_native_provider_rows(
+    connection, native_recipes, approved, base, read_context, *, control_schema, verify_source, retained_captures
+):
+    if not native_recipes:
+        return [], None, None
+    if _can_spool_native_provider_stages(connection, base, verify_source=verify_source):
+        return await _project_native_provider_spool(
+            connection,
+            native_recipes,
+            approved,
+            read_context,
+            control_schema=control_schema,
+            retained_captures=retained_captures,
+            spool_cls=_native_extension_class("ProviderOnlySortedSpool"),
+        )
+    async with _native_mapping_table(connection, shared=True) as relation:
+        projector = (
+            _project_native_provider_batch
+            if _can_batch_native_provider_stages(connection)
+            else _project_native_provider_serial
+        )
+        mapped_stages = await projector(
+            connection,
+            native_recipes,
+            approved,
+            relation,
+            read_context,
+            control_schema=control_schema,
+            verify_source=verify_source,
+            retained_captures=retained_captures,
+        )
+        await _record_native_provider_batch_keys(connection, relation, mapped_stages)
+    return mapped_stages, None, None
+
+
 async def append_native_provider_stages(
     connection, recipes, approved, base, *, read_context, control_schema, verify_source
 ):
@@ -1343,28 +1686,19 @@ async def append_native_provider_stages(
     native_recipes = tuple(
         recipe for recipe in recipes if type(recipe.source_pin) is PinnedNativeProviderMembershipSource
     )
-    table = _native_mapping_table(connection, shared=True) if native_recipes else nullcontext(None)
-    async with table as relation:
-        if not native_recipes:
-            mapped_stages = []
-        else:
-            projector = (
-                _project_native_provider_batch
-                if _can_batch_native_provider_stages(connection)
-                else _project_native_provider_serial
-            )
-            mapped_stages = await projector(
-                connection,
-                native_recipes,
-                approved,
-                relation,
-                read_context,
-                control_schema=control_schema,
-                verify_source=verify_source,
-                retained_captures=retained_captures,
-            )
-        if mapped_stages:
-            await _record_native_provider_batch_keys(connection, relation, mapped_stages)
+    mapped_stages, spool_bundle, native_po_counts = await _stage_native_provider_rows(
+        connection,
+        native_recipes,
+        approved,
+        base,
+        read_context,
+        control_schema=control_schema,
+        verify_source=verify_source,
+        retained_captures=retained_captures,
+    )
+    if getattr(read_context, "provider_only_carry", None) is not None and spool_bundle is None:
+        raise RuntimeError("provider_only_carry_requires_native_spool")
+    try:
         _, recipe_hash = _source_stage_recipes(recipes, True)
         generations = base.source_generations + tuple(
             digest([stage.capture_sha256, stage.mapping_sha256]) for stage in mapped_stages
@@ -1382,7 +1716,16 @@ async def append_native_provider_stages(
             native_provider_stages=tuple(mapped_stages),
             office_derivations=base.office_derivations
             + tuple(native_provider_office_derivation(recipe) for recipe in native_recipes),
+            provider_only_carry=getattr(read_context, "provider_only_carry", None)
+            if spool_bundle is not None
+            else None,
+            provider_only_spool=spool_bundle,
+            native_po_counts_by_network=native_po_counts,
         )
+    except BaseException:
+        if spool_bundle is not None:
+            spool_bundle.close()
+        raise
 
 
 async def freeze_native_provider_snapshot(writer, schema, owner_role, runtime_roles):
@@ -1395,20 +1738,30 @@ async def freeze_native_provider_snapshot(writer, schema, owner_role, runtime_ro
 
 
 async def drop_native_provider_stages(connection, stage):
-    """Remove only this stage's exact connection-local mapped tables after either composition outcome."""
-    relations = set()
-    for native in getattr(stage, "native_provider_stages", ()):
-        if type(native) is not NativeProviderStage:
-            raise ValueError("registry_native_provider_stage_invalid")
-        relation = native.provider_only_table
-        if not is_native_provider_batch(relation) and (
-            type(relation) is not str
-            or re.fullmatch(r'pg_temp\."native_provider_mapped_[0-9a-f]{32}"', relation) is None
-        ):
-            raise ValueError("registry_native_provider_stage_invalid")
-        relations.add(relation)
-    for relation in relations:
-        drop_targets = (
-            relation + "," + native_provider_batch_keys(relation) if is_native_provider_batch(relation) else relation
-        )
-        await connection.execute("DROP TABLE IF EXISTS " + drop_targets)
+    """Remove only this stage's exact connection-local mapped tables and close any in-process spool."""
+    spool_bundle = getattr(stage, "provider_only_spool", None)
+    try:
+        relations = set()
+        for native in getattr(stage, "native_provider_stages", ()):
+            if type(native) is not NativeProviderStage:
+                raise ValueError("registry_native_provider_stage_invalid")
+            relation = native.provider_only_table
+            if is_native_provider_spool(relation):
+                continue
+            if not is_native_provider_batch(relation) and (
+                type(relation) is not str
+                or re.fullmatch(r'pg_temp\."native_provider_mapped_[0-9a-f]{32}"', relation) is None
+            ):
+                raise ValueError("registry_native_provider_stage_invalid")
+            relations.add(relation)
+        for relation in relations:
+            drop_targets = (
+                relation + "," + native_provider_batch_keys(relation)
+                if is_native_provider_batch(relation)
+                else relation
+            )
+            await connection.execute("DROP TABLE IF EXISTS " + drop_targets)
+    finally:
+        if spool_bundle is not None:
+            with suppress(Exception):
+                spool_bundle.close()

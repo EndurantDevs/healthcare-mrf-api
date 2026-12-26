@@ -93,6 +93,9 @@ class RegistrySourceRecipeStage:
     native_provider_stages: tuple = ()
     factored_sets_table: str | None = None
     factored_scratch: object = None
+    provider_only_carry: object = None
+    provider_only_spool: object = None
+    native_po_counts_by_network: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,7 @@ class SourceRecipeReadContext:
     source_witness_runtime: object = None
     independent_storage: bool = False
     factored_storage: bool = False
+    provider_only_carry: object = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -847,6 +851,35 @@ async def _stage_legacy_source_snapshot(
     )
 
 
+async def _attach_provider_only_carry(
+    connection, recipes, approved, read_context, control_schema, *, verify_native_sources: bool
+):
+    """Attach a verified provider-only predecessor carry plan to read_context when eligible."""
+    from process.network_fhir_typed_recipe import PinnedTypedFHIRMembershipSource
+    from process.registry_native_provider_source import is_native_provider_spool_enabled
+
+    if (
+        verify_native_sources
+        or not read_context.independent_storage
+        or read_context.verified_office_inputs is None
+        or read_context.provider_only_carry is not None
+        or not any(type(recipe.source_pin) is PinnedTypedFHIRMembershipSource for recipe in recipes)
+        or not is_native_provider_spool_enabled(connection, verify_source=verify_native_sources)
+    ):
+        return read_context
+    from process.network_provider_only_predecessor_carry import resolve_provider_only_predecessor_carry
+
+    carry_plan = await resolve_provider_only_predecessor_carry(
+        connection,
+        recipes,
+        approved,
+        read_context,
+        control_schema,
+        verify_source=verify_native_sources,
+    )
+    return read_context if carry_plan is None else replace(read_context, provider_only_carry=carry_plan)
+
+
 async def _stage_native_provider_recipes(
     connection, recipes, approved, stage_scope, read_context, contribution_options, verify_native_sources
 ):
@@ -861,6 +894,9 @@ async def _stage_native_provider_recipes(
         recipe for recipe in recipes if type(recipe.source_pin) is PinnedNativeProviderMembershipSource
     )
     if native_recipes:
+        read_context = await _attach_provider_only_carry(
+            connection, recipes, approved, read_context, control_schema, verify_native_sources=verify_native_sources
+        )
         ordinary_recipes = tuple(
             recipe for recipe in recipes if type(recipe.source_pin) is not PinnedNativeProviderMembershipSource
         )
