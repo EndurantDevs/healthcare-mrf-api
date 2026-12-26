@@ -1039,6 +1039,7 @@ def _po_evidence_context(
     has_npi_score_index: bool = True,
     has_npi_index: bool = True,
     has_bbox_indexes: bool = True,
+    has_global_logit: bool = True,
 ):
     from dataclasses import replace
 
@@ -1054,6 +1055,8 @@ def _po_evidence_context(
         has_npi_index=has_npi_index,
     )
     cols = {"lat", "long", "npi", "inferred_npi", "address_key", "address_precision", "type", "confidence_score"}
+    if has_global_logit:
+        cols.add("global_logit")
     return CombinedPoGeoContext(
         po_scope, base_extra_filters, 0, None, 45, score_and_geo, "", "code = ANY(:codes)", query_flags, cols
     )
@@ -1068,6 +1071,22 @@ def test_po_evidence_prefilter_gates_and_index_selection():
     assert scored_pf is not None
     assert "COALESCE(a.npi, a.inferred_npi) = _pk.npi" in scored_pf.npi_lookup_predicate_sql
     assert "confidence_score >= 45" in scored_pf.npi_lookup_predicate_sql
+
+    unscored_default_pf = _po_evidence_prefilter(
+        _po_evidence_context(upper_bound=3_332, score_and_geo=(45, False, 41.8, -87.6, 50.0), has_global_logit=False),
+        None,
+        geo_type,
+    )
+    assert unscored_default_pf is not None and unscored_default_pf.npi_lookup_predicate_sql == "a.npi = _pk.npi"
+
+    explicit_unscored_pf = _po_evidence_prefilter(
+        _po_evidence_context(upper_bound=3_332, score_and_geo=(45, True, 41.8, -87.6, 50.0), has_global_logit=False),
+        None,
+        geo_type,
+    )
+    assert (
+        explicit_unscored_pf is not None and "confidence_score >= 45" in explicit_unscored_pf.npi_lookup_predicate_sql
+    )
 
     zero_pf = _po_evidence_prefilter(
         _po_evidence_context(upper_bound=3_332, score_and_geo=(0, True, 41.8, -87.6, 50.0)), None, geo_type
@@ -1166,3 +1185,14 @@ async def test_resolve_po_scope_probes_bounded_evidence_count_and_index_capabili
     assert scope is not None
     assert scope.po_raw_npi_upper_bound == 11_153
     assert scope.has_bbox_indexes and scope.has_npi_score_index and scope.has_npi_index
+
+    # A capped raw evidence probe (15_001) must never be lowered by a smaller distinct-provider stats count.
+    capped_driver = SimpleNamespace(
+        fetchrow=AsyncMock(side_effect=_fetchrow),
+        fetchval=AsyncMock(side_effect=lambda sql, *_a: 15_001 if "LIMIT 15001" in sql else True),
+        fetch=AsyncMock(
+            return_value=[{"network_id": 1166224, "has_office": True, "has_po": True, "po_total_npi_count": 3_000}]
+        ),
+    )
+    capped_scope = await resolve_network_provider_only_scope(capped_driver, manifest, (1166224,))
+    assert capped_scope is not None and capped_scope.po_raw_npi_upper_bound == 15_001

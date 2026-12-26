@@ -1129,10 +1129,16 @@ def _po_evidence_prefilter(
     )
     if upper_bound > max_rows:
         return None
-    min_score = int(context.score_and_geo[0]) if context.score_and_geo else 45
+    min_score, is_score_explicit = (
+        (int(context.score_and_geo[0]), bool(context.score_and_geo[1]))
+        if len(context.score_and_geo) >= 2
+        else (45, False)
+    )
     has_confidence_col = not context.unified_cols or "confidence_score" in context.unified_cols
+    score_filter_active = is_score_explicit or ("global_logit" in context.unified_cols)
     can_use_scored_index = (
         min_score >= 45
+        and score_filter_active
         and has_confidence_col
         and "'primary'" in geo_type_clause
         and bool(getattr(context.po_scope, "has_inferred_npi", True))
