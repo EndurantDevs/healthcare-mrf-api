@@ -143,7 +143,9 @@ async def _bindings(connection, names, *, skip_truncate: frozenset[str] = frozen
         log_substep_elapsed("bindings_consolidate", time.monotonic() - started, metrics={"sources": 1})
         return name
     insert_sql = _single_pass_bindings_insert(target_relation, names, columns)
-    savepoint = connection.transaction() if isinstance(connection, asyncpg.Connection) else nullcontext()
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
+
+    savepoint = connection.transaction() if is_open_live_asyncpg_connection(connection) else nullcontext()
     async with build_settings_scope(connection):
         try:
             async with savepoint:
@@ -277,9 +279,9 @@ async def _read_mapping_recipe(
 
 
 def _factored_interner_cls(connection):
-    import asyncpg
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
 
-    if not isinstance(connection, asyncpg.Connection):
+    if not is_open_live_asyncpg_connection(connection):
         return None
     from process.network_fhir_typed_mapping import _native_mapping_class
 
@@ -1155,7 +1157,8 @@ async def _copy_typed_offices(connection, copy_target, stage):
             await _timed_execute(
                 connection,
                 "bindings_loc_idx",
-                f"CREATE INDEX typed_office_location_idx ON {target_relation}(location_key,provider_system,provider_id)",
+                f"CREATE INDEX typed_office_location_idx ON {target_relation}"
+                "(location_key,provider_system,provider_id)",
             )
         await _timed_execute(connection, "bindings_analyze", "ANALYZE " + target_relation)
     await drop_binding_scratch_in_tx(connection, stage.office_matches)

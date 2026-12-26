@@ -19,6 +19,7 @@ from process.network_fhir_typed_office_lookup import copy_bytes_chunks, copy_fro
 from process.network_phase_transactions import (
     build_settings_scope,
     fetch_parallel_row,
+    is_live_asyncpg_connection,
     optional_build_settings_scope,
 )
 from process.uhc_flex_practitioner_async_safety import drain_operation
@@ -264,9 +265,7 @@ def _has_disjoint_factored_source_groups(mappings, carried_source_ids: frozenset
 
 def _can_try_direct_factored_insert(connection, source_stage) -> bool:
     """Allow direct insert + PK proof only when no known cross-source merge inputs are present."""
-    import asyncpg
-
-    if not isinstance(connection, asyncpg.Connection):
+    if not is_live_asyncpg_connection(connection):
         return False
     if (
         getattr(source_stage, "preservation", None) is not None
@@ -308,7 +307,8 @@ async def _try_direct_factored_insert_with_pk(connection, schema_name: str, sour
             pk_started = time.monotonic()
             try:
                 await connection.execute(
-                    f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
+                    f"ALTER TABLE {target_mem} ADD PRIMARY KEY "
+                    "(provider_system,provider_id,location_id,network_set_id) WITH (fillfactor = 100)"
                 )
             except Exception as error:
                 if _is_factored_mem_pk_duplicate(error, schema_name):
@@ -351,7 +351,7 @@ async def _create_factored_indexes(connection, target_sets: str, target_mem: str
     from process.registry_network_import_progress import log_substep_elapsed
 
     started = time.monotonic()
-    await connection.execute(f"ALTER TABLE {target_sets} ADD PRIMARY KEY (network_set_id)")
+    await connection.execute(f"ALTER TABLE {target_sets} ADD PRIMARY KEY (network_set_id) WITH (fillfactor = 100)")
     log_substep_elapsed("factored_sets_pk", time.monotonic() - started)
     has_int_gin = await connection.fetchval(
         "SELECT EXISTS(SELECT 1 FROM pg_opclass c JOIN pg_namespace n ON n.oid=c.opcnamespace "
@@ -360,25 +360,28 @@ async def _create_factored_indexes(connection, target_sets: str, target_mem: str
     gin_opclass = " public.gin__int_ops" if has_int_gin else ""
     started = time.monotonic()
     await connection.execute(
-        f"CREATE INDEX {FACTORED_SET_DICT_TABLE}_network_ids_idx ON {target_sets} USING gin (network_ids{gin_opclass})"
+        f"CREATE INDEX {FACTORED_SET_DICT_TABLE}_network_ids_idx "
+        f"ON {target_sets} USING gin (network_ids{gin_opclass}) WITH (fastupdate = off)"
     )
     log_substep_elapsed("factored_sets_gin", time.monotonic() - started)
     if not has_mem_pk:
         started = time.monotonic()
         await connection.execute(
-            f"ALTER TABLE {target_mem} ADD PRIMARY KEY (provider_system,provider_id,location_id,network_set_id)"
+            f"ALTER TABLE {target_mem} ADD PRIMARY KEY "
+            "(provider_system,provider_id,location_id,network_set_id) WITH (fillfactor = 100)"
         )
         log_substep_elapsed("factored_mem_pk", time.monotonic() - started)
     started = time.monotonic()
     await connection.execute(
         f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_set_provider_idx "
-        f"ON {target_mem} (network_set_id, provider_system, provider_id)"
+        f"ON {target_mem} (network_set_id, provider_system, provider_id) WITH (fillfactor = 100)"
     )
     log_substep_elapsed("factored_mem_set_idx", time.monotonic() - started)
     started = time.monotonic()
     await connection.execute(
         f"CREATE INDEX {FACTORED_MEMBERSHIP_TABLE}_provider_c_set_idx "
-        f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id)'
+        f'ON {target_mem} (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id) '
+        "WITH (fillfactor = 100)"
     )
     log_substep_elapsed("factored_mem_prov_idx", time.monotonic() - started)
 
@@ -468,9 +471,9 @@ async def materialize_factored_composition(connection, schema_name: str, source_
 
 async def _has_unique_network_set_id_pk(connection, relation: str) -> bool:
     """Return True only when ONLY relation has an immediate single-column PK on network_set_id."""
-    import asyncpg
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
 
-    if not isinstance(connection, asyncpg.Connection):
+    if not is_open_live_asyncpg_connection(connection):
         return False
     return bool(
         await connection.fetchval(
@@ -850,13 +853,9 @@ async def _copy_binary_blob(
     *,
     should_freeze: bool = False,
 ) -> int:
-    import asyncpg
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction
 
-    copy_kwargs = (
-        {"freeze": True}
-        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
-        else {}
-    )
+    copy_kwargs = {"freeze": True} if should_freeze and is_live_asyncpg_in_transaction(connection) else {}
     status = await drain_operation(
         connection.copy_to_table(
             table_name,

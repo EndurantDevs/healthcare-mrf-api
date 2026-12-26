@@ -383,7 +383,18 @@ async def test_batch_lookup_parallel_paged_decline_reverts_to_scan_threshold(mon
         await conn.close()
 
 
-async def _run_direct_scratch_adoption(conn, dsn, recipes, reads_by_cap, approved, address_source, cand_schema) -> str:
+async def _run_direct_scratch_adoption(
+    conn, dsn, recipes, reads_by_cap, approved, address_source, cand_schema, monkeypatch
+) -> tuple[str, list[bool]]:
+    freeze_outcomes: list[bool] = []
+    orig_truncate_freeze = batch_resolver.has_truncated_for_copy_freeze
+
+    async def _spy_truncate_freeze(*args, **kwargs):
+        result = await orig_truncate_freeze(*args, **kwargs)
+        freeze_outcomes.append(result)
+        return result
+
+    monkeypatch.setattr(batch_resolver, "has_truncated_for_copy_freeze", _spy_truncate_freeze)
     read_ctx = SimpleNamespace(
         verified_office_inputs=(address_source, ()),
         source_manifest=None,
@@ -421,7 +432,7 @@ async def _run_direct_scratch_adoption(conn, dsn, recipes, reads_by_cap, approve
             ]
             assert await conn.fetchval("SELECT to_regnamespace($1::text) IS NULL", f'"{scratch_schema}"')
             await typed_stage.drop_typed_source_stage(conn, stage)
-            return lock_key
+            return lock_key, freeze_outcomes
 
 
 async def test_batch_resolver_direct_scratch_adoption(monkeypatch):
@@ -458,9 +469,10 @@ async def test_batch_resolver_direct_scratch_adoption(monkeypatch):
 
         addr_rel = CompactAddressRelation(address_source.schema_name, address_source.table_name)
         monkeypatch.setattr(phase_tx, "_repin", AsyncMock(return_value=addr_rel))
-        lock_key = await _run_direct_scratch_adoption(
-            conn, dsn, recipes, reads_by_cap, approved, address_source, cand_schema
+        lock_key, freeze_outcomes = await _run_direct_scratch_adoption(
+            conn, dsn, recipes, reads_by_cap, approved, address_source, cand_schema, monkeypatch
         )
+        assert freeze_outcomes == [True]
         assert await _is_advisory_lock_free(dsn, lock_key)
     finally:
         await _drop_schemas(conn, created_schemas)

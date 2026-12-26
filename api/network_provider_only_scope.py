@@ -35,6 +35,7 @@ _OPTIONAL_ADDRESS_COLUMN_NAMES = frozenset(name for name, _ in OPTIONAL_ADDRESS_
 _POINT_CACHE_KEY = "_po_point_membership_cache"
 _CATALOG_GENERATION_RE = re.compile(r"^[0-9a-f]{64}$")
 _CATALOG_SCHEMA_RE = re.compile(r"^fhir_catalog_[0-9a-f]{32}$")
+_SAFE_COLLATION_SQL_RE = re.compile(r'^"(?:[^"\x00]|"")+"(?:\."(?:[^"\x00]|"")+")?$')
 
 
 @dataclass(frozen=True)
@@ -55,11 +56,14 @@ class NetworkProviderOnlyScope:
     location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
     po_raw_npi_upper_bound: int | None = None
     has_bbox_indexes: bool = False
+    membership_collation_sql: str = '"default"'
 
     def __post_init__(self) -> None:
         compact_identifier(self.schema_name)
         compact_identifier(self.base_schema)
         compact_identifier(self.base_table)
+        if not _SAFE_COLLATION_SQL_RE.fullmatch(self.membership_collation_sql):
+            raise ValueError("network_provider_only_collation_invalid")
         if (self.custom_schema is None) != (self.custom_table is None):
             raise ValueError("network_provider_only_custom_relation_invalid")
         if self.custom_schema is not None and self.custom_table is not None:
@@ -302,6 +306,39 @@ async def _has_po_bbox_indexes(driver: Any, base_schema: str, base_table: str) -
     return has_both
 
 
+def _quote_pg_ident(raw: str) -> str:
+    return '"' + raw.replace('"', '""') + '"'
+
+
+async def _resolve_membership_collation_sql(driver: Any, manifest: Any) -> str:
+    """Return the SQL COLLATE target matching network_office_membership.provider_id's actual collation."""
+    if not bool(getattr(manifest, "is_factored_membership", False)):
+        return '"default"'
+    try:
+        row = await driver.fetchrow(
+            """SELECT a.attcollation = 'pg_catalog."default"'::regcollation AS is_default,
+                      cn.nspname AS coll_schema,
+                      co.collname AS coll_name
+               FROM pg_catalog.pg_class c
+               JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+               JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+               LEFT JOIN pg_catalog.pg_collation co ON co.oid = a.attcollation
+               LEFT JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace
+               WHERE n.nspname = $1
+                 AND c.relname = 'network_office_membership'
+                 AND a.attname = 'provider_id'
+                 AND a.attnum > 0 AND NOT a.attisdropped""",
+            manifest.schema_name,
+        )
+    except Exception:
+        return '"default"'
+    if not row or bool(row["is_default"]) or not row["coll_name"]:
+        return '"default"'
+    coll_name = str(row["coll_name"])
+    coll_schema = str(row["coll_schema"]) if row["coll_schema"] else "pg_catalog"
+    return f"{_quote_pg_ident(coll_schema)}.{_quote_pg_ident(coll_name)}"
+
+
 def _build_po_scope_from_entries(
     manifest: Any,
     layout: Any,
@@ -310,6 +347,7 @@ def _build_po_scope_from_entries(
     *,
     location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY,
     has_bbox_indexes: bool = False,
+    membership_collation_sql: str = '"default"',
 ) -> NetworkProviderOnlyScope | None:
     """Build NetworkProviderOnlyScope from classified per-network office/PO rows."""
     office_ids = [int(entry["network_id"]) for entry in classification_entries if bool(entry["has_office"])]
@@ -354,6 +392,7 @@ def _build_po_scope_from_entries(
         location_policy=location_policy,
         po_raw_npi_upper_bound=po_raw_npi_upper_bound,
         has_bbox_indexes=has_bbox_indexes,
+        membership_collation_sql=membership_collation_sql,
     )
 
 
@@ -394,12 +433,13 @@ async def _resolve_po_scope_capabilities(
     layout: Any,
     approved_schema: str | None,
     po_network_ids: list[int],
-) -> tuple[ProviderOnlyLocationPolicy, bool]:
+) -> tuple[ProviderOnlyLocationPolicy, bool, str]:
     if not po_network_ids:
-        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY, False
+        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY, False, '"default"'
     location_policy = await _resolve_po_location_policy(driver, manifest, approved_schema, po_network_ids)
     has_bbox_indexes = await _has_po_bbox_indexes(driver, layout.base.schema_name, layout.base.table_name)
-    return location_policy, has_bbox_indexes
+    membership_collation_sql = await _resolve_membership_collation_sql(driver, manifest)
+    return location_policy, has_bbox_indexes, membership_collation_sql
 
 
 async def resolve_network_provider_only_scope(
@@ -447,7 +487,7 @@ async def resolve_network_provider_only_scope(
         excluded_network_ids=excluded_network_ids,
     )
     po_network_ids = sorted(int(entry["network_id"]) for entry in classification_entries if bool(entry["has_po"]))
-    location_policy, has_bbox_indexes = await _resolve_po_scope_capabilities(
+    location_policy, has_bbox_indexes, membership_collation_sql = await _resolve_po_scope_capabilities(
         driver, manifest, layout, approved_schema, po_network_ids
     )
     return _build_po_scope_from_entries(
@@ -457,6 +497,7 @@ async def resolve_network_provider_only_scope(
         runtime_schema,
         location_policy=location_policy,
         has_bbox_indexes=has_bbox_indexes,
+        membership_collation_sql=membership_collation_sql,
     )
 
 
@@ -574,12 +615,13 @@ def _factored_mixed_office_exists_sql(
 ) -> str:
     """Check whether (network_id, npi) has an explicit office in a factored generation."""
     schema_sql = compact_identifier(po_scope.schema_name)
+    coll = po_scope.membership_collation_sql
     npi_membership_exists = (
         "EXISTS ("
         f"SELECT 1 FROM ONLY {schema_sql}.network_office_membership _mo "
         f"JOIN ONLY {schema_sql}.network_set_dict _ms ON _ms.network_set_id = _mo.network_set_id "
-        'WHERE _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
-        f'AND _mo.provider_id COLLATE "C" = {provider_id_expr} '
+        f"WHERE _mo.provider_system = 'npi' "
+        f"AND _mo.provider_id = ({provider_id_expr} COLLATE {coll}) "
         f"AND _ms.network_ids @> ARRAY[{network_id_expr}]"
         ")"
     )
@@ -621,8 +663,8 @@ def _flat_mixed_office_exists_sql(
         "EXISTS ("
         f"SELECT 1 FROM ONLY {schema_sql}.network_membership _mo "
         f"WHERE _mo.network_id = {network_id_expr} "
-        "AND _mo.provider_system = 'npi' "
-        f"AND _mo.provider_id = {provider_id_expr}"
+        'AND _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
+        f'AND _mo.provider_id COLLATE "C" = ({provider_id_expr} COLLATE "C")'
         ")"
     )
     custom_rel = po_scope.custom_relation_sql
@@ -703,8 +745,8 @@ def _factored_mixed_po_npi_sql(po_scope: NetworkProviderOnlyScope, schema_sql: s
         'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id, _ms.network_id '
         "FROM _po_mixed_ev_pids _mp "
         f"JOIN ONLY {schema_sql}.network_office_membership _mo "
-        'ON _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
-        'AND _mo.provider_id COLLATE "C" = _mp.provider_id '
+        "ON _mo.provider_system = 'npi' "
+        f"AND _mo.provider_id = (_mp.provider_id COLLATE {po_scope.membership_collation_sql}) "
         "JOIN _po_mixed_sets _ms ON _ms.network_set_id = _mo.network_set_id"
         f"{custom_has_office}"
         ") "
@@ -777,8 +819,8 @@ def _spatial_mixed_factored_ctes(po_scope: NetworkProviderOnlyScope, schema_sql:
         'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id, _mu.network_id '
         "FROM _po_spatial_mixed_pids _mp "
         f"JOIN ONLY {schema_sql}.network_office_membership _mo "
-        'ON _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
-        'AND _mo.provider_id COLLATE "C" = _mp.provider_id '
+        "ON _mo.provider_system = 'npi' "
+        f"AND _mo.provider_id = (_mp.provider_id COLLATE {po_scope.membership_collation_sql}) "
         "JOIN _po_spatial_mixed_sets _ms ON _ms.network_set_id = _mo.network_set_id "
         "CROSS JOIN LATERAL unnest(_ms.network_ids) AS _mu(network_id) "
         f"WHERE _mu.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])){custom_has_office})",
@@ -1162,20 +1204,22 @@ async def _query_verified_office_npis(
     schema_sql = compact_identifier(po_scope.schema_name)
     custom_arm = _verified_office_custom_arm_sql(po_scope, schema_sql, is_factored=po_scope.is_factored_membership)
     if po_scope.is_factored_membership:
+        coll = po_scope.membership_collation_sql
         stmt = text(
             f"WITH {active_cte}, _po_office_sets AS MATERIALIZED ("
             f"SELECT _ms.network_set_id FROM ONLY {schema_sql}.network_set_dict _ms "
             "WHERE _ms.network_ids && ARRAY(SELECT network_id FROM _po_active_networks)) "
-            "SELECT DISTINCT _mo.provider_id "
+            'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id '
             f"FROM ONLY {schema_sql}.network_office_membership _mo "
             "JOIN _po_office_sets _ms ON _ms.network_set_id = _mo.network_set_id "
-            'WHERE _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
-            f'AND _mo.provider_id COLLATE "C" = ANY(CAST(:pids AS text[]) COLLATE "C"){custom_arm}'
+            "WHERE _mo.provider_system = 'npi' "
+            f"AND _mo.provider_id = ANY(CAST(:pids AS text[]) COLLATE {coll}){custom_arm}"
         )
     else:
         stmt = text(
             f"WITH {active_cte} "
-            f"SELECT DISTINCT _nm.provider_id FROM ONLY {schema_sql}.network_membership _nm "
+            'SELECT DISTINCT _nm.provider_id COLLATE "C" AS provider_id '
+            f"FROM ONLY {schema_sql}.network_membership _nm "
             "JOIN _po_active_networks _an ON _an.network_id = _nm.network_id "
             'WHERE _nm.provider_system COLLATE "C" = \'npi\' COLLATE "C" '
             f'AND _nm.provider_id COLLATE "C" = ANY(CAST(:pids AS text[]) COLLATE "C"){custom_arm}'

@@ -472,14 +472,38 @@ async def with_build_settings(connection, statement, *, extra_settings=()):
         return await connection.execute(statement)
 
 
+LIVE_ASYNCPG_CONNECTIONS = (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)
+
+
+def is_live_asyncpg_connection(connection) -> bool:
+    """Return True for a live asyncpg Connection or PoolConnectionProxy."""
+    return isinstance(connection, LIVE_ASYNCPG_CONNECTIONS)
+
+
+def is_open_live_asyncpg_connection(connection) -> bool:
+    """Return True when connection is an open, acquired asyncpg Connection or PoolConnectionProxy."""
+    if not is_live_asyncpg_connection(connection):
+        return False
+    try:
+        return not connection.is_closed()
+    except asyncpg.InterfaceError:
+        return False
+
+
+def is_live_asyncpg_in_transaction(connection) -> bool:
+    """Return True when connection is an open asyncpg Connection/PoolConnectionProxy inside a transaction."""
+    if not is_open_live_asyncpg_connection(connection):
+        return False
+    try:
+        return bool(connection.is_in_transaction())
+    except asyncpg.InterfaceError:
+        return False
+
+
 @asynccontextmanager
 async def optional_build_settings_scope(connection, *, extra_settings=()):
     """Apply build settings on live PostgreSQL connections and skip lightweight test doubles."""
-    if not (
-        isinstance(connection, asyncpg.Connection)
-        and hasattr(connection, "is_in_transaction")
-        and connection.is_in_transaction()
-    ):
+    if not is_live_asyncpg_in_transaction(connection):
         yield
         return
     async with build_settings_scope(connection, extra_settings=extra_settings):
@@ -488,7 +512,7 @@ async def optional_build_settings_scope(connection, *, extra_settings=()):
 
 async def fetch_parallel_row(connection, query: str, *arguments):
     """Fetch one aggregate row with max_rows=0 on asyncpg so PostgreSQL preserves parallel query."""
-    if not isinstance(connection, asyncpg.Connection):
+    if not is_live_asyncpg_connection(connection):
         return await connection.fetchrow(query, *arguments)
     result_rows = await connection.fetch(query, *arguments)
     return result_rows[0] if result_rows else None
@@ -496,7 +520,7 @@ async def fetch_parallel_row(connection, query: str, *arguments):
 
 async def fetch_parallel_val(connection, query: str, *arguments):
     """Fetch one scalar aggregate with max_rows=0 on asyncpg so PostgreSQL preserves parallel query."""
-    if not isinstance(connection, asyncpg.Connection):
+    if not is_live_asyncpg_connection(connection):
         return await connection.fetchval(query, *arguments)
     first_row = await fetch_parallel_row(connection, query, *arguments)
     return None if first_row is None else first_row[0]
@@ -516,7 +540,7 @@ async def has_truncated_for_copy_freeze(
     probe_columns: Sequence[str],
 ) -> bool:
     """Truncate target tables in this subtransaction when PostgreSQL permits COPY FREEZE."""
-    if not (isinstance(connection, asyncpg.Connection) and connection.is_in_transaction() and table_names):
+    if not (is_live_asyncpg_in_transaction(connection) and table_names):
         return False
     quoted_schema = '"' + schema_name.replace('"', '""') + '"'
     probe_table = table_names[0]

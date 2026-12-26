@@ -612,6 +612,52 @@ _FACTORED_LARGE_PAGE_PREFIX_SQL = (
 )
 
 
+_FACTORED_LARGE_PAGE_DEFAULT_PREFIX_SQL = (
+    """WITH stats_row AS MATERIALIZED (
+  SELECT s.office_npi_count::bigint AS office_npi_count
+  FROM ONLY {stats_namespace}.network_stats_summary s
+  WHERE cardinality($1::text::integer[])=1 AND s.network_id=($1::text::integer[])[1]
+), fast_gate AS MATERIALIZED (
+  SELECT coalesce((SELECT office_npi_count>={large_threshold} FROM stats_row),false)
+    AND ($4::integer+$5::integer)<={max_page_end} AND $4::integer>0
+    AND NOT EXISTS(
+      SELECT 1 FROM ONLY {namespace}.network_office_membership
+      WHERE provider_system<'npi' OR provider_system>'npi' LIMIT 1
+    ) AS can_use_prefix
+), prefix_page AS MATERIALIZED (
+  SELECT DISTINCT ON(p.provider_system,p.provider_id)
+    p.provider_system,p.provider_id
+  FROM (
+    SELECT m.provider_system,m.provider_id,m.network_set_id
+    FROM ONLY {namespace}.network_office_membership m
+    WHERE (SELECT can_use_prefix FROM fast_gate)
+    ORDER BY m.provider_system,m.provider_id,m.location_id,m.network_set_id
+    LIMIT {scan_rows}
+  ) p
+  WHERE EXISTS(
+    SELECT 1 FROM ONLY {namespace}.network_set_dict nset
+    WHERE nset.network_set_id=p.network_set_id AND nset.network_ids && $1::text::integer[]
+  )
+  ORDER BY p.provider_system,p.provider_id
+  LIMIT $4 OFFSET $5
+), fast_ok AS MATERIALIZED (
+  SELECT (SELECT can_use_prefix FROM fast_gate) AND (SELECT count(*)=$4::integer FROM prefix_page) AS ok
+), identities AS MATERIALIZED (
+  SELECT DISTINCT m.provider_system,m.provider_id
+  FROM ONLY {namespace}.network_office_membership m
+  WHERE NOT (SELECT ok FROM fast_ok) AND m.network_set_id=ANY("""
+    + _FACTORED_MATCHING_SETS_SQL
+    + """)
+), page_identities AS MATERIALIZED (
+  SELECT provider_system,provider_id FROM prefix_page WHERE (SELECT ok FROM fast_ok)
+  UNION ALL
+  (SELECT provider_system,provider_id FROM identities
+   WHERE NOT (SELECT ok FROM fast_ok)
+   ORDER BY provider_system COLLATE "C",provider_id COLLATE "C" LIMIT $4 OFFSET $5)
+), """
+)
+
+
 def _factored_query(query):
     """Rewrite flat `network_membership` references to factored v2 office tables."""
     for old, new in _FACTORED_QUERY_REPLACEMENTS:
@@ -619,8 +665,8 @@ def _factored_query(query):
     return query
 
 
-def _factored_large_page_query(query, stats_schema):
-    """Accelerate early single-network factored pages with stats counts and a C-collated prefix scan."""
+def _factored_large_page_query(query, stats_schema, *, prefix_mode: str = "c_index"):
+    """Accelerate early single-network factored pages with stats counts and a C-ordered prefix scan."""
     old_prefix = (
         "WITH identities AS MATERIALIZED (\n"
         "  SELECT DISTINCT m.provider_system,m.provider_id\n"
@@ -633,7 +679,10 @@ def _factored_large_page_query(query, stats_schema):
     old_totals = "totals AS MATERIALIZED (\n  SELECT count(*)::bigint AS total_count FROM identities\n)"
     if old_prefix not in query or old_totals not in query:
         return query
-    new_prefix = _FACTORED_LARGE_PAGE_PREFIX_SQL.replace("{stats_namespace}", _identifier(stats_schema))
+    template = (
+        _FACTORED_LARGE_PAGE_DEFAULT_PREFIX_SQL if prefix_mode == "default_c_db" else _FACTORED_LARGE_PAGE_PREFIX_SQL
+    )
+    new_prefix = template.replace("{stats_namespace}", _identifier(stats_schema))
     new_prefix = (
         new_prefix.replace("{large_threshold}", str(_LARGE_PROVIDER_STATS_THRESHOLD))
         .replace("{max_page_end}", str(_LARGE_PREFIX_PAGE_END))
@@ -648,18 +697,82 @@ def _factored_large_page_query(query, stats_schema):
     return query.replace(old_prefix, new_prefix, 1).replace(old_totals, new_totals, 1)
 
 
-async def _has_factored_provider_c_index(connection, manifest, *, can_use_fast_page: bool):
-    """Check whether the C-collated membership prefix index exists before enabling fast large pages."""
+_FACTORED_PREFIX_MODE_SQL = """SELECT CASE
+  WHEN EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+    JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+    JOIN pg_catalog.pg_attribute a1 ON a1.attrelid = t.oid AND a1.attnum = i.indkey[0]
+    JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = t.oid AND a2.attnum = i.indkey[1]
+    JOIN pg_catalog.pg_attribute a3 ON a3.attrelid = t.oid AND a3.attnum = i.indkey[2]
+    JOIN pg_catalog.pg_opclass o1 ON o1.oid = i.indclass[0] AND o1.opcdefault
+    JOIN pg_catalog.pg_opclass o2 ON o2.oid = i.indclass[1] AND o2.opcdefault
+    JOIN pg_catalog.pg_opclass o3 ON o3.oid = i.indclass[2] AND o3.opcdefault
+    WHERE n.nspname = $1
+      AND t.relname = 'network_office_membership'
+      AND am.amname = 'btree'
+      AND i.indisvalid AND i.indisready AND i.indislive
+      AND i.indpred IS NULL AND i.indexprs IS NULL
+      AND i.indnkeyatts >= 3
+      AND a1.attname = 'provider_system' AND a2.attname = 'provider_id' AND a3.attname = 'network_set_id'
+      AND i.indoption[0] = 0 AND i.indoption[1] = 0 AND i.indoption[2] = 0
+      AND i.indcollation[0] = 'pg_catalog."C"'::regcollation
+      AND i.indcollation[1] = 'pg_catalog."C"'::regcollation
+  ) THEN 'c_index'
+  WHEN EXISTS (
+    SELECT 1 FROM pg_catalog.pg_database
+    WHERE datname = current_database()
+      AND (
+        (datlocprovider = 'c' AND datcollate IN ('C', 'POSIX'))
+        OR (datlocprovider = 'b' AND datlocale = 'C')
+      )
+  ) AND EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_class t
+    JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+    JOIN pg_catalog.pg_index i ON i.indrelid = t.oid
+    JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+    JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+    JOIN pg_catalog.pg_attribute a1 ON a1.attrelid = t.oid AND a1.attnum = i.indkey[0]
+    JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = t.oid AND a2.attnum = i.indkey[1]
+    JOIN pg_catalog.pg_attribute a3 ON a3.attrelid = t.oid AND a3.attnum = i.indkey[2]
+    JOIN pg_catalog.pg_attribute a4 ON a4.attrelid = t.oid AND a4.attnum = i.indkey[3]
+    JOIN pg_catalog.pg_opclass o1 ON o1.oid = i.indclass[0] AND o1.opcdefault
+    JOIN pg_catalog.pg_opclass o2 ON o2.oid = i.indclass[1] AND o2.opcdefault
+    JOIN pg_catalog.pg_opclass o3 ON o3.oid = i.indclass[2] AND o3.opcdefault
+    JOIN pg_catalog.pg_opclass o4 ON o4.oid = i.indclass[3] AND o4.opcdefault
+    WHERE n.nspname = $1
+      AND t.relname = 'network_office_membership'
+      AND am.amname = 'btree'
+      AND i.indisvalid AND i.indisready AND i.indislive
+      AND i.indpred IS NULL AND i.indexprs IS NULL
+      AND i.indnkeyatts >= 4
+      AND a1.attname = 'provider_system' AND a2.attname = 'provider_id'
+      AND a3.attname = 'location_id' AND a4.attname = 'network_set_id'
+      AND i.indoption[0] = 0 AND i.indoption[1] = 0 AND i.indoption[2] = 0 AND i.indoption[3] = 0
+      AND a1.attcollation = 'pg_catalog."default"'::regcollation
+      AND a2.attcollation = 'pg_catalog."default"'::regcollation
+      AND i.indcollation[0] = a1.attcollation
+      AND i.indcollation[1] = a2.attcollation
+  ) THEN 'default_c_db'
+  ELSE NULL
+END"""
+
+
+async def _factored_large_page_prefix_mode(connection, manifest, *, can_use_fast_page: bool) -> str | None:
+    """Return 'c_index', 'default_c_db', or None for early large-network prefix paging."""
     if not can_use_fast_page:
-        return False
-    return bool(
-        await connection.fetchval(
-            "SELECT EXISTS(SELECT 1 FROM pg_indexes WHERE schemaname=$1 "
-            "AND tablename='network_office_membership' AND indexname=$2)",
-            manifest.schema_name,
-            _FACTORED_PROVIDER_C_INDEX,
-        )
-    )
+        return None
+    mode = await connection.fetchval(_FACTORED_PREFIX_MODE_SQL, manifest.schema_name)
+    return mode if mode in ("c_index", "default_c_db") else None
+
+
+async def _has_factored_provider_c_index(connection, manifest, *, can_use_fast_page: bool) -> bool:
+    """Return True when a valid C-ordered prefix scan index is available for large factored pages."""
+    return await _factored_large_page_prefix_mode(connection, manifest, can_use_fast_page=can_use_fast_page) is not None
 
 
 def _selector(provider_system, provider_id):
@@ -834,16 +947,14 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
             and not min_address_sources
             and (limit + offset) <= _LARGE_PREFIX_PAGE_END
         )
-        has_prefix_index = await _has_factored_provider_c_index(
-            connection, current, can_use_fast_page=can_use_fast_page
-        )
+        prefix_mode = await _factored_large_page_prefix_mode(connection, current, can_use_fast_page=can_use_fast_page)
         query, address_arguments = _provider_query(
             current,
             scope.network_ids,
             selector,
             office_filters,
             min_address_sources,
-            use_large_prefix=has_prefix_index,
+            use_large_prefix=prefix_mode,
         )
         receipt = await connection.fetchrow(
             query,
@@ -957,7 +1068,8 @@ def _provider_query(manifest, network_ids, selector, office_filters, minimum, *,
         query = _factored_query(query)
         stats_schema = getattr(manifest.compact_layout, "network_stats_schema", None)
         if use_large_prefix and stats_schema is not None:
-            query = _factored_large_page_query(query, stats_schema)
+            resolved_mode = use_large_prefix if isinstance(use_large_prefix, str) else "c_index"
+            query = _factored_large_page_query(query, stats_schema, prefix_mode=resolved_mode)
     return query.format(**sql_fields_by_name), arguments
 
 

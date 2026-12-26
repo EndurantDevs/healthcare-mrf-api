@@ -21,6 +21,7 @@ from process.network_phase_transactions import (
     commit_phase_delta,
     current_worker_pool_factory,
     disable_coordinator_timeouts,
+    is_live_asyncpg_connection,
     register_phase_rollback_cleanup,
 )
 from process.registry_network_import_progress import log_substep_elapsed
@@ -314,7 +315,7 @@ async def _copy_one_raw_table(
 
     if has_listener:
         worker_conn.add_termination_listener(_on_terminated)
-    copy_kwargs = {"freeze": True} if should_freeze and isinstance(worker_conn, asyncpg.Connection) else {}
+    copy_kwargs = {"freeze": True} if should_freeze and is_live_asyncpg_connection(worker_conn) else {}
     copy_task: asyncio.Task[object] = asyncio.create_task(
         worker_conn.copy_to_table(
             table_name,
@@ -369,7 +370,7 @@ async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState, copied_t
 
     async with pool.acquire() as worker_conn:
         try:
-            await worker_conn.execute("BEGIN")
+            await worker_conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
             await disable_coordinator_timeouts(worker_conn)
             await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
             await worker_conn.execute(
@@ -476,7 +477,7 @@ async def _run_persistent_table_worker(pool, state: _ParallelV2WorkerState, spec
     """Stream all assigned buckets for one table through a single persistent binary COPY transaction."""
     async with pool.acquire() as worker_conn:
         try:
-            await worker_conn.execute("BEGIN")
+            await worker_conn.execute("BEGIN ISOLATION LEVEL READ COMMITTED")
             await disable_coordinator_timeouts(worker_conn)
             await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
             if spec.is_sole_writer:

@@ -92,15 +92,21 @@ class FactoredStageScratch:
 
 
 def _is_open_asyncpg(connection) -> bool:
-    return isinstance(connection, asyncpg.Connection) and not connection.is_closed()
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
+
+    return is_open_live_asyncpg_connection(connection)
 
 
 def _is_idle_asyncpg(connection) -> bool:
-    return _is_open_asyncpg(connection) and not connection.is_in_transaction()
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction
+
+    return _is_open_asyncpg(connection) and not is_live_asyncpg_in_transaction(connection)
 
 
 async def _reset_aborted_transaction(connection) -> None:
-    if _is_open_asyncpg(connection) and connection.is_in_transaction():
+    from process.network_phase_transactions import is_live_asyncpg_in_transaction
+
+    if is_live_asyncpg_in_transaction(connection):
         with contextlib.suppress(Exception):
             await connection.execute("ROLLBACK")
 
@@ -328,7 +334,7 @@ async def _acquire_stage_scratch_lock(connection) -> FactoredStageScratch | None
 
 async def _can_use_factored_stage_scratch(connection) -> bool:
     if (
-        not isinstance(connection, asyncpg.Connection)
+        not _is_open_asyncpg(connection)
         or not can_commit_phase(connection)
         or not is_phase_pinned(connection)
         or await is_transaction_read_only(connection)

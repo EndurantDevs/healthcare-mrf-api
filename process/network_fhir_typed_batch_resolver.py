@@ -49,6 +49,8 @@ from process.network_fhir_typed_office_lookup import (
 from process.network_phase_transactions import (
     current_worker_pool_factory,
     disable_coordinator_timeouts,
+    has_truncated_for_copy_freeze,
+    is_live_asyncpg_connection,
     optional_build_settings_scope,
     phase_savepoint,
 )
@@ -87,6 +89,7 @@ class _ResolveBatchContext:
     placeholder_by_kind: dict[str, str]
     scanner_cls: object
     spilled_count: int
+    is_empty_membership_target: bool = False
 
 
 def _native_batch_resolver_classes():
@@ -111,7 +114,7 @@ async def can_use_batch_office_resolver(
         predecessor_reuse is not None
         or factored_interner is None
         or membership_table is None
-        or not isinstance(connection, asyncpg.Connection)
+        or not is_live_asyncpg_connection(connection)
         or _native_batch_resolver_classes() is None
     ):
         return False
@@ -455,10 +458,17 @@ async def _drain_chunk_task(chunk_task) -> None:
 
 
 async def _drain_resolver_memberships(
-    connection, resolver, *, target_schema: str, target_table: str, expected_rows: int | None = None
+    connection,
+    resolver,
+    *,
+    target_schema: str,
+    target_table: str,
+    expected_rows: int | None = None,
+    should_freeze: bool = False,
 ) -> int:
     """Stream pending factored membership rows from resolver into stage storage with overlapped encoding."""
     copied_total = 0
+    copy_kwargs = {"freeze": True} if should_freeze else {}
     next_task = asyncio.create_task(asyncio.to_thread(resolver.take_memberships_copy_chunk, _FACTORED_COPY_CHUNK_BYTES))
     try:
         while True:
@@ -477,6 +487,7 @@ async def _drain_resolver_memberships(
                     columns=_FACTORED_OFFICE_COLUMNS,
                     source=copy_bytes_chunks(chunk_bytes),
                     format="binary",
+                    **copy_kwargs,
                 ),
                 preserve_cancellation=True,
             )
@@ -581,10 +592,15 @@ async def _has_flushed_source_group(
     group_id: int | None,
     group_plan: _SourceGroupPlan,
     context: _ResolveBatchContext,
+    should_freeze: bool = False,
 ) -> bool:
     if group_id is None:
         await _drain_resolver_memberships(
-            connection, resolver, target_schema=context.membership_schema, target_table=context.membership_name
+            connection,
+            resolver,
+            target_schema=context.membership_schema,
+            target_table=context.membership_name,
+            should_freeze=should_freeze,
         )
         return False
     if group_plan.last_index_by_group[group_id] != entry_index:
@@ -599,6 +615,7 @@ async def _has_flushed_source_group(
         target_schema=context.membership_schema,
         target_table=context.membership_name,
         expected_rows=merged_count,
+        should_freeze=should_freeze,
     )
     return True
 
@@ -611,6 +628,7 @@ async def _resolve_and_finalize_one_graph(
     group_plan: _SourceGroupPlan,
     spilled_task: asyncio.Task | None,
     context: _ResolveBatchContext,
+    should_freeze: bool = False,
 ) -> tuple[TypedGraphMapping, int | None]:
     group_id = group_plan.group_id_by_index.get(entry.index)
     totals, matched_offices, missing_offices = await _resolve_single_graph(
@@ -623,7 +641,13 @@ async def _resolve_and_finalize_one_graph(
         scanner_cls=context.scanner_cls,
     )
     is_group_flushed = await _has_flushed_source_group(
-        connection, resolver, entry_index=entry.index, group_id=group_id, group_plan=group_plan, context=context
+        connection,
+        resolver,
+        entry_index=entry.index,
+        group_id=group_id,
+        group_plan=group_plan,
+        context=context,
+        should_freeze=should_freeze,
     )
     mapping = await _prepare_mapping_for_finalization(
         connection,
@@ -661,6 +685,16 @@ async def _resolve_and_finalize_graphs(
     context: _ResolveBatchContext,
 ) -> list[TypedGraphMapping]:
     """Resolve all graphs in recipe order, coalesce multi-recipe source groups, and COPY factored memberships."""
+    can_freeze_memberships = (
+        await has_truncated_for_copy_freeze(
+            connection,
+            context.membership_schema,
+            (context.membership_name,),
+            _FACTORED_OFFICE_COLUMNS,
+        )
+        if context.is_empty_membership_target and context.membership_schema != "pg_temp"
+        else False
+    )
     group_plan = _build_source_groups(entries)
     pool_factory = current_worker_pool_factory()
     spilled_indices = (
@@ -688,6 +722,7 @@ async def _resolve_and_finalize_graphs(
                     group_plan=group_plan,
                     spilled_task=spilled_task_by_index.pop(entry.index, None),
                     context=context,
+                    should_freeze=can_freeze_memberships,
                 )
                 mappings.append(finalized)
                 _mark_source_group_merged(mappings, group_plan, flushed_group_id)
@@ -698,7 +733,7 @@ async def _resolve_and_finalize_graphs(
     log_substep_elapsed(
         "batch_resolver_phase3",
         time.monotonic() - started,
-        metrics={"graphs": len(entries), "spilled": context.spilled_count},
+        metrics={"graphs": len(entries), "spilled": context.spilled_count, "frozen": int(can_freeze_memberships)},
     )
     return mappings
 
@@ -774,8 +809,9 @@ async def map_typed_graph_batch_unified(
     require(classes is not None, "batch_resolver_unavailable")
     scanner_cls, resolver_cls, verifier_cls = classes
     membership_schema, membership_name = _split_membership_target(membership_table)
+    is_empty_membership_target = not (factored_interner is not None and factored_interner.set_count() > 0)
     async with phase_savepoint(connection):
-        if not (factored_interner is not None and factored_interner.set_count() > 0):
+        if is_empty_membership_target:
             await _require_empty_membership_table(connection, membership_schema, membership_name)
         placeholder_by_kind = await _create_shared_empty_placeholders(connection)
         entries = await _prepare_batch_entries(connection, inputs, control_schema)
@@ -792,6 +828,7 @@ async def map_typed_graph_batch_unified(
             placeholder_by_kind=placeholder_by_kind,
             scanner_cls=scanner_cls,
             spilled_count=spilled_count,
+            is_empty_membership_target=is_empty_membership_target,
         )
         mappings = await _resolve_and_finalize_graphs(connection, entries, resolver, context)
         await _emit_batch_bindings(

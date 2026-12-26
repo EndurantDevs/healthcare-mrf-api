@@ -110,7 +110,9 @@ class _BindingDuplicateDetected(Exception):
 
 
 def _is_open_asyncpg(connection) -> bool:
-    return isinstance(connection, asyncpg.Connection) and not connection.is_closed()
+    from process.network_phase_transactions import is_open_live_asyncpg_connection
+
+    return is_open_live_asyncpg_connection(connection)
 
 
 def _is_idle_asyncpg(connection) -> bool:
@@ -514,7 +516,7 @@ async def _can_use_binding_scratch(connection, source_relations: Sequence[str], 
     if (
         (not allow_empty and not source_relations)
         or current_worker_pool_factory() is None
-        or not isinstance(connection, asyncpg.Connection)
+        or not _is_open_asyncpg(connection)
         or not can_commit_phase(connection)
         or not is_phase_pinned(connection)
         or await is_transaction_read_only(connection)
