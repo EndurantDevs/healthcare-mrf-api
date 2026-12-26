@@ -1,10 +1,12 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """The CMS NPD provider address phase, its importer wiring and its unified-address source, without a database."""
 
+import asyncio
 import importlib
 import json
 import re
 
+import asyncpg
 import pytest
 
 from process import cms_npd_typed_address_source as address_source
@@ -58,7 +60,7 @@ async def test_build_stages_resolves_indexes_swaps_and_records_in_order(monkeypa
         f"SELECT count(*) FROM {stage}",
     ]
     assert statements[swap_start + 1 :] == [
-        "SET LOCAL lock_timeout = '60s'",
+        "SET LOCAL lock_timeout = '250ms'",
         'DROP TABLE IF EXISTS "mrf".cms_npd_address_old',
         'ALTER TABLE IF EXISTS "mrf".cms_npd_address RENAME TO cms_npd_address_old',
         'ALTER INDEX IF EXISTS "mrf".cms_npd_address_pkey RENAME TO cms_npd_address_old_pkey',
@@ -366,3 +368,88 @@ async def test_old_build_is_rebuilt(harness, phase):
     summary = await run_import(harness, FakeConnection(releases=[recorded(release_id, "current", counts_by_field)]))
     assert summary["status"] == "unchanged" and summary["address_rows"] == 4
     assert [call[0] for call in phase] == ["build", "enqueue"]
+
+
+class _ContendedSwapConnection(CountingConnection):
+    """Fails the live-table rename with supplied errors before succeeding."""
+
+    def __init__(self, failures):
+        super().__init__()
+        self.failures = list(failures)
+
+    async def execute(self, sql, *args):
+        await super().execute(sql, *args)
+        if "RENAME TO cms_npd_address_old" in sql and self.failures:
+            raise self.failures.pop(0)
+
+
+class _SqlStateError(RuntimeError):
+    def __init__(self, sqlstate):
+        super().__init__(f"sqlstate {sqlstate}")
+        self.sqlstate = sqlstate
+
+
+async def test_swap_retries_on_lock_not_available_with_bounded_backoff(monkeypatch):
+    assert addresses.SWAP_LOCK_TIMEOUT == "250ms"
+    sleep_delays = []
+
+    async def fake_sleep(delay):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.setenv("HLTHPRT_DB_READER_USER", "api_reader")
+    connection = _ContendedSwapConnection(
+        [asyncpg.exceptions.LockNotAvailableError("canceling statement due to lock timeout"), _SqlStateError("55P03")]
+    )
+    resolve_calls = []
+
+    async def resolve(stage_table, schema):
+        resolve_calls.append((schema, stage_table))
+
+    row_count = await addresses.build(
+        connection,
+        "mrf",
+        "cms_npd_0123456789abcdef",
+        "a" * 64,
+        resolve=resolve,
+        swap_max_attempts=5,
+        swap_retry_base=0.05,
+        swap_retry_max=0.08,
+    )
+    assert row_count == 3 and resolve_calls == [("mrf", "cms_npd_address_stage")]
+    assert connection.statements.count("SET LOCAL lock_timeout = '250ms'") == 3
+    assert connection.statements.count("ROLLBACK") == 2 and connection.statements.count("COMMIT") == 2
+    assert sleep_delays == [0.05, 0.08]
+
+
+async def test_swap_stops_on_non_lock_error_or_exhausted_retries(monkeypatch):
+    sleep_delays = []
+
+    async def fake_sleep(delay):
+        sleep_delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", fake_sleep)
+    monkeypatch.delenv("HLTHPRT_DB_READER_USER", raising=False)
+
+    async def noop_resolve(_stage, _schema):
+        return None
+
+    other = _ContendedSwapConnection([_SqlStateError("40P01")])
+    with pytest.raises(_SqlStateError):
+        await addresses.build(other, "mrf", "cms_npd_0123456789abcdef", "a" * 64, resolve=noop_resolve)
+    assert other.statements.count("SET LOCAL lock_timeout = '250ms'") == 1 and sleep_delays == []
+
+    exhausted = _ContendedSwapConnection([_SqlStateError("55P03")] * 3)
+    with pytest.raises(_SqlStateError):
+        await addresses.build(
+            exhausted,
+            "mrf",
+            "cms_npd_0123456789abcdef",
+            "a" * 64,
+            resolve=noop_resolve,
+            swap_max_attempts=3,
+            swap_retry_base=0.05,
+            swap_retry_max=0.5,
+        )
+    assert exhausted.statements.count("SET LOCAL lock_timeout = '250ms'") == 3
+    assert sleep_delays == [0.05, 0.1]

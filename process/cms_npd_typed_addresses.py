@@ -10,7 +10,13 @@ set, every run retries only the enqueue.
 
 from __future__ import annotations
 
-from process.cms_npd_typed_release import api_readers, quoted
+from process.cms_npd_typed_release import (
+    LOCK_RETRY_BASE_SECONDS,
+    LOCK_RETRY_MAX_SECONDS,
+    api_readers,
+    quoted,
+    run_with_lock_retry,
+)
 from process.cms_npd_typed_schema import RELEASE_TABLE
 
 ADDRESS_TABLE = "cms_npd_address"
@@ -23,7 +29,10 @@ REFRESH_KEY = "provider_address_refresh"  # set to 1 once the refresh run for th
 ARCHIVE_SOURCE = "cms_npd"  # name in HLTHPRT_ADDRESS_CANON_SOURCES
 ARCHIVE_SOURCE_BIT = 256
 ARCHIVE_PRIORITY = 7
-SWAP_LOCK_TIMEOUT = "60s"  # fail (and retry next run) rather than queue readers behind a long reader
+SWAP_LOCK_TIMEOUT = "250ms"  # sub-second so a waiting swap never queues API readers behind a long reader
+SWAP_MAX_ATTEMPTS = 20
+SWAP_RETRY_BASE_SECONDS = LOCK_RETRY_BASE_SECONDS
+SWAP_RETRY_MAX_SECONDS = LOCK_RETRY_MAX_SECONDS
 ADDRESS_FIELDS = {
     "first_line": "first_line",
     "second_line": "second_line",
@@ -164,9 +173,32 @@ def swap_statements(control):
     return statements
 
 
-async def build(connection, control, release_schema, release_id, *, resolve=resolve_archive):
-    """Rebuild the address table from ``release_schema`` and mark the release; return the row count."""
-    schema, stage = quoted(control), f"{quoted(control)}.{STAGE_TABLE}"
+async def _swap_stage_into_live(
+    connection,
+    control,
+    rows,
+    release_id,
+    *,
+    max_attempts=SWAP_MAX_ATTEMPTS,
+    base_delay=SWAP_RETRY_BASE_SECONDS,
+    max_delay=SWAP_RETRY_MAX_SECONDS,
+):
+    """Swap the built stage into live under sub-second lock_timeout retries."""
+    schema = quoted(control)
+
+    async def _swap():
+        async with connection.transaction():
+            for statement in swap_statements(control):
+                await connection.execute(statement)
+            await grant_api_read(connection, control)
+            await connection.execute(RECORD_COUNT.format(control=schema), rows, release_id)
+
+    await run_with_lock_retry(_swap, max_attempts=max_attempts, base_delay=base_delay, max_delay=max_delay)
+
+
+async def _stage_and_index(connection, control, release_schema, resolve):
+    """Build, archive-resolve and index the private stage table; return its row count."""
+    stage = f"{quoted(control)}.{STAGE_TABLE}"
     async with connection.transaction():
         await connection.execute(f"DROP TABLE IF EXISTS {stage}")
         await connection.execute(CREATE_STAGE.format(stage=stage))
@@ -174,13 +206,32 @@ async def build(connection, control, release_schema, release_id, *, resolve=reso
     await resolve(STAGE_TABLE, control)  # its own pooled connection: the stage is committed first
     for statement in INDEX_STAGE:
         await connection.execute(statement.format(stage=stage, stage_name=STAGE_TABLE))
-    rows = await connection.fetchval(f"SELECT count(*) FROM {stage}")
-    async with connection.transaction():
-        for statement in swap_statements(control):
-            await connection.execute(statement)
-        await grant_api_read(connection, control)
-        await connection.execute(RECORD_COUNT.format(control=schema), rows, release_id)
-    return rows
+    return await connection.fetchval(f"SELECT count(*) FROM {stage}")
+
+
+async def build(
+    connection,
+    control,
+    release_schema,
+    release_id,
+    *,
+    resolve=resolve_archive,
+    swap_max_attempts=SWAP_MAX_ATTEMPTS,
+    swap_retry_base=SWAP_RETRY_BASE_SECONDS,
+    swap_retry_max=SWAP_RETRY_MAX_SECONDS,
+):
+    """Rebuild the address table from ``release_schema`` and mark the release; return the row count."""
+    row_count = await _stage_and_index(connection, control, release_schema, resolve)
+    await _swap_stage_into_live(
+        connection,
+        control,
+        row_count,
+        release_id,
+        max_attempts=swap_max_attempts,
+        base_delay=swap_retry_base,
+        max_delay=swap_retry_max,
+    )
+    return row_count
 
 
 def refresh_request(release_id):
