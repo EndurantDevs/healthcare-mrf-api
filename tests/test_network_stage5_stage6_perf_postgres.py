@@ -305,9 +305,9 @@ async def test_prepare_native_recipes_routes_multi_aca_to_batch(monkeypatch):
     first_descriptor = _build_aca_descriptor("synthetic_src", "edition-a", 20001, 2027, [101])
     second_descriptor = _build_aca_descriptor("synthetic_src", "edition-a", 20002, 2027, [201])
     batch_mock = AsyncMock(return_value={0: ("aca-first", False), 2: ("aca-second", False)})
-    single_mock = AsyncMock(return_value=("ptg-only", False))
+    standalone_mock = AsyncMock(return_value={1: ("ptg-only", False)})
     monkeypatch.setattr(providers, "prepare_aca_native_provider_batch", batch_mock)
-    monkeypatch.setattr(providers, "prepare_native_provider_recipe", single_mock)
+    monkeypatch.setattr(providers, "prepare_standalone_native_provider_batch", standalone_mock)
     fake_inventory = SimpleNamespace(
         token="tok-1",
         native_sources=(first_descriptor["input"], native_ptg_source(), second_descriptor["input"]),
@@ -327,7 +327,7 @@ async def test_prepare_native_recipes_routes_multi_aca_to_batch(monkeypatch):
     routed_recipes = await _prepare_native_recipes(fake_transaction, fake_runtime, "tok-1", ())
     assert routed_recipes == (("aca-first", False), ("ptg-only", False), ("aca-second", False))
     batch_mock.assert_awaited_once()
-    single_mock.assert_awaited_once()
+    standalone_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio

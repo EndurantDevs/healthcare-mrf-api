@@ -11,6 +11,11 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+#[path = "aca_sorted_capture.rs"]
+mod aca_sorted_capture;
+pub use aca_sorted_capture::{
+    AcaSortedCapture, DEFAULT_ACA_MAX_IN_MEM_ROWS, DEFAULT_ACA_MAX_SPILL_BYTES,
+};
 #[path = "native_provider_fact_mapper.rs"]
 mod fact_mapper;
 pub use fact_mapper::{

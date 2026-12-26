@@ -295,7 +295,17 @@ def _decode_existing_native_recipe(encoded_metadata, source_data, coordinates, d
     return pin
 
 
-async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_role, runtime_roles):
+_ACA_COMMIT_BATCH_MAX_SCHEMAS = 16
+_ACA_COMMIT_BATCH_MAX_ROWS = 1_000_000
+_ACA_STREAM_BUFFER_BYTES = 4 * 1024 * 1024
+_ACA_SHARD_MIN_KEYS_PER_WORKER = 16
+_ACA_SHARD_MAX_WORKERS = 4
+_ACA_CAPTURE_INDEX_SETTINGS = (("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
+
+
+async def _commit_provider_fact_capture(
+    writer, spec, spool, summary, *, owner_role, runtime_roles, settings_preapplied: bool = False
+):
     """Load provider_fact unindexed, enforce counts, add PK, freeze schema, and record metadata."""
     import asyncpg
 
@@ -309,7 +319,8 @@ async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_r
         f'CREATE TABLE {namespace}.provider_fact(source_key text COLLATE "C" NOT NULL,npi bigint NOT NULL)'
     )
     spool.seek(0)
-    copy_kwargs = {"freeze": True} if isinstance(writer, asyncpg.Connection) and writer.is_in_transaction() else {}
+    is_live_conn = isinstance(writer, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy))
+    copy_kwargs = {"freeze": True} if is_live_conn and writer.is_in_transaction() else {}
     status = await drain_operation(
         writer.copy_to_table(
             "provider_fact",
@@ -328,10 +339,12 @@ async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_r
         and provider_rows != spec.descriptor["input"]["graph"]["provider_graph"]["npi_count"]
     ):
         raise ValueError("registry_native_provider_graph_scope_changed")
-    async with optional_build_settings_scope(
-        writer, extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
-    ):
-        await writer.execute(f"ALTER TABLE {namespace}.provider_fact ADD PRIMARY KEY(source_key,npi)")
+    pk_sql = f"ALTER TABLE {namespace}.provider_fact ADD PRIMARY KEY(source_key,npi) WITH (fillfactor = 100)"
+    if settings_preapplied:
+        await writer.execute(pk_sql)
+    else:
+        async with optional_build_settings_scope(writer, extra_settings=_ACA_CAPTURE_INDEX_SETTINGS):
+            await writer.execute(pk_sql)
     capture_by_field = {
         "contract": CONTRACT,
         "schema_name": spec.schema,
@@ -375,6 +388,118 @@ async def prepare_native_provider_recipe(writer, descriptor, *, owner_role, runt
         return await _commit_provider_fact_capture(
             writer, spec, spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
         )
+
+
+def _is_duplicate_schema_error(error: BaseException) -> bool:
+    return isinstance(error, asyncpg.DuplicateSchemaError) or (
+        isinstance(error, asyncpg.UniqueViolationError)
+        and getattr(error, "constraint_name", None) == "pg_namespace_nspname_index"
+    )
+
+
+async def _try_reuse_existing_native_spec(writer, spec: _NativeCaptureSpec):
+    from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
+
+    existing = await writer.fetchrow(
+        "SELECT CASE WHEN octet_length(obj_description(n.oid,'pg_namespace'))<=262144 "
+        "THEN obj_description(n.oid,'pg_namespace') END AS metadata "
+        "FROM pg_namespace n WHERE n.nspname=$1",
+        spec.schema,
+    )
+    if existing is None:
+        return None
+    pin = _decode_existing_native_recipe(existing["metadata"], spec.source_data, spec.coordinates, spec.descriptor)
+    await require_native_provider_capture(writer, pin, verify_content=False)
+    return RegistrySourceMembershipRecipe(pin, spec.coordinates), False
+
+
+def _standalone_spec_npi_hint(spec: _NativeCaptureSpec) -> int:
+    raw = spec.descriptor.get("input", {}).get("graph", {}).get("provider_graph", {}).get("npi_count", 0)
+    return int(raw) if isinstance(raw, int) and raw > 0 else 0
+
+
+async def _stream_and_commit_standalone_spec(
+    capture_transaction, spec: _NativeCaptureSpec, *, owner_role, runtime_roles
+):
+    """Stream standalone native provider facts before acquiring a capture write transaction."""
+    from process.registry_imported_source_inventory import native_imported_source_reader
+
+    with SpooledTemporaryFile(max_size=_COPY_SPOOL_MAX_BYTES, mode="w+b") as spool:
+        async with native_imported_source_reader() as source_connection:
+            await require_native_source_head(source_connection, spec.descriptor)
+            query, parameters = native_provider_query(spec.descriptor)
+            summary = await provider_content(source_connection, query, parameters, output=spool)
+        try:
+            async with capture_transaction() as writer:
+                reused = await _try_reuse_existing_native_spec(writer, spec)
+                if reused is not None:
+                    return reused
+                return await _commit_provider_fact_capture(
+                    writer, spec, spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
+                )
+        except Exception as exc:
+            if not _is_duplicate_schema_error(exc):
+                raise
+            async with capture_transaction() as writer:
+                reused = await _try_reuse_existing_native_spec(writer, spec)
+                if reused is not None:
+                    return reused
+            raise
+
+
+async def _drain_cancelled_tasks(tasks) -> None:
+    """Cancel unfinished tasks and await their completion without masking the primary error."""
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+
+    async def _finish() -> None:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    with suppress(BaseException):
+        await drain_operation(_finish(), preserve_cancellation=True)
+
+
+async def prepare_standalone_native_provider_batch(
+    capture_transaction, indexed_descriptors, *, owner_role, runtime_roles, max_writers=1
+):
+    """Batch-check existing standalone native schemas and decouple Source streaming from write transactions."""
+    if not indexed_descriptors:
+        return {}
+    specs = []
+    for original_index, descriptor in indexed_descriptors:
+        source_data = native_provider_source_data(descriptor)
+        schema = PREFIX + uuid5(_NAMESPACE, digest(source_data)).hex
+        coordinates = RegistryNetworkSourceCoordinates(**descriptor["coordinates"])
+        specs.append(_NativeCaptureSpec(original_index, descriptor, source_data, schema, coordinates))
+    prepared_by_index, missing_specs = await _load_existing_native_schemas(capture_transaction, specs)
+    if not missing_specs:
+        return prepared_by_index
+    missing_specs.sort(key=_standalone_spec_npi_hint, reverse=True)
+    worker_count = min(max(1, int(max_writers)), len(missing_specs))
+    if worker_count <= 1:
+        for spec in missing_specs:
+            prepared_by_index[spec.original_index] = await _stream_and_commit_standalone_spec(
+                capture_transaction, spec, owner_role=owner_role, runtime_roles=runtime_roles
+            )
+        return prepared_by_index
+    pending_specs = list(reversed(missing_specs))
+
+    async def _worker():
+        while pending_specs:
+            spec = pending_specs.pop()
+            prepared_by_index[spec.original_index] = await _stream_and_commit_standalone_spec(
+                capture_transaction, spec, owner_role=owner_role, runtime_roles=runtime_roles
+            )
+
+    tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
+    try:
+        await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+    except BaseException:
+        pending_specs.clear()
+        await _drain_cancelled_tasks(tasks)
+        raise
+    return prepared_by_index
 
 
 class _SlotBinarySpool:
@@ -641,26 +766,185 @@ class _ACABinaryDemuxer:
             self._shared_file = None
 
 
-async def _needs_low_visibility_hash_scan(source_connection, namespace, key_count):
-    """Prefer a parallel sequential scan when a large plan_npi_raw has poor visibility."""
-    if key_count < 16:
-        return False
-    stats = await source_connection.fetchrow(
-        "SELECT COALESCE(c.relpages, 0)::bigint AS rel_pages, COALESCE(c.relallvisible, 0)::bigint AS all_visible "
-        "FROM pg_catalog.pg_class c WHERE c.oid = to_regclass($1::text)",
+class _ACASortedCaptureHolder:
+    """Adapter wrapping Rust AcaSortedCapture to match the _ACABinaryDemuxer spool lifecycle."""
+
+    def __init__(self, native_capture, slot_count: int) -> None:
+        self._native = native_capture
+        self._slot_count = slot_count
+        self.spools: list[SimpleNamespace] = []
+
+    def populate_readers(self) -> None:
+        """Bind one independent slot reader per finalized ACA capture slot."""
+        self.spools = [SimpleNamespace(spool=self._native.take_slot_reader(idx)) for idx in range(self._slot_count)]
+
+    def close_all(self) -> None:
+        """Close every slot reader and release underlying Rust capture buffers."""
+        for slot_holder in self.spools:
+            with suppress(Exception):
+                slot_holder.spool.close()
+        self.spools.clear()
+        with suppress(Exception):
+            self._native.close_all()
+
+
+async def _inspect_aca_raw_scan_profile(source_connection, namespace: str) -> tuple[int, int, bool]:
+    """Return (rel_pages, all_visible, has_covering_issuer_btree_index) for plan_npi_raw."""
+    profile_row = await source_connection.fetchrow(
+        """SELECT
+          COALESCE(c.relpages, 0)::bigint AS rel_pages,
+          COALESCE(c.relallvisible, 0)::bigint AS all_visible,
+          EXISTS (
+            SELECT 1
+            FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid
+            JOIN pg_catalog.pg_am am ON am.oid = ic.relam
+            JOIN pg_catalog.pg_attribute a0 ON a0.attrelid = i.indrelid AND a0.attnum = i.indkey[0]
+            JOIN pg_catalog.pg_attribute a1 ON a1.attrelid = i.indrelid AND a1.attnum = i.indkey[1]
+            JOIN pg_catalog.pg_attribute a2 ON a2.attrelid = i.indrelid AND a2.attnum = i.indkey[2]
+            JOIN pg_catalog.pg_attribute an ON an.attrelid = i.indrelid AND an.attname = 'npi' AND NOT an.attisdropped
+            WHERE i.indrelid = c.oid
+              AND am.amname = 'btree'
+              AND i.indisvalid AND i.indisready AND i.indislive
+              AND i.indpred IS NULL AND i.indexprs IS NULL
+              AND i.indnkeyatts >= 3
+              AND a0.attname = 'issuer_id'
+              AND a1.attname = 'year'
+              AND a2.attname = 'checksum_network'
+              AND an.attnum = ANY(i.indkey::smallint[])
+          ) AS has_issuer_index
+        FROM pg_catalog.pg_class c
+        WHERE c.oid = to_regclass($1::text)""",
         f"{namespace}.plan_npi_raw",
     )
-    if stats is None:
+    if profile_row is None:
+        return 0, 0, False
+    return (
+        int(profile_row["rel_pages"]),
+        int(profile_row["all_visible"]),
+        bool(profile_row.get("has_issuer_index", True)),
+    )
+
+
+async def _needs_low_visibility_hash_scan(source_connection, namespace: str, wanted_count: int) -> bool:
+    """Return True when plan_npi_raw is large and low-visibility so a parallel hash scan beats index probes."""
+    if wanted_count < 16:
         return False
-    rel_pages = int(stats["rel_pages"])
-    all_visible = int(stats["all_visible"])
-    return rel_pages >= 10_000 and all_visible * 2 < rel_pages
+    rel_pages, all_visible, has_covering_index = await _inspect_aca_raw_scan_profile(source_connection, namespace)
+    return rel_pages >= 10_000 and (not has_covering_index or all_visible * 2 < rel_pages)
 
 
-async def _stream_aca_batch(source_connection, missing_specs):
-    """Stream all uncached ACA issuer-year provider facts in a single mrf.plan_npi_raw scan."""
-    await require_native_source_head(source_connection, missing_specs[0].descriptor)
-    namespace = storage_identifier(missing_specs[0].descriptor["input"]["schema_name"])
+def _build_aca_ordinal_selectors(missing_specs) -> tuple[list[list[str]], list[tuple[int, int, int, int]]]:
+    """Build C-sorted per-slot key lists and (issuer_id, year, checksum, ord) selectors sorted by B-tree key."""
+    slot_source_keys: list[list[str]] = []
+    wanted_rows: list[tuple[int, int, int, int]] = []
+    next_ord = 0
+    for spec in missing_specs:
+        definitions = native_network_definitions(spec.descriptor)
+        plan_entry = spec.descriptor["input"]["definitions"][0]
+        issuer_id, plan_year = int(plan_entry["issuer_id"]), int(plan_entry["plan_year"])
+        sorted_items = sorted(definitions.items(), key=lambda pair: pair[0].encode("utf-8"))
+        slot_keys: list[str] = []
+        for source_key, definition in sorted_items:
+            slot_keys.append(source_key)
+            wanted_rows.append((issuer_id, plan_year, int(definition["checksum"]), next_ord))
+            next_ord += 1
+        slot_source_keys.append(slot_keys)
+    wanted_rows.sort()
+    return slot_source_keys, wanted_rows
+
+
+def _aca_compact_unsorted_query(namespace: str) -> str:
+    return (
+        f"SELECT wanted.ord,raw.npi FROM {namespace}.plan_npi_raw raw "
+        "JOIN unnest($1::integer[],$2::integer[],$3::bigint[],$4::integer[]) "
+        "wanted(issuer_id,year,checksum,ord) "
+        "ON wanted.issuer_id=raw.issuer_id AND wanted.year=raw.year AND wanted.checksum=raw.checksum_network "
+        "WHERE raw.npi BETWEEN 1000000000 AND 2999999999"
+    )
+
+
+async def _await_feed_task(task: asyncio.Task) -> None:
+    await task
+
+
+async def _drain_feed_slot(active_feeds: list[asyncio.Task], consumer_errors: list[Exception]) -> None:
+    if not active_feeds:
+        return
+    feed_task = active_feeds[0]
+    try:
+        await drain_operation(_await_feed_task(feed_task), preserve_cancellation=True)
+    except Exception as err:
+        if not consumer_errors:
+            consumer_errors.append(err)
+        raise
+    finally:
+        if active_feeds and active_feeds[0] is feed_task:
+            active_feeds.pop()
+
+
+async def _copy_shard_cancellable(source_connection, query: str, shard_args: tuple, capture, shard_id: int) -> None:
+    """Stream one read-only COPY shard off-loop while staying immediately cancellable on sibling failures."""
+    pending_buf = bytearray()
+    active_feeds: list[asyncio.Task] = []
+    consumer_errors: list[Exception] = []
+
+    async def _flush_buffer() -> None:
+        await _drain_feed_slot(active_feeds, consumer_errors)
+        if not pending_buf or consumer_errors:
+            pending_buf.clear()
+            return
+        payload = bytes(pending_buf)
+        pending_buf.clear()
+        active_feeds.append(asyncio.create_task(asyncio.to_thread(capture.feed_shard_copy_bytes, shard_id, payload)))
+
+    async def _on_packet(packet: bytes) -> None:
+        if active_feeds and active_feeds[0].done():
+            await _drain_feed_slot(active_feeds, consumer_errors)
+        pending_buf.extend(packet)
+        if len(pending_buf) >= _ACA_STREAM_BUFFER_BYTES:
+            await _flush_buffer()
+
+    try:
+        await source_connection.copy_from_query(query, *shard_args, output=_on_packet, format="binary")
+        await _flush_buffer()
+        await _drain_feed_slot(active_feeds, consumer_errors)
+    except asyncio.CancelledError:
+        if active_feeds:
+            with suppress(Exception):
+                await _drain_feed_slot(active_feeds, consumer_errors)
+        raise
+    except BaseException:
+        if active_feeds:
+            with suppress(Exception):
+                await _drain_feed_slot(active_feeds, consumer_errors)
+        if consumer_errors:
+            raise consumer_errors[0] from None
+        raise
+
+
+async def _stream_aca_shard(
+    source_connection,
+    query: str,
+    shard_rows: list[tuple[int, int, int, int]],
+    capture,
+    shard_id: int,
+    *,
+    extra_settings: tuple[tuple[str, str], ...] = (),
+) -> int:
+    shard_args = (
+        [selector[0] for selector in shard_rows],
+        [selector[1] for selector in shard_rows],
+        [selector[2] for selector in shard_rows],
+        [selector[3] for selector in shard_rows],
+    )
+    async with build_settings_scope(source_connection, extra_settings=extra_settings):
+        await _copy_shard_cancellable(source_connection, query, shard_args, capture, shard_id)
+    return int(await drain_operation(asyncio.to_thread(capture.finish_shard, shard_id), preserve_cancellation=True))
+
+
+async def _stream_aca_batch_legacy_ordered(source_connection, missing_specs, namespace: str):
+    """Fallback ordered SQL DISTINCT + _ACABinaryDemuxer path when AcaSortedCapture is unavailable."""
     issuer_ids, years, checksums, source_keys, slot_indices = [], [], [], [], []
     for batch_slot, spec in enumerate(missing_specs):
         definitions = native_network_definitions(spec.descriptor)
@@ -672,13 +956,11 @@ async def _stream_aca_batch(source_connection, missing_specs):
             checksums.append(definition["checksum"])
             source_keys.append(source_key)
             slot_indices.append(batch_slot)
+    rel_pages, all_visible, _has_idx = await _inspect_aca_raw_scan_profile(source_connection, namespace)
+    use_hash_scan = len(issuer_ids) >= 16 and rel_pages >= 10_000 and all_visible * 2 < rel_pages
     extra_settings = (
-        (
-            ("enable_indexonlyscan", "off"),
-            ("enable_indexscan", "off"),
-            ("enable_bitmapscan", "off"),
-        )
-        if await _needs_low_visibility_hash_scan(source_connection, namespace, len(issuer_ids))
+        (("enable_indexonlyscan", "off"), ("enable_indexscan", "off"), ("enable_bitmapscan", "off"))
+        if use_hash_scan
         else ()
     )
     demuxer = _ACABinaryDemuxer(len(missing_specs), ordered=True)
@@ -704,8 +986,222 @@ async def _stream_aca_batch(source_connection, missing_specs):
     return demuxer, summaries
 
 
+def _partition_aca_shards(
+    wanted_rows: list[tuple[int, int, int, int]], worker_count: int
+) -> list[list[tuple[int, int, int, int]]]:
+    total = len(wanted_rows)
+    shards: list[list[tuple[int, int, int, int]]] = []
+    for idx in range(worker_count):
+        start = (total * idx) // worker_count
+        end = (total * (idx + 1)) // worker_count
+        if end > start:
+            shards.append(wanted_rows[start:end])
+    return shards
+
+
+def _choose_aca_stream_plan(
+    scan_profile: tuple[int, int, bool], wanted_count: int, reader_concurrency: int
+) -> tuple[int, tuple[tuple[str, str], ...]]:
+    rel_pages, all_visible, has_issuer_index = scan_profile
+    is_large_low_vis = rel_pages >= 10_000 and (not has_issuer_index or all_visible * 2 < rel_pages)
+    can_shard_index_only = (
+        has_issuer_index
+        and rel_pages >= 10_000
+        and all_visible * 2 >= rel_pages
+        and reader_concurrency > 1
+        and wanted_count >= _ACA_SHARD_MIN_KEYS_PER_WORKER * 2
+    )
+    shard_count = (
+        min(reader_concurrency, _ACA_SHARD_MAX_WORKERS, wanted_count // _ACA_SHARD_MIN_KEYS_PER_WORKER)
+        if can_shard_index_only
+        else 1
+    )
+    if shard_count > 1:
+        extra_settings: tuple[tuple[str, str], ...] = (
+            ("max_parallel_workers_per_gather", "0"),
+            ("enable_seqscan", "off"),
+        )
+    elif is_large_low_vis and wanted_count >= 16:
+        extra_settings = (
+            ("enable_indexonlyscan", "off"),
+            ("enable_indexscan", "off"),
+            ("enable_bitmapscan", "off"),
+            ("enable_nestloop", "off"),
+        )
+    else:
+        extra_settings = ()
+    return shard_count, extra_settings
+
+
+_PG_SNAPSHOT_ID_RE = re.compile(r"^[0-9A-Fa-f]+-[0-9A-Fa-f]+-[0-9]+$")
+
+
+class _AcaSnapshotExportAbortedError(RuntimeError):
+    """Raised when pg_export_snapshot() aborts the coordinator transaction so capture restarts cleanly."""
+
+
+async def _try_export_aca_snapshot_id(source_connection, reader_factory) -> str | None:
+    """Export the coordinator's REPEATABLE READ snapshot when extra shard readers can import it."""
+    import inspect
+
+    try:
+        reader_params = inspect.signature(reader_factory).parameters
+    except TypeError, ValueError:
+        return None
+    if "snapshot_id" not in reader_params:
+        return None
+    if not isinstance(source_connection, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):
+        return None
+    try:
+        if not source_connection.is_in_transaction():
+            return None
+        is_exportable = await source_connection.fetchval(
+            "SELECT pg_catalog.pg_current_xact_id_if_assigned() IS NULL "
+            "AND NOT pg_catalog.pg_is_in_recovery() "
+            "AND pg_catalog.current_setting('transaction_isolation') IN ('repeatable read', 'serializable') "
+            "AND pg_catalog.has_function_privilege('pg_catalog.pg_export_snapshot()', 'EXECUTE')"
+        )
+        if is_exportable is not True:
+            return None
+        snapshot_id = str(await source_connection.fetchval("SELECT pg_catalog.pg_export_snapshot()") or "")
+    except asyncpg.PostgresError as exc:
+        raise _AcaSnapshotExportAbortedError("aca_snapshot_export_aborted") from exc
+    except asyncpg.InterfaceError:
+        return None
+    return snapshot_id if _PG_SNAPSHOT_ID_RE.fullmatch(snapshot_id) else None
+
+
+async def _run_aca_sharded_streams(
+    source_connection,
+    query: str,
+    wanted_rows: list[tuple[int, int, int, int]],
+    native_capture,
+    first_descriptor,
+    shard_count: int,
+    *,
+    snapshot_id: str,
+    extra_settings: tuple[tuple[str, str], ...] = (),
+) -> int:
+    from process.registry_imported_source_inventory import native_imported_source_reader
+
+    shards = _partition_aca_shards(wanted_rows, shard_count)
+    shard_ids = [native_capture.open_shard() for _ in shards]
+
+    async def _run_extra_shard(idx: int) -> int:
+        async with native_imported_source_reader(snapshot_id=snapshot_id) as extra_conn:
+            await require_native_source_head(extra_conn, first_descriptor)
+            return await _stream_aca_shard(
+                extra_conn, query, shards[idx], native_capture, shard_ids[idx], extra_settings=extra_settings
+            )
+
+    tasks = [
+        asyncio.create_task(
+            _stream_aca_shard(
+                source_connection, query, shards[0], native_capture, shard_ids[0], extra_settings=extra_settings
+            )
+        ),
+        *[asyncio.create_task(_run_extra_shard(idx)) for idx in range(1, len(shards))],
+    ]
+    try:
+        shard_counts = await asyncio.gather(*(asyncio.shield(task) for task in tasks))
+    except BaseException:
+        await _drain_cancelled_tasks(tasks)
+        raise
+    return sum(shard_counts)
+
+
+async def _resolve_aca_stream_plan(
+    source_connection, namespace: str, wanted_count: int, *, allow_sharding: bool = True
+) -> tuple[int, str | None, tuple[tuple[str, str], ...]]:
+    from process.registry_imported_source_inventory import (
+        current_source_reader_concurrency,
+        native_imported_source_reader,
+    )
+
+    scan_profile = await _inspect_aca_raw_scan_profile(source_connection, namespace)
+    reader_concurrency = current_source_reader_concurrency() if allow_sharding else 1
+    shard_count, extra_settings = _choose_aca_stream_plan(scan_profile, wanted_count, reader_concurrency)
+    snapshot_id = (
+        await _try_export_aca_snapshot_id(source_connection, native_imported_source_reader) if shard_count > 1 else None
+    )
+    if snapshot_id is None:
+        shard_count = 1
+    return shard_count, snapshot_id, extra_settings
+
+
+async def _stream_aca_batch_unsorted_native(
+    source_connection, missing_specs, namespace: str, capture_cls, *, allow_sharding: bool = True
+):
+    """Stream compact unsorted (ord, npi) rows into Rust AcaSortedCapture with adaptive scan/sharding."""
+    import time
+
+    from process.registry_network_import_progress import log_substep_elapsed
+
+    started = time.monotonic()
+    slot_source_keys, wanted_rows = _build_aca_ordinal_selectors(missing_specs)
+    shard_count, snapshot_id, extra_settings = await _resolve_aca_stream_plan(
+        source_connection, namespace, len(wanted_rows), allow_sharding=allow_sharding
+    )
+    query = _aca_compact_unsorted_query(namespace)
+    native_capture = capture_cls(slot_source_keys, _MAX_CAPTURE_BYTES, _BATCH_SPOOL_MAX_BYTES)
+    holder = _ACASortedCaptureHolder(native_capture, len(missing_specs))
+    try:
+        if shard_count <= 1:
+            shard_id = native_capture.open_shard()
+            parsed_total = await _stream_aca_shard(
+                source_connection, query, wanted_rows, native_capture, shard_id, extra_settings=extra_settings
+            )
+        else:
+            assert snapshot_id is not None
+            parsed_total = await _run_aca_sharded_streams(
+                source_connection,
+                query,
+                wanted_rows,
+                native_capture,
+                missing_specs[0].descriptor,
+                shard_count,
+                snapshot_id=snapshot_id,
+                extra_settings=extra_settings,
+            )
+        summaries, input_rows, unique_rows = await drain_operation(
+            asyncio.to_thread(native_capture.finish), preserve_cancellation=True
+        )
+        if int(input_rows) != parsed_total or sum(summary[0] for summary in summaries) != int(unique_rows):
+            raise ValueError("registry_native_provider_copy_changed")
+        holder.populate_readers()
+    except BaseException:
+        holder.close_all()
+        raise
+    log_substep_elapsed(
+        "aca_batch_stream",
+        time.monotonic() - started,
+        metrics={
+            "slots": len(missing_specs),
+            "wanted_keys": len(wanted_rows),
+            "input_rows": int(input_rows),
+            "unique_rows": int(unique_rows),
+            "shards": shard_count,
+        },
+    )
+    return holder, summaries
+
+
+async def _stream_aca_batch(source_connection, missing_specs, *, allow_sharding: bool = True):
+    """Stream all uncached ACA issuer-year provider facts in a single mrf.plan_npi_raw scan."""
+    await require_native_source_head(source_connection, missing_specs[0].descriptor)
+    namespace = storage_identifier(missing_specs[0].descriptor["input"]["schema_name"])
+    capture_cls = _native_extension_class("AcaSortedCapture")
+    if capture_cls is not None:
+        return await _stream_aca_batch_unsorted_native(
+            source_connection, missing_specs, namespace, capture_cls, allow_sharding=allow_sharding
+        )
+    return await _stream_aca_batch_legacy_ordered(source_connection, missing_specs, namespace)
+
+
 async def _load_existing_native_schemas(capture_transaction, specs):
     """Batch-check pg_namespace for already-committed native capture schemas."""
+    if not specs:
+        return {}, []
     from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
 
     schema_names = [spec.schema for spec in specs]
@@ -731,40 +1227,167 @@ async def _load_existing_native_schemas(capture_transaction, specs):
     return reused_by_index, missing_specs
 
 
+def _group_aca_commit_batches(work_entries, *, max_writers: int = 1):
+    """Pack ACA commit entries descending by row count across balanced bounded multi-schema batches."""
+    ordered_entries = sorted(work_entries, key=lambda entry: int(entry[2][0]), reverse=True)
+    if not ordered_entries:
+        return []
+    writers = max(1, int(max_writers))
+    batch_schema_cap = min(_ACA_COMMIT_BATCH_MAX_SCHEMAS, max(1, (len(ordered_entries) + writers - 1) // writers))
+    batches: list[list] = [[] for _ in range(min(writers, len(ordered_entries)))]
+    loads: list[int] = [0] * len(batches)
+    for entry in ordered_entries:
+        entry_rows = int(entry[2][0])
+        chosen_idx = None
+        for idx, batch in enumerate(batches):
+            if len(batch) >= batch_schema_cap:
+                continue
+            if batch and loads[idx] + entry_rows > _ACA_COMMIT_BATCH_MAX_ROWS:
+                continue
+            if chosen_idx is None or loads[idx] < loads[chosen_idx]:
+                chosen_idx = idx
+        if chosen_idx is None:
+            batches.append([entry])
+            loads.append(entry_rows)
+        else:
+            batches[chosen_idx].append(entry)
+            loads[chosen_idx] += entry_rows
+    loaded_batches = [(load, batch) for load, batch in zip(loads, batches, strict=True) if batch]
+    loaded_batches.sort(key=lambda pair: pair[0], reverse=True)
+    return [batch for _load, batch in loaded_batches]
+
+
+def _close_spool_entries(entries) -> None:
+    for _spec, slot_spool, _summary in entries:
+        if slot_spool.spool is not None:
+            with suppress(Exception):
+                slot_spool.spool.close()
+
+
+async def _fetch_existing_schemas_in_tx(writer, batch_entries) -> dict[str, str | None]:
+    schema_names = [spec.schema for spec, _spool, _summary in batch_entries if hasattr(spec, "schema")]
+    if not schema_names or not hasattr(writer, "fetch"):
+        return {}
+    rows = await writer.fetch(
+        "SELECT n.nspname,"
+        "CASE WHEN octet_length(obj_description(n.oid,'pg_namespace'))<=262144 "
+        "THEN obj_description(n.oid,'pg_namespace') END AS metadata "
+        "FROM pg_namespace n WHERE n.nspname=ANY($1::text[])",
+        schema_names,
+    )
+    return {row["nspname"]: row["metadata"] for row in rows}
+
+
+async def _commit_one_single_entry_with_recovery(
+    capture_transaction, spec, slot_spool, summary, *, owner_role, runtime_roles
+):
+    try:
+        async with capture_transaction() as writer:
+            reused = await _try_reuse_existing_native_spec(writer, spec)
+            if reused is not None:
+                return reused
+            return await _commit_provider_fact_capture(
+                writer, spec, slot_spool.spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
+            )
+    except Exception as exc:
+        if not _is_duplicate_schema_error(exc):
+            raise
+        async with capture_transaction() as writer:
+            reused = await _try_reuse_existing_native_spec(writer, spec)
+            if reused is not None:
+                return reused
+        raise
+
+
+async def _run_aca_batch_tx(capture_transaction, batch_entries, *, owner_role, runtime_roles) -> dict[int, tuple]:
+    from process.network_phase_transactions import optional_build_settings_scope
+    from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
+
+    committed_by_index: dict[int, tuple] = {}
+    async with capture_transaction() as writer:
+        existing_by_schema = await _fetch_existing_schemas_in_tx(writer, batch_entries)
+        async with optional_build_settings_scope(writer, extra_settings=_ACA_CAPTURE_INDEX_SETTINGS):
+            for spec, slot_spool, summary in batch_entries:
+                schema_name = getattr(spec, "schema", None)
+                if schema_name is not None and schema_name in existing_by_schema:
+                    pin = _decode_existing_native_recipe(
+                        existing_by_schema[schema_name], spec.source_data, spec.coordinates, spec.descriptor
+                    )
+                    await require_native_provider_capture(writer, pin, verify_content=False)
+                    committed_by_index[spec.original_index] = (
+                        RegistrySourceMembershipRecipe(pin, spec.coordinates),
+                        False,
+                    )
+                    continue
+                committed_by_index[spec.original_index] = await _commit_provider_fact_capture(
+                    writer,
+                    spec,
+                    slot_spool.spool,
+                    summary,
+                    owner_role=owner_role,
+                    runtime_roles=runtime_roles,
+                    settings_preapplied=True,
+                )
+    return committed_by_index
+
+
+async def _commit_aca_batch_group(capture_transaction, batch_entries, prepared_by_index, *, owner_role, runtime_roles):
+    try:
+        try:
+            committed_by_index = await _run_aca_batch_tx(
+                capture_transaction, batch_entries, owner_role=owner_role, runtime_roles=runtime_roles
+            )
+            prepared_by_index.update(committed_by_index)
+        except Exception as exc:
+            if not _is_duplicate_schema_error(exc):
+                raise
+            for spec, slot_spool, summary in batch_entries:
+                prepared_by_index[spec.original_index] = await _commit_one_single_entry_with_recovery(
+                    capture_transaction, spec, slot_spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
+                )
+    finally:
+        _close_spool_entries(batch_entries)
+
+
 async def _commit_aca_batch_spools(
     capture_transaction, work_entries, prepared_by_index, *, owner_role, runtime_roles, max_writers
 ):
-    """Commit demuxed ACA provider_fact spools using up to max_writers bounded transactions."""
-    semaphore = asyncio.Semaphore(max(1, max_writers))
-
-    async def commit_one(spec, slot_spool, summary):
-        """Commit one demuxed ACA provider_fact schema under the writer concurrency bound."""
-        try:
-            async with semaphore, capture_transaction() as writer:
-                prepared_by_index[spec.original_index] = await _commit_provider_fact_capture(
-                    writer, spec, slot_spool.spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
-                )
-        finally:
-            if slot_spool.spool is not None:
-                slot_spool.spool.close()
-
-    if max_writers <= 1:
-        for spec, slot_spool, summary in work_entries:
-            await commit_one(spec, slot_spool, summary)
+    """Commit demuxed ACA provider_fact spools using LPT-ordered bounded multi-schema transactions."""
+    batches = _group_aca_commit_batches(work_entries, max_writers=max_writers)
+    if not batches:
         return
+    worker_count = min(max(1, int(max_writers)), len(batches))
+    if worker_count <= 1:
+        for batch_entries in batches:
+            await _commit_aca_batch_group(
+                capture_transaction,
+                batch_entries,
+                prepared_by_index,
+                owner_role=owner_role,
+                runtime_roles=runtime_roles,
+            )
+        return
+    pending_batches = list(reversed(batches))
 
-    async def drain_tasks():
-        """Await cancelled writer tasks cleanly before propagating the original failure."""
-        await asyncio.gather(*tasks, return_exceptions=True)
+    async def _worker():
+        while pending_batches:
+            batch_entries = pending_batches.pop()
+            await _commit_aca_batch_group(
+                capture_transaction,
+                batch_entries,
+                prepared_by_index,
+                owner_role=owner_role,
+                runtime_roles=runtime_roles,
+            )
 
-    tasks = [asyncio.create_task(commit_one(spec, slot_spool, summary)) for spec, slot_spool, summary in work_entries]
+    tasks = [asyncio.create_task(_worker()) for _ in range(worker_count)]
     try:
         await asyncio.gather(*(asyncio.shield(task) for task in tasks))
     except BaseException:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await drain_operation(drain_tasks(), preserve_cancellation=True)
+        pending_batches.clear()
+        await _drain_cancelled_tasks(tasks)
+        for batch_entries in batches:
+            _close_spool_entries(batch_entries)
         raise
 
 
@@ -772,6 +1395,8 @@ async def prepare_aca_native_provider_batch(
     capture_transaction, indexed_descriptors, *, owner_role, runtime_roles, max_writers=1
 ):
     """Capture a group of ACA descriptors sharing one MRF edition in a single source scan."""
+    if not indexed_descriptors:
+        return {}
     from process.registry_imported_source_inventory import native_imported_source_reader
 
     specs = []
@@ -785,8 +1410,12 @@ async def prepare_aca_native_provider_batch(
         return prepared_by_index
     demuxer = None
     try:
-        async with native_imported_source_reader() as source_connection:
-            demuxer, summaries = await _stream_aca_batch(source_connection, missing_specs)
+        try:
+            async with native_imported_source_reader() as source_connection:
+                demuxer, summaries = await _stream_aca_batch(source_connection, missing_specs)
+        except _AcaSnapshotExportAbortedError:
+            async with native_imported_source_reader() as source_connection:
+                demuxer, summaries = await _stream_aca_batch(source_connection, missing_specs, allow_sharding=False)
         work_entries = list(zip(missing_specs, demuxer.spools, summaries, strict=True))
         await _commit_aca_batch_spools(
             capture_transaction,
