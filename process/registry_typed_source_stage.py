@@ -502,9 +502,37 @@ async def _map_delta_with_carry(
     return merged_mappings
 
 
+async def _try_execute_unified_mapping_batch(
+    connection, inputs, address_source, *, control_schema, membership_target, interner, predecessor_reuse
+):
+    from process.network_fhir_typed_batch_resolver import (
+        can_use_batch_office_resolver,
+        map_typed_graph_batch_unified,
+    )
+
+    if not await can_use_batch_office_resolver(
+        connection,
+        inputs,
+        membership_table=membership_target,
+        factored_interner=interner,
+        predecessor_reuse=predecessor_reuse,
+    ):
+        return None
+    return await map_typed_graph_batch_unified(
+        connection,
+        inputs,
+        address_source=address_source,
+        control_schema=control_schema,
+        membership_table=membership_target,
+        factored_interner=interner,
+        allow_direct_binding_scratch=True,
+    )
+
+
 async def _execute_typed_mapping_batch(
     connection, recipes, inputs, approved, stage_id, read_context, mode: _TypedStageMode, control_schema
 ) -> tuple[list, _MappingStageTarget]:
+    """Execute one typed mapping batch through carry-forward, unified Rust resolution, or legacy batch mapping."""
     from process.network_fhir_typed_predecessor_offices import resolve_predecessor_office_reuse
 
     address_source, roles = read_context.verified_office_inputs
@@ -539,6 +567,17 @@ async def _execute_typed_mapping_batch(
             membership_target=membership_target,
         )
         return mappings, stage_target
+    unified_mappings = await _try_execute_unified_mapping_batch(
+        connection,
+        inputs,
+        address_source,
+        control_schema=control_schema,
+        membership_target=membership_target,
+        interner=stage_target.interner,
+        predecessor_reuse=predecessor_reuse,
+    )
+    if unified_mappings is not None:
+        return unified_mappings, stage_target
     mappings = await map_typed_graph_batch(
         connection,
         inputs,
@@ -663,6 +702,12 @@ def _binding_relation_groups(
     carried_temp_rel: str | None,
 ) -> tuple[list[str], tuple[tuple[str, ...], ...] | None]:
     """Group binding temp relations by source_id so only multi-endpoint source_ids pay GROUP BY cost."""
+    if delta_mappings and all(
+        getattr(mapping, "is_preconsolidated_bindings_shared", False) for mapping in delta_mappings
+    ):
+        delta_relations = [delta_mappings[0].relation("bindings")]
+        all_relations = ([carried_temp_rel] if carried_temp_rel is not None else []) + delta_relations
+        return all_relations, tuple((relation,) for relation in all_relations)
     delta_relations = list(dict.fromkeys(mapping.relation("bindings") for mapping in delta_mappings))
     all_relations = ([carried_temp_rel] if carried_temp_rel is not None else []) + delta_relations
     groups_by_sid: dict[str, list[str]] = {}
@@ -700,16 +745,88 @@ async def _fallback_temp_bindings(
     return await _bindings(connection, fallback_relations, skip_truncate=skip_truncate)
 
 
+def _preconsolidated_office_matches(
+    mappings, delta_mappings, carried_result, *, recipe_hash, approved, address_source, roles
+) -> TypedOfficeMatches | None:
+    if carried_result is not None or not delta_mappings:
+        return None
+    shared_scratch = getattr(delta_mappings[0], "preconsolidated_binding_scratch", None)
+    if shared_scratch is None or not all(
+        getattr(mapping, "preconsolidated_binding_scratch", None) is shared_scratch for mapping in delta_mappings
+    ):
+        return None
+    return TypedOfficeMatches(
+        shared_scratch.table_name,
+        recipe_hash,
+        approved.generation_id,
+        address_source,
+        tuple(roles),
+        tuple(mappings),
+        binding_scratch=shared_scratch,
+        carried_source_ids=frozenset(),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _OfficeMatchContext:
+    recipe_hash: str
+    approved: object
+    address_source: object
+    roles: tuple
+    carried_source_ids: frozenset[str]
+
+
+async def _fallback_typed_office_matches(
+    connection, mappings, binding_relations: list[str], prepopulated_scratch, context: _OfficeMatchContext
+) -> TypedOfficeMatches:
+    from process.network_binding_scratch_parallel import drop_binding_scratch_in_tx
+
+    name = await _fallback_temp_bindings(connection, binding_relations, prepopulated_scratch)
+    if prepopulated_scratch is not None:
+        await drop_binding_scratch_in_tx(
+            connection,
+            TypedOfficeMatches(
+                name,
+                context.recipe_hash,
+                context.approved.generation_id,
+                context.address_source,
+                context.roles,
+                tuple(mappings),
+                binding_scratch=prepopulated_scratch,
+            ),
+        )
+    return TypedOfficeMatches(
+        name,
+        context.recipe_hash,
+        context.approved.generation_id,
+        context.address_source,
+        context.roles,
+        tuple(mappings),
+        carried_source_ids=context.carried_source_ids,
+    )
+
+
 async def _typed_office_matches(
     connection, mappings, recipe_hash, approved, address_source, roles, control_schema, *, carried_result=None
 ):
     """Consolidate per-source verified bindings into a scratch or pg_temp relation with exact collision checks."""
-    from process.network_binding_scratch_parallel import build_scratch_typed_bindings, drop_binding_scratch_in_tx
+    from process.network_binding_scratch_parallel import build_scratch_typed_bindings
 
+    delta_mappings = [mapping for mapping in mappings if not getattr(mapping, "is_carried_from_predecessor", False)]
+    preconsolidated = _preconsolidated_office_matches(
+        mappings,
+        delta_mappings,
+        carried_result,
+        recipe_hash=recipe_hash,
+        approved=approved,
+        address_source=address_source,
+        roles=roles,
+    )
+    if preconsolidated is not None:
+        return preconsolidated
     carried_source_ids = carried_result.carried_source_ids if carried_result is not None else frozenset()
     prepopulated_scratch = carried_result.binding_scratch if carried_result is not None else None
     carried_temp_rel = carried_result.carried_bindings_relation if carried_result is not None else None
-    delta_mappings = [mapping for mapping in mappings if not getattr(mapping, "is_carried_from_predecessor", False)]
     binding_relations, relation_groups = _binding_relation_groups(
         delta_mappings,
         carried_source_ids=carried_source_ids,
@@ -729,28 +846,15 @@ async def _typed_office_matches(
             binding_scratch=scratch,
             carried_source_ids=carried_source_ids,
         )
-    name = await _fallback_temp_bindings(connection, binding_relations, prepopulated_scratch)
-    if prepopulated_scratch is not None:
-        await drop_binding_scratch_in_tx(
-            connection,
-            TypedOfficeMatches(
-                name,
-                recipe_hash,
-                approved.generation_id,
-                address_source,
-                tuple(roles),
-                tuple(mappings),
-                binding_scratch=prepopulated_scratch,
-            ),
-        )
-    return TypedOfficeMatches(
-        name,
-        recipe_hash,
-        approved.generation_id,
-        address_source,
-        tuple(roles),
-        tuple(mappings),
+    match_context = _OfficeMatchContext(
+        recipe_hash=recipe_hash,
+        approved=approved,
+        address_source=address_source,
+        roles=tuple(roles),
         carried_source_ids=carried_source_ids,
+    )
+    return await _fallback_typed_office_matches(
+        connection, mappings, binding_relations, prepopulated_scratch, match_context
     )
 
 
@@ -1143,8 +1247,10 @@ async def drop_typed_source_stage(connection, stage):
             names.add(child.contribution_table_name)
         if child.office_matches is not None and getattr(child.office_matches, "binding_scratch", None) is None:
             names.add(child.office_matches.table_name)
-    for name in sorted(names):
-        await connection.execute("DROP TABLE IF EXISTS pg_temp." + _identifier(name))
+    sorted_names = sorted(names)
+    for start in range(0, len(sorted_names), 64):
+        drop_clauses = ",".join("pg_temp." + _identifier(name) for name in sorted_names[start : start + 64])
+        await connection.execute("DROP TABLE IF EXISTS " + drop_clauses)
     await drop_binding_scratch_in_tx(connection, matches)
     await drop_factored_stage_scratch_in_tx(connection, stage)
     for child in matches.child_stages:

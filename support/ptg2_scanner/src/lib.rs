@@ -1122,6 +1122,8 @@ mod python_api {
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeInputCollector>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeMatchVerifier>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedOfficeScanShard>()?;
+        m.add_class::<crate::fhir_typed_mapping::TypedBatchGraphScanner>()?;
+        m.add_class::<crate::fhir_typed_mapping::TypedBatchOfficeResolver>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedPairMapper>()?;
         m.add_class::<crate::fhir_typed_mapping::TypedPairProducer>()?;
         m.add_class::<crate::fhir_typed_mapping::FactoredNetworkSetInterner>()?;
@@ -1154,6 +1156,8 @@ mod python_api {
                 let module = PyModule::new(py, "ptg2_address_canon").unwrap();
                 ptg2_address_canon(&module).unwrap();
                 assert!(module.hasattr("TypedOfficeScanShard").unwrap());
+                assert!(module.hasattr("TypedBatchGraphScanner").unwrap());
+                assert!(module.hasattr("TypedBatchOfficeResolver").unwrap());
                 let class = module.getattr("NetworkValidationSampler").unwrap();
                 let sampler = class
                     .call1(("candidate-pair", "0".repeat(64), ("a",)))

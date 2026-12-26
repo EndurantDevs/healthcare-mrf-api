@@ -18,7 +18,7 @@ use std::sync::Arc;
 const DEFAULT_SCAN_FLUSH_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
-enum RequestedSlotState {
+pub(crate) enum RequestedSlotState {
     Empty,
     PendingChunk,
     Verified(VerifiedSpan),
@@ -136,6 +136,7 @@ pub struct TypedOfficeMatchVerifier {
     requested_index: RequestedOfficeIndex,
     requested_lookup: Option<Arc<RequestedLookup>>,
     requested_states: Vec<RequestedSlotState>,
+    batch_origin: Option<(u64, usize, usize)>,
     scan_arena: Vec<u8>,
     scan_rows: Vec<(usize, CandidateAddressRow)>,
     scan_flush_bytes: usize,
@@ -167,6 +168,7 @@ impl TypedOfficeMatchVerifier {
             requested_index: RequestedOfficeIndex::new(),
             requested_lookup: None,
             requested_states: Vec::new(),
+            batch_origin: None,
             scan_arena: Vec::new(),
             scan_rows: Vec::new(),
             scan_flush_bytes: DEFAULT_SCAN_FLUSH_BYTES,
@@ -174,6 +176,47 @@ impl TypedOfficeMatchVerifier {
             export_indices: Vec::new(),
             export_cursor: 0,
         }
+    }
+
+    pub(crate) fn from_shared_lookup(
+        lookup: Arc<RequestedLookup>,
+        batch_origin: (u64, usize, usize),
+    ) -> Self {
+        let key_count = lookup.keys.len();
+        let mut verifier = Self::new_inner();
+        verifier.requested_lookup = Some(lookup);
+        verifier.requested_states = vec![RequestedSlotState::Empty; key_count];
+        verifier.batch_origin = Some(batch_origin);
+        verifier
+    }
+
+    pub(crate) fn take_raw_scan_results(
+        &mut self,
+        expected_origin: (u64, usize, usize),
+    ) -> Result<(Vec<RequestedSlotState>, Vec<u8>), &'static str> {
+        if self.scan_finalized {
+            return Err("address scan already finalized");
+        }
+        if self.batch_origin != Some(expected_origin) {
+            return Err("scan verifier provenance or slot range mismatch");
+        }
+        self.ensure_requested_lookup()?;
+        if self.scan_failed || self.scan_stream.is_failed() {
+            return Err("address scan failed on an earlier chunk");
+        }
+        if self.scan_chunk_open {
+            return Err("incomplete address scan chunk");
+        }
+        if self.outstanding_shards > 0 {
+            return Err("unmerged address scan shards remain");
+        }
+        self.scan_finalized = true;
+        self.scan_rows = Vec::new();
+        self.scan_arena = Vec::new();
+        self.requested_lookup = None;
+        let states = std::mem::take(&mut self.requested_states);
+        let verified_arena = std::mem::take(&mut self.verified_arena);
+        Ok((states, verified_arena))
     }
 
     #[cfg(test)]

@@ -86,7 +86,7 @@ struct ActiveHyperedgeRole {
 
 type RawHyperedgeSet = (Vec<i32>, Vec<i64>);
 
-fn parse_set_row(
+pub(super) fn parse_set_row(
     buf: &[u8],
     pos: &mut usize,
     expected_id: usize,
