@@ -1132,6 +1132,7 @@ async def finalize_network_stats(
     has_prebuilt_indexes: bool = False,
 ) -> dict:
     """Build serving indexes, verify invariants, and seal the candidate network_stats receipt."""
+    from process.network_geo_search_parallel import current_index_job_submitter
     from process.network_phase_transactions import build_settings_scope, phase_savepoint
     from process.registry_network_import_progress import network_publication_step
 
@@ -1141,11 +1142,13 @@ async def finalize_network_stats(
         and connection.is_in_transaction()
         and layout.ref_map.schema_name == copy_target.schema_name
     )
-    if is_overlapped:
+    is_inside_geo_overlap = is_overlapped and current_index_job_submitter() is not None
+    if is_overlapped and not is_inside_geo_overlap:
         await network_publication_step("Building network statistics")
     schema_name = copy_target.schema_name
+    extra_settings = _overlap_stats_build_settings(connection) if is_inside_geo_overlap else ()
     async with phase_savepoint(connection):
-        async with build_settings_scope(connection):
+        async with build_settings_scope(connection, extra_settings=extra_settings):
             counts_by_name = await (
                 _index_and_verify(connection, schema_name, has_prebuilt_indexes=True)
                 if has_prebuilt_indexes

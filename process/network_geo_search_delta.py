@@ -507,6 +507,8 @@ def _validate_predecessor_metadata(
     pred_loo_by_field = validate_loo_plan_summary(pred_serving_by_field.get("geo_search_loo_plan"))
     if pred_loo_by_field is None:
         raise _GeoDeltaFallback("predecessor_loo_plan_missing")
+    if pred_serving_by_field.get("geo_search_ref_generations_verified") is not True:
+        raise _GeoDeltaFallback("predecessor_ref_generations_unverified")
     pred_refs_by_importer = validate_ref_generations_summary(pred_serving_by_field.get("geo_search_ref_generations"))
     if pred_refs_by_importer is None:
         raise _GeoDeltaFallback("predecessor_ref_generations_invalid")
@@ -665,6 +667,14 @@ async def _verify_enrichment_and_loo_compatibility(
         if npi_input_before is None or npi_input_before != pred_npi_input:
             raise _GeoDeltaFallback("npi_generation_changed")
     curr_refs_by_importer = await read_geo_ref_generations(connection, current_base.schema_name)
+    if enrichment.nucc_table and (
+        "nucc" not in curr_refs_by_importer or "nucc" not in pred.ref_generations_by_importer
+    ):
+        raise _GeoDeltaFallback("nucc_ref_generation_missing")
+    if enrichment.zcta_table and (
+        "tiger" not in curr_refs_by_importer or "tiger" not in pred.ref_generations_by_importer
+    ):
+        raise _GeoDeltaFallback("tiger_ref_generation_missing")
     if curr_refs_by_importer != pred.ref_generations_by_importer:
         raise _GeoDeltaFallback("reference_family_generation_changed")
     curr_loo_plan = await _resolve_loo_score_plan(
@@ -724,6 +734,53 @@ def _slice_diff_seed_sql(curr_ref: str, curr_dict: str, pred: _VerifiedGeoPredec
     """
 
 
+def _custom_diff_col_expr(alias: str, col_name: str, col_type: str) -> str:
+    ident = f"{alias}.{compact_identifier(col_name)}"
+    base_type = col_type.rsplit(".", 1)[-1]
+    if base_type.startswith(("json", "geography", "geometry", "xml")) and not base_type.startswith("jsonb"):
+        return f"{ident}::text"
+    return ident
+
+
+async def custom_office_diff_lks_sql(
+    connection: Any,
+    pred_custom: CompactAddressRelation | None,
+    curr_custom: CompactAddressRelation | None,
+) -> tuple[str, ...]:
+    """Return SQL SELECT arms producing location_keys whose custom-office rows differ between pred and curr."""
+    if pred_custom is None and curr_custom is None:
+        return ()
+    if pred_custom is None and curr_custom is not None:
+        return (f"SELECT location_key FROM ONLY {qualified_relation(curr_custom)}",)
+    if curr_custom is None and pred_custom is not None:
+        return (f"SELECT location_key FROM ONLY {qualified_relation(pred_custom)}",)
+    assert pred_custom is not None and curr_custom is not None
+    if pred_custom == curr_custom:
+        return ()
+    pred_sql, curr_sql = qualified_relation(pred_custom), qualified_relation(curr_custom)
+    pred_sig = await table_column_signature(connection, pred_sql)
+    curr_sig = await table_column_signature(connection, curr_sql)
+    if not pred_sig or pred_sig != curr_sig:
+        return (f"SELECT location_key FROM ONLY {pred_sql}", f"SELECT location_key FROM ONLY {curr_sql}")
+    compare_entries = [(name, col_type) for name, col_type, _not_null in pred_sig if name != "location_key"]
+    if compare_entries:
+        pred_tuple = (
+            "(" + ", ".join(_custom_diff_col_expr("p", name, col_type) for name, col_type in compare_entries) + ")"
+        )
+        curr_tuple = (
+            "(" + ", ".join(_custom_diff_col_expr("c", name, col_type) for name, col_type in compare_entries) + ")"
+        )
+        diff_clause = f" OR {pred_tuple} IS DISTINCT FROM {curr_tuple}"
+    else:
+        diff_clause = ""
+    return (
+        f"SELECT COALESCE(p.location_key, c.location_key) AS location_key "
+        f"FROM ONLY {pred_sql} p "
+        f"FULL OUTER JOIN ONLY {curr_sql} c ON c.location_key = p.location_key "
+        f"WHERE p.location_key IS NULL OR c.location_key IS NULL{diff_clause}",
+    )
+
+
 async def _populate_seed_dirty_lks(
     connection: Any,
     layout: CompactNetworkLayout,
@@ -744,10 +801,7 @@ async def _populate_seed_dirty_lks(
             f"SELECT location_key FROM ONLY {pred.geo_table} "
             "WHERE canonical_network_ids OPERATOR(public.&&) $1::integer[]"
         )
-    if pred.custom_relation is not None:
-        arms.append(f"SELECT location_key FROM ONLY {qualified_relation(pred.custom_relation)}")
-    if layout.custom is not None:
-        arms.append(f"SELECT location_key FROM ONLY {qualified_relation(layout.custom)}")
+    arms.extend(await custom_office_diff_lks_sql(connection, pred.custom_relation, layout.custom))
     union_sql = "\nUNION\n".join(arms)
     await connection.execute(f"DROP TABLE IF EXISTS {seed_table}")
     async with optional_build_settings_scope(connection, extra_settings=(("work_mem", "512MB"),)):
@@ -904,6 +958,15 @@ async def _expand_dirty_npis_and_recompute_set(
 ) -> tuple[int, int]:
     """Expand seed_dirty_lks to full per-NPI closure for office_key parity and verify count conservation."""
     curr_dict_count, pred_geo_count, seed_count, plan_started = counts
+    if seed_count == 0:
+        if pred_geo_count != curr_dict_count:
+            raise _GeoDeltaFallback(f"delta_zero_seed_count_mismatch:pred={pred_geo_count},dict={curr_dict_count}")
+        log_substep_elapsed(
+            "geo_delta_plan",
+            time.monotonic() - plan_started,
+            metrics={"seed": 0, "dirty_npis": 0, "recompute": 0, "carried": pred_geo_count, "excluded": 0},
+        )
+        return 0, 0
     base_sql = qualified_relation(current_base)
     has_row_origin = await _has_column_on_relation(connection, base_sql, "row_origin")
     base_origin_guard = " AND COALESCE(a.row_origin, 'base') <> 'network_custom'" if has_row_origin else ""
@@ -1120,15 +1183,15 @@ async def _stage_and_check_delta_rows(
 
 async def _prepare_delta_staged_inputs(connection: Any, stage_ctx: _DeltaStageContext) -> _DeltaStagedOutputs:
     """Stage dirty offices, verify LOO plan stability, build delta office map, and materialize delta NPI facts."""
+    from process.network_geo_search_enrichment_overlap import run_office_map_with_overlapped_enrichment
     from process.network_geo_search_loo import (
         _materialize_inline_loo_scores_table,
         _materialize_npi_enrichment_table,
         _resolve_staged_loo_context,
     )
-    from process.network_geo_search_office import build_network_geo_office_map
 
     delta_layout, has_delta_scores = await _stage_and_check_delta_rows(connection, stage_ctx)
-    _, has_carried_loo, has_staged_premise_key, loo_plan, loo_scores_table = await _resolve_staged_loo_context(
+    loo_context = await _resolve_staged_loo_context(
         connection,
         stage_ctx.staged_table,
         delta_layout,
@@ -1136,6 +1199,7 @@ async def _prepare_delta_staged_inputs(connection: Any, stage_ctx: _DeltaStageCo
         expected_staged_rows=stage_ctx.recompute_count,
         has_legacy_null_logits=False,
     )
+    _, has_carried_loo, _has_staged_premise_key, loo_plan, loo_scores_table = loo_context
     if serialize_loo_plan_summary(loo_plan) != stage_ctx.expected_loo_summary_by_field:
         raise _GeoDeltaFallback("loo_plan_changed_during_build")
     delta_layout = replace_compact_layout_base(delta_layout, await phase_address_heap(connection, delta_layout.base))
@@ -1148,24 +1212,59 @@ async def _prepare_delta_staged_inputs(connection: Any, stage_ctx: _DeltaStageCo
             loo_plan,
             has_carried_loo=has_carried_loo,
         )
-    office_map_table = await build_network_geo_office_map(
+    office_map_table, prebuilt_npi = await run_office_map_with_overlapped_enrichment(
         connection,
-        stage_ctx.schema_name,
-        stage_ctx.staged_table,
         delta_layout,
+        stage_ctx.staged_table,
+        loo_context,
         loo_scores_table=loo_scores_table,
-        loo_plan=loo_plan,
-        has_carried_loo=has_carried_loo,
-        has_staged_premise_key=has_staged_premise_key,
+        enrichment=stage_ctx.enrichment if stage_ctx.enrichment.has_provider_facts else None,
     )
     npi_enrichment_table: str | None = None
     if stage_ctx.enrichment.has_provider_facts:
-        npi_enrichment_table, npi_input_during = await _materialize_npi_enrichment_table(
-            connection, stage_ctx.schema_name, stage_ctx.enrichment, npi_filter_table=stage_ctx.staged_table
-        )
+        if prebuilt_npi is not None:
+            npi_enrichment_table, npi_input_during = prebuilt_npi
+        else:
+            npi_enrichment_table, npi_input_during = await _materialize_npi_enrichment_table(
+                connection, stage_ctx.schema_name, stage_ctx.enrichment, npi_filter_table=stage_ctx.staged_table
+            )
         if npi_input_during != stage_ctx.pred_npi_input:
             raise _GeoDeltaFallback("npi_rotated_during_enrichment")
     return _DeltaStagedOutputs(loo_scores_table, office_map_table, npi_enrichment_table, has_delta_scores)
+
+
+def _custom_score_probe_arm(
+    table: str,
+    base_sql: str,
+    custom_sql: str,
+    *,
+    has_custom_weights: bool,
+    has_custom_logit: bool,
+    has_base_logit: bool,
+) -> str | None:
+    if has_custom_weights:
+        if has_base_logit:
+            custom_expr = "c.global_logit" if has_custom_logit else "NULL"
+            return (
+                f"SELECT 1 FROM ONLY {table} g JOIN ONLY {custom_sql} c USING (location_key) "
+                f"LEFT JOIN ONLY {base_sql} a ON a.location_key = g.location_key "
+                f"WHERE (CASE WHEN c.payer_positive_logits IS NOT NULL THEN {custom_expr} ELSE a.global_logit END) "
+                "IS NOT NULL AND g.confidence_score IS NOT NULL"
+            )
+        if has_custom_logit:
+            return (
+                f"SELECT 1 FROM ONLY {table} g JOIN ONLY {custom_sql} c USING (location_key) "
+                "WHERE c.payer_positive_logits IS NOT NULL AND c.global_logit IS NOT NULL "
+                "AND g.confidence_score IS NOT NULL"
+            )
+        return None
+    if has_base_logit:
+        return (
+            f"SELECT 1 FROM ONLY {table} g JOIN ONLY {custom_sql} c USING (location_key) "
+            f"JOIN ONLY {base_sql} a ON a.location_key = g.location_key "
+            "WHERE a.global_logit IS NOT NULL AND g.confidence_score IS NOT NULL"
+        )
+    return None
 
 
 async def _has_delta_populated_scores(
@@ -1174,31 +1273,49 @@ async def _has_delta_populated_scores(
     layout: CompactNetworkLayout,
     pred: _VerifiedGeoPredecessor,
     *,
-    score_state: tuple[int, int, int, bool],
+    score_state: tuple[int, int, int, int, bool],
 ) -> bool:
-    ctas_rows, carried_rows, recompute_count, has_delta_scores = score_state
+    ctas_rows, carried_rows, excluded_existing, recompute_count, has_delta_scores = score_state
     if ctas_rows == 0:
         return True
     if recompute_count > 0 and has_delta_scores:
         return True
     if carried_rows <= 0 or pred.geo_receipt_by_field.get("scores_populated") is False:
         return False
+    if excluded_existing == 0 and recompute_count == 0 and carried_rows == ctas_rows:
+        return True
     base_sql = qualified_relation(layout.base)
-    if not await _has_column_on_relation(connection, base_sql, "global_logit"):
-        return False
+    has_base_logit = await _has_column_on_relation(connection, base_sql, "global_logit")
     has_row_origin = await _has_column_on_relation(connection, base_sql, "row_origin")
     origin_guard = " AND COALESCE(a.row_origin, 'base') <> 'network_custom'" if has_row_origin else ""
-    custom_guard = (
-        f" AND NOT EXISTS (SELECT 1 FROM ONLY {qualified_relation(layout.custom)} c WHERE c.location_key = g.location_key)"
-        if layout.custom is not None
-        else ""
-    )
-    return bool(
-        await connection.fetchval(
-            f"SELECT EXISTS (SELECT 1 FROM ONLY {table} g JOIN ONLY {base_sql} a USING (location_key) "
-            f"WHERE a.global_logit IS NOT NULL AND g.confidence_score IS NOT NULL{origin_guard}{custom_guard})"
+    arms: list[str] = []
+    if has_base_logit:
+        custom_guard = (
+            f" AND NOT EXISTS (SELECT 1 FROM ONLY {qualified_relation(layout.custom)} c WHERE c.location_key = g.location_key)"
+            if layout.custom is not None
+            else ""
         )
-    )
+        arms.append(
+            f"SELECT 1 FROM ONLY {table} g JOIN ONLY {base_sql} a USING (location_key) "
+            f"WHERE a.global_logit IS NOT NULL AND g.confidence_score IS NOT NULL{origin_guard}{custom_guard}"
+        )
+    if layout.custom is not None:
+        custom_sql = qualified_relation(layout.custom)
+        custom_arm = _custom_score_probe_arm(
+            table,
+            base_sql,
+            custom_sql,
+            has_custom_weights=await _has_column_on_relation(connection, custom_sql, "payer_positive_logits"),
+            has_custom_logit=await _has_column_on_relation(connection, custom_sql, "global_logit"),
+            has_base_logit=has_base_logit,
+        )
+        if custom_arm is not None:
+            arms.append(custom_arm)
+    if not arms:
+        return False
+    probe_sql = " OR ".join(f"EXISTS ({arm})" for arm in arms)
+    async with optional_build_settings_scope(connection, extra_settings=(("enable_nestloop", "on"),)):
+        return bool(await connection.fetchval(f"SELECT {probe_sql}"))
 
 
 async def _create_delta_shell_tables(
@@ -1208,9 +1325,8 @@ async def _create_delta_shell_tables(
 
     table = compact_identifier(schema_name) + "." + compact_identifier(TABLE)
     staged = compact_identifier(schema_name) + "." + compact_identifier(TABLE + "_staged")
-    staged_shape, table_shape = _geo_projection_shape_clauses(pinned_layout)
+    _staged_shape, table_shape = _geo_projection_shape_clauses(pinned_layout)
     await _drop_geo_projection_tables(connection, schema_name, staged=staged, table=table)
-    await connection.execute(f"CREATE UNLOGGED TABLE {staged} WITH (autovacuum_enabled = false) {staged_shape}")
     await connection.execute(f"CREATE TABLE {table} WITH (autovacuum_enabled = false) {table_shape}")
     await connection.execute(
         f"ALTER TABLE {table} "
@@ -1233,7 +1349,7 @@ async def _initialize_and_plan_delta(
     *,
     changed_loo_nets: tuple[int, ...],
 ) -> _DeltaPlanMetrics:
-    """Create staging/target shell tables, verify predecessor schema parity, and plan delta office closure."""
+    """Create target shell table, verify predecessor schema parity, and plan delta office closure."""
     tables_by_name = _delta_table_names(schema_name)
     expected_signature, public_columns = await _create_delta_shell_tables(connection, schema_name, pinned_layout)
     await _lock_predecessor_relations(connection, pred, full=True)
@@ -1241,8 +1357,11 @@ async def _initialize_and_plan_delta(
         raise _GeoDeltaFallback("predecessor_column_signature_differs")
     curr_dict = f"{compact_identifier(pinned_layout.artifacts[0].schema_name)}.network_office_dict"
     curr_dict_count = int(await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {curr_dict}") or 0)
-    pred_geo_count = int(
-        await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {pred.geo_table}") or 0
+    receipt_row_count = pred.geo_receipt_by_field.get("row_count")
+    pred_geo_count = (
+        int(receipt_row_count)
+        if type(receipt_row_count) is int and receipt_row_count > 0
+        else int(await fetch_parallel_val(connection, f"SELECT count(*)::bigint FROM ONLY {pred.geo_table}") or 0)
     )
     if curr_dict_count == 0 or pred_geo_count == 0:
         raise _GeoDeltaFallback("empty_dict_or_predecessor")
@@ -1386,7 +1505,7 @@ async def _finalize_delta_receipt(
     verified: _VerifiedInputs,
     *,
     ctas_enrichment: Any,
-    score_state: tuple[int, int, int, bool],
+    score_state: tuple[int, int, int, int, bool],
     control_schema: str | None,
 ) -> tuple[dict[str, object], bool]:
     verified_npi_input = await _verify_post_ctas_inputs(connection, layout, verified, control_schema=control_schema)
@@ -1414,11 +1533,13 @@ async def _stage_delta_if_needed(
     *,
     control_schema: str | None,
 ) -> _DeltaStagedOutputs:
-    from process.network_geo_search import TABLE
+    from process.network_geo_search import TABLE, _geo_projection_shape_clauses
 
     if plan.recompute_count <= 0:
         return _DeltaStagedOutputs()
     staged = compact_identifier(schema_name) + "." + compact_identifier(TABLE + "_staged")
+    staged_shape, _table_shape = _geo_projection_shape_clauses(pinned_layout)
+    await connection.execute(f"CREATE UNLOGGED TABLE {staged} WITH (autovacuum_enabled = false) {staged_shape}")
     stage_ctx = _DeltaStageContext(
         schema_name,
         staged,
@@ -1431,6 +1552,36 @@ async def _stage_delta_if_needed(
         control_schema,
     )
     return await _prepare_delta_staged_inputs(connection, stage_ctx)
+
+
+async def _stage_and_materialize_delta(
+    connection: Any,
+    schema_name: str,
+    pinned_layout: CompactNetworkLayout,
+    pred: _VerifiedGeoPredecessor,
+    plan: _DeltaPlanMetrics,
+    verified: _VerifiedInputs,
+    *,
+    control_schema: str | None,
+) -> tuple[_DeltaStagedOutputs, int, Any]:
+    from process.network_geo_search_parallel import ref_generation_observation_scope
+
+    with ref_generation_observation_scope(pinned_layout.base.schema_name) as ref_observations:
+        staged_outputs = await _stage_delta_if_needed(
+            connection, schema_name, pinned_layout, verified, plan, control_schema=control_schema
+        )
+        ctas_rows, ctas_enrichment = await _materialize_and_verify_delta_ctas(
+            connection, schema_name, pred, plan, staged_outputs, verified=verified
+        )
+    if any(obs != verified.ref_generations_by_importer for obs in ref_observations):
+        raise _GeoDeltaFallback("reference_family_rotated_during_build")
+    if (
+        plan.recompute_count > 0
+        and (ctas_enrichment.zcta_table or verified.enrichment.nucc_table)
+        and not ref_observations
+    ):
+        raise _GeoDeltaFallback("reference_family_observation_missing")
+    return staged_outputs, ctas_rows, ctas_enrichment
 
 
 async def _execute_delta_build(
@@ -1462,11 +1613,8 @@ async def _execute_delta_build(
     plan = await _initialize_and_plan_delta(
         connection, schema_name, pinned_layout, current_base, pred, changed_loo_nets=verified.changed_loo_nets
     )
-    staged_outputs = await _stage_delta_if_needed(
-        connection, schema_name, pinned_layout, verified, plan, control_schema=control_schema
-    )
-    ctas_rows, ctas_enrichment = await _materialize_and_verify_delta_ctas(
-        connection, schema_name, pred, plan, staged_outputs, verified=verified
+    staged_outputs, ctas_rows, ctas_enrichment = await _stage_and_materialize_delta(
+        connection, schema_name, pinned_layout, pred, plan, verified, control_schema=control_schema
     )
     receipt_by_field, has_populated_scores = await _finalize_delta_receipt(
         connection,
@@ -1478,6 +1626,7 @@ async def _execute_delta_build(
         score_state=(
             ctas_rows,
             plan.pred_geo_count - plan.excluded_existing,
+            plan.excluded_existing,
             plan.recompute_count,
             staged_outputs.has_delta_scores,
         ),

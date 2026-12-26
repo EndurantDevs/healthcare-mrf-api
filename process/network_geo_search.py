@@ -4,6 +4,7 @@
 import hashlib
 import json
 import re
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from uuid import UUID
 
@@ -812,11 +813,31 @@ async def _build_geo_search_index(connection, qualified_table, *, index_pool=Non
     await network_publication_step("Building geographic search index", unit="index", done=6, total=6)
 
 
+def _has_verified_full_ref_generations(
+    ref_gens_before: dict[str, list[object]] | None,
+    ref_gens_after: dict[str, list[object]],
+    ref_observations: Sequence[dict[str, list[object]]],
+    enrichment: Mapping[str, object],
+) -> bool:
+    if ref_gens_before is None or ref_gens_after != ref_gens_before:
+        return False
+    has_nucc = bool(enrichment.get("has_nucc_table"))
+    has_tiger = bool(enrichment.get("zip5_valid_populated"))
+    if (has_nucc and "nucc" not in ref_gens_after) or (has_tiger and "tiger" not in ref_gens_after):
+        return False
+    if (has_nucc or has_tiger) and not ref_observations:
+        return False
+    return all(obs == ref_gens_before for obs in ref_observations)
+
+
 async def _build_or_carry_projection(
     connection, copy_target, layout, *, has_source_count, predecessor_context, readiness_extras, projection_options
 ):
+    from contextlib import nullcontext
+
     from process import network_phase_transactions as phases
     from process.network_geo_search_delta import read_geo_ref_generations, try_build_incremental_geo_projection
+    from process.network_geo_search_parallel import ref_generation_observation_scope
 
     delta_result = await try_build_incremental_geo_projection(
         connection,
@@ -829,19 +850,33 @@ async def _build_or_carry_projection(
     if delta_result is not None:
         count, enrichment, has_populated_scores, delta_chain_depth = delta_result
         ref_generations_by_importer = enrichment.get("ref_generations")
+        has_verified_ref_generations = True
     else:
-        count, enrichment, has_populated_scores = await _build_projection(
-            connection, copy_target, layout, **projection_options
-        )
-        delta_chain_depth = 0
-        ref_generations_by_importer = None
+        ref_gens_before = None
+        obs_scope = nullcontext([])
         if readiness_extras is not None:
-            pinned_base = await phases.phase_address_heap(connection, layout.base)
-            ref_generations_by_importer = await read_geo_ref_generations(connection, pinned_base.schema_name)
+            pinned_base_before = await phases.phase_address_heap(connection, layout.base)
+            ref_gens_before = await read_geo_ref_generations(connection, pinned_base_before.schema_name)
+            obs_scope = ref_generation_observation_scope(pinned_base_before.schema_name)
+        with obs_scope as ref_observations:
+            count, enrichment, has_populated_scores = await _build_projection(
+                connection, copy_target, layout, **projection_options
+            )
+        delta_chain_depth, ref_generations_by_importer, has_verified_ref_generations = 0, None, False
+        if readiness_extras is not None:
+            pinned_base_after = await phases.phase_address_heap(connection, layout.base)
+            ref_gens_after = await read_geo_ref_generations(connection, pinned_base_after.schema_name)
+            has_verified_ref_generations = _has_verified_full_ref_generations(
+                ref_gens_before, ref_gens_after, ref_observations, enrichment
+            )
+            if has_verified_ref_generations and ref_gens_after:
+                ref_generations_by_importer = ref_gens_after
     if readiness_extras is not None:
         readiness_extras["geo_search_delta_chain_depth"] = delta_chain_depth
         if enrichment.get("loo_plan_summary") is not None:
             readiness_extras["geo_search_loo_plan"] = enrichment["loo_plan_summary"]
+        if has_verified_ref_generations:
+            readiness_extras["geo_search_ref_generations_verified"] = True
         if ref_generations_by_importer:
             readiness_extras["geo_search_ref_generations"] = ref_generations_by_importer
     return count, enrichment, has_populated_scores

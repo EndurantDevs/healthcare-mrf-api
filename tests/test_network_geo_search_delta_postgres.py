@@ -197,7 +197,7 @@ async def _seed_reference_tables(conn: asyncpg.Connection, root_schema: str) -> 
     )
     await conn.execute(
         f'INSERT INTO "{root_schema}".reference_family_result_generation VALUES '
-        "('nucc', 'nucc-lin', 3, '2026-10-01T00:00:00Z'), ('tiger', NULL, NULL, NULL)"
+        "('nucc', 'nucc-lin', 3, '2026-10-01T00:00:00Z'), ('tiger', 'tiger-lin', 5, '2026-10-01T00:00:00Z')"
     )
     await conn.execute(f'CREATE TABLE "{root_schema}".zcta5(zcta5ce text PRIMARY KEY)')
     await conn.execute(f"INSERT INTO \"{root_schema}\".zcta5 VALUES ('10001'), ('94105')")
@@ -510,7 +510,10 @@ async def test_delta_carry_forward_matches_full_build_across_all_36_columns(monk
         pred_rows_by_key = await _snapshot_geo_rows(conn, pred_schema)
         assert pred_rows_by_key["lk_1a"]["shares_office"] is False
         assert pred_rows_by_key["lk_2a"]["shares_office"] is True
-        assert pred_extras_by_key["geo_search_ref_generations"] == {"nucc": ["nucc-lin", 3, "2026-10-01T00:00:00Z"]}
+        assert pred_extras_by_key["geo_search_ref_generations"] == {
+            "nucc": ["nucc-lin", 3, "2026-10-01T00:00:00Z"],
+            "tiger": ["tiger-lin", 5, "2026-10-01T00:00:00Z"],
+        }
         reg = _PredecessorRegistration(
             root, pred_schema, pred_id, pred_geo_by_field, pred_extras_by_key, artifact_by_field, _DEFAULT_GENS_BY_KEY
         )
