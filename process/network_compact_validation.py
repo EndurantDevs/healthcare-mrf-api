@@ -281,7 +281,9 @@ async def verify_compact_final_proof(
     connection, copy_target, candidate, *, control_schema, office_authority=None, source_witness_runtime=None
 ):
     """Check slice reuse, reference ownership and membership-to-slice consistency before publication."""
-    from process.network_phase_transactions import pin_phase_address
+    from contextlib import nullcontext
+
+    from process.network_phase_transactions import optional_build_settings_scope, pin_phase_address
 
     report = _json_object(candidate["validation_json"])
     address_source = PinnedAddressSource(**report["address_source"])
@@ -294,16 +296,20 @@ async def verify_compact_final_proof(
         await verify_compact_slice_contents(connection, copy_target, layout)
     namespace = _identifier(copy_target.schema_name)
     artifact_ids = [artifact.candidate_id for artifact in layout.artifacts]
-    _require(
-        await connection.fetchval(
-            f"SELECT NOT EXISTS(SELECT FROM {namespace}.network_slice_ref "
-            "WHERE NOT artifact_candidate_id=ANY($1::uuid[]))",
-            artifact_ids,
-        )
+    settings_scope = (
+        optional_build_settings_scope(connection) if is_independent_network_candidate(candidate) else nullcontext()
     )
-    if is_typed_candidate(candidate):
-        await _verify_typed_memberships(connection, copy_target, candidate, layout, address_source, serving)
-    else:
-        _require(await _membership_sets_differ(connection, namespace, layout) is False)
+    async with settings_scope:
+        _require(
+            await connection.fetchval(
+                f"SELECT NOT EXISTS(SELECT FROM {namespace}.network_slice_ref "
+                "WHERE NOT artifact_candidate_id=ANY($1::uuid[]))",
+                artifact_ids,
+            )
+        )
+        if is_typed_candidate(candidate):
+            await _verify_typed_memberships(connection, copy_target, candidate, layout, address_source, serving)
+        else:
+            _require(await _membership_sets_differ(connection, namespace, layout) is False)
     # Accounting was validated and stored when the candidate was sealed.
     return report

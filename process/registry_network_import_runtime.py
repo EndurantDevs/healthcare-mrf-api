@@ -3,7 +3,8 @@
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
+import time
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 
 import asyncpg
@@ -76,67 +77,123 @@ async def _restore_vacuum_lock_timeout(connection, previous_setting):
     await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", previous_setting)
 
 
+_NON_SERVING_RETENTION_TABLES = frozenset(
+    {
+        "network_membership_suppressed",
+        "network_membership_added",
+        "network_membership_source",
+    }
+)
+
+
+@asynccontextmanager
+async def _bounded_vacuum_lock_timeout(connection):
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    previous_setting, bounded_ms = await _read_lock_timeout_state(connection)
+    has_failed = False
+    try:
+        if bounded_ms is not None:
+            await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", f"{bounded_ms}ms")
+        yield
+    except BaseException:
+        has_failed = True
+        raise
+    finally:
+        if not has_failed:
+            await drain_operation(
+                _restore_vacuum_lock_timeout(connection, previous_setting), preserve_cancellation=True
+            )
+        else:
+            with suppress(asyncpg.PostgresError, asyncpg.InterfaceError, OSError):
+                await drain_operation(
+                    _restore_vacuum_lock_timeout(connection, previous_setting), preserve_cancellation=True
+                )
+
+
 async def _analyzed_clean_tables(connection, table_pairs):
-    """Return tables already ANALYZE'd with zero modifications since analyze (lock-free stats lookup)."""
+    """Return tables already analyzed cleanly, provably empty, or carrying committed pg_statistic entries."""
     if not callable(getattr(connection, "fetch", None)) or not table_pairs:
         return set()
     schema_names = [schema for schema, _table in table_pairs]
     table_names = [table for _schema, table in table_pairs]
     try:
-        rows = await connection.fetch(
-            "SELECT s.schemaname AS schema_name, s.relname AS table_name "
+        clean_entries = await connection.fetch(
+            "SELECT t.schema_name AS schema_name, t.table_name AS table_name "
             "FROM unnest($1::text[], $2::text[]) AS t(schema_name, table_name) "
-            "JOIN pg_catalog.pg_stat_user_tables AS s "
+            "LEFT JOIN pg_catalog.pg_namespace AS n ON n.nspname = t.schema_name "
+            "LEFT JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = t.table_name "
+            "LEFT JOIN pg_catalog.pg_stat_user_tables AS s "
             "  ON s.schemaname = t.schema_name AND s.relname = t.table_name "
-            "WHERE s.last_analyze IS NOT NULL AND COALESCE(s.n_mod_since_analyze, 0) = 0 "
-            "  AND COALESCE(s.n_live_tup, 0) > 0",
+            "WHERE (s.last_analyze IS NOT NULL AND COALESCE(s.n_mod_since_analyze, 0) = 0) "
+            "   OR (c.oid IS NOT NULL "
+            "       AND pg_catalog.pg_relation_size(c.oid) = 0 "
+            "       AND COALESCE(c.relpages, 0) = 0) "
+            "   OR (c.oid IS NOT NULL "
+            "       AND s.last_analyze IS NULL "
+            "       AND COALESCE(s.n_mod_since_analyze, 0) = 0 "
+            "       AND EXISTS ("
+            "           SELECT 1 FROM pg_catalog.pg_stats AS st "
+            "           WHERE st.schemaname = t.schema_name "
+            "             AND st.tablename = t.table_name "
+            "             AND NOT st.inherited"
+            "       ))",
             schema_names,
             table_names,
         )
     except Exception:
         return set()
-    return {(str(row["schema_name"]), str(row["table_name"])) for row in rows}
+    return {(str(entry["schema_name"]), str(entry["table_name"])) for entry in clean_entries}
 
 
 _VACUUM_BUFFER_USAGE_LIMIT = "512MB"
 
 
-async def _vacuum_freeze_target(connection, target, *, analyze=True):
+async def _vacuum_freeze_target(connection, target, *, analyze=True, has_bounded_timeout=False):
     """Run optional pre-freeze VACUUM with a bounded lock wait, deferring on contention so mandatory freeze runs."""
     from db.plan_release_storage import storage_relation
 
     qualified_table = storage_relation(*target)
-    previous_setting, bounded_ms = await _read_lock_timeout_state(connection)
     options = (
         f"FREEZE, ANALYZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT '{_VACUUM_BUFFER_USAGE_LIMIT}'"
         if analyze
         else f"FREEZE, INDEX_CLEANUP OFF, TRUNCATE OFF, BUFFER_USAGE_LIMIT '{_VACUUM_BUFFER_USAGE_LIMIT}'"
     )
-    try:
-        if bounded_ms is not None:
-            await connection.execute("SELECT set_config('lock_timeout', $1::text, false)", f"{bounded_ms}ms")
-        await connection.execute(f"VACUUM ({options}) {qualified_table}")
-        return target
-    except (TimeoutError, DBAPIError, asyncpg.PostgresError) as error:
-        if not _is_lock_contention(error):
-            raise
-        return None
-    finally:
-        await _restore_vacuum_lock_timeout(connection, previous_setting)
+    if has_bounded_timeout:
+        try:
+            await connection.execute(f"VACUUM ({options}) {qualified_table}")
+            return target
+        except (TimeoutError, DBAPIError, asyncpg.PostgresError) as error:
+            if not _is_lock_contention(error):
+                raise
+            return None
+    async with _bounded_vacuum_lock_timeout(connection):
+        try:
+            await connection.execute(f"VACUUM ({options}) {qualified_table}")
+            return target
+        except (TimeoutError, DBAPIError, asyncpg.PostgresError) as error:
+            if not _is_lock_contention(error):
+                raise
+            return None
 
 
 _VACUUM_PARALLEL_WORKERS = 6
 
 
-async def _ordered_vacuum_tables(connection, table_pairs):
-    """Order handoff tables largest-first via lock-free pg_class.relpages estimates."""
-    if not callable(getattr(connection, "fetch", None)):
-        return table_pairs
+async def _ordered_vacuum_table_plan(connection, table_pairs):
+    """Order handoff tables largest-first by physical heap + TOAST bytes and count non-empty tables."""
+    if not callable(getattr(connection, "fetch", None)) or not table_pairs:
+        return list(table_pairs), len(table_pairs)
     schema_names = [schema for schema, _table in table_pairs]
     table_names = [table for _schema, table in table_pairs]
     try:
-        size_rows = await connection.fetch(
-            "SELECT n.nspname AS schema_name, c.relname AS table_name, COALESCE(c.relpages, 0)::bigint AS rel_pages "
+        size_entries = await connection.fetch(
+            "SELECT n.nspname AS schema_name, c.relname AS table_name, "
+            "GREATEST("
+            "  pg_catalog.pg_relation_size(c.oid)"
+            "  + COALESCE(pg_catalog.pg_relation_size(NULLIF(c.reltoastrelid, 0)), 0), "
+            "  COALESCE(c.relpages, 0)::bigint * 8192"
+            ")::bigint AS rel_bytes "
             "FROM unnest($1::text[], $2::text[]) AS t(schema_name, table_name) "
             "JOIN pg_catalog.pg_namespace AS n ON n.nspname = t.schema_name "
             "JOIN pg_catalog.pg_class AS c ON c.relnamespace = n.oid AND c.relname = t.table_name",
@@ -144,15 +201,32 @@ async def _ordered_vacuum_tables(connection, table_pairs):
             table_names,
         )
     except Exception:
-        return table_pairs
-    pages_by_pair = {(entry["schema_name"], entry["table_name"]): int(entry["rel_pages"]) for entry in size_rows}
-    return sorted(table_pairs, key=lambda pair: (-pages_by_pair.get(pair, 0), pair))
+        return list(table_pairs), len(table_pairs)
+    if not size_entries:
+        return list(table_pairs), len(table_pairs)
+    bytes_by_pair = {
+        (str(entry["schema_name"]), str(entry["table_name"])): int(entry["rel_bytes"]) for entry in size_entries
+    }
+    ordered_pairs = sorted(table_pairs, key=lambda pair: (-bytes_by_pair.get(pair, 0), pair))
+    nonempty_count = sum(1 for pair in ordered_pairs if bytes_by_pair.get(pair, 0) > 0)
+    return ordered_pairs, max(1, nonempty_count)
 
 
-async def _vacuum_tables_parallel(connection, table_pairs, pool_factory, *, analyzed_clean=frozenset()):
+async def _ordered_vacuum_tables(connection, table_pairs):
+    """Order handoff tables largest-first via lock-free physical heap + TOAST byte estimates."""
+    ordered_pairs, _nonempty_count = await _ordered_vacuum_table_plan(connection, table_pairs)
+    return ordered_pairs
+
+
+def _should_analyze_handoff_table(pair, analyzed_clean) -> bool:
+    return pair not in analyzed_clean and pair[1] not in _NON_SERVING_RETENTION_TABLES
+
+
+async def _vacuum_tables_parallel(
+    ordered_pairs, pool_factory, *, analyzed_clean=frozenset(), worker_limit=_VACUUM_PARALLEL_WORKERS
+):
     """Run autocommit VACUUM FREEZE across a bounded worker queue and return frozen tables sorted."""
-    ordered_pairs = await _ordered_vacuum_tables(connection, table_pairs)
-    worker_count = min(_VACUUM_PARALLEL_WORKERS, len(ordered_pairs))
+    worker_count = min(_VACUUM_PARALLEL_WORKERS, max(1, worker_limit), len(ordered_pairs))
     queue: asyncio.Queue[tuple[str, str]] = asyncio.Queue()
     for pair in ordered_pairs:
         queue.put_nowait(pair)
@@ -162,33 +236,57 @@ async def _vacuum_tables_parallel(connection, table_pairs, pool_factory, *, anal
     async with pool_factory(max_workers=worker_count) as pool:
 
         async def _worker():
-            async with pool.acquire() as worker_conn:
+            async with pool.acquire() as worker_conn, _bounded_vacuum_lock_timeout(worker_conn):
                 while True:
                     try:
                         pair = queue.get_nowait()
                     except asyncio.QueueEmpty:
                         return
-                    frozen_pair = await _vacuum_freeze_target(worker_conn, pair, analyze=pair not in analyzed_clean)
+                    frozen_pair = await _vacuum_freeze_target(
+                        worker_conn,
+                        pair,
+                        analyze=_should_analyze_handoff_table(pair, analyzed_clean),
+                        has_bounded_timeout=True,
+                    )
                     if frozen_pair is not None:
                         frozen_tables.append(frozen_pair)
                     processed_tables.append(pair)
 
         tasks: list[asyncio.Task[None]] = []
+        selected_error: BaseException | None = None
         try:
             async with asyncio.TaskGroup() as group:
                 tasks = [group.create_task(_worker()) for _ in range(worker_count)]
-        except* Exception as exc_group:
-            raise exc_group.exceptions[0] from None
+        except ExceptionGroup as exc_group:
+            selected_error = exc_group.exceptions[0]
+        if selected_error is not None:
+            raise selected_error
         for task in tasks:
             task.result()
     if len(processed_tables) != len(ordered_pairs):
         raise RuntimeError(f"Parallel VACUUM queue processed {len(processed_tables)} of {len(ordered_pairs)} tables")
+    return tuple(sorted(frozen_tables)), worker_count
+
+
+async def _vacuum_tables_serial(connection, ordered_pairs, *, analyzed_clean) -> tuple[tuple[str, str], ...]:
+    frozen_tables: list[tuple[str, str]] = []
+    async with _bounded_vacuum_lock_timeout(connection):
+        for table_pair in ordered_pairs:
+            frozen_table = await _vacuum_freeze_target(
+                connection,
+                table_pair,
+                analyze=_should_analyze_handoff_table(table_pair, analyzed_clean),
+                has_bounded_timeout=True,
+            )
+            if frozen_table is not None:
+                frozen_tables.append(frozen_table)
     return tuple(sorted(frozen_tables))
 
 
 async def vacuum_freeze_handoff_tables(connection, handoff, *, pool_factory=None):
     """Freeze visibility maps and refresh planner stats on closed immutable tables before ownership transfer."""
     from process.network_phase_transactions import current_worker_pool_factory
+    from process.registry_network_import_progress import log_substep_elapsed
 
     if (
         connection is None
@@ -208,18 +306,31 @@ async def vacuum_freeze_handoff_tables(connection, handoff, *, pool_factory=None
             if type(entry) is dict and type(entry.get("schema")) is str and type(entry.get("name")) is str
         }
     )
+    if not table_pairs:
+        return ()
+    started = time.monotonic()
     analyzed_clean = await _analyzed_clean_tables(connection, table_pairs)
+    ordered_pairs, nonempty_count = await _ordered_vacuum_table_plan(connection, table_pairs)
+    analyzed_count = sum(1 for pair in ordered_pairs if _should_analyze_handoff_table(pair, analyzed_clean))
     active_pool_factory = pool_factory if pool_factory is not None else current_worker_pool_factory()
-    if active_pool_factory is not None and len(table_pairs) > 1:
-        return await _vacuum_tables_parallel(
-            connection, table_pairs, active_pool_factory, analyzed_clean=analyzed_clean
+    if active_pool_factory is not None and len(ordered_pairs) > 1:
+        frozen_tables, worker_count = await _vacuum_tables_parallel(
+            ordered_pairs, active_pool_factory, analyzed_clean=analyzed_clean, worker_limit=nonempty_count
         )
-    frozen_tables = []
-    for table_pair in table_pairs:
-        frozen_table = await _vacuum_freeze_target(connection, table_pair, analyze=table_pair not in analyzed_clean)
-        if frozen_table is not None:
-            frozen_tables.append(frozen_table)
-    return tuple(frozen_tables)
+    else:
+        worker_count = 1
+        frozen_tables = await _vacuum_tables_serial(connection, ordered_pairs, analyzed_clean=analyzed_clean)
+    log_substep_elapsed(
+        "handoff_vacuum_freeze",
+        time.monotonic() - started,
+        metrics={
+            "tables": len(ordered_pairs),
+            "frozen": len(frozen_tables),
+            "analyzed": analyzed_count,
+            "workers": worker_count,
+        },
+    )
+    return frozen_tables
 
 
 async def freeze_network_import_preparation(freeze_preparation, handoff, preparation_roles):

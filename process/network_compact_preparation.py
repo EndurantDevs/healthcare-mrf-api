@@ -368,6 +368,8 @@ async def _serving_readiness_document(
 async def _persist_ready_candidate(
     connection, copy_target, control_schema, report, canonical_readiness, serving_readiness
 ):
+    import asyncpg
+
     await connection.execute(
         f"UPDATE {_identifier(control_schema)}.network_membership_candidate "
         "SET state='ready',index_ready=true,validation_json=$2::jsonb WHERE candidate_id=$1",
@@ -381,6 +383,12 @@ async def _persist_ready_candidate(
             sort_keys=True,
         ),
     )
+    if isinstance(connection, asyncpg.Connection) and connection.get_server_version().major >= 15:
+        await connection.execute(
+            "SELECT CASE WHEN pg_catalog.has_function_privilege("
+            "'pg_catalog.pg_stat_force_next_flush()'::regprocedure, 'EXECUTE') "
+            "THEN pg_catalog.pg_stat_force_next_flush() END"
+        )
 
 
 async def _finalize_compact_readiness_documents(

@@ -672,12 +672,63 @@ async def _final_proof(
         return validated
 
 
-async def validate_network_candidate_final(
-    connection, copy_target, candidate, control_schema, *, office_authority=None, source_witness_runtime=None
-):
-    """Validate named snapshot data completely before the caller's short atomic publication transaction."""
+async def _run_final_validation_checks(
+    connection, copy_target, candidate, control_schema, *, source_witness_runtime, is_top_level_snapshot: bool
+) -> tuple[dict, bool]:
+    import asyncpg
+
+    from process.network_final_validation_parallel import (
+        can_defer_inventory_for_preservation,
+        try_parallel_compact_final_proof,
+    )
+    from process.network_phase_transactions import current_worker_pool_factory
     from process.registry_source_inventory_reference import verify_source_recipe_metadata
     from process.registry_source_inventory_store import load_source_inventory
+
+    metadata = verify_source_recipe_metadata(candidate)
+    if (
+        isinstance(connection, asyncpg.Connection)
+        and current_worker_pool_factory() is not None
+        and can_defer_inventory_for_preservation(candidate)
+    ):
+        validated = await try_parallel_compact_final_proof(
+            connection,
+            copy_target,
+            candidate,
+            control_schema,
+            should_load_inventory=metadata.inventory is not None,
+            is_top_level_snapshot=is_top_level_snapshot,
+        )
+        if validated is not None:
+            return validated, True
+    entries = None
+    if metadata.inventory is not None:
+        _, entries = await load_source_inventory(connection, copy_target, candidate, control_schema=control_schema)
+    validated = await _final_proof(
+        connection,
+        copy_target,
+        candidate,
+        control_schema,
+        inventory_entries=entries,
+        source_witness_runtime=source_witness_runtime,
+    )
+    return validated, False
+
+
+async def validate_network_candidate_final(
+    connection,
+    copy_target,
+    candidate,
+    control_schema,
+    *,
+    office_authority=None,
+    source_witness_runtime=None,
+    is_top_level_snapshot: bool = False,
+):
+    """Validate named snapshot data completely before the caller's short atomic publication transaction."""
+    import time
+
+    from process.registry_network_import_progress import log_substep_elapsed
 
     if (
         type(copy_target) is not MembershipCopyTarget
@@ -693,17 +744,17 @@ async def validate_network_candidate_final(
             "Final validation requires the exact ready candidate in a repeatable snapshot"
         )
     _identifier(control_schema)
-    metadata = verify_source_recipe_metadata(candidate)
-    entries = None
-    if metadata.inventory is not None:
-        _, entries = await load_source_inventory(connection, copy_target, candidate, control_schema=control_schema)
-    validated = await _final_proof(
+    started = time.monotonic()
+    validated, has_parallel_validation = await _run_final_validation_checks(
         connection,
         copy_target,
         candidate,
         control_schema,
-        inventory_entries=entries,
         source_witness_runtime=source_witness_runtime,
+        is_top_level_snapshot=is_top_level_snapshot,
+    )
+    log_substep_elapsed(
+        "final_validation", time.monotonic() - started, metrics={"parallel": int(has_parallel_validation)}
     )
     count_fields = (
         "membership_rows",

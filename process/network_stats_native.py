@@ -759,6 +759,20 @@ def _reserve_batch_edges(aggregator, slice_counts_by_net: dict[int, int] | None,
         aggregator.reserve_network_edges(batch_pairs)
 
 
+async def has_truncated_stats_tables_for_freeze(connection, schema_name: str) -> bool:
+    """Truncate the four stats output tables in the current subtransaction when COPY FREEZE is legal."""
+    from process.network_phase_transactions import has_truncated_for_copy_freeze
+    from process.network_stats_contract import SPECIALTY_TABLE, STATE_SPECIALTY_TABLE, STATE_TABLE, SUMMARY_TABLE
+    from process.network_stats_sql import SUMMARY_COLUMNS
+
+    return await has_truncated_for_copy_freeze(
+        connection,
+        schema_name,
+        (SUMMARY_TABLE, STATE_TABLE, SPECIALTY_TABLE, STATE_SPECIALTY_TABLE),
+        SUMMARY_COLUMNS,
+    )
+
+
 async def run_direct_native_batches(
     connection,
     schema_name: str,
@@ -771,6 +785,11 @@ async def run_direct_native_batches(
 ) -> None:
     """Execute slice streaming, Rust aggregation, and output COPY across network batches."""
     is_single_batch = len(batches) == 1
+    can_freeze = (
+        await has_truncated_stats_tables_for_freeze(connection, schema_name)
+        if options.dirty_networks_table is None and batches
+        else False
+    )
     stream_s, agg_s, copy_s = 0.0, 0.0, 0.0
     for net_range in batches:
         _check_abort(hooks)
@@ -792,7 +811,10 @@ async def run_direct_native_batches(
         outputs = await drain_operation(asyncio.to_thread(finalize_fn), preserve_cancellation=True)
         agg_s += time.monotonic() - step_started
         step_started = time.monotonic()
-        await hooks.copy_outputs(connection, schema_name, outputs)
+        if can_freeze:
+            await hooks.copy_outputs(connection, schema_name, outputs, should_freeze=True)
+        else:
+            await hooks.copy_outputs(connection, schema_name, outputs)
         copy_s += time.monotonic() - step_started
     require_stats_condition(aggregator.remaining_po_entries() == 0, "unconsumed provider-only stats entries remain")
     metrics_by_name = {"batches": len(batches)}

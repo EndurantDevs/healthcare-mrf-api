@@ -147,6 +147,14 @@ async def copy_factored_sets_to_temp(
     connection, sets_table: str, interner, *, chunk_bytes: int = 4 * 1024 * 1024, schema_name: str = "pg_temp"
 ):
     """Binary-COPY all interned network sets from Rust into the staged dictionary table."""
+    from process.network_phase_transactions import has_truncated_for_copy_freeze
+
+    can_freeze = (
+        await has_truncated_for_copy_freeze(connection, schema_name, (sets_table,), _SET_DICT_COLUMNS)
+        if schema_name != "pg_temp"
+        else False
+    )
+    copy_kwargs = {"freeze": True} if can_freeze else {}
     copied_total = 0
     while (chunk := interner.take_set_dict_copy_chunk(chunk_bytes)) is not None:
         status = await drain_operation(
@@ -156,6 +164,7 @@ async def copy_factored_sets_to_temp(
                 columns=_SET_DICT_COLUMNS,
                 source=copy_bytes_chunks(chunk),
                 format="binary",
+                **copy_kwargs,
             ),
             preserve_cancellation=True,
         )
@@ -833,8 +842,21 @@ async def factored_native_accounting(
 
 
 async def _copy_binary_blob(
-    connection, schema_name: str, table_name: str, columns: tuple[str, ...], blob: bytes
+    connection,
+    schema_name: str,
+    table_name: str,
+    columns: tuple[str, ...],
+    blob: bytes,
+    *,
+    should_freeze: bool = False,
 ) -> int:
+    import asyncpg
+
+    copy_kwargs = (
+        {"freeze": True}
+        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
+        else {}
+    )
     status = await drain_operation(
         connection.copy_to_table(
             table_name,
@@ -842,6 +864,7 @@ async def _copy_binary_blob(
             columns=columns,
             source=copy_bytes_chunks(blob),
             format="binary",
+            **copy_kwargs,
         ),
         preserve_cancellation=True,
     )
@@ -894,7 +917,9 @@ async def _prepare_v2_slices_factored_sql(connection, copy_target) -> tuple[int,
     return total_slices, int(total_edges)
 
 
-async def _copy_v2_bucket_chunks(connection, schema_name: str, dict_chunks, ref_chunks) -> tuple[int, int]:
+async def _copy_v2_bucket_chunks(
+    connection, schema_name: str, dict_chunks, ref_chunks, *, should_freeze: bool = False
+) -> tuple[int, int]:
     """Copy one compiled v2 bucket's dictionary and slice-ref binary chunks into candidate tables."""
     dict_columns = ("office_id", "location_key", "network_ids")
     ref_columns = (
@@ -908,10 +933,14 @@ async def _copy_v2_bucket_chunks(connection, schema_name: str, dict_chunks, ref_
     )
     copied_offices = 0
     for chunk in dict_chunks:
-        copied_offices += await _copy_binary_blob(connection, schema_name, "network_office_dict", dict_columns, chunk)
+        copied_offices += await _copy_binary_blob(
+            connection, schema_name, "network_office_dict", dict_columns, chunk, should_freeze=should_freeze
+        )
     copied_slices = 0
     for chunk in ref_chunks:
-        copied_slices += await _copy_binary_blob(connection, schema_name, "network_slice_ref", ref_columns, chunk)
+        copied_slices += await _copy_binary_blob(
+            connection, schema_name, "network_slice_ref", ref_columns, chunk, should_freeze=should_freeze
+        )
     return copied_offices, copied_slices
 
 
@@ -942,12 +971,24 @@ async def native_slice_ref_digest(hasher, candidate_bytes: bytes) -> str | None:
     )
 
 
+async def _has_truncated_v2_slice_tables(connection, schema_name: str) -> bool:
+    from process.network_phase_transactions import has_truncated_for_copy_freeze
+
+    return await has_truncated_for_copy_freeze(
+        connection,
+        schema_name,
+        ("network_office_dict", "network_slice_ref"),
+        ("office_id", "location_key", "network_ids"),
+    )
+
+
 async def _compile_and_copy_v2_buckets(
     connection, schema_name: str, hasher, candidate_bytes: bytes, *, expected_offices: int | None = None
 ):
     """Overlap bucket compilation with binary COPY and return (slices, edges, compile_wait_s, copy_s, digest)."""
     from contextlib import suppress
 
+    can_freeze = await _has_truncated_v2_slice_tables(connection, schema_name)
     total_slices = 0
     total_edges = 0
     copied_offices = 0
@@ -979,7 +1020,7 @@ async def _compile_and_copy_v2_buckets(
                 pending_compile = _start_compile(bucket_idx + 1)
             copy_started = time.monotonic()
             bucket_copied_offices, bucket_copied_slices = await _copy_v2_bucket_chunks(
-                connection, schema_name, dict_chunks, ref_chunks
+                connection, schema_name, dict_chunks, ref_chunks, should_freeze=can_freeze
             )
             copied_offices += bucket_copied_offices
             copied_slices += bucket_copied_slices

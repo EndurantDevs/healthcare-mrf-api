@@ -10,7 +10,8 @@ request is a no-op and its single transaction is unchanged.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import io
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -499,3 +500,46 @@ async def fetch_parallel_val(connection, query: str, *arguments):
         return await connection.fetchval(query, *arguments)
     first_row = await fetch_parallel_row(connection, query, *arguments)
     return None if first_row is None else first_row[0]
+
+
+_EMPTY_PGCOPY_BINARY = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
+
+
+class _CopyFreezeProbeOk(Exception):
+    """Roll back the empty-table COPY FREEZE probe savepoint cleanly."""
+
+
+async def has_truncated_for_copy_freeze(
+    connection,
+    schema_name: str,
+    table_names: Sequence[str],
+    probe_columns: Sequence[str],
+) -> bool:
+    """Truncate target tables in this subtransaction when PostgreSQL permits COPY FREEZE."""
+    if not (isinstance(connection, asyncpg.Connection) and connection.is_in_transaction() and table_names):
+        return False
+    quoted_schema = '"' + schema_name.replace('"', '""') + '"'
+    probe_table = table_names[0]
+    quoted_probe = '"' + probe_table.replace('"', '""') + '"'
+    is_probe_ok = False
+    try:
+        async with connection.transaction():
+            await connection.execute(f"TRUNCATE ONLY {quoted_schema}.{quoted_probe}")
+            await connection.copy_to_table(
+                probe_table,
+                schema_name=schema_name,
+                columns=probe_columns,
+                source=io.BytesIO(_EMPTY_PGCOPY_BINARY),
+                format="binary",
+                freeze=True,
+            )
+            raise _CopyFreezeProbeOk
+    except _CopyFreezeProbeOk:
+        is_probe_ok = True
+    except asyncpg.InvalidTransactionStateError, asyncpg.ObjectNotInPrerequisiteStateError:
+        return False
+    if not is_probe_ok:
+        return False
+    tables_sql = ", ".join(f'ONLY {quoted_schema}."{name.replace(chr(34), chr(34) * 2)}"' for name in table_names)
+    await connection.execute(f"TRUNCATE {tables_sql}")
+    return True

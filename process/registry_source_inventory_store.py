@@ -257,6 +257,8 @@ async def write_source_inventory(
             return existing
         await _create_inventory(connection, relation)
         await _copy_inventory(connection, copy_target, entries, expected_root, row_limit, byte_limit)
+        if isinstance(connection, asyncpg.Connection):
+            await connection.execute(f"ANALYZE {relation}")
         return SourceInventoryStoreReceipt(copy_target.schema_name, INVENTORY_TABLE, expected_root)
 
 
