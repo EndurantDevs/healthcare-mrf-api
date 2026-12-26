@@ -370,27 +370,39 @@ async def _collect_mapping_inputs(
             [(recipe.binding_coordinates, recipe.source_pin.catalog_descriptor) for recipe in recipes],
             control_schema=control_schema,
         )
+    from process.network_fhir_typed_capture import prefetched_typed_capture_metadata
+
+    capture_ids = (
+        [
+            recipe.source_pin.anchor.capture_id
+            for recipe in recipes
+            if type(recipe.source_pin) is PinnedTypedFHIRMembershipSource
+        ]
+        if catalog_bindings is not None and catalog_bindings.prepared_inventory_token is not None
+        else ()
+    )
     inputs = []
     try:
-        for recipe, slot in zip(recipes, slots, strict=True):
-            read = await _read_mapping_recipe(
-                connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, slot
-            )
-            descriptor = (
-                slot.descriptor
-                if slot is not None
-                else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
-            )
-            approval = TypedGraphApproval(
-                approved_source=approved,
-                binding_coordinates=recipe.binding_coordinates,
-                catalog_descriptor=descriptor,
-                catalog_generation=recipe.source_pin.catalog_generation,
-                catalog_bindings=catalog_bindings,
-                catalog_slot=slot,
-                po_carry_directive=_po_carry_directive_for_recipe(recipe, po_carry),
-            )
-            inputs.append((read, approval, None))
+        async with prefetched_typed_capture_metadata(connection, capture_ids):
+            for recipe, slot in zip(recipes, slots, strict=True):
+                read = await _read_mapping_recipe(
+                    connection, recipe, approved, read_context, source_reader, retained_proofs, control_schema, slot
+                )
+                descriptor = (
+                    slot.descriptor
+                    if slot is not None
+                    else await _catalog_descriptor(connection, recipe, approved, catalog_bindings, control_schema)
+                )
+                approval = TypedGraphApproval(
+                    approved_source=approved,
+                    binding_coordinates=recipe.binding_coordinates,
+                    catalog_descriptor=descriptor,
+                    catalog_generation=recipe.source_pin.catalog_generation,
+                    catalog_bindings=catalog_bindings,
+                    catalog_slot=slot,
+                    po_carry_directive=_po_carry_directive_for_recipe(recipe, po_carry),
+                )
+                inputs.append((read, approval, None))
     except BaseException:
         if any(slot is not None for slot in slots):
             from process.registry_imported_catalog_bindings import drop_published_fhir_binding_slots
