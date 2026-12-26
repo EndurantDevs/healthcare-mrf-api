@@ -304,7 +304,9 @@ def _validation_report(scope_report, address_counts, native_counts):
     return report_by_field
 
 
-async def _address_accounting(connection, copy_target, candidate, address_source, office_sources, relations):
+async def _address_accounting(
+    connection, copy_target, candidate, address_source, office_sources, relations, *, control_schema=None
+):
     from process.network_compact_offices import CompactOfficeSources
     from process.network_factored_membership import (
         is_factored_membership_candidate,
@@ -319,6 +321,8 @@ async def _address_accounting(connection, copy_target, candidate, address_source
             _identifier(copy_target.schema_name),
             effective_offices,
             for_preparation=office_sources is not None,
+            candidate=candidate,
+            control_schema=control_schema,
         )
         return prepared_work[1], prepared_work if office_sources is not None else None
     if office_sources is not None and is_typed_candidate(candidate):
@@ -441,6 +445,7 @@ async def _validate_sealed(connection, copy_target, address_source, control_sche
         address_source,
         office_sources,
         (membership_table, binding_table, address_table),
+        control_schema=control_schema,
     )
     native_counts = await _native_counts_for_candidate(
         connection,

@@ -120,6 +120,8 @@ class PredecessorFactoredCarryPlan:
     expected_carried_rows: int
     expected_binding_lower: int
     expected_binding_upper: int
+    predecessor_generation: int = 0
+    predecessor_candidate_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,6 +158,8 @@ def _parse_validation_report(candidate) -> dict | None:
 
 
 def _is_clean_predecessor_report(source_manifest: PinnedNetworkServingManifest, report: dict) -> bool:
+    if report.get("valid") is not True or report.get("orphan_bindings") != 0:
+        return False
     if (
         "custom_membership" in source_manifest.source_generations
         or source_manifest.approved_custom_revision > 0
@@ -373,7 +377,7 @@ def _match_carried_source_groups(
 
 
 def _build_carry_plan(
-    schema_name: str,
+    source_manifest: PinnedNetworkServingManifest,
     pred_records: Sequence[_PredecessorRecipeRecord],
     recipes: Sequence,
     inputs: Sequence,
@@ -406,13 +410,15 @@ def _build_carry_plan(
     if not is_profitable:
         return None
     return PredecessorFactoredCarryPlan(
-        predecessor_schema=schema_name,
+        predecessor_schema=source_manifest.schema_name,
         carried_by_index=carried_by_index,
         carried_source_ids=frozenset(carried_source_ids),
         excluded_pred_records=excluded_records,
         expected_carried_rows=expected_carried_rows,
         expected_binding_lower=expected_binding_lower,
         expected_binding_upper=expected_binding_upper,
+        predecessor_generation=source_manifest.generation_id,
+        predecessor_candidate_id=source_manifest.candidate_id,
     )
 
 
@@ -459,7 +465,7 @@ async def resolve_predecessor_factored_carry(
     except (asyncpg.PostgresError, ValueError, TypeError, KeyError, json.JSONDecodeError) as error:
         logger.info("factored_predecessor_carry_unavailable reason=%s", type(error).__name__)
         return None
-    return _build_carry_plan(source_manifest.schema_name, pred_records, recipes, inputs, predecessor_reuse)
+    return _build_carry_plan(source_manifest, pred_records, recipes, inputs, predecessor_reuse)
 
 
 async def _is_plain_readable_table(connection, schema_name: str, table_name: str) -> bool:
@@ -824,6 +830,15 @@ _RECOVERABLE_CARRY_ERRORS = (
 )
 
 
+def _stamp_carried_predecessor_scratch(
+    binding_scratch: PrebuiltBindingScratch | None, plan: PredecessorFactoredCarryPlan
+) -> None:
+    if binding_scratch is not None and plan.predecessor_generation > 0 and plan.predecessor_candidate_id:
+        binding_scratch.carried_predecessor_generation = plan.predecessor_generation
+        binding_scratch.carried_predecessor_candidate_id = plan.predecessor_candidate_id
+        binding_scratch.carried_predecessor_schema = plan.predecessor_schema
+
+
 async def execute_predecessor_factored_carry(
     connection, plan: PredecessorFactoredCarryPlan, context: CarriedFactoredContext
 ) -> CarriedFactoredResult | None:
@@ -860,6 +875,7 @@ async def execute_predecessor_factored_carry(
         await _release_unused_binding_scratch_lock(connection, binding_scratch)
         raise
 
+    _stamp_carried_predecessor_scratch(binding_scratch, plan)
     for _ in range(len(carried_by_idx)):
         await network_source_mapped()
     log_substep_elapsed(

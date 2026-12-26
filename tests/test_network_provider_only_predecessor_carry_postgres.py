@@ -516,6 +516,8 @@ def _published_validation_payload(stage, po_pres_carried: int) -> tuple[dict[str
         "effective_rows": stage.membership_rows,
     }
     validation_map = {
+        "valid": True,
+        "orphan_bindings": 0,
         "compact_custom_offices": {"custom_pair_count": 0},
         "compact_address_carriers": {"selected_binding_rows": 0, "materialized_address_rows": 0},
         "registry_network_preservation": {

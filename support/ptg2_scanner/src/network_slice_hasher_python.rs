@@ -210,6 +210,18 @@ impl NetworkSliceRefHasher {
         Ok((py_dict, py_refs, dict_rows, slice_count, edge_count))
     }
 
+    fn finish_v2_slice_ref_sha256(
+        &self,
+        py: pyo3::Python<'_>,
+        artifact_uuid: &[u8],
+    ) -> pyo3::PyResult<String> {
+        let uuid: [u8; 16] = artifact_uuid.try_into().map_err(|_| {
+            pyo3::exceptions::PyValueError::new_err("artifact_uuid must be 16 bytes")
+        })?;
+        py.detach(|| self.finish_v2_slice_ref_sha256_inner(uuid))
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     fn release_v2_factored(&mut self) {
         self.release_v2_factored_inner();
     }

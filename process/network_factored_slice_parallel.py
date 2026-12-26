@@ -646,6 +646,39 @@ def _plan_parallel_v2_buckets(hasher, expected_edges: int) -> tuple[list[int], i
     return ordered_buckets, nonempty_buckets
 
 
+async def _finalize_parallel_v2_outputs(
+    pool,
+    copy_target,
+    prepared_slices,
+    totals: tuple[int, int, int, int, int],
+    expected_counts: tuple[int, int],
+) -> tuple[int, int, int]:
+    from process.network_factored_membership import native_slice_ref_digest
+    from process.network_membership_slices import NetworkMembershipSliceError
+
+    expected_offices, expected_edges = expected_counts
+    copied_dict, compiled_dict, copied_refs, compiled_slices, compiled_edges = totals
+    if (copied_dict, compiled_dict, copied_refs, compiled_edges) != (
+        expected_offices,
+        expected_offices,
+        compiled_slices,
+        expected_edges,
+    ):
+        raise NetworkMembershipSliceError("Slice v2 parallel COPY accounting differs")
+    distinct_memberships = await _verify_committed_parallel_v2_outputs(
+        pool,
+        _identifier(copy_target.schema_name),
+        copy_target.candidate_id,
+        expected_offices=expected_offices,
+        expected_slices=compiled_slices,
+        expected_edges=compiled_edges,
+    )
+    prepared_slices.slice_ref_sha256 = await native_slice_ref_digest(
+        prepared_slices.accumulator, UUID(copy_target.candidate_id).bytes
+    )
+    return compiled_slices, compiled_edges, distinct_memberships
+
+
 async def prepare_v2_slices_factored_parallel(
     connection,
     copy_target,
@@ -661,7 +694,6 @@ async def prepare_v2_slices_factored_parallel(
     hasher = prepared_slices.accumulator if prepared_slices is not None else None
     if pool_factory is None or not can_compile_v2_slices_parallel(hasher):
         raise NetworkMembershipSliceError("Parallel v2 slice execution prerequisites are unavailable")
-    quoted_schema = _identifier(copy_target.schema_name)
     started_at = time.monotonic()
     try:
         ordered_buckets, nonempty_buckets = _plan_parallel_v2_buckets(hasher, expected_edges)
@@ -673,21 +705,8 @@ async def prepare_v2_slices_factored_parallel(
             totals = await _run_parallel_v2_worker_pool(
                 pool, copy_target, hasher, ordered_buckets, worker_count=worker_count, compile_slots=compile_slots
             )
-            copied_dict, compiled_dict, copied_refs, compiled_slices, compiled_edges = totals
-            if (copied_dict, compiled_dict, copied_refs, compiled_edges) != (
-                expected_offices,
-                expected_offices,
-                compiled_slices,
-                expected_edges,
-            ):
-                raise NetworkMembershipSliceError("Slice v2 parallel COPY accounting differs")
-            distinct_memberships = await _verify_committed_parallel_v2_outputs(
-                pool,
-                quoted_schema,
-                copy_target.candidate_id,
-                expected_offices=expected_offices,
-                expected_slices=compiled_slices,
-                expected_edges=compiled_edges,
+            compiled_slices, compiled_edges, distinct_memberships = await _finalize_parallel_v2_outputs(
+                pool, copy_target, prepared_slices, totals, (expected_offices, expected_edges)
             )
     finally:
         hasher.release_v2_factored()

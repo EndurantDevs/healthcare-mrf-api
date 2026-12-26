@@ -49,6 +49,7 @@ class PreparedFactoredSlices:
     accounting: dict
     membership_rows: int | None = None
     is_precreated_parallel_v2: bool = False
+    slice_ref_sha256: str | None = None
 
 
 def is_factored_source_stage(stage) -> bool:
@@ -710,7 +711,9 @@ async def _fetch_factored_binding_check(connection, schema: str, office_sources,
         )
 
 
-async def prepare_factored_accounting_work(connection, schema: str, office_sources, *, for_preparation: bool = False):
+async def prepare_factored_accounting_work(
+    connection, schema: str, office_sources, *, for_preparation: bool = False, candidate=None, control_schema=None
+):
     """Validate factored office bindings and prepare bucket-streaming v2 slice state."""
     from process.network_address_projection import NetworkAddressProjectionError
     from process.network_compact_offices import OfficeRepin, compact_bound_office_sql
@@ -719,7 +722,12 @@ async def prepare_factored_accounting_work(connection, schema: str, office_sourc
 
     repin = OfficeRepin(connection, office_sources) if for_preparation else None
     orphan_bindings, bindings_verified = await _orphan_bindings_audit(
-        connection, schema + ".provider_location_binding", compact_bound_office_sql(office_sources), repin
+        connection,
+        schema + ".provider_location_binding",
+        compact_bound_office_sql(office_sources),
+        repin,
+        candidate=candidate,
+        control_schema=control_schema,
     )
     has_committed_release = phase_commit_tracker(connection) if repin is not None else None
     if repin is not None:
@@ -924,10 +932,20 @@ async def _prepare_v2_hasher(connection, schema: str, prepared_slices: PreparedF
     return hasher
 
 
+async def native_slice_ref_digest(hasher, candidate_bytes: bytes) -> str | None:
+    """Compute the exact binary COPY SHA-256 of v2 network_slice_ref in Rust when supported."""
+    if not hasattr(hasher, "finish_v2_slice_ref_sha256"):
+        return None
+    return await drain_operation(
+        asyncio.to_thread(hasher.finish_v2_slice_ref_sha256, candidate_bytes),
+        preserve_cancellation=True,
+    )
+
+
 async def _compile_and_copy_v2_buckets(
     connection, schema_name: str, hasher, candidate_bytes: bytes, *, expected_offices: int | None = None
 ):
-    """Overlap bucket compilation with binary COPY and return (slices, edges, compile_wait_s, copy_s)."""
+    """Overlap bucket compilation with binary COPY and return (slices, edges, compile_wait_s, copy_s, digest)."""
     from contextlib import suppress
 
     total_slices = 0
@@ -968,6 +986,7 @@ async def _compile_and_copy_v2_buckets(
             copy_s += time.monotonic() - copy_started
             total_slices += int(bucket_slices)
             total_edges += int(bucket_edges)
+        slice_ref_sha256 = await native_slice_ref_digest(hasher, candidate_bytes)
     finally:
         if pending_compile is not None:
             with suppress(BaseException):
@@ -977,7 +996,7 @@ async def _compile_and_copy_v2_buckets(
         from process.network_membership_slices import NetworkMembershipSliceError
 
         raise NetworkMembershipSliceError("Slice v2 COPY accounting differs")
-    return total_slices, total_edges, compile_wait_s, copy_s
+    return total_slices, total_edges, compile_wait_s, copy_s, slice_ref_sha256
 
 
 async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: PreparedFactoredSlices | None = None):
@@ -1004,9 +1023,11 @@ async def prepare_v2_slices_factored(connection, copy_target, prepared_slices: P
         and "matched_locations" in prepared_slices.accounting
         else None
     )
-    total_slices, total_edges, compile_wait_s, copy_s = await _compile_and_copy_v2_buckets(
+    total_slices, total_edges, compile_wait_s, copy_s, slice_ref_sha256 = await _compile_and_copy_v2_buckets(
         connection, copy_target.schema_name, hasher, candidate_bytes, expected_offices=expected_offices
     )
+    if prepared_slices is not None and slice_ref_sha256 is not None:
+        prepared_slices.slice_ref_sha256 = slice_ref_sha256
     timing_by_field = {"buckets": _V2_BUCKET_COUNT, "edges": total_edges, "slices": total_slices}
     log_substep_elapsed("slice_v2_compile_wait", compile_wait_s, metrics=timing_by_field)
     log_substep_elapsed("slice_v2_copy", copy_s, metrics=timing_by_field)

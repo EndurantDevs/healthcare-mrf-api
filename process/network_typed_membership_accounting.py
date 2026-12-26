@@ -79,7 +79,9 @@ async def _audit_statements(connection, bindings, addresses):
     ]
 
 
-async def _audit_bindings_by_location_key(connection, bindings, addresses, repin=None):
+async def _audit_bindings_by_location_key(
+    connection, bindings, addresses, repin=None, *, candidate=None, control_schema=None
+):
     """Group aliases in location_key order so address probes are sequential and check 1:1 multiplicity."""
     from dataclasses import replace
 
@@ -88,7 +90,9 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses, repin
     from process.network_phase_transactions import phase_address_heap
 
     has_repin_sql = isinstance(repin, OfficeRepin) and addresses == repin.sql
-    parallel_result = await audit_bindings_parallel_ctid(connection, bindings, addresses, repin)
+    parallel_result = await audit_bindings_parallel_ctid(
+        connection, bindings, addresses, repin, candidate=candidate, control_schema=control_schema
+    )
     if parallel_result is not None:
         return parallel_result
     if has_repin_sql:
@@ -111,7 +115,7 @@ async def _audit_bindings_by_location_key(connection, bindings, addresses, repin
             statements = await _audit_statements(connection, bindings, rotated)
 
 
-async def _orphan_bindings_audit(connection, bindings, addresses, repin=None):
+async def _orphan_bindings_audit(connection, bindings, addresses, repin=None, *, candidate=None, control_schema=None):
     """Check all binding keys, including unused aliases, and report exact 1:1 match safety.
 
     repin, when given, may commit between pages and returns new address SQL after a rotation.
@@ -122,7 +126,9 @@ async def _orphan_bindings_audit(connection, bindings, addresses, repin=None):
         raise ValueError("registry_typed_binding_domain_index_required")
     async with optional_build_settings_scope(connection):
         if await _has_location_key_btree(connection, bindings):
-            orphan_count, has_duplicates = await _audit_bindings_by_location_key(connection, bindings, addresses, repin)
+            orphan_count, has_duplicates = await _audit_bindings_by_location_key(
+                connection, bindings, addresses, repin, candidate=candidate, control_schema=control_schema
+            )
             return orphan_count, orphan_count == 0 and not has_duplicates
         after, total = None, 0
         while (upper := await _upper_bound(connection, [f"SELECT {_KEYS} FROM {bindings}"], after)) is not None:

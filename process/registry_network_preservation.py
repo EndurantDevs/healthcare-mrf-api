@@ -1290,6 +1290,28 @@ def _wrap_stage_with_preservation(
     )
 
 
+def _mark_preserved_binding_scratch_writes(
+    source_stage, source_manifest, counters: NetworkPreservationCounters
+) -> None:
+    scratch = getattr(source_stage.office_matches, "binding_scratch", None)
+    if scratch is None:
+        return
+    if counters.carried_binding_rows == 0 and counters.removed_office_rows == 0 and counters.broken_network_count == 0:
+        return
+    is_same_predecessor = (
+        source_manifest.generation_id == scratch.carried_predecessor_generation
+        and source_manifest.candidate_id == scratch.carried_predecessor_candidate_id
+        and source_manifest.schema_name == scratch.carried_predecessor_schema
+    )
+    if (
+        not is_same_predecessor
+        or counters.carried_address_rows > 0
+        or counters.removed_office_rows > 0
+        or counters.broken_network_count > 0
+    ):
+        scratch.has_untracked_writes = True
+
+
 async def apply_network_generation_preservation(
     connection,
     source_manifest,
@@ -1335,6 +1357,7 @@ async def apply_network_generation_preservation(
             return source_stage
         carried_ids = [entry.network_id for entry in decisions]
         counters, po_relation = await _execute_stage_carry(connection, prev_ns, source_stage, carried_ids, broken_ids)
+        _mark_preserved_binding_scratch_writes(source_stage, source_manifest, counters)
 
     return _wrap_stage_with_preservation(
         source_stage,

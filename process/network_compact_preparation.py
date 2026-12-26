@@ -116,6 +116,7 @@ _UNFINISHED_OUTPUTS = (
     "_geo_delta_exclude_pred",
     "_binding_audit_targets",
     "_binding_audit_hits",
+    "_binding_audit_delta",
 )
 
 
@@ -143,7 +144,15 @@ async def _drop_unfinished_outputs(connection, copy_target):
 
 
 async def _validated_slices(
-    connection, copy_target, address_source, candidate, control_schema, offices, *, rollback_guards=None
+    connection,
+    copy_target,
+    address_source,
+    candidate,
+    control_schema,
+    offices,
+    *,
+    rollback_guards=None,
+    slice_digest_sink: list[str] | None = None,
 ):
     """Validate, commit the validated state, then build slices from the session's prepared work.
 
@@ -175,6 +184,10 @@ async def _validated_slices(
         offices,
         prepared_work,
     )
+    if slice_digest_sink is not None and isinstance(prepared_work, tuple) and prepared_work:
+        precomputed_digest = getattr(prepared_work[0], "slice_ref_sha256", None)
+        if isinstance(precomputed_digest, str):
+            slice_digest_sink.append(precomputed_digest)
     return report, slices
 
 
@@ -304,6 +317,7 @@ async def _serving_readiness_document(
     *,
     slice_version=1,
     geo_readiness_extras=None,
+    precomputed_slice_ref_sha256: str | None = None,
 ):
     scope, artifact, search_outputs, physical = readiness_inputs
     edge_artifacts, geo_search, network_stats = search_outputs
@@ -313,6 +327,13 @@ async def _serving_readiness_document(
         from process.network_geo_search_office import has_validated_geo_search_office_columns
 
         has_office_key = await has_validated_geo_search_office_columns(connection, copy_target.schema_name)
+    slice_ref_sha256 = (
+        precomputed_slice_ref_sha256
+        if has_typed_memberships and slice_version == 2 and precomputed_slice_ref_sha256 is not None
+        else await compact_slice_ref_digest(
+            connection, copy_target.schema_name, include_reuse_keys=has_typed_memberships
+        )
+    )
     return {
         "component": COMPONENT,
         "readiness_revision": 1,
@@ -325,9 +346,7 @@ async def _serving_readiness_document(
         ),
         "address_artifact": artifact,
         "edge_artifacts": edge_artifacts,
-        "slice_ref_sha256": await compact_slice_ref_digest(
-            connection, copy_target.schema_name, include_reuse_keys=has_typed_memberships
-        ),
+        "slice_ref_sha256": slice_ref_sha256,
         **({"slice_contract_version": 2, "office_dict_network_ids": True} if slice_version == 2 else {}),
         **({"slice_ref_revision": 2} if has_typed_memberships else {}),
         **(
@@ -364,6 +383,47 @@ async def _persist_ready_candidate(
     )
 
 
+async def _finalize_compact_readiness_documents(
+    connection,
+    copy_target,
+    candidate,
+    address_source,
+    offices,
+    validated_bundle,
+    *,
+    control_schema,
+):
+    report, slices, artifact, precomputed_slice_ref_sha256 = validated_bundle
+    offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
+    geo_readiness_extras_by_key: dict[str, object] = {}
+    search_outputs = await _prepare_address_search(
+        connection,
+        copy_target,
+        offices,
+        slices,
+        control_schema,
+        candidate=candidate,
+        address_artifact=artifact,
+        geo_readiness_extras=geo_readiness_extras_by_key,
+    )
+    scope = _scope_report(candidate, address_source)
+    canonical_readiness_by_field = _slice_readiness(scope, report, slices)
+    serving_readiness_by_field = await _serving_readiness_document(
+        connection,
+        copy_target,
+        candidate,
+        (scope, artifact, search_outputs, offices.physical_base),
+        control_schema,
+        slice_version=slices.slice_contract_version,
+        geo_readiness_extras=geo_readiness_extras_by_key,
+        precomputed_slice_ref_sha256=precomputed_slice_ref_sha256,
+    )
+    await _persist_ready_candidate(
+        connection, copy_target, control_schema, report, canonical_readiness_by_field, serving_readiness_by_field
+    )
+    return serving_readiness_by_field
+
+
 async def prepare_compact_network_readiness(
     connection, copy_target, address_source, *, runtime_roles, control_schema, office_authority=None, **source_options
 ):
@@ -390,34 +450,25 @@ async def prepare_compact_network_readiness(
     await commit_phase(connection)
     candidate = await _locked_candidate(connection, copy_target, _identifier(control_schema))
     rollback_guards = []
+    slice_digests: list[str] = []
     report, slices = await _validated_slices(
-        connection, copy_target, address_source, candidate, control_schema, offices, rollback_guards=rollback_guards
-    )
-    offices = replace(offices, physical_base=await phase_address_heap(connection, offices.physical_base))
-    geo_readiness_extras_by_key: dict[str, object] = {}
-    search_outputs = await _prepare_address_search(
         connection,
         copy_target,
-        offices,
-        slices,
+        address_source,
+        candidate,
         control_schema,
-        candidate=candidate,
-        address_artifact=artifact,
-        geo_readiness_extras=geo_readiness_extras_by_key,
+        offices,
+        rollback_guards=rollback_guards,
+        slice_digest_sink=slice_digests,
     )
-    scope = _scope_report(candidate, address_source)
-    canonical_readiness_by_field = _slice_readiness(scope, report, slices)
-    serving_readiness_by_field = await _serving_readiness_document(
+    serving_readiness_by_field = await _finalize_compact_readiness_documents(
         connection,
         copy_target,
         candidate,
-        (scope, artifact, search_outputs, offices.physical_base),
-        control_schema,
-        slice_version=slices.slice_contract_version,
-        geo_readiness_extras=geo_readiness_extras_by_key,
-    )
-    await _persist_ready_candidate(
-        connection, copy_target, control_schema, report, canonical_readiness_by_field, serving_readiness_by_field
+        address_source,
+        offices,
+        (report, slices, artifact, slice_digests[0] if slice_digests else None),
+        control_schema=control_schema,
     )
     for guard in rollback_guards:
         guard.disarm()
