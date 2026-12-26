@@ -173,6 +173,25 @@ async def _carried_prior_generations(connection, namespace: str, surviving_gener
     return [row["generation"] for row in rows]
 
 
+async def compute_retired_catalog_generations(
+    connection, previous, snapshot, *, source_companies_only: bool = False
+) -> tuple[str, ...]:
+    """Compute exact source generations retired from previous before copying into a new candidate."""
+    if previous is None:
+        return ()
+    surviving_generations = {entry["source_generation"] for entry in snapshot["source_vector_json"]}
+    generations = [
+        entry["source_generation"]
+        for entry in previous["source_vector_json"]
+        if entry["source_generation"] not in surviving_generations
+    ]
+    if not source_companies_only:
+        previous_namespace = storage_identifier(previous["schema_name"])
+        carried = await _carried_prior_generations(connection, previous_namespace, surviving_generations)
+        generations = list(dict.fromkeys((*generations, *carried)))
+    return tuple(generations)
+
+
 async def retire_replaced_catalog_sources(
     connection, copy_target, snapshot, previous, control_schema, *, source_companies_only: bool = False
 ):

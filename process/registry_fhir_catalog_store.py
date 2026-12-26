@@ -73,7 +73,15 @@ DEFAULT_BYTES = 8 * 1024 * 1024
 MAX_BYTES = 34 * 1024 * 1024
 _COPY_LANDINGS = ContextVar("fhir_catalog_copy_landings", default=None)
 _CATALOG_INDEX_POOL_FACTORY = ContextVar("fhir_catalog_index_pool_factory", default=None)
-_CATALOG_INDEX_WORKER_COUNT = 4
+_CATALOG_INDEX_WORKER_COUNT = 6
+_TABLE_INDEX_WEIGHT = {
+    "registry_fhir_catalog_relationship": 0,
+    "registry_fhir_catalog_observation": 1,
+    "registry_fhir_catalog_binding": 2,
+    "registry_fhir_catalog_network": 3,
+    "registry_fhir_catalog_source": 4,
+}
+_PREANALYZED_CATALOG_TABLES = frozenset({"registry_fhir_catalog_relationship", "registry_fhir_catalog_binding"})
 
 
 @contextmanager
@@ -432,8 +440,8 @@ class _CatalogIndexProgress:
 
 
 def _prioritize_gin_jobs(jobs):
-    """Order GIN index jobs ahead of B-trees for better multi-worker overlap."""
-    return tuple(sorted(jobs, key=lambda job: 0 if "USING gin " in job[1] else 1))
+    """Order GIN index jobs and heaviest catalog tables first for optimal multi-worker overlap."""
+    return tuple(sorted(jobs, key=lambda job: (0 if "USING gin " in job[1] else 1, _TABLE_INDEX_WEIGHT.get(job[0], 5))))
 
 
 def _pool_worker_limit(pool, max_workers: int) -> int:
@@ -468,7 +476,7 @@ async def _run_catalog_index_worker(
             await worker_conn.execute(statement)
         if table_name is not None:
             progress.remaining_by_table[table_name] -= 1
-            if progress.remaining_by_table[table_name] == 0:
+            if progress.remaining_by_table[table_name] == 0 and table_name not in _PREANALYZED_CATALOG_TABLES:
                 queue.put_nowait((None, f"ANALYZE {progress.namespace}.{table_name}"))
         progress.remaining_jobs -= 1
         if progress.remaining_jobs == 0:
@@ -504,6 +512,7 @@ async def _populate_derived_catalog_table(
         await _unregistered(connection, copy_target, control_schema)
         await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
         await connection.execute("SET LOCAL work_mem = '512MB'")
+        await connection.execute("SET LOCAL max_parallel_workers_per_gather = 4")
         await connection.execute(create_sql)
         await connection.execute(f"ALTER TABLE {namespace}.{table_name} OWNER TO {owner}")
         await connection.execute(insert_sql)
@@ -558,11 +567,21 @@ async def _run_parallel_catalog_index_pipeline(
     progress = _CatalogIndexProgress(
         namespace=namespace,
         remaining_by_table=dict(remaining_by_table),
-        remaining_jobs=len(physical_jobs) + len(summary_jobs) + len(rollup_jobs) + len(remaining_by_table),
+        remaining_jobs=(
+            len(physical_jobs)
+            + len(summary_jobs)
+            + len(rollup_jobs)
+            + sum(1 for table in remaining_by_table if table not in _PREANALYZED_CATALOG_TABLES)
+        ),
         worker_count=worker_count,
     )
     queue: asyncio.Queue[tuple[str | None, str] | None] = asyncio.Queue()
-    _enqueue_table_jobs(queue, physical_jobs, namespace, sorted(PHYSICAL_TABLES))
+    _enqueue_table_jobs(
+        queue,
+        physical_jobs,
+        namespace,
+        [table for table in sorted(PHYSICAL_TABLES) if table not in _PREANALYZED_CATALOG_TABLES],
+    )
     index_task = asyncio.create_task(_run_catalog_index_queue(pool, queue, progress))
     derived_stages = (
         (NETWORK_COMPANY_TABLE, create_summary, insert_summary, summary_jobs),
@@ -588,6 +607,13 @@ async def _run_parallel_catalog_index_pipeline(
         raise
 
 
+async def _analyze_table_on_worker(pool, namespace: str, table: str) -> None:
+    async with pool.acquire() as worker_conn, worker_conn.transaction():
+        await worker_conn.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")
+        await worker_conn.execute("SET LOCAL statement_timeout = '0'")
+        await worker_conn.execute(f"ANALYZE {namespace}.{table}")
+
+
 async def _create_fhir_catalog_indexes_parallel(
     connection, copy_target, *, loader_role, control_schema, trigram_schema, pool_factory
 ) -> int:
@@ -601,10 +627,20 @@ async def _create_fhir_catalog_indexes_parallel(
         await connection.execute(
             f"DROP INDEX IF EXISTS {namespace}._staging_rel_source_gen_idx,{namespace}._staging_rel_binding_idx"
         )
-        await connection.execute(f"ANALYZE {namespace}.registry_fhir_catalog_relationship")
-        await connection.execute(f"ANALYZE {namespace}.registry_fhir_catalog_binding")
 
     async with pool_factory(max_workers=_CATALOG_INDEX_WORKER_COUNT) as pool:
+        selected_error: BaseException | None = None
+        try:
+            async with asyncio.TaskGroup() as group:
+                for table in sorted(_PREANALYZED_CATALOG_TABLES):
+                    group.create_task(_analyze_table_on_worker(pool, namespace, table))
+        except BaseExceptionGroup as exc_group:
+            current: BaseException = exc_group
+            while isinstance(current, BaseExceptionGroup) and current.exceptions:
+                current = current.exceptions[0]
+            selected_error = current
+        if selected_error is not None:
+            raise selected_error
         await _run_parallel_catalog_index_pipeline(
             connection,
             copy_target,
@@ -1045,8 +1081,71 @@ class _CatalogCopySpec:
     loader_role: str
     control_schema: str
     skip_automatic_binding_generations: tuple[str, ...] = ()
+    skip_source_generations: tuple[str, ...] = ()
     current_status_generations: tuple[str, ...] = ()
+    approved_revision: int | None = None
     build_primary_keys: bool = False
+    pool_factory: object = None
+
+
+async def _add_previous_totals_accounting(
+    connection, previous_snapshot, previous: str, table_names: tuple[str, ...], accounting_by_name: dict
+) -> None:
+    from process.registry_fhir_catalog_copy_parallel import verified_previous_table_totals
+
+    cached_totals = verified_previous_table_totals(previous_snapshot, table_names)
+    if cached_totals is not None:
+        for table in table_names:
+            row_count, relation_bytes = cached_totals[table]
+            accounting_by_name["input_rows"] += row_count
+            if row_count:
+                accounting_by_name["batches"] += 1
+                accounting_by_name["payload_bytes"] += relation_bytes
+        return
+    totals_sql = _previous_totals_sql(previous, table_names)
+    totals_rows = (
+        await connection.fetch(totals_sql)
+        if callable(getattr(connection, "fetch", None))
+        else [await connection.fetchrow(totals_sql)]
+    )
+    totals_summary = totals_rows[0]
+    for table in table_names:
+        row_count, relation_bytes = json.loads(totals_summary[table])
+        accounting_by_name["input_rows"] += row_count
+        if row_count:
+            accounting_by_name["batches"] += 1
+            accounting_by_name["payload_bytes"] += relation_bytes
+
+
+async def _run_sequential_catalog_copy(
+    connection,
+    copy_target,
+    previous: str,
+    namespace: str,
+    table_names: tuple[str, ...],
+    copy_params,
+    spec: _CatalogCopySpec,
+) -> int:
+    """Execute filtered snapshot copy and optional deferred PK build on the caller's transaction."""
+    from process.registry_fhir_catalog_copy_parallel import build_filtered_copy_query
+
+    affected = 0
+    async with connection.transaction():
+        await _mutable(connection, copy_target, spec.loader_role, spec.control_schema)
+        if spec.build_primary_keys:
+            await _require_empty_unindexed_candidate(connection, copy_target, namespace)
+        for table in table_names:
+            conflict_suffix = (
+                "" if spec.build_primary_keys else f" {_conflict(table, TABLE_COLUMNS[table], 'preserve')}"
+            )
+            copy_query, arguments = build_filtered_copy_query(
+                previous, namespace, table, TABLE_COLUMNS[table], copy_params, conflict_suffix=conflict_suffix
+            )
+            command_status = await connection.execute(copy_query, *arguments)
+            affected += int(command_status.rsplit(" ", 1)[-1])
+        if spec.build_primary_keys:
+            await _build_candidate_primary_keys(connection, namespace)
+    return affected
 
 
 async def _copy_fhir_catalog_snapshot_with_spec(
@@ -1057,52 +1156,47 @@ async def _copy_fhir_catalog_snapshot_with_spec(
     spec: _CatalogCopySpec,
 ):
     """Carry validated named metadata tables forward set-based while preserving retained generations."""
+    from process.network_phase_transactions import can_commit_phase, commit_phase, disable_coordinator_timeouts
+    from process.registry_fhir_catalog_copy_parallel import FilteredCopyParams, run_parallel_catalog_copy
+
     _transaction(connection)
     _digest(metadata_generation)
     skipped_generations = _validated_generation_tuple(spec.skip_automatic_binding_generations)
+    retired_generations = _validated_generation_tuple(spec.skip_source_generations)
     current_generations = _validated_generation_tuple(spec.current_status_generations)
+    if retired_generations and (type(spec.approved_revision) is not int or spec.approved_revision < 0):
+        _invalid("options_invalid")
     namespace = _target(copy_target)
     previous = storage_identifier(previous_snapshot["schema_name"])
     if previous == namespace:
         _invalid("snapshot_immutable")
     await validate_fhir_catalog_snapshot_record(connection, previous_snapshot)
     accounting_by_name = {"input_rows": 0, "affected_rows": 0, "batches": 0, "payload_bytes": 0}
-    table_names = _COPY_TABLE_ORDER if skipped_generations else tuple(sorted(PHYSICAL_TABLES))
-    async with connection.transaction():
+    table_names = _COPY_TABLE_ORDER if (skipped_generations or retired_generations) else tuple(sorted(PHYSICAL_TABLES))
+    copy_params = FilteredCopyParams(
+        metadata_generation=metadata_generation,
+        skip_automatic_binding_generations=skipped_generations,
+        skip_source_generations=retired_generations,
+        current_status_generations=current_generations,
+        approved_revision=spec.approved_revision,
+        control_schema=spec.control_schema,
+        include_conflict=not spec.build_primary_keys,
+    )
+    if spec.build_primary_keys and spec.pool_factory is not None and can_commit_phase(connection):
         await _mutable(connection, copy_target, spec.loader_role, spec.control_schema)
-        if spec.build_primary_keys:
-            await _require_empty_unindexed_candidate(connection, copy_target, namespace)
-        for table in table_names:
-            use_skip_filter = bool(skipped_generations) and table not in {
-                "registry_fhir_catalog_source",
-                "registry_fhir_catalog_observation",
-            }
-            use_current_status = table == "registry_fhir_catalog_binding" and bool(current_generations)
-            current_param = (3 if use_skip_filter else 2) if use_current_status else None
-            copy_query = _copy_sql(
-                previous,
-                namespace,
-                table,
-                skip_automatic_bindings=use_skip_filter,
-                current_status_param=current_param,
-                include_conflict=not spec.build_primary_keys,
-            )
-            arguments: list = [metadata_generation]
-            if use_skip_filter:
-                arguments.append(list(skipped_generations))
-            if use_current_status:
-                arguments.append(list(current_generations))
-            command_status = await connection.execute(copy_query, *arguments)
-            accounting_by_name["affected_rows"] += int(command_status.rsplit(" ", 1)[-1])
-        if spec.build_primary_keys:
-            await _build_candidate_primary_keys(connection, namespace)
-        totals_summary = await connection.fetchrow(_previous_totals_sql(previous, table_names))
-        for table in table_names:
-            row_count, relation_bytes = json.loads(totals_summary[table])
-            accounting_by_name["input_rows"] += row_count
-            if row_count:
-                accounting_by_name["batches"] += 1
-                accounting_by_name["payload_bytes"] += relation_bytes
+        await _require_empty_unindexed_candidate(connection, copy_target, namespace)
+        await commit_phase(connection)
+        await disable_coordinator_timeouts(connection)
+        accounting_by_name["affected_rows"] += await run_parallel_catalog_copy(
+            connection, spec.pool_factory, previous, namespace, TABLE_COLUMNS, copy_params
+        )
+        await commit_phase(connection)
+        await disable_coordinator_timeouts(connection)
+    else:
+        accounting_by_name["affected_rows"] += await _run_sequential_catalog_copy(
+            connection, copy_target, previous, namespace, table_names, copy_params, spec
+        )
+    await _add_previous_totals_accounting(connection, previous_snapshot, previous, table_names, accounting_by_name)
     return accounting_by_name
 
 
@@ -1115,19 +1209,28 @@ def _copy_generation_sequence(value):
 def _copy_options(options):
     default_by_name = {
         "skip_automatic_binding_generations": (),
+        "skip_source_generations": (),
         "current_status_generations": (),
+        "approved_revision": None,
         "build_primary_keys": False,
+        "pool_factory": None,
     }
     if set(options) - set(default_by_name):
         _invalid("options_invalid")
     option_by_name = {**default_by_name, **options}
     build_primary_keys = option_by_name["build_primary_keys"]
+    approved_revision = option_by_name["approved_revision"]
     if type(build_primary_keys) is not bool:
+        _invalid("options_invalid")
+    if approved_revision is not None and (type(approved_revision) is not int or approved_revision < 0):
         _invalid("options_invalid")
     return (
         _copy_generation_sequence(option_by_name["skip_automatic_binding_generations"]),
+        _copy_generation_sequence(option_by_name["skip_source_generations"]),
         _copy_generation_sequence(option_by_name["current_status_generations"]),
+        approved_revision,
         build_primary_keys,
+        option_by_name["pool_factory"],
     )
 
 
@@ -1142,7 +1245,14 @@ async def copy_fhir_catalog_snapshot(
     **options,
 ):
     """Carry validated named metadata tables forward set-based while preserving retained generations."""
-    skip_generations, current_generations, build_primary_keys = _copy_options(options)
+    (
+        skip_generations,
+        retired_generations,
+        current_generations,
+        approved_revision,
+        build_primary_keys,
+        pool_factory,
+    ) = _copy_options(options)
     return await _copy_fhir_catalog_snapshot_with_spec(
         connection,
         previous_snapshot,
@@ -1152,7 +1262,10 @@ async def copy_fhir_catalog_snapshot(
             loader_role=loader_role,
             control_schema=control_schema,
             skip_automatic_binding_generations=skip_generations,
+            skip_source_generations=retired_generations,
             current_status_generations=current_generations,
+            approved_revision=approved_revision,
             build_primary_keys=build_primary_keys,
+            pool_factory=pool_factory,
         ),
     )

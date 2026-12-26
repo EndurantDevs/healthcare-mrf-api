@@ -427,7 +427,7 @@ async def prepare_network_import_catalog(catalog, runtime, cleanup):
     inventory = await current_imported_source_inventory()
     await network_import_stage("Catalog preparation")
     pools = []
-    for url, maximum in ((catalog.source_url, 1), (catalog.loader_url, 1), (catalog.sealer_url, 2)):
+    for url, maximum in ((catalog.source_url, 6), (catalog.loader_url, 6), (catalog.sealer_url, 2)):
         pools.append(
             None
             if url is None
@@ -482,7 +482,7 @@ async def _finish_import_catalog(catalog, runtime, prepared, sealer_pool, *, loa
 
     @asynccontextmanager
     async def _catalog_vacuum_pool(*, max_workers):
-        async with asyncpg.create_pool(catalog_loader_dsn, min_size=1, max_size=min(max_workers, 2)) as pool:
+        async with asyncpg.create_pool(catalog_loader_dsn, min_size=1, max_size=max_workers) as pool:
             yield pool
 
     await vacuum_freeze_handoff_tables(

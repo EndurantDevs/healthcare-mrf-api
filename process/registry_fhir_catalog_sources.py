@@ -559,7 +559,83 @@ def _page_query(profile):
     return _PAGE_SQL.format(catalog=_identifier(profile.catalog_schema), headers=headers)
 
 
-async def _source_pages(connection, profile, page_size, page_bytes, after_endpoint=None, endpoint_ids=None):
+async def _run_observation_pool_workers(
+    observation_pool, snapshot_id: str, profile, inventory_rows, page_bytes, worker_slots: int
+):
+    """Fan out read-only edition observations across snapshot-pinned pool workers."""
+    import asyncio
+
+    dispositions: list[FHIRCatalogSourceDisposition | None] = [None] * len(inventory_rows)
+    queue: asyncio.Queue[tuple[int, dict] | None] = asyncio.Queue()
+    for index, inventory_row in enumerate(inventory_rows):
+        queue.put_nowait((index, inventory_row))
+    for _ in range(worker_slots):
+        queue.put_nowait(None)
+
+    async def _worker() -> None:
+        async with (
+            observation_pool.acquire() as worker_conn,
+            worker_conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
+            await worker_conn.execute(
+                "SET LOCAL search_path = pg_catalog, pg_temp, public; SET LOCAL idle_in_transaction_session_timeout = '0'"
+            )
+            while (indexed_row := await queue.get()) is not None:
+                index, inventory_row = indexed_row
+                dispositions[index] = await _observed_disposition(worker_conn, profile, inventory_row, page_bytes)
+
+    selected_error: BaseException | None = None
+    try:
+        async with asyncio.TaskGroup() as group:
+            for _ in range(worker_slots):
+                group.create_task(_worker())
+    except BaseExceptionGroup as exc_group:
+        current: BaseException = exc_group
+        while isinstance(current, BaseExceptionGroup) and current.exceptions:
+            current = current.exceptions[0]
+        selected_error = current
+    if selected_error is not None:
+        raise selected_error
+    return tuple(dispositions)
+
+
+async def _observe_page_dispositions(connection, profile, inventory_rows, page_bytes, *, observation_pool=None):
+    """Observe a page of endpoint editions serially or across bounded snapshot-pinned pool workers."""
+    pool_limit = (
+        int(observation_pool.get_max_size())
+        if observation_pool is not None and callable(getattr(observation_pool, "get_max_size", None))
+        else 0
+    )
+    # connection already holds one slot of observation_pool, so leave at least one slot headroom to avoid pool deadlock.
+    worker_slots = min(6, max(0, pool_limit - 1), len(inventory_rows))
+    if (
+        worker_slots < 2
+        or not isinstance(connection, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy))
+        or not connection.is_in_transaction()
+    ):
+        return tuple(
+            [
+                await _observed_disposition(connection, profile, inventory_row, page_bytes)
+                for inventory_row in inventory_rows
+            ]
+        )
+    snapshot_id = str(await connection.fetchval("SELECT pg_catalog.pg_export_snapshot()") or "")
+    if re.fullmatch(r"[0-9A-Fa-f-]+", snapshot_id) is None:
+        return tuple(
+            [
+                await _observed_disposition(connection, profile, inventory_row, page_bytes)
+                for inventory_row in inventory_rows
+            ]
+        )
+    return await _run_observation_pool_workers(
+        observation_pool, snapshot_id, profile, inventory_rows, page_bytes, worker_slots
+    )
+
+
+async def _source_pages(
+    connection, profile, page_size, page_bytes, after_endpoint=None, endpoint_ids=None, *, observation_pool=None
+):
     query, cursor, seen = _page_query(profile), after_endpoint or "", set()
     while True:
         records = await connection.fetch(query, cursor, page_size, MAX_ALIASES, page_bytes, endpoint_ids)
@@ -574,7 +650,9 @@ async def _source_pages(connection, profile, page_size, page_bytes, after_endpoi
             _fail("endpoint_scope_changed")
         seen.update(ids)
         inventory_rows = await _with_named_headers(connection, profile, records)
-        yield tuple([await _observed_disposition(connection, profile, row, page_bytes) for row in inventory_rows])
+        yield await _observe_page_dispositions(
+            connection, profile, inventory_rows, page_bytes, observation_pool=observation_pool
+        )
         cursor = ids[-1]
 
 
@@ -587,6 +665,7 @@ async def iter_fhir_catalog_sources(
     after_endpoint=None,
     observation_contract=None,
     endpoint_ids=None,
+    observation_pool=None,
 ):
     """Inventory registered endpoint editions through bounded pages and genuine EOF."""
     if type(profile) is not FHIRCatalogSourceReadProfile:
@@ -610,7 +689,15 @@ async def iter_fhir_catalog_sources(
         if len(set(endpoint_ids)) != len(endpoint_ids):
             _fail("endpoint_scope_invalid")
     await _transaction(connection)
-    async for page in _source_pages(connection, profile, page_size, page_bytes, after_endpoint, endpoint_ids):
+    async for page in _source_pages(
+        connection,
+        profile,
+        page_size,
+        page_bytes,
+        after_endpoint,
+        endpoint_ids,
+        observation_pool=observation_pool,
+    ):
         yield page
 
 

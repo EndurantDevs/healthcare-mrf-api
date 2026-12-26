@@ -327,6 +327,30 @@ SELECT count(*)>0 AS invalid FROM {namespace}.registry_fhir_catalog_source s FUL
  WHERE s.source_generation IS NULL OR coalesce(t.observations,0)<>s.observation_rows
     OR coalesce(t.resources,0)>s.source_rows"""
 
+_OBSERVATION_TOTALS_AND_ACCOUNTING_SQL = """WITH resources AS (
+ SELECT o.source_generation,o.resource_type,o.resource_id,
+   count(*)::bigint AS observations,
+   sum(pg_column_size(o))::bigint AS resource_bytes
+ FROM {namespace}.registry_fhir_catalog_observation AS o
+ GROUP BY o.source_generation,o.resource_type,o.resource_id
+), totals AS (
+ SELECT source_generation,
+   sum(observations)::bigint AS observations,
+   count(*)::bigint AS resources,
+   sum(resource_bytes)::bigint AS gen_bytes
+ FROM resources
+ GROUP BY source_generation
+)
+SELECT
+ coalesce(bool_or(
+   s.source_generation IS NULL
+   OR coalesce(t.observations,0)<>s.observation_rows
+   OR coalesce(t.resources,0)>s.source_rows
+ ),false) AS invalid,
+ coalesce(sum(t.observations),0)::bigint AS rows,
+ coalesce(sum(t.gen_bytes),0)::bigint AS bytes
+FROM {namespace}.registry_fhir_catalog_source s FULL JOIN totals t USING(source_generation)"""
+
 _BINDINGS_SQL = (
     _SOURCE_BINDINGS_CTE
     + """
@@ -689,6 +713,8 @@ async def _account_and_validate_sets(
             check_specs,
             account_fn=_account_tables,
             invalid_fn=_invalid,
+            fused_observation_sql=_OBSERVATION_TOTALS_AND_ACCOUNTING_SQL.format(namespace=namespace),
+            table_account_fn=_accounting,
         )
     accounting_by_table = await _account_tables(connection, namespace)
     await _validate_sets(

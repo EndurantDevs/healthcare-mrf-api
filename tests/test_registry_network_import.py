@@ -488,7 +488,7 @@ def catalog_loader_lifetime(monkeypatch):
     @asynccontextmanager
     async def pool(url, *, min_size, max_size):
         username = make_url(url).username
-        assert min_size == 1 and max_size == (2 if username == "sealer" else 1)
+        assert min_size == 1 and max_size == (2 if username == "sealer" else 6)
         lifecycle_events.append(("open", username))
         try:
             yield pools_by_role[username]
