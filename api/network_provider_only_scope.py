@@ -56,6 +56,8 @@ class NetworkProviderOnlyScope:
     location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
     po_raw_npi_upper_bound: int | None = None
     has_bbox_indexes: bool = False
+    has_npi_score_index: bool = False
+    has_npi_index: bool = False
     membership_collation_sql: str = '"default"'
 
     def __post_init__(self) -> None:
@@ -167,7 +169,11 @@ def _stats_classification_sql(layout: Any, evidence_sql: str, *, is_stats_readab
         raw_po_sql = (
             f"CASE WHEN _st.network_id IS NOT NULL THEN (_st.provider_only_npi_count > 0) ELSE {fallback_po_sql} END"
         )
-        raw_po_upper_sql = "CASE WHEN _st.network_id IS NOT NULL THEN _st.total_npi_count ELSE NULL::bigint END"
+        raw_po_upper_sql = (
+            "CASE WHEN _st.network_id IS NOT NULL "
+            "THEN (_st.office_npi_count::bigint + _st.provider_only_npi_count::bigint) "
+            "ELSE NULL::bigint END"
+        )
         return stats_join, raw_office_sql, raw_po_sql, raw_po_upper_sql
     return "", fallback_office_sql, fallback_po_sql, "NULL::bigint"
 
@@ -268,6 +274,19 @@ async def _resolve_po_location_policy(
 
 _PO_BBOX_INDEX_CACHE: dict[tuple[str, str], bool] = {}
 _PO_BBOX_INDEX_CACHE_LIMIT = 64
+_PO_BASE_INDEX_CAPABILITIES_CACHE: dict[tuple[str, str], tuple[bool, bool, bool]] = {}
+_PO_EVIDENCE_PROBE_LIMIT = 15_000
+_PO_SMALL_UPPER_BOUND_SKIP_PROBE = 2_000
+
+
+@dataclass(frozen=True, slots=True)
+class _PoScopeCapabilities:
+    location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY
+    has_bbox_indexes: bool = False
+    has_npi_score_index: bool = False
+    has_npi_index: bool = False
+    membership_collation_sql: str = '"default"'
+    probed_po_evidence_count: int | None = None
 
 
 async def _has_po_bbox_indexes(driver: Any, base_schema: str, base_table: str) -> bool:
@@ -306,6 +325,91 @@ async def _has_po_bbox_indexes(driver: Any, base_schema: str, base_table: str) -
     return has_both
 
 
+async def _resolve_po_base_index_capabilities(
+    driver: Any, base_schema: str, base_table: str
+) -> tuple[bool, bool, bool]:
+    """Verify valid bbox, scored-NPI partial, and plain-NPI lookup indexes on the pinned base heap."""
+    if not callable(getattr(driver, "fetchrow", None)):
+        return await _has_po_bbox_indexes(driver, base_schema, base_table), False, False
+    cache_key = (base_schema, base_table)
+    is_retained_table = base_table != "entity_address_unified"
+    if is_retained_table and cache_key in _PO_BASE_INDEX_CAPABILITIES_CACHE:
+        return _PO_BASE_INDEX_CAPABILITIES_CACHE[cache_key]
+    try:
+        capability_record = await driver.fetchrow(
+            "SELECT "
+            "  COALESCE("
+            "    bool_or("
+            "      pg_get_indexdef(i.indexrelid) LIKE '%USING btree (lat, long) INCLUDE (npi, address_key, confidence_score)%'"
+            "      AND pg_get_indexdef(i.indexrelid) LIKE '%city_zip%'"
+            "      AND pg_get_indexdef(i.indexrelid) LIKE '%lat IS NOT NULL%'"
+            "      AND pg_get_indexdef(i.indexrelid) LIKE '%long IS NOT NULL%'"
+            "    ) AND bool_or("
+            "      pg_get_indexdef(i.indexrelid) LIKE '%USING btree (address_key, npi)%'"
+            "      AND pg_get_indexdef(i.indexrelid) LIKE '%address_key IS NOT NULL%'"
+            "    ), false) AS has_bbox, "
+            "  COALESCE("
+            "    bool_or("
+            "      pg_get_indexdef(i.indexrelid) LIKE '%USING btree (COALESCE(npi, inferred_npi))%'"
+            "      AND pg_get_indexdef(i.indexrelid) LIKE '%confidence_score >= 45%'"
+            "      AND pg_get_indexdef(i.indexrelid) LIKE '%primary%'"
+            "    ), false) AS has_npi_score, "
+            "  COALESCE("
+            "    bool_or("
+            "      pg_get_indexdef(i.indexrelid) LIKE '%USING btree (npi)%'"
+            "      AND i.indpred IS NULL"
+            "    ), false) AS has_npi "
+            "FROM pg_index AS i "
+            "JOIN pg_class AS t ON t.oid = i.indrelid "
+            "JOIN pg_namespace AS n ON n.oid = t.relnamespace "
+            "WHERE n.nspname = $1 AND t.relname = $2 AND i.indisvalid AND i.indisready",
+            base_schema,
+            base_table,
+        )
+        if not capability_record or "has_bbox" not in capability_record:
+            return await _has_po_bbox_indexes(driver, base_schema, base_table), False, False
+        capabilities = (
+            bool(capability_record["has_bbox"]),
+            bool(capability_record["has_npi_score"]),
+            bool(capability_record["has_npi"]),
+        )
+    except Exception:
+        return False, False, False
+    if is_retained_table:
+        if len(_PO_BASE_INDEX_CAPABILITIES_CACHE) >= _PO_BBOX_INDEX_CACHE_LIMIT:
+            _PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
+        _PO_BASE_INDEX_CAPABILITIES_CACHE[cache_key] = capabilities
+    return capabilities
+
+
+async def _probe_po_evidence_upper_bound(
+    driver: Any,
+    manifest: Any,
+    po_network_ids: list[int],
+    stats_upper_bound: int | None,
+) -> int | None:
+    """Bound raw provider-only evidence row count via an O(limit) index-only PK probe."""
+    if not po_network_ids:
+        return None
+    if type(stats_upper_bound) is int and 0 <= stats_upper_bound <= _PO_SMALL_UPPER_BOUND_SKIP_PROBE:
+        return stats_upper_bound
+    evidence_sql = f"ONLY {compact_identifier(manifest.schema_name)}.{compact_identifier(PROVIDER_ONLY_EVIDENCE_TABLE)}"
+    try:
+        probed = await driver.fetchval(
+            "SELECT COUNT(*)::bigint FROM ("
+            f"SELECT 1 FROM {evidence_sql} _po "
+            "WHERE _po.network_id = ANY($1::integer[]) AND _po.provider_system = 'npi' "
+            f"LIMIT {_PO_EVIDENCE_PROBE_LIMIT + 1}"
+            ") _bounded",
+            po_network_ids,
+        )
+    except Exception:
+        return None
+    if type(probed) is not int or probed < 0:
+        return None
+    return probed
+
+
 def _quote_pg_ident(raw: str) -> str:
     return '"' + raw.replace('"', '""') + '"'
 
@@ -339,15 +443,35 @@ async def _resolve_membership_collation_sql(driver: Any, manifest: Any) -> str:
     return f"{_quote_pg_ident(coll_schema)}.{_quote_pg_ident(coll_name)}"
 
 
+def _stats_po_upper_bound(classification_entries: Sequence[Mapping[str, Any]]) -> int | None:
+    po_entries = [entry for entry in classification_entries if bool(entry["has_po"])]
+    if not po_entries:
+        return None
+    po_upper_counts = [
+        entry.get("po_total_npi_count") if hasattr(entry, "get") else entry["po_total_npi_count"]
+        for entry in po_entries
+        if ("po_total_npi_count" in entry)
+    ]
+    if len(po_upper_counts) != len(po_entries) or not all(count is not None for count in po_upper_counts):
+        return None
+    return sum(int(count) for count in po_upper_counts)
+
+
+def _merge_po_upper_bound(stats_upper: int | None, probed_count: int | None) -> int | None:
+    if probed_count is None:
+        return stats_upper
+    if probed_count <= _PO_EVIDENCE_PROBE_LIMIT:
+        return min(stats_upper, probed_count) if stats_upper is not None else probed_count
+    return stats_upper if stats_upper is not None else probed_count
+
+
 def _build_po_scope_from_entries(
     manifest: Any,
     layout: Any,
     classification_entries: Sequence[Mapping[str, Any]],
     runtime_schema: str,
     *,
-    location_policy: ProviderOnlyLocationPolicy = DEFAULT_PROVIDER_ONLY_LOCATION_POLICY,
-    has_bbox_indexes: bool = False,
-    membership_collation_sql: str = '"default"',
+    capabilities: _PoScopeCapabilities = _PoScopeCapabilities(),
 ) -> NetworkProviderOnlyScope | None:
     """Build NetworkProviderOnlyScope from classified per-network office/PO rows."""
     office_ids = [int(entry["network_id"]) for entry in classification_entries if bool(entry["has_office"])]
@@ -363,16 +487,8 @@ def _build_po_scope_from_entries(
     ]
     if not pure_po_ids and not mixed_ids:
         return None
-    po_entries = [entry for entry in classification_entries if bool(entry["has_po"])]
-    po_upper_counts = [
-        entry.get("po_total_npi_count") if hasattr(entry, "get") else entry["po_total_npi_count"]
-        for entry in po_entries
-        if ("po_total_npi_count" in entry)
-    ]
-    po_raw_npi_upper_bound = (
-        sum(int(count) for count in po_upper_counts)
-        if len(po_upper_counts) == len(po_entries) and all(count is not None for count in po_upper_counts)
-        else None
+    po_raw_npi_upper_bound = _merge_po_upper_bound(
+        _stats_po_upper_bound(classification_entries), capabilities.probed_po_evidence_count
     )
     address_cols = getattr(manifest, "address_columns", None)
     return NetworkProviderOnlyScope(
@@ -389,10 +505,12 @@ def _build_po_scope_from_entries(
             layout.base.schema_name == runtime_schema and layout.base.table_name == "entity_address_unified"
         ),
         has_inferred_npi=(address_cols is None or "inferred_npi" in address_cols),
-        location_policy=location_policy,
+        location_policy=capabilities.location_policy,
         po_raw_npi_upper_bound=po_raw_npi_upper_bound,
-        has_bbox_indexes=has_bbox_indexes,
-        membership_collation_sql=membership_collation_sql,
+        has_bbox_indexes=capabilities.has_bbox_indexes,
+        has_npi_score_index=capabilities.has_npi_score_index,
+        has_npi_index=capabilities.has_npi_index,
+        membership_collation_sql=capabilities.membership_collation_sql,
     )
 
 
@@ -433,13 +551,25 @@ async def _resolve_po_scope_capabilities(
     layout: Any,
     approved_schema: str | None,
     po_network_ids: list[int],
-) -> tuple[ProviderOnlyLocationPolicy, bool, str]:
+    *,
+    stats_upper_bound: int | None = None,
+) -> _PoScopeCapabilities:
     if not po_network_ids:
-        return DEFAULT_PROVIDER_ONLY_LOCATION_POLICY, False, '"default"'
+        return _PoScopeCapabilities()
     location_policy = await _resolve_po_location_policy(driver, manifest, approved_schema, po_network_ids)
-    has_bbox_indexes = await _has_po_bbox_indexes(driver, layout.base.schema_name, layout.base.table_name)
+    has_bbox, has_npi_score, has_npi = await _resolve_po_base_index_capabilities(
+        driver, layout.base.schema_name, layout.base.table_name
+    )
     membership_collation_sql = await _resolve_membership_collation_sql(driver, manifest)
-    return location_policy, has_bbox_indexes, membership_collation_sql
+    probed_count = await _probe_po_evidence_upper_bound(driver, manifest, po_network_ids, stats_upper_bound)
+    return _PoScopeCapabilities(
+        location_policy=location_policy,
+        has_bbox_indexes=has_bbox,
+        has_npi_score_index=has_npi_score,
+        has_npi_index=has_npi,
+        membership_collation_sql=membership_collation_sql,
+        probed_po_evidence_count=probed_count,
+    )
 
 
 async def resolve_network_provider_only_scope(
@@ -487,17 +617,20 @@ async def resolve_network_provider_only_scope(
         excluded_network_ids=excluded_network_ids,
     )
     po_network_ids = sorted(int(entry["network_id"]) for entry in classification_entries if bool(entry["has_po"]))
-    location_policy, has_bbox_indexes, membership_collation_sql = await _resolve_po_scope_capabilities(
-        driver, manifest, layout, approved_schema, po_network_ids
+    capabilities = await _resolve_po_scope_capabilities(
+        driver,
+        manifest,
+        layout,
+        approved_schema,
+        po_network_ids,
+        stats_upper_bound=_stats_po_upper_bound(classification_entries),
     )
     return _build_po_scope_from_entries(
         manifest,
         layout,
         classification_entries,
         runtime_schema,
-        location_policy=location_policy,
-        has_bbox_indexes=has_bbox_indexes,
-        membership_collation_sql=membership_collation_sql,
+        capabilities=capabilities,
     )
 
 
@@ -589,14 +722,30 @@ def pure_provider_only_npi_probe_sql(po_scope: NetworkProviderOnlyScope, *, npi_
     )
 
 
+def _po_evidence_network_ids_expr(po_scope: NetworkProviderOnlyScope) -> str:
+    if po_scope.pure_po_network_ids and po_scope.mixed_network_ids:
+        return "CAST(:_po_pure_network_ids AS integer[]) || CAST(:_po_mixed_network_ids AS integer[])"
+    if po_scope.mixed_network_ids:
+        return "CAST(:_po_mixed_network_ids AS integer[])"
+    return "CAST(:_po_pure_network_ids AS integer[])"
+
+
+def provider_only_evidence_npis_sql(po_scope: NetworkProviderOnlyScope) -> str:
+    """Return distinct valid 10-digit NPIs from provider-only evidence across pure and mixed networks."""
+    network_ids_expr = _po_evidence_network_ids_expr(po_scope)
+    return (
+        "SELECT DISTINCT "
+        f"CASE WHEN _po.provider_id ~ {_NPI_REGEX_SQL} THEN _po.provider_id::bigint END AS npi "
+        f"FROM {po_scope.evidence_relation_sql} _po "
+        f"WHERE _po.network_id = ANY({network_ids_expr}) "
+        "AND _po.provider_system = 'npi' "
+        f"AND _po.provider_id ~ {_NPI_REGEX_SQL}"
+    )
+
+
 def provider_only_evidence_probe_sql(po_scope: NetworkProviderOnlyScope, *, npi_expr: str = "a.npi") -> str:
     """Return an O(log N) evidence-PK EXISTS pre-filter spanning pure and mixed selected PO networks."""
-    if po_scope.pure_po_network_ids and po_scope.mixed_network_ids:
-        network_ids_expr = "CAST(:_po_pure_network_ids AS integer[]) || CAST(:_po_mixed_network_ids AS integer[])"
-    elif po_scope.mixed_network_ids:
-        network_ids_expr = "CAST(:_po_mixed_network_ids AS integer[])"
-    else:
-        network_ids_expr = "CAST(:_po_pure_network_ids AS integer[])"
+    network_ids_expr = _po_evidence_network_ids_expr(po_scope)
     return (
         "EXISTS ("
         f"SELECT 1 FROM {po_scope.evidence_relation_sql} _po "

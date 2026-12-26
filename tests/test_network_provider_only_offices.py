@@ -1028,3 +1028,141 @@ def test_combined_name_page_and_hydration_use_lateral_only_for_selective_names()
             scope, "mrf", bare_page_source, bare_spec, is_name_filtered=True
         )
         assert "pn.npi" in bare_hydration and "filtered_npi" not in bare_hydration
+
+
+def _po_evidence_context(
+    *,
+    upper_bound: int | None = 3_332,
+    score_and_geo: tuple[object, ...] = (45, False, 41.8785, -87.6298, 50.0),
+    base_extra_filters: tuple[str, ...] = (),
+    query_flags: tuple[bool, bool, bool, bool] = (True, True, True, True),
+    has_npi_score_index: bool = True,
+    has_npi_index: bool = True,
+    has_bbox_indexes: bool = True,
+):
+    from dataclasses import replace
+
+    from api.network_provider_only_npi import CombinedPoGeoContext
+
+    po_scope = replace(
+        _po_scope(office_ids=(2108,), pure_po_ids=(), mixed_ids=(2108,), is_factored=True),
+        base_schema="mrf",
+        base_table="entity_address_unified_retained_synthetic",
+        po_raw_npi_upper_bound=upper_bound,
+        has_bbox_indexes=has_bbox_indexes,
+        has_npi_score_index=has_npi_score_index,
+        has_npi_index=has_npi_index,
+    )
+    cols = {"lat", "long", "npi", "inferred_npi", "address_key", "address_precision", "type", "confidence_score"}
+    return CombinedPoGeoContext(
+        po_scope, base_extra_filters, 0, None, 45, score_and_geo, "", "code = ANY(:codes)", query_flags, cols
+    )
+
+
+def test_po_evidence_prefilter_gates_and_index_selection():
+    """Retained-base PO evidence prefilter selects scored/plain NPI index and respects filtered/unfiltered caps."""
+    from api.network_provider_only_npi import _po_evidence_prefilter
+
+    geo_type = "AND a.type IN ('primary', 'secondary', 'practice', 'site')"
+    scored_pf = _po_evidence_prefilter(_po_evidence_context(upper_bound=11_153), None, geo_type)
+    assert scored_pf is not None
+    assert "COALESCE(a.npi, a.inferred_npi) = _pk.npi" in scored_pf.npi_lookup_predicate_sql
+    assert "confidence_score >= 45" in scored_pf.npi_lookup_predicate_sql
+
+    zero_pf = _po_evidence_prefilter(
+        _po_evidence_context(upper_bound=3_332, score_and_geo=(0, True, 41.8, -87.6, 50.0)), None, geo_type
+    )
+    assert zero_pf is not None and zero_pf.npi_lookup_predicate_sql == "a.npi = _pk.npi"
+
+    entity_pf = _po_evidence_prefilter(
+        _po_evidence_context(
+            upper_bound=11_153,
+            base_extra_filters=("d.entity_type_code = :entity_type_code",),
+            query_flags=(False, False, False, False),
+        ),
+        None,
+        geo_type,
+    )
+    assert entity_pf is not None and "d.entity_type_code = :entity_type_code" in entity_pf.npi_filter_sql
+
+    for bad_ctx, member_sql in (
+        (_po_evidence_context(upper_bound=None), None),
+        (_po_evidence_context(upper_bound=15_001), None),
+        (_po_evidence_context(upper_bound=4_001, query_flags=(False, False, False, False)), None),
+        (_po_evidence_context(has_npi_score_index=False, has_npi_index=False), None),
+        (_po_evidence_context(), "SELECT 1"),
+    ):
+        assert _po_evidence_prefilter(bad_ctx, member_sql, geo_type) is None
+
+
+def test_po_evidence_eligible_geo_cte_narrows_and_strips_redundant_probe():
+    """Bounded retained-base PO branch prefers evidence-first CTE, strips duplicate probe, and keeps spatial anti-join."""
+    from api.network_provider_only_npi import _build_po_branch_query
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE, NearbySqlQuery, _combined_po_geo_body
+
+    ctx = _po_evidence_context(
+        upper_bound=3_332,
+        score_and_geo=(45, False, 41.8785, -87.6298, 10.0),
+        base_extra_filters=("d.entity_type_code = :entity_type_code",),
+    )
+    probe = provider_only_evidence_probe_sql(ctx.po_scope, npi_expr="a.npi")
+    extra_clause = f"\n          AND d.entity_type_code = :entity_type_code\n          AND {probe}"
+    branch = _build_po_branch_query(
+        ctx,
+        "mrf.entity_address_unified",
+        extra_clause,
+        None,
+        build_nearby_query=lambda tax, extra, ilike, **kw: NearbySqlQuery(
+            tax,
+            extra,
+            ilike,
+            kw["use_taxonomy_filter"],
+            kw["primary_only"],
+            kw["address_table_sql"],
+            kw["geo_precision_clause"],
+            "AND a.type IN ('primary', 'secondary', 'practice', 'site')",
+        ),
+        exact_geo_precision=lambda _t: EXACT_GEO_PRECISION_CLAUSE,
+    )
+    assert branch.po_evidence_prefilter is not None and branch.po_bbox_prefilter is None
+    assert branch.po_spatial_scope is ctx.po_scope
+    assert probe not in branch.extra_clause
+
+    body = _combined_po_geo_body(branch, ("location_key",), "_geo_address_location_key")
+    assert "_po_ev_npis AS MATERIALIZED (" in body
+    assert "_po_ev_candidates AS MATERIALIZED (" in body
+    assert "JOIN mrf.npi AS d ON d.npi = _pn.npi" in body
+    assert "FROM mrf.npi_taxonomy AS provider_taxonomy" in body
+    assert "CROSS JOIN LATERAL (" in body and "OFFSET 0" in body
+    assert "_po_eligible_spatial_npis" in body
+
+
+@pytest.mark.asyncio
+async def test_resolve_po_scope_probes_bounded_evidence_count_and_index_capabilities():
+    """resolve_network_provider_only_scope refines oversized total_npi_count via bounded PK probe and reads NPI indexes."""
+    manifest = _compact_manifest(base_table="entity_address_unified_retained_probe_test")
+    bind_compact_network_stats(manifest.compact_layout, _SCHEMA)
+
+    async def _fetchrow(sql, *_args):
+        if "evidence_ok" in sql:
+            return {"evidence_ok": True, "stats_ok": True, "catalog_ok": False}
+        if "has_npi_score" in sql:
+            return {"has_bbox": True, "has_npi_score": True, "has_npi": True}
+        return None
+
+    async def _fetchval(sql, *_args):
+        if "LIMIT 15001" in sql:
+            return 11_153
+        return True
+
+    driver = SimpleNamespace(
+        fetchrow=AsyncMock(side_effect=_fetchrow),
+        fetchval=AsyncMock(side_effect=_fetchval),
+        fetch=AsyncMock(
+            return_value=[{"network_id": 1166224, "has_office": True, "has_po": True, "po_total_npi_count": 156_944}]
+        ),
+    )
+    scope = await resolve_network_provider_only_scope(driver, manifest, (1166224,))
+    assert scope is not None
+    assert scope.po_raw_npi_upper_bound == 11_153
+    assert scope.has_bbox_indexes and scope.has_npi_score_index and scope.has_npi_index

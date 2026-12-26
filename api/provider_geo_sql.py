@@ -145,6 +145,15 @@ class PoBboxPrefilter:
 
 
 @dataclass(frozen=True, slots=True)
+class PoEvidencePrefilter:
+    """NPI-first evidence prefilter for bounded retained-base provider-only geo scans."""
+
+    evidence_npis_sql: str
+    npi_lookup_predicate_sql: str
+    npi_filter_sql: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class NearbySqlQuery:
     """Trusted nearby-search fragments after request normalization."""
 
@@ -179,6 +188,7 @@ class NearbySqlQuery:
     combined_po_branch: NearbySqlQuery | None = None
     po_spatial_scope: Any | None = None
     po_bbox_prefilter: PoBboxPrefilter | None = None
+    po_evidence_prefilter: PoEvidencePrefilter | None = None
     count_distinct_npis: bool = False
 
     @property
@@ -1603,6 +1613,95 @@ def _po_bbox_eligible_geo_cte(
     )
 
 
+def _po_evidence_narrowing_cte(nearby: NearbySqlQuery, prefilter: PoEvidencePrefilter) -> tuple[str, str]:
+    """Narrow bounded PO evidence NPIs by primary taxonomy and simple provider predicates before address lookup."""
+    has_primary_taxonomy = nearby.use_taxonomy_filter and nearby.primary_only
+    if not has_primary_taxonomy and not prefilter.npi_filter_sql:
+        return "", "_po_ev_npis AS _pk"
+    provider_join = "\n      JOIN mrf.npi AS d ON d.npi = _pn.npi" if prefilter.npi_filter_sql else ""
+    provider_where = f"\n     WHERE TRUE{prefilter.npi_filter_sql}" if prefilter.npi_filter_sql else ""
+    taxonomy_join = ""
+    if has_primary_taxonomy:
+        codes_expr = (
+            "CAST(:_resolved_taxonomy_codes AS text[])"
+            if nearby.use_resolved_taxonomy_arrays
+            else f"ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
+        )
+        taxonomy_join = (
+            "\n      CROSS JOIN LATERAL (\n"
+            "          SELECT 1\n"
+            "            FROM mrf.npi_taxonomy AS provider_taxonomy\n"
+            "           WHERE provider_taxonomy.npi = _pn.npi\n"
+            f"             AND provider_taxonomy.healthcare_provider_taxonomy_code = ANY ({codes_expr})\n"
+            "             AND UPPER(COALESCE(provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'\n"
+            "           LIMIT 1\n"
+            "      ) AS _pt_ok"
+        )
+    cte_sql = (
+        "_po_ev_candidates AS MATERIALIZED (\n"
+        "    SELECT _pn.npi\n"
+        f"      FROM _po_ev_npis AS _pn{provider_join}{taxonomy_join}{provider_where}\n"
+        "),\n"
+    )
+    return cte_sql, "_po_ev_candidates AS _pk"
+
+
+def _po_evidence_eligible_geo_cte(
+    nearby: NearbySqlQuery,
+    *,
+    spatial_first: bool = False,
+) -> str:
+    """Drive retained-base PO geo from bounded evidence NPIs via the NPI address index."""
+    prefilter = nearby.po_evidence_prefilter
+    if prefilter is None:
+        raise ValueError("po_evidence_prefilter is required")
+    preceding = f"_po_ev_npis AS MATERIALIZED (\n    {prefilter.evidence_npis_sql}\n),\n"
+    narrow_cte, candidate_from = _po_evidence_narrowing_cte(nearby, prefilter)
+    preceding += narrow_cte
+    defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
+    taxonomy_where = _taxonomy_filter_where(
+        nearby,
+        on_search=False,
+        spatial_first=spatial_first,
+        defer_primary_exists=defer_primary,
+    )
+    geo_source = (
+        f"{candidate_from}\n"
+        "      CROSS JOIN LATERAL (\n"
+        "          SELECT a.*\n"
+        f"            FROM {nearby.address_table_sql} AS a\n"
+        f"           WHERE {prefilter.npi_lookup_predicate_sql}\n"
+        "          OFFSET 0\n"
+        "      ) AS a\n"
+        "      JOIN mrf.npi AS d ON d.npi = a.npi"
+    )
+    filters = f"""
+       AND a.npi = _pk.npi
+       AND a.lat IS NOT NULL
+       AND a.long IS NOT NULL
+       AND a.address_key IS NOT NULL{taxonomy_where}
+       {nearby.geo_precision_clause}
+       {nearby.geo_type_clause}
+       {nearby.extra_clause}{nearby.ilike_clause}"""
+    return _eligible_geo_cte_sql(
+        nearby,
+        npi_column="d.npi",
+        geo_source=geo_source,
+        filters=filters,
+        radius=_GEO_RADIUS,
+        preceding_ctes=preceding,
+    )
+
+
+def _po_branch_eligible_geo_cte(po_base: NearbySqlQuery, *, spatial_first: bool = False) -> str:
+    if not po_base.search_table_sql:
+        if po_base.po_evidence_prefilter is not None:
+            return _po_evidence_eligible_geo_cte(po_base, spatial_first=spatial_first)
+        if po_base.po_bbox_prefilter is not None:
+            return _po_bbox_eligible_geo_cte(po_base, spatial_first=spatial_first)
+    return _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
+
+
 def _combined_po_geo_body(
     po_branch: NearbySqlQuery,
     row_keys: tuple[str, ...],
@@ -1612,16 +1711,11 @@ def _combined_po_geo_body(
 ) -> str:
     """Build the provider-only CTE body for combined office + PO geo search."""
     po_spatial_scope = po_branch.po_spatial_scope
-    use_bbox = po_branch.po_bbox_prefilter is not None and not po_branch.search_table_sql
     if po_spatial_scope is not None:
         from api.network_provider_only_scope import spatial_eligible_po_npis_ctes_sql
 
         po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None, plan_member_sql=None)
-        po_inner = (
-            _po_bbox_eligible_geo_cte(po_base, spatial_first=spatial_first)
-            if use_bbox
-            else _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
-        )
+        po_inner = _po_branch_eligible_geo_cte(po_base, spatial_first=spatial_first)
         po_filter_ctes = spatial_eligible_po_npis_ctes_sql(
             po_spatial_scope,
             spatial_cte_name=_NATIVE_GEO_RELATION,
@@ -1637,11 +1731,7 @@ def _combined_po_geo_body(
             "     WHERE _s.npi_code IN (SELECT npi FROM _po_eligible_spatial_npis)"
         )
     po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None)
-    po_inner = (
-        _po_bbox_eligible_geo_cte(po_base, spatial_first=spatial_first)
-        if use_bbox
-        else _native_eligible_geo_cte(po_base, spatial_first=spatial_first)
-    )
+    po_inner = _po_branch_eligible_geo_cte(po_base, spatial_first=spatial_first)
     return (
         f"WITH {po_inner}\n"
         f"    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 1 AS _geo_arm\n"

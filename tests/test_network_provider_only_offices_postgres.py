@@ -1221,3 +1221,61 @@ async def test_managed_metadata_fail_closed_and_batch(po_pg):
             )
             assert _NPI_ADDRESSLESS_PO not in locator_state.address_members
             assert not locator_state.addresses.get(_NPI_ADDRESSLESS_PO)
+
+
+async def _ensure_retained_npi_indexes(po_pg) -> None:
+    await po_pg.conn.execute(
+        """
+        CREATE INDEX IF NOT EXISTS retained_1_npi_score_idx
+            ON mrf.entity_address_unified_retained_1 (COALESCE(npi, inferred_npi))
+            INCLUDE (npi, inferred_npi, entity_type, address_key)
+         WHERE type IN ('primary', 'secondary', 'practice', 'site')
+           AND (confidence_score IS NULL OR confidence_score >= 45);
+        CREATE INDEX IF NOT EXISTS retained_1_npi_idx
+            ON mrf.entity_address_unified_retained_1 (npi);
+        """
+    )
+
+
+async def test_geo_search_retained_base_po_evidence_prefilter_parity(po_pg):
+    """Verify NPI-first retained-base PO evidence prefilter at wide radius matches exact mixed/score semantics."""
+    from api import network_provider_only_scope as po_scope_mod
+
+    await _ensure_retained_npi_indexes(po_pg)
+    po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
+    retained_mixed = await resolve_network_provider_only_scope(
+        po_pg.conn, po_pg.retained_manifest, (_NET_MIXED,), approved_schema=_CONTROL_SCHEMA
+    )
+    assert retained_mixed is not None and not retained_mixed.uses_live_base
+    assert retained_mixed.has_npi_score_index and retained_mixed.has_npi_index
+    assert retained_mixed.po_raw_npi_upper_bound == 3
+
+    expected_pairs = {
+        (_NPI_MIXED_HAS_OFFICE, _ADDR_4_OFFICE),
+        (_NPI_MIXED_PO_ONLY, _ADDR_5_PUB),
+        (_NPI_MIXED_MANUAL_OFFICE, _ADDR_6_MANUAL),
+    }
+    primary_params_map = {"radius": "50", "codes": "208D00000X", "primary_only": "true", "entity_type_code": "1"}
+    async with async_sessionmaker(po_pg.engine)() as session:
+        wide_primary = await _walk_near_pages(
+            po_pg, session, (_NET_MIXED,), primary_params_map, manifest=po_pg.retained_manifest
+        )
+        assert set(wide_primary) == expected_pairs
+
+        wide_zero_score = await _walk_near_pages(
+            po_pg, session, (_NET_MIXED,), {"radius": "50", "min_address_score": "0"}, manifest=po_pg.retained_manifest
+        )
+        assert set(wide_zero_score) == expected_pairs
+
+        po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE[("mrf", "entity_address_unified_retained_1")] = (
+            False,
+            False,
+            False,
+        )
+        try:
+            fallback_primary = await _walk_near_pages(
+                po_pg, session, (_NET_MIXED,), primary_params_map, manifest=po_pg.retained_manifest
+            )
+            assert set(fallback_primary) == set(wide_primary)
+        finally:
+            po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
