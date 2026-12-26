@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Latest committed native inputs, independent of a derived serving catalogue pointer."""
 
+import asyncio
 import json
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
@@ -210,7 +211,9 @@ class ImportedSourceInventoryRuntime:
     catalog_export: object
     effective_date: str = field(default_factory=lambda: datetime.now(timezone.utc).date().isoformat())
     control_schema: str | None = None
+    reader_concurrency: int = 1
     observed: list = field(default_factory=list, compare=False, repr=False)
+    _reader_gate: list = field(default_factory=list, compare=False, repr=False)
 
     def __post_init__(self):
         if type(self.config) is not ImportedSourceInventoryConfig or not all(
@@ -222,8 +225,17 @@ class ImportedSourceInventoryRuntime:
             or date.fromisoformat(self.effective_date).isoformat() != self.effective_date
         ):
             raise ValueError("registry_imported_inventory_effective_date_invalid")
+        if type(self.reader_concurrency) is not int or self.reader_concurrency < 1:
+            raise ValueError("registry_imported_inventory_runtime_invalid")
         if self.control_schema is not None:
             storage_identifier(self.control_schema)
+
+    def reader_semaphore(self) -> asyncio.Semaphore:
+        """Return an event-loop-bound semaphore matching the configured source_reader_sessions pool size."""
+        loop = asyncio.get_running_loop()
+        if not self._reader_gate or self._reader_gate[0] is not loop:
+            self._reader_gate[:] = [loop, asyncio.Semaphore(self.reader_concurrency)]
+        return self._reader_gate[1]
 
 
 def current_imported_effective_date(fallback=None):
@@ -343,7 +355,7 @@ async def native_imported_source_reader():
     runtime = _RUNTIME.get()
     if runtime is None:
         raise ValueError("registry_imported_native_inventory_required")
-    async with runtime.source_reader_sessions() as session, session.begin():
+    async with runtime.reader_semaphore(), runtime.source_reader_sessions() as session, session.begin():
         connection = await native_driver(session)
         await connection.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         await connection.execute("SET LOCAL idle_in_transaction_session_timeout = '0'")

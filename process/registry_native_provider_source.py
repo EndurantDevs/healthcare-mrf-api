@@ -297,6 +297,9 @@ def _decode_existing_native_recipe(encoded_metadata, source_data, coordinates, d
 
 async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_role, runtime_roles):
     """Load provider_fact unindexed, enforce counts, add PK, freeze schema, and record metadata."""
+    import asyncpg
+
+    from process.network_phase_transactions import optional_build_settings_scope
     from process.registry_source_recipe_store import RegistrySourceMembershipRecipe
 
     provider_rows, content_digest = summary
@@ -306,9 +309,15 @@ async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_r
         f'CREATE TABLE {namespace}.provider_fact(source_key text COLLATE "C" NOT NULL,npi bigint NOT NULL)'
     )
     spool.seek(0)
+    copy_kwargs = {"freeze": True} if isinstance(writer, asyncpg.Connection) and writer.is_in_transaction() else {}
     status = await drain_operation(
         writer.copy_to_table(
-            "provider_fact", schema_name=spec.schema, columns=("source_key", "npi"), source=spool, format="binary"
+            "provider_fact",
+            schema_name=spec.schema,
+            columns=("source_key", "npi"),
+            source=spool,
+            format="binary",
+            **copy_kwargs,
         ),
         preserve_cancellation=True,
     )
@@ -319,7 +328,10 @@ async def _commit_provider_fact_capture(writer, spec, spool, summary, *, owner_r
         and provider_rows != spec.descriptor["input"]["graph"]["provider_graph"]["npi_count"]
     ):
         raise ValueError("registry_native_provider_graph_scope_changed")
-    await writer.execute(f"ALTER TABLE {namespace}.provider_fact ADD PRIMARY KEY(source_key,npi)")
+    async with optional_build_settings_scope(
+        writer, extra_settings=(("maintenance_work_mem", "1GB"), ("max_parallel_maintenance_workers", "4"))
+    ):
+        await writer.execute(f"ALTER TABLE {namespace}.provider_fact ADD PRIMARY KEY(source_key,npi)")
     capture_by_field = {
         "contract": CONTRACT,
         "schema_name": spec.schema,
@@ -355,14 +367,14 @@ async def prepare_native_provider_recipe(writer, descriptor, *, owner_role, runt
         pin = _decode_existing_native_recipe(metadata["metadata"], source_data, coordinates, descriptor)
         await require_native_provider_capture(writer, pin, verify_content=False)
         return RegistrySourceMembershipRecipe(pin, coordinates), False
-    async with native_imported_source_reader() as source_connection:
-        await require_native_source_head(source_connection, descriptor)
-        query, parameters = native_provider_query(descriptor)
-        with SpooledTemporaryFile(max_size=_COPY_SPOOL_MAX_BYTES, mode="w+b") as spool:
+    with SpooledTemporaryFile(max_size=_COPY_SPOOL_MAX_BYTES, mode="w+b") as spool:
+        async with native_imported_source_reader() as source_connection:
+            await require_native_source_head(source_connection, descriptor)
+            query, parameters = native_provider_query(descriptor)
             summary = await provider_content(source_connection, query, parameters, output=spool)
-            return await _commit_provider_fact_capture(
-                writer, spec, spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
-            )
+        return await _commit_provider_fact_capture(
+            writer, spec, spool, summary, owner_role=owner_role, runtime_roles=runtime_roles
+        )
 
 
 class _SlotBinarySpool:

@@ -369,13 +369,20 @@ async def _ingest_temp_po_into_spool(connection, spool_bundle, relation: str) ->
     spool_bundle.ingested_relations.add(relation)
 
 
-async def _copy_spool_batches_to_table(connection, spool, target_schema: str) -> int:
+async def _copy_spool_batches_to_table(connection, spool, target_schema: str, *, should_freeze: bool = False) -> int:
     """Double-buffer sorted binary COPY batches from ProviderOnlySortedSpool into target_schema."""
+    import asyncpg
+
     from process.network_fhir_typed_office_lookup import copy_bytes_chunks
 
     if await asyncio.to_thread(spool.is_empty):
         return 0
     await drain_operation(asyncio.to_thread(spool.begin_drain), preserve_cancellation=True)
+    copy_kwargs = (
+        {"freeze": True}
+        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
+        else {}
+    )
 
     async def _await_batch(task):
         return await task
@@ -399,6 +406,7 @@ async def _copy_spool_batches_to_table(connection, spool, target_schema: str) ->
                     columns=_COPY_COLUMNS,
                     source=copy_bytes_chunks(copy_bytes),
                     format="binary",
+                    **copy_kwargs,
                 ),
                 preserve_cancellation=True,
             )
@@ -545,38 +553,73 @@ async def _cleanup_clean_copy_producer(producer_task, packet_queue, stop_event) 
         await drain_operation(_await_producer(), preserve_cancellation=True)
 
 
-async def _stream_clean_predecessor_copy(
-    connection, pool_factory, select_sql: str, excluded: list[int], target_schema: str
+_CLEAN_COPY_BUFFER_BYTES = 2 * 1024 * 1024
+
+
+async def _produce_clean_copy_chunks(
+    pool,
+    select_sql: str,
+    excluded: list[int],
+    packet_queue: asyncio.Queue[bytes | None],
+    stop_event: asyncio.Event,
+    producer_errors: list[BaseException],
 ) -> None:
-    """Pipe binary COPY OUT from a read-only pool connection directly into coordinator COPY IN."""
+    """Stream binary COPY OUT from a read-only pool connection in 2 MiB coalesced chunks."""
     from process.network_phase_transactions import disable_coordinator_timeouts
+
+    packet_buffer = bytearray()
+
+    async def _enqueue_packet(packet: bytes) -> None:
+        if stop_event.is_set():
+            return
+        packet_buffer.extend(packet)
+        if len(packet_buffer) >= _CLEAN_COPY_BUFFER_BYTES:
+            chunk = bytes(packet_buffer)
+            packet_buffer.clear()
+            await packet_queue.put(chunk)
+
+    try:
+        async with pool.acquire() as reader_conn:
+            async with reader_conn.transaction(isolation="repeatable_read", readonly=True):
+                await disable_coordinator_timeouts(reader_conn)
+                await reader_conn.copy_from_query(
+                    select_sql, *([excluded] if excluded else ()), output=_enqueue_packet, format="binary"
+                )
+        if packet_buffer and not stop_event.is_set():
+            await packet_queue.put(bytes(packet_buffer))
+            packet_buffer.clear()
+    except BaseException as error:
+        if not (isinstance(error, asyncio.CancelledError) and stop_event.is_set()):
+            producer_errors.append(error)
+        raise
+    finally:
+        if not stop_event.is_set():
+            await packet_queue.put(None)
+
+
+async def _stream_clean_predecessor_copy(
+    connection, pool_factory, select_sql: str, excluded: list[int], target_schema: str, *, should_freeze: bool = False
+) -> None:
+    """Pipe coalesced binary COPY OUT from a read-only pool connection directly into coordinator COPY IN."""
+    import asyncpg
 
     packet_queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=4)
     stop_event = asyncio.Event()
     producer_errors: list[BaseException] = []
-
-    async def _stream_out(pool) -> None:
-        try:
-            async with pool.acquire() as reader_conn:
-                async with reader_conn.transaction(isolation="repeatable_read", readonly=True):
-                    await disable_coordinator_timeouts(reader_conn)
-                    await reader_conn.copy_from_query(
-                        select_sql, *([excluded] if excluded else ()), output=packet_queue.put, format="binary"
-                    )
-        except BaseException as error:
-            if not (isinstance(error, asyncio.CancelledError) and stop_event.is_set()):
-                producer_errors.append(error)
-            raise
-        finally:
-            if not stop_event.is_set():
-                await packet_queue.put(None)
+    copy_kwargs = (
+        {"freeze": True}
+        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
+        else {}
+    )
 
     async def _iter_packets():
         while (packet := await packet_queue.get()) is not None:
             yield packet
 
     async with pool_factory(max_workers=1) as pool:
-        producer_task = asyncio.create_task(_stream_out(pool))
+        producer_task = asyncio.create_task(
+            _produce_clean_copy_chunks(pool, select_sql, excluded, packet_queue, stop_event, producer_errors)
+        )
         try:
             await drain_operation(
                 connection.copy_to_table(
@@ -585,6 +628,7 @@ async def _stream_clean_predecessor_copy(
                     columns=_COPY_COLUMNS,
                     source=_iter_packets(),
                     format="binary",
+                    **copy_kwargs,
                 ),
                 preserve_cancellation=True,
             )
@@ -596,7 +640,9 @@ async def _stream_clean_predecessor_copy(
             raise
 
 
-async def _copy_clean_predecessor_po(connection, pred_schema: str, target_schema: str, excluded: list[int]) -> None:
+async def _copy_clean_predecessor_po(
+    connection, pred_schema: str, target_schema: str, excluded: list[int], *, should_freeze: bool = False
+) -> None:
     """Copy clean predecessor provider-only rows via bulk binary COPY when a worker pool is available."""
     from process.network_phase_transactions import current_worker_pool_factory
 
@@ -609,7 +655,9 @@ async def _copy_clean_predecessor_po(connection, pred_schema: str, target_schema
         insert_sql = f"INSERT INTO {relation}({COLUMNS}) {select_sql}"
         await (connection.execute(insert_sql, excluded) if excluded else connection.execute(insert_sql))
         return
-    await _stream_clean_predecessor_copy(connection, pool_factory, select_sql, excluded, target_schema)
+    await _stream_clean_predecessor_copy(
+        connection, pool_factory, select_sql, excluded, target_schema, should_freeze=should_freeze
+    )
 
 
 async def _resolve_active_carry_and_ingest(connection, copy_target, recipes, stage, approved, control_schema):
@@ -665,12 +713,16 @@ async def _prepare_spool_typed_provider_only(
         load_started = time.monotonic()
         if active_carry is not None:
             excluded_ids = sorted(active_carry.excluded_clean_network_ids)
-            await _copy_clean_predecessor_po(connection, active_carry.predecessor_schema, target_schema, excluded_ids)
+            await _copy_clean_predecessor_po(
+                connection, active_carry.predecessor_schema, target_schema, excluded_ids, should_freeze=True
+            )
         if carried_po is not None:
             await connection.execute(
                 f"INSERT INTO {relation}({COLUMNS}) SELECT DISTINCT {_DISTINCT_COLUMNS_C} FROM {carried_po}"
             )
-        copied_rows = await _copy_spool_batches_to_table(connection, stage.provider_only_spool.spool, target_schema)
+        copied_rows = await _copy_spool_batches_to_table(
+            connection, stage.provider_only_spool.spool, target_schema, should_freeze=True
+        )
         log_substep_elapsed(
             "provider_only_insert",
             time.monotonic() - load_started,

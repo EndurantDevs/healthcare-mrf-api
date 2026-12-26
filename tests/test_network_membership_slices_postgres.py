@@ -761,13 +761,15 @@ async def _run_parallel_v2_lock_probe(conn, probe_conn, dsn, parallel_inputs, *,
 
     control_par, addr_par, target_par, candidate_par = parallel_inputs
     lock_probe_marks: list[bool] = []
+    freeze_flags: list[bool] = []
     orig_copy = slice_parallel._copy_one_raw_table
 
-    async def _check_locks_during_copy(worker_conn, schema_name, table_name, columns, chunks):
+    async def _check_locks_during_copy(worker_conn, schema_name, table_name, columns, chunks, **kwargs):
+        freeze_flags.append(bool(kwargs.get("should_freeze")))
         if not lock_probe_marks and table_name == "network_office_dict":
             lock_probe_marks.append(True)
             await _probe_held_coordinator_locks(probe_conn, control_par, target_par)
-        return await orig_copy(worker_conn, schema_name, table_name, columns, chunks)
+        return await orig_copy(worker_conn, schema_name, table_name, columns, chunks, **kwargs)
 
     caplog.clear()
     rollback_guards: list[slice_parallel.SliceTableRollbackGuard] = []
@@ -788,6 +790,7 @@ async def _run_parallel_v2_lock_probe(conn, probe_conn, dsn, parallel_inputs, *,
                 rollback_guards=rollback_guards,
             )
     assert lock_probe_marks == [True]
+    assert freeze_flags and all(freeze_flags)
     assert len(rollback_guards) == 1
     assert any("label='slice_v2_parallel_copy'" in msg for msg in caplog.messages)
     assert not any("label='slice_v2_compile_wait'" in msg for msg in caplog.messages)
@@ -877,8 +880,8 @@ async def test_parallel_v2_slices_failure_cleans_up_partial_commits_and_resumes(
 
         orig_copy = slice_parallel._copy_one_raw_table
 
-        async def _fail_midway(worker_conn, schema_name, table_name, columns, chunks):
-            copied = await orig_copy(worker_conn, schema_name, table_name, columns, chunks)
+        async def _fail_midway(worker_conn, schema_name, table_name, columns, chunks, **kwargs):
+            copied = await orig_copy(worker_conn, schema_name, table_name, columns, chunks, **kwargs)
             if table_name == "network_slice_ref":
                 await asyncio.sleep(0)
                 raise RuntimeError("synthetic mid-copy worker failure")

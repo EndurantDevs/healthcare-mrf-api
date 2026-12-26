@@ -457,9 +457,16 @@ async def _await_prefetch_task(task: asyncio.Task):
     return await task
 
 
-async def _copy_streaming_table(connection, stage, capture, kind):
+async def _copy_streaming_table(connection, stage, capture, kind, *, should_freeze: bool = False):
     """Overlap next native binary-COPY batch encoding with PostgreSQL copy_to_table writes."""
+    import asyncpg
+
     columns = _V7_COLUMNS[kind]
+    copy_kwargs = (
+        {"freeze": True}
+        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
+        else {}
+    )
     prefetch_task = None
     try:
         copy_bytes, row_count = await drain_operation(
@@ -477,6 +484,7 @@ async def _copy_streaming_table(connection, stage, capture, kind):
                     columns=columns,
                     source=_copy_bytes_chunks(copy_bytes),
                     format="binary",
+                    **copy_kwargs,
                 ),
                 preserve_cancellation=True,
             )
@@ -495,14 +503,17 @@ async def _copy_streaming_table(connection, stage, capture, kind):
                 prefetch_task.exception()
 
 
-async def materialize_streaming_typed_source_graph(connection, stage, capture, document):
+async def materialize_streaming_typed_source_graph(
+    connection, stage, capture, document, *, should_freeze: bool = False
+):
     """Copy finalized `v7` factored hyperedge and summary tables into an empty stage and index them."""
     from process.network_fhir_typed_source import _empty_tables, _finalize_stage_table
 
     stage.require_ready(complete=False)
     await _empty_tables(connection, stage)
+    can_freeze = should_freeze and stage.schema_name != "pg_temp"
     for kind in V7_KINDS:
-        await _copy_streaming_table(connection, stage, capture, kind)
+        await _copy_streaming_table(connection, stage, capture, kind, should_freeze=can_freeze)
         await _finalize_stage_table(connection, stage, kind)
     stage.document = document
     return document

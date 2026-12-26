@@ -451,6 +451,9 @@ def _collect_native_catalog_batch_rows(
     return table_batches_by_name, receipts
 
 
+_NATIVE_RECEIPT_CHECK_BATCH_ROWS = 25_000
+
+
 async def _copied_native_receipts(connection, namespace, snapshot, entries, reusable, manual_ids):
     """Check copied native binding assignments and name precedence against this candidate's resolved identities."""
     receipts_by_generation = {}
@@ -471,26 +474,32 @@ async def _copied_native_receipts(connection, namespace, snapshot, entries, reus
                     evidence = generation + ":" + native_binding_key(key, plan)
                     counts_by_kind["bindings"] += 1
                     counts_by_kind["relationships"] += is_aca
-                    yield dict(
-                        generation=generation,
-                        evidence=evidence,
-                        network=network_id,
-                        name=name,
-                        search=name.casefold() if name is not None else None,
+                    yield (
+                        generation,
+                        evidence,
+                        network_id,
+                        name,
+                        name.casefold() if name is not None else None,
                     )
 
     failed_generations = set()
-    for batch in batched(checks(), 1000):
+    for batch in batched(checks(), _NATIVE_RECEIPT_CHECK_BATCH_ROWS):
+        generations, evidences, network_ids, names, searches = zip(*batch, strict=True)
         mismatches = await connection.fetch(
-            "SELECT DISTINCT e.generation FROM jsonb_to_recordset($1::jsonb) "
-            "e(generation text,evidence text,network integer,name text,search text) "
-            f"LEFT JOIN {namespace}.registry_fhir_catalog_network n ON n.metadata_generation=$2 AND n.network_id=e.network "
+            "SELECT DISTINCT e.generation FROM unnest("
+            "$1::text[],$2::text[],$3::integer[],$4::text[],$5::text[]) "
+            "AS e(generation,evidence,network,name,search) "
+            f"LEFT JOIN {namespace}.registry_fhir_catalog_network n ON n.metadata_generation=$6 AND n.network_id=e.network "
             "WHERE n.network_id IS NULL OR (e.name IS NOT NULL AND "
             "(n.display_name,n.aliases,n.archived,n.revision,n.benefit_codes,n.search_name) "
             "IS DISTINCT FROM (e.name,'[]'::jsonb,false,1::bigint,NULL::text[],e.search)) "
             f"OR NOT EXISTS (SELECT FROM {namespace}.registry_fhir_catalog_binding b "
             "WHERE (b.document_json->>'evidence_id') COLLATE \"C\"=e.evidence AND b.network_id=e.network)",
-            json.dumps(batch),
+            list(generations),
+            list(evidences),
+            list(network_ids),
+            list(names),
+            list(searches),
             snapshot["metadata_generation"],
         )
         failed_generations.update(mismatch["generation"] for mismatch in mismatches)
