@@ -40,6 +40,7 @@ _REJECTED_PUBLICATION_RESULT_JSON = '{"error":{"code":"registry_publication_reje
 _SWEEP_LOCK_PREFIX = "storage-retention-sweep:"
 _RETAINED_ADDRESS_REGEX = r"^entity_address_unified_(?:retained_[0-9a-f]{24}|prev_[0-9a-z_]+)$"
 _DIRECTORY_EDITION_REGEX = r"^directory_edition_[0-9a-f]{32}$"
+_FORMULARY_EDITION_REGEX = r"^formulary_edition_[0-9a-f]{32}$"
 _FHIR_CATALOG_REGEX = r"^fhir_catalog_[0-9a-f]{32}$"
 _ORPHAN_SCHEMA_REGEX = (
     r"^(?:(?:registry_fhir_typed|registry_native_provider|registry_fhir_capture|"
@@ -50,6 +51,7 @@ _OPENADDRESSES_RECOVERY_REGEX = r"^openaddresses_geocode_(?:stage|new)"
 _REFERENCE_TOKEN_REGEX = re.compile(
     r"(?:entity_address_unified_(?:retained_[0-9a-f]{24}|prev_[0-9a-z_]+)|"
     r"directory_edition_[0-9a-f]{32}|"
+    r"formulary_edition_[0-9a-f]{32}|"
     r"fhir_catalog_[0-9a-f]{32}|"
     r"(?:registry_fhir_typed|registry_native_provider|registry_fhir_capture|"
     r"registry_fhir_witness|network_bootstrap)_[0-9a-f]{32}|"
@@ -631,6 +633,179 @@ async def _is_stale_published_directory_edition(connection: Any, schema_name: st
     )
 
 
+async def _is_stale_untracked_formulary_edition(
+    connection: Any,
+    schema_name: str,
+    stale_after: timedelta,
+) -> bool:
+    header_ref = storage_relation(schema_name, "edition_header")
+    try:
+        if not await _has_relation(connection, header_ref):
+            return True
+        return bool(
+            await connection.fetchval(
+                f"SELECT EXISTS ("
+                f"  SELECT 1 FROM {header_ref} "
+                f"  WHERE coalesce(published_at, cutoff_at) < clock_timestamp() - $1::interval"
+                f")",
+                stale_after,
+            )
+        )
+    except asyncpg.InsufficientPrivilegeError:
+        return False
+
+
+async def _formulary_edition_candidates(
+    connection: Any,
+    active_editions: set[str],
+    referenced_tokens: frozenset[str],
+    stale_after: timedelta,
+) -> tuple[list[str], bool]:
+    build_ref = "formulary_editions.edition_build"
+    has_build_table = await _has_relation(connection, build_ref)
+    build_state_by_schema: dict[str, tuple[str, bool]] = {}
+    if has_build_table:
+        build_entries = await connection.fetch(
+            f"SELECT schema_name, status, "
+            f"(coalesce(retired_at, updated_at, created_at) < clock_timestamp() - $1::interval) AS is_stale "
+            f"FROM {build_ref}",
+            stale_after,
+        )
+        for entry in build_entries:
+            build_state_by_schema[str(entry["schema_name"])] = (str(entry["status"]), bool(entry["is_stale"]))
+
+    schema_entries = await connection.fetch(
+        "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname ~ $1 ORDER BY nspname",
+        _FORMULARY_EDITION_REGEX,
+    )
+    candidate_schemas: list[str] = []
+    for entry in schema_entries:
+        schema_name = str(entry["nspname"])
+        if schema_name in active_editions or schema_name in referenced_tokens:
+            continue
+        if schema_name in build_state_by_schema:
+            build_status, is_stale = build_state_by_schema[schema_name]
+            if is_stale or build_status in {"retired", "failed"}:
+                candidate_schemas.append(schema_name)
+        elif await _is_stale_untracked_formulary_edition(connection, schema_name, stale_after):
+            candidate_schemas.append(schema_name)
+    return candidate_schemas, has_build_table
+
+
+async def _is_formulary_build_row_protected(
+    connection: Any,
+    schema_name: str,
+    stale_after: timedelta,
+) -> bool:
+    build_entry = await connection.fetchrow(
+        "SELECT status, "
+        "(coalesce(retired_at, updated_at, created_at) < clock_timestamp() - $2::interval) AS is_stale "
+        "FROM formulary_editions.edition_build WHERE schema_name = $1 FOR UPDATE NOWAIT",
+        schema_name,
+        stale_after,
+    )
+    if build_entry is None:
+        return False
+    build_status = str(build_entry["status"])
+    is_stale = bool(build_entry["is_stale"])
+    return build_status == "published" or (build_status not in {"retired", "failed"} and not is_stale)
+
+
+async def _drop_formulary_edition_atomically(
+    connection: Any,
+    schema_name: str,
+    stale_after: timedelta,
+    *,
+    has_build_table: bool,
+) -> str:
+    """Re-verify locks, pointer membership, and staleness before dropping one formulary edition."""
+    from process.formulary_fhir.edition_schema import edition_build_lock_key, edition_lifecycle_lock_key
+
+    lifecycle_key = edition_lifecycle_lock_key(schema_name)
+    build_key = edition_build_lock_key(schema_name)
+    try:
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout='{LOCK_TIMEOUT}'")
+            has_lifecycle_lock = bool(
+                await connection.fetchval("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", lifecycle_key)
+            )
+            has_build_lock = bool(
+                await connection.fetchval("SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))", build_key)
+            )
+            if not (has_lifecycle_lock and has_build_lock):
+                return "deferred"
+            is_pointer_active = bool(
+                await connection.fetchval(
+                    "SELECT EXISTS ("
+                    "  SELECT 1 FROM formulary_editions.current_edition "
+                    "  WHERE schema_name = $1 OR previous_schema_name = $1"
+                    ")",
+                    schema_name,
+                )
+            )
+            if is_pointer_active:
+                return "skipped"
+            if has_build_table and await _is_formulary_build_row_protected(connection, schema_name, stale_after):
+                return "skipped"
+            await _drop_schema_objects_in_tx(connection, schema_name)
+            if has_build_table:
+                await connection.execute(
+                    "DELETE FROM formulary_editions.edition_build WHERE schema_name = $1",
+                    schema_name,
+                )
+    except _DEFERRED_ERRORS as error:
+        _log_deferred_drop("formulary edition", schema_name, error)
+        return "deferred"
+    return "dropped"
+
+
+async def _sweep_formulary_editions(
+    connection: Any,
+    stale_after: timedelta,
+    *,
+    should_execute: bool,
+) -> dict[str, Any]:
+    """Sweep retired or orphaned formulary_edition_<32hex> schemas without blocking readers."""
+    pointer_ref = "formulary_editions.current_edition"
+    try:
+        if not await _has_relation(connection, pointer_ref):
+            return {"state": "skipped", "reason": "pointer_table_missing", "schemas": []}
+        pointer_entries = await connection.fetch(f"SELECT schema_name,previous_schema_name FROM {pointer_ref}")
+        active_editions = {
+            str(name)
+            for entry in pointer_entries
+            for name in (entry["schema_name"], entry["previous_schema_name"])
+            if name
+        }
+        retention_tokens: set[str] = set()
+        await _collect_snapshot_retention_tokens(connection, retention_tokens)
+        candidate_schemas, has_build_table = await _formulary_edition_candidates(
+            connection,
+            active_editions,
+            frozenset(retention_tokens),
+            stale_after,
+        )
+    except asyncpg.InsufficientPrivilegeError:
+        return {"state": "deferred", "reason": "insufficient_privilege", "schemas": []}
+    if not should_execute:
+        return {"state": "listed", "schemas": candidate_schemas}
+    locked_schemas = await _locked_schema_names(connection, candidate_schemas)
+    dropped_schemas: list[str] = []
+    deferred_schemas: list[str] = []
+    for schema_name in candidate_schemas:
+        if schema_name in locked_schemas:
+            deferred_schemas.append(schema_name)
+            continue
+        outcome = await _drop_formulary_edition_atomically(
+            connection, schema_name, stale_after, has_build_table=has_build_table
+        )
+        if outcome == "dropped":
+            dropped_schemas.append(schema_name)
+        elif outcome == "deferred":
+            deferred_schemas.append(schema_name)
+    return {"state": "retired", "schemas": dropped_schemas, "deferred": deferred_schemas}
+
+
 async def _sweep_directory_editions(
     connection: Any,
     control_ident: str,
@@ -874,6 +1049,46 @@ async def _sweep_reference_steps(
     }
 
 
+async def _sweep_data_schema_steps(
+    connection: Any,
+    *,
+    data_schema: str,
+    stale_after: timedelta,
+    drain_seconds: float,
+    should_execute: bool,
+    pricing_limit: int | None,
+) -> dict[str, Any]:
+    """Sweep openaddresses, geo search, pricing factor, and retired formulary editions."""
+    openaddresses_report = await _sweep_openaddresses_old(connection, data_schema, should_execute=should_execute)
+    geo_search_report = await retire_provider_geo_search_generations(
+        connection, schema=data_schema, should_execute=should_execute
+    )
+    if pricing_limit is not None:
+        pricing_report = await retire_superseded_pricing_factor_generations(
+            connection,
+            data_schema=data_schema,
+            stale_after=stale_after,
+            should_execute=should_execute,
+            drain_seconds=drain_seconds,
+            max_retirements=pricing_limit,
+        )
+    else:
+        pricing_report = await retire_superseded_pricing_factor_generations(
+            connection,
+            data_schema=data_schema,
+            stale_after=stale_after,
+            should_execute=should_execute,
+            drain_seconds=drain_seconds,
+        )
+    formulary_report = await _sweep_formulary_editions(connection, stale_after, should_execute=should_execute)
+    return {
+        "openaddresses_old_table": openaddresses_report,
+        "provider_geo_search_generations": geo_search_report,
+        "pricing_factor_generations": pricing_report,
+        "superseded_formulary_editions": formulary_report,
+    }
+
+
 async def run_storage_retention_sweep(
     connection: Any,
     *,
@@ -893,32 +1108,29 @@ async def run_storage_retention_sweep(
     if not await connection.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", lock_key):
         return {"state": "sweep_already_running", "steps": {}}
     try:
-        report_by_step: dict[str, Any] = {}
-        report_by_step["expired_publication_requests"] = await _sweep_expired_publication_requests(
-            connection, resolved_control, min(stale_after, SUPERSEDED_AFTER), should_execute=should_execute
-        )
-        report_by_step["unpublished_fhir_catalogs"] = await _sweep_unpublished_catalogs(
-            connection, resolved_control, stale_after, should_execute=should_execute
-        )
-        report_by_step["network_generations"] = await _sweep_network_generations(
-            connection, resolved_control, keep_recent, drain_seconds=drain_seconds, should_execute=should_execute
-        )
-        report_by_step["superseded_published_catalogs"] = await _sweep_superseded_published_catalogs(
-            connection, resolved_control, should_execute=should_execute
-        )
-        report_by_step["openaddresses_old_table"] = await _sweep_openaddresses_old(
-            connection, data_schema, should_execute=should_execute
-        )
-        report_by_step["provider_geo_search_generations"] = await retire_provider_geo_search_generations(
-            connection, schema=data_schema, should_execute=should_execute
-        )
-        report_by_step["pricing_factor_generations"] = await retire_superseded_pricing_factor_generations(
-            connection,
-            data_schema=data_schema,
-            stale_after=stale_after,
-            should_execute=should_execute,
-            drain_seconds=drain_seconds,
-            **({"max_retirements": pricing_limit} if pricing_limit is not None else {}),
+        report_by_step: dict[str, Any] = {
+            "expired_publication_requests": await _sweep_expired_publication_requests(
+                connection, resolved_control, min(stale_after, SUPERSEDED_AFTER), should_execute=should_execute
+            ),
+            "unpublished_fhir_catalogs": await _sweep_unpublished_catalogs(
+                connection, resolved_control, stale_after, should_execute=should_execute
+            ),
+            "network_generations": await _sweep_network_generations(
+                connection, resolved_control, keep_recent, drain_seconds=drain_seconds, should_execute=should_execute
+            ),
+            "superseded_published_catalogs": await _sweep_superseded_published_catalogs(
+                connection, resolved_control, should_execute=should_execute
+            ),
+        }
+        report_by_step.update(
+            await _sweep_data_schema_steps(
+                connection,
+                data_schema=data_schema,
+                stale_after=stale_after,
+                drain_seconds=drain_seconds,
+                should_execute=should_execute,
+                pricing_limit=pricing_limit,
+            )
         )
         report_by_step.update(
             await _sweep_reference_steps(

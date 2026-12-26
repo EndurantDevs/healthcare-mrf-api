@@ -10,30 +10,47 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from db.models import db
+from db.plan_release_storage import storage_relation
 from process.formulary_fhir.client import FHIRFormularyClient
 from process.formulary_fhir.continuation import FHIRTransportError
-from process.formulary_fhir.planner import AliasCensusPlan
-from process.formulary_fhir.planner import CoverageCensusPlan
-from process.formulary_fhir.planner import CoverageWork
-from process.formulary_fhir.planner import plan_alias_census
-from process.formulary_fhir.planner import plan_coverage_census
-from process.formulary_fhir.repository import AliasRef
-from process.formulary_fhir.repository import AliasVersionResult
-from process.formulary_fhir.repository import AliasVersionWrite
-from process.formulary_fhir.repository import CompletedAliasCheckpoint
-from process.formulary_fhir.repository import CurrentSnapshot
-from process.formulary_fhir.repository import DatasetRef
-from process.formulary_fhir.repository import DatasetVerification
-from process.formulary_fhir.repository import FHIRFormularyRepository
-from process.formulary_fhir.repository import PriorAliasState
+from process.formulary_fhir.edition_copy import (
+    NamedEditionBuilder,
+    NamedEditionBuildResult,
+    NamedEditionSpec,
+)
+from process.formulary_fhir.edition_schema import CURRENT_EDITION_TABLE, POINTER_SCHEMA
+from process.formulary_fhir.planner import (
+    AliasCensusPlan,
+    CoverageCensusPlan,
+    CoverageWork,
+    plan_alias_census,
+    plan_coverage_census,
+)
+from process.formulary_fhir.repository import (
+    AliasRef,
+    AliasVersionResult,
+    AliasVersionWrite,
+    CompletedAliasCheckpoint,
+    CurrentSnapshot,
+    DatasetRef,
+    DatasetVerification,
+    FHIRFormularyRepository,
+    PriorAliasState,
+)
 from process.formulary_fhir.repository_admission_proof import require_full_checkpoints
-from process.formulary_fhir.repository_shared import PublicationIntent
-from process.formulary_fhir.repository_shared import strict_text
-from process.formulary_fhir.repository_shared import utc_timestamp
-from process.formulary_fhir.source import EnabledSourceBinding
-from process.formulary_fhir.source import LIBRARY_ONLY_LAUNCH_MODE
-from process.formulary_fhir.source import load_enabled_source
-from process.formulary_fhir.source import require_source_unchanged
+from process.formulary_fhir.repository_shared import (
+    PublicationIntent,
+    configured_schema,
+    stable_id,
+    strict_text,
+    utc_timestamp,
+)
+from process.formulary_fhir.source import (
+    LIBRARY_ONLY_LAUNCH_MODE,
+    EnabledSourceBinding,
+    load_enabled_source,
+    require_source_unchanged,
+)
 from process.formulary_fhir.sync_lifecycle import (
     is_resumable_synchronization_error as _is_resumable,
 )
@@ -43,9 +60,7 @@ from process.formulary_fhir.sync_lifecycle import (
 from process.formulary_fhir.sync_lifecycle import (
     shield_synchronization_lifecycle as _shield_lifecycle,
 )
-from process.formulary_fhir.types import AlternativeCorrection
-from process.formulary_fhir.types import FHIRSourceConfigurationError
-
+from process.formulary_fhir.types import AlternativeCorrection, FHIRSourceConfigurationError
 
 ClientFactory = Callable[[Any], Any]
 
@@ -110,9 +125,7 @@ async def _persist_coverage_plans(
         if write_result.dataset != dataset:
             raise RuntimeError("FHIR formulary coverage write changed the dataset")
         expected_aliases = set(plan.source_plan_identifiers)
-        actual_aliases = {
-            alias.source_plan_identifier for alias in write_result.aliases
-        }
+        actual_aliases = {alias.source_plan_identifier for alias in write_result.aliases}
         if actual_aliases != expected_aliases:
             raise RuntimeError("FHIR formulary coverage aliases are inconsistent")
         for alias in write_result.aliases:
@@ -226,9 +239,7 @@ async def _synchronize_alias(
     )
     if checkpoint is not None:
         if force_full and checkpoint.acquisition_mode != "full":
-            raise RuntimeError(
-                "FHIR formulary full acquisition cannot resume reused content"
-            )
+            raise RuntimeError("FHIR formulary full acquisition cannot resume reused content")
         return _completed_outcome(checkpoint)
     completion_fence = await repository.next_alias_completion_fence(
         dataset=dataset,
@@ -247,9 +258,7 @@ async def _synchronize_alias(
         dataset.cutoff_at,
         prior,
     )
-    requires_full = bool(
-        force_full or completion_fence.prior_acquisition_mode == "full"
-    )
+    requires_full = bool(force_full or completion_fence.prior_acquisition_mode == "full")
     if requires_full and alias_plan.mode == "reuse":
         alias_plan = AliasCensusPlan(
             medications=alias_plan.medications,
@@ -316,10 +325,7 @@ async def _verified_replay_result(
             dataset,
             verification.alias_count,
         )
-    resumed_outcomes = tuple(
-        _AliasOutcome("verified", 0, True)
-        for _index in range(verification.alias_count)
-    )
+    resumed_outcomes = tuple(_AliasOutcome("verified", 0, True) for _index in range(verification.alias_count))
     return _result(dataset, verification, resumed_outcomes, client)
 
 
@@ -424,9 +430,7 @@ async def synchronize_verified_dataset(
     cutoff_at = utc_timestamp(cutoff, "synchronization cutoff")
     binding = await load_enabled_source(normalized_source_id, database=database)
     if binding.launch_mode == LIBRARY_ONLY_LAUNCH_MODE:
-        raise FHIRSourceConfigurationError(
-            "FHIR formulary source requires reviewed synchronization"
-        )
+        raise FHIRSourceConfigurationError("FHIR formulary source requires reviewed synchronization")
     repository = FHIRFormularyRepository(
         source_id=normalized_source_id,
         database=database,
@@ -444,4 +448,164 @@ async def synchronize_verified_dataset(
         )
 
 
-__all__ = ("SynchronizationResult", "synchronize_verified_dataset")
+@dataclass(frozen=True, slots=True)
+class NamedSyncOptions:
+    """Optional publication intent, schema target, and finalization settings."""
+
+    intent: PublicationIntent = "none"
+    catalog_schema: str | None = None
+    previous_dataset_id: str | None = None
+    should_vacuum: bool = True
+    should_lockdown: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class NamedSynchronizationResult:
+    """Expose verified named-edition COPY build proofs and client telemetry."""
+
+    build: NamedEditionBuildResult
+    acquisition_contract_hash: str
+    previous_dataset_id: str | None
+    request_count: int
+    transient_retry_count: int
+    throttle_count: int
+
+
+async def _current_named_dataset_id(connection: Any, catalog_schema: str, source_id: str) -> str | None:
+    pointer_ref = storage_relation(POINTER_SCHEMA, CURRENT_EDITION_TABLE)
+    if not await connection.fetchval("SELECT to_regclass($1) IS NOT NULL", pointer_ref):
+        return None
+    current_id = await connection.fetchval(
+        f"SELECT dataset_id FROM {pointer_ref} WHERE catalog_schema = $1 AND source_id = $2",
+        catalog_schema,
+        source_id,
+    )
+    return str(current_id) if current_id is not None else None
+
+
+async def _stream_fhir_plans_to_builder(
+    *,
+    binding: EnabledSourceBinding,
+    client: Any,
+    database: Any,
+    builder: NamedEditionBuilder,
+    coverage_plan: CoverageCensusPlan,
+    cutoff_at: dt.datetime,
+) -> None:
+    work_by_key = {_alias_key(work): work for work in coverage_plan.work_items}
+    for plan in coverage_plan.plans:
+        await builder.add_coverage_plan(plan)
+        for source_plan_identifier in sorted(plan.source_plan_identifiers):
+            await require_source_unchanged(binding, database=database)
+            census = await client.medication_current_census(source_plan_identifier, cutoff=cutoff_at)
+            alias_plan = plan_alias_census(
+                binding,
+                work_by_key[(plan.public_id, source_plan_identifier)],
+                census,
+                cutoff_at,
+                None,
+            )
+            await builder.add_alias_medications(
+                plan.public_id,
+                source_plan_identifier,
+                alias_plan.medications,
+                acquisition_mode="full",
+            )
+
+
+async def _run_named_sync(
+    *,
+    binding: EnabledSourceBinding,
+    client: Any,
+    database: Any,
+    run_id: str,
+    cutoff_at: dt.datetime,
+    options: NamedSyncOptions | None = None,
+) -> NamedSynchronizationResult:
+    """Stream one verified full FHIR census into an isolated named edition via COPY."""
+    resolved = options if options is not None else NamedSyncOptions()
+    coverage_census = await client.coverage_plan_current_census(cutoff=cutoff_at)
+    coverage_plan = plan_coverage_census(binding, coverage_census, cutoff_at)
+    await require_source_unchanged(binding, database=database)
+    resolved_catalog = resolved.catalog_schema or configured_schema()
+    dataset_id = stable_id("ffd_", binding.source_id, run_id)
+
+    async with database.acquire_driver() as connection:
+        predecessor_id = (
+            resolved.previous_dataset_id
+            if resolved.previous_dataset_id is not None
+            else await _current_named_dataset_id(connection, resolved_catalog, binding.source_id)
+        )
+        spec = NamedEditionSpec(
+            catalog_schema=resolved_catalog,
+            source_id=binding.source_id,
+            dataset_id=dataset_id,
+            run_id=run_id,
+            previous_dataset_id=predecessor_id,
+            cutoff_at=cutoff_at,
+            acquisition_contract_hash=coverage_plan.acquisition_contract_hash,
+            intent=resolved.intent,
+            alternative_correction=binding.alternative_correction,
+        )
+        builder = NamedEditionBuilder(connection, spec)
+        await builder.begin()
+        try:
+            await _stream_fhir_plans_to_builder(
+                binding=binding,
+                client=client,
+                database=database,
+                builder=builder,
+                coverage_plan=coverage_plan,
+                cutoff_at=cutoff_at,
+            )
+            await require_source_unchanged(binding, database=database)
+            build_outcome = await builder.finalize(
+                should_vacuum=resolved.should_vacuum,
+                should_lockdown=resolved.should_lockdown,
+            )
+        finally:
+            await builder.close()
+    return NamedSynchronizationResult(
+        build=build_outcome,
+        acquisition_contract_hash=coverage_plan.acquisition_contract_hash,
+        previous_dataset_id=predecessor_id,
+        request_count=_metric(client, "request_count"),
+        transient_retry_count=_metric(client, "transient_retry_count"),
+        throttle_count=_metric(client, "throttle_count"),
+    )
+
+
+async def synchronize_named_edition(
+    *,
+    source_id: str,
+    run_id: str,
+    cutoff: dt.datetime,
+    database: Any = db,
+    client_factory: ClientFactory = FHIRFormularyClient,
+    options: NamedSyncOptions | None = None,
+) -> NamedSynchronizationResult:
+    """Build and verify one isolated named formulary edition without legacy table writes."""
+    normalized_source_id = strict_text(source_id, "source id", 64)
+    normalized_run_id = strict_text(run_id, "run id", 64)
+    cutoff_at = utc_timestamp(cutoff, "synchronization cutoff")
+    binding = await load_enabled_source(normalized_source_id, database=database)
+    if binding.launch_mode == LIBRARY_ONLY_LAUNCH_MODE:
+        raise FHIRSourceConfigurationError("FHIR formulary source requires reviewed synchronization")
+    async with client_factory(binding.config) as client:
+        return await _run_named_sync(
+            binding=binding,
+            client=client,
+            database=database,
+            run_id=normalized_run_id,
+            cutoff_at=cutoff_at,
+            options=options,
+        )
+
+
+__all__ = (
+    "NamedSyncOptions",
+    "NamedSynchronizationResult",
+    "SynchronizationResult",
+    "synchronize_named_edition",
+    "synchronize_verified_dataset",
+)

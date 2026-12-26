@@ -158,6 +158,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261220030000_grant_address_alias_artifact_state_reader",
     "20261222180000_grant_terminology_and_places_reader",
     "20261224010000_custom_import_edition_copy",
+    "20261226120000_fhir_formulary_named_edition_pointer",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

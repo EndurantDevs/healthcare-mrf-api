@@ -5,26 +5,20 @@
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
 import os
 import re
+from dataclasses import dataclass
 from typing import Any, Mapping
 
 from sqlalchemy import bindparam, select, text
 
-from api.formulary_fhir_catalog_sql import CURRENT_PLAN_FROM
-from api.formulary_fhir_catalog_sql import CURRENT_PLAN_PREDICATES
-from api.formulary_fhir_catalog_sql import DETAIL_COLUMNS
-from api.formulary_fhir_catalog_sql import plan
-
+from api.formulary_fhir_catalog_sql import CURRENT_PLAN_FROM, CURRENT_PLAN_PREDICATES, DETAIL_COLUMNS, plan
 
 FHIR_FORMULARY_SERVING_ENABLED_ENV = "HLTHPRT_FHIR_FORMULARY_SERVING_ENABLED"
 FHIR_FORMULARY_CACHE_CONTROL = "private, no-store"
 FHIR_FORMULARY_PUBLIC_ID_PATTERN = re.compile(r"^fhir_[a-z2-7]{26}$")
 _TRUE_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
-_READ_TRANSACTION_SQL = text(
-    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
-)
+_READ_TRANSACTION_SQL = text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
 
 
 class FHIRFormularyNotFoundError(RuntimeError):
@@ -92,9 +86,7 @@ def is_fhir_formulary_serving_enabled(
 
 def _required_timestamp(value: object) -> dt.datetime:
     if type(value) is not dt.datetime or value.tzinfo is None:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary timestamp evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary timestamp evidence is invalid")
     return value
 
 
@@ -114,9 +106,7 @@ def _optional_text(value: object, maximum_length: int) -> str | None:
         or value != value.strip()
         or any(not character.isprintable() for character in value)
     ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary text evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary text evidence is invalid")
     return value
 
 
@@ -128,9 +118,7 @@ def validate_public_fhir_formulary_coverage(
     if coverage is None:
         return None
     if type(coverage) is not PublicFHIRFormularyCoverage:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary coverage evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary coverage evidence is invalid")
     expected = coverage.expected_artifact_count
     included = coverage.included_artifact_count
     missing = coverage.missing_artifact_count
@@ -144,9 +132,7 @@ def validate_public_fhir_formulary_coverage(
         or missing != expected - included
         or coverage.status != expected_status
     ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary coverage evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary coverage evidence is invalid")
     return coverage
 
 
@@ -155,32 +141,17 @@ def _coverage_from_record(
 ) -> PublicFHIRFormularyCoverage | None:
     coverage_required = coverage_record.get("coverage_required")
     expected = coverage_record.get("coverage_expected_artifact_count")
-    receipt_expected = coverage_record.get(
-        "coverage_receipt_expected_artifact_count"
-    )
+    receipt_expected = coverage_record.get("coverage_receipt_expected_artifact_count")
     included = coverage_record.get("coverage_included_artifact_count")
     missing = coverage_record.get("coverage_missing_artifact_count")
     if type(coverage_required) is not bool:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary coverage evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary coverage evidence is invalid")
     if not coverage_required:
-        if any(
-            coverage_field is not None
-            for coverage_field in (expected, receipt_expected, included, missing)
-        ):
-            raise FHIRFormularyServingUnavailableError(
-                "FHIR formulary coverage evidence is invalid"
-            )
+        if any(coverage_field is not None for coverage_field in (expected, receipt_expected, included, missing)):
+            raise FHIRFormularyServingUnavailableError("FHIR formulary coverage evidence is invalid")
         return None
-    if (
-        type(expected) is not int
-        or type(receipt_expected) is not int
-        or expected != receipt_expected
-    ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary coverage evidence is invalid"
-        )
+    if type(expected) is not int or type(receipt_expected) is not int or expected != receipt_expected:
+        raise FHIRFormularyServingUnavailableError("FHIR formulary coverage evidence is invalid")
     return validate_public_fhir_formulary_coverage(
         PublicFHIRFormularyCoverage(
             status="complete" if missing == 0 else "partial",
@@ -201,25 +172,16 @@ def public_fhir_formulary_coverage_payload(
         return None
     return {
         "status": validated_coverage.status,
-        "expected_artifact_count": (
-            validated_coverage.expected_artifact_count
-        ),
-        "included_artifact_count": (
-            validated_coverage.included_artifact_count
-        ),
+        "expected_artifact_count": (validated_coverage.expected_artifact_count),
+        "included_artifact_count": (validated_coverage.included_artifact_count),
         "missing_artifact_count": validated_coverage.missing_artifact_count,
     }
 
 
 def _detail_from_record(record: Mapping[str, Any]) -> PublicFHIRFormularyDetail:
     formulary_id = record.get("formulary_id")
-    if (
-        type(formulary_id) is not str
-        or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None
-    ):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary identity evidence is invalid"
-        )
+    if type(formulary_id) is not str or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None:
+        raise FHIRFormularyServingUnavailableError("FHIR formulary identity evidence is invalid")
     return PublicFHIRFormularyDetail(
         formulary_id=formulary_id,
         status=_optional_text(record.get("status"), 32),
@@ -247,27 +209,44 @@ async def read_current_fhir_formulary(
     """Read one exact current published plan in a read-only snapshot."""
 
     if not is_fhir_formulary_serving_enabled(environment):
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary serving is disabled"
-        )
-    if (
-        type(formulary_id) is not str
-        or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None
-    ):
+        raise FHIRFormularyServingUnavailableError("FHIR formulary serving is disabled")
+    if type(formulary_id) is not str or FHIR_FORMULARY_PUBLIC_ID_PATTERN.fullmatch(formulary_id) is None:
         raise FHIRFormularyNotFoundError("FHIR formulary is not available")
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
-        record_result = await session.execute(
-            _DETAIL_STATEMENT,
-            {"public_id": formulary_id},
+        from api.formulary_fhir_edition import (
+            has_legacy_formulary_tables,
+            load_named_formulary_editions,
+            read_edition_detail,
         )
-        detail_records = tuple(record_result.mappings().all())
+
+        editions = await load_named_formulary_editions(session)
+        if not editions:
+            if not await has_legacy_formulary_tables(session):
+                detail_records: tuple[Mapping[str, Any], ...] = ()
+            else:
+                record_result = await session.execute(
+                    _DETAIL_STATEMENT,
+                    {"public_id": formulary_id},
+                )
+                detail_records = tuple(record_result.mappings().all())
+        else:
+            collected_details = []
+            for edition in editions:
+                collected_details.extend(await read_edition_detail(session, edition, formulary_id))
+            if await has_legacy_formulary_tables(session):
+                from api.formulary_fhir_catalog_sql import current as legacy_current
+
+                named_source_ids = tuple(edition.source_id for edition in editions)
+                legacy_statement = _DETAIL_STATEMENT.where(legacy_current.c.source_id.notin_(named_source_ids))
+                collected_details.extend(
+                    (await session.execute(legacy_statement, {"public_id": formulary_id})).mappings().all()
+                )
+            detail_records = tuple(collected_details)
     if not detail_records:
         raise FHIRFormularyNotFoundError("FHIR formulary is not available")
     if len(detail_records) != 1:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary current evidence is ambiguous"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary current evidence is ambiguous")
     return _detail_from_record(detail_records[0])
 
 
@@ -281,9 +260,7 @@ def public_fhir_formulary_payload(
     """Shape the fixed public response without internal ownership fields."""
 
     if type(detail) is not PublicFHIRFormularyDetail:
-        raise FHIRFormularyServingUnavailableError(
-            "FHIR formulary response evidence is invalid"
-        )
+        raise FHIRFormularyServingUnavailableError("FHIR formulary response evidence is invalid")
     validated_detail = _detail_from_record(
         {
             "formulary_id": detail.formulary_id,
@@ -299,21 +276,12 @@ def public_fhir_formulary_payload(
         }
     )
     period_by_field = None
-    if (
-        validated_detail.period_start is not None
-        or validated_detail.period_end is not None
-    ):
+    if validated_detail.period_start is not None or validated_detail.period_end is not None:
         period_by_field = {
             "start": (
-                _timestamp_text(validated_detail.period_start)
-                if validated_detail.period_start is not None
-                else None
+                _timestamp_text(validated_detail.period_start) if validated_detail.period_start is not None else None
             ),
-            "end": (
-                _timestamp_text(validated_detail.period_end)
-                if validated_detail.period_end is not None
-                else None
-            ),
+            "end": (_timestamp_text(validated_detail.period_end) if validated_detail.period_end is not None else None),
         }
     return {
         "formulary_id": validated_detail.formulary_id,
@@ -324,9 +292,7 @@ def public_fhir_formulary_payload(
         "last_updated": _timestamp_text(validated_detail.last_updated),
         "as_of": _timestamp_text(validated_detail.as_of),
         "published_at": _timestamp_text(validated_detail.published_at),
-        "coverage": public_fhir_formulary_coverage_payload(
-            validated_detail.coverage
-        ),
+        "coverage": public_fhir_formulary_coverage_payload(validated_detail.coverage),
     }
 
 

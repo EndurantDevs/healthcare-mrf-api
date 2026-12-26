@@ -27,11 +27,22 @@ from api.formulary_fhir_catalog_sql import (
     FORMULARY_PAGE_STATEMENT,
     SCOPED_ALIAS_PAGE_STATEMENT,
 )
+from api.formulary_fhir_catalog_sql import current as legacy_current
 from api.formulary_fhir_cursor import (
     current_fhir_formulary_marker,
     decode_fhir_formulary_cursor,
     encode_fhir_formulary_cursor,
     require_fhir_formulary_cursor_configuration,
+)
+from api.formulary_fhir_edition import (
+    NamedFormularyEdition,
+    edition_dataset_count_entry,
+    has_legacy_formulary_tables,
+    load_named_formulary_editions,
+    read_edition_alias_page,
+    read_edition_catalog_markers,
+    read_edition_formulary_context,
+    read_edition_formulary_page,
 )
 from api.formulary_fhir_serving import (
     _READ_TRANSACTION_SQL,
@@ -141,6 +152,55 @@ def _cursor_position(
     return decoded_cursor, last_id
 
 
+async def _read_dual_formulary_page(
+    session: Any,
+    editions: tuple[NamedFormularyEdition, ...],
+    *,
+    last_id: str,
+    page_size: int,
+    cursor_marker: str | None,
+):
+    named_source_ids = tuple(edition.source_id for edition in editions)
+    has_legacy = await has_legacy_formulary_tables(session)
+    marker_entries: list[Mapping[str, Any]] = []
+    dataset_entries: list[Mapping[str, Any]] = []
+    for edition in editions:
+        marker_entries.extend(await read_edition_catalog_markers(session, edition))
+        dataset_entries.append(edition_dataset_count_entry(edition))
+    if has_legacy:
+        marker_entries.extend(
+            _records(
+                await session.execute(
+                    CATALOG_MARKER_STATEMENT.where(legacy_current.c.source_id.notin_(named_source_ids))
+                )
+            )
+        )
+        dataset_entries.extend(
+            _records(
+                await session.execute(
+                    CURRENT_DATASET_COUNTS_STATEMENT.where(legacy_current.c.source_id.notin_(named_source_ids))
+                )
+            )
+        )
+    marker_entries.sort(key=lambda entry: str(entry.get("formulary_id") or ""))
+    dataset_entries.sort(key=lambda entry: str(entry.get("dataset_id") or ""))
+    current_marker = _catalog_marker(tuple(marker_entries), tuple(dataset_entries))
+    _require_current_marker(cursor_marker, current_marker)
+
+    merged_page_entries: list[Mapping[str, Any]] = []
+    for edition in editions:
+        merged_page_entries.extend(
+            await read_edition_formulary_page(session, edition, last_id=last_id, page_limit=page_size + 1)
+        )
+    if has_legacy:
+        legacy_page_stmt = FORMULARY_PAGE_STATEMENT.where(legacy_current.c.source_id.notin_(named_source_ids))
+        merged_page_entries.extend(
+            _records(await session.execute(legacy_page_stmt, {"last_id": last_id, "page_size": page_size + 1}))
+        )
+    merged_page_entries.sort(key=lambda entry: str(entry.get("formulary_id") or ""))
+    return current_marker, tuple(merged_page_entries[: page_size + 1])
+
+
 async def _read_formulary_page_records(
     session: Any,
     *,
@@ -150,6 +210,19 @@ async def _read_formulary_page_records(
 ):
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
+        editions = await load_named_formulary_editions(session)
+        if editions:
+            return await _read_dual_formulary_page(
+                session,
+                editions,
+                last_id=last_id,
+                page_size=page_size,
+                cursor_marker=cursor_marker,
+            )
+        if not await has_legacy_formulary_tables(session):
+            current_marker = _catalog_marker((), ())
+            _require_current_marker(cursor_marker, current_marker)
+            return current_marker, ()
         marker_rows = _records(await session.execute(CATALOG_MARKER_STATEMENT))
         dataset_rows = _records(await session.execute(CURRENT_DATASET_COUNTS_STATEMENT))
         current_marker = _catalog_marker(marker_rows, dataset_rows)
@@ -228,13 +301,27 @@ async def read_current_fhir_formularies(
 async def _current_formulary_marker(
     session: Any,
     formulary_id: str,
-) -> tuple[str, PublicFHIRFormularyCoverage | None, str, str]:
-    context_records = _records(
-        await session.execute(
-            FORMULARY_CONTEXT_STATEMENT,
-            {"public_id": formulary_id},
-        )
-    )
+    editions: tuple[NamedFormularyEdition, ...] = (),
+) -> tuple[str, PublicFHIRFormularyCoverage | None, str, str, str | None]:
+    if not editions:
+        if not await has_legacy_formulary_tables(session):
+            context_records: tuple[Mapping[str, Any], ...] = ()
+        else:
+            context_records = _records(
+                await session.execute(
+                    FORMULARY_CONTEXT_STATEMENT,
+                    {"public_id": formulary_id},
+                )
+            )
+    else:
+        matched_contexts: list[Mapping[str, Any]] = []
+        for edition in editions:
+            matched_contexts.extend(await read_edition_formulary_context(session, edition, formulary_id))
+        if await has_legacy_formulary_tables(session):
+            named_source_ids = tuple(edition.source_id for edition in editions)
+            legacy_stmt = FORMULARY_CONTEXT_STATEMENT.where(legacy_current.c.source_id.notin_(named_source_ids))
+            matched_contexts.extend(_records(await session.execute(legacy_stmt, {"public_id": formulary_id})))
+        context_records = tuple(matched_contexts)
     if not context_records:
         raise FHIRFormularyNotFoundError("FHIR formulary is not available")
     if len(context_records) != 1:
@@ -242,7 +329,13 @@ async def _current_formulary_marker(
     context_record = context_records[0]
     source_id = context_record.get("source_id")
     dataset_id = context_record.get("dataset_id")
-    if type(source_id) is not str or not source_id or len(source_id) > 64:
+    if (
+        type(source_id) is not str
+        or not source_id
+        or len(source_id) > 64
+        or type(dataset_id) is not str
+        or not dataset_id
+    ):
         raise FHIRFormularyServingUnavailableError("FHIR formulary current evidence is invalid")
     return (
         current_fhir_formulary_marker(
@@ -253,6 +346,7 @@ async def _current_formulary_marker(
         _coverage_from_record(context_record),
         source_id,
         dataset_id,
+        context_record.get("schema_name"),
     )
 
 
@@ -266,23 +360,34 @@ async def _read_alias_page_rows(
 ):
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
-        current_marker, coverage, source_id, dataset_id = await _current_formulary_marker(
+        editions = await load_named_formulary_editions(session)
+        current_marker, coverage, source_id, dataset_id, schema_name = await _current_formulary_marker(
             session,
             formulary_id,
+            editions,
         )
         _require_current_marker(cursor_marker, current_marker)
-        page_rows = _records(
-            await session.execute(
-                SCOPED_ALIAS_PAGE_STATEMENT,
-                {
-                    "source_id": source_id,
-                    "dataset_id": dataset_id,
-                    "public_id": formulary_id,
-                    "last_id": last_id,
-                    "page_size": page_size + 1,
-                },
+        if schema_name is not None:
+            page_rows = await read_edition_alias_page(
+                session,
+                schema_name,
+                formulary_id=formulary_id,
+                last_id=last_id,
+                page_limit=page_size + 1,
             )
-        )
+        else:
+            page_rows = _records(
+                await session.execute(
+                    SCOPED_ALIAS_PAGE_STATEMENT,
+                    {
+                        "source_id": source_id,
+                        "dataset_id": dataset_id,
+                        "public_id": formulary_id,
+                        "last_id": last_id,
+                        "page_size": page_size + 1,
+                    },
+                )
+            )
     return current_marker, coverage, page_rows
 
 
