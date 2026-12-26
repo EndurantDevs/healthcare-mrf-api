@@ -48,6 +48,7 @@ _DEFAULT_CACHE_TTL_SECONDS = 5.0
 _CACHE_MAX_ENTRIES = 16
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
 _POINTER_SCHEMA = "provider_directory_editions"
+_FORMULARY_POINTER_SCHEMA = "formulary_editions"
 _RX_ROLLUP_TABLE = "pricing_provider_rx_rollup"
 _UTC_TS_FORMAT = 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
 _NAIVE_TS_FORMAT = 'YYYY-MM-DD"T"HH24:MI:SS.US'
@@ -114,7 +115,7 @@ _REQUIRED_KEYS_BY_DOMAIN: Mapping[str, frozenset[str]] = {
     ),
     "drug_claims": frozenset({"writer_generations", "rx_rollup", "import_run"}),
     "quality": frozenset({"ref_family", "cms_care_compare", "import_run"}),
-    "fhir_formulary": frozenset({"fhir_formulary"}),
+    "fhir_formulary": frozenset({"fhir_formulary", "fhir_formulary_editions"}),
     "hospital_prices": frozenset({"hospital_prices", "hospital_price_attempts"}),
     "hospital_pricing_analytics": frozenset({"hospital_pricing_analytics"}),
     "codes": frozenset(
@@ -247,6 +248,7 @@ def _candidate_relations(
         "ptg2_plan_source": _qualified(db_schema, "ptg2_current_plan_source"),
         "rx_rollup": _qualified(db_schema, _RX_ROLLUP_TABLE),
         "fhir_formulary": _qualified(db_schema, "fhir_formulary_current"),
+        "fhir_formulary_editions": _qualified(_FORMULARY_POINTER_SCHEMA, "current_edition"),
         "hospital_prices": _qualified(db_schema, "hospital_price_current"),
         "hospital_price_attempts": _qualified(db_schema, "hospital_price_import_attempt"),
         "hospital_pricing_analytics": _qualified(db_schema, "hospital_pricing_report_summary"),
@@ -344,6 +346,12 @@ _SUBQUERY_TEMPLATES: Mapping[str, str] = {
         f"jsonb_build_array(source_id, dataset_id, generation, {_utc_ts('published_at')}) "
         "ORDER BY source_id, dataset_id"
         "), '[]'::jsonb)::text FROM {rel}"
+    ),
+    "fhir_formulary_editions": (
+        "SELECT coalesce(jsonb_agg("
+        f"jsonb_build_array(source_id, dataset_id, schema_name, generation, {_utc_ts('published_at')}) "
+        "ORDER BY source_id, dataset_id"
+        "), '[]'::jsonb)::text FROM {rel} WHERE catalog_schema = :db_schema"
     ),
     "hospital_prices": (
         "SELECT jsonb_build_array(count(*), coalesce(sum(generation), 0)::text, "
@@ -464,7 +472,7 @@ def _query_params_for_keys(
     tracked_importers: tuple[str, ...] = _TRACKED_IMPORTERS,
 ) -> dict[str, Any]:
     param_by_name: dict[str, Any] = {}
-    if "pd_editions" in keys:
+    if "pd_editions" in keys or "fhir_formulary_editions" in keys:
         param_by_name["db_schema"] = db_schema
     if "import_run" in keys:
         param_by_name["tracked_importers"] = list(tracked_importers)
@@ -572,6 +580,9 @@ def _attach_optional_domain_inputs(
     cms_care_compare = decoded_by_key.get("cms_care_compare")
     if cms_care_compare is not None:
         payload_by_domain["quality"]["cms_care_compare"] = cms_care_compare
+    fhir_editions = decoded_by_key.get("fhir_formulary_editions")
+    if fhir_editions is not None:
+        payload_by_domain["fhir_formulary"]["editions"] = fhir_editions
     writers = decoded_by_key.get("writer_generations")
     if writers:
         # All three writers contribute to the shared code dictionary.

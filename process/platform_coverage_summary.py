@@ -26,6 +26,8 @@ PLATFORM_COVERAGE_SCHEMA_VERSION = 1
 
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _POINTER_SCHEMA = "provider_directory_editions"
+_FORMULARY_POINTER_SCHEMA = "formulary_editions"
+_FORMULARY_EDITION_RE = re.compile(r"^formulary_edition_[0-9a-f]{32}\Z")
 _CACHE_TTL_ENV = "HLTHPRT_PLATFORM_COVERAGE_CACHE_TTL_SECONDS"
 _DEFAULT_CACHE_TTL_SECONDS = 60.0
 _UNMATERIALIZED_CACHE_TTL_SECONDS = 5.0
@@ -405,6 +407,90 @@ async def _populate_pharmacy_metrics(
             )
 
 
+async def _collect_named_formulary_metrics(
+    session: Any,
+    db_schema: str,
+    timestamps: list[Any],
+) -> tuple[set[str], int, int, int, bool]:
+    """Read published FHIR formulary totals across named editions for db_schema."""
+    if not await _can_select(session, _FORMULARY_POINTER_SCHEMA, "current_edition"):
+        return set(), 0, 0, 0, False
+    pointer_result = await session.execute(
+        text(
+            "SELECT source_id, dataset_id, schema_name, published_at "
+            f"FROM {_qualified(_FORMULARY_POINTER_SCHEMA, 'current_edition')} "
+            "WHERE catalog_schema = :catalog_schema ORDER BY source_id"
+        ),
+        {"catalog_schema": db_schema},
+    )
+    pointer_entries = tuple(pointer_result.mappings().all())
+    named_source_ids: set[str] = set()
+    sources_count = 0
+    formularies_count = 0
+    drug_rows_count = 0
+    for pointer_entry in pointer_entries:
+        schema_name = pointer_entry.get("schema_name")
+        source_id = pointer_entry.get("source_id")
+        dataset_id = pointer_entry.get("dataset_id")
+        if (
+            not isinstance(schema_name, str)
+            or _FORMULARY_EDITION_RE.fullmatch(schema_name) is None
+            or not isinstance(source_id, str)
+            or not await _can_select(session, schema_name, "edition_header")
+        ):
+            continue
+        header_entry = await _safe_fetch_one(
+            session,
+            f"SELECT list_count, medication_count FROM {_qualified(schema_name, 'edition_header')} "
+            "WHERE dataset_id = :dataset_id LIMIT 1",
+            {"dataset_id": dataset_id},
+        )
+        if header_entry is None:
+            continue
+        named_source_ids.add(source_id)
+        sources_count += 1
+        formularies_count += int(header_entry.get("list_count") or 0)
+        drug_rows_count += int(header_entry.get("medication_count") or 0)
+        timestamps.append(pointer_entry.get("published_at"))
+    return named_source_ids, sources_count, formularies_count, drug_rows_count, True
+
+
+async def _collect_legacy_formulary_metrics(
+    session: Any,
+    db_schema: str,
+    named_source_ids: set[str],
+    timestamps: list[Any],
+) -> tuple[int, int, int, bool]:
+    """Read legacy FHIR formulary counts excluding sources served from named editions."""
+    if not (
+        await _can_select(session, db_schema, "fhir_formulary_current")
+        and await _can_select(session, db_schema, "fhir_formulary_dataset")
+    ):
+        return 0, 0, 0, False
+    legacy_where = " WHERE NOT (c.source_id = ANY(CAST(:named_source_ids AS text[])))" if named_source_ids else ""
+    legacy_params = {"named_source_ids": sorted(named_source_ids)} if named_source_ids else None
+    fhir_row = await _safe_fetch_one(
+        session,
+        "SELECT count(*)::bigint AS fhir_formulary_sources_count, "
+        "coalesce(sum(d.list_count), 0)::bigint AS fhir_formularies_count, "
+        "coalesce(sum(d.medication_count), 0)::bigint AS fhir_drug_rows, "
+        "max(c.published_at) AS updated_at "
+        f"FROM {_qualified(db_schema, 'fhir_formulary_current')} c "
+        f"JOIN {_qualified(db_schema, 'fhir_formulary_dataset')} d ON d.dataset_id = c.dataset_id"
+        f"{legacy_where}",
+        legacy_params,
+    )
+    if fhir_row is None:
+        return 0, 0, 0, False
+    timestamps.append(fhir_row.get("updated_at"))
+    return (
+        int(fhir_row.get("fhir_formulary_sources_count") or 0),
+        int(fhir_row.get("fhir_formularies_count") or 0),
+        int(fhir_row.get("fhir_drug_rows") or 0),
+        True,
+    )
+
+
 async def _populate_formulary_catalog_metrics(
     session: Any,
     db_schema: str,
@@ -436,24 +522,17 @@ async def _populate_formulary_catalog_metrics(
             drug_rows_total += int(stats_row.get("aca_drug_rows") or 0)
             has_drug_rows = True
 
-    if await _can_select(session, db_schema, "fhir_formulary_current") and await _can_select(
-        session, db_schema, "fhir_formulary_dataset"
-    ):
-        fhir_row = await _safe_fetch_one(
-            session,
-            "SELECT count(*)::bigint AS fhir_formulary_sources_count, "
-            "coalesce(sum(d.list_count), 0)::bigint AS fhir_formularies_count, "
-            "coalesce(sum(d.medication_count), 0)::bigint AS fhir_drug_rows, "
-            "max(c.published_at) AS updated_at "
-            f"FROM {_qualified(db_schema, 'fhir_formulary_current')} c "
-            f"JOIN {_qualified(db_schema, 'fhir_formulary_dataset')} d ON d.dataset_id = c.dataset_id",
-        )
-        if fhir_row is not None:
-            metrics_by_field["fhir_formulary_sources_count"] = int(fhir_row.get("fhir_formulary_sources_count") or 0)
-            metrics_by_field["fhir_formularies_count"] = int(fhir_row.get("fhir_formularies_count") or 0)
-            drug_rows_total += int(fhir_row.get("fhir_drug_rows") or 0)
-            has_drug_rows = True
-            timestamps.append(fhir_row.get("updated_at"))
+    named_source_ids, fhir_sources, fhir_formularies, fhir_drugs, has_named = await _collect_named_formulary_metrics(
+        session, db_schema, timestamps
+    )
+    legacy_sources, legacy_formularies, legacy_drugs, has_legacy = await _collect_legacy_formulary_metrics(
+        session, db_schema, named_source_ids, timestamps
+    )
+    if has_named or has_legacy:
+        metrics_by_field["fhir_formulary_sources_count"] = fhir_sources + legacy_sources
+        metrics_by_field["fhir_formularies_count"] = fhir_formularies + legacy_formularies
+        drug_rows_total += fhir_drugs + legacy_drugs
+        has_drug_rows = True
 
     if has_drug_rows:
         metrics_by_field["drug_coverage_rows_count"] = drug_rows_total

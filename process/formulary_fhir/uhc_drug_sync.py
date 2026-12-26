@@ -11,53 +11,48 @@ from typing import Any
 
 from db.models import db
 from process.formulary_fhir.async_safety import cancellable_to_thread
-from process.formulary_fhir.repository import CurrentSnapshot
-from process.formulary_fhir.repository import DatasetRef
-from process.formulary_fhir.repository import FHIRFormularyRepository
+from process.formulary_fhir.edition_copy import (
+    NamedEditionBuilder,
+    NamedEditionBuildResult,
+    NamedEditionCoverage,
+    NamedEditionSpec,
+)
+from process.formulary_fhir.repository import CurrentSnapshot, DatasetRef, FHIRFormularyRepository
 from process.formulary_fhir.repository_admission_proof import (
     require_full_checkpoints,
 )
-from process.formulary_fhir.repository_shared import PublicationIntent
-from process.formulary_fhir.repository_shared import utc_timestamp
-from process.formulary_fhir.source import EnabledSourceBinding
-from process.formulary_fhir.source import require_source_unchanged
+from process.formulary_fhir.repository_shared import PublicationIntent, configured_schema, stable_id, utc_timestamp
+from process.formulary_fhir.source import EnabledSourceBinding, require_source_unchanged
 from process.formulary_fhir.source_artifact_contract import (
     VerifiedSourceArtifactSet,
 )
 from process.formulary_fhir.sync_lifecycle import record_synchronization_failure
-from process.formulary_fhir.uhc_drug_parser import load_spooled_uhc_plan
-from process.formulary_fhir.uhc_drug_parser import spooled_uhc_plan_keys
-from process.formulary_fhir.uhc_drug_parser import verify_spooled_uhc_evidence
-from process.formulary_fhir.uhc_drug_spool_reader import pin_uhc_drug_spool
-from process.formulary_fhir.uhc_drug_spool_reader import PinnedUHCDrugSpool
-from process.formulary_fhir.uhc_drug_spool_reader import (
-    verify_and_bind_uhc_drug_spool,
+from process.formulary_fhir.synchronizer import NamedSyncOptions
+from process.formulary_fhir.uhc_drug_parser import (
+    load_spooled_uhc_plan,
+    spooled_uhc_plan_keys,
+    verify_spooled_uhc_evidence,
 )
-from process.formulary_fhir.uhc_drug_spool_reader import _VerifiedUHCDrugSpool
-from process.formulary_fhir.uhc_drug_parser_contract import UHCDrugPlanKey
 from process.formulary_fhir.uhc_drug_parser_contract import (
+    UHCDrugPlanKey,
     UHCDrugPlanMaterialization,
-)
-from process.formulary_fhir.uhc_drug_parser_contract import UHCDrugSpoolEvidence
-from process.formulary_fhir.uhc_drug_sync_contract import (
-    UHCDrugSynchronizationResult,
+    UHCDrugSpoolEvidence,
 )
 from process.formulary_fhir.uhc_drug_repository_writer import (
     require_exact_uhc_dataset,
-)
-from process.formulary_fhir.uhc_drug_repository_writer import (
     write_or_resume_uhc_plan,
 )
+from process.formulary_fhir.uhc_drug_spool_reader import (
+    PinnedUHCDrugSpool,
+    _VerifiedUHCDrugSpool,
+    pin_uhc_drug_spool,
+    verify_and_bind_uhc_drug_spool,
+)
 from process.formulary_fhir.uhc_drug_sync_contract import (
+    UHCDrugSynchronizationResult,
     require_exact_predecessor,
-)
-from process.formulary_fhir.uhc_drug_sync_contract import (
     require_exact_verification,
-)
-from process.formulary_fhir.uhc_drug_sync_contract import (
     uhc_drug_sync_contract_hash,
-)
-from process.formulary_fhir.uhc_drug_sync_contract import (
     validate_uhc_drug_run_id,
 )
 
@@ -275,8 +270,7 @@ async def _build_and_finish_dataset(
         )
     if (
         write_census.plan_count != context.evidence.plan_count
-        or write_census.medication_count
-        != context.evidence.medication_membership_count
+        or write_census.medication_count != context.evidence.medication_membership_count
     ):
         raise RuntimeError("UHC drug repository write census is inconsistent")
     await require_source_unchanged(
@@ -425,7 +419,139 @@ async def synchronize_uhc_drug_dataset(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class UHCDrugNamedSyncResult:
+    """Verified named-edition COPY build result for one UHC drug spool."""
+
+    build: NamedEditionBuildResult
+    evidence: UHCDrugSpoolEvidence
+    acquisition_contract_hash: str
+    cutoff_at: dt.datetime
+    previous_dataset_id: str | None
+
+
+async def _stream_uhc_spool_to_edition(
+    *,
+    database: Any,
+    spec: NamedEditionSpec,
+    binding: EnabledSourceBinding,
+    spool_snapshot: _VerifiedUHCDrugSpool,
+    plan_keys: tuple[UHCDrugPlanKey, ...],
+    evidence: UHCDrugSpoolEvidence,
+    options: NamedSyncOptions,
+) -> NamedEditionBuildResult:
+    async with database.acquire_driver() as connection:
+        builder = NamedEditionBuilder(connection, spec)
+        await builder.begin()
+        try:
+            for plan_key in plan_keys:
+                materialized_plan = await _materialized_plan(spool_snapshot, plan_key, binding, evidence)
+                await builder.add_coverage_plan(materialized_plan.coverage_plan)
+                await builder.add_alias_medications(
+                    materialized_plan.coverage_plan.public_id,
+                    materialized_plan.key.source_plan_identifier,
+                    materialized_plan.medications,
+                    acquisition_mode="full",
+                )
+            return await builder.finalize(
+                should_vacuum=options.should_vacuum,
+                should_lockdown=options.should_lockdown,
+            )
+        finally:
+            await builder.close()
+
+
+def _uhc_named_spec(
+    *,
+    binding: EnabledSourceBinding,
+    evidence: UHCDrugSpoolEvidence,
+    run_id: str,
+    cutoff_at: dt.datetime,
+    contract_hash: str,
+    options: NamedSyncOptions,
+) -> NamedEditionSpec:
+    resolved_catalog = options.catalog_schema or configured_schema()
+    return NamedEditionSpec(
+        catalog_schema=resolved_catalog,
+        source_id=binding.source_id,
+        dataset_id=stable_id("ffd_", binding.source_id, run_id),
+        run_id=run_id,
+        previous_dataset_id=options.previous_dataset_id,
+        cutoff_at=cutoff_at,
+        acquisition_contract_hash=contract_hash,
+        intent=options.intent,
+        coverage=NamedEditionCoverage(
+            expected_artifact_count=evidence.expected_file_count,
+            included_artifact_count=evidence.file_count,
+            missing_artifact_count=evidence.excluded_file_count,
+        ),
+        summary_extra_by_field={
+            "artifact_set_sha256": evidence.artifact_set_sha256,
+            "source_file_set_sha256": evidence.source_file_set_sha256,
+            "spool_content_sha256": evidence.spool_content_sha256,
+        },
+    )
+
+
+async def synchronize_uhc_named_edition(
+    *,
+    binding: EnabledSourceBinding,
+    artifacts: VerifiedSourceArtifactSet,
+    spool_path: Path | str,
+    evidence: UHCDrugSpoolEvidence,
+    run_id: str,
+    cutoff_at: dt.datetime,
+    database: Any = db,
+    options: NamedSyncOptions | None = None,
+) -> UHCDrugNamedSyncResult:
+    """Stream a verified UHC drug spool into an isolated named edition via bounded COPY."""
+    resolved = options if options is not None else NamedSyncOptions()
+    normalized_run_id = validate_uhc_drug_run_id(run_id)
+    normalized_cutoff = utc_timestamp(cutoff_at, "UHC drug cutoff")
+    contract_hash = uhc_drug_sync_contract_hash(binding, artifacts, evidence, normalized_cutoff)
+    spec = _uhc_named_spec(
+        binding=binding,
+        evidence=evidence,
+        run_id=normalized_run_id,
+        cutoff_at=normalized_cutoff,
+        contract_hash=contract_hash,
+        options=resolved,
+    )
+    with pin_uhc_drug_spool(spool_path) as pinned_spool:
+        spool_snapshot = await _verified_spool_snapshot(pinned_spool, evidence, artifacts)
+        plan_keys = await _spool_keys(spool_snapshot, evidence)
+        await require_source_unchanged(binding, database=database)
+        build_outcome = await _stream_uhc_spool_to_edition(
+            database=database,
+            spec=spec,
+            binding=binding,
+            spool_snapshot=spool_snapshot,
+            plan_keys=plan_keys,
+            evidence=evidence,
+            options=resolved,
+        )
+        if await _reverified_spool_keys(spool_snapshot, evidence, artifacts) != plan_keys:
+            raise RuntimeError("UHC drug spool changed during synchronization")
+        if (
+            build_outcome.list_count != evidence.plan_count
+            or build_outcome.alias_count != evidence.plan_count
+            or build_outcome.medication_count != evidence.medication_membership_count
+            or build_outcome.alternative_count != 0
+        ):
+            raise RuntimeError("UHC drug named edition census is inconsistent")
+        await require_source_unchanged(binding, database=database)
+    return UHCDrugNamedSyncResult(
+        build=build_outcome,
+        evidence=evidence,
+        acquisition_contract_hash=contract_hash,
+        cutoff_at=normalized_cutoff,
+        previous_dataset_id=resolved.previous_dataset_id,
+    )
+
+
 __all__ = (
+    "UHCDrugNamedSyncResult",
     "UHCDrugSynchronizationResult",
     "synchronize_uhc_drug_dataset",
+    "synchronize_uhc_named_edition",
 )

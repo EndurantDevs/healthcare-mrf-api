@@ -26,7 +26,7 @@ from tests.test_entity_address_alias_guard_postgres import _admin_url, _owned_gu
 from tests.test_provider_directory_profile_capacity_adoption_postgres import _upgrade_disposable_schema_to_head
 
 _SCHEMA = "migrated_address"
-_HEAD = "20261224010000_custom_import_edition_copy"
+_HEAD = "20261226120000_fhir_formulary_named_edition_pointer"
 _ROLE_SCHEMA_REVISION = "20261019030000_provider_directory_role_schema"
 
 

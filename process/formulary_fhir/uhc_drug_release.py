@@ -5,20 +5,27 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Sequence
 from typing import Any
 
-from db.models import db
 import process.formulary_fhir.manual_lock as manual_lock
+from db.models import db
+from process.formulary_fhir.edition_publish import (
+    EditionPublishOptions,
+    NamedEditionPublicationResult,
+    publish_named_edition,
+)
 from process.formulary_fhir.repository import FHIRFormularyRepository
-from process.formulary_fhir.repository_shared import PublicationResult
-from process.formulary_fhir.repository_shared import utc_timestamp
+from process.formulary_fhir.repository_shared import PublicationResult, configured_schema, strict_text, utc_timestamp
 from process.formulary_fhir.source import require_source_unchanged
 from process.formulary_fhir.uhc_drug_receipt import (
     reconstruct_uhc_drug_publication_inputs,
+    validate_uhc_drug_receipt_id,
 )
-from process.formulary_fhir.uhc_drug_receipt import validate_uhc_drug_receipt_id
-from process.formulary_fhir.uhc_source import UHC_FORMULARY_SOURCE_ID
-
+from process.formulary_fhir.uhc_source import (
+    UHC_FORMULARY_SOURCE_ID,
+    register_uhc_formulary_source,
+)
 
 UHC_DRUG_PUBLICATION_LOCK_WAIT_SECONDS = 5.0
 UHC_DRUG_PUBLICATION_LOCK_RETRY_SECONDS = 0.1
@@ -66,9 +73,7 @@ async def _publish_under_lease(
             database=database,
         )
     )
-    publication = await selected_repository.publish_dataset(
-        dataset=publication_inputs.candidate
-    )
+    publication = await selected_repository.publish_dataset(dataset=publication_inputs.candidate)
     await require_source_unchanged(
         publication_inputs.binding,
         database=database,
@@ -104,4 +109,44 @@ async def publish_admitted_uhc_drug_candidate(
         )
 
 
-__all__ = ("publish_admitted_uhc_drug_candidate",)
+async def publish_uhc_named_edition(
+    *,
+    dataset_id: str,
+    expected_previous_dataset_id: str | None = None,
+    schema_name: str | None = None,
+    database: Any = db,
+    catalog_schema: str | None = None,
+    reader_roles: Sequence[str] = (),
+    writer_roles: Sequence[str] = (),
+) -> NamedEditionPublicationResult:
+    """Verify and atomically publish one UHC named edition under the source lease."""
+    normalized_dataset_id = strict_text(dataset_id, "UHC dataset id", 64)
+    resolved_catalog = catalog_schema or configured_schema()
+    async with manual_lock.manual_source_lease(
+        database,
+        UHC_FORMULARY_SOURCE_ID,
+        wait_seconds=UHC_DRUG_PUBLICATION_LOCK_WAIT_SECONDS,
+        retry_seconds=UHC_DRUG_PUBLICATION_LOCK_RETRY_SECONDS,
+    ):
+        binding = await register_uhc_formulary_source(database=database)
+        async with database.acquire_driver() as connection:
+            publication = await publish_named_edition(
+                connection,
+                catalog_schema=resolved_catalog,
+                source_id=binding.source_id,
+                dataset_id=normalized_dataset_id,
+                schema_name=schema_name,
+                expected_previous_dataset_id=expected_previous_dataset_id,
+                options=EditionPublishOptions(
+                    reader_roles=tuple(reader_roles),
+                    writer_roles=tuple(writer_roles),
+                ),
+            )
+        await require_source_unchanged(binding, database=database)
+        return publication
+
+
+__all__ = (
+    "publish_admitted_uhc_drug_candidate",
+    "publish_uhc_named_edition",
+)

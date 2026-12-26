@@ -8,6 +8,7 @@ import re
 from typing import Any, Mapping
 
 from api.formulary_fhir_catalog import FHIR_FORMULARY_ALIAS_ID_PATTERN
+from api.formulary_fhir_catalog_sql import current as legacy_current
 from api.formulary_fhir_cursor import (
     FHIR_FORMULARY_DATASET_ID_PATTERN,
     current_fhir_formulary_marker,
@@ -24,6 +25,14 @@ from api.formulary_fhir_drug_values import (
     PublicFHIRFormularyDrug,
     PublicFHIRFormularyDrugPage,
     validate_public_fhir_formulary_drug,
+)
+from api.formulary_fhir_edition import (
+    NamedFormularyEdition,
+    has_legacy_formulary_tables,
+    load_named_formulary_editions,
+    read_edition_alias_context,
+    read_edition_alternatives,
+    read_edition_drugs,
 )
 from api.formulary_fhir_serving import (
     _READ_TRANSACTION_SQL,
@@ -89,18 +98,35 @@ async def _current_alias_context(
     session: Any,
     formulary_id: str,
     alias_id: str,
-) -> CurrentFHIRFormularyAliasContext:
-    context_records = _records(
-        await session.execute(
-            ALIAS_CONTEXT_STATEMENT,
-            {"public_id": formulary_id, "alias_id": alias_id},
-        )
-    )
+    editions: tuple[NamedFormularyEdition, ...] = (),
+) -> tuple[CurrentFHIRFormularyAliasContext, str | None]:
+    if not editions:
+        if not await has_legacy_formulary_tables(session):
+            context_records: tuple[Mapping[str, Any], ...] = ()
+        else:
+            context_records = _records(
+                await session.execute(
+                    ALIAS_CONTEXT_STATEMENT,
+                    {"public_id": formulary_id, "alias_id": alias_id},
+                )
+            )
+    else:
+        matched_contexts: list[Mapping[str, Any]] = []
+        for edition in editions:
+            matched_contexts.extend(await read_edition_alias_context(session, edition, formulary_id, alias_id))
+        if await has_legacy_formulary_tables(session):
+            named_source_ids = tuple(edition.source_id for edition in editions)
+            legacy_stmt = ALIAS_CONTEXT_STATEMENT.where(legacy_current.c.source_id.notin_(named_source_ids))
+            matched_contexts.extend(
+                _records(await session.execute(legacy_stmt, {"public_id": formulary_id, "alias_id": alias_id}))
+            )
+        context_records = tuple(matched_contexts)
     if not context_records:
         raise FHIRFormularyNotFoundError("FHIR formulary drug is not available")
     if len(context_records) != 1:
         raise FHIRFormularyServingUnavailableError("FHIR formulary alias context is ambiguous")
-    return _context_from_record(context_records[0])
+    matched = context_records[0]
+    return _context_from_record(matched), matched.get("schema_name")
 
 
 def _drug_record_values(
@@ -170,6 +196,7 @@ async def _hydrate_drugs(
     medication_rows: tuple[Mapping[str, Any], ...],
     *,
     coverage: PublicFHIRFormularyCoverage | None = None,
+    schema_name: str | None = None,
 ) -> tuple[PublicFHIRFormularyDrug, ...]:
     raw_values = tuple(_drug_record_values(medication_row, coverage) for medication_row in medication_rows)
     visible_ids = tuple(drug.drug_id for _upstream_id, drug in raw_values)
@@ -177,17 +204,27 @@ async def _hydrate_drugs(
         raise FHIRFormularyServingUnavailableError("FHIR formulary drug page contains duplicates")
     alternative_records: tuple[Mapping[str, Any], ...] = ()
     if visible_ids:
-        alternative_records = _records(
-            await session.execute(
-                SCOPED_ALTERNATIVE_STATEMENT,
-                {
-                    "source_id": source_id,
-                    "alias_version_id": alias_version_id,
-                    "owner_drug_ids": list(visible_ids),
-                    "alternative_limit": len(visible_ids) * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG + 1,
-                },
+        alternative_limit = len(visible_ids) * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG + 1
+        if schema_name is not None:
+            alternative_records = await read_edition_alternatives(
+                session,
+                schema_name,
+                alias_version_id=alias_version_id,
+                owner_drug_ids=visible_ids,
+                alternative_limit=alternative_limit,
             )
-        )
+        else:
+            alternative_records = _records(
+                await session.execute(
+                    SCOPED_ALTERNATIVE_STATEMENT,
+                    {
+                        "source_id": source_id,
+                        "alias_version_id": alias_version_id,
+                        "owner_drug_ids": list(visible_ids),
+                        "alternative_limit": alternative_limit,
+                    },
+                )
+            )
     if len(alternative_records) > (len(visible_ids) * MAX_FHIR_FORMULARY_ALTERNATIVES_PER_DRUG):
         raise FHIRFormularyServingUnavailableError("FHIR formulary alternative fanout exceeds its bound")
     alternatives_by_id = _alternatives_by_drug_id(alternative_records, visible_ids)
@@ -273,7 +310,8 @@ async def _read_drug_page(
 ):
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
-        context = await _current_alias_context(session, public_id, public_alias_id)
+        editions = await load_named_formulary_editions(session)
+        context, schema_name = await _current_alias_context(session, public_id, public_alias_id, editions)
         current_marker = current_fhir_formulary_marker(
             context.dataset_id,
             context.generation,
@@ -282,16 +320,25 @@ async def _read_drug_page(
         )
         if cursor_marker is not None and cursor_marker != current_marker:
             raise FHIRFormularyCursorConflictError("FHIR formulary publication changed during pagination")
-        medication_rows = _records(
-            await session.execute(
-                scoped_drug_statement(filters),
-                {
-                    **parameters_by_name,
-                    "source_id": context.source_id,
-                    "alias_version_id": context.alias_version_id,
-                },
+        if schema_name is not None:
+            medication_rows = await read_edition_drugs(
+                session,
+                schema_name,
+                alias_version_id=context.alias_version_id,
+                filters=filters,
+                parameters_by_name=parameters_by_name,
             )
-        )
+        else:
+            medication_rows = _records(
+                await session.execute(
+                    scoped_drug_statement(filters),
+                    {
+                        **parameters_by_name,
+                        "source_id": context.source_id,
+                        "alias_version_id": context.alias_version_id,
+                    },
+                )
+            )
         if len(medication_rows) > page_size + 1:
             raise FHIRFormularyServingUnavailableError("FHIR formulary drug page evidence exceeds its bound")
         visible_drugs = await _hydrate_drugs(
@@ -300,6 +347,7 @@ async def _read_drug_page(
             context.alias_version_id,
             medication_rows[:page_size],
             coverage=context.coverage,
+            schema_name=schema_name,
         )
     return current_marker, medication_rows, visible_drugs
 
@@ -371,23 +419,35 @@ async def read_current_fhir_formulary_drug(
     filters = FHIRFormularyDrugFilters()
     async with session.begin():
         await session.execute(_READ_TRANSACTION_SQL)
-        context = await _current_alias_context(
+        editions = await load_named_formulary_editions(session)
+        context, schema_name = await _current_alias_context(
             session,
             public_id,
             public_alias_id,
+            editions,
         )
-        medication_rows = _records(
-            await session.execute(
-                scoped_drug_statement(filters, exact_drug_id=drug_id),
-                {
-                    "source_id": context.source_id,
-                    "alias_version_id": context.alias_version_id,
-                    "public_id": public_id,
-                    "alias_id": public_alias_id,
-                    "drug_id": drug_id,
-                },
+        if schema_name is not None:
+            medication_rows = await read_edition_drugs(
+                session,
+                schema_name,
+                alias_version_id=context.alias_version_id,
+                filters=filters,
+                parameters_by_name={"public_id": public_id, "alias_id": public_alias_id},
+                exact_drug_id=drug_id,
             )
-        )
+        else:
+            medication_rows = _records(
+                await session.execute(
+                    scoped_drug_statement(filters, exact_drug_id=drug_id),
+                    {
+                        "source_id": context.source_id,
+                        "alias_version_id": context.alias_version_id,
+                        "public_id": public_id,
+                        "alias_id": public_alias_id,
+                        "drug_id": drug_id,
+                    },
+                )
+            )
         if not medication_rows:
             raise FHIRFormularyNotFoundError("FHIR formulary drug is not available")
         if len(medication_rows) != 1:
@@ -398,6 +458,7 @@ async def read_current_fhir_formulary_drug(
             context.alias_version_id,
             medication_rows,
             coverage=context.coverage,
+            schema_name=schema_name,
         )
     return hydrated_drugs[0]
 
