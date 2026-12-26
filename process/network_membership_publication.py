@@ -417,6 +417,7 @@ async def validate_named_network_preparation(
             control_schema,
             office_authority=office_authority,
             source_witness_runtime=source_witness_runtime,
+            is_top_level_snapshot=True,
         )
     return await _retain_network_final_validation(connection, copy_target, validation, control_schema, roles)
 

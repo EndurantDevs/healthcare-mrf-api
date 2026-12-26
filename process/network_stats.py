@@ -347,9 +347,22 @@ def _select_native_stats_aggregator(connection):
 
 
 async def _copy_stats_binary_table(
-    connection, schema_name: str, table_name: str, columns: tuple[str, ...], blob: bytes
+    connection,
+    schema_name: str,
+    table_name: str,
+    columns: tuple[str, ...],
+    blob: bytes,
+    *,
+    should_freeze: bool = False,
 ):
     """Bulk-load one PostgreSQL binary COPY buffer into its candidate statistics table."""
+    import asyncpg
+
+    copy_kwargs = (
+        {"freeze": True}
+        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
+        else {}
+    )
     with io.BytesIO(blob) as copy_stream:
         await drain_operation(
             connection.copy_to_table(
@@ -358,6 +371,7 @@ async def _copy_stats_binary_table(
                 columns=columns,
                 source=copy_stream,
                 format="binary",
+                **copy_kwargs,
             ),
             preserve_cancellation=True,
         )
@@ -451,7 +465,9 @@ async def _stream_native_batch_inputs(
 _EMPTY_BINARY_COPY_BLOB = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff"
 
 
-async def _copy_native_stats_outputs(connection, schema_name: str, outputs: tuple[bytes, bytes, bytes, bytes]) -> None:
+async def _copy_native_stats_outputs(
+    connection, schema_name: str, outputs: tuple[bytes, bytes, bytes, bytes], *, should_freeze: bool = False
+) -> None:
     """Copy all non-empty encoded stats tables for one native aggregation batch."""
     summary_copy, state_copy, spec_copy, state_spec_copy = outputs
     for table_name, columns, copy_blob in (
@@ -462,7 +478,9 @@ async def _copy_native_stats_outputs(connection, schema_name: str, outputs: tupl
     ):
         if copy_blob == _EMPTY_BINARY_COPY_BLOB:
             continue
-        await _copy_stats_binary_table(connection, schema_name, table_name, columns, copy_blob)
+        await _copy_stats_binary_table(
+            connection, schema_name, table_name, columns, copy_blob, should_freeze=should_freeze
+        )
 
 
 async def _aggregate_native_stats(
@@ -528,9 +546,12 @@ async def _run_native_stats_batches(
     single_batch: bool,
     check_abort=None,
 ) -> None:
+    from process.network_stats_native import has_truncated_stats_tables_for_freeze
+
     stream_s = 0.0
     agg_s = 0.0
     copy_s = 0.0
+    can_freeze = await has_truncated_stats_tables_for_freeze(connection, schema_name) if batches else False
     for net_range in batches:
         if check_abort is not None:
             check_abort()
@@ -545,7 +566,7 @@ async def _run_native_stats_batches(
         outputs = await drain_operation(asyncio.to_thread(finalize_fn), preserve_cancellation=True)
         agg_s += time.monotonic() - step_started
         step_started = time.monotonic()
-        await _copy_native_stats_outputs(connection, schema_name, outputs)
+        await _copy_native_stats_outputs(connection, schema_name, outputs, should_freeze=can_freeze)
         copy_s += time.monotonic() - step_started
     timing_by_field = {"batches": len(batches)}
     log_substep_elapsed("stats_slice_stream", stream_s, metrics=timing_by_field)

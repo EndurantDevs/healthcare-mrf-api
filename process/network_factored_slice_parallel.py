@@ -113,6 +113,7 @@ class _PersistentTableWorkerSpec:
     chunk_queue: asyncio.Queue[Sequence[bytes] | None]
     copied_counts: list[int]
     worker_idx: int
+    is_sole_writer: bool = False
 
 
 def can_compile_v2_slices_parallel(hasher) -> bool:
@@ -299,6 +300,8 @@ async def _copy_one_raw_table(
     table_name: str,
     columns: tuple[str, ...],
     chunks: Sequence[bytes] | AsyncIterable[bytes],
+    *,
+    should_freeze: bool = False,
 ) -> int:
     """Stream raw binary COPY chunks while racing against connection termination under backpressure."""
     terminated_event = asyncio.Event()
@@ -311,6 +314,7 @@ async def _copy_one_raw_table(
 
     if has_listener:
         worker_conn.add_termination_listener(_on_terminated)
+    copy_kwargs = {"freeze": True} if should_freeze and isinstance(worker_conn, asyncpg.Connection) else {}
     copy_task: asyncio.Task[object] = asyncio.create_task(
         worker_conn.copy_to_table(
             table_name,
@@ -318,6 +322,7 @@ async def _copy_one_raw_table(
             columns=columns,
             source=_wrap_raw_copy_chunks(chunks),
             format="binary",
+            **copy_kwargs,
         )
     )
     term_waiter: asyncio.Task[bool] = asyncio.create_task(terminated_event.wait())
@@ -369,7 +374,10 @@ async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState, copied_t
             await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
             await worker_conn.execute(
                 f"LOCK TABLE ONLY {state.quoted_schema}.network_office_dict, "
-                f"ONLY {state.quoted_schema}.network_slice_ref IN ROW EXCLUSIVE MODE NOWAIT"
+                f"ONLY {state.quoted_schema}.network_slice_ref IN ACCESS EXCLUSIVE MODE NOWAIT"
+            )
+            await worker_conn.execute(
+                f"TRUNCATE ONLY {state.quoted_schema}.network_office_dict, ONLY {state.quoted_schema}.network_slice_ref"
             )
             while True:
                 try:
@@ -381,7 +389,12 @@ async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState, copied_t
                 )
                 copied_dict = (
                     await _copy_one_raw_table(
-                        worker_conn, state.schema_name, "network_office_dict", _DICT_COLUMNS, dict_chunks
+                        worker_conn,
+                        state.schema_name,
+                        "network_office_dict",
+                        _DICT_COLUMNS,
+                        dict_chunks,
+                        should_freeze=True,
                     )
                     if dict_chunks
                     else 0
@@ -389,7 +402,12 @@ async def _run_single_slice_worker(pool, state: _ParallelV2WorkerState, copied_t
                 dict_chunks = ()
                 copied_refs = (
                     await _copy_one_raw_table(
-                        worker_conn, state.schema_name, "network_slice_ref", _REF_COLUMNS, ref_chunks
+                        worker_conn,
+                        state.schema_name,
+                        "network_slice_ref",
+                        _REF_COLUMNS,
+                        ref_chunks,
+                        should_freeze=True,
                     )
                     if ref_chunks
                     else 0
@@ -461,19 +479,27 @@ async def _run_persistent_table_worker(pool, state: _ParallelV2WorkerState, spec
             await worker_conn.execute("BEGIN")
             await disable_coordinator_timeouts(worker_conn)
             await worker_conn.execute("SET LOCAL client_connection_check_interval = '1s'")
-            await worker_conn.execute(
-                f"LOCK TABLE ONLY {state.quoted_schema}.{spec.table_name} IN ROW EXCLUSIVE MODE NOWAIT"
-            )
+            if spec.is_sole_writer:
+                await worker_conn.execute(
+                    f"LOCK TABLE ONLY {state.quoted_schema}.{spec.table_name} IN ACCESS EXCLUSIVE MODE NOWAIT"
+                )
+                await worker_conn.execute(f"TRUNCATE ONLY {state.quoted_schema}.{spec.table_name}")
+            else:
+                await worker_conn.execute(
+                    f"LOCK TABLE ONLY {state.quoted_schema}.{spec.table_name} IN ROW EXCLUSIVE MODE NOWAIT"
+                )
             first_chunks = await spec.chunk_queue.get()
             if first_chunks is not None:
                 initial_batches = [first_chunks]
                 first_chunks = None
+                freeze_kwargs = {"should_freeze": True} if spec.is_sole_writer else {}
                 spec.copied_counts[spec.worker_idx] = await _copy_one_raw_table(
                     worker_conn,
                     state.schema_name,
                     spec.table_name,
                     spec.columns,
                     _iter_queued_chunks(initial_batches, spec.chunk_queue),
+                    **freeze_kwargs,
                 )
             await worker_conn.execute("COMMIT")
         except BaseException:
@@ -580,7 +606,14 @@ async def _run_split_persistent_workers(
                 _run_persistent_table_worker(
                     pool,
                     state,
-                    _PersistentTableWorkerSpec("network_office_dict", _DICT_COLUMNS, dict_queue, dict_counts, idx),
+                    _PersistentTableWorkerSpec(
+                        "network_office_dict",
+                        _DICT_COLUMNS,
+                        dict_queue,
+                        dict_counts,
+                        idx,
+                        is_sole_writer=(dict_workers == 1),
+                    ),
                 )
             )
             for idx in range(dict_workers)
@@ -590,7 +623,14 @@ async def _run_split_persistent_workers(
                 _run_persistent_table_worker(
                     pool,
                     state,
-                    _PersistentTableWorkerSpec("network_slice_ref", _REF_COLUMNS, ref_queue, ref_counts, idx),
+                    _PersistentTableWorkerSpec(
+                        "network_slice_ref",
+                        _REF_COLUMNS,
+                        ref_queue,
+                        ref_counts,
+                        idx,
+                        is_sole_writer=(ref_workers == 1),
+                    ),
                 )
             )
             for idx in range(ref_workers)

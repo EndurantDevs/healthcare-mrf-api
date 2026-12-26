@@ -354,7 +354,14 @@ async def _prepare_new_refs(connection, copy_target, work):
 _V2_COPY_CHUNK_BYTES = 32 * 1024 * 1024
 
 
-async def _copy_binary_blob(connection, schema_name, table_name, columns, blob):
+async def _copy_binary_blob(connection, schema_name, table_name, columns, blob, *, should_freeze: bool = False):
+    import asyncpg
+
+    copy_kwargs = (
+        {"freeze": True}
+        if should_freeze and isinstance(connection, asyncpg.Connection) and connection.is_in_transaction()
+        else {}
+    )
     with io.BytesIO(blob) as copy_stream:
         status = await drain_operation(
             connection.copy_to_table(
@@ -363,6 +370,7 @@ async def _copy_binary_blob(connection, schema_name, table_name, columns, blob):
                 columns=columns,
                 source=copy_stream,
                 format="binary",
+                **copy_kwargs,
             ),
             preserve_cancellation=True,
         )
@@ -371,6 +379,8 @@ async def _copy_binary_blob(connection, schema_name, table_name, columns, blob):
 
 async def _prepare_v2_slices_native(connection, copy_target, work, hasher_cls):
     """Stream work rows into Rust v2 slice compiler and bulk-COPY office dict + int4[] slice refs."""
+    from process.network_phase_transactions import has_truncated_for_copy_freeze
+
     accumulator = hasher_cls()
     await _stream_work_to_slice_accumulator(connection, work, accumulator)
     candidate_uuid = UUID(copy_target.candidate_id)
@@ -379,8 +389,18 @@ async def _prepare_v2_slices_native(connection, copy_target, work, hasher_cls):
         preserve_cancellation=True,
     )
     dict_columns = ("office_id", "location_key", "network_ids")
+    can_freeze = await has_truncated_for_copy_freeze(
+        connection, copy_target.schema_name, ("network_office_dict", "network_slice_ref"), dict_columns
+    )
     while (dict_chunk := accumulator.take_v2_dict_copy_chunk(_V2_COPY_CHUNK_BYTES)) is not None:
-        await _copy_binary_blob(connection, copy_target.schema_name, "network_office_dict", dict_columns, dict_chunk)
+        await _copy_binary_blob(
+            connection,
+            copy_target.schema_name,
+            "network_office_dict",
+            dict_columns,
+            dict_chunk,
+            should_freeze=can_freeze,
+        )
     ref_columns = (
         "network_id",
         "office_bucket",
@@ -393,7 +413,7 @@ async def _prepare_v2_slices_native(connection, copy_target, work, hasher_cls):
     copied_slices = 0
     while (ref_chunk := accumulator.take_v2_ref_copy_chunk(_V2_COPY_CHUNK_BYTES)) is not None:
         copied_slices += await _copy_binary_blob(
-            connection, copy_target.schema_name, "network_slice_ref", ref_columns, ref_chunk
+            connection, copy_target.schema_name, "network_slice_ref", ref_columns, ref_chunk, should_freeze=can_freeze
         )
     if copied_slices != total_slices:
         from process.network_membership_slices import NetworkMembershipSliceError
