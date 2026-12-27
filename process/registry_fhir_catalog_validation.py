@@ -520,10 +520,9 @@ _PRODUCTS_SQL = """SELECT count(*)>0 AS invalid FROM {control}.registry_approved
      AND b.binding_id=CASE WHEN pg_input_is_valid(a.record_key,'uuid') THEN a.record_key::uuid END)"""
 
 
-async def _resolve_prior_catalog_namespace(connection, control: str, snapshot, inputs) -> str | None:
+async def _resolve_prior_catalog_namespace(connection, control: str, snapshot, inputs=None) -> str | None:
     """Resolve the predecessor catalog schema for verifying disappeared-network last_good carry rows."""
-    if "imported_source_inventory" not in inputs:
-        return None
+    del inputs
     custody = snapshot.get("custody_json")
     custody_map = json.loads(custody) if type(custody) is str else custody
     prior_schema = None
