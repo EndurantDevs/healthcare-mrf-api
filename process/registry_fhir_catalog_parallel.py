@@ -14,6 +14,7 @@ from typing import Any
 import asyncpg
 
 from db.plan_release_storage import storage_identifier
+from process.network_phase_transactions import disable_coordinator_timeouts
 from process.registry_fhir_catalog_reference_rollup import fhir_catalog_reference_workspace
 from process.registry_fhir_catalog_sources import FHIRCatalogSourceDisposition
 from process.registry_fhir_catalog_store import (
@@ -90,22 +91,28 @@ async def _write_buffered_source_observations(
         "copy_batches": 0,
         "payload_bytes": 0,
     }
-    async with worker_conn.transaction(), fhir_catalog_copy_landings(worker_conn, target_ctx.copy_target):
-        for obs_batch in buffered_source.batches:
-            receipt = await write_fhir_catalog_rows(
-                worker_conn, target_ctx.copy_target, "registry_fhir_catalog_observation", obs_batch, **options_by_name
+    async with worker_conn.transaction():
+        await disable_coordinator_timeouts(worker_conn)
+        async with fhir_catalog_copy_landings(worker_conn, target_ctx.copy_target):
+            for obs_batch in buffered_source.batches:
+                receipt = await write_fhir_catalog_rows(
+                    worker_conn,
+                    target_ctx.copy_target,
+                    "registry_fhir_catalog_observation",
+                    obs_batch,
+                    **options_by_name,
+                )
+                counts_by_kind["observation_rows"] += receipt["input_rows"]
+                counts_by_kind["copy_batches"] += receipt["batches"]
+                counts_by_kind["payload_bytes"] += receipt["payload_bytes"]
+            await write_fhir_catalog_rows(
+                worker_conn,
+                target_ctx.copy_target,
+                "registry_fhir_catalog_source",
+                [_staged_source_row(buffered_source.disposition, buffered_source.generation, counts_by_kind)],
+                columns=TABLE_COLUMNS["registry_fhir_catalog_source"][:-1],
+                **options_by_name,
             )
-            counts_by_kind["observation_rows"] += receipt["input_rows"]
-            counts_by_kind["copy_batches"] += receipt["batches"]
-            counts_by_kind["payload_bytes"] += receipt["payload_bytes"]
-        await write_fhir_catalog_rows(
-            worker_conn,
-            target_ctx.copy_target,
-            "registry_fhir_catalog_source",
-            [_staged_source_row(buffered_source.disposition, buffered_source.generation, counts_by_kind)],
-            columns=TABLE_COLUMNS["registry_fhir_catalog_source"][:-1],
-            **options_by_name,
-        )
     counts_by_kind["seconds"] = perf_counter() - buffered_source.started
     return counts_by_kind
 
@@ -126,28 +133,25 @@ async def _run_source_pool_extract_worker(
         workspace = await stack.enter_async_context(fhir_catalog_reference_workspace(src_conn))
         await stack.enter_async_context(src_conn.transaction(isolation="repeatable_read", readonly=True))
         await src_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
-        await src_conn.execute(
-            "SET LOCAL search_path = pg_catalog, pg_temp, public; SET LOCAL idle_in_transaction_session_timeout = '0'"
-        )
+        await src_conn.execute("SET LOCAL search_path = pg_catalog, pg_temp, public")
+        await disable_coordinator_timeouts(src_conn)
         while True:
             queued = await queue.get()
             if queued is None:
                 return
             idx, _generation, disposition = queued
-            async with (
-                loader_pool.acquire() as ldr_conn,
-                ldr_conn.transaction(),
-                fhir_catalog_copy_landings(ldr_conn, target_ctx.copy_target),
-            ):
-                extracted_by_index[idx] = await stage_fhir_catalog_source(
-                    src_conn,
-                    ldr_conn,
-                    target_ctx.copy_target,
-                    disposition,
-                    loader_role=target_ctx.loader_role,
-                    control_schema=target_ctx.control_schema,
-                    reference_workspace=workspace,
-                )
+            async with loader_pool.acquire() as ldr_conn, ldr_conn.transaction():
+                await disable_coordinator_timeouts(ldr_conn)
+                async with fhir_catalog_copy_landings(ldr_conn, target_ctx.copy_target):
+                    extracted_by_index[idx] = await stage_fhir_catalog_source(
+                        src_conn,
+                        ldr_conn,
+                        target_ctx.copy_target,
+                        disposition,
+                        loader_role=target_ctx.loader_role,
+                        control_schema=target_ctx.control_schema,
+                        reference_workspace=workspace,
+                    )
 
 
 async def _extract_via_source_pool(
@@ -218,6 +222,7 @@ async def _open_direct_spill_stream(state: _DirectExportState, loader_pool, targ
     state.direct_stack = AsyncExitStack()
     state.direct_conn = await state.direct_stack.enter_async_context(loader_pool.acquire())
     await state.direct_stack.enter_async_context(state.direct_conn.transaction())
+    await disable_coordinator_timeouts(state.direct_conn)
     await state.direct_stack.enter_async_context(fhir_catalog_copy_landings(state.direct_conn, target_ctx.copy_target))
     for pending_batch in state.buffered_batches:
         await _flush_direct_batch(state, target_ctx, pending_batch)
@@ -421,21 +426,19 @@ async def _run_relationship_chain_worker(
         if chain is None:
             return
         for idx, _generation, disposition, status in chain:
-            async with (
-                loader_pool.acquire() as worker_conn,
-                worker_conn.transaction(),
-                fhir_catalog_copy_landings(worker_conn, copy_target),
-            ):
-                counts_by_index[idx] = await project_fhir_catalog_relationships(
-                    worker_conn,
-                    copy_target,
-                    disposition,
-                    snapshot,
-                    grant=options_by_name["grant"],
-                    loader_role=options_by_name["loader_role"],
-                    status=status,
-                    approved_maps=options_by_name["approved_maps"],
-                )
+            async with loader_pool.acquire() as worker_conn, worker_conn.transaction():
+                await disable_coordinator_timeouts(worker_conn)
+                async with fhir_catalog_copy_landings(worker_conn, copy_target):
+                    counts_by_index[idx] = await project_fhir_catalog_relationships(
+                        worker_conn,
+                        copy_target,
+                        disposition,
+                        snapshot,
+                        grant=options_by_name["grant"],
+                        loader_role=options_by_name["loader_role"],
+                        status=status,
+                        approved_maps=options_by_name["approved_maps"],
+                    )
 
 
 async def project_relationships_parallel(
@@ -517,7 +520,7 @@ async def _stage_pending_extracts_for_parallel(
     source_pool,
 ) -> dict[int, dict[str, Any]]:
     """Run Stage 3A extraction across parallel workers (or inline fallback) before opening pg_temp tables."""
-    from process.network_phase_transactions import commit_phase, disable_coordinator_timeouts, held_phase
+    from process.network_phase_transactions import commit_phase, held_phase
     from process.registry_fhir_catalog_reporting import current_fhir_catalog_report
     from process.registry_fhir_catalog_sync import stage_fhir_catalog_source
 
@@ -837,7 +840,7 @@ async def _run_stage3c_and_report(
     approved_maps: tuple[tuple, tuple],
 ) -> None:
     """Commit Stage 3B, project pending relationships across source_id chains, and emit source reports."""
-    from process.network_phase_transactions import commit_phase, disable_coordinator_timeouts
+    from process.network_phase_transactions import commit_phase
     from process.registry_fhir_catalog_reporting import current_fhir_catalog_report
 
     await commit_phase(spec.loader)

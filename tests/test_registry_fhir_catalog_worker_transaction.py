@@ -804,3 +804,112 @@ async def test_catalog_pending_resume_preserves_original_date_and_compares_build
     assert connection.fetchrow.await_count == 2
     query, policy = connection.fetchrow.await_args.args
     assert "LIMIT 1" in query and "published_at IS NULL" in query and policy == config.grant.sha256
+
+
+class _TimeoutRecordingConnection:
+    def __init__(self, label: str, events: list[tuple[str, str]]):
+        self.label = label
+        self.events = events
+        self.is_in_tx = False
+
+    def get_server_version(self):
+        return SimpleNamespace(major=19, minor=0)
+
+    @asynccontextmanager
+    async def transaction(self, **_kwargs):
+        self.is_in_tx = True
+        self.events.append((self.label, "begin"))
+        try:
+            yield
+        finally:
+            self.is_in_tx = False
+            self.events.append((self.label, "commit"))
+
+    async def execute(self, statement: str, *_args):
+        assert self.is_in_tx, f"{self.label} executed outside transaction: {statement}"
+        self.events.append((self.label, statement))
+
+
+class _SingleWorkerPool:
+    def __init__(self, label: str, events: list[tuple[str, str]]):
+        self.label = label
+        self.events = events
+
+    @asynccontextmanager
+    async def acquire(self):
+        yield _TimeoutRecordingConnection(self.label, self.events)
+
+
+def _stub_parallel_catalog_deps(monkeypatch, events: list[tuple[str, str]]):
+    from process import registry_fhir_catalog_parallel as cat_parallel
+    from process import registry_fhir_catalog_sync as sync
+
+    @asynccontextmanager
+    async def fake_landings(conn, _target):
+        events.append((conn.label, "landings"))
+        yield
+
+    @asynccontextmanager
+    async def fake_workspace(_conn):
+        yield "ws"
+
+    monkeypatch.setattr(cat_parallel, "fhir_catalog_copy_landings", fake_landings)
+    monkeypatch.setattr(cat_parallel, "fhir_catalog_reference_workspace", fake_workspace)
+    monkeypatch.setattr(
+        cat_parallel,
+        "write_fhir_catalog_rows",
+        AsyncMock(return_value={"input_rows": 1, "batches": 1, "payload_bytes": 10}),
+    )
+    monkeypatch.setattr(sync, "_staged_source_row", lambda *_a, **_kw: ("row",))
+    monkeypatch.setattr(sync, "stage_fhir_catalog_source", AsyncMock(return_value={"source_rows": 1}))
+    monkeypatch.setattr(sync, "project_fhir_catalog_relationships", AsyncMock(return_value=1))
+    return cat_parallel
+
+
+@pytest.mark.asyncio
+async def test_parallel_catalog_worker_transactions_disable_idle_and_transaction_timeouts(monkeypatch):
+    events: list[tuple[str, str]] = []
+    cat_parallel = _stub_parallel_catalog_deps(monkeypatch, events)
+    target_ctx = cat_parallel._WriteTargetContext(object(), "loader_role", "control_schema")
+    state = cat_parallel._DirectExportState(buffered_batches=[[("row",)]])
+    await cat_parallel._open_direct_spill_stream(state, _SingleWorkerPool("spill", events), target_ctx)
+    assert state.direct_stack is not None
+    await state.direct_stack.aclose()
+
+    buffered = cat_parallel._BufferedSourcePayload(0, "g" * 64, object(), [[("row",)]], 1, 0.0)
+    await cat_parallel._write_buffered_source_observations(
+        _TimeoutRecordingConnection("buffered", events), target_ctx, buffered
+    )
+
+    src_queue: asyncio.Queue = asyncio.Queue()
+    src_queue.put_nowait((0, "g" * 64, object()))
+    src_queue.put_nowait(None)
+    await cat_parallel._run_source_pool_extract_worker(
+        _SingleWorkerPool("src", events),
+        _SingleWorkerPool("ldr", events),
+        "00000001-00000001-1",
+        src_queue,
+        target_ctx,
+        {},
+    )
+
+    rel_queue: asyncio.Queue = asyncio.Queue()
+    rel_queue.put_nowait([(0, "g" * 64, object(), "current")])
+    rel_queue.put_nowait(None)
+    await cat_parallel._run_relationship_chain_worker(
+        _SingleWorkerPool("rel", events),
+        rel_queue,
+        object(),
+        {},
+        {"grant": object(), "loader_role": "loader_role", "approved_maps": ((), ())},
+        {},
+    )
+
+    for label in ("spill", "buffered", "src", "ldr", "rel"):
+        label_events = [entry for who, entry in events if who == label]
+        assert "SET LOCAL idle_in_transaction_session_timeout = '0'" in label_events
+        assert "SET LOCAL transaction_timeout = '0'" in label_events
+        if "landings" in label_events:
+            assert label_events.index("SET LOCAL idle_in_transaction_session_timeout = '0'") < label_events.index(
+                "landings"
+            )
