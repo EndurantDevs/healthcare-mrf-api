@@ -674,19 +674,39 @@ def _non_overlapping_facility_ownership_sql(
     )
 
 
+def _network_facility_lookup_sql(active_network_scope: Any) -> str | None:
+    """Return the direct physical retained base table for facility_anchor checks on compact network scopes."""
+    if active_network_scope is None or not getattr(active_network_scope, "is_compact_network_selection", False):
+        return None
+    manifest = getattr(active_network_scope, "manifest", None)
+    layout = getattr(manifest, "compact_layout", None)
+    if layout is None or getattr(layout, "custom", None) is not None:
+        return None
+    base = getattr(layout, "base", None)
+    if base is None:
+        return None
+    from process.network_compact_layout import compact_identifier
+
+    return f"ONLY {compact_identifier(base.schema_name)}.{compact_identifier(base.table_name)}"
+
+
 def _projection_facility_ownership_guard_sql(
     alias: str,
     address_table_sql: str,
     *,
     has_inferred_npi: bool = True,
+    facility_lookup_sql: str | None = None,
 ) -> str:
     """Exclude projection rows backed by a facility_anchor whose (npi, address_key) has an npi row."""
     fac_npi = "COALESCE(_fac.npi, _fac.inferred_npi)" if has_inferred_npi else "_fac.npi"
     coalesced_match = f"AND COALESCE(_own.npi, _own.inferred_npi) = {fac_npi} " if has_inferred_npi else ""
+    fac_table_sql = facility_lookup_sql or address_table_sql
+    fac_origin_filter = "AND _fac.row_origin <> 'network_custom' " if facility_lookup_sql else ""
     return (
         f"NOT EXISTS ("
-        f"SELECT 1 FROM {address_table_sql} AS _fac "
+        f"SELECT 1 FROM {fac_table_sql} AS _fac "
         f"WHERE _fac.location_key = {alias}.location_key "
+        f"{fac_origin_filter}"
         f"AND _fac.entity_type = 'facility_anchor' "
         f"AND EXISTS ("
         f"SELECT 1 FROM {address_table_sql} AS _own "
@@ -727,10 +747,16 @@ def _with_projection_ownership_guard(
     *,
     needs_guard: bool,
     has_inferred_npi: bool,
+    facility_lookup_sql: str | None = None,
 ) -> str:
     if not needs_guard:
         return predicate
-    guard = _projection_facility_ownership_guard_sql("a", address_table_sql, has_inferred_npi=has_inferred_npi)
+    guard = _projection_facility_ownership_guard_sql(
+        "a",
+        address_table_sql,
+        has_inferred_npi=has_inferred_npi,
+        facility_lookup_sql=facility_lookup_sql,
+    )
     return f"({predicate} AND {guard})"
 
 
@@ -747,7 +773,11 @@ def _projection_nearby_score_filter_sql(
                 "a", context.min_score, network_ids, has_network_scores=True, explicit=context.is_score_explicit
             )
             return _with_projection_ownership_guard(
-                base_net, context.address_table_sql, needs_guard=has_entity_type, has_inferred_npi=has_inferred_npi
+                base_net,
+                context.address_table_sql,
+                needs_guard=has_entity_type,
+                has_inferred_npi=has_inferred_npi,
+                facility_lookup_sql=_network_facility_lookup_sql(context.active_network_scope),
             )
     elif context.has_provider_projection and context.has_provider_scores:
         needs_proj_guard = has_entity_type and not context.has_facility_ownership
@@ -1458,6 +1488,38 @@ def _optional_projection_ownership_guard_sql(
     return _non_overlapping_facility_ownership_sql("a", address_table_sql, has_inferred_npi=has_inferred)
 
 
+def _resolve_nearby_ownership_guard_sql(
+    context: _NearbyScoreFilterContext,
+    score_predicate: str | None,
+    unified_columns: set[str],
+) -> str | None:
+    """Resolve ownership guard using direct physical base lookup when scoped to a compact network projection."""
+    if context.has_network_projection:
+        facility_lookup_sql = _network_facility_lookup_sql(context.active_network_scope)
+        if (
+            facility_lookup_sql is not None
+            and context.is_unified_geo
+            and not (score_predicate and "facility_anchor" in score_predicate)
+            and (not unified_columns or "entity_type" in unified_columns)
+        ):
+            has_inferred = not unified_columns or "inferred_npi" in unified_columns
+            return _projection_facility_ownership_guard_sql(
+                "a",
+                context.address_table_sql,
+                has_inferred_npi=has_inferred,
+                facility_lookup_sql=facility_lookup_sql,
+            )
+    return _optional_projection_ownership_guard_sql(
+        is_unified_geo=context.is_unified_geo,
+        has_network_projection=context.has_network_projection,
+        has_provider_projection=context.has_provider_projection,
+        has_facility_ownership=context.has_facility_ownership,
+        score_predicate=score_predicate,
+        address_table_sql=context.address_table_sql,
+        unified_columns=unified_columns,
+    )
+
+
 async def _append_nearby_score_and_ownership_filters(
     extra_filters: list[str],
     context: _NearbyScoreFilterContext,
@@ -1473,15 +1535,7 @@ async def _append_nearby_score_and_ownership_filters(
         score_predicate = await _nearby_address_score_filter_sql(context, _load_cached_unified_columns)
         if score_predicate:
             extra_filters.append(score_predicate)
-    ownership_guard = _optional_projection_ownership_guard_sql(
-        is_unified_geo=context.is_unified_geo,
-        has_network_projection=context.has_network_projection,
-        has_provider_projection=context.has_provider_projection,
-        has_facility_ownership=context.has_facility_ownership,
-        score_predicate=score_predicate,
-        address_table_sql=context.address_table_sql,
-        unified_columns=unified_columns,
-    )
+    ownership_guard = _resolve_nearby_ownership_guard_sql(context, score_predicate, unified_columns)
     if ownership_guard:
         extra_filters.append(ownership_guard)
 

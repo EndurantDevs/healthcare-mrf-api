@@ -639,3 +639,77 @@ def test_filter_batch_address_state_tracks_and_clears_fallback_floors():
         RequestParameters({"address_key": ["00000000-0000-0000-0000-000000000099"]}),
     )
     assert cleared.score_fallback_floors == {}
+
+
+def _compact_network_scope_fixture(*, with_custom: bool):
+    from types import SimpleNamespace
+
+    from process.network_compact_layout import CompactAddressRelation, CompactEdgeArtifact, CompactNetworkLayout
+
+    cand_id = "00000000-0000-0000-0000-000000000017"
+    cand_schema = "network_candidate_00000000000000000000000000000017"
+    base_rel = CompactAddressRelation("mrf", "entity_address_unified_retained_42")
+    custom_rel = CompactAddressRelation(cand_schema, "entity_address_unified") if with_custom else None
+    layout = CompactNetworkLayout(
+        ref_map=CompactAddressRelation(cand_schema, "network_slice_ref"),
+        base=base_rel,
+        artifacts=(CompactEdgeArtifact(cand_id, cand_schema),),
+        custom=custom_rel,
+    )
+    return SimpleNamespace(
+        is_compact_network_selection=True,
+        network_ids=(2108,),
+        provider_only=None,
+        manifest=SimpleNamespace(compact_layout=layout),
+    )
+
+
+@pytest.mark.asyncio
+async def test_compact_network_facility_ownership_guard_uses_direct_base_lookup():
+    """Verify compact scopes without custom overlays target physical base heap for _fac checks."""
+    from types import SimpleNamespace
+
+    from api import npi_address_score_helpers as score_helpers
+
+    no_custom_scope = _compact_network_scope_fixture(with_custom=False)
+    with_custom_scope = _compact_network_scope_fixture(with_custom=True)
+    non_compact_scope = SimpleNamespace(is_compact_network_selection=False, manifest=None)
+
+    expected_base_sql = 'ONLY "mrf"."entity_address_unified_retained_42"'
+    assert score_helpers._network_facility_lookup_sql(no_custom_scope) == expected_base_sql
+    assert score_helpers._network_facility_lookup_sql(with_custom_scope) is None
+    assert score_helpers._network_facility_lookup_sql(non_compact_scope) is None
+    assert score_helpers._network_facility_lookup_sql(None) is None
+
+    scoped_rel = "(SELECT * FROM scoped_net)"
+    direct_guard = score_helpers._projection_facility_ownership_guard_sql(
+        "a", scoped_rel, has_inferred_npi=True, facility_lookup_sql=expected_base_sql
+    )
+    assert f"FROM {expected_base_sql} AS _fac" in direct_guard
+    assert "AND _fac.row_origin <> 'network_custom'" in direct_guard
+    assert f"FROM {scoped_rel} AS _own" in direct_guard
+
+    unified_cols = {"entity_type", "inferred_npi", "confidence_score", "global_logit"}
+    for min_score in (45, 0):
+        for scope, expect_direct in ((no_custom_scope, True), (with_custom_scope, False)):
+            filters: list[str] = []
+            ctx = score_helpers._NearbyScoreFilterContext(
+                min_score=min_score,
+                is_score_explicit=(min_score == 0),
+                address_table_sql=scoped_rel,
+                is_unified_geo=True,
+                has_network_projection=True,
+                has_scoped_scores=True,
+                active_network_scope=scope,
+                has_provider_projection=False,
+                has_provider_scores=False,
+            )
+            await score_helpers._append_nearby_score_and_ownership_filters(filters, ctx, unified_cols)
+            joined_sql = " ".join(filters)
+            if expect_direct:
+                assert f"FROM {expected_base_sql} AS _fac" in joined_sql
+                assert "AND _fac.row_origin <> 'network_custom'" in joined_sql
+                assert f"FROM {scoped_rel} AS _own" in joined_sql
+            else:
+                assert f"FROM {scoped_rel} AS _fac" in joined_sql
+                assert expected_base_sql not in joined_sql
