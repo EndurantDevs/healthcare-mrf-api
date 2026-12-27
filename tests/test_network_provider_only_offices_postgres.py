@@ -1279,3 +1279,125 @@ async def test_geo_search_retained_base_po_evidence_prefilter_parity(po_pg):
             assert set(fallback_primary) == set(wide_primary)
         finally:
             po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
+
+
+async def _walk_uncounted_near_pages(
+    po_pg, session, network_ids: tuple[int, ...], extra_args_by_name: dict[str, str], *, manifest=None
+) -> list[tuple[int, str]]:
+    seen_identities: list[tuple[int, str]] = []
+    cursor = None
+    for _ in range(20):
+        page_args_by_name = {"paginate": "true", "include_total": "false", **extra_args_by_name}
+        if cursor:
+            page_args_by_name["cursor"] = cursor
+        page_body = await _near_json(po_pg, session, network_ids, page_args_by_name, manifest=manifest)
+        for office_item in page_body["items"]:
+            seen_identities.append((int(office_item["npi"]), str(office_item["address_key"]).lower()))
+        cursor = page_body.get("next_cursor")
+        if not page_body.get("has_more"):
+            break
+    assert len(seen_identities) == len(set(seen_identities)), f"duplicate identities: {seen_identities}"
+    return seen_identities
+
+
+async def _seed_overlapping_facility_anchor(po_pg, fac_loc: str) -> None:
+    fac_lat, fac_long = _chicago(0.0065)
+    await po_pg.conn.execute(
+        """
+        INSERT INTO mrf.entity_address_unified_retained_1 (
+            location_key, checksum, address_precision, entity_type, entity_id, npi, address_key,
+            row_origin, type, first_line, city_name, state_name, state_code, postal_code, zip5,
+            lat, long, confidence_score, global_logit, source_count, taxonomy_array, premise_key
+        )
+        SELECT $1, 9999, address_precision, 'facility_anchor', 'fac-4', npi, address_key,
+               'base', 'site', '401 FAC ANCHOR', city_name, state_name, state_code, postal_code, zip5,
+               $3, $4, confidence_score, global_logit, source_count, taxonomy_array, premise_key
+          FROM mrf.entity_address_unified_retained_1
+         WHERE location_key = $2
+        """,
+        fac_loc,
+        _LOC_4_OFFICE,
+        fac_lat,
+        fac_long,
+    )
+    await po_pg.conn.execute(
+        f'INSERT INTO "{_CANDIDATE_SCHEMA}".network_office_dict (office_id, location_key, network_ids) '
+        f"VALUES (99, $1, ARRAY[{_NET_MIXED}])",
+        fac_loc,
+    )
+    await po_pg.conn.execute(
+        f"""
+        INSERT INTO "{_CANDIDATE_SCHEMA}".network_geo_search (
+            location_key, npi, inferred_npi, address_key, lat, long, state_name, city_name,
+            type, address_precision, taxonomy_array, zip5, postal_code, confidence_score,
+            source_count, entity_type, geo, canonical_network_ids, max_network_score,
+            network_scores, entity_type_code, primary_taxonomy_array, npi_exists, zip5_valid
+        )
+        SELECT $1, npi, inferred_npi, address_key, $3::double precision::numeric, $4::double precision::numeric,
+               state_name, city_name, 'site', address_precision, taxonomy_array, zip5, postal_code, confidence_score,
+               source_count, 'facility_anchor',
+               Geography(ST_MakePoint($4::double precision, $3::double precision)),
+               canonical_network_ids, max_network_score, network_scores,
+               entity_type_code, primary_taxonomy_array, npi_exists, zip5_valid
+          FROM "{_CANDIDATE_SCHEMA}".network_geo_search
+         WHERE location_key = $2
+        """,
+        fac_loc,
+        _LOC_4_OFFICE,
+        fac_lat,
+        fac_long,
+    )
+
+
+async def test_geo_search_bounded_combined_po_and_direct_facility_lookup_parity(po_pg, monkeypatch):
+    """Verify bounded combined PO geo pages and direct physical-base facility_anchor lookup match full-radius results."""
+    from api import provider_geo_sql as geo_sql_mod
+
+    bounded_hits: list[int] = []
+    orig_bounded = geo_sql_mod._fetch_bounded_combined_po_batch
+
+    async def _spied_bounded(*args, **kwargs):
+        result = await orig_bounded(*args, **kwargs)
+        if result is not None:
+            bounded_hits.append(len(result))
+        return result
+
+    monkeypatch.setattr(geo_sql_mod, "_fetch_bounded_combined_po_batch", _spied_bounded)
+    async with async_sessionmaker(po_pg.engine)() as session:
+        ref_mixed = await _walk_near_pages(po_pg, session, (_NET_MIXED,), {})
+        assert await _walk_uncounted_near_pages(po_pg, session, (_NET_MIXED,), {"limit": "1"}) == ref_mixed
+        assert await _walk_uncounted_near_pages(po_pg, session, (_NET_MIXED,), {"limit": "2"}) == ref_mixed
+
+        ref_multi = await _walk_near_pages(po_pg, session, (_NET_OFFICE, _NET_PURE_PO), {})
+        assert (
+            await _walk_uncounted_near_pages(po_pg, session, (_NET_OFFICE, _NET_PURE_PO), {"limit": "1"}) == ref_multi
+        )
+        assert (
+            await _walk_uncounted_near_pages(po_pg, session, (_NET_OFFICE, _NET_PURE_PO), {"limit": "2"}) == ref_multi
+        )
+        assert bounded_hits, "expected _fetch_bounded_combined_po_batch to serve bounded combined pages"
+
+        # Test no-custom retained layout with a closer overlapping facility_anchor row.
+        await po_pg.conn.execute(
+            f'DELETE FROM "{_CANDIDATE_SCHEMA}".network_geo_search WHERE location_key = $1', _LOC_6_MANUAL
+        )
+        await _seed_overlapping_facility_anchor(po_pg, "f" * 63 + "a")
+        no_custom_manifest = _build_manifest(base_table="entity_address_unified_retained_1", with_custom=False)
+        for score_args_by_name in ({}, {"min_address_score": "0"}):
+            ref_no_custom = await _walk_near_pages(
+                po_pg, session, (_NET_MIXED,), score_args_by_name, manifest=no_custom_manifest
+            )
+            bounded_no_custom = await _walk_uncounted_near_pages(
+                po_pg, session, (_NET_MIXED,), {"limit": "1", **score_args_by_name}, manifest=no_custom_manifest
+            )
+            assert bounded_no_custom == ref_no_custom
+            first_page = await _near_json(
+                po_pg,
+                session,
+                (_NET_MIXED,),
+                {"paginate": "true", "limit": "5", **score_args_by_name},
+                manifest=no_custom_manifest,
+            )
+            assert all(office_entry["first_line"] != "401 FAC ANCHOR" for office_entry in first_page["items"])
+            assert (_NPI_MIXED_HAS_OFFICE, _ADDR_4_OFFICE) in bounded_no_custom
+            assert (_NPI_MIXED_PO_ONLY, _ADDR_5_PUB) in bounded_no_custom

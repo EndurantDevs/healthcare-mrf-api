@@ -1196,3 +1196,163 @@ async def test_resolve_po_scope_probes_bounded_evidence_count_and_index_capabili
     )
     capped_scope = await resolve_network_provider_only_scope(capped_driver, manifest, (1166224,))
     assert capped_scope is not None and capped_scope.po_raw_npi_upper_bound == 15_001
+
+
+def _combined_nearby_fixture(*, include_total: bool = False, with_evidence_prefilter: bool = False):
+    manifest = _compact_manifest()
+    combined = _po_scope(office_ids=(10,), pure_po_ids=(), mixed_ids=(10,))
+    with scope_module.network_address_read_scope(manifest, (10,), provider_only=combined):
+        office_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+        pub_rel = scope_module.scoped_public_base_address_relation_sql()
+        search_sql = scope_module.scoped_geo_search_relation_sql(office_rel)
+    ev_prefilter = (
+        geo_sql_module.PoEvidencePrefilter(
+            evidence_npis_sql="SELECT 1234567890::bigint AS npi",
+            npi_lookup_predicate_sql="a.npi = _pk.npi",
+            npi_filter_sql="",
+        )
+        if with_evidence_prefilter
+        else None
+    )
+    po_branch = geo_sql_module.NearbySqlQuery(
+        taxonomy_conditions="1=1",
+        extra_clause="\n          AND a.confidence_score >= 45",
+        ilike_clause="",
+        use_taxonomy_filter=False,
+        primary_only=False,
+        address_table_sql=pub_rel,
+        geo_precision_clause="",
+        geo_type_clause="",
+        search_table_sql=None if with_evidence_prefilter else "mrf.provider_geo_search_g50",
+        search_provider_facts=not with_evidence_prefilter,
+        search_has_address_score=not with_evidence_prefilter,
+        po_spatial_scope=combined,
+        po_evidence_prefilter=ev_prefilter,
+        address_has_inferred_npi=True,
+    )
+    return geo_sql_module.NearbySqlQuery(
+        taxonomy_conditions="1=1",
+        extra_clause="\n          AND a.max_network_score >= 45",
+        ilike_clause="",
+        use_taxonomy_filter=False,
+        primary_only=False,
+        address_table_sql=office_rel,
+        geo_precision_clause="",
+        geo_type_clause="",
+        search_table_sql=search_sql,
+        combined_po_branch=po_branch,
+        include_total=include_total,
+        address_has_inferred_npi=True,
+    )
+
+
+def test_combined_geo_bounded_page_sql_and_page_edge_cursor_toggle():
+    """Verify first-page edge SQL omits cursor predicates and cursor_bounded caps both combined arms."""
+    from dataclasses import replace
+
+    for with_ev in (False, True):
+        combined_query = _combined_nearby_fixture(include_total=False, with_evidence_prefilter=with_ev)
+        office_only = replace(combined_query, combined_po_branch=None, po_spatial_scope=None)
+        first_edge = geo_sql_module.build_nearby_page_edge_sql(office_only, include_cursor=False)
+        cont_edge = geo_sql_module.build_nearby_page_edge_sql(office_only, include_cursor=True)
+        assert ":cursor_distance_meters" not in first_edge and "OFFSET :limit - 1 LIMIT 1" in first_edge
+        assert ":cursor_distance_meters" in cont_edge
+
+        bounded_sql = geo_sql_module.build_native_nearby_sql(combined_query, cursor_bounded=True)
+        bounded_radius = "LEAST(:radius * 1609.34, CAST(:page_edge_meters AS double precision) * 1.01)"
+        assert bounded_sql.count(bounded_radius) == 2
+        assert "AND a.cursor_distance_meters <= CAST(:page_edge_meters AS double precision)" in bounded_sql
+
+        unbounded_sql = geo_sql_module.build_native_nearby_sql(combined_query, cursor_bounded=False)
+        assert bounded_radius not in unbounded_sql
+        assert ":page_edge_meters" not in unbounded_sql
+
+
+def _fake_geo_row(npi_val: int, addr_key: str, dist_m: float):
+    return SimpleNamespace(_mapping={"npi_code": npi_val, "address_key": addr_key, "cursor_distance_meters": dist_m})
+
+
+def _patch_noop_nearest_first(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def _noop_nearest(*_args, **_kwargs):
+        yield
+
+    monkeypatch.setattr(geo_sql_module, "nearest_first_pages", _noop_nearest)
+
+
+@pytest.mark.asyncio
+async def test_fetch_bounded_combined_po_batch_pages_and_retries(monkeypatch):
+    """Verify bounded combined PO batch serves first page and retries across edge multipliers."""
+    _patch_noop_nearest_first(monkeypatch)
+    combined_query = _combined_nearby_fixture(include_total=False)
+    base_params_by_name = {"radius": 50.0, "limit": 2}
+    opts_by_name = {"use_search_page": True, "legacy_page_clauses": None}
+
+    row_a = _fake_geo_row(1000000001, _ADDR_OFFICE, 120.0)
+    row_b = _fake_geo_row(1000000002, _ADDR_PUBLIC, 250.0)
+    conn_first = SimpleNamespace(all=AsyncMock(side_effect=[[(250.0,)], [row_a, row_b]]))
+    first_rows = await geo_sql_module.fetch_nearby_batch(
+        conn_first, combined_query, "", base_params_by_name, opts_by_name, is_requested_continuation=False
+    )
+    assert list(first_rows) == [row_a, row_b] and conn_first.all.await_count == 2
+    assert conn_first.all.await_args_list[0].kwargs["limit"] == 2
+    assert conn_first.all.await_args_list[1].kwargs["page_edge_meters"] == 250.0
+
+    conn_retry = SimpleNamespace(
+        all=AsyncMock(side_effect=[[(120.0,)], [row_a], [(120.0,)], [(400.0,)], [row_a, row_b]])
+    )
+    retry_rows = await geo_sql_module.fetch_nearby_batch(
+        conn_retry, combined_query, "", base_params_by_name, opts_by_name, is_requested_continuation=False
+    )
+    assert list(retry_rows) == [row_a, row_b] and conn_retry.all.await_count == 5
+    edge_limits = [call.kwargs["limit"] for call in conn_retry.all.await_args_list if "page_edge_share" in call.kwargs]
+    assert edge_limits == [2, 8, 32]
+
+
+@pytest.mark.asyncio
+async def test_fetch_bounded_combined_po_batch_fallbacks_and_gates(monkeypatch):
+    """Verify sparse probes, far continuations, and gated combined PO queries fall back to full radius."""
+    from dataclasses import replace
+
+    _patch_noop_nearest_first(monkeypatch)
+    combined_query = _combined_nearby_fixture(include_total=False)
+    base_params_by_name = {"radius": 50.0, "limit": 2}
+    opts_by_name = {"use_search_page": True, "legacy_page_clauses": None}
+    row_a = _fake_geo_row(1000000001, _ADDR_OFFICE, 120.0)
+    row_b = _fake_geo_row(1000000002, _ADDR_PUBLIC, 250.0)
+
+    conn_sparse = SimpleNamespace(all=AsyncMock(side_effect=[[], [row_a]]))
+    sparse_rows = await geo_sql_module.fetch_nearby_batch(
+        conn_sparse, combined_query, "", base_params_by_name, opts_by_name, is_requested_continuation=False
+    )
+    assert list(sparse_rows) == [row_a] and conn_sparse.all.await_count == 2
+    assert "page_edge_meters" not in conn_sparse.all.await_args_list[1].kwargs
+
+    cursor_clause = (
+        " AND (a.cursor_distance_meters, a.npi_code, a.address_key) > "
+        "(20000.0, 1, '00000000-0000-0000-0000-000000000000')"
+    )
+    conn_far = SimpleNamespace(all=AsyncMock(return_value=[row_b]))
+    far_rows = await geo_sql_module.fetch_nearby_batch(
+        conn_far,
+        combined_query,
+        cursor_clause,
+        {"radius": 50.0, "limit": 2, "cursor_distance_meters": 20_000.0},
+        opts_by_name,
+        is_requested_continuation=True,
+    )
+    assert list(far_rows) == [row_b] and conn_far.all.await_count == 1
+
+    for gated_query in (
+        replace(combined_query, include_total=True),
+        replace(combined_query, ilike_clause=" AND d.provider_last_name ILIKE :q"),
+        replace(combined_query, use_office_identity=True),
+        replace(combined_query, count_distinct_npis=True),
+    ):
+        conn_gated = SimpleNamespace(all=AsyncMock(return_value=[]))
+        await geo_sql_module.fetch_nearby_batch(
+            conn_gated, gated_query, "", base_params_by_name, opts_by_name, is_requested_continuation=False
+        )
+        assert conn_gated.all.await_count == 1
