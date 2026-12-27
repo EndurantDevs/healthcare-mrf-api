@@ -166,18 +166,13 @@ def assert_full_recipe(ctx, task) -> None:
         or bool(task.get("test_mode", context.get("test_mode", False)))
         or any(context.get(name) for name in ("stage_prepared", "support_stage_prepared", "support_stage_populated"))
         or any(task.get(name) not in (None, "", 0) for name in ("limit_per_source", "source_limit"))
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_LIMIT_PER_SOURCE", "").strip()
-        or native._is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", False)
-        or native._should_keep_raw_stage()
-        or native._is_task_or_env_enabled(
-            task, "reuse_raw_stage", "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE", False
-        )
-        or native._is_task_or_env_enabled(
-            task,
-            "serving_only_refresh",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY",
-            native.DEFAULT_SERVING_ONLY_REFRESH,
-        )
+        or native._is_task_flag_enabled(task, "reuse_stage", False)
+        or bool(context.get("reuse_stage"))
+        or native._should_keep_raw_stage(task, context)
+        or native._is_task_flag_enabled(task, "reuse_raw_stage", False)
+        or bool(context.get("reuse_raw_stage"))
+        or native._is_task_flag_enabled(task, "serving_only_refresh", native.DEFAULT_SERVING_ONLY_REFRESH)
+        or bool(context.get("serving_only_refresh"))
     ):
         raise RuntimeError("entity-address admitted preparation requires a full fresh build")
 
@@ -301,16 +296,16 @@ def _require_non_protected_stage_target(native, db_schema: str, name: str) -> No
 
 
 def _is_reusable_ordinary_family(native, ledger, name: str) -> bool:
-    """Allow REUSE_STAGE replacement only for the active ordinary recovery suffix, never foreign/protected families."""
-    if not native._is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", False):
+    """Allow reuse_stage replacement only for the active ordinary recovery suffix, never foreign/protected families."""
+    if ledger is None or not ledger.reuse_stage:
         return False
     if scratch_cleanup.is_protected_attempt_relation_name(name):
         return False
-    if ledger is not None and ledger.is_attempt_unique:
+    if ledger.is_attempt_unique:
         return False
     unique_suffix = scratch_cleanup.extract_attempt_unique_import_date(name)
     if unique_suffix:
-        return ledger is not None and ledger.import_date.lower() == unique_suffix
+        return ledger.import_date.lower() == unique_suffix
     return True
 
 

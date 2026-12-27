@@ -84,8 +84,8 @@ const DEFAULT_MAX_ONLINE_PROVIDER_EXPANSION_RATE_ROWS: usize = 256;
 const DEFAULT_MAX_ONLINE_PROVIDER_EXPANSION_PROVIDER_SETS: usize = 64;
 const DEFAULT_MAX_ONLINE_PROVIDER_EXPANSION_GRAPH_BATCHES: usize = 64;
 const DEFAULT_NPI_PREFIX_TARGET: usize = 201;
-const DEFAULT_MAX_NPI_PREFIX_OVERRIDE_OWNERS: usize = 250_000;
-const DEFAULT_MAX_NPI_PREFIX_OVERRIDE_BYTES: u64 = 256 * 1024 * 1024;
+const DEFAULT_MAX_NPI_PREFIX_OVERRIDE_OWNERS: usize = 2_000_000;
+const DEFAULT_MAX_NPI_PREFIX_OVERRIDE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const REFERENCE_ENCODE_BUFFER_BYTES: u64 = 4 * 1024;
 const REFERENCE_SPOOL_WRITER_BYTES: u64 = 8 * 1024;
 const MAX_REFERENCE_OBJECT_KINDS: usize = 32;
@@ -10818,7 +10818,7 @@ mod tests {
             .checked_add(dictionary_copy_bytes(&[4, 4, 32], owner_count).unwrap())
             .unwrap();
 
-        assert_eq!(owner_count, 250_001);
+        assert_eq!(owner_count, 2_000_001);
         assert!(complete_prefix_projection_eligible(
             projection_bytes,
             &options

@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -104,14 +105,10 @@ GEO_SERVICE_LANDING_PAGE = (
     "medicare-physician-other-practitioners-by-geography-and-service"
 )
 
-TEST_PROVIDER_ROW_LIMIT = int(os.getenv("HLTHPRT_CLAIMS_TEST_PROVIDER_ROWS", "5000"))
-TEST_PROVIDER_SERVICE_ROW_LIMIT = int(
-    os.getenv("HLTHPRT_CLAIMS_TEST_PROVIDER_SERVICE_ROWS", os.getenv("HLTHPRT_CLAIMS_TEST_PROVIDER_DRUG_ROWS", "10000"))
-)
-TEST_GEO_SERVICE_ROW_LIMIT = int(
-    os.getenv("HLTHPRT_CLAIMS_TEST_GEO_SERVICE_ROWS", os.getenv("HLTHPRT_CLAIMS_TEST_DRUG_SPENDING_ROWS", "2000"))
-)
-TEST_MAX_DOWNLOAD_BYTES = int(os.getenv("HLTHPRT_CLAIMS_TEST_MAX_DOWNLOAD_BYTES", str(25 * 1024 * 1024)))
+TEST_PROVIDER_ROW_LIMIT = 5000
+TEST_PROVIDER_SERVICE_ROW_LIMIT = 10000
+TEST_GEO_SERVICE_ROW_LIMIT = 2000
+TEST_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 IMPORT_BATCH_SIZE = max(int(os.getenv("HLTHPRT_CLAIMS_IMPORT_BATCH_SIZE", "100000")), 100)
 DOWNLOAD_RETRIES = max(int(os.getenv("HLTHPRT_CLAIMS_DOWNLOAD_RETRIES", "3")), 1)
 CLAIMS_USE_PROXY = os.getenv("HLTHPRT_CLAIMS_USE_PROXY", "false").strip().lower() in {"1", "true", "yes", "on"}
@@ -925,14 +922,17 @@ async def _download_source_file(
     temp_dir: str,
     test_mode: bool,
     reporting_year: int | None = None,
+    *,
+    max_download_bytes: int | None = None,
 ) -> str:
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
     year_suffix = f"_{reporting_year}" if reporting_year else ""
     filename = f"{dataset_key}{year_suffix}.csv"
     path = str(Path(temp_dir) / filename)
+    effective_max_bytes = max_download_bytes if max_download_bytes is not None else TEST_MAX_DOWNLOAD_BYTES
     if test_mode:
         _safe_print(
-            f"[test-mode] partial download for {dataset_key}: up to {TEST_MAX_DOWNLOAD_BYTES:,} bytes",
+            f"[test-mode] partial download for {dataset_key}: up to {effective_max_bytes:,} bytes",
             flush=True,
         )
     for attempt in range(1, DOWNLOAD_RETRIES + 1):
@@ -941,7 +941,7 @@ async def _download_source_file(
                 await _download_csv_head(
                     source_by_field["url"],
                     path,
-                    TEST_MAX_DOWNLOAD_BYTES,
+                    effective_max_bytes,
                 )
             else:
                 await download_it_and_save(source_by_field["url"], path)
@@ -1083,6 +1083,8 @@ async def _split_provider_service_into_chunks(
     source_path: str,
     chunks_dir: Path,
     test_mode: bool,
+    *,
+    row_limit_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """Partition provider-service rows by NPI for parallel loading."""
 
@@ -1105,7 +1107,8 @@ async def _split_provider_service_into_chunks(
         chunk_buckets.row_count_by_bucket.update(dict(bucket_counts))
         chunk_entries = chunk_buckets.build_chunk_entries(parsed_rows, accepted_rows)
         return _report_provider_service_chunks(chunk_entries, parsed_rows, accepted_rows, bucket_count)
-    row_limit = TEST_PROVIDER_SERVICE_ROW_LIMIT if test_mode else None
+    default_row_limit = row_limit_override if row_limit_override is not None else TEST_PROVIDER_SERVICE_ROW_LIMIT
+    row_limit = default_row_limit if test_mode else None
     parsed_rows = 0
     accepted_rows = 0
     try:
@@ -1179,17 +1182,27 @@ async def _split_source_into_chunks(
     source_path: str,
     chunks_dir: Path,
     test_mode: bool,
+    *,
+    row_limit_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """Split one claims source into bounded import chunks."""
 
     if dataset_key == "provider_service":
-        return await _split_provider_service_into_chunks(source_path, chunks_dir, test_mode)
+        return await _split_provider_service_into_chunks(
+            source_path,
+            chunks_dir,
+            test_mode,
+            row_limit_override=row_limit_override,
+        )
     chunks_dir.mkdir(parents=True, exist_ok=True)
     chunk_entries: list[dict[str, Any]] = []
     chunk_writer: _ByteChunkWriter | None = None
     parsed_rows = 0
     accepted_rows = 0
-    row_limit = DATASET_BY_KEY[dataset_key].row_limit_test if test_mode else None
+    default_row_limit = (
+        row_limit_override if row_limit_override is not None else DATASET_BY_KEY[dataset_key].row_limit_test
+    )
+    row_limit = default_row_limit if test_mode else None
     try:
         async with async_open(source_path, "rb") as source_handle:
             async for source_line in source_handle:
@@ -2996,6 +3009,8 @@ class _ClaimsRunIdentity:
     run_id: str
     stage_suffix: str
     work_dir: Path
+    test_row_limits: dict[str, int] = field(default_factory=dict)
+    test_max_download_bytes: int | None = None
 
     @property
     def downloads_dir(self) -> Path:
@@ -3015,8 +3030,43 @@ class _DownloadedClaimsSource:
     chunk_entries: list[dict[str, Any]]
 
 
+def _parse_claims_positive_int(raw_cap: Any, *, field_name: str) -> int:
+    if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
+        raise ValueError(f"Claims pricing {field_name} must be a positive integer, got {raw_cap!r}")
+    return raw_cap
+
+
+def _parse_claims_test_overrides(
+    task_by_field: Mapping[str, Any],
+    *,
+    test_mode: bool,
+) -> tuple[dict[str, int], int | None]:
+    raw_row_limits = task_by_field.get("test_row_limits")
+    raw_max_bytes = task_by_field.get("test_max_download_bytes")
+    if (raw_row_limits is not None or raw_max_bytes is not None) and not test_mode:
+        raise ValueError("Claims pricing test cap overrides require test_mode=True.")
+    row_limits_by_dataset: dict[str, int] = {}
+    if raw_row_limits is not None:
+        if not isinstance(raw_row_limits, Mapping):
+            raise ValueError("Claims pricing 'test_row_limits' must be a mapping.")
+        for dataset_key, raw_limit in raw_row_limits.items():
+            if dataset_key not in DATASET_BY_KEY:
+                raise ValueError(f"Unknown claims pricing test_row_limits dataset key: {dataset_key!r}")
+            row_limits_by_dataset[dataset_key] = _parse_claims_positive_int(
+                raw_limit,
+                field_name=f"test_row_limits[{dataset_key!r}]",
+            )
+    max_download_bytes = (
+        _parse_claims_positive_int(raw_max_bytes, field_name="test_max_download_bytes")
+        if raw_max_bytes is not None
+        else None
+    )
+    return row_limits_by_dataset, max_download_bytes
+
+
 def _claims_run_identity(task_by_field: dict[str, Any]) -> _ClaimsRunIdentity:
     test_mode = bool(task_by_field.get("test_mode", False))
+    test_row_limits, test_max_download_bytes = _parse_claims_test_overrides(task_by_field, test_mode=test_mode)
     import_id = _normalize_import_id(task_by_field.get("import_id"))
     run_id = _normalize_run_id(task_by_field.get("run_id"))
     return _ClaimsRunIdentity(
@@ -3025,6 +3075,8 @@ def _claims_run_identity(task_by_field: dict[str, Any]) -> _ClaimsRunIdentity:
         run_id=run_id,
         stage_suffix=_build_stage_suffix(import_id, run_id),
         work_dir=_run_dir(import_id, run_id),
+        test_row_limits=test_row_limits,
+        test_max_download_bytes=test_max_download_bytes,
     )
 
 
@@ -3058,18 +3110,27 @@ async def _download_split_claims_source(
     async with semaphore:
         step_started_at = _step_start(step_label)
         try:
+            download_kwargs = (
+                {"max_download_bytes": run_identity.test_max_download_bytes}
+                if run_identity.test_max_download_bytes is not None
+                else {}
+            )
             local_path = await _download_source_file(
                 dataset_key,
                 source_by_field,
                 str(run_identity.downloads_dir),
                 run_identity.test_mode,
                 reporting_year=reporting_year,
+                **download_kwargs,
             )
+            row_limit_override = run_identity.test_row_limits.get(dataset_key)
+            split_kwargs = {"row_limit_override": row_limit_override} if row_limit_override is not None else {}
             chunk_entries = await _split_source_into_chunks(
                 dataset_key,
                 local_path,
                 run_identity.chunks_root / dataset_key / f"{reporting_year}_{source_index:04d}",
                 run_identity.test_mode,
+                **split_kwargs,
             )
             for chunk_by_field in chunk_entries:
                 chunk_by_field["reporting_year"] = reporting_year
@@ -3719,6 +3780,20 @@ async def _already_finalized_claims_response(
     }
 
 
+def _require_safe_claims_publish_target(
+    finalize_spec: _ClaimsFinalizeSpec,
+    manifest_by_field: Mapping[str, Any],
+    *,
+    target_schema: str | None = None,
+) -> None:
+    """Refuse live-schema publication for test-mode claims-pricing runs."""
+    live_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", False)
+    effective_schema = target_schema or finalize_spec.schema
+    is_test_run = finalize_spec.test_mode or bool(manifest_by_field.get("test_mode"))
+    if is_test_run and effective_schema == live_schema:
+        raise RuntimeError(f"Refusing to publish test-mode claims-pricing run into live schema {live_schema!r}.")
+
+
 async def _finish_claims_tables(redis, finalize_spec, manifest_by_field):
     """Materialize the verified chunks while this finalizer owns its lease."""
     from process import shared_catalog_writer_stage as stage
@@ -3728,9 +3803,11 @@ async def _finish_claims_tables(redis, finalize_spec, manifest_by_field):
         finalize_spec.schema,
     )
     if stage.is_enabled():
+        _require_safe_claims_publish_target(finalize_spec, manifest_by_field, target_schema=stage.serving_schema())
         prepared_handoff = await _prepare_claims_writer(finalize_spec, classes_by_name)
         _cleanup_claims_work_dir(manifest_by_field, finalize_spec)
         return prepared_handoff
+    _require_safe_claims_publish_target(finalize_spec, manifest_by_field)
     cost_level_diagnostics = await _materialize_and_publish_claims(
         classes_by_name,
         finalize_spec.schema,

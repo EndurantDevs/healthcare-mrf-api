@@ -22,6 +22,7 @@ from api.for_human import plan_attributes_labels_to_key
 from db.connection import init_db
 from db.maintenance import has_matching_primary_key
 from db.models import PlanAttributes, PlanBenefits, PlanPrices, PlanRatingAreas, db
+from process.cms_puf_catalog import load_cms_puf_catalog
 from process.ext.archive import unzip as _safe_unzip
 from process.ext.utils import (
     download_it_and_save,
@@ -703,7 +704,6 @@ async def process_prices(ctx, task):
         #
         # p = 'mrf_puf.xlsx'
         # tmp_filename = str(PurePath(str(tmpdirname), p + '.zip'))
-        # await download_it_and_save(os.environ['HLTHPRT_CMSGOV_MRF_URL_PUF'], tmp_filename)
         # await unzip(tmp_filename, tmpdirname)
         #
         # tmp_filename = glob.glob(f"{tmpdirname}/*.xlsx")[0]
@@ -861,11 +861,12 @@ main = enqueue_attribute_sources
 
 
 def _attribute_source_groups():
+    catalog_by_section = load_cms_puf_catalog()
     return {
-        "attributes": json.loads(os.environ["HLTHPRT_CMSGOV_PLAN_ATTRIBUTES_URL_PUF"]),
-        "state_attributes": json.loads(os.environ["HLTHPRT_CMSGOV_STATE_PLAN_ATTRIBUTES_URL_PUF"]),
-        "prices": json.loads(os.environ["HLTHPRT_CMSGOV_PRICE_PLAN_URL_PUF"]),
-        "benefits": json.loads(os.environ["HLTHPRT_CMSGOV_BENEFITS_URL_PUF"]),
+        "attributes": catalog_by_section["plan_attributes"],
+        "state_attributes": catalog_by_section["state_plan_attributes"],
+        "prices": catalog_by_section["price_plan"],
+        "benefits": catalog_by_section["benefits"],
     }
 
 

@@ -15,6 +15,7 @@ import secrets
 import shutil
 import sys
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -92,20 +93,9 @@ DRUG_SPENDING_LANDING_PAGE = (
 RX_INTERNAL_CODE_SYSTEM = "HP_RX_CODE"
 
 
-TEST_PROVIDER_DRUG_ROW_LIMIT = int(
-    os.getenv(
-        "HLTHPRT_DRUG_CLAIMS_TEST_PROVIDER_DRUG_ROWS", os.getenv("HLTHPRT_CLAIMS_TEST_PROVIDER_DRUG_ROWS", "10000")
-    )
-)
-TEST_DRUG_SPENDING_ROW_LIMIT = int(
-    os.getenv("HLTHPRT_DRUG_CLAIMS_TEST_SPENDING_ROWS", os.getenv("HLTHPRT_CLAIMS_TEST_DRUG_SPENDING_ROWS", "2000"))
-)
-TEST_MAX_DOWNLOAD_BYTES = int(
-    os.getenv(
-        "HLTHPRT_DRUG_CLAIMS_TEST_MAX_DOWNLOAD_BYTES",
-        os.getenv("HLTHPRT_CLAIMS_TEST_MAX_DOWNLOAD_BYTES", str(25 * 1024 * 1024)),
-    )
-)
+TEST_PROVIDER_DRUG_ROW_LIMIT = 10000
+TEST_DRUG_SPENDING_ROW_LIMIT = 2000
+TEST_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 IMPORT_BATCH_SIZE = max(
     int(os.getenv("HLTHPRT_DRUG_CLAIMS_IMPORT_BATCH_SIZE", os.getenv("HLTHPRT_CLAIMS_IMPORT_BATCH_SIZE", "100000"))),
     100,
@@ -316,6 +306,8 @@ class DrugClaimsStartRequest:
     run_id: str
     stage_suffix: str
     redis: Any
+    test_row_limits: dict[str, int] = field(default_factory=dict)
+    test_max_download_bytes: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1003,20 +995,23 @@ async def _download_source_file(
     temp_dir: str,
     test_mode: bool,
     reporting_year: int | None = None,
+    *,
+    max_download_bytes: int | None = None,
 ) -> str:
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
     year_suffix = f"_{reporting_year}" if reporting_year else ""
     filename = f"{dataset_key}{year_suffix}.csv"
     path = str(Path(temp_dir) / filename)
+    effective_max_bytes = max_download_bytes if max_download_bytes is not None else TEST_MAX_DOWNLOAD_BYTES
     if test_mode:
         print(
-            f"[test-mode] partial download for {dataset_key}: up to {TEST_MAX_DOWNLOAD_BYTES:,} bytes",
+            f"[test-mode] partial download for {dataset_key}: up to {effective_max_bytes:,} bytes",
             flush=True,
         )
     for attempt in range(1, DOWNLOAD_RETRIES + 1):
         try:
             if test_mode:
-                await _download_csv_head(source_descriptor["url"], path, TEST_MAX_DOWNLOAD_BYTES)
+                await _download_csv_head(source_descriptor["url"], path, effective_max_bytes)
             else:
                 await download_it_and_save(
                     source_descriptor["url"],
@@ -1060,12 +1055,15 @@ async def _split_provider_drug_into_chunks(
     source_path: str,
     chunks_dir: Path,
     test_mode: bool,
+    *,
+    row_limit_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """Partition provider-drug rows by NPI for parallel loading."""
 
     chunks_dir.mkdir(parents=True, exist_ok=True)
     bucket_count = _provider_drug_bucket_count(source_path)
-    row_limit = TEST_PROVIDER_DRUG_ROW_LIMIT if test_mode else None
+    default_row_limit = row_limit_override if row_limit_override is not None else TEST_PROVIDER_DRUG_ROW_LIMIT
+    row_limit = default_row_limit if test_mode else None
     row_count_by_bucket, parsed_rows, accepted_rows = await _partition_provider_drug_rows(
         source_path,
         chunks_dir,
@@ -1209,15 +1207,23 @@ async def _split_source_into_chunks(
     source_path: str,
     chunks_dir: Path,
     test_mode: bool,
+    *,
+    row_limit_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """Split one drug-claims source into bounded import chunks."""
 
     if dataset_key == "provider_drug":
-        return await _split_provider_drug_into_chunks(source_path, chunks_dir, test_mode)
+        return await _split_provider_drug_into_chunks(
+            source_path,
+            chunks_dir,
+            test_mode,
+            row_limit_override=row_limit_override,
+        )
 
     dataset_config = DATASET_BY_KEY[dataset_key]
     chunks_dir.mkdir(parents=True, exist_ok=True)
-    row_limit = dataset_config.row_limit_test if test_mode else None
+    default_row_limit = row_limit_override if row_limit_override is not None else dataset_config.row_limit_test
+    row_limit = default_row_limit if test_mode else None
     chunks, parsed_rows, accepted_rows = await _partition_binary_source_rows(
         dataset_key,
         source_path,
@@ -2809,6 +2815,40 @@ async def _replace_drug_tables(classes, schema):
             )
 
 
+def _parse_drug_claims_positive_int(raw_cap: Any, *, field_name: str) -> int:
+    if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < 1:
+        raise ValueError(f"Drug claims {field_name} must be a positive integer, got {raw_cap!r}")
+    return raw_cap
+
+
+def _parse_drug_claims_test_overrides(
+    task: Mapping[str, Any],
+    *,
+    test_mode: bool,
+) -> tuple[dict[str, int], int | None]:
+    raw_row_limits = task.get("test_row_limits")
+    raw_max_bytes = task.get("test_max_download_bytes")
+    if (raw_row_limits is not None or raw_max_bytes is not None) and not test_mode:
+        raise ValueError("Drug claims test cap overrides require test_mode=True.")
+    row_limits_by_dataset: dict[str, int] = {}
+    if raw_row_limits is not None:
+        if not isinstance(raw_row_limits, Mapping):
+            raise ValueError("Drug claims 'test_row_limits' must be a mapping.")
+        for dataset_key, raw_limit in raw_row_limits.items():
+            if dataset_key not in DATASET_BY_KEY:
+                raise ValueError(f"Unknown drug claims test_row_limits dataset key: {dataset_key!r}")
+            row_limits_by_dataset[dataset_key] = _parse_drug_claims_positive_int(
+                raw_limit,
+                field_name=f"test_row_limits[{dataset_key!r}]",
+            )
+    max_download_bytes = (
+        _parse_drug_claims_positive_int(raw_max_bytes, field_name="test_max_download_bytes")
+        if raw_max_bytes is not None
+        else None
+    )
+    return row_limits_by_dataset, max_download_bytes
+
+
 def _drug_claims_start_request(
     ctx: dict[str, Any],
     task: dict[str, Any],
@@ -2818,14 +2858,18 @@ def _drug_claims_start_request(
     redis = ctx.get("redis")
     if redis is None:
         raise RuntimeError("ARQ redis context is unavailable for drug claims start job.")
+    test_mode = bool(task.get("test_mode", False))
+    test_row_limits, test_max_download_bytes = _parse_drug_claims_test_overrides(task, test_mode=test_mode)
     import_id = _normalize_import_id(task.get("import_id"))
     run_id = _normalize_run_id(task.get("run_id"))
     return DrugClaimsStartRequest(
-        test_mode=bool(task.get("test_mode", False)),
+        test_mode=test_mode,
         import_id=import_id,
         run_id=run_id,
         stage_suffix=_build_stage_suffix(import_id, run_id),
         redis=redis,
+        test_row_limits=test_row_limits,
+        test_max_download_bytes=test_max_download_bytes,
     )
 
 
@@ -2873,18 +2917,27 @@ async def _download_split_drug_claims_source(
         reporting_year = max(_safe_int(source_descriptor.get("reporting_year"), 2013), 2013)
         step_started_at = _step_start(f"download+split {dataset_key} year={reporting_year}")
         try:
+            download_kwargs = (
+                {"max_download_bytes": request.test_max_download_bytes}
+                if request.test_max_download_bytes is not None
+                else {}
+            )
             local_path = await _download_source_file(
                 dataset_key,
                 source_descriptor,
                 str(workspace.downloads_dir),
                 request.test_mode,
                 reporting_year=reporting_year,
+                **download_kwargs,
             )
+            row_limit_override = request.test_row_limits.get(dataset_key)
+            split_kwargs = {"row_limit_override": row_limit_override} if row_limit_override is not None else {}
             split_chunks = await _split_source_into_chunks(
                 dataset_key=dataset_key,
                 source_path=local_path,
                 chunks_dir=workspace.chunks_root / dataset_key / f"{reporting_year}_{source_index:04d}",
                 test_mode=request.test_mode,
+                **split_kwargs,
             )
             for chunk_manifest in split_chunks:
                 chunk_manifest["reporting_year"] = reporting_year
@@ -3353,11 +3406,25 @@ async def _mark_drug_claims_finalize_started(
     )
 
 
+def _require_safe_drug_claims_publish_target(
+    request: DrugClaimsFinalizeRequest,
+    *,
+    target_schema: str | None = None,
+) -> None:
+    """Refuse live-schema publication for test-mode drug-claims runs."""
+    live_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", False)
+    effective_schema = target_schema or request.schema
+    is_test_run = request.test_mode or bool(request.manifest.get("test_mode"))
+    if is_test_run and effective_schema == live_schema:
+        raise RuntimeError(f"Refusing to publish test-mode drug-claims run into live schema {live_schema!r}.")
+
+
 async def _materialize_and_publish_drug_claims(
     request: DrugClaimsFinalizeRequest,
 ) -> None:
     """Materialize dimensions, build deferred indexes, and publish atomically."""
 
+    _require_safe_drug_claims_publish_target(request)
     classes = _staging_classes(request.stage_suffix, request.schema)
     await order_staged_provider_prescriptions(db, request.schema, classes["PricingProviderPrescription"])
     live_tables_started_at = _step_start("ensure live code tables")
@@ -3378,6 +3445,7 @@ async def _materialize_and_publish_drug_claims(
 async def _prepare_drug_writer(request):
     from process import shared_catalog_writer_stage as stage
 
+    _require_safe_drug_claims_publish_target(request, target_schema=stage.serving_schema())
     classes = _staging_classes(request.stage_suffix, request.schema)
 
     async def prepare(_session, target):

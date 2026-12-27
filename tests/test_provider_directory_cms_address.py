@@ -43,14 +43,7 @@ async def _address_mock_session():
 def address_build_case(monkeypatch):
     """Bind complete synthetic native inputs to the actual address preparation factory."""
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
-    for name in (
-        "LIMIT_PER_SOURCE",
-        "REUSE_STAGE",
-        "REUSE_RAW_STAGE",
-        "KEEP_RAW_STAGE",
-        "COMPACT_SOURCE_RECORD_IDS_BY_REWRITE",
-    ):
-        monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_" + name, raising=False)
+    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", raising=False)
     monkeypatch.setattr(address, "_mapping_digest", lambda **_options: "d" * 64)
     datasets = tuple(
         SimpleNamespace(
@@ -305,14 +298,28 @@ def test_changed_semantic_inputs_cannot_use_original_address_reservation(address
             factory._assert_inputs(fence, _admission(factory))
 
 
-@pytest.mark.parametrize(
-    "option",
-    ["LIMIT_PER_SOURCE", "REUSE_STAGE", "REUSE_RAW_STAGE", "KEEP_RAW_STAGE", "COMPACT_SOURCE_RECORD_IDS_BY_REWRITE"],
-)
-def test_limited_or_shared_native_builds_are_rejected_before_preparation(address_build_case, monkeypatch, option):
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_" + option, "1")
+def test_limited_or_shared_native_builds_are_rejected_before_preparation(address_build_case, monkeypatch):
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", "1")
     with pytest.raises(RuntimeError, match="full_owned_build_required"):
         _factory(address_build_case)
+
+
+@pytest.mark.parametrize(
+    "task_override",
+    [
+        {"limit_per_source": 5},
+        {"reuse_stage": True},
+        {"reuse_raw_stage": True},
+        {"keep_raw_stage": True},
+        {"serving_only_refresh": True},
+        {"test_mode": True},
+    ],
+)
+def test_admitted_preparation_rejects_non_full_task_overrides(task_override):
+    from process import entity_address_preparation_admission as admission
+
+    with pytest.raises(RuntimeError, match="requires a full fresh build"):
+        admission.assert_full_recipe({"context": {}}, task_override)
 
 
 def test_logged_native_recipe_is_rejected_before_preparation(address_build_case, monkeypatch):

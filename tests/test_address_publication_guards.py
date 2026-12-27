@@ -26,7 +26,9 @@ def publication_case(monkeypatch):
     monkeypatch.setattr(publication, "controlled_publication_enabled", lambda _ctx: False)
     monkeypatch.setattr(candidate, "current", lambda: None)
     monkeypatch.setattr(candidate, "geo_dependency_options", lambda: {})
-    monkeypatch.setattr(address, "make_class", lambda *_args: SimpleNamespace(__tablename__="candidate_stage"))
+    monkeypatch.setattr(
+        address, "make_class", lambda *_args, **_kwargs: SimpleNamespace(__tablename__="candidate_stage")
+    )
     monkeypatch.setattr(address, "_has_table", AsyncMock(return_value=False))
     read = AsyncMock(side_effect=AssertionError("publication guard reached data reads"))
     monkeypatch.setattr(address.preparation_admission, "read_scalar", read)
@@ -257,6 +259,7 @@ async def test_build_refuses_incomplete_or_stale_stage_dependencies_before_loadi
 ):
     task_by_field = {
         "skip_publish": True,
+        "reuse_stage": reuse,
         "refresh_mode": address.ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL if partial else "full",
         "provider_directory_partial_scope": "latest-run",
         "provider_directory_source_ids": ["source"],
@@ -265,7 +268,6 @@ async def test_build_refuses_incomplete_or_stale_stage_dependencies_before_loadi
     }
     publication_case.context_by_field["context"]["stage_prepared"] = missing != "candidate_stage"
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "sample")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", "1" if reuse else "0")
     monkeypatch.setattr(address.serving_recovery, "resume_address", AsyncMock(return_value=None))
     monkeypatch.setattr(address, "_ensure_schema_exists", AsyncMock())
     monkeypatch.setattr(address, "_address_alias_generation", AsyncMock(return_value=1))
@@ -297,6 +299,39 @@ async def test_compatibility_lookup_is_limited_to_declared_address_sources(monke
     assert await address._has_provider_directory_compatibility_data("sample", {table: True, "foreign": True}) is False
     sql = read.await_args.args[1]
     assert f"sample.{table}" in sql and "foreign" not in sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "context_override",
+    [
+        {"test_mode": True, "publish_requested": True},
+        {"test_mode": False, "limit_per_source": 50, "publish_requested": True},
+    ],
+)
+async def test_publish_refuses_live_schema_for_test_or_row_limited_runs(
+    publication_case,
+    monkeypatch,
+    context_override,
+):
+    @asynccontextmanager
+    async def no_dependencies(*_args, **_kwargs):
+        yield None
+
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "sample")
+    monkeypatch.setattr(address, "selected_publication_dependencies", no_dependencies)
+    monkeypatch.setattr(address, "_has_table", AsyncMock(return_value=False))
+    monkeypatch.setattr(address, "_validate_publish_row_count", AsyncMock())
+    publication_case.context_by_field["context"].update(
+        refresh_mode=address.ENTITY_ADDRESS_REFRESH_MODE_FULL,
+        staged_rows=10,
+        **context_override,
+    )
+
+    with pytest.raises(RuntimeError, match="Refusing to publish test or row-limited entity-address-unified run"):
+        await address.publish_entity_address_unified_generation(publication_case.context_by_field)
+    address._validate_publish_row_count.assert_not_awaited()
+    publication_case.database.status.assert_not_awaited()
 
 
 @pytest.mark.asyncio

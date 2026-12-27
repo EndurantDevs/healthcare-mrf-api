@@ -237,7 +237,7 @@ def _isolated_database(monkeypatch, schema):
     database = Database()
     real_make_class = ext_utils.make_class
 
-    def isolated_class(model, suffix):
+    def isolated_class(model, suffix, schema_override=None):
         return real_make_class(model, suffix, schema_override=schema)
 
     async def ensure_database(_test_mode):
@@ -251,6 +251,7 @@ def _isolated_database(monkeypatch, schema):
 
 
 async def _prepare_postgres_case(monkeypatch, tmp_path, persisted_batches):
+    """Create an isolated PostgreSQL schema and task payload for native batch tests."""
     url = _postgres_url()
     _configure_database(monkeypatch, url)
     schema = f"oa_native_batch_{uuid.uuid4().hex[:12]}"
@@ -272,6 +273,7 @@ async def _prepare_postgres_case(monkeypatch, tmp_path, persisted_batches):
             )
         )
         await connection.execute(text(replace_key))
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
     live_table = OpenAddressesGeocode.__table__.to_metadata(MetaData(), schema=schema)
     await database.create_table(live_table)
     seed_row = openaddresses._record_from_feature(
@@ -279,33 +281,31 @@ async def _prepare_postgres_case(monkeypatch, tmp_path, persisted_batches):
     )
     await database.insert(live_table).values(seed_row).status()
     source_path = tmp_path / "source.geojson"
-    source_path.write_text(
-        "\n".join(json.dumps(_feature(index)) for index in range(1, 9)),
-        encoding="utf-8",
-    )
+    source_path.write_text("\n".join(json.dumps(_feature(index)) for index in range(1, 9)), encoding="utf-8")
     import_id = f"failure{persisted_batches}{uuid.uuid4().hex[:8]}"
     task_by_name = {
         "batch_size": 2,
         "import_id": import_id,
         "local_files": [str(source_path)],
         "min_rows": 1,
+        "schema": schema,
         "source_concurrency": 1,
         "test_mode": True,
         "zip_restore_concurrency": 1,
         "zip_restore_shards": 1,
     }
     suffix = openaddresses._normalize_import_id(import_id)
+    stage_table = isolated_class(OpenAddressesGeocode, suffix).__tablename__
+    recovery_table = isolated_class(OpenAddressesZipRecovery, suffix).__tablename__
     return SimpleNamespace(
         database=database,
         schema=schema,
         task_by_name=task_by_name,
         context_by_name={"context": {"run": 0}, "import_date": "bootstrap"},
         original_flush=openaddresses._flush_rows,
-        stage_table=isolated_class(OpenAddressesGeocode, suffix).__tablename__,
-        recovery_table=isolated_class(OpenAddressesZipRecovery, suffix).__tablename__,
-        published_recovery_table=openaddresses._published_zip_recovery_table_name(
-            isolated_class(OpenAddressesZipRecovery, suffix).__tablename__
-        ),
+        stage_table=stage_table,
+        recovery_table=recovery_table,
+        published_recovery_table=openaddresses._published_zip_recovery_table_name(recovery_table),
         live_oid=await _relation_oid(database, schema, OpenAddressesGeocode.__main_table__),
     )
 
@@ -426,7 +426,12 @@ async def test_real_postgres_swap_failure_rolls_back_and_retries(monkeypatch, tm
 
 def _restart_context_by_name(case):
     return {
-        "context": {"run": 0, "test_mode": True, "import_date": case.context_by_name["context"]["import_date"]},
+        "context": {
+            "run": 0,
+            "test_mode": True,
+            "import_date": case.context_by_name["context"]["import_date"],
+            "target_schema": case.schema,
+        },
         "import_date": case.context_by_name["import_date"],
     }
 

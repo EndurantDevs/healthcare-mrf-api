@@ -356,13 +356,35 @@ async def _resolve_single_cms_source(
     ]
 
 
+def _apply_feed_override(spec: _CmsFeedSpec, override_by_field: Mapping[str, Any] | None) -> _CmsFeedSpec:
+    if not override_by_field:
+        return spec
+    urls_override = override_by_field.get("urls_by_year")
+    override_urls_json = (
+        json.dumps(urls_override)
+        if isinstance(urls_override, Mapping)
+        else str(urls_override or spec.override_urls_json).strip()
+    )
+    return _CmsFeedSpec(
+        dataset_key=spec.dataset_key,
+        dataset_id=str(override_by_field.get("dataset_id") or spec.dataset_id).strip() or spec.dataset_id,
+        override_url=str(override_by_field.get("url") or spec.override_url).strip(),
+        override_urls_json=override_urls_json,
+        override_year=str(override_by_field.get("year") or spec.override_year).strip(),
+        require_py_match=spec.require_py_match,
+        title=spec.title,
+    )
+
+
 async def resolve_v50_cms_sources(
     target_years: list[int],
     *,
     py_extractor: Callable[[Mapping[str, Any]], int | None],
     fail_on_source_error: bool = False,
+    source_overrides: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Resolve the 4 public CMS v5.0 datasets (7d6a-e7a6, 0ba7-2cb0, n0yb-util, 27ea-46a8)."""
+    overrides_by_dataset = source_overrides or {}
     specs = (
         _CmsFeedSpec(
             "cms_ec_public",
@@ -403,8 +425,9 @@ async def resolve_v50_cms_sources(
     )
     sources_by_dataset: dict[str, list[dict[str, Any]]] = {}
     for spec in specs:
-        sources_by_dataset[spec.dataset_key] = await _resolve_single_cms_source(
-            spec,
+        effective_spec = _apply_feed_override(spec, overrides_by_dataset.get(spec.dataset_key))
+        sources_by_dataset[effective_spec.dataset_key] = await _resolve_single_cms_source(
+            effective_spec,
             target_years,
             py_extractor,
             fail_on_source_error=fail_on_source_error,
@@ -588,10 +611,13 @@ async def _load_cms_public_measure_chunk(
     stage_cls: type,
     reporting_year: int,
     test_mode: bool,
+    *,
+    test_row_limit: int | None = None,
 ) -> None:
     entries: list[dict[str, Any]] = []
     accepted = 0
     row_number = 0
+    effective_row_limit = test_row_limit if test_row_limit is not None else PROVIDER_QUALITY_TEST_QPP_ROWS
     progress_start = time.monotonic()
     progress_last = progress_start
     async with async_text_open(chunk_path, "r", encoding="utf-8-sig", newline="") as handle:
@@ -614,7 +640,7 @@ async def _load_cms_public_measure_chunk(
             accepted += len(batch)
             if len(entries) >= IMPORT_BATCH_SIZE:
                 await _flush_cms_measure_entries(entries, stage_cls)
-            if test_mode and accepted >= PROVIDER_QUALITY_TEST_QPP_ROWS:
+            if test_mode and accepted >= effective_row_limit:
                 break
     await _flush_cms_measure_entries(entries, stage_cls)
     _print_row_progress(dataset_key, row_number, accepted, progress_start, final=True)
@@ -627,6 +653,8 @@ async def _load_facility_affiliation_chunk(
     schema: str,
     reporting_year: int,
     test_mode: bool,
+    *,
+    test_row_limit: int | None = None,
 ) -> None:
     raw_table = _provider_quality_facility_affil_raw_table(classes)
     if not await _is_table_available(schema, raw_table):
@@ -637,6 +665,7 @@ async def _load_facility_affiliation_chunk(
     entries: list[dict[str, Any]] = []
     accepted = 0
     row_number = 0
+    effective_row_limit = test_row_limit if test_row_limit is not None else PROVIDER_QUALITY_TEST_QPP_ROWS
     progress_start = time.monotonic()
     progress_last = progress_start
     try:
@@ -654,7 +683,7 @@ async def _load_facility_affiliation_chunk(
                 if len(entries) >= IMPORT_BATCH_SIZE:
                     await _push_objects_with_retry(entries, raw_cls, rewrite=False, use_copy=True)
                     entries.clear()
-                if test_mode and accepted >= PROVIDER_QUALITY_TEST_QPP_ROWS:
+                if test_mode and accepted >= effective_row_limit:
                     break
         if entries:
             await _push_objects_with_retry(entries, raw_cls, rewrite=False, use_copy=True)
@@ -687,14 +716,28 @@ async def load_v50_chunk_into_stage(
     schema: str,
     year: int,
     test_mode: bool,
+    test_row_limit: int | None = None,
 ) -> None:
     """Dispatch one v5.0 CMS chunk to its staging loader."""
     if dataset_key in {"cms_ec_public", "cms_grp_public", "cms_utilization"}:
         await _load_cms_public_measure_chunk(
-            dataset_key, chunk_path, classes["PricingCmsPublicMeasure"], year, test_mode
+            dataset_key,
+            chunk_path,
+            classes["PricingCmsPublicMeasure"],
+            year,
+            test_mode,
+            test_row_limit=test_row_limit,
         )
         return
     if dataset_key == "cms_facility_affiliation":
-        await _load_facility_affiliation_chunk(chunk_path, chunk_id, classes, schema, year, test_mode)
+        await _load_facility_affiliation_chunk(
+            chunk_path,
+            chunk_id,
+            classes,
+            schema,
+            year,
+            test_mode,
+            test_row_limit=test_row_limit,
+        )
         return
     raise RuntimeError(f"Unsupported v5.0 dataset_key: {dataset_key}")

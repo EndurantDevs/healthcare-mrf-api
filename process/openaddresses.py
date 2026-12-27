@@ -193,8 +193,6 @@ def _is_env_flag_enabled(name: str, default: bool = False) -> bool:
 
 
 def _normalize_backfill_match_modes(value: Any = None) -> frozenset[str]:
-    if value is None:
-        value = os.getenv("HLTHPRT_OPENADDRESSES_BACKFILL_MATCH_MODES")
     if value is None or value == "":
         return BACKFILL_MATCH_MODES
     if isinstance(value, str):
@@ -1134,24 +1132,36 @@ def _us_data_items(source_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return selected_source_items
 
 
-def _local_files_from_env() -> list[Path]:
-    raw = os.getenv("HLTHPRT_OPENADDRESSES_LOCAL_FILES", "").strip()
-    if not raw:
-        return []
-    return [Path(part.strip()) for part in raw.split(",") if part.strip()]
-
-
-def _local_files_from_task_or_env(task: dict[str, Any]) -> list[Path]:
+def _local_files_from_task(task: dict[str, Any]) -> list[Path]:
     raw = task.get("local_files")
     if raw is None:
         raw = task.get("local_file")
     if raw is None:
         raw = task.get("openaddresses_local_files")
     if raw is None:
-        return _local_files_from_env()
+        return []
     if isinstance(raw, (list, tuple, set)):
         return [Path(str(part).strip()) for part in raw if str(part).strip()]
     return [Path(part.strip()) for part in str(raw).split(",") if part.strip()]
+
+
+def _task_positive_int(task: dict[str, Any], key: str, default: int) -> int:
+    if key in task and task.get(key) not in {None, ""}:
+        return _positive_int_value(task.get(key), default)
+    return default
+
+
+def _is_task_flag_enabled(
+    task: dict[str, Any],
+    key: str,
+    default: bool = False,
+) -> bool:
+    if key in task and task.get(key) is not None:
+        flag_value = task.get(key)
+        if isinstance(flag_value, bool):
+            return flag_value
+        return str(flag_value).strip().lower() in {"1", "true", "yes", "on"}
+    return default
 
 
 def _task_or_env_positive_int(task: dict[str, Any], key: str, env_name: str, default: int) -> int:
@@ -1361,27 +1371,26 @@ async def _load_openaddresses_data(
     """Load configured OpenAddresses sources into staging tables."""
     await _maybe_raise_if_cancelled(ctx, task)
     test_mode = bool(ctx["context"].get("test_mode"))
+    has_test_file_limit = task.get("test_file_limit") not in {None, ""}
+    has_test_row_limit = task.get("test_row_limit") not in {None, ""}
+    if (has_test_file_limit or has_test_row_limit) and not test_mode:
+        raise ValueError("OpenAddresses test_file_limit and test_row_limit require test_mode=True.")
     batch_size = _task_or_env_positive_int(task, "batch_size", "HLTHPRT_OPENADDRESSES_BATCH_SIZE", DEFAULT_BATCH_SIZE)
-    test_file_limit = _task_or_env_positive_int(
-        task,
-        "test_file_limit",
-        "HLTHPRT_OPENADDRESSES_TEST_FILE_LIMIT",
-        DEFAULT_TEST_FILE_LIMIT,
-    )
-    test_row_limit = _task_or_env_positive_int(
-        task,
-        "test_row_limit",
-        "HLTHPRT_OPENADDRESSES_TEST_ROW_LIMIT",
-        DEFAULT_TEST_ROW_LIMIT,
-    )
-    max_files = _task_or_env_positive_int(task, "max_files", "HLTHPRT_OPENADDRESSES_MAX_FILES", 0)
+    test_file_limit = _task_positive_int(task, "test_file_limit", DEFAULT_TEST_FILE_LIMIT)
+    test_row_limit = _task_positive_int(task, "test_row_limit", DEFAULT_TEST_ROW_LIMIT)
+    max_files = _task_positive_int(task, "max_files", 0)
     source_concurrency = _task_or_env_positive_int(
         task,
         "source_concurrency",
         "HLTHPRT_OPENADDRESSES_SOURCE_CONCURRENCY",
         DEFAULT_SOURCE_CONCURRENCY,
     )
-    local_files = _local_files_from_task_or_env(task)
+    local_files = _local_files_from_task(task)
+    start_index_raw = task.get("start_index")
+    end_index_raw = task.get("end_index")
+    start_source = str(task.get("start_source") or "").strip()
+    bounded_or_sliced = bool(test_mode or local_files or max_files or start_index_raw or end_index_raw or start_source)
+    ctx["context"]["bounded_or_sliced"] = bounded_or_sliced
     zip_restore_concurrency = _task_or_env_positive_int(
         task,
         "zip_restore_concurrency",
@@ -1492,7 +1501,6 @@ async def _load_openaddresses_data(
         elif max_files:
             source_items = source_items[:max_files]
         first_source_index = 1
-        start_index_raw = task.get("start_index") or os.getenv("HLTHPRT_OPENADDRESSES_START_INDEX")
         if start_index_raw:
             try:
                 start_index = max(int(start_index_raw), 1)
@@ -1509,7 +1517,6 @@ async def _load_openaddresses_data(
                 f"of {start_index + len(source_items) - 1:,}",
                 flush=True,
             )
-        end_index_raw = task.get("end_index") or os.getenv("HLTHPRT_OPENADDRESSES_END_INDEX")
         if end_index_raw:
             try:
                 end_index = max(int(end_index_raw), 1)
@@ -1525,7 +1532,6 @@ async def _load_openaddresses_data(
                 f"OpenAddresses shard: ending at source index {end_index:,} ({len(source_items):,} sources in shard)",
                 flush=True,
             )
-        start_source = str(task.get("start_source") or os.getenv("HLTHPRT_OPENADDRESSES_START_SOURCE") or "").strip()
         if start_source:
             for start_index, source_item in enumerate(source_items):
                 if str(source_item.get("source") or "") == start_source:
@@ -1808,7 +1814,7 @@ async def _complete_published_generation(
         ):
             raise RuntimeError("OpenAddresses published generation lost its recovery marker.")
         existing_comment = await _relation_comment(schema, live_table)
-        if existing_comment is not None:
+        if existing_comment is not None and existing_comment.strip() != _OPENADDRESSES_BOUNDED_STAGE_COMMENT:
             raise RuntimeError(
                 "OpenAddresses live relation already has a comment; preserving it instead of overwriting it."
             )
@@ -2511,12 +2517,8 @@ async def refresh_archive_geocodes_from_openaddresses_sharded(
         or "address_archive_v2"
     )
     source_table = OPENADDRESSES_TABLE
-    state_code = _normalize_backfill_state_code(
-        state_code if state_code is not None else os.getenv("HLTHPRT_OPENADDRESSES_BACKFILL_STATE_CODE")
-    )
-    zip_prefix = _normalize_backfill_zip_prefix(
-        zip_prefix if zip_prefix is not None else os.getenv("HLTHPRT_OPENADDRESSES_BACKFILL_ZIP_PREFIX")
-    )
+    state_code = _normalize_backfill_state_code(state_code)
+    zip_prefix = _normalize_backfill_zip_prefix(zip_prefix)
     match_modes = _normalize_backfill_match_modes(match_modes)
     if not sharded:
         return await refresh_archive_geocodes_from_openaddresses(
@@ -2695,12 +2697,8 @@ async def refresh_archive_geocodes_from_openaddresses(
         or os.getenv("HLTHPRT_ADDRESS_ARCHIVE_TABLE", "address_archive_v2").strip()
         or "address_archive_v2"
     )
-    state_code = _normalize_backfill_state_code(
-        state_code if state_code is not None else os.getenv("HLTHPRT_OPENADDRESSES_BACKFILL_STATE_CODE")
-    )
-    zip_prefix = _normalize_backfill_zip_prefix(
-        zip_prefix if zip_prefix is not None else os.getenv("HLTHPRT_OPENADDRESSES_BACKFILL_ZIP_PREFIX")
-    )
+    state_code = _normalize_backfill_state_code(state_code)
+    zip_prefix = _normalize_backfill_zip_prefix(zip_prefix)
     match_modes = _normalize_backfill_match_modes(match_modes)
     if not await _is_table_present(schema, source_table):
         logger.warning("Skipping OpenAddresses backfill: %s.%s is missing", schema, source_table)
@@ -3042,11 +3040,11 @@ async def execute_openaddresses_import_task(ctx, task=None):  # pragma: no cover
     if task_import_id:
         ctx["import_date"] = _explicit_import_id(task_import_id)
     ctx["context"]["import_date"] = ctx["import_date"]
-    if _is_task_or_env_flag_enabled(
-        task,
-        "publish_only",
-        "HLTHPRT_OPENADDRESSES_PUBLISH_ONLY",
-    ):
+    for key in ("target_schema", "load_only", "publish_only", "bounded_or_sliced", "min_rows", "resume_stage"):
+        ctx["context"].pop(key, None)
+    if task.get("schema"):
+        ctx["context"]["target_schema"] = _validate_schema_name(str(task["schema"]))
+    if _is_task_flag_enabled(task, "publish_only"):
         ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
         ctx["context"]["publish_only"] = True
         print("OpenAddresses publish-only mode: using existing stage table", flush=True)
@@ -3077,12 +3075,7 @@ async def execute_openaddresses_import_task(ctx, task=None):  # pragma: no cover
             zip_prefix_length=backfill_zip_prefix_length,
             match_modes=backfill_match_modes,
             run_id=_progress_run_id(ctx, task),
-            sharded=_is_task_or_env_flag_enabled(
-                task,
-                "sharded_backfill",
-                "HLTHPRT_OPENADDRESSES_SHARDED_BACKFILL",
-                True,
-            ),
+            sharded=_is_task_flag_enabled(task, "sharded_backfill", True),
         )
         normalized_match_modes = _normalize_backfill_match_modes(backfill_match_modes)
         ctx["context"]["backfill"] = {
@@ -3111,18 +3104,14 @@ async def execute_openaddresses_import_task(ctx, task=None):  # pragma: no cover
         return
 
     await ensure_database(bool(ctx["context"].get("test_mode", False)))
-    if _is_task_or_env_flag_enabled(
-        task,
-        "load_only",
-        "HLTHPRT_OPENADDRESSES_LOAD_ONLY",
-    ):
+    if _is_task_flag_enabled(task, "load_only"):
         ctx["context"]["load_only"] = True
     if "min_rows" in task:
         ctx["context"]["min_rows"] = _positive_int_value(task.get("min_rows"), DEFAULT_MIN_ROWS)
     import_date = ctx["context"].get("import_date") or ctx["import_date"]
-    stage_cls = make_class(OpenAddressesGeocode, import_date)
-    recovery_cls = make_class(OpenAddressesZipRecovery, import_date)
-    schema = _validate_schema_name(os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
+    schema = _validate_schema_name(ctx["context"].get("target_schema") or os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
+    stage_cls = make_class(OpenAddressesGeocode, import_date, schema_override=schema)
+    recovery_cls = make_class(OpenAddressesZipRecovery, import_date, schema_override=schema)
     stage_table = stage_cls.__tablename__
     recovery_table = recovery_cls.__tablename__
     marker_table = _published_zip_recovery_table_name(recovery_table)
@@ -3149,25 +3138,22 @@ async def execute_openaddresses_import_task(ctx, task=None):  # pragma: no cover
             flush=True,
         )
         return
+    should_resume_stage = _is_task_flag_enabled(task, "resume_stage")
+    if should_resume_stage:
+        ctx["context"]["resume_stage"] = True
     await _prepare_stage_table(
         stage_cls,
         schema,
-        reset=not _is_task_or_env_flag_enabled(
-            task,
-            "resume_stage",
-            "HLTHPRT_OPENADDRESSES_RESUME_STAGE",
-        ),
+        reset=not should_resume_stage,
     )
     await _prepare_zip_recovery_table(
         recovery_cls,
         schema,
-        reset=not _is_task_or_env_flag_enabled(
-            task,
-            "resume_stage",
-            "HLTHPRT_OPENADDRESSES_RESUME_STAGE",
-        ),
+        reset=not should_resume_stage,
     )
     stats = await _load_openaddresses_data(ctx, task, stage_cls, recovery_cls)
+    if ctx["context"].get("bounded_or_sliced") or ctx["context"].get("test_mode"):
+        await _mark_openaddresses_stage_bounded(schema, stage_table)
     ctx["context"]["audit"] = stats
     ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
     print(
@@ -3199,6 +3185,29 @@ async def startup(ctx):  # pragma: no cover
     await db.status(f"CREATE SCHEMA IF NOT EXISTS {_quote_ident(schema)};")
 
 
+_OPENADDRESSES_BOUNDED_STAGE_COMMENT = "openaddresses_bounded_stage_v1"
+
+
+async def _mark_openaddresses_stage_bounded(schema: str, stage_table: str) -> None:
+    await db.status(f"COMMENT ON TABLE {_qtable(schema, stage_table)} IS '{_OPENADDRESSES_BOUNDED_STAGE_COMMENT}';")
+
+
+async def _is_openaddresses_stage_marked_bounded(schema: str, stage_table: str) -> bool:
+    comment = await db.scalar(
+        "SELECT obj_description(to_regclass(:relation), 'pg_class');",
+        relation=f'"{schema}"."{stage_table}"',
+    )
+    return isinstance(comment, str) and comment.strip() == _OPENADDRESSES_BOUNDED_STAGE_COMMENT
+
+
+def _require_safe_openaddresses_publish_target(context: dict[str, Any], schema: str) -> None:
+    """Refuse live-schema table swaps for bounded, sliced, or test-mode OpenAddresses runs."""
+    live_schema = _validate_schema_name(os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
+    is_bounded_or_sliced = bool(context.get("bounded_or_sliced") or context.get("test_mode"))
+    if is_bounded_or_sliced and schema == live_schema:
+        raise RuntimeError(f"Refusing to publish bounded or sliced OpenAddresses run into live schema {live_schema!r}.")
+
+
 async def publish_openaddresses_generation(ctx):  # pragma: no cover
     """Publish staged OpenAddresses data after a completed load."""
     context = ctx.get("context") or {}
@@ -3208,11 +3217,13 @@ async def publish_openaddresses_generation(ctx):  # pragma: no cover
         print("OpenAddresses load-only mode: stage table preserved without publish/backfill", flush=True)
         return
 
+    live_schema = _validate_schema_name(os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
+    schema = _validate_schema_name(context.get("target_schema") or live_schema)
+    _require_safe_openaddresses_publish_target(context, schema)
     await ensure_database(bool(context.get("test_mode")))
-    schema = _validate_schema_name(os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
     import_date = context.get("import_date") or ctx["import_date"]
-    stage_cls = make_class(OpenAddressesGeocode, import_date)
-    recovery_cls = make_class(OpenAddressesZipRecovery, import_date)
+    stage_cls = make_class(OpenAddressesGeocode, import_date, schema_override=schema)
+    recovery_cls = make_class(OpenAddressesZipRecovery, import_date, schema_override=schema)
     stage_table = stage_cls.__tablename__
     recovery_table = recovery_cls.__tablename__
     published_recovery_table = _published_zip_recovery_table_name(recovery_table)
@@ -3245,6 +3256,14 @@ async def publish_openaddresses_generation(ctx):  # pragma: no cover
             )
         else:
             raise RuntimeError(f"OpenAddresses staging table {schema}.{stage_table} is missing.")
+
+    if (
+        not should_resume_post_publish
+        and schema == live_schema
+        and (context.get("publish_only") or context.get("resume_stage"))
+        and await _is_openaddresses_stage_marked_bounded(schema, stage_table)
+    ):
+        raise RuntimeError(f"Refusing to publish bounded or sliced OpenAddresses run into live schema {live_schema!r}.")
 
     if should_resume_post_publish:
         stage_rows = int(await db.scalar(f"SELECT COUNT(*) FROM {_qtable(schema, live_table)};") or 0)
@@ -3352,7 +3371,11 @@ async def main(
         {
             key: value
             for key, value in params.items()
-            if value is not None and value is not False and value != "" and value != () and value != []
+            if value is not None
+            and (key == "sharded_backfill" or value is not False)
+            and value != ""
+            and value != ()
+            and value != []
         }
     )
     requested_import_id = payload.get("import_id") or payload.get("stage_suffix")

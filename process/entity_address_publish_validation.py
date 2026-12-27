@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
@@ -942,3 +943,87 @@ async def validate_publish_integrity(
     if failures:
         raise RuntimeError("EntityAddressUnified publish integrity validation failed: " + "; ".join(failures))
     return metric_map
+
+
+BOUNDED_STAGE_COMMENT = "entity_address_bounded_stage_v1"
+
+
+def stage_model_class(make_class_fn, model_cls, import_date: str, db_schema: str | None = None):
+    """Build a stage model class honoring schema_override when db_schema differs from the model schema."""
+    model_schema = getattr(getattr(model_cls, "__table__", None), "schema", None)
+    if db_schema and db_schema != model_schema:
+        return make_class_fn(model_cls, import_date, schema_override=db_schema)
+    return make_class_fn(model_cls, import_date)
+
+
+def support_stage_classes_for_schema(support_fn, main_model, import_date: str, db_schema: str):
+    """Call _support_stage_classes passing db_schema only when it overrides the default model schema."""
+    model_schema = getattr(getattr(main_model, "__table__", None), "schema", None)
+    return support_fn(import_date, db_schema) if db_schema != model_schema else support_fn(import_date)
+
+
+def resolve_limit_per_source(task: Mapping[str, Any], test_mode: bool, default_test_limit: int) -> int | None:
+    """Resolve optional per-source row limit from task payload or test-mode default."""
+    limit_any_mode_raw = (
+        task.get("limit_per_source") if task.get("limit_per_source") not in (None, "") else task.get("source_limit")
+    )
+    if limit_any_mode_raw not in (None, ""):
+        return max(int(limit_any_mode_raw), 0)
+    if test_mode:
+        raw_test_limit = task.get("test_limit_per_source")
+        return max(int(raw_test_limit), 0) if raw_test_limit not in (None, "") else default_test_limit
+    return None
+
+
+def is_bounded_sample_run(test_mode: bool, limit_per_source: int | None) -> bool:
+    """Return True when the run is test-mode or row-limited per source."""
+    return bool(test_mode) or (limit_per_source is not None and limit_per_source > 0)
+
+
+async def mark_stage_bounded(preparation_admission, db_schema: str, table_name: str) -> None:
+    """Persist a bounded-sample marker on a staging table across restarts."""
+    await preparation_admission.stage_status(f"COMMENT ON TABLE {db_schema}.{table_name} IS '{BOUNDED_STAGE_COMMENT}';")
+
+
+async def is_stage_marked_bounded(preparation_admission, db, db_schema: str, table_name: str) -> bool:
+    """Return True when the staging table carries the persisted bounded-sample marker."""
+    comment = await preparation_admission.read_scalar(
+        db,
+        "SELECT obj_description(to_regclass(:relation), 'pg_class');",
+        relation=f'"{db_schema}"."{table_name}"',
+    )
+    return isinstance(comment, str) and comment.strip() == BOUNDED_STAGE_COMMENT
+
+
+async def propagate_reused_bounded_stage(
+    preparation_admission,
+    db,
+    db_schema: str,
+    reused_table: str,
+    context: dict[str, Any],
+    *,
+    mark_target_table: str | None = None,
+) -> None:
+    """Record bounded provenance in context and optionally on a derived stage table when reusing a bounded table."""
+    if await is_stage_marked_bounded(preparation_admission, db, db_schema, reused_table):
+        context["reused_bounded_stage"] = True
+        if mark_target_table:
+            await mark_stage_bounded(preparation_admission, db_schema, mark_target_table)
+
+
+def require_safe_publish_target(
+    *,
+    db_schema: str,
+    live_schema: str,
+    context: Mapping[str, Any],
+    prepare_only: bool,
+) -> None:
+    """Refuse live-schema publication for test or row-limited entity-address runs."""
+    if prepare_only or db_schema != live_schema:
+        return
+    raw_limit = context.get("limit_per_source")
+    has_positive_limit = raw_limit not in (None, "") and int(raw_limit) > 0
+    if bool(context.get("test_mode")) or has_positive_limit or bool(context.get("reused_bounded_stage")):
+        raise RuntimeError(
+            f"Refusing to publish test or row-limited entity-address-unified run into live schema {live_schema!r}."
+        )

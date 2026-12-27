@@ -2077,9 +2077,19 @@ def pharmacy_economics(test: bool):
     help="Publish only the denormalized serving table and leave support tables unchanged.",
 )
 @click.option(
+    "--reuse-stage/--fresh-stage",
+    default=None,
+    help="Reuse an existing materialized entity-address stage table for the current import id.",
+)
+@click.option(
     "--reuse-raw-stage/--reload-raw-stage",
     default=None,
     help="Reuse the current import-date raw stage after validating its address generation.",
+)
+@click.option(
+    "--keep-raw-stage/--drop-raw-stage",
+    default=None,
+    help="Retain the raw entity-address stage table after materialization for retry or inspection.",
 )
 @click.option("--provider-directory-run-id", help="Provider Directory FHIR run id to scope provider-directory-partial.")
 @click.option(
@@ -2105,10 +2115,9 @@ def entity_address_unified(**options):
     """Materialize the unified entity-address dataset."""
     options["test_mode"] = options.pop("test")
     options["provider_directory_source_ids"] = list(options.pop("provider_directory_source_id"))
-    if options["reuse_raw_stage"] is None:
-        options.pop("reuse_raw_stage")
-    if options["provider_directory_dataset_id"] is None:
-        options.pop("provider_directory_dataset_id")
+    for optional_key in ("reuse_stage", "reuse_raw_stage", "keep_raw_stage", "provider_directory_dataset_id"):
+        if options[optional_key] is None:
+            options.pop(optional_key)
     _run(initiate_entity_address_unified(**options))
 
 
@@ -2140,6 +2149,12 @@ def entity_address_unified(**options):
 @click.option("--backfill-concurrency", type=int, help="Number of archive backfill shards to process concurrently.")
 @click.option("--backfill-zip-prefix-length", type=int, help="ZIP prefix length for automatic archive backfill shards.")
 @click.option("--backfill-match-modes", help="Comma-separated archive backfill phases: exact,fuzzy,relaxed.")
+@click.option(
+    "--sharded-backfill/--no-sharded-backfill",
+    default=True,
+    show_default=True,
+    help="Shard archive coordinate backfill by state and ZIP prefix.",
+)
 @click.option(
     "--zip-restore-concurrency", type=int, help="Number of OpenAddresses ZIP restore shards to process concurrently."
 )

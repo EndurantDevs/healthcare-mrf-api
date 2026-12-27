@@ -165,17 +165,21 @@ def _install_initial_import_mocks(
     async def push(rows, stage, **_kwargs):
         pushed_batches.append((stage.__name__, [dict(row) for row in rows]))
 
-    monkeypatch.setenv(
-        "HLTHPRT_CMSGOV_MRF_URL_PUF",
-        json.dumps(["https://data.example.invalid/catalog.zip"]),
+    monkeypatch.setattr(
+        initial,
+        "cms_puf_mrf_urls",
+        lambda: ["https://data.example.invalid/catalog.zip"],
     )
-    monkeypatch.setenv(
-        "HLTHPRT_CMSGOV_PLAN_TRANSPARENCY_URL_PUF",
-        json.dumps(
+    monkeypatch.setattr(
+        initial,
+        "cms_puf_entries",
+        lambda section: (
             [
-                {"url": "https://data.example.invalid/transparency.zip", "year": 2026},
-                {"url": "https://data.example.invalid/ignored.zip", "year": 2025},
+                {"url": "https://data.example.invalid/transparency.zip", "year": "2026"},
+                {"url": "https://data.example.invalid/ignored.zip", "year": "2025"},
             ]
+            if section == "plan_transparency"
+            else []
         ),
     )
     monkeypatch.setenv("HLTHPRT_SAVE_PER_PACK", "0")
@@ -392,27 +396,31 @@ async def test_initial_import_rejects_invalid_transparency(monkeypatch, invalid_
 
 
 @pytest.mark.parametrize(
-    ("raw_source", "message"),
+    ("raw_catalog", "message"),
     [
-        ("[not-json", "must be JSON array or single URL"),
-        ("[]", "did not provide any usable URLs"),
-        ('["", "   "]', "did not provide any usable URLs"),
+        ("{not-json", "Invalid JSON in CMS PUF catalog override file"),
+        ('{"mrf": []}', "non-empty list of https:// URLs"),
+        ('{"mrf": ["", "   "]}', "invalid URL"),
+        ('{"unknown_section": []}', "Unknown CMS PUF catalog section"),
     ],
 )
 @pytest.mark.asyncio
 async def test_initial_import_rejects_invalid_source_configuration(
     monkeypatch,
-    raw_source,
+    tmp_path,
+    raw_catalog,
     message,
 ):
-    monkeypatch.setenv("HLTHPRT_CMSGOV_MRF_URL_PUF", raw_source)
+    catalog_path = tmp_path / "invalid-puf-catalog.json"
+    catalog_path.write_text(raw_catalog, encoding="utf-8")
+    monkeypatch.setenv("HLTHPRT_CMS_PUF_CATALOG_FILE", str(catalog_path))
     monkeypatch.setattr(initial, "ensure_database", AsyncMock())
     context_by_field = {
         "redis": SimpleNamespace(),
         "context": {"import_date": "20260724", "run": 0},
     }
 
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(ValueError, match=message):
         await initial.init_file(context_by_field, {"test_mode": True})
 
 
@@ -715,8 +723,17 @@ async def test_identity_import_uses_real_archives_and_global_state_limit(monkeyp
             )
         }
     )
-    monkeypatch.setenv("HLTHPRT_CMSGOV_PLAN_ATTRIBUTES_URL_PUF", json.dumps([{"url": urls[0]}]))
-    monkeypatch.setenv("HLTHPRT_CMSGOV_STATE_PLAN_ATTRIBUTES_URL_PUF", json.dumps([{"url": url} for url in urls[1:]]))
+    monkeypatch.setattr(
+        initial,
+        "cms_puf_entries",
+        lambda section: (
+            [{"url": urls[0], "year": "2026"}]
+            if section == "plan_attributes"
+            else [{"url": url, "year": "2026"} for url in urls[1:]]
+            if section == "state_plan_attributes"
+            else []
+        ),
+    )
     monkeypatch.setattr(initial, "TEST_UNKNOWN_STATE_ROWS", 1)
 
     issuers, plans = await initial.import_unknown_state_issuers_data(test_mode=test_mode)
@@ -756,7 +773,11 @@ async def test_rate_review_archives_refresh_names_with_remaining_global_budget(
                 "ignored.csv": "invalid\n",
             }
         )
-    monkeypatch.setenv("HLTHPRT_CMSGOV_RATE_REVIEW_URL_PUF", json.dumps([{"url": url} for url in urls]))
+    monkeypatch.setattr(
+        initial,
+        "cms_puf_entries",
+        lambda section: [{"url": url, "year": "2026"} for url in urls] if section == "rate_review" else [],
+    )
     monkeypatch.setattr(initial, "TEST_UNKNOWN_STATE_ROWS", 2)
 
     issuers = await initial.update_issuer_names_data(test_mode=test_mode)
@@ -811,7 +832,11 @@ async def test_catalog_failures_propagate_and_remove_extracted_files(
         elif reader == "state":
             await initial._read_unknown_state_attribute_file(url, {}, {}, 0, None)
         else:
-            monkeypatch.setenv("HLTHPRT_CMSGOV_RATE_REVIEW_URL_PUF", json.dumps([{"url": url}]))
+            monkeypatch.setattr(
+                initial,
+                "cms_puf_entries",
+                lambda section: [{"url": url, "year": "2026"}] if section == "rate_review" else [],
+            )
             await initial.update_issuer_names_data()
 
     assert len(downloads) == 1

@@ -1,6 +1,7 @@
 import importlib
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -118,14 +119,8 @@ def test_state_split_keeps_facade_helpers_stable():
     assert provider_quality._mark_chunk_done is provider_quality_state._mark_chunk_done
     assert provider_quality._mark_chunk_done_with_retry is provider_quality_state._mark_chunk_done_with_retry
     assert provider_quality._get_run_progress is provider_quality_state._get_run_progress
-    assert (
-        provider_quality._has_finalize_lock
-        is provider_quality_state._has_finalize_lock
-    )
-    assert (
-        provider_quality._has_global_finalize_lock
-        is provider_quality_state._has_global_finalize_lock
-    )
+    assert provider_quality._has_finalize_lock is provider_quality_state._has_finalize_lock
+    assert provider_quality._has_global_finalize_lock is provider_quality_state._has_global_finalize_lock
     assert (
         provider_quality._release_global_finalize_lock_safely
         is provider_quality_state._release_global_finalize_lock_safely
@@ -177,11 +172,11 @@ def test_sql_helper_split_keeps_facade_helpers_stable():
 
 
 def test_cohort_sql_split_keeps_facade_helpers_stable():
-    assert provider_quality._cohort_sql_phase_1_build_features is provider_quality_cohort_sql._cohort_sql_phase_1_build_features
     assert (
-        provider_quality._cohort_sql_phase_2_lsh_shard
-        is provider_quality_cohort_sql._cohort_sql_phase_2_lsh_shard
+        provider_quality._cohort_sql_phase_1_build_features
+        is provider_quality_cohort_sql._cohort_sql_phase_1_build_features
     )
+    assert provider_quality._cohort_sql_phase_2_lsh_shard is provider_quality_cohort_sql._cohort_sql_phase_2_lsh_shard
     assert (
         provider_quality._cohort_sql_phase_3_procedure_bucket
         is provider_quality_cohort_sql._cohort_sql_phase_3_procedure_bucket
@@ -199,8 +194,7 @@ def test_cohort_sql_split_keeps_facade_helpers_stable():
         is provider_quality_cohort_sql._cohort_sql_phase_6_domain_shard
     )
     assert (
-        provider_quality._cohort_sql_phase_7_score_shard
-        is provider_quality_cohort_sql._cohort_sql_phase_7_score_shard
+        provider_quality._cohort_sql_phase_7_score_shard is provider_quality_cohort_sql._cohort_sql_phase_7_score_shard
     )
 
 
@@ -246,7 +240,10 @@ def test_publish_helper_split_keeps_facade_helpers_stable():
 
 
 def test_materialize_shard_split_keeps_facade_handlers_stable():
-    assert provider_quality._materialize_shard_task_values is provider_quality_materialize_shards._materialize_shard_task_values
+    assert (
+        provider_quality._materialize_shard_task_values
+        is provider_quality_materialize_shards._materialize_shard_task_values
+    )
     assert provider_quality._run_materialize_shard_job is provider_quality_materialize_shards._run_materialize_shard_job
     assert (
         provider_quality.provider_quality_materialize_lsh_shard
@@ -274,10 +271,7 @@ def test_execution_helper_split_keeps_facade_helpers_stable():
     assert provider_quality._execute_shard_sql is provider_quality_execution_helpers._execute_shard_sql
     assert provider_quality._count_shard_rows is provider_quality_execution_helpers._count_shard_rows
     assert provider_quality._push_objects_with_retry is provider_quality_execution_helpers._push_objects_with_retry
-    assert (
-        provider_quality._is_row_allowed_for_test
-        is provider_quality_execution_helpers._is_row_allowed_for_test
-    )
+    assert provider_quality._is_row_allowed_for_test is provider_quality_execution_helpers._is_row_allowed_for_test
 
 
 def test_provider_quality_sql_helpers_build_expected_fragments():
@@ -460,3 +454,94 @@ def test_normalize_helpers_cover_blank_and_digit_fallbacks():
     assert provider_quality_normalize._normalize_zcta("0 1001") == "01001"
     assert provider_quality_normalize._normalize_zcta("12 3456") == "23456"
     assert provider_quality_normalize._pick_first({}, "absent") is None
+
+
+def test_default_svi_url_and_task_overrides_validation(monkeypatch):
+    assert provider_quality.DEFAULT_SVI_CSV_URL == (
+        "https://svi.cdc.gov/Documents/Data/2022/csv/zcta/SVI_2022_US_ZCTA.csv"
+    )
+    assert provider_quality.SVI_CSV_URL_TEMPLATE == provider_quality.DEFAULT_SVI_CSV_URL
+
+    with pytest.raises(ValueError, match="requires test_mode=True"):
+        provider_quality._parse_provider_quality_test_overrides({"test_qpp_rows": 25}, test_mode=False)
+    with pytest.raises(ValueError, match="requires test_mode=True"):
+        provider_quality._parse_provider_quality_test_overrides({"test_svi_rows": 25}, test_mode=False)
+    with pytest.raises(ValueError, match="requires test_mode=True"):
+        provider_quality._parse_provider_quality_test_overrides({"test_max_download_bytes": 1024}, test_mode=False)
+    with pytest.raises(ValueError, match="must be an integer >= 10"):
+        provider_quality._parse_provider_quality_test_overrides({"test_qpp_rows": 5}, test_mode=True)
+
+    parsed_caps_by_name = provider_quality._parse_provider_quality_test_overrides(
+        {"test_qpp_rows": 25, "test_svi_rows": 30, "test_max_download_bytes": 4096},
+        test_mode=True,
+    )
+    assert parsed_caps_by_name == {
+        "test_qpp_rows": 25,
+        "test_svi_rows": 30,
+        "test_max_download_bytes": 4096,
+    }
+
+    overrides_by_dataset = provider_quality._parse_provider_quality_source_overrides(
+        {
+            "source_overrides": {
+                "svi_zcta": "https://override.example/svi_{year}.csv",
+                "qpp_provider": {"urls_by_year": {"2024": "https://override.example/qpp_2024.csv"}},
+            }
+        }
+    )
+    monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_YEAR_WINDOW", (2024,))
+    resolved_by_dataset = provider_quality._resolve_sources(test_mode=False, source_overrides=overrides_by_dataset)
+    assert resolved_by_dataset["svi_zcta"][0]["url"] == "https://override.example/svi_2024.csv"
+    assert resolved_by_dataset["qpp_provider"][0]["url"] == "https://override.example/qpp_2024.csv"
+
+    with pytest.raises(ValueError, match="Unknown provider quality source_overrides dataset key"):
+        provider_quality._parse_provider_quality_source_overrides({"source_overrides": {"unknown": "https://x"}})
+
+
+@pytest.mark.asyncio
+async def test_provider_quality_finalize_refuses_live_schema_publish_in_test_mode(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    exec_ctx = provider_quality._FinalizeExecutionContext(
+        classes={},
+        schema="mrf",
+        run_id="run_test",
+        import_id_val="import_test",
+        stage_suffix="stage_test",
+        is_test_mode=True,
+        manifest={"run_id": "run_test", "stage_suffix": "stage_test", "test_mode": True},
+        is_degraded_run=False,
+        is_test_or_degraded=True,
+        total_chunks=1,
+        done_chunks=1,
+    )
+    with pytest.raises(RuntimeError, match="Refusing to publish test-mode provider-quality run into live schema"):
+        await provider_quality._validate_stage_ready_for_publish(exec_ctx, None, (2024,))
+
+
+@pytest.mark.asyncio
+async def test_provider_quality_source_overrides_priority(monkeypatch):
+    monkeypatch.setattr(provider_quality, "PROVIDER_QUALITY_YEAR_WINDOW", (2024,))
+    metastore_mock = AsyncMock(return_value=("https://cms.example/metastore_2024.csv", 2024))
+    monkeypatch.setattr(provider_quality, "_fetch_qpp_metastore_url", metastore_mock)
+    monkeypatch.setattr(provider_quality, "resolve_v50_cms_sources", AsyncMock(return_value={}))
+
+    overrides_by_dataset = provider_quality._parse_provider_quality_source_overrides(
+        {
+            "source_overrides": {
+                "svi_zcta": {"urls_by_year": {"2024": "https://override.example/svi_2024.csv"}},
+                "qpp_provider": "https://override.example/qpp_{year}.csv",
+            }
+        }
+    )
+    resolved_by_dataset = await provider_quality._resolve_sources_async(
+        test_mode=False,
+        source_overrides=overrides_by_dataset,
+    )
+    assert resolved_by_dataset["svi_zcta"][0]["url"] == "https://override.example/svi_2024.csv"
+    assert resolved_by_dataset["qpp_provider"][0]["url"] == "https://override.example/qpp_2024.csv"
+    assert resolved_by_dataset["qpp_provider"][0]["resolution"] == "task_url_override"
+    metastore_mock.assert_not_awaited()
+
+    fallback_resolved_by_dataset = await provider_quality._resolve_sources_async(test_mode=False)
+    assert fallback_resolved_by_dataset["qpp_provider"][0]["url"] == "https://cms.example/metastore_2024.csv"
+    metastore_mock.assert_awaited_once()

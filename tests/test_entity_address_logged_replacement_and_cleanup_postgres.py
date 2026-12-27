@@ -889,9 +889,6 @@ async def _assert_two_uncontrolled_workers_isolated(
 ) -> None:
     """Two uncontrolled CLI workers get distinct attempt-unique stages; overrides cannot clobber occupied stages."""
     monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", raising=False)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE", raising=False)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
     worker_a_by_field: dict[str, Any] = {"context": {}}
     worker_b_by_field: dict[str, Any] = {"context": {}}
     scratch_cleanup.initialize_startup_import_date(native, worker_a_by_field)
@@ -1017,14 +1014,13 @@ async def _assert_reuse_stage_rebuilds_support_tables(
     for table_name in seeded_tables:
         await database.status(f'CREATE TABLE "{schema}"."{table_name}" (id int)')
     monkeypatch.setenv("HLTHPRT_IMPORT_ID_OVERRIDE", unique_id)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", "1")
     try:
         resume_ctx_by_field: dict[str, Any] = {"context": {}}
         scratch_cleanup.initialize_startup_import_date(native, resume_ctx_by_field)
         async with scratch_cleanup.ordinary_build_scope(
             native, resume_ctx_by_field["context"], db_schema=schema, import_date=unique_id, run_id=""
         ):
-            scratch_cleanup.bind_ordinary_attempt_import_date(native, resume_ctx_by_field, {})
+            scratch_cleanup.bind_ordinary_attempt_import_date(native, resume_ctx_by_field, {"reuse_stage": True})
             for refused_cls in (main_cls, base32_support_cls, foreign_support_cls):
                 with pytest.raises(RuntimeError, match="name occupied"):
                     await preparation_admission.create_stage_table(schema, refused_cls)
@@ -1041,7 +1037,6 @@ async def _assert_reuse_stage_rebuilds_support_tables(
         assert await database.scalar("SELECT to_regclass(:r) IS NOT NULL", r=f"{schema}.{helper_name}")
     finally:
         monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
-        monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", raising=False)
         for table_name in seeded_tables:
             await database.status(f'DROP TABLE IF EXISTS "{schema}"."{table_name}"')
 
@@ -1049,9 +1044,6 @@ async def _assert_reuse_stage_rebuilds_support_tables(
 def _assert_controlled_job_copy_suffixes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Controlled worker copies get distinct suffixes; caller overrides and reuse_raw_stage stay preserved."""
     monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", raising=False)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE", raising=False)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
     worker_ctx_by_field: dict[str, Any] = {"context": {}}
     startup_date = scratch_cleanup.initialize_startup_import_date(native, worker_ctx_by_field)
     first_job_by_field = control_lifecycle._isolated_control_job_context(worker_ctx_by_field, "ctrl_run_1")
@@ -1297,7 +1289,6 @@ async def _assert_current_attempt_drops(
 ) -> dict[str, Any]:
     """Verify a current unique attempt drops only its own scratch in priority order and keeps live tables."""
     unique_id = "20261222uaaaabbbbcc"
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
     ctx_by_field: dict[str, Any] = {
         "refresh_mode": native.ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL,
         "_control_attempt_id": "run_1:att_b",
@@ -1476,7 +1467,6 @@ def test_pre_cutover_cleanup_disarmed_for_handoff_prepare_committed_and_uncertai
     monkeypatch: pytest.MonkeyPatch,
 ):
     """Selection honors ImportCancelledError, stage_reused, prepare_only, handoff, committing, and committed states."""
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
     ledger = scratch_cleanup.OrdinaryScratchLedger(db_schema="mrf", import_date="20261222", run_id="run_1")
     ledger.register(native, "mrf", "entity_address_unified_20261222", role="stage")
     ledger.register(native, "mrf", "entity_address_evidence_20261222", role="support")
@@ -1764,13 +1754,7 @@ async def test_failed_second_job_preserves_first_job_shutdown_publish(
     first_refresh_mode: str,
 ):
     """After job 2 fails (overwriting test_mode/publish/scope), real shutdown publishes job 1 intact."""
-    for env_name in (
-        "HLTHPRT_IMPORT_ID_OVERRIDE",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE",
-    ):
-        monkeypatch.delenv(env_name, raising=False)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
+    monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "10")
     _mock_shutdown_dependencies(monkeypatch, [])
     published_calls: list[tuple[str, bool, int]] = []
@@ -1820,7 +1804,6 @@ async def test_mid_loop_newcomer_halts_remaining_drops_and_parallel_abort_uses_l
     await database.status(f"CREATE SCHEMA {schema}")
     monkeypatch.setattr(native, "db", database)
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
     try:
         await _assert_mid_loop_newcomer_halts(monkeypatch, database, schema)
         await _assert_parallel_abort_defers_to_ledger(monkeypatch, database, schema)
@@ -1937,9 +1920,8 @@ async def _assert_shared_stage_overwrite_refused(
     database: Any,
     schema: str,
 ) -> None:
-    """Shared fixed-override or KEEP_RAW_STAGE builds refuse overwriting a completed unpublished stage."""
+    """Shared fixed-override or keep_raw_stage builds refuse overwriting a completed unpublished stage."""
     monkeypatch.setenv("HLTHPRT_IMPORT_ID_OVERRIDE", "20261222shared")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "true")
     try:
         shared_worker_by_field: dict[str, Any] = {"context": {}}
         scratch_cleanup.initialize_startup_import_date(native, shared_worker_by_field)
@@ -1948,7 +1930,7 @@ async def _assert_shared_stage_overwrite_refused(
         async with scratch_cleanup.ordinary_build_scope(
             native, first_copy_by_field["context"], db_schema=schema, import_date="20261222shared", run_id=""
         ):
-            scratch_cleanup.bind_ordinary_attempt_import_date(native, first_copy_by_field, {})
+            scratch_cleanup.bind_ordinary_attempt_import_date(native, first_copy_by_field, {"keep_raw_stage": True})
             await preparation_admission.create_stage_sql(
                 schema, shared_stage, f'CREATE TABLE "{schema}"."{shared_stage}" (id int)'
             )
@@ -1960,7 +1942,9 @@ async def _assert_shared_stage_overwrite_refused(
                 native, second_copy_by_field["context"], db_schema=schema, import_date="20261222shared", run_id=""
             ):
                 second_copy_by_field["context"]["publish_requested"] = False
-                scratch_cleanup.bind_ordinary_attempt_import_date(native, second_copy_by_field, {})
+                scratch_cleanup.bind_ordinary_attempt_import_date(
+                    native, second_copy_by_field, {"keep_raw_stage": True}
+                )
         # Cross-run controlled job on the same worker also cannot overwrite the CLI publishable shared stage.
         ctrl_shared_by_field = control_lifecycle._isolated_control_job_context(
             shared_worker_by_field, "ctrl_shared_overwrite"
@@ -1974,7 +1958,9 @@ async def _assert_shared_stage_overwrite_refused(
                 run_id="ctrl_shared_overwrite",
             ):
                 ctrl_shared_by_field["context"]["publish_requested"] = False
-                scratch_cleanup.bind_ordinary_attempt_import_date(native, ctrl_shared_by_field, {})
+                scratch_cleanup.bind_ordinary_attempt_import_date(
+                    native, ctrl_shared_by_field, {"keep_raw_stage": True}
+                )
         assert await database.scalar(f'SELECT COUNT(*) FROM "{schema}"."{shared_stage}"') == 2
         assert shared_worker_by_field["context"]["publish_requested"] is True
         assert shared_worker_by_field["context"]["run"] == 1
@@ -1982,7 +1968,6 @@ async def _assert_shared_stage_overwrite_refused(
         await _assert_stage_only_shared_lifecycle(schema)
     finally:
         monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
         await database.status(f'DROP TABLE IF EXISTS "{schema}"."entity_address_unified_20261222shared"')
 
 
@@ -2271,13 +2256,7 @@ async def test_failed_full_second_job_preserves_first_rows_postgres(
     first_refresh_mode: str,
 ):
     """Full job 2 keeps job 1's physical PG rows, resets partial/nested state, and full publish keeps scope."""
-    for env_name in (
-        "HLTHPRT_IMPORT_ID_OVERRIDE",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE",
-    ):
-        monkeypatch.delenv(env_name, raising=False)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "false")
+    monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
     database = database_for_dsn(_resolve_test_dsn())
     await database.connect()
     schema = f"test_full_iso_{uuid4().hex[:10]}"

@@ -50,6 +50,7 @@ from db.models import (
     PlanTransparency,
     db,
 )
+from process.cms_puf_catalog import cms_puf_entries, cms_puf_mrf_urls
 from process.control_lifecycle import mark_control_run
 from process.ext.address_canon import (
     address_key_v1,
@@ -3026,7 +3027,7 @@ async def import_unknown_state_issuers_data(test_mode: bool = False, *, plan_yea
     """Import issuer and plan identities missing explicit state attribution."""
     plans_by_key = {}
     issuers_by_id = {}
-    attribute_files = json.loads(os.environ["HLTHPRT_CMSGOV_PLAN_ATTRIBUTES_URL_PUF"])
+    attribute_files = cms_puf_entries("plan_attributes")
     for source in attribute_files:
         if plan_year is not None and _coerce_plan_year(source["year"]) != plan_year:
             continue
@@ -3034,7 +3035,7 @@ async def import_unknown_state_issuers_data(test_mode: bool = False, *, plan_yea
 
     processed_rows = 0
     row_limit = TEST_UNKNOWN_STATE_ROWS if test_mode else None
-    state_attribute_files = json.loads(os.environ["HLTHPRT_CMSGOV_STATE_PLAN_ATTRIBUTES_URL_PUF"])
+    state_attribute_files = cms_puf_entries("state_plan_attributes")
     for source in state_attribute_files:
         if plan_year is not None and _coerce_plan_year(source["year"]) != plan_year:
             continue
@@ -3084,7 +3085,7 @@ async def update_issuer_names_data(test_mode: bool = False, *, plan_year: int | 
     """Refresh issuer names from bounded federal rate-review sources."""
 
     issuers_by_id = {}
-    rate_review_files = json.loads(os.environ["HLTHPRT_CMSGOV_RATE_REVIEW_URL_PUF"])
+    rate_review_files = cms_puf_entries("rate_review")
     processed_rows = 0
     row_limit = TEST_UNKNOWN_STATE_ROWS if test_mode else None
     for file in rate_review_files:
@@ -3152,17 +3153,7 @@ async def init_file(ctx, task=None):
         ctx["context"]["mrf_file_chunking"] = task["mrf_file_chunking"]
     await ensure_database(is_test_mode_enabled)
 
-    mrf_source = os.environ["HLTHPRT_CMSGOV_MRF_URL_PUF"]
-    try:
-        if mrf_source.strip().startswith("["):
-            parsed_urls = json.loads(mrf_source)
-        else:
-            parsed_urls = [mrf_source]
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("Invalid HLTHPRT_CMSGOV_MRF_URL_PUF; must be JSON array or single URL") from exc
-    mrf_urls = [str(url).strip() for url in parsed_urls if str(url).strip()]
-    if not mrf_urls:
-        raise RuntimeError("HLTHPRT_CMSGOV_MRF_URL_PUF did not provide any usable URLs")
+    mrf_urls = cms_puf_mrf_urls()
     print("Downloading data from: ", ", ".join(mrf_urls))
     await mark_control_run(
         run_id,
@@ -3182,7 +3173,7 @@ async def init_file(ctx, task=None):
 
     with tempfile.TemporaryDirectory() as tmpdirname:
         transparency_issuer_name_by_id = {}
-        transparent_files = json.loads(os.environ["HLTHPRT_CMSGOV_PLAN_TRANSPARENCY_URL_PUF"])
+        transparent_files = cms_puf_entries("plan_transparency")
         for file_idx, file in enumerate(transparent_files):
             if is_test_mode_enabled and file_idx >= 1:
                 break

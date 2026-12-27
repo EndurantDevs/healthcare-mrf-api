@@ -281,7 +281,7 @@ async def test_normal_finalizer_forwards_explicit_held_inputs_through_projection
         events.append(("custody", "released"))
 
     async def refresh_zip_projection(source, *, test_mode):
-        assert source == "address" and test_mode
+        assert source == "address" and not test_mode
         assert events[-1] == ("custody", "released")
         events.append(("serving", "refreshed"))
 

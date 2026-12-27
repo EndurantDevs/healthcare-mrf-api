@@ -18,7 +18,7 @@ def _shutdown_context(*, refresh_mode: str) -> dict:
         "context": {
             "run": 1,
             "control_run_id": "run_test",
-            "test_mode": True,
+            "test_mode": False,
             "publish_requested": True,
             "serving_only_refresh": True,
             "refresh_mode": refresh_mode,
@@ -89,6 +89,7 @@ def _mock_shutdown_dependencies(monkeypatch, events: list[tuple[str, str]]) -> N
     async def canonical_dependencies(_database, _schema, *, control_context=None):
         yield None
 
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
     monkeypatch.setattr(entity_address_unified, "selected_publication_dependencies", canonical_dependencies)
     monkeypatch.setattr(entity_address_unified.db, "scalar", AsyncMock(return_value=100))
     mocks_by_name = {
@@ -182,6 +183,7 @@ async def test_provider_directory_partial_validates_replacement_stage_before_rea
 
     events: list[tuple[str, str]] = []
     _mock_shutdown_dependencies(monkeypatch, events)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "true")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", "all")
 
@@ -208,6 +210,7 @@ async def test_provider_directory_partial_validates_replacement_stage_before_rea
 async def test_deferred_validation_is_read_only_and_precedes_terminal_success(monkeypatch):
     events: list[tuple[str, str]] = []
     _mock_shutdown_dependencies(monkeypatch, events)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "true")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", "none")
 
@@ -326,6 +329,92 @@ async def test_unverified_canonical_v9_blocks_publication_before_cutover(monkeyp
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "100")
     ctx = _shutdown_context(refresh_mode=entity_address_unified.ENTITY_ADDRESS_REFRESH_MODE_FULL)
     ctx["context"].update(test_mode=test_mode, canonical_v9_verified=False)
-    with pytest.raises(RuntimeError, match="requires chunked V9 canonical verification"):
+    expected_error = (
+        "Refusing to publish test or row-limited entity-address-unified run into live schema"
+        if test_mode
+        else "requires chunked V9 canonical verification"
+    )
+    with pytest.raises(RuntimeError, match=expected_error):
         await entity_address_unified.shutdown(ctx)
     assert ("publish", "cutover") not in events
+
+
+def test_entity_address_stage_classes_follow_target_schema_override():
+    from process import entity_address_publish_validation as publish_validation
+
+    stage_cls = publish_validation.stage_model_class(
+        entity_address_unified.make_class,
+        entity_address_unified.EntityAddressUnified,
+        "targetschema1",
+        "benchmark",
+    )
+    support_map = publish_validation.support_stage_classes_for_schema(
+        entity_address_unified._support_stage_classes,
+        entity_address_unified.EntityAddressUnified,
+        "targetschema1",
+        "benchmark",
+    )
+    assert stage_cls.__table__.schema == "benchmark"
+    assert support_map
+    assert all(cls.__table__.schema == "benchmark" for cls in support_map.values())
+
+
+@pytest.mark.asyncio
+async def test_entity_address_reused_bounded_stage_refuses_live_publish(monkeypatch):
+    events: list[tuple[str, str]] = []
+    _mock_shutdown_dependencies(monkeypatch, events)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
+    ctx = _shutdown_context(refresh_mode=entity_address_unified.ENTITY_ADDRESS_REFRESH_MODE_FULL)
+    ctx["context"].update(test_mode=False, limit_per_source=None, reused_bounded_stage=True)
+    with pytest.raises(
+        RuntimeError,
+        match="Refusing to publish test or row-limited entity-address-unified run into live schema",
+    ):
+        await entity_address_unified.shutdown(ctx)
+    assert ("publish", "cutover") not in events
+
+
+@pytest.mark.asyncio
+async def test_entity_address_bounded_stage_comment_round_trip(monkeypatch):
+    from process import entity_address_publish_validation as publish_validation
+
+    recorded_statements: list[str] = []
+
+    async def fake_stage_status(statement, **_params):
+        recorded_statements.append(str(statement))
+        return "COMMENT"
+
+    monkeypatch.setattr(entity_address_unified.preparation_admission, "stage_status", fake_stage_status)
+    monkeypatch.setattr(
+        entity_address_unified.preparation_admission,
+        "read_scalar",
+        AsyncMock(side_effect=[publish_validation.BOUNDED_STAGE_COMMENT, None]),
+    )
+    await publish_validation.mark_stage_bounded(
+        entity_address_unified.preparation_admission,
+        "mrf",
+        "entity_address_unified_stage_raw",
+    )
+    assert any(
+        "COMMENT ON TABLE mrf.entity_address_unified_stage_raw" in sql
+        and publish_validation.BOUNDED_STAGE_COMMENT in sql
+        for sql in recorded_statements
+    )
+    assert (
+        await publish_validation.is_stage_marked_bounded(
+            entity_address_unified.preparation_admission,
+            entity_address_unified.db,
+            "mrf",
+            "entity_address_unified_stage_raw",
+        )
+        is True
+    )
+    assert (
+        await publish_validation.is_stage_marked_bounded(
+            entity_address_unified.preparation_admission,
+            entity_address_unified.db,
+            "mrf",
+            "entity_address_unified_stage_raw",
+        )
+        is False
+    )

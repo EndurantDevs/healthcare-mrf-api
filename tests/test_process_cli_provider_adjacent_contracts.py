@@ -349,6 +349,7 @@ def _assert_openaddresses_import_controls(monkeypatch) -> None:
             "backfill_concurrency": None,
             "backfill_zip_prefix_length": None,
             "backfill_match_modes": "exact,fuzzy",
+            "sharded_backfill": True,
             "zip_restore_concurrency": None,
             "zip_restore_shards": 6,
         },
