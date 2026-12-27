@@ -153,6 +153,22 @@ def _locations(payload_by_field, code, name):
         yield from items
 
 
+def _has_valid_recovery_sites(response, network_code):
+    refreshed = response.get("lastRefreshedDate")
+    if refreshed is not None and (type(refreshed) is not str or len(refreshed) > 64):
+        return False
+    location_groups = [response.get(key) for key in LOCATION_ARRAYS]
+    if not all(isinstance(sites, list) for sites in location_groups) or not any(location_groups):
+        return False
+    # A malformed response must still stop before another search is admitted.
+    for sites in location_groups:
+        for site in sites:
+            if not isinstance(site, dict):
+                return False
+            deque(site_resources(site, network_code), maxlen=0)
+    return True
+
+
 def _is_network_substitution(response, code, networks):
     if (
         not isinstance(response, dict)
@@ -172,19 +188,25 @@ def _is_network_substitution(response, code, networks):
         or not re.fullmatch(r"[0-9]+", response["networkSetId"])
     ):
         return False
-    refreshed = response.get("lastRefreshedDate")
-    if refreshed is not None and (type(refreshed) is not str or len(refreshed) > 64):
+    return _has_valid_recovery_sites(response, other)
+
+
+def _is_omitted_network_id(response, code, networks_by_id):
+    if (
+        not isinstance(response, dict)
+        or response.get("messageCode") != "PRV001"
+        or response.get("defaultInd") is not False
+        or "networkId" not in response
+        or response["networkId"] is not None
+        or "defaultedNetworkId" not in response
+        or response["defaultedNetworkId"] is not None
+        or response.get("networkName") != networks_by_id[code]["name"]
+        or response.get("message") != ""
+        or not isinstance(response.get("networkSetId"), str)
+        or not re.fullmatch(r"[0-9]+", response["networkSetId"])
+    ):
         return False
-    location_groups = [response.get(key) for key in LOCATION_ARRAYS]
-    if not all(isinstance(sites, list) for sites in location_groups) or not any(location_groups):
-        return False
-    # A malformed response must still stop before another search is admitted.
-    for sites in location_groups:
-        for site in sites:
-            if not isinstance(site, dict):
-                return False
-            deque(site_resources(site, other), maxlen=0)
-    return True
+    return _has_valid_recovery_sites(response, code)
 
 
 class EyeMedCapture:
@@ -359,7 +381,8 @@ class EyeMedCapture:
             self.accept_search(raw, code, zip_code, name)
             return
         except ValueError:
-            if not _is_network_substitution(strict_json(raw), code, networks):
+            parsed = strict_json(raw)
+            if not (_is_network_substitution(parsed, code, networks) or _is_omitted_network_id(parsed, code, networks)):
                 raise
 
         window = code, zip_code
