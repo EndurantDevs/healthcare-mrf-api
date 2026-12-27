@@ -47808,27 +47808,26 @@ def _last_updated_window_page_failure(
     response_payload: dict[str, Any] | None,
     fetch_error: str | None,
 ) -> LastUpdatedWindowPage:
-    is_transient = _is_transient_source_fetch_failure(
-        status_code,
-        fetch_error,
+    is_transient = _is_transient_source_fetch_failure(status_code, fetch_error)
+    retry_not_before = (
+        _last_updated_partition_retry_not_before(
+            source_record,
+            request_url,
+            status_code,
+            response_payload,
+            fetch_error,
+            max_delay_seconds=source_selection.retry_after_limit(sys.modules[__name__], source_record),
+            fallback_seconds=highmark.retry_fallback_seconds(fetch_error, SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS),
+        )
+        if is_transient
+        else None
     )
     return LastUpdatedWindowPage(
         resources=(),
         next_url=None,
         error=fetch_error or f"http_{status_code}",
         transient=is_transient,
-        retry_not_before=(
-            _last_updated_partition_retry_not_before(
-                source_record,
-                request_url,
-                status_code,
-                response_payload,
-                fetch_error,
-                max_delay_seconds=source_selection.retry_after_limit(sys.modules[__name__], source_record),
-            )
-            if is_transient
-            else None
-        ),
+        retry_not_before=retry_not_before,
     )
 
 
@@ -51969,7 +51968,7 @@ async def _fetch_resource_rows(
                 if (
                     checkpoint_context
                     and checkpoint_start_url
-                    and not is_highmark_source
+                    and (not is_highmark_source or error == highmark.EXPIRED_CONTINUATION_ERROR)
                     and timestamp_proof is None
                     and _should_restart_expired_pagination_checkpoint(
                         status_code=status_code,

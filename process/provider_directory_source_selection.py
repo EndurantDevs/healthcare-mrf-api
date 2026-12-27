@@ -1809,7 +1809,8 @@ async def fetch_source_candidate(directory, source_record, candidate_url, *, tim
         if not should_retry_fetch or attempt_index + 1 >= attempt_count:
             break
         if (
-            fetch_error in {CENSUS_REQUEST_DEFERRED_ERROR, "anthem_cooldown_deferred"}
+            fetch_error
+            in {CENSUS_REQUEST_DEFERRED_ERROR, "anthem_cooldown_deferred", highmark.EXPIRED_CONTINUATION_ERROR}
             or (status_code == 429 and healthpartners.is_source(directory, source_record))
             or should_defer_census_retry(directory, source_record, fhir_payload)
         ):
@@ -2190,6 +2191,11 @@ def is_expired_continuation_outcome(
         return False
     if fetch_error == directory.RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR and directory._is_url_within_api_base(
         request_url, directory.CIGNA_PROVIDER_DIRECTORY_BASE
+    ):
+        return True
+    if (
+        fetch_error == highmark.EXPIRED_CONTINUATION_ERROR
+        and directory._canonical_base(request_url) in highmark.API_BASES
     ):
         return True
     return bool(

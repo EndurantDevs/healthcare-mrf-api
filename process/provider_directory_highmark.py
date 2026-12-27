@@ -6,6 +6,10 @@ from dataclasses import replace
 API_ROOT = "https://apicms.hmhs.com/fhir/v4/providers"
 KEY_HEADER = "x-hmhs-keyId"
 PAGE_SIZE = 500
+WINDOW_CEILING = 4000
+WINDOW_MAX_PAGES = 12
+EXPIRED_CONTINUATION_ERROR = "highmark_expired_continuation"
+EXPIRED_CONTINUATION_RETRY_DELAY_SECONDS = 15
 RETIRED_CURSOR_KEY = "highmark_retired_companion_cursor_v1"
 CHUNKED_PARTITIONS = frozenset({"HM", "HMDE", "HMNY", "HMWV"})
 CHUNKED_API_BASES = frozenset(f"{API_ROOT}/{partition}" for partition in CHUNKED_PARTITIONS)
@@ -38,6 +42,11 @@ PARTITIONS = {
     "BCBSWY": "Blue Cross Blue Shield of Wyoming",
 }
 API_BASES = frozenset(f"{API_ROOT}/{partition}" for partition in PARTITIONS)
+
+
+def retry_fallback_seconds(fetch_error, default_seconds):
+    """Use a short backoff when retrying an evicted Highmark continuation cursor."""
+    return EXPIRED_CONTINUATION_RETRY_DELAY_SECONDS if fetch_error == EXPIRED_CONTINUATION_ERROR else default_seconds
 
 
 def chunked_resource_timeouts():
@@ -90,11 +99,8 @@ def _role_partition_acquisition(partition):
     if partition not in CHUNKED_PARTITIONS:
         return {}
     resources_by_name = {
-        "PractitionerRole": _date_partition_settings(ceiling=25000, maximum_pages_per_window=64),
-        **{
-            resource: _date_partition_settings(ceiling=10000, maximum_pages_per_window=24)
-            for resource in sorted(COMPANION_RESOURCES)
-        },
+        resource: _date_partition_settings(ceiling=WINDOW_CEILING, maximum_pages_per_window=WINDOW_MAX_PAGES)
+        for resource in sorted(CHUNKED_RESOURCES)
     }
     return {
         "provider_directory_last_updated_partition_acquisition": {
@@ -122,7 +128,7 @@ def companion_partition_settings(api_base, resource):
     """Use the counted acquisition for a separately admitted companion."""
     if resource not in RETAINED_COMPANIONS.get(api_base, ()):
         return None
-    return _date_partition_settings(ceiling=4000, maximum_pages_per_window=12)
+    return _date_partition_settings(ceiling=WINDOW_CEILING, maximum_pages_per_window=WINDOW_MAX_PAGES)
 
 
 def retained_companion_cursor(directory, checkpoint):
