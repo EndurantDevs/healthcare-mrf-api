@@ -531,6 +531,10 @@ def substituted_search():
     return recovery_search("2", "other-office") | {"defaultInd": True, "defaultedNetworkId": "2"}
 
 
+def omitted_network_id_search():
+    return recovery_search("1", "other-office") | {"networkId": None, "tieredBenefits": False}
+
+
 async def retain_substitution(plan, *, original=None):
     """Create the edition layout prior to support for recovery."""
     path = plan.root / "root" / "capture.sqlite3"
@@ -655,6 +659,75 @@ async def test_stored_replacement_is_admitted_after_interruption(tmp_path, monke
 def test_ambiguous_substitution_is_ineligible(overrides):
     networks = eyemed._networks(encode(catalog("1", "2")))
     assert not eyemed._is_network_substitution(substituted_search() | overrides, "1", networks)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"defaultInd": True},
+        {"defaultedNetworkId": "1"},
+        {"networkName": "Network 2"},
+        {"networkSetId": None},
+        {"networkSetId": "abc"},
+        {"message": "warning"},
+        {"preferredLocations": None},
+        {"zipClassSortedLocations": []},
+    ],
+)
+def test_ambiguous_omitted_network_id_is_ineligible(overrides):
+    networks = eyemed._networks(encode(catalog("1", "2")))
+    assert not eyemed._is_omitted_network_id(omitted_network_id_search() | overrides, "1", networks)
+
+
+def test_omitted_network_id_requires_explicit_null_keys():
+    networks = eyemed._networks(encode(catalog("1", "2")))
+    payload = omitted_network_id_search()
+    payload.pop("networkId")
+    assert not eyemed._is_omitted_network_id(payload, "1", networks)
+    payload = omitted_network_id_search()
+    payload.pop("defaultedNetworkId")
+    assert not eyemed._is_omitted_network_id(payload, "1", networks)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 4])
+async def test_recovery_repeats_omitted_network_id_window_once(tmp_path, monkeypatch, concurrency):
+    plan = eyemed.SearchPlan(tmp_path, ("00001",), 10, 4, concurrency)
+    path = await retain_substitution(plan, original=omitted_network_id_search())
+    selected = encode(recovery_search("1", "selected-office"))
+    origin = AsyncMock(return_value=selected)
+    monkeypatch.setattr(eyemed, "_selection", lambda *_a, **_k: SimpleNamespace(proxy_id="route"))
+    monkeypatch.setattr(eyemed, "_request", origin)
+    for _ in range(2):
+        proof = await capture_with_transport(plan, Mock(), retained=True)
+        assert proof["origin_requests"] == 4
+        assert proof["recovered_substitutions_by_network"] == {"1": 1}
+        assert proof["site_memberships"] == proof["clinician_site_memberships"] == {"1": 1}
+    origin.assert_awaited_once()
+    assert origin.await_args.args[-2:] == (eyemed.ENDPOINT_SCOPE + "/search", eyemed._payload("1", "00001"))
+    with sqlite3.connect(path) as db:
+        active, done = db.execute("SELECT body,done FROM reply WHERE network='1'").fetchone()
+        original, replacement = db.execute("SELECT original,replacement FROM network_recovery").fetchone()
+        assert done == 1 and active == replacement
+        assert eyemed.zlib.decompress(original) == encode(omitted_network_id_search())
+        assert eyemed.zlib.decompress(replacement) == selected
+
+
+@pytest.mark.asyncio
+async def test_omitted_network_id_recovery_rejects_repeated_null_network_id(tmp_path, monkeypatch):
+    plan = eyemed.SearchPlan(tmp_path, ("00001",), 10, 4, 1)
+    path = await retain_substitution(plan, original=omitted_network_id_search())
+    origin = AsyncMock(return_value=encode(omitted_network_id_search()))
+    monkeypatch.setattr(eyemed, "_selection", lambda *_a, **_k: SimpleNamespace(proxy_id="route"))
+    monkeypatch.setattr(eyemed, "_request", origin)
+    with pytest.raises(ValueError, match="recovery_network_mismatch"):
+        await capture_with_transport(plan, Mock(), retained=True)
+    with sqlite3.connect(path) as db:
+        active, done = db.execute("SELECT body,done FROM reply WHERE network='1'").fetchone()
+        [(original, replacement)] = db.execute("SELECT original,replacement FROM network_recovery").fetchall()
+        assert done == 0 and original == active
+        assert eyemed.zlib.decompress(replacement) == encode(omitted_network_id_search())
+        assert not db.execute("SELECT id FROM resource WHERE family='Location'").fetchall()
 
 
 @pytest.mark.asyncio
