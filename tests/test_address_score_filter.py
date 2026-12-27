@@ -713,6 +713,6 @@ async def test_compact_network_facility_ownership_guard_uses_direct_base_lookup(
                 assert "AND _fac.row_origin <> 'network_custom'" in joined_sql
                 assert f"FROM {scoped_rel} AS _own" in joined_sql
             else:
+                assert "(COALESCE(a.type, '') <> 'site' OR NOT EXISTS (" in joined_sql
                 assert f"FROM {scoped_rel} AS _fac" in joined_sql
-                assert "COALESCE(a.type, '') <> 'site'" not in joined_sql
                 assert expected_base_sql not in joined_sql
