@@ -685,6 +685,7 @@ async def test_compact_network_facility_ownership_guard_uses_direct_base_lookup(
     direct_guard = score_helpers._projection_facility_ownership_guard_sql(
         "a", scoped_rel, has_inferred_npi=True, facility_lookup_sql=expected_base_sql
     )
+    assert direct_guard.startswith("(COALESCE(a.type, '') <> 'site' OR NOT EXISTS (")
     assert f"FROM {expected_base_sql} AS _fac" in direct_guard
     assert "AND _fac.row_origin <> 'network_custom'" in direct_guard
     assert f"FROM {scoped_rel} AS _own" in direct_guard
@@ -707,9 +708,11 @@ async def test_compact_network_facility_ownership_guard_uses_direct_base_lookup(
             await score_helpers._append_nearby_score_and_ownership_filters(filters, ctx, unified_cols)
             joined_sql = " ".join(filters)
             if expect_direct:
+                assert "(COALESCE(a.type, '') <> 'site' OR NOT EXISTS (" in joined_sql
                 assert f"FROM {expected_base_sql} AS _fac" in joined_sql
                 assert "AND _fac.row_origin <> 'network_custom'" in joined_sql
                 assert f"FROM {scoped_rel} AS _own" in joined_sql
             else:
                 assert f"FROM {scoped_rel} AS _fac" in joined_sql
+                assert "COALESCE(a.type, '') <> 'site'" not in joined_sql
                 assert expected_base_sql not in joined_sql
