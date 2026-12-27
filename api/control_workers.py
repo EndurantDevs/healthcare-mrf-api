@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ from api import (
     reference_source_worker,
     registry_aca_source_worker,
     scoped_catalog_publisher_worker,
+    worker_config,
 )
 from db.models import db
 from process import mrf_discovery_acquisition_guard as mrf_acquisition
@@ -2224,15 +2226,20 @@ def _has_broad_worker_secret_reference(job, launch=None):
 
 
 def _worker_job_secret_env_specs() -> list[Any]:
-    """Read the selector list from its base variable and numbered continuations.
+    """Read the selector list from the mounted worker config or legacy variables.
 
-    Linux refuses to start a process whose single environment string exceeds
-    128 KiB, so a long list is split across ``..._JSON``, ``..._JSON_2``, ...
-    and concatenated here in order. Any invalid part yields no selectors.
+    When ``HLTHPRT_WORKER_CONFIG_FILE`` is set, its validated selector list is
+    used directly and any conflict or validation error fails closed.
 
-    ``HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE`` names a file that holds the
-    whole list instead; when set, the variables are not read.
+    Otherwise Linux refuses to start a process whose single environment string
+    exceeds 128 KiB, so a long list is split across ``..._JSON``,
+    ``..._JSON_2``, ... and concatenated here in order. Any invalid part yields
+    no selectors. ``HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE`` names a file that
+    holds the whole list instead; when set, the variables are not read.
     """
+
+    if (mounted_config := worker_config.load_worker_config()) is not None:
+        return [copy.deepcopy(entry) for entry in mounted_config.secret_env_selectors]
 
     if path := os.getenv("HLTHPRT_WORKER_JOB_SECRET_ENV_JSON_FILE", "").strip():
         try:
@@ -2469,15 +2476,22 @@ def _worker_job_resources(spec: WorkerSpec, payload_by_field: dict[str, Any] | N
     return resource_dict
 
 
-def _worker_job_resource_profile(spec: WorkerSpec, payload: dict[str, Any]) -> dict[str, Any]:
+def _load_resource_profiles_by_key() -> dict[str, Any]:
+    if (mounted_config := worker_config.load_worker_config()) is not None:
+        return copy.deepcopy(mounted_config.resource_profiles)
     raw = os.getenv("HLTHPRT_WORKER_JOB_RESOURCE_PROFILES_JSON", "").strip()
     if not raw:
         return {}
     try:
-        profiles = json.loads(raw)
+        parsed_by_key = json.loads(raw)
     except json.JSONDecodeError:
         return {}
-    if not isinstance(profiles, dict):
+    return parsed_by_key if isinstance(parsed_by_key, dict) else {}
+
+
+def _worker_job_resource_profile(spec: WorkerSpec, payload: dict[str, Any]) -> dict[str, Any]:
+    profiles_by_key = _load_resource_profiles_by_key()
+    if not profiles_by_key:
         return {}
     resource_class = str(payload.get("resource_class") or "").strip()
     candidates = [
@@ -2489,7 +2503,7 @@ def _worker_job_resource_profile(spec: WorkerSpec, payload: dict[str, Any]) -> d
     for key in candidates:
         if not key:
             continue
-        profile = profiles.get(key)
+        profile = profiles_by_key.get(key)
         if isinstance(profile, dict):
             normalized_resource_dict = _normalize_resource_profile(profile)
             if normalized_resource_dict:
@@ -2633,11 +2647,9 @@ def _is_secret_mount_selected(mount_spec, spec, launch_request, fhir_source_laun
     )
 
 
-def _worker_job_secret_volumes(
-    spec: WorkerSpec, fhir_source_launch=None, *, launch_request=None
-) -> list[dict[str, Any]]:
-    """Build validated secret mounts for the worker class and admitted importer."""
-
+def _load_secret_volume_mount_specs() -> list[Any]:
+    if (mounted_config := worker_config.load_worker_config()) is not None:
+        return [copy.deepcopy(entry) for entry in mounted_config.secret_volume_mounts]
     raw = os.getenv("HLTHPRT_WORKER_JOB_SECRET_VOLUME_MOUNTS_JSON", "").strip()
     if not raw:
         return []
@@ -2645,7 +2657,16 @@ def _worker_job_secret_volumes(
         mount_specs = json.loads(raw)
     except json.JSONDecodeError:
         return []
-    if not isinstance(mount_specs, list):
+    return mount_specs if isinstance(mount_specs, list) else []
+
+
+def _worker_job_secret_volumes(
+    spec: WorkerSpec, fhir_source_launch=None, *, launch_request=None
+) -> list[dict[str, Any]]:
+    """Build validated secret mounts for the worker class and admitted importer."""
+
+    mount_specs = _load_secret_volume_mount_specs()
+    if not mount_specs:
         return []
 
     volumes: list[dict[str, Any]] = []

@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Select one fixed FHIR source bootstrap from an observed native queue job."""
 
+import copy
 import json
 import os
 import re
@@ -218,50 +219,47 @@ def _delta_observed_route_review(route):
     return review_id
 
 
-def _configured_routes(*, setting=ROUTES_ENV):
-    """Validate the complete server-owned route inventory before selection."""
-    raw = os.getenv(setting, "").strip()
-    if not raw:
-        return []
-    try:
-        routes = json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise ValueError("fhir_source_worker_route_invalid") from error
-    max_routes = 256 if setting == ROUTES_ENV else 32
+def _is_valid_configured_route(route, optional_fields, *, is_acquisition: bool) -> bool:
+    if type(route) is not dict:
+        return False
+    if set(route) - optional_fields != {"root_run_id", "source_id", "endpoint_scope", "image", "secret_name"}:
+        return False
+    if "allow_retained_retries" in route and (
+        not is_acquisition or route["root_run_id"] is not None or type(route["allow_retained_retries"]) is not bool
+    ):
+        return False
+    root_run_id = route["root_run_id"]
+    is_valid_root = root_run_id is None or (
+        type(root_run_id) is str and re.fullmatch(r"run_[0-9a-f]{32}", root_run_id) is not None
+    )
+    return (
+        is_valid_root
+        and type(route["source_id"]) is str
+        and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", route["source_id"]) is not None
+        and type(route["endpoint_scope"]) is str
+        and route["endpoint_scope"] == route["endpoint_scope"].strip()
+        and bool(route["endpoint_scope"])
+        and type(route["image"]) is str
+        and _IMAGE.fullmatch(route["image"]) is not None
+        and type(route["secret_name"]) is str
+        and re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", route["secret_name"]) is not None
+    )
+
+
+def validate_configured_routes(routes, *, is_acquisition: bool):
+    """Validate one complete server-owned acquisition or publication route inventory."""
+    max_routes = 256 if is_acquisition else 32
     if type(routes) is not list or len(routes) > max_routes:
         raise ValueError("fhir_source_worker_route_invalid")
-    optional_fields = _ACQUISITION_ROUTE_FIELDS if setting == ROUTES_ENV else set()
+    optional_fields = _ACQUISITION_ROUTE_FIELDS if is_acquisition else frozenset()
     identities = set()
     for route in routes:
-        if (
-            type(route) is not dict
-            or set(route) - optional_fields != {"root_run_id", "source_id", "endpoint_scope", "image", "secret_name"}
-            or "allow_retained_retries" in route
-            and (
-                setting != ROUTES_ENV
-                or route["root_run_id"] is not None
-                or type(route["allow_retained_retries"]) is not bool
-            )
-            or not (
-                (
-                    route["root_run_id"] is None
-                    or type(route["root_run_id"]) is str
-                    and re.fullmatch(r"run_[0-9a-f]{32}", route["root_run_id"])
-                )
-                and type(route["source_id"]) is str
-                and re.fullmatch(r"[A-Za-z0-9_-]{1,96}", route["source_id"])
-                and type(route["endpoint_scope"]) is str
-                and route["endpoint_scope"] == route["endpoint_scope"].strip()
-                and route["endpoint_scope"]
-                and type(route["image"]) is str
-                and _IMAGE.fullmatch(route["image"])
-                and type(route["secret_name"]) is str
-                and re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", route["secret_name"])
-            )
-        ):
+        if not _is_valid_configured_route(route, optional_fields, is_acquisition=is_acquisition):
             raise ValueError("fhir_source_worker_route_invalid")
         route_identity_fields = (
-            *tuple(route[key] for key in ("root_run_id", "source_id", "endpoint_scope")),
+            route["root_run_id"],
+            route["source_id"],
+            route["endpoint_scope"],
             _delta_observed_route_review(route),
         )
         if route_identity_fields in identities:
@@ -271,6 +269,28 @@ def _configured_routes(*, setting=ROUTES_ENV):
     if any(_route_proxy_secrets(route) & runtime_secrets for route in routes):
         raise ValueError("fhir_source_worker_route_invalid")
     return routes
+
+
+def _configured_routes(*, setting=ROUTES_ENV):
+    """Validate the complete server-owned route inventory before selection."""
+    from api.provider_directory_source_publication import ROUTES_ENV as PUBLICATION_ROUTES_ENV
+    from api.worker_config import load_worker_config
+
+    mounted_config = load_worker_config()
+    if mounted_config is not None:
+        if setting == ROUTES_ENV:
+            return [copy.deepcopy(route) for route in mounted_config.source_worker_routes]
+        if setting == PUBLICATION_ROUTES_ENV:
+            return [copy.deepcopy(route) for route in mounted_config.source_publication_routes]
+        raise ValueError("fhir_source_worker_route_invalid")
+    raw = os.getenv(setting, "").strip()
+    if not raw:
+        return []
+    try:
+        routes = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError("fhir_source_worker_route_invalid") from error
+    return validate_configured_routes(routes, is_acquisition=setting == ROUTES_ENV)
 
 
 def _route_proxy_secrets(route):
