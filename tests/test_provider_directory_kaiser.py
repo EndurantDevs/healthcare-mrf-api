@@ -197,6 +197,8 @@ class RepairServer:
         }
         self.served_by_key, self.failing_keys = served_by_key, set(failing_keys)
         self.advertised_after = 100
+        self.direct_requests, self.batch_requests = [], []
+        self.batch_override = None
 
     async def stored_rows(self, _directory, dataset_id, resource_type):
         assert dataset_id == "synthetic_kaiser_dataset"
@@ -220,12 +222,17 @@ class RepairServer:
         if query_by_name.get("_summary") == "count":
             return 200, {"resourceType": "Bundle", "total": self.advertised_after}, None, 1
         if resource_id:
+            self.direct_requests.append(f"{resource_type}/{resource_id}")
             return self._resource(f"{resource_type}/{resource_id}")
         keys = [f"{resource_type}/{requested_id}" for requested_id in query_by_name["_id"].split(",")]
+        self.batch_requests.append(keys)
         if any(key in self.failing_keys for key in keys):
             return 500, {}, None, 1
         entries = [{"resource": self.served_by_key[key]} for key in keys if key in self.served_by_key]
-        return 200, {"resourceType": "Bundle", "type": "searchset", "entry": entries}, None, 1
+        bundle_by_field = {"resourceType": "Bundle", "type": "searchset", "total": len(keys), "entry": entries}
+        if self.batch_override is not None:
+            bundle_by_field = self.batch_override(bundle_by_field, keys)
+        return 200, bundle_by_field, None, 1
 
 
 SERVED = {
@@ -275,6 +282,52 @@ async def test_repair_reads_missing_nodes_and_their_second_hop_and_counts_404(mo
     assert role_metrics["unresolved_references"] == 0
     assert all(diagnostic["error"] is None for diagnostic in diagnostics_by_type.values())
     assert count_by_type == {"Practitioner": 1, "Organization": 2, "Location": 1, "HealthcareService": 1}
+
+
+@pytest.mark.asyncio
+async def test_repair_batch_treats_omitted_ids_as_missing_without_direct_404_fanout(monkeypatch):
+    """Trust a complete Kaiser _id searchset bundle so dangling references avoid per-ID 404 reads."""
+    server = RepairServer(SERVED)
+    server.rows_by_type["PractitionerRole"][0]["healthcare_service_refs"] = [
+        "HealthcareService/hs-1",
+        "HealthcareService/hs-gone-1",
+        "HealthcareService/hs-gone-2",
+    ]
+    diagnostics_by_type, _counts = await _close(monkeypatch, server, "synthetic_batch_absence_run")
+
+    assert all(diagnostic["error"] is None for diagnostic in diagnostics_by_type.values())
+    assert server.batch_requests == [
+        ["HealthcareService/hs-1", "HealthcareService/hs-gone-1", "HealthcareService/hs-gone-2"]
+    ]
+    assert not any(key.startswith("HealthcareService/") for key in server.direct_requests)
+    repair_by_type = diagnostics_by_type["PractitionerRole"]["kaiser_acquisition"]["reference_repair"]
+    assert repair_by_type["HealthcareService"] == {"fetched": 1, "missing": 2, "failed": 0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mutator",
+    [
+        lambda bundle, _keys: {**bundle, "link": [{"relation": "next", "url": f"{BASE}/HealthcareService?_offset=3"}]},
+        lambda bundle, keys: {**bundle, "total": len(keys) + 1},
+        lambda bundle, _keys: {**bundle, "type": "collection"},
+    ],
+    ids=["paginated", "overflow-total", "non-searchset"],
+)
+async def test_repair_falls_back_for_unauthoritative_batch_bundle(monkeypatch, mutator):
+    """Fall back to per-ID reads for omitted keys whenever a batch bundle is not authoritative."""
+    server = RepairServer(SERVED)
+    server.rows_by_type["PractitionerRole"][0]["healthcare_service_refs"] = [
+        "HealthcareService/hs-1",
+        "HealthcareService/hs-gone-1",
+    ]
+    server.batch_override = mutator
+    diagnostics_by_type, _counts = await _close(monkeypatch, server, "synthetic_batch_fallback_run")
+
+    assert all(diagnostic["error"] is None for diagnostic in diagnostics_by_type.values())
+    assert "HealthcareService/hs-gone-1" in server.direct_requests
+    repair_by_type = diagnostics_by_type["PractitionerRole"]["kaiser_acquisition"]["reference_repair"]
+    assert repair_by_type["HealthcareService"] == {"fetched": 1, "missing": 1, "failed": 0}
 
 
 @pytest.mark.asyncio

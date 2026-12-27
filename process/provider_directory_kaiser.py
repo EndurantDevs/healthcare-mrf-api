@@ -238,7 +238,7 @@ async def _repair_references(directory, source_record, persist, dataset_id, *, t
         run_id=run_id,
         use_batches=True,
         concurrency=REPAIR_CONCURRENCY,
-    ).use_types(dict.fromkeys(NODE_RESOURCES, REPAIR_BATCH_SIZE))
+    ).use_types(dict.fromkeys(NODE_RESOURCES, REPAIR_BATCH_SIZE), authoritative_batches=True)
     all_resources = {*CRAWLED_RESOURCES, *NODE_RESOURCES}
     fields_by_source = uhc_scan.reference_fields(directory, all_resources, CRAWLED_RESOURCES, NODE_RESOURCES)
     fields_by_source |= NODE_REFERENCE_FIELDS

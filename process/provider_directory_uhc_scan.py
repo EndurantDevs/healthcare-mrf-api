@@ -510,11 +510,18 @@ def _parse_reference(directory, source_record, resource_key, payload, fetch_url,
     return parsed
 
 
+def _is_authoritative_id_batch(bundle, expected_count):
+    advertised_total = bundle.get("total")
+    return bundle.get("type") == "searchset" and (
+        advertised_total is None or (type(advertised_total) is int and 0 <= advertised_total <= expected_count)
+    )
+
+
 async def _read_id_batch(directory, source_record, resource_keys, timeout, run_id):
     resource_type = resource_keys[0][0]
     expected_ids = {resource_id for _, resource_id in resource_keys}
     if not all(re.fullmatch(r"[A-Za-z0-9.-]{1,64}", resource_id) for resource_id in expected_ids):
-        return {}
+        return False, {}
     url = directory._url_with_query_params(
         f"{_api_base(directory, source_record)}/{resource_type}",
         {"_id": ",".join(resource_id for _, resource_id in resource_keys), "_count": len(resource_keys)},
@@ -525,19 +532,19 @@ async def _read_id_batch(directory, source_record, resource_keys, timeout, run_i
     if directory._is_transient_source_fetch_failure(status, error):
         return None
     if status != 200 or error or not directory._is_bundle_payload(bundle) or directory._next_link(bundle):
-        return {}
+        return False, {}
     parsed_by_key = {}
     for entry in directory._bundle_entries(bundle):
-        payload = entry.get("resource")
-        resource_id = payload.get("id") if isinstance(payload, dict) else None
-        key = (resource_type, resource_id)
-        if not isinstance(resource_id, str) or resource_id not in expected_ids or key in parsed_by_key:
-            return {}
-        parsed = _parse_reference(directory, source_record, key, payload, url, "rest_bundle", run_id)
+        resource_payload = entry.get("resource")
+        resource_id = resource_payload.get("id") if isinstance(resource_payload, dict) else None
+        resource_key = (resource_type, resource_id)
+        if not isinstance(resource_id, str) or resource_id not in expected_ids or resource_key in parsed_by_key:
+            return False, {}
+        parsed = _parse_reference(directory, source_record, resource_key, resource_payload, url, "rest_bundle", run_id)
         if parsed is None:
-            return {}
-        parsed_by_key[key] = parsed
-    return parsed_by_key
+            return False, {}
+        parsed_by_key[resource_key] = parsed
+    return _is_authoritative_id_batch(bundle, len(resource_keys)), parsed_by_key
 
 
 class _ReferenceReader:
@@ -547,13 +554,15 @@ class _ReferenceReader:
         self.directory, self.source_record, self.persist = directory, source_record, persist
         self.timeout, self.run_id = timeout, run_id
         self.use_batches = use_batches
+        self.authoritative_batches = False
         self.concurrency = concurrency or directory._partition_fetch_concurrency()
         self.rows_by_model = {}
         self.use_types(REFERENCE_BATCH_SIZE)
 
-    def use_types(self, batch_size_by_type):
+    def use_types(self, batch_size_by_type, *, authoritative_batches=False):
         """Read and count only these target families, in _id lists of the given sizes."""
         self.batch_size_by_type = batch_size_by_type
+        self.authoritative_batches = authoritative_batches
         self.counts_by_type = {
             resource_type: {"fetched": 0, "missing": 0, "failed": 0} for resource_type in batch_size_by_type
         }
@@ -568,28 +577,30 @@ class _ReferenceReader:
         resource_type = self.directory.RESOURCE_TYPES_BY_MODEL[model]
         self.written_by_type[resource_type] += written
 
+    async def _resolve_key(self, resource_key, staged_by_key, is_authoritative):
+        if (parsed := staged_by_key.get(resource_key)) is not None:
+            return "fetched", parsed
+        if self.authoritative_batches and is_authoritative:
+            return "missing", None
+        return await _read_by_id(self.directory, self.source_record, resource_key, self.timeout, self.run_id)
+
     async def _worker(self, worker_index, key_queue, failed_keys, parsed_rows):
         """Fetch and parse only; writes stay in the task that owns the transaction binding."""
         while not key_queue.empty():
             resource_keys = key_queue.get_nowait()
             cursor_token = source_proxy.PARTITION_CURSOR_KEY.set(f"{resource_keys[0][0]}:read:{worker_index}")
             try:
-                if len(resource_keys) > 1:
-                    staged_by_key = await _read_id_batch(
-                        self.directory, self.source_record, resource_keys, self.timeout, self.run_id
-                    )
-                else:
-                    staged_by_key = {}
-                if staged_by_key is None:
+                batch_outcome = (
+                    await _read_id_batch(self.directory, self.source_record, resource_keys, self.timeout, self.run_id)
+                    if len(resource_keys) > 1
+                    else (False, {})
+                )
+                if batch_outcome is None:
                     failed_keys.extend(resource_keys)
                     continue
+                is_authoritative, staged_by_key = batch_outcome
                 for resource_key in resource_keys:
-                    if (parsed := staged_by_key.get(resource_key)) is None:
-                        outcome, parsed = await _read_by_id(
-                            self.directory, self.source_record, resource_key, self.timeout, self.run_id
-                        )
-                    else:
-                        outcome = "fetched"
+                    outcome, parsed = await self._resolve_key(resource_key, staged_by_key, is_authoritative)
                     if outcome == "failed":
                         failed_keys.append(resource_key)
                         continue
