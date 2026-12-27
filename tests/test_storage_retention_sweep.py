@@ -928,3 +928,38 @@ async def test_unreadable_publication_request_table_defers_full_sweep(monkeypatc
         ("orphaned_capture_schemas", "schemas"),
     ):
         assert steps[step_name] == {"state": "deferred", "reason": "reference_schema_unreadable", key: []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("should_execute", [False, True])
+async def test_unreadable_directory_edition_deferred_without_aborting_sweep(caplog, should_execute):
+    """Insufficient privilege while probing one directory_edition schema defers it and sweeps the rest."""
+    blocked_edition = "directory_edition_" + "a" * 32
+    stale_edition = "directory_edition_" + "b" * 32
+    active_edition = "directory_edition_" + "c" * 32
+
+    class _DeniedEditionConn(_FakeConnection):
+        async def fetchval(self, sql: str, *args):
+            if "to_regclass" in sql and args and blocked_edition in str(args[0]):
+                raise asyncpg.InsufficientPrivilegeError(f"permission denied for schema {blocked_edition}")
+            return await super().fetchval(sql, *args)
+
+    connection = _DeniedEditionConn(
+        existing_relations=_full_relations() | {f'"{stale_edition}"."provider_directory_endpoint_dataset"'},
+        edition_pointers=[{"schema_name": active_edition, "previous_schema_name": None}],
+        directory_edition_schemas=[blocked_edition, stale_edition, active_edition],
+        stale_editions={stale_edition},
+    )
+    with caplog.at_level("WARNING", logger=sweep.__name__):
+        step = await sweep._sweep_directory_editions(
+            connection,
+            '"registry"',
+            frozenset(),
+            timedelta(hours=48),
+            should_execute=should_execute,
+        )
+    if should_execute:
+        assert step == {"state": "retired", "schemas": [stale_edition], "deferred": [blocked_edition]}
+    else:
+        assert step == {"state": "listed", "schemas": [stale_edition], "deferred": [blocked_edition]}
+    assert blocked_edition in caplog.text
