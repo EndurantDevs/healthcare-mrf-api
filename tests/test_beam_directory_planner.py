@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import pytest
 
-from process.beam_directory_contract import BeamDirectoryError, BeamSearchPage
+from process.beam_directory_contract import MAX_RADIUS, BeamDirectoryError, BeamSearchPage
 from process.beam_directory_planner import (
     BeamCoverPlanner,
     ZctaPoint,
@@ -242,3 +242,31 @@ def test_next_independent_query_skips_overlapping_disks_and_picks_disjoint_regio
     # Heap entries deferred during scan must remain intact for sequential selection.
     remaining_zip, _ = planner.next_independent_query({"90001": second[1]})
     assert remaining_zip in {"02903", "02904"} - {first_zip}
+
+
+def test_capped_dmax_zero_respects_min_self_radius():
+    """Never shrink a capped d_max=0 ZCTA below its self-certification radius."""
+    capped_zero = BeamSearchPage(
+        total_practices=13,
+        practices=(_practice_stub("p1", 0.0, "55901"),),
+        total_access_points=750,
+        max_distance=0.0,
+        is_capped=True,
+    )
+    planner = BeamCoverPlanner((ZctaPoint("55901", 44.02, -92.48, 4.885),))
+    planner.r_est["55901"] = 6
+    covered_six, needs_split_six = planner.apply_result("55901", 6, capped_zero)
+    assert covered_six == set()
+    assert not needs_split_six
+    assert planner.r_est["55901"] == 5
+
+    covered_five, needs_split_five = planner.apply_result("55901", 5, capped_zero)
+    assert covered_five == set()
+    assert needs_split_five is True
+    assert planner.r_est["55901"] == 5
+
+    giant_planner = BeamCoverPlanner((ZctaPoint("99557", 61.5, -159.5, 60.0),))
+    covered_giant, needs_split_giant = giant_planner.apply_result("99557", MAX_RADIUS, capped_zero)
+    assert covered_giant == set()
+    assert needs_split_giant is True
+    assert giant_planner.r_est["99557"] == MAX_RADIUS

@@ -63,6 +63,11 @@ def required_self_radius(point):
     return point.extent_miles
 
 
+def min_self_radius(point):
+    """Return the smallest bounded integer radius covering point.extent_miles."""
+    return min(MAX_RADIUS, max(MIN_RADIUS, math.ceil(point.extent_miles)))
+
+
 def _load_zcta_rows(path):
     opener = gzip.open if str(path).endswith(".gz") else open
     points = []
@@ -214,8 +219,7 @@ class BeamCoverPlanner:
     def _initialize_geometry(self):
         for point in self.points:
             n15 = len(self._grid.within(point, 15.0))
-            min_self = min(MAX_RADIUS, max(MIN_RADIUS, math.ceil(point.extent_miles)))
-            initial = max(initial_radius_for_density(n15), min_self)
+            initial = max(initial_radius_for_density(n15), min_self_radius(point))
             self.r_est[point.zip_code] = initial
             if initial >= 2 and point.extent_miles <= MAX_RADIUS:
                 entries = []
@@ -322,8 +326,7 @@ class BeamCoverPlanner:
 
     def _shrink_neighborhood(self, origin, radius, next_radius):
         for candidate, _dist in self._grid.within(origin, float(radius)):
-            min_self = min(MAX_RADIUS, max(MIN_RADIUS, math.ceil(candidate.extent_miles)))
-            target = max(next_radius, min_self)
+            target = max(next_radius, min_self_radius(candidate))
             if candidate.zip_code in self.uncovered and self.r_est[candidate.zip_code] > target:
                 self.r_est[candidate.zip_code] = target
 
@@ -395,13 +398,14 @@ class BeamCoverPlanner:
                 for observed in self._observed_certified_zips(page, exclude_zip=zip_code)
                 if observed in self.by_zip
             )
+        min_self = min_self_radius(origin)
         if d_max > 0.0 and d_max >= required_self_radius(origin):
             certified_zips.add(zip_code)
         elif d_max > 0.0 and required_self_radius(origin) > MAX_RADIUS:
             self.max_radius_incomplete.add(zip_code)
-        elif d_max == 0.0 and radius > MIN_RADIUS:
-            self.r_est[zip_code] = MIN_RADIUS
-            heapq.heappush(self._heap, (-1, zip_code))
+        elif d_max == 0.0 and radius > min_self:
+            self.r_est[zip_code] = min_self
+            heapq.heappush(self._heap, (-self._gain(zip_code), zip_code))
         else:
             needs_split = True
         next_radius = predicted_next_radius(radius, page.total_practices, len(page.practices), page.total_access_points)
