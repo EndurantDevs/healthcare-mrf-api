@@ -702,7 +702,7 @@ def _projection_facility_ownership_guard_sql(
     coalesced_match = f"AND COALESCE(_own.npi, _own.inferred_npi) = {fac_npi} " if has_inferred_npi else ""
     fac_table_sql = facility_lookup_sql or address_table_sql
     fac_origin_filter = "AND _fac.row_origin <> 'network_custom' " if facility_lookup_sql else ""
-    return (
+    not_exists_sql = (
         f"NOT EXISTS ("
         f"SELECT 1 FROM {fac_table_sql} AS _fac "
         f"WHERE _fac.location_key = {alias}.location_key "
@@ -717,6 +717,9 @@ def _projection_facility_ownership_guard_sql(
         f"AND _own.type IN ('primary', 'secondary', 'practice', 'site')"
         f"))"
     )
+    if facility_lookup_sql:
+        return f"(COALESCE({alias}.type, '') <> 'site' OR {not_exists_sql})"
+    return not_exists_sql
 
 
 def _exists_unified_score_filter_sql(
