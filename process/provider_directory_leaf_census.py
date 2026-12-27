@@ -65,6 +65,37 @@ def validate(census, plan=None):
     return all(count is not None for count in counts) and census.failure is None
 
 
+def _counted_frontier_sum(plan):
+    """Sum exact counted leaves, or their counted split ancestor while subdividing."""
+
+    def _walk(window_id):
+        window = plan.windows.get(window_id)
+        if window is None:
+            return None
+        if window.state is WindowState.READY:
+            return (window.count, True) if window.count is not None else None
+        if window.state is WindowState.NEEDS_COUNT:
+            return (None, False) if window.count is None and not window.passes else None
+        left = _walk(f"{window_id}.0")
+        right = _walk(f"{window_id}.1")
+        if left is None or right is None:
+            return None
+        left_sum, left_complete = left
+        right_sum, right_complete = right
+        if left_sum is not None and right_sum is not None:
+            total = left_sum + right_sum
+            if window.count is not None and total != window.count:
+                return None
+            return total, left_complete and right_complete
+        if window.count is None:
+            return None
+        if (left_sum is not None and left_sum > window.count) or (right_sum is not None and right_sum > window.count):
+            return None
+        return window.count, False
+
+    return _walk("root")
+
+
 def _validate_plan(census, plan):
     proof = census.leaf_sum
     if census.unfiltered_pre is None and any(
@@ -85,10 +116,11 @@ def _validate_plan(census, plan):
         ):
             raise ValueError("leaf_census_planned_split_unproven")
     if proof["count_pre"] is not None and census.failure is None:
-        if (
-            any(window.count is None for window in plan.leaf_windows())
-            or sum(window.count for window in plan.leaf_windows()) != proof["count_pre"]
-        ):
+        frontier = _counted_frontier_sum(plan)
+        if frontier is None:
+            raise ValueError("leaf_census_frozen_sum_changed")
+        frontier_sum, all_counted = frontier
+        if frontier_sum != proof["count_pre"] or (proof["count_post"] is not None and not all_counted):
             raise ValueError("leaf_census_frozen_sum_changed")
 
 
@@ -192,11 +224,12 @@ async def reconcile(directory, resource, model, config, state):
 
 async def post_census(directory, source_record, resource, model, config, state, options):
     """Recount each unchanged leaf before an exact unfiltered post observation."""
-    failure = await shared.recount_leaves(directory, source_record, resource, model, config, state, options)
-    if failure is not None:
-        return failure
-    state.census.leaf_sum["count_post"] = state.census.leaf_sum["count_pre"]
-    await shared._save(directory, resource, config, state)
+    if state.census.leaf_sum["count_post"] is None:
+        failure = await shared.recount_leaves(directory, source_record, resource, model, config, state, options)
+        if failure is not None:
+            return failure
+        state.census.leaf_sum["count_post"] = state.census.leaf_sum["count_pre"]
+        await shared._save(directory, resource, config, state)
     request = directory.LastUpdatedCensusRequest(
         "unfiltered_post",
         directory._last_updated_partition_unfiltered_count_url(state.start_url),

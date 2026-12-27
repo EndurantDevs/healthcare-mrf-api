@@ -11,6 +11,9 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from api.provider_directory_sources import provider_directory_source_catalog
+from tests.test_provider_directory_capped_partition import bundle, run_fetch, unit_source_factory
+
+_UNIT_SOURCE_FACTORY = unit_source_factory
 
 directory = importlib.import_module("process.provider_directory_fhir")
 BASE = "https://apicms.hmhs.com/fhir/v4/providers"
@@ -570,3 +573,210 @@ async def test_expired_empty_continuation_restarts_resumed_checkpoint_once(
         assert not scan_outcome.complete and scan_outcome.error == directory.highmark.EXPIRED_CONTINUATION_ERROR
     else:
         assert scan_outcome.complete and scan_outcome.error is None and scan_outcome.rows_fetched == 1
+
+
+def _highmark_timeout_source(tenant_sources):
+    source_by_field = {
+        **tenant_sources["HMWV"],
+        "_resource_hash_contract": directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+        "_semantic_projection_as_of": "2024-01-03",
+    }
+    source_by_field["metadata_json"] = {
+        **source_by_field["metadata_json"],
+        directory.LAST_UPDATED_PARTITION_METADATA_KEY: {
+            "enabled": True,
+            "resources": {
+                "Practitioner": {
+                    "start": "2024-01-01T00:00:00Z",
+                    "end": "2024-01-03T00:00:00Z",
+                    "ceiling": 4,
+                    "minimum_width_seconds": 1,
+                    "boundary_precision_seconds": 1,
+                    "page_count": 2,
+                    "census_mode": "unfiltered-leaf-sum-v1",
+                    "volatile_metadata_paths": [],
+                }
+            },
+        },
+    }
+    return source_by_field
+
+
+def _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls):
+    cursor_entries_by_token = {}
+
+    def _matching_entries(bounds):
+        start_text = next(bound[2:] for bound in bounds if bound.startswith("ge"))
+        end_text = next(bound[2:] for bound in bounds if bound.startswith("lt"))
+        start = directory.parse_utc_instant(start_text)
+        end = directory.parse_utc_instant(end_text)
+        return [
+            entry
+            for entry in fixture_entries
+            if start <= directory.parse_utc_instant(entry["meta"]["lastUpdated"]) < end
+        ]
+
+    async def _fake_fetch(_src, url, *, timeout):
+        query_by_name = parse_qs(urlsplit(url).query)
+        if query_by_name.get("_summary") == ["count"]:
+            if not query_by_name.get("_lastUpdated"):
+                return 200, bundle([], total=len(fixture_entries)), None, 1
+            return 200, bundle([], total=len(_matching_entries(query_by_name["_lastUpdated"]))), None, 1
+        if "_getpages" in query_by_name:
+            matched_entries = cursor_entries_by_token[query_by_name["_getpages"][0]]
+            offset = int(query_by_name["_getpagesoffset"][0])
+            if fail_page == 2 and len(matched_entries) == 4:
+                timed_out_urls.append(url)
+                return 504, None, None, 30_000
+            page_entries = matched_entries[offset : offset + 2]
+            return 200, {"resourceType": "Bundle", "entry": [{"resource": entry} for entry in page_entries]}, None, 1
+        matched_entries = _matching_entries(query_by_name["_lastUpdated"])
+        if fail_page == 1 and len(matched_entries) == 4:
+            timed_out_urls.append(url)
+            return 504, None, None, 30_000
+        page_entries = matched_entries[:2]
+        links = [{"relation": "self", "url": url}]
+        if len(matched_entries) > 2:
+            token = f"tok-{len(cursor_entries_by_token)}"
+            cursor_entries_by_token[token] = matched_entries
+            links.append({"relation": "next", "url": f"{base}?_getpages={token}&_getpagesoffset=2&_count=2"})
+        payload_by_field = {
+            "resourceType": "Bundle",
+            "type": "searchset",
+            "entry": [{"resource": entry} for entry in page_entries],
+            "link": links,
+        }
+        return 200, payload_by_field, None, 1
+
+    return _fake_fetch
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_page", [1, 2], ids=["page-1-504", "deep-page-504"])
+async def test_highmark_504_timeout_splits_window_and_completes_both_passes(
+    monkeypatch, tenant_sources, unit_source_factory, fail_page
+):
+    """Subdivide Highmark leaf windows on gateway 504 at page 1 or deeper pages while conserving leaf counts."""
+    source_by_field = _highmark_timeout_source(tenant_sources)
+    base = source_by_field["api_base"]
+    monkeypatch.setattr(
+        directory,
+        "_credential_spec_for_source",
+        lambda _src: {
+            "api_key": {"header": "x-hmhs-keyId", "value": "synthetic-key"},
+            "_matched_by": [f"api_bases:{base}"],
+        },
+    )
+    fixture_entries = [
+        {
+            "resourceType": "Practitioner",
+            "id": record_id,
+            "meta": {"lastUpdated": updated_at},
+            "name": [{"family": f"Synthetic-{record_id}"}],
+        }
+        for record_id, updated_at in (
+            ("r1", "2024-01-01T03:00:00Z"),
+            ("r2", "2024-01-01T06:00:00Z"),
+            ("r3", "2024-01-01T15:00:00Z"),
+            ("r4", "2024-01-01T18:00:00Z"),
+            ("r5", "2024-01-02T06:00:00Z"),
+            ("r6", "2024-01-02T18:00:00Z"),
+        )
+    ]
+    timed_out_urls = []
+    saved_plans = []
+
+    async def _capture_save(_ctx, _rt, _cfg, plan, **_kwargs):
+        saved_plans.append(plan.to_dict())
+
+    outcome, staged, _written = await run_fetch(
+        monkeypatch,
+        source_by_field,
+        _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls),
+        save_plan_callback=_capture_save,
+    )
+    assert outcome.complete is True and outcome.error is None and timed_out_urls
+    assert set(staged) == {entry["id"] for entry in fixture_entries}
+    assert outcome.rows_written == len(fixture_entries)
+    assert outcome.fetch_diagnostic["verified"] is True
+    assert outcome.fetch_diagnostic["leaf_sum_census"]["count_pre"] == 6
+    assert outcome.fetch_diagnostic["leaf_sum_census"]["count_post"] == 6
+    window_by_id = {win["window_id"]: win for win in saved_plans[-1]["windows"]}
+    assert window_by_id["root.0"]["state"] == "split" and window_by_id["root.0"].get("split_reason") is None
+    assert window_by_id["root.0"]["count"] == 4
+    assert window_by_id["root.0.0"]["count"] == 2 and window_by_id["root.0.1"]["count"] == 2
+
+
+def _make_highmark_guard_state(begin, *, width_seconds=86400, committed_pass=False):
+    plan = directory.PartitionPlan.create(
+        begin,
+        begin + timedelta(seconds=width_seconds),
+        ceiling=4,
+        minimum_width=timedelta(seconds=1),
+        boundary_precision=timedelta(seconds=1),
+    )
+    plan.observe_count("root", directory.CountObservation.exact(2))
+    if committed_pass:
+        plan.windows["root"].passes[1] = directory.WindowPass({"a": "h1", "b": "h2"})
+    return directory.LastUpdatedPartitionState(
+        context=None,
+        plan=plan,
+        census=directory.LastUpdatedCompletenessCensus(),
+        start_url=f"{BASE}/HMWV/Organization",
+        pages_fetched=0,
+        rows_fetched=0,
+        deadline_at=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_highmark_split_timed_out_window_guards(monkeypatch, tenant_sources):
+    """Only split chunked Highmark tenants on transient 504 when Pass 1 proof is not yet committed."""
+    begin = datetime(2024, 1, 1, tzinfo=UTC)
+    config = directory.LastUpdatedPartitionConfig(
+        start=begin,
+        end=begin + timedelta(days=2),
+        end_mode="fixed",
+        ceiling=4,
+        minimum_width=timedelta(seconds=1),
+        boundary_precision=timedelta(seconds=1),
+        page_count=2,
+        volatile_metadata_paths=(),
+        maximum_pages_per_window=12,
+        census_mode="unfiltered-leaf-sum-v1",
+    )
+    save = AsyncMock()
+    monkeypatch.setattr(directory, "_save_last_updated_partition_plan", save)
+    fetched_504 = directory.LastUpdatedWindowFetch((), 1, False, error="http_504", transient=True)
+    hmwv, hmpams = tenant_sources["HMWV"], tenant_sources["HMPAMS"]
+
+    non_chunked = _make_highmark_guard_state(begin)
+    assert (
+        await directory.highmark.split_timed_out_window(
+            directory, hmpams, "Organization", config, non_chunked, non_chunked.plan.windows["root"], fetched_504
+        )
+        is None
+    )
+    for bad_fetch in (
+        directory.LastUpdatedWindowFetch((), 1, False, error="http_503", transient=True),
+        directory.LastUpdatedWindowFetch((), 1, False, error="http_504", transient=False),
+        directory.LastUpdatedWindowFetch((), 0, False, error="http_504", transient=True),
+    ):
+        guard_state = _make_highmark_guard_state(begin)
+        assert (
+            await directory.highmark.split_timed_out_window(
+                directory, hmwv, "Organization", config, guard_state, guard_state.plan.windows["root"], bad_fetch
+            )
+            is None
+        )
+    for guard_state in (
+        _make_highmark_guard_state(begin, committed_pass=True),
+        _make_highmark_guard_state(begin, width_seconds=1),
+    ):
+        assert (
+            await directory.highmark.split_timed_out_window(
+                directory, hmwv, "Organization", config, guard_state, guard_state.plan.windows["root"], fetched_504
+            )
+            is None
+        )
+    save.assert_not_awaited()
