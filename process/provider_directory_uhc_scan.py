@@ -33,6 +33,8 @@ ROLE_LINK_FIELDS = {"Practitioner": "practitioner_ref", "Organization": "organiz
 LEAF_RETRY_DELAYS_SECONDS = (5.0, 30.0, 120.0, 300.0)
 RETRY_ROUNDS = 2
 RETRY_DELAY_SECONDS = 2.0
+BLOCKED_STATUS_CODES = frozenset({401, 403})
+BLOCKED_ABORT_THRESHOLD = 8
 REFERENCE_FLUSH_ROWS = 500
 REFERENCE_PREFILL_DISCOVERY_SECONDS = 10.0
 _DIGITS = "0123456789"
@@ -481,6 +483,8 @@ async def _read_by_id(directory, source_record, resource_key, timeout, run_id):
     )
     if status_code in {404, 410}:
         return "missing", None
+    if status_code in BLOCKED_STATUS_CODES:
+        return "blocked", None
     if status_code != 200 or fetch_error or not isinstance(payload, dict):
         return "failed", None
     parsed = _parse_reference(directory, source_record, resource_key, payload, url, "rest_read", run_id)
@@ -521,7 +525,7 @@ async def _read_id_batch(directory, source_record, resource_keys, timeout, run_i
     resource_type = resource_keys[0][0]
     expected_ids = {resource_id for _, resource_id in resource_keys}
     if not all(re.fullmatch(r"[A-Za-z0-9.-]{1,64}", resource_id) for resource_id in expected_ids):
-        return False, {}
+        return False, False, {}
     url = directory._url_with_query_params(
         f"{_api_base(directory, source_record)}/{resource_type}",
         {"_id": ",".join(resource_id for _, resource_id in resource_keys), "_count": len(resource_keys)},
@@ -529,22 +533,24 @@ async def _read_id_batch(directory, source_record, resource_keys, timeout, run_i
     status, bundle, error, _elapsed = await directory._fetch_source_json(
         source_record, url, timeout=directory._source_resource_timeout(source_record, resource_type, timeout)
     )
+    if status in BLOCKED_STATUS_CODES:
+        return "blocked"
     if directory._is_transient_source_fetch_failure(status, error):
         return None
     if status != 200 or error or not directory._is_bundle_payload(bundle) or directory._next_link(bundle):
-        return False, {}
+        return True, False, {}
     parsed_by_key = {}
     for entry in directory._bundle_entries(bundle):
         resource_payload = entry.get("resource")
         resource_id = resource_payload.get("id") if isinstance(resource_payload, dict) else None
         resource_key = (resource_type, resource_id)
         if not isinstance(resource_id, str) or resource_id not in expected_ids or resource_key in parsed_by_key:
-            return False, {}
+            return True, False, {}
         parsed = _parse_reference(directory, source_record, resource_key, resource_payload, url, "rest_bundle", run_id)
         if parsed is None:
-            return False, {}
+            return True, False, {}
         parsed_by_key[resource_key] = parsed
-    return _is_authoritative_id_batch(bundle, len(resource_keys)), parsed_by_key
+    return True, _is_authoritative_id_batch(bundle, len(resource_keys)), parsed_by_key
 
 
 class _ReferenceReader:
@@ -557,7 +563,27 @@ class _ReferenceReader:
         self.authoritative_batches = False
         self.concurrency = concurrency or directory._partition_fetch_concurrency()
         self.rows_by_model = {}
+        self._reset_block_state()
         self.use_types(REFERENCE_BATCH_SIZE)
+
+    def _reset_block_state(self):
+        self._consecutive_blocked = 0
+        self._aborted = False
+        self._reset_round_flags()
+
+    def _reset_round_flags(self):
+        self._round_blocked = False
+        self._round_unblocked = False
+
+    def _record_response(self, *, blocked):
+        if blocked:
+            self._round_blocked = True
+            self._consecutive_blocked += 1
+            if self._consecutive_blocked >= BLOCKED_ABORT_THRESHOLD:
+                self._aborted = True
+            return
+        self._round_unblocked = True
+        self._consecutive_blocked = 0
 
     def use_types(self, batch_size_by_type, *, authoritative_batches=False):
         """Read and count only these target families, in _id lists of the given sizes."""
@@ -584,29 +610,50 @@ class _ReferenceReader:
             return "missing", None
         return await _read_by_id(self.directory, self.source_record, resource_key, self.timeout, self.run_id)
 
+    async def _process_key_batch(self, resource_keys, failed_keys, parsed_rows):
+        if self._aborted:
+            failed_keys.extend(resource_keys)
+            return
+        batch_outcome = (
+            await _read_id_batch(self.directory, self.source_record, resource_keys, self.timeout, self.run_id)
+            if len(resource_keys) > 1
+            else (False, False, {})
+        )
+        if batch_outcome == "blocked":
+            self._record_response(blocked=True)
+            failed_keys.extend(resource_keys)
+            return
+        if batch_outcome is None:
+            self._record_response(blocked=False)
+            failed_keys.extend(resource_keys)
+            return
+        request_sent, is_authoritative, staged_by_key = batch_outcome
+        if request_sent:
+            self._record_response(blocked=False)
+        for index, resource_key in enumerate(resource_keys):
+            if self._aborted:
+                failed_keys.extend(resource_keys[index:])
+                return
+            outcome, parsed = await self._resolve_key(resource_key, staged_by_key, is_authoritative)
+            if outcome == "blocked":
+                self._record_response(blocked=True)
+                failed_keys.append(resource_key)
+                continue
+            self._record_response(blocked=False)
+            if outcome == "failed":
+                failed_keys.append(resource_key)
+                continue
+            self.counts_by_type[resource_key[0]][outcome] += 1
+            if parsed:
+                await parsed_rows.put(parsed)
+
     async def _worker(self, worker_index, key_queue, failed_keys, parsed_rows):
         """Fetch and parse only; writes stay in the task that owns the transaction binding."""
         while not key_queue.empty():
             resource_keys = key_queue.get_nowait()
             cursor_token = source_proxy.PARTITION_CURSOR_KEY.set(f"{resource_keys[0][0]}:read:{worker_index}")
             try:
-                batch_outcome = (
-                    await _read_id_batch(self.directory, self.source_record, resource_keys, self.timeout, self.run_id)
-                    if len(resource_keys) > 1
-                    else (False, {})
-                )
-                if batch_outcome is None:
-                    failed_keys.extend(resource_keys)
-                    continue
-                is_authoritative, staged_by_key = batch_outcome
-                for resource_key in resource_keys:
-                    outcome, parsed = await self._resolve_key(resource_key, staged_by_key, is_authoritative)
-                    if outcome == "failed":
-                        failed_keys.append(resource_key)
-                        continue
-                    self.counts_by_type[resource_key[0]][outcome] += 1
-                    if parsed:
-                        await parsed_rows.put(parsed)
+                await self._process_key_batch(resource_keys, failed_keys, parsed_rows)
             finally:
                 source_proxy.PARTITION_CURSOR_KEY.reset(cursor_token)
         await parsed_rows.put(None)
@@ -622,16 +669,20 @@ class _ReferenceReader:
 
     async def read(self, resource_keys):
         """Return keys that still failed after the bounded in-run retry rounds."""
+        self._reset_block_state()
         for retry_round in range(RETRY_ROUNDS + 1):
             if retry_round:
                 await asyncio.sleep(RETRY_DELAY_SECONDS * retry_round)
+            self._reset_round_flags()
             key_queue, failed_keys = asyncio.Queue(), []
             keys_by_type = {}
             for key in resource_keys:
                 keys_by_type.setdefault(key[0], []).append(key)
             for resource_type, keys in keys_by_type.items():
                 batch_size = (
-                    self.batch_size_by_type.get(resource_type, 1) if self.use_batches and not retry_round else 1
+                    self.batch_size_by_type.get(resource_type, 1)
+                    if self.use_batches and (not retry_round or self.authoritative_batches)
+                    else 1
                 )
                 for offset in range(0, len(keys), batch_size):
                     key_queue.put_nowait(keys[offset : offset + batch_size])
@@ -646,7 +697,7 @@ class _ReferenceReader:
             except BaseExceptionGroup as worker_errors:
                 raise worker_errors.exceptions[0]  # keep the caller-facing exception type
             resource_keys = failed_keys
-            if not resource_keys:
+            if not resource_keys or self._aborted or (self._round_blocked and not self._round_unblocked):
                 break
         for model in list(self.rows_by_model):
             await self._flush(model)

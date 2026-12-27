@@ -339,6 +339,69 @@ async def test_unreadable_reference_fails_the_crawl(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_repair_aborts_on_blocked_batches_without_direct_fanout_or_retries(monkeypatch):
+    """Stop reference repair immediately when batch reads hit HTTP 403 instead of fanning out per ID."""
+    batch_requests = []
+    direct_requests = []
+
+    async def blocked_fetch(_source, url, *, timeout):
+        parsed = urllib.parse.urlsplit(url)
+        query_by_name = dict(urllib.parse.parse_qsl(parsed.query))
+        if query_by_name.get("_summary") == "count":
+            return 200, {"resourceType": "Bundle", "total": 100}, None, 1
+        if "_id" in query_by_name:
+            batch_requests.append(query_by_name["_id"].split(","))
+        else:
+            direct_requests.append(parsed.path)
+        return 403, None, None, 1
+
+    server = RepairServer(SERVED)
+    server.rows_by_type["PractitionerRole"][0]["healthcare_service_refs"] = [
+        f"HealthcareService/hs-blocked-{index}" for index in range(24)
+    ]
+    monkeypatch.setattr(kaiser, "REPAIR_BATCH_SIZE", 2)
+    monkeypatch.setattr(kaiser, "REPAIR_CONCURRENCY", 1)
+    monkeypatch.setattr(uhc_scan, "BLOCKED_ABORT_THRESHOLD", 3)
+    monkeypatch.setattr(server, "fetch", blocked_fetch)
+    diagnostics_by_type, _counts = await _close(monkeypatch, server, "synthetic_blocked_repair_run")
+
+    assert {diagnostic["error"] for diagnostic in diagnostics_by_type.values()} == {kaiser.REFERENCE_REPAIR_ERROR}
+    assert len(batch_requests) == 3
+    assert direct_requests == []
+    role_metrics = diagnostics_by_type["PractitionerRole"]["kaiser_acquisition"]
+    assert role_metrics["unresolved_references"] == 25
+    assert role_metrics["reference_repair"]["HealthcareService"] == {"fetched": 0, "missing": 0, "failed": 24}
+
+
+@pytest.mark.asyncio
+async def test_repair_retries_transient_batch_failure_as_batch_without_direct_fanout(monkeypatch):
+    """Keep authoritative _id batching on retry rounds so transient 5xx responses avoid per-ID 404 fanout."""
+    server = RepairServer(SERVED)
+    server.rows_by_type["PractitionerRole"][0]["healthcare_service_refs"] = [
+        "HealthcareService/hs-1",
+        "HealthcareService/hs-gone-1",
+        "HealthcareService/hs-gone-2",
+    ]
+    base_fetch = server.fetch
+    transient_statuses = [503]
+
+    async def flaky_fetch(source_record, url, *, timeout):
+        if "HealthcareService?_id=" in url and transient_statuses:
+            server.batch_requests.append(["transient-503"])
+            return transient_statuses.pop(), None, None, 1
+        return await base_fetch(source_record, url, timeout=timeout)
+
+    monkeypatch.setattr(server, "fetch", flaky_fetch)
+    diagnostics_by_type, _counts = await _close(monkeypatch, server, "synthetic_flaky_batch_run")
+
+    assert all(diagnostic["error"] is None for diagnostic in diagnostics_by_type.values())
+    assert len(server.batch_requests) == 2
+    assert not any(key.startswith("HealthcareService/") for key in server.direct_requests)
+    repair_by_type = diagnostics_by_type["PractitionerRole"]["kaiser_acquisition"]["reference_repair"]
+    assert repair_by_type["HealthcareService"] == {"fetched": 1, "missing": 2, "failed": 0}
+
+
+@pytest.mark.asyncio
 async def test_advertised_total_drift_fails_the_crawl(monkeypatch):
     server = RepairServer(SERVED)
     server.advertised_after = 102

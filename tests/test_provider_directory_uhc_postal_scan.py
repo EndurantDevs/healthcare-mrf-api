@@ -1411,3 +1411,91 @@ async def test_uhc_reference_closure_runs_for_unlimited_non_deferred_run(monkeyp
 
     assert len(closure_calls) == 1
     assert callable(closure_calls[0]["persist"])
+
+
+@pytest.mark.asyncio
+async def test_uhc_reference_reader_tolerates_isolated_403_and_aborts_sustained_401_403(monkeypatch):
+    """Continue past one isolated HTTP 403 while aborting sustained 401/403 blocks without retry amplification."""
+    calls: list[str] = []
+
+    async def isolated_403_fetch(_source, url, *, timeout):
+        row_id = url.rsplit("/", 1)[-1]
+        calls.append(row_id)
+        if row_id == "prac-1":
+            return 403, None, None, 1
+        return 200, {"resourceType": "Practitioner", "id": row_id}, None, 1
+
+    monkeypatch.setattr(uhc_scan, "RETRY_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(uhc_scan, "BLOCKED_ABORT_THRESHOLD", 3)
+    monkeypatch.setattr(importer, "_fetch_source_json", isolated_403_fetch)
+    persist = AsyncMock(side_effect=lambda _model, rows: len(rows))
+    reader = uhc_scan._ReferenceReader(importer, SOURCE, persist, timeout=3, run_id=None, concurrency=1)
+    failed = await reader.read([("Practitioner", f"prac-{index}") for index in range(5)])
+
+    assert failed == [("Practitioner", "prac-1")]
+    assert reader.counts_by_type["Practitioner"] == {"fetched": 4, "missing": 0, "failed": 1}
+
+    blocked_calls: list[str] = []
+
+    async def blocked_fetch(_source, url, *, timeout):
+        blocked_calls.append(url.rsplit("/", 1)[-1])
+        return 401, None, None, 1
+
+    monkeypatch.setattr(importer, "_fetch_source_json", blocked_fetch)
+    blocked_reader = uhc_scan._ReferenceReader(importer, SOURCE, persist, timeout=3, run_id=None, concurrency=1)
+    blocked_failed = await blocked_reader.read([("Practitioner", f"prac-{index}") for index in range(10)])
+
+    assert len(blocked_failed) == 10
+    assert len(blocked_calls) == 3
+    assert blocked_reader.counts_by_type["Practitioner"] == {"fetched": 0, "missing": 0, "failed": 10}
+
+
+@pytest.mark.asyncio
+async def test_uhc_reference_reader_blocked_streak_reset_and_retry_carry(monkeypatch):
+    """Reset blocked count on an actual non-blocked batch reply and keep consecutive count across retry rounds."""
+    monkeypatch.setattr(uhc_scan, "RETRY_DELAY_SECONDS", 0.0)
+    monkeypatch.setattr(uhc_scan, "BLOCKED_ABORT_THRESHOLD", 3)
+    persist = AsyncMock(side_effect=lambda _model, rows: len(rows))
+
+    # Non-blocked HTTP 400 batch responses break consecutive 403 streaks so later readable keys still proceed.
+    async def non_blocked_batch_fetch(_source, url, *, timeout):
+        if "_id=" in url:
+            return 400, {}, None, 1
+        row_id = url.rsplit("/", 1)[-1]
+        if row_id == "loc-ok":
+            return 200, {"resourceType": "Location", "id": row_id}, None, 1
+        return 403, None, None, 1
+
+    monkeypatch.setattr(importer, "_fetch_source_json", non_blocked_batch_fetch)
+    batch_reader = uhc_scan._ReferenceReader(
+        importer, SOURCE, persist, timeout=3, run_id=None, use_batches=True, concurrency=1
+    ).use_types({"Practitioner": 2, "Organization": 2, "Location": 2})
+    batch_failed = await batch_reader.read(
+        [
+            ("Practitioner", "p1"),
+            ("Practitioner", "p2"),
+            ("Organization", "o1"),
+            ("Organization", "o2"),
+            ("Location", "loc-ok"),
+        ]
+    )
+    assert ("Location", "loc-ok") not in batch_failed
+    assert batch_reader.counts_by_type["Location"] == {"fetched": 1, "missing": 0, "failed": 0}
+
+    # Consecutive blocked count carries across retry rounds: 2 blocked in round 0 + 1 blocked in round 1 aborts at 3.
+    retry_calls: list[str] = []
+
+    async def trailing_403_fetch(_source, url, *, timeout):
+        row_id = url.rsplit("/", 1)[-1]
+        retry_calls.append(row_id)
+        if row_id == "prac-0":
+            return 200, {"resourceType": "Practitioner", "id": row_id}, None, 1
+        return 403, None, None, 1
+
+    monkeypatch.setattr(importer, "_fetch_source_json", trailing_403_fetch)
+    carry_reader = uhc_scan._ReferenceReader(importer, SOURCE, persist, timeout=3, run_id=None, concurrency=1)
+    carry_failed = await carry_reader.read(
+        [("Practitioner", "prac-0"), ("Practitioner", "prac-1"), ("Practitioner", "prac-2")]
+    )
+    assert carry_failed == [("Practitioner", "prac-1"), ("Practitioner", "prac-2")]
+    assert retry_calls == ["prac-0", "prac-1", "prac-2", "prac-1"]
