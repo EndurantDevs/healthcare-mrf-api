@@ -169,7 +169,7 @@ async def test_capture_r1_dmax_zero_split_and_off_plan_miss_detection(tmp_path):
 
 @pytest.mark.asyncio
 async def test_capture_rejects_incomplete_max_radius_without_complete_json(tmp_path):
-    """Reject finalization with no complete.json when extent>MAX_RADIUS lacks verified ZIP-centroid fallback."""
+    """Reject finalization with no complete.json when extent>MAX_RADIUS is unverified or capped."""
     giant_points = (
         ZctaPoint("99557", 61.5, -159.5, 99.35),
         ZctaPoint("99558", 61.6, -159.5, 2.0),
@@ -187,19 +187,49 @@ async def test_capture_rejects_incomplete_max_radius_without_complete_json(tmp_p
     assert not list(unverified_dir.rglob("complete.json"))
 
     street_practice = _practice("e" * 64, 1.25, "99558", "1000000004", 8, "DenteMax")
+    capped_giant_practices = [
+        _practice(f"{idx:064x}", 10.0 + idx * 0.1, "99557", f"100000{idx:04d}", 8, "DenteMax") for idx in range(100)
+    ]
+
+    def capped_street_handler(query_by_name):
+        if query_by_name["physical_address_zip"] == "99558":
+            return 200, {"meta": {"total_practices": 1}, "data": [street_practice]}
+        return 200, {"meta": {"total_practices": 150}, "data": capped_giant_practices}
+
+    capped_dir = tmp_path / "capped_street"
+    capped_options = _make_cover_options(
+        capped_dir, giant_points, capped_street_handler, {"origin": 0}, verification_count=0
+    )
+    with pytest.raises(BeamDirectoryError, match="beam_capture_coverage_incomplete"):
+        await capture_beam_directory(root_run_id="run_giant_capped_street", options=capped_options)
+    assert not list(capped_dir.rglob("complete.json"))
+
+
+@pytest.mark.asyncio
+async def test_capture_certifies_max_radius_zcta_when_street_distance_uncapped(tmp_path):
+    """Certify extent>MAX_RADIUS ZCTA as bounded when street-distance indexing is observed and r=MAX_RADIUS is uncapped."""
+    giant_points = (
+        ZctaPoint("99557", 61.5, -159.5, 99.35),
+        ZctaPoint("99558", 61.6, -159.5, 2.0),
+    )
+    street_practice = _practice("e" * 64, 1.25, "99558", "1000000004", 8, "DenteMax")
+    queried_pairs = []
 
     def street_distance_handler(query_by_name):
+        queried_pairs.append((query_by_name["physical_address_zip"], int(query_by_name["radius"])))
         if query_by_name["physical_address_zip"] == "99558":
             return 200, {"meta": {"total_practices": 1}, "data": [street_practice]}
         return 200, {"meta": {"total_practices": 0}, "data": []}
 
-    street_dir = tmp_path / "street"
-    street_options = _make_cover_options(
-        street_dir, giant_points, street_distance_handler, {"origin": 0}, verification_count=0
-    )
-    with pytest.raises(BeamDirectoryError, match="beam_capture_coverage_incomplete"):
-        await capture_beam_directory(root_run_id="run_giant_street", options=street_options)
-    assert not list(street_dir.rglob("complete.json"))
+    options = _make_cover_options(tmp_path, giant_points, street_distance_handler, {"origin": 0}, verification_count=0)
+    capture = await capture_beam_directory(root_run_id="run_giant_street_uncapped", options=options)
+    assert ("99557", 50) in queried_pairs
+    assert ("99557", 1) not in queried_pairs
+    assert capture.proof["max_radius_incomplete_zips_count"] == 0
+    assert capture.proof["max_radius_bounded_zips_count"] == 1
+    assert capture.proof["zip_centroid_fallback_zips_count"] == 0
+    assert capture.proof["uncovered_queryable_zips_count"] == 0
+    assert capture.proof["same_zip_nonzero_distance_count"] == 1
 
 
 @pytest.mark.asyncio

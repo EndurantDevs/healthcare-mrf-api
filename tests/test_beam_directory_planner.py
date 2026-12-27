@@ -270,3 +270,32 @@ def test_capped_dmax_zero_respects_min_self_radius():
     assert covered_giant == set()
     assert needs_split_giant is True
     assert giant_planner.r_est["99557"] == MAX_RADIUS
+
+
+def test_certify_max_radius_bounded_requires_uncapped_max_radius_result():
+    """Allow bounded MAX_RADIUS certification only after an uncapped MAX_RADIUS query."""
+    planner = BeamCoverPlanner((ZctaPoint("99557", 61.5, -159.5, 99.35),))
+    empty_page = BeamSearchPage(
+        total_practices=0, practices=(), total_access_points=0, max_distance=None, is_capped=False
+    )
+    planner.apply_result("99557", MAX_RADIUS, empty_page)
+    assert "99557" in planner.max_radius_incomplete
+    assert "99557" in planner.max_radius_uncapped_zips
+    planner.certify_max_radius_bounded("99557")
+    assert planner.max_radius_incomplete == set()
+    assert planner.uncovered == set()
+    assert planner.max_radius_bounded_zips == {"99557"}
+
+    capped_planner = BeamCoverPlanner((ZctaPoint("99557", 61.5, -159.5, 99.35),))
+    capped_page = BeamSearchPage(
+        total_practices=120,
+        practices=(_practice_stub("p1", 12.0, "99557"),),
+        total_access_points=120,
+        max_distance=12.0,
+        is_capped=True,
+    )
+    capped_planner.apply_result("99557", MAX_RADIUS, capped_page)
+    assert "99557" in capped_planner.max_radius_incomplete
+    assert "99557" not in capped_planner.max_radius_uncapped_zips
+    with pytest.raises(BeamDirectoryError, match="beam_max_radius_bounded_zip_invalid"):
+        capped_planner.certify_max_radius_bounded("99557")

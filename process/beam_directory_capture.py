@@ -139,6 +139,10 @@ class _BeamCaptureAccumulator:
         """Return True when same-ZIP observations verify zero-distance ZIP-centroid indexing."""
         return self.same_zip_zero_distance_count > 0 and self.same_zip_nonzero_distance_count == 0
 
+    def has_observed_street_distance_model(self):
+        """Return True when same-ZIP observations show street-coordinate distance indexing."""
+        return self.same_zip_nonzero_distance_count > 0
+
     def record_same_zip_distances(self, page, query_zip):
         """Track whether practices in query_zip sit at distance 0 (ZIP centroid) or farther."""
         for practice in page.practices:
@@ -371,15 +375,22 @@ def _require_complete_coverage(planner, accumulator):
     """Reject finalization whenever any queryable ZCTA remains uncovered or fallback evidence fails."""
     uncovered_queryable = planner.uncovered - planner.unqueryable
     is_fallback_valid = not planner.zip_centroid_fallback_zips or accumulator.has_verified_zip_centroid_model()
+    is_bounded_valid = not planner.max_radius_bounded_zips or accumulator.has_observed_street_distance_model()
     require(
-        not planner.max_radius_incomplete and not uncovered_queryable and is_fallback_valid,
+        not planner.max_radius_incomplete and not uncovered_queryable and is_fallback_valid and is_bounded_valid,
         "beam_capture_coverage_incomplete",
     )
 
 
 async def _resolve_max_radius_incomplete(planner, store, http_client, accumulator, *, cancel_check):
-    """Run direct exact-ZIP fallback probes for extent>MAX_RADIUS ZCTAs under verified ZIP-centroid behavior."""
-    if not planner.max_radius_incomplete or not accumulator.has_verified_zip_centroid_model():
+    """Resolve extent>MAX_RADIUS ZCTAs via verified ZIP-centroid fallback or uncapped MAX_RADIUS bound."""
+    if not planner.max_radius_incomplete:
+        return
+    if not accumulator.has_verified_zip_centroid_model():
+        if accumulator.has_observed_street_distance_model():
+            for zip_code in sorted(planner.max_radius_incomplete):
+                if zip_code in planner.max_radius_uncapped_zips:
+                    planner.certify_max_radius_bounded(zip_code)
         return
     for zip_code in sorted(planner.max_radius_incomplete):
         await cancel_check()
@@ -416,6 +427,7 @@ def _finalize_capture(store, bundle, planner, accumulator, verification, *, tran
         "total_zctas": len(planner.points),
         "covered_zctas": len(planner.points) - len(planner.uncovered),
         "max_radius_incomplete_zips_count": len(planner.max_radius_incomplete),
+        "max_radius_bounded_zips_count": len(planner.max_radius_bounded_zips),
         "uncovered_queryable_zips_count": len(planner.uncovered - planner.unqueryable),
         "zip_centroid_fallback_zips_count": len(planner.zip_centroid_fallback_zips),
         "same_zip_zero_distance_count": accumulator.same_zip_zero_distance_count,

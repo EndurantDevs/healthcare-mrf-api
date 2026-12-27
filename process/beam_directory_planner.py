@@ -209,6 +209,8 @@ class BeamCoverPlanner:
         self.uncovered = set(self.by_zip)
         self.unqueryable: set[str] = set()
         self.max_radius_incomplete: set[str] = set()
+        self.max_radius_uncapped_zips: set[str] = set()
+        self.max_radius_bounded_zips: set[str] = set()
         self.zip_centroid_fallback_zips: set[str] = set()
         self.queried: set[str] = set()
         self.r_est: dict[str, int] = {}
@@ -312,6 +314,7 @@ class BeamCoverPlanner:
         """Remove an unmapped ZIP from future query selection without certifying neighbors."""
         self.unqueryable.add(zip_code)
         self.max_radius_incomplete.discard(zip_code)
+        self.max_radius_uncapped_zips.discard(zip_code)
 
     def mark_covered(self, zip_code):
         """Mark one ZCTA certified covered (for example after completing r=1 splits)."""
@@ -321,8 +324,20 @@ class BeamCoverPlanner:
         """Certify an extent>MAX_RADIUS ZCTA after a verified direct ZIP-centroid fallback."""
         require(zip_code in self.max_radius_incomplete, "beam_fallback_zip_invalid")
         self.max_radius_incomplete.discard(zip_code)
+        self.max_radius_uncapped_zips.discard(zip_code)
         self.uncovered.discard(zip_code)
         self.zip_centroid_fallback_zips.add(zip_code)
+
+    def certify_max_radius_bounded(self, zip_code):
+        """Certify an extent>MAX_RADIUS ZCTA queried uncapped at MAX_RADIUS under street-coordinate indexing."""
+        require(
+            zip_code in self.max_radius_incomplete and zip_code in self.max_radius_uncapped_zips,
+            "beam_max_radius_bounded_zip_invalid",
+        )
+        self.max_radius_incomplete.discard(zip_code)
+        self.max_radius_uncapped_zips.discard(zip_code)
+        self.uncovered.discard(zip_code)
+        self.max_radius_bounded_zips.add(zip_code)
 
     def _shrink_neighborhood(self, origin, radius, next_radius):
         for candidate, _dist in self._grid.within(origin, float(radius)):
@@ -379,6 +394,7 @@ class BeamCoverPlanner:
             certified_zips.add(zip_code)
         elif radius >= MAX_RADIUS:
             self.max_radius_incomplete.add(zip_code)
+            self.max_radius_uncapped_zips.add(zip_code)
         else:
             expanded = min(MAX_RADIUS, max(radius + 1, math.ceil(origin.extent_miles)))
             self.r_est[zip_code] = expanded
