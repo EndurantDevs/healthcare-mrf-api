@@ -337,3 +337,30 @@ async def test_concurrent_proxy_capture_covers_disjoint_regions_and_replays_zero
     )
     assert replayed.capture_id == capture.capture_id
     assert counts_by_kind["origin"] == before
+
+
+@pytest.mark.asyncio
+async def test_capture_splits_capped_dmax_zero_at_min_self_radius(tmp_path):
+    """Terminate via filter splits when a multi-mile ZCTA is uncapped at r=1 but capped with d_max=0 at min_self."""
+    points = (ZctaPoint("55901", 44.02, -92.48, 4.885),)
+    p_true = _practice("a" * 64, 0.0, "55901", "1000000201", 8, "DenteMax", accepting=True)
+    p_false = _practice("b" * 64, 0.0, "55901", "1000000202", 9, "DBP", accepting=False)
+
+    def handler(query_by_name):
+        radius = int(query_by_name["radius"])
+        if "accepting_new_patients" in query_by_name:
+            practice = p_true if query_by_name["accepting_new_patients"] == "true" else p_false
+            return 200, {"meta": {"total_practices": 1}, "data": [practice]}
+        if radius == 1:
+            return 200, {"meta": {"total_practices": 1}, "data": [p_true]}
+        return 200, {"meta": {"total_practices": 13}, "data": [p_true]}
+
+    counts_map = {"origin": 0}
+    options = _make_cover_options(tmp_path, points, handler, counts_map, verification_count=0)
+    capture = await capture_beam_directory(root_run_id="run_beam_no_oscillation", options=options)
+
+    assert capture.proof["uncovered_queryable_zips_count"] == 0
+    assert capture.proof["cover_queries"] <= 2
+    assert capture.proof["r1_split_zips"] == 1
+    assert capture.proof["r1_split_queries"] == 2
+    assert capture.resource_counts["Location"] == 2
