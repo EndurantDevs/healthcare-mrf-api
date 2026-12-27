@@ -11,32 +11,28 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from process.formulary_fhir.repository_shared import PublicationResult
 import process.formulary_fhir.uhc_drug_acquire_operation as acquire_operation
 import process.formulary_fhir.uhc_drug_operation as operation
-from process.formulary_fhir.uhc_drug_receipt import UHCDrugRecordedAdmission
 import process.formulary_fhir.uhc_drug_publish_operation as publish_operation
-from tests.uhc_drug_receipt_test_support import admission_receipt
-from tests.uhc_drug_receipt_test_support import admitted_twin
-from tests.uhc_drug_receipt_test_support import artifact_acquisition_result
-
+from process.formulary_fhir.repository_shared import PublicationResult
+from process.formulary_fhir.uhc_drug_receipt import UHCDrugRecordedAdmission
+from tests.uhc_drug_receipt_test_support import admission_receipt, admitted_twin, artifact_acquisition_result
 
 PAST_CUTOFF = dt.datetime(2026, 8, 9, 12, tzinfo=dt.UTC)
 
 
 def _private_work_directory(tmp_path: Path, monkeypatch) -> Path:
-    work_directory = tmp_path.resolve() / "uhc-work"
+    work_root = tmp_path.resolve()
+    work_directory = work_root / operation.UHC_FORMULARY_WORK_SUBDIR
     work_directory.mkdir(mode=0o700)
     work_directory.chmod(0o700)
-    monkeypatch.setenv(operation.WORK_DIRECTORY_ENV, str(work_directory))
+    monkeypatch.setenv(operation.WORK_ROOT_ENV, str(work_root))
     return work_directory
 
 
 def _receipt_evidence():
     twin_result, _artifacts = admitted_twin()
-    return operation.receipt_operation_evidence(
-        admission_receipt(twin_result)
-    )
+    return operation.receipt_operation_evidence(admission_receipt(twin_result))
 
 
 def _acquisition_fixture():
@@ -55,9 +51,13 @@ def _acquisition_fixture():
         admission.cutoff_at,
         admission.cutoff_at.isoformat().replace("+00:00", "Z"),
     )
-    return acquisition, identities, UHCDrugRecordedAdmission(
-        twin_result,
-        receipt,
+    return (
+        acquisition,
+        identities,
+        UHCDrugRecordedAdmission(
+            twin_result,
+            receipt,
+        ),
     )
 
 
@@ -195,18 +195,14 @@ async def test_acquisition_gate_and_request_validation_precede_io(
     )
     monkeypatch.delenv(operation.ACQUISITION_ENABLED_ENV, raising=False)
     with pytest.raises(operation.UHCDrugOperationError) as caught:
-        await acquire_operation.acquire_and_admit_uhc_drugs(
-            raw_set_sha256="not-a-hash"
-        )
+        await acquire_operation.acquire_and_admit_uhc_drugs(raw_set_sha256="not-a-hash")
     assert caught.value.code == "disabled"
     acquire.assert_not_awaited()
 
     monkeypatch.setenv(operation.ACQUISITION_ENABLED_ENV, "true")
     _private_work_directory(tmp_path, monkeypatch)
     with pytest.raises(operation.UHCDrugOperationError) as caught:
-        await acquire_operation.acquire_and_admit_uhc_drugs(
-            raw_set_sha256="not-a-hash"
-        )
+        await acquire_operation.acquire_and_admit_uhc_drugs(raw_set_sha256="not-a-hash")
     assert caught.value.code == "invalid_request"
     acquire.assert_not_awaited()
 
@@ -234,18 +230,13 @@ async def test_acquisition_returns_full_receipt_bound_evidence(
         raw_set_sha256="a" * 64,
         database=database,
     )
-    response_by_field = json.loads(
-        operation.admission_result_json(operation_result)
-    )
+    response_by_field = json.loads(operation.admission_result_json(operation_result))
 
     assert response_by_field["status"] == "admitted"
     assert response_by_field["receipt_id"] == receipt.receipt_id
     assert response_by_field["baseline_run_id"] == admission.baseline_run_id
     assert response_by_field["candidate_run_id"] == admission.candidate_run_id
-    assert (
-        response_by_field["artifact_set_sha256"]
-        == acquisition.artifact_set_sha256
-    )
+    assert response_by_field["artifact_set_sha256"] == acquisition.artifact_set_sha256
     assert response_by_field["downloaded_file_count"] == 7
     assert response_by_field["reused_file_count"] == 41
     assert response_by_field["downloaded_byte_count"] == 12345
@@ -324,16 +315,11 @@ async def test_publication_reloads_receipt_and_binds_result(monkeypatch) -> None
         receipt_id=receipt.receipt_id,
         database=database,
     )
-    response_by_field = json.loads(
-        operation.publication_result_json(operation_result)
-    )
+    response_by_field = json.loads(operation.publication_result_json(operation_result))
 
     assert response_by_field["status"] == "published"
     assert response_by_field["receipt_id"] == receipt.receipt_id
-    assert (
-        response_by_field["candidate_dataset_id"]
-        == receipt.candidate_dataset_id
-    )
+    assert response_by_field["candidate_dataset_id"] == receipt.candidate_dataset_id
     assert response_by_field["generation"] == 1
     load.assert_awaited_once_with(
         receipt_id=receipt.receipt_id,

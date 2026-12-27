@@ -2498,8 +2498,6 @@ fn manifest_copy_merge_parallel_chunk_sort_matches_serial_output() {
     )
     .unwrap();
 
-    let sort_workers = TestEnvVar::remove("HLTHPRT_PTG2_MANIFEST_MERGE_SORT_WORKERS");
-    let chunk_bytes = TestEnvVar::remove("HLTHPRT_PTG2_MANIFEST_MERGE_CHUNK_BYTES");
     merge_manifest_copy_files(
         "provider_group_member",
         &serial_output,
@@ -2510,17 +2508,15 @@ fn manifest_copy_merge_parallel_chunk_sort_matches_serial_output() {
     )
     .unwrap();
 
-    drop(sort_workers);
-    drop(chunk_bytes);
-    let _sort_workers = TestEnvVar::set("HLTHPRT_PTG2_MANIFEST_MERGE_SORT_WORKERS", "2");
-    let _chunk_bytes = TestEnvVar::set("HLTHPRT_PTG2_MANIFEST_MERGE_CHUNK_BYTES", "1");
-    merge_manifest_copy_files(
+    merge_manifest_copy_files_with_options(
         "provider_group_member",
         &parallel_output,
         &[
             input_a.to_string_lossy().to_string(),
             input_b.to_string_lossy().to_string(),
         ],
+        1,
+        2,
     )
     .unwrap();
     let serial = std::fs::read_to_string(&serial_output).unwrap();

@@ -82,8 +82,7 @@ class HttpProfileRunnerConfig:
     categories: tuple[str, ...]
     error_prefix: str
     label: str
-    artifact_root_env: str
-    default_artifact_root: str
+    artifact_subdir: str
     acquisition_config: HttpProfileAcquisitionConfig
     store: SocrataProfileStore
     completion: SourceProfileCompletion
@@ -429,8 +428,7 @@ async def run_http_profile_import(
     params = parse_http_run_params(task, config.error_prefix)
     await raise_if_cancelled(ctx, task)
     artifact_root = resolve_socrata_artifact_root(
-        config.artifact_root_env,
-        config.default_artifact_root,
+        config.artifact_subdir,
         config.error_prefix,
     )
     await ensure_tables()

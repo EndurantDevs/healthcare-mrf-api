@@ -103,3 +103,65 @@ def test_environment_budget_cli_round_trip(tmp_path: Path) -> None:
     )
     assert environment_budget.run_environment_budget_cli(["--repo-root", str(tmp_path), "--write-baseline"]) == 0
     assert environment_budget.run_environment_budget_cli(["--repo-root", str(tmp_path)]) == 0
+
+
+def test_environment_budget_ignores_prefix_fragments_and_classifies_platform_and_protocol_vars(
+    tmp_path: Path,
+) -> None:
+    """Trailing-underscore prefixes are ignored; platform and handoff vars are classified separately."""
+    pkg_dir = tmp_path / "pkg"
+    rust_dir = tmp_path / "rust"
+    pkg_dir.mkdir()
+    rust_dir.mkdir()
+    (pkg_dir / "runtime.py").write_text(
+        "import os\n"
+        'PREFIX = "HLTHPRT_SCOPED_CATALOG_PUBLISHER_"\n'
+        'HOST = os.getenv("HOSTNAME")\n'
+        'K8S = os.getenv("KUBERNETES_SERVICE_HOST")\n'
+        'PG = os.getenv("PGOPTIONS")\n'
+        'WAVE_SLOT = os.getenv("HLTHPRT_PTG_WAVE_SLOT_INDEX")\n'
+        'WAVE_ENABLED = os.getenv("HLTHPRT_PTG_WAVE_CONTROLLER_ENABLED")\n'
+        'WAVE_IMAGE = os.getenv("HLTHPRT_PTG_WAVE_WORKER_IMAGE")\n'
+        'WAVE_RECEIPT = os.getenv("HLTHPRT_PTG_WAVE_RECEIPT_ACTIVE_KEY_ID")\n'
+        'POD_UID = os.getenv("HLTHPRT_WORKER_POD_UID")\n'
+        'RUN_ID = os.getenv("HLTHPRT_CONTROL_RUN_ID")\n'
+        'HANDOFF = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_HANDOFF_SHA256")\n',
+        encoding="utf-8",
+    )
+    (rust_dir / "scanner.rs").write_text(
+        'const PREFIXES: &[&str] = &["HLTHPRT_PTG2_"];\n'
+        'fn load() { let _ = std::env::var("HLTHPRT_PTG2_RUST_WORKERS"); }\n',
+        encoding="utf-8",
+    )
+
+    budget_by_field = environment_budget.build_budget_document(
+        tmp_path,
+        source_roots=("pkg", "rust"),
+        exclude_globs=(),
+    )
+    assert budget_by_field["platform_vars"] == ["HOSTNAME", "KUBERNETES_SERVICE_HOST", "PGOPTIONS"]
+    assert budget_by_field["internal_protocol_vars"] == [
+        "HLTHPRT_CONTROL_RUN_ID",
+        "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_HANDOFF_SHA256",
+        "HLTHPRT_PTG_WAVE_SLOT_INDEX",
+        "HLTHPRT_WORKER_POD_UID",
+    ]
+    assert budget_by_field["external_settings"] == [
+        "HLTHPRT_PTG2_RUST_WORKERS",
+        "HLTHPRT_PTG_WAVE_CONTROLLER_ENABLED",
+        "HLTHPRT_PTG_WAVE_RECEIPT_ACTIVE_KEY_ID",
+        "HLTHPRT_PTG_WAVE_WORKER_IMAGE",
+    ]
+    assert environment_budget.validate_environment_budget(tmp_path, budget_by_field) == []
+
+    overlapping_by_field = {
+        **budget_by_field,
+        "external_settings": sorted([*budget_by_field["external_settings"], "HOSTNAME"]),
+        "limits": {
+            **budget_by_field["limits"],
+            "max_external_settings": len(budget_by_field["external_settings"]) + 1,
+            "max_total_registered": budget_by_field["limits"]["max_total_registered"] + 1,
+        },
+    }
+    errors = environment_budget.validate_environment_budget(tmp_path, overlapping_by_field)
+    assert any("overlapping external and platform" in error for error in errors)

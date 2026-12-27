@@ -7,9 +7,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import os
 from collections import Counter
-from pathlib import Path
 
 import click
 
@@ -34,6 +32,7 @@ from process.provider_profile_source_store import ensure_tables
 from process.tennessee_profile_registry import capture_registry_snapshot
 from process.tennessee_profile_rows import SCHEMA_VERSION, SOURCE_KEY
 from process.tennessee_profile_store import IMPORTER, completion, store
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +45,10 @@ def _parameters(task):
 
 
 def _artifact_root():
-    configured = os.environ.get("HLTHPRT_TN_TDH_ARTIFACT_ROOT", "/work/tennessee-tdh")
-    if not configured.strip():
-        raise ValueError("tennessee_profile_artifact_root_invalid")
-    path = Path(configured).absolute()
+    try:
+        path = work_subdir("tennessee-tdh").absolute()
+    except ValueError:
+        raise ValueError("tennessee_profile_artifact_root_invalid") from None
     _reject_symlinks(path)
     return path
 

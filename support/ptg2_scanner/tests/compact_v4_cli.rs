@@ -565,7 +565,6 @@ fn compact_v4_command(source: &Path, output: &Path) -> Command {
             "HLTHPRT_PTG2_MANIFEST_PRICE_SET_SUMMARY_COPY_PATH",
             output.join("price-set-summary.copy"),
         )
-        .env("HLTHPRT_PTG2_MANIFEST_SIDECAR_SPILL", "true")
         .env("HLTHPRT_PTG2_RUST_WORKERS", "2")
         .env("HLTHPRT_PTG2_RUST_WORK_QUEUE", "2")
         .env("HLTHPRT_PTG2_RUST_PARSE_IN_WORKERS", "true")

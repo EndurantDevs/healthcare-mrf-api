@@ -16,20 +16,19 @@ from typing import Any
 
 import pytest
 
+from process.ptg_parts.ptg2_provider_quarantine import (
+    provider_identifier_quarantine_payload,
+)
 from process.ptg_parts.ptg2_shared_finalize import (
     attach_v3_dictionary_contract,
     attach_v3_source_run_contract,
     write_v3_finalizer_input_manifest,
-)
-from process.ptg_parts.ptg2_provider_quarantine import (
-    provider_identifier_quarantine_payload,
 )
 from process.ptg_parts.ptg2_source_witness import (
     build_persisted_source_witness,
     decode_persisted_source_witness,
 )
 from process.ptg_parts.ptg2_source_witness_audit import map_source_witness_records
-
 from tests.ptg2_scanner_v3_release_support import (
     _AUDIT_CANDIDATE_RECORD,
     _MIB,
@@ -207,8 +206,6 @@ def _scanner_execution_environment(
         "HLTHPRT_PTG2_COMPACT_PLAN_MONTH_ID": "plan-month-v3-runs",
         "HLTHPRT_PTG2_COMPACT_SOURCE_TRACE_SET_HASH": "trace-v3-runs",
         "HLTHPRT_PTG2_MANIFEST_ONLY": "true",
-        "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS": "4",
-        "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITION_BUFFER_BYTES": "52",
         "HLTHPRT_PTG2_RUST_WORKERS": "2",
         "HLTHPRT_PTG2_RUST_WORK_QUEUE": "2",
         "HLTHPRT_PTG2_RUST_EVENT_QUEUE": "8",
@@ -429,7 +426,7 @@ def _assert_scanner_partition_contract(run: dict) -> None:
     partition_frame = run["partition_frames"][0]
     assert partition_frame["format"] == "ptg2_v3_serving_run"
     assert partition_frame["version"] == 1
-    assert partition_frame["partition_count"] == 4
+    assert partition_frame["partition_count"] == 64
     assert partition_frame["row_count"] == 1
     assert partition_frame["bytes"] == _SERVING_RECORD.size
     assert Path(partition_frame["path"]).name.endswith(".ready")

@@ -5,30 +5,23 @@
 from __future__ import annotations
 
 import datetime as dt
-from dataclasses import dataclass
 import os
-from pathlib import Path
 import stat
-from process.formulary_fhir.repository_shared import json_text
-from process.formulary_fhir.repository_shared import stable_id
-from process.formulary_fhir.repository_shared import strict_hash
-from process.formulary_fhir.repository_shared import strict_text
-from process.formulary_fhir.repository_shared import utc_timestamp
+from dataclasses import dataclass
+from pathlib import Path
+
+from process.formulary_fhir.repository_shared import json_text, stable_id, strict_hash, strict_text, utc_timestamp
 from process.formulary_fhir.uhc_drug_operation_evidence import (
     UHCDrugReceiptOperationEvidence,
-)
-from process.formulary_fhir.uhc_drug_operation_evidence import (
     receipt_operation_evidence,
-)
-from process.formulary_fhir.uhc_drug_operation_evidence import (
     receipt_operation_payload,
 )
 from process.formulary_fhir.uhc_source import UHC_FORMULARY_SOURCE_ID
-
+from process.work_paths import WORK_ROOT_ENV, configured_work_root
 
 ACQUISITION_ENABLED_ENV = "HLTHPRT_UHC_FORMULARY_ACQUISITION_ENABLED"
 PUBLICATION_ENABLED_ENV = "HLTHPRT_UHC_FORMULARY_PUBLICATION_ENABLED"
-WORK_DIRECTORY_ENV = "HLTHPRT_UHC_FORMULARY_WORK_DIRECTORY"
+UHC_FORMULARY_WORK_SUBDIR = "uhc-formulary"
 OPERATION_CONTRACT_VERSION = "uhc-formulary-operator-v1"
 
 ERROR_MESSAGES = {
@@ -74,10 +67,7 @@ class UHCDrugRunIdentities:
             raise ValueError("UHC formulary run identities are invalid")
 
     def __repr__(self) -> str:
-        return (
-            "UHCDrugRunIdentities("
-            f"cutoff_at={self.cutoff_at!r}, roots=<redacted>)"
-        )
+        return f"UHCDrugRunIdentities(cutoff_at={self.cutoff_at!r}, roots=<redacted>)"
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -98,8 +88,7 @@ class UHCDrugAdmissionOperationResult:
         if not (
             type(self.evidence) is UHCDrugReceiptOperationEvidence
             and all(type(count) is int and count >= 0 for count in counts)
-            and self.downloaded_file_count + self.reused_file_count
-            == self.evidence.file_count
+            and self.downloaded_file_count + self.reused_file_count == self.evidence.file_count
         ):
             raise ValueError("UHC formulary admission result is invalid")
 
@@ -158,14 +147,12 @@ def require_uhc_publication_gate() -> None:
 def uhc_drug_work_directory() -> Path:
     """Require one configured existing private directory for both spools."""
 
-    raw_path = os.getenv(WORK_DIRECTORY_ENV)
+    raw_root = configured_work_root()
     try:
-        work_directory = Path(raw_path) if raw_path else None
-        resolved_directory = (
-            work_directory.resolve(strict=True) if work_directory else None
-        )
+        work_directory = Path(raw_root) / UHC_FORMULARY_WORK_SUBDIR if raw_root else None
+        resolved_directory = work_directory.resolve(strict=True) if work_directory else None
         metadata = work_directory.lstat() if work_directory else None
-    except (OSError, TypeError, ValueError):
+    except OSError, TypeError, ValueError:
         raise UHCDrugOperationError("invalid_request") from None
     if not (
         work_directory is not None
@@ -207,7 +194,7 @@ def uhc_drug_run_identities(
             normalized_cutoff,
             cutoff_text,
         )
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         raise UHCDrugOperationError("invalid_request") from None
 
 
@@ -232,10 +219,8 @@ def admission_result_json(
         raise UHCDrugOperationError("evidence")
     try:
         operation_result.__post_init__()
-        payload_by_field = receipt_operation_payload(
-            operation_result.evidence
-        )
-    except (TypeError, ValueError):
+        payload_by_field = receipt_operation_payload(operation_result.evidence)
+    except TypeError, ValueError:
         raise UHCDrugOperationError("evidence") from None
     payload_by_field.update(
         {
@@ -257,10 +242,8 @@ def publication_result_json(
         raise UHCDrugOperationError("evidence")
     try:
         operation_result.__post_init__()
-        payload_by_field = receipt_operation_payload(
-            operation_result.evidence
-        )
-    except (TypeError, ValueError):
+        payload_by_field = receipt_operation_payload(operation_result.evidence)
+    except TypeError, ValueError:
         raise UHCDrugOperationError("evidence") from None
     payload_by_field.update(
         {
@@ -284,7 +267,8 @@ __all__ = (
     "UHCDrugPublicationOperationResult",
     "UHCDrugReceiptOperationEvidence",
     "UHCDrugRunIdentities",
-    "WORK_DIRECTORY_ENV",
+    "UHC_FORMULARY_WORK_SUBDIR",
+    "WORK_ROOT_ENV",
     "admission_result_json",
     "publication_result_json",
     "receipt_operation_evidence",

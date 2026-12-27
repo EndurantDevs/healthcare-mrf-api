@@ -65,7 +65,7 @@ def _response(license_number, *, profile=None, empty=False):
 
 class ImportHarness:
     def __init__(self, monkeypatch, tmp_path):
-        self.artifact_root = tmp_path / "artifacts"
+        self.artifact_root = tmp_path / "massachusetts-borim"
         self.cohort = _cohort()
         self.responses_by_license = {
             root["license_number"]: _response(root["license_number"]) for root in self.cohort["roots"]
@@ -101,7 +101,7 @@ class ImportHarness:
         monkeypatch.setattr(worker, "enqueue_live_progress", Mock())
         self.finish = AsyncMock(side_effect=lambda _ctx, _task, run, metrics: {"run_id": run["run_id"], **metrics})
         monkeypatch.setattr(worker, "_finish_run", self.finish)
-        monkeypatch.setenv("HLTHPRT_MA_BORIM_ARTIFACT_ROOT", str(self.artifact_root))
+        monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
 
     @asynccontextmanager
     async def session(self, **_options):
@@ -577,11 +577,11 @@ def test_retained_resume_rejects_symlink_directories(tmp_path, component):
 def test_artifact_root_uses_pvc_default_and_explicit_override(monkeypatch, tmp_path):
     from pathlib import Path
 
-    monkeypatch.delenv("HLTHPRT_MA_BORIM_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("HLTHPRT_WORK_ROOT", raising=False)
     assert worker._artifact_root() == Path("/work/massachusetts-borim")
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setenv("HLTHPRT_MA_BORIM_ARTIFACT_ROOT", "relative-artifacts")
-    assert worker._artifact_root() == tmp_path / "relative-artifacts"
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", "relative-artifacts")
+    assert worker._artifact_root() == (tmp_path / "relative-artifacts" / "massachusetts-borim").resolve()
     assert not (tmp_path / "relative-artifacts").exists()
 
 

@@ -883,8 +883,6 @@ mod cases {
                 "HLTHPRT_PTG2_RUST_PARSE_IN_WORKERS",
                 if parse_in_workers { "true" } else { "false" },
             ),
-            TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-            TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
         ];
 
         let error = scan_compact_struson(&input_path).unwrap_err();

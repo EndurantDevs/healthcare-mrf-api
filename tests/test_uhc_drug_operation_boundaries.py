@@ -7,17 +7,14 @@ from __future__ import annotations
 import datetime as dt
 from dataclasses import replace
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-import process.formulary_fhir.uhc_drug_operation as operation
 import process.formulary_fhir.uhc_drug_acquire_operation as acquire_operation
+import process.formulary_fhir.uhc_drug_operation as operation
 import process.formulary_fhir.uhc_drug_publish_operation as publish_operation
-from tests.test_uhc_drug_operation import _acquisition_fixture
-from tests.test_uhc_drug_operation import PAST_CUTOFF
-from tests.test_uhc_drug_operation import _receipt_evidence
+from tests.test_uhc_drug_operation import PAST_CUTOFF, _acquisition_fixture, _receipt_evidence
 
 
 def test_run_identity_contract_rejects_collisions_and_text_drift() -> None:
@@ -69,7 +66,7 @@ def test_internal_gate_name_fails_closed(monkeypatch) -> None:
 
 
 def test_work_directory_normalizes_path_resolution_failures(monkeypatch) -> None:
-    monkeypatch.setenv(operation.WORK_DIRECTORY_ENV, "/synthetic/private")
+    monkeypatch.setenv(operation.WORK_ROOT_ENV, "/synthetic/private")
     monkeypatch.setattr(operation, "Path", Mock(side_effect=ValueError("path")))
     with pytest.raises(operation.UHCDrugOperationError) as caught:
         operation.uhc_drug_work_directory()
@@ -177,14 +174,10 @@ async def test_acquisition_operation_normalizes_phase_failures(
 
     if expected_code is None:
         with pytest.raises(TimeoutError):
-            await acquire_operation.acquire_and_admit_uhc_drugs(
-                raw_set_sha256="a" * 64
-            )
+            await acquire_operation.acquire_and_admit_uhc_drugs(raw_set_sha256="a" * 64)
         return
     with pytest.raises(operation.UHCDrugOperationError) as caught:
-        await acquire_operation.acquire_and_admit_uhc_drugs(
-            raw_set_sha256="a" * 64
-        )
+        await acquire_operation.acquire_and_admit_uhc_drugs(raw_set_sha256="a" * 64)
     assert caught.value.code == expected_code
 
 
@@ -256,9 +249,7 @@ async def test_publication_operation_normalizes_phase_failures(
 
     if expected_code is None:
         with pytest.raises(TimeoutError):
-            await publish_operation.publish_uhc_drug_receipt(
-                receipt_id="ffur_test"
-            )
+            await publish_operation.publish_uhc_drug_receipt(receipt_id="ffur_test")
         return
     with pytest.raises(operation.UHCDrugOperationError) as caught:
         await publish_operation.publish_uhc_drug_receipt(receipt_id="ffur_test")

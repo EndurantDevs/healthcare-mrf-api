@@ -460,7 +460,6 @@ fn invalid_price_exclusion_mismatch_is_failure_atomic() {
             &expectation,
         )
         .env("HLTHPRT_PTG2_COMPACT_SERVING_COPY_ROTATE_BYTES", "1")
-        .env("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "1")
         .output()
         .expect("run mismatched exclusion scanner");
 
@@ -471,7 +470,6 @@ fn invalid_price_exclusion_mismatch_is_failure_atomic() {
             "{case}: {}",
             String::from_utf8_lossy(&completed.stderr),
         );
-        assert!(String::from_utf8_lossy(&completed.stderr).contains("PTG2_SCANNER_PROGRESS"));
         assert!(completed
             .stdout
             .windows(b"scanner_config\t".len())
@@ -567,7 +565,6 @@ fn all_invalid_price_exclusion_records_one_unqueryable_rate() {
         &raw_source_sha256,
         &expectation,
     )
-    .env("HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS", "1")
     .output()
     .expect("run all-invalid exclusion scanner");
     assert!(

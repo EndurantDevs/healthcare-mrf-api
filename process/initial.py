@@ -88,6 +88,7 @@ from process.ptg_parts.copy_load import _copy_ignore_objects
 from process.redis_config import build_redis_settings
 from process.reference_family_result_generation import publish_local_reference_family_generation
 from process.serialization import deserialize_job, serialize_job
+from process.work_paths import work_subdir
 
 TEST_PLAN_TRANSPARENCY_ROWS = 25
 TEST_UNKNOWN_STATE_ROWS = 50
@@ -561,12 +562,18 @@ def _is_mrf_file_chunking_enabled(kind: str, ctx: dict | None = None) -> bool:
     return bool(enabled_aliases & aliases_by_kind.get(kind, {kind}))
 
 
-def _mrf_chunk_dir(ctx: dict, kind: str, source_url: str) -> Path:
-    base_dir = Path(
-        os.environ.get("HLTHPRT_MRF_CHUNK_WORKDIR")
-        or os.environ.get("HLTHPRT_WORKER_STATE_DIR")
-        or str(PurePath(tempfile.gettempdir(), "healthporta-mrf-chunks"))
+def _mrf_chunk_base_dir() -> Path:
+    worker_state_dir = os.environ.get("HLTHPRT_WORKER_STATE_DIR")
+    if worker_state_dir:
+        return Path(worker_state_dir)
+    return work_subdir(
+        "mrf-chunks",
+        fallback_dir=str(PurePath(tempfile.gettempdir(), "healthporta-mrf-chunks")),
     )
+
+
+def _mrf_chunk_dir(ctx: dict, kind: str, source_url: str) -> Path:
+    base_dir = _mrf_chunk_base_dir()
     run_scope = re.sub(r"[^0-9A-Za-z_.-]+", "_", _mrf_job_scope(ctx)).strip("_") or "run"
     source_digest = hashlib.sha256(source_url.encode("utf-8")).hexdigest()[:16]
     return base_dir / run_scope / kind / source_digest
@@ -743,11 +750,7 @@ async def _mark_mrf_task_terminal(ctx: dict, task: dict, kind: str, *, cleanup_c
 def _cleanup_mrf_run_chunks(ctx: dict) -> None:
     if DEFAULT_MRF_KEEP_CHUNKS:
         return
-    base_dir = Path(
-        os.environ.get("HLTHPRT_MRF_CHUNK_WORKDIR")
-        or os.environ.get("HLTHPRT_WORKER_STATE_DIR")
-        or str(PurePath(tempfile.gettempdir(), "healthporta-mrf-chunks"))
-    )
+    base_dir = _mrf_chunk_base_dir()
     run_scope = re.sub(r"[^0-9A-Za-z_.-]+", "_", _mrf_job_scope(ctx)).strip("_") or "run"
     shutil.rmtree(base_dir / run_scope, ignore_errors=True)
 

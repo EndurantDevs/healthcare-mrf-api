@@ -8,7 +8,7 @@ mod source_witness_spool;
 
 use runtime_env as env;
 #[cfg(test)]
-use runtime_env::{env_bool, env_usize, env_usize_allow_zero, progress_interval, split_interval};
+use runtime_env::{env_bool, env_usize, progress_interval, split_interval};
 
 use assigned_stream::AssignedFixedRecordStream;
 use crossbeam_channel::{bounded, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
@@ -23,14 +23,16 @@ use ptg2_scanner::address_evidence_alias::{
     derive_evidence_alias_candidates, ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT,
 };
 #[cfg(not(test))]
+use ptg2_scanner::config::{env_bool, env_usize, progress_interval, split_interval};
 use ptg2_scanner::config::{
-    env_bool, env_usize, env_usize_allow_zero, progress_interval, split_interval,
+    parse_merge_manifest_copy_args, DEFAULT_COMPACT_COPY_ROTATE_BYTES,
+    DEFAULT_COMPACT_RUST_WORKERS, DEFAULT_COMPACT_RUST_WORK_QUEUE, DEFAULT_PARSE_IN_WORKERS,
+    DEFAULT_PROGRESS_BYTES, DEFAULT_PROGRESS_OBJECTS, DEFAULT_RAW_CHUNK_BYTES,
+    DEFAULT_SPLIT_NEGOTIATED_RATES, DEFAULT_TOP_LEVEL_BYTE_SCAN, READ_BUF_SIZE,
 };
+#[cfg(test)]
 use ptg2_scanner::config::{
-    DEFAULT_COMPACT_COPY_ROTATE_BYTES, DEFAULT_COMPACT_RUST_WORKERS,
-    DEFAULT_COMPACT_RUST_WORK_QUEUE, DEFAULT_PARSE_IN_WORKERS, DEFAULT_PROGRESS_BYTES,
-    DEFAULT_PROGRESS_OBJECTS, DEFAULT_RAW_CHUNK_BYTES, DEFAULT_SPLIT_NEGOTIATED_RATES,
-    DEFAULT_TOP_LEVEL_BYTE_SCAN, READ_BUF_SIZE,
+    DEFAULT_MANIFEST_MERGE_CHUNK_BYTES, DEFAULT_MANIFEST_MERGE_SORT_WORKERS,
 };
 use ptg2_scanner::copy_format::{
     emit_compact_copy_row, pg_text_array_copy_field, pg_text_copy_field, write_copy_fields,
@@ -142,6 +144,8 @@ const MAX_INDEXED_RANGE_PRODUCERS: usize = 16;
 const MAX_RETAINED_CAPTURE_BYTES: usize = READ_BUF_SIZE;
 const DEFAULT_V3_SERVING_RUN_PARTITIONS: usize = 64;
 const DEFAULT_V3_SERVING_RUN_PARTITION_BUFFER_BYTES: usize = 64 * 1024;
+const DEFAULT_LOCAL_DEDUPE_ENTRIES: usize = 131_072;
+const DEFAULT_MANIFEST_SIDECAR_WRITE_WORKERS: usize = 4;
 const REQUIRED_SNAPSHOT_ARCH: &str = "postgres_binary_v3";
 const REQUIRED_STORAGE_GENERATION: &str = "shared_blocks_v3";
 const REQUIRED_COLD_LOOKUP_CONTRACT: &str = "ptg_v3_cold_v2";
@@ -231,14 +235,8 @@ fn scan(path: &Path, requested: &[String]) -> io::Result<()> {
     let stdout = io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     let mut buffer = vec![0u8; READ_BUF_SIZE];
-    let progress_bytes_interval = progress_interval(
-        "HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES",
-        DEFAULT_PROGRESS_BYTES,
-    );
-    let progress_objects_interval = progress_interval(
-        "HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS",
-        DEFAULT_PROGRESS_OBJECTS,
-    );
+    let progress_bytes_interval = DEFAULT_PROGRESS_BYTES;
+    let progress_objects_interval = DEFAULT_PROGRESS_OBJECTS;
     let mut next_progress_bytes = progress_bytes_interval;
     let mut next_progress_objects = progress_objects_interval;
     let mut object_counts: HashMap<String, u64> = HashMap::new();
@@ -3729,11 +3727,7 @@ impl ManifestPairSpool {
         path: &str,
         semantic_progress: Option<Arc<ScannerSemanticProgress>>,
     ) -> io::Result<(u64, u64)> {
-        let chunk_bytes = env_usize(
-            "HLTHPRT_PTG2_MANIFEST_SIDECAR_SORT_CHUNK_BYTES",
-            DEFAULT_MANIFEST_PAIR_SORT_CHUNK_BYTES,
-        )
-        .max(MANIFEST_PAIR_RECORD_BYTES);
+        let chunk_bytes = DEFAULT_MANIFEST_PAIR_SORT_CHUNK_BYTES.max(MANIFEST_PAIR_RECORD_BYTES);
         self.write_dense_sidecar_with_chunk_bytes_and_progress(path, chunk_bytes, semantic_progress)
     }
 
@@ -4377,14 +4371,10 @@ struct ManifestSidecarCollector {
 
 impl ManifestSidecarCollector {
     fn for_import(paths: &CopyPathConfig) -> io::Result<Self> {
-        if env_bool("HLTHPRT_PTG2_MANIFEST_SIDECAR_SPILL", true) {
-            Ok(Self {
-                spools: Some(ManifestSidecarSpools::for_paths(paths)?),
-                ..Self::default()
-            })
-        } else {
-            Ok(Self::default())
-        }
+        Ok(Self {
+            spools: Some(ManifestSidecarSpools::for_paths(paths)?),
+            ..Self::default()
+        })
     }
 
     fn record_provider_set(
@@ -4683,7 +4673,7 @@ fn configured_spooled_manifest_sidecars(
         paths.manifest_price_forward_sidecar.as_deref(),
         price_forward,
     )?;
-    let worker_count = env_usize("HLTHPRT_PTG2_MANIFEST_SIDECAR_WRITE_WORKERS", 4)
+    let worker_count = DEFAULT_MANIFEST_SIDECAR_WRITE_WORKERS
         .max(1)
         .min(jobs.len().max(1));
     write_manifest_sidecar_jobs(jobs, worker_count, semantic_progress).map(Some)
@@ -5268,14 +5258,8 @@ impl V3ServingRunSink {
         writer_token: &str,
         coverage_scope_id: [u8; COVERAGE_SCOPE_ID_BYTES],
     ) -> io::Result<Self> {
-        let partition_count = env_usize(
-            "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS",
-            DEFAULT_V3_SERVING_RUN_PARTITIONS,
-        );
-        let buffer_bytes = env_usize(
-            "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITION_BUFFER_BYTES",
-            DEFAULT_V3_SERVING_RUN_PARTITION_BUFFER_BYTES,
-        );
+        let partition_count = DEFAULT_V3_SERVING_RUN_PARTITIONS;
+        let buffer_bytes = DEFAULT_V3_SERVING_RUN_PARTITION_BUFFER_BYTES;
         let writer = ServingRunPartitionWriter::with_buffer_capacity(
             directory,
             partition_count,
@@ -9653,10 +9637,7 @@ impl WorkerDedupeCache {
     }
 
     fn from_env() -> Self {
-        Self::new(env_usize_allow_zero(
-            "HLTHPRT_PTG2_RUST_LOCAL_DEDUPE_ENTRIES",
-            131_072,
-        ))
+        Self::new(DEFAULT_LOCAL_DEDUPE_ENTRIES)
     }
 
     fn insert_price_set(&mut self, dedupe: &SharedDedupe, key: GlobalId128) -> bool {
@@ -12821,15 +12802,9 @@ fn scan_compact_byte_top_level_parallel(
     } else {
         open_full_scan_json_reader(path, Arc::clone(&compressed_bytes_read), &rapidgzip_config)?
     };
-    let progress_bytes_interval = progress_interval(
-        "HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES",
-        DEFAULT_PROGRESS_BYTES,
-    );
+    let progress_bytes_interval = DEFAULT_PROGRESS_BYTES;
     let mut next_progress_bytes = progress_bytes_interval;
-    let progress_objects_interval = progress_interval(
-        "HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS",
-        DEFAULT_PROGRESS_OBJECTS,
-    );
+    let progress_objects_interval = DEFAULT_PROGRESS_OBJECTS;
     let mut next_progress_objects = progress_objects_interval;
     let mut object_counts: HashMap<String, u64> = HashMap::new();
     let started_at = Instant::now();
@@ -12975,7 +12950,7 @@ fn scan_compact_byte_top_level_parallel(
             "raw_chunk_bytes": raw_chunk_byte_limit,
             "read_buffer_bytes": READ_BUF_SIZE,
             "parse_in_workers": parse_in_workers,
-            "local_dedupe_entries_per_kind_per_worker": env_usize_allow_zero("HLTHPRT_PTG2_RUST_LOCAL_DEDUPE_ENTRIES", 131_072),
+            "local_dedupe_entries_per_kind_per_worker": DEFAULT_LOCAL_DEDUPE_ENTRIES,
             "raw_rate_byte_capture": parse_in_workers,
             "provider_refs_in_workers": true,
             "provider_ref_workers": provider_ref_worker_count,
@@ -13036,8 +13011,8 @@ fn scan_compact_byte_top_level_parallel(
             "price_forward_sidecar": copy_paths.manifest_price_forward_sidecar.is_some(),
             "serving_run_format": SERVING_RUN_FORMAT,
             "serving_run_version": SERVING_RUN_FORMAT_VERSION,
-            "serving_run_partition_count": env_usize("HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS", DEFAULT_V3_SERVING_RUN_PARTITIONS),
-            "serving_run_partition_buffer_bytes": env_usize("HLTHPRT_PTG2_V3_SERVING_RUN_PARTITION_BUFFER_BYTES", DEFAULT_V3_SERVING_RUN_PARTITION_BUFFER_BYTES),
+            "serving_run_partition_count": DEFAULT_V3_SERVING_RUN_PARTITIONS,
+            "serving_run_partition_buffer_bytes": DEFAULT_V3_SERVING_RUN_PARTITION_BUFFER_BYTES,
             "panic_strategy": "unwind",
         }),
     )?;
@@ -26669,18 +26644,34 @@ fn write_provider_membership_sidecars(
     )
 }
 
+#[cfg(test)]
 fn merge_manifest_copy_files(
     kind: &str,
     output_path: &Path,
     input_paths: &[String],
 ) -> io::Result<()> {
+    merge_manifest_copy_files_with_options(
+        kind,
+        output_path,
+        input_paths,
+        DEFAULT_MANIFEST_MERGE_CHUNK_BYTES,
+        DEFAULT_MANIFEST_MERGE_SORT_WORKERS,
+    )
+}
+
+fn merge_manifest_copy_files_with_options(
+    kind: &str,
+    output_path: &Path,
+    input_paths: &[String],
+    chunk_max_bytes: usize,
+    sort_workers: usize,
+) -> io::Result<()> {
     let temp_dir = env::var_os("HLTHPRT_PTG2_MANIFEST_MERGE_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(env::temp_dir);
     std::fs::create_dir_all(&temp_dir)?;
-    let chunk_max_bytes =
-        env_usize("HLTHPRT_PTG2_MANIFEST_MERGE_CHUNK_BYTES", 512 * 1024 * 1024).max(1024 * 1024);
-    let sort_workers = env_usize("HLTHPRT_PTG2_MANIFEST_MERGE_SORT_WORKERS", 1).max(1);
+    let chunk_max_bytes = chunk_max_bytes.max(1024 * 1024);
+    let sort_workers = sort_workers.max(1);
     let mut sort_handles: Vec<thread::JoinHandle<io::Result<(usize, PathBuf)>>> = Vec::new();
     let mut sorted_chunks: Vec<(usize, PathBuf)> = Vec::new();
     let mut chunk_rows: Vec<Vec<u8>> = Vec::new();
@@ -27112,33 +27103,14 @@ fn run_cli() -> io::Result<()> {
         return write_strict_v3_price_copy_from_pg_binary_stdio(&kind, &args.collect::<Vec<_>>());
     }
     if first_arg == "--merge-manifest-copy" {
-        let kind = args.next().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "usage: ptg2_scanner --merge-manifest-copy <kind> <output_path> <input_path>...",
-            )
-        })?;
-        if !matches!(
-            kind.as_str(),
-            "manifest_serving"
-                | "manifest_lean_serving"
-                | "price_atom"
-                | "price_set_atom"
-                | "provider_group_member"
-        ) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "manifest copy merge kind must be manifest_serving, manifest_lean_serving, price_atom, price_set_atom, or provider_group_member",
-            ));
-        }
-        let output_path = args.next().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "usage: ptg2_scanner --merge-manifest-copy <kind> <output_path> <input_path>...",
-            )
-        })?;
-        let input_paths: Vec<String> = args.collect();
-        return merge_manifest_copy_files(&kind, Path::new(&output_path), &input_paths);
+        let parsed = parse_merge_manifest_copy_args(args)?;
+        return merge_manifest_copy_files_with_options(
+            &parsed.kind,
+            Path::new(&parsed.output_path),
+            &parsed.input_paths,
+            parsed.chunk_max_bytes,
+            parsed.sort_workers,
+        );
     }
     if first_arg == "--provider-membership-sidecars" {
         let group_npi_path = args.next().ok_or_else(|| {

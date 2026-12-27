@@ -6,8 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
-from pathlib import Path
 
 import click
 
@@ -29,6 +27,7 @@ from process.kentucky_profile_rows import (
 from process.live_progress import enqueue_live_progress
 from process.massachusetts_profile import _hash, _now
 from process.massachusetts_profile import _selected_roots as _hash_selected_roots
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 SAMPLING_STRATEGY = "lexical_first_then_stable_hash/v2"
@@ -60,10 +59,10 @@ def _parameters(task):
 
 
 def _artifact_root():
-    root = os.environ.get("HLTHPRT_KY_KBML_ARTIFACT_ROOT", "/work/kentucky-kbml")
-    if not root.strip():
-        raise ValueError("kentucky_profile_artifact_root_invalid")
-    path = Path(root).absolute()
+    try:
+        path = work_subdir("kentucky-kbml").absolute()
+    except ValueError:
+        raise ValueError("kentucky_profile_artifact_root_invalid") from None
     acquisition._reject_symlinks(path)
     return path
 

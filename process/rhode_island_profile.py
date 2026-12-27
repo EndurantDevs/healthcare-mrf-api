@@ -8,8 +8,6 @@ import base64
 import hashlib
 import json
 import logging
-import os
-from pathlib import Path
 
 import click
 
@@ -35,6 +33,7 @@ from process.rhode_island_profile_cohort import COVERAGE_SCOPE, acquire_rosters
 from process.rhode_island_profile_roster import SOURCE_URL
 from process.rhode_island_profile_rows import LICENSE_TYPES, PROFILE_FIELDS, SCHEMA_VERSION, SOURCE_KEY
 from process.rhode_island_profile_store import CATEGORIES, IMPORTER, completion, store
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 MAX_CAPTURE_BYTES = 512 * 1024 * 1024
@@ -50,10 +49,10 @@ def _parameters(task):
 
 
 def _artifact_root():
-    configured = os.environ.get("HLTHPRT_RI_DOH_ARTIFACT_ROOT", "/work/rhode-island-doh")
-    if not configured.strip():
-        raise ValueError("rhode_island_profile_artifact_root_invalid")
-    path = Path(configured).absolute()
+    try:
+        path = work_subdir("rhode-island-doh").absolute()
+    except ValueError:
+        raise ValueError("rhode_island_profile_artifact_root_invalid") from None
     _reject_symlinks(path)
     return path
 

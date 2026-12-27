@@ -8,12 +8,16 @@ import os
 import tempfile
 from pathlib import Path
 
+from process.work_paths import configured_work_root
+
 
 def _artifact_root() -> Path:
-    configured = os.getenv("HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT", "").strip()
-    if not configured:
-        shared_root = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", "").strip()
-        configured = os.path.join(shared_root, "cms-doctors") if shared_root else ""
+    shared_root = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", "").strip()
+    if shared_root:
+        configured = os.path.join(shared_root, "cms-doctors")
+    else:
+        work_root_raw = (configured_work_root() or "").strip()
+        configured = os.path.join(work_root_raw, "cms-doctors") if work_root_raw else ""
     if not configured or not os.path.isabs(configured):
         raise RuntimeError("cms_doctors_artifact_root_required")
     root = Path(os.path.realpath(configured))

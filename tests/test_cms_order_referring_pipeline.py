@@ -527,7 +527,7 @@ async def _return_none_async(*_args, **_kwargs) -> None:
 @pytest.mark.asyncio
 async def test_order_referring_import_profiles_streams_batches_and_cleans_stage_db(tmp_path: Path, monkeypatch):
     """Verify import_profiles streams bounded SQLite batches, persists records/facts, and removes scratch DB."""
-    monkeypatch.setenv(order_importer.ARTIFACT_ROOT_ENV, str(tmp_path))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
     monkeypatch.setattr(order_importer, "ensure_tables", _noop_async)
     monkeypatch.setattr(order_importer.store, "read_publication", _return_none_async)
     monkeypatch.setattr(order_importer.store, "claim_run", _noop_async)

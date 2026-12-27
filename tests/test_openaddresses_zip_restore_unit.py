@@ -20,7 +20,6 @@ def zip_restore_db(monkeypatch):
         status=AsyncMock(return_value="CREATE INDEX"),
     )
     monkeypatch.setattr(openaddresses, "db", database)
-    monkeypatch.setenv("HLTHPRT_OPENADDRESSES_ZIP_RESTORE_REQUIRED", "false")
     return database
 
 
@@ -44,13 +43,16 @@ async def test_zip_restore_skips_unavailable_relations(zip_restore_db, missing_r
 
 
 @pytest.mark.parametrize("missing_relation", ["tiger.zcta5", "sample.geo_zip_lookup"])
-async def test_required_zip_restore_rejects_missing_reference(monkeypatch, zip_restore_db, missing_relation):
-    monkeypatch.setenv("HLTHPRT_OPENADDRESSES_ZIP_RESTORE_REQUIRED", "true")
+async def test_required_zip_restore_rejects_missing_reference(zip_restore_db, missing_relation):
     zip_restore_db.scalar.side_effect = lambda _statement, qualified_name: qualified_name != missing_relation
 
     with pytest.raises(RuntimeError, match="ZIP restore requires"):
         await openaddresses.restore_openaddresses_zips(
-            schema="sample", stage_table="stage", recovery_table="recovery", concurrency=2
+            schema="sample",
+            stage_table="stage",
+            recovery_table="recovery",
+            concurrency=2,
+            require_zip_restore=True,
         )
 
     zip_restore_db.status.assert_not_awaited()
@@ -156,3 +158,16 @@ async def test_zip_restore_failure_cancels_and_awaits_sibling(monkeypatch, zip_r
     assert sibling_cancelled.is_set()
     assert [event["done"] for event in progress_events] == [0]
     assert "run_id" not in progress_events[0]
+
+
+async def test_publish_only_task_propagates_and_resets_require_zip_restore(monkeypatch):
+    monkeypatch.setattr(openaddresses, "_maybe_raise_if_cancelled", AsyncMock())
+    worker_context_by_key = {"import_date": "20261227", "context": {}}
+
+    await openaddresses.execute_openaddresses_import_task(
+        worker_context_by_key, {"publish_only": True, "require_zip_restore": True}
+    )
+    assert worker_context_by_key["context"]["require_zip_restore"] is True
+
+    await openaddresses.execute_openaddresses_import_task(worker_context_by_key, {"publish_only": True})
+    assert worker_context_by_key["context"]["require_zip_restore"] is False

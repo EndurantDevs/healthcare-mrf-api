@@ -78,8 +78,6 @@ fn selected_array_scan_preserves_nested_objects_and_reports_progress() {
         .arg(&input)
         .arg("provider_references")
         .arg("in_network")
-        .env("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "1")
-        .env("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "1")
         .output()
         .unwrap();
     assert!(
@@ -144,7 +142,6 @@ fn v4_provider_membership_cli_emits_exact_bidirectional_sidecars() {
         .arg(&npi_group)
         .arg(&npi_scope)
         .arg(&input)
-        .env("HLTHPRT_PTG2_MANIFEST_SIDECAR_SORT_CHUNK_BYTES", "32")
         .output()
         .unwrap();
     assert!(
@@ -310,12 +307,14 @@ fn manifest_merge_cli_exercises_bounded_parallel_chunk_sort() {
 
     let completed = scanner()
         .arg("--merge-manifest-copy")
+        .arg("--chunk-bytes")
+        .arg("1")
+        .arg("--sort-workers")
+        .arg("1")
         .arg("provider_group_member")
         .arg(&output)
         .arg(&input)
         .env("HLTHPRT_PTG2_MANIFEST_MERGE_DIR", temporary.path())
-        .env("HLTHPRT_PTG2_MANIFEST_MERGE_CHUNK_BYTES", "1")
-        .env("HLTHPRT_PTG2_MANIFEST_MERGE_SORT_WORKERS", "1")
         .output()
         .unwrap();
     assert!(

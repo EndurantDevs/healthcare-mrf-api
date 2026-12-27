@@ -11,6 +11,7 @@ from process.provider_quality_parts.scoring_math import (
     DEFAULT_PROVIDER_QUALITY_MODEL_VERSION,
     resolve_configured_model_version,
 )
+from process.work_paths import work_subdir
 
 DEFAULT_SVI_CSV_URL = "https://svi.cdc.gov/Documents/Data/2022/csv/zcta/SVI_2022_US_ZCTA.csv"
 QPP_CSV_URL_TEMPLATE = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URL", "")).strip()
@@ -30,7 +31,7 @@ UTILIZATION_CSV_URL = ""
 FACILITY_AFFIL_CSV_URL = ""
 QPP_METASTORE_DATASET_URL = "https://data.cms.gov/provider-data/api/1/metastore/schemas/dataset/items/{dataset_id}"
 SVI_CSV_URL_TEMPLATE = DEFAULT_SVI_CSV_URL
-SVI_RELEASE_YEAR = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_SVI_RELEASE_YEAR", "2022")), 2010)
+SVI_RELEASE_YEAR = 2022
 
 TEST_MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024
 IMPORT_BATCH_SIZE = 100000
@@ -55,9 +56,8 @@ PROVIDER_QUALITY_CHUNK_TARGET_MB = 16
 PROVIDER_QUALITY_CHUNK_TARGET_BYTES = PROVIDER_QUALITY_CHUNK_TARGET_MB * 1024 * 1024
 PROVIDER_QUALITY_FINISH_RETRY_SECONDS = 15
 PROVIDER_QUALITY_REDIS_TTL_SECONDS = 172800
-PROVIDER_QUALITY_WORKDIR = os.getenv(
-    "HLTHPRT_PROVIDER_QUALITY_WORKDIR",
-    os.getenv("HLTHPRT_CLAIMS_WORKDIR", "/tmp/healthporta_provider_quality"),
+PROVIDER_QUALITY_WORKDIR = os.getenv("HLTHPRT_CLAIMS_WORKDIR") or str(
+    work_subdir("provider-quality", fallback_dir="/tmp/healthporta_provider_quality")
 )
 PROVIDER_QUALITY_KEEP_WORKDIR = False
 PROVIDER_QUALITY_DOWNLOAD_CONCURRENCY = 2

@@ -30,5 +30,5 @@ CLI execution is disabled.
 - Resume after interruption: `{"resume_from": "<profile-run-id>"}`
 
 Artifacts are retained under `/work/illinois-idfpr/<profile-run-id>` (override
-via `HLTHPRT_IL_IDFPR_ARTIFACT_ROOT`). The worker defaults to `512Mi` memory
+the shared work root via `HLTHPRT_WORK_ROOT`). The worker defaults to `512Mi` memory
 request, `4Gi` limit, and a 24-hour ARQ timeout.

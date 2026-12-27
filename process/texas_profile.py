@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -46,6 +45,7 @@ from process.texas_profile_rows import (
     parse_texas_roster,
 )
 from process.texas_profile_store import CATEGORIES, IMPORTER, completion, store
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 _PERSIST_BATCH_SIZE = 500
@@ -74,10 +74,10 @@ def _parse_params(task: dict[str, Any]) -> _TexasRunParams:
 
 
 def _artifact_root() -> Path:
-    configured = os.environ.get("HLTHPRT_TX_TMB_ARTIFACT_ROOT", "/work/texas-tmb")
-    if not configured.strip():
-        raise ValueError("texas_profile_artifact_root_invalid")
-    path = Path(configured).absolute()
+    try:
+        path = work_subdir("texas-tmb").absolute()
+    except ValueError:
+        raise ValueError("texas_profile_artifact_root_invalid") from None
     _reject_symlinks(path)
     return path
 

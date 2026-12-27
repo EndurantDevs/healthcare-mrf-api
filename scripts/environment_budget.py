@@ -45,8 +45,36 @@ _INTERNAL_PROTOCOL_PREFIXES = (
     "HLTHPRT_WORKER_JOB_",
     "HLTHPRT_ACTIVE_WORKER_",
 )
-_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,}$")
-_PREFIXED_ENV_RE = re.compile(r"^(?:HLTHPRT|HP_GEO_SOURCE)_[A-Z0-9_]+$")
+_INTERNAL_PROTOCOL_EXACT_VARS = frozenset(
+    {
+        "HLTHPRT_CONTROL_RUN_ID",
+        "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_ATTEMPT_ID",
+        "HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PUBLICATION_HANDOFF_SHA256",
+        "HLTHPRT_PTG_WAVE_BARRIER_FACTORY",
+        "HLTHPRT_PTG_WAVE_CONFIG_IDENTITY",
+        "HLTHPRT_PTG_WAVE_DIGEST",
+        "HLTHPRT_PTG_WAVE_IMAGE_IDENTITY",
+        "HLTHPRT_PTG_WAVE_JOBS_DIGEST",
+        "HLTHPRT_PTG_WAVE_JOB_COUNT",
+        "HLTHPRT_PTG_WAVE_MANIFEST_IDENTITY",
+        "HLTHPRT_PTG_WAVE_POD_UID",
+        "HLTHPRT_PTG_WAVE_REDIS_MANIFEST_DIGEST",
+        "HLTHPRT_PTG_WAVE_SLOT_INDEX",
+        "HLTHPRT_PTG_WAVE_WORKER_SETTINGS",
+        "HLTHPRT_WORKER_ONCE_TARGET_JOB_ID",
+        "HLTHPRT_WORKER_POD_UID",
+    }
+)
+_PLATFORM_VARS = frozenset(
+    {
+        "HOSTNAME",
+        "KUBERNETES_SERVICE_HOST",
+        "KUBERNETES_SERVICE_PORT",
+        "PGOPTIONS",
+    }
+)
+_ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*[A-Z0-9]$")
+_PREFIXED_ENV_RE = re.compile(r"^(?:HLTHPRT|HP_GEO_SOURCE)_[A-Z0-9]+(?:_[A-Z0-9]+)*$")
 _PYTHON_ENV_HELPER_NAMES = frozenset(
     {
         "ptg_env_get",
@@ -62,10 +90,10 @@ _PYTHON_ENV_HELPER_NAMES = frozenset(
 )
 _RUST_ENV_CALL_RE = re.compile(
     r"\b(?:(?:std::|crate::)?env::(?:var|var_os)|read_var(?:_os)?|env_bool|env_usize(?:_allow_zero)?|"
-    r'progress_interval|split_interval|env_path|option_env!)\s*\(\s*"([A-Z][A-Z0-9_]+)"'
+    r'progress_interval|split_interval|env_path|option_env!)\s*\(\s*"([A-Z][A-Z0-9_]*[A-Z0-9])"'
 )
-_RUST_ENV_CONST_RE = re.compile(r'\bconst\s+[A-Z0-9_]*ENV\b[^=]*=\s*"([A-Z][A-Z0-9_]+)"')
-_RUST_PREFIXED_ENV_RE = re.compile(r'"((?:HLTHPRT|HP_GEO_SOURCE)_[A-Z0-9_]+)"')
+_RUST_ENV_CONST_RE = re.compile(r'\bconst\s+[A-Z0-9_]*ENV\b[^=]*=\s*"([A-Z][A-Z0-9_]*[A-Z0-9])"')
+_RUST_PREFIXED_ENV_RE = re.compile(r'"((?:HLTHPRT|HP_GEO_SOURCE)_[A-Z0-9]+(?:_[A-Z0-9]+)*)"')
 _PYTHON_FAST_FILTER_RE = re.compile(r"environ|getenv|HLTHPRT_|HP_GEO_SOURCE_|_ENV\b|ptg_env_get|_env_|_is_env")
 _RUST_CFG_TEST_RE = re.compile(r"^\s*#\[cfg\(test\)\]", re.MULTILINE)
 
@@ -353,7 +381,13 @@ def discover_environment_usage(
 
 
 def _is_internal_protocol_var(name: str) -> bool:
-    return any(name.startswith(prefix) for prefix in _INTERNAL_PROTOCOL_PREFIXES)
+    return name in _INTERNAL_PROTOCOL_EXACT_VARS or any(
+        name.startswith(prefix) for prefix in _INTERNAL_PROTOCOL_PREFIXES
+    )
+
+
+def _is_platform_var(name: str) -> bool:
+    return name in _PLATFORM_VARS
 
 
 def build_budget_document(
@@ -368,20 +402,29 @@ def build_budget_document(
         source_roots=source_roots,
         exclude_globs=exclude_globs,
     )
-    internal_vars = sorted(name for name in discovery.locations_by_name if _is_internal_protocol_var(name))
-    external_vars = sorted(name for name in discovery.locations_by_name if not _is_internal_protocol_var(name))
+    platform_vars = sorted(name for name in discovery.locations_by_name if _is_platform_var(name))
+    internal_vars = sorted(
+        name for name in discovery.locations_by_name if not _is_platform_var(name) and _is_internal_protocol_var(name)
+    )
+    external_vars = sorted(
+        name
+        for name in discovery.locations_by_name
+        if not _is_platform_var(name) and not _is_internal_protocol_var(name)
+    )
     sorted_dynamic = sorted(discovery.dynamic_families)
     return {
         "version": 1,
         "source_roots": list(source_roots),
         "exclude_globs": list(exclude_globs),
         "limits": {
-            "max_total_registered": len(external_vars) + len(internal_vars),
+            "max_total_registered": len(external_vars) + len(internal_vars) + len(platform_vars),
             "max_external_settings": len(external_vars),
             "max_internal_protocol_vars": len(internal_vars),
+            "max_platform_vars": len(platform_vars),
             "max_dynamic_families": len(sorted_dynamic),
         },
         "dynamic_families": sorted_dynamic,
+        "platform_vars": platform_vars,
         "internal_protocol_vars": internal_vars,
         "external_settings": external_vars,
     }
@@ -391,21 +434,33 @@ def _check_budget_structure(budget_by_field: Mapping[str, Any]) -> list[str]:
     errors: list[str] = []
     external_list = budget_by_field.get("external_settings", [])
     internal_list = budget_by_field.get("internal_protocol_vars", [])
+    platform_list = budget_by_field.get("platform_vars", [])
     dynamic_list = budget_by_field.get("dynamic_families", [])
     if external_list != sorted(set(external_list)):
         errors.append("external_settings must be sorted and unique")
     if internal_list != sorted(set(internal_list)):
         errors.append("internal_protocol_vars must be sorted and unique")
+    if platform_list != sorted(set(platform_list)):
+        errors.append("platform_vars must be sorted and unique")
     if dynamic_list != sorted(set(dynamic_list)):
         errors.append("dynamic_families must be sorted and unique")
-    overlap = sorted(set(external_list) & set(internal_list))
-    if overlap:
-        errors.append(f"overlapping external and internal entries: {', '.join(overlap[:10])}")
+    external_set = set(external_list)
+    internal_set = set(internal_list)
+    platform_set = set(platform_list)
+    overlap_pairs = (
+        ("external and internal", sorted(external_set & internal_set)),
+        ("external and platform", sorted(external_set & platform_set)),
+        ("internal and platform", sorted(internal_set & platform_set)),
+    )
+    for label, overlap in overlap_pairs:
+        if overlap:
+            errors.append(f"overlapping {label} entries: {', '.join(overlap[:10])}")
     limits_by_name = budget_by_field.get("limits", {})
     limit_checks = (
         ("max_external_settings", len(external_list)),
         ("max_internal_protocol_vars", len(internal_list)),
-        ("max_total_registered", len(external_list) + len(internal_list)),
+        ("max_platform_vars", len(platform_list)),
+        ("max_total_registered", len(external_list) + len(internal_list) + len(platform_list)),
         ("max_dynamic_families", len(dynamic_list)),
     )
     for limit_key, actual_count in limit_checks:
@@ -426,8 +481,10 @@ def validate_environment_budget(
         source_roots=budget_by_field.get("source_roots", DEFAULT_SOURCE_ROOTS),
         exclude_globs=budget_by_field.get("exclude_globs", DEFAULT_EXCLUDE_GLOBS),
     )
-    registered_names = set(budget_by_field.get("external_settings", [])) | set(
-        budget_by_field.get("internal_protocol_vars", [])
+    registered_names = (
+        set(budget_by_field.get("external_settings", []))
+        | set(budget_by_field.get("internal_protocol_vars", []))
+        | set(budget_by_field.get("platform_vars", []))
     )
     unregistered_names = sorted(set(discovery.locations_by_name) - registered_names)
     for env_name in unregistered_names:
@@ -460,6 +517,7 @@ def run_environment_budget_cli(argv: list[str] | None = None) -> int:
             f"Wrote {budget_path.relative_to(repo_root)} "
             f"(external={len(document['external_settings'])}, "
             f"internal={len(document['internal_protocol_vars'])}, "
+            f"platform={len(document['platform_vars'])}, "
             f"dynamic={len(document['dynamic_families'])})"
         )
         return 0
@@ -479,6 +537,7 @@ def run_environment_budget_cli(argv: list[str] | None = None) -> int:
         f"Environment budget check passed "
         f"(external={len(budget_by_field['external_settings'])}, "
         f"internal={len(budget_by_field['internal_protocol_vars'])}, "
+        f"platform={len(budget_by_field.get('platform_vars', []))}, "
         f"dynamic={len(budget_by_field['dynamic_families'])})."
     )
     return 0

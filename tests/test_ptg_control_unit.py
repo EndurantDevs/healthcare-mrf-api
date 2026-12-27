@@ -434,8 +434,6 @@ _LANE_ENV_BY_RESULT_KEY = {
     "provider_ref_queue": "HLTHPRT_PTG2_RUST_PROVIDER_REF_QUEUE",
     "provider_ref_chunk_items": "HLTHPRT_PTG2_RUST_PROVIDER_REF_CHUNK_ITEMS",
     "provider_ref_raw_chunk_bytes": "HLTHPRT_PTG2_RUST_PROVIDER_REF_RAW_CHUNK_BYTES",
-    "manifest_merge_chunk_bytes": "HLTHPRT_PTG2_MANIFEST_MERGE_CHUNK_BYTES",
-    "manifest_merge_sort_workers": "HLTHPRT_PTG2_MANIFEST_MERGE_SORT_WORKERS",
     "file_process_concurrency": "HLTHPRT_PTG2_FILE_PROCESS_CONCURRENCY",
 }
 
@@ -455,8 +453,6 @@ _LANE_SCANNER_PARAMS = {
     "_scanner_provider_ref_queue": 4,
     "_scanner_provider_ref_chunk_items": 512,
     "_scanner_provider_ref_raw_chunk_bytes": 524288,
-    "_manifest_merge_chunk_bytes": 268435456,
-    "_manifest_merge_sort_workers": 4,
     "_file_process_concurrency": 2,
 }
 
@@ -474,8 +470,6 @@ _EXPECTED_LANE_ENV = {
     "provider_ref_queue": "4",
     "provider_ref_chunk_items": "512",
     "provider_ref_raw_chunk_bytes": "524288",
-    "manifest_merge_chunk_bytes": "268435456",
-    "manifest_merge_sort_workers": "4",
     "file_process_concurrency": "2",
 }
 

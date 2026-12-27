@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
+use std::io;
 use std::sync::{Arc, OnceLock, RwLock};
 
 pub const READ_BUF_SIZE: usize = 8 * 1024 * 1024;
@@ -15,6 +16,73 @@ pub const DEFAULT_COMPACT_COPY_ROTATE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_RAW_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_PARSE_IN_WORKERS: bool = true;
 pub const DEFAULT_TOP_LEVEL_BYTE_SCAN: bool = true;
+pub const DEFAULT_MANIFEST_MERGE_CHUNK_BYTES: usize = 512 * 1024 * 1024;
+pub const DEFAULT_MANIFEST_MERGE_SORT_WORKERS: usize = 1;
+
+pub struct MergeManifestCopyArgs {
+    pub kind: String,
+    pub output_path: String,
+    pub input_paths: Vec<String>,
+    pub chunk_max_bytes: usize,
+    pub sort_workers: usize,
+}
+
+pub fn parse_merge_manifest_copy_args<I>(args: I) -> io::Result<MergeManifestCopyArgs>
+where
+    I: Iterator<Item = String>,
+{
+    const USAGE: &str = "usage: ptg2_scanner --merge-manifest-copy [--chunk-bytes <bytes>] [--sort-workers <workers>] <kind> <output_path> <input_path>...";
+    let mut chunk_max_bytes = DEFAULT_MANIFEST_MERGE_CHUNK_BYTES;
+    let mut sort_workers = DEFAULT_MANIFEST_MERGE_SORT_WORKERS;
+    let mut remaining = args.peekable();
+    while let Some(flag) = remaining.peek().map(String::as_str) {
+        if flag == "--chunk-bytes" {
+            let _ = remaining.next();
+            let raw = remaining
+                .next()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+            chunk_max_bytes = raw
+                .parse::<usize>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+        } else if flag == "--sort-workers" {
+            let _ = remaining.next();
+            let raw = remaining
+                .next()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+            sort_workers = raw
+                .parse::<usize>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+        } else {
+            break;
+        }
+    }
+    let kind = remaining
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+    if !matches!(
+        kind.as_str(),
+        "manifest_serving"
+            | "manifest_lean_serving"
+            | "price_atom"
+            | "price_set_atom"
+            | "provider_group_member"
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "manifest copy merge kind must be manifest_serving, manifest_lean_serving, price_atom, price_set_atom, or provider_group_member",
+        ));
+    }
+    let output_path = remaining
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, USAGE))?;
+    Ok(MergeManifestCopyArgs {
+        kind,
+        output_path,
+        input_paths: remaining.collect(),
+        chunk_max_bytes,
+        sort_workers,
+    })
+}
 
 struct RequestEnvState {
     bindings: HashMap<String, String>,

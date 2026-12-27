@@ -448,7 +448,7 @@ def _install_texas_import_fakes(
     monkeypatch,
     tmp_path: Path,
 ) -> tuple[list[tuple[int, int]], list[dict[str, Any]]]:
-    monkeypatch.setenv("HLTHPRT_TX_TMB_ARTIFACT_ROOT", str(tmp_path))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
     monkeypatch.setattr(tx_profile, "ensure_tables", _noop_async)
     monkeypatch.setattr(tx_profile.store, "read_publication", _return_none_async)
     monkeypatch.setattr(tx_profile.store, "claim_run", _noop_async)

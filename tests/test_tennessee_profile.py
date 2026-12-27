@@ -22,7 +22,7 @@ worker = importlib.import_module("process.tennessee_profile")
 
 class ImportHarness:
     def __init__(self, monkeypatch, tmp_path):
-        self.directory = tmp_path / "retained"
+        self.directory = tmp_path / "tennessee-tdh"
         self.snapshot = _snapshot()
         self.reports = _reports()
         self.writes = []
@@ -46,7 +46,7 @@ class ImportHarness:
         monkeypatch.setattr(worker, "_upsert_rows", self.upsert)
         monkeypatch.setattr(worker, "db", SimpleNamespace(transaction=self.transaction))
         monkeypatch.setattr(worker, "enqueue_live_progress", Mock())
-        monkeypatch.setenv("HLTHPRT_TN_TDH_ARTIFACT_ROOT", str(self.directory))
+        monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
 
     async def acquire_reports(self, directory, progress):
         worker.store.claim_run.assert_awaited_once()
@@ -233,7 +233,9 @@ def test_registry_worker_and_committed_result_use_managed_entrypoint():
 
     importer = worker.IMPORTER
     entry = next(entry for entry in control_imports.importer_registry() if entry["name"] == importer)
-    assert entry["family"] == "provider" and entry["dependency_authority"] == "scheduler" and entry["cancelable"] is True
+    assert (
+        entry["family"] == "provider" and entry["dependency_authority"] == "scheduler" and entry["cancelable"] is True
+    )
     assert entry["params_schema"] == []
     adapter = control_imports._SINGLE_JOB_ADAPTERS[importer]
     assert adapter["target_module"] == "process.tennessee_profile" and adapter["target_function"] == "import_profiles"

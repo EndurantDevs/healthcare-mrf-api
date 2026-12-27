@@ -26,8 +26,13 @@ hours for a full run. HTTP errors, oversized responses, changed retained bytes,
 and invalid source schemas fail the run.
 
 Artifacts are retained under `/work/massachusetts-borim/<profile-run-id>` on the
-worker's persistent import-workdir volume. `HLTHPRT_MA_BORIM_ARTIFACT_ROOT` can
-select another persistent root. The worker defaults to a 512Mi memory request,
+worker's persistent import-workdir volume. `HLTHPRT_WORK_ROOT` can
+select another persistent root (resolving `<root>/massachusetts-borim`). When
+upgrading from a previous custom artifact root, copy each affected retained run
+directory into `<HLTHPRT_WORK_ROOT>/massachusetts-borim/<profile-run-id>` before
+running a `resume_from` or `reprocess_from` request; copy the directory itself
+rather than creating a symbolic link, because symlinked run directories and
+cohort files are rejected. The worker defaults to a 512Mi memory request,
 4Gi limit, and a 24-hour ARQ timeout; explicitly configured worker resource
 profiles retain precedence.
 

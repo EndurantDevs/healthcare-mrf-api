@@ -81,14 +81,6 @@ pub fn env_usize(name: &str, default_value: usize) -> usize {
 }
 
 #[cfg(test)]
-pub fn env_usize_allow_zero(name: &str, default_value: usize) -> usize {
-    var(name)
-        .ok()
-        .and_then(|value| value.parse::<usize>().ok())
-        .unwrap_or(default_value)
-}
-
-#[cfg(test)]
 pub fn env_bool(name: &str, default_value: bool) -> bool {
     match var(name) {
         Ok(value) => match value.trim().to_ascii_lowercase().as_str() {

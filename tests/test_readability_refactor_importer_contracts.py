@@ -754,7 +754,7 @@ def test_cms_default_stage_ids_are_unique_per_worker(monkeypatch):
 async def test_cms_artifact_root_is_checked_before_source_download(monkeypatch):
     """Missing durable storage fails before the worker fetches source bytes."""
     fetch_url = AsyncMock()
-    monkeypatch.setenv("HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT", "")
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", "")
     monkeypatch.delenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", raising=False)
     monkeypatch.setattr(cms_doctors, "raise_if_cancelled", AsyncMock())
     monkeypatch.setattr(cms_doctors, "ensure_database", AsyncMock())
