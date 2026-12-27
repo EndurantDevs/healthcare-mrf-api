@@ -82,6 +82,7 @@ from process.provider_quality_parts.config import (
     COHORT_MODEL_CLASS_NAMES,
     DATASET_BY_KEY,
     DATASETS,
+    DEFAULT_SVI_CSV_URL,
     DOWNLOAD_RETRIES,
     IMPORT_BATCH_SIZE,
     MAT_PHASE_1_BUILD_FEATURES,
@@ -563,16 +564,81 @@ async def _download_csv_head(url: str, path: str, max_bytes: int) -> None:
             await _write_bounded_csv_response(response, path, max_bytes)
 
 
-def _qpp_urls_by_year_map() -> dict[int, str]:
-    raw_json = str(QPP_CSV_URLS_JSON or "").strip()
-    if not raw_json:
+_SOURCE_OVERRIDE_ALLOWED_FIELDS = frozenset({"url", "urls_by_year", "dataset_id", "year"})
+
+
+def _parse_positive_test_cap(raw_cap: Any, *, field_name: str, minimum: int) -> int:
+    if isinstance(raw_cap, bool) or not isinstance(raw_cap, int) or raw_cap < minimum:
+        raise ValueError(f"{field_name} must be an integer >= {minimum}, got {raw_cap!r}")
+    return raw_cap
+
+
+def _parse_provider_quality_test_overrides(
+    task: Mapping[str, Any],
+    *,
+    test_mode: bool,
+) -> dict[str, int | None]:
+    """Validate optional per-run provider-quality test caps and reject them outside test mode."""
+    caps_by_name: dict[str, int | None] = {
+        "test_qpp_rows": None,
+        "test_svi_rows": None,
+        "test_max_download_bytes": None,
+    }
+    specs = (
+        ("test_qpp_rows", 10),
+        ("test_svi_rows", 10),
+        ("test_max_download_bytes", 1),
+    )
+    for field_name, minimum in specs:
+        raw_cap = task.get(field_name)
+        if raw_cap is None:
+            continue
+        if not test_mode:
+            raise ValueError(f"Provider quality task override {field_name!r} requires test_mode=True.")
+        caps_by_name[field_name] = _parse_positive_test_cap(raw_cap, field_name=field_name, minimum=minimum)
+    return caps_by_name
+
+
+def _normalize_source_override_entry(dataset_key: str, raw_entry: Any) -> dict[str, Any]:
+    if isinstance(raw_entry, str):
+        return {"url": raw_entry.strip()}
+    if not isinstance(raw_entry, Mapping):
+        raise ValueError(f"source_overrides[{dataset_key!r}] must be a URL string or mapping.")
+    unknown_keys = sorted(set(raw_entry) - _SOURCE_OVERRIDE_ALLOWED_FIELDS)
+    if unknown_keys:
+        raise ValueError(f"source_overrides[{dataset_key!r}] has unknown field(s): {', '.join(unknown_keys)}")
+    return dict(raw_entry)
+
+
+def _parse_provider_quality_source_overrides(task: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Validate optional per-run source overrides keyed by provider-quality dataset key."""
+    raw_overrides = task.get("source_overrides")
+    if raw_overrides is None:
         return {}
-    try:
-        parsed_map = json.loads(raw_json)
-    except json.JSONDecodeError:
-        logger.warning("Invalid HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URLS_JSON; ignoring map")
-        return {}
-    if not isinstance(parsed_map, dict):
+    if not isinstance(raw_overrides, Mapping):
+        raise ValueError("Provider quality task 'source_overrides' must be a mapping.")
+    overrides_by_dataset: dict[str, dict[str, Any]] = {}
+    for dataset_key, raw_entry in raw_overrides.items():
+        if dataset_key not in DATASET_BY_KEY:
+            raise ValueError(f"Unknown provider quality source_overrides dataset key: {dataset_key!r}")
+        overrides_by_dataset[dataset_key] = _normalize_source_override_entry(dataset_key, raw_entry)
+    return overrides_by_dataset
+
+
+def _qpp_urls_by_year_map(qpp_override: Mapping[str, Any] | None = None) -> dict[int, str]:
+    override_map = qpp_override.get("urls_by_year") if qpp_override else None
+    if isinstance(override_map, Mapping):
+        parsed_map: Any = override_map
+    else:
+        raw_json = str(QPP_CSV_URLS_JSON or "").strip()
+        if not raw_json:
+            return {}
+        try:
+            parsed_map = json.loads(raw_json)
+        except json.JSONDecodeError:
+            logger.warning("Invalid QPP CSV URLs map; ignoring map")
+            return {}
+    if not isinstance(parsed_map, Mapping):
         return {}
     url_by_year: dict[int, str] = {}
     for raw_year, raw_url in parsed_map.items():
@@ -583,11 +649,11 @@ def _qpp_urls_by_year_map() -> dict[int, str]:
     return url_by_year
 
 
-def _qpp_url_for_year(year: int) -> str:
-    explicit_by_year = _qpp_urls_by_year_map()
+def _qpp_url_for_year(year: int, qpp_override: Mapping[str, Any] | None = None) -> str:
+    explicit_by_year = _qpp_urls_by_year_map(qpp_override)
     if year in explicit_by_year:
         return explicit_by_year[year]
-    template = QPP_CSV_URL_TEMPLATE
+    template = str((qpp_override or {}).get("url") or QPP_CSV_URL_TEMPLATE).strip()
     if not template:
         return ""
     if "{year}" in template:
@@ -597,8 +663,14 @@ def _qpp_url_for_year(year: int) -> str:
     return template
 
 
-def _svi_url_for_year(year: int) -> str:
-    template = SVI_CSV_URL_TEMPLATE
+def _svi_url_for_year(year: int, svi_override: Mapping[str, Any] | None = None) -> str:
+    override_map = (svi_override or {}).get("urls_by_year")
+    if isinstance(override_map, Mapping):
+        for raw_year, raw_url in override_map.items():
+            url_text = str(raw_url or "").strip()
+            if _to_int(raw_year) == year and url_text:
+                return url_text
+    template = str((svi_override or {}).get("url") or SVI_CSV_URL_TEMPLATE).strip()
     if not template:
         return ""
     if "{year}" in template:
@@ -638,9 +710,13 @@ def _metastore_csv_urls(dataset: Mapping[str, Any]) -> list[str]:
     return candidate_urls
 
 
-async def _fetch_qpp_metastore_url(year: int) -> tuple[str | None, int | None]:
+async def _fetch_qpp_metastore_url(
+    year: int,
+    *,
+    dataset_id_override: str | None = None,
+) -> tuple[str | None, int | None]:
     """Resolve the current CMS QPP CSV URL from Provider Data metastore with PY validation."""
-    dataset_id = str(QPP_DATASET_ID or "").strip()
+    dataset_id = str(dataset_id_override or QPP_DATASET_ID or "").strip()
     if not dataset_id:
         return None, None
     metastore_url = QPP_METASTORE_DATASET_URL.format(dataset_id=dataset_id)
@@ -677,14 +753,19 @@ async def _fetch_qpp_metastore_url(year: int) -> tuple[str | None, int | None]:
     return candidate_urls[0], detected_py
 
 
-def _resolve_sources(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]:
+def _resolve_sources(
+    test_mode: bool = False,
+    *,
+    source_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     years = list(PROVIDER_QUALITY_YEAR_WINDOW)
     if test_mode and years:
         years = [max(years)]
+    overrides_by_dataset = source_overrides or {}
 
     source_specs_by_dataset: dict[str, list[dict[str, Any]]] = {"qpp_provider": [], "svi_zcta": []}
     for year in years:
-        qpp_url = _qpp_url_for_year(year)
+        qpp_url = _qpp_url_for_year(year, overrides_by_dataset.get("qpp_provider"))
         if qpp_url:
             source_specs_by_dataset["qpp_provider"].append(
                 {
@@ -693,7 +774,7 @@ def _resolve_sources(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]
                     "dataset_title": "QPP Provider Performance",
                 }
             )
-        svi_url = _svi_url_for_year(year)
+        svi_url = _svi_url_for_year(year, overrides_by_dataset.get("svi_zcta"))
         if svi_url:
             source_specs_by_dataset["svi_zcta"].append(
                 {
@@ -706,8 +787,22 @@ def _resolve_sources(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]
     return source_specs_by_dataset
 
 
+def _explicit_task_qpp_url(year: int, qpp_override: Mapping[str, Any] | None) -> str:
+    template = str((qpp_override or {}).get("url") or "").strip()
+    if not template:
+        return ""
+    if "{year}" in template:
+        return template.format(year=year)
+    if len(PROVIDER_QUALITY_YEAR_WINDOW) > 1 and year != max(PROVIDER_QUALITY_YEAR_WINDOW):
+        return ""
+    return template
+
+
 async def _resolve_qpp_year_spec(
-    year: int, explicit_by_year: dict[int, str], seen_qpp_urls: set[str]
+    year: int,
+    explicit_by_year: dict[int, str],
+    seen_qpp_urls: set[str],
+    qpp_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if year in explicit_by_year:
         explicit_url = explicit_by_year[year]
@@ -720,18 +815,34 @@ async def _resolve_qpp_year_spec(
                 "resolution": "per_year_override",
             }
         return None
-    metastore_url, detected_py = await _fetch_qpp_metastore_url(year)
+    task_url = _explicit_task_qpp_url(year, qpp_override)
+    if task_url:
+        if task_url in seen_qpp_urls:
+            return None
+        seen_qpp_urls.add(task_url)
+        return {
+            "url": task_url,
+            "reporting_year": year,
+            "dataset_title": "QPP Provider Performance",
+            "resolution": "task_url_override",
+        }
+    dataset_id_override = str((qpp_override or {}).get("dataset_id") or "").strip() or None
+    metastore_url, detected_py = (
+        await _fetch_qpp_metastore_url(year, dataset_id_override=dataset_id_override)
+        if dataset_id_override
+        else await _fetch_qpp_metastore_url(year)
+    )
     if metastore_url and metastore_url not in seen_qpp_urls:
         seen_qpp_urls.add(metastore_url)
         return {
             "url": metastore_url,
             "reporting_year": year,
             "performance_year": detected_py or year,
-            "dataset_id": QPP_DATASET_ID,
+            "dataset_id": dataset_id_override or QPP_DATASET_ID,
             "dataset_title": "QPP Provider Performance",
             "resolution": "cms_metastore",
         }
-    fallback_url = _qpp_url_for_year(year)
+    fallback_url = _qpp_url_for_year(year, qpp_override)
     if fallback_url and fallback_url not in seen_qpp_urls:
         seen_qpp_urls.add(fallback_url)
         return {
@@ -743,10 +854,16 @@ async def _resolve_qpp_year_spec(
     return None
 
 
-async def _resolve_sources_async(test_mode: bool = False) -> dict[str, list[dict[str, Any]]]:
-    """Resolve QPP (preferring per-year JSON, then live CMS metastore, then template) and SVI."""
-    source_specs_by_dataset = _resolve_sources(test_mode=test_mode)
-    explicit_by_year = _qpp_urls_by_year_map()
+async def _resolve_sources_async(
+    test_mode: bool = False,
+    *,
+    source_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Resolve QPP (preferring per-year overrides, then live CMS metastore, then template) and SVI."""
+    overrides_by_dataset = source_overrides or {}
+    qpp_override = overrides_by_dataset.get("qpp_provider")
+    source_specs_by_dataset = _resolve_sources(test_mode=test_mode, source_overrides=overrides_by_dataset)
+    explicit_by_year = _qpp_urls_by_year_map(qpp_override)
     years = (
         [max(PROVIDER_QUALITY_YEAR_WINDOW)]
         if (test_mode and PROVIDER_QUALITY_YEAR_WINDOW)
@@ -757,7 +874,7 @@ async def _resolve_sources_async(test_mode: bool = False) -> dict[str, list[dict
     seen_qpp_urls: set[str] = set()
     missing_qpp_years: list[int] = []
     for year in years:
-        qpp_spec = await _resolve_qpp_year_spec(year, explicit_by_year, seen_qpp_urls)
+        qpp_spec = await _resolve_qpp_year_spec(year, explicit_by_year, seen_qpp_urls, qpp_override)
         if qpp_spec is not None:
             resolved_qpp_specs.append(qpp_spec)
         else:
@@ -765,11 +882,13 @@ async def _resolve_sources_async(test_mode: bool = False) -> dict[str, list[dict
     if missing_qpp_years and _should_fail_on_source_error(test_mode):
         raise RuntimeError(f"Failed to resolve distinct QPP source URLs for reporting year(s) {missing_qpp_years}.")
     source_specs_by_dataset["qpp_provider"] = resolved_qpp_specs
-    source_specs_by_dataset.update(
-        await resolve_v50_cms_sources(
-            years, py_extractor=_extract_metastore_py_year, fail_on_source_error=_should_fail_on_source_error(test_mode)
-        )
-    )
+    v50_options_by_name: dict[str, Any] = {
+        "py_extractor": _extract_metastore_py_year,
+        "fail_on_source_error": _should_fail_on_source_error(test_mode),
+    }
+    if overrides_by_dataset:
+        v50_options_by_name["source_overrides"] = overrides_by_dataset
+    source_specs_by_dataset.update(await resolve_v50_cms_sources(years, **v50_options_by_name))
     return source_specs_by_dataset
 
 
@@ -789,6 +908,8 @@ async def _download_source_file(
     source_spec: dict[str, Any],
     temp_dir: str,
     test_mode: bool,
+    *,
+    max_download_bytes: int | None = None,
 ) -> tuple[str, bool]:
     reporting_year = max(_safe_int(source_spec.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
     Path(temp_dir).mkdir(parents=True, exist_ok=True)
@@ -803,10 +924,11 @@ async def _download_source_file(
         logger.warning("%s; using empty fallback in degraded test mode", msg)
         return await _create_empty_source_file(dataset_key, temp_dir, reporting_year), True
 
+    effective_max_bytes = max_download_bytes if max_download_bytes is not None else TEST_MAX_DOWNLOAD_BYTES
     for attempt in range(1, DOWNLOAD_RETRIES + 1):
         try:
             if test_mode:
-                await _download_csv_head(url, path, TEST_MAX_DOWNLOAD_BYTES)
+                await _download_csv_head(url, path, effective_max_bytes)
             else:
                 await download_it_and_save(url, path)
             return path, False
@@ -868,11 +990,13 @@ async def _split_source_into_chunks(
     source_path: str,
     chunks_dir: Path,
     test_mode: bool,
+    *,
+    row_limit_override: int | None = None,
 ) -> list[dict[str, Any]]:
     """Split a provider-quality CSV into bounded record-safe import chunks."""
     chunks_dir.mkdir(parents=True, exist_ok=True)
     dataset = DATASET_BY_KEY.get(dataset_key)
-    row_limit = dataset.row_limit_test if dataset else 5000
+    row_limit = row_limit_override if row_limit_override is not None else (dataset.row_limit_test if dataset else 5000)
 
     chunks: list[dict[str, Any]] = []
     chunk_records: list[list[str]] = []
@@ -1094,10 +1218,12 @@ async def _load_qpp_rows(
     *,
     is_raw_append: bool = False,
     chunk_id: str | None = None,
+    test_row_limit: int | None = None,
 ) -> None:
     """Load normalized QPP provider rows from one source artifact."""
     qpp_entries: list[dict[str, Any]] = []
     accepted = 0
+    effective_row_limit = test_row_limit if test_row_limit is not None else PROVIDER_QUALITY_TEST_QPP_ROWS
     progress_start = time.monotonic()
     progress_last = progress_start
 
@@ -1119,7 +1245,7 @@ async def _load_qpp_rows(
             if len(qpp_entries) >= IMPORT_BATCH_SIZE:
                 await _flush_qpp_entries(qpp_entries, qpp_cls, is_raw_append=is_raw_append, chunk_id=chunk_id)
 
-            if test_mode and accepted >= PROVIDER_QUALITY_TEST_QPP_ROWS:
+            if test_mode and accepted >= effective_row_limit:
                 break
 
     await _flush_qpp_entries(qpp_entries, qpp_cls, is_raw_append=is_raw_append, chunk_id=chunk_id)
@@ -1207,10 +1333,12 @@ async def _load_svi_rows(
     test_mode: bool,
     *,
     release_year: int | None = None,
+    test_row_limit: int | None = None,
 ) -> None:
     """Load sanitized social-vulnerability rows from one source artifact."""
     svi_entries: list[dict[str, Any]] = []
     accepted = 0
+    effective_row_limit = test_row_limit if test_row_limit is not None else PROVIDER_QUALITY_TEST_SVI_ROWS
     skipped_missing_zcta = 0
     header_keys: tuple[str, ...] = ()
     missing_zcta_examples: list[str] = []
@@ -1235,7 +1363,7 @@ async def _load_svi_rows(
             accepted += 1
             if len(svi_entries) >= IMPORT_BATCH_SIZE:
                 await _flush_svi_entries(svi_entries, svi_cls)
-            if test_mode and accepted >= PROVIDER_QUALITY_TEST_SVI_ROWS:
+            if test_mode and accepted >= effective_row_limit:
                 break
     await _flush_svi_entries(svi_entries, svi_cls)
     _print_row_progress("svi_zcta", row_number, accepted, progress_start, final=True)
@@ -2415,6 +2543,8 @@ async def _enqueue_split_chunks_for_source(
         }
         if chunk.get("release_year") is not None:
             chunk_task_map["release_year"] = int(chunk["release_year"])
+        if chunk.get("test_row_limit") is not None:
+            chunk_task_map["test_row_limit"] = int(chunk["test_row_limit"])
         await redis.enqueue_job(
             "provider_quality_process_chunk",
             chunk_task_map,
@@ -2450,6 +2580,8 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
     """Prepare a provider-quality run and enqueue its source chunks."""
     task = task or {}
     test_mode = bool(task.get("test_mode", False))
+    test_caps_by_name = _parse_provider_quality_test_overrides(task, test_mode=test_mode)
+    source_overrides_by_dataset = _parse_provider_quality_source_overrides(task)
     import_id_val = _normalize_import_id(task.get("import_id"))
     run_id = _normalize_run_id(task.get("run_id"))
     stage_suffix = _build_stage_suffix(import_id_val, run_id)
@@ -2475,7 +2607,11 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
         _step_end("prepare staging tables", step_started_at)
 
         step_started_at = _step_start("resolve provider quality sources")
-        source_specs_by_dataset = await _resolve_sources_async(test_mode=test_mode)
+        source_specs_by_dataset = (
+            await _resolve_sources_async(test_mode=test_mode, source_overrides=source_overrides_by_dataset)
+            if source_overrides_by_dataset
+            else await _resolve_sources_async(test_mode=test_mode)
+        )
         _step_end("resolve provider quality sources", step_started_at)
 
         work_dir = _run_dir(import_id_val, run_id)
@@ -2492,21 +2628,35 @@ async def provider_quality_start(ctx, task: dict[str, Any] | None = None, **_kwa
             async with semaphore:
                 reporting_year = max(_safe_int(source_spec.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
                 step = _step_start(f"download+split {dataset_key} year={reporting_year}")
+                row_limit_override = (
+                    test_caps_by_name["test_svi_rows"]
+                    if dataset_key == "svi_zcta"
+                    else test_caps_by_name["test_qpp_rows"]
+                )
+                download_kwargs = (
+                    {"max_download_bytes": test_caps_by_name["test_max_download_bytes"]}
+                    if test_caps_by_name["test_max_download_bytes"] is not None
+                    else {}
+                )
+                split_kwargs = {"row_limit_override": row_limit_override} if row_limit_override is not None else {}
                 try:
                     local_path, degraded = await _download_source_file(
-                        dataset_key, source_spec, str(downloads_dir), test_mode
+                        dataset_key, source_spec, str(downloads_dir), test_mode, **download_kwargs
                     )
                     split_chunks = await _split_source_into_chunks(
                         dataset_key=dataset_key,
                         source_path=local_path,
                         chunks_dir=chunks_root / dataset_key / f"{reporting_year}_{source_index:04d}",
                         test_mode=test_mode,
+                        **split_kwargs,
                     )
                     for chunk in split_chunks:
                         chunk["reporting_year"] = reporting_year
                         chunk["source_index"] = source_index
                         if source_spec.get("release_year") is not None:
                             chunk["release_year"] = int(source_spec["release_year"])
+                        if row_limit_override is not None:
+                            chunk["test_row_limit"] = row_limit_override
                     return dataset_key, local_path, split_chunks, degraded, reporting_year
                 finally:
                     _step_end(f"download+split {dataset_key} year={reporting_year}", step)
@@ -2624,13 +2774,22 @@ async def _load_raw_qpp_chunk_attempt(
     schema: str,
     year: int,
     test_mode: bool,
+    *,
+    test_row_limit: int | None = None,
 ) -> None:
     attempt_chunk_id = f"__attempt:{secrets.token_hex(8)}:{chunk_id}"[:128]
     stale_attempt_pattern = f"__attempt:%:{chunk_id}"
     raw_cls = _qpp_raw_stage_model(raw_table, schema)
+    row_limit_kwargs = {"test_row_limit": test_row_limit} if test_row_limit is not None else {}
     try:
         await _load_qpp_rows(
-            chunk_path, raw_cls, year, test_mode=test_mode, is_raw_append=True, chunk_id=attempt_chunk_id
+            chunk_path,
+            raw_cls,
+            year,
+            test_mode=test_mode,
+            is_raw_append=True,
+            chunk_id=attempt_chunk_id,
+            **row_limit_kwargs,
         )
         async with db.transaction():
             await db.status(
@@ -2651,45 +2810,77 @@ async def _load_raw_qpp_chunk_attempt(
         raise
 
 
-async def _load_quality_chunk_into_stage(
-    *,
-    dataset_key: str,
-    chunk_id: str,
-    chunk_path: str,
-    classes: dict[str, type],
-    schema: str,
-    year: int,
-    test_mode: bool,
-    release_year: int | None,
-) -> None:
+@dataclass(frozen=True)
+class _QualityChunkLoadRequest:
+    """Validated parameters for loading one provider-quality source chunk into staging."""
+
+    dataset_key: str
+    chunk_id: str
+    chunk_path: str
+    classes: dict[str, type]
+    schema: str
+    year: int
+    test_mode: bool
+    release_year: int | None
+    test_row_limit: int | None = None
+
+
+async def _load_quality_chunk_into_stage(request: _QualityChunkLoadRequest) -> None:
     """Dispatch one provider-quality source chunk into its target staging table."""
-    if dataset_key == "qpp_provider":
-        qpp_stage_model = classes["PricingQppProvider"]
-        raw_table = _provider_quality_qpp_raw_table(classes)
+    row_limit_by_name = {"test_row_limit": request.test_row_limit} if request.test_row_limit is not None else {}
+    if request.dataset_key == "qpp_provider":
+        qpp_stage_model = request.classes["PricingQppProvider"]
+        raw_table = _provider_quality_qpp_raw_table(request.classes)
         is_staged_qpp = getattr(qpp_stage_model, "__tablename__", "").startswith("pricing_qpp_provider_")
-        if is_staged_qpp and await _is_table_available(schema, raw_table):
-            await _load_raw_qpp_chunk_attempt(chunk_path, chunk_id, raw_table, schema, year, test_mode)
-        else:
-            await _load_qpp_rows(chunk_path, qpp_stage_model, year, test_mode=test_mode)
-    elif dataset_key == "svi_zcta":
-        if release_year is not None:
-            await _load_svi_rows(
-                chunk_path, classes["PricingSviZcta"], year, test_mode=test_mode, release_year=release_year
+        if is_staged_qpp and await _is_table_available(request.schema, raw_table):
+            await _load_raw_qpp_chunk_attempt(
+                request.chunk_path,
+                request.chunk_id,
+                raw_table,
+                request.schema,
+                request.year,
+                request.test_mode,
+                **row_limit_by_name,
             )
         else:
-            await _load_svi_rows(chunk_path, classes["PricingSviZcta"], year, test_mode=test_mode)
-    elif dataset_key in V50_DATASET_KEYS:
+            await _load_qpp_rows(
+                request.chunk_path,
+                qpp_stage_model,
+                request.year,
+                test_mode=request.test_mode,
+                **row_limit_by_name,
+            )
+    elif request.dataset_key == "svi_zcta":
+        if request.release_year is not None:
+            await _load_svi_rows(
+                request.chunk_path,
+                request.classes["PricingSviZcta"],
+                request.year,
+                test_mode=request.test_mode,
+                release_year=request.release_year,
+                **row_limit_by_name,
+            )
+        else:
+            await _load_svi_rows(
+                request.chunk_path,
+                request.classes["PricingSviZcta"],
+                request.year,
+                test_mode=request.test_mode,
+                **row_limit_by_name,
+            )
+    elif request.dataset_key in V50_DATASET_KEYS:
         await load_v50_chunk_into_stage(
-            dataset_key=dataset_key,
-            chunk_id=chunk_id,
-            chunk_path=chunk_path,
-            classes=classes,
-            schema=schema,
-            year=year,
-            test_mode=test_mode,
+            dataset_key=request.dataset_key,
+            chunk_id=request.chunk_id,
+            chunk_path=request.chunk_path,
+            classes=request.classes,
+            schema=request.schema,
+            year=request.year,
+            test_mode=request.test_mode,
+            **row_limit_by_name,
         )
     else:
-        raise RuntimeError(f"Unsupported dataset_key for chunk processing: {dataset_key}")
+        raise RuntimeError(f"Unsupported dataset_key for chunk processing: {request.dataset_key}")
 
 
 async def provider_quality_process_chunk(ctx, task: dict[str, Any] | None = None, **_kwargs: Any) -> dict[str, Any]:
@@ -2706,6 +2897,14 @@ async def provider_quality_process_chunk(ctx, task: dict[str, Any] | None = None
     import_id_val = _normalize_import_id(task.get("import_id"))
     run_id = str(task.get("run_id") or "")
     test_mode = bool(task.get("test_mode", False))
+    raw_test_row_limit = task.get("test_row_limit")
+    if raw_test_row_limit is not None and not test_mode:
+        raise ValueError("Provider quality chunk override 'test_row_limit' requires test_mode=True.")
+    test_row_limit = (
+        _parse_positive_test_cap(raw_test_row_limit, field_name="test_row_limit", minimum=10)
+        if raw_test_row_limit is not None
+        else None
+    )
     stage_suffix = str(task.get("stage_suffix") or _build_stage_suffix(import_id_val, run_id))
     schema = str(task.get("schema") or get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", test_mode))
     year = max(_safe_int(task.get("reporting_year"), PROVIDER_QUALITY_MIN_YEAR), 2013)
@@ -2713,14 +2912,17 @@ async def provider_quality_process_chunk(ctx, task: dict[str, Any] | None = None
     await ensure_database(test_mode)
     classes = _staging_classes(stage_suffix, schema)
     await _load_quality_chunk_into_stage(
-        dataset_key=dataset_key,
-        chunk_id=chunk_id,
-        chunk_path=chunk_path,
-        classes=classes,
-        schema=schema,
-        year=year,
-        test_mode=test_mode,
-        release_year=_to_int(task.get("release_year")),
+        _QualityChunkLoadRequest(
+            dataset_key=dataset_key,
+            chunk_id=chunk_id,
+            chunk_path=chunk_path,
+            classes=classes,
+            schema=schema,
+            year=year,
+            test_mode=test_mode,
+            release_year=_to_int(task.get("release_year")),
+            test_row_limit=test_row_limit,
+        )
     )
     redis = ctx.get("redis")
     if redis is not None and run_id:
@@ -2961,6 +3163,9 @@ async def _validate_stage_ready_for_publish(
     staged_years: tuple[int, ...],
 ) -> None:
     """Reject missing manifests, empty/unavailable candidates, or incomplete chunks before swap."""
+    live_schema = get_import_schema("HLTHPRT_DB_SCHEMA", "mrf", False)
+    if (exec_ctx.is_test_mode or bool(exec_ctx.manifest.get("test_mode"))) and exec_ctx.schema == live_schema:
+        raise RuntimeError(f"Refusing to publish test-mode provider-quality run into live schema {live_schema!r}.")
     if not exec_ctx.manifest:
         raise RuntimeError("Missing provider-quality run manifest; refusing to publish without provenance.")
     _validate_manifest_identity(

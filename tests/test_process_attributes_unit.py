@@ -30,7 +30,7 @@ from tests.process_attributes_unit_support import (
 
 
 @pytest.mark.asyncio
-async def test_plan_attributes_main_enqueues_test_context(monkeypatch):
+async def test_plan_attributes_main_enqueues_test_context(monkeypatch, tmp_path):
     fake_pool = SimpleNamespace(enqueue_job=AsyncMock())
     create_pool_mock = AsyncMock(return_value=fake_pool)
     monkeypatch.setattr(
@@ -39,22 +39,19 @@ async def test_plan_attributes_main_enqueues_test_context(monkeypatch):
         create_pool_mock,
     )
 
-    monkeypatch.setenv(
-        "HLTHPRT_CMSGOV_PLAN_ATTRIBUTES_URL_PUF",
-        json.dumps([{"url": "https://example.com/plan.json", "year": "2026"}]),
+    catalog_path = tmp_path / "cms-puf-catalog.json"
+    catalog_path.write_text(
+        json.dumps(
+            {
+                "plan_attributes": [{"url": "https://example.com/plan.zip", "year": "2026"}],
+                "state_plan_attributes": [{"url": "https://example.com/state.zip", "year": "2026"}],
+                "price_plan": [{"url": "https://example.com/price.zip", "year": "2026"}],
+                "benefits": [{"url": "https://example.com/benefits.zip", "year": "2026"}],
+            }
+        ),
+        encoding="utf-8",
     )
-    monkeypatch.setenv(
-        "HLTHPRT_CMSGOV_STATE_PLAN_ATTRIBUTES_URL_PUF",
-        json.dumps([{"url": "https://example.com/state.json", "year": "2026"}]),
-    )
-    monkeypatch.setenv(
-        "HLTHPRT_CMSGOV_PRICE_PLAN_URL_PUF",
-        json.dumps([{"url": "https://example.com/price.json", "year": "2026"}]),
-    )
-    monkeypatch.setenv(
-        "HLTHPRT_CMSGOV_BENEFITS_URL_PUF",
-        json.dumps([{"url": "https://example.com/benefits.json", "year": "2026"}]),
-    )
+    monkeypatch.setenv("HLTHPRT_CMS_PUF_CATALOG_FILE", str(catalog_path))
     monkeypatch.setenv("HLTHPRT_REDIS_ADDRESS", "redis://localhost")
 
     await process_attributes.main(test_mode=True)

@@ -1153,11 +1153,10 @@ def test_entity_address_unified_inline_source_evidence_guard_defaults_off(monkey
 
 
 def test_entity_address_unified_publish_decision_defaults_to_stage_only_for_test(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PUBLISH", raising=False)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH", raising=False)
-
     assert entity_address_unified._is_publish_requested({}, test_mode=True) is False
     assert entity_address_unified._is_publish_requested({}, test_mode=False) is True
+    assert entity_address_unified._is_publish_requested({"limit_per_source": 100}, test_mode=False) is False
+    assert entity_address_unified._is_publish_requested({"limit_per_source": 0}, test_mode=False) is True
     assert (
         entity_address_unified._is_publish_requested(
             {"publish": True},
@@ -1174,20 +1173,15 @@ def test_entity_address_unified_publish_decision_defaults_to_stage_only_for_test
     )
 
 
-def test_entity_address_unified_publish_decision_allows_env_override(monkeypatch):
+def test_entity_address_unified_publish_decision_ignores_retired_env(monkeypatch):
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PUBLISH", "true")
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH", raising=False)
-
-    assert entity_address_unified._is_publish_requested({}, test_mode=True) is True
-
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PUBLISH", raising=False)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH", "true")
 
-    assert entity_address_unified._is_publish_requested({}, test_mode=False) is False
+    assert entity_address_unified._is_publish_requested({}, test_mode=True) is False
+    assert entity_address_unified._is_publish_requested({}, test_mode=False) is True
 
 
 def test_entity_address_unified_refresh_mode_aliases_obsolete_ptg_to_full(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE", raising=False)
     monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PTG_SOURCE_KEY", raising=False)
 
     assert entity_address_unified._entity_address_refresh_mode({}) == "full"
@@ -1202,7 +1196,7 @@ def test_entity_address_unified_refresh_mode_aliases_obsolete_ptg_to_full(monkey
         == "provider-directory-partial"
     )
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE", "ptg-source-refresh")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE", "provider-directory-partial")
     assert entity_address_unified._entity_address_refresh_mode({}) == "full"
 
     with pytest.raises(ValueError, match="Unsupported entity-address-unified refresh_mode"):
@@ -2871,7 +2865,7 @@ def _partial_shutdown_payload():
         "import_date": "20260614",
         "context": {
             "run": 1,
-            "test_mode": True,
+            "test_mode": False,
             "refresh_mode": "provider-directory-partial",
             "stage_indexes_prepared": True,
             "support_stage_indexes_prepared": True,
@@ -2905,39 +2899,24 @@ async def test_provider_directory_partial_shutdown_uses_atomic_publisher(monkeyp
             statements.append(statement)
             return "OK"
 
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", "none")
-    monkeypatch.setattr(entity_address_unified, "db", FakeDB())
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_address_alias_generation",
-        AsyncMock(return_value=0),
-    )
-    monkeypatch.setattr(entity_address_unified, "ensure_database", AsyncMock())
-    monkeypatch.setattr(entity_address_unified, "_has_table", AsyncMock(return_value=True))
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_inherit_archive_coordinates",
-        AsyncMock(return_value={"inherited_rows": 0, "ambiguous_rows": 0}),
-    )
-    monkeypatch.setattr(entity_address_unified, "_support_stage_classes", lambda _import_date: {})
-    monkeypatch.setattr(entity_address_unified, "mark_control_run", AsyncMock())
-    monkeypatch.setattr(entity_address_unified, "_publish_staged_entity_address_tables", publish_mock)
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_drop_stage_secondary_indexes",
-        AsyncMock(return_value=0),
-    )
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_materialize_geo_assurance",
-        AsyncMock(return_value=120),
-    )
-    monkeypatch.setattr(
-        entity_address_unified,
-        "_compact_geo_assurance_stage",
-        AsyncMock(return_value="set_logged"),
-    )
-    monkeypatch.setattr(entity_address_unified, "_create_stage_indexes", AsyncMock())
+    for attr_name, patch_value in (
+        ("db", FakeDB()),
+        ("_address_alias_generation", AsyncMock(return_value=0)),
+        ("ensure_database", AsyncMock()),
+        ("_has_table", AsyncMock(return_value=True)),
+        ("_inherit_archive_coordinates", AsyncMock(return_value={"inherited_rows": 0, "ambiguous_rows": 0})),
+        ("_support_stage_classes", lambda _import_date: {}),
+        ("mark_control_run", AsyncMock()),
+        ("_run_publish_validation", AsyncMock(return_value={})),
+        ("_publish_staged_entity_address_tables", publish_mock),
+        ("_drop_stage_secondary_indexes", AsyncMock(return_value=0)),
+        ("_materialize_geo_assurance", AsyncMock(return_value=120)),
+        ("_compact_geo_assurance_stage", AsyncMock(return_value="set_logged")),
+        ("_create_stage_indexes", AsyncMock()),
+    ):
+        monkeypatch.setattr(entity_address_unified, attr_name, patch_value)
 
     await entity_address_unified.shutdown(_partial_shutdown_payload())
 
@@ -4026,11 +4005,10 @@ def test_provider_directory_partial_keeps_scope_for_all_post_build_mutations():
 
 
 def test_entity_address_unified_keep_raw_stage_is_opt_in(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", raising=False)
-    assert entity_address_unified._should_keep_raw_stage() is False
-
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE", "true")
-    assert entity_address_unified._should_keep_raw_stage() is True
+    assert entity_address_unified._should_keep_raw_stage() is False
+    assert entity_address_unified._should_keep_raw_stage({"keep_raw_stage": True}) is True
+    assert entity_address_unified._should_keep_raw_stage(None, {"keep_raw_stage": True}) is True
 
 
 def _assert_unified_address_index_contract(index_by_name):

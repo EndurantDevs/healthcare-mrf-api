@@ -8,12 +8,12 @@ import asyncio
 import importlib
 import json
 import os
-from pathlib import Path
 import uuid
+from pathlib import Path
 
 import asyncpg
-from db.connection import Database
 
+from db.connection import Database
 from tests.entity_address_alias_integrity_benchmark_lifecycle import (
     _artifact_residue,
     _drop_relations,
@@ -31,7 +31,6 @@ from tests.entity_address_alias_integrity_benchmark_setup import (
     _seed_alias_cases,
     _seed_production_sources,
 )
-
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -109,8 +108,7 @@ async def _upgrade_migration_probe(
         "CREATE EXTENSION IF NOT EXISTS intarray;",
         foundation._create_functions_sql(probe_schema),
         foundation._create_archive_sql(probe_schema),
-        f'CREATE TABLE "{probe_schema}".partd_pharmacy_activity_stage_v2 '
-        "(id bigint PRIMARY KEY);",
+        f'CREATE TABLE "{probe_schema}".partd_pharmacy_activity_stage_v2 (id bigint PRIMARY KEY);',
         migration._numeric_grid_function_sql(probe_schema),
         *migration._split_sql_statements(migration._alias_schema_sql(probe_schema)),
         _PUBLIC_EVIDENCE_NPI_SQL.format(schema=probe_schema),
@@ -152,14 +150,12 @@ def _production_env(schema: str) -> dict[str, str]:
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE": "true",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_RAW_STAGE": "true",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_EVIDENCE_STAGE": "true",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE": "false",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE": "all",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE": "all",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE": "false",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_CODE_BRIDGES": "true",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES": "false",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE": "false",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEST_ENABLE_INFERENCE": "false",
     }
 
 
@@ -206,15 +202,10 @@ def _has_valid_published_outputs(
     assert row_count_by_table[live_table_names[0]] == row_count
     assert row_count_by_table["entity_address_evidence"] > 0
     assert all(relation["persistence"] == "p" for relation in relation_by_table.values())
-    assert all(
-        state["count"] > 0 and state["valid_ready_live"]
-        for state in index_state_by_table.values()
-    )
+    assert all(state["count"] > 0 and state["valid_ready_live"] for state in index_state_by_table.values())
     return all(
-        old_relation_by_table[table_name]["oid"]
-        == marker_relation_by_table[table_name]["oid"]
-        and old_relation_by_table[table_name]["oid"]
-        != relation_by_table[table_name]["oid"]
+        old_relation_by_table[table_name]["oid"] == marker_relation_by_table[table_name]["oid"]
+        and old_relation_by_table[table_name]["oid"] != relation_by_table[table_name]["oid"]
         for table_name in live_table_names
     )
 
@@ -225,18 +216,13 @@ async def _run_success_case(
     first_line_by_case = await _seed_alias_cases(database, schema)
     await _seed_production_sources(database, schema, row_count, mrf_address_model)
     live_table_names = _published_table_names(runtime_module)
-    marker_relation_by_table = await _seed_live_markers(
-        database, schema, live_table_names
+    marker_relation_by_table = await _seed_live_markers(database, schema, live_table_names)
+    run_context_map, pipeline_seconds, shutdown_seconds, integrity_seconds = await _run_production_lifecycle(
+        runtime_module, row_count
     )
-    run_context_map, pipeline_seconds, shutdown_seconds, integrity_seconds = (
-        await _run_production_lifecycle(runtime_module, row_count)
-    )
-    published_snapshot_by_field = await _published_snapshot(
-        database, schema, live_table_names
-    )
+    published_snapshot_by_field = await _published_snapshot(database, schema, live_table_names)
     old_relation_by_table = {
-        table_name: await _relation_identity(database, schema, f"{table_name}_old")
-        for table_name in live_table_names
+        table_name: await _relation_identity(database, schema, f"{table_name}_old") for table_name in live_table_names
     }
     assert all(old_relation_by_table.values())
     has_valid_atomic_swap = _has_valid_published_outputs(
@@ -287,9 +273,7 @@ async def _run_failure_case(
         schema,
         [f"{table_name}_old" for table_name in live_table_names],
     )
-    failure_result_by_name = await _run_failure_containment(
-        database, schema, runtime_module, row_count, connection
-    )
+    failure_result_by_name = await _run_failure_containment(database, schema, runtime_module, row_count, connection)
     assert all(
         failure_result_by_name[key]
         for key in (
@@ -326,31 +310,20 @@ def _correctness_event(
         "clean_rows": row_count_by_table[live_table_names[0]],
         "main_output_digest": digest_by_table[live_table_names[0]],
         "main_output_rows": row_count_by_table[live_table_names[0]],
-        "support_output_digests": {
-            table_name: digest_by_table[table_name] for table_name in live_table_names[1:]
-        },
-        "support_output_rows": {
-            table_name: row_count_by_table[table_name] for table_name in live_table_names[1:]
-        },
+        "support_output_digests": {table_name: digest_by_table[table_name] for table_name in live_table_names[1:]},
+        "support_output_rows": {table_name: row_count_by_table[table_name] for table_name in live_table_names[1:]},
         "output_persistence": {
-            table_name: relation_by_table[table_name]["persistence"]
-            for table_name in live_table_names
+            table_name: relation_by_table[table_name]["persistence"] for table_name in live_table_names
         },
         "published_index_state": published_snapshot_by_field["indexes"],
         "atomic_swap_oids_valid": success_case_by_name["atomic_swap_oids_valid"],
         "stage_artifacts_cleaned": success_case_by_name["stage_artifacts_cleaned"],
         "deterministic_first_violation": failure_case_by_name["deterministic_first"],
         "violation_tuples": failure_case_by_name["violation_tuples"],
-        "failure_live_outputs_unchanged": failure_result_by_name[
-            "live_outputs_unchanged"
-        ],
+        "failure_live_outputs_unchanged": failure_result_by_name["live_outputs_unchanged"],
         "failure_old_swaps_absent": failure_result_by_name["old_swaps_absent"],
-        "failure_private_artifacts_pre_teardown_count": failure_result_by_name[
-            "private_artifacts_pre_teardown_count"
-        ],
-        "failure_benchmark_teardown_zero": failure_result_by_name[
-            "benchmark_teardown_zero"
-        ],
+        "failure_private_artifacts_pre_teardown_count": failure_result_by_name["private_artifacts_pre_teardown_count"],
+        "failure_benchmark_teardown_zero": failure_result_by_name["benchmark_teardown_zero"],
         "failure_drained_sessions": failure_result_by_name["drained_sessions"],
     }
 
@@ -385,9 +358,7 @@ async def _benchmark() -> dict[str, object]:
     connection = await _connect_migration_probe()
     database = Database()
     environment_by_name = _production_env(schema)
-    environment_before_by_name = {
-        name: os.environ.get(name) for name in environment_by_name
-    }
+    environment_before_by_name = {name: os.environ.get(name) for name in environment_by_name}
     runtime_module = utils_module = previous_runtime_database = previous_utils_database = None
     try:
         os.environ.update(environment_by_name)
@@ -399,9 +370,7 @@ async def _benchmark() -> dict[str, object]:
             previous_runtime_database,
             previous_utils_database,
         ) = _bind_runtime_databases(runtime_module, database)
-        success_case_by_name = await _run_success_case(
-            database, schema, runtime_module, mrf_address_model, row_count
-        )
+        success_case_by_name = await _run_success_case(database, schema, runtime_module, mrf_address_model, row_count)
         failure_case_by_name = await _run_failure_case(
             database,
             schema,
@@ -411,9 +380,7 @@ async def _benchmark() -> dict[str, object]:
             success_case_by_name,
         )
         event_by_field = _benchmark_event(success_case_by_name, failure_case_by_name)
-        Path(event_path).write_text(
-            json.dumps(event_by_field, sort_keys=True) + "\n", encoding="utf-8"
-        )
+        Path(event_path).write_text(json.dumps(event_by_field, sort_keys=True) + "\n", encoding="utf-8")
         return event_by_field
     finally:
         if runtime_module is not None and utils_module is not None:

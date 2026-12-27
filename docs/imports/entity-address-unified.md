@@ -207,14 +207,13 @@ runs independent archive, coordinate, practice, and fallback checks in parallel.
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_INDEX_CONCURRENCY` (default `2`; fan-out for support-table index builds)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_CODE_BRIDGES` (default `true`; set `false` for serving-focused rebuilds that do not need procedure/medication support bridge refresh)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES` (default `true`; set `false` for serving-focused rebuilds that do not need facility-anchor candidate refresh)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY` (default `false`; for full refreshes, publish only the denormalized serving table and leave existing support/provenance tables unchanged)
-- `serving_only_refresh` operator parameter / `--serving-only-refresh` CLI option (task-level override for `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY`; used by the daily Provider Directory serving projection)
+- `serving_only_refresh` operator parameter / `--serving-only-refresh` CLI option (default `false`; for full refreshes, publish only the denormalized serving table and leave existing support/provenance tables unchanged)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE` (default `false`; dev-speed option that builds the main stage without WAL; every published stage is converted to `LOGGED` before cutover)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SOURCE_RECORD_IDS` (default `true`; set `false` for compacted serving refreshes to skip the expensive `source_record_ids` aggregation when final rows intentionally keep this array empty)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_FINAL_SUMMARY_COUNTS` (default `true`; set `false` for full serving refreshes to use the exact aggregate INSERT rowcount for staged rows and skip the final detailed count scan)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE` (default `false`; experiment/retry aid that leaves the raw stage table in place for reuse; do not enable for normal scheduled refreshes)
+- `keep_raw_stage` task parameter / `--keep-raw-stage` CLI option (default `false`; experiment/retry aid that leaves the raw stage table in place for reuse; do not enable for normal scheduled refreshes)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES` (default `false`; when `true`, skips all non-primary-key stage indexes and records them as skipped; intended only for bounded proof runs)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE` (default `false`; retry only, resumes from an already-materialized stage table for the current import id)
+- `reuse_stage` task parameter / `--reuse-stage` CLI option (default `false`; retry only, resumes from an already-materialized stage table for the current import id)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_WORK_MEM`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAINTENANCE_WORK_MEM`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEMP_FILE_LIMIT` (best effort; skipped automatically when the database role cannot set it)
@@ -227,10 +226,9 @@ runs independent archive, coordinate, practice, and fallback checks in parallel.
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SYNCHRONOUS_COMMIT`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_JIT`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAX_PARALLEL_WORKERS_PER_GATHER`
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_LIMIT_PER_SOURCE` (bounded pilots only; an authenticated operator request can also pass `limit_per_source`)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_PUBLISH` (overrides publish decision; by default test mode skips publish and full mode publishes)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH`
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE` (`full` or `provider-directory-partial`; an authenticated operator request can also pass `refresh_mode`)
+- `limit_per_source` task parameter / `--limit-per-source` CLI option (bounded pilots only; defaults publish to `false` and refuses live-schema publication)
+- `publish` / `skip_publish` task parameters / `--publish` / `--no-publish` CLI options (by default test mode and row-limited pilots skip publish, and full mode publishes)
+- `refresh_mode` task parameter / `--refresh-mode` CLI option (`full` or `provider-directory-partial`)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE` (default `3`; an authenticated operator request can also pass `provider_directory_source_batch_size`, and the CLI exposes `--provider-directory-source-batch-size`; set `0` only for deliberate unbatched Provider Directory partial runs)
 - `HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS` (default `4`, clamped `1..6`; parallel snapshot-pinned `ctid` copy workers for partial replacement heap composition; set `1` to force the guarded sequential copy path)
 - `HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES` (default `16384`; minimum ordinary-heap page count before partial replacement composition shards across parallel `ctid` workers)

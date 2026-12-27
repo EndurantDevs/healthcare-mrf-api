@@ -98,8 +98,12 @@ def _configure_source_harness(monkeypatch, environment_flag_by_name, runtime_opt
     )
     monkeypatch.setattr(
         entity_address,
-        "_is_task_or_env_enabled",
-        lambda _task, key, *_args, **_kwargs: runtime_option_by_name.get(key, False),
+        "_is_task_flag_enabled",
+        lambda task, key, default=False: (
+            entity_address._is_truthy(task[key])
+            if task and task.get(key) not in (None, "")
+            else runtime_option_by_name.get(key, default)
+        ),
     )
     monkeypatch.setattr(
         entity_address,
@@ -110,7 +114,7 @@ def _configure_source_harness(monkeypatch, environment_flag_by_name, runtime_opt
     monkeypatch.setattr(entity_address, "_npi_table_ranges", AsyncMock(return_value=[]))
     monkeypatch.setattr(entity_address, "_should_require_inline_evidence", lambda: False)
     monkeypatch.setattr(entity_address, "_should_aggregate_source_record_ids", lambda: True)
-    monkeypatch.setattr(entity_address, "_should_keep_raw_stage", lambda: False)
+    monkeypatch.setattr(entity_address, "_should_keep_raw_stage", lambda *_args, **_kwargs: False)
     monkeypatch.setattr(entity_address, "_should_compute_final_summary_counts", lambda: True)
     monkeypatch.setattr(entity_address, "_prepare_inference_stage_indexes", AsyncMock())
     monkeypatch.setattr(entity_address, "_compact_hot_row_source_record_ids", AsyncMock(return_value=3))
@@ -301,19 +305,15 @@ async def test_materialization_rejects_dependent_views_before_stage_mutation(
 async def test_partial_refresh_rejects_reusing_a_full_refresh_stage(monkeypatch):
     monkeypatch.setattr(entity_address, "ensure_database", AsyncMock())
     monkeypatch.setattr(entity_address, "make_class", lambda _model, _date: _StageClass)
-    monkeypatch.setattr(
-        entity_address,
-        "_is_env_enabled",
-        lambda name, _default=False: name == "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE",
-    )
 
     import_context_by_key = {"import_date": "20260724", "context": {}}
     task_by_field = {
         "refresh_mode": entity_address.ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL,
         "provider_directory_partial_scope": "all",
+        "reuse_stage": True,
     }
 
-    with pytest.raises(RuntimeError, match="cannot be combined with.*REUSE_STAGE"):
+    with pytest.raises(RuntimeError, match="cannot be combined with reuse_stage"):
         await entity_address.process_data(import_context_by_key, task_by_field)
 
     assert import_context_by_key["context"]["partial_provider_directory_refresh"] is True
@@ -325,10 +325,9 @@ async def test_reused_stage_reconciles_current_model_columns(monkeypatch):
     (
         sql_events,
         _progress_events,
-        environment_flag_by_name,
+        _environment_flag_by_name,
         _runtime_option_by_name,
     ) = _configure_materialization_harness(monkeypatch)
-    environment_flag_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE"] = True
     ensure_columns = entity_address._ensure_entity_address_unified_live_columns
     import_context_by_key = {
         "import_date": "20260724",
@@ -337,7 +336,7 @@ async def test_reused_stage_reconciles_current_model_columns(monkeypatch):
 
     await entity_address.process_data(
         import_context_by_key,
-        {"publish": False, "limit_per_source": 0},
+        {"publish": False, "limit_per_source": 0, "reuse_stage": True},
     )
 
     ensure_columns.assert_awaited_once_with(
@@ -352,13 +351,14 @@ async def test_reused_stage_reconciles_current_model_columns(monkeypatch):
 @pytest.mark.asyncio
 async def test_reused_stage_rejects_pending_labels_before_materialization(monkeypatch):
     """A failed aggregate cannot be published by bypassing its completion phase."""
-    sql_events, _, flags, _ = _configure_materialization_harness(monkeypatch)
-    flags["HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE"] = True
+    sql_events, _, _, _ = _configure_materialization_harness(monkeypatch)
     reader = AsyncMock(return_value=(12, 0, 1))
     monkeypatch.setattr(entity_address.db, "first", reader)
     context_by_field = {"import_date": "20260724", "context": {}}
     with pytest.raises(RuntimeError, match="pending aggregate labels"):
-        await entity_address.process_data(context_by_field, {"publish": False, "limit_per_source": 0})
+        await entity_address.process_data(
+            context_by_field, {"publish": False, "limit_per_source": 0, "reuse_stage": True}
+        )
     assert not context_by_field["context"].get("stage_reused")
     assert not context_by_field["context"].get("run")
     assert "CREATE_STAGE" not in sql_events and not any("TRUNCATE" in statement for statement in sql_events)

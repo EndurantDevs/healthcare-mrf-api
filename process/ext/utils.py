@@ -817,16 +817,17 @@ def make_class(model_cls, table_suffix, schema_override=None):
     new_table_name = "_".join([model_cls.__tablename__, table_suffix])
     metadata = model_cls.metadata
 
-    if new_table_name in metadata.tables:
-        new_table = metadata.tables[new_table_name]
+    effective_schema = schema_override if schema_override is not None else getattr(model_cls.__table__, "schema", None)
+    table_key = f"{effective_schema}.{new_table_name}" if effective_schema else new_table_name
+    if table_key in metadata.tables:
+        new_table = metadata.tables[table_key]
     else:
-        new_table = model_cls.__table__.tometadata(metadata, name=new_table_name)
+        copy_kwargs = {} if schema_override is None else {"schema": schema_override}
+        new_table = model_cls.__table__.tometadata(metadata, name=new_table_name, **copy_kwargs)
         if "address_key" in new_table.c and list(new_table.c.keys())[-1] != "address_key":
             address_key_column = new_table.c.address_key
             new_table._columns.remove(address_key_column)
             new_table.append_column(address_key_column)
-        if schema_override is not None:
-            new_table.schema = schema_override
 
     mapper_options_by_name = dict(getattr(model_cls, "__mapper_args__", {}))
     mapper_options_by_name["concrete"] = True
@@ -851,7 +852,11 @@ def make_class(model_cls, table_suffix, schema_override=None):
     if not bases:
         bases = (model_cls,)
 
-    dynamic_name = f"{model_cls.__name__}_{table_suffix}"
+    dynamic_name = (
+        f"{model_cls.__name__}_{table_suffix}"
+        if schema_override is None
+        else f"{model_cls.__name__}_{schema_override}_{table_suffix}"
+    )
     dynamic_cls = type(dynamic_name, bases, class_attributes_by_name)
     _DYNAMIC_CLASS_CACHE[cache_key] = dynamic_cls
     return dynamic_cls

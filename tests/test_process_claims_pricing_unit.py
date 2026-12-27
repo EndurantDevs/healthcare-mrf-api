@@ -441,3 +441,42 @@ async def test_push_objects_with_retry_retries_deadlock(monkeypatch):
 
     await _push_objects_with_retry([{"provider_key": 1}], SimpleNamespace(__tablename__="pricing_provider"))
     assert attempt_count_by_status["count"] == 3
+
+
+def test_claims_pricing_test_cap_task_overrides_validate_and_reject_prod():
+    assert claims_pricing.TEST_PROVIDER_ROW_LIMIT == 5000
+    assert claims_pricing.TEST_PROVIDER_SERVICE_ROW_LIMIT == 10000
+    assert claims_pricing.TEST_GEO_SERVICE_ROW_LIMIT == 2000
+    assert claims_pricing.TEST_MAX_DOWNLOAD_BYTES == 25 * 1024 * 1024
+
+    with pytest.raises(ValueError, match="requires? test_mode=True"):
+        claims_pricing._claims_run_identity({"test_mode": False, "test_max_download_bytes": 1024})
+    with pytest.raises(ValueError, match="requires? test_mode=True"):
+        claims_pricing._claims_run_identity({"test_mode": False, "test_row_limits": {"provider": 10}})
+    with pytest.raises(ValueError, match="Unknown claims pricing test_row_limits dataset key"):
+        claims_pricing._claims_run_identity({"test_mode": True, "test_row_limits": {"invalid": 10}})
+
+    run_identity = claims_pricing._claims_run_identity(
+        {
+            "test_mode": True,
+            "test_row_limits": {"provider": 50, "provider_service": 75},
+            "test_max_download_bytes": 4096,
+        }
+    )
+    assert run_identity.test_row_limits == {"provider": 50, "provider_service": 75}
+    assert run_identity.test_max_download_bytes == 4096
+
+
+@pytest.mark.asyncio
+async def test_claims_pricing_finalize_refuses_live_schema_in_test_mode(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    publish_mock = AsyncMock()
+    monkeypatch.setattr(claims_pricing, "_materialize_and_publish_claims", publish_mock)
+    finalize_spec = claims_pricing._ClaimsFinalizeSpec("imp", "run-test", True, "mrf", "stage_test", 1)
+
+    with pytest.raises(RuntimeError, match="Refusing to publish test-mode claims-pricing run into live schema"):
+        await claims_pricing._finish_claims_tables(SimpleNamespace(), finalize_spec, {"test_mode": True})
+    publish_mock.assert_not_awaited()
+
+    non_live_spec = claims_pricing._ClaimsFinalizeSpec("imp", "run-test", True, "mrf_sandbox", "stage_test", 1)
+    claims_pricing._require_safe_claims_publish_target(non_live_spec, {"test_mode": True})

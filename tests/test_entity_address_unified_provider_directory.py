@@ -467,34 +467,11 @@ def test_provider_directory_source_selects_are_guarded_by_table_availability():
     assert "provider_directory_organization_affiliation AS affiliation" not in selects[0]
 
 
-def test_entity_address_task_bool_overrides_env(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY", "false")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE", "false")
+def test_entity_address_task_bool_ignores_retired_env(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY", "true")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE", "true")
 
-    assert (
-        entity_address_unified._is_task_or_env_enabled(
-            {"serving_only_refresh": True},
-            "serving_only_refresh",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY",
-            False,
-        )
-        is True
-    )
-    assert (
-        entity_address_unified._is_task_or_env_enabled(
-            {},
-            "serving_only_refresh",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY",
-            False,
-        )
-        is False
-    )
-    assert (
-        entity_address_unified._is_task_or_env_enabled(
-            {"reuse_raw_stage": True},
-            "reuse_raw_stage",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE",
-            False,
-        )
-        is True
-    )
+    assert entity_address_unified._is_task_flag_enabled({"serving_only_refresh": True}, "serving_only_refresh") is True
+    assert entity_address_unified._is_task_flag_enabled({}, "serving_only_refresh") is False
+    assert entity_address_unified._is_task_flag_enabled({"reuse_raw_stage": True}, "reuse_raw_stage") is True
+    assert entity_address_unified._is_task_flag_enabled({}, "reuse_raw_stage") is False

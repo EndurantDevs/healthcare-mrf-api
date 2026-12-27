@@ -8953,8 +8953,8 @@ def _expected_v4_graph_encoding_policy() -> dict[str, int]:
         "max_online_inferred_taxonomy_candidates": 37_000,
         "max_online_candidate_pattern_projection_members": 131_072,
         "npi_prefix_target": 201,
-        "max_npi_prefix_override_owners": 250_000,
-        "max_npi_prefix_override_bytes": 256 * 1024 * 1024,
+        "max_npi_prefix_override_owners": 2_000_000,
+        "max_npi_prefix_override_bytes": 2 * 1024 * 1024 * 1024,
     }
 
 
@@ -8962,7 +8962,7 @@ def test_v4_physical_identity_binds_encoding_policy_but_not_admission_caps(
     tmp_path,
     monkeypatch,
 ):
-    """Bind physical identity to bytes-on-disk policy, not admission caps."""
+    """Bind physical identity to bytes-on-disk policy, not admission caps or retired env vars."""
 
     _patch_v4_identity_binaries(tmp_path, monkeypatch)
     downloaded = _strict_v3_downloaded_job(
@@ -8975,13 +8975,13 @@ def test_v4_physical_identity_binds_encoding_policy_but_not_admission_caps(
     baseline = _v4_identity_fingerprint(downloaded)
     monkeypatch.setenv(
         "HLTHPRT_PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_OWNERS",
-        "250001",
+        "2000001",
     )
     monkeypatch.setenv(
         "HLTHPRT_PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_BYTES",
-        str(256 * 1024 * 1024 + 1),
+        str(2 * 1024 * 1024 * 1024 + 1),
     )
-    changed_encoding = _v4_identity_fingerprint(downloaded)
+    ignored_retired_env = _v4_identity_fingerprint(downloaded)
     monkeypatch.delenv("HLTHPRT_PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_OWNERS")
     monkeypatch.delenv("HLTHPRT_PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_BYTES")
     monkeypatch.setenv(
@@ -8989,12 +8989,29 @@ def test_v4_physical_identity_binds_encoding_policy_but_not_admission_caps(
         "777777777",
     )
     changed_admission = _v4_identity_fingerprint(downloaded)
+    with monkeypatch.context() as override_patch:
+        override_patch.setattr(
+            process_ptg,
+            "v4_graph_encoding_policy",
+            lambda: {
+                **_expected_v4_graph_encoding_policy(),
+                "max_npi_prefix_override_owners": 2_000_001,
+            },
+        )
+        changed_encoding = _v4_identity_fingerprint(downloaded)
 
+    assert ignored_retired_env == baseline
     assert changed_encoding != baseline
     assert changed_admission == baseline
     assert (
         process_ptg._shared_v3_scanner_identity()["provider_graph_encoding_policy"]
         == _expected_v4_graph_encoding_policy()
+    )
+    assert (
+        process_ptg.v4_graph_encoding_policy({"max_npi_prefix_override_owners": 2_000_001})[
+            "max_npi_prefix_override_owners"
+        ]
+        == 2_000_001
     )
 
 

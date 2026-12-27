@@ -133,6 +133,45 @@ def test_catalog_resolution_and_monthly_freshness_detection():
     assert resolved_rotated["home_health_hhcahps"].dataset_id == "zzzz-9999"
 
 
+def test_catalog_resolution_explicit_overrides_and_retired_env_ignored(monkeypatch):
+    """Explicit ID and download URL overrides work; explicit ID disables title fallback; retired env vars are ignored."""
+    catalog_by_key = {
+        "dataset": [
+            {
+                "identifier": "custom-1234" if spec.dataset_key == "hospital_general" else spec.default_dataset_id,
+                "title": (
+                    "Home Health Care - Patient Survey (HHCAHPS) 2025Q2 to 2026Q1"
+                    if spec.dataset_key == "home_health_hhcahps"
+                    else spec.title_exact[0].title()
+                ),
+                "modified": "2026-10-26",
+                "distribution": [{"downloadURL": f"https://data.cms.gov/provider-data/files/{spec.dataset_key}.csv"}],
+            }
+            for spec in CARE_COMPARE_DATASET_SPECS
+        ]
+    }
+    monkeypatch.setenv("HLTHPRT_CMS_CC_HOSPITAL_GENERAL_URL", "https://ignored.example/hospital.csv")
+    monkeypatch.setenv("HLTHPRT_CMS_CC_ASC_QUALITY_ID", "ignored-id")
+
+    resolved_by_key = resolve_datasets_from_catalog(
+        catalog_by_key,
+        dataset_id_overrides={"hospital_general": "custom-1234"},
+        download_url_overrides={"asc_quality": "https://override.example/asc.csv"},
+    )
+    assert resolved_by_key["hospital_general"].dataset_id == "custom-1234"
+    assert resolved_by_key["hospital_general"].download_url == (
+        "https://data.cms.gov/provider-data/files/hospital_general.csv"
+    )
+    assert resolved_by_key["asc_quality"].dataset_id == "4jcv-atw7"
+    assert resolved_by_key["asc_quality"].download_url == "https://override.example/asc.csv"
+
+    with pytest.raises(ValueError, match="hospital_general"):
+        resolve_datasets_from_catalog(
+            catalog_by_key,
+            dataset_id_overrides={"hospital_general": "missing-9999"},
+        )
+
+
 def test_hospital_general_parser():
     """Verify Hospital General Information star rating and measure group parsing."""
     now = dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.UTC)

@@ -315,3 +315,65 @@ async def test_live_upsert_casts_bind_params_to_varchar(monkeypatch):
     assert "CAST(:from_code AS varchar)" in sql_blob
     assert "CAST(:to_system AS varchar)" in sql_blob
     assert "CAST(:to_code AS varchar)" in sql_blob
+
+
+def test_drug_claims_test_cap_task_overrides_validate_and_reject_prod():
+    assert drug_claims.TEST_PROVIDER_DRUG_ROW_LIMIT == 10000
+    assert drug_claims.TEST_DRUG_SPENDING_ROW_LIMIT == 2000
+    assert drug_claims.TEST_MAX_DOWNLOAD_BYTES == 25 * 1024 * 1024
+
+    redis = SimpleNamespace()
+    with pytest.raises(ValueError, match="requires? test_mode=True"):
+        drug_claims._drug_claims_start_request({"redis": redis}, {"test_mode": False, "test_max_download_bytes": 1024})
+    with pytest.raises(ValueError, match="requires? test_mode=True"):
+        drug_claims._drug_claims_start_request(
+            {"redis": redis}, {"test_mode": False, "test_row_limits": {"provider_drug": 10}}
+        )
+    with pytest.raises(ValueError, match="Unknown drug claims test_row_limits dataset key"):
+        drug_claims._drug_claims_start_request(
+            {"redis": redis}, {"test_mode": True, "test_row_limits": {"unknown": 10}}
+        )
+
+    request = drug_claims._drug_claims_start_request(
+        {"redis": redis},
+        {
+            "test_mode": True,
+            "test_row_limits": {"provider_drug": 50, "drug_spending": 20},
+            "test_max_download_bytes": 4096,
+        },
+    )
+    assert request.test_row_limits == {"provider_drug": 50, "drug_spending": 20}
+    assert request.test_max_download_bytes == 4096
+
+
+@pytest.mark.asyncio
+async def test_drug_claims_finalize_refuses_live_schema_in_test_mode(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    publish_mock = AsyncMock()
+    monkeypatch.setattr(drug_claims, "_publish_by_table_rename", publish_mock)
+    request = drug_claims.DrugClaimsFinalizeRequest(
+        test_mode=True,
+        import_id="imp",
+        run_id="run-test",
+        stage_suffix="stage_test",
+        schema="mrf",
+        redis=SimpleNamespace(),
+        manifest={"test_mode": True},
+        expected_chunks=1,
+    )
+
+    with pytest.raises(RuntimeError, match="Refusing to publish test-mode drug-claims run into live schema"):
+        await drug_claims._materialize_and_publish_drug_claims(request)
+    publish_mock.assert_not_awaited()
+
+    non_live_request = drug_claims.DrugClaimsFinalizeRequest(
+        test_mode=True,
+        import_id="imp",
+        run_id="run-test",
+        stage_suffix="stage_test",
+        schema="mrf_sandbox",
+        redis=SimpleNamespace(),
+        manifest={"test_mode": True},
+        expected_chunks=1,
+    )
+    drug_claims._require_safe_drug_claims_publish_target(non_live_request)

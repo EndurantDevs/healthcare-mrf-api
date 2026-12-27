@@ -108,6 +108,7 @@ class OrdinaryScratchLedger:
     attempt_started_at: str = ""
     is_attempt_unique: bool = False
     is_test_mode: bool = False
+    reuse_stage: bool = False
     started_at_utc: datetime.datetime = field(default_factory=_utc_now_naive)
     owned_by_name: dict[str, str] = field(default_factory=dict)
     stage_and_support_disarmed: bool = False
@@ -414,20 +415,26 @@ def _bind_shared_import_date(
     sync_import_date(context, current_date, is_attempt_unique=False)
 
 
-def _is_shared_override_or_reuse_mode(native: Any, task: dict) -> bool:
+def _is_shared_override_or_reuse_mode(native: Any, task: dict, context: dict | None = None) -> bool:
     return (
         bool(os.getenv("HLTHPRT_IMPORT_ID_OVERRIDE", "").strip())
-        or native._is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", False)
-        or native._is_task_or_env_enabled(
-            task, "reuse_raw_stage", "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE", False
-        )
-        or bool(native._should_keep_raw_stage())
+        or native._is_task_flag_enabled(task, "reuse_stage", False)
+        or bool((context or {}).get("reuse_stage"))
+        or native._is_task_flag_enabled(task, "reuse_raw_stage", False)
+        or bool((context or {}).get("reuse_raw_stage"))
+        or bool(native._should_keep_raw_stage(task, context))
     )
 
 
 def bind_ordinary_attempt_import_date(native: Any, ctx: dict, task: dict) -> None:
     """Mint a fresh attempt-unique suffix for every ordinary build; shared/caller-overridden dates fail closed."""
     context = ctx.setdefault("context", {})
+    if native._is_task_flag_enabled(task, "reuse_stage", False):
+        context["reuse_stage"] = True
+    if native._is_task_flag_enabled(task, "reuse_raw_stage", False):
+        context["reuse_raw_stage"] = True
+    if native._is_task_flag_enabled(task, "keep_raw_stage", False):
+        context["keep_raw_stage"] = True
     current_date = str(ctx.get("import_date") or "").strip()
     has_matching_identity = _has_matching_continuing_identity(ctx, context)
     if context.get("_address_stage_attempt"):
@@ -445,7 +452,7 @@ def bind_ordinary_attempt_import_date(native: Any, ctx: dict, task: dict) -> Non
         return
     startup_id = str(context.get("_startup_default_import_date") or "").strip()
     unique_id = str(context.get("_ordinary_unique_import_date") or "").strip()
-    if _is_shared_override_or_reuse_mode(native, task):
+    if _is_shared_override_or_reuse_mode(native, task, context):
         _bind_shared_import_date(
             native,
             ctx,
@@ -493,6 +500,7 @@ def sync_import_date(
         ledger.is_attempt_unique = bool(is_attempt_unique)
     if isinstance(context, dict):
         ledger.is_test_mode = bool(context.get("test_mode", False))
+        ledger.reuse_stage = bool(context.get("reuse_stage", False))
 
 
 def record_created(
@@ -614,7 +622,7 @@ def select_tables_to_drop(
     if ledger.all_disarmed or context.get("cutover_committed") or context.get("cutover_commit_state") == "committed":
         return []
     should_preserve_stage_and_support = _should_preserve_stage_and_support(native, ledger, context, error)
-    should_keep_raw = bool(native._should_keep_raw_stage())
+    should_keep_raw = bool(native._should_keep_raw_stage(None, context))
     selected_targets: list[tuple[str, str]] = []
     for table_name, role in ledger.owned_by_name.items():
         if is_protected_relation_name(native, table_name):
@@ -932,6 +940,7 @@ def _new_attempt_ledger(
         attempt_started_at=attempt_started_at,
         is_attempt_unique=is_unique,
         is_test_mode=bool(context.get("test_mode", False)),
+        reuse_stage=bool(context.get("reuse_stage", False)),
     )
 
 

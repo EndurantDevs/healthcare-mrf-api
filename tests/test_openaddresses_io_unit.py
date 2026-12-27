@@ -1,14 +1,14 @@
-import importlib
 import asyncio
+import importlib
 import json
 
 import pytest
 
 from process.control_cancel import ImportCancelledError
 
-
 openaddresses = importlib.import_module("process.openaddresses")
 control_imports = importlib.import_module("api.control_imports")
+
 
 class _FakeDownloadContent:
     def __init__(self, chunks):
@@ -219,10 +219,16 @@ async def test_openaddresses_remote_sources_load_in_parallel(monkeypatch):
         )
         await asyncio.sleep(0.01)
         concurrency_by_metric["active"] -= 1
-        return kwargs["source_item"]["source"], 10, 5, 1, {
-            "missing_zip5": 1,
-            "not_point": 4,
-        }
+        return (
+            kwargs["source_item"]["source"],
+            10,
+            5,
+            1,
+            {
+                "missing_zip5": 1,
+                "not_point": 4,
+            },
+        )
 
     monkeypatch.setenv("HLTHPRT_OPENADDRESSES_API_TOKEN", "test-token")
     monkeypatch.setattr(openaddresses, "_fetch_json", fake_fetch_json)
@@ -280,34 +286,27 @@ async def test_openaddresses_remote_resume_selects_only_requested_sources(
         return source, 1, 1, 0, {}
 
     monkeypatch.setenv("HLTHPRT_OPENADDRESSES_API_TOKEN", "synthetic-token")
-    for name in ("LOCAL_FILES", "START_INDEX", "END_INDEX", "START_SOURCE"):
-        monkeypatch.delenv(f"HLTHPRT_OPENADDRESSES_{name}", raising=False)
     monkeypatch.setattr(openaddresses, "_fetch_json", fake_fetch_json)
     monkeypatch.setattr(openaddresses, "_load_source_item", fake_load_source_item)
     monkeypatch.setattr(openaddresses, "_emit_load_progress", lambda **_payload: None)
 
     task_map = {"source_concurrency": 1, **selection}
+    run_context_by_field = {"context": {"test_mode": False}}
     if error:
         with pytest.raises(RuntimeError, match=error):
-            await openaddresses._load_openaddresses_data({"context": {"test_mode": False}}, task_map, object, object)
+            await openaddresses._load_openaddresses_data(run_context_by_field, task_map, object, object)
     else:
-        stats = await openaddresses._load_openaddresses_data({"context": {"test_mode": False}}, task_map, object, object)
+        stats = await openaddresses._load_openaddresses_data(run_context_by_field, task_map, object, object)
         assert stats["processed_files"] == len(expected_sources)
+        assert run_context_by_field["context"]["bounded_or_sliced"] is bool(selection)
     assert loaded_sources == expected_sources
 
 
 @pytest.mark.asyncio
 async def test_openaddresses_remote_tempdir_ignores_cleanup_errors(monkeypatch, tmp_path):
+    """Remote OpenAddresses downloads pass ignore_cleanup_errors=True to TemporaryDirectory."""
     tempdir_kwargs = []
-    source_entries = [
-        {
-            "source": "us/tx/source-1",
-            "layer": "addresses",
-            "output": {"output": True},
-            "id": 1,
-            "job": 1,
-        }
-    ]
+    source_entries = [{"source": "us/tx/source-1", "layer": "addresses", "output": {"output": True}, "id": 1, "job": 1}]
 
     class FakeTemporaryDirectory:
         def __init__(self, **kwargs):
@@ -323,10 +322,8 @@ async def test_openaddresses_remote_tempdir_ignores_cleanup_errors(monkeypatch, 
         return source_entries
 
     async def fake_load_source_item(**kwargs):
-        return kwargs["source_item"]["source"], 10, 5, 1, {
-            "missing_zip5": 1,
-            "not_point": 4,
-        }
+        rejections_by_reason = {"missing_zip5": 1, "not_point": 4}
+        return kwargs["source_item"]["source"], 10, 5, 1, rejections_by_reason
 
     monkeypatch.setenv("HLTHPRT_OPENADDRESSES_API_TOKEN", "test-token")
     monkeypatch.setattr(openaddresses.tempfile, "TemporaryDirectory", FakeTemporaryDirectory)
@@ -374,10 +371,16 @@ async def test_openaddresses_remote_test_mode_honors_source_concurrency(monkeypa
         )
         await asyncio.sleep(0.01)
         concurrency_by_metric["active"] -= 1
-        return kwargs["source_item"]["source"], 10, 5, 1, {
-            "missing_zip5": 1,
-            "not_point": 4,
-        }
+        return (
+            kwargs["source_item"]["source"],
+            10,
+            5,
+            1,
+            {
+                "missing_zip5": 1,
+                "not_point": 4,
+            },
+        )
 
     monkeypatch.setenv("HLTHPRT_OPENADDRESSES_API_TOKEN", "test-token")
     monkeypatch.setattr(openaddresses, "_fetch_json", fake_fetch_json)

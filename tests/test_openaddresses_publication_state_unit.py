@@ -537,7 +537,7 @@ async def test_openaddresses_enrollment_follows_indexes_and_precedes_rotation(mo
     monkeypatch.setattr(openaddresses, "_complete_published_generation", completed)
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
     await openaddresses.publish_openaddresses_generation(
-        {"import_date": "test", "context": {"run": 1, "test_mode": True}}
+        {"import_date": "test", "context": {"run": 1, "test_mode": False, "min_rows": 1}}
     )
     assert events.index("enroll") < next(i for i, event in enumerate(events) if "ALTER TABLE" in event)
     assert "commit" in events

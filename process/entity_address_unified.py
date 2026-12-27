@@ -14,7 +14,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from arq import create_pool
 from sqlalchemy.dialects import postgresql
@@ -45,6 +45,7 @@ from process import entity_address_post_stage_fast as post_stage_fast
 from process import entity_address_pre_cutover as pre_cutover
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_prepared_doctors as prepared_doctors
+from process import entity_address_publish_validation as _publish_guard
 from process import entity_address_publish_validation as publish_validation
 from process import entity_address_result_generation as result_generation
 from process import entity_address_rows_native as row_preparation
@@ -365,13 +366,7 @@ def _coerce_str_list(value) -> list[str]:
 
 
 def _entity_address_refresh_mode(task: dict) -> str:
-    raw = (
-        task.get("refresh_mode")
-        or task.get("mode")
-        or task.get("refresh_scope")
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE")
-        or ""
-    )
+    raw = task.get("refresh_mode") or task.get("mode") or task.get("refresh_scope") or ""
     normalized_mode = str(raw).strip().lower().replace("_", "-")
     if not normalized_mode:
         return ENTITY_ADDRESS_REFRESH_MODE_FULL
@@ -399,19 +394,12 @@ def _entity_address_refresh_mode(task: dict) -> str:
 
 
 def _entity_address_provider_directory_source_ids(task: dict) -> list[str]:
-    explicit = (
-        task.get("provider_directory_source_ids")
-        or task.get("provider_directory_source_id")
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_IDS")
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_ID")
-    )
+    explicit = task.get("provider_directory_source_ids") or task.get("provider_directory_source_id")
     return _coerce_str_list(explicit)
 
 
 def _entity_address_provider_directory_run_id(task: dict) -> str | None:
-    return _clean_optional(
-        task.get("provider_directory_run_id") or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_RUN_ID")
-    )
+    return _clean_optional(task.get("provider_directory_run_id"))
 
 
 def _entity_address_provider_directory_dataset_id(task: dict) -> str | None:
@@ -494,11 +482,7 @@ def _provider_directory_source_id_batches(
 
 
 def _entity_address_provider_directory_partial_scope(task: dict) -> str:
-    raw = (
-        task.get("provider_directory_partial_scope")
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_PARTIAL_SCOPE")
-        or DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE
-    )
+    raw = task.get("provider_directory_partial_scope") or DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE
     value = str(raw).strip().lower().replace("_", "-")
     if value in {"latest", "latest-run", "latest-complete", "latest-completed-run"}:
         return "latest-run"
@@ -507,7 +491,22 @@ def _entity_address_provider_directory_partial_scope(task: dict) -> str:
     raise ValueError(f"Unsupported provider_directory_partial_scope {raw!r}; expected latest-run or all")
 
 
-def _is_publish_requested(task: dict, *, test_mode: bool) -> bool:
+def _has_positive_source_limit(task: Mapping[str, Any] | None = None, limit_per_source: int | None = None) -> bool:
+    raw_limit = limit_per_source
+    if raw_limit is None and task:
+        raw_limit = task.get("limit_per_source")
+        if raw_limit in (None, ""):
+            raw_limit = task.get("source_limit")
+    return raw_limit not in (None, "") and int(raw_limit) > 0
+
+
+def _is_task_flag_enabled(task: Mapping[str, Any] | None, key: str, default: bool = False) -> bool:
+    if task and task.get(key) not in (None, ""):
+        return _is_truthy(task.get(key))
+    return default
+
+
+def _is_publish_requested(task: dict, *, test_mode: bool, limit_per_source: int | None = None) -> bool:
     """Return whether this run should publish staged entity-address tables.
 
     Bounded/test pilots are stage-only by default so they can prove runtime
@@ -518,19 +517,7 @@ def _is_publish_requested(task: dict, *, test_mode: bool) -> bool:
         return not _is_truthy(task.get("skip_publish"))
     if task.get("publish") not in (None, ""):
         return _is_truthy(task.get("publish"))
-    env_publish = os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PUBLISH")
-    if env_publish not in (None, ""):
-        return _is_truthy(env_publish)
-    env_skip = os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH")
-    if env_skip not in (None, ""):
-        return not _is_truthy(env_skip)
-    return not test_mode
-
-
-def _is_task_or_env_enabled(task: dict, key: str, env_name: str, default: bool) -> bool:
-    if task.get(key) not in (None, ""):
-        return _is_truthy(task.get(key))
-    return _is_env_enabled(env_name, default)
+    return not (test_mode or _has_positive_source_limit(task, limit_per_source))
 
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
@@ -976,11 +963,10 @@ def _should_compute_final_summary_counts() -> bool:
     )
 
 
-def _should_keep_raw_stage() -> bool:
-    return _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE",
-        DEFAULT_KEEP_RAW_STAGE,
-    )
+def _should_keep_raw_stage(task: Mapping[str, Any] | None = None, context: Mapping[str, Any] | None = None) -> bool:
+    if task and task.get("keep_raw_stage") not in (None, ""):
+        return _is_truthy(task.get("keep_raw_stage"))
+    return _is_task_flag_enabled(context, "keep_raw_stage", DEFAULT_KEEP_RAW_STAGE)
 
 
 def _raw_group_index_profile() -> str:
@@ -1051,8 +1037,11 @@ def _is_stage_index_enabled(stage_cls, index: dict) -> bool:
     return _is_main_index_enabled(index_name, _stage_index_profile())
 
 
-def _support_stage_classes(import_date: str) -> dict[type, type]:
-    return {model: make_class(model, import_date) for model in SUPPORT_TABLE_MODELS}
+def _support_stage_classes(import_date: str, db_schema: str | None = None) -> dict[type, type]:
+    return {
+        model: _publish_guard.stage_model_class(make_class, model, import_date, db_schema)
+        for model in SUPPORT_TABLE_MODELS
+    }
 
 
 def _compact_stage_table_name(stage_table: str) -> str:
@@ -1882,7 +1871,9 @@ async def _verify_logged_replacement_stage(db_schema: str, table_name: str, cont
 
 
 async def _prepare_support_stage_tables(db_schema: str, import_date: str) -> dict[type, type]:
-    stage_classes = _support_stage_classes(import_date)
+    stage_classes = _publish_guard.support_stage_classes_for_schema(
+        _support_stage_classes, EntityAddressUnified, import_date, db_schema
+    )
     should_use_heap_load = _is_env_enabled(
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_HEAP_LOAD",
         DEFAULT_SUPPORT_HEAP_LOAD,
@@ -10779,6 +10770,14 @@ async def process_entity_address_unified_data(ctx, task=None):
     if "test_mode" in task:
         context["test_mode"] = bool(task.get("test_mode"))
     test_mode = bool(context.get("test_mode", False))
+    should_reuse_stage = _is_task_flag_enabled(task, "reuse_stage", False)
+    should_reuse_raw_stage = _is_task_flag_enabled(task, "reuse_raw_stage", False)
+    should_keep_raw_stage = _should_keep_raw_stage(task, context)
+    context.update(
+        reuse_stage=should_reuse_stage,
+        reuse_raw_stage=should_reuse_raw_stage,
+        keep_raw_stage=should_keep_raw_stage,
+    )
     context["publish_requested"] = _is_publish_requested(task, test_mode=test_mode)
     refresh_mode = _entity_address_refresh_mode(task)
     is_partial_provider_directory_refresh = refresh_mode == ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL
@@ -10815,13 +10814,7 @@ async def process_entity_address_unified_data(ctx, task=None):
     should_aggregate_source_record_ids = _should_aggregate_source_record_ids()
     context["aggregate_source_record_ids"] = should_aggregate_source_record_ids
     serving_only_refresh = is_partial_provider_directory_refresh or (
-        not partial_source_refresh
-        and _is_task_or_env_enabled(
-            task,
-            "serving_only_refresh",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY",
-            DEFAULT_SERVING_ONLY_REFRESH,
-        )
+        not partial_source_refresh and _is_task_flag_enabled(task, "serving_only_refresh", DEFAULT_SERVING_ONLY_REFRESH)
     )
     context["serving_only_refresh"] = serving_only_refresh
     context["support_stage_skipped"] = False
@@ -10834,15 +10827,12 @@ async def process_entity_address_unified_data(ctx, task=None):
     await ensure_database(test_mode)
 
     import_date = ctx["import_date"]
-    db_schema = os.getenv("HLTHPRT_DB_SCHEMA") if os.getenv("HLTHPRT_DB_SCHEMA") else "mrf"
-    stage_cls = make_class(EntityAddressUnified, import_date)
+    live_schema = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
+    db_schema = _validate_schema_name(context.get("target_schema") or live_schema)
+    stage_cls = _publish_guard.stage_model_class(make_class, EntityAddressUnified, import_date, db_schema)
     stage_table = stage_cls.__tablename__
-    should_reuse_stage = _is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE", False)
     if partial_source_refresh and should_reuse_stage:
-        raise RuntimeError(
-            f"entity-address-unified {refresh_mode} refresh cannot be combined with "
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE."
-        )
+        raise RuntimeError(f"entity-address-unified {refresh_mode} refresh cannot be combined with reuse_stage.")
     if should_reuse_stage:
         scratch_cleanup.require_reusable_stage_target(importlib.import_module(__name__), db_schema, stage_table)
 
@@ -10860,8 +10850,7 @@ async def process_entity_address_unified_data(ctx, task=None):
         if should_reuse_stage:
             if not await _has_table(db_schema, stage_table):
                 raise RuntimeError(
-                    f"HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE requested, "
-                    f"but {db_schema}.{stage_table} does not exist"
+                    f"entity-address-unified reuse_stage requested, but {db_schema}.{stage_table} does not exist"
                 )
             await _ensure_entity_address_unified_live_columns(
                 db_schema,
@@ -10952,6 +10941,7 @@ async def process_entity_address_unified_data(ctx, task=None):
             importlib.import_module(__name__), db_schema, stage_table, alias_base_address_version
         )
         context["stage_reused"] = True
+        await _publish_guard.propagate_reused_bounded_stage(preparation_admission, db, db_schema, stage_table, context)
     if is_partial_provider_directory_refresh and await _has_table(db_schema, EntityAddressUnified.__tablename__):
         version_table = EntityAddressUnified.__tablename__
         stale_versions = int(
@@ -10992,22 +10982,11 @@ async def process_entity_address_unified_data(ctx, task=None):
                 total=approved_candidate_promotions,
                 message=f"promoted {approved_candidate_promotions} approved facility-anchor NPI candidates",
             )
-    test_limit_per_source: int | None = None
-    limit_any_mode_raw = (
-        task.get("limit_per_source") if task.get("limit_per_source") not in (None, "") else task.get("source_limit")
-    )
-    if limit_any_mode_raw in (None, ""):
-        limit_any_mode_raw = os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_LIMIT_PER_SOURCE")
-    if limit_any_mode_raw not in (None, ""):
-        test_limit_per_source = max(int(limit_any_mode_raw), 0)
-    elif test_mode:
-        test_limit_per_source = int(
-            os.getenv(
-                "HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEST_LIMIT_PER_SOURCE",
-                str(DEFAULT_TEST_LIMIT_PER_SOURCE),
-            )
-        )
+    test_limit_per_source = _publish_guard.resolve_limit_per_source(task, test_mode, DEFAULT_TEST_LIMIT_PER_SOURCE)
     context["limit_per_source"] = test_limit_per_source
+    is_bounded_run = _publish_guard.is_bounded_sample_run(test_mode, test_limit_per_source)
+    if is_bounded_run and not should_reuse_stage:
+        await _publish_guard.mark_stage_bounded(preparation_admission, db_schema, stage_table)
     missing_fence_relations = _missing_provider_directory_fence_relations(available_relation_map)
     has_compatibility_data = False
     if missing_fence_relations:
@@ -11236,7 +11215,9 @@ async def process_entity_address_unified_data(ctx, task=None):
         ctx["context"]["support_stage_prepared"] = True
         ctx["context"]["support_stage_indexes_prepared"] = False
     else:
-        support_stage_class_map = _support_stage_classes(import_date)
+        support_stage_class_map = _publish_guard.support_stage_classes_for_schema(
+            _support_stage_classes, EntityAddressUnified, import_date, db_schema
+        )
 
     should_build_network_bridge = _is_env_enabled(
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE",
@@ -11338,12 +11319,6 @@ async def process_entity_address_unified_data(ctx, task=None):
         checksum_ranges = _integer_ranges(-(2**31), 2**31 - 1, enrich_shards) if enrich_shards > 1 else []
         raw_table = _raw_stage_table_name(stage_table)
         use_unlogged_raw = _is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_RAW_STAGE", True)
-        should_reuse_raw_stage = _is_task_or_env_enabled(
-            task,
-            "reuse_raw_stage",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE",
-            False,
-        )
         if should_reuse_raw_stage:
             if not await _has_table(db_schema, raw_table):
                 raise RuntimeError(
@@ -11375,6 +11350,14 @@ async def process_entity_address_unified_data(ctx, task=None):
                     "reused entity-address-unified raw stage uses a stale address "
                     "alias generation; reload the raw stage"
                 )
+            await _publish_guard.propagate_reused_bounded_stage(
+                preparation_admission,
+                db,
+                db_schema,
+                raw_table,
+                context,
+                mark_target_table=None if should_reuse_stage else stage_table,
+            )
             if run_id:
                 enqueue_live_progress(
                     run_id=run_id,
@@ -11391,6 +11374,8 @@ async def process_entity_address_unified_data(ctx, task=None):
                 db_schema, raw_table, _prepare_raw_stage_sql(db_schema, raw_table, unlogged=use_unlogged_raw)
             )
             await preparation_admission.stage_status(_disable_autovacuum_sql(db_schema, raw_table))
+            if is_bounded_run:
+                await _publish_guard.mark_stage_bounded(preparation_admission, db_schema, raw_table)
 
             sem = asyncio.Semaphore(source_concurrency)
             source_progress_lock = asyncio.Lock()
@@ -11722,9 +11707,7 @@ async def process_entity_address_unified_data(ctx, task=None):
         os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE", "false")
     ).strip().lower() in {"1", "true", "yes", "on"}
     if test_mode:
-        should_enable_inference = str(
-            os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEST_ENABLE_INFERENCE", "false")
-        ).strip().lower() in {"1", "true", "yes", "on"}
+        should_enable_inference = _is_task_flag_enabled(task, "test_enable_inference", False)
 
     if (
         should_enable_inference
@@ -12058,7 +12041,7 @@ async def process_entity_address_unified_data(ctx, task=None):
         )
         context["support_stage_populated"] = True
         context["support_counts"] = support_counts_by_kind
-    if raw_table and _should_keep_raw_stage():
+    if raw_table and should_keep_raw_stage:
         context["raw_stage_kept"] = True
         context["raw_stage_table"] = raw_table
     elif raw_table:
@@ -12366,7 +12349,8 @@ async def publish_entity_address_unified_generation(
 
     await ensure_database(bool(context.get("test_mode")))
 
-    db_schema = os.getenv("HLTHPRT_DB_SCHEMA") if os.getenv("HLTHPRT_DB_SCHEMA") else "mrf"
+    live_schema = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
+    db_schema = _validate_schema_name(context.get("target_schema") or live_schema)
     geo_dependency_options_dict = candidate_preparation.geo_dependency_options()
     if dependency_bindings is not None:
         selected = prepared_doctors._named_prepared_geo_bindings(db_schema, dependency_bindings)
@@ -12395,9 +12379,15 @@ async def publish_entity_address_unified_generation(
     has_named_preparation = named_prepared_bindings is not None and candidate_preparation.current() is not None
     if has_named_preparation and not prepare_only:
         raise RuntimeError("entity_address_named_geo_requires_prepare_only")
-    stage_cls = make_class(EntityAddressUnified, import_date)
+    stage_cls = _publish_guard.stage_model_class(make_class, EntityAddressUnified, import_date, db_schema)
     serving_only_refresh = bool(context.get("serving_only_refresh"))
-    support_stage_class_map = {} if serving_only_refresh else _support_stage_classes(import_date)
+    support_stage_class_map = (
+        {}
+        if serving_only_refresh
+        else _publish_guard.support_stage_classes_for_schema(
+            _support_stage_classes, EntityAddressUnified, import_date, db_schema
+        )
+    )
     affected_group_table = str(
         context.get("partial_affected_group_table")
         or context.get("partial_provider_directory_affected_group_table")
@@ -12517,6 +12507,9 @@ async def publish_entity_address_unified_generation(
         print_time_info(context.get("start"))
         return
 
+    _publish_guard.require_safe_publish_target(
+        db_schema=db_schema, live_schema=live_schema, context=context, prepare_only=prepare_only
+    )
     _validate_publish_row_count(
         stage_rows=stage_rows,
         previous_rows=previous_rows,
@@ -12816,7 +12809,9 @@ async def run_entity_address_unified_command(
     publish: bool | None = None,
     refresh_mode: str | None = None,
     serving_only_refresh: bool | None = None,
+    reuse_stage: bool | None = None,
     reuse_raw_stage: bool | None = None,
+    keep_raw_stage: bool | None = None,
     provider_directory_run_id: str | None = None,
     provider_directory_source_ids: list[str] | tuple[str, ...] | str | None = None,
     provider_directory_dataset_id: str | None = None,
@@ -12838,8 +12833,12 @@ async def run_entity_address_unified_command(
         task_payload_map["refresh_mode"] = refresh_mode
     if serving_only_refresh is not None:
         task_payload_map["serving_only_refresh"] = bool(serving_only_refresh)
+    if reuse_stage is not None:
+        task_payload_map["reuse_stage"] = bool(reuse_stage)
     if reuse_raw_stage is not None:
         task_payload_map["reuse_raw_stage"] = bool(reuse_raw_stage)
+    if keep_raw_stage is not None:
+        task_payload_map["keep_raw_stage"] = bool(keep_raw_stage)
     if provider_directory_run_id:
         task_payload_map["provider_directory_run_id"] = provider_directory_run_id
     source_ids = _coerce_str_list(provider_directory_source_ids)

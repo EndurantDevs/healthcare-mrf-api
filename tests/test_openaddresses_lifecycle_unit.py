@@ -125,7 +125,8 @@ async def test_openaddresses_shutdown_uses_job_import_id_from_shared_context(mon
             "import_date": "startupwrong",
             "context": {
                 "run": 1,
-                "test_mode": True,
+                "test_mode": False,
+                "min_rows": 1,
                 "import_date": "oadev20260619",
             },
         }
@@ -347,11 +348,8 @@ def test_openaddresses_source_filter_and_task_bounds(monkeypatch):
     )
 
     assert openaddresses._us_data_items(source_items) == [source_items[3]]
-    assert openaddresses._local_files_from_env() == [
-        openaddresses.Path("/tmp/first.geojson"),
-        openaddresses.Path("/tmp/second.geojson"),
-    ]
-    assert openaddresses._local_files_from_task_or_env({"local_files": "/tmp/one.geojson, /tmp/two.geojson"}) == [
+    assert openaddresses._local_files_from_task({}) == []
+    assert openaddresses._local_files_from_task({"local_files": "/tmp/one.geojson, /tmp/two.geojson"}) == [
         openaddresses.Path("/tmp/one.geojson"),
         openaddresses.Path("/tmp/two.geojson"),
     ]
@@ -366,14 +364,136 @@ def test_openaddresses_source_filter_and_task_bounds(monkeypatch):
         )
         == 8
     )
-    assert openaddresses._is_task_or_env_flag_enabled(
-        {"enabled": "yes"},
-        "enabled",
-        "HLTHPRT_OPENADDRESSES_ENABLED",
+    assert openaddresses._is_task_flag_enabled({"enabled": "yes"}, "enabled")
+    assert not openaddresses._is_task_flag_enabled({"enabled": "off"}, "enabled", default=True)
+
+
+@pytest.mark.asyncio
+async def test_openaddresses_rejects_test_limits_when_not_in_test_mode():
+    with pytest.raises(ValueError, match="require test_mode=True"):
+        await openaddresses._load_openaddresses_data(
+            {"context": {"test_mode": False}},
+            {"test_file_limit": 2},
+            object,
+            object,
+        )
+    with pytest.raises(ValueError, match="require test_mode=True"):
+        await openaddresses._load_openaddresses_data(
+            {"context": {"test_mode": False}},
+            {"test_row_limit": 50},
+            object,
+            object,
+        )
+
+
+@pytest.mark.asyncio
+async def test_openaddresses_publish_refuses_bounded_or_sliced_live_schema(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    ensure_db = AsyncMock()
+    monkeypatch.setattr(openaddresses, "ensure_database", ensure_db)
+
+    for context_fields in (
+        {"run": 1, "test_mode": True},
+        {"run": 1, "test_mode": False, "bounded_or_sliced": True},
+    ):
+        with pytest.raises(RuntimeError, match="Refusing to publish bounded or sliced OpenAddresses run"):
+            await openaddresses.publish_openaddresses_generation({"context": context_fields})
+    ensure_db.assert_not_awaited()
+
+    openaddresses._require_safe_openaddresses_publish_target(
+        {"run": 1, "bounded_or_sliced": True},
+        "mrf_sandbox",
     )
-    assert not openaddresses._is_task_or_env_flag_enabled(
-        {"enabled": "off"},
-        "enabled",
-        "HLTHPRT_OPENADDRESSES_ENABLED",
-        default=True,
+
+
+@pytest.mark.asyncio
+async def test_openaddresses_resets_per_job_context_and_forwards_schema_override(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    make_class_calls: list[tuple[type, str, str | None]] = []
+    real_make_class = openaddresses.make_class
+
+    def recording_make_class(model_cls, table_suffix, schema_override=None):
+        make_class_calls.append((model_cls, table_suffix, schema_override))
+        return real_make_class(model_cls, table_suffix, schema_override=schema_override)
+
+    monkeypatch.setattr(openaddresses, "make_class", recording_make_class)
+    monkeypatch.setattr(openaddresses, "ensure_database", AsyncMock())
+    monkeypatch.setattr(openaddresses, "_publication_retry_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(openaddresses, "_prepare_stage_table", AsyncMock())
+    monkeypatch.setattr(openaddresses, "_prepare_zip_recovery_table", AsyncMock())
+    monkeypatch.setattr(
+        openaddresses,
+        "_load_openaddresses_data",
+        AsyncMock(return_value={"processed_files": 0, "processed_rows": 0, "accepted_rows": 0}),
     )
+
+    shared_context_by_key = {"context": {"run": 0}, "import_date": "startup"}
+    await openaddresses.process_data(
+        shared_context_by_key,
+        {"import_id": "job1", "schema": "mrf_sandbox", "load_only": True},
+    )
+    assert shared_context_by_key["context"].get("target_schema") == "mrf_sandbox"
+    assert shared_context_by_key["context"].get("load_only") is True
+    assert [call[2] for call in make_class_calls[-2:]] == ["mrf_sandbox", "mrf_sandbox"]
+
+    await openaddresses.process_data(shared_context_by_key, {"import_id": "job2"})
+    assert "target_schema" not in shared_context_by_key["context"]
+    assert "load_only" not in shared_context_by_key["context"]
+    assert "publish_only" not in shared_context_by_key["context"]
+    assert [call[2] for call in make_class_calls[-2:]] == ["mrf", "mrf"]
+
+
+def test_make_class_keeps_distinct_schemas_isolated_for_same_import_id():
+    sandbox_cls = openaddresses.make_class(
+        openaddresses.OpenAddressesGeocode, "schemaiso1", schema_override="mrf_sandbox"
+    )
+    live_cls = openaddresses.make_class(openaddresses.OpenAddressesGeocode, "schemaiso1", schema_override="mrf")
+    assert sandbox_cls.__table__.schema == "mrf_sandbox"
+    assert live_cls.__table__.schema == "mrf"
+    assert sandbox_cls.__table__ is not live_cls.__table__
+
+
+@pytest.mark.asyncio
+async def test_openaddresses_publish_only_refuses_bounded_stage_across_restarts(monkeypatch):
+    monkeypatch.setenv("HLTHPRT_DB_SCHEMA", "mrf")
+    marked_statements: list[str] = []
+
+    class RecordingDb:
+        async def status(self, stmt, **_params):
+            marked_statements.append(str(stmt))
+            return "COMMENT"
+
+        async def scalar(self, stmt, **_params):
+            if "obj_description" in str(stmt):
+                return openaddresses._OPENADDRESSES_BOUNDED_STAGE_COMMENT
+            return 1000
+
+    monkeypatch.setattr(openaddresses, "db", RecordingDb())
+    monkeypatch.setattr(openaddresses, "ensure_database", AsyncMock())
+    monkeypatch.setattr(openaddresses, "_publication_retry_state", AsyncMock(return_value=None))
+    monkeypatch.setattr(openaddresses, "_prepare_stage_table", AsyncMock())
+    monkeypatch.setattr(openaddresses, "_prepare_zip_recovery_table", AsyncMock())
+    monkeypatch.setattr(openaddresses, "_is_table_present", AsyncMock(return_value=True))
+
+    async def fake_bounded_load(ctx, _task, _stage_cls, _recovery_cls):
+        ctx["context"]["bounded_or_sliced"] = True
+        return {"processed_files": 1, "processed_rows": 1000, "accepted_rows": 1000}
+
+    monkeypatch.setattr(openaddresses, "_load_openaddresses_data", fake_bounded_load)
+    load_context_by_name = {"context": {"run": 0}, "import_date": "startup"}
+    await openaddresses.process_data(
+        load_context_by_name,
+        {"import_id": "subset1", "load_only": True, "test_mode": False},
+    )
+    assert any(
+        "COMMENT ON TABLE" in sql and openaddresses._OPENADDRESSES_BOUNDED_STAGE_COMMENT in sql
+        for sql in marked_statements
+    )
+
+    restarted_context_by_name = {"context": {"run": 0}, "import_date": "restarted"}
+    await openaddresses.process_data(
+        restarted_context_by_name,
+        {"import_id": "subset1", "publish_only": True},
+    )
+    with pytest.raises(RuntimeError, match="Refusing to publish bounded or sliced OpenAddresses run into live schema"):
+        await openaddresses.publish_openaddresses_generation(restarted_context_by_name)

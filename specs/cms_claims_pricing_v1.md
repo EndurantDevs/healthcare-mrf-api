@@ -78,11 +78,11 @@ Finalize safety notes:
 ### `--test` mode behavior
 
 - Uses deterministic sparse selection (`row_number % 11 == 0`) and row caps.
-- Defaults (override via env):
-  - `HLTHPRT_CLAIMS_TEST_PROVIDER_ROWS=5000`
-  - `HLTHPRT_CLAIMS_TEST_PROVIDER_DRUG_ROWS=10000`
-  - `HLTHPRT_CLAIMS_TEST_DRUG_SPENDING_ROWS=2000`
-  - `HLTHPRT_CLAIMS_TEST_MAX_DOWNLOAD_BYTES=26214400`
+- Fixed defaults (override per run via `test_row_limits` / `test_max_download_bytes` task parameters in `--test` mode):
+  - `provider`: `5000` rows
+  - `provider_service` / `provider_drug`: `10000` rows
+  - `geo_service` / `drug_spending`: `2000` rows
+  - max download bytes: `26214400` (25 MiB)
 - Chunk and queue defaults (override via env):
   - `HLTHPRT_CLAIMS_CHUNK_TARGET_MB=128`
   - `HLTHPRT_CLAIMS_DOWNLOAD_CONCURRENCY=3`

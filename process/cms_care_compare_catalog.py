@@ -47,8 +47,6 @@ class CareCompareDatasetSpec:
     title_exact: tuple[str, ...]
     title_prefixes: tuple[str, ...] = ()
     title_exclude: tuple[str, ...] = ("national", "state", "measure dates")
-    env_url_var: str = ""
-    env_id_var: str = ""
 
 
 CARE_COMPARE_DATASET_SPECS: tuple[CareCompareDatasetSpec, ...] = (
@@ -57,32 +55,24 @@ CARE_COMPARE_DATASET_SPECS: tuple[CareCompareDatasetSpec, ...] = (
         default_dataset_id="xubh-q36u",
         facility_type="hospital",
         title_exact=("hospital general information",),
-        env_url_var="HLTHPRT_CMS_CC_HOSPITAL_GENERAL_URL",
-        env_id_var="HLTHPRT_CMS_CC_HOSPITAL_GENERAL_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="hospital_hcahps",
         default_dataset_id="dgck-syfz",
         facility_type="hospital",
         title_exact=("patient survey (hcahps) - hospital",),
-        env_url_var="HLTHPRT_CMS_CC_HCAHPS_URL",
-        env_id_var="HLTHPRT_CMS_CC_HCAHPS_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="nursing_home",
         default_dataset_id="4pq5-n9py",
         facility_type="nursing_home",
         title_exact=("provider information",),
-        env_url_var="HLTHPRT_CMS_CC_NURSING_HOME_URL",
-        env_id_var="HLTHPRT_CMS_CC_NURSING_HOME_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="home_health",
         default_dataset_id="6jpm-sxkc",
         facility_type="home_health",
         title_exact=("home health care agencies",),
-        env_url_var="HLTHPRT_CMS_CC_HOME_HEALTH_URL",
-        env_id_var="HLTHPRT_CMS_CC_HOME_HEALTH_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="home_health_hhcahps",
@@ -90,56 +80,42 @@ CARE_COMPARE_DATASET_SPECS: tuple[CareCompareDatasetSpec, ...] = (
         facility_type="home_health",
         title_exact=(),
         title_prefixes=("home health care - patient survey (hhcahps)",),
-        env_url_var="HLTHPRT_CMS_CC_HHCAHPS_URL",
-        env_id_var="HLTHPRT_CMS_CC_HHCAHPS_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="dialysis",
         default_dataset_id="23ew-n7w9",
         facility_type="dialysis",
         title_exact=("dialysis facility - listing by facility",),
-        env_url_var="HLTHPRT_CMS_CC_DIALYSIS_URL",
-        env_id_var="HLTHPRT_CMS_CC_DIALYSIS_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="hospital_complications_deaths",
         default_dataset_id="ynj2-r877",
         facility_type="hospital",
         title_exact=("complications and deaths - hospital",),
-        env_url_var="HLTHPRT_CMS_CC_COMPLICATIONS_URL",
-        env_id_var="HLTHPRT_CMS_CC_COMPLICATIONS_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="hospital_unplanned_visits",
         default_dataset_id="632h-zaca",
         facility_type="hospital",
         title_exact=("unplanned hospital visits - hospital",),
-        env_url_var="HLTHPRT_CMS_CC_UNPLANNED_VISITS_URL",
-        env_id_var="HLTHPRT_CMS_CC_UNPLANNED_VISITS_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="hospital_timely_effective",
         default_dataset_id="yv7e-xc69",
         facility_type="hospital",
         title_exact=("timely and effective care - hospital",),
-        env_url_var="HLTHPRT_CMS_CC_TIMELY_EFFECTIVE_URL",
-        env_id_var="HLTHPRT_CMS_CC_TIMELY_EFFECTIVE_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="hospital_outpatient_imaging",
         default_dataset_id="wkfw-kthe",
         facility_type="hospital",
         title_exact=("outpatient imaging efficiency - hospital",),
-        env_url_var="HLTHPRT_CMS_CC_OUTPATIENT_IMAGING_URL",
-        env_id_var="HLTHPRT_CMS_CC_OUTPATIENT_IMAGING_ID",
     ),
     CareCompareDatasetSpec(
         dataset_key="asc_quality",
         default_dataset_id="4jcv-atw7",
         facility_type="asc",
         title_exact=("ambulatory surgical center quality measures - facility",),
-        env_url_var="HLTHPRT_CMS_CC_ASC_QUALITY_URL",
-        env_id_var="HLTHPRT_CMS_CC_ASC_QUALITY_ID",
     ),
 )
 SPEC_BY_KEY: Mapping[str, CareCompareDatasetSpec] = {spec.dataset_key: spec for spec in CARE_COMPARE_DATASET_SPECS}
@@ -577,8 +553,11 @@ def classify_condition_group(
     return "other"
 
 
-def _effective_dataset_id(spec: CareCompareDatasetSpec) -> tuple[str, bool]:
-    override = os.getenv(spec.env_id_var, "").strip().lower() if spec.env_id_var else ""
+def _effective_dataset_id(
+    spec: CareCompareDatasetSpec,
+    dataset_id_overrides: Mapping[str, str] | None = None,
+) -> tuple[str, bool]:
+    override = str((dataset_id_overrides or {}).get(spec.dataset_key) or "").strip().lower()
     if override:
         return override, True
     return spec.default_dataset_id.lower(), False
@@ -628,6 +607,9 @@ def _match_catalog_dataset(
 def resolve_datasets_from_catalog(
     catalog: Mapping[str, Any],
     specs: Iterable[CareCompareDatasetSpec] = CARE_COMPARE_DATASET_SPECS,
+    *,
+    dataset_id_overrides: Mapping[str, str] | None = None,
+    download_url_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, ResolvedDatasetSource]:
     """Resolve all Care Compare datasets by ID first, with exact/prefix title fallback."""
     datasets = [ds for ds in (catalog.get("dataset") or ()) if isinstance(ds, Mapping)]
@@ -638,8 +620,8 @@ def resolve_datasets_from_catalog(
     }
     resolved_by_key: dict[str, ResolvedDatasetSource] = {}
     for spec in specs:
-        override_url = os.getenv(spec.env_url_var, "").strip() if spec.env_url_var else ""
-        target_id, is_explicit_override = _effective_dataset_id(spec)
+        override_url = str((download_url_overrides or {}).get(spec.dataset_key) or "").strip()
+        target_id, is_explicit_override = _effective_dataset_id(spec, dataset_id_overrides)
         if override_url:
             resolved_by_key[spec.dataset_key] = ResolvedDatasetSource(
                 dataset_key=spec.dataset_key,

@@ -3,11 +3,6 @@
 
 from __future__ import annotations
 
-from process.ptg_graph_resource_admission import (
-    V4GraphResourceAdmissionError,
-    graph_admission_environment_name,
-)
-
 import asyncio
 import contextlib
 import hashlib
@@ -22,14 +17,18 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Iterable, Mapping
 
+from process.ptg_graph_resource_admission import (
+    V4GraphResourceAdmissionError,
+    graph_admission_environment_name,
+)
 from process.ptg_parts.canonical import canonical_json_dumps
 from process.ptg_parts.live_progress import (
     current_live_progress_context,
     write_live_progress,
 )
-
 
 PTG2_V4_GRAPH_COMPILER_BIN_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4_BIN"
 PTG2_V4_GRAPH_SUMMARY_FORMAT = "ptg2_provider_graph_v4_factor_adaptive_v1"
@@ -43,82 +42,14 @@ PTG2_V4_GRAPH_SCRATCH_OWNER_NAME = ".ptg2-v4-compiler-owned-v1"
 PTG2_V4_GRAPH_SCRATCH_OWNER_BYTES = b"ptg2-v4-python-compiler-scratch-v1\n"
 PTG2_V4_GRAPH_CHECKPOINT_MAX_BYTES = 512 * 1024
 PTG2_V4_GRAPH_HEARTBEAT_SECONDS = 4.0
-PTG2_V4_ADAPTIVE_LAYOUT_DECISION_CONTRACT = (
-    "ptg2_provider_graph_v4_adaptive_layout_decision_v1"
-)
+PTG2_V4_ADAPTIVE_LAYOUT_DECISION_CONTRACT = "ptg2_provider_graph_v4_adaptive_layout_decision_v1"
 PTG2_V4_ADAPTIVE_LAYOUT_COST_CONTRACT = "encoded_persistent_projection_v1"
-PTG2_V4_ADAPTIVE_LAYOUT_SELECTION_POLICY = (
-    "lowest_eligible_encoded_persistent_projection_bytes_direct_exact_tie_v1"
-)
+PTG2_V4_ADAPTIVE_LAYOUT_SELECTION_POLICY = "lowest_eligible_encoded_persistent_projection_bytes_direct_exact_tie_v1"
 PTG2_V4_PROGRESS_PREFIX = b"PTG2_V4_PROGRESS\t"
 PTG2_V4_PROGRESS_VERSION = 1
 PTG2_V4_PROGRESS_MAX_LINE_BYTES = 16 * 1024
 PTG2_V4_GRAPH_MAX_MODEL_BYTES_ENV = "HLTHPRT_PTG2_V4_GRAPH_MAX_ESTIMATED_MODEL_BYTES"
 PTG2_V4_GRAPH_MAX_FACTOR_EDGES_ENV = "HLTHPRT_PTG2_V4_GRAPH_MAX_FACTOR_EDGES"
-PTG2_V4_GRAPH_MEMBER_PAGE_BYTES_ENV = "HLTHPRT_PTG2_V4_GRAPH_MEMBER_PAGE_BYTES"
-PTG2_V4_GRAPH_LOCATOR_PAGE_BYTES_ENV = "HLTHPRT_PTG2_V4_GRAPH_LOCATOR_PAGE_BYTES"
-PTG2_V4_GRAPH_HEAVY_OWNER_THRESHOLD_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_HEAVY_OWNER_MEMBER_THRESHOLD"
-)
-PTG2_V4_GRAPH_HEAVY_MIN_SAVINGS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_HEAVY_BITMAP_MINIMUM_SAVINGS_BYTES"
-)
-PTG2_V4_GRAPH_MAX_SET_PATTERNS_ENV = "HLTHPRT_PTG2_V4_GRAPH_MAX_SET_PATTERNS_PER_SET"
-PTG2_V4_GRAPH_MAX_SET_COMPONENTS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_SET_COMPONENTS_PER_FALLBACK_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_GROUP_KEYS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_GROUP_KEYS_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_OWNERS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_OWNERS_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_MEMBERS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_MEMBERS_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_PAGES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_PAGES_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_BYTES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_BYTES_PER_SET"
-)
-PTG2_V4_GRAPH_ONLINE_GROUP_NPI_BATCH_SIZE_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_ONLINE_GROUP_NPI_BATCH_SIZE"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_MEMBERS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_MEMBERS_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_LOCATOR_PAGES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_LOCATOR_PAGES_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_MEMBER_PAGES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_MEMBER_PAGES_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_BYTES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_BYTES_PER_SET"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_BATCHES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_BATCHES_PER_SET"
-)
-PTG2_V4_GRAPH_PROVIDER_EXPANSION_RATE_PAGE_ROWS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_PROVIDER_EXPANSION_RATE_PAGE_ROWS"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_RATE_ROWS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_RATE_ROWS"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_PROVIDER_SETS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_PROVIDER_SETS"
-)
-PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_GRAPH_BATCHES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_GRAPH_BATCHES"
-)
-PTG2_V4_GRAPH_NPI_PREFIX_TARGET_ENV = "HLTHPRT_PTG2_V4_GRAPH_NPI_PREFIX_TARGET"
-PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_OWNERS_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_OWNERS"
-)
-PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_BYTES_ENV = (
-    "HLTHPRT_PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_BYTES"
-)
 PTG2_V4_GRAPH_DEFAULT_MAX_MODEL_BYTES = 16 * 1024 * 1024 * 1024
 PTG2_V4_GRAPH_DEFAULT_MAX_FACTOR_EDGES = 2_000_000_000
 PTG2_V4_GRAPH_DEFAULT_MAX_INFERRED_TAXONOMY_CANDIDATES = 37_000
@@ -128,9 +59,7 @@ PTG2_V4_NPI_SCOPE_ARTIFACT_FORMAT = "ptg2_provider_npi_scope_pg_binary_int8_v1"
 PTG2_V4_NPI_SCOPE_BINDING_CONTRACT = "provider_npi_scope_to_provider_npi_group_v1"
 PTG2_V4_NPI_SCOPE_BINDING_HASH_DOMAIN = b"ptg2:v4:provider-npi-scope-binding:v1\x00"
 PTG2_V4_NPI_SCOPE_SHARD_BINDING_CONTRACT = "provider_npi_scope_shard_binding_v1"
-PTG2_V4_NPI_SCOPE_SHARD_BINDING_HASH_DOMAIN = (
-    b"ptg2:v4:provider-npi-scope-shard-binding:v1\x00"
-)
+PTG2_V4_NPI_SCOPE_SHARD_BINDING_HASH_DOMAIN = b"ptg2:v4:provider-npi-scope-shard-binding:v1\x00"
 PTG2_V4_NPI_SCOPE_RETENTION_CONTRACT = "shared_v4_publication_scratch_v1"
 PTG2_V4_DENSE_MEMBERSHIP_FORMAT = (
     "magic8:uint32_le_version:uint64_le_entry_count:"
@@ -354,15 +283,11 @@ class _CompilerProgressState:
         if not isinstance(raw, dict):
             return False
         try:
-            version = _strict_nonnegative_int(
-                raw.get("version"), label="progress version"
-            )
+            version = _strict_nonnegative_int(raw.get("version"), label="progress version")
             seq = _strict_nonnegative_int(raw.get("seq"), label="progress seq")
             done = _strict_nonnegative_int(raw.get("done"), label="progress done")
             total = _strict_nonnegative_int(raw.get("total"), label="progress total")
-            elapsed_ms = _strict_nonnegative_int(
-                raw.get("elapsed_ms"), label="progress elapsed_ms"
-            )
+            elapsed_ms = _strict_nonnegative_int(raw.get("elapsed_ms"), label="progress elapsed_ms")
         except RuntimeError:
             return False
         phase = raw.get("phase")
@@ -383,9 +308,7 @@ class _CompilerProgressState:
         phase_index = _PROGRESS_PHASES.index(phase)
         if phase_index < self.phase_index:
             return False
-        if phase_index == self.phase_index and (
-            done < self.done or total != self.total or unit != self.unit
-        ):
+        if phase_index == self.phase_index and (done < self.done or total != self.total or unit != self.unit):
             return False
         if terminal and not (phase == "complete" and done == total and total > 0):
             return False
@@ -435,9 +358,7 @@ def _strict_nonnegative_int(value: Any, *, label: str) -> int:
 def _adaptive_layout_evidence_digest(evidence: Mapping[str, Any]) -> str:
     """Hash one canonical layout decision without its self-authenticating digest."""
 
-    return hashlib.sha256(
-        canonical_json_dumps(dict(evidence)).encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha256(canonical_json_dumps(dict(evidence)).encode("utf-8")).hexdigest()
 
 
 _ADAPTIVE_DECISION_FIELDS = frozenset(
@@ -496,10 +417,7 @@ _ADAPTIVE_PATTERN_FIELDS = _ADAPTIVE_CANDIDATE_FIELDS | {
 def _validated_adaptive_options(raw_options: Any) -> dict[str, int]:
     """Validate the complete compiler-option vector in one decision."""
 
-    if (
-        not isinstance(raw_options, Mapping)
-        or set(raw_options) != _ADAPTIVE_OPTION_FIELDS
-    ):
+    if not isinstance(raw_options, Mapping) or set(raw_options) != _ADAPTIVE_OPTION_FIELDS:
         raise RuntimeError("V4 adaptive layout compiler option fields changed")
     options_by_name = {
         field_name: _strict_nonnegative_int(
@@ -524,14 +442,10 @@ def _is_adaptive_cost_consistent(
         + candidate_by_field["mapping_persistence_encoded_bytes"]
         + candidate_by_field["inferred_taxonomy_encoded_bytes"]
         and candidate_by_field["map_payload_encoded_bytes"]
-        == candidate_by_field["map_coordinate_count"] * 52
-        + candidate_by_field["map_pack_count"] * 80
-        and candidate_by_field["map_payload_encoded_bytes"]
-        <= candidate_by_field["mapping_persistence_encoded_bytes"]
-        and bool(candidate_by_field["map_coordinate_count"])
-        == bool(candidate_by_field["map_pack_count"])
-        and bool(candidate_by_field["map_pack_count"])
-        == bool(candidate_by_field["map_object_kind_count"])
+        == candidate_by_field["map_coordinate_count"] * 52 + candidate_by_field["map_pack_count"] * 80
+        and candidate_by_field["map_payload_encoded_bytes"] <= candidate_by_field["mapping_persistence_encoded_bytes"]
+        and bool(candidate_by_field["map_coordinate_count"]) == bool(candidate_by_field["map_pack_count"])
+        and bool(candidate_by_field["map_pack_count"]) == bool(candidate_by_field["map_object_kind_count"])
         and candidate_by_field["map_object_kind_count"]
         <= candidate_by_field["map_pack_count"]
         <= candidate_by_field["map_coordinate_count"]
@@ -547,9 +461,7 @@ def _validate_taxonomy_witness(
 
     is_taxonomy_eligible = candidate_by_field.get("inferred_taxonomy_eligible")
     if not isinstance(is_taxonomy_eligible, bool):
-        raise RuntimeError(
-            f"V4 adaptive layout {candidate_name} taxonomy eligibility is invalid"
-        )
+        raise RuntimeError(f"V4 adaptive layout {candidate_name} taxonomy eligibility is invalid")
     rejection_values = (
         candidate_by_field.get("inferred_taxonomy_rejection_reason"),
         candidate_by_field.get("inferred_taxonomy_rejection_rule_digest"),
@@ -558,9 +470,7 @@ def _validate_taxonomy_witness(
     )
     if is_taxonomy_eligible:
         if any(rejection_value is not None for rejection_value in rejection_values):
-            raise RuntimeError(
-                f"V4 adaptive layout {candidate_name} taxonomy witness is invalid"
-            )
+            raise RuntimeError(f"V4 adaptive layout {candidate_name} taxonomy witness is invalid")
         return
     reason, rule_digest, observed_count, cap = rejection_values
     if (
@@ -576,9 +486,7 @@ def _validate_taxonomy_witness(
             label=f"{candidate_name} taxonomy cap",
         )
     ):
-        raise RuntimeError(
-            f"V4 adaptive layout {candidate_name} taxonomy witness is invalid"
-        )
+        raise RuntimeError(f"V4 adaptive layout {candidate_name} taxonomy witness is invalid")
 
 
 def _validated_adaptive_candidate(
@@ -593,9 +501,7 @@ def _validated_adaptive_candidate(
         raise RuntimeError("V4 adaptive layout candidate fields changed")
     candidate_by_field = dict(raw_candidate)
     if not isinstance(candidate_by_field.get("eligible"), bool):
-        raise RuntimeError(
-            f"V4 adaptive layout {candidate_name} eligibility is invalid"
-        )
+        raise RuntimeError(f"V4 adaptive layout {candidate_name} eligibility is invalid")
     for field_name in _ADAPTIVE_COST_FIELDS:
         candidate_by_field[field_name] = _strict_nonnegative_int(
             candidate_by_field.get(field_name),
@@ -627,9 +533,7 @@ def _validate_direct_candidate(
         projection_bytes <= options_by_name["max_npi_prefix_override_bytes"]
         and projection_bytes <= options_by_name["max_estimated_model_bytes"]
     )
-    is_expected_direct_eligible = (
-        is_expected_prefix_eligible and direct_by_field["inferred_taxonomy_eligible"]
-    )
+    is_expected_direct_eligible = is_expected_prefix_eligible and direct_by_field["inferred_taxonomy_eligible"]
     if (
         direct_by_field["complete_prefix_eligible"] is not is_expected_prefix_eligible
         or direct_by_field["eligible"] is not is_expected_direct_eligible
@@ -660,27 +564,20 @@ def _validate_pattern_candidate(
         )
     is_component_eligible = pattern_by_field["unsafe_component_set_count"] == 0
     is_sparse_eligible = (
-        pattern_by_field["sparse_prefix_owner_count"]
-        <= options_by_name["max_npi_prefix_override_owners"]
+        pattern_by_field["sparse_prefix_owner_count"] <= options_by_name["max_npi_prefix_override_owners"]
         and pattern_by_field["sparse_prefix_member_count"]
-        <= pattern_by_field["sparse_prefix_owner_count"]
-        * options_by_name["npi_prefix_target"]
-        and pattern_by_field["sparse_prefix_raw_bytes"]
-        <= options_by_name["max_npi_prefix_override_bytes"]
+        <= pattern_by_field["sparse_prefix_owner_count"] * options_by_name["npi_prefix_target"]
+        and pattern_by_field["sparse_prefix_raw_bytes"] <= options_by_name["max_npi_prefix_override_bytes"]
     )
     is_pattern_eligible = (
-        is_component_eligible
-        and is_sparse_eligible
-        and pattern_by_field["inferred_taxonomy_eligible"]
+        is_component_eligible and is_sparse_eligible and pattern_by_field["inferred_taxonomy_eligible"]
     )
     if (
         pattern_by_field["component_fallback_eligible"] is not is_component_eligible
         or pattern_by_field["sparse_prefix_eligible"] is not is_sparse_eligible
         or pattern_by_field["eligible"] is not is_pattern_eligible
-        or pattern_by_field["sparse_prefix_raw_bytes"]
-        != pattern_by_field["sparse_prefix_member_count"] * 4
-        or pattern_by_field["sparse_prefix_projection_encoded_bytes"]
-        < pattern_by_field["sparse_prefix_raw_bytes"]
+        or pattern_by_field["sparse_prefix_raw_bytes"] != pattern_by_field["sparse_prefix_member_count"] * 4
+        or pattern_by_field["sparse_prefix_projection_encoded_bytes"] < pattern_by_field["sparse_prefix_raw_bytes"]
     ):
         raise RuntimeError("V4 adaptive pattern eligibility is inconsistent")
 
@@ -693,8 +590,7 @@ def _adaptive_selected_representation(
 
     if (
         pattern_by_field["eligible"]
-        and pattern_by_field["complete_persistent_encoded_bytes"]
-        < direct_by_field["complete_persistent_encoded_bytes"]
+        and pattern_by_field["complete_persistent_encoded_bytes"] < direct_by_field["complete_persistent_encoded_bytes"]
     ):
         return "pattern_v1"
     if direct_by_field["eligible"]:
@@ -735,15 +631,11 @@ def validate_v4_adaptive_layout_decision(
         raise RuntimeError("V4 adaptive layout decision fields changed")
     if (
         evidence_by_field.get("contract") != PTG2_V4_ADAPTIVE_LAYOUT_DECISION_CONTRACT
-        or evidence_by_field.get("cost_contract")
-        != PTG2_V4_ADAPTIVE_LAYOUT_COST_CONTRACT
-        or evidence_by_field.get("selection_policy")
-        != PTG2_V4_ADAPTIVE_LAYOUT_SELECTION_POLICY
+        or evidence_by_field.get("cost_contract") != PTG2_V4_ADAPTIVE_LAYOUT_COST_CONTRACT
+        or evidence_by_field.get("selection_policy") != PTG2_V4_ADAPTIVE_LAYOUT_SELECTION_POLICY
     ):
         raise RuntimeError("V4 adaptive layout decision contract changed")
-    options_by_name = _validated_adaptive_options(
-        evidence_by_field.get("compiler_options")
-    )
+    options_by_name = _validated_adaptive_options(evidence_by_field.get("compiler_options"))
     direct_by_field = _validated_adaptive_candidate(
         evidence_by_field.get("direct"),
         candidate_name="direct",
@@ -764,13 +656,10 @@ def validate_v4_adaptive_layout_decision(
         evidence_by_field.get("selected_encoded_bytes"),
         label="adaptive layout selected encoded bytes",
     )
-    selected_by_field = (
-        pattern_by_field if expected_representation == "pattern_v1" else direct_by_field
-    )
+    selected_by_field = pattern_by_field if expected_representation == "pattern_v1" else direct_by_field
     if (
         evidence_by_field.get("selected_representation") != expected_representation
-        or selected_encoded_bytes
-        != selected_by_field["complete_persistent_encoded_bytes"]
+        or selected_encoded_bytes != selected_by_field["complete_persistent_encoded_bytes"]
     ):
         raise RuntimeError("V4 adaptive layout decision changed")
     _validate_adaptive_digest(evidence_by_field)
@@ -794,23 +683,13 @@ def _summary_candidate_costs(
 ) -> dict[str, Any]:
     return {
         "graph_encoded_bytes": summary_by_field.get(f"{prefix}_graph_encoded_bytes"),
-        "mapping_persistence_encoded_bytes": summary_by_field.get(
-            f"{prefix}_mapping_persistence_encoded_bytes"
-        ),
-        "inferred_taxonomy_encoded_bytes": summary_by_field.get(
-            f"{prefix}_inferred_taxonomy_encoded_bytes"
-        ),
-        "map_payload_encoded_bytes": summary_by_field.get(
-            f"{prefix}_map_payload_encoded_bytes"
-        ),
+        "mapping_persistence_encoded_bytes": summary_by_field.get(f"{prefix}_mapping_persistence_encoded_bytes"),
+        "inferred_taxonomy_encoded_bytes": summary_by_field.get(f"{prefix}_inferred_taxonomy_encoded_bytes"),
+        "map_payload_encoded_bytes": summary_by_field.get(f"{prefix}_map_payload_encoded_bytes"),
         "map_coordinate_count": summary_by_field.get(f"{prefix}_map_coordinate_count"),
         "map_pack_count": summary_by_field.get(f"{prefix}_map_pack_count"),
-        "map_object_kind_count": summary_by_field.get(
-            f"{prefix}_map_object_kind_count"
-        ),
-        "complete_persistent_encoded_bytes": summary_by_field.get(
-            f"{prefix}_complete_encoded_bytes"
-        ),
+        "map_object_kind_count": summary_by_field.get(f"{prefix}_map_object_kind_count"),
+        "complete_persistent_encoded_bytes": summary_by_field.get(f"{prefix}_complete_encoded_bytes"),
     }
 
 
@@ -822,18 +701,14 @@ def _summary_taxonomy_fields(
 ) -> dict[str, Any]:
     return {
         "inferred_taxonomy_eligible": is_eligible,
-        "inferred_taxonomy_rejection_reason": summary_by_field.get(
-            f"{prefix}_inferred_taxonomy_rejection_reason"
-        ),
+        "inferred_taxonomy_rejection_reason": summary_by_field.get(f"{prefix}_inferred_taxonomy_rejection_reason"),
         "inferred_taxonomy_rejection_rule_digest": summary_by_field.get(
             f"{prefix}_inferred_taxonomy_rejection_rule_digest"
         ),
         "inferred_taxonomy_rejection_observed_count": summary_by_field.get(
             f"{prefix}_inferred_taxonomy_rejection_observed_count"
         ),
-        "inferred_taxonomy_rejection_cap": summary_by_field.get(
-            f"{prefix}_inferred_taxonomy_rejection_cap"
-        ),
+        "inferred_taxonomy_rejection_cap": summary_by_field.get(f"{prefix}_inferred_taxonomy_rejection_cap"),
     }
 
 
@@ -888,15 +763,9 @@ def _pattern_candidate_from_summary(
         "component_fallback_eligible": unsafe_component_count == 0,
         "unsafe_component_set_count": unsafe_component_count,
         "sparse_prefix_eligible": is_sparse_eligible,
-        "sparse_prefix_owner_count": summary_by_field.get(
-            "pattern_sparse_prefix_owner_count"
-        ),
-        "sparse_prefix_member_count": summary_by_field.get(
-            "pattern_sparse_prefix_member_count"
-        ),
-        "sparse_prefix_raw_bytes": summary_by_field.get(
-            "pattern_sparse_prefix_raw_bytes"
-        ),
+        "sparse_prefix_owner_count": summary_by_field.get("pattern_sparse_prefix_owner_count"),
+        "sparse_prefix_member_count": summary_by_field.get("pattern_sparse_prefix_member_count"),
+        "sparse_prefix_raw_bytes": summary_by_field.get("pattern_sparse_prefix_raw_bytes"),
         "sparse_prefix_projection_encoded_bytes": summary_by_field.get(
             "pattern_sparse_prefix_projection_encoded_bytes"
         ),
@@ -914,10 +783,7 @@ def _adaptive_options_from_summary(
     resource_by_field: Mapping[str, Any],
 ) -> dict[str, Any]:
     return {
-        **{
-            option_name: summary_by_field.get(option_name)
-            for option_name in PTG2_V4_GRAPH_ENCODING_OPTION_NAMES
-        },
+        **{option_name: summary_by_field.get(option_name) for option_name in PTG2_V4_GRAPH_ENCODING_OPTION_NAMES},
         "max_estimated_model_bytes": resource_by_field.get("max_estimated_model_bytes"),
         "max_factor_edges": resource_by_field.get("max_factor_edges"),
     }
@@ -945,9 +811,7 @@ def adaptive_layout_decision(
             summary_by_field,
             resource_by_field,
         ),
-        "selected_representation": (
-            "pattern_v1" if selected_layout == "pattern" else "direct_v1"
-        ),
+        "selected_representation": ("pattern_v1" if selected_layout == "pattern" else "direct_v1"),
         "selected_encoded_bytes": summary_by_field.get("selected_encoded_bytes"),
         "direct": _direct_candidate_from_summary(summary_by_field),
         "pattern": _pattern_candidate_from_summary(
@@ -955,9 +819,7 @@ def adaptive_layout_decision(
             observe_by_name,
         ),
     }
-    evidence_by_field["decision_digest"] = _adaptive_layout_evidence_digest(
-        evidence_by_field
-    )
+    evidence_by_field["decision_digest"] = _adaptive_layout_evidence_digest(evidence_by_field)
     return validate_v4_adaptive_layout_decision(evidence_by_field)
 
 
@@ -1073,13 +935,10 @@ def _prefix_group_npi_work(
         "batch": "max_online_group_npi_batches_per_set",
     }
     group_npi_limits_by_dimension = {
-        dimension: int(options[option_name_by_dimension[dimension]])
-        for dimension in dimensions
+        dimension: int(options[option_name_by_dimension[dimension]]) for dimension in dimensions
     }
     has_physical_overflow = any(
-        group_npi_maxima_by_dimension[dimension]
-        > group_npi_limits_by_dimension[dimension]
-        for dimension in dimensions
+        group_npi_maxima_by_dimension[dimension] > group_npi_limits_by_dimension[dimension] for dimension in dimensions
     )
     return (
         group_npi_maxima_by_dimension,
@@ -1110,21 +969,15 @@ def _has_inconsistent_prefix_totals(
             and (
                 counts.override_owners < unsafe_union_lower_bound
                 or counts.override_owners > unsafe_union_upper_bound
-                or counts.override_owners
-                > int(options["max_npi_prefix_override_owners"])
-                or counts.override_raw_bytes
-                > int(options["max_npi_prefix_override_bytes"])
+                or counts.override_owners > int(options["max_npi_prefix_override_owners"])
+                or counts.override_raw_bytes > int(options["max_npi_prefix_override_bytes"])
             )
         )
         or counts.simulated_sets != counts.provider_sets
-        or counts.override_members
-        > counts.override_owners * int(options["npi_prefix_target"])
+        or counts.override_members > counts.override_owners * int(options["npi_prefix_target"])
         or counts.override_raw_bytes != counts.override_members * 4
         or list(percentiles) != sorted(percentiles)
-        or (
-            counts.simulated_sets == 0
-            and (counts.group_merge_visits or any(percentiles))
-        )
+        or (counts.simulated_sets == 0 and (counts.group_merge_visits or any(percentiles)))
         or has_physical_overflow != bool(counts.physical_unsafe_sets)
     )
 
@@ -1139,8 +992,7 @@ def _validate_prefix_totals(
 
     counts = _prefix_counts(observe)
     percentiles = tuple(
-        _observe_counter(observe, f"npi_prefix_groups_to_target_{suffix}")
-        for suffix in ("p50", "p95", "p99", "max")
+        _observe_counter(observe, f"npi_prefix_groups_to_target_{suffix}") for suffix in ("p50", "p95", "p99", "max")
     )
     (
         source_maxima_by_dimension,
@@ -1228,10 +1080,7 @@ def _has_work_overflow(
 ) -> bool:
     """Return whether any physical-work dimension exceeds its reference."""
 
-    return any(
-        work_by_dimension[dimension] > limit_by_dimension[dimension]
-        for dimension in limit_by_dimension
-    )
+    return any(work_by_dimension[dimension] > limit_by_dimension[dimension] for dimension in limit_by_dimension)
 
 
 @dataclass(frozen=True)
@@ -1283,9 +1132,7 @@ def _validate_worst_prefix_owner(
     """Validate the highest-risk simulated owner, including override work."""
 
     worst_owner = _worst_prefix_owner(observe)
-    if not isinstance(worst_owner.uses_override, bool) or not isinstance(
-        worst_owner.uses_component, bool
-    ):
+    if not isinstance(worst_owner.uses_override, bool) or not isinstance(worst_owner.uses_component, bool):
         raise RuntimeError("V4 graph worst provider-set mode is invalid")
     if context.simulated_set_count == 0:
         if _has_prefix_owner_values(
@@ -1296,9 +1143,7 @@ def _validate_worst_prefix_owner(
             worst_owner.source_work,
             worst_owner.group_npi_work,
         ):
-            raise RuntimeError(
-                "V4 graph empty worst-owner diagnostics are inconsistent"
-            )
+            raise RuntimeError("V4 graph empty worst-owner diagnostics are inconsistent")
     elif isinstance(worst_owner.key, bool) or not isinstance(
         worst_owner.key,
         int,
@@ -1380,9 +1225,7 @@ def _validate_online_prefix_owner(
 
     online_owner = _online_prefix_owner(observe)
     has_online_owner = context.override_owner_count < context.provider_set_count
-    if not isinstance(online_owner.is_exact, bool) or not isinstance(
-        online_owner.uses_component, bool
-    ):
+    if not isinstance(online_owner.is_exact, bool) or not isinstance(online_owner.uses_component, bool):
         raise RuntimeError("V4 graph worst-online exactness is invalid")
     if not has_online_owner:
         if _has_prefix_owner_values(
@@ -1397,9 +1240,7 @@ def _validate_online_prefix_owner(
             online_owner.source_work,
             online_owner.group_npi_work,
         ):
-            raise RuntimeError(
-                "V4 graph empty worst-online diagnostics are inconsistent"
-            )
+            raise RuntimeError("V4 graph empty worst-online diagnostics are inconsistent")
     elif (
         isinstance(online_owner.key, bool)
         or not isinstance(online_owner.key, int)
@@ -1443,10 +1284,7 @@ def _validate_prefix_diagnostics(
 
 
 def _validate_npi_pattern_diagnostics(observe: Mapping[str, Any]) -> None:
-    percentiles = [
-        _observe_counter(observe, f"npi_patterns_per_npi_{suffix}")
-        for suffix in ("p50", "p95", "p99")
-    ]
+    percentiles = [_observe_counter(observe, f"npi_patterns_per_npi_{suffix}") for suffix in ("p50", "p95", "p99")]
     maximum = _observe_counter(observe, "maximum_patterns_per_npi")
     actual_pattern_visits = _observe_counter(observe, "group_set_expansion_edge_visits")
     logical_pattern_visits = _observe_counter(observe, "group_set_incidence_count")
@@ -1465,119 +1303,42 @@ def _positive_env_int(name: str, default: int) -> int:
     try:
         value = int(raw)
     except ValueError as exc:
-        raise RuntimeError(
-            f"V4 graph compiler environment {name} is not an integer"
-        ) from exc
+        raise RuntimeError(f"V4 graph compiler environment {name} is not an integer") from exc
     if value <= 0 or value > 2**63 - 1:
         raise RuntimeError(f"V4 graph compiler environment {name} is out of range")
     return value
 
 
-def _physical_option_defaults() -> dict[str, int]:
-    """Read physical graph-encoding defaults from the worker environment."""
-
-    return {
-        "member_page_bytes": _positive_env_int(
-            PTG2_V4_GRAPH_MEMBER_PAGE_BYTES_ENV, 16 * 1024
-        ),
-        "locator_page_bytes": _positive_env_int(
-            PTG2_V4_GRAPH_LOCATOR_PAGE_BYTES_ENV, 16 * 1024
-        ),
-        "heavy_owner_member_threshold": _positive_env_int(
-            PTG2_V4_GRAPH_HEAVY_OWNER_THRESHOLD_ENV, 4096
-        ),
-        "heavy_bitmap_minimum_savings_bytes": _positive_env_int(
-            PTG2_V4_GRAPH_HEAVY_MIN_SAVINGS_ENV, 512
-        ),
-        "max_set_patterns_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_SET_PATTERNS_ENV, 1024
-        ),
-        "max_set_components_per_fallback_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_SET_COMPONENTS_ENV, 4096
-        ),
+PTG2_V4_GRAPH_ENCODING_POLICY: Mapping[str, int] = MappingProxyType(
+    {
+        "member_page_bytes": 16 * 1024,
+        "locator_page_bytes": 16 * 1024,
+        "heavy_owner_member_threshold": 4096,
+        "heavy_bitmap_minimum_savings_bytes": 512,
+        "max_set_patterns_per_set": 1024,
+        "max_set_components_per_fallback_set": 4096,
+        "max_online_group_keys_per_set": 4096,
+        "max_online_source_owners_per_set": 4096,
+        "max_online_source_members_per_set": 16_384,
+        "max_online_source_pages_per_set": 64,
+        "max_online_source_bytes_per_set": 1024 * 1024,
+        "online_group_npi_batch_size": 32,
+        "max_online_group_npi_members_per_set": 32_768,
+        "max_online_group_npi_locator_pages_per_set": 16,
+        "max_online_group_npi_member_pages_per_set": 128,
+        "max_online_group_npi_bytes_per_set": 4 * 1024 * 1024,
+        "max_online_group_npi_batches_per_set": 4,
+        "provider_expansion_rate_page_rows": 64,
+        "max_online_provider_expansion_rate_rows": 256,
+        "max_online_provider_expansion_provider_sets": 64,
+        "max_online_provider_expansion_graph_batches": 64,
+        "npi_prefix_target": 201,
+        "max_npi_prefix_override_owners": 2_000_000,
+        "max_npi_prefix_override_bytes": 2 * 1024 * 1024 * 1024,
+        "max_online_inferred_taxonomy_candidates": (PTG2_V4_GRAPH_DEFAULT_MAX_INFERRED_TAXONOMY_CANDIDATES),
+        "max_online_candidate_pattern_projection_members": (PTG2_V4_GRAPH_DEFAULT_MAX_CANDIDATE_PATTERN_MEMBERS),
     }
-
-
-def _hot_prefix_option_defaults() -> dict[str, int]:
-    """Read sealed online traversal limits from the worker environment."""
-
-    return {
-        "max_online_group_keys_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_GROUP_KEYS_ENV, 4096
-        ),
-        "max_online_source_owners_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_OWNERS_ENV, 4096
-        ),
-        "max_online_source_members_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_MEMBERS_ENV, 16_384
-        ),
-        "max_online_source_pages_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_PAGES_ENV, 64
-        ),
-        "max_online_source_bytes_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_SOURCE_BYTES_ENV, 1024 * 1024
-        ),
-        "online_group_npi_batch_size": _positive_env_int(
-            PTG2_V4_GRAPH_ONLINE_GROUP_NPI_BATCH_SIZE_ENV, 32
-        ),
-        "max_online_group_npi_members_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_MEMBERS_ENV, 32_768
-        ),
-        "max_online_group_npi_locator_pages_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_LOCATOR_PAGES_ENV, 16
-        ),
-        "max_online_group_npi_member_pages_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_MEMBER_PAGES_ENV, 128
-        ),
-        "max_online_group_npi_bytes_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_BYTES_ENV, 4 * 1024 * 1024
-        ),
-        "max_online_group_npi_batches_per_set": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_GROUP_NPI_BATCHES_ENV, 4
-        ),
-        "npi_prefix_target": _positive_env_int(
-            PTG2_V4_GRAPH_NPI_PREFIX_TARGET_ENV, 201
-        ),
-        "max_npi_prefix_override_owners": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_OWNERS_ENV, 250_000
-        ),
-        "max_npi_prefix_override_bytes": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_NPI_PREFIX_OVERRIDE_BYTES_ENV,
-            256 * 1024 * 1024,
-        ),
-    }
-
-
-def _provider_expansion_option_defaults() -> dict[str, int]:
-    """Read sealed incremental provider-expansion limits."""
-
-    return {
-        "provider_expansion_rate_page_rows": _positive_env_int(
-            PTG2_V4_GRAPH_PROVIDER_EXPANSION_RATE_PAGE_ROWS_ENV, 64
-        ),
-        "max_online_provider_expansion_rate_rows": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_RATE_ROWS_ENV, 256
-        ),
-        "max_online_provider_expansion_provider_sets": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_PROVIDER_SETS_ENV, 64
-        ),
-        "max_online_provider_expansion_graph_batches": _positive_env_int(
-            PTG2_V4_GRAPH_MAX_ONLINE_PROVIDER_EXPANSION_GRAPH_BATCHES_ENV, 64
-        ),
-    }
-
-
-def _inferred_taxonomy_option_defaults() -> dict[str, int]:
-    """Return source-independent taxonomy projection limits."""
-
-    return {
-        "max_online_inferred_taxonomy_candidates": (
-            PTG2_V4_GRAPH_DEFAULT_MAX_INFERRED_TAXONOMY_CANDIDATES
-        ),
-        "max_online_candidate_pattern_projection_members": (
-            PTG2_V4_GRAPH_DEFAULT_MAX_CANDIDATE_PATTERN_MEMBERS
-        ),
-    }
+)
 
 
 def _resource_admission_option_defaults() -> dict[str, int]:
@@ -1598,14 +1359,11 @@ def _resource_admission_option_defaults() -> dict[str, int]:
 def _effective_compiler_options(
     options: Mapping[str, int] | None,
 ) -> dict[str, int]:
-    """Merge explicit compiler options over all environment-derived defaults."""
+    """Merge explicit compiler options over sealed encoding policy and admission limits."""
 
     options_by_name = dict(options or {})
     defaults_by_name = {
-        **_physical_option_defaults(),
-        **_hot_prefix_option_defaults(),
-        **_provider_expansion_option_defaults(),
-        **_inferred_taxonomy_option_defaults(),
+        **PTG2_V4_GRAPH_ENCODING_POLICY,
         **_resource_admission_option_defaults(),
     }
     for name, default_value in defaults_by_name.items():
@@ -1703,10 +1461,7 @@ def _validate_compiler_output_owner(output: Path) -> None:
         _compiler_output_owner_path(output),
         label="graph compiler scratch owner",
     )
-    if (
-        owner.parent != output
-        or owner.read_bytes() != PTG2_V4_GRAPH_SCRATCH_OWNER_BYTES
-    ):
+    if owner.parent != output or owner.read_bytes() != PTG2_V4_GRAPH_SCRATCH_OWNER_BYTES:
         raise RuntimeError("V4 graph compiler scratch ownership changed")
 
 
@@ -1735,15 +1490,9 @@ def _artifact_manifest(raw_entry: Mapping[str, Any]) -> tuple[dict[str, Any], in
     if not isinstance(record_format, str) or not record_format:
         raise RuntimeError("V4 graph factor artifact has invalid record_format")
     sha256 = _strict_sha256(raw_entry.get("sha256"), label="input sha256")
-    byte_count = _strict_nonnegative_int(
-        raw_entry.get("byte_count"), label="input byte_count"
-    )
-    owner_count = _strict_nonnegative_int(
-        raw_entry.get("owner_count"), label="input owner_count"
-    )
-    member_count = _strict_nonnegative_int(
-        raw_entry.get("member_count"), label="input member_count"
-    )
+    byte_count = _strict_nonnegative_int(raw_entry.get("byte_count"), label="input byte_count")
+    owner_count = _strict_nonnegative_int(raw_entry.get("owner_count"), label="input owner_count")
+    member_count = _strict_nonnegative_int(raw_entry.get("member_count"), label="input member_count")
     if byte_count <= 0 or path_metadata.st_size != byte_count:
         raise RuntimeError(f"V4 graph factor byte count changed: {path}")
     metadata: dict[str, Any] = {
@@ -1819,9 +1568,7 @@ def _npi_scope_metadata(
         "provider_npi_group_byte_count": "NPI scope reciprocal byte_count",
         "provider_npi_group_owner_count": "NPI scope reciprocal owner_count",
         "provider_npi_group_member_count": "NPI scope reciprocal member_count",
-        "provider_npi_group_member_global_count": (
-            "NPI scope reciprocal member_global_count"
-        ),
+        "provider_npi_group_member_global_count": ("NPI scope reciprocal member_global_count"),
     }
     scope_by_field = {
         field_name: _strict_nonnegative_int(
@@ -1841,9 +1588,7 @@ def _npi_scope_metadata(
                 raw_entry.get("provider_npi_group_sha256"),
                 label="NPI scope reciprocal sha256",
             ),
-            "provider_npi_group_record_format": raw_entry.get(
-                "provider_npi_group_record_format"
-            ),
+            "provider_npi_group_record_format": raw_entry.get("provider_npi_group_record_format"),
             "binding_contract": raw_entry.get("binding_contract"),
             "binding_sha256": _strict_sha256(
                 raw_entry.get("binding_sha256"),
@@ -1874,26 +1619,20 @@ def _is_valid_npi_scope_binding(
     return (
         scope_by_field["record_format"] == PTG2_V4_NPI_SCOPE_ARTIFACT_FORMAT
         and scope_by_field["binding_contract"] == PTG2_V4_NPI_SCOPE_BINDING_CONTRACT
-        and scope_by_field["shard_binding_contract"]
-        == PTG2_V4_NPI_SCOPE_SHARD_BINDING_CONTRACT
+        and scope_by_field["shard_binding_contract"] == PTG2_V4_NPI_SCOPE_SHARD_BINDING_CONTRACT
         and scope_by_field["retention_contract"] == PTG2_V4_NPI_SCOPE_RETENTION_CONTRACT
         and scope_by_field["byte_count"] == expected_bytes
         and path_metadata.st_size == expected_bytes
         and _sha256_file(path) == scope_by_field["sha256"]
         and scope_by_field["row_count"] == reciprocal_by_field["owner_count"]
         and scope_by_field["provider_npi_group_sha256"] == reciprocal_by_field["sha256"]
-        and scope_by_field["provider_npi_group_record_format"]
-        == reciprocal_by_field["record_format"]
-        and scope_by_field["provider_npi_group_byte_count"]
-        == reciprocal_by_field["byte_count"]
-        and scope_by_field["provider_npi_group_owner_count"]
-        == reciprocal_by_field["owner_count"]
-        and scope_by_field["provider_npi_group_member_count"]
-        == reciprocal_by_field["member_count"]
+        and scope_by_field["provider_npi_group_record_format"] == reciprocal_by_field["record_format"]
+        and scope_by_field["provider_npi_group_byte_count"] == reciprocal_by_field["byte_count"]
+        and scope_by_field["provider_npi_group_owner_count"] == reciprocal_by_field["owner_count"]
+        and scope_by_field["provider_npi_group_member_count"] == reciprocal_by_field["member_count"]
         and scope_by_field["provider_npi_group_member_global_count"]
         == reciprocal_by_field.get("member_global_count", 0)
-        and scope_by_field["binding_sha256"]
-        == _npi_scope_binding_digest(scope_by_field)
+        and scope_by_field["binding_sha256"] == _npi_scope_binding_digest(scope_by_field)
         and scope_by_field["shard_binding_sha256"]
         == _npi_scope_shard_binding_digest(
             str(scope_by_field["binding_sha256"]),
@@ -1925,9 +1664,7 @@ def _npi_scope_artifact_manifest(
         path_metadata=path_metadata,
         shard_id=shard_id,
     ):
-        raise RuntimeError(
-            "V4 provider NPI scope binding does not match its reciprocal graph"
-        )
+        raise RuntimeError("V4 provider NPI scope binding does not match its reciprocal graph")
     return {"path": str(path), "metadata": scope_by_field}
 
 
@@ -1956,10 +1693,7 @@ def _validated_tax_identity_artifact_counts(
             "unsupported_type_count",
         )
     )
-    if (
-        count_by_name["provider_group_count"] != count_by_name["row_count"]
-        or state_count != count_by_name["row_count"]
-    ):
+    if count_by_name["provider_group_count"] != count_by_name["row_count"] or state_count != count_by_name["row_count"]:
         raise RuntimeError("V4 provider tax identity counts are inconsistent")
     return count_by_name
 
@@ -1975,8 +1709,7 @@ def _validated_tax_identity_artifact_metadata(
         record_format != _TAX_IDENTITY_FORMAT
         or raw_entry.get("version") != _TAX_IDENTITY_VERSION
         or raw_entry.get("record_bytes") != _TAX_IDENTITY_RECORD_BYTES
-        or raw_entry.get("normalization_contract")
-        != _TAX_IDENTITY_NORMALIZATION_CONTRACT
+        or raw_entry.get("normalization_contract") != _TAX_IDENTITY_NORMALIZATION_CONTRACT
         or raw_entry.get("hmac_contract") != _TAX_IDENTITY_HMAC_CONTRACT
         or raw_entry.get("final") is not True
         or not isinstance(token_policy_id, str)
@@ -1986,9 +1719,7 @@ def _validated_tax_identity_artifact_metadata(
     ):
         raise RuntimeError("V4 provider tax identity artifact metadata is invalid")
     digest = _strict_sha256(raw_entry.get("sha256"), label="tax input sha256")
-    byte_count = _strict_nonnegative_int(
-        raw_entry.get("byte_count"), label="tax input byte_count"
-    )
+    byte_count = _strict_nonnegative_int(raw_entry.get("byte_count"), label="tax input byte_count")
     count_by_name = _validated_tax_identity_artifact_counts(raw_entry)
     return {
         "record_format": record_format,
@@ -2013,11 +1744,7 @@ def _validate_tax_identity_artifact_file(
     """Authenticate fixed-record bytes against validated tax metadata."""
 
     policy_bytes = str(metadata["token_policy_id"]).encode("ascii")
-    expected_bytes = (
-        13
-        + len(policy_bytes)
-        + (int(metadata["row_count"]) * _TAX_IDENTITY_RECORD_BYTES)
-    )
+    expected_bytes = 13 + len(policy_bytes) + (int(metadata["row_count"]) * _TAX_IDENTITY_RECORD_BYTES)
     if (
         metadata["byte_count"] != expected_bytes
         or path.stat().st_size != metadata["byte_count"]
@@ -2055,9 +1782,7 @@ def _tax_identity_artifact_manifest(
         metadata_value = raw_entry.get(name)
         if metadata_value is not None:
             if not isinstance(metadata_value, str):
-                raise RuntimeError(
-                    f"V4 provider tax identity artifact has invalid {name}"
-                )
+                raise RuntimeError(f"V4 provider tax identity artifact has invalid {name}")
             metadata[name] = metadata_value
     return {"path": str(path), "metadata": metadata}, int(metadata["byte_count"])
 
@@ -2071,22 +1796,16 @@ def _build_v4_graph_manifest_shards(
     for raw_entry in graph_artifact_entries:
         if not isinstance(raw_entry, Mapping):
             continue
-        artifact_name = str(
-            raw_entry.get("name") or raw_entry.get("kind") or ""
-        ).strip()
+        artifact_name = str(raw_entry.get("name") or raw_entry.get("kind") or "").strip()
         field_name = _ARTIFACT_FIELD_BY_NAME.get(artifact_name)
         if field_name is None:
             continue
-        shard_id = str(
-            raw_entry.get("source_shard_id") or raw_entry.get("shard_id") or ""
-        ).strip()
+        shard_id = str(raw_entry.get("source_shard_id") or raw_entry.get("shard_id") or "").strip()
         if not shard_id:
             raise RuntimeError(f"V4 graph factor {artifact_name!r} lacks a shard ID")
         shard = artifact_by_shard.setdefault(shard_id, {})
         if field_name in shard:
-            raise RuntimeError(
-                f"V4 graph shard {shard_id!r} repeats factor {artifact_name!r}"
-            )
+            raise RuntimeError(f"V4 graph shard {shard_id!r} repeats factor {artifact_name!r}")
         shard[field_name] = raw_entry
     if not artifact_by_shard:
         raise RuntimeError("V4 graph compilation has no factor artifacts")
@@ -2096,9 +1815,7 @@ def _build_v4_graph_manifest_shards(
     for shard_id, fields in sorted(artifact_by_shard.items()):
         missing = sorted(_REQUIRED_SHARD_FIELDS - fields.keys())
         if missing:
-            raise RuntimeError(
-                f"V4 graph shard {shard_id!r} is incomplete: missing {', '.join(missing)}"
-            )
+            raise RuntimeError(f"V4 graph shard {shard_id!r} is incomplete: missing {', '.join(missing)}")
         shard_manifest_by_field: dict[str, Any] = {"shard_id": shard_id}
         for field_name in sorted(_REQUIRED_SHARD_FIELDS - {_NPI_SCOPE_FIELD}):
             artifact, artifact_bytes = (
@@ -2140,31 +1857,20 @@ def _validated_npi_scope_input(raw: Mapping[str, Any]) -> dict[str, Any]:
     )
     scope_by_field = {
         "format": raw.get("format"),
-        "row_count": _strict_nonnegative_int(
-            raw.get("row_count"), label="NPI scope row_count"
-        ),
+        "row_count": _strict_nonnegative_int(raw.get("row_count"), label="NPI scope row_count"),
         "source_owner_count": _strict_nonnegative_int(
             raw.get("source_owner_count"), label="NPI scope source_owner_count"
         ),
-        "input_byte_count": _strict_nonnegative_int(
-            raw.get("input_byte_count"), label="NPI scope input_byte_count"
-        ),
-        "input_sha256": _strict_sha256(
-            raw.get("input_sha256"), label="NPI scope input sha256"
-        ),
-        "output_byte_count": _strict_nonnegative_int(
-            raw.get("output_byte_count"), label="NPI scope output_byte_count"
-        ),
-        "output_sha256": _strict_sha256(
-            raw.get("output_sha256"), label="NPI scope output sha256"
-        ),
+        "input_byte_count": _strict_nonnegative_int(raw.get("input_byte_count"), label="NPI scope input_byte_count"),
+        "input_sha256": _strict_sha256(raw.get("input_sha256"), label="NPI scope input sha256"),
+        "output_byte_count": _strict_nonnegative_int(raw.get("output_byte_count"), label="NPI scope output_byte_count"),
+        "output_sha256": _strict_sha256(raw.get("output_sha256"), label="NPI scope output sha256"),
         "output_path": str(path),
     }
     if (
         scope_by_field["format"] != PTG2_V4_NPI_SCOPE_FORMAT
         or path_metadata.st_size != scope_by_field["output_byte_count"]
-        or scope_by_field["output_byte_count"]
-        != len(_PG_COPY_HEADER) + scope_by_field["row_count"] * 22 + 2
+        or scope_by_field["output_byte_count"] != len(_PG_COPY_HEADER) + scope_by_field["row_count"] * 22 + 2
         or _sha256_file(path) != scope_by_field["output_sha256"]
     ):
         raise RuntimeError("V4 NPI scope prepass output changed")
@@ -2186,15 +1892,9 @@ def _validated_taxonomy_member_artifact(
         str(raw.get("path") or ""),
         label="inferred-taxonomy member artifact",
     )
-    member_bytes = _strict_nonnegative_int(
-        raw.get("byte_count"), label="taxonomy member byte_count"
-    )
+    member_bytes = _strict_nonnegative_int(raw.get("byte_count"), label="taxonomy member byte_count")
     member_sha256 = _strict_sha256(raw.get("sha256"), label="taxonomy member sha256")
-    if (
-        member_metadata.st_size != member_bytes
-        or member_bytes % 4
-        or _sha256_file(member_path) != member_sha256
-    ):
+    if member_metadata.st_size != member_bytes or member_bytes % 4 or _sha256_file(member_path) != member_sha256:
         raise RuntimeError("V4 inferred-taxonomy member artifact changed")
     return member_path, member_bytes, member_sha256
 
@@ -2285,9 +1985,7 @@ def _validated_inferred_taxonomy_input(
     }
     if set(raw) != expected_fields:
         raise RuntimeError("V4 inferred-taxonomy input fields changed")
-    member_path, member_bytes, member_sha256 = _validated_taxonomy_member_artifact(
-        raw.get("members")
-    )
+    member_path, member_bytes, member_sha256 = _validated_taxonomy_member_artifact(raw.get("members"))
     rules, expected_offset = _authenticate_taxonomy_rule_bundle(raw.get("rules"))
     if (
         raw.get("contract") != PTG2_V4_INFERRED_TAXONOMY_INPUT_CONTRACT
@@ -2301,12 +1999,8 @@ def _validated_inferred_taxonomy_input(
         "contract": raw["contract"],
         "catalog_contract": raw["catalog_contract"],
         "vector_format": raw["vector_format"],
-        "npi_scope_sha256": _strict_sha256(
-            raw["npi_scope_sha256"], label="taxonomy scope sha256"
-        ),
-        "rule_set_digest": _strict_sha256(
-            raw.get("rule_set_digest"), label="taxonomy rule-set digest"
-        ),
+        "npi_scope_sha256": _strict_sha256(raw["npi_scope_sha256"], label="taxonomy scope sha256"),
+        "rule_set_digest": _strict_sha256(raw.get("rule_set_digest"), label="taxonomy rule-set digest"),
         "members": {
             "path": str(member_path),
             "byte_count": member_bytes,
@@ -2327,17 +2021,13 @@ def build_v4_graph_compiler_manifest(
 ) -> tuple[dict[str, Any], int]:
     """Build a deterministic complete-shard manifest from scanner artifacts."""
 
-    manifest_shards, input_byte_count = _build_v4_graph_manifest_shards(
-        graph_artifact_entries
-    )
+    manifest_shards, input_byte_count = _build_v4_graph_manifest_shards(graph_artifact_entries)
     provider_map, provider_map_metadata = _regular_file_without_symlink(
         provider_set_key_map_path,
         label="authoritative provider-set map",
     )
     if provider_map_metadata.st_size <= 0:
-        raise RuntimeError(
-            "V4 graph compilation requires an authoritative provider-set map"
-        )
+        raise RuntimeError("V4 graph compilation requires an authoritative provider-set map")
     output = Path(output_directory).resolve()
     normalized_options_by_name: dict[str, int] = {}
     for name, option_value in sorted((options or {}).items()):
@@ -2346,9 +2036,7 @@ def build_v4_graph_compiler_manifest(
             "max_factor_edges",
         }:
             raise RuntimeError(f"V4 graph compiler has unknown option {name!r}")
-        normalized_options_by_name[name] = _strict_nonnegative_int(
-            option_value, label=f"option {name}"
-        )
+        normalized_options_by_name[name] = _strict_nonnegative_int(option_value, label=f"option {name}")
     normalized_scope = _validated_npi_scope_input(npi_scope)
     normalized_taxonomy = _validated_inferred_taxonomy_input(
         inferred_taxonomy,
@@ -2382,14 +2070,10 @@ def _manifest_factor_counts(manifest: Mapping[str, Any]) -> tuple[int, int]:
 
 
 def _canonical_json_bytes(value: Any) -> bytes:
-    return json.dumps(
-        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
-    ).encode("ascii")
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
 
 
-def _checkpoint_binding(
-    *, manifest_bytes: bytes, provider_set_key_map_path: Path
-) -> tuple[str, str]:
+def _checkpoint_binding(*, manifest_bytes: bytes, provider_set_key_map_path: Path) -> tuple[str, str]:
     provider_map_sha256 = _sha256_file(provider_set_key_map_path)
     hasher = hashlib.sha256()
     hasher.update(b"PTG2V4CHECKPOINT\x01")
@@ -2628,19 +2312,10 @@ def _resolve_v4_graph_compiler_binary() -> Path | None:
     configured = os.getenv(PTG2_V4_GRAPH_COMPILER_BIN_ENV, "").strip()
     if configured:
         candidate = Path(configured).expanduser().resolve()
-        return (
-            candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
-        )
+        return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None
     root = Path(__file__).resolve().parents[2]
     for profile in ("release", "debug"):
-        candidate = (
-            root
-            / "support"
-            / "ptg2_scanner"
-            / "target"
-            / profile
-            / "ptg2_provider_graph_v4"
-        )
+        candidate = root / "support" / "ptg2_scanner" / "target" / profile / "ptg2_provider_graph_v4"
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
     return None
@@ -2649,10 +2324,7 @@ def _resolve_v4_graph_compiler_binary() -> Path | None:
 def _read_bounded(path: Path, maximum_bytes: int, *, label: str) -> bytes:
     byte_count = path.stat().st_size
     if byte_count > maximum_bytes:
-        raise RuntimeError(
-            f"V4 graph compiler {label} is {byte_count} bytes; "
-            f"maximum is {maximum_bytes} bytes"
-        )
+        raise RuntimeError(f"V4 graph compiler {label} is {byte_count} bytes; maximum is {maximum_bytes} bytes")
     return path.read_bytes()
 
 
@@ -2682,17 +2354,12 @@ def _consume_pg_binary_field(
     if field_bytes < 0:
         if field_bytes == -1 and field_index in nullable_field_indices:
             return
-        raise RuntimeError(
-            f"V4 graph compiler output contains invalid NULL COPY field: {path}"
-        )
+        raise RuntimeError(f"V4 graph compiler output contains invalid NULL COPY field: {path}")
     if validate_shared_version and field_index == 1:
         if field_bytes != 2:
             raise RuntimeError("V4 graph block has invalid format-version width")
         version_bytes = copy_file.read(2)
-        if (
-            len(version_bytes) != 2
-            or struct.unpack(">h", version_bytes)[0] != PTG2_V4_SHARED_FORMAT_VERSION
-        ):
+        if len(version_bytes) != 2 or struct.unpack(">h", version_bytes)[0] != PTG2_V4_SHARED_FORMAT_VERSION:
             raise RuntimeError("V4 graph block changed the shared CAS wire version")
         return
     copy_file.seek(field_bytes, os.SEEK_CUR)
@@ -2711,26 +2378,18 @@ def _count_pg_binary_rows(
     file_bytes = path.stat().st_size
     with path.open("rb") as copy_file:
         if copy_file.read(len(_PG_COPY_HEADER)) != _PG_COPY_HEADER:
-            raise RuntimeError(
-                f"V4 graph compiler output has invalid COPY header: {path}"
-            )
+            raise RuntimeError(f"V4 graph compiler output has invalid COPY header: {path}")
         while True:
             field_count_bytes = copy_file.read(2)
             if len(field_count_bytes) != 2:
-                raise RuntimeError(
-                    f"V4 graph compiler output truncates COPY rows: {path}"
-                )
+                raise RuntimeError(f"V4 graph compiler output truncates COPY rows: {path}")
             field_count = struct.unpack(">h", field_count_bytes)[0]
             if field_count == -1:
                 if copy_file.read(1):
-                    raise RuntimeError(
-                        f"V4 graph compiler output has trailing COPY bytes: {path}"
-                    )
+                    raise RuntimeError(f"V4 graph compiler output has trailing COPY bytes: {path}")
                 return row_count
             if field_count != expected_field_count:
-                raise RuntimeError(
-                    f"V4 graph compiler output has wrong COPY width: {path}"
-                )
+                raise RuntimeError(f"V4 graph compiler output has wrong COPY width: {path}")
             for field_index in range(field_count):
                 _consume_pg_binary_field(
                     copy_file,
@@ -2751,46 +2410,32 @@ def _iter_pg_binary_rows(
 ):
     with path.open("rb") as copy_file:
         if copy_file.read(len(_PG_COPY_HEADER)) != _PG_COPY_HEADER:
-            raise RuntimeError(
-                f"V4 graph compiler output has invalid COPY header: {path}"
-            )
+            raise RuntimeError(f"V4 graph compiler output has invalid COPY header: {path}")
         while True:
             width = copy_file.read(2)
             if len(width) != 2:
-                raise RuntimeError(
-                    f"V4 graph compiler output truncates COPY rows: {path}"
-                )
+                raise RuntimeError(f"V4 graph compiler output truncates COPY rows: {path}")
             field_count = struct.unpack(">h", width)[0]
             if field_count == -1:
                 if copy_file.read(1):
-                    raise RuntimeError(
-                        f"V4 graph compiler output has trailing COPY bytes: {path}"
-                    )
+                    raise RuntimeError(f"V4 graph compiler output has trailing COPY bytes: {path}")
                 return
             if field_count != expected_field_count:
-                raise RuntimeError(
-                    f"V4 graph compiler output has wrong COPY width: {path}"
-                )
+                raise RuntimeError(f"V4 graph compiler output has wrong COPY width: {path}")
             fields: list[bytes | None] = []
             for field_index in range(field_count):
                 width = copy_file.read(4)
                 if len(width) != 4:
-                    raise RuntimeError(
-                        f"V4 graph compiler output truncates COPY field: {path}"
-                    )
+                    raise RuntimeError(f"V4 graph compiler output truncates COPY field: {path}")
                 field_bytes = struct.unpack(">i", width)[0]
                 if field_bytes == -1 and field_index in nullable_field_indices:
                     fields.append(None)
                     continue
                 if field_bytes < 0:
-                    raise RuntimeError(
-                        f"V4 graph compiler output contains invalid NULL COPY field: {path}"
-                    )
+                    raise RuntimeError(f"V4 graph compiler output contains invalid NULL COPY field: {path}")
                 field = copy_file.read(field_bytes)
                 if len(field) != field_bytes:
-                    raise RuntimeError(
-                        f"V4 graph compiler output truncates COPY field: {path}"
-                    )
+                    raise RuntimeError(f"V4 graph compiler output truncates COPY field: {path}")
                 fields.append(field)
             yield tuple(fields)
 
@@ -2823,9 +2468,7 @@ def _read_prefix_override_metadata(
                     raise RuntimeError("V4 graph prefix metadata truncates field width")
                 width = struct.unpack(">i", width_bytes)[0]
                 if width != expected_width:
-                    raise RuntimeError(
-                        "V4 graph prefix metadata has invalid field width"
-                    )
+                    raise RuntimeError("V4 graph prefix metadata has invalid field width")
                 field = copy_file.read(width)
                 if len(field) != width:
                     raise RuntimeError("V4 graph prefix metadata truncates field")
@@ -2836,10 +2479,7 @@ def _read_prefix_override_metadata(
                 provider_set_key < 0
                 or member_count < 0
                 or member_count > prefix_target
-                or (
-                    previous_provider_set_key is not None
-                    and provider_set_key <= previous_provider_set_key
-                )
+                or (previous_provider_set_key is not None and provider_set_key <= previous_provider_set_key)
             ):
                 raise RuntimeError("V4 graph prefix metadata is not canonical")
             metadata_by_provider_set[provider_set_key] = (member_count, fields[2])
@@ -2851,11 +2491,7 @@ def _summary_path(summary: Mapping[str, Any], field: str, expected: Path) -> Pat
     if not isinstance(value, str):
         raise RuntimeError(f"V4 graph compiler has invalid {field}")
     path = Path(value)
-    if (
-        not path.is_absolute()
-        or path.is_symlink()
-        or path.resolve() != expected.resolve()
-    ):
+    if not path.is_absolute() or path.is_symlink() or path.resolve() != expected.resolve():
         raise RuntimeError(f"V4 graph compiler has unexpected {field}")
     if not path.is_file():
         raise RuntimeError(f"V4 graph compiler output is unavailable: {path}")
@@ -2873,25 +2509,17 @@ def _validate_reference_manifest(path: Path, expected_rows: int) -> None:
             if not isinstance(reference_by_field, dict):
                 raise RuntimeError("V4 graph reference record is not an object")
             object_kind = reference_by_field.get("object_kind")
-            block_key = _strict_nonnegative_int(
-                reference_by_field.get("block_key"), label="block_key"
-            )
-            fragment = _strict_nonnegative_int(
-                reference_by_field.get("fragment_no"), label="fragment_no"
-            )
+            block_key = _strict_nonnegative_int(reference_by_field.get("block_key"), label="block_key")
+            fragment = _strict_nonnegative_int(reference_by_field.get("fragment_no"), label="fragment_no")
             if not isinstance(object_kind, str) or not object_kind.startswith("v4_"):
                 raise RuntimeError("V4 graph reference has invalid object_kind")
             coordinate = (object_kind, block_key, fragment)
             if previous_coordinate is not None and coordinate <= previous_coordinate:
-                raise RuntimeError(
-                    "V4 graph references are not in strict coordinate order"
-                )
+                raise RuntimeError("V4 graph references are not in strict coordinate order")
             previous_coordinate = coordinate
             _strict_sha256(reference_by_field.get("hash"), label="block hash")
             if reference_by_field.get("codec") != "none":
-                raise RuntimeError(
-                    "V4 graph compiler unexpectedly compressed a graph block"
-                )
+                raise RuntimeError("V4 graph compiler unexpectedly compressed a graph block")
             observed += 1
     if observed != expected_rows:
         raise RuntimeError("V4 graph reference row count disagrees with summary")
@@ -2936,41 +2564,29 @@ def _tax_manifest_expectation(manifest: Mapping[str, Any]) -> dict[str, Any]:
     source_shard_ids = tuple(str(shard["shard_id"]) for shard in manifest["shards"])
     if not source_shard_ids or tuple(sorted(source_shard_ids)) != source_shard_ids:
         raise RuntimeError("V4 tax identity shard order is not canonical")
-    policies = {
-        str(shard[_TAX_IDENTITY_FIELD]["metadata"]["token_policy_id"])
-        for shard in manifest["shards"]
-    }
+    policies = {str(shard[_TAX_IDENTITY_FIELD]["metadata"]["token_policy_id"]) for shard in manifest["shards"]}
     if len(policies) != 1:
-        raise RuntimeError(
-            "V4 provider tax identity token policy differs across shards"
-        )
+        raise RuntimeError("V4 provider tax identity token policy differs across shards")
     source_bitmap_bytes = (len(source_shard_ids) + 7) // 8
     group_occurrence_count = sum(
-        int(shard[_TAX_IDENTITY_FIELD]["metadata"]["provider_group_count"])
-        for shard in manifest["shards"]
+        int(shard[_TAX_IDENTITY_FIELD]["metadata"]["provider_group_count"]) for shard in manifest["shards"]
     )
     matched_ein_occurrence_count = sum(
-        int(shard[_TAX_IDENTITY_FIELD]["metadata"]["matched_ein_count"])
-        for shard in manifest["shards"]
+        int(shard[_TAX_IDENTITY_FIELD]["metadata"]["matched_ein_count"]) for shard in manifest["shards"]
     )
     return {
         "token_policy_id": policies.pop(),
         "source_shard_ids": source_shard_ids,
-        "merge_bitmap_upper_bound_bytes": (
-            group_occurrence_count * source_bitmap_bytes
-        ),
+        "merge_bitmap_upper_bound_bytes": (group_occurrence_count * source_bitmap_bytes),
         "source_ordinal_upper_bound_bytes": (
             len(source_shard_ids) * _TAX_SOURCE_ORDINAL_FIXED_UPPER_BOUND_BYTES
             + sum(
-                len(shard_id.encode("utf-8")) * _TAX_SOURCE_IDENTITY_COPY_UPPER_BOUND
-                for shard_id in source_shard_ids
+                len(shard_id.encode("utf-8")) * _TAX_SOURCE_IDENTITY_COPY_UPPER_BOUND for shard_id in source_shard_ids
             )
         ),
         "projection_upper_bound_bytes": (
-            group_occurrence_count
-            * (_TAX_IDENTITY_GROUP_ENTRY_UPPER_BOUND_BYTES + source_bitmap_bytes)
-            + matched_ein_occurrence_count
-            * _TAX_IDENTITY_DICTIONARY_ENTRY_UPPER_BOUND_BYTES
+            group_occurrence_count * (_TAX_IDENTITY_GROUP_ENTRY_UPPER_BOUND_BYTES + source_bitmap_bytes)
+            + matched_ein_occurrence_count * _TAX_IDENTITY_DICTIONARY_ENTRY_UPPER_BOUND_BYTES
         ),
     }
 
@@ -3010,12 +2626,10 @@ def _validate_tax_summary_contract(raw: Mapping[str, Any]) -> str:
         or _TAX_POLICY_ID.fullmatch(token_policy_id) is None
         or raw.get("normalization_contract") != _TAX_IDENTITY_NORMALIZATION_CONTRACT
         or raw.get("hmac_contract") != _TAX_IDENTITY_HMAC_CONTRACT
-        or raw.get("candidate_prefix_contract")
-        != _TAX_IDENTITY_CANDIDATE_PREFIX_CONTRACT
+        or raw.get("candidate_prefix_contract") != _TAX_IDENTITY_CANDIDATE_PREFIX_CONTRACT
         or raw.get("authority_contract") != _TAX_IDENTITY_AUTHORITY_CONTRACT
         or raw.get("source_ordinal_contract") != _TAX_SOURCE_ORDINAL_CONTRACT
-        or raw.get("token_policy_descriptor_sha256")
-        != _tax_policy_descriptor_sha256(token_policy_id)
+        or raw.get("token_policy_descriptor_sha256") != _tax_policy_descriptor_sha256(token_policy_id)
     ):
         raise RuntimeError("V4 graph compiler tax identity contract changed")
     return token_policy_id
@@ -3045,17 +2659,12 @@ def _validate_tax_source_binding(
         source_shard_ids.append(entry["shard_id"])
     if source_shard_ids != sorted(set(source_shard_ids)):
         raise RuntimeError("V4 graph compiler tax identity source map is not canonical")
-    source_shard_count = _strict_nonnegative_int(
-        raw.get("source_shard_count"), label="tax source_shard_count"
-    )
-    source_bitmap_bytes = _strict_nonnegative_int(
-        raw.get("source_bitmap_bytes"), label="tax source_bitmap_bytes"
-    )
+    source_shard_count = _strict_nonnegative_int(raw.get("source_shard_count"), label="tax source_shard_count")
+    source_bitmap_bytes = _strict_nonnegative_int(raw.get("source_bitmap_bytes"), label="tax source_bitmap_bytes")
     if (
         source_shard_count != len(source_shard_ids)
         or source_bitmap_bytes != (source_shard_count + 7) // 8
-        or raw.get("source_ordinal_map_digest")
-        != _tax_source_ordinal_digest(source_shard_ids)
+        or raw.get("source_ordinal_map_digest") != _tax_source_ordinal_digest(source_shard_ids)
     ):
         raise RuntimeError("V4 graph compiler tax identity source binding changed")
     if expected is not None and (
@@ -3134,11 +2743,7 @@ def _normalized_observe_value(name: str, observed_value: Any) -> Any:
     if name in optional_key_fields and observed_value is None:
         return None
     if name in digest_fields:
-        return (
-            None
-            if observed_value is None
-            else _strict_sha256(observed_value, label=f"observe.{name}")
-        )
+        return None if observed_value is None else _strict_sha256(observed_value, label=f"observe.{name}")
     if name in boolean_fields:
         if not isinstance(observed_value, bool):
             raise RuntimeError(f"V4 graph compiler has invalid observe.{name}")
@@ -3149,10 +2754,7 @@ def _normalized_observe_value(name: str, observed_value: Any) -> Any:
 def _normalize_observe_counters(observe_raw: Any) -> dict[str, Any]:
     if not isinstance(observe_raw, dict):
         raise RuntimeError("V4 graph compiler has invalid observe counters")
-    return {
-        name: _normalized_observe_value(name, observed_value)
-        for name, observed_value in observe_raw.items()
-    }
+    return {name: _normalized_observe_value(name, observed_value) for name, observed_value in observe_raw.items()}
 
 
 def _validate_compiler_summary(
@@ -3171,15 +2773,11 @@ def _validate_compiler_summary(
     selected_layout = summary.get("selected_layout")
     if selected_layout not in {"direct", "pattern"}:
         raise RuntimeError("V4 graph compiler summary has invalid selected_layout")
-    direct_bytes = _strict_nonnegative_int(
-        summary.get("direct_complete_encoded_bytes"), label="direct encoded bytes"
-    )
+    direct_bytes = _strict_nonnegative_int(summary.get("direct_complete_encoded_bytes"), label="direct encoded bytes")
     pattern_bytes = _strict_nonnegative_int(
         summary.get("pattern_complete_encoded_bytes"), label="pattern encoded bytes"
     )
-    selected_bytes = _strict_nonnegative_int(
-        summary.get("selected_encoded_bytes"), label="selected encoded bytes"
-    )
+    selected_bytes = _strict_nonnegative_int(summary.get("selected_encoded_bytes"), label="selected encoded bytes")
     direct_graph_bytes = _strict_nonnegative_int(
         summary.get("direct_graph_encoded_bytes"),
         label="direct graph encoded bytes",
@@ -3224,17 +2822,14 @@ def _validate_compiler_summary(
         pack_count = geometry_by_field["map_pack_count"]
         object_kind_count = geometry_by_field["map_object_kind_count"]
         if (
-            geometry_by_field["map_payload_encoded_bytes"]
-            != coordinate_count * 52 + pack_count * 80
+            geometry_by_field["map_payload_encoded_bytes"] != coordinate_count * 52 + pack_count * 80
             or geometry_by_field["map_payload_encoded_bytes"] > mapping_bytes
             or bool(coordinate_count) != bool(pack_count)
             or bool(pack_count) != bool(object_kind_count)
             or object_kind_count > pack_count
             or pack_count > coordinate_count
         ):
-            raise RuntimeError(
-                f"V4 graph {layout_name} packed-map geometry is inconsistent"
-            )
+            raise RuntimeError(f"V4 graph {layout_name} packed-map geometry is inconsistent")
     selected_graph_bytes = _strict_nonnegative_int(
         summary.get("selected_graph_encoded_bytes"),
         label="selected graph encoded bytes",
@@ -3244,22 +2839,16 @@ def _validate_compiler_summary(
         label="common encoded bytes",
     )
     if (
-        direct_bytes
-        != direct_graph_bytes + direct_mapping_bytes + direct_taxonomy_bytes
-        or pattern_bytes
-        != pattern_graph_bytes + pattern_mapping_bytes + pattern_taxonomy_bytes
+        direct_bytes != direct_graph_bytes + direct_mapping_bytes + direct_taxonomy_bytes
+        or pattern_bytes != pattern_graph_bytes + pattern_mapping_bytes + pattern_taxonomy_bytes
         or common_bytes > min(direct_graph_bytes, pattern_graph_bytes)
     ):
         raise RuntimeError("V4 graph persistent candidate byte counts disagree")
-    input_byte_count = _strict_nonnegative_int(
-        summary.get("input_byte_count"), label="input_byte_count"
-    )
+    input_byte_count = _strict_nonnegative_int(summary.get("input_byte_count"), label="input_byte_count")
     if input_byte_count != expectation.input_bytes:
         raise RuntimeError("V4 graph compiler input byte count changed")
     _strict_sha256(summary.get("input_sha256"), label="input digest")
-    block_count = _strict_nonnegative_int(
-        summary.get("block_count"), label="block_count"
-    )
+    block_count = _strict_nonnegative_int(summary.get("block_count"), label="block_count")
     observe_raw = summary.get("observe")
     observe_by_name = _normalize_observe_counters(observe_raw)
     tax_identity_by_name = _validate_tax_identity_summary(
@@ -3276,9 +2865,7 @@ def _validate_compiler_summary(
         summary.get("max_set_components_per_fallback_set"),
         label="max_set_components_per_fallback_set",
     )
-    if max_set_components_per_fallback_set != expectation.options.get(
-        "max_set_components_per_fallback_set"
-    ):
+    if max_set_components_per_fallback_set != expectation.options.get("max_set_components_per_fallback_set"):
         raise RuntimeError("V4 graph component fallback-degree limit changed")
     for option_name in (
         "max_online_group_keys_per_set",
@@ -3302,9 +2889,7 @@ def _validate_compiler_summary(
         "max_online_inferred_taxonomy_candidates",
         "max_online_candidate_pattern_projection_members",
     ):
-        observed_option = _strict_nonnegative_int(
-            summary.get(option_name), label=option_name
-        )
+        observed_option = _strict_nonnegative_int(summary.get(option_name), label=option_name)
         if observed_option != expectation.options.get(option_name):
             raise RuntimeError(f"V4 graph compiler option {option_name} changed")
     maximum_patterns_per_set = _strict_nonnegative_int(
@@ -3352,15 +2937,10 @@ def _validate_compiler_summary(
                 or unsafe_pattern_component_set_count
             )
         )
+        or (maximum_patterns_per_set > max_set_patterns_per_set and not pattern_overflow_set_count)
+        or bool(pattern_overflow_set_count) != bool(maximum_components_per_pattern_overflow_set)
         or (
-            maximum_patterns_per_set > max_set_patterns_per_set
-            and not pattern_overflow_set_count
-        )
-        or bool(pattern_overflow_set_count)
-        != bool(maximum_components_per_pattern_overflow_set)
-        or (
-            maximum_components_per_pattern_overflow_set
-            <= max_set_components_per_fallback_set
+            maximum_components_per_pattern_overflow_set <= max_set_components_per_fallback_set
             and component_over_cap_set_count
         )
     ):
@@ -3385,9 +2965,7 @@ def _validate_compiler_summary(
     )
     is_direct_prefix_expected = direct_prefix_projection_bytes <= int(
         expectation.options["max_npi_prefix_override_bytes"]
-    ) and direct_prefix_projection_bytes <= int(
-        expectation.options["max_estimated_model_bytes"]
-    )
+    ) and direct_prefix_projection_bytes <= int(expectation.options["max_estimated_model_bytes"])
     if direct_prefix_eligible is not is_direct_prefix_expected:
         raise RuntimeError("V4 graph direct prefix eligibility changed")
     sparse_owner_count = _strict_nonnegative_int(
@@ -3414,8 +2992,7 @@ def _validate_compiler_summary(
     ) and sparse_raw_bytes <= int(expectation.options["max_npi_prefix_override_bytes"])
     if (
         sparse_raw_bytes != sparse_member_count * 4
-        or sparse_member_count
-        > sparse_owner_count * int(expectation.options["npi_prefix_target"])
+        or sparse_member_count > sparse_owner_count * int(expectation.options["npi_prefix_target"])
         or sparse_projection_bytes < sparse_raw_bytes
         or sparse_prefix_eligible is not is_sparse_prefix_expected
         or (
@@ -3440,24 +3017,16 @@ def _validate_compiler_summary(
         )
     ):
         raise RuntimeError("V4 graph sparse prefix evidence is inconsistent")
-    is_expected_pattern_serving_eligible = (
-        is_component_fallback_eligible and sparse_prefix_eligible
-    )
-    if (
-        summary.get("pattern_layout_serving_degree_eligible")
-        is not is_expected_pattern_serving_eligible
-    ):
+    is_expected_pattern_serving_eligible = is_component_fallback_eligible and sparse_prefix_eligible
+    if summary.get("pattern_layout_serving_degree_eligible") is not is_expected_pattern_serving_eligible:
         raise RuntimeError("V4 graph pattern serving-degree decision changed")
     is_direct_layout_eligible = direct_prefix_eligible and _is_summary_field_enabled(
         summary,
         "direct_inferred_taxonomy_eligible",
     )
-    is_pattern_layout_eligible = (
-        is_expected_pattern_serving_eligible
-        and _is_summary_field_enabled(
-            summary,
-            "pattern_inferred_taxonomy_eligible",
-        )
+    is_pattern_layout_eligible = is_expected_pattern_serving_eligible and _is_summary_field_enabled(
+        summary,
+        "pattern_inferred_taxonomy_eligible",
     )
     if pattern_bytes < direct_bytes and is_pattern_layout_eligible:
         expected_layout = "pattern"
@@ -3467,12 +3036,8 @@ def _validate_compiler_summary(
         expected_layout = "pattern"
     else:
         raise RuntimeError("V4 graph has no bounded representation")
-    selected_base_bytes = (
-        pattern_bytes if expected_layout == "pattern" else direct_bytes
-    )
-    expected_selected_graph_bytes = (
-        pattern_graph_bytes if expected_layout == "pattern" else direct_graph_bytes
-    )
+    selected_base_bytes = pattern_bytes if expected_layout == "pattern" else direct_bytes
+    expected_selected_graph_bytes = pattern_graph_bytes if expected_layout == "pattern" else direct_graph_bytes
     if (
         selected_layout != expected_layout
         or selected_bytes != selected_base_bytes
@@ -3521,22 +3086,16 @@ def _validate_compiler_summary(
         != expectation.tax_identity["projection_upper_bound_bytes"]
     ):
         raise RuntimeError("V4 graph tax identity projection admission changed")
-    if resource_admission_by_name[
-        "max_estimated_model_bytes"
-    ] != expectation.options.get("max_estimated_model_bytes"):
+    if resource_admission_by_name["max_estimated_model_bytes"] != expectation.options.get("max_estimated_model_bytes"):
         raise RuntimeError("V4 graph resource model byte limit changed")
-    if resource_admission_by_name["max_factor_edges"] != expectation.options.get(
-        "max_factor_edges"
-    ):
+    if resource_admission_by_name["max_factor_edges"] != expectation.options.get("max_factor_edges"):
         raise RuntimeError("V4 graph resource factor edge limit changed")
     if not isinstance(resource_raw.get("formula"), str):
         raise RuntimeError("V4 graph resource admission formula is missing")
     v4_adaptive_layout_decision_from_summary(summary)
     relations = summary.get("relation_summaries")
     heavy_bitmaps = summary.get("heavy_bitmaps")
-    if not isinstance(relations, list) or not all(
-        isinstance(relation_summary, dict) for relation_summary in relations
-    ):
+    if not isinstance(relations, list) or not all(isinstance(relation_summary, dict) for relation_summary in relations):
         raise RuntimeError("V4 graph compiler has invalid relation summaries")
     if not isinstance(heavy_bitmaps, list) or not all(
         isinstance(bitmap_summary, dict) for bitmap_summary in heavy_bitmaps
@@ -3546,18 +3105,10 @@ def _validate_compiler_summary(
     replaced_members_by_relation: dict[str, int] = {}
     for raw_relation in relations:
         relation = raw_relation.get("relation")
-        if (
-            not isinstance(relation, str)
-            or not relation
-            or relation in relation_by_name
-        ):
+        if not isinstance(relation, str) or not relation or relation in relation_by_name:
             raise RuntimeError("V4 graph compiler has invalid relation identity")
-        owner_base = _strict_nonnegative_int(
-            raw_relation.get("owner_base"), label=f"{relation} owner_base"
-        )
-        owner_count = _strict_nonnegative_int(
-            raw_relation.get("owner_count"), label=f"{relation} owner_count"
-        )
+        owner_base = _strict_nonnegative_int(raw_relation.get("owner_base"), label=f"{relation} owner_base")
+        owner_count = _strict_nonnegative_int(raw_relation.get("owner_count"), label=f"{relation} owner_count")
         logical_member_count = _strict_nonnegative_int(
             raw_relation.get("logical_member_count"),
             label=f"{relation} logical_member_count",
@@ -3566,9 +3117,7 @@ def _validate_compiler_summary(
             raw_relation.get("vector_member_count"),
             label=f"{relation} vector_member_count",
         )
-        member_width = _strict_nonnegative_int(
-            raw_relation.get("member_width"), label=f"{relation} member_width"
-        )
+        member_width = _strict_nonnegative_int(raw_relation.get("member_width"), label=f"{relation} member_width")
         raw_vector_bytes = _strict_nonnegative_int(
             raw_relation.get("raw_vector_bytes"), label=f"{relation} raw_vector_bytes"
         )
@@ -3587,12 +3136,8 @@ def _validate_compiler_summary(
         relation = raw_bitmap.get("relation")
         if not isinstance(relation, str) or relation not in relation_by_name:
             raise RuntimeError("V4 graph compiler bitmap has an invalid relation")
-        owner_key = _strict_nonnegative_int(
-            raw_bitmap.get("owner_key"), label="bitmap owner_key"
-        )
-        member_count = _strict_nonnegative_int(
-            raw_bitmap.get("member_count"), label="bitmap member_count"
-        )
+        owner_key = _strict_nonnegative_int(raw_bitmap.get("owner_key"), label="bitmap owner_key")
+        member_count = _strict_nonnegative_int(raw_bitmap.get("member_count"), label="bitmap member_count")
         relation_summary = relation_by_name[relation]
         owner_base = int(relation_summary["owner_base"])
         owner_count = int(relation_summary["owner_count"])
@@ -3606,12 +3151,10 @@ def _validate_compiler_summary(
         observed_heavy_owners.add(owner_identity)
         replaced_members_by_relation[relation] += member_count
     for relation, raw_relation in relation_by_name.items():
-        if replaced_members_by_relation[relation] != int(
-            raw_relation["logical_member_count"]
-        ) - int(raw_relation["vector_member_count"]):
-            raise RuntimeError(
-                "V4 graph compiler logical/vector counts disagree with bitmap owners"
-            )
+        if replaced_members_by_relation[relation] != int(raw_relation["logical_member_count"]) - int(
+            raw_relation["vector_member_count"]
+        ):
+            raise RuntimeError("V4 graph compiler logical/vector counts disagree with bitmap owners")
     override_relation = relation_by_name.get("set_npi_prefix_override")
     set_component_relation = relation_by_name.get("set_components")
     if override_relation is None or set_component_relation is None:
@@ -3620,27 +3163,18 @@ def _validate_compiler_summary(
     override_owner_count = int(override_relation["owner_count"])
     if (
         override_owner_base != int(set_component_relation["owner_base"])
-        or override_owner_count
-        != _observe_counter(observe_by_name, "provider_set_count")
+        or override_owner_count != _observe_counter(observe_by_name, "provider_set_count")
         or int(override_relation["logical_member_count"])
         != _observe_counter(observe_by_name, "npi_prefix_override_member_count")
-        or int(override_relation["vector_member_count"])
-        != int(override_relation["logical_member_count"])
-        or any(
-            relation == "set_npi_prefix_override"
-            for relation, _owner_key in observed_heavy_owners
-        )
+        or int(override_relation["vector_member_count"]) != int(override_relation["logical_member_count"])
+        or any(relation == "set_npi_prefix_override" for relation, _owner_key in observed_heavy_owners)
         or (
             worst_provider_set_key is not None
-            and not override_owner_base
-            <= worst_provider_set_key
-            < override_owner_base + override_owner_count
+            and not override_owner_base <= worst_provider_set_key < override_owner_base + override_owner_count
         )
         or (
             worst_online_provider_set_key is not None
-            and not override_owner_base
-            <= worst_online_provider_set_key
-            < override_owner_base + override_owner_count
+            and not override_owner_base <= worst_online_provider_set_key < override_owner_base + override_owner_count
         )
     ):
         raise RuntimeError("V4 graph NPI-prefix relation geometry is inconsistent")
@@ -3671,31 +3205,21 @@ def _validate_compiler_summary(
         "group_copy_path": output_directory / "v4-provider-groups.copy",
         "component_copy_path": output_directory / "v4-provider-components.copy",
         "npi_copy_path": output_directory / "v4-npi-scope.copy",
-        "provider_set_audit_npi_copy_path": output_directory
-        / "v4-provider-set-audit-npi.copy",
-        "provider_set_npi_prefix_override_copy_path": output_directory
-        / "v4-provider-set-npi-prefix-overrides.copy",
-        "provider_tax_identity_copy_path": output_directory
-        / "v4-provider-tax-identities.copy",
-        "provider_group_tax_identity_copy_path": output_directory
-        / "v4-provider-group-tax-identities.copy",
-        "inferred_taxonomy_copy_path": output_directory
-        / "v4-inferred-taxonomy-candidates.copy",
+        "provider_set_audit_npi_copy_path": output_directory / "v4-provider-set-audit-npi.copy",
+        "provider_set_npi_prefix_override_copy_path": output_directory / "v4-provider-set-npi-prefix-overrides.copy",
+        "provider_tax_identity_copy_path": output_directory / "v4-provider-tax-identities.copy",
+        "provider_group_tax_identity_copy_path": output_directory / "v4-provider-group-tax-identities.copy",
+        "inferred_taxonomy_copy_path": output_directory / "v4-inferred-taxonomy-candidates.copy",
         "summary_path": output_directory / "v4-summary.json",
     }
     path_by_field = {
-        field: _summary_path(summary, field, expected)
-        for field, expected in expected_path_by_field.items()
+        field: _summary_path(summary, field, expected) for field, expected in expected_path_by_field.items()
     }
     raw_pattern_path = summary.get("pattern_copy_path")
     if selected_layout == "pattern":
-        pattern_copy_path = _summary_path(
-            summary, "pattern_copy_path", output_directory / "v4-patterns.copy"
-        )
+        pattern_copy_path = _summary_path(summary, "pattern_copy_path", output_directory / "v4-patterns.copy")
     elif raw_pattern_path is not None:
-        raise RuntimeError(
-            "V4 direct layout unexpectedly published a pattern dictionary"
-        )
+        raise RuntimeError("V4 direct layout unexpectedly published a pattern dictionary")
     else:
         pattern_copy_path = None
 
@@ -3708,24 +3232,16 @@ def _validate_compiler_summary(
         if not isinstance(raw, dict):
             raise RuntimeError("V4 graph compiler output artifact is invalid")
         name = raw.get("name")
-        if (
-            not isinstance(name, str)
-            or name not in _OUTPUT_FILE_BY_NAME
-            or name in observed_names
-        ):
+        if not isinstance(name, str) or name not in _OUTPUT_FILE_BY_NAME or name in observed_names:
             raise RuntimeError("V4 graph compiler output artifact has invalid name")
         observed_names.add(name)
         filename, field_count = _OUTPUT_FILE_BY_NAME[name]
         path = _summary_path(raw, "path", output_directory / filename)
-        byte_count = _strict_nonnegative_int(
-            raw.get("byte_count"), label="output bytes"
-        )
+        byte_count = _strict_nonnegative_int(raw.get("byte_count"), label="output bytes")
         row_count = _strict_nonnegative_int(raw.get("row_count"), label="output rows")
         digest = _strict_sha256(raw.get("sha256"), label="output sha256")
         if path.stat().st_size != byte_count or _sha256_file(path) != digest:
-            raise RuntimeError(
-                f"V4 graph compiler output authentication failed: {path}"
-            )
+            raise RuntimeError(f"V4 graph compiler output authentication failed: {path}")
         if field_count is not None:
             observed_rows = _count_pg_binary_rows(
                 path,
@@ -3734,18 +3250,12 @@ def _validate_compiler_summary(
                 nullable_field_indices=(
                     frozenset({2})
                     if name == "provider_group_tax_identities"
-                    else (
-                        frozenset({8, 9})
-                        if name == "inferred_taxonomy_candidates"
-                        else frozenset()
-                    )
+                    else (frozenset({8, 9}) if name == "inferred_taxonomy_candidates" else frozenset())
                 ),
             )
             if observed_rows != row_count:
                 raise RuntimeError(f"V4 graph compiler COPY row count changed: {path}")
-        output_artifacts.append(
-            V4GraphOutputArtifact(name, path, byte_count, digest, row_count)
-        )
+        output_artifacts.append(V4GraphOutputArtifact(name, path, byte_count, digest, row_count))
     expected_artifact_names = {
         "graph_blocks",
         "graph_references",
@@ -3777,31 +3287,17 @@ def _validate_compiler_summary(
         "provider_components": observe_by_name.get("component_count"),
         "npi_scope": observe_by_name.get("npi_count"),
         "provider_set_audit_npi": observe_by_name.get("provider_set_audit_npi_count"),
-        "provider_set_npi_prefix_overrides": observe_by_name.get(
-            "npi_prefix_override_owner_count"
-        ),
+        "provider_set_npi_prefix_overrides": observe_by_name.get("npi_prefix_override_owner_count"),
         "provider_tax_identities": tax_identity_by_name.get("tax_identity_count"),
-        "provider_group_tax_identities": tax_identity_by_name.get(
-            "provider_group_count"
-        ),
+        "provider_group_tax_identities": tax_identity_by_name.get("provider_group_count"),
         "inferred_taxonomy_candidates": None,
         "patterns": observe_by_name.get("pattern_count"),
     }
-    if tax_identity_by_name["provider_group_count"] != observe_by_name.get(
-        "group_count"
-    ):
-        raise RuntimeError(
-            "V4 graph provider tax identity group count disagrees with graph"
-        )
+    if tax_identity_by_name["provider_group_count"] != observe_by_name.get("group_count"):
+        raise RuntimeError("V4 graph provider tax identity group count disagrees with graph")
     for name, expected_rows in expected_dictionary_rows.items():
-        if (
-            expected_rows is not None
-            and name in artifact_by_name
-            and artifact_by_name[name].row_count != expected_rows
-        ):
-            raise RuntimeError(
-                f"V4 graph {name} row count disagrees with observe counters"
-            )
+        if expected_rows is not None and name in artifact_by_name and artifact_by_name[name].row_count != expected_rows:
+            raise RuntimeError(f"V4 graph {name} row count disagrees with observe counters")
     # Tax semantics and the canonical content digest are verified against the
     # isolated PostgreSQL stages before candidate publication.
     prefix_metadata = _read_prefix_override_metadata(
@@ -3809,12 +3305,10 @@ def _validate_compiler_summary(
         prefix_target=int(expectation.options["npi_prefix_target"]),
     )
     if (
-        len(prefix_metadata)
-        != _observe_counter(observe_by_name, "npi_prefix_override_owner_count")
+        len(prefix_metadata) != _observe_counter(observe_by_name, "npi_prefix_override_owner_count")
         or (
             worst_provider_set_key is not None
-            and (worst_provider_set_key in prefix_metadata)
-            != worst_provider_set_uses_override
+            and (worst_provider_set_key in prefix_metadata) != worst_provider_set_uses_override
         )
         or (
             worst_provider_set_key is not None
@@ -3825,26 +3319,13 @@ def _validate_compiler_summary(
                 bytes.fromhex(str(observe_by_name["npi_prefix_worst_member_digest"])),
             )
         )
-        or (
-            worst_online_provider_set_key is not None
-            and worst_online_provider_set_key in prefix_metadata
-        )
+        or (worst_online_provider_set_key is not None and worst_online_provider_set_key in prefix_metadata)
     ):
         raise RuntimeError("V4 graph prefix metadata disagrees with diagnostics")
-    database_bytes = sum(
-        artifact.byte_count
-        for artifact in output_artifacts
-        if artifact.name != "graph_references"
-    )
-    selected_taxonomy_bytes = (
-        pattern_taxonomy_bytes
-        if selected_layout == "pattern"
-        else direct_taxonomy_bytes
-    )
+    database_bytes = sum(artifact.byte_count for artifact in output_artifacts if artifact.name != "graph_references")
+    selected_taxonomy_bytes = pattern_taxonomy_bytes if selected_layout == "pattern" else direct_taxonomy_bytes
     if database_bytes != selected_graph_bytes + selected_taxonomy_bytes:
-        raise RuntimeError(
-            "V4 graph compiler selected graph bytes disagree with outputs"
-        )
+        raise RuntimeError("V4 graph compiler selected graph bytes disagree with outputs")
     expected_file_names = {artifact.path.name for artifact in output_artifacts} | {
         "v4-summary.json",
         PTG2_V4_GRAPH_SCRATCH_OWNER_NAME,
@@ -3861,18 +3342,10 @@ def _validate_compiler_summary(
         group_copy_path=path_by_field["group_copy_path"],
         component_copy_path=path_by_field["component_copy_path"],
         npi_copy_path=path_by_field["npi_copy_path"],
-        provider_set_audit_npi_copy_path=path_by_field[
-            "provider_set_audit_npi_copy_path"
-        ],
-        provider_set_npi_prefix_override_copy_path=path_by_field[
-            "provider_set_npi_prefix_override_copy_path"
-        ],
-        provider_tax_identity_copy_path=path_by_field[
-            "provider_tax_identity_copy_path"
-        ],
-        provider_group_tax_identity_copy_path=path_by_field[
-            "provider_group_tax_identity_copy_path"
-        ],
+        provider_set_audit_npi_copy_path=path_by_field["provider_set_audit_npi_copy_path"],
+        provider_set_npi_prefix_override_copy_path=path_by_field["provider_set_npi_prefix_override_copy_path"],
+        provider_tax_identity_copy_path=path_by_field["provider_tax_identity_copy_path"],
+        provider_group_tax_identity_copy_path=path_by_field["provider_group_tax_identity_copy_path"],
         pattern_copy_path=pattern_copy_path,
         inferred_taxonomy_copy_path=path_by_field["inferred_taxonomy_copy_path"],
         selected_layout=selected_layout,
@@ -3895,7 +3368,7 @@ async def _terminate_process(process: asyncio.subprocess.Process) -> None:
         return
     try:
         os.killpg(process.pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         process.terminate()
     try:
         await asyncio.wait_for(process.wait(), timeout=2.0)
@@ -3905,15 +3378,13 @@ async def _terminate_process(process: asyncio.subprocess.Process) -> None:
             return
     try:
         os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+    except ProcessLookupError, PermissionError:
         process.kill()
     await process.wait()
 
 
 def _source_shard_id(raw_entry: Mapping[str, Any]) -> str:
-    return str(
-        raw_entry.get("source_shard_id") or raw_entry.get("shard_id") or ""
-    ).strip()
+    return str(raw_entry.get("source_shard_id") or raw_entry.get("shard_id") or "").strip()
 
 
 class _AuthenticatedReadStream:
@@ -3986,19 +3457,12 @@ def _open_authenticated_reciprocal(
         path_metadata = reciprocal_path.lstat()
         descriptor = _open_reciprocal_descriptor(reciprocal_path)
     except OSError as exc:
-        raise RuntimeError(
-            "V4 provider NPI scope reciprocal graph is unavailable"
-        ) from exc
+        raise RuntimeError("V4 provider NPI scope reciprocal graph is unavailable") from exc
     reciprocal_file = os.fdopen(descriptor, "rb")
     try:
         opened_metadata = os.fstat(reciprocal_file.fileno())
-        if (
-            not _is_same_file_identity(path_metadata, opened_metadata)
-            or opened_metadata.st_size != expected_bytes
-        ):
-            raise RuntimeError(
-                "V4 provider NPI scope reciprocal graph changed before extraction"
-            )
+        if not _is_same_file_identity(path_metadata, opened_metadata) or opened_metadata.st_size != expected_bytes:
+            raise RuntimeError("V4 provider NPI scope reciprocal graph changed before extraction")
         authenticated_stream = _AuthenticatedReadStream(reciprocal_file)
         yield authenticated_stream
         authenticated_stream.drain()
@@ -4006,22 +3470,13 @@ def _open_authenticated_reciprocal(
         try:
             current_metadata = reciprocal_path.lstat()
         except OSError as exc:
-            raise RuntimeError(
-                "V4 provider NPI scope reciprocal graph changed during extraction"
-            ) from exc
-        if not _is_same_file_identity(
-            opened_metadata, final_metadata
-        ) or not _is_same_file_identity(opened_metadata, current_metadata):
-            raise RuntimeError(
-                "V4 provider NPI scope reciprocal graph changed during extraction"
-            )
-        if (
-            authenticated_stream.byte_count != expected_bytes
-            or authenticated_stream.hexdigest() != expected_sha256
+            raise RuntimeError("V4 provider NPI scope reciprocal graph changed during extraction") from exc
+        if not _is_same_file_identity(opened_metadata, final_metadata) or not _is_same_file_identity(
+            opened_metadata, current_metadata
         ):
-            raise RuntimeError(
-                "V4 provider NPI scope reciprocal graph changed before extraction"
-            )
+            raise RuntimeError("V4 provider NPI scope reciprocal graph changed during extraction")
+        if authenticated_stream.byte_count != expected_bytes or authenticated_stream.hexdigest() != expected_sha256:
+            raise RuntimeError("V4 provider NPI scope reciprocal graph changed before extraction")
     finally:
         reciprocal_file.close()
 
@@ -4038,9 +3493,7 @@ def _write_npi_scope_from_reciprocal(
         descriptor.get("record_format") != PTG2_V4_DENSE_MEMBERSHIP_FORMAT
         or descriptor.get("member_global_count") is None
     ):
-        raise RuntimeError(
-            "V4 provider NPI scope reciprocal graph must use the dense format"
-        )
+        raise RuntimeError("V4 provider NPI scope reciprocal graph must use the dense format")
     owner_count = int(descriptor["owner_count"])
     member_count = int(descriptor["member_count"])
     global_count = int(descriptor["member_global_count"])
@@ -4050,9 +3503,7 @@ def _write_npi_scope_from_reciprocal(
     is_partial_owned = False
     is_scope_owned = False
     try:
-        with _open_authenticated_reciprocal(
-            reciprocal
-        ) as reciprocal_file, partial_path.open("xb") as scope_file:
+        with _open_authenticated_reciprocal(reciprocal) as reciprocal_file, partial_path.open("xb") as scope_file:
             is_partial_owned = True
             _validate_reciprocal_header(
                 reciprocal_file,
@@ -4120,9 +3571,7 @@ def _write_npi_scope_rows(
         for owner_index in range(chunk_owner_count):
             owner_offset = owner_index * 28
             owner_prefix, npi = owner_head.unpack_from(owners, owner_offset)
-            source_member_offset, owner_members = owner_tail.unpack_from(
-                owners, owner_offset + owner_head.size
-            )
+            source_member_offset, owner_members = owner_tail.unpack_from(owners, owner_offset + owner_head.size)
             if (
                 owner_prefix != zero_owner
                 or not 1_000_000_000 <= npi <= 9_999_999_999
@@ -4154,14 +3603,11 @@ def _npi_scope_shards(
             raise RuntimeError(f"V4 graph factor {factor_name!r} lacks a shard ID")
         shard_by_factor = scope_by_shard.setdefault(shard_id, {})
         if factor_name in shard_by_factor:
-            raise RuntimeError(
-                f"V4 graph shard {shard_id!r} repeats factor " f"{factor_name!r}"
-            )
+            raise RuntimeError(f"V4 graph shard {shard_id!r} repeats factor {factor_name!r}")
         shard_by_factor[factor_name] = dict(entry)
     expected_factors = {"provider_npi_group", "provider_npi_scope"}
     if not scope_by_shard or any(
-        set(shard_by_factor) != expected_factors
-        for shard_by_factor in scope_by_shard.values()
+        set(shard_by_factor) != expected_factors for shard_by_factor in scope_by_shard.values()
     ):
         raise RuntimeError("V4 provider NPI source-scope bundle is incomplete")
     return scope_by_shard
@@ -4174,9 +3620,7 @@ def _rebuilt_npi_scopes(
 ) -> dict[str, dict[str, Any]]:
     rebuilt_by_shard: dict[str, dict[str, Any]] = {}
     for index, (shard_id, shard_by_factor) in enumerate(sorted(scope_by_shard.items())):
-        reciprocal, _byte_count = _artifact_manifest(
-            shard_by_factor["provider_npi_group"]
-        )
+        reciprocal, _byte_count = _artifact_manifest(shard_by_factor["provider_npi_group"])
         scope_path = scratch_directory / f"scope-{index:06d}.copy"
         _write_npi_scope_from_reciprocal(
             scope_path,
@@ -4207,9 +3651,7 @@ def _normalized_source_npi_scope_entries(
     try:
         scratch_directory.mkdir(mode=0o700)
     except FileExistsError as exc:
-        raise RuntimeError(
-            "V4 provider NPI source-scope scratch already exists"
-        ) from exc
+        raise RuntimeError("V4 provider NPI source-scope scratch already exists") from exc
     try:
         rebuilt_by_shard = _rebuilt_npi_scopes(
             scope_by_shard,
@@ -4221,8 +3663,7 @@ def _normalized_source_npi_scope_entries(
     return tuple(
         (
             rebuilt_by_shard[_source_shard_id(entry)]
-            if str(entry.get("name") or entry.get("kind") or "").strip()
-            == "provider_npi_scope"
+            if str(entry.get("name") or entry.get("kind") or "").strip() == "provider_npi_scope"
             else entry
         )
         for entry in entries
@@ -4246,9 +3687,7 @@ class _NpiScopeRunFiles:
 
 
 def _npi_scope_run_files(output_path: Path) -> _NpiScopeRunFiles:
-    scratch_prefix = (
-        output_path.parent / f".{output_path.name}.prepass-{uuid.uuid4().hex}"
-    )
+    scratch_prefix = output_path.parent / f".{output_path.name}.prepass-{uuid.uuid4().hex}"
     return _NpiScopeRunFiles(
         manifest_path=scratch_prefix.with_suffix(".manifest.json"),
         stdout_path=scratch_prefix.with_suffix(".stdout.json"),
@@ -4313,9 +3752,7 @@ async def _run_npi_scope_process(
         message="extracting authenticated V4 NPI scope; starting",
     )
     try:
-        with run_files.stdout_path.open(
-            "xb"
-        ) as stdout_file, run_files.stderr_path.open("xb") as stderr_file:
+        with run_files.stdout_path.open("xb") as stdout_file, run_files.stderr_path.open("xb") as stderr_file:
             process = await asyncio.create_subprocess_exec(
                 str(binary_path),
                 "--extract-npi-scope",
@@ -4333,10 +3770,7 @@ async def _run_npi_scope_process(
             await _terminate_process(process)
         raise
     if return_code != 0:
-        raise RuntimeError(
-            "V4 NPI scope preparation failed: "
-            + _read_error_tail(run_files.stderr_path)
-        )
+        raise RuntimeError("V4 NPI scope preparation failed: " + _read_error_tail(run_files.stderr_path))
 
 
 def _read_npi_scope_summary(
@@ -4402,11 +3836,7 @@ async def prepare_v4_npi_scope(
 ) -> V4GraphNpiScopePreparation:
     """Extract and authenticate the exact dense NPI catalog before DB lookup."""
 
-    binary = (
-        Path(binary_path).resolve()
-        if binary_path is not None
-        else _resolve_v4_graph_compiler_binary()
-    )
+    binary = Path(binary_path).resolve() if binary_path is not None else _resolve_v4_graph_compiler_binary()
     if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError("V4 NPI scope preparation requires ptg2_provider_graph_v4")
     output, output_exists = _private_scratch_child(
@@ -4464,11 +3894,7 @@ async def compile_provider_graph_v4_rust(
 ) -> V4GraphCompilationResult:
     """Run the standalone compiler and authenticate every returned artifact."""
 
-    binary = (
-        Path(binary_path).resolve()
-        if binary_path is not None
-        else _resolve_v4_graph_compiler_binary()
-    )
+    binary = Path(binary_path).resolve() if binary_path is not None else _resolve_v4_graph_compiler_binary()
     if binary is None or not binary.is_file() or not os.access(binary, os.X_OK):
         raise RuntimeError(
             "V4 graph compilation requires ptg2_provider_graph_v4; build it with "
@@ -4485,9 +3911,7 @@ async def compile_provider_graph_v4_rust(
         except OSError as exc:
             raise RuntimeError("V4 graph compiler output changed") from exc
         if not stat.S_ISDIR(output_metadata.st_mode):
-            raise RuntimeError(
-                f"V4 graph compiler output is not a safe directory: {output}"
-            )
+            raise RuntimeError(f"V4 graph compiler output is not a safe directory: {output}")
         _validate_compiler_output_owner(output)
     effective_options = _effective_compiler_options(options)
     manifest, expected_input_bytes = build_v4_graph_compiler_manifest(
@@ -4571,7 +3995,7 @@ async def compile_provider_graph_v4_rust(
                 ),
             )
             return reused
-        except (OSError, RuntimeError, KeyError, TypeError, ValueError):
+        except OSError, RuntimeError, KeyError, TypeError, ValueError:
             shutil.rmtree(output)
             _create_compiler_output(output)
     else:
@@ -4603,14 +4027,9 @@ async def compile_provider_graph_v4_rust(
             input_factor_edges=expected_factor_edges,
             input_factor_owners=expected_factor_owners,
             checkpoint_reused=False,
-            message=(
-                "compiling provider graph factors; "
-                f"edges={expected_factor_edges}, bytes={expected_input_bytes}"
-            ),
+            message=(f"compiling provider graph factors; edges={expected_factor_edges}, bytes={expected_input_bytes}"),
         )
-        with stdout_path.open("xb") as stdout_output, stderr_path.open(
-            "xb"
-        ) as stderr_output:
+        with stdout_path.open("xb") as stdout_output, stderr_path.open("xb") as stderr_output:
             process = await asyncio.create_subprocess_exec(
                 str(binary),
                 str(manifest_path),
@@ -4619,9 +4038,7 @@ async def compile_provider_graph_v4_rust(
                 start_new_session=True,
             )
             if process.stderr is None:
-                raise RuntimeError(
-                    "V4 graph compiler did not expose its progress stream"
-                )
+                raise RuntimeError("V4 graph compiler did not expose its progress stream")
             stderr_task = asyncio.create_task(
                 _consume_compiler_stderr(
                     process.stderr,
@@ -4671,7 +4088,7 @@ async def compile_provider_graph_v4_rust(
                 if stderr_task is not None:
                     try:
                         await asyncio.wait_for(stderr_task, timeout=1.0)
-                    except (TimeoutError, asyncio.CancelledError):
+                    except TimeoutError, asyncio.CancelledError:
                         stderr_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await stderr_task
@@ -4682,15 +4099,15 @@ async def compile_provider_graph_v4_rust(
             error_tail = _read_error_tail(stderr_path)
             if "resource_admission:" in error_tail:
                 raise V4GraphResourceAdmissionError(
-                    error_tail, input_bytes=expected_input_bytes,
-                    factor_edges=expected_factor_edges, factor_owners=expected_factor_owners,
+                    error_tail,
+                    input_bytes=expected_input_bytes,
+                    factor_edges=expected_factor_edges,
+                    factor_owners=expected_factor_owners,
                     options=effective_options,
                 )
             raise RuntimeError(f"V4 graph compiler exited with status {return_code}: {error_tail}")
         if not progress_state.terminal:
-            raise RuntimeError(
-                "V4 graph compiler exited without a terminal progress event"
-            )
+            raise RuntimeError("V4 graph compiler exited without a terminal progress event")
         stdout_summary = _load_json_bytes(
             _read_bounded(
                 stdout_path,
@@ -4699,9 +4116,7 @@ async def compile_provider_graph_v4_rust(
             ),
             label="stdout summary",
         )
-        stdout_summary_sha256 = hashlib.sha256(
-            _canonical_json_bytes(stdout_summary)
-        ).digest()
+        stdout_summary_sha256 = hashlib.sha256(_canonical_json_bytes(stdout_summary)).digest()
         del stdout_summary
         summary_path = output / "v4-summary.json"
         if not summary_path.is_file() or summary_path.is_symlink():
@@ -4714,10 +4129,7 @@ async def compile_provider_graph_v4_rust(
             ),
             label="summary file",
         )
-        if (
-            stdout_summary_sha256
-            != hashlib.sha256(_canonical_json_bytes(file_summary)).digest()
-        ):
+        if stdout_summary_sha256 != hashlib.sha256(_canonical_json_bytes(file_summary)).digest():
             raise RuntimeError("V4 graph compiler stdout and summary file disagree")
         compilation_result = _validate_compiler_summary(
             file_summary,
@@ -4771,7 +4183,7 @@ async def compile_provider_graph_v4_rust(
         if stderr_task is not None and not stderr_task.done():
             try:
                 await asyncio.wait_for(stderr_task, timeout=1.0)
-            except (TimeoutError, asyncio.CancelledError):
+            except TimeoutError, asyncio.CancelledError:
                 stderr_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await stderr_task
@@ -4785,6 +4197,7 @@ async def compile_provider_graph_v4_rust(
 
 __all__ = [
     "PTG2_V4_GRAPH_COMPILER_BIN_ENV",
+    "PTG2_V4_GRAPH_ENCODING_POLICY",
     "V4GraphCompilationResult",
     "V4GraphNpiScopePreparation",
     "V4GraphOutputArtifact",
