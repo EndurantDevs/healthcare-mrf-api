@@ -26,7 +26,7 @@ def test_source_witness_provider_cache_covers_persistent_edges(tmp_path, monkeyp
     assert provider_cache._json_default(Decimal("2.50")) == "2.5"
     assert provider_cache._json_default(object()).startswith("<object object")
 
-    monkeypatch.setenv(provider_cache.PTG2_PROVIDER_CACHE_MEMORY_REFS_ENV, "1")
+    monkeypatch.setattr(provider_cache, "PTG2_DEFAULT_PROVIDER_CACHE_MEMORY_REFS", 1)
     cache = provider_cache.PTG2ProviderReferenceCache(
         tmp_path / "provider.sqlite",
         initial={
@@ -47,9 +47,7 @@ def test_source_witness_provider_cache_covers_persistent_edges(tmp_path, monkeyp
 
 
 def test_source_witness_provider_cache_covers_in_memory_edges():
-    memory = provider_cache.PTG2InMemoryProviderReferenceCache(
-        {"1": [{"__hash__": 1}], "2": [{"value": 2}]}
-    )
+    memory = provider_cache.PTG2InMemoryProviderReferenceCache({"1": [{"__hash__": 1}], "2": [{"value": 2}]})
     memory.put(None, [{"__hash__": 3}])
     memory.put("3", [])
     assert memory.get(None) == []
@@ -75,19 +73,9 @@ def test_source_witness_provider_combo_cache_covers_limit_and_lookup_edges():
         "provider_combo_cache_misses": 0,
     }
     assert provider_cache._provider_combo_cache_get(combo, ("1",), combo_stats_by_name) is None
-    provider_cache._provider_combo_cache_put(
-        combo, ("1",), {"__hash__": 1}, combo_stats_by_name, limit=0
-    )
-    provider_cache._provider_combo_cache_put(
-        combo, (), {"__hash__": 1}, combo_stats_by_name, limit=1
-    )
-    provider_cache._provider_combo_cache_put(
-        combo, ("1",), {"__hash__": 1}, combo_stats_by_name, limit=1
-    )
-    assert provider_cache._provider_combo_cache_get(combo, ("1",), combo_stats_by_name) == {
-        "__hash__": 1
-    }
-    provider_cache._provider_combo_cache_put(
-        combo, ("2",), {"__hash__": 2}, combo_stats_by_name, limit=1
-    )
+    provider_cache._provider_combo_cache_put(combo, ("1",), {"__hash__": 1}, combo_stats_by_name, limit=0)
+    provider_cache._provider_combo_cache_put(combo, (), {"__hash__": 1}, combo_stats_by_name, limit=1)
+    provider_cache._provider_combo_cache_put(combo, ("1",), {"__hash__": 1}, combo_stats_by_name, limit=1)
+    assert provider_cache._provider_combo_cache_get(combo, ("1",), combo_stats_by_name) == {"__hash__": 1}
+    provider_cache._provider_combo_cache_put(combo, ("2",), {"__hash__": 2}, combo_stats_by_name, limit=1)
     assert list(combo) == [("2",)]

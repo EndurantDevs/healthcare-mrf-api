@@ -329,7 +329,6 @@ def test_catalog_time_helpers_are_utc_and_fail_closed(monkeypatch):
     assert catalog_module._is_stale("not-a-date", 60) is True
     assert catalog_module._is_stale(dt.datetime.now(dt.UTC), 60) is False
 
-    for invalid_value in ("invalid", "0"):
-        monkeypatch.setenv("HLTHPRT_UHC_CATALOG_STALE_SECONDS", invalid_value)
+    for invalid_value in ("invalid", 0):
         with pytest.raises(catalog_types.UHCFileCatalogError, match="staleness"):
-            catalog_module._stale_seconds()
+            catalog_module._stale_seconds(invalid_value)

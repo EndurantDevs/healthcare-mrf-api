@@ -5,15 +5,15 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
 import hashlib
 import os
+from dataclasses import dataclass, field
 from typing import Any, AsyncIterable, Awaitable, Callable, Mapping
+
 from process.provider_directory_projection_contract import (
     CMS_NPD_NPI_IDENTITY_POLICY,
     validated_physical_projection_recipe_identity,
 )
-
 from process.provider_directory_projection_copy_summary import (
     NATIVE_CANONICAL_ROW_CONTRACT_ID,
     NATIVE_COPY_COLUMN_CONTRACT_ID,
@@ -34,8 +34,9 @@ from process.provider_directory_projection_types import (
     ProviderDirectoryProjectionError,
 )
 
-
 _MAX_STDERR_BYTES = 256 * 1024
+DEFAULT_PROJECTION_NATIVE_THREADS = 1
+DEFAULT_PROJECTION_NATIVE_TOTAL_THREADS = 8
 
 
 @dataclass(frozen=True)
@@ -65,38 +66,26 @@ class _NativeExecutionSettings:
 def projection_native_thread_count(
     materializer_workers: int,
     requested_threads: int | None = None,
+    *,
+    total_threads: Any = None,
 ) -> int:
     """Resolve bounded Rayon parallelism without host-wide oversubscription."""
 
     if type(materializer_workers) is not int or not 1 <= materializer_workers <= 4:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_worker_count_invalid"
-        )
-    raw_threads: Any = requested_threads
-    if raw_threads is None:
-        raw_threads = os.getenv(
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_THREADS",
-            "1",
-        )
-    raw_total = os.getenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_TOTAL_THREADS",
-        "8",
-    )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_worker_count_invalid")
+    raw_threads: Any = DEFAULT_PROJECTION_NATIVE_THREADS if requested_threads is None else requested_threads
+    raw_total: Any = DEFAULT_PROJECTION_NATIVE_TOTAL_THREADS if total_threads is None else total_threads
     try:
         thread_count = int(raw_threads)
         total_thread_limit = int(raw_total)
     except (TypeError, ValueError) as error:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_threads_invalid"
-        ) from error
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_threads_invalid") from error
     if (
         not 1 <= thread_count <= 8
         or not 1 <= total_thread_limit <= 64
         or materializer_workers * thread_count > total_thread_limit
     ):
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_threads_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_threads_invalid")
     return thread_count
 
 
@@ -104,9 +93,7 @@ def native_subprocess_environment(native_threads: int) -> dict[str, str]:
     """Return a credential-free child environment with a Rayon cap."""
 
     if type(native_threads) is not int or not 1 <= native_threads <= 8:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_threads_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_threads_invalid")
     return {"RAYON_NUM_THREADS": str(native_threads)}
 
 
@@ -115,9 +102,7 @@ def _native_execution_settings(
     native_options_map: Mapping[str, Any],
 ) -> _NativeExecutionSettings:
     if set(native_options_map) - {"native_threads", "executable"}:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_options_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_options_invalid")
     thread_count = projection_native_thread_count(
         materializer_workers,
         native_options_map.get("native_threads"),
@@ -127,14 +112,8 @@ def _native_execution_settings(
         or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_BIN")
         or os.getenv("HLTHPRT_PTG2_RUST_SCANNER_BIN")
     )
-    if (
-        not isinstance(executable, str)
-        or not executable.strip()
-        or not os.path.isabs(executable)
-    ):
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_executable_invalid"
-        )
+    if not isinstance(executable, str) or not executable.strip() or not os.path.isabs(executable):
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_executable_invalid")
     return _NativeExecutionSettings(thread_count, executable)
 
 
@@ -142,7 +121,7 @@ async def _close_native_stdin(stdin: Any) -> None:
     stdin.close()
     try:
         await stdin.wait_closed()
-    except (BrokenPipeError, ConnectionResetError):
+    except BrokenPipeError, ConnectionResetError:
         return
 
 
@@ -156,23 +135,17 @@ async def _pump_retained_bytes(
     try:
         async for chunk in byte_stream:
             if not isinstance(chunk, bytes) or not chunk:
-                raise ProviderDirectoryProjectionError(
-                    "provider_directory_projection_retained_chunk_invalid"
-                )
+                raise ProviderDirectoryProjectionError("provider_directory_projection_retained_chunk_invalid")
             byte_count += len(chunk)
             if byte_count > expected_bytes:
-                raise ProviderDirectoryProjectionError(
-                    "provider_directory_projection_retained_byte_count_mismatch"
-                )
+                raise ProviderDirectoryProjectionError("provider_directory_projection_retained_byte_count_mismatch")
             payload_digest.update(chunk)
             stdin.write(chunk)
             await stdin.drain()
     finally:
         await _close_native_stdin(stdin)
     if byte_count != expected_bytes:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_retained_byte_count_mismatch"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_retained_byte_count_mismatch")
     return byte_count, payload_digest.hexdigest()
 
 
@@ -211,8 +184,7 @@ async def _validated_process_output(
     diagnostics, stderr_exceeded = await stderr_task
     if return_code != 0 or stderr_exceeded:
         raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_failed:"
-            f"{return_code}:{diagnostics[:512]}"
+            f"provider_directory_projection_native_failed:{return_code}:{diagnostics[:512]}"
         )
 
 
@@ -222,13 +194,8 @@ def _validate_native_copy_input(
     framing: str,
 ) -> None:
     recipe = claim.recipe_lease.recipe
-    if (
-        framing not in {"ndjson", "bundle"}
-        or child_lease.shard_claim != claim
-    ):
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_input_invalid"
-        )
+    if framing not in {"ndjson", "bundle"} or child_lease.shard_claim != claim:
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_input_invalid")
     validate_native_projection_recipe(recipe)
 
 
@@ -237,14 +204,11 @@ def validate_native_projection_recipe(recipe: Any) -> None:
 
     if (
         getattr(recipe, "decoder_contract_id", None) != NATIVE_DECODER_CONTRACT_ID
-        or getattr(recipe, "transform_contract_id", None)
-        != NATIVE_TRANSFORM_CONTRACT_ID
+        or getattr(recipe, "transform_contract_id", None) != NATIVE_TRANSFORM_CONTRACT_ID
         or getattr(recipe, "transform_context", {}).get("npi_identity_policy")
         not in (None, CMS_NPD_NPI_IDENTITY_POLICY)
     ):
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_input_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_input_invalid")
     validated_physical_projection_recipe_identity(recipe)
 
 
@@ -270,9 +234,7 @@ async def _launch_native_copy_process(
     )
     if process.stdin is None or process.stdout is None or process.stderr is None:
         await _stop_process(process)
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_pipe_missing"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_pipe_missing")
     return process
 
 

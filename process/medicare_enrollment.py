@@ -158,9 +158,7 @@ def _retry_delay_seconds(attempt: int, response: object | None = None) -> float:
     retry_after = _parse_retry_after_seconds(response)
     if retry_after is not None:
         return retry_after
-    base_backoff = float(
-        os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_BACKOFF_SECONDS", str(DEFAULT_HTTP_BASE_BACKOFF_SECONDS))
-    )
+    base_backoff = float(DEFAULT_HTTP_BASE_BACKOFF_SECONDS)
     return max(0.0, base_backoff * (2 ** (attempt - 1)) + random.uniform(0.0, 0.25))
 
 
@@ -224,10 +222,7 @@ async def _fetch_json_with_retry(
     empty_error_message: str | None = None,
 ) -> object:
     """Fetch and validate JSON with bounded jittered retries on transient HTTP/empty-body failures."""
-    max_attempts = max(
-        1,
-        int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_MAX_ATTEMPTS", str(DEFAULT_HTTP_MAX_ATTEMPTS))),
-    )
+    max_attempts = max(1, int(DEFAULT_HTTP_MAX_ATTEMPTS))
     last_error: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         retry_response = None
@@ -582,9 +577,9 @@ async def process_medicare_enrollment_data(ctx, task=None):
     import_date = ctx["import_date"]
     county_stage_cls = make_class(MedicareEnrollmentCountyStats, import_date)
     zip_stage_cls = make_class(MedicareEnrollmentStats, import_date)
-    batch_size = int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_BATCH_SIZE", str(DEFAULT_BATCH_SIZE)))
-    page_size = int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_PAGE_SIZE", str(DEFAULT_PAGE_SIZE)))
-    row_limit = int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_TEST_ROWS", str(DEFAULT_TEST_ROWS)))
+    batch_size = int(DEFAULT_BATCH_SIZE)
+    page_size = int(DEFAULT_PAGE_SIZE)
+    row_limit = int(DEFAULT_TEST_ROWS)
 
     import aiohttp
 
@@ -681,14 +676,9 @@ async def _validate_medicare_enrollment_stage_counts(
     unmatched_counties = int(context.get("unmatched_counties") or 0)
     county_rows = int(context.get("county_rows") or county_stage_rows or 0)
     unmatched_ratio = (unmatched_counties / county_rows) if county_rows else 0.0
-    max_unmatched_ratio = float(
-        os.getenv(
-            "HLTHPRT_MEDICARE_ENROLLMENT_MAX_UNMATCHED_COUNTY_RATIO",
-            str(DEFAULT_MAX_UNMATCHED_COUNTY_RATIO),
-        )
-    )
+    max_unmatched_ratio = float(DEFAULT_MAX_UNMATCHED_COUNTY_RATIO)
 
-    min_county_rows = int(os.getenv("HLTHPRT_MEDICARE_ENROLLMENT_MIN_COUNTY_ROWS", str(DEFAULT_MIN_COUNTY_ROWS)))
+    min_county_rows = int(DEFAULT_MIN_COUNTY_ROWS)
     if context.get("test_mode"):
         logger.info(
             "Medicare Enrollment test mode: county_rows=%d zip_rows=%d unmatched_counties=%d",

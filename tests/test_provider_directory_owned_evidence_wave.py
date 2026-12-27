@@ -341,7 +341,7 @@ async def test_duplicate_worker_cannot_prove_complete_coverage(owned_wave):
 
 @pytest.mark.asyncio
 async def test_existing_observation_consumes_raw_wave_capture(owned_wave, monkeypatch, caplog):
-    monkeypatch.setenv(fhir.PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV, "1")
+    monkeypatch.setattr(fhir, "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED", True)
     monkeypatch.setattr(
         fhir,
         "_profile_capacity_observation_sample",

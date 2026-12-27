@@ -343,7 +343,7 @@ async def _persist_target_response(toc_target, reader, charset, max_bytes, run_i
                     files,
                     [],
                     batch_size=discovery.WRITE_BATCH_SIZE,
-                    row_write_timeout=discovery._float_env("HLTHPRT_MRF_CRAWL_ROW_WRITE_TIMEOUT_SECONDS", 0.0),
+                    row_write_timeout=discovery.CRAWL_ROW_WRITE_TIMEOUT_SECONDS,
                 )
 
             return await spool.drain_rows(

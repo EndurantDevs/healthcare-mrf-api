@@ -12361,7 +12361,6 @@ async def test_resolve_crawl_targets_uses_bounded_default_timeout(monkeypatch):
         observed_timeouts.append(timeout)
         return await awaitable
 
-    monkeypatch.delenv("HLTHPRT_MRF_SOURCE_RESOLVE_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(discovery, "_crawl_targets_for_source", fake_crawl_targets_for_source)
     monkeypatch.setattr(discovery.asyncio, "wait_for", recording_wait_for)
 
@@ -12385,7 +12384,7 @@ async def test_resolve_crawl_targets_times_out_slow_source(monkeypatch):
         return []
 
     monkeypatch.setattr(discovery, "_crawl_targets_for_source", slow_crawl_targets_for_source)
-    monkeypatch.setenv("HLTHPRT_MRF_SOURCE_RESOLVE_TIMEOUT_SECONDS", "0.001")
+    monkeypatch.setattr(discovery, "SOURCE_RESOLVE_TIMEOUT_SECONDS", 0.001)
 
     targets, observations = await discovery._resolve_crawl_targets(
         [
@@ -12487,7 +12486,6 @@ async def test_crawl_toc_metadata_disables_row_write_timeout_by_default(monkeypa
     async def fake_push_crawl_row_batches(*_args, **kwargs):
         row_write_timeouts.append(kwargs["row_write_timeout"])
 
-    monkeypatch.delenv("HLTHPRT_MRF_CRAWL_ROW_WRITE_TIMEOUT_SECONDS", raising=False)
     monkeypatch.setattr(discovery, "_resolve_crawl_targets", fake_resolve_crawl_targets)
     monkeypatch.setattr(discovery, "_push_crawl_row_batches", fake_push_crawl_row_batches)
 
@@ -12534,7 +12532,7 @@ async def test_crawl_toc_metadata_cancels_children_before_parent_returns(monkeyp
         finally:
             child_stopped.set()
 
-    monkeypatch.setenv("HLTHPRT_MRF_TOC_TARGET_TIMEOUT_SECONDS", "0")
+    monkeypatch.setattr(discovery, "TOC_TARGET_TIMEOUT_SECONDS", 0.0)
     monkeypatch.setattr(discovery, "_resolve_crawl_targets", fake_resolve_crawl_targets)
     monkeypatch.setattr(discovery, "stream_toc_target", blocking_fetch_json)
     monkeypatch.setattr(
@@ -12593,7 +12591,7 @@ async def test_crawl_table_of_contents_metadata_times_out_slow_target(monkeypatc
             }
         )
 
-    monkeypatch.setenv("HLTHPRT_MRF_TOC_TARGET_TIMEOUT_SECONDS", "0.001")
+    monkeypatch.setattr(discovery, "TOC_TARGET_TIMEOUT_SECONDS", 0.001)
     monkeypatch.setattr(discovery, "_resolve_crawl_targets", fake_resolve_crawl_targets)
     monkeypatch.setattr(discovery, "stream_toc_target", slow_fetch_json)
     monkeypatch.setattr(discovery, "_push_crawl_row_batches", fake_push_crawl_row_batches)

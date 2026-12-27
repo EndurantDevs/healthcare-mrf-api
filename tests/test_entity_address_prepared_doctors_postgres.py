@@ -487,8 +487,8 @@ async def _run_admitted_source_address(monkeypatch, tmp_path, source_commit, cal
     from tests import cms_registry_complete_publication_postgres_support as complete
 
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "2")
+    monkeypatch.setattr(native, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
+    monkeypatch.setattr(native, "DEFAULT_MIN_ROWS", 2)
     with pytest.raises(RuntimeError, match="stage row count 0 below minimum 2"):
         native._validate_publish_row_count(stage_rows=0, previous_rows=0, test_mode=False, min_rows_required=2)
     monkeypatch.setattr(source, "_resource_rows", partial(complete.office_resources, source._resource_rows))

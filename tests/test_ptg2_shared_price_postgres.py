@@ -184,34 +184,20 @@ async def _assert_price_stage_persistence(
         """,
         schema_name=schema_name,
     )
-    assert [
-        _row_tuple(persistence_row) for persistence_row in persistence_rows
-    ] == [
+    assert [_row_tuple(persistence_row) for persistence_row in persistence_rows] == [
         ("price_atoms", expected_persistence),
         ("price_attributes", expected_persistence),
     ]
-    assert int(
-        await db.scalar(f"SELECT count(*) FROM {schema}.price_attributes") or 0
-    ) == 28
+    assert int(await db.scalar(f"SELECT count(*) FROM {schema}.price_attributes") or 0) == 28
 
 
 async def _assert_price_dictionary_equivalence(schema: str) -> None:
-    difference_count = int(
-        await db.scalar(
-            _PRICE_DICTIONARY_DIFFERENCE_SQL.format(schema=schema)
-        )
-        or 0
-    )
+    difference_count = int(await db.scalar(_PRICE_DICTIONARY_DIFFERENCE_SQL.format(schema=schema)) or 0)
     assert difference_count == 0
 
 
 async def _assert_reconstructed_price_atoms(schema: str) -> None:
-    difference_count = int(
-        await db.scalar(
-            _RECONSTRUCTED_PRICE_DIFFERENCE_SQL.format(schema=schema)
-        )
-        or 0
-    )
+    difference_count = int(await db.scalar(_RECONSTRUCTED_PRICE_DIFFERENCE_SQL.format(schema=schema)) or 0)
     assert difference_count == 0
     lean_rows = await db.all(
         f"""SELECT price_atom_global_id_128::text, negotiated_rate
@@ -346,9 +332,10 @@ async def test_real_postgres_price_atom_rewrite_uses_configured_stage_durability
     if os.getenv("HLTHPRT_PTG2_SHARED_PUBLISH_POSTGRES_TEST") != "1":
         pytest.skip("set HLTHPRT_PTG2_SHARED_PUBLISH_POSTGRES_TEST=1")
 
-    monkeypatch.setenv(
-        ptg2_manifest_publish.PTG2_UNLOGGED_STAGE_ENV,
-        "true" if unlogged_stage else "false",
+    monkeypatch.setattr(
+        ptg2_manifest_publish,
+        "PTG2_DEFAULT_UNLOGGED_STAGE",
+        unlogged_stage,
     )
     schema_name = f"ptg2_price_rewrite_{uuid.uuid4().hex[:16]}"
     schema = f'"{schema_name}"'
@@ -357,12 +344,10 @@ async def test_real_postgres_price_atom_rewrite_uses_configured_stage_durability
     try:
         await db.execute_ddl(f"CREATE SCHEMA {schema}")
         await _seed_price_rewrite_fixture(schema)
-        manifest = (
-            await ptg2_manifest_publish._rewrite_price_atom_lean_dictionary(
-                schema_name=schema_name,
-                price_atom_table="price_atoms",
-                price_atom_dictionary_table="price_attributes",
-            )
+        manifest = await ptg2_manifest_publish._rewrite_price_atom_lean_dictionary(
+            schema_name=schema_name,
+            price_atom_table="price_atoms",
+            price_atom_dictionary_table="price_attributes",
         )
         await _assert_price_stage_persistence(
             schema,
@@ -371,9 +356,7 @@ async def test_real_postgres_price_atom_rewrite_uses_configured_stage_durability
         )
         assert manifest["price_atom_constant_keys"] == {}
         assert manifest["price_atom_constant_values"] == {}
-        assert manifest["price_atom_dictionary_table"] == (
-            f"{schema_name}.price_attributes"
-        )
+        assert manifest["price_atom_dictionary_table"] == (f"{schema_name}.price_attributes")
         await _assert_price_dictionary_equivalence(schema)
         await _assert_reconstructed_price_atoms(schema)
     finally:

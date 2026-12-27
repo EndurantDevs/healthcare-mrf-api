@@ -218,7 +218,6 @@ fn run_case(
             "2097152",
             "1048576",
         ])
-        .env("HLTHPRT_HOSPITAL_MRF_MAX_FANOUT_ROWS", "128")
         .output()
         .unwrap();
     assert!(
@@ -230,7 +229,7 @@ fn run_case(
     assert_eq!(summary["contract"], "hospital-mrf-copy-v2-v3-v2");
     assert_eq!(summary["version_id"], VERSION_ID);
     assert_eq!(summary["format"], format);
-    assert_eq!(summary["max_fanout_rows"], 128);
+    assert_eq!(summary["max_fanout_rows"], 100_000);
     assert_eq!(summary["max_decompressed_bytes"], 2_097_152);
     assert_eq!(summary["max_output_bytes"], 1_048_576);
     assert_eq!(
@@ -254,11 +253,10 @@ fn run_case(
         .collect()
 }
 
-fn assert_cli_error(args: &[String], max_fanout_rows: &str, expected: &str) {
+fn assert_cli_error(args: &[String], expected: &str) {
     let completed = Command::new(env!("CARGO_BIN_EXE_ptg2_scanner"))
         .arg("--hospital-mrf-copy")
         .args(args)
-        .env("HLTHPRT_HOSPITAL_MRF_MAX_FANOUT_ROWS", max_fanout_rows)
         .output()
         .unwrap();
     assert!(!completed.status.success());
@@ -287,7 +285,6 @@ fn production_binary_imports_json_tall_wide_gzip_and_one_member_zip() {
             "1048576",
             "packed",
         ])
-        .env("HLTHPRT_HOSPITAL_MRF_MAX_FANOUT_ROWS", "128")
         .output()
         .unwrap();
     assert!(
@@ -360,7 +357,7 @@ fn production_binary_imports_json_tall_wide_gzip_and_one_member_zip() {
         expected
     );
 
-    assert_cli_error(&[], "128", "usage: ptg2_scanner --hospital-mrf-copy");
+    assert_cli_error(&[], "usage: ptg2_scanner --hospital-mrf-copy");
     let input = temporary.path().join("json.json");
     let unused_output = temporary.path().join("unused-error-output");
     let base_args = vec![
@@ -374,30 +371,23 @@ fn production_binary_imports_json_tall_wide_gzip_and_one_member_zip() {
 
     let mut invalid_format = base_args.clone();
     invalid_format[0] = "xml".to_owned();
-    assert_cli_error(&invalid_format, "128", "format must be json");
+    assert_cli_error(&invalid_format, "format must be json");
     let mut invalid_decompressed_limit = base_args.clone();
     invalid_decompressed_limit[4] = "0".to_owned();
     assert_cli_error(
         &invalid_decompressed_limit,
-        "128",
         "max_decompressed_bytes must be a positive integer",
     );
     let mut invalid_output_limit = base_args.clone();
     invalid_output_limit[5] = "0".to_owned();
     assert_cli_error(
         &invalid_output_limit,
-        "128",
         "max_output_bytes must be a positive integer",
     );
-    assert_cli_error(&base_args, "0", "must be a positive integer");
 
     let mut oversized_version = base_args.clone();
     oversized_version[1] = "v".repeat(65);
-    assert_cli_error(
-        &oversized_version,
-        "128",
-        "version_id exceeds 64 UTF-8 bytes",
-    );
+    assert_cli_error(&oversized_version, "version_id exceeds 64 UTF-8 bytes");
 
     let output_file = temporary.path().join("output-file");
     fs::write(&output_file, b"not a directory").unwrap();
@@ -405,7 +395,6 @@ fn production_binary_imports_json_tall_wide_gzip_and_one_member_zip() {
     output_file_args[3] = output_file.display().to_string();
     assert_cli_error(
         &output_file_args,
-        "128",
         "output path must be an existing non-symlink directory",
     );
 
@@ -414,5 +403,5 @@ fn production_binary_imports_json_tall_wide_gzip_and_one_member_zip() {
     fs::write(occupied_output.join("mrf.copy"), b"occupied").unwrap();
     let mut occupied_output_args = base_args;
     occupied_output_args[3] = occupied_output.display().to_string();
-    assert_cli_error(&occupied_output_args, "128", "output already exists");
+    assert_cli_error(&occupied_output_args, "output already exists");
 }

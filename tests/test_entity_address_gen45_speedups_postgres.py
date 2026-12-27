@@ -584,7 +584,7 @@ async def _seed_alias_integrity_fixtures(database, schema: str) -> None:
 async def test_alias_integrity_fast_zero_skip_and_ctid_range_parity(monkeypatch):
     """Alias validation skips when no active alias exists and detects violations via snapshot-pinned ctid ranges."""
     database, schema = await _connect_local_db(monkeypatch)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_ALIAS_CTID_MIN_PAGES", "1")
+    monkeypatch.setattr(post_stage_fast, "_DEFAULT_ALIAS_CTID_MIN_PAGES", 1)
     try:
         await _seed_alias_integrity_fixtures(database, schema)
         context_by_key: dict = {}
@@ -652,9 +652,9 @@ async def test_parallel_corroboration_export_and_compact_score_apply_parity(monk
     if binary is None:
         pytest.skip("address_corroboration_score binary not built")
     database, schema = await _connect_local_db(monkeypatch)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_APPLY_WORKERS", "4")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_APPLY_WORKERS", 4)
     try:
         await _create_unified_stage_copies(database, schema, ("stage_baseline", "stage_compact"))
         for tbl in ("stage_baseline", "stage_compact"):
@@ -737,7 +737,7 @@ async def test_geo_gather_and_drain_cancels_siblings_and_propagates_error():
 async def test_parallel_geo_rewrite_eligibility_and_cleanup_local_postgres(monkeypatch):
     """Non-PostGIS PG test verifying eligibility probe, validation, and rollback/commit cleanup."""
     database, schema = await _connect_local_db(monkeypatch)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_GEO_REWRITE_PARALLEL_MIN_PAGES", "1")
+    monkeypatch.setattr(geo_rewrite, "_DEFAULT_PARALLEL_GEO_MIN_PAGES", 1)
     try:
         await _create_unified_stage_copies(database, schema, ("stage_geo_a",))
         await database.status(f"ALTER TABLE {schema}.stage_geo_a SET UNLOGGED")
@@ -806,8 +806,8 @@ async def test_parallel_geo_rewrite_parity_and_rollback_with_postgis(monkeypatch
     from tests.test_entity_address_snapshot_destination import _owned_native_database
 
     dsn, _ = _native_test_connection()
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_GEO_REWRITE_PARALLEL_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_GEO_REWRITE_WORKERS", "2")
+    monkeypatch.setattr(geo_rewrite, "_DEFAULT_PARALLEL_GEO_MIN_PAGES", 1)
+    monkeypatch.setattr(geo_rewrite, "_DEFAULT_PARALLEL_GEO_WORKERS", 2)
     monkeypatch.setenv("HLTHPRT_DB_POOL_SIZE", "6")
     async with _owned_native_database(dsn, monkeypatch) as database:
         if not await database.scalar("SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'postgis')"):
@@ -850,7 +850,6 @@ def test_alias_export_job_enables_gather_parallelism_only_when_stage_sharded(mon
     """Unsharded alias query enables Gather parallelism on large sharded stages while ctid shards stay at 0."""
     from process import address_corroboration_scoring as scoring
 
-    monkeypatch.delenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raising=False)
     ctx = parallel_io._ShardedJobContext(
         db_schema="mrf",
         stage_table="stage_tbl",
@@ -868,12 +867,12 @@ def test_alias_export_job_enables_gather_parallelism_only_when_stage_sharded(mon
     assert jobs[0].stream_name == "aliases" and jobs[0].parallel_workers == 4
     assert all(job.parallel_workers == 0 for job in jobs[1:])
 
-    for raw_value, expected in (("", 4), ("not-an-int", 4), ("0", 0), ("99", 8)):
-        monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raw_value)
+    for configured, expected in ((0, 0), (4, 4), (99, 8)):
+        monkeypatch.setattr(parallel_io, "_DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS", configured)
         override_jobs, _ = parallel_io._build_sharded_jobs(ctx, ranges_by_stream)
         assert override_jobs[0].parallel_workers == expected
 
-    monkeypatch.delenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raising=False)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS", 4)
     unsharded_jobs, _ = parallel_io._build_sharded_jobs(
         ctx, {"stage": [(None, None)], "fhir": [(None, None)], "mrf": [(None, None)]}
     )
@@ -976,11 +975,10 @@ async def _verify_alias_and_geo_idle_timeout(database, schema: str, monkeypatch)
 async def test_parallel_coordinators_survive_tight_idle_in_transaction_timeout(monkeypatch, tmp_path: Path):
     """Snapshot and rewrite coordinators disable idle_in_transaction_session_timeout while workers run."""
     database, schema = await _connect_local_db(monkeypatch)
-    monkeypatch.delenv("HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS", raising=False)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_APPLY_WORKERS", "2")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_ALIAS_CTID_MIN_PAGES", "1")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_APPLY_WORKERS", 2)
+    monkeypatch.setattr(post_stage_fast, "_DEFAULT_ALIAS_CTID_MIN_PAGES", 1)
     try:
         await _create_unified_stage_copies(database, schema, ("stage_idle",))
         await database.status(f"ALTER TABLE {schema}.stage_idle ADD COLUMN IF NOT EXISTS payer_positive_logits jsonb")

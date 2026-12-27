@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from collections import Counter
 from typing import Any
@@ -64,7 +63,6 @@ ENDPOINT_SCANNED_RESOURCES = frozenset(
 PAGE_COUNT = 100
 REQUEST_TIMEOUT_SECONDS = 60
 ID_BATCH_SIZE = 50
-CONCURRENCY_ENV = "HLTHPRT_BLUE_SHIELD_CA_CONCURRENCY"
 DEFAULT_CONCURRENCY = 6
 MAX_CONCURRENCY = 12
 PARTITION_PLAN_KEY = "blue_shield_ca_partition_plan"
@@ -114,17 +112,10 @@ def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
     return canonical == API_BASE
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded worker concurrency for Blue Shield of California scans."""
-    raw_value = os.getenv(CONCURRENCY_ENV, "").strip()
-    if raw_value:
-        try:
-            parsed = int(raw_value)
-        except ValueError:
-            parsed = DEFAULT_CONCURRENCY
-    else:
-        parsed = DEFAULT_CONCURRENCY
-    return max(1, min(MAX_CONCURRENCY, parsed))
+    resolved = DEFAULT_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_CONCURRENCY, resolved))
 
 
 def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:

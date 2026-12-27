@@ -812,12 +812,12 @@ async def test_v8_rust_binary_and_sql_exact_parity_postgres(monkeypatch):
     monkeypatch.setattr(native, "db", writer)
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "1")
+    monkeypatch.setattr(rust_runner, "_DEFAULT_SAMPLE_MOD", 1)
     avail_by_name = {"provider_directory_address_overlay": True, "provider_directory_source": True}
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         await _seed_v8_parity_schema(pg_conn, schema)
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
+        monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", True)
         ctx_by_key: dict = {}
         await native._run_payer_corroboration_phase(
             schema,
@@ -838,7 +838,7 @@ async def test_v8_rust_binary_and_sql_exact_parity_postgres(monkeypatch):
         assert fam_left and fam_left == fam_right
         async with writer.transaction():
             await rust_runner.publish_source_stats(writer, schema, stats_entries)
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "0")
+        monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", False)
         await native._run_payer_corroboration_phase(
             schema,
             "offices_sql",

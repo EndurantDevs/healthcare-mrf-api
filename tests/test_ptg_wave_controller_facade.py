@@ -332,12 +332,12 @@ async def test_controller_loop_continues_after_success_hold_and_error(monkeypatc
         reconcile.side_effect = outcome
     monkeypatch.setattr(controller, "reconcile_ptg_wave_once", reconcile)
     monkeypatch.setattr(controller.asyncio, "sleep", AsyncMock(side_effect=asyncio.CancelledError()))
-    monkeypatch.setenv("HLTHPRT_PTG_WAVE_CONTROLLER_INTERVAL_SECONDS", "0")
     with pytest.raises(asyncio.CancelledError):
         await controller.run_ptg_wave_controller(
             object(),
             image="image",
             runtime_image="runtime",
+            interval_seconds=0,
         )
 
 
@@ -433,14 +433,15 @@ async def test_compatibility_projector_backs_off_when_idle_and_resets_when_claim
         if len(sleeps) >= 6:
             raise asyncio.CancelledError
 
-    monkeypatch.setenv("HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_INTERVAL_SECONDS", "2")
-    monkeypatch.setenv("HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_MAX_INTERVAL_SECONDS", "8")
     monkeypatch.setattr(compatibility_projector, "drain_immutable_plan_catalog_outbox", fake_plan_drain)
     monkeypatch.setattr(compatibility_projector, "drain_legacy_global_projection_queue", fake_pointer_drain)
     monkeypatch.setattr(compatibility_projector.asyncio, "sleep", fake_sleep)
 
     with pytest.raises(asyncio.CancelledError):
-        await compatibility_projector.run_ptg_compatibility_projector()
+        await compatibility_projector.run_ptg_compatibility_projector(
+            interval_seconds=2,
+            max_interval_seconds=8,
+        )
 
     assert sleeps == [2.0, 4.0, 8.0, 0, 2.0, 2.0]
 

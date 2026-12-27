@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import base64
 import binascii
-import os
 import re
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
@@ -15,10 +14,8 @@ API_BASE = "https://api.interop.molinahealthcare.com/providerdirectory"
 SOURCE_ID = "pdfhir_0661ff143952c214d680d95d"
 PAGINATION_HOST = "molina.sapphirethreesixtyfive.com"
 PARTITION_PLAN_KEY = "molina_cursormark_plan"
-PARTITION_ENABLED_ENV = "HLTHPRT_MOLINA_PARTITION_ENABLED"
-PARTITION_CONCURRENCY_ENV = "HLTHPRT_MOLINA_PARTITION_CONCURRENCY"
-PARTITION_SLICES_ENV = "HLTHPRT_MOLINA_PARTITION_SLICES"
-PREFETCH_ENABLED_ENV = "HLTHPRT_MOLINA_PARTITION_PREFETCH"
+PARTITION_ENABLED_OVERRIDE: bool | None = None
+DEFAULT_PREFETCH_ENABLED = True
 
 DEFAULT_PARTITION_CONCURRENCY = 32
 MAX_PARTITION_CONCURRENCY = 48
@@ -36,8 +33,6 @@ _SOLR_JAVABIN_HEADER = b"\x02\x81"
 _SOLR_DOC_PREFIX = "PlatformSearch::Documents::"
 _DIGITS_PREFIX_RE = re.compile(r"^([0-9]+)")
 _VALID_SLICE_STATES = frozenset({"a", "c"})
-_TRUE_VALUES = frozenset({"1", "true", "yes"})
-_FALSE_VALUES = frozenset({"0", "false", "no"})
 _SERVICE_PATH = "/providerdirectory/HealthcareService"
 _PRESENCE = "name:missing"
 _QUERY_NAMES = frozenset(
@@ -149,34 +144,21 @@ def is_source(directory, source_record: Mapping[str, Any]) -> bool:
     return base == API_BASE
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded Molina cross-resource slice concurrency."""
-    raw = os.getenv(PARTITION_CONCURRENCY_ENV, "").strip()
-    if not raw:
-        return DEFAULT_PARTITION_CONCURRENCY
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return DEFAULT_PARTITION_CONCURRENCY
-    return max(1, min(MAX_PARTITION_CONCURRENCY, parsed))
+    resolved = DEFAULT_PARTITION_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_PARTITION_CONCURRENCY, resolved))
 
 
-def target_slice_count() -> int:
+def target_slice_count(slices: int | None = None) -> int:
     """Return bounded target number of lexicographic `cursorMark` slices per resource."""
-    raw = os.getenv(PARTITION_SLICES_ENV, "").strip()
-    if not raw:
-        return DEFAULT_PARTITION_SLICES
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return DEFAULT_PARTITION_SLICES
-    return max(MIN_PARTITION_SLICES, min(MAX_PARTITION_SLICES, parsed))
+    resolved = DEFAULT_PARTITION_SLICES if slices is None else slices
+    return max(MIN_PARTITION_SLICES, min(MAX_PARTITION_SLICES, resolved))
 
 
 def is_prefetch_enabled() -> bool:
     """Return whether 1-page-ahead slice prefetch is enabled (on by default)."""
-    raw = os.getenv(PREFETCH_ENABLED_ENV, "").strip().lower()
-    return raw not in _FALSE_VALUES
+    return DEFAULT_PREFETCH_ENABLED
 
 
 def request_concurrency(directory, source_records: Sequence[Mapping[str, Any]]) -> int:
@@ -289,15 +271,14 @@ def should_use_partition_scan(
     completeness_by_key = dict(resume_state.completeness) if resume_state and resume_state.completeness else {}
     if PARTITION_PLAN_KEY in completeness_by_key:
         return True
-    env_override = os.getenv(PARTITION_ENABLED_ENV, "").strip().lower()
-    if env_override in _FALSE_VALUES:
+    if PARTITION_ENABLED_OVERRIDE is False:
         return False
     has_legacy_progress = bool(
         resume_state is not None and (resume_state.resumed or resume_state.pages_processed > 0 or resume_state.next_url)
     )
     if has_legacy_progress and extract_cursor_id_from_url(resume_state.next_url, resource_type) is None:
         return False
-    if env_override in _TRUE_VALUES:
+    if PARTITION_ENABLED_OVERRIDE is True:
         return True
     return directory.source_proxy.selected_run(directory, source_record) is not None
 

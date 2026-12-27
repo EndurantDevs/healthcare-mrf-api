@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -15,19 +14,12 @@ from sqlalchemy import bindparam, case, func, literal_column, update
 from api.mrf_discovery_catalog_filters import source_file_identity_scope_condition
 from api.mrf_discovery_catalog_manifest import (
     CATALOG_PAGING_MANIFEST_METADATA_KEY,
-    _SourceManifestAccumulator,
-    _normalized_text,
     _nonnegative_int,
+    _normalized_text,
+    _SourceManifestAccumulator,
 )
 from db.models import MRFFile, MRFSource, db
 
-
-CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE_ENV = (
-    "HLTHPRT_MRF_CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE"
-)
-CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS_ENV = (
-    "HLTHPRT_MRF_CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS"
-)
 CATALOG_PAGING_MANIFEST_STREAM_BATCH_SIZE = 1024
 DEFAULT_CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE = 250_000
 MAX_CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE = 500_000
@@ -51,9 +43,7 @@ class _ManifestScanState:
     """Mutable state for an ordered scalar scan without nested closures."""
 
     max_file_rows_per_source: int
-    manifest_by_source_id: dict[str, _SourceManifestAccumulator] = field(
-        default_factory=dict
-    )
+    manifest_by_source_id: dict[str, _SourceManifestAccumulator] = field(default_factory=dict)
     current_accumulator: _SourceManifestAccumulator | None = None
     current_source_id: str | None = None
     current_source_file_count: int = 0
@@ -86,14 +76,8 @@ class _ManifestScanState:
     def finish_current_source(self) -> None:
         """Retain the active accumulator only after an ordered source boundary."""
 
-        if (
-            self.current_source_id
-            and self.is_current_source_within_budget
-            and self.current_accumulator is not None
-        ):
-            self.manifest_by_source_id[self.current_source_id] = (
-                self.current_accumulator
-            )
+        if self.current_source_id and self.is_current_source_within_budget and self.current_accumulator is not None:
+            self.manifest_by_source_id[self.current_source_id] = self.current_accumulator
 
     def mark_incomplete(self) -> None:
         """Prevent publication of the active source after an invalid or timed-out row."""
@@ -146,16 +130,12 @@ async def refresh_catalog_paging_manifests(
     source_version = _normalized_text(source_discovery_run_id)
     if not source_ids or not source_version:
         return 0
-    deadline_at = asyncio.get_running_loop().time() + _manifest_timeout_seconds(
-        timeout_seconds
-    )
+    deadline_at = asyncio.get_running_loop().time() + _manifest_timeout_seconds(timeout_seconds)
     try:
         return await _refresh_catalog_paging_manifests(
             source_ids,
             source_version=source_version,
-            max_file_rows_per_source=_manifest_file_row_limit(
-                max_file_rows_per_source
-            ),
+            max_file_rows_per_source=_manifest_file_row_limit(max_file_rows_per_source),
             deadline_at=deadline_at,
         )
     except Exception:
@@ -238,9 +218,7 @@ def _manifest_update_parameters(
                 "manifest_source_version": source_version,
                 "manifest_metadata_json": {
                     **source_metadata,
-                    CATALOG_PAGING_MANIFEST_METADATA_KEY: accumulator.manifest(
-                        source_version
-                    ),
+                    CATALOG_PAGING_MANIFEST_METADATA_KEY: accumulator.manifest(source_version),
                 },
             }
         )
@@ -253,10 +231,7 @@ async def _publish_manifest_updates(update_parameters: list[dict[str, Any]]) -> 
     manifest_update = (
         update(MRFSource.__table__)
         .where(MRFSource.source_id == bindparam("manifest_source_id"))
-        .where(
-            MRFSource.metadata_json["discovery_run_id"].as_string()
-            == bindparam("manifest_source_version")
-        )
+        .where(MRFSource.metadata_json["discovery_run_id"].as_string() == bindparam("manifest_source_version"))
         .values(metadata_json=bindparam("manifest_metadata_json"))
     )
     async with db.session() as session:
@@ -301,9 +276,7 @@ def _manifest_file_stream(
         db.select(
             file_table.c.source_id,
             file_table.c.mrf_file_id,
-            _plan_reference_count_expression(file_table).label(
-                "plan_reference_count"
-            ),
+            _plan_reference_count_expression(file_table).label("plan_reference_count"),
         )
         .select_from(
             file_table.join(
@@ -329,9 +302,7 @@ async def _consume_manifest_file_rows(
         file_data = _row_mapping(file_row)
         source_id = _normalized_text(file_data.get("source_id"))
         file_id = _normalized_text(file_data.get("mrf_file_id"))
-        plan_reference_count = _nonnegative_int(
-            file_data.get("plan_reference_count")
-        )
+        plan_reference_count = _nonnegative_int(file_data.get("plan_reference_count"))
         if not source_id or not file_id or plan_reference_count is None:
             scan_state.mark_incomplete()
             return
@@ -355,15 +326,13 @@ def _log_manifest_scan_result(
     logger = logging.getLogger(__name__)
     if stream_result.has_scan_timed_out:
         logger.info(
-            "catalog paging manifest scan reached its deadline; published %d "
-            "complete sources from %d",
+            "catalog paging manifest scan reached its deadline; published %d complete sources from %d",
             published_count,
             source_count,
         )
     elif not stream_result.is_stream_complete:
         logger.info(
-            "catalog paging manifest scan stopped before completion; published "
-            "%d complete sources from %d",
+            "catalog paging manifest scan stopped before completion; published %d complete sources from %d",
             published_count,
             source_count,
         )
@@ -455,10 +424,7 @@ def _source_ids(source_records: Iterable[Mapping[str, Any]]) -> tuple[str, ...]:
 
 def _manifest_file_row_limit(candidate: int | None) -> int:
     if candidate is None:
-        candidate = _positive_int_env(
-            CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE_ENV,
-            default=DEFAULT_CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE,
-        )
+        candidate = DEFAULT_CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE
     return min(
         max(int(candidate), 1),
         MAX_CATALOG_PAGING_MANIFEST_MAX_FILE_ROWS_PER_SOURCE,
@@ -467,26 +433,11 @@ def _manifest_file_row_limit(candidate: int | None) -> int:
 
 def _manifest_timeout_seconds(candidate: float | None) -> float:
     if candidate is None:
-        raw_value = os.getenv(
-            CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS_ENV,
-            str(DEFAULT_CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS),
-        )
-        try:
-            candidate = float(raw_value)
-        except (TypeError, ValueError):
-            candidate = DEFAULT_CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS
+        candidate = DEFAULT_CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS
     return min(
         max(float(candidate), 0.1),
         MAX_CATALOG_PAGING_MANIFEST_TIMEOUT_SECONDS,
     )
-
-
-def _positive_int_env(name: str, *, default: int) -> int:
-    try:
-        value = int(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-    return value if value > 0 else default
 
 
 def _metadata_dict(value: Any) -> dict[str, Any]:

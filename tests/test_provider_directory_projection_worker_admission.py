@@ -66,11 +66,7 @@ class _MultiSourceLifecycleFakes(LifecycleFakes):
     """Route claims by recipe and attest framing on the held transaction."""
 
     def __init__(self, children_by_recipe_map, events: list[tuple]) -> None:
-        child_leases = tuple(
-            child
-            for source_children in children_by_recipe_map.values()
-            for child in source_children
-        )
+        child_leases = tuple(child for source_children in children_by_recipe_map.values() for child in source_children)
         super().__init__(child_leases, events)
         self._claims_by_recipe = {
             recipe_id: [child.shard_claim for child in source_children]
@@ -90,9 +86,7 @@ class _MultiSourceLifecycleFakes(LifecycleFakes):
     async def framing_resolver(self, claim, **options) -> str:
         connection = options["database"]
         assert isinstance(connection, _PoolConnection)
-        self.framing_connection_by_partition[
-            claim.shard.partition_id
-        ] = connection.identity
+        self.framing_connection_by_partition[claim.shard.partition_id] = connection.identity
         return "ndjson"
 
 
@@ -109,12 +103,7 @@ class _ReservedCapacityRunner:
 
     async def __call__(self, claim, child, _stage, _stream, **options):
         transaction = options["transaction"]
-        assert (
-            self.lifecycle_fakes.framing_connection_by_partition[
-                claim.shard.partition_id
-            ]
-            == transaction.identity
-        )
+        assert self.lifecycle_fakes.framing_connection_by_partition[claim.shard.partition_id] == transaction.identity
         self.active_count += 1
         self.maximum_active_count = max(
             self.maximum_active_count,
@@ -140,10 +129,7 @@ def _source_children(label: str, ordinal_offset: int):
         "ndjson",
         label=label,
     ).child_lease
-    return tuple(
-        sibling_child(base_child, ordinal_offset + child_ordinal)
-        for child_ordinal in range(4)
-    )
+    return tuple(sibling_child(base_child, ordinal_offset + child_ordinal) for child_ordinal in range(4))
 
 
 @pytest.mark.asyncio
@@ -153,7 +139,10 @@ async def test_two_sources_share_global_pool_admission_and_reserve_control_slot(
     """Two four-worker calls finish on pool four without starving control work."""
 
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", "4")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_GLOBAL_WORKERS", "4")
+    monkeypatch.setattr(
+        "process.provider_directory_projection_worker_admission.DEFAULT_PROJECTION_GLOBAL_WORKERS",
+        4,
+    )
     first_children = _source_children("pool-source-a", 0)
     second_children = _source_children("pool-source-b", 10)
     children_by_recipe_map = {

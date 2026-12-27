@@ -329,7 +329,7 @@ def _ptg_control_functions(timeout: int):
 
 class PTG:
     on_startup = db_startup
-    max_jobs = int(os.environ.get("HLTHPRT_MAX_PTG_JOBS")) if os.environ.get("HLTHPRT_MAX_PTG_JOBS") else 1
+    max_jobs = 1
     queue_read_limit = (
         int(os.environ.get("HLTHPRT_PTG_QUEUE_READ_LIMIT"))
         if os.environ.get("HLTHPRT_PTG_QUEUE_READ_LIMIT")
@@ -442,7 +442,7 @@ class MRF_finish:
     )
     queue_read_limit = max_jobs
     # Network identity, address receipts and the plan search summary exceeded four hours on a full import.
-    job_timeout = int(os.environ.get("HLTHPRT_MRF_FINISH_JOB_TIMEOUT") or 43200)
+    job_timeout = 43200
     burst = True
     queue_name = "arq:MRF_finish"
     redis_settings = build_redis_settings()
@@ -582,7 +582,7 @@ class NUCC:
 class ClaimsPricing:
     functions = [claims_pricing_start, claims_pricing_process_chunk]
     on_startup = db_startup
-    max_jobs = int(os.environ.get("HLTHPRT_MAX_CLAIMS_JOBS")) if os.environ.get("HLTHPRT_MAX_CLAIMS_JOBS") else 20
+    max_jobs = 20
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ClaimsPricing"
     job_timeout = 86400
@@ -598,17 +598,11 @@ class ClaimsProcedures(ClaimsPricing):
 class ClaimsPricing_finish:
     functions = [claims_pricing_finalize]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_CLAIMS_FINISH_JOBS")) if os.environ.get("HLTHPRT_MAX_CLAIMS_FINISH_JOBS") else 5
-    )
+    max_jobs = 5
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ClaimsPricing_finish"
     job_timeout = 86400
-    max_tries = (
-        int(os.environ.get("HLTHPRT_CLAIMS_FINALIZE_MAX_TRIES"))
-        if os.environ.get("HLTHPRT_CLAIMS_FINALIZE_MAX_TRIES")
-        else 720
-    )
+    max_tries = 720
     burst = True
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -622,9 +616,7 @@ class ClaimsProcedures_finish(ClaimsPricing_finish):
 class DrugClaims:
     functions = [drug_claims_start, drug_claims_process_chunk]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_DRUG_CLAIMS_JOBS")) if os.environ.get("HLTHPRT_MAX_DRUG_CLAIMS_JOBS") else 20
-    )
+    max_jobs = 20
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:DrugClaims"
     job_timeout = 86400
@@ -636,19 +628,11 @@ class DrugClaims:
 class DrugClaims_finish:
     functions = [drug_claims_finalize]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_DRUG_CLAIMS_FINISH_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_DRUG_CLAIMS_FINISH_JOBS")
-        else 5
-    )
+    max_jobs = 5
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:DrugClaims_finish"
     job_timeout = 86400
-    max_tries = (
-        int(os.environ.get("HLTHPRT_DRUG_CLAIMS_FINALIZE_MAX_TRIES"))
-        if os.environ.get("HLTHPRT_DRUG_CLAIMS_FINALIZE_MAX_TRIES")
-        else int(os.environ.get("HLTHPRT_CLAIMS_FINALIZE_MAX_TRIES", 720))
-    )
+    max_tries = 720
     burst = True
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -665,19 +649,11 @@ class ProviderQuality:
         provider_quality_materialize_score_shard,
     ]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PROVIDER_QUALITY_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_PROVIDER_QUALITY_JOBS")
-        else int(os.environ.get("HLTHPRT_PROVIDER_QUALITY_SHARD_PARALLELISM", 8))
-    )
+    max_jobs = int(os.environ.get("HLTHPRT_PROVIDER_QUALITY_SHARD_PARALLELISM", 8))
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ProviderQuality"
     job_timeout = 86400
-    max_tries = (
-        int(os.environ.get("HLTHPRT_PROVIDER_QUALITY_MATERIALIZE_SHARD_MAX_TRIES"))
-        if os.environ.get("HLTHPRT_PROVIDER_QUALITY_MATERIALIZE_SHARD_MAX_TRIES")
-        else 20
-    )
+    max_tries = 20
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
     job_deserializer = deserialize_job
@@ -700,11 +676,7 @@ class ProviderQuality_finish:
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ProviderQuality_finish"
     job_timeout = 86400
-    max_tries = (
-        int(os.environ.get("HLTHPRT_PROVIDER_QUALITY_FINALIZE_MAX_TRIES"))
-        if os.environ.get("HLTHPRT_PROVIDER_QUALITY_FINALIZE_MAX_TRIES")
-        else 720
-    )
+    max_tries = 720
     burst = True
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
@@ -715,11 +687,7 @@ class ProviderEnrichment:
     functions = [process_provider_enrichment_data, save_provider_enrichment_data, control_single_job_start]
     on_startup = provider_enrichment_startup
     on_shutdown = provider_enrichment_shutdown
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PROVIDER_ENRICHMENT_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_PROVIDER_ENRICHMENT_JOBS")
-        else 20
-    )
+    max_jobs = 20
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ProviderEnrichment"
     job_timeout = 86400
@@ -731,11 +699,7 @@ class ProviderEnrichment:
 class ProviderEnrichment_finish:
     functions = [provider_enrichment_shutdown]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PROVIDER_ENRICHMENT_FINISH_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_PROVIDER_ENRICHMENT_FINISH_JOBS")
-        else 5
-    )
+    max_jobs = 5
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ProviderEnrichment_finish"
     job_timeout = 86400
@@ -752,11 +716,7 @@ class ProviderDirectoryFHIR:
     functions = [process_provider_directory_fhir_data, control_single_job_start]
     on_startup = provider_directory_fhir_startup
     on_shutdown = provider_directory_fhir_shutdown
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PROVIDER_DIRECTORY_FHIR_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_PROVIDER_DIRECTORY_FHIR_JOBS")
-        else 2
-    )
+    max_jobs = 2
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:ProviderDirectoryFHIR"
     job_timeout = max(
@@ -1056,9 +1016,7 @@ class PartDFormularyNetwork_finish:
 class PharmacyLicense:
     functions = [pharmacy_license_start]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PHARM_LICENSE_JOBS")) if os.environ.get("HLTHPRT_MAX_PHARM_LICENSE_JOBS") else 4
-    )
+    max_jobs = 4
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:PharmacyLicense"
     job_timeout = 86400
@@ -1070,11 +1028,7 @@ class PharmacyLicense:
 class PharmacyLicense_finish:
     functions = [pharmacy_license_finalize]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PHARM_LICENSE_FINISH_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_PHARM_LICENSE_FINISH_JOBS")
-        else 4
-    )
+    max_jobs = 4
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:PharmacyLicense_finish"
     job_timeout = 3600
@@ -1088,9 +1042,7 @@ class PlacesZcta:
     functions = [process_places_zcta_data, control_single_job_start]
     on_startup = places_zcta_startup
     on_shutdown = places_zcta_shutdown
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PLACES_ZCTA_JOBS")) if os.environ.get("HLTHPRT_MAX_PLACES_ZCTA_JOBS") else 4
-    )
+    max_jobs = 4
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:PlacesZcta"
     job_timeout = 86400
@@ -1102,11 +1054,7 @@ class PlacesZcta:
 class PlacesZcta_finish:
     functions = [places_zcta_shutdown]
     on_startup = db_startup
-    max_jobs = (
-        int(os.environ.get("HLTHPRT_MAX_PLACES_ZCTA_FINISH_JOBS"))
-        if os.environ.get("HLTHPRT_MAX_PLACES_ZCTA_FINISH_JOBS")
-        else 4
-    )
+    max_jobs = 4
     queue_read_limit = 2 * max_jobs
     queue_name = "arq:PlacesZcta_finish"
     job_timeout = 3600
@@ -1329,11 +1277,7 @@ class OpenAddresses:
     max_jobs = 1
     queue_read_limit = 2
     queue_name = "arq:OpenAddresses"
-    job_timeout = (
-        int(os.environ.get("HLTHPRT_OPENADDRESSES_JOB_TIMEOUT"))
-        if os.environ.get("HLTHPRT_OPENADDRESSES_JOB_TIMEOUT")
-        else 86400
-    )
+    job_timeout = 86400
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
     job_deserializer = deserialize_job
@@ -1365,7 +1309,7 @@ class HospitalPrices:
     max_jobs = 1
     queue_read_limit = 2
     queue_name = "arq:HospitalPrices"
-    job_timeout = max(_worker_int_env("HLTHPRT_HOSPITAL_PRICE_JOB_TIMEOUT", 604800), 1)
+    job_timeout = 604800
     redis_settings = build_redis_settings()
     job_serializer = serialize_job
     job_deserializer = deserialize_job

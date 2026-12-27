@@ -22,6 +22,11 @@ from process.ext.address_canon import CURRENT_ADDRESS_CANON_RULESET_VERSION
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_MIN_SCORER_THREADS = 8
+_DEFAULT_MAX_SCORER_THREADS = 16
+_DEFAULT_SAMPLE_MOD = 100
+_DEFAULT_CLONE_MIN_PAIRS = 50
+
 _SCORE_COLUMNS = (
     "location_key",
     "building_key",
@@ -484,8 +489,10 @@ async def _apply_scores_to_stage(
 
 
 def _default_scorer_threads() -> int:
-    detected = max(8, min(16, os.cpu_count() or 8))
-    return max(1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_THREADS", str(detected)))))
+    return max(
+        _DEFAULT_MIN_SCORER_THREADS,
+        min(_DEFAULT_MAX_SCORER_THREADS, os.cpu_count() or _DEFAULT_MIN_SCORER_THREADS),
+    )
 
 
 def _require_export_accounting(report: dict[str, Any], manifest: parallel_io.CorroborationExportManifest) -> None:
@@ -526,8 +533,8 @@ def _build_scorer_config_from_manifest(
 ) -> tuple[RustScorerCommandConfig, Path, Path | None, Path | None]:
     worker_threads = config.threads or _default_scorer_threads()
     is_partial = bool(config.affected_group_table)
-    sample_mod = max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")))
-    clone_min = max(1, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_CLONE_MIN_PAIRS", "50")))
+    sample_mod = max(1, _DEFAULT_SAMPLE_MOD)
+    clone_min = max(1, _DEFAULT_CLONE_MIN_PAIRS)
     ref = _semantic_reference_date()
     stats_out = temp_dir / "stats.json"
     scores_shards_dir = (temp_dir / "scores_shards") if use_sharded_scores else None

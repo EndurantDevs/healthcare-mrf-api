@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -14,7 +13,6 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from db.models import MRFSource, db
 from process.mrf_discovery_checkpoints import DiscoverySourceBatchIncomplete, SourceBatchSummary
 
-MAX_FAILED_SOURCE_PERCENT_ENV = "HLTHPRT_MRF_DISCOVERY_MAX_FAILED_SOURCE_PERCENT"
 DEFAULT_MAX_FAILED_SOURCE_PERCENT = 10.0
 
 
@@ -34,9 +32,8 @@ class PartialSourceBatchSummary(SourceBatchSummary):
 
 
 def _is_within_failure_limit(withdrawn_source_count: int, source_count: int) -> bool:
-    max_failed_percent = float(os.getenv(MAX_FAILED_SOURCE_PERCENT_ENV) or DEFAULT_MAX_FAILED_SOURCE_PERCENT)
     # An outage that fails most sources must fail the run, not shrink the catalog.
-    return withdrawn_source_count * 100 <= source_count * max_failed_percent
+    return withdrawn_source_count * 100 <= source_count * float(DEFAULT_MAX_FAILED_SOURCE_PERCENT)
 
 
 def source_withdrawal_statement(source_ids: list[str], discovery_run_id: str) -> Any:

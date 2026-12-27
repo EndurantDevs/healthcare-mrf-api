@@ -418,20 +418,14 @@ def test_batch_copy_failure_is_atomic(monkeypatch):
     ("configured", "expected"),
     [
         (None, 8 * 1024 * 1024),
-        ("0", 0),
-        ("4096", 4096),
-        (str(32 * 1024 * 1024), 16 * 1024 * 1024),
-        ("invalid", 8 * 1024 * 1024),
+        (0, 0),
+        (-512, 0),
+        (4096, 4096),
+        (32 * 1024 * 1024, 16 * 1024 * 1024),
     ],
 )
 def test_price_hydration_cache_configuration_is_guarded(
-    monkeypatch,
     configured,
     expected,
 ):
-    if configured is None:
-        monkeypatch.delenv("HLTHPRT_PTG2_PRICE_HYDRATION_CACHE_BYTES", raising=False)
-    else:
-        monkeypatch.setenv("HLTHPRT_PTG2_PRICE_HYDRATION_CACHE_BYTES", configured)
-
-    assert price_cache.configured_price_hydration_cache_bytes() == expected
+    assert price_cache.configured_price_hydration_cache_bytes(configured) == expected

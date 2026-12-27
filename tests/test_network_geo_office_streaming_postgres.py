@@ -553,14 +553,16 @@ async def test_streaming_office_native_binary_copy_and_oracle_parity(monkeypatch
         native_rows = await _run_build()
         assert planner_factory.feed_calls > 0 and planner_factory.finish_calls == 1
 
-        monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "rust")
+        from api import npi_address_site_collapse_native as collapse_native
+
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "rust")
         native_rust_rows = await _run_build()
-        monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "python")
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "python")
         python_mode_rows = await _run_build()
         assert planner_factory.drain_fallback_calls > 0
         oracle_rows = await _run_reference_oracle(conn, schema, staged_rel, loo_rel, layout)
 
-        monkeypatch.delenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", raising=False)
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "auto")
         monkeypatch.setattr(gok, "_resolve_native_office_copy_planner", lambda: None)
         fallback_rows = await _run_build()
 

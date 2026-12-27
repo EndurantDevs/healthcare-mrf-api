@@ -5,15 +5,15 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
 import hashlib
 import os
-from pathlib import Path
 import stat
 import tempfile
-from typing import Any, AsyncContextManager
 import urllib.parse
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, AsyncContextManager
 
 import aiohttp
 import asyncpg
@@ -36,7 +36,6 @@ from process.uhc_retained_source_registry import (
     uhc_retained_artifact_root,
 )
 from process.uhc_retained_types import UHCRetainedAdmissionError
-
 
 DEFAULT_FILE_MAX_BYTES = 4 * 1024 * 1024 * 1024
 DEFAULT_DOWNLOAD_TIMEOUT_SECONDS = 30 * 60
@@ -70,83 +69,68 @@ class _CatalogAcquisitionContext:
     admission_semaphore: asyncio.Semaphore
     shared_connection_lock: asyncio.Lock
     connection: asyncpg.Connection
-    connection_factory: (
-        Callable[[], AsyncContextManager[asyncpg.Connection]] | None
-    )
+    connection_factory: Callable[[], AsyncContextManager[asyncpg.Connection]] | None
     active_session: aiohttp.ClientSession
     catalog_set_sha256: str
     staged_paths: set[Path]
 
 
-def _positive_environment_integer(name: str, default: int) -> int:
-    raw_value = os.getenv(name)
-    if raw_value in (None, ""):
-        return default
+def _validated_positive_int(name: str, value: Any) -> int:
     try:
-        value = int(raw_value)
-    except ValueError as error:
-        raise UHCOfficialFileAcquisitionError(
-            f"{name} must be a positive integer"
-        ) from error
-    if value <= 0 or value > 2**63 - 1:
-        raise UHCOfficialFileAcquisitionError(
-            f"{name} must be a positive integer"
-        )
-    return value
+        parsed = int(value)
+    except (TypeError, ValueError) as error:
+        raise UHCOfficialFileAcquisitionError(f"{name} must be a positive integer") from error
+    if parsed <= 0 or parsed > 2**63 - 1:
+        raise UHCOfficialFileAcquisitionError(f"{name} must be a positive integer")
+    return parsed
 
 
 def _file_max_bytes() -> int:
-    return _positive_environment_integer(
-        "HLTHPRT_UHC_PROVIDER_FILE_MAX_BYTES",
+    return _validated_positive_int(
+        "UHC provider file max bytes",
         DEFAULT_FILE_MAX_BYTES,
     )
 
 
 def _download_timeout_seconds() -> int:
-    return _positive_environment_integer(
-        "HLTHPRT_UHC_PROVIDER_FILE_DOWNLOAD_TIMEOUT_SECONDS",
+    return _validated_positive_int(
+        "UHC provider file download timeout",
         DEFAULT_DOWNLOAD_TIMEOUT_SECONDS,
     )
 
 
-def uhc_provider_file_download_concurrency() -> int:
+def uhc_provider_file_download_concurrency(concurrency: int | None = None) -> int:
     """Return the bounded number of concurrent official-file downloads."""
 
-    concurrency = _positive_environment_integer(
-        "HLTHPRT_UHC_PROVIDER_FILE_DOWNLOAD_CONCURRENCY",
-        DEFAULT_DOWNLOAD_CONCURRENCY,
+    resolved = _validated_positive_int(
+        "UHC provider file download concurrency",
+        DEFAULT_DOWNLOAD_CONCURRENCY if concurrency is None else concurrency,
     )
-    if concurrency > MAX_DOWNLOAD_CONCURRENCY:
+    if resolved > MAX_DOWNLOAD_CONCURRENCY:
         raise UHCOfficialFileAcquisitionError(
-            "HLTHPRT_UHC_PROVIDER_FILE_DOWNLOAD_CONCURRENCY "
-            f"must not exceed {MAX_DOWNLOAD_CONCURRENCY}"
+            f"UHC provider file download concurrency must not exceed {MAX_DOWNLOAD_CONCURRENCY}"
         )
-    return concurrency
+    return resolved
 
 
-def uhc_provider_file_admission_concurrency() -> int:
+def uhc_provider_file_admission_concurrency(concurrency: int | None = None) -> int:
     """Return the bounded number of simultaneous native admissions."""
 
-    concurrency = _positive_environment_integer(
-        "HLTHPRT_UHC_PROVIDER_FILE_ADMISSION_CONCURRENCY",
-        DEFAULT_ADMISSION_CONCURRENCY,
+    resolved = _validated_positive_int(
+        "UHC provider file admission concurrency",
+        DEFAULT_ADMISSION_CONCURRENCY if concurrency is None else concurrency,
     )
-    if concurrency > MAX_ADMISSION_CONCURRENCY:
+    if resolved > MAX_ADMISSION_CONCURRENCY:
         raise UHCOfficialFileAcquisitionError(
-            "HLTHPRT_UHC_PROVIDER_FILE_ADMISSION_CONCURRENCY "
-            f"must not exceed {MAX_ADMISSION_CONCURRENCY}"
+            f"UHC provider file admission concurrency must not exceed {MAX_ADMISSION_CONCURRENCY}"
         )
-    return concurrency
+    return resolved
 
 
 def _row_mapping(database_record: Any) -> dict[str, Any]:
     if database_record is None:
         return {}
-    mapping = (
-        database_record._mapping
-        if hasattr(database_record, "_mapping")
-        else database_record
-    )
+    mapping = database_record._mapping if hasattr(database_record, "_mapping") else database_record
     return dict(mapping)
 
 
@@ -179,9 +163,7 @@ def _catalog_file_binding_fields(
         or catalog_file.get("availability") != "published"
         or catalog_file.get("catalog_support") != "cataloged"
     ):
-        raise UHCOfficialFileAcquisitionError(
-            "UHC catalog file identity or availability is invalid"
-        )
+        raise UHCOfficialFileAcquisitionError("UHC catalog file identity or availability is invalid")
     return binding_field_map
 
 
@@ -199,9 +181,7 @@ async def _selected_catalog_files(
         catalog_set_sha256,
     )
     if catalog_row is None:
-        raise UHCOfficialFileAcquisitionError(
-            "selected UHC catalog set was not found"
-        )
+        raise UHCOfficialFileAcquisitionError("selected UHC catalog set was not found")
     catalog_records = await connection.fetch(
         f"""
         SELECT file_id, family, collection_kind, file_name, source_url,
@@ -240,22 +220,16 @@ def _validate_selected_catalog_counts(
     """Require the selected rows to match their immutable set census."""
     expected_count = int(catalog_record["file_count"])
     provider_count = sum(
-        catalog_file["collection_kind"] == "provider_membership"
-        for catalog_file in catalog_file_records
+        catalog_file["collection_kind"] == "provider_membership" for catalog_file in catalog_file_records
     )
-    plan_count = sum(
-        catalog_file["collection_kind"] == "plan_reference"
-        for catalog_file in catalog_file_records
-    )
+    plan_count = sum(catalog_file["collection_kind"] == "plan_reference" for catalog_file in catalog_file_records)
     if (
         len(catalog_file_records) != expected_count
         or provider_count != int(catalog_record["provider_file_count"])
         or plan_count != int(catalog_record["plan_reference_file_count"])
         or expected_count <= 0
     ):
-        raise UHCOfficialFileAcquisitionError(
-            "selected UHC catalog set is incomplete"
-        )
+        raise UHCOfficialFileAcquisitionError("selected UHC catalog set is incomplete")
 
 
 def _is_retained_file_usable(
@@ -270,19 +244,13 @@ def _is_retained_file_usable(
     try:
         path = Path(urllib.parse.unquote(parsed.path))
         path_stat = os.stat(path, follow_symlinks=False)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return False
     return bool(
         stat.S_ISREG(path_stat.st_mode)
         and path_stat.st_nlink == 1
         and not path_stat.st_mode & 0o022
-        and (
-            expected_bytes is None
-            or (
-                isinstance(expected_bytes, int)
-                and path_stat.st_size == expected_bytes
-            )
-        )
+        and (expected_bytes is None or (isinstance(expected_bytes, int) and path_stat.st_size == expected_bytes))
     )
 
 
@@ -318,9 +286,7 @@ async def _has_reusable_binding(
             binding_record["raw_storage_uri"],
             binding_record["byte_count"],
         )
-        and _is_retained_file_usable(
-            binding_record["manifest_storage_uri"]
-        )
+        and _is_retained_file_usable(binding_record["manifest_storage_uri"])
     )
 
 
@@ -333,9 +299,7 @@ def _download_directory() -> Path:
             raise OSError("symbolic link")
         os.chmod(download_root, 0o700)
     except OSError as error:
-        raise UHCOfficialFileAcquisitionError(
-            "UHC download staging storage is unavailable"
-        ) from error
+        raise UHCOfficialFileAcquisitionError("UHC download staging storage is unavailable") from error
     return download_root
 
 
@@ -359,13 +323,11 @@ async def _download_file(
         ) as output:
             temporary_path = Path(output.name)
             os.chmod(temporary_path, 0o600)
-            digest, byte_count, declared_length = (
-                await _stream_download_response(
-                    session,
-                    catalog_file,
-                    output,
-                    max_bytes=max_bytes,
-                )
+            digest, byte_count, declared_length = await _stream_download_response(
+                session,
+                catalog_file,
+                output,
+                max_bytes=max_bytes,
             )
             output.flush()
             os.fsync(output.fileno())
@@ -378,9 +340,7 @@ async def _download_file(
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
-        raise UHCOfficialFileAcquisitionError(
-            "UHC provider-file transport is unavailable"
-        ) from error
+        raise UHCOfficialFileAcquisitionError("UHC provider-file transport is unavailable") from error
     except BaseException:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
@@ -401,31 +361,19 @@ async def _stream_download_response(
     source_url = str(catalog_file["source_url"])
     async with session.get(source_url, allow_redirects=False) as response:
         if response.status != 200 or str(response.url) != source_url:
-            raise UHCOfficialFileAcquisitionError(
-                "UHC provider-file download did not return the exact reviewed URL"
-            )
-        content_encoding = response.headers.get(
-            "Content-Encoding", ""
-        ).strip().lower()
+            raise UHCOfficialFileAcquisitionError("UHC provider-file download did not return the exact reviewed URL")
+        content_encoding = response.headers.get("Content-Encoding", "").strip().lower()
         if content_encoding not in ("", "identity"):
-            raise UHCOfficialFileAcquisitionError(
-                "UHC provider-file response uses unsupported content encoding"
-            )
+            raise UHCOfficialFileAcquisitionError("UHC provider-file response uses unsupported content encoding")
         declared_length = response.content_length
         if declared_length is not None and not 0 < declared_length <= max_bytes:
-            raise UHCOfficialFileAcquisitionError(
-                "UHC provider-file response size is invalid"
-            )
-        async for response_chunk in response.content.iter_chunked(
-            DOWNLOAD_CHUNK_BYTES
-        ):
+            raise UHCOfficialFileAcquisitionError("UHC provider-file response size is invalid")
+        async for response_chunk in response.content.iter_chunked(DOWNLOAD_CHUNK_BYTES):
             if not response_chunk:
                 continue
             byte_count += len(response_chunk)
             if byte_count > max_bytes:
-                raise UHCOfficialFileAcquisitionError(
-                    "UHC provider-file exceeded the configured size limit"
-                )
+                raise UHCOfficialFileAcquisitionError("UHC provider-file exceeded the configured size limit")
             digest.update(response_chunk)
             output.write(response_chunk)
     return digest, byte_count, declared_length
@@ -439,17 +387,11 @@ def _validate_download_byte_count(
 ) -> None:
     """Reject empty, truncated, or catalog-inconsistent downloads."""
 
-    if byte_count <= 0 or (
-        declared_length is not None and byte_count != declared_length
-    ):
-        raise UHCOfficialFileAcquisitionError(
-            "UHC provider-file response was truncated or empty"
-        )
+    if byte_count <= 0 or (declared_length is not None and byte_count != declared_length):
+        raise UHCOfficialFileAcquisitionError("UHC provider-file response was truncated or empty")
     catalog_size = catalog_file.get("size_bytes")
     if catalog_size is not None and byte_count != catalog_size:
-        raise UHCOfficialFileAcquisitionError(
-            "UHC provider-file byte count differs from its catalog identity"
-        )
+        raise UHCOfficialFileAcquisitionError("UHC provider-file byte count differs from its catalog identity")
 
 
 async def _admit_downloaded_catalog_file(
@@ -479,9 +421,7 @@ async def _admit_downloaded_catalog_file(
             range_count=RETAINED_RANGE_COUNT,
         )
     except UHCRetainedAdmissionError as error:
-        raise UHCOfficialFileAcquisitionError(
-            "UHC provider-file retained admission failed"
-        ) from error
+        raise UHCOfficialFileAcquisitionError("UHC provider-file retained admission failed") from error
     finally:
         temporary_path.unlink(missing_ok=True)
 
@@ -511,9 +451,7 @@ async def _acquire_missing_catalog_file(
                         byte_count,
                     )
             else:
-                async with (
-                    acquisition_context.connection_factory()
-                ) as worker_connection:
+                async with acquisition_context.connection_factory() as worker_connection:
                     await _admit_downloaded_catalog_file(
                         worker_connection,
                         acquisition_context.catalog_set_sha256,
@@ -543,9 +481,7 @@ async def _catalog_files_requiring_download(
             catalog_set_sha256,
             str(catalog_file["file_id"]),
         )
-        (reusable_files if is_reusable else missing_files).append(
-            catalog_file
-        )
+        (reusable_files if is_reusable else missing_files).append(catalog_file)
     return reusable_files, missing_files
 
 
@@ -587,20 +523,14 @@ async def _report_reused_catalog_files(
 
 def _catalog_acquisition_context(
     connection: asyncpg.Connection,
-    connection_factory: (
-        Callable[[], AsyncContextManager[asyncpg.Connection]] | None
-    ),
+    connection_factory: (Callable[[], AsyncContextManager[asyncpg.Connection]] | None),
     active_session: aiohttp.ClientSession,
     catalog_set_sha256: str,
     staged_paths: set[Path],
 ) -> _CatalogAcquisitionContext:
     return _CatalogAcquisitionContext(
-        pipeline_semaphore=asyncio.Semaphore(
-            uhc_provider_file_download_concurrency()
-        ),
-        admission_semaphore=asyncio.Semaphore(
-            uhc_provider_file_admission_concurrency()
-        ),
+        pipeline_semaphore=asyncio.Semaphore(uhc_provider_file_download_concurrency()),
+        admission_semaphore=asyncio.Semaphore(uhc_provider_file_admission_concurrency()),
         shared_connection_lock=asyncio.Lock(),
         connection=connection,
         connection_factory=connection_factory,
@@ -629,9 +559,7 @@ async def _acquire_catalog_files(
     catalog_files: Sequence[Mapping[str, Any]],
     progress_callback: ProgressCallback | None,
     cancel_check: CancelCheck | None,
-    connection_factory: (
-        Callable[[], AsyncContextManager[asyncpg.Connection]] | None
-    ) = None,
+    connection_factory: (Callable[[], AsyncContextManager[asyncpg.Connection]] | None) = None,
 ) -> tuple[int, int, int]:
     """Acquire files with concurrent transfer and serialized admission."""
 
@@ -657,17 +585,13 @@ async def _acquire_catalog_files(
         staged_paths,
     )
     tasks = [
-        asyncio.create_task(
-            _acquire_missing_catalog_file(acquisition_context, catalog_file)
-        )
+        asyncio.create_task(_acquire_missing_catalog_file(acquisition_context, catalog_file))
         for catalog_file in missing_files
     ]
     downloaded_count = 0
     try:
         for completed_task in asyncio.as_completed(tasks):
-            catalog_file, temporary_path, artifact_sha256, byte_count = (
-                await completed_task
-            )
+            catalog_file, temporary_path, artifact_sha256, byte_count = await completed_task
             downloaded_count += 1
             downloaded_bytes += byte_count
             completed_count += 1
@@ -690,9 +614,7 @@ async def acquire_complete_uhc_catalog_set(
     progress_callback: ProgressCallback | None = None,
     cancel_check: CancelCheck | None = None,
     session: aiohttp.ClientSession | None = None,
-    connection_factory: (
-        Callable[[], AsyncContextManager[asyncpg.Connection]] | None
-    ) = None,
+    connection_factory: (Callable[[], AsyncContextManager[asyncpg.Connection]] | None) = None,
 ) -> UHCOfficialFileAcquisitionResult:
     """Download and admit every missing file in one immutable catalog set."""
 
@@ -715,24 +637,20 @@ async def acquire_complete_uhc_catalog_set(
         },
     )
     try:
-        downloaded_count, reused_count, downloaded_bytes = (
-            await _acquire_catalog_files(
-                connection,
-                active_session,
-                catalog_set_sha256,
-                catalog_files,
-                progress_callback,
-                cancel_check,
-                connection_factory,
-            )
+        downloaded_count, reused_count, downloaded_bytes = await _acquire_catalog_files(
+            connection,
+            active_session,
+            catalog_set_sha256,
+            catalog_files,
+            progress_callback,
+            cancel_check,
+            connection_factory,
         )
     finally:
         if should_close_session:
             await active_session.close()
     if downloaded_count + reused_count != len(catalog_files):
-        raise UHCOfficialFileAcquisitionError(
-            "UHC provider-file acquisition did not complete the selected catalog"
-        )
+        raise UHCOfficialFileAcquisitionError("UHC provider-file acquisition did not complete the selected catalog")
     return UHCOfficialFileAcquisitionResult(
         catalog_set_sha256=catalog_set_sha256,
         file_count=len(catalog_files),

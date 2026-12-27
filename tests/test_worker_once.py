@@ -100,10 +100,12 @@ async def test_worker_once_target_job_exits_without_claiming_unrelated_jobs(monk
     assert worker.max_burst_jobs == 0
 
 
-def test_worker_once_scan_limit_can_be_overridden(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_WORKER_ONCE_QUEUE_SCAN_LIMIT", "7")
+def test_worker_once_scan_limit_uses_worker_settings_floor():
+    class SmallWorkerSettings:
+        queue_read_limit = 7
 
-    assert main._worker_once_scan_limit(WorkerSettings) == 7
+    assert main._worker_once_scan_limit(WorkerSettings) == 24
+    assert main._worker_once_scan_limit(SmallWorkerSettings) == 16
 
 
 def test_worker_once_target_job_uses_large_scan_window(monkeypatch):

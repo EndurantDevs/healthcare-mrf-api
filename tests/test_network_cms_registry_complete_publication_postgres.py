@@ -131,8 +131,8 @@ async def _paired_native_execution(monkeypatch, execution, *, retention_policy=N
 async def test_complete_publication_and_retained_pair(monkeypatch, tmp_path):
     """Exercise real publication before accepting its receipt and retained pair."""
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "2")
+    monkeypatch.setattr(native.entity_address_unified, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
+    monkeypatch.setattr(native.entity_address_unified, "DEFAULT_MIN_ROWS", 2)
     with pytest.raises(RuntimeError, match="stage row count 0 below minimum 2"):
         native.entity_address_unified._validate_publish_row_count(
             stage_rows=0, previous_rows=0, test_mode=False, min_rows_required=2

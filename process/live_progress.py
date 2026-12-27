@@ -9,7 +9,6 @@ import datetime as dt
 import json
 import logging
 import math
-import os
 import threading
 import time
 import uuid
@@ -27,18 +26,8 @@ from process.redis_config import build_redis_settings
 
 logger = logging.getLogger(__name__)
 
-IMPORT_LIVE_PROGRESS_TTL_SECONDS = int(
-    os.getenv(
-        "HLTHPRT_IMPORT_LIVE_PROGRESS_TTL_SECONDS",
-        os.getenv("HLTHPRT_PTG_LIVE_PROGRESS_TTL_SECONDS", str(2 * 24 * 60 * 60)),
-    )
-)
-IMPORT_LIVE_PROGRESS_STALE_SECONDS = int(
-    os.getenv(
-        "HLTHPRT_IMPORT_LIVE_PROGRESS_STALE_SECONDS",
-        os.getenv("HLTHPRT_PTG_LIVE_PROGRESS_STALE_SECONDS", "90"),
-    )
-)
+IMPORT_LIVE_PROGRESS_TTL_SECONDS = 2 * 24 * 60 * 60
+IMPORT_LIVE_PROGRESS_STALE_SECONDS = 90
 
 _context: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar("import_live_progress_context", default={})
 _PROGRESS_WRITE_LOCK_COUNT = 64

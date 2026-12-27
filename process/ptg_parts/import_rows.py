@@ -16,10 +16,8 @@ from process.ptg_parts.canonical import (
     semantic_sha256,
 )
 from process.ptg_parts.config import (
-    PTG2_FAST_PROVIDER_UNION_ENV,
-    PTG2_PROVIDER_SET_INLINE_NPI_LIMIT_ENV,
-    _env_bool,
-    _env_int,
+    PTG2_DEFAULT_FAST_PROVIDER_UNION,
+    PTG2_DEFAULT_PROVIDER_SET_INLINE_NPI_LIMIT,
 )
 from process.ptg_parts.domain import PTG2PriceAtomEvent, PTG2SourceVersion
 from process.ptg_parts.plan_rows import (
@@ -28,8 +26,8 @@ from process.ptg_parts.plan_rows import (
     _ptg2_plan_month_row,
     _ptg2_plan_rows,
 )
-from process.ptg_parts.provider_cache import _normalize_provider_ref, _provider_cache_get
 from process.ptg_parts.progress import _utcnow
+from process.ptg_parts.provider_cache import _normalize_provider_ref, _provider_cache_get
 from process.ptg_parts.row_helpers import (
     _as_int_list,
     _as_list,
@@ -128,9 +126,7 @@ def _build_provider_set_entry(
     network_names: list[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | tuple[None, None]:
     """Build one normalized provider-set entry and metadata row."""
-    group_payloads, union_npis, tin_values, business_names = (
-        _provider_set_group_summary(provider_groups)
-    )
+    group_payloads, union_npis, tin_values, business_names = _provider_set_group_summary(provider_groups)
     if not group_payloads:
         return None, None
     group_payloads = sorted(group_payloads, key=_canonical_sort_key)
@@ -152,9 +148,7 @@ def _build_provider_set_entry(
         "npi": npi_values,
         "provider_count": len(npi_values),
         "tin": {"type": tin_type, "value": tin_value, "business_name": tin_business_name},
-        "provider_group_hashes": [
-            group_payload["provider_group_hash"] for group_payload in group_payloads
-        ],
+        "provider_group_hashes": [group_payload["provider_group_hash"] for group_payload in group_payloads],
         "provider_group_count": len(group_payloads),
     }
     provider_row_by_field = {
@@ -188,25 +182,13 @@ def _combine_provider_set_entries(
         )
         provider_row_by_field = {
             "provider_group_hash": single_provider_entry_by_field["__hash__"],
-            "provider_group_ref": single_provider_entry_by_field.get(
-                "provider_group_id"
-            ),
+            "provider_group_ref": single_provider_entry_by_field.get("provider_group_id"),
             "file_id": file_id,
-            "network_names": single_provider_entry_by_field.get("network_name")
-            or network_names
-            or [],
-            "tin_type": (single_provider_entry_by_field.get("tin") or {}).get(
-                "type"
-            ),
-            "tin_value": (single_provider_entry_by_field.get("tin") or {}).get(
-                "value"
-            ),
-            "tin_business_name": (
-                single_provider_entry_by_field.get("tin") or {}
-            ).get("business_name"),
-            "npi": _normalized_npi_list(
-                single_provider_entry_by_field.get("npi")
-            ),
+            "network_names": single_provider_entry_by_field.get("network_name") or network_names or [],
+            "tin_type": (single_provider_entry_by_field.get("tin") or {}).get("type"),
+            "tin_value": (single_provider_entry_by_field.get("tin") or {}).get("value"),
+            "tin_business_name": (single_provider_entry_by_field.get("tin") or {}).get("business_name"),
+            "npi": _normalized_npi_list(single_provider_entry_by_field.get("npi")),
         }
         return single_provider_entry_by_field, provider_row_by_field
     return _combine_multiple_provider_set_entries(
@@ -217,38 +199,30 @@ def _combine_provider_set_entries(
 
 
 def _combine_multiple_provider_set_entries(
-    *, file_id: int, clean_entries: list[dict[str, Any]],
+    *,
+    file_id: int,
+    clean_entries: list[dict[str, Any]],
     network_names: list[str] | None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Combine multiple normalized provider-set entries without I/O."""
-    entry_hashes = sorted(
-        {int(provider_entry["__hash__"]) for provider_entry in clean_entries}
-    )
+    entry_hashes = sorted({int(provider_entry["__hash__"]) for provider_entry in clean_entries})
     provider_hash = _make_checksum("provider_rate_provider_set", entry_hashes)
-    fast_provider_union = _env_bool(PTG2_FAST_PROVIDER_UNION_ENV, False)
+    fast_provider_union = PTG2_DEFAULT_FAST_PROVIDER_UNION
     npi_values: set[int] = set()
     provider_count = 0
     provider_group_hashes: set[int] = set()
     merged_network_names: set[str] = set(network_names or [])
     for provider_entry in clean_entries:
         if fast_provider_union:
-            provider_count += int(
-                provider_entry.get("provider_count")
-                or len(_as_int_list(provider_entry.get("npi")))
-            )
+            provider_count += int(provider_entry.get("provider_count") or len(_as_int_list(provider_entry.get("npi"))))
         else:
             npi_values.update(_as_int_list(provider_entry.get("npi")))
         provider_group_hashes.update(
             int(provider_group_hash_value)
-            for provider_group_hash_value in provider_entry.get(
-                "provider_group_hashes"
-            )
-            or [provider_entry["__hash__"]]
+            for provider_group_hash_value in provider_entry.get("provider_group_hashes") or [provider_entry["__hash__"]]
         )
         merged_network_names.update(
-            str(network_name)
-            for network_name in _as_list(provider_entry.get("network_name"))
-            if network_name
+            str(network_name) for network_name in _as_list(provider_entry.get("network_name")) if network_name
         )
     sorted_npis = [] if fast_provider_union else sorted(npi_values)
     if not fast_provider_union:
@@ -329,19 +303,11 @@ def _fast_provider_entry_from_provider_refs(
             entry_hashes.add(entry_hash)
             provider_group_hashes.update(
                 int(provider_group_hash_value)
-                for provider_group_hash_value in entry.get(
-                    "provider_group_hashes"
-                )
-                or [entry_hash]
+                for provider_group_hash_value in entry.get("provider_group_hashes") or [entry_hash]
             )
-            provider_count += int(
-                entry.get("provider_count")
-                or len(_as_int_list(entry.get("npi")))
-            )
+            provider_count += int(entry.get("provider_count") or len(_as_int_list(entry.get("npi"))))
             network_names.update(
-                str(network_name)
-                for network_name in _as_list(entry.get("network_name"))
-                if network_name
+                str(network_name) for network_name in _as_list(entry.get("network_name")) if network_name
             )
     return (
         _fast_provider_entry_from_parts(
@@ -361,10 +327,7 @@ def _ptg2_provider_set_row(provider_entry: dict[str, Any]) -> dict[str, Any]:
     provider_group_hashes = sorted(
         {
             int(provider_group_hash_value)
-            for provider_group_hash_value in provider_entry.get(
-                "provider_group_hashes"
-            )
-            or []
+            for provider_group_hash_value in provider_entry.get("provider_group_hashes") or []
         }
     )
     provider_group_count = provider_entry.get("provider_group_count") or len(provider_group_hashes)
@@ -377,7 +340,7 @@ def _ptg2_provider_set_row(provider_entry: dict[str, Any]) -> dict[str, Any]:
     if not provider_group_hashes:
         identity_by_field["npi"] = npi_values
     provider_set_hash = semantic_hash(identity_by_field, domain="provider_set")
-    inline_limit = max(_env_int(PTG2_PROVIDER_SET_INLINE_NPI_LIMIT_ENV, 0), 0)
+    inline_limit = max(PTG2_DEFAULT_PROVIDER_SET_INLINE_NPI_LIMIT, 0)
     inline_npi = not provider_group_hashes or (bool(npi_values) and len(npi_values) <= inline_limit)
     canonical_by_field = {
         **identity_by_field,
@@ -428,9 +391,7 @@ def _ptg2_price_atom_row(negotiated_price: dict[str, Any]) -> dict[str, Any]:
         service_code=tuple(_as_list(negotiated_price.get("service_code"))),
         billing_class=negotiated_price.get("billing_class"),
         setting=negotiated_price.get("setting"),
-        billing_code_modifier=tuple(
-            _normalized_modifier_list(negotiated_price.get("billing_code_modifier"))
-        ),
+        billing_code_modifier=tuple(_normalized_modifier_list(negotiated_price.get("billing_code_modifier"))),
         additional_information=negotiated_price.get("additional_information"),
     )
     built = build_price_atom(price_event)
@@ -442,15 +403,15 @@ def _ptg2_price_atom_row(negotiated_price: dict[str, Any]) -> dict[str, Any]:
         "service_code": _as_list(negotiated_price.get("service_code")),
         "billing_class": negotiated_price.get("billing_class"),
         "setting": negotiated_price.get("setting"),
-        "billing_code_modifier": _normalized_modifier_list(
-            negotiated_price.get("billing_code_modifier")
-        ),
+        "billing_code_modifier": _normalized_modifier_list(negotiated_price.get("billing_code_modifier")),
         "additional_information": negotiated_price.get("additional_information"),
         "created_at": _utcnow(),
     }
 
 
-def _ptg2_source_trace_rows(source_version: PTG2SourceVersion | None, source_url: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _ptg2_source_trace_rows(
+    source_version: PTG2SourceVersion | None, source_url: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
     payload = {
         "source_file_version_id": source_version.source_file_version_id if source_version else None,
         "original_url": source_version.original_url if source_version else source_url,

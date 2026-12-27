@@ -225,15 +225,11 @@ def current_session() -> AsyncSession:
     return session
 
 
-_DEFAULT_WORKER_PREPARED_STATEMENT_CACHE_SIZE = 100
 _DEFAULT_API_PREPARED_STATEMENT_CACHE_SIZE = 256
-_MAX_PREPARED_STATEMENT_CACHE_SIZE = 4096
 _DEFAULT_WORKER_QUERY_CACHE_SIZE = 500
 _DEFAULT_API_QUERY_CACHE_SIZE = 1000
-_MAX_QUERY_CACHE_SIZE = 10_000
+_DEFAULT_POOL_PRE_PING = True
 _DEFAULT_POOL_RECYCLE_SECONDS = 1800
-_MIN_POOL_RECYCLE_SECONDS = 60
-_MAX_POOL_RECYCLE_SECONDS = 86_400
 
 
 def _is_env_enabled(value: Optional[str], default: bool = False) -> bool:
@@ -280,30 +276,6 @@ async def gather_reader_calls(database, *operations):
                 operation.close()
 
 
-def _bounded_cache_size(env_name: str, default: int, *, maximum: int) -> int:
-    raw = os.getenv(env_name)
-    if raw is None or not raw.strip():
-        return default
-    parsed = int(raw)
-    if not 0 <= parsed <= maximum:
-        raise ValueError(f"{env_name} must be between 0 and {maximum}")
-    return parsed
-
-
-def _pool_recycle_seconds() -> int:
-    raw = os.getenv("HLTHPRT_DB_POOL_RECYCLE_SECONDS")
-    if raw is None or not raw.strip():
-        return _DEFAULT_POOL_RECYCLE_SECONDS
-    parsed = int(raw)
-    if parsed == -1:
-        return -1
-    if not _MIN_POOL_RECYCLE_SECONDS <= parsed <= _MAX_POOL_RECYCLE_SECONDS:
-        raise ValueError(
-            f"HLTHPRT_DB_POOL_RECYCLE_SECONDS must be -1 or between {_MIN_POOL_RECYCLE_SECONDS} and {_MAX_POOL_RECYCLE_SECONDS}"
-        )
-    return parsed
-
-
 def _reader_tuning_settings() -> dict[str, str]:
     """Validate optional Reader PostgreSQL GUC overrides for cold geo queries."""
     setting_by_name: dict[str, str] = {}
@@ -342,11 +314,9 @@ def _engine_connect_options(
     """Build SQLAlchemy engine options including API JIT and statement-cache sizing."""
     is_http_server = bool(is_api_started or reader_login)
     options_by_name: dict[str, Any] = {
-        "pool_pre_ping": _is_env_enabled(
-            os.getenv("HLTHPRT_DB_POOL_PRE_PING"),
-            default=True,
-        ),
-        "pool_recycle": _pool_recycle_seconds(),
+        "pool_pre_ping": _DEFAULT_POOL_PRE_PING,
+        "pool_recycle": _DEFAULT_POOL_RECYCLE_SECONDS,
+        "query_cache_size": _DEFAULT_API_QUERY_CACHE_SIZE if is_http_server else _DEFAULT_WORKER_QUERY_CACHE_SIZE,
     }
     if reader_login:
         options_by_name["isolation_level"] = "REPEATABLE READ"
@@ -356,24 +326,9 @@ def _engine_connect_options(
         connect_args_by_name = _server_connect_args(driver, is_reader=bool(reader_login))
         if connect_args_by_name is not None:
             options_by_name["connect_args"] = connect_args_by_name
-    default_prepared = (
-        _DEFAULT_API_PREPARED_STATEMENT_CACHE_SIZE if is_http_server else _DEFAULT_WORKER_PREPARED_STATEMENT_CACHE_SIZE
-    )
-    default_query = _DEFAULT_API_QUERY_CACHE_SIZE if is_http_server else _DEFAULT_WORKER_QUERY_CACHE_SIZE
-    prepared_env = os.getenv("HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE")
-    prepared_cache_size = _bounded_cache_size(
-        "HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE",
-        default_prepared,
-        maximum=_MAX_PREPARED_STATEMENT_CACHE_SIZE,
-    )
-    options_by_name["query_cache_size"] = _bounded_cache_size(
-        "HLTHPRT_DB_QUERY_CACHE_SIZE",
-        default_query,
-        maximum=_MAX_QUERY_CACHE_SIZE,
-    )
-    if driver == "postgresql+asyncpg" and (is_http_server or (prepared_env is not None and bool(prepared_env.strip()))):
+    if driver == "postgresql+asyncpg" and is_http_server:
         connect_args_by_name = dict(options_by_name.get("connect_args") or {})
-        connect_args_by_name["prepared_statement_cache_size"] = prepared_cache_size
+        connect_args_by_name["prepared_statement_cache_size"] = _DEFAULT_API_PREPARED_STATEMENT_CACHE_SIZE
         options_by_name["connect_args"] = connect_args_by_name
     return options_by_name
 

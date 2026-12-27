@@ -1,7 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Filter unified and projected addresses by calibrated V5 ``address_score`` (0..100).
 
-Default threshold is ``45`` (configurable via ``HLTHPRT_DEFAULT_MIN_ADDRESS_SCORE``).
+Default threshold is ``45``.
 Clients override on any request with ``?min_address_score=0`` (raw unfiltered),
 ``10`` (high recall), ``85`` (strict), or any integer in ``0..100``.
 
@@ -16,7 +16,6 @@ so PostgreSQL uses the partial GiST index ``WHERE address_score >= 45``.
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -30,33 +29,17 @@ ADDRESS_SCORE_FALLBACK_HEADER = "X-HealthPorta-Address-Score-Fallback"
 
 DEFAULT_MIN_ADDRESS_SCORE = 45
 DEFAULT_HYBRID_FALLBACK_SCORE = 20
-DEFAULT_MIN_ADDRESS_SCORE_ENV = "HLTHPRT_DEFAULT_MIN_ADDRESS_SCORE"
-DEFAULT_HYBRID_FALLBACK_SCORE_ENV = "HLTHPRT_DEFAULT_HYBRID_FALLBACK_SCORE"
 MAX_ADDRESS_SCORE = 100
 
 
 def default_min_address_score() -> int:
-    """Return configured default ``min_address_score`` (45 when unset)."""
-    raw = os.getenv(DEFAULT_MIN_ADDRESS_SCORE_ENV)
-    if raw is None or not raw.strip():
-        return DEFAULT_MIN_ADDRESS_SCORE
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        return DEFAULT_MIN_ADDRESS_SCORE
-    return max(0, min(MAX_ADDRESS_SCORE, value))
+    """Return configured default ``min_address_score`` (45)."""
+    return max(0, min(MAX_ADDRESS_SCORE, DEFAULT_MIN_ADDRESS_SCORE))
 
 
 def default_hybrid_fallback_score() -> int:
-    """Return fallback floor (20 when unset) applied only when default mode is empty."""
-    raw = os.getenv(DEFAULT_HYBRID_FALLBACK_SCORE_ENV)
-    if raw is None or not raw.strip():
-        return DEFAULT_HYBRID_FALLBACK_SCORE
-    try:
-        value = int(raw.strip())
-    except ValueError:
-        return DEFAULT_HYBRID_FALLBACK_SCORE
-    return max(0, min(MAX_ADDRESS_SCORE, value))
+    """Return fallback floor (20) applied only when default mode is empty."""
+    return max(0, min(MAX_ADDRESS_SCORE, DEFAULT_HYBRID_FALLBACK_SCORE))
 
 
 def acknowledge_address_score_filter(request: Any, response: Any) -> None:

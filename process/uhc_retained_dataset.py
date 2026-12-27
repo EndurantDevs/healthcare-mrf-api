@@ -11,15 +11,17 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from dataclasses import dataclass
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import signal
 import stat
 import time
+import urllib.parse
+import zlib
+from dataclasses import dataclass
+from pathlib import Path
 from typing import (
     Any,
     AsyncContextManager,
@@ -28,25 +30,23 @@ from typing import (
     Iterable,
     Mapping,
 )
-import urllib.parse
-import zlib
 
 import asyncpg
 
 from process.provider_directory_resource_hash import resource_payload_sha256
-from process.uhc_canonical_proof import (
-    UhcCanonicalContentDigest,
-    UhcCanonicalMaterializationIdentity,
-    UhcCanonicalNpiProof,
-    UhcCanonicalProofBuilder,
-    canonical_materialization_proof,
-)
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS,
     SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS,
     SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY,
     SOURCE_SUMMARY_UHC_SELECTED_RESOURCES,
     SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
+)
+from process.uhc_canonical_proof import (
+    UhcCanonicalContentDigest,
+    UhcCanonicalMaterializationIdentity,
+    UhcCanonicalNpiProof,
+    UhcCanonicalProofBuilder,
+    canonical_materialization_proof,
 )
 from process.uhc_provider_file_identity import (
     PAIRING_UNPAIRED_RETAINED_ONLY,
@@ -61,8 +61,8 @@ from process.uhc_provider_file_semantic_identity import (
 )
 from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_ID
 from process.uhc_provider_quarantine_contract import (
-    UHC_PROVIDER_QUARANTINE_COUNTER_BY_RAW_FIELD,
     UHC_PROVIDER_QUARANTINE_CONTRACT_ID,
+    UHC_PROVIDER_QUARANTINE_COUNTER_BY_RAW_FIELD,
     UHC_PROVIDER_QUARANTINE_REASONS,
     UHC_PROVIDER_QUARANTINE_REJECTED_COUNT_FIELDS,
     UhcProviderQuarantineError,
@@ -94,31 +94,22 @@ from process.uhc_semantic_evidence import (
     UhcNpiEvidenceSummary,
     summarize_uhc_npi_evidence_stages,
 )
-from process.uhc_semantic_verifier_identity import (
-    semantic_verifier_identity_sha256,
-)
 from process.uhc_semantic_stage_verifier import (
     verify_sealed_uhc_semantic_build,
     verify_uhc_semantic_stage,
 )
-
-
-UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID = (
-    "healthporta.uhc.retained-summary-input.v1"
+from process.uhc_semantic_verifier_identity import (
+    semantic_verifier_identity_sha256,
 )
+
+UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID = "healthporta.uhc.retained-summary-input.v1"
 UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY = "uhc_retained_summary_input_v1"
-UHC_RETAINED_PUBLICATION_CONTRACT_ID = (
-    "healthporta.uhc.retained-publication.v1"
-)
+UHC_RETAINED_PUBLICATION_CONTRACT_ID = "healthporta.uhc.retained-publication.v1"
 UHC_RETAINED_PUBLICATION_METADATA_KEY = "uhc_retained_publication_v1"
 UHC_RETAINED_SOURCE_ID = UHC_PROVIDER_FILE_SOURCE_ID
-UHC_RETAINED_CANONICAL_CONTRACT_ID = (
-    "healthporta.uhc.provider-directory-canonical.v2"
-)
+UHC_RETAINED_CANONICAL_CONTRACT_ID = "healthporta.uhc.provider-directory-canonical.v2"
 UHC_TIN_STATUS_UNAVAILABLE = "unavailable_from_uhc_source"
-UHC_PROVIDER_PLAN_RELATIONSHIP_TYPE = (
-    "payer_reported_provider_plan_membership"
-)
+UHC_PROVIDER_PLAN_RELATIONSHIP_TYPE = "payer_reported_provider_plan_membership"
 UHC_OWNERSHIP_STATUS_NOT_ASSERTED = "not_asserted"
 
 _IDENTIFIER_RE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -198,9 +189,7 @@ class UhcAdmittedFile:
             raw_producer_build_id=self.raw_producer_build_id,
             collection_kind=self.collection_kind,
             encoder_sha256=encoder_sha256,
-            semantic_verifier_sha256=(
-                semantic_verifier_identity_sha256()
-            ),
+            semantic_verifier_sha256=(semantic_verifier_identity_sha256()),
         )
 
 
@@ -222,10 +211,7 @@ class UhcSealedSemanticFile:
     def stage_ref(self) -> str:
         """Return the quoted semantic stage relation identity."""
 
-        return (
-            f"{self.build_row['stage_schema']}."
-            f"{self.build_row['stage_relation']}"
-        )
+        return f"{self.build_row['stage_schema']}.{self.build_row['stage_relation']}"
 
 
 @dataclass(frozen=True)
@@ -302,9 +288,7 @@ def _mapping(value: Any, field: str) -> dict[str, Any]:
         try:
             value = json.loads(value)
         except ValueError as error:
-            raise UhcRetainedDatasetError(
-                f"retained UHC {field} is invalid"
-            ) from error
+            raise UhcRetainedDatasetError(f"retained UHC {field} is invalid") from error
     if not isinstance(value, Mapping):
         raise UhcRetainedDatasetError(f"retained UHC {field} is invalid")
     return dict(value)
@@ -314,29 +298,20 @@ def _retained_file_path(value: Any, field: str) -> Path:
     if not isinstance(value, str):
         raise UhcRetainedDatasetError(f"retained UHC {field} URI is invalid")
     parsed = urllib.parse.urlsplit(value)
-    if (
-        parsed.scheme != "file"
-        or parsed.netloc not in {"", "localhost"}
-        or parsed.query
-        or parsed.fragment
-    ):
+    if parsed.scheme != "file" or parsed.netloc not in {"", "localhost"} or parsed.query or parsed.fragment:
         raise UhcRetainedDatasetError(f"retained UHC {field} URI is invalid")
     path = Path(urllib.parse.unquote(parsed.path))
     try:
         path_stat = os.stat(path, follow_symlinks=False)
     except OSError as error:
-        raise UhcRetainedDatasetError(
-            f"retained UHC {field} file is unavailable"
-        ) from error
+        raise UhcRetainedDatasetError(f"retained UHC {field} file is unavailable") from error
     if (
         not path.is_absolute()
         or not stat.S_ISREG(path_stat.st_mode)
         or path_stat.st_nlink != 1
         or path_stat.st_mode & 0o022
     ):
-        raise UhcRetainedDatasetError(
-            f"retained UHC {field} file is unsafe"
-        )
+        raise UhcRetainedDatasetError(f"retained UHC {field} file is unsafe")
     return path
 
 
@@ -368,29 +343,29 @@ def _catalog_set_query() -> str:
                manifest_ref.released_at AS manifest_reference_released_at,
                (
                    SELECT count(*)
-                     FROM {_table('provider_directory_uhc_raw_range')} AS range
+                     FROM {_table("provider_directory_uhc_raw_range")} AS range
                     WHERE range.artifact_sha256=layout.artifact_sha256
                       AND range.contract_version=layout.contract_version
                       AND range.range_count=layout.range_count
                       AND range.status='verified'
                )::bigint AS verified_range_count
-          FROM {_table('provider_directory_uhc_catalog_set')} AS catalog
-          JOIN {_table('provider_directory_uhc_catalog_file')} AS file
+          FROM {_table("provider_directory_uhc_catalog_set")} AS catalog
+          JOIN {_table("provider_directory_uhc_catalog_file")} AS file
             ON file.catalog_set_sha256=catalog.catalog_set_sha256
-          LEFT JOIN {_table('provider_directory_uhc_source_binding')} AS binding
+          LEFT JOIN {_table("provider_directory_uhc_source_binding")} AS binding
             ON binding.catalog_set_sha256=file.catalog_set_sha256
            AND binding.source_file_id=file.file_id
-          LEFT JOIN {_table('provider_directory_uhc_raw_artifact')} AS artifact
+          LEFT JOIN {_table("provider_directory_uhc_raw_artifact")} AS artifact
             ON artifact.artifact_sha256=binding.artifact_sha256
-          LEFT JOIN {_table('provider_directory_uhc_raw_layout')} AS layout
+          LEFT JOIN {_table("provider_directory_uhc_raw_layout")} AS layout
             ON layout.artifact_sha256=binding.artifact_sha256
-          LEFT JOIN {_table('provider_directory_uhc_artifact_reference')} AS raw_ref
+          LEFT JOIN {_table("provider_directory_uhc_artifact_reference")} AS raw_ref
             ON raw_ref.catalog_set_sha256=binding.catalog_set_sha256
            AND raw_ref.source_file_id=binding.source_file_id
            AND raw_ref.artifact_kind='raw'
            AND raw_ref.contract_version=0
            AND raw_ref.range_count=0
-          LEFT JOIN {_table('provider_directory_uhc_artifact_reference')} AS manifest_ref
+          LEFT JOIN {_table("provider_directory_uhc_artifact_reference")} AS manifest_ref
             ON manifest_ref.catalog_set_sha256=binding.catalog_set_sha256
            AND manifest_ref.source_file_id=binding.source_file_id
            AND manifest_ref.artifact_kind='manifest'
@@ -418,13 +393,8 @@ def _catalog_file_counts(
         first_binding["plan_reference_file_count"],
         "plan_reference_file_count",
     )
-    if (
-        len(admitted_bindings) != catalog_file_count
-        or catalog_file_count != provider_file_count + plan_file_count
-    ):
-        raise UhcRetainedDatasetError(
-            "retained UHC catalog set file counts are incomplete"
-        )
+    if len(admitted_bindings) != catalog_file_count or catalog_file_count != provider_file_count + plan_file_count:
+        raise UhcRetainedDatasetError("retained UHC catalog set file counts are incomplete")
     return catalog_file_count, provider_file_count, plan_file_count
 
 
@@ -448,9 +418,7 @@ def _validated_binding_identity(
         or binding["manifest_reference_released_at"] is not None
     )
     if has_invalid_binding:
-        raise UhcRetainedDatasetError(
-            "retained UHC catalog set has an inactive or ambiguous binding"
-        )
+        raise UhcRetainedDatasetError("retained UHC catalog set has an inactive or ambiguous binding")
     contract_version = _positive_int(binding["raw_contract_version"], "raw_contract_version")
     range_count = _positive_int(binding["raw_range_count"], "raw_range_count")
     verified_range_count = _positive_int(
@@ -458,9 +426,7 @@ def _validated_binding_identity(
         "verified_range_count",
     )
     if not 4 <= range_count <= 256 or verified_range_count != range_count:
-        raise UhcRetainedDatasetError(
-            "retained UHC catalog set range proof is incomplete"
-        )
+        raise UhcRetainedDatasetError("retained UHC catalog set range proof is incomplete")
     return source_file_id, artifact_sha256, str(collection_kind), contract_version, range_count
 
 
@@ -476,9 +442,7 @@ def _validated_binding_paths(binding: Mapping[str, Any]) -> tuple[Path, Path]:
         "manifest reference",
     )
     if raw_path != raw_reference_path or manifest_path != manifest_reference_path:
-        raise UhcRetainedDatasetError(
-            "retained UHC artifact references disagree with admitted layout"
-        )
+        raise UhcRetainedDatasetError("retained UHC artifact references disagree with admitted layout")
     return raw_path, manifest_path
 
 
@@ -487,8 +451,8 @@ def _admitted_uhc_file(
     catalog_hash: str,
     seen_source_file_ids: set[str],
 ) -> UhcAdmittedFile:
-    source_id, artifact_digest, collection_kind, contract_version, range_count = (
-        _validated_binding_identity(binding, seen_source_file_ids)
+    source_id, artifact_digest, collection_kind, contract_version, range_count = _validated_binding_identity(
+        binding, seen_source_file_ids
     )
     raw_path, manifest_path = _validated_binding_paths(binding)
     return UhcAdmittedFile(
@@ -531,9 +495,7 @@ async def load_complete_admitted_uhc_catalog_set(
     )
     if not admitted_bindings:
         raise UhcRetainedDatasetError("retained UHC catalog set was not found")
-    _catalog_file_count, provider_file_count, plan_file_count = (
-        _catalog_file_counts(admitted_bindings)
-    )
+    _catalog_file_count, provider_file_count, plan_file_count = _catalog_file_counts(admitted_bindings)
     admitted_files: list[UhcAdmittedFile] = []
     seen_source_file_ids: set[str] = set()
     observed_count_by_kind = {
@@ -549,9 +511,7 @@ async def load_complete_admitted_uhc_catalog_set(
         "provider_membership": provider_file_count,
         "plan_reference": plan_file_count,
     }:
-        raise UhcRetainedDatasetError(
-            "retained UHC catalog set collection counts are incomplete"
-        )
+        raise UhcRetainedDatasetError("retained UHC catalog set collection counts are incomplete")
     return UhcAdmittedCatalogSet(
         catalog_set_sha256=catalog_hash,
         files=tuple(admitted_files),
@@ -569,21 +529,15 @@ def uhc_semantic_binary() -> Path:
     else:
         scanner = os.getenv("HLTHPRT_PTG2_RUST_SCANNER_BIN")
         if not scanner:
-            raise UhcRetainedDatasetError(
-                "retained UHC publication requires HLTHPRT_UHC_SEMANTIC_BIN"
-            )
+            raise UhcRetainedDatasetError("retained UHC publication requires HLTHPRT_UHC_SEMANTIC_BIN")
         candidate = Path(scanner).with_name("uhc_semantic_facts")
     try:
         resolved = candidate.resolve(strict=True)
         resolved_stat = os.stat(resolved, follow_symlinks=False)
     except OSError as error:
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic binary is unavailable"
-        ) from error
+        raise UhcRetainedDatasetError("retained UHC semantic binary is unavailable") from error
     if not stat.S_ISREG(resolved_stat.st_mode) or not os.access(resolved, os.X_OK):
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic binary is not executable"
-        )
+        raise UhcRetainedDatasetError("retained UHC semantic binary is not executable")
     return resolved
 
 
@@ -600,9 +554,7 @@ async def _read_bounded_stderr(stream: asyncio.StreamReader) -> bytes:
     while chunk := await stream.read(64 * 1024):
         output.extend(chunk)
         if len(output) > _MAX_STDERR_BYTES:
-            raise UhcRetainedDatasetError(
-                "retained UHC semantic stderr exceeded its bound"
-            )
+            raise UhcRetainedDatasetError("retained UHC semantic stderr exceeded its bound")
     return bytes(output)
 
 
@@ -685,13 +637,9 @@ def _native_report(stderr: bytes) -> dict[str, Any]:
         decoded = stderr.decode("utf-8").strip()
         report = json.loads(decoded)
     except (UnicodeDecodeError, ValueError) as error:
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic native report is invalid"
-        ) from error
+        raise UhcRetainedDatasetError("retained UHC semantic native report is invalid") from error
     if not isinstance(report, dict):
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic native report is invalid"
-        )
+        raise UhcRetainedDatasetError("retained UHC semantic native report is invalid")
     return report
 
 
@@ -705,9 +653,7 @@ async def _reused_semantic_file(
         return None
     build_row = await load_sealed_uhc_semantic_build(connection, identity)
     if build_row is None:
-        raise UhcRetainedDatasetError(
-            "retained UHC SEALED semantic build disappeared"
-        )
+        raise UhcRetainedDatasetError("retained UHC SEALED semantic build disappeared")
     try:
         await asyncio.to_thread(
             load_verified_range_manifest,
@@ -722,9 +668,7 @@ async def _reused_semantic_file(
             verify_raw_bytes=True,
         )
     except UHCRetainedAdmissionError as error:
-        raise UhcRetainedDatasetError(
-            "retained UHC SEALED semantic reuse source proof is invalid"
-        ) from error
+        raise UhcRetainedDatasetError("retained UHC SEALED semantic reuse source proof is invalid") from error
     await verify_sealed_uhc_semantic_build(connection, identity, build_row)
     return UhcSealedSemanticFile(admitted, identity, build_row)
 
@@ -767,9 +711,7 @@ async def _seal_native_semantic_report(
     )
     build_row = await load_sealed_uhc_semantic_build(connection, identity)
     if build_row is None:
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic seal was not persisted"
-        )
+        raise UhcRetainedDatasetError("retained UHC semantic seal was not persisted")
     return UhcSealedSemanticFile(admitted, identity, build_row)
 
 
@@ -804,9 +746,7 @@ async def _start_semantic_encoder(
         start_new_session=True,
     )
     if process.stdout is None or process.stderr is None:
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic process pipes are unavailable"
-        )
+        raise UhcRetainedDatasetError("retained UHC semantic process pipes are unavailable")
     return process, asyncio.create_task(_read_bounded_stderr(process.stderr))
 
 
@@ -829,8 +769,7 @@ async def _consume_semantic_encoder(
     stderr = await stderr_task
     if return_code != 0:
         raise UhcRetainedDatasetError(
-            "retained UHC semantic encoder failed: "
-            + stderr.decode("utf-8", errors="replace")[-2000:]
+            "retained UHC semantic encoder failed: " + stderr.decode("utf-8", errors="replace")[-2000:]
         )
     observed_copy_by_field = {
         "output_bytes": copy_observation.byte_count,
@@ -904,25 +843,17 @@ async def _run_one_semantic_build(
     )
 
 
-def uhc_semantic_file_concurrency() -> int:
+def uhc_semantic_file_concurrency(concurrency: Any = None) -> int:
     """Return the bounded number of simultaneous file encoders."""
 
-    raw_value = os.getenv(
-        "HLTHPRT_UHC_SEMANTIC_FILE_CONCURRENCY",
-        str(DEFAULT_SEMANTIC_FILE_CONCURRENCY),
-    )
+    raw_value = DEFAULT_SEMANTIC_FILE_CONCURRENCY if concurrency is None else concurrency
     try:
-        concurrency = int(raw_value)
-    except ValueError as error:
-        raise UhcRetainedDatasetError(
-            "UHC semantic file concurrency is invalid"
-        ) from error
-    if not 1 <= concurrency <= MAX_SEMANTIC_FILE_CONCURRENCY:
-        raise UhcRetainedDatasetError(
-            "UHC semantic file concurrency must be in "
-            f"1..={MAX_SEMANTIC_FILE_CONCURRENCY}"
-        )
-    return concurrency
+        resolved = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise UhcRetainedDatasetError("UHC semantic file concurrency is invalid") from error
+    if not 1 <= resolved <= MAX_SEMANTIC_FILE_CONCURRENCY:
+        raise UhcRetainedDatasetError(f"UHC semantic file concurrency must be in 1..={MAX_SEMANTIC_FILE_CONCURRENCY}")
+    return resolved
 
 
 async def _run_parallel_semantic_builds(
@@ -949,10 +880,7 @@ async def _run_parallel_semantic_builds(
                     encoder_sha256,
                 )
 
-    tasks = [
-        asyncio.create_task(run_file(admitted_file))
-        for admitted_file in admitted_files
-    ]
+    tasks = [asyncio.create_task(run_file(admitted_file)) for admitted_file in admitted_files]
     try:
         return list(await asyncio.gather(*tasks))
     finally:
@@ -965,16 +893,9 @@ async def _run_parallel_semantic_builds(
 def _validated_semantic_file_concurrency(
     requested_concurrency: int | None,
 ) -> int:
-    concurrency = (
-        uhc_semantic_file_concurrency()
-        if requested_concurrency is None
-        else requested_concurrency
-    )
+    concurrency = uhc_semantic_file_concurrency() if requested_concurrency is None else requested_concurrency
     if not 1 <= concurrency <= MAX_SEMANTIC_FILE_CONCURRENCY:
-        raise UhcRetainedDatasetError(
-            "UHC semantic file concurrency must be in "
-            f"1..={MAX_SEMANTIC_FILE_CONCURRENCY}"
-        )
+        raise UhcRetainedDatasetError(f"UHC semantic file concurrency must be in 1..={MAX_SEMANTIC_FILE_CONCURRENCY}")
     return concurrency
 
 
@@ -983,23 +904,15 @@ def _require_complete_semantic_set(
     admitted_set: UhcAdmittedCatalogSet,
     encoder_sha256: str,
 ) -> None:
-    sealed_source_ids = {
-        sealed_file.admitted.source_file_id for sealed_file in sealed_files
-    }
-    admitted_source_ids = {
-        admitted_file.source_file_id for admitted_file in admitted_set.files
-    }
-    encoder_hashes = {
-        sealed_file.identity.encoder_sha256 for sealed_file in sealed_files
-    }
+    sealed_source_ids = {sealed_file.admitted.source_file_id for sealed_file in sealed_files}
+    admitted_source_ids = {admitted_file.source_file_id for admitted_file in admitted_set.files}
+    encoder_hashes = {sealed_file.identity.encoder_sha256 for sealed_file in sealed_files}
     if (
         len(sealed_files) != len(admitted_set.files)
         or sealed_source_ids != admitted_source_ids
         or encoder_hashes != {encoder_sha256}
     ):
-        raise UhcRetainedDatasetError(
-            "retained UHC semantic set is incomplete or mixed"
-        )
+        raise UhcRetainedDatasetError("retained UHC semantic set is incomplete or mixed")
 
 
 async def ensure_sealed_uhc_semantic_set(
@@ -1007,9 +920,7 @@ async def ensure_sealed_uhc_semantic_set(
     admitted_set: UhcAdmittedCatalogSet,
     *,
     binary: Path | None = None,
-    connection_factory: (
-        Callable[[], AsyncContextManager[Any]] | None
-    ) = None,
+    connection_factory: (Callable[[], AsyncContextManager[Any]] | None) = None,
     file_concurrency: int | None = None,
 ) -> tuple[UhcSealedSemanticFile, ...]:
     """Build/reuse and independently prove every file in one admitted set."""
@@ -1018,9 +929,7 @@ async def ensure_sealed_uhc_semantic_set(
     encoder_sha256 = await asyncio.to_thread(_sha256_file, semantic_binary)
     if connection_factory is None:
         if connection is None:
-            raise UhcRetainedDatasetError(
-                "UHC semantic build connection is unavailable"
-            )
+            raise UhcRetainedDatasetError("UHC semantic build connection is unavailable")
         sealed_files = [
             await _run_one_semantic_build(
                 connection,
@@ -1075,12 +984,7 @@ def _plan_years(plan: Mapping[str, Any]) -> tuple[int, ...]:
     if (
         not isinstance(years, list)
         or not years
-        or any(
-            isinstance(year, bool)
-            or not isinstance(year, int)
-            or not 2000 <= year <= 9999
-            for year in years
-        )
+        or any(isinstance(year, bool) or not isinstance(year, int) or not 2000 <= year <= 9999 for year in years)
     ):
         raise UhcRetainedDatasetError("retained UHC plan years are invalid")
     normalized_years = tuple(sorted(set(years)))
@@ -1167,18 +1071,12 @@ def _provider_name(record: Mapping[str, Any]) -> tuple[list[dict[str, Any]], str
     if not isinstance(name, Mapping):
         return [], None, [], None
     family = _clean_text(name.get("last"))
-    given_names = [
-        value
-        for field in ("first", "middle")
-        if (value := _clean_text(name.get(field)))
-    ]
+    given_names = [value for field in ("first", "middle") if (value := _clean_text(name.get(field)))]
     name_by_field = {
         **({"family": family} if family else {}),
         **({"given": given_names} if given_names else {}),
     }
-    full_name = (
-        " ".join([*given_names, *([family] if family else [])]) or None
-    )
+    full_name = " ".join([*given_names, *([family] if family else [])]) or None
     return (
         [name_by_field] if name_by_field else [],
         family,
@@ -1248,9 +1146,7 @@ def _provider_resource_context(
         or not plans
         or not all(isinstance(plan, Mapping) for plan in plans)
     ):
-        raise UhcRetainedDatasetError(
-            "SEALED retained UHC provider fact has an invalid shape"
-        )
+        raise UhcRetainedDatasetError("SEALED retained UHC provider fact has an invalid shape")
     provider_id = _resource_id("uhcprv", source_file_id, ordinal)
     display_name = (
         _provider_name(provider_fact)[3]
@@ -1267,8 +1163,7 @@ def _provider_resource_context(
         address_payloads=[_address_payload(address) for address in addresses],
         telecom=_telecom(addresses),
         location_ids=[
-            _resource_id("uhcloc", source_file_id, ordinal, address_index)
-            for address_index in range(len(addresses))
+            _resource_id("uhcloc", source_file_id, ordinal, address_index) for address_index in range(len(addresses))
         ],
         display_name=display_name,
         source_lineage=dict(source_lineage),
@@ -1283,9 +1178,7 @@ def _practitioner_payload(
     return {
         "npi": int(context.npi),
         "active": True,
-        "identifiers": [
-            {"system": "http://hl7.org/fhir/sid/us-npi", "value": context.npi}
-        ],
+        "identifiers": [{"system": "http://hl7.org/fhir/sid/us-npi", "value": context.npi}],
         "names": names,
         "family_name": family_name,
         "given_names": given_names,
@@ -1308,9 +1201,7 @@ def _organization_payload(
     return {
         "npi": int(context.npi),
         "active": True,
-        "identifiers": [
-            {"system": "http://hl7.org/fhir/sid/us-npi", "value": context.npi}
-        ],
+        "identifiers": [{"system": "http://hl7.org/fhir/sid/us-npi", "value": context.npi}],
         "name": context.display_name or context.npi,
         "type_codes": sorted(
             facility_type
@@ -1368,9 +1259,7 @@ def _location_payload(
         "telecom": ([{"system": "phone", "value": phone}] if phone else []),
         "addresses": [address_payload],
         "managing_organization_ref": (
-            f"Organization/{context.provider_id}"
-            if context.provider_type == "FACILITY"
-            else None
+            f"Organization/{context.provider_id}" if context.provider_type == "FACILITY" else None
         ),
     }
 
@@ -1404,17 +1293,11 @@ def _plan_common_fields(
     plan_key: UHCPlanKey,
 ) -> dict[str, Any]:
     network_tier = _clean_text(plan.get("network_tier"))
-    network_key = (
-        network_key_for_plan(plan_key, network_tier=network_tier)
-        if network_tier
-        else None
-    )
+    network_key = network_key_for_plan(plan_key, network_tier=network_tier) if network_tier else None
     return {
         "npi": int(context.npi),
         "active": True,
-        "location_refs": [
-            f"Location/{location_id}" for location_id in context.location_ids
-        ],
+        "location_refs": [f"Location/{location_id}" for location_id in context.location_ids],
         "network_refs": [],
         "insurance_plan_refs": [f"InsurancePlan/{plan_id}"],
         "specialty_codes": sorted(
@@ -1424,9 +1307,7 @@ def _plan_common_fields(
         ),
         "telecom": context.telecom,
         "accepting_patients": (
-            {"code": accepting}
-            if (accepting := _clean_text(provider_fact.get("accepting")))
-            else None
+            {"code": accepting} if (accepting := _clean_text(provider_fact.get("accepting"))) else None
         ),
         "period_start": f"{plan_key.plan_year:04d}-01-01",
         "period_end": f"{plan_key.plan_year:04d}-12-31",
@@ -1473,15 +1354,10 @@ def _provider_plan_relationship_fields(
             for field_name, field_value in {
                 **common_by_field,
                 "organization_ref": None,
-                "participating_organization_ref": (
-                    f"Organization/{context.provider_id}"
-                ),
+                "participating_organization_ref": (f"Organization/{context.provider_id}"),
                 "code_codes": [
                     {
-                        "system": (
-                            "https://healthporta.com/fhir/CodeSystem/"
-                            "provider-directory-relationship"
-                        ),
+                        "system": ("https://healthporta.com/fhir/CodeSystem/provider-directory-relationship"),
                         "code": UHC_PROVIDER_PLAN_RELATIONSHIP_TYPE,
                         "display": "Payer-reported provider plan membership",
                     }
@@ -1508,27 +1384,22 @@ def _provider_plan_resource_row(
         iteration.plan_year,
     )
     plan_id = _plan_resource_id(plan_key)
-    resource_type, resource_id, payload_by_field = (
-        _provider_plan_relationship_fields(
+    resource_type, resource_id, payload_by_field = _provider_plan_relationship_fields(
+        context,
+        iteration,
+        _plan_common_fields(
+            provider_fact,
+            plan,
             context,
-            iteration,
-            _plan_common_fields(
-                provider_fact,
-                plan,
-                context,
-                plan_id,
-                plan_key,
-            ),
-        )
+            plan_id,
+            plan_key,
+        ),
     )
     resource_row = _canonical_row(
         resource_type,
         resource_id,
         payload_by_field,
-        (
-            f"{context.source_rank}:{iteration.plan_index:08d}:"
-            f"{iteration.year_index:04d}"
-        ),
+        (f"{context.source_rank}:{iteration.plan_index:08d}:{iteration.year_index:04d}"),
     )
     membership_key = (
         "membership",
@@ -1647,9 +1518,7 @@ def _decoded_fact_lines(compressed: bytes) -> Iterable[bytes]:
             line_buffer.extend(decoded)
             yield from _framed_fact_lines(line_buffer)
             if len(line_buffer) > _MAX_FACT_RECORD_BYTES:
-                raise UhcRetainedDatasetError(
-                    "SEALED UHC fact exceeded its memory bound"
-                )
+                raise UhcRetainedDatasetError("SEALED UHC fact exceeded its memory bound")
     line_buffer.extend(decoder.flush())
     yield from _framed_fact_lines(line_buffer)
     if line_buffer or not decoder.eof or decoder.unused_data:
@@ -1660,9 +1529,7 @@ def _decoded_semantic_fact(line: bytes) -> dict[str, Any]:
     try:
         semantic_fact = json.loads(line)
     except (UnicodeDecodeError, ValueError) as error:
-        raise UhcRetainedDatasetError(
-            "SEALED UHC fact JSON is invalid"
-        ) from error
+        raise UhcRetainedDatasetError("SEALED UHC fact JSON is invalid") from error
     if not isinstance(semantic_fact, dict):
         raise UhcRetainedDatasetError("SEALED UHC fact JSON is not an object")
     return semantic_fact
@@ -1712,9 +1579,7 @@ async def _fact_records(
         )
         if not isinstance(compressed, bytes):
             raise UhcRetainedDatasetError("SEALED UHC fact block is missing")
-        if hashlib.sha256(compressed).hexdigest() != block.get(
-            "compressed_payload_sha256"
-        ):
+        if hashlib.sha256(compressed).hexdigest() != block.get("compressed_payload_sha256"):
             raise UhcRetainedDatasetError("SEALED UHC fact block hash changed")
         input_sha256 = _require_sha256(
             block.get("semantic_block_sha256"),
@@ -1731,16 +1596,13 @@ async def _fact_records(
             next_ordinal += 1
             observed += 1
         if observed != record_count:
-            raise UhcRetainedDatasetError(
-                "SEALED UHC fact record count changed"
-            )
+            raise UhcRetainedDatasetError("SEALED UHC fact record count changed")
 
 
 def _stage_names() -> tuple[str, str, str, str, str]:
     token = hashlib.sha256(os.urandom(32)).hexdigest()[:16]
     return tuple(
-        f"provider_directory_uhc_{suffix}_{token}"
-        for suffix in ("resource", "plan", "key", "evidence", "sealed")
+        f"provider_directory_uhc_{suffix}_{token}" for suffix in ("resource", "plan", "key", "evidence", "sealed")
     )
 
 
@@ -1840,10 +1702,7 @@ def _append_plan_reference_fact(
         logical_scope=admitted.logical_scope,
     )
     buffers.plan_rows.extend(plan_rows)
-    buffers.key_rows.extend(
-        ("detail", plan_key, resource_id)
-        for plan_key, resource_id, *_rest in plan_rows
-    )
+    buffers.key_rows.extend(("detail", plan_key, resource_id) for plan_key, resource_id, *_rest in plan_rows)
 
 
 def _append_canonical_fact(
@@ -1867,15 +1726,11 @@ def _append_canonical_fact(
         raise UhcRetainedDatasetError(str(error)) from error
     if quarantine is not None:
         if admitted.collection_kind != "provider_membership":
-            raise UhcRetainedDatasetError(
-                "SEALED UHC plan fact contains provider quarantine"
-            )
+            raise UhcRetainedDatasetError("SEALED UHC plan fact contains provider quarantine")
         return
     if admitted.logical_scope.pairing_status == PAIRING_UNPAIRED_RETAINED_ONLY:
         if admitted.collection_kind != "provider_membership":
-            raise UhcRetainedDatasetError(
-                "retained-only UHC scope has an invalid collection kind"
-            )
+            raise UhcRetainedDatasetError("retained-only UHC scope has an invalid collection kind")
         return
     if admitted.collection_kind == "provider_membership":
         _append_provider_membership_fact(
@@ -1971,21 +1826,17 @@ def _validated_plan_key_map(plan_key: str) -> dict[str, Any]:
         plan_key_map = json.loads(plan_key)
     except (ValueError, TypeError) as error:
         raise UhcRetainedDatasetError("retained UHC staged plan key is invalid") from error
-    if (
-        not isinstance(plan_key_map, dict)
-        or set(plan_key_map)
-        != {
-            "logical_scope_id",
-            "family",
-            "market",
-            "product",
-            "jurisdiction",
-            "plan_id_type",
-            "plan_id",
-            "plan_year",
-            "plan_key_id",
-        }
-    ):
+    if not isinstance(plan_key_map, dict) or set(plan_key_map) != {
+        "logical_scope_id",
+        "family",
+        "market",
+        "product",
+        "jurisdiction",
+        "plan_id_type",
+        "plan_id",
+        "plan_year",
+        "plan_key_id",
+    }:
         raise UhcRetainedDatasetError("retained UHC staged plan key is invalid")
     return plan_key_map
 
@@ -1994,27 +1845,16 @@ def _plan_detail_metadata(
     details: list[Any],
 ) -> tuple[list[dict[str, Any]], list[str], list[str]]:
     """Normalize retained plan details, marketing names, and network tiers."""
-    detail_maps = [
-        dict(detail) for detail in details if isinstance(detail, Mapping)
-    ]
+    detail_maps = [dict(detail) for detail in details if isinstance(detail, Mapping)]
     marketing_names = sorted(
-        {
-            marketing_name
-            for detail in detail_maps
-            if (
-                marketing_name := _clean_text(
-                    detail.get("marketing_name")
-                )
-            )
-        }
+        {marketing_name for detail in detail_maps if (marketing_name := _clean_text(detail.get("marketing_name")))}
     )
     network_tiers = sorted(
         {
             network_tier
             for detail in detail_maps
             for network in (detail.get("network") or [])
-            if isinstance(network, Mapping)
-            and (network_tier := _clean_text(network.get("network_tier")))
+            if isinstance(network, Mapping) and (network_tier := _clean_text(network.get("network_tier")))
         }
     )
     return detail_maps, marketing_names, network_tiers
@@ -2030,25 +1870,13 @@ def _plan_payload(
     plan_id_type = _clean_text(plan_key_map.get("plan_id_type"))
     plan_id = _clean_text(plan_key_map.get("plan_id"))
     plan_year = plan_key_map.get("plan_year")
-    if (
-        not plan_id_type
-        or not plan_id
-        or isinstance(plan_year, bool)
-        or not isinstance(plan_year, int)
-    ):
+    if not plan_id_type or not plan_id or isinstance(plan_year, bool) or not isinstance(plan_year, int):
         raise UhcRetainedDatasetError("retained UHC staged plan key is invalid")
-    detail_maps, marketing_names, network_tiers = _plan_detail_metadata(
-        details
-    )
+    detail_maps, marketing_names, network_tiers = _plan_detail_metadata(details)
     return {
         "resource_id": resource_id,
-        "plan_identifier": (
-            f"{plan_id_type}:{plan_id}:{plan_year}:"
-            f"{plan_key_map['logical_scope_id']}"
-        ),
-        "product_identifiers": [
-            {"system": plan_id_type, "value": plan_id}
-        ],
+        "plan_identifier": (f"{plan_id_type}:{plan_id}:{plan_year}:{plan_key_map['logical_scope_id']}"),
+        "product_identifiers": [{"system": plan_id_type, "value": plan_id}],
         "status": "active",
         "name": marketing_names[0] if marketing_names else plan_id,
         "aliases": marketing_names[1:],
@@ -2172,10 +2000,7 @@ async def _land_plan_resources(
         )
         if not plan_page_rows:
             break
-        canonical_rows = [
-            _canonical_plan_row(plan_key_row)
-            for plan_key_row in plan_page_rows
-        ]
+        canonical_rows = [_canonical_plan_row(plan_key_row) for plan_key_row in plan_page_rows]
         proof_builder.observe_rows(
             canonical_rows,
             input_lineage=input_lineage,
@@ -2207,20 +2032,16 @@ async def _seal_canonical_resource_stage(
     resource_relation, _plan, _key, _evidence, _sealed = names
     await connection.execute(
         f"""
-        CREATE UNIQUE INDEX {_quoted(resource_relation + '_pkey')}
+        CREATE UNIQUE INDEX {_quoted(resource_relation + "_pkey")}
             ON {_qualified(_schema_name(), resource_relation)}
                (resource_type, resource_id);
         ANALYZE {_qualified(_schema_name(), resource_relation)};
         """
     )
-    if (
-        tuple(sorted(content.resource_counts))
-        != tuple(sorted(SOURCE_SUMMARY_UHC_SELECTED_RESOURCES))
-        or any(count <= 0 for count in content.resource_counts.values())
+    if tuple(sorted(content.resource_counts)) != tuple(sorted(SOURCE_SUMMARY_UHC_SELECTED_RESOURCES)) or any(
+        count <= 0 for count in content.resource_counts.values()
     ):
-        raise UhcRetainedDatasetError(
-            "retained UHC canonical six-resource profile is incomplete"
-        )
+        raise UhcRetainedDatasetError("retained UHC canonical six-resource profile is incomplete")
     return content.resource_counts
 
 
@@ -2270,10 +2091,7 @@ def _semantic_set_identity(
         sealed_files,
         key=lambda semantic_file: semantic_file.admitted.source_file_id,
     )
-    encoder_digests = {
-        semantic_file.identity.encoder_sha256
-        for semantic_file in ordered
-    }
+    encoder_digests = {semantic_file.identity.encoder_sha256 for semantic_file in ordered}
     if len(encoder_digests) != 1:
         raise UhcRetainedDatasetError("retained UHC semantic encoder set is mixed")
     input_set = [
@@ -2296,12 +2114,7 @@ def _semantic_set_identity(
         ]
         for semantic_file in ordered
     ]
-    build_ids = tuple(
-        sorted(
-            semantic_file.identity.semantic_build_id
-            for semantic_file in ordered
-        )
-    )
+    build_ids = tuple(sorted(semantic_file.identity.semantic_build_id for semantic_file in ordered))
     semantic_set_sha256 = _json_digest(
         [
             UHC_SEMANTIC_CONTRACT_ID,
@@ -2331,9 +2144,7 @@ def _assert_provider_quarantine_file_ceiling(
         allow_zero=True,
     )
     if invalid_npi_count > provider_quarantine_limit(provider_count):
-        raise UhcRetainedDatasetError(
-            "retained UHC provider quarantine exceeds its file ceiling"
-        )
+        raise UhcRetainedDatasetError("retained UHC provider quarantine exceeds its file ceiling")
 
 
 def _add_provider_rejected_counts(
@@ -2341,15 +2152,11 @@ def _add_provider_rejected_counts(
     rejected_count_by_field: dict[str, int],
 ) -> None:
     try:
-        file_rejected_count_by_field = provider_quarantine_rejected_counts(
-            counters
-        )
+        file_rejected_count_by_field = provider_quarantine_rejected_counts(counters)
     except UhcProviderQuarantineError as error:
         raise UhcRetainedDatasetError(str(error)) from error
     for field_name in rejected_count_by_field:
-        rejected_count_by_field[field_name] += (
-            file_rejected_count_by_field.get(field_name, 0)
-        )
+        rejected_count_by_field[field_name] += file_rejected_count_by_field.get(field_name, 0)
 
 
 def _add_retained_only_drop_counts(
@@ -2357,17 +2164,10 @@ def _add_retained_only_drop_counts(
     counters: Mapping[str, Any],
     retained_only_drop_count_by_field: dict[str, int],
 ) -> None:
-    if (
-        sealed_file.admitted.logical_scope.pairing_status
-        != PAIRING_UNPAIRED_RETAINED_ONLY
-    ):
+    if sealed_file.admitted.logical_scope.pairing_status != PAIRING_UNPAIRED_RETAINED_ONLY:
         return
-    for drop_key, counter_field in (
-        SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS.items()
-    ):
-        quarantine_counter_field = UHC_PROVIDER_QUARANTINE_COUNTER_BY_RAW_FIELD[
-            counter_field
-        ]
+    for drop_key, counter_field in SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS.items():
+        quarantine_counter_field = UHC_PROVIDER_QUARANTINE_COUNTER_BY_RAW_FIELD[counter_field]
         retained_only_drop_count_by_field[drop_key] += _positive_int(
             counters.get(counter_field),
             counter_field,
@@ -2410,18 +2210,14 @@ def _accumulate_sealed_summary_counts(
     for sealed_file in sealed_files:
         counters = _mapping(sealed_file.build_row["counters_json"], "counters")
         for field in _SUMMARY_ADDITIVE_COUNTERS:
-            count_by_field[field] += _positive_int(
-                counters.get(field), field, allow_zero=True
-            )
+            count_by_field[field] += _positive_int(counters.get(field), field, allow_zero=True)
         if sealed_file.admitted.collection_kind != "provider_membership":
             continue
         _assert_provider_quarantine_file_ceiling(counters)
         expected_evidence_count += int(sealed_file.build_row["evidence_count"])
         evidence_stage_refs.append(sealed_file.stage_ref)
         _add_provider_rejected_counts(counters, rejected_count_by_field)
-        quarantine_proof_shards.append(
-            _provider_quarantine_proof_shard(sealed_file, counters)
-        )
+        quarantine_proof_shards.append(_provider_quarantine_proof_shard(sealed_file, counters))
         _add_retained_only_drop_counts(
             sealed_file,
             counters,
@@ -2458,17 +2254,12 @@ def _summary_count_categories(
 ) -> dict[str, dict[str, int]]:
     rejected_counts = (
         dict(rejected_count_by_field)
-        if any(
-            rejected_count_by_field[reason]
-            for reason in UHC_PROVIDER_QUARANTINE_REASONS
-        )
+        if any(rejected_count_by_field[reason] for reason in UHC_PROVIDER_QUARANTINE_REASONS)
         else {}
     )
     intentional_drop_counts = (
         dict(retained_only_drop_count_by_field)
-        if retained_only_drop_count_by_field[
-            SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY
-        ]
+        if retained_only_drop_count_by_field[SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY]
         else {}
     )
     return {
@@ -2484,18 +2275,10 @@ def _assert_summary_provider_balance(
     expected_evidence_count: int,
     provider_file_count: int,
 ) -> None:
-    if count_by_field["raw_provider_records"] != (
-        expected_evidence_count + count_by_field["invalid_npi_count"]
-    ):
-        raise UhcRetainedDatasetError(
-            "retained UHC provider counters disagree with set evidence"
-        )
-    if count_by_field["invalid_npi_count"] > provider_quarantine_catalog_limit(
-        provider_file_count
-    ):
-        raise UhcRetainedDatasetError(
-            "retained UHC provider quarantine exceeds its publication ceiling"
-        )
+    if count_by_field["raw_provider_records"] != (expected_evidence_count + count_by_field["invalid_npi_count"]):
+        raise UhcRetainedDatasetError("retained UHC provider counters disagree with set evidence")
+    if count_by_field["invalid_npi_count"] > provider_quarantine_catalog_limit(provider_file_count):
+        raise UhcRetainedDatasetError("retained UHC provider quarantine exceeds its publication ceiling")
 
 
 async def _combined_summary_counts(
@@ -2516,13 +2299,11 @@ async def _combined_summary_counts(
         retained_only_drop_count_by_field,
         rejected_count_by_field,
     ) = _empty_summary_count_maps()
-    expected_evidence_count, evidence_stage_refs, quarantine_proof_sha256 = (
-        _accumulate_sealed_summary_counts(
-            sealed_files,
-            count_by_field,
-            retained_only_drop_count_by_field,
-            rejected_count_by_field,
-        )
+    expected_evidence_count, evidence_stage_refs, quarantine_proof_sha256 = _accumulate_sealed_summary_counts(
+        sealed_files,
+        count_by_field,
+        retained_only_drop_count_by_field,
+        rejected_count_by_field,
     )
     evidence = await summarize_uhc_npi_evidence_stages(
         connection,
@@ -2537,11 +2318,7 @@ async def _combined_summary_counts(
         plan_file_count=admitted_set.plan_file_count,
         **await _plan_key_counts(connection, key_relation),
     )
-    _assert_summary_provider_balance(
-        count_by_field,
-        expected_evidence_count,
-        admitted_set.provider_file_count
-    )
+    _assert_summary_provider_balance(count_by_field, expected_evidence_count, admitted_set.provider_file_count)
     return (
         count_by_field,
         _summary_count_categories(
@@ -2568,18 +2345,14 @@ def _npi_evidence_proof_shards(
         if isinstance(ranges, str):
             ranges = json.loads(ranges)
         if not isinstance(ranges, list):
-            raise UhcRetainedDatasetError(
-                "SEALED UHC evidence ranges are invalid"
-            )
+            raise UhcRetainedDatasetError("SEALED UHC evidence ranges are invalid")
         input_sha256 = _require_sha256(
             sealed_file.build_row["evidence_identity_set_sha256"],
             "evidence identity set hash",
         )
         for evidence_range in ranges:
             if not isinstance(evidence_range, Mapping):
-                raise UhcRetainedDatasetError(
-                    "SEALED UHC evidence range is invalid"
-                )
+                raise UhcRetainedDatasetError("SEALED UHC evidence range is invalid")
             shards.append(
                 {
                     "source_id": UHC_RETAINED_SOURCE_ID,
@@ -2606,18 +2379,26 @@ def _npi_evidence_proof_shards(
 
 
 def _summary_input_hash(summary_input: Mapping[str, Any]) -> str:
-    return _json_digest(
-        {key: value for key, value in summary_input.items() if key != "input_sha256"}
-    )
+    return _json_digest({key: value for key, value in summary_input.items() if key != "input_sha256"})
 
 
 def _validate_summary_contract(summary_input_by_field: dict[str, Any]) -> None:
     expected_fields = {
-        "contract_id", "complete", "source_id", "catalog_set_sha256",
-        "semantic_contract_id", "semantic_contract_version",
-        "canonical_contract_id", "semantic_build_ids", "semantic_set_sha256",
-        "input_set_sha256", "layout_set_sha256", "encoder_digest",
-        "quarantine_proof_sha256", "count_by_field", "count_by_category",
+        "contract_id",
+        "complete",
+        "source_id",
+        "catalog_set_sha256",
+        "semantic_contract_id",
+        "semantic_contract_version",
+        "canonical_contract_id",
+        "semantic_build_ids",
+        "semantic_set_sha256",
+        "input_set_sha256",
+        "layout_set_sha256",
+        "encoder_digest",
+        "quarantine_proof_sha256",
+        "count_by_field",
+        "count_by_category",
         "input_sha256",
     }
     if set(summary_input_by_field) != expected_fields:
@@ -2636,8 +2417,12 @@ def _validate_summary_contract(summary_input_by_field: dict[str, Any]) -> None:
     ):
         raise UhcRetainedDatasetError("retained UHC summary input contract is invalid")
     for field_name in (
-        "catalog_set_sha256", "semantic_set_sha256", "input_set_sha256",
-        "layout_set_sha256", "encoder_digest", "input_sha256",
+        "catalog_set_sha256",
+        "semantic_set_sha256",
+        "input_set_sha256",
+        "layout_set_sha256",
+        "encoder_digest",
+        "input_sha256",
         "quarantine_proof_sha256",
     ):
         _require_sha256(summary_input_by_field[field_name], field_name)
@@ -2651,21 +2436,15 @@ def _validate_summary_build_ids(summary_input_by_field: dict[str, Any]) -> None:
         or build_ids != sorted(set(build_ids))
         or any(_SHA256_RE.fullmatch(build_id) is None for build_id in build_ids)
     ):
-        raise UhcRetainedDatasetError(
-            "retained UHC summary semantic build set is invalid"
-        )
+        raise UhcRetainedDatasetError("retained UHC summary semantic build set is invalid")
 
 
 def _validated_summary_count_maps(
     summary_input_by_field: Mapping[str, Any],
 ) -> tuple[Mapping[str, Any], Mapping[str, Mapping[str, Any]]]:
-    count_by_field = _mapping(
-        summary_input_by_field["count_by_field"], "count_by_field"
-    )
+    count_by_field = _mapping(summary_input_by_field["count_by_field"], "count_by_field")
     if set(count_by_field) != set(SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS):
-        raise UhcRetainedDatasetError(
-            "retained UHC summary count fields are incomplete"
-        )
+        raise UhcRetainedDatasetError("retained UHC summary count fields are incomplete")
     for field_name, count in count_by_field.items():
         _positive_int(count, field_name, allow_zero=True)
     count_by_category = _mapping(
@@ -2679,12 +2458,9 @@ def _validated_summary_count_maps(
         "unknown_field_counts",
     }
     if set(count_by_category) != expected_categories or any(
-        not isinstance(category_map, Mapping)
-        for category_map in count_by_category.values()
+        not isinstance(category_map, Mapping) for category_map in count_by_category.values()
     ):
-        raise UhcRetainedDatasetError(
-            "retained UHC summary count categories are invalid"
-        )
+        raise UhcRetainedDatasetError("retained UHC summary count categories are invalid")
     return count_by_field, count_by_category
 
 
@@ -2701,70 +2477,47 @@ def _is_summary_rejected_count_map_valid(
     except UhcProviderQuarantineError:
         return False
     return (
-        rejected_totals["individual_records"]
-        <= count_by_field["raw_individual_records"]
-        and rejected_totals["facility_records"]
-        <= count_by_field["raw_facility_records"]
-        and rejected_totals["address_rows"]
-        <= count_by_field["raw_address_rows"]
-        and rejected_totals["provider_plan_rows"]
-        <= count_by_field["raw_provider_plan_rows"]
-        and invalid_npi_count
-        <= provider_quarantine_catalog_limit(
-            count_by_field["provider_file_count"]
-        )
+        rejected_totals["individual_records"] <= count_by_field["raw_individual_records"]
+        and rejected_totals["facility_records"] <= count_by_field["raw_facility_records"]
+        and rejected_totals["address_rows"] <= count_by_field["raw_address_rows"]
+        and rejected_totals["provider_plan_rows"] <= count_by_field["raw_provider_plan_rows"]
+        and invalid_npi_count <= provider_quarantine_catalog_limit(count_by_field["provider_file_count"])
     )
 
 
 def _is_summary_drop_count_map_valid(
     intentional_drop_count_by_field: Mapping[str, Any],
 ) -> bool:
-    return (
-        not intentional_drop_count_by_field
-        or (
-            set(intentional_drop_count_by_field)
-            == set(SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS)
-            and _positive_int(
-                intentional_drop_count_by_field.get(
-                    SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY
-                ),
-                SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY,
+    return not intentional_drop_count_by_field or (
+        set(intentional_drop_count_by_field) == set(SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS)
+        and _positive_int(
+            intentional_drop_count_by_field.get(SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY),
+            SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY,
+        )
+        > 0
+        and all(
+            _positive_int(
+                intentional_drop_count_by_field.get(drop_key),
+                drop_key,
+                allow_zero=True,
             )
-            > 0
-            and all(
-                _positive_int(
-                    intentional_drop_count_by_field.get(drop_key),
-                    drop_key,
-                    allow_zero=True,
-                )
-                >= 0
-                for drop_key in SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS
-            )
+            >= 0
+            for drop_key in SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS
         )
     )
 
 
 def _validate_summary_counts(summary_input_by_field: dict[str, Any]) -> None:
     """Reject unbalanced or unaccounted UHC summary counters."""
-    count_by_field, count_by_category = _validated_summary_count_maps(
-        summary_input_by_field
-    )
+    count_by_field, count_by_category = _validated_summary_count_maps(summary_input_by_field)
     rejected_count_by_field = count_by_category["rejected_counts"]
-    intentional_drop_count_by_field = count_by_category[
-        "intentional_drop_counts"
-    ]
+    intentional_drop_count_by_field = count_by_category["intentional_drop_counts"]
     if (
-        not _is_summary_rejected_count_map_valid(
-            count_by_field, rejected_count_by_field
-        )
-        or not _is_summary_drop_count_map_valid(
-            intentional_drop_count_by_field
-        )
+        not _is_summary_rejected_count_map_valid(count_by_field, rejected_count_by_field)
+        or not _is_summary_drop_count_map_valid(intentional_drop_count_by_field)
         or count_by_category["unknown_field_counts"]
     ):
-        raise UhcRetainedDatasetError(
-            "retained UHC summary contains unaccounted semantics"
-        )
+        raise UhcRetainedDatasetError("retained UHC summary contains unaccounted semantics")
 
 
 def validate_uhc_summary_input(raw_value: Any) -> dict[str, Any]:
@@ -2774,12 +2527,8 @@ def validate_uhc_summary_input(raw_value: Any) -> dict[str, Any]:
     _validate_summary_contract(summary_input_by_field)
     _validate_summary_build_ids(summary_input_by_field)
     _validate_summary_counts(summary_input_by_field)
-    if summary_input_by_field["input_sha256"] != _summary_input_hash(
-        summary_input_by_field
-    ):
-        raise UhcRetainedDatasetError(
-            "retained UHC summary input hash is invalid"
-        )
+    if summary_input_by_field["input_sha256"] != _summary_input_hash(summary_input_by_field):
+        raise UhcRetainedDatasetError("retained UHC summary input hash is invalid")
     return dict(summary_input_by_field)
 
 
@@ -2790,9 +2539,7 @@ def _assert_complete_semantic_set(
     admitted_ids = {item.source_file_id for item in admitted_set.files}
     sealed_ids = {item.admitted.source_file_id for item in sealed_files}
     if len(sealed_files) != len(admitted_set.files) or sealed_ids != admitted_ids:
-        raise UhcRetainedDatasetError(
-            "retained UHC canonical build received a partial semantic set"
-        )
+        raise UhcRetainedDatasetError("retained UHC canonical build received a partial semantic set")
 
 
 def _canonical_summary_input(
@@ -2802,9 +2549,7 @@ def _canonical_summary_input(
     count_by_category: dict[str, dict[str, int]],
     quarantine_proof_sha256: str,
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
-    input_digest, layout_digest, semantic_set_digest, build_ids = (
-        _semantic_set_identity(admitted_set, sealed_files)
-    )
+    input_digest, layout_digest, semantic_set_digest, build_ids = _semantic_set_identity(admitted_set, sealed_files)
     summary_input_by_field = {
         "contract_id": UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID,
         "complete": True,
@@ -2822,9 +2567,7 @@ def _canonical_summary_input(
         "count_by_field": count_by_field,
         "count_by_category": count_by_category,
     }
-    summary_input_by_field["input_sha256"] = _summary_input_hash(
-        summary_input_by_field
-    )
+    summary_input_by_field["input_sha256"] = _summary_input_hash(summary_input_by_field)
     validate_uhc_summary_input(summary_input_by_field)
     return summary_input_by_field, build_ids
 
@@ -2853,28 +2596,20 @@ async def _land_uhc_canonical_content(
         names,
         proof_builder,
     )
-    phase_seconds_by_name["fact_decode_copy_seconds"] = (
-        time.perf_counter() - fact_started
-    )
+    phase_seconds_by_name["fact_decode_copy_seconds"] = time.perf_counter() - fact_started
     plan_started = time.perf_counter()
     await _land_plan_resources(connection, names, sealed_files, proof_builder)
-    phase_seconds_by_name["plan_materialize_copy_seconds"] = (
-        time.perf_counter() - plan_started
-    )
+    phase_seconds_by_name["plan_materialize_copy_seconds"] = time.perf_counter() - plan_started
     proof_started = time.perf_counter()
     content = proof_builder.complete()
-    phase_seconds_by_name["identity_proof_merge_seconds"] = (
-        time.perf_counter() - proof_started
-    )
+    phase_seconds_by_name["identity_proof_merge_seconds"] = time.perf_counter() - proof_started
     index_started = time.perf_counter()
     resource_counts = await _seal_canonical_resource_stage(
         connection,
         names,
         content,
     )
-    phase_seconds_by_name["deferred_index_seconds"] = (
-        time.perf_counter() - index_started
-    )
+    phase_seconds_by_name["deferred_index_seconds"] = time.perf_counter() - index_started
     return _CanonicalLanding(content, resource_counts, phase_seconds_by_name)
 
 
@@ -2898,8 +2633,7 @@ def _canonical_phase_metrics(
         "canonical_rows_per_second": landing.content.resource_count
         / max(fact_seconds + plan_seconds + proof_seconds, 1e-9),
         "npi_evidence_rows": evidence.evidence_count,
-        "npi_evidence_rows_per_second": evidence.evidence_count
-        / max(summary_seconds, 1e-9),
+        "npi_evidence_rows_per_second": evidence.evidence_count / max(summary_seconds, 1e-9),
     }
 
 
@@ -3058,12 +2792,8 @@ async def cleanup_uhc_canonical_stage(
     """Drop only the private relations owned by one canonical build."""
 
     for relation in (*stage.auxiliary_relations, stage.resource_relation):
-        if _IDENTIFIER_RE.fullmatch(relation) is None or not relation.startswith(
-            "provider_directory_uhc_"
-        ):
-            raise UhcRetainedDatasetError(
-                "refusing to clean an unowned retained UHC relation"
-            )
+        if _IDENTIFIER_RE.fullmatch(relation) is None or not relation.startswith("provider_directory_uhc_"):
+            raise UhcRetainedDatasetError("refusing to clean an unowned retained UHC relation")
     await connection.execute(
         ";\n".join(
             f"DROP TABLE IF EXISTS {_qualified(stage.schema, relation)}"

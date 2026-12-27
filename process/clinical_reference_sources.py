@@ -21,12 +21,6 @@ import asyncpg
 import redis
 
 from db.models import db
-from process.clinical_reference_rows import (
-    NLM_ATTRIBUTION,
-    _concept_row,
-    _relationship_row,
-    _synonym_row,
-)
 from process.clinical_reference_artifacts import (
     _create_publication_rollback,
     _discard_partial_download,
@@ -35,6 +29,12 @@ from process.clinical_reference_artifacts import (
     _restore_publication,
     _sha256_file,
     _write_manifest_temporary,
+)
+from process.clinical_reference_rows import (
+    NLM_ATTRIBUTION,
+    _concept_row,
+    _relationship_row,
+    _synonym_row,
 )
 from process.control_cancel import ImportCancelledError
 from process.redis_config import build_redis_settings
@@ -45,6 +45,9 @@ RXCLASS_BY_RXCUI_URL = "https://rxnav.nlm.nih.gov/REST/rxclass/class/byRxcui.jso
 
 DEFAULT_CLINICAL_REFERENCE_SOURCES = "icd10cm,mesh,rxnorm,medrt"
 RESTRICTED_SOURCE_ALIASES = {"snomed"}
+DEFAULT_MEDRT_TEST_RXCUI_LIMIT = 40
+DEFAULT_MEDRT_RXCUI_LIMIT = 0
+DEFAULT_MEDRT_RXCLASS_CONCURRENCY = 24
 
 
 def _now_isoformat() -> str:
@@ -86,10 +89,7 @@ def _raise_if_cancelled(run_id: str | None) -> None:
 
 
 def _umls_download_url(url: str, api_key: str) -> str:
-    return (
-        f"{UMLS_DOWNLOAD_URL}?url={urllib.parse.quote(url, safe='')}"
-        f"&apiKey={urllib.parse.quote(api_key)}"
-    )
+    return f"{UMLS_DOWNLOAD_URL}?url={urllib.parse.quote(url, safe='')}&apiKey={urllib.parse.quote(api_key)}"
 
 
 def _redact_sensitive_url(value: str) -> str:
@@ -219,11 +219,7 @@ def _release_current(release_type: str) -> dict[str, Any]:
 
 
 async def _load_product_rxcuis(test_limit: int | None = None) -> list[str]:
-    rx_schema = (
-        os.getenv("HLTHPRT_RX_DB_SCHEMA")
-        or os.getenv("HLTHPRT_DRUG_DB_SCHEMA")
-        or "rx_data"
-    )
+    rx_schema = os.getenv("HLTHPRT_RX_DB_SCHEMA") or os.getenv("HLTHPRT_DRUG_DB_SCHEMA") or "rx_data"
     rx_database = (
         os.getenv("HLTHPRT_RX_DB_DATABASE")
         or os.getenv("HLTHPRT_DRUG_DB_DATABASE")
@@ -260,17 +256,10 @@ async def _load_product_rxcuis(test_limit: int | None = None) -> list[str]:
              WHERE rxnorm_ids IS NOT NULL
             """
         )
-        rxcui_values = [
-            str(rxcui_map["rxcui"])
-            for rxcui_map in rxcui_rows
-            if rxcui_map["rxcui"]
-        ]
+        rxcui_values = [str(rxcui_map["rxcui"]) for rxcui_map in rxcui_rows if rxcui_map["rxcui"]]
         return rxcui_values[:test_limit] if test_limit else rxcui_values
     except Exception as exc:
-        print(
-            f"MED-RT source skipped: {rx_schema}.product unavailable "
-            f"in {rx_database} ({exc})"
-        )
+        print(f"MED-RT source skipped: {rx_schema}.product unavailable in {rx_database} ({exc})")
         return []
     finally:
         if connection is not None:
@@ -278,9 +267,7 @@ async def _load_product_rxcuis(test_limit: int | None = None) -> list[str]:
 
 
 def _rxclass_for_rxcui(rxcui: str) -> list[dict[str, Any]]:
-    query_string = urllib.parse.urlencode(
-        {"rxcui": rxcui, "relaSource": "MEDRT", "relas": "may_treat"}
-    )
+    query_string = urllib.parse.urlencode({"rxcui": rxcui, "relaSource": "MEDRT", "relas": "may_treat"})
     last_error: Exception | None = None
     for attempt_number in range(1, 4):
         try:
@@ -289,10 +276,7 @@ def _rxclass_for_rxcui(rxcui: str) -> list[dict[str, Any]]:
                 timeout=30,
             ) as response:
                 response_map = json.loads(response.read().decode("utf-8"))
-            return (
-                response_map.get("rxclassDrugInfoList", {}).get("rxclassDrugInfo", [])
-                or []
-            )
+            return response_map.get("rxclassDrugInfoList", {}).get("rxclassDrugInfo", []) or []
         except Exception as exc:
             last_error = exc
             if attempt_number < 3:
@@ -361,22 +345,15 @@ def _add_medrt_class_info(
 async def _load_medrt_from_rxclass(
     test_mode: bool,
 ) -> tuple[list[dict], list[dict], list[dict]]:
-    default_limit = "40" if test_mode else "0"
-    rxcui_limit = int(
-        os.getenv("HLTHPRT_MEDRT_RXCUI_LIMIT")
-        or os.getenv("HLTHPRT_MEDRT_TEST_RXCUI_LIMIT")
-        or default_limit
-    )
-    concurrency = max(1, int(os.getenv("HLTHPRT_MEDRT_RXCLASS_CONCURRENCY", "24")))
+    rxcui_limit = int(DEFAULT_MEDRT_TEST_RXCUI_LIMIT if test_mode else DEFAULT_MEDRT_RXCUI_LIMIT)
+    concurrency = max(1, int(DEFAULT_MEDRT_RXCLASS_CONCURRENCY))
     rxcuis = await _load_product_rxcuis(rxcui_limit if rxcui_limit > 0 else None)
     concepts_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
     synonyms_by_identity: dict[tuple[str, str, str], dict[str, Any]] = {}
     relationship_rows: list[dict[str, Any]] = []
     semaphore = asyncio.Semaphore(concurrency)
     print(f"RxClass MEDRT lookup start: rxcuis={len(rxcuis)} concurrency={concurrency}")
-    lookup_tasks = [
-        asyncio.create_task(_lookup_rxclass(rxcui, semaphore)) for rxcui in rxcuis
-    ]
+    lookup_tasks = [asyncio.create_task(_lookup_rxclass(rxcui, semaphore)) for rxcui in rxcuis]
     completed_count = 0
     for lookup_task in asyncio.as_completed(lookup_tasks):
         rxcui, class_infos = await lookup_task
@@ -399,28 +376,19 @@ async def _load_medrt_from_rxclass(
 
 
 def _is_restricted_terminology_enabled() -> bool:
-    configured_value = str(
-        os.getenv("HLTHPRT_ENABLE_RESTRICTED_TERMINOLOGIES") or ""
-    )
+    configured_value = str(os.getenv("HLTHPRT_ENABLE_RESTRICTED_TERMINOLOGIES") or "")
     return configured_value.strip().lower() in {"1", "true", "yes"}
 
 
 def _selected_sources(raw: str | None) -> set[str]:
-    explicit_sources = (
-        raw if raw is not None else os.getenv("HLTHPRT_CLINICAL_REFERENCE_SOURCES")
-    )
-    configured_sources = explicit_sources or DEFAULT_CLINICAL_REFERENCE_SOURCES
+    configured_sources = raw or DEFAULT_CLINICAL_REFERENCE_SOURCES
     selected_source_names = {
-        source_name.strip().lower()
-        for source_name in configured_sources.split(",")
-        if source_name.strip()
+        source_name.strip().lower() for source_name in configured_sources.split(",") if source_name.strip()
     }
     restricted_source_names = selected_source_names & RESTRICTED_SOURCE_ALIASES
     if restricted_source_names and not _is_restricted_terminology_enabled():
         joined_source_names = ", ".join(sorted(restricted_source_names))
         raise RuntimeError(
-            "restricted terminology source(s) require "
-            "HLTHPRT_ENABLE_RESTRICTED_TERMINOLOGIES=1: "
-            f"{joined_source_names}"
+            f"restricted terminology source(s) require HLTHPRT_ENABLE_RESTRICTED_TERMINOLOGIES=1: {joined_source_names}"
         )
     return selected_source_names

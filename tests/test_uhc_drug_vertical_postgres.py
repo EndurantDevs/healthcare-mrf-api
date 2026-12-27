@@ -4,38 +4,40 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 import uuid
+from pathlib import Path
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import process.formulary_fhir.uhc_drug_transport as transport
 from process.formulary_fhir.uhc_drug_release import (
     publish_admitted_uhc_drug_candidate,
 )
 from process.provider_directory_retained_artifact_base import (
     RetainedArtifactError,
 )
-from tests.formulary_fhir_twin_admission_pg_support import ADMISSION_PATH
-from tests.formulary_fhir_twin_admission_pg_support import ATTEMPT_PATH
-from tests.formulary_fhir_twin_admission_pg_support import database_url
-from tests.formulary_fhir_twin_admission_pg_support import drop_schema
-from tests.formulary_fhir_twin_admission_pg_support import FOUNDATION_PATH
-from tests.formulary_fhir_twin_admission_pg_support import GUARDS_PATH
-from tests.formulary_fhir_twin_admission_pg_support import load_migration
-from tests.formulary_fhir_twin_admission_pg_support import quoted
-from tests.formulary_fhir_twin_admission_pg_support import run_migration
-from tests.uhc_drug_vertical_postgres_support import acquire_recorded_twins
-from tests.uhc_drug_vertical_postgres_support import acquisition_fixture
-from tests.uhc_drug_vertical_postgres_support import (
-    assert_durable_prepublication_state,
+from tests.formulary_fhir_twin_admission_pg_support import (
+    ADMISSION_PATH,
+    ATTEMPT_PATH,
+    FOUNDATION_PATH,
+    GUARDS_PATH,
+    database_url,
+    drop_schema,
+    load_migration,
+    quoted,
+    run_migration,
 )
-from tests.uhc_drug_vertical_postgres_support import corrupt_retained_blob
-from tests.uhc_drug_vertical_postgres_support import current_pointer
-from tests.uhc_drug_vertical_postgres_support import private_work_directory
-from tests.uhc_drug_vertical_postgres_support import runtime_database
-from tests.uhc_drug_vertical_postgres_support import VerticalProofIdentity
-
+from tests.uhc_drug_vertical_postgres_support import (
+    VerticalProofIdentity,
+    acquire_recorded_twins,
+    acquisition_fixture,
+    assert_durable_prepublication_state,
+    corrupt_retained_blob,
+    current_pointer,
+    private_work_directory,
+    runtime_database,
+)
 
 pytest_plugins = ("tests.provider_directory_retained_reader_fixtures",)
 
@@ -43,9 +45,7 @@ VERSIONS = Path(FOUNDATION_PATH).parent
 ARTIFACT_PATH = VERSIONS / ("20260810030000_fhir_formulary_source_artifact.py")
 RECEIPT_PATH = VERSIONS / ("20260810040000_fhir_formulary_uhc_admission_receipt.py")
 LEASE_PATH = VERSIONS / ("20260811030000_fhir_formulary_source_acquisition_lease.py")
-SELECTED_RECEIPT_PATH = VERSIONS / (
-    "20260814010000_fhir_formulary_uhc_selected_receipt.py"
-)
+SELECTED_RECEIPT_PATH = VERSIONS / ("20260814010000_fhir_formulary_uhc_selected_receipt.py")
 MIGRATION_PATHS = (
     FOUNDATION_PATH,
     ATTEMPT_PATH,
@@ -147,7 +147,7 @@ async def test_uhc_drug_vertical_restart_and_receipt_only_publication(
     migration_engine = create_async_engine(url.set(drivername="postgresql+asyncpg"))
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
     monkeypatch.setenv("DB_SCHEMA", schema_name)
-    monkeypatch.setenv("HLTHPRT_UHC_FORMULARY_MIN_FREE_BYTES", "1")
+    monkeypatch.setattr(transport, "DEFAULT_MIN_FREE_BYTES", 1)
     try:
         await _upgrade_schema(migration_engine, schema_name)
         identity = await _acquire_and_disconnect(

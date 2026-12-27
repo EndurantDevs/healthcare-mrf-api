@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from datetime import date, datetime
 import importlib
 import json
 import os
+import uuid
+from contextlib import asynccontextmanager
+from datetime import date, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-import uuid
 
-from dotenv import load_dotenv
 import pytest
-from sqlalchemy import ARRAY, JSON, Column, Date, MetaData, String, TIMESTAMP, Table
+from dotenv import load_dotenv
+from sqlalchemy import ARRAY, JSON, TIMESTAMP, Column, Date, MetaData, String, Table
 
 from db.models.provider_profile import (
     ProviderProfileImportRun,
@@ -152,9 +152,7 @@ async def test_run_scope_replay_never_overwrites_existing_rows(
     )
 
     with pytest.raises(RuntimeError, match=expected_error):
-        await florida._claim_import_run(
-            {"run_id": run_id, "status": "running"}
-        )
+        await florida._claim_import_run({"run_id": run_id, "status": "running"})
 
 
 def test_unmatched_rows_retain_rematch_evidence_without_orphan_facts():
@@ -187,14 +185,20 @@ def test_unmatched_rows_retain_rematch_evidence_without_orphan_facts():
     assert retained["match_status"] == "ambiguous"
     assert retained["match_evidence"] == match_evidence_by_key
     assert florida._projectable_fact_npi(None, "ambiguous") is None
-    assert florida._projectable_fact_npi(
-        1000000004,
-        "identity_conflict",
-    ) is None
-    assert florida._projectable_fact_npi(
-        1000000004,
-        "deterministic",
-    ) == 1000000004
+    assert (
+        florida._projectable_fact_npi(
+            1000000004,
+            "identity_conflict",
+        )
+        is None
+    )
+    assert (
+        florida._projectable_fact_npi(
+            1000000004,
+            "deterministic",
+        )
+        == 1000000004
+    )
 
 
 def test_profile_supplement_without_master_identity_is_retained_without_fact():
@@ -274,12 +278,8 @@ async def test_copy_upsert_uses_one_bounded_transaction_and_exact_conflict_key()
 
     assert len(driver.calls) == 1
     copy_call = driver.calls[0]
-    assert str(copy_call["table_name"]).startswith(
-        "fl_pp_provider_profile_source_record_"
-    )
-    assert copy_call["columns"] == [
-        column.name for column in ProviderProfileSourceRecord.__table__.columns
-    ]
+    assert str(copy_call["table_name"]).startswith("fl_pp_provider_profile_source_record_")
+    assert copy_call["columns"] == [column.name for column in ProviderProfileSourceRecord.__table__.columns]
     copied = copy_call["records"][0]
     copied_by_column = dict(zip(copy_call["columns"], copied, strict=True))
     assert copied_by_column["license_number"] == "ME12345"
@@ -304,8 +304,8 @@ async def test_copy_unavailable_falls_back_to_original_sqlalchemy_batches(
     fallback = AsyncMock()
     monkeypatch.setattr(florida, "db", _AcquireDb(connection))
     monkeypatch.setattr(florida, "_upsert_rows_values", fallback)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "1")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS", "1")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", True)
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_MIN_ROWS", 1)
 
     rows = [_source_record("a" * 64), _source_record("b" * 64)]
     await florida._upsert_rows(
@@ -325,7 +325,7 @@ async def test_copy_unavailable_falls_back_to_original_sqlalchemy_batches(
 async def test_values_upsert_coalesces_duplicate_conflict_keys(monkeypatch):
     fallback = AsyncMock()
     monkeypatch.setattr(florida, "_upsert_rows_values", fallback)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "0")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", False)
     first = _source_record("a" * 64)
     final_row_by_key = {**first, "row_number": 322_147}
 
@@ -346,8 +346,8 @@ async def test_values_upsert_coalesces_duplicate_conflict_keys(monkeypatch):
 async def test_copy_upsert_coalesces_duplicate_conflict_keys(monkeypatch):
     copy_upsert = AsyncMock()
     monkeypatch.setattr(florida, "_copy_upsert_chunk", copy_upsert)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "1")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS", "1")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", True)
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_MIN_ROWS", 1)
     first = _source_record("a" * 64)
     final_row_by_key = {**first, "row_number": 322_147}
 

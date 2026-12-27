@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 
 from process.ptg_parts.ptg2_legacy_global_projection_queue import (
     drain_legacy_global_projection_queue,
@@ -14,6 +13,8 @@ from process.ptg_parts.ptg2_plan_catalog_outbox import (
 )
 
 logger = logging.getLogger(__name__)
+PTG_COMPATIBILITY_PROJECTOR_INTERVAL_SECONDS = 2.0
+PTG_COMPATIBILITY_PROJECTOR_MAX_INTERVAL_SECONDS = 60.0
 
 
 def _claimed_count(drain_result: object) -> int:
@@ -21,24 +22,20 @@ def _claimed_count(drain_result: object) -> int:
     return claimed if isinstance(claimed, int) else 0
 
 
-async def run_ptg_compatibility_projector() -> None:
+async def run_ptg_compatibility_projector(
+    *,
+    interval_seconds: float | None = None,
+    max_interval_seconds: float | None = None,
+) -> None:
     """Drain migration-owned compatibility queues without wave authority."""
 
     base_interval = max(
-        float(
-            os.getenv(
-                "HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_INTERVAL_SECONDS",
-                "2",
-            )
-        ),
+        float(PTG_COMPATIBILITY_PROJECTOR_INTERVAL_SECONDS if interval_seconds is None else interval_seconds),
         0.25,
     )
     max_interval = max(
         float(
-            os.getenv(
-                "HLTHPRT_PTG_COMPATIBILITY_PROJECTOR_MAX_INTERVAL_SECONDS",
-                "60",
-            )
+            PTG_COMPATIBILITY_PROJECTOR_MAX_INTERVAL_SECONDS if max_interval_seconds is None else max_interval_seconds
         ),
         base_interval,
     )

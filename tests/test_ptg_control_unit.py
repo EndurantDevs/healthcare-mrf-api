@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 import asyncio
+import os
 
 import pytest
 
@@ -558,9 +559,9 @@ def test_ptg_lane_helpers_reject_mismatch_and_restore_environment(monkeypatch):
     monkeypatch.setenv(environment_name, "original")
     with ptg_control._ptg_lane_environment({"_scanner_rust_workers": "2"}):
         assert ptg_control.ptg_env_get(environment_name) == "2"
-        assert ptg_control.os.environ[environment_name] == "original"
+        assert os.environ[environment_name] == "original"
     assert ptg_control.ptg_env_get(environment_name) == "original"
-    assert ptg_control.os.environ[environment_name] == "original"
+    assert os.environ[environment_name] == "original"
 
 
 def test_ptg_string_list_normalizes_text_and_rejects_other_values():

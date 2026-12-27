@@ -256,9 +256,10 @@ async def test_every_registry_attachment_is_an_eligibility_blocker(
         await create_stale_schema(setup_connection, schema_name)
         await seed_ready_pair(setup_connection, schema_name)
         configure_test_schema(monkeypatch, schema_name)
-        monkeypatch.setenv(
-            reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-            "3600",
+        monkeypatch.setattr(
+            reconcile,
+            "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+            3600,
         )
         monkeypatch.setattr(reconcile, "db", test_database)
         for attachment in ATTEMPT_ATTACHMENTS:
@@ -306,9 +307,10 @@ async def test_raw_high_volume_attachment_invalidates_idempotent_retry(
         await create_stale_schema(setup_connection, schema_name)
         await seed_ready_pair(setup_connection, schema_name)
         configure_test_schema(monkeypatch, schema_name)
-        monkeypatch.setenv(
-            reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-            "3600",
+        monkeypatch.setattr(
+            reconcile,
+            "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+            3600,
         )
         monkeypatch.setattr(reconcile, "db", test_database)
         ready_plan = await reconcile.plan_v4_stale_metadata(

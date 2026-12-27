@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import random
 from contextlib import asynccontextmanager
 from typing import Any, Awaitable, Callable, TypeVar
@@ -171,28 +170,6 @@ async def acquire_ptg2_lifecycle_lock(
         raise PTG2LifecycleLockDeferred("PTG global garbage-collection fence is busy; retry") from exc
 
 
-def _lifecycle_retry_int(name: str, default: int) -> int:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = int(str(raw_value).strip())
-    except ValueError:
-        return default
-    return min(max(parsed, 1), 32)
-
-
-def _lifecycle_retry_float(name: str, default: float) -> float:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = float(str(raw_value).strip())
-    except ValueError:
-        return default
-    return parsed if 0 < parsed < 60 else default
-
-
 async def run_with_ptg2_lifecycle_retry(
     operation: Callable[[], Awaitable[_T]],
     *,
@@ -203,30 +180,15 @@ async def run_with_ptg2_lifecycle_retry(
 ) -> _T:
     """Retry a short lifecycle-fenced transaction with jittered backoff outside locks."""
 
-    attempts = (
-        min(max(int(max_attempts), 1), 32)
-        if max_attempts is not None
-        else _lifecycle_retry_int(
-            "HLTHPRT_PTG2_LIFECYCLE_LOCK_RETRY_ATTEMPTS",
-            PTG2_LIFECYCLE_RETRY_ATTEMPTS,
-        )
+    attempts = min(
+        max(
+            int(PTG2_LIFECYCLE_RETRY_ATTEMPTS if max_attempts is None else max_attempts),
+            1,
+        ),
+        32,
     )
-    base_delay = (
-        float(base_delay_seconds)
-        if base_delay_seconds is not None
-        else _lifecycle_retry_float(
-            "HLTHPRT_PTG2_LIFECYCLE_LOCK_RETRY_BASE_SECONDS",
-            PTG2_LIFECYCLE_RETRY_BASE_SECONDS,
-        )
-    )
-    max_delay = (
-        float(max_delay_seconds)
-        if max_delay_seconds is not None
-        else _lifecycle_retry_float(
-            "HLTHPRT_PTG2_LIFECYCLE_LOCK_RETRY_MAX_DELAY_SECONDS",
-            PTG2_LIFECYCLE_RETRY_MAX_DELAY_SECONDS,
-        )
-    )
+    base_delay = float(PTG2_LIFECYCLE_RETRY_BASE_SECONDS if base_delay_seconds is None else base_delay_seconds)
+    max_delay = float(PTG2_LIFECYCLE_RETRY_MAX_DELAY_SECONDS if max_delay_seconds is None else max_delay_seconds)
     for attempt in range(attempts):
         try:
             return await operation()

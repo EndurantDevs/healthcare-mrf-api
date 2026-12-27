@@ -273,7 +273,7 @@ async def test_native_facility_replay_parity_rollback_and_writer_fences(monkeypa
         pytest.skip("requires an explicitly enabled disposable migrated test database")
     assert os.getenv("HLTHPRT_DB_SCHEMA", "mrf") == "mrf"
     monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_RUST_MATERIALIZE", "false")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_ENABLED", "false")
+    monkeypatch.setattr(address_canon, "DEFAULT_ZIP_RESTORE_ENABLED", False)
     try:
         before, native_after = await _native_capture_fixture()
         await _assert_native_replay(before, native_after)

@@ -103,24 +103,34 @@ def _fake_fhir(db: _FakeDatabase) -> SimpleNamespace:
     )
 
 
-def test_configured_env_parsers_clamp_and_validate(monkeypatch):
-    """Worker count, work_mem, and stage index concurrency respect env bounds and fallbacks."""
-    monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_PARALLEL_WORKERS", "999")
-    assert alias_fast.configured_alias_parallel_workers() == alias_fast.MAX_ALIAS_PARALLEL_WORKERS
-    monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_PARALLEL_WORKERS", "not-an-int")
+def test_configured_env_parsers_clamp_and_validate():
+    """Worker count, work_mem, and stage index concurrency respect bounds and fallbacks."""
+    assert alias_fast.configured_alias_parallel_workers(999) == alias_fast.MAX_ALIAS_PARALLEL_WORKERS
     assert alias_fast.configured_alias_parallel_workers() == alias_fast.DEFAULT_ALIAS_PARALLEL_WORKERS
 
-    monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_WORK_MEM", "512MB")
-    assert alias_fast.configured_alias_work_mem() == "512MB"
-    monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_WORK_MEM", "10MB; DROP TABLE x")
-    assert alias_fast.configured_alias_work_mem() == alias_fast.DEFAULT_ALIAS_WORK_MEM
+    assert alias_fast.configured_alias_work_mem("512MB") == "512MB"
+    assert alias_fast.configured_alias_work_mem("10MB; DROP TABLE x") == alias_fast.DEFAULT_ALIAS_WORK_MEM
 
-    monkeypatch.setenv("HLTHPRT_OVERLAY_STAGE_INDEX_CONCURRENCY", "4")
-    assert alias_fast.configured_stage_index_concurrency(_fake_fhir(_FakeDatabase(pool_size=3, max_overflow=2))) == 3
-    assert alias_fast.configured_stage_index_concurrency(_fake_fhir(_FakeDatabase(pool_size=8, max_overflow=0))) == 4
-    assert alias_fast.configured_stage_index_concurrency(_fake_fhir(_FakeDatabase(pool_size=2, max_overflow=0))) == 1
+    assert (
+        alias_fast.configured_stage_index_concurrency(
+            _fake_fhir(_FakeDatabase(pool_size=3, max_overflow=2)), requested=4
+        )
+        == 3
+    )
+    assert (
+        alias_fast.configured_stage_index_concurrency(
+            _fake_fhir(_FakeDatabase(pool_size=8, max_overflow=0)), requested=4
+        )
+        == 4
+    )
+    assert (
+        alias_fast.configured_stage_index_concurrency(
+            _fake_fhir(_FakeDatabase(pool_size=2, max_overflow=0)), requested=4
+        )
+        == 1
+    )
     no_pool = SimpleNamespace(db=SimpleNamespace(engine=SimpleNamespace(pool=None)))
-    assert alias_fast.configured_stage_index_concurrency(no_pool) == 1
+    assert alias_fast.configured_stage_index_concurrency(no_pool, requested=4) == 1
 
 
 def test_uses_real_database_recovers_after_monkeypatch_undo(monkeypatch):

@@ -5,17 +5,16 @@
 from __future__ import annotations
 
 import json
-import os
 from typing import Any, Mapping, Unpack
 
-from process.provider_directory_projection_contract import (
-    validated_physical_projection_recipe_identity,
-)
 from process.provider_directory_projection_action import (
     PROJECTION_ACTION_IDENTITY_FIELDS,
     ProjectionActionIdentity,
     projection_action_settings,
     validate_projection_action_identity,
+)
+from process.provider_directory_projection_contract import (
+    validated_physical_projection_recipe_identity,
 )
 from process.provider_directory_projection_types import (
     IDENTIFIER_PATTERN,
@@ -26,7 +25,6 @@ from process.provider_directory_projection_types import (
     ProviderDirectoryProjectionError,
     ProviderDirectoryProjectionLeaseLost,
 )
-
 
 PROJECTION_DATABASE_ACTIONS = frozenset(
     {
@@ -76,9 +74,7 @@ def quoted_identifier(identifier: str) -> str:
     """Quote one already validated PostgreSQL identifier."""
 
     if IDENTIFIER_PATTERN.fullmatch(identifier) is None:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_identifier_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_identifier_invalid")
     return f'"{identifier}"'
 
 
@@ -88,24 +84,21 @@ def table_ref(schema: str, relation: str) -> str:
     return f"{quoted_identifier(schema)}.{quoted_identifier(relation)}"
 
 
-def projection_maintenance_work_mem_mb() -> int:
+DEFAULT_PROJECTION_MAINTENANCE_WORK_MEM_MB = 256
+DEFAULT_PROJECTION_WAL_COMPRESSION = "auto"
+
+
+def projection_maintenance_work_mem_mb(memory_mb: Any = None) -> int:
     """Return the bounded memory budget for one post-COPY DDL operation."""
 
-    raw_value = os.getenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_MAINTENANCE_WORK_MEM_MB",
-        "256",
-    )
+    raw_value = DEFAULT_PROJECTION_MAINTENANCE_WORK_MEM_MB if memory_mb is None else memory_mb
     try:
-        memory_mb = int(raw_value)
-    except ValueError as error:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_maintenance_work_mem_invalid"
-        ) from error
-    if not 64 <= memory_mb <= 1024:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_maintenance_work_mem_invalid"
-        )
-    return memory_mb
+        resolved = int(raw_value)
+    except (TypeError, ValueError) as error:
+        raise ProviderDirectoryProjectionError("provider_directory_projection_maintenance_work_mem_invalid") from error
+    if not 64 <= resolved <= 1024:
+        raise ProviderDirectoryProjectionError("provider_directory_projection_maintenance_work_mem_invalid")
+    return resolved
 
 
 async def set_local_projection_maintenance_work_mem(database: Any) -> None:
@@ -122,17 +115,11 @@ async def set_local_projection_synchronous_commit(
     """Set and verify the projection transaction's WAL commit boundary."""
 
     if value not in {"off", "on"}:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_durability_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_durability_invalid")
     await database.status(f"SET LOCAL synchronous_commit = {value};")
-    current_value = await database.scalar(
-        "SELECT current_setting('synchronous_commit');"
-    )
+    current_value = await database.scalar("SELECT current_setting('synchronous_commit');")
     if current_value != value:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_durability_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_durability_invalid")
 
 
 async def set_local_projection_action(
@@ -148,13 +135,10 @@ async def set_local_projection_action(
     unknown_fields = set(identity_by_field) - PROJECTION_ACTION_IDENTITY_FIELDS
     if unknown_fields:
         raise TypeError(
-            "set_local_projection_action() got an unexpected keyword "
-            f"argument '{sorted(unknown_fields)[0]}'"
+            f"set_local_projection_action() got an unexpected keyword argument '{sorted(unknown_fields)[0]}'"
         )
     if action not in PROJECTION_DATABASE_ACTIONS:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_action_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_action_invalid")
     validate_projection_action_identity(
         action,
         recipe_id,
@@ -169,49 +153,32 @@ async def set_local_projection_action(
     )
     for setting_name, setting_value in setting_by_name.items():
         stored_value = await database.scalar(
-            "SELECT set_config("
-            f"'healthporta.provider_directory_projection_{setting_name}', "
-            ":setting_value, true);",
+            f"SELECT set_config('healthporta.provider_directory_projection_{setting_name}', :setting_value, true);",
             setting_value=setting_value,
         )
         if stored_value != setting_value:
-            raise ProviderDirectoryProjectionError(
-                "provider_directory_projection_action_setting_failed"
-            )
+            raise ProviderDirectoryProjectionError("provider_directory_projection_action_setting_failed")
 
 
-async def set_local_projection_wal_compression(database: Any) -> str | None:
+async def set_local_projection_wal_compression(
+    database: Any,
+    *,
+    mode: str | None = None,
+) -> str | None:
     """Enable and return the best WAL compression mode available to this role."""
 
-    mode = (
-        os.getenv(
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-            "auto",
-        )
-        .strip()
-        .lower()
-    )
-    if mode not in {"auto", "off", "on"}:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_wal_compression_invalid"
-        )
-    if mode == "off":
+    resolved_mode = (DEFAULT_PROJECTION_WAL_COMPRESSION if mode is None else mode).strip().lower()
+    if resolved_mode not in {"auto", "off", "on"}:
+        raise ProviderDirectoryProjectionError("provider_directory_projection_wal_compression_invalid")
+    if resolved_mode == "off":
         return None
-    server_version = int(
-        await database.scalar("SELECT current_setting('server_version_num')::integer;")
-        or 0
-    )
+    server_version = int(await database.scalar("SELECT current_setting('server_version_num')::integer;") or 0)
     can_set_wal_compression = server_version >= 150000 and (
-        await database.scalar(
-            "SELECT has_parameter_privilege(current_user, " "'wal_compression', 'SET');"
-        )
-        is True
+        await database.scalar("SELECT has_parameter_privilege(current_user, 'wal_compression', 'SET');") is True
     )
     if not can_set_wal_compression:
-        if mode == "on":
-            raise ProviderDirectoryProjectionError(
-                "provider_directory_projection_wal_compression_unavailable"
-            )
+        if resolved_mode == "on":
+            raise ProviderDirectoryProjectionError("provider_directory_projection_wal_compression_unavailable")
         return None
     algorithm = await database.scalar(
         "SELECT CASE "
@@ -221,20 +188,12 @@ async def set_local_projection_wal_compression(database: Any) -> str | None:
         "FROM pg_settings WHERE name = 'wal_compression';"
     )
     if algorithm not in {"zstd", "lz4", "on"}:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_wal_compression_unavailable"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_wal_compression_unavailable")
     await database.status(f"SET LOCAL wal_compression = {algorithm};")
-    active_algorithm = await database.scalar(
-        "SELECT current_setting('wal_compression');"
-    )
-    accepted_active_algorithms = (
-        {"on", "pglz"} if algorithm == "on" else {algorithm}
-    )
+    active_algorithm = await database.scalar("SELECT current_setting('wal_compression');")
+    accepted_active_algorithms = {"on", "pglz"} if algorithm == "on" else {algorithm}
     if active_algorithm not in accepted_active_algorithms:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_wal_compression_unavailable"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_wal_compression_unavailable")
     return algorithm
 
 
@@ -250,12 +209,8 @@ def recipe_database_identity(database_fields: Mapping[str, Any]) -> dict[str, An
         "transform_context_hash": database_fields.get("transform_context_hash"),
         "transform_context": json_value(database_fields.get("transform_context_json")),
         "resource_profile_hash": database_fields.get("resource_profile_hash"),
-        "selected_resources": json_value(
-            database_fields.get("selected_resources_json")
-        ),
-        "required_resources": json_value(
-            database_fields.get("required_resources_json")
-        ),
+        "selected_resources": json_value(database_fields.get("selected_resources_json")),
+        "required_resources": json_value(database_fields.get("required_resources_json")),
     }
 
 
@@ -302,9 +257,7 @@ async def locked_active_recipe(
         or recipe_database_identity(recipe_fields) != lease.recipe.identity_payload
         or not is_live
     ):
-        raise ProviderDirectoryProjectionLeaseLost(
-            "provider_directory_projection_lease_lost"
-        )
+        raise ProviderDirectoryProjectionLeaseLost("provider_directory_projection_lease_lost")
     return recipe_fields
 
 
@@ -337,9 +290,7 @@ async def shared_active_recipe(
         or recipe_database_identity(recipe_fields) != lease.recipe.identity_payload
         or not is_live
     ):
-        raise ProviderDirectoryProjectionLeaseLost(
-            "provider_directory_projection_lease_lost"
-        )
+        raise ProviderDirectoryProjectionLeaseLost("provider_directory_projection_lease_lost")
     return recipe_fields
 
 
@@ -399,14 +350,12 @@ async def assert_stage_trigger(
         definition = str(trigger_fields.get("trigger_definition") or "").upper()
         is_exact = all(
             (
-                int(trigger_fields.get("trigger_oid") or 0)
-                == int(expected_trigger_oid or 0),
+                int(trigger_fields.get("trigger_oid") or 0) == int(expected_trigger_oid or 0),
                 trigger_fields.get("relation_schema") == stage.schema,
                 trigger_fields.get("relation_name") == stage.relation,
                 trigger_fields.get("relation_kind") in {"r", "p", b"r", b"p"},
                 trigger_fields.get("function_schema") == stage.schema,
-                trigger_fields.get("function_name")
-                == "reject_provider_directory_projection_stage_mutation",
+                trigger_fields.get("function_name") == "reject_provider_directory_projection_stage_mutation",
                 trigger_enabled == "O",
                 int(trigger_fields.get("tgtype") or 0) == 31,
                 trigger_fields.get("has_no_when") is True,
@@ -427,6 +376,4 @@ async def assert_stage_trigger(
             )
         )
         if not is_exact:
-            raise ProviderDirectoryProjectionError(
-                "provider_directory_projection_stage_trigger_mismatch"
-            )
+            raise ProviderDirectoryProjectionError("provider_directory_projection_stage_trigger_mismatch")

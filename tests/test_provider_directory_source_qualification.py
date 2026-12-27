@@ -761,9 +761,9 @@ async def test_probe_timeout_refuses_and_cancellation_propagates(monkeypatch, fa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("override,expected_timeout", [("1", 14), ("30", 30)])
+@pytest.mark.parametrize("override,expected_timeout", [(1, 14), (30, 30)])
 async def test_qualification_deadline_keeps_full_request_budget(monkeypatch, override, expected_timeout):
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PROBE_HARD_TIMEOUT", override)
+    monkeypatch.setattr(directory.source_selection, "SOURCE_PROBE_HARD_TIMEOUT_OVERRIDE", override)
     transport = _mock_transport(monkeypatch)
     wait_for = AsyncMock(wraps=asyncio.wait_for)
     monkeypatch.setattr(asyncio, "wait_for", wait_for)

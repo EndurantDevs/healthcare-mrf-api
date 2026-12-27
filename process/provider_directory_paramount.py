@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -45,7 +44,6 @@ BIDIRECTIONAL_MIN_PAGES = 40
 MIDPOINT_OVERLAP_PAGES = 2
 REQUEST_TIMEOUT_SECONDS = 90
 REQUEST_INTERVAL_SECONDS = 0.05
-CONCURRENCY_ENV = "HLTHPRT_PARAMOUNT_CONCURRENCY"
 DEFAULT_CONCURRENCY = 4
 DEEP_PAGE_CONCURRENCY = 2
 DEEP_OFFSET_THRESHOLD = 360_000
@@ -91,17 +89,10 @@ def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
     )
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded worker concurrency for Paramount partitioned scans."""
-    raw_setting = os.getenv(CONCURRENCY_ENV, "").strip()
-    if raw_setting:
-        try:
-            parsed = int(raw_setting)
-        except ValueError:
-            parsed = DEFAULT_CONCURRENCY
-    else:
-        parsed = DEFAULT_CONCURRENCY
-    return max(1, min(MAX_CONCURRENCY, parsed))
+    resolved = DEFAULT_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_CONCURRENCY, resolved))
 
 
 def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:

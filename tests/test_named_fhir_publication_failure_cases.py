@@ -34,7 +34,7 @@ async def test_observation_failure_never_changes_the_publication_body(monkeypatc
         samples[1] = observation_error
     sampler = AsyncMock(side_effect=samples)
     emitter = Mock(side_effect=observation_error if fault_phase == "emit" else None)
-    monkeypatch.setenv(fhir.PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV, "1")
+    monkeypatch.setattr(fhir, "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED", True)
     monkeypatch.setattr(fhir, "_profile_capacity_observation_sample", sampler)
     monkeypatch.setattr(fhir, "_emit_profile_capacity_observation", emitter)
     original = body_failure("synthetic publication failure") if body_failure else None

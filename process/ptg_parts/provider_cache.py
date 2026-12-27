@@ -11,7 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from process.ptg_parts.config import PTG2_PROVIDER_CACHE_MEMORY_REFS_ENV, _env_int
+from process.ptg_parts.config import PTG2_DEFAULT_PROVIDER_CACHE_MEMORY_REFS
 
 
 def _normalize_provider_ref(value: Any) -> Any:
@@ -35,7 +35,13 @@ def _json_default(value: Any) -> str:
 
 
 class PTG2ProviderReferenceCache:
-    def __init__(self, path: str | Path, initial: dict[Any, list[dict[str, Any]]] | None = None):
+    def __init__(
+        self,
+        path: str | Path,
+        initial: dict[Any, list[dict[str, Any]]] | None = None,
+        *,
+        memory_limit: int | None = None,
+    ):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(str(self.path))
@@ -43,11 +49,11 @@ class PTG2ProviderReferenceCache:
         self.conn.execute("PRAGMA synchronous=OFF")
         self.conn.execute("PRAGMA temp_store=MEMORY")
         self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS provider_ref "
-            "(provider_group_ref TEXT PRIMARY KEY, groups_json TEXT NOT NULL)"
+            "CREATE TABLE IF NOT EXISTS provider_ref (provider_group_ref TEXT PRIMARY KEY, groups_json TEXT NOT NULL)"
         )
         self.provider_hashes: set[int] = set()
-        self.memory_limit = max(_env_int(PTG2_PROVIDER_CACHE_MEMORY_REFS_ENV, 65536), 0)
+        resolved_limit = PTG2_DEFAULT_PROVIDER_CACHE_MEMORY_REFS if memory_limit is None else memory_limit
+        self.memory_limit = max(int(resolved_limit), 0)
         self.memory_cache: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
         self.get_count = 0
         self.sqlite_hit_count = 0

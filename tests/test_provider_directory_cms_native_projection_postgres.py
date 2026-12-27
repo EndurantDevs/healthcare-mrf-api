@@ -190,7 +190,6 @@ async def test_observer_effective_limits_and_restoration_on_both_snapshots(monke
     """Both actual read-only backends enforce bound limits and restore their original settings."""
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", "1")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEMP_FILE_LIMIT", "-1")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAX_PARALLEL_WORKERS_PER_GATHER", "4")
     async with _delta_database(monkeypatch) as (database, schema):
         address, fence, overlay, previous = await _observer_fixture(database, schema, monkeypatch)
         probes, restored = [], []

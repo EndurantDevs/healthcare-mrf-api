@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import hashlib
+from dataclasses import replace
 
 import pytest
 
@@ -34,15 +34,9 @@ def test_workset_private_validators_fail_closed_on_direct_misuse() -> None:
     malformed_block = replace(context.input_block, summary=())
     with pytest.raises(ProviderDirectoryProjectionError, match="workset_invalid"):
         workset._validated_block_fields(malformed_block)
-    with pytest.raises(
-        ProviderDirectoryProjectionError, match="resource_mismatch"
-    ):
-        workset._validate_workset_resource_coverage(
-            context.claim.recipe_lease.recipe, []
-        )
-    with pytest.raises(
-        ProviderDirectoryProjectionError, match="resource_mismatch"
-    ):
+    with pytest.raises(ProviderDirectoryProjectionError, match="resource_mismatch"):
+        workset._validate_workset_resource_coverage(context.claim.recipe_lease.recipe, [])
+    with pytest.raises(ProviderDirectoryProjectionError, match="resource_mismatch"):
         workset._validate_workset_resource_coverage(
             context.claim.recipe_lease.recipe,
             [{"resource_type": "Organization"}],
@@ -97,13 +91,9 @@ async def test_shard_framing_is_limited_to_supported_retained_formats(
         return {}
 
     monkeypatch.setattr(workset, "shared_active_recipe", active_recipe)
-    assert await workset.projection_shard_input_framing(
-        context.claim, database=_FramingDatabase("bundle")
-    ) == "bundle"
+    assert await workset.projection_shard_input_framing(context.claim, database=_FramingDatabase("bundle")) == "bundle"
     with pytest.raises(ProviderDirectoryProjectionError, match="framing_invalid"):
-        await workset.projection_shard_input_framing(
-            context.claim, database=_FramingDatabase("xml")
-        )
+        await workset.projection_shard_input_framing(context.claim, database=_FramingDatabase("xml"))
 
 
 def test_copy_summary_helpers_reject_ambiguous_shapes() -> None:
@@ -115,9 +105,7 @@ def test_copy_summary_helpers_reject_ambiguous_shapes() -> None:
     for identity in (("Organization", "id"), ["Organization"], ["", "id"]):
         with pytest.raises(ProviderDirectoryProjectionError):
             copy_summary._validated_identity(identity)
-    invalid_timing_map = {
-        field: -1 for field in copy_summary.NATIVE_COPY_TIMING_FIELDS
-    }
+    invalid_timing_map = {field: -1 for field in copy_summary.NATIVE_COPY_TIMING_FIELDS}
     for timings in ([], {}, invalid_timing_map):
         with pytest.raises(ProviderDirectoryProjectionError):
             copy_summary._validate_timing_map(timings)
@@ -154,32 +142,23 @@ def test_database_identifier_and_json_helpers_are_strict() -> None:
     assert projection_db.json_value('{"count":1}') == {"count": 1}
     json_marker_map = {"count": 1}
     assert projection_db.json_value(json_marker_map) is json_marker_map
-    assert projection_db.table_ref(
-        "mrf", "projection_stage"
-    ) == '"mrf"."projection_stage"'
+    assert projection_db.table_ref("mrf", "projection_stage") == '"mrf"."projection_stage"'
     with pytest.raises(ProviderDirectoryProjectionError, match="identifier_invalid"):
         projection_db.quoted_identifier("mrf;drop")
 
 
-@pytest.mark.parametrize("memory", ("invalid", "63", "1025"))
-def test_projection_maintenance_memory_is_bounded(monkeypatch, memory) -> None:
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_MAINTENANCE_WORK_MEM_MB", memory
-    )
+@pytest.mark.parametrize("memory", ("invalid", 63, 1025))
+def test_projection_maintenance_memory_is_bounded(memory) -> None:
     with pytest.raises(ProviderDirectoryProjectionError, match="work_mem_invalid"):
-        projection_db.projection_maintenance_work_mem_mb()
+        projection_db.projection_maintenance_work_mem_mb(memory)
 
 
 @pytest.mark.asyncio
 async def test_projection_durability_setting_is_verified() -> None:
     with pytest.raises(ProviderDirectoryProjectionError, match="durability_invalid"):
-        await projection_db.set_local_projection_synchronous_commit(
-            _SettingsDatabase(), "local"
-        )
+        await projection_db.set_local_projection_synchronous_commit(_SettingsDatabase(), "local")
     with pytest.raises(ProviderDirectoryProjectionError, match="durability_invalid"):
-        await projection_db.set_local_projection_synchronous_commit(
-            _SettingsDatabase("off"), "on"
-        )
+        await projection_db.set_local_projection_synchronous_commit(_SettingsDatabase("off"), "on")
     database = _SettingsDatabase("on")
     await projection_db.set_local_projection_synchronous_commit(database, "on")
     assert database.statements == ["SET LOCAL synchronous_commit = on;"]
@@ -193,9 +172,7 @@ async def test_projection_action_rejects_identity_and_setting_drift() -> None:
             _SettingsDatabase(), "unknown", recipe_id=recipe_id, recipe_attempt=1
         )
     with pytest.raises(ProviderDirectoryProjectionError, match="identity_invalid"):
-        await projection_db.set_local_projection_action(
-            _SettingsDatabase(), "gc", recipe_id="bad", recipe_attempt=1
-        )
+        await projection_db.set_local_projection_action(_SettingsDatabase(), "gc", recipe_id="bad", recipe_attempt=1)
     with pytest.raises(ProviderDirectoryProjectionError, match="setting_failed"):
         await projection_db.set_local_projection_action(
             _SettingsDatabase("drift"),
@@ -203,9 +180,7 @@ async def test_projection_action_rejects_identity_and_setting_drift() -> None:
             recipe_id=recipe_id,
             recipe_attempt=1,
         )
-    await projection_db.set_local_projection_action(
-        _SettingsDatabase(), "gc", recipe_id=recipe_id, recipe_attempt=1
-    )
+    await projection_db.set_local_projection_action(_SettingsDatabase(), "gc", recipe_id=recipe_id, recipe_attempt=1)
 
 
 @pytest.mark.asyncio
@@ -282,17 +257,7 @@ async def test_projection_action_rejects_malformed_runtime_types(
         )
 
 
-def test_wal_compression_mode_is_explicit_and_bounded(monkeypatch) -> None:
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION", "invalid"
-    )
+def test_wal_compression_mode_is_explicit_and_bounded() -> None:
     with pytest.raises(ProviderDirectoryProjectionError, match="compression_invalid"):
-        asyncio.run(
-            projection_db.set_local_projection_wal_compression(_SettingsDatabase())
-        )
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION", "off"
-    )
-    assert asyncio.run(
-        projection_db.set_local_projection_wal_compression(_SettingsDatabase())
-    ) is None
+        asyncio.run(projection_db.set_local_projection_wal_compression(_SettingsDatabase(), mode="invalid"))
+    assert asyncio.run(projection_db.set_local_projection_wal_compression(_SettingsDatabase(), mode="off")) is None

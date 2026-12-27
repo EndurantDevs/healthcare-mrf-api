@@ -349,7 +349,6 @@ async def test_two_selected_refresh_runs_overlap_without_a_run_lock(tmp_path, mo
 
     monkeypatch.setattr(orchestrator, "selected_hospital_hpt_registry", selected_registry)
     monkeypatch.setattr(orchestrator, "_hospital_price_artifact_store", lambda: store)
-    monkeypatch.setattr(orchestrator, "positive_env", lambda _name, default: default)
 
     async def run_import(_ctx, task, *_args):
         started_run_ids.append(task["run_id"])

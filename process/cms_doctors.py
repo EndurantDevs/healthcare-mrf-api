@@ -380,8 +380,8 @@ async def import_cms_doctors_data(ctx, task=None):
 
     import_date = ctx["import_date"]
     stage_cls = make_class(DoctorClinicianAddress, import_date)
-    batch_size = int(os.getenv("HLTHPRT_CMS_DOCTORS_BATCH_SIZE", str(DEFAULT_BATCH_SIZE)))
-    test_row_limit = int(os.getenv("HLTHPRT_CMS_DOCTORS_TEST_ROWS", str(DEFAULT_TEST_ROWS)))
+    batch_size = int(DEFAULT_BATCH_SIZE)
+    test_row_limit = int(DEFAULT_TEST_ROWS)
 
     client = None
     accepted_rows = 0

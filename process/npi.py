@@ -132,6 +132,10 @@ TEST_NPI_OTHER_ROWS = 500
 TEST_NPI_SECONDARY_ROWS = 1000
 NPI_QUEUE_NAME = "arq:NPI"
 DEFAULT_NPI_MAX_PENDING_SAVE_TASKS = 4
+DEFAULT_ADDRESS_CANON_NPI_SHARDS = 16
+DEFAULT_ADDRESS_ARCHIVE_CUTOVER = False
+DEFAULT_NPI_REQUIRE_NUCC = True
+DEFAULT_NPI_REQUIRE_NUCC_IN_TEST = False
 POSTGRES_IDENTIFIER_MAX_LENGTH = 63
 POSTGRES_IDENTIFIER_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}", flags=re.ASCII)
 ADDRESS_KEY_MISMATCH_MESSAGE = "Stamped canonical address key does not match identity_key"
@@ -896,9 +900,11 @@ def _is_postgis_required_for_index(index: dict) -> bool:
 
 def _is_nucc_required_for_npi(context: dict | None = None) -> bool:
     context = context or {}
+    if "require_nucc" in context and context["require_nucc"] is not None:
+        return bool(context["require_nucc"])
     if context.get("test_mode"):
-        return _is_environment_enabled("HLTHPRT_NPI_REQUIRE_NUCC_IN_TEST", False)
-    return _is_environment_enabled("HLTHPRT_NPI_REQUIRE_NUCC", True)
+        return DEFAULT_NPI_REQUIRE_NUCC_IN_TEST
+    return DEFAULT_NPI_REQUIRE_NUCC
 
 
 _index_requires_postgis = _is_postgis_required_for_index
@@ -909,10 +915,7 @@ async def _assert_nucc_ready(schema: str) -> None:
     relation = _npi_input_relation("nucc_taxonomy", schema)
     exists = await _npi_has_input_table("nucc_taxonomy", schema)
     if not exists:
-        raise NPIPrerequisiteError(
-            f"NPI import requires {schema}.nucc_taxonomy. Run the NUCC importer before NPI "
-            "or set HLTHPRT_NPI_REQUIRE_NUCC=0 to explicitly skip NPI phone-staffing output."
-        )
+        raise NPIPrerequisiteError(f"NPI import requires {schema}.nucc_taxonomy. Run the NUCC importer before NPI.")
     total_rows = int(await db.scalar(f"SELECT count(*) FROM {relation};") or 0)
     pharmacist_rows = int(
         await db.scalar(
@@ -929,8 +932,7 @@ async def _assert_nucc_ready(schema: str) -> None:
         raise NPIPrerequisiteError(
             f"NPI import requires populated {schema}.nucc_taxonomy with pharmacist taxonomy codes. "
             f"Found rows={total_rows}, pharmacist_rows={pharmacist_rows}. Run `python main.py start nucc` "
-            "and its worker before NPI, or set HLTHPRT_NPI_REQUIRE_NUCC=0 to explicitly skip "
-            "NPI phone-staffing output."
+            "and its worker before NPI."
         )
 
 
@@ -1323,10 +1325,7 @@ async def execute_npi_import_attempt(ctx, task=None):  # pragma: no cover
         print(f"Loaded {len(taxonomy_int_code_map)} NUCC taxonomy integer codes for NPI address load.")
     count_files = 0
     sql_chunk_size = 299999
-    max_pending_save_tasks = _env_positive_int(
-        "HLTHPRT_NPI_MAX_PENDING_SAVE_TASKS",
-        DEFAULT_NPI_MAX_PENDING_SAVE_TASKS,
-    )
+    max_pending_save_tasks = DEFAULT_NPI_MAX_PENDING_SAVE_TASKS
     pending_save_tasks: list[asyncio.Task] = []
     context[_NPI_PENDING_SAVE_TASKS_KEY] = pending_save_tasks
     staged_source_record_counts: list[tuple[str, int]] = []
@@ -2083,7 +2082,7 @@ async def resolve_npi_address_archive(
         await db.scalar(f"SELECT count(*) FROM {schema}.{staging_table} WHERE address_key IS NULL;") or 0
     )
     if missing_key_rows:
-        configured_shards = int(os.getenv("HLTHPRT_ADDRESS_CANON_NPI_SHARDS", "16"))
+        configured_shards = DEFAULT_ADDRESS_CANON_NPI_SHARDS
         stamp_shards = 1 if missing_key_rows < 1_000_000 else configured_shards
         print(
             "NPI canonical address keys missing after load: "
@@ -2115,7 +2114,7 @@ async def resolve_npi_address_archive(
             staging_table,
             field_map,
             schema=schema,
-            shards=int(os.getenv("HLTHPRT_ADDRESS_CANON_NPI_SHARDS", "16")),
+            shards=DEFAULT_ADDRESS_CANON_NPI_SHARDS,
             cancel_check=cancel_check,
             update_existing=True,
         )
@@ -2690,7 +2689,7 @@ async def finalize_npi_import_attempt(ctx):  # pragma: no cover
                     )
 
                 preferred_archive = archive_table_name()
-                use_canonical_archive = _is_environment_enabled("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER")
+                use_canonical_archive = DEFAULT_ADDRESS_ARCHIVE_CUTOVER
                 archive_source = (
                     preferred_archive
                     if use_canonical_archive and await has_table(preferred_archive)

@@ -212,35 +212,21 @@ runs independent archive, coordinate, practice, and fallback checks in parallel.
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SOURCE_RECORD_IDS` (default `true`; set `false` for compacted serving refreshes to skip the expensive `source_record_ids` aggregation when final rows intentionally keep this array empty)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_FINAL_SUMMARY_COUNTS` (default `true`; set `false` for full serving refreshes to use the exact aggregate INSERT rowcount for staged rows and skip the final detailed count scan)
 - `keep_raw_stage` task parameter / `--keep-raw-stage` CLI option (default `false`; experiment/retry aid that leaves the raw stage table in place for reuse; do not enable for normal scheduled refreshes)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES` (default `false`; when `true`, skips all non-primary-key stage indexes and records them as skipped; intended only for bounded proof runs)
 - `reuse_stage` task parameter / `--reuse-stage` CLI option (default `false`; retry only, resumes from an already-materialized stage table for the current import id)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_WORK_MEM`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAINTENANCE_WORK_MEM`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEMP_FILE_LIMIT` (best effort; skipped automatically when the database role cannot set it)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_LOCK_TIMEOUT`
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT` (default `50ms`; transaction-local fallback timeout after `NOWAIT` lock acquisition)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_ATTEMPTS` (default `4`)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_BACKOFF_MS` (default `25`)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_MAX_BACKOFF_MS` (default `100`)
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_STATEMENT_TIMEOUT`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_SYNCHRONOUS_COMMIT`
 - `HLTHPRT_ENTITY_ADDRESS_UNIFIED_JIT`
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAX_PARALLEL_WORKERS_PER_GATHER`
 - `limit_per_source` task parameter / `--limit-per-source` CLI option (bounded pilots only; defaults publish to `false` and refuses live-schema publication)
 - `publish` / `skip_publish` task parameters / `--publish` / `--no-publish` CLI options (by default test mode and row-limited pilots skip publish, and full mode publishes)
 - `refresh_mode` task parameter / `--refresh-mode` CLI option (`full` or `provider-directory-partial`)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE` (default `3`; an authenticated operator request can also pass `provider_directory_source_batch_size`, and the CLI exposes `--provider-directory-source-batch-size`; set `0` only for deliberate unbatched Provider Directory partial runs)
-- `HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS` (default `4`, clamped `1..6`; parallel snapshot-pinned `ctid` copy workers for partial replacement heap composition; set `1` to force the guarded sequential copy path)
-- `HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES` (default `16384`; minimum ordinary-heap page count before partial replacement composition shards across parallel `ctid` workers)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES` (default `false`; when `true`, publish fails if archive rows still lack coordinates)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE` (default `false`; enables automatic NPI inference updates; review candidates are still populated when this is off)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NAME_FALLBACK_INFERENCE` (default `false`; enables expensive broad name+ZIP+street automatic inference after deterministic facility-anchor matches)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_NAME_INFERENCE` (default `false`; enables expensive NPPES organization-name fallback inference; otherwise those rows flow to the candidate review table)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_BROAD_INFERENCE` (default `false`; enables broad automatic NPPES exact-address and phone+ZIP inference; otherwise those rows remain review candidates)
-- `HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE` (default `false`; enables automatic `npi_other_identifier` regex matching for facility anchors)
-- `HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT` (default `25`)
-- `HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES` (default `false`; broad text-based NPPES review-candidate expansion beyond the default indexed `address_key` and primary phone+ZIP matching)
-- `HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER` (default `false`; includes `npi_other_identifier` regex evidence in the review-candidate table)
+- `provider_directory_source_batch_size` task parameter / `--provider-directory-source-batch-size` CLI option (default `100`; set `0` only for deliberate unbatched Provider Directory partial runs)
 
 ## Experiment Harness
 

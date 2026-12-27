@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import time
 from collections.abc import Awaitable, Callable
@@ -64,16 +63,6 @@ def _can_use_fast_post_stage(native: Any) -> bool:
     )
 
 
-def _int_env(name: str, default: int, *, minimum: int = 1, maximum: int = 32) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(minimum, min(maximum, int(raw)))
-    except ValueError:
-        return default
-
-
 def _parse_update_count(status: Any) -> int:
     parts = str(status or "").strip().split()
     if len(parts) == 2 and parts[0] == "UPDATE" and parts[1].isdigit():
@@ -89,7 +78,7 @@ async def _prepare_parallel_ctas_tx(
     work_mem: str = "512MB",
     disable_nestloop: bool = True,
 ) -> None:
-    gather_workers = _int_env("HLTHPRT_ENTITY_ADDRESS_POST_STAGE_PARALLEL_WORKERS", _DEFAULT_PARALLEL_WORKERS)
+    gather_workers = max(1, min(32, _DEFAULT_PARALLEL_WORKERS))
     await raw_conn.execute(f"SET LOCAL lock_timeout = '{_POST_STAGE_LOCK_TIMEOUT}'")
     await raw_conn.execute(f"LOCK TABLE {db_schema}.{stage_table} IN SHARE ROW EXCLUSIVE MODE")
     await raw_conn.execute(f"SET LOCAL max_parallel_workers_per_gather = {gather_workers}")
@@ -496,9 +485,7 @@ async def _export_alias_snapshot_id(coord_conn: Any) -> str:
 
 
 def _alias_ctid_budget_and_min_pages(native: Any, concurrency: int) -> tuple[int, int]:
-    min_pages = _int_env(
-        "HLTHPRT_ENTITY_ADDRESS_ALIAS_CTID_MIN_PAGES", _DEFAULT_ALIAS_CTID_MIN_PAGES, minimum=1, maximum=1_000_000
-    )
+    min_pages = max(1, min(1_000_000, _DEFAULT_ALIAS_CTID_MIN_PAGES))
     worker_budget = min(
         parallel_io._pool_worker_budget(native.db, max(1, int(concurrency))),
         parallel_io._available_pool_connections(native.db),

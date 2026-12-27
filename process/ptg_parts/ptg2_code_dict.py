@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 import struct
 from collections.abc import Iterable
@@ -30,7 +29,7 @@ PTG2_CODE_DICT_SNAPSHOT_TABLES = (
     PTG2_SNAPSHOT_CODE_SCOPE_TABLE,
 )
 PTG2_CODE_DICT_STORAGE_CONTRACT = "ptg2_code_dict_v1"
-PTG2_CODE_STORAGE_MODE_ENV = "HLTHPRT_PTG2_CODE_STORAGE_MODE"
+PTG2_DEFAULT_CODE_STORAGE_MODE = "dual"
 PTG2_CODE_STORAGE_MODES = frozenset({"dual", "dict_only", "legacy"})
 _CODE_DICT_HASH_HEADER = b"PTG2CODEDICT\x00\x01"
 _CODE_DICT_HASH_HEADER_HEX = _CODE_DICT_HASH_HEADER.hex()
@@ -87,11 +86,11 @@ def _first_mapping(query_output: Any) -> dict[str, Any]:
 def resolve_code_storage_mode(explicit_mode: str | None = None) -> str:
     """Return the configured write mode ('dual', 'dict_only', or 'legacy')."""
 
-    raw_mode = explicit_mode if explicit_mode is not None else os.getenv(PTG2_CODE_STORAGE_MODE_ENV, "dual")
-    normalized_mode = str(raw_mode or "dual").strip().lower()
+    raw_mode = PTG2_DEFAULT_CODE_STORAGE_MODE if explicit_mode is None else explicit_mode
+    normalized_mode = str(raw_mode or PTG2_DEFAULT_CODE_STORAGE_MODE).strip().lower()
     if normalized_mode not in PTG2_CODE_STORAGE_MODES:
         raise ValueError(
-            f"Unsupported {PTG2_CODE_STORAGE_MODE_ENV}={raw_mode!r}; expected one of {sorted(PTG2_CODE_STORAGE_MODES)}"
+            f"Unsupported PTG2 code storage mode={raw_mode!r}; expected one of {sorted(PTG2_CODE_STORAGE_MODES)}"
         )
     return normalized_mode
 
@@ -428,7 +427,7 @@ __all__ = [
     "PTG2_CODE_DICT_STORAGE_CONTRACT",
     "PTG2_CODE_DICT_TABLE",
     "PTG2_CODE_STORAGE_MODES",
-    "PTG2_CODE_STORAGE_MODE_ENV",
+    "PTG2_DEFAULT_CODE_STORAGE_MODE",
     "PTG2_CODE_TOKEN_TABLE",
     "PTG2_SNAPSHOT_CODE_MAP_TABLE",
     "PTG2_SNAPSHOT_CODE_SCOPE_TABLE",

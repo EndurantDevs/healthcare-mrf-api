@@ -170,8 +170,7 @@ def test_all_insurer_seeds_and_catalog_profiles():
         assert manifest_by_entry[insurer.entry_id]["resources"] == list(insurer.resources)
 
 
-def test_transport_settings_and_concurrency(monkeypatch):
-    monkeypatch.delenv(subject_token_fhir.CONCURRENCY_ENV, raising=False)
+def test_transport_settings_and_concurrency():
     for insurer in (REGENCE, BRIDGESPAN, PERFORMCARE_NJ):
         source_row = _source_for_insurer(insurer)
         assert insurer.api_base in directory.PAGINATION_CHECKPOINT_API_BASES
@@ -192,9 +191,7 @@ def test_transport_settings_and_concurrency(monkeypatch):
             is fhir_response._BcbsMiRequestSlots
         )
     assert subject_token_fhir.request_concurrency(directory, [_source_for_insurer(REGENCE)]) >= 32
-    monkeypatch.setenv(subject_token_fhir.CONCURRENCY_ENV, "999")
-    assert subject_token_fhir.partition_concurrency() == subject_token_fhir.MAX_CONCURRENCY
-    monkeypatch.setenv(subject_token_fhir.CONCURRENCY_ENV, "not-an-int")
+    assert subject_token_fhir.partition_concurrency(999) == subject_token_fhir.MAX_CONCURRENCY
     assert subject_token_fhir.partition_concurrency() == subject_token_fhir.DEFAULT_CONCURRENCY
 
 

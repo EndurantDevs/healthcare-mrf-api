@@ -82,10 +82,7 @@ def test_uhc_partition_helpers_fail_closed_at_bundle_edges():
 def test_uhc_partition_identity_respects_postal_gate(monkeypatch):
     source_config = _uhc_source()
     base_url = f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/Practitioner"
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS",
-        "off",
-    )
+    monkeypatch.setattr(fhir, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", False)
     assert fhir._uhc_partition_residual_error(source_config, "PractitionerRole") is None
     assert fhir._uhc_partition_checkpoint_type(source_config, "PractitionerRole") is None
     assert (
@@ -107,10 +104,7 @@ def test_uhc_partition_identity_respects_postal_gate(monkeypatch):
     )
     assert fhir._uhc_role_postal_prefix(source_config, "Location", base_url) is None
 
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS",
-        "1",
-    )
+    monkeypatch.setattr(fhir, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", True)
     role_url = f"{fhir.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?location.address-postalcode=606"
     assert fhir._uhc_role_postal_prefix(source_config, "PractitionerRole", role_url) == "606"
     source_config["_partition_checkpoint_source_ids"] = "uhc-alias"

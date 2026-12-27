@@ -16,10 +16,7 @@ from process.uhc_retained_registry_contract import (
 
 
 def _catalog_file(file_name: str) -> dict[str, object]:
-    source_url = (
-        "https://providermrf.uhc.com/api/stream/ui/ifp/providers/"
-        + file_name
-    )
+    source_url = "https://providermrf.uhc.com/api/stream/ui/ifp/providers/" + file_name
     catalog_modified_at = "2026-07-28T08:00:00Z"
     catalog_entry_sha256, file_id = expected_catalog_file_hash_pair(
         family="ifp",
@@ -99,28 +96,18 @@ class _DownloadSession:
         return self.response_context
 
 
-def test_large_source_concurrency_rejects_unbounded_configuration(
-    monkeypatch,
-):
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_PROVIDER_FILE_DOWNLOAD_CONCURRENCY",
-        str(acquisition.MAX_DOWNLOAD_CONCURRENCY + 1),
-    )
+def test_large_source_concurrency_rejects_unbounded_configuration():
     with pytest.raises(
         acquisition.UHCOfficialFileAcquisitionError,
         match="must not exceed",
     ):
-        acquisition.uhc_provider_file_download_concurrency()
+        acquisition.uhc_provider_file_download_concurrency(acquisition.MAX_DOWNLOAD_CONCURRENCY + 1)
 
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_PROVIDER_FILE_ADMISSION_CONCURRENCY",
-        str(acquisition.MAX_ADMISSION_CONCURRENCY + 1),
-    )
     with pytest.raises(
         acquisition.UHCOfficialFileAcquisitionError,
         match="must not exceed",
     ):
-        acquisition.uhc_provider_file_admission_concurrency()
+        acquisition.uhc_provider_file_admission_concurrency(acquisition.MAX_ADMISSION_CONCURRENCY + 1)
 
 
 @pytest.mark.asyncio
@@ -205,9 +192,7 @@ async def test_acquisition_reuses_exact_binding_and_admits_missing_file(
     cancel = AsyncMock()
     admit = AsyncMock()
     reusable = AsyncMock(
-        side_effect=lambda _connection, _catalog_hash, source_file_id: (
-            source_file_id == reused_file["file_id"]
-        )
+        side_effect=lambda _connection, _catalog_hash, source_file_id: source_file_id == reused_file["file_id"]
     )
     monkeypatch.setattr(
         acquisition,
@@ -241,9 +226,7 @@ async def test_acquisition_reuses_exact_binding_and_admits_missing_file(
     assert cancel.await_count == 2
     assert progress.await_count == 2
     admit.assert_awaited_once()
-    assert admit.await_args.kwargs["binding"].source_file_id == (
-        downloaded_file["file_id"]
-    )
+    assert admit.await_args.kwargs["binding"].source_file_id == (downloaded_file["file_id"])
     assert not source_path.exists()
     assert session.closed is False
 
@@ -274,11 +257,7 @@ async def test_acquisition_removes_download_when_native_admission_fails(
     monkeypatch.setattr(
         acquisition,
         "admit_retained_source",
-        AsyncMock(
-            side_effect=acquisition.UHCRetainedAdmissionError(
-                "native verifier rejected bytes"
-            )
-        ),
+        AsyncMock(side_effect=acquisition.UHCRetainedAdmissionError("native verifier rejected bytes")),
     )
 
     with pytest.raises(
@@ -308,34 +287,30 @@ def test_catalog_binding_rejects_identity_or_availability_drift():
 
 @pytest.mark.parametrize("raw_value", ["nope", "0", "-1", str(2**63)])
 def test_positive_environment_integer_rejects_invalid_values(
-    monkeypatch,
     raw_value,
 ):
-    monkeypatch.setenv("SYNTHETIC_POSITIVE_INTEGER", raw_value)
     with pytest.raises(
         acquisition.UHCOfficialFileAcquisitionError,
         match="must be a positive integer",
     ):
-        acquisition._positive_environment_integer(
+        acquisition._validated_positive_int(
             "SYNTHETIC_POSITIVE_INTEGER",
-            7,
+            raw_value,
         )
 
 
-def test_environment_integer_defaults_and_accepts_positive_value(monkeypatch):
-    monkeypatch.delenv("SYNTHETIC_POSITIVE_INTEGER", raising=False)
+def test_environment_integer_defaults_and_accepts_positive_value():
     assert (
-        acquisition._positive_environment_integer(
+        acquisition._validated_positive_int(
             "SYNTHETIC_POSITIVE_INTEGER",
             7,
         )
         == 7
     )
-    monkeypatch.setenv("SYNTHETIC_POSITIVE_INTEGER", "11")
     assert (
-        acquisition._positive_environment_integer(
+        acquisition._validated_positive_int(
             "SYNTHETIC_POSITIVE_INTEGER",
-            7,
+            "11",
         )
         == 11
     )
@@ -346,9 +321,7 @@ def test_environment_integer_defaults_and_accepts_positive_value(monkeypatch):
 def test_row_mapping_accepts_none_mapping_and_record_wrapper():
     assert acquisition._row_mapping(None) == {}
     assert acquisition._row_mapping({"a": 1}) == {"a": 1}
-    assert acquisition._row_mapping(SimpleNamespace(_mapping={"b": 2})) == {
-        "b": 2
-    }
+    assert acquisition._row_mapping(SimpleNamespace(_mapping={"b": 2})) == {"b": 2}
 
 
 @pytest.mark.parametrize(

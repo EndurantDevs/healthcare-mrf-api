@@ -11,7 +11,7 @@ from process.ptg_parts.canonical import (
     semantic_hash,
     semantic_sha256,
 )
-from process.ptg_parts.config import PTG2_PROVIDER_BUCKET_COUNT_ENV, _env_int
+from process.ptg_parts.config import PTG2_DEFAULT_PROVIDER_BUCKET_COUNT
 from process.ptg_parts.domain import (
     PTG2PriceAtomEvent,
     PTG2PriceSetValue,
@@ -63,9 +63,10 @@ def provider_hash_bucket(provider_set_hash: str, bucket_count: int = 256) -> str
     return format(bucket, f"0{width}x")
 
 
-def ptg2_provider_bucket_count() -> int:
+def ptg2_provider_bucket_count(bucket_count: int | None = None) -> int:
     """Return the configured positive count of PTG2 provider hash buckets."""
-    return max(_env_int(PTG2_PROVIDER_BUCKET_COUNT_ENV, 64), 1)
+    resolved = PTG2_DEFAULT_PROVIDER_BUCKET_COUNT if bucket_count is None else bucket_count
+    return max(int(resolved), 1)
 
 
 def build_price_atom(price: PTG2PriceAtomEvent | dict[str, Any]) -> dict[str, Any]:

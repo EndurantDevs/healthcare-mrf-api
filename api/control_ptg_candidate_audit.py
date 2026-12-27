@@ -3,21 +3,15 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+DEFAULT_PTG_CANDIDATE_AUDIT_MAX_ACTIVE = 8
 
 
 def ptg_candidate_audit_max_active() -> int:
     """Return the configured maximum concurrent distinct candidate-audit runs."""
-    raw_limit = os.getenv("HLTHPRT_PTG_CANDIDATE_AUDIT_MAX_ACTIVE", "").strip()
-    try:
-        configured_limit = int(raw_limit) if raw_limit else None
-    except ValueError:
-        configured_limit = None
-    if configured_limit is None or configured_limit <= 0:
-        return 8
-    return min(configured_limit, 32)
+    return DEFAULT_PTG_CANDIDATE_AUDIT_MAX_ACTIVE
 
 
 def ptg_candidate_audit_scope(params: Any) -> tuple[str | None, str | None]:

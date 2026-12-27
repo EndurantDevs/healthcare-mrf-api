@@ -301,7 +301,7 @@ async def test_process_data_publishes_county_and_weighted_zip_rows(monkeypatch):
         client,
         {"01001": [("12345", 3), ("12346", 1)]},
     )
-    monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_BATCH_SIZE", "2")
+    monkeypatch.setattr(module, "DEFAULT_BATCH_SIZE", 2)
     worker_state_by_name = {"import_date": "20250725", "context": {}}
 
     await module.process_data(worker_state_by_name)
@@ -333,7 +333,7 @@ async def test_process_data_test_limit_and_http_failure_close_clients(monkeypatc
         _Response([source_row_by_field, dict(source_row_by_field, BENE_FIPS_CD="01003")]),
     )
     _patch_process_dependencies(monkeypatch, module, limited_client, {"01001": [("12345", 1)]})
-    monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_TEST_ROWS", "1")
+    monkeypatch.setattr(module, "DEFAULT_TEST_ROWS", 1)
     await module.process_data(
         {"import_date": "20250725", "context": {}},
         {"test_mode": True},
@@ -498,8 +498,8 @@ class _TextResponse:
 async def test_medicare_enrollment_retries_empty_body_rate_limit_and_offset_zero(monkeypatch):
     """Verify retries recover from empty 200 bodies, 429 Retry-After, and empty offset=0 pages, while 404 fails fast."""
     module = _module()
-    monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_BACKOFF_SECONDS", "0")
-    monkeypatch.setenv("HLTHPRT_MEDICARE_ENROLLMENT_HTTP_MAX_ATTEMPTS", "4")
+    monkeypatch.setattr(module, "DEFAULT_HTTP_BASE_BACKOFF_SECONDS", 0.0)
+    monkeypatch.setattr(module, "DEFAULT_HTTP_MAX_ATTEMPTS", 4)
     sleep_mock = AsyncMock()
     monkeypatch.setattr(module.asyncio, "sleep", sleep_mock)
     api_url = "https://example.test/data-api/v1/dataset/abc/data"

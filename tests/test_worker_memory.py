@@ -53,7 +53,6 @@ def test_worker_heap_freeze_keeps_normal_gc_enabled_and_unfreezes_on_shutdown(
     monkeypatch,
 ):
     call_names, enabled_by_name = _install_gc_spies(monkeypatch)
-    monkeypatch.delenv("HLTHPRT_API_WORKER_GC_FREEZE_ENABLED", raising=False)
 
     worker_memory.freeze_api_worker_heap()
     worker_memory.freeze_api_worker_heap()
@@ -90,10 +89,9 @@ def test_worker_shutdown_reenables_gc_if_an_external_hook_disabled_it(monkeypatc
     assert enabled_by_name["value"]
 
 
-@pytest.mark.parametrize("disabled_value", ["0", "false", "NO", "off", "disabled"])
-def test_worker_heap_freeze_has_explicit_disable_switch(monkeypatch, disabled_value):
+def test_worker_heap_freeze_has_explicit_disable_switch(monkeypatch):
     call_names, _enabled_by_name = _install_gc_spies(monkeypatch)
-    monkeypatch.setenv("HLTHPRT_API_WORKER_GC_FREEZE_ENABLED", disabled_value)
+    monkeypatch.setattr(worker_memory, "WORKER_GC_FREEZE_ENABLED", False)
 
     worker_memory.freeze_api_worker_heap()
     assert call_names == []

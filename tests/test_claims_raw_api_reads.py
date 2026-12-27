@@ -76,7 +76,6 @@ async def _consume(monkeypatch, consumer, session):
             {"include_code_details": "1"},
         )
     if consumer == "year":
-        monkeypatch.delenv("HLTHPRT_NPI_FILTER_DEFAULT_YEAR", raising=False)
         monkeypatch.setattr(npi, "_is_table_available", AsyncMock(return_value=True))
         return await npi._resolve_filter_year(None, True, True, session=session)
     if consumer == "autocomplete":

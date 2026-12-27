@@ -7,7 +7,6 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-import os
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime
@@ -25,6 +24,7 @@ CMS_EDUCATION_SOURCE_KEY = "cms-doctors"
 CMS_EDUCATION_DATASET_ID = "mj5m-pzi6"
 MIN_EDUCATION_ROWS = 10_000
 MIN_EDUCATION_PUBLISH_RATIO = 0.80
+DEFAULT_TEST_ROWS = 5000
 
 
 def _copy_record_bytes(record):
@@ -210,9 +210,7 @@ async def _stage_education_rows(source_path, stage_cls, manifest, ctx, task) -> 
     education_rows = []
     seen_education_keys = set()
     source_rows = 0
-    row_limit = (
-        int(os.getenv("HLTHPRT_CMS_DOCTORS_TEST_ROWS", "5000")) if ctx.get("context", {}).get("test_mode") else None
-    )
+    row_limit = int(DEFAULT_TEST_ROWS) if ctx.get("context", {}).get("test_mode") else None
     with open_doctors_csv(source_path) as reader:
         fieldnames = [str(name).lower() for name in reader.fieldnames or []]
         if len(fieldnames) != len(set(fieldnames)):

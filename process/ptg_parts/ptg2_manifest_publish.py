@@ -15,12 +15,26 @@ from typing import Any, Callable, Mapping
 from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES
 from db.connection import db
 from process.ptg_parts.config import (
+    PTG2_DEFAULT_UNLOGGED_STAGE,
     PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3,
-    PTG2_UNLOGGED_STAGE_ENV, _env_bool, _is_postgres_binary_snapshot_arch,
-    _is_postgres_binary_v3_arch, _ptg2_snapshot_arch_from_env)
+    _is_postgres_binary_snapshot_arch,
+    _is_postgres_binary_v3_arch,
+    _ptg2_snapshot_arch_from_env,
+)
+from process.ptg_parts.db_tables import _exact_table_rows, _has_rows_in_table, _is_table_available, _quote_ident
+from process.ptg_parts.live_progress import write_live_progress
 from process.ptg_parts.ptg2_artifact_blobs import (
     ptg2_artifact_db_retain_local_cache,
     ptg2_artifact_id_from_db_uri,
+)
+from process.ptg_parts.ptg2_manifest_artifacts import (
+    PTG2_PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES,
+    PTG2_PROVIDER_MEMBERSHIP_GRAPH_CHUNK_BYTES,
+    PTG2_PROVIDER_MEMBERSHIP_GRAPH_VERSION,
+    PTG2ManifestArtifactError,
+    membership_index_fence_metadata,
+    read_global_sidecar_entries,
+    validate_v3_graph_db_entry,
 )
 from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
 from process.ptg_parts.ptg2_shared_blocks import PTG2_V4_SHARED_GENERATION
@@ -30,33 +44,16 @@ from process.ptg_parts.ptg2_v4_attempt_registry import (
 from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
     register_attempt_stage_tables,
 )
-from process.ptg_parts.db_tables import (_exact_table_rows, _quote_ident,
-                                         _has_rows_in_table, _is_table_available)
-from process.ptg_parts.live_progress import write_live_progress
-from process.ptg_parts.ptg2_manifest_artifacts import (
-    PTG2ManifestArtifactError,
-    PTG2_PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES,
-    PTG2_PROVIDER_MEMBERSHIP_GRAPH_CHUNK_BYTES,
-    PTG2_PROVIDER_MEMBERSHIP_GRAPH_VERSION,
-    membership_index_fence_metadata,
-    read_global_sidecar_entries,
-    validate_v3_graph_db_entry,
-)
 from process.ptg_parts.snapshot_tables import _ptg2_snapshot_index_name
 
-PTG2_MANIFEST_SERVING_COPY_ENV = "HLTHPRT_PTG2_MANIFEST_SERVING_COPY_PATH"
-PTG2_MANIFEST_LEAN_SERVING_COPY_ENV = "HLTHPRT_PTG2_MANIFEST_LEAN_SERVING_COPY_PATH"
-PTG2_MANIFEST_LEAN_DIRECT_COPY_ENV = "HLTHPRT_PTG2_MANIFEST_LEAN_DIRECT_COPY"
 PTG2_MANIFEST_SERVING_LAYOUT_LEAN_PROVIDER_KEY = "lean_provider_key_v1"
 PTG2_MANIFEST_PRICE_ATOM_LAYOUT_LEAN_DICT_V2 = "lean_dict_v2"
 PTG2_MANIFEST_PROVIDER_GROUP_LOCATION_TABLE_ENV = "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_LOCATION_TABLE"
-PTG2_MANIFEST_PROVIDER_GROUP_LOCATION_INDEX_PROFILE_ENV = (
-    "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_LOCATION_INDEX_PROFILE"
-)
+PTG2_MANIFEST_PROVIDER_GROUP_LOCATION_INDEX_PROFILE_ENV = "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_LOCATION_INDEX_PROFILE"
 PTG2_MANIFEST_PROVIDER_SET_COMPONENT_TABLE_ENV = "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_TABLE"
 PTG2_MANIFEST_PROVIDER_GROUP_RATE_SCOPE_TABLE_ENV = "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_RATE_SCOPE_TABLE"
-PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS_ENV = "HLTHPRT_PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS"
-PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM_ENV = "HLTHPRT_PTG2_POSTGRES_BINARY_NATURAL_LEAN_STREAM"
+PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS: bool | None = None
+PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM: bool | None = None
 logger = logging.getLogger(__name__)
 _MAX_PARTIAL_ZIP_TAXONOMY_INDEX_CODES = 12
 _PROVIDER_GROUP_LOCATION_INDEX_PROFILE_FULL = "full"
@@ -101,8 +98,7 @@ def _emit_ptg2_manifest_publish_progress(
     completed_steps = max(0, min(int(done), total_steps))
     if pct is None:
         pct = _MANIFEST_PUBLISH_DETAIL_START_PCT + (
-            (completed_steps / total_steps)
-            * (_MANIFEST_PUBLISH_DETAIL_END_PCT - _MANIFEST_PUBLISH_DETAIL_START_PCT)
+            (completed_steps / total_steps) * (_MANIFEST_PUBLISH_DETAIL_END_PCT - _MANIFEST_PUBLISH_DETAIL_START_PCT)
         )
     progress_message = message or f"publishing {publish_step}"
     progress_payload_map = {
@@ -117,11 +113,7 @@ def _emit_ptg2_manifest_publish_progress(
         "source": "ptg2-manifest-publish-progress",
         "confidence": "live",
         "publish_step": publish_step,
-        **{
-            key: detail_value
-            for key, detail_value in progress_details.items()
-            if detail_value is not None
-        },
+        **{key: detail_value for key, detail_value in progress_details.items() if detail_value is not None},
     }
     try:
         write_live_progress(**progress_payload_map)
@@ -158,7 +150,7 @@ def _artifact_chunk_count(entry: Mapping[str, Any]) -> int | None:
     try:
         byte_count = int(entry.get("byte_count") or 0)
         chunk_bytes = int(entry.get("chunk_bytes") or 0)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if byte_count <= 0 or chunk_bytes <= 0:
         return None
@@ -363,14 +355,14 @@ def _ptg2_manifest_snapshot_arch() -> str:
 
 
 def _use_parallel_dictionary_rewrite() -> bool:
-    if os.getenv(PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS_ENV) is not None:
-        return _env_bool(PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS_ENV, True)
+    if PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS is not None:
+        return PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS
     return _is_postgres_binary_snapshot_arch(_ptg2_manifest_snapshot_arch())
 
 
 def _is_natural_lean_stream_enabled() -> bool:
-    if os.getenv(PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM_ENV) is not None:
-        return _env_bool(PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM_ENV, True)
+    if PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM is not None:
+        return PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM
     return _is_postgres_binary_snapshot_arch(_ptg2_manifest_snapshot_arch())
 
 
@@ -388,7 +380,7 @@ def _ptg2_manifest_stage_table_name(token: str) -> str:
 
 def _ptg2_manifest_stage_suffix(serving_stage_table: str) -> str:
     prefix = "ptg2_manifest_stage_serving_"
-    return serving_stage_table[len(prefix):] if serving_stage_table.startswith(prefix) else serving_stage_table
+    return serving_stage_table[len(prefix) :] if serving_stage_table.startswith(prefix) else serving_stage_table
 
 
 def _ptg2_manifest_support_stage_table(serving_stage_table: str, kind: str) -> str:
@@ -424,9 +416,7 @@ async def _create_serving_stage_table(
     ]
     if storage_generation == PTG2_V4_SHARED_GENERATION:
         if snapshot_id is None or internal_run_id is None:
-            raise RuntimeError(
-                "V4 serving stages require snapshot and internal-run coordinates"
-            )
+            raise RuntimeError("V4 serving stages require snapshot and internal-run coordinates")
         await register_attempt_stage_tables(
             db,
             schema_name=schema_name,
@@ -444,7 +434,7 @@ async def _create_serving_stage_table(
 async def _create_price_atom_stage_table(serving_stage_table: str) -> str:
     schema_name = resolve_ptg2_schema()
     stage_table = _ptg2_manifest_support_stage_table(serving_stage_table, "price_atom")
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     id_type = _ptg2_id_sql_type()
     await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};")
     await db.status(
@@ -468,7 +458,7 @@ async def _create_price_atom_stage_table(serving_stage_table: str) -> str:
 async def _create_price_atom_member_stage_table(serving_stage_table: str) -> str:
     schema_name = resolve_ptg2_schema()
     stage_table = _ptg2_manifest_support_stage_table(serving_stage_table, "price_set_atom")
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     id_type = _ptg2_id_sql_type()
     await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};")
     await db.status(
@@ -488,11 +478,9 @@ async def _create_price_set_summary_stage_table(serving_stage_table: str) -> str
         serving_stage_table,
         "price_set_summary",
     )
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     id_type = _ptg2_id_sql_type()
-    await db.status(
-        f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};"
-    )
+    await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};")
     await db.status(
         f"""
         CREATE {storage_mode}TABLE {_quote_ident(schema_name)}.{_quote_ident(stage_table)} (
@@ -507,7 +495,7 @@ async def _create_price_set_summary_stage_table(serving_stage_table: str) -> str
 async def _create_provider_group_member_stage(serving_stage_table: str) -> str:
     schema_name = resolve_ptg2_schema()
     stage_table = _ptg2_manifest_support_stage_table(serving_stage_table, "provider_group_member")
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     id_type = _ptg2_id_sql_type()
     await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};")
     await db.status(
@@ -538,7 +526,7 @@ async def _create_provider_npi_scope_stage(serving_stage_table: str) -> str:
 async def _create_code_count_stage_table(serving_stage_table: str) -> str:
     schema_name = resolve_ptg2_schema()
     stage_table = _ptg2_manifest_support_stage_table(serving_stage_table, "code_count")
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};")
     await db.status(
         f"""
@@ -556,7 +544,7 @@ async def _create_code_count_stage_table(serving_stage_table: str) -> str:
 async def _create_provider_set_dictionary_stage(serving_stage_table: str) -> str:
     schema_name = resolve_ptg2_schema()
     stage_table = _ptg2_manifest_support_stage_table(serving_stage_table, "provider_set_dictionary")
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     id_type = _ptg2_id_sql_type()
     await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(stage_table)};")
     await db.status(
@@ -788,9 +776,7 @@ async def _copy_ptg2_manifest_file(
             raise NotImplementedError("Active database driver does not expose copy_to_table")
         with copy_path.open("rb") as source_file:
             measured_source = (
-                _MeasuredCopyReader(source_file, progress_callback)
-                if progress_callback is not None
-                else source_file
+                _MeasuredCopyReader(source_file, progress_callback) if progress_callback is not None else source_file
             )
             await copy_to_table(
                 target_table,
@@ -815,10 +801,7 @@ def _is_unique_index_duplicate(exc: Exception) -> bool:
     return (
         "uniqueviolation" in message
         or "unique violation" in message
-        or (
-            "could not create unique index" in message
-            and ("duplicate" in message or "duplicated" in message)
-        )
+        or ("could not create unique index" in message and ("duplicate" in message or "duplicated" in message))
     )
 
 
@@ -930,16 +913,13 @@ def _require_complete_v3_graph_shards(
     """Require all graph directions independently for every source shard."""
 
     if not observed_names_by_shard:
-        raise RuntimeError(
-            "PTG2 postgres_binary_v3 provider graph is incomplete; no source shards"
-        )
+        raise RuntimeError("PTG2 postgres_binary_v3 provider graph is incomplete; no source shards")
     for source_shard_id, observed_names in observed_names_by_shard.items():
         missing_names = _PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES - observed_names
         if missing_names:
             raise RuntimeError(
                 f"PTG2 postgres_binary_v3 provider graph source shard {source_shard_id!r} "
-                "is incomplete; missing "
-                + ", ".join(sorted(missing_names))
+                "is incomplete; missing " + ", ".join(sorted(missing_names))
             )
 
 
@@ -955,10 +935,7 @@ def _retain_v3_provider_graph_artifacts(
             retained_sidecars = []
             for sidecar_metadata in artifact_metadata:
                 artifact_name = _ptg2_sidecar_entry_name("", sidecar_metadata)
-                if (
-                    isinstance(sidecar_metadata, Mapping)
-                    and artifact_name in _PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES
-                ):
+                if isinstance(sidecar_metadata, Mapping) and artifact_name in _PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES:
                     retained_sidecar_map = dict(sidecar_metadata)
                     retained_sidecars.append(retained_sidecar_map)
                     _record_v3_graph_shard(
@@ -970,10 +947,7 @@ def _retain_v3_provider_graph_artifacts(
                 artifact_by_name[name] = retained_sidecars
             continue
         artifact_name = _ptg2_sidecar_entry_name(str(name), artifact_metadata)
-        if (
-            isinstance(artifact_metadata, Mapping)
-            and artifact_name in _PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES
-        ):
+        if isinstance(artifact_metadata, Mapping) and artifact_name in _PROVIDER_MEMBERSHIP_GRAPH_ARTIFACT_NAMES:
             retained_artifact_map = dict(artifact_metadata)
             artifact_by_name[str(name)] = retained_artifact_map
             _record_v3_graph_shard(
@@ -1023,9 +997,7 @@ def _require_v3_graph_db_artifacts(
                 for index, sidecar in enumerate(value)
             ]
             continue
-        stored_artifact_by_name[name] = _v3_graph_db_entry(
-            str(name), value, observed_names_by_shard
-        )
+        stored_artifact_by_name[name] = _v3_graph_db_entry(str(name), value, observed_names_by_shard)
     _require_complete_v3_graph_shards(observed_names_by_shard)
     return stored_artifact_by_name
 
@@ -1078,7 +1050,7 @@ def _serving_binary_atom_key_bits(serving_binary_manifest: Mapping[str, Any] | N
         return None
     try:
         return int(dense_atom_keys.get("atom_key_bits"))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -1183,10 +1155,7 @@ async def _create_inferred_taxonomy_zip_indexes(
                 {
                     int(int_code_value)
                     for taxonomy_row in taxonomy_rows
-                    if (
-                        int_code_value := _row_value(taxonomy_row, "int_code")
-                    )
-                    is not None
+                    if (int_code_value := _row_value(taxonomy_row, "int_code")) is not None
                 }
             )
             if not int_codes:
@@ -1536,7 +1505,7 @@ async def _rewrite_price_atom_lean_dictionary(
     if not await _is_table_available(schema_name, price_atom_table):
         return None
 
-    temporary_storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    temporary_storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     id_type = _ptg2_id_sql_type()
     lean_table = _ptg2_snapshot_index_name(price_atom_table, "lean")
     keyed_dictionary_table = _ptg2_snapshot_index_name(price_atom_dictionary_table, "lookup")
@@ -1629,9 +1598,10 @@ async def _rewrite_price_atom_lean_dictionary(
         FROM {_quote_ident(schema_name)}.{_quote_ident(price_atom_dictionary_table)};
         """
     )
-    if int(
-        await db.scalar(
-            f"""
+    if (
+        int(
+            await db.scalar(
+                f"""
             SELECT count(*)
               FROM (
                 SELECT attr_kind, text_lookup_key AS lookup_key
@@ -1647,9 +1617,11 @@ async def _rewrite_price_atom_lean_dictionary(
                 HAVING count(*) > 1
               ) collisions;
             """
+            )
+            or 0
         )
-        or 0
-    ) > 0:
+        > 0
+    ):
         raise RuntimeError(
             f"PTG2 price atom dictionary lookup key collision in {schema_name}.{price_atom_dictionary_table}"
         )
@@ -1747,14 +1719,11 @@ async def _rewrite_price_atom_lean_dictionary(
         RENAME TO {_quote_ident(price_atom_table)};
         """
     )
-    await db.status(
-        f"ANALYZE {_quote_ident(schema_name)}.{_quote_ident(price_atom_table)};"
-    )
+    await db.status(f"ANALYZE {_quote_ident(schema_name)}.{_quote_ident(price_atom_table)};")
     await db.status(f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(keyed_dictionary_table)};")
-    should_keep_dictionary_table = (
-        price_atom_layout != PTG2_MANIFEST_PRICE_ATOM_LAYOUT_LEAN_DICT_V2
-        or len(constant_key_by_column) < len(_price_atom_dictionary_columns_by_attr())
-    )
+    should_keep_dictionary_table = price_atom_layout != PTG2_MANIFEST_PRICE_ATOM_LAYOUT_LEAN_DICT_V2 or len(
+        constant_key_by_column
+    ) < len(_price_atom_dictionary_columns_by_attr())
     if should_keep_dictionary_table and price_atom_layout != PTG2_MANIFEST_PRICE_ATOM_LAYOUT_LEAN_DICT_V2:
         dictionary_index = _ptg2_snapshot_index_name(price_atom_dictionary_table, "key_idx")
         await db.status(
@@ -2008,7 +1977,9 @@ async def _build_direct_lean_provider_sets(
     await db.status(
         f"DROP TABLE IF EXISTS {_quote_ident(schema_name)}.{_quote_ident(provider_set_dictionary_table)} CASCADE;"
     )
-    if provider_set_dictionary_stage_table and await _is_table_available(schema_name, provider_set_dictionary_stage_table):
+    if provider_set_dictionary_stage_table and await _is_table_available(
+        schema_name, provider_set_dictionary_stage_table
+    ):
         await db.status(
             f"""
             CREATE {storage_mode}TABLE {_quote_ident(schema_name)}.{_quote_ident(provider_set_dictionary_table)} AS
@@ -2140,9 +2111,7 @@ def _ptg2_manifest_artifacts_manifest(
                 if isinstance(sidecar_data, Mapping):
                     sidecars.append(dict(sidecar_data))
                 else:
-                    sidecars.append(
-                        {"name": f"sidecar_{index}", "path": str(sidecar_data)}
-                    )
+                    sidecars.append({"name": f"sidecar_{index}", "path": str(sidecar_data)})
             continue
         if isinstance(sidecar_value, Mapping):
             artifact_entry_map = dict(sidecar_value)
@@ -2154,13 +2123,13 @@ def _ptg2_manifest_artifacts_manifest(
     return artifact_manifest_map
 
 
-PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD_ENV = "HLTHPRT_PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD"
+PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD: bool | None = None
 
 
 def should_use_lean_source_guard(*, arch_version: str, skip_final_serving_table: bool) -> bool:
     """Return whether publish should build the transient lean-source uniqueness guard."""
-    if os.getenv(PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD_ENV) is not None:
-        return _env_bool(PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD_ENV, True)
+    if PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD is not None:
+        return PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD
     if _is_postgres_binary_snapshot_arch(arch_version) and skip_final_serving_table:
         return False
     return True

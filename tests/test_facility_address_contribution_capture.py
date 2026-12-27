@@ -179,7 +179,7 @@ async def test_native_source_capture_excludes_accumulated_alias_fields_and_reuse
     if os.getenv("HP_FACILITY_CAPTURE_POSTGRES_TEST") != "1" or "test" not in os.getenv("HLTHPRT_DB_DATABASE", ""):
         pytest.skip("requires an explicitly enabled disposable migrated test database")
     monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_RUST_MATERIALIZE", "false")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_ENABLED", "false")
+    monkeypatch.setattr(address_canon, "DEFAULT_ZIP_RESTORE_ENABLED", False)
     schema = os.environ.get("HLTHPRT_DB_SCHEMA", "mrf")
     fixture_id = uuid4().hex
     stage = f"facility_capture_source_{fixture_id}"

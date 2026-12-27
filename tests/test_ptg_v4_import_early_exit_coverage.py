@@ -15,7 +15,6 @@ from tests.ptg_v4_import_orchestration_support import (
     install_import_boundary,
 )
 
-
 process_ptg = importlib.import_module("process.ptg")
 
 
@@ -25,17 +24,13 @@ async def test_provider_reference_url_is_rejected_before_database_setup():
 
     with pytest.raises(ValueError, match="provider_ref_url is not supported"):
         await process_ptg._main_with_artifact_lease(
-            **import_arguments(
-                provider_ref_url="https://example.test/provider-reference.json"
-            )
+            **import_arguments(provider_ref_url="https://example.test/provider-reference.json")
         )
 
 
 @pytest.mark.asyncio
-async def test_production_import_requires_an_explicit_source_key(monkeypatch):
+async def test_production_import_requires_an_explicit_source_key():
     """Fail production orchestration when no durable source identity exists."""
-
-    monkeypatch.delenv("HLTHPRT_PTG2_SOURCE_KEY", raising=False)
 
     with pytest.raises(ValueError, match="require --source-key"):
         await process_ptg._main_with_artifact_lease(
@@ -45,16 +40,13 @@ async def test_production_import_requires_an_explicit_source_key(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_test_import_derives_source_key_and_ignores_invalid_byte_cap(
+async def test_test_import_derives_source_key_and_uses_default_byte_cap(
     monkeypatch,
-    caplog,
 ):
-    """Use the test import identity and default byte cap after invalid input."""
+    """Use the test import identity and default byte cap in test mode."""
 
     boundary = install_import_boundary(monkeypatch, process_ptg)
     process_toc = AsyncMock(return_value=[{"type": "unsupported", "url": "x"}])
-    monkeypatch.delenv("HLTHPRT_PTG2_SOURCE_KEY", raising=False)
-    monkeypatch.setenv("HLTHPRT_PTG2_TEST_MAX_BYTES", "not-an-integer")
     monkeypatch.setattr(process_ptg, "fetch_max_bytes", lambda _default: 4321)
     monkeypatch.setattr(process_ptg, "_process_table_of_contents", process_toc)
 
@@ -69,7 +61,6 @@ async def test_test_import_derives_source_key_and_ignores_invalid_byte_cap(
     snapshot_row = boundary.push.await_args_list[0].args[0][0]
     assert snapshot_row["status"] == process_ptg.PTG2_STATUS_BUILDING
     assert process_toc.await_args.kwargs["max_bytes"] == 4321
-    assert "Ignoring invalid HLTHPRT_PTG2_TEST_MAX_BYTES" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -150,9 +141,7 @@ async def test_full_rebuild_refuses_a_completed_snapshot(
         process_ptg.PTG2FullRebuildFreshnessError,
         match="already completed",
     ) as raised:
-        await process_ptg._main_with_artifact_lease(
-            **import_arguments(full_rebuild_scope_digest="a" * 64)
-        )
+        await process_ptg._main_with_artifact_lease(**import_arguments(full_rebuild_scope_digest="a" * 64))
 
     assert raised.value.metrics_by_name["existing_snapshot_reused"] is True
     assert boundary.lock.exit_count == 1
@@ -256,9 +245,7 @@ async def test_validated_retry_can_leave_activation_deferred(monkeypatch):
     )
     monkeypatch.setattr(process_ptg, "_finalize_resumed_terminal_attempt", AsyncMock())
 
-    candidate_response = await process_ptg._main_with_artifact_lease(
-        **import_arguments()
-    )
+    candidate_response = await process_ptg._main_with_artifact_lease(**import_arguments())
 
     assert candidate_response == {"activation_status": "deferred"}
     assert resume.await_args.kwargs["auto_activate"] is False
@@ -284,9 +271,7 @@ async def test_validated_retry_activation_survives_old_state_cleanup(
             "status": process_ptg.PTG2_STATUS_VALIDATED,
         },
     )
-    cleanup = AsyncMock(
-        side_effect=RuntimeError("cleanup unavailable") if cleanup_fails else None
-    )
+    cleanup = AsyncMock(side_effect=RuntimeError("cleanup unavailable") if cleanup_fails else None)
     refresh = AsyncMock(return_value={"status": "queued"})
     monkeypatch.setattr(process_ptg, "_should_auto_activate_ptg2_candidates", lambda: True)
     monkeypatch.setattr(
@@ -302,9 +287,7 @@ async def test_validated_retry_activation_survives_old_state_cleanup(
     )
     monkeypatch.setattr(process_ptg, "_finalize_resumed_terminal_attempt", AsyncMock())
 
-    candidate_response = await process_ptg._main_with_artifact_lease(
-        **import_arguments(test_mode=True)
-    )
+    candidate_response = await process_ptg._main_with_artifact_lease(**import_arguments(test_mode=True))
 
     assert candidate_response["activation_status"] == "activated"
     assert candidate_response["address_refresh"] == {"status": "queued"}
@@ -325,13 +308,9 @@ async def test_table_of_contents_failure_records_terminal_failure(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="strict V3 never publishes partial"):
-        await process_ptg._main_with_artifact_lease(
-            **import_arguments(toc_urls=["https://example.test/toc.json"])
-        )
+        await process_ptg._main_with_artifact_lease(**import_arguments(toc_urls=["https://example.test/toc.json"]))
 
-    persisted = (
-        process_ptg._mark_ptg2_import_failed.await_args.args[0].report
-    )
+    persisted = process_ptg._mark_ptg2_import_failed.await_args.args[0].report
     assert persisted["toc_failures"] == [
         {
             "url": "https://example.test/toc.json",
@@ -353,13 +332,9 @@ async def test_empty_table_of_contents_is_not_a_successful_import(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="discovered zero rate files"):
-        await process_ptg._main_with_artifact_lease(
-            **import_arguments(toc_urls=["https://example.test/toc.json"])
-        )
+        await process_ptg._main_with_artifact_lease(**import_arguments(toc_urls=["https://example.test/toc.json"]))
 
-    persisted = (
-        process_ptg._mark_ptg2_import_failed.await_args.args[0].report
-    )
+    persisted = process_ptg._mark_ptg2_import_failed.await_args.args[0].report
     assert persisted["jobs_discovered"] == 0
     assert persisted["files_processed"] == 0
 

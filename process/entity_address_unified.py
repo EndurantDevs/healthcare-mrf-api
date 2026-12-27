@@ -165,6 +165,14 @@ DEFAULT_SUPPORT_HEAP_LOAD = True
 DEFAULT_BUILD_NETWORK_BRIDGE = False
 DEFAULT_BUILD_CODE_BRIDGES = True
 DEFAULT_BUILD_FACILITY_CANDIDATES = True
+DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT = 25
+DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES = False
+DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER = False
+DEFAULT_ENABLE_INFERENCE = False
+DEFAULT_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE = False
+DEFAULT_ENABLE_NAME_FALLBACK_INFERENCE = False
+DEFAULT_ENABLE_NPPES_NAME_INFERENCE = False
+DEFAULT_ENABLE_NPPES_BROAD_INFERENCE = False
 DEFAULT_SERVING_ONLY_REFRESH = False
 DEFAULT_SPLIT_ARRAY_AGGREGATES = False
 DEFAULT_REQUIRE_INLINE_SOURCE_EVIDENCE = False
@@ -286,7 +294,7 @@ class _SupportBridgeSpec:
     label: str
     columns: tuple[str, ...]
     builder: object
-    shard_env: str | None = None
+    supports_sharding: bool = False
     default_shards: int = 1
 
 
@@ -460,12 +468,9 @@ async def _assert_current_provider_directory_dataset(
 
 
 def _provider_directory_source_batch_size(task: dict) -> int:
-    raw = (
-        task.get("provider_directory_source_batch_size")
-        or task.get("provider_directory_batch_size")
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE")
-        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_BATCH_SIZE")
-    )
+    raw = task.get("provider_directory_source_batch_size")
+    if raw in (None, ""):
+        raw = task.get("provider_directory_batch_size")
     if raw in (None, ""):
         return DEFAULT_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE
     return max(int(raw), 0)
@@ -883,8 +888,6 @@ def _is_support_code_location_index(stage_cls, index: dict) -> bool:
 def _stage_index_profile() -> str:
     if candidate_preparation.current() is not None:
         return "all"
-    if _is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", False):
-        return "none"
     raw = (
         (os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE") or DEFAULT_STAGE_INDEX_PROFILE).strip().lower()
     )
@@ -1027,10 +1030,7 @@ def _post_publish_index_plan(
 
 def _is_stage_index_enabled(stage_cls, index: dict) -> bool:
     if _is_support_code_location_index(stage_cls, index):
-        return _is_env_enabled(
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES",
-            DEFAULT_SUPPORT_CODE_LOCATION_INDEXES,
-        )
+        return DEFAULT_SUPPORT_CODE_LOCATION_INDEXES
     if getattr(stage_cls, "__main_table__", "") != EntityAddressUnified.__main_table__:
         return True
     index_name = index.get("name", "_".join(index.get("index_elements") or ()))
@@ -1172,10 +1172,7 @@ async def _compact_hot_row_source_record_ids(
     """Compact source-record identifiers while preserving stage row identity."""
 
     phase_context = context if context is not None else {}
-    if _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE",
-        DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE,
-    ):
+    if DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE:
         return await _rewrite_compacted_source_record_ids_stage(
             db_schema,
             stage_table,
@@ -1874,10 +1871,7 @@ async def _prepare_support_stage_tables(db_schema: str, import_date: str) -> dic
     stage_classes = _publish_guard.support_stage_classes_for_schema(
         _support_stage_classes, EntityAddressUnified, import_date, db_schema
     )
-    should_use_heap_load = _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_HEAP_LOAD",
-        DEFAULT_SUPPORT_HEAP_LOAD,
-    )
+    should_use_heap_load = DEFAULT_SUPPORT_HEAP_LOAD
     for stage_cls in stage_classes.values():
         await preparation_admission.create_stage_table(db_schema, stage_cls)
         if should_use_heap_load:
@@ -2230,10 +2224,7 @@ async def _run_entity_address_cutover(
     """Atomically publish an address stage with local semantic fences."""
 
     _require_geo_candidate_stage(importlib.import_module(__name__), db_schema, swaps, context)
-    lock_timeout = (
-        _env_sql_setting("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT", DEFAULT_CUTOVER_LOCK_TIMEOUT)
-        or DEFAULT_CUTOVER_LOCK_TIMEOUT
-    )
+    lock_timeout = DEFAULT_CUTOVER_LOCK_TIMEOUT
     if require_caller_owned_transaction:
         require_caller_owned_cutover_transaction(db)
     has_outer_transaction = (
@@ -7586,7 +7577,7 @@ def _facility_anchor_npi_candidate_sql(
 ) -> str:
     """Build ranked facility-to-NPI candidate materialization SQL."""
     candidate_options_by_name = dict(candidate_options_by_name or {})
-    candidate_limit = _env_int("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT", 25, minimum=1)
+    candidate_limit = max(1, DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT)
     shard_filter = _location_key_shard_filter_sql(
         "t.location_key",
         shards=candidate_shards,
@@ -8542,7 +8533,7 @@ def _support_bridge_specs(context: _SupportStageContext) -> list[_SupportBridgeS
                     "procedure bridge",
                     ("location_key", "npi", "code_system", "code"),
                     _procedure_bridge_sql,
-                    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROCEDURE_BRIDGE_SHARDS",
+                    True,
                     DEFAULT_PROCEDURE_BRIDGE_SHARDS,
                 ),
                 _SupportBridgeSpec(
@@ -8550,7 +8541,7 @@ def _support_bridge_specs(context: _SupportStageContext) -> list[_SupportBridgeS
                     "medication bridge",
                     ("location_key", "npi", "code_system", "code"),
                     _medication_bridge_sql,
-                    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_MEDICATION_BRIDGE_SHARDS",
+                    True,
                     DEFAULT_MEDICATION_BRIDGE_SHARDS,
                 ),
             )
@@ -8587,8 +8578,8 @@ def _should_build_facility_candidates(context: _SupportStageContext) -> bool:
 
 def _facility_candidate_options(context: _SupportStageContext) -> dict[str, bool]:
     available = context.available
-    include_nppes = _is_env_enabled("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", False)
-    include_other_identifier = _is_env_enabled("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER", False)
+    include_nppes = DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES
+    include_other_identifier = DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER
     return {
         "include_hospital_enrollment": available.get("provider_enrollment_hospital", False),
         "include_fqhc_enrollment": available.get("provider_enrollment_fqhc", False),
@@ -8612,11 +8603,7 @@ def _facility_candidate_stage_statements(
 ) -> list[_SupportStageStatement]:
     if not _should_build_facility_candidates(context):
         return []
-    shard_count = _env_int(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_FACILITY_CANDIDATE_SHARDS",
-        DEFAULT_FACILITY_CANDIDATE_SHARDS,
-        minimum=1,
-    )
+    shard_count = max(1, DEFAULT_FACILITY_CANDIDATE_SHARDS)
     candidate_options_by_name = _facility_candidate_options(context)
     statements = []
     for shard in range(shard_count):
@@ -8659,13 +8646,13 @@ def _support_bridge_stage_statements(
                 ),
             )
         )
-    shard_count = _env_int(spec.shard_env, spec.default_shards, minimum=1) if spec.shard_env else 1
+    shard_count = max(1, spec.default_shards) if spec.supports_sharding else 1
     for shard in range(shard_count):
         label = spec.label
         if shard_count > 1:
             label = f"{label} shard {shard + 1}/{shard_count}"
         option_map = {"affected_group_table": (plan.affected_group_table if context.is_partial_bridge_reuse else None)}
-        if spec.shard_env:
+        if spec.supports_sharding:
             option_map.update({"bridge_shards": shard_count, "bridge_shard": shard})
         statements.append(
             _SupportStageStatement(
@@ -11703,9 +11690,7 @@ async def process_entity_address_unified_data(ctx, task=None):
                 message="sources materialized",
             )
 
-    should_enable_inference = str(
-        os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE", "false")
-    ).strip().lower() in {"1", "true", "yes", "on"}
+    should_enable_inference = DEFAULT_ENABLE_INFERENCE
     if test_mode:
         should_enable_inference = _is_task_flag_enabled(task, "test_enable_inference", False)
 
@@ -11733,9 +11718,8 @@ async def process_entity_address_unified_data(ctx, task=None):
                 )
             )
         context["facility_anchor_npi_override_inference_enabled"] = include_facility_override
-        include_npi_other_identifier = available_relation_map.get("npi_other_identifier", False) and _is_env_enabled(
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE",
-            False,
+        include_npi_other_identifier = (
+            available_relation_map.get("npi_other_identifier", False) and DEFAULT_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE
         )
         context["facility_anchor_npi_other_identifier_inference_enabled"] = include_npi_other_identifier
         await _prepare_inference_stage_indexes(db_schema, stage_table, context=context)
@@ -11748,18 +11732,9 @@ async def process_entity_address_unified_data(ctx, task=None):
                     "include_fqhc_enrollment": available_relation_map.get("provider_enrollment_fqhc", False),
                     "include_facility_override": include_facility_override,
                     "include_npi_other_identifier": include_npi_other_identifier,
-                    "include_name_fallback": _is_env_enabled(
-                        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NAME_FALLBACK_INFERENCE",
-                        False,
-                    ),
-                    "include_nppes_name_inference": _is_env_enabled(
-                        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_NAME_INFERENCE",
-                        False,
-                    ),
-                    "include_nppes_broad_inference": _is_env_enabled(
-                        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_BROAD_INFERENCE",
-                        False,
-                    ),
+                    "include_name_fallback": DEFAULT_ENABLE_NAME_FALLBACK_INFERENCE,
+                    "include_nppes_name_inference": DEFAULT_ENABLE_NPPES_NAME_INFERENCE,
+                    "include_nppes_broad_inference": DEFAULT_ENABLE_NPPES_BROAD_INFERENCE,
                 },
             ),
             context=context,
@@ -12435,7 +12410,7 @@ async def publish_entity_address_unified_generation(
             or 0
         )
     context["staged_rows"] = stage_rows
-    min_rows_required = int(os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", str(DEFAULT_MIN_ROWS)))
+    min_rows_required = DEFAULT_MIN_ROWS
     previous_rows = 0
     live_table_exists = await _has_table(db_schema, EntityAddressUnified.__main_table__)
     if live_table_exists:

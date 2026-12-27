@@ -442,7 +442,7 @@ class _Ledger:
 @pytest.fixture
 def grouped_source(spooled_source, monkeypatch):
     monkeypatch.setenv(role_merge.MERGED_ROLE_SOURCES_ENV, "pd-source")
-    monkeypatch.setenv(grouped_load.WORKERS_ENV, "0")
+    monkeypatch.setattr(grouped_load, "GROUP_WORKERS_OVERRIDE", 0)
     monkeypatch.setattr(grouping, "PARTITIONS", 8)
     monkeypatch.setitem(globals(), "BODY", ROLE_BODY)  # what the fake output server serves
     return spooled_source | {
@@ -705,7 +705,9 @@ async def test_shared_task_is_redone_after_it_raises_or_is_cancelled(spooled_sou
 
 @pytest.mark.asyncio
 async def test_spawned_worker_groups_loads_and_finishes(grouped_source, monkeypatch):
-    monkeypatch.setenv(grouped_load.WORKERS_ENV, "1")  # a real spawn pool: tasks, results and errors are pickled
+    monkeypatch.setattr(
+        grouped_load, "GROUP_WORKERS_OVERRIDE", 1
+    )  # a real spawn pool: tasks, results and errors are pickled
     requests = []
     async with _output_server(requests) as server, aiohttp.ClientSession() as session:
         manifest, checkpoints = _two_output_export(monkeypatch, str(server.make_url("/output")), ("streaming",) * 2)
@@ -747,12 +749,16 @@ async def test_spawned_native_worker_stages_what_python_stages(grouped_source, m
         pytest.skip("compiled ptg2_address_canon with prepare_provider_directory_row_lines_v1 is not importable")
     async with _output_server([]) as server, aiohttp.ClientSession() as session:
         url = str(server.make_url("/output"))
-        with monkeypatch.context() as python_only:  # in process (WORKERS_ENV is 0), so the patch reaches the worker
+        with (
+            monkeypatch.context() as python_only
+        ):  # in process (GROUP_WORKERS_OVERRIDE is 0), so the patch reaches the worker
             python_only.setattr(rows_native, "_native_export", lambda name: None)
             expected_rows, python_markers = await _grouped_run_with_markers(
                 session, url, grouped_source, monkeypatch, _grouped_identity("d" * 64)
             )
-        monkeypatch.setenv(grouped_load.WORKERS_ENV, "1")  # a spawned worker imports the compiled module itself
+        monkeypatch.setattr(
+            grouped_load, "GROUP_WORKERS_OVERRIDE", 1
+        )  # a spawned worker imports the compiled module itself
         staged_rows, native_markers = await _grouped_run_with_markers(
             session, url, grouped_source, monkeypatch, _grouped_identity()
         )
@@ -809,7 +815,7 @@ async def test_unfinished_group_preserves_the_saved_copy(grouped_source, monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remaining", [1, 2])
 async def test_invalid_partition_stops_ordered_load_and_preserves_markers(grouped_source, monkeypatch, remaining):
-    monkeypatch.setenv(grouped_load.WORKERS_ENV, "2")
+    monkeypatch.setattr(grouped_load, "GROUP_WORKERS_OVERRIDE", 2)
     root = spool.group_directory(CHECKPOINT_ID)
     root.mkdir(parents=True)
     # The saved output is complete but was grouped with a different partition count.
@@ -850,13 +856,12 @@ async def test_grouped_export_refuses_unusable_checkpoint_before_download(groupe
 
 def test_group_workers_reserves_one_cpu_and_handles_an_unlimited_quota(monkeypatch, tmp_path):
     quota = tmp_path / "cpu.max"
-    monkeypatch.delenv(grouped_load.WORKERS_ENV, raising=False)
+    monkeypatch.setattr(grouped_load, "GROUP_WORKERS_OVERRIDE", None)
     monkeypatch.setattr(grouped_load, "Path", lambda _: quota)
     quota.write_text("400000 100000")
     assert grouped_load.group_workers() == 3
     quota.write_text("max 100000")
     assert grouped_load.group_workers() == 1
 
-    monkeypatch.setenv(grouped_load.WORKERS_ENV, "-1")
     with pytest.raises(ValueError, match="bulk_export_group_workers_invalid"):
-        grouped_load.group_workers()
+        grouped_load.group_workers(-1)

@@ -42,8 +42,8 @@ def _safe_relation_by_field():
 def test_capacity_artifact_worker_success_and_failure_edges(monkeypatch):
     monkeypatch.setattr(
         importer,
-        "_provider_directory_positive_config",
-        lambda *_args: (1, False),
+        "DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS",
+        1,
     )
     assert (
         importer._provider_directory_profile_capacity_artifact_workers(

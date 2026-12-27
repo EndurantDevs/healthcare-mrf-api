@@ -109,6 +109,7 @@ logger = logging.getLogger(__name__)
 CONTROLLER_ENABLED_ENV = "HLTHPRT_PTG_WAVE_CONTROLLER_ENABLED"
 WORKER_IMAGE_ENV = "HLTHPRT_PTG_WAVE_WORKER_IMAGE"
 RUNTIME_IMAGE_ENV = "HLTHPRT_PTG_WAVE_RUNTIME_IMAGE_IDENTITY"
+PTG_WAVE_CONTROLLER_INTERVAL_SECONDS = 2.0
 BARRIER_FACTORY = "process.ptg_wave_redis_adapter.create_ptg_wave_redis_barrier"
 _PTG_BASE_QUEUES = (
     "arq:PTG",
@@ -383,10 +384,19 @@ _ticket = _controller_receipts.operation_ticket
 _unclaimed_failure_receipt = _controller_receipts.unclaimed_failure_receipt
 
 
-async def run_ptg_wave_controller(redis: Any, *, image: str, runtime_image: str) -> None:
+async def run_ptg_wave_controller(
+    redis: Any,
+    *,
+    image: str,
+    runtime_image: str,
+    interval_seconds: float | None = None,
+) -> None:
     """Continuously reconcile the exact PTG wave while remaining fail-closed."""
 
-    interval = max(float(os.getenv("HLTHPRT_PTG_WAVE_CONTROLLER_INTERVAL_SECONDS", "2")), 0.25)
+    interval = max(
+        float(PTG_WAVE_CONTROLLER_INTERVAL_SECONDS if interval_seconds is None else interval_seconds),
+        0.25,
+    )
     while True:
         try:
             await reconcile_ptg_wave_once(redis, image=image, runtime_image=runtime_image)

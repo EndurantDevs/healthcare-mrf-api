@@ -13,20 +13,21 @@ import pytest
 
 from db.models import ProviderDirectoryLocation, ProviderDirectoryPractitioner
 from tests.provider_directory_fhir_bulk_test_support import (
-    _Connection,
-    _Response,
-    _Session,
     _acquire,
     _checkpoint,
     _checkpoint_context,
     _client_session,
+    _Connection,
     _fetch_options,
     _identity,
     _manifest_payload,
+    _Response,
+    _Session,
     _source,
     _stream_options,
     importer,
 )
+
 
 def test_bulk_host_normalization_rejects_empty_and_non_https_values():
     assert importer._pagination_host_key(None) is None
@@ -55,9 +56,7 @@ async def test_bulk_guard_awaits_autocommit_and_rejects_non_owner():
 
             return resolve_connection()
 
-    assert await importer._bulk_guard_autocommit_connection(
-        AwaitableAutocommitConnection()
-    ) is expected_connection
+    assert await importer._bulk_guard_autocommit_connection(AwaitableAutocommitConnection()) is expected_connection
 
     guard_connection = type(
         "GuardConnection",
@@ -96,24 +95,26 @@ def test_bulk_checkpoint_keyring_and_ciphertext_fail_closed(monkeypatch):
         "bulk-coverage-key",
     )
     with pytest.raises(RuntimeError, match="decryption_failed"):
-        importer._decrypt_bulk_capability(
-            importer.BULK_EXPORT_CAPABILITY_CIPHER_PREFIX + "invalid-token"
-        )
+        importer._decrypt_bulk_capability(importer.BULK_EXPORT_CAPABILITY_CIPHER_PREFIX + "invalid-token")
 
 
 def test_bulk_configuration_helpers_cover_absent_values(monkeypatch):
     assert importer._bulk_export_start_url({}, "Practitioner") is None
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_BULK_EXPORT", "true")
+    monkeypatch.setattr(importer, "DEFAULT_BULK_EXPORT_ENABLED", True)
     assert importer._is_bulk_export_enabled(None) is True
     assert importer._is_bulk_domain_hostname(None) is False
     assert importer._is_safe_bulk_https_url("") is False
-    assert importer._is_same_bulk_url_origin(
-        "http://example.test/output",
-        "https://example.test/output",
-    ) is False
-    assert importer._bulk_output_allowed_hosts(
-        {"metadata_json": {"provider_directory_bulk_export_output_hosts": "bad"}}
-    ) == set()
+    assert (
+        importer._is_same_bulk_url_origin(
+            "http://example.test/output",
+            "https://example.test/output",
+        )
+        is False
+    )
+    assert (
+        importer._bulk_output_allowed_hosts({"metadata_json": {"provider_directory_bulk_export_output_hosts": "bad"}})
+        == set()
+    )
 
 
 @pytest.mark.asyncio
@@ -215,12 +216,10 @@ async def test_checkpoint_adoption_reloads_live_row_before_retry(monkeypatch):
         AsyncMock(return_value=checkpoint_map),
     )
 
-    claimed, initial_status_payload, error = (
-        await importer._claim_existing_bulk_export_checkpoint(
-            identity,
-            checkpoint_map,
-            ownership_probe=AsyncMock(),
-        )
+    claimed, initial_status_payload, error = await importer._claim_existing_bulk_export_checkpoint(
+        identity,
+        checkpoint_map,
+        ownership_probe=AsyncMock(),
     )
 
     assert claimed == adopted_checkpoint_map

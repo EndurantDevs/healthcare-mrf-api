@@ -44,7 +44,11 @@ _CI_HOSTS = _LOCAL_HOSTS | {"postgres"}
 async def test_restore_precreation_matches_ordinary_native_stage(monkeypatch, support_indexes):
     """Preserve ordinary column ordering and configured support-index semantics."""
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", str(int(support_indexes)))
+    monkeypatch.setattr(
+        importlib.import_module("process.entity_address_unified"),
+        "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES",
+        support_indexes,
+    )
     session = AsyncMock()
     _schema, import_date, stage_names = restore._stage_plan(db_schema="mrf", import_date="20260923")
     await restore._create_model_relations(

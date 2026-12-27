@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -17,19 +16,14 @@ from process.ptg_parts.ptg2_lifecycle_lock import (
 )
 
 PTG2_BLOCK_BUILD_PIN_TABLE = "ptg2_block_build_pin"
-PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_ENV = "HLTHPRT_PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS"
 PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_DEFAULT = 21_600
 
 
-def _lease_seconds() -> int:
-    raw_seconds = os.getenv(PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_ENV)
-    try:
-        lease_seconds = int(raw_seconds) if raw_seconds is not None else (PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_DEFAULT)
-    except ValueError:
-        lease_seconds = PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_DEFAULT
-    if lease_seconds <= 0:
+def _lease_seconds(lease_seconds: int | None = None) -> int:
+    resolved_seconds = PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_DEFAULT if lease_seconds is None else lease_seconds
+    if isinstance(resolved_seconds, bool) or not isinstance(resolved_seconds, int) or resolved_seconds <= 0:
         raise ValueError("PTG block build pin lease must be positive")
-    return lease_seconds
+    return resolved_seconds
 
 
 def _lease_deadline() -> datetime:
@@ -371,7 +365,6 @@ async def delete_shared_block_build_pins(
 
 __all__ = [
     "PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_DEFAULT",
-    "PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_ENV",
     "PTG2_BLOCK_BUILD_PIN_TABLE",
     "delete_shared_block_build_pins",
     "maintain_shared_block_build_pin_lease",

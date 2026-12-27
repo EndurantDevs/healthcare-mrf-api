@@ -28,6 +28,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_named_edition as named_source_editions
 
 logger = logging.getLogger(__name__)
+DEFAULT_PAYER_CORROBORATION_ENABLED = True
 
 
 @dataclass(frozen=True)
@@ -1019,7 +1020,7 @@ def _resolve_rust_binary(
     if not _has_isolated_rust_context(callbacks.database):
         return None
     is_rust_enabled = (
-        callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True)
+        payer_corroboration.DEFAULT_PAYER_CORROBORATION_RUST_ENABLED
         and availability.has_global_logit_col
         and availability.has_building_key_col
     )
@@ -1494,7 +1495,7 @@ async def run_payer_corroboration_phase(
     """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
     request.context_by_key.pop("payer_source_stats", None)
     request.context_by_key.pop("payer_source_stats_fitted", None)
-    if not callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION", True):
+    if not DEFAULT_PAYER_CORROBORATION_ENABLED:
         return
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "distinct_payer_count"):
         return

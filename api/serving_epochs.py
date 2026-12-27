@@ -43,7 +43,6 @@ SERVING_EPOCH_DOMAINS: tuple[str, ...] = (
     "codes",
 )
 
-_CACHE_TTL_ENV = "HLTHPRT_SERVING_EPOCHS_CACHE_TTL_SECONDS"
 _DEFAULT_CACHE_TTL_SECONDS = 5.0
 _CACHE_MAX_ENTRIES = 16
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")
@@ -172,13 +171,7 @@ def _db_schema() -> str:
 
 
 def _cache_ttl_seconds() -> float:
-    raw = os.getenv(_CACHE_TTL_ENV)
-    if raw is None:
-        return _DEFAULT_CACHE_TTL_SECONDS
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return _DEFAULT_CACHE_TTL_SECONDS
+    return _DEFAULT_CACHE_TTL_SECONDS
 
 
 def _session_bind_id(session: Any) -> int | None:

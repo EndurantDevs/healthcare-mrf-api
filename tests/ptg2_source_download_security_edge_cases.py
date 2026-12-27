@@ -3,32 +3,33 @@
 from __future__ import annotations
 
 from tests.ptg2_source_download_security_support import (
-    asyncio,
-    gzip,
-    hashlib,
-    sys,
-    types,
-    zipfile,
-    asynccontextmanager,
     Path,
-    aiohttp,
-    pytest,
-    source_download,
     PTG2ArtifactStore,
-    _range_sidecar_path,
     PTG2DownloadedJob,
     PTG2HeadMetadata,
     PTG2LogicalArtifact,
     PTG2RawArtifact,
     UnsafeUrlError,
     _Content,
-    _Response,
-    _Session,
-    _raw,
     _logical,
+    _range_sidecar_path,
+    _raw,
+    _Response,
     _run_range_selection_download,
+    _Session,
     _state,
+    aiohttp,
+    asynccontextmanager,
+    asyncio,
+    gzip,
+    hashlib,
+    pytest,
+    source_download,
+    sys,
+    types,
+    zipfile,
 )
+
 
 def test_corrupt_reuse_candidate_is_recorded_before_fresh_download(
     tmp_path,
@@ -94,7 +95,7 @@ def test_fresh_truncated_gzip_fails_full_integrity_check(tmp_path, monkeypatch) 
 
     monkeypatch.setattr(source_download, "fetch_head_metadata", head)
     monkeypatch.setattr(source_download, "protect_artifact_path", lambda *_args: None)
-    monkeypatch.setenv(source_download._GZIP_VALIDATE_FRESH_ENV, "true")
+    monkeypatch.setattr(source_download, "_VALIDATE_FRESH_GZIP_DEFAULT", True)
     with pytest.raises(
         source_download._UnexpectedArtifactContainerError,
         match="integrity check",
@@ -123,8 +124,15 @@ def test_completed_http_digest_is_retained_if_publish_fails(tmp_path, monkeypatc
     async def download(_url, path, **_kwargs):
         path.write_bytes(downloaded_bytes)
         return (
-            completed_digest, len(downloaded_bytes), None, len(downloaded_bytes),
-            None, None, 200, None, None,
+            completed_digest,
+            len(downloaded_bytes),
+            None,
+            len(downloaded_bytes),
+            None,
+            None,
+            200,
+            None,
+            None,
         )
 
     monkeypatch.setattr(source_download, "fetch_head_metadata", head)

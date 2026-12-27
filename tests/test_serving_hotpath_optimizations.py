@@ -485,21 +485,16 @@ async def test_native_csv_partition_cancellation_stops_worker(tmp_path):
     assert finished.is_set() is True
 
 
-def test_http_pool_pre_ping_and_specialty_suggestion_cache(monkeypatch):
-    """Keep pool_pre_ping enabled by default while honoring env overrides and caching typo suggestions."""
+def test_http_pool_pre_ping_and_specialty_suggestion_cache():
+    """Keep pool_pre_ping enabled by default and cache typo suggestions."""
 
     from api.provider_specialty_filters import SpecialtyResolutionCache
     from db.connection import _engine_connect_options
 
-    monkeypatch.delenv("HLTHPRT_DB_POOL_PRE_PING", raising=False)
     api_opts = _engine_connect_options("postgresql+asyncpg", is_api_started=True, reader_login=None)
     cli_opts = _engine_connect_options("postgresql+asyncpg", is_api_started=False, reader_login=None)
     assert api_opts["pool_pre_ping"] is True
     assert cli_opts["pool_pre_ping"] is True
-
-    monkeypatch.setenv("HLTHPRT_DB_POOL_PRE_PING", "false")
-    disabled_opts = _engine_connect_options("postgresql+asyncpg", is_api_started=True, reader_login=None)
-    assert disabled_opts["pool_pre_ping"] is False
 
     specialty_cache = SpecialtyResolutionCache()
     first_guess = specialty_cache.suggestions("cardiolgy")

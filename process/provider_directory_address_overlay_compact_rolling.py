@@ -113,25 +113,6 @@ class _LeafSwapArtifacts:
     is_frozen: bool
 
 
-def _is_env_enabled(env_name: str, default: bool) -> bool:
-    """Parse boolean env vars strictly: enabled by default when unset, unrecognized values disable."""
-    raw = (os.getenv(env_name) or "").strip().lower()
-    if not raw:
-        return default
-    return raw in {"1", "true", "yes", "on"}
-
-
-def _env_float(env_name: str, default: float, *, minimum: float, maximum: float) -> float:
-    raw = (os.getenv(env_name) or "").strip()
-    if not raw:
-        return default
-    try:
-        parsed = float(raw)
-    except ValueError:
-        return default
-    return max(minimum, min(maximum, parsed))
-
-
 async def _is_leaf_autovacuum_disabled(fhir: Any, leaf_ref: str) -> bool:
     """Check autovacuum_enabled using PostgreSQL's native boolean parser, failing closed on invalid options."""
     return bool(
@@ -159,28 +140,23 @@ def _resolve_rolling_compact_options(fhir: Any) -> _RollingCompactOptions:
     available = overlay_verify._available_pool_worker_capacity(fhir)
     index_concurrency = base_cfg.index_concurrency
     if available is not None:
-        raw_idx_conc = overlay_rekey_part._env_int(
-            "HLTHPRT_OVERLAY_COMPACT_INDEX_CONCURRENCY",
-            overlay_rekey_part.DEFAULT_COMPACT_INDEX_CONCURRENCY,
-            minimum=1,
-            maximum=overlay_rekey_part.MAX_COMPACT_INDEX_CONCURRENCY,
+        raw_idx_conc = max(
+            1,
+            min(
+                overlay_rekey_part.MAX_COMPACT_INDEX_CONCURRENCY,
+                overlay_rekey_part.DEFAULT_COMPACT_INDEX_CONCURRENCY,
+            ),
         )
         index_concurrency = min(raw_idx_conc, available)
     worker_config = replace(base_cfg, max_workers=1, index_concurrency=max(1, index_concurrency))
-    explicit_verify_gather = (os.getenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS") or "").strip()
     solo_verify_gather = (
         overlay_verify._verify_worker_limits(fhir)[1]
-        if explicit_verify_gather
+        if overlay_verify.VERIFY_GATHER_WORKERS_OVERRIDE is not None
         else min(overlay_verify.MAX_VERIFY_GATHER_WORKERS, 8)
     )
     return _RollingCompactOptions(
-        skip_clean_leaves=_is_env_enabled("HLTHPRT_OVERLAY_COMPACT_SKIP_CLEAN_LEAVES", DEFAULT_SKIP_CLEAN_LEAVES),
-        max_dead_ratio=_env_float(
-            "HLTHPRT_OVERLAY_COMPACT_SKIP_MAX_DEAD_RATIO",
-            DEFAULT_SKIP_MAX_DEAD_RATIO,
-            minimum=0.0,
-            maximum=1.0,
-        ),
+        skip_clean_leaves=bool(DEFAULT_SKIP_CLEAN_LEAVES),
+        max_dead_ratio=max(0.0, min(1.0, float(DEFAULT_SKIP_MAX_DEAD_RATIO))),
         solo_verify_gather=solo_verify_gather,
         worker_config=worker_config,
     )

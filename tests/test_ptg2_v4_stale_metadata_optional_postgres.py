@@ -25,7 +25,6 @@ from tests.ptg2_v4_stale_metadata_postgres_support import (
     seed_ready_pair,
 )
 
-
 OPTIONAL_TABLES = (
     "ptg2_price_set_stage",
     "ptg2_serving_rate_stage",
@@ -34,18 +33,17 @@ OPTIONAL_TABLES = (
 
 def _configure_reconciler(monkeypatch, schema_name, test_database) -> None:
     configure_test_schema(monkeypatch, schema_name)
-    monkeypatch.setenv(
-        reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-        "3600",
+    monkeypatch.setattr(
+        reconcile,
+        "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+        3600,
     )
     monkeypatch.setattr(reconcile, "db", test_database)
 
 
 async def _drop_tables(connection, schema_name: str, table_names) -> None:
     for table_name in table_names:
-        await connection.execute(
-            f"DROP TABLE {quoted(schema_name)}.{quoted(table_name)}"
-        )
+        await connection.execute(f"DROP TABLE {quoted(schema_name)}.{quoted(table_name)}")
 
 
 async def _create_without_optional_stages(connection, schema_name: str) -> None:

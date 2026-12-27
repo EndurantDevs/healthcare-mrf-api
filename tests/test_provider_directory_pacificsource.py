@@ -301,7 +301,7 @@ async def test_pacificsource_checkpoint_resume_exceeds_noncheckpoint_page_ceilin
         )
     )
     save = AsyncMock()
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", "1")
+    monkeypatch.setattr(importer, "DEFAULT_FULL_REFRESH_MAX_PAGES", 1)
     monkeypatch.setattr(importer, "_load_or_initialize_pagination_checkpoint", AsyncMock(return_value=resume))
     monkeypatch.setattr(importer, "_fetch_source_json", fetch)
     monkeypatch.setattr(importer, "_save_pagination_checkpoint", save)

@@ -159,7 +159,16 @@ def _configure_support_harness(monkeypatch, progress_events):
         "enqueue_live_progress",
         lambda **payload: progress_events.append(payload),
     )
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE", "true")
+    monkeypatch.setattr(entity_address, "DEFAULT_ENABLE_INFERENCE", True)
+    monkeypatch.setattr(entity_address, "DEFAULT_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE", True)
+    monkeypatch.setattr(entity_address, "DEFAULT_ENABLE_NAME_FALLBACK_INFERENCE", True)
+    monkeypatch.setattr(entity_address, "DEFAULT_ENABLE_NPPES_NAME_INFERENCE", True)
+    monkeypatch.setattr(entity_address, "DEFAULT_ENABLE_NPPES_BROAD_INFERENCE", True)
+    monkeypatch.setattr(
+        entity_address.payer_corroboration_phase.payer_corroboration,
+        "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED",
+        False,
+    )
 
 
 def _configure_materialization_harness(monkeypatch):
@@ -167,17 +176,11 @@ def _configure_materialization_harness(monkeypatch):
     sql_events = []
     progress_events = []
     environment_flag_by_name = {
-        # The harness records SQL against simulated stage tables.
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST": False,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE": True,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_CHUNKED_LOAD": True,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_INLINE_SOURCE_EVIDENCE": True,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_RAW_STAGE": True,
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS": True,
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE": True,
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NAME_FALLBACK_INFERENCE": True,
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_NAME_INFERENCE": True,
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_BROAD_INFERENCE": True,
     }
     runtime_option_by_name = {"serving_only_refresh": True}
     _configure_database_harness(monkeypatch, sql_events)

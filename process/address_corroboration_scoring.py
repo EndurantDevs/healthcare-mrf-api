@@ -200,6 +200,7 @@ PECOS_FFS_ADDRESS_SOURCE_BIT = v8_sql.V8_PECOS_SOURCE_BIT
 
 RUST_SCORER_BIN_ENV = "HLTHPRT_ADDRESS_CORROBORATION_BIN"
 RUST_SCORER_BIN_NAME = "address_corroboration_score"
+DEFAULT_PAYER_CORROBORATION_RUST_ENABLED = True
 
 # Shared multi-tenant FHIR hosts where hostname alone cannot identify one payer.
 _SHARED_FHIR_HOST_SUBSTRINGS: tuple[str, ...] = (
@@ -569,7 +570,7 @@ class CorroborationScoreResult:
 
 def resolve_rust_scorer_binary() -> Path | None:
     """Return executable path to ``address_corroboration_score`` when available."""
-    configured = (os.getenv(RUST_SCORER_BIN_ENV) or os.getenv("HLTHPRT_ADDRESS_CORROBORATION_RUST_BIN") or "").strip()
+    configured = (os.getenv(RUST_SCORER_BIN_ENV) or "").strip()
     if configured:
         candidate = Path(configured)
         return candidate if candidate.is_file() and os.access(candidate, os.X_OK) else None

@@ -154,7 +154,7 @@ async def test_page_skips_a_witness_without_lineage_and_checks_only_its_state(mo
 
 @pytest.mark.asyncio
 async def test_state_cursor_expires_when_geo_generation_or_default_changes(monkeypatch):
-    from api.address_score_filter import DEFAULT_MIN_ADDRESS_SCORE_ENV
+    from api import address_score_filter
     from api.billing_search_cursor import BillingSearchCursorError
 
     _install_cursor(monkeypatch)
@@ -173,7 +173,7 @@ async def test_state_cursor_expires_when_geo_generation_or_default_changes(monke
         with pytest.raises(BillingSearchCursorError):
             await scan.search_plan_pricing_state_scan(object(), selection, cursor_args, pagination)
     lookup.return_value = search
-    monkeypatch.setenv(DEFAULT_MIN_ADDRESS_SCORE_ENV, "70")
+    monkeypatch.setattr(address_score_filter, "DEFAULT_MIN_ADDRESS_SCORE", 70)
     with pytest.raises(BillingSearchCursorError):
         await scan.search_plan_pricing_state_scan(object(), selection, cursor_args, pagination)
     assert read.await_count == 1

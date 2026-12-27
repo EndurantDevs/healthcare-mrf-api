@@ -14,6 +14,7 @@ import asyncpg
 import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from api import serving_epochs
 from api.formulary_fhir_catalog import read_current_fhir_formularies, read_current_fhir_formulary_aliases
 from api.formulary_fhir_cursor import FHIR_FORMULARY_CURSOR_KEY_ENV
 from api.formulary_fhir_drug_values import FHIRFormularyDrugFilters, public_fhir_formulary_drug_payload
@@ -537,7 +538,7 @@ async def test_dual_serving_legacy_named_mixed_epochs_and_coverage(monkeypatch) 
     session_factory = async_sessionmaker(serving_engine, expire_on_commit=False)
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", catalog_schema)
     monkeypatch.setenv("DB_SCHEMA", catalog_schema)
-    monkeypatch.setenv("HLTHPRT_SERVING_EPOCHS_CACHE_TTL_SECONDS", "0")
+    monkeypatch.setattr(serving_epochs, "_DEFAULT_CACHE_TTL_SECONDS", 0.0)
     conn = await _connect_raw(url)
     created_schemas: list[str] = []
     try:
@@ -591,7 +592,7 @@ async def test_named_only_serving_without_legacy_tables(monkeypatch) -> None:
     session_factory = async_sessionmaker(serving_engine, expire_on_commit=False)
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", catalog_schema)
     monkeypatch.setenv("DB_SCHEMA", catalog_schema)
-    monkeypatch.setenv("HLTHPRT_SERVING_EPOCHS_CACHE_TTL_SECONDS", "0")
+    monkeypatch.setattr(serving_epochs, "_DEFAULT_CACHE_TTL_SECONDS", 0.0)
     conn = await _connect_raw(url)
     created_schemas: list[str] = []
     try:

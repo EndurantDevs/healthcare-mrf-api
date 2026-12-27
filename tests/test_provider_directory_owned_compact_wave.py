@@ -213,7 +213,7 @@ async def test_unadmitted_exact_original_sql_int_return_no_owner(compact_wave, m
 
 @pytest.mark.asyncio
 async def test_existing_observer_emits_detached_unclassified_current_capture(compact_wave, monkeypatch, caplog):
-    monkeypatch.setenv(fhir.PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV, "1")
+    monkeypatch.setattr(fhir, "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED", True)
     monkeypatch.setattr(
         fhir,
         "_profile_capacity_observation_sample",

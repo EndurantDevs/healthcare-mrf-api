@@ -8351,11 +8351,10 @@ def _ptg2_manifest_rate_candidate_limit(
         # deploy.
         candidate_multiplier = _ptg2_manifest_location_candidate_multiplier()
         candidate_window = requested_limit * candidate_multiplier
-        if os.getenv("HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_MULTIPLIER") is None:
-            candidate_window = requested_limit + min(
-                max(candidate_window - requested_limit, 0),
-                _location_candidate_overfetch_cap(),
-            )
+        candidate_window = requested_limit + min(
+            max(candidate_window - requested_limit, 0),
+            _location_candidate_overfetch_cap(),
+        )
         candidate_floor = _ptg2_manifest_location_candidate_floor()
         return max(
             candidate_window,
@@ -9013,36 +9012,26 @@ def _ptg2_manifest_location_match_limit() -> int:
         return 5000
 
 
+_DEFAULT_PTG2_MANIFEST_LOCATION_CANDIDATE_MULTIPLIER = 2
+_DEFAULT_PTG2_MANIFEST_LOCATION_CANDIDATE_OVERFETCH_CAP = 100
+_DEFAULT_PTG2_MANIFEST_LOCATION_CANDIDATE_FLOOR = 100
+_DEFAULT_PTG2_MANIFEST_SQL_RATE_SCOPE_MAX_IDS = 10000
+
+
 def _ptg2_manifest_location_candidate_multiplier() -> int:
-    raw_value = os.getenv("HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_MULTIPLIER", "2")
-    try:
-        return max(int(raw_value), 1)
-    except ValueError:
-        return 2
+    return _DEFAULT_PTG2_MANIFEST_LOCATION_CANDIDATE_MULTIPLIER
 
 
 def _location_candidate_overfetch_cap() -> int:
-    raw_value = os.getenv("HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_OVERFETCH_CAP", "100")
-    try:
-        return max(int(raw_value), 0)
-    except ValueError:
-        return 100
+    return _DEFAULT_PTG2_MANIFEST_LOCATION_CANDIDATE_OVERFETCH_CAP
 
 
 def _ptg2_manifest_location_candidate_floor() -> int:
-    raw_value = os.getenv("HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_FLOOR", "100")
-    try:
-        return max(int(raw_value), 1)
-    except ValueError:
-        return 100
+    return _DEFAULT_PTG2_MANIFEST_LOCATION_CANDIDATE_FLOOR
 
 
 def _ptg2_sql_scope_limit() -> int:
-    raw_value = os.getenv("HLTHPRT_PTG2_MANIFEST_SQL_RATE_SCOPE_MAX_IDS", "10000")
-    try:
-        return max(int(raw_value), 0)
-    except ValueError:
-        return 10000
+    return _DEFAULT_PTG2_MANIFEST_SQL_RATE_SCOPE_MAX_IDS
 
 
 def _has_rate_scope_group(rate_scope: _ManifestRateScope, value: Any) -> bool:

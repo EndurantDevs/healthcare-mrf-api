@@ -35,15 +35,14 @@ class _ByteResponse:
 
 
 def test_source_selection_and_request_defaults_are_explicit(monkeypatch, tmp_path):
-    """Environment defaults are normalized while restricted sources stay gated."""
-    monkeypatch.setenv("HLTHPRT_CLINICAL_REFERENCE_IMPORT_ID", " release-2026! ")
-    monkeypatch.setenv("HLTHPRT_CLINICAL_REFERENCE_TEST_LIMIT", "7")
+    """Request defaults are normalized while restricted sources stay gated."""
+    monkeypatch.setattr(clinical, "DEFAULT_SOURCE_TEST_LIMIT", 7)
     monkeypatch.setenv("HLTHPRT_UMLS_API_KEY", "synthetic-key")
     monkeypatch.setenv("HLTHPRT_ENABLE_RESTRICTED_TERMINOLOGIES", "yes")
 
     request = clinical._build_request(
         True,
-        None,
+        " release-2026! ",
         " ICD10CM, SNOMED, ",
         str(tmp_path),
         True,
@@ -61,7 +60,6 @@ def test_source_selection_and_request_defaults_are_explicit(monkeypatch, tmp_pat
         [{"code": "2"}],
     ]
 
-    monkeypatch.delenv("HLTHPRT_CLINICAL_REFERENCE_IMPORT_ID")
     assert clinical._normalize_import_id(None).isdigit()
     assert clinical._normalize_import_id("!!!").isdigit()
 
@@ -131,9 +129,7 @@ def test_download_publishes_manifest_and_reuses_cache(monkeypatch, tmp_path):
         "https://example.test/artifact.zip",
         artifact_path,
     )
-    manifest_map = json.loads(
-        artifact_path.with_suffix(".zip.manifest.json").read_text(encoding="utf-8")
-    )
+    manifest_map = json.loads(artifact_path.with_suffix(".zip.manifest.json").read_text(encoding="utf-8"))
 
     assert downloaded_path == cached_path == artifact_path
     assert artifact_path.read_bytes() == b"alpha-beta"
@@ -200,10 +196,7 @@ def test_download_uses_unique_owned_temporary_paths(monkeypatch, tmp_path):
 
     assert len(set(replace_sources)) == 2
     assert all(temporary_path.parent == tmp_path for temporary_path in replace_sources)
-    assert all(
-        temporary_path.name.startswith(".artifact.zip.")
-        for temporary_path in replace_sources
-    )
+    assert all(temporary_path.name.startswith(".artifact.zip.") for temporary_path in replace_sources)
     assert new_artifact_mode == 0o600
     assert artifact_path.stat().st_mode & 0o777 == 0o640
 
@@ -269,9 +262,7 @@ def test_download_failure_redacts_and_discards_partial(monkeypatch, tmp_path):
     monkeypatch.setattr(
         sources.urllib.request,
         "urlopen",
-        lambda *_args, **_kwargs: _ByteResponse(
-            [b"partial", OSError("apiKey=visible-secret&reason=broken")]
-        ),
+        lambda *_args, **_kwargs: _ByteResponse([b"partial", OSError("apiKey=visible-secret&reason=broken")]),
     )
 
     with pytest.raises(RuntimeError) as failure:
@@ -382,9 +373,7 @@ def test_rxclass_retries_then_surfaces_last_error(monkeypatch):
         open_attempts.append("attempt")
         if len(open_attempts) < 3:
             raise OSError("temporary")
-        return _ByteResponse(
-            [b'{"rxclassDrugInfoList":{"rxclassDrugInfo":[{"rela":"may_treat"}]}}']
-        )
+        return _ByteResponse([b'{"rxclassDrugInfoList":{"rxclassDrugInfo":[{"rela":"may_treat"}]}}'])
 
     monkeypatch.setattr(sources.urllib.request, "urlopen", flaky_open)
     monkeypatch.setattr(sources.time, "sleep", retry_delays.append)
@@ -428,14 +417,10 @@ async def test_medrt_loader_deduplicates_classes_and_tolerates_lookup_failure(
         ]
 
     monkeypatch.setattr(sources, "_rxclass_for_rxcui", rxclass_lookup)
-    monkeypatch.setenv("HLTHPRT_MEDRT_RXCLASS_CONCURRENCY", "1")
-    concept_rows, synonym_rows, relationship_rows = (
-        await sources._load_medrt_from_rxclass(True)
-    )
+    monkeypatch.setattr(sources, "DEFAULT_MEDRT_RXCLASS_CONCURRENCY", 1)
+    concept_rows, synonym_rows, relationship_rows = await sources._load_medrt_from_rxclass(True)
 
-    assert [(entry["code_system"], entry["code"]) for entry in concept_rows] == [
-        ("MESH", "D0001")
-    ]
+    assert [(entry["code_system"], entry["code"]) for entry in concept_rows] == [("MESH", "D0001")]
     assert len(synonym_rows) == 1
     assert relationship_rows[0]["relationship"] == "may_treat"
 

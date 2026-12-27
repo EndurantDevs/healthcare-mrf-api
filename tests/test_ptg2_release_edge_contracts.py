@@ -18,11 +18,11 @@ from api.ptg2_shared_blocks import PTG2SharedBlockError
 from process.ptg_parts import (
     canonical,
     import_rows,
-    ptg2_manifest_artifacts as manifest_artifacts,
     ptg2_manifest_publish,
     rust_stage,
     table_setup,
 )
+from process.ptg_parts import ptg2_manifest_artifacts as manifest_artifacts
 
 
 def _write_mapping_fixture(
@@ -50,16 +50,12 @@ def _install_mapping_manifest(
 
 
 def test_global_local_mapping_round_trip(tmp_path: Path) -> None:
-    _manifest, manifest_path, first_id, second_id = _write_mapping_fixture(
-        tmp_path
-    )
+    _manifest, manifest_path, first_id, second_id = _write_mapping_fixture(tmp_path)
 
     assert manifest_artifacts.read_global_local_id_mapping(manifest_path) == {
         second_id: (1, 3),
     }
-    assert manifest_artifacts.build_dense_id_mapping(
-        (second_id, first_id, second_id)
-    ) == {first_id: 0, second_id: 1}
+    assert manifest_artifacts.build_dense_id_mapping((second_id, first_id, second_id)) == {first_id: 0, second_id: 1}
     with pytest.raises(manifest_artifacts.PTG2ManifestArtifactError):
         manifest_artifacts._normalize_local_ids((-1,))
 
@@ -74,9 +70,7 @@ def test_global_local_mapping_rejects_invalid_manifest_header(
     field_name: str,
     invalid_value: object,
 ) -> None:
-    manifest, manifest_path, _first_id, _second_id = _write_mapping_fixture(
-        tmp_path
-    )
+    manifest, manifest_path, _first_id, _second_id = _write_mapping_fixture(tmp_path)
     invalid_manifest = copy.deepcopy(manifest)
     invalid_manifest[field_name] = invalid_value
     _install_mapping_manifest(monkeypatch, invalid_manifest)
@@ -94,9 +88,7 @@ def test_global_local_mapping_rejects_invalid_record_contract(
     field_name: str,
     invalid_value: object,
 ) -> None:
-    manifest, manifest_path, _first_id, _second_id = _write_mapping_fixture(
-        tmp_path
-    )
+    manifest, manifest_path, _first_id, _second_id = _write_mapping_fixture(tmp_path)
     invalid_manifest = copy.deepcopy(manifest)
     invalid_manifest["sidecars"][0][field_name] = invalid_value
     _install_mapping_manifest(monkeypatch, invalid_manifest)
@@ -108,9 +100,7 @@ def test_global_local_mapping_rejects_invalid_record_counts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    manifest, manifest_path, _first_id, _second_id = _write_mapping_fixture(
-        tmp_path
-    )
+    manifest, manifest_path, _first_id, _second_id = _write_mapping_fixture(tmp_path)
     unaligned = copy.deepcopy(manifest)
     unaligned["sidecars"][0]["byte_count"] = 1
     _install_mapping_manifest(monkeypatch, unaligned)
@@ -170,11 +160,14 @@ def test_fast_provider_reference_projection_deduplicates_and_reports_missing() -
     assert projected["provider_group_hashes"] == [12, 101, 102]
     assert projected["network_name"] == ["primary", "secondary"]
     assert missing == [3]
-    assert import_rows._fast_provider_entry_from_parts(
-        entry_hashes=set(),
-        provider_group_hashes=set(),
-        provider_count=0,
-    ) is None
+    assert (
+        import_rows._fast_provider_entry_from_parts(
+            entry_hashes=set(),
+            provider_group_hashes=set(),
+            provider_count=0,
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -183,7 +176,7 @@ async def test_rust_stage_merge_covers_insert_drop_and_fast_rebuild(
 ) -> None:
     status = AsyncMock()
     monkeypatch.setattr(rust_stage.db, "status", status)
-    monkeypatch.setenv(rust_stage.PTG2_FAST_FINAL_REBUILD_ENV, "false")
+    monkeypatch.setattr(rust_stage, "PTG2_DEFAULT_FAST_FINAL_REBUILD", False)
     monkeypatch.setenv(rust_stage.PTG2_COMPACT_BULK_DROP_INDEXES_ENV, "false")
 
     await rust_stage._merge_rust_copy_stage_tables(
@@ -199,7 +192,7 @@ async def test_rust_stage_merge_covers_insert_drop_and_fast_rebuild(
     assert sum("DROP TABLE IF EXISTS" in statement for statement in statements) == 3
 
     status.reset_mock()
-    monkeypatch.setenv(rust_stage.PTG2_FAST_FINAL_REBUILD_ENV, "true")
+    monkeypatch.setattr(rust_stage, "PTG2_DEFAULT_FAST_FINAL_REBUILD", True)
     await rust_stage._merge_rust_copy_stage_tables(
         {"price_code_set": "price_code_stage"},
         drop=False,
@@ -217,29 +210,17 @@ def _recording_transaction(
     @asynccontextmanager
     async def transaction():
         is_nested_transaction = transaction_state_by_field["depth"] > 0
-        transaction_events.append(
-            "SAVEPOINT" if is_nested_transaction else "BEGIN"
-        )
+        transaction_events.append("SAVEPOINT" if is_nested_transaction else "BEGIN")
         transaction_state_by_field["depth"] += 1
         try:
             yield SimpleNamespace(
-                execute=AsyncMock(
-                    side_effect=lambda statement, _parameters: (
-                        transaction_events.append(str(statement))
-                    )
-                )
+                execute=AsyncMock(side_effect=lambda statement, _parameters: transaction_events.append(str(statement)))
             )
         except Exception:
-            transaction_events.append(
-                "ROLLBACK TO SAVEPOINT"
-                if is_nested_transaction
-                else "ROLLBACK"
-            )
+            transaction_events.append("ROLLBACK TO SAVEPOINT" if is_nested_transaction else "ROLLBACK")
             raise
         else:
-            transaction_events.append(
-                "RELEASE SAVEPOINT" if is_nested_transaction else "COMMIT"
-            )
+            transaction_events.append("RELEASE SAVEPOINT" if is_nested_transaction else "COMMIT")
         finally:
             transaction_state_by_field["depth"] -= 1
 
@@ -256,7 +237,7 @@ async def test_price_stage_ensure_tolerates_optional_ddl_failures(
     async def status(statement: str) -> None:
         seen_statements.append(statement)
         if (
-            "DROP COLUMN IF EXISTS \"hash_prefix\"" in statement
+            'DROP COLUMN IF EXISTS "hash_prefix"' in statement
             or "SET UNLOGGED" in statement
             or "CREATE INDEX" in statement
         ):
@@ -268,18 +249,13 @@ async def test_price_stage_ensure_tolerates_optional_ddl_failures(
         "transaction",
         _recording_transaction(transaction_events),
     )
-    monkeypatch.setenv(table_setup.PTG2_UNLOGGED_STAGE_ENV, "true")
-    monkeypatch.setenv(table_setup.PTG2_STAGE_INDEXES_ENV, "true")
+    monkeypatch.setattr(table_setup, "PTG2_DEFAULT_UNLOGGED_STAGE", True)
+    monkeypatch.setattr(table_setup, "PTG2_DEFAULT_STAGE_INDEXES", True)
 
-    await table_setup._ensure_ptg2_price_set_stage_table(
-        "candidate_schema"
-    )
+    await table_setup._ensure_ptg2_price_set_stage_table("candidate_schema")
 
     assert any("CREATE UNLOGGED TABLE" in sql for sql in seen_statements)
-    assert any(
-        "DROP COLUMN IF EXISTS \"canonical_payload\"" in sql
-        for sql in seen_statements
-    )
+    assert any('DROP COLUMN IF EXISTS "canonical_payload"' in sql for sql in seen_statements)
     assert any("CREATE INDEX" in sql for sql in seen_statements)
     assert transaction_events.count("ROLLBACK TO SAVEPOINT") == 3
     assert transaction_events[-1] == "COMMIT"
@@ -309,8 +285,8 @@ async def test_serving_stage_ensure_tolerates_optional_ddl_failures(
         "transaction",
         _recording_transaction(transaction_events),
     )
-    monkeypatch.setenv(table_setup.PTG2_UNLOGGED_STAGE_ENV, "true")
-    monkeypatch.setenv(table_setup.PTG2_STAGE_INDEXES_ENV, "true")
+    monkeypatch.setattr(table_setup, "PTG2_DEFAULT_UNLOGGED_STAGE", True)
+    monkeypatch.setattr(table_setup, "PTG2_DEFAULT_STAGE_INDEXES", True)
 
     await table_setup._ensure_ptg2_serving_rate_stage_table("candidate_schema")
 
@@ -325,8 +301,8 @@ async def test_serving_stage_ensure_tolerates_optional_ddl_failures(
     assert transaction_events.count("ROLLBACK TO SAVEPOINT") == 4
 
     seen_statements.clear()
-    monkeypatch.setenv(table_setup.PTG2_UNLOGGED_STAGE_ENV, "false")
-    monkeypatch.setenv(table_setup.PTG2_STAGE_INDEXES_ENV, "false")
+    monkeypatch.setattr(table_setup, "PTG2_DEFAULT_UNLOGGED_STAGE", False)
+    monkeypatch.setattr(table_setup, "PTG2_DEFAULT_STAGE_INDEXES", False)
     await table_setup._ensure_ptg2_serving_rate_stage_table("candidate_schema")
     assert transaction_events[-1] == "COMMIT"
     assert not any("SET UNLOGGED" in statement for statement in seen_statements)
@@ -380,10 +356,7 @@ def test_ptg_helpers_cover_money_and_lean_source_guard(
     assert canonical.money_number("12.50") == 12.5
     assert canonical.money_number(12) == 12
 
-    environment_name = (
-        ptg2_manifest_publish.PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD_ENV
-    )
-    monkeypatch.delenv(environment_name, raising=False)
+    monkeypatch.setattr(ptg2_manifest_publish, "PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD", None)
     assert not ptg2_manifest_publish.should_use_lean_source_guard(
         arch_version="postgres_binary_v3",
         skip_final_serving_table=True,
@@ -392,7 +365,7 @@ def test_ptg_helpers_cover_money_and_lean_source_guard(
         arch_version="legacy",
         skip_final_serving_table=False,
     )
-    monkeypatch.setenv(environment_name, "false")
+    monkeypatch.setattr(ptg2_manifest_publish, "PTG2_MANIFEST_LEAN_SOURCE_UNIQUE_GUARD", False)
     assert not ptg2_manifest_publish.should_use_lean_source_guard(
         arch_version="legacy",
         skip_final_serving_table=False,
@@ -419,12 +392,15 @@ async def test_v4_dictionary_reverse_lookup_and_candidate_bounds(
         npi_keys=(2, 1, 2),
         schema_name="candidate_schema",
     ) == {2: 1000000002, 1: 1000000001}
-    assert await ptg2_v4_graph.v4_npi_values_for_keys(
-        session,
-        snapshot_key=7,
-        npi_keys=(),
-        schema_name="candidate_schema",
-    ) == {}
+    assert (
+        await ptg2_v4_graph.v4_npi_values_for_keys(
+            session,
+            snapshot_key=7,
+            npi_keys=(),
+            schema_name="candidate_schema",
+        )
+        == {}
+    )
 
     tiny_budget = CandidateAuditDecodedRetentionBudget(maximum_bytes=1)
     with pytest.raises(CandidateAuditDecodedRetentionError):
@@ -434,9 +410,7 @@ async def test_v4_dictionary_reverse_lookup_and_candidate_bounds(
         )
 
     candidate_keys_by_npi = {1000000001: set()}
-    retained_bytes = candidate_v4._candidate_map_retained_bytes(
-        candidate_keys_by_npi
-    )
+    retained_bytes = candidate_v4._candidate_map_retained_bytes(candidate_keys_by_npi)
     budget = CandidateAuditDecodedRetentionBudget(maximum_bytes=1024 * 1024)
     budget.claim(retained_bytes, category="candidate projection")
     assert await candidate_v4.prove_v4_candidate_sets(

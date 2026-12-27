@@ -121,18 +121,16 @@ def _request(**overrides):
 
 def test_request_normalizes_limits_concurrency_and_environment(monkeypatch):
     """Test mode supplies a page cap and deployment values supply source defaults."""
-    monkeypatch.setenv("HLTHPRT_MS_DRG_CONCURRENCY", "0")
     monkeypatch.setenv("HLTHPRT_MS_DRG_CMS_PAGE_URL", "https://example.test/env")
-    monkeypatch.setenv("HLTHPRT_MS_DRG_IMPORT_ID", " release-44! ")
 
     request = ms_drg._build_request(
         True,
         True,
         None,
+        0,
         None,
         None,
-        None,
-        None,
+        " release-44! ",
         "run-7",
     )
 

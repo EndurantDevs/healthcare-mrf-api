@@ -13,6 +13,7 @@ import pytest
 from process import provider_directory_address_batch as overlay_batch
 from process import provider_directory_address_overlay_keys as overlay_keys
 from process import provider_directory_address_overlay_role_parallel as role_parallel
+from process import provider_directory_overlay_compact_staging as compact_staging
 from tests import provider_directory_address_batch_support as batch_support
 from tests.provider_directory_profile_delta_test_support import _delta_database
 from tests.test_address_format_db import _load_migration
@@ -358,10 +359,8 @@ def test_partition_count_and_work_mem_validation(monkeypatch):
     assert role_parallel.final_partition_count_for_pages(50_000) == 8
     assert role_parallel.final_partition_count_for_pages(250_000) == 16
     assert role_parallel.final_partition_count_for_pages(2_000_000) == 128
-    monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM", "512MB")
-    assert role_parallel.configured_role_work_mem() == "512MB"
-    monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM", "512MB; DROP TABLE users")
-    assert role_parallel.configured_role_work_mem() == role_parallel.DEFAULT_ROLE_WORK_MEM
+    assert role_parallel.configured_role_work_mem("512MB") == "512MB"
+    assert role_parallel.configured_role_work_mem("512MB; DROP TABLE users") == role_parallel.DEFAULT_ROLE_WORK_MEM
 
 
 async def _create_parity_schema(database, schema_name: str) -> None:
@@ -516,14 +515,14 @@ async def test_parallel_role_insert_matches_single_statement_bit_for_bit(monkeyp
         await _seed_roles_and_archive(database, schema_name)
         source_ids = ["src-a", "cms-npd"]
 
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "999999999")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 999999999)
         baseline_counts_by_component = await _run_role_insert_variant(
             schema_name, "baseline_stage", "run-baseline", source_ids
         )
 
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_SCOPED_SMALL_MAX_ROWS", "0")
-        monkeypatch.setenv("HLTHPRT_OVERLAY_STAGING_CONCURRENCY", "4")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 0)
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_SCOPED_SMALL_MAX_ROWS", 0)
+        monkeypatch.setattr(compact_staging, "DEFAULT_STAGING_CONCURRENCY", 4)
         if overlay_keys._native_location_batch(fhir) is None:
             monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
         monkeypatch.setattr(
@@ -579,7 +578,7 @@ async def test_parallel_role_skips_unindexed_nonstaged_table(monkeypatch):
         await database.status(
             fhir._provider_directory_artifact_scope_table_sql(loc_model, schema_name, loc_model.__tablename__)
         )
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 0)
         if overlay_keys._native_location_batch(fhir) is None:
             monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
         plan = await role_parallel.inspect_parallel_role_plan(fhir, schema_name)

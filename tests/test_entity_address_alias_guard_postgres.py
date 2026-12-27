@@ -14,6 +14,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from db.connection import Database, db
+from process import address_evidence_alias_native
 from process import entity_address_alias_guard as guard
 from process import entity_address_snapshot_preparation as preparation
 from tests import test_address_evidence_alias_lifecycle_db as evidence
@@ -105,7 +106,7 @@ async def _owned_guard_database(monkeypatch):
         monkeypatch.setattr(db, "engine", databases[0].engine)
         monkeypatch.setattr(db, "session_factory", databases[0].session_factory)
         monkeypatch.setattr(db, "_database_name", database_name)
-        monkeypatch.setenv("HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE", "false")
+        monkeypatch.setattr(address_evidence_alias_native, "DEFAULT_NATIVE_ENABLED", False)
         yield SimpleNamespace(
             admin=connection, roles=role_by_kind, publisher=databases[1], admin_role=admin_url.username
         )

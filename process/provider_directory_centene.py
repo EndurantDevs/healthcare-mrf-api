@@ -7,7 +7,6 @@ import asyncio
 import datetime
 import hashlib
 import logging
-import os
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -65,7 +64,6 @@ QUARTER_SPLIT_MIN_SPAN_MS = 3_600_000
 START_EPOCH_ISO = "2026-01-01T00:00:00.000Z"
 START_EPOCH_MS = 1_767_225_600_000
 
-CONCURRENCY_ENV = "HLTHPRT_CENTENE_CONCURRENCY"
 DEFAULT_CONCURRENCY = 4
 MAX_CONCURRENCY = 6
 RESOURCE_SCAN_CONCURRENCY = 1
@@ -264,17 +262,10 @@ def request_headers() -> dict[str, str]:
     }
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded worker concurrency tuned to Centene's backend concurrency limit."""
-    raw_value = os.getenv(CONCURRENCY_ENV, "").strip()
-    if raw_value:
-        try:
-            parsed = int(raw_value)
-        except ValueError:
-            parsed = DEFAULT_CONCURRENCY
-    else:
-        parsed = DEFAULT_CONCURRENCY
-    return max(1, min(MAX_CONCURRENCY, parsed))
+    resolved = DEFAULT_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_CONCURRENCY, resolved))
 
 
 def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:

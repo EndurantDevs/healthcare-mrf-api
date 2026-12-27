@@ -26,9 +26,9 @@ from process.ptg_parts.rust_scanner import (
 )
 
 logger = logging.getLogger(__name__)
-ADDRESS_EVIDENCE_ALIAS_NATIVE_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE"
+DEFAULT_NATIVE_ENABLED = True
 ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT = "address_evidence_alias_native_v2"
-ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS"
+DEFAULT_NATIVE_THREADS = 8
 ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR"
 _CANDIDATE_COLUMNS = (
     "run_id",
@@ -49,19 +49,13 @@ _CANDIDATE_COLUMNS = (
 
 
 def _is_native_enabled() -> bool:
-    return os.getenv(ADDRESS_EVIDENCE_ALIAS_NATIVE_ENV, "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return bool(DEFAULT_NATIVE_ENABLED)
 
 
 def _native_threads() -> int:
-    raw_value = os.getenv(ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS_ENV, "8")
     try:
-        thread_count = int(raw_value)
-    except ValueError as error:
+        thread_count = int(DEFAULT_NATIVE_THREADS)
+    except (TypeError, ValueError) as error:
         raise RuntimeError("native address evidence thread count is invalid") from error
     if not 1 <= thread_count <= 8:
         raise RuntimeError("native address evidence thread count is invalid")

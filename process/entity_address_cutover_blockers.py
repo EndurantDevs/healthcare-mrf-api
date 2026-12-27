@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from time import monotonic
 
 from process import entity_address_preparation_admission as preparation_admission
@@ -39,8 +38,7 @@ class CutoverBlockedByLongTransaction(RuntimeError):
 
 def long_blocker_seconds() -> int:
     """Return how long one holder may block before the wait ends; 0 keeps waiting through the whole window."""
-    raw = os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LONG_BLOCKER_SECONDS", "").strip()
-    return max(int(raw), 0) if raw else DEFAULT_LONG_BLOCKER_SECONDS
+    return max(DEFAULT_LONG_BLOCKER_SECONDS, 0)
 
 
 async def wait_before_retry(

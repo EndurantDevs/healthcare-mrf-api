@@ -407,7 +407,7 @@ async def test_catalog_threshold_blocks_publication(monkeypatch):
     """A below-minimum stage fails before any live table can be replaced."""
     recording_db = _RecordingDb(scalar_value=0)
     monkeypatch.setattr(publication, "db", recording_db)
-    monkeypatch.setenv("HLTHPRT_CLINICAL_REFERENCE_MIN_ROWS", "2")
+    monkeypatch.setattr(publication, "DEFAULT_TEST_MIN_ROWS", 2)
     stage_models = publication.ClinicalStageModels(
         stage_by_model={CodeCatalog: _stage_class("catalog_stage")},
         shared_models=(),

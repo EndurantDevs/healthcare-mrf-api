@@ -51,18 +51,19 @@ def test_source_download_streams_to_artifact_and_returns_exact_digest(
 
 
 def test_copy_value_normalization_rejects_invalid_typed_values():
-    assert florida._strip_postgres_nuls(
-        {"key\x00": ("value\x00", ["nested\x00"])}
-    ) == {"key": ("value", ["nested"])}
+    assert florida._strip_postgres_nuls({"key\x00": ("value\x00", ["nested\x00"])}) == {"key": ("value", ["nested"])}
     assert florida._copy_value_for_type(String(), None) is None
     assert florida._copy_value_for_type(
         DateTime(timezone=False),
         "2026-07-27T12:30:00Z",
     ) == datetime(2026, 7, 27, 12, 30)
-    assert florida._copy_value_for_type(
-        Date(),
-        datetime(2026, 7, 27, 12, 30),
-    ).isoformat() == "2026-07-27"
+    assert (
+        florida._copy_value_for_type(
+            Date(),
+            datetime(2026, 7, 27, 12, 30),
+        ).isoformat()
+        == "2026-07-27"
+    )
     assert florida._copy_value_for_type(
         ARRAY(String()),
         '["A", "B"]',
@@ -78,15 +79,13 @@ def test_copy_value_normalization_rejects_invalid_typed_values():
 
 
 def test_copy_runtime_configuration_is_bounded_and_fail_closed(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS", "invalid")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_BATCH_ROWS", "-2")
     assert florida._copy_upsert_min_rows() == florida.DEFAULT_COPY_UPSERT_MIN_ROWS
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_BATCH_ROWS", -2)
     assert florida._copy_upsert_batch_rows() == 1
 
-    for disabled_value in ("0", "false", "NO", "off"):
-        monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", disabled_value)
-        assert florida._is_copy_upsert_enabled() is False
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "yes")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", False)
+    assert florida._is_copy_upsert_enabled() is False
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", True)
     assert florida._is_copy_upsert_enabled() is True
 
     with pytest.raises(ValueError, match="unsafe PostgreSQL identifier"):
@@ -303,7 +302,12 @@ async def test_projection_batches_emit_empty_loaded_categories_without_facts(
 
 
 def _retention_database_responses(
-    *, live_run, rollback_run, completed_run, expired_failed_run, current_run,
+    *,
+    live_run,
+    rollback_run,
+    completed_run,
+    expired_failed_run,
+    current_run,
     pinned_run=None,
 ):
     old_finished_at = florida._utcnow() - timedelta(days=30)
@@ -336,8 +340,7 @@ def _retention_database_responses(
                     status="completed",
                     finished_at=old_finished_at,
                 ),
-                *([_Row(run_id=pinned_run, status="completed", finished_at=old_finished_at)]
-                  if pinned_run else []),
+                *([_Row(run_id=pinned_run, status="completed", finished_at=old_finished_at)] if pinned_run else []),
             ],
         )
     )
@@ -371,9 +374,7 @@ async def test_post_success_retention_protects_live_and_rollback_generations(
         async def all(self, _statement, **_parameters):
             return next(responses)
 
-    delete_rows = AsyncMock(
-        return_value={"facts": 4, "source_records": 5, "artifacts": 2}
-    )
+    delete_rows = AsyncMock(return_value={"facts": 4, "source_records": 5, "artifacts": 2})
     monkeypatch.setattr(florida, "db", RetentionDb())
     monkeypatch.setattr(florida, "_delete_retained_payload_rows", delete_rows)
     for run_id in (completed_run, expired_failed_run, live_run, rollback_run):
@@ -400,7 +401,8 @@ async def test_post_success_retention_protects_live_and_rollback_generations(
 
 @pytest.mark.asyncio
 async def test_post_success_retention_skips_pinned_run_and_cleans_unpinned_run(
-    monkeypatch, tmp_path,
+    monkeypatch,
+    tmp_path,
 ):
     live_run = "a" * 32
     rollback_run = "b" * 32
@@ -409,9 +411,12 @@ async def test_post_success_retention_skips_pinned_run_and_cleans_unpinned_run(
     current_run = "e" * 32
     pinned_run = "f" * 32
     responses = _retention_database_responses(
-        live_run=live_run, rollback_run=rollback_run,
-        completed_run=unpinned_run, expired_failed_run=failed_run,
-        current_run=current_run, pinned_run=pinned_run,
+        live_run=live_run,
+        rollback_run=rollback_run,
+        completed_run=unpinned_run,
+        expired_failed_run=failed_run,
+        current_run=current_run,
+        pinned_run=pinned_run,
     )
 
     class RetentionDb:
@@ -430,7 +435,9 @@ async def test_post_success_retention_skips_pinned_run_and_cleans_unpinned_run(
         (tmp_path / run_id).mkdir()
 
     retention_outcome = await florida._post_success_retention(
-        run_id=current_run, artifact_root=tmp_path, failed_retention_days=7,
+        run_id=current_run,
+        artifact_root=tmp_path,
+        failed_retention_days=7,
     )
 
     assert retention_outcome["protected_audit_run_ids"] == sorted((live_run, rollback_run, pinned_run))

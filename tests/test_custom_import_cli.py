@@ -320,7 +320,7 @@ def test_module_cli_redacts_application_import_failures():
     completed = subprocess.run(
         [sys.executable, "-m", "custom_import_cli", "validate", "--format", "json"],
         cwd=Path(__file__).resolve().parents[1],
-        env={"HLTHPRT_SECONDS_PER_MB": marker},
+        env={"HLTHPRT_PARALLEL_DOWNLOAD_WORKERS": marker},
         input=(FIXTURES / "v1_valid.json").read_bytes(),
         capture_output=True,
         check=False,

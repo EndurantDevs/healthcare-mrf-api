@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
@@ -55,16 +54,6 @@ _DISABLE_COORDINATOR_TIMEOUTS_SQL = (
     "CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL "
     "THEN set_config('transaction_timeout', '0', true) END"
 )
-
-
-def _env_int(name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(minimum, min(maximum, int(raw)))
-    except ValueError:
-        return default
 
 
 @dataclass(frozen=True)
@@ -725,12 +714,7 @@ def _build_sharded_jobs(
     """Assemble per-stream COPY export jobs and their corresponding manifest paths."""
     aliases_path = ctx.temp_dir / "aliases.tsv"
     if alias_parallel_workers is None:
-        alias_parallel_workers = _env_int(
-            "HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS",
-            _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS,
-            minimum=0,
-            maximum=8,
-        )
+        alias_parallel_workers = max(0, min(8, _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS))
     resolved_alias_workers = alias_parallel_workers if len(ranges_by_stream["stage"]) > 1 else 0
     jobs: list[_ExportJob] = [
         _ExportJob("aliases", aliases_path, ctx.config.alias_query, parallel_workers=resolved_alias_workers)
@@ -920,27 +904,12 @@ async def _prepare_export_job_context(
     return _ShardedJobContext(db_schema, stage_table, config, overlay_config, precompute, temp_dir), mrf_pages
 
 
-def _read_export_env_settings(database: Any) -> tuple[int, int, int, int]:
-    """Read bounded export sharding and concurrency settings from environment variables."""
-    min_pages = _env_int(
-        "HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", _DEFAULT_EXPORT_MIN_PAGES, minimum=1, maximum=1_000_000_000
-    )
-    alias_parallel_workers = _env_int(
-        "HLTHPRT_ADDRESS_CORROBORATION_ALIAS_PARALLEL_WORKERS",
-        _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS,
-        minimum=0,
-        maximum=8,
-    )
-    shard_min_npis = _env_int(
-        "HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS",
-        _DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS,
-        minimum=1,
-        maximum=10_000_000,
-    )
-    worker_budget = _pool_worker_budget(
-        database,
-        _env_int("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", _DEFAULT_MAX_EXPORT_WORKERS, minimum=1, maximum=16),
-    )
+def _export_settings(database: Any) -> tuple[int, int, int, int]:
+    """Return bounded export sharding and concurrency defaults."""
+    min_pages = max(1, min(1_000_000_000, _DEFAULT_EXPORT_MIN_PAGES))
+    alias_parallel_workers = max(0, min(8, _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS))
+    shard_min_npis = max(1, min(10_000_000, _DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS))
+    worker_budget = _pool_worker_budget(database, max(1, min(16, _DEFAULT_MAX_EXPORT_WORKERS)))
     return min_pages, alias_parallel_workers, shard_min_npis, worker_budget
 
 
@@ -953,7 +922,7 @@ async def export_corroboration_inputs_fast(
     temp_dir: Path,
 ) -> CorroborationExportManifest:
     """Export all corroboration TSV inputs under one MVCC snapshot, sharding giant heaps in parallel."""
-    min_pages, alias_parallel_workers, shard_min_npis, worker_budget = _read_export_env_settings(database)
+    min_pages, alias_parallel_workers, shard_min_npis, worker_budget = _export_settings(database)
 
     async with AsyncExitStack() as lock_stack:
         coord_conn = await lock_stack.enter_async_context(database.acquire_driver())
@@ -1385,9 +1354,7 @@ async def apply_scores_to_stage_fast(
     affected_group_table: str | None = None,
 ) -> None:
     """Apply Rust corroboration score files via zero-bloat fresh-stage rewrite or tuned UPDATE."""
-    requested_workers = max(
-        1, min(16, int(os.getenv("HLTHPRT_ADDRESS_CORROBORATION_APPLY_WORKERS", str(_DEFAULT_MAX_APPLY_WORKERS))))
-    )
+    requested_workers = max(1, min(16, _DEFAULT_MAX_APPLY_WORKERS))
     worker_budget = min(
         _pool_worker_budget(database, requested_workers), max(0, _available_pool_connections(database) - 1)
     )

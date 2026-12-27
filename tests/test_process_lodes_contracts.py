@@ -46,16 +46,10 @@ class _AsyncResponse:
     ],
 )
 def test_test_state_selection_accepts_only_supported_postal_codes(
-    monkeypatch,
     configured_states,
     expected_states,
 ):
-    if configured_states is None:
-        monkeypatch.delenv("HLTHPRT_LODES_TEST_STATES", raising=False)
-    else:
-        monkeypatch.setenv("HLTHPRT_LODES_TEST_STATES", configured_states)
-
-    assert lodes._resolve_test_states() == expected_states
+    assert lodes._resolve_test_states(configured_states) == expected_states
 
 
 def test_import_and_database_identifiers_are_bounded_and_validated():
@@ -96,10 +90,7 @@ def test_tract_mapping_requires_full_geoid_and_preserves_zip5():
     )
     assert tract_zip_by_geoid == {"17031010100": "60654"}
     assert lodes._block_to_zcta("short", tract_zip_by_geoid) is None
-    assert (
-        lodes._block_to_zcta("170310101001234", tract_zip_by_geoid)
-        == "60654"
-    )
+    assert lodes._block_to_zcta("170310101001234", tract_zip_by_geoid) == "60654"
 
 
 @pytest.mark.asyncio
@@ -111,12 +102,8 @@ async def test_schema_creation_tolerates_existing_schema_race(monkeypatch):
 
     await lodes._ensure_schema_exists("tenant")
 
-    execute_status.assert_awaited_once_with(
-        "CREATE SCHEMA IF NOT EXISTS tenant;"
-    )
-    schema_exists.assert_awaited_once_with(
-        "SELECT to_regnamespace('tenant') IS NOT NULL;"
-    )
+    execute_status.assert_awaited_once_with("CREATE SCHEMA IF NOT EXISTS tenant;")
+    schema_exists.assert_awaited_once_with("SELECT to_regnamespace('tenant') IS NOT NULL;")
 
 
 @pytest.mark.asyncio
@@ -167,9 +154,7 @@ async def test_local_crosswalk_is_accepted_before_network_fallback(
         def get(self, *_args, **_kwargs):
             pytest.fail("usable local crosswalk must avoid network access")
 
-    tract_zip_by_geoid = await lodes._load_tract_to_zip_crosswalk(
-        NetworkMustNotRun()
-    )
+    tract_zip_by_geoid = await lodes._load_tract_to_zip_crosswalk(NetworkMustNotRun())
 
     assert tract_zip_by_geoid == {
         "17031010100": "60654",
@@ -197,9 +182,7 @@ async def test_census_crosswalk_selects_largest_overlap_and_skips_bad_rows(
             assert url == lodes.CENSUS_TRACT_ZCTA_REL_URL
             return _AsyncResponse(body=relationship_text.encode())
 
-    tract_zip_by_geoid = await lodes._load_tract_to_zip_crosswalk(
-        CensusClient()
-    )
+    tract_zip_by_geoid = await lodes._load_tract_to_zip_crosswalk(CensusClient())
 
     assert tract_zip_by_geoid == {
         "17031010100": "60655",
@@ -232,12 +215,15 @@ async def test_state_year_resolution_uses_ranged_get_when_head_is_blocked():
             observed_requests.append(("GET", url, kwargs))
             return _AsyncResponse(status=206)
 
-    assert await lodes._resolve_state_year(
-        ProbeClient(),
-        "il",
-        2022,
-        2020,
-    ) == 2022
+    assert (
+        await lodes._resolve_state_year(
+            ProbeClient(),
+            "il",
+            2022,
+            2020,
+        )
+        == 2022
+    )
     assert [request[0] for request in observed_requests] == ["HEAD", "GET"]
     assert observed_requests[1][2]["headers"] == {"Range": "bytes=0-0"}
 
@@ -277,12 +263,7 @@ async def test_state_processing_aggregates_workers_and_flushes_in_batches(
     monkeypatch,
 ):
     source_csv = (
-        "w_geocode,C000\n"
-        "170310101001234,2\n"
-        "170310101009999,3\n"
-        "170310102001234,4\n"
-        "170310103001234,not-a-number\n"
-        ",7\n"
+        "w_geocode,C000\n170310101001234,2\n170310101009999,3\n170310102001234,4\n170310103001234,not-a-number\n,7\n"
     )
     source_archive = gzip.compress(source_csv.encode())
     pushed_batches = []

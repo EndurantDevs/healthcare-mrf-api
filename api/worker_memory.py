@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import gc
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,8 +13,7 @@ from sqlalchemy.orm import configure_mappers
 from process.hospital_hpt_registry import warm_hospital_hpt_registry
 
 logger = logging.getLogger(__name__)
-_FREEZE_ENV = "HLTHPRT_API_WORKER_GC_FREEZE_ENABLED"
-_FALSE_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
+WORKER_GC_FREEZE_ENABLED = True
 
 
 @dataclass
@@ -42,10 +40,9 @@ class WorkerMemoryMetrics:
 
 
 def is_worker_gc_freeze_enabled() -> bool:
-    """Default on for API workers, with an immediate rollback switch."""
+    """Return whether API worker heap freezing is enabled."""
 
-    raw_value = str(os.getenv(_FREEZE_ENV, "1")).strip().lower()
-    return raw_value not in _FALSE_VALUES
+    return WORKER_GC_FREEZE_ENABLED
 
 
 def freeze_api_worker_heap() -> None:

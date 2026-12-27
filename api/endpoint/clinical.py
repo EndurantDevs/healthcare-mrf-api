@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import datetime
-import os
 import time
 from collections import OrderedDict
 from decimal import Decimal
@@ -51,13 +50,7 @@ _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS = 3600.0
 
 
 def _relationship_count_cache_ttl() -> float:
-    raw = os.getenv("HLTHPRT_CLINICAL_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS")
-    if raw is None:
-        return _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS
+    return _DEFAULT_RELATIONSHIP_COUNT_CACHE_TTL_SECONDS
 
 
 def _relationship_count_bind_id(session) -> int | None:

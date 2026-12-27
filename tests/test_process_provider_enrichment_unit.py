@@ -169,7 +169,7 @@ async def test_discover_sources_non_test_defaults_to_latest_only(monkeypatch):
 
     monkeypatch.setattr(provider_enrichment, "STRICT_SOURCE_PRESENCE", False)
     monkeypatch.setattr(provider_enrichment, "INCLUDE_PROVIDER_ENRICHMENT_HISTORY", False)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", "1")
+    monkeypatch.setattr(provider_enrichment, "DEFAULT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", 1)
     monkeypatch.setattr(provider_enrichment, "download_it", AsyncMock(return_value=json.dumps(catalog_map)))
 
     discovered_sources, _ = await provider_enrichment._discover_sources(test_mode=False)
@@ -800,7 +800,7 @@ async def test_discover_sources_resolves_dated_cms_titles_and_skips_incomplete_f
 
     monkeypatch.setattr(provider_enrichment, "STRICT_SOURCE_PRESENCE", False)
     monkeypatch.setattr(provider_enrichment, "INCLUDE_PROVIDER_ENRICHMENT_HISTORY", False)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", "1")
+    monkeypatch.setattr(provider_enrichment, "DEFAULT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", 1)
     monkeypatch.setattr(provider_enrichment, "download_it", fake_download)
 
     discovered_sources, unmapped = await provider_enrichment._discover_sources(test_mode=False)
@@ -830,7 +830,7 @@ async def test_discover_sources_logs_ffs_fetch_error_and_deduplicates_before_lim
 
     monkeypatch.setattr(provider_enrichment, "STRICT_SOURCE_PRESENCE", False)
     monkeypatch.setattr(provider_enrichment, "INCLUDE_PROVIDER_ENRICHMENT_HISTORY", False)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", "2")
+    monkeypatch.setattr(provider_enrichment, "DEFAULT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET", 2)
     monkeypatch.setattr(provider_enrichment, "download_it", fake_download)
 
     discovered_sources, _unmapped = await provider_enrichment._discover_sources(test_mode=False)

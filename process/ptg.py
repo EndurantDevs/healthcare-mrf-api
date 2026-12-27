@@ -124,29 +124,19 @@ from process.ptg_parts.cigna_toc_dispatch import (
     validate_collection_main_inputs,
 )
 from process.ptg_parts.config import (
-    PTG2_COPY_UPSERT_ROWS_ENV,
+    PTG2_DEFAULT_COPY_UPSERT_ROWS,
+    PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE,
+    PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS,
     PTG2_DEFAULT_MANIFEST_DIRECT_COPY_TASKS,
     PTG2_DEFAULT_RUST_EVENT_QUEUE,
     PTG2_DEFAULT_RUST_WORKERS,
-    PTG2_DIRECT_COPY_SERVING_RATE_ENV,
-    PTG2_DOWNLOAD_RETRIES_ENV,
-    PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV,
-    PTG2_DOWNLOAD_TASKS_ENV,
-    PTG2_FAST_PROVIDER_UNION_ENV,
+    PTG2_DEFAULT_STREAMING_DEDUPE,
     PTG2_FILE_PROCESS_CONCURRENCY_ENV,
-    PTG2_KEEP_PARTIAL_ENV,
     PTG2_MANIFEST_DIRECT_COPY_TASKS_ENV,
-    PTG2_PROVIDER_BUCKET_COUNT_ENV,
-    PTG2_PROVIDER_CACHE_MEMORY_REFS_ENV,
-    PTG2_RANGE_DOWNLOAD_CHUNK_BYTES_ENV,
-    PTG2_RANGE_DOWNLOAD_MIN_BYTES_ENV,
-    PTG2_RANGE_DOWNLOAD_TASKS_ENV,
-    PTG2_RANGE_DOWNLOADS_ENV,
     PTG2_RUST_EVENT_QUEUE_ENV,
     PTG2_RUST_SCANNER_BIN_ENV,
     PTG2_RUST_WORKERS_ENV,
     PTG2_SOURCE_IMPORT_LOCK_ENABLED_ENV,
-    PTG2_STREAMING_DEDUPE_ENV,
     TEST_TOC_FILES,
     TEST_TOC_JOBS,
     _env_bool,
@@ -534,11 +524,10 @@ logger = logging.getLogger(__name__)
 _ptg2_monotonic = time.monotonic
 _PTG2_PUBLISH_PROGRESS_INTERVAL_SECONDS = 4.0
 
-PTG2_SOURCE_SCOPED_TEST_ENV = "HLTHPRT_PTG2_SOURCE_SCOPED_TEST"
-PTG2_AUTO_ADDRESS_REFRESH_ENV = "HLTHPRT_PTG2_AUTO_ADDRESS_REFRESH"
-PTG2_AUTO_ADDRESS_REFRESH_TEST_ENV = "HLTHPRT_PTG2_AUTO_ADDRESS_REFRESH_TEST"
-PTG2_AUTO_ADDRESS_REFRESH_LIMIT_ENV = "HLTHPRT_PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE"
-PTG2_AUTO_ADDRESS_REFRESH_PUBLISH_ENV = "HLTHPRT_PTG2_AUTO_ADDRESS_REFRESH_PUBLISH"
+PTG2_AUTO_ADDRESS_REFRESH_ENABLED = False
+PTG2_AUTO_ADDRESS_REFRESH_TEST_ENABLED = False
+PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE = 0
+PTG2_AUTO_ADDRESS_REFRESH_PUBLISH = True
 
 
 def _row_mapping(row: Any) -> dict[str, Any]:
@@ -554,10 +543,10 @@ def _ptg2_auto_address_refresh_enabled(*, test_mode: bool) -> tuple[bool, str | 
     # PTG/TiC files do not carry authoritative provider locations. Address
     # refreshes are now owned by address-bearing sources and the unified address
     # importer, so PTG imports should not rebuild a synthetic pricing address layer by
-    # default. Keep the env gate for one-off operator-triggered unified refreshes.
-    if not _env_bool(PTG2_AUTO_ADDRESS_REFRESH_ENV, False):
+    # default.
+    if not PTG2_AUTO_ADDRESS_REFRESH_ENABLED:
         return False, "disabled"
-    if test_mode and not _env_bool(PTG2_AUTO_ADDRESS_REFRESH_TEST_ENV, False):
+    if test_mode and not PTG2_AUTO_ADDRESS_REFRESH_TEST_ENABLED:
         return False, "test-mode-disabled"
     return True, None
 
@@ -573,11 +562,11 @@ def _ptg2_auto_address_refresh_payload(
         "refresh_mode": "full",
         "trigger_source_key": source_key,
         "trigger_snapshot_id": snapshot_id,
-        "publish": _env_bool(PTG2_AUTO_ADDRESS_REFRESH_PUBLISH_ENV, True),
+        "publish": PTG2_AUTO_ADDRESS_REFRESH_PUBLISH,
     }
     if test_mode:
         params_by_name["test_mode"] = True
-    limit_per_source = max(_env_int(PTG2_AUTO_ADDRESS_REFRESH_LIMIT_ENV, 0), 0)
+    limit_per_source = max(PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE, 0)
     if limit_per_source:
         params_by_name["limit_per_source"] = limit_per_source
     return {
@@ -1029,7 +1018,7 @@ async def _has_completed_specialized_ptg2_write(
 ) -> bool:
     """Try enabled PTG COPY paths before the ordinary fenced writer."""
 
-    if cls is PTG2PriceSet and _env_bool(PTG2_STREAMING_DEDUPE_ENV, False):
+    if cls is PTG2PriceSet and PTG2_DEFAULT_STREAMING_DEDUPE:
         try:
             await _copy_ignore_ptg2_objects(object_entries, cls)
             return True
@@ -1037,10 +1026,7 @@ async def _has_completed_specialized_ptg2_write(
             if is_stale_metadata_fence_error(exc):
                 raise_stale_metadata_fence(exc)
             logger.warning("PTG2 copy/ignore fallback for %s: %s", cls.__tablename__, exc)
-    if cls is PTG2ServingRate and _env_bool(
-        PTG2_DIRECT_COPY_SERVING_RATE_ENV,
-        False,
-    ):
+    if cls is PTG2ServingRate and PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE:
         try:
             await _copy_insert_ptg2_objects(object_entries, cls)
             return True
@@ -1048,10 +1034,7 @@ async def _has_completed_specialized_ptg2_write(
             if is_stale_metadata_fence_error(exc):
                 raise_stale_metadata_fence(exc)
             logger.warning("PTG2 direct COPY fallback for %s: %s", cls.__tablename__, exc)
-    if rewrite and len(object_entries) >= max(
-        _env_int(PTG2_COPY_UPSERT_ROWS_ENV, 250),
-        1,
-    ):
+    if rewrite and len(object_entries) >= max(PTG2_DEFAULT_COPY_UPSERT_ROWS, 1):
         try:
             await _copy_upsert_ptg2_objects(object_entries, cls)
             return True
@@ -6883,7 +6866,7 @@ async def _main_with_artifact_lease(
     in_network_urls = validated_in_network_urls(locals())
     import_started_monotonic = _ptg2_monotonic()
     import_month_value = normalize_import_month(import_month)
-    source_key_val = _normalize_source_key(source_key or os.getenv("HLTHPRT_PTG2_SOURCE_KEY"))
+    source_key_val = _normalize_source_key(source_key)
     snapshot_arch_version = _ptg2_snapshot_arch_from_env()
     provider_graph_v4_enabled = _env_bool(
         "HLTHPRT_PTG2_PROVIDER_GRAPH_V4",
@@ -6976,7 +6959,7 @@ async def _main_with_artifact_lease(
         if test_mode:
             source_key_val = _normalize_source_key(import_id_val)
         else:
-            raise ValueError("PTG imports require --source-key or HLTHPRT_PTG2_SOURCE_KEY")
+            raise ValueError("PTG imports require --source-key")
     assert source_key_val is not None
     source_network_name_values = sorted(
         _normalize_source_network_names(source_network_names),
@@ -7013,7 +6996,7 @@ async def _main_with_artifact_lease(
         "max_files": max_files,
         "reuse_raw_artifacts": should_reuse_raw_artifacts,
         "keep_partial_artifacts": (
-            _env_bool(PTG2_KEEP_PARTIAL_ENV, True)
+            PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS
             if should_keep_partial_artifacts is None
             else should_keep_partial_artifacts
         ),
@@ -7078,13 +7061,6 @@ async def _main_with_artifact_lease(
     # Enforce a streaming size cap on every caller-supplied URL (never None for
     # control-triggered runs) so a malicious/huge target cannot OOM or fill the node.
     max_bytes = fetch_max_bytes(PTG2_DEFAULT_MAX_BYTES)
-    if test_mode:
-        raw_max_bytes = os.getenv("HLTHPRT_PTG2_TEST_MAX_BYTES")
-        if raw_max_bytes:
-            try:
-                max_bytes = int(raw_max_bytes)
-            except ValueError:
-                logger.warning("Ignoring invalid HLTHPRT_PTG2_TEST_MAX_BYTES=%s", raw_max_bytes)
     oversized_frozen_files = [
         descriptor["ordinal"] for descriptor in normalized_frozen_rate_files if descriptor["content_length"] > max_bytes
     ]

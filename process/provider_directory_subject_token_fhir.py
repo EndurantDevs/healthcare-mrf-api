@@ -9,7 +9,6 @@ import contextlib
 import hashlib
 import json
 import logging
-import os
 import re
 import time
 from collections import Counter
@@ -36,7 +35,6 @@ from process.provider_directory_subject_token_insurers import (
 __all__ = [
     "API_BASES",
     "API_BASE_SET",
-    "CONCURRENCY_ENV",
     "DEEP_OFFSET_THRESHOLD",
     "DEEP_WINDOW_SIZE",
     "DEFAULT_CONCURRENCY",
@@ -111,7 +109,6 @@ WINDOW_SIZE = 25_000
 DEEP_OFFSET_THRESHOLD = 1_500_000
 DEEP_WINDOW_SIZE = 10_000
 REQUEST_TIMEOUT_SECONDS = 60
-CONCURRENCY_ENV = "HLTHPRT_SUBJECT_TOKEN_CONCURRENCY"
 DEFAULT_CONCURRENCY = 24
 MAX_CONCURRENCY = 48
 PARTITION_PLAN_KEY = "subject_token_partition_plan"
@@ -170,17 +167,10 @@ _RAW_ID_BY_NORMALIZED: dict[str, str] = {}
 _TOKEN_STATE_BY_KEY: dict[tuple[int, str], dict[str, Any]] = {}
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded worker concurrency for partitioned insurer directory scans."""
-    raw_value = os.getenv(CONCURRENCY_ENV, "").strip()
-    if raw_value:
-        try:
-            parsed = int(raw_value)
-        except ValueError:
-            parsed = DEFAULT_CONCURRENCY
-    else:
-        parsed = DEFAULT_CONCURRENCY
-    return max(1, min(MAX_CONCURRENCY, parsed))
+    resolved = DEFAULT_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_CONCURRENCY, resolved))
 
 
 def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -43,7 +42,6 @@ FETCH_ORDER = (
 
 PAGE_COUNT = 100
 REQUEST_TIMEOUT_SECONDS = 60
-CONCURRENCY_ENV = "HLTHPRT_EXCELLUS_CONCURRENCY"
 DEFAULT_CONCURRENCY = 24
 MAX_CONCURRENCY = 48
 PARTITION_PLAN_KEY = "excellus_partition_plan"
@@ -74,7 +72,6 @@ class LifetimeEndpointProfile:
     source_id: str
     entry_id: str
     label: str
-    concurrency_env: str
     partition_plan_key: str
     payer_org_ids: tuple[str, ...]
     primary_payer_org_id: str
@@ -89,7 +86,6 @@ EXCELLUS_PROFILE = LifetimeEndpointProfile(
     source_id=SOURCE_ID,
     entry_id=ENTRY_ID,
     label="Excellus",
-    concurrency_env=CONCURRENCY_ENV,
     partition_plan_key=PARTITION_PLAN_KEY,
     payer_org_ids=PAYER_ORG_IDS,
     primary_payer_org_id=PRIMARY_PAYER_ORG_ID,
@@ -152,17 +148,15 @@ def is_source(
     return True
 
 
-def partition_concurrency(profile: LifetimeEndpointProfile = EXCELLUS_PROFILE) -> int:
+def partition_concurrency(
+    profile: LifetimeEndpointProfile = EXCELLUS_PROFILE,
+    *,
+    concurrency: int | None = None,
+) -> int:
     """Return bounded worker concurrency for Lifetime Healthcare partitioned scans."""
-    raw = os.getenv(profile.concurrency_env, "").strip()
-    if raw:
-        try:
-            parsed = int(raw)
-        except ValueError:
-            parsed = DEFAULT_CONCURRENCY
-    else:
-        parsed = DEFAULT_CONCURRENCY
-    return max(1, min(MAX_CONCURRENCY, parsed))
+    del profile
+    resolved = DEFAULT_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_CONCURRENCY, resolved))
 
 
 def request_concurrency(

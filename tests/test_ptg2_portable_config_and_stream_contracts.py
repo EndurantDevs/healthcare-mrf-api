@@ -3,15 +3,13 @@
 
 from __future__ import annotations
 
+import sys
 from io import BytesIO
 from types import SimpleNamespace
-import sys
 
 import pytest
 
-from process.ptg_parts import config
-from process.ptg_parts import json_streams
-from process.ptg_parts import provider_references
+from process.ptg_parts import config, json_streams, provider_references
 
 
 def test_configuration_defaults_fail_closed_and_keep_v4_compatibility(
@@ -21,37 +19,17 @@ def test_configuration_defaults_fail_closed_and_keep_v4_compatibility(
 
     monkeypatch.setenv("PTG_TEST_INVALID_INTEGER", "not-an-integer")
     assert config._env_int("PTG_TEST_INVALID_INTEGER", 7) == 7
-    assert config._uses_postgres_binary_provider_membership_graph(
-        config.PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3
-    )
+    assert config._uses_postgres_binary_provider_membership_graph(config.PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3)
 
     default_kind = next(iter(config.PTG2_STAGE_COPY_DEDUPE_DEFAULT_KINDS))
     assert config._uses_ptg2_stage_copy_dedupe(default_kind)
-    monkeypatch.setenv(config.PTG2_STAGE_COPY_DEDUPE_ENV, "false")
     assert not config._uses_ptg2_stage_copy_dedupe("synthetic")
 
-    for name in (
-        config.PTG2_SERVING_ONLY_IMPORT_ENV,
-        config.PTG2_STAGE_SERVING_AS_FINAL_ENV,
-        config.PTG2_COMPACT_SERVING_TABLE_ENV,
-        config.PTG2_RUST_COMPACT_SERVING_ENV,
-        config.PTG2_RUST_SCANNER_ENV,
-    ):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv(config.PTG2_COMPACT_SERVING_TABLE_ENV, raising=False)
     assert config._use_serving_only_import()
     assert config._use_stage_serving_as_final()
     assert config._use_compact_serving_table()
     assert config._use_rust_compact_serving()
-
-    monkeypatch.delenv(
-        config.PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV,
-        raising=False,
-    )
-    assert config._download_retry_delay_seconds() == 2.0
-    monkeypatch.setenv(
-        config.PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV,
-        "invalid",
-    )
     assert config._download_retry_delay_seconds() == 2.0
 
 
@@ -129,9 +107,7 @@ def test_provider_reference_rows_preserve_tax_identity_across_all_groups():
         "000000000",
         "111111111",
     ]
-    assert [
-        provider_row["tin_business_name"] for provider_row in provider_rows
-    ] == [
+    assert [provider_row["tin_business_name"] for provider_row in provider_rows] == [
         "Synthetic One",
         "Synthetic Two",
     ]

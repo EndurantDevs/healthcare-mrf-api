@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -36,14 +35,11 @@ _PG_ATTRIBUTE_FILTERED_SQL = text(
 )
 
 
+_DEFAULT_BIND_TTL_SECONDS = 60.0
+
+
 def _bind_ttl_seconds() -> float:
-    raw = os.getenv("HLTHPRT_READER_METADATA_CACHE_TTL_SECONDS")
-    if raw is None:
-        return 60.0
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return 60.0
+    return _DEFAULT_BIND_TTL_SECONDS
 
 
 def _session_bind_id(session: Any) -> int | None:

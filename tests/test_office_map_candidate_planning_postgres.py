@@ -227,7 +227,7 @@ async def test_stream_plan_lean_columns_preserves_index_order_and_oversized_site
 
 def test_parallel_native_site_collapse_matches_python_above_thresholds(monkeypatch):
     """Verify native Rust parallel cache+group execution matches Python above both thresholds."""
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "rust")
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "rust")
     if collapse_native._resolve_native_site_collapse_planner() is None:
         pytest.skip("Native ptg2_address_canon extension is unavailable")
     site_entries = []

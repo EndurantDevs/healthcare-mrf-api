@@ -186,8 +186,8 @@ async def test_keyed_xmin_fallback_and_outer_tx_parity(monkeypatch):
         await _seed_locations(database, schema_name)
         await _seed_roles_and_archive(database, schema_name)
         key_table = await _seed_key_table(database, schema_name)
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_SELECTIVE_LOC_MAX_ROWS", "0")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 0)
+        monkeypatch.setattr(role_parallel, "DEFAULT_SELECTIVE_LOC_MAX_ROWS", 0)
         monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
 
         baseline_sql = fhir._address_overlay_component_insert_sql(
@@ -247,8 +247,8 @@ async def test_stage0_chunks_staged_location_only(monkeypatch):
         await _seed_practitioners_and_services(database, schema_name)
         await _seed_locations(database, schema_name)
         await _seed_roles_and_archive(database, schema_name)
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_SELECTIVE_LOC_MAX_ROWS", "0")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 0)
+        monkeypatch.setattr(role_parallel, "DEFAULT_SELECTIVE_LOC_MAX_ROWS", 0)
         monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
 
         observed_aliases: list[str] = []
@@ -342,8 +342,8 @@ async def test_selective_stage0_stages_mapped_locations_only(monkeypatch):
             "SELECT 'src-a', 'unmapped-loc-' || i, 'active', 'instance', i || ' Unmapped Way', "
             "'Austin', 'TX', 'TX', '78701', 'US', '[]' FROM generate_series(1, 50) AS i;"
         )
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_SELECTIVE_LOC_MAX_ROWS", "100000")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 0)
+        monkeypatch.setattr(role_parallel, "DEFAULT_SELECTIVE_LOC_MAX_ROWS", 100000)
         monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
         recorded_steps: list[str] = []
 
@@ -553,8 +553,8 @@ async def test_parallel_role_edge_case_parity(monkeypatch):
         await _seed_wave2b_edge_fixtures(database, schema_name)
         await _assert_telecom_pair_non_array_edges(database)
         source_ids = ["s:r", "s:x", "src-e", "cms-npd"]
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", "0")
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ROLE_SELECTIVE_LOC_MAX_ROWS", "0")
+        monkeypatch.setattr(role_parallel, "DEFAULT_ROLE_MIN_PAGES", 0)
+        monkeypatch.setattr(role_parallel, "DEFAULT_SELECTIVE_LOC_MAX_ROWS", 0)
         monkeypatch.setattr(role_parallel, "_is_parallel_role_enabled", lambda _fhir: True)
         baseline_sql = fhir._address_overlay_component_insert_sql(
             schema_name,

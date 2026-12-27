@@ -82,10 +82,11 @@ from process.ptg_parts.rust_scanner import _ptg2_rust_scanner_binary
 logger = logging.getLogger(__name__)
 
 ADDRESS_CANON_RUST_MATERIALIZE_ENV = "HLTHPRT_ADDRESS_CANON_RUST_MATERIALIZE"
-ADDRESS_ZIP_RESTORE_ENABLED_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_ENABLED"
+DEFAULT_ZIP_RESTORE_ENABLED = True
 ADDRESS_ZIP_RESTORE_CONCURRENCY_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_CONCURRENCY"
-ADDRESS_ZIP_RESTORE_REQUIRED_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_REQUIRED"
+DEFAULT_ZIP_RESTORE_REQUIRED = False
 ADDRESS_ZIP_RESTORE_SHARDS_ENV = "HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_SHARDS"
+DEFAULT_ADDRESS_ARCHIVE_MIGRATE_BATCH_ROWS = 25_000
 CURRENT_ADDRESS_IDENTITY_VERSION = 2
 CURRENT_ADDRESS_IDENTITY_PREFIX = f"v{CURRENT_ADDRESS_IDENTITY_VERSION}"
 _RUST_CANON_VERSION_CACHE: dict[str, bool] = {}
@@ -2015,7 +2016,7 @@ async def _has_usable_zip_restore_dependencies(
     if await _has_zip_restore_dependencies(session, schema):
         return True
     message = "TIGER ZCTA or geo_zip_lookup is unavailable for address ZIP restore"
-    if _is_env_enabled(ADDRESS_ZIP_RESTORE_REQUIRED_ENV, default=False):
+    if DEFAULT_ZIP_RESTORE_REQUIRED:
         raise RuntimeError(message)
     logger.info("%s; skipping %s.%s", message, schema, staging_table)
     return False
@@ -2030,7 +2031,7 @@ async def _prepare_zip_restore(
     concurrency: int | None,
 ) -> tuple[str, str, int, int, str, str, bool] | None:
     """Validate ZIP restore inputs and return their runtime fields."""
-    if not _is_env_enabled(ADDRESS_ZIP_RESTORE_ENABLED_ENV, default=True):
+    if not DEFAULT_ZIP_RESTORE_ENABLED:
         return None
     if not hasattr(db, "transaction"):
         return None
@@ -3169,8 +3170,7 @@ async def migrate_legacy_archive_to_v2(
         """)
         )
         legacy_rows = int((await session.execute(text(f"SELECT count(*) FROM {raw_table};"))).scalar() or 0)
-        batch_size = int(os.getenv("HLTHPRT_ADDRESS_ARCHIVE_MIGRATE_BATCH_ROWS", "25000") or 25000)
-        batch_size = max(1000, min(batch_size, 100000))
+        batch_size = max(1000, min(DEFAULT_ADDRESS_ARCHIVE_MIGRATE_BATCH_ROWS, 100000))
         last_rn = 0
         materialized = 0
         insert_sql = text(f"""

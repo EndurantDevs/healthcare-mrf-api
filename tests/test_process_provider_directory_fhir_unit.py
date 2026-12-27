@@ -15188,7 +15188,7 @@ async def test_import_resources_does_not_stale_cleanup_suspicious_zero_role_afte
         deleted_models.append(model)
         return 0
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_SEEN_STAGE", "0")
+    monkeypatch.setattr(importer, "DEFAULT_SEEN_STAGE_ENABLED", False)
     monkeypatch.setattr(importer, "_update_source_resource_import_metadata", fake_update_metadata)
     monkeypatch.setattr(
         importer,
@@ -17357,7 +17357,7 @@ def test_resource_start_url_resolves_relative_endpoint_and_adds_count():
 
 
 def test_resource_start_url_bounds_count_by_configured_max(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_PAGE_COUNT", "500")
+    monkeypatch.setattr(importer, "DEFAULT_MAX_PAGE_COUNT", 500)
 
     url = importer._resource_start_url(
         {"api_base": "https://example.test/fhir"},
@@ -17879,7 +17879,7 @@ async def test_uhc_partition_scan_uses_deadline_instead_of_global_page_cap(monke
             fetch_mode="partitioned_paged",
         )
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", "1")
+    monkeypatch.setattr(importer, "DEFAULT_FULL_REFRESH_MAX_PAGES", 1)
     monkeypatch.setattr(importer.db, "all", AsyncMock(return_value=[("77030",), ("77031",)]))
     monkeypatch.setattr(
         importer,
@@ -18956,7 +18956,7 @@ def _failed_uhc_plan_graph_summary(resource_types: list[str]):
 
 @pytest.mark.asyncio
 async def test_uhc_plan_graph_branch_does_not_create_synthetic_checkpoints(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "0")
+    monkeypatch.setattr(importer, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", False)
     _stub_resource_import_metadata(monkeypatch)
     selected_resources = [
         "InsurancePlan",
@@ -19356,7 +19356,7 @@ async def test_partition_checkpoints_require_matching_lineage(monkeypatch):
             return [("1",)]
         return []
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "1")
+    monkeypatch.setattr(importer, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", True)
     monkeypatch.setattr(importer.db, "all", load_checkpoints)
     source_lookup = {
         "source_id": "uhc",
@@ -20314,7 +20314,7 @@ def _install_uhc_reverse_lookup_import_fakes(monkeypatch):
 async def test_import_resources_fetches_uhc_practitioner_roles_after_practitioners(monkeypatch):
     """UHC roles are recovered through practitioner reverse lookup with the UHC timeout floor."""
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "0")
+    monkeypatch.setattr(importer, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", False)
     _stub_resource_import_metadata(monkeypatch)
     role_call_rows, upsert_call_rows = _install_uhc_reverse_lookup_import_fakes(monkeypatch)
 
@@ -22883,9 +22883,10 @@ class _RestPageHarness:
         self.max_active_fetches = 0
         self.fetch_hook = self.write_hook = self.checkpoint_hook = None
         self.deadline_seconds = 0
-        monkeypatch.setenv(
-            importer.SOURCE_HTTP_PAGE_PREFETCH_ENV,
-            "true" if prefetch else "false",
+        monkeypatch.setattr(
+            importer,
+            "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT",
+            bool(prefetch),
         )
         monkeypatch.setattr(
             importer,
@@ -22998,10 +22999,10 @@ def test_rest_page_prefetch_eligibility_fails_closed(monkeypatch):
             importer.RestPagePrefetchEligibility(**(options_by_name | overrides)),
         )
 
-    monkeypatch.delenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, raising=False)
+    monkeypatch.setattr(importer, "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT", None)
     with _source_http_test_session():
         assert is_eligible() is False
-        monkeypatch.setenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, "true")
+        monkeypatch.setattr(importer, "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT", True)
         assert is_eligible() is True
         for override in (
             {"checkpoint_context": None},
@@ -23078,8 +23079,8 @@ def test_reviewed_subset_prefetch_requires_fresh_bound_lineage(monkeypatch):
     """Admit only a fresh candidate-bound reviewed v3 traversal."""
 
     source_by_field, checkpoint_context, options, request_url = _reviewed_subset_prefetch_inputs(monkeypatch)
-    monkeypatch.delenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, raising=False)
-    monkeypatch.setenv(importer.SOURCE_HTTP_SUBSET_PAGE_PREFETCH_ENV, "true")
+    monkeypatch.setattr(importer, "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT", None)
+    monkeypatch.setattr(importer, "DEFAULT_SUBSET_PAGE_PREFETCH_ENABLED", True)
 
     with _source_http_test_session():
         assert not importer._is_rest_page_prefetch_eligible(
@@ -23087,20 +23088,14 @@ def test_reviewed_subset_prefetch_requires_fresh_bound_lineage(monkeypatch):
             request_url,
             options,
         )
-        monkeypatch.setenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, "true")
-        monkeypatch.delenv(
-            importer.SOURCE_HTTP_SUBSET_PAGE_PREFETCH_ENV,
-            raising=False,
-        )
+        monkeypatch.setattr(importer, "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT", True)
+        monkeypatch.setattr(importer, "DEFAULT_SUBSET_PAGE_PREFETCH_ENABLED", False)
         assert not importer._is_rest_page_prefetch_eligible(
             source_by_field,
             request_url,
             options,
         )
-        monkeypatch.setenv(
-            importer.SOURCE_HTTP_SUBSET_PAGE_PREFETCH_ENV,
-            "true",
-        )
+        monkeypatch.setattr(importer, "DEFAULT_SUBSET_PAGE_PREFETCH_ENABLED", True)
         assert importer._is_rest_page_prefetch_eligible(
             source_by_field,
             request_url,
@@ -23132,20 +23127,14 @@ def test_reviewed_subset_prefetch_requires_fresh_bound_lineage(monkeypatch):
 
 def test_rest_page_prefetch_deterministic_expansion_is_separately_gated(monkeypatch):
     """Require a second switch for every replay-safe position source."""
-    monkeypatch.setenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, "true")
-    monkeypatch.delenv(
-        importer.SOURCE_HTTP_DETERMINISTIC_PAGE_PREFETCH_ENV,
-        raising=False,
-    )
+    monkeypatch.setattr(importer, "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT", True)
+    monkeypatch.setattr(importer, "DEFAULT_DETERMINISTIC_PAGE_PREFETCH_ENABLED", False)
     assert importer._is_prefetch_base_enabled(importer.CIGNA_PROVIDER_DIRECTORY_BASE)
     assert all(
         not importer._is_prefetch_base_enabled(api_base)
         for api_base in importer.REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES
     )
-    monkeypatch.setenv(
-        importer.SOURCE_HTTP_DETERMINISTIC_PAGE_PREFETCH_ENV,
-        "true",
-    )
+    monkeypatch.setattr(importer, "DEFAULT_DETERMINISTIC_PAGE_PREFETCH_ENABLED", True)
     assert all(
         importer._is_prefetch_base_enabled(api_base) for api_base in importer.REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES
     )
@@ -23227,10 +23216,7 @@ def _deterministic_prefetch_page_scan(monkeypatch, family):
         ),
         next_url: (200, {"resourceType": "Bundle", "entry": []}, None, 5),
     }
-    monkeypatch.setenv(
-        importer.SOURCE_HTTP_DETERMINISTIC_PAGE_PREFETCH_ENV,
-        "true",
-    )
+    monkeypatch.setattr(importer, "DEFAULT_DETERMINISTIC_PAGE_PREFETCH_ENABLED", True)
     return page_scan
 
 
@@ -23485,7 +23471,7 @@ def _install_caresource_scan_callbacks(
     async def row_batch_handler(_model, rows):
         return len(rows)
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", "1")
+    monkeypatch.setattr(importer, "DEFAULT_FULL_REFRESH_MAX_PAGES", 1)
     monkeypatch.setattr(importer, "_load_or_initialize_pagination_checkpoint", load_checkpoint)
     monkeypatch.setattr(importer, "_fetch_source_json", fetch_source_json)
     monkeypatch.setattr(importer, "_save_pagination_checkpoint", save_checkpoint)
@@ -26959,7 +26945,7 @@ async def test_resource_scan_reports_unsupported_type_after_parallel_wave(monkey
 def test_resource_scan_keeps_reverse_lookup_role_outside_wave(monkeypatch, api_base):
     """Existing-seed discovery still needs its barrier without selected seeds."""
     _patch_resource_scan_storage(monkeypatch, True)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "0")
+    monkeypatch.setattr(importer, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", False)
     source_record_by_field = {"api_base": api_base}
     resources = ("PractitionerRole", "InsurancePlan", "Endpoint")
     assert not importer._is_practitioner_role_reverse_lookup_planned(source_record_by_field, list(resources))
@@ -27086,7 +27072,7 @@ async def test_proxied_uhc_postal_families_start_together_with_bounded_batches(m
         source_record["_pagination_checkpoint_context"], canonical_api_base=source_record["api_base"]
     )
     _patch_resource_scan_storage(monkeypatch, True)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "1")
+    monkeypatch.setattr(importer, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", True)
     monkeypatch.setattr(
         importer.source_proxy, "current_run", lambda: SimpleNamespace(descriptors={}, enabled=lambda _source: True)
     )
@@ -27453,7 +27439,7 @@ async def test_import_resources_finishes_healthy_source_before_aggregate_failure
     async def progress_callback(done, total, _counts, _details=None):
         progress_events.append((done, total))
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_SEEN_STAGE", "0")
+    monkeypatch.setattr(importer, "DEFAULT_SEEN_STAGE_ENABLED", False)
     monkeypatch.setattr(importer, "_assert_resource_acquisition_allowed", isolation_state.assert_acquisition_allowed)
     monkeypatch.setattr(importer, "_fetch_resource_rows", isolation_state.fetch_resource_rows)
     monkeypatch.setattr(importer, "_upsert_resource_rows", isolation_state.upsert_rows)
@@ -27686,7 +27672,7 @@ async def test_import_resources_staged_cleanup_handles_unknown_resource(
             next_url_remaining=False,
         )
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_SEEN_STAGE", "1")
+    monkeypatch.setattr(importer, "DEFAULT_SEEN_STAGE_ENABLED", True)
     monkeypatch.setattr(importer, "_ensure_import_seen_stage_table", ensure_stage)
     monkeypatch.setattr(importer, "_prepare_import_seen_stage_lookup", prepare_stage)
     monkeypatch.setattr(importer, "_delete_stale_resource_rows", delete_stale)
@@ -32075,7 +32061,6 @@ def test_seed_metadata_fallbacks(monkeypatch):
     ]
     assert importer._candidate_metadata_urls({"metadata_json": {"metadata_url": "not-an-api-base"}}) == []
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_PAGE_COUNT", "invalid")
     assert importer._max_page_count() == importer.DEFAULT_MAX_PAGE_COUNT
     assert (
         importer._metadata_resource_page_count_cap(
@@ -32143,9 +32128,6 @@ def test_sanitized_fhir_metadata_drops_invalid_and_empty_values():
 
 
 def test_json_environment_and_error_helpers_cover_fallbacks(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_ADDRESS_KEY_BATCH_SIZE", "invalid")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_COORDINATE_BATCH_SIZE", "invalid")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_COPY_UPSERT_MIN_ROWS", "invalid")
     assert importer._location_address_key_batch_size() == importer.DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE
     assert importer._location_coordinate_batch_size() == importer.DEFAULT_LOCATION_COORDINATE_BATCH_SIZE
     assert importer._copy_upsert_min_rows() == 100
@@ -32375,8 +32357,6 @@ async def test_graphql_probe_and_timeout_configuration_fallbacks(monkeypatch):
     assert probe["error"] == "http_500"
     assert payload is None
 
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PROBE_HARD_TIMEOUT", "invalid")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_PROBE_FLUSH_EVERY", "invalid")
     assert importer._source_probe_hard_timeout_seconds({}, timeout=3) == 8
     official_source, _group_result = _common_uhc_group_fixture()
     assert (
@@ -33043,7 +33023,7 @@ async def test_fetch_resource_rows_enforces_page_bounds(monkeypatch, page_limit,
         "_partitioned_resource_start_urls",
         lambda *_args, **_kwargs: [start_url],
     )
-    monkeypatch.setattr(importer, "_env_int", lambda *_args: max_pages)
+    monkeypatch.setattr(importer, "DEFAULT_FULL_REFRESH_MAX_PAGES", max_pages)
     next_url = start_url + "&_page_token=next"
     monkeypatch.setattr(
         importer,
@@ -33090,7 +33070,7 @@ async def test_fetch_resource_rows_detects_replayed_cursor(monkeypatch):
         "_partitioned_resource_start_urls",
         lambda *_args, **_kwargs: [start_url],
     )
-    monkeypatch.setattr(importer, "_env_int", lambda *_args: 0)
+    monkeypatch.setattr(importer, "DEFAULT_FULL_REFRESH_MAX_PAGES", 0)
     monkeypatch.setattr(
         importer,
         "_fetch_source_json",

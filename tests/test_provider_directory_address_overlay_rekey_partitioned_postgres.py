@@ -22,6 +22,7 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from db.connection import Database
+from process import provider_directory_address_overlay_compact_rolling as compact_rolling
 from process import provider_directory_address_overlay_partitioning as part
 from process import provider_directory_address_overlay_rekey as overlay_rekey
 from process import provider_directory_address_overlay_rekey_partitioned as rekey_part
@@ -603,9 +604,9 @@ async def _assert_no_leaked_overlay_stages(db: Database, schema: str) -> None:
 async def test_worker_limits_clamp_to_default_pool_capacity(patched_fhir, monkeypatch):
     """Verify and compact worker concurrency reserve lock and heartbeat connections on pool_max=5."""
     mod, _db, _test_url, _schema, _reader_role = patched_fhir
-    monkeypatch.setenv("HLTHPRT_OVERLAY_VERIFY_MAX_WORKERS", "4")
-    monkeypatch.setenv("HLTHPRT_OVERLAY_COMPACT_MAX_WORKERS", "4")
-    monkeypatch.setenv("HLTHPRT_OVERLAY_COMPACT_INDEX_CONCURRENCY", "4")
+    monkeypatch.setattr(overlay_verify, "DEFAULT_VERIFY_MAX_WORKERS", 4)
+    monkeypatch.setattr(rekey_part, "DEFAULT_COMPACT_MAX_WORKERS", 4)
+    monkeypatch.setattr(rekey_part, "DEFAULT_COMPACT_INDEX_CONCURRENCY", 4)
     max_verify, _gather = overlay_verify._verify_worker_limits(mod)
     assert max_verify == 3
     compact_cfg = rekey_part.configured_compact_worker_settings(mod)
@@ -1045,12 +1046,12 @@ async def test_rolling_compact_force_env_and_disabled_autovacuum_rewrite(patched
     )
     for leaf_name in ("leaf_c1", "leaf_c2"):
         await db.status(f"ALTER TABLE {mod._qt(schema, leaf_name)} RESET (autovacuum_enabled);")
-    monkeypatch.setenv("HLTHPRT_OVERLAY_COMPACT_SKIP_CLEAN_LEAVES", "0")
+    monkeypatch.setattr(compact_rolling, "DEFAULT_SKIP_CLEAN_LEAVES", False)
     forced = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_roll_force")
     assert (forced["rewritten_partition_count"], forced["skipped_clean_partition_count"]) == (2, 0)
     await _assert_no_leaked_overlay_stages(db, schema)
 
-    monkeypatch.setenv("HLTHPRT_OVERLAY_COMPACT_SKIP_CLEAN_LEAVES", "1")
+    monkeypatch.setattr(compact_rolling, "DEFAULT_SKIP_CLEAN_LEAVES", True)
     target_leaf = (await part.read_live_overlay_partition_catalog(mod, schema, _OVERLAY_TABLE))[0].leaf_name
     await db.status(f"ALTER TABLE {mod._qt(schema, target_leaf)} SET (autovacuum_enabled = false);")
     autovac = await overlay_rekey.compact_provider_directory_address_overlay(mod, schema, run_id="run_roll_av")

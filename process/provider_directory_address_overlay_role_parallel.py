@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -68,20 +67,9 @@ class _ParallelRunContext:
     plan: ParallelRolePlan
 
 
-def _env_non_negative_int(env_name: str, default: int) -> int:
-    raw_value = os.getenv(env_name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = int(raw_value.strip())
-    except ValueError:
-        return default
-    return max(0, parsed)
-
-
-def configured_role_work_mem() -> str:
+def configured_role_work_mem(work_mem: str | None = None) -> str:
     """Return a validated PostgreSQL work_mem setting for parallel role workers."""
-    raw_value = (os.getenv("HLTHPRT_OVERLAY_ROLE_WORK_MEM") or "").strip()
+    raw_value = (DEFAULT_ROLE_WORK_MEM if work_mem is None else work_mem).strip()
     return raw_value if _WORK_MEM_RE.fullmatch(raw_value) else DEFAULT_ROLE_WORK_MEM
 
 
@@ -319,7 +307,7 @@ async def inspect_parallel_role_plan(
     heap_pages = await _relation_heap_pages(fhir, role_relation)
     if heap_pages is None:
         return None
-    min_pages = _env_non_negative_int("HLTHPRT_OVERLAY_ROLE_PARALLEL_MIN_PAGES", DEFAULT_ROLE_MIN_PAGES)
+    min_pages = max(0, DEFAULT_ROLE_MIN_PAGES)
     if heap_pages < min_pages:
         return None
     if not _is_staged_role_override(fhir) and not await _has_unique_source_resource_index(fhir, role_relation):
@@ -328,9 +316,7 @@ async def inspect_parallel_role_plan(
     partition_sizing_pages = max(heap_pages, loc_pages)
     has_outer_tx = hasattr(fhir.db, "_transaction_binding") and fhir.db._transaction_binding() is not None
     concurrency = 1 if has_outer_tx else compact_staging.staging_concurrency(fhir)
-    scoped_small_max = _env_non_negative_int(
-        "HLTHPRT_OVERLAY_ROLE_SCOPED_SMALL_MAX_ROWS", DEFAULT_ROLE_SCOPED_SMALL_MAX_ROWS
-    )
+    scoped_small_max = max(0, DEFAULT_ROLE_SCOPED_SMALL_MAX_ROWS)
     estimated_rows = (
         await _estimate_scoped_role_rows(fhir, role_relation, source_ids, limit=scoped_small_max)
         if source_ids and scoped_small_max > 0 and not _is_staged_role_override(fhir)
@@ -1050,7 +1036,7 @@ async def _populate_stage0_locations(
     loc_scratch: _PartitionedScratch,
     keyed_scratch: _PartitionedScratch | None,
 ) -> tuple[int, int]:
-    selective_max = _env_non_negative_int("HLTHPRT_OVERLAY_ROLE_SELECTIVE_LOC_MAX_ROWS", DEFAULT_SELECTIVE_LOC_MAX_ROWS)
+    selective_max = max(0, DEFAULT_SELECTIVE_LOC_MAX_ROWS)
     if stage1_total <= selective_max:
         return await _run_stage0_selective_locations(
             fhir,

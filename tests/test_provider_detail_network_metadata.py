@@ -859,7 +859,7 @@ def _install_geocode_detail_loaders(monkeypatch):
     for name, value in replacements_by_name.items():
         monkeypatch.setattr(provider, name, AsyncMock(return_value=value))
     monkeypatch.setattr(provider, "_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS", 0)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER", "false")
+    monkeypatch.setattr(provider, "_ADDRESS_ARCHIVE_CUTOVER_ENABLED", False)
     monkeypatch.setattr(snapshot, "_requires_cms_receipt", AsyncMock(return_value=False))
     monkeypatch.setattr(snapshot, "_read_native_authorities", AsyncMock(return_value={}))
 
@@ -932,8 +932,7 @@ def _detail_read_refusal():
 @pytest.fixture
 def detail_reconstruction(monkeypatch):
     """Observe complete, unexposed attempts and their distinct owned Reader lifetimes."""
-    for name in ("HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", "HLTHPRT_NPI_API_SYNC_GEOCODE"):
-        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", raising=False)
     state = SimpleNamespace(
         active=False, borrowed=False, writer=None, sessions=[], failures=[], result=response.json({"npi": int(_NPI)})
     )
@@ -1012,9 +1011,7 @@ async def test_started_response_cannot_be_reconstructed(detail_reconstruction):
     assert state.read.await_count == 1
 
 
-@pytest.mark.parametrize(
-    "boundary", ["reader", "writer", "request", "force", "sync", "primary_env", "alias_env", "updates"]
-)
+@pytest.mark.parametrize("boundary", ["reader", "writer", "request", "force", "sync", "primary_env", "updates"])
 async def test_unselected_detail_does_not_reconstruct_borrowed_or_effectful_reads(
     detail_reconstruction, monkeypatch, boundary
 ):
@@ -1027,9 +1024,8 @@ async def test_unselected_detail_does_not_reconstruct_borrowed_or_effectful_read
         state.request.ctx.sa_session = SimpleNamespace(in_transaction=lambda: True)
     if boundary in {"force", "sync"}:
         state.request.args[{"force": "force_address_update", "sync": "sync_geocode"}[boundary]] = "yes"
-    if boundary.endswith("_env"):
-        name = "HLTHPRT_NPI_DETAIL_SYNC_GEOCODE" if boundary == "primary_env" else "HLTHPRT_NPI_API_SYNC_GEOCODE"
-        monkeypatch.setenv(name, "true")
+    if boundary == "primary_env":
+        monkeypatch.setenv("HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", "true")
     if boundary == "updates":
         state.request.app.config["NPI_API_UPDATE_GEOCODE"] = True
     state.failures = [_detail_read_refusal()]

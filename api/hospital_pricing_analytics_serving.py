@@ -35,7 +35,6 @@ from process.hospital_pricing_quality import DEFAULT_MAX_FACT_BLOCKS_PER_VERSION
 _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _PROCEDURE_CODE_RE = re.compile(r"[A-Z0-9-]{4,10}\Z")
 _ALLOWED_CODE_TYPES = frozenset({"CPT", "HCPCS"})
-_CACHE_TTL_ENV = "HLTHPRT_HOSPITAL_PRICING_ANALYTICS_CACHE_TTL_SECONDS"
 _DEFAULT_CACHE_TTL_SECONDS = 60.0
 _UNMATERIALIZED_CACHE_TTL_SECONDS = 5.0
 _REPORT_CACHE_MAX_ENTRIES = 32
@@ -86,13 +85,7 @@ def _qualified(schema_name: str, table_name: str) -> str:
 
 
 def _cache_ttl_seconds() -> float:
-    raw = os.getenv(_CACHE_TTL_ENV)
-    if raw is None or not raw.strip():
-        return _DEFAULT_CACHE_TTL_SECONDS
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return _DEFAULT_CACHE_TTL_SECONDS
+    return _DEFAULT_CACHE_TTL_SECONDS
 
 
 def _session_bind_id(session: Any) -> int | None:

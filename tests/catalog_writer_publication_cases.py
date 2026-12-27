@@ -14,6 +14,7 @@ from sqlalchemy import MetaData, text
 from sqlalchemy.exc import DBAPIError
 
 from alembic import migration, operations
+from api import serving_epochs
 from db.models import CodeCatalog, CodeCrosswalk, PricingProcedure
 from process import reference_family_archive as native
 from process import scoped_catalog_named_storage as storage
@@ -325,7 +326,7 @@ class TestCatalogWriters:
             assert (await run_publisher(settings, attempt))["status"] == "succeeded"
             assert (await run_publisher(settings, attempt))["replayed"]
             await _assert_published(actors, schema, groups, handoff)
-            monkeypatch.setenv("HLTHPRT_SERVING_EPOCHS_CACHE_TTL_SECONDS", "0")
+            monkeypatch.setattr(serving_epochs, "_DEFAULT_CACHE_TTL_SECONDS", 0.0)
             published = await _writer_epochs(actors, importer)
             await _verify_rollback(actors, settings, run_id, monkeypatch)
             restored = await _writer_epochs(actors, importer)

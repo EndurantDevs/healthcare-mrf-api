@@ -48,7 +48,7 @@ def phase_options(callbacks, schema, table, config, source):
     """Use the ordinary V9 SQL loader unless the signature-aware V3 native contract is available."""
     if not _can_prepare(callbacks.database, config):
         return {}
-    if not callbacks.is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True):
+    if not scoring.DEFAULT_PAYER_CORROBORATION_RUST_ENABLED:
         return {}
     if callbacks.database is not admission._native().db:
         return {}

@@ -4,7 +4,6 @@ import asyncio
 import datetime
 import glob
 import json
-import os
 import re
 import sys
 import tempfile
@@ -134,11 +133,11 @@ def _parse_flag(value, truthy: tuple[str, ...], falsy: tuple[str, ...]) -> bool 
 
 
 def _test_file_limit() -> int:
-    return max(1, int(os.environ.get("HLTHPRT_ATTRIBUTES_TEST_FILE_LIMIT", DEFAULT_TEST_FILE_LIMIT)))
+    return max(1, int(DEFAULT_TEST_FILE_LIMIT))
 
 
 def _test_row_limit() -> int:
-    return max(1, int(os.environ.get("HLTHPRT_ATTRIBUTES_TEST_ROW_LIMIT", DEFAULT_TEST_ROW_LIMIT)))
+    return max(1, int(DEFAULT_TEST_ROW_LIMIT))
 
 
 def _bounded_test_files(files, test_mode: bool):

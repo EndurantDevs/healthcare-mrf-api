@@ -54,13 +54,12 @@ async def test_clone_capacity_observation_reports_partial_counter_deltas(
             ),
         )
     )
-    monkeypatch.setenv(
-        importer.PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV,
-        "1",
-    )
     monkeypatch.setattr(
-        importer, "_profile_capacity_observation_sample", sampler
+        importer,
+        "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED",
+        True,
     )
+    monkeypatch.setattr(importer, "_profile_capacity_observation_sample", sampler)
     monkeypatch.setattr(
         importer,
         "time",
@@ -82,12 +81,8 @@ async def test_clone_capacity_observation_reports_partial_counter_deltas(
     assert observation_by_field["wal_observation"]["bytes"] == 48
     assert observation_by_field["relation_observation"]["growth"] == {"stage": 120}
     assert observation_by_field["temp_observation"]["observed_delta"] == 32
-    assert observation_by_field["temp_observation"]["status"] == (
-        "delayed_database_aggregate"
-    )
-    assert caplog.records[-1].message == json.dumps(
-        observation_by_field, sort_keys=True, separators=(",", ":")
-    )
+    assert observation_by_field["temp_observation"]["status"] == ("delayed_database_aggregate")
+    assert caplog.records[-1].message == json.dumps(observation_by_field, sort_keys=True, separators=(",", ":"))
 
 
 @pytest.mark.asyncio
@@ -98,13 +93,12 @@ async def test_clone_capacity_observation_preserves_operation_failure(
     failure_type,
 ):
     sampler = AsyncMock(return_value=_sample("0/10"))
-    monkeypatch.setenv(
-        importer.PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV,
-        "1",
-    )
     monkeypatch.setattr(
-        importer, "_profile_capacity_observation_sample", sampler
+        importer,
+        "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED",
+        True,
     )
+    monkeypatch.setattr(importer, "_profile_capacity_observation_sample", sampler)
     caplog.set_level(logging.INFO, logger=importer.__name__)
     expected = failure_type("profile wave failed")
 
@@ -127,12 +121,15 @@ async def test_clone_capacity_observation_preserves_operation_failure(
 @pytest.mark.asyncio
 async def test_clone_capacity_observation_is_inert_when_disabled(monkeypatch):
     sampler = AsyncMock(side_effect=AssertionError("unexpected sample"))
-    monkeypatch.delenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION",
-        raising=False,
+    monkeypatch.setattr(
+        importer,
+        "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED",
+        False,
     )
     monkeypatch.setattr(
-        importer, "_profile_capacity_observation_sample", sampler,
+        importer,
+        "_profile_capacity_observation_sample",
+        sampler,
         raising=False,
     )
 
@@ -167,16 +164,10 @@ def test_clone_capacity_observes_only_existing_write_waves(
     assert f'"{phase}"' in source
     assert all(f'"{coordinate}"' in source for coordinate in coordinates)
     if phase == "evidence":
-        plan_source = inspect.getsource(
-            importer._execute_bounded_profile_evidence_plan
-        )
+        plan_source = inspect.getsource(importer._execute_bounded_profile_evidence_plan)
         assert plan_source.count("_execute_bounded_evidence_window(") == 1
         source = inspect.getsource(importer._execute_bounded_evidence_window)
         assert source.index("_profile_capacity_mutation_window(") < source.index("_preflight_profile")
-        assert source.index("_preflight_profile") < source.index(
-            "_run_profile_evidence_window("
-        )
+        assert source.index("_preflight_profile") < source.index("_run_profile_evidence_window(")
     elif phase == "compact":
-        assert source.index("_preflight_profile") < source.index(
-            "_observe_profile_capacity_wave("
-        )
+        assert source.index("_preflight_profile") < source.index("_observe_profile_capacity_wave(")

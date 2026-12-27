@@ -144,7 +144,7 @@ async def test_process_data_honors_test_row_limit(monkeypatch, places_module, tm
     monkeypatch.setattr(places_module, "_create_places_stage", AsyncMock())
     monkeypatch.setattr(places_module.db, "scalar", AsyncMock(return_value=15))
     monkeypatch.setattr(places_module, "publish_places_zcta_generation", AsyncMock())
-    monkeypatch.setenv("HLTHPRT_PLACES_ZCTA_TEST_ROWS", "2")
+    monkeypatch.setattr(places_module, "DEFAULT_TEST_ROWS", 2)
 
     job_context_by_field = {"import_date": "20260319", "context": {}}
     await places_module.process_data(job_context_by_field, {"test_mode": True})
@@ -230,7 +230,7 @@ async def test_shutdown_aborts_when_stage_rows_below_min(monkeypatch, places_mod
     )
     monkeypatch.setattr(places_module, "_is_table_available", AsyncMock(return_value=True))
     monkeypatch.setattr(places_module.db, "scalar", AsyncMock(return_value=12))
-    monkeypatch.setenv("HLTHPRT_PLACES_ZCTA_MIN_ROWS", "500")
+    monkeypatch.setattr(places_module, "DEFAULT_MIN_ROWS", 500)
 
     shutdown_context_by_field = {
         "import_date": "20260319",

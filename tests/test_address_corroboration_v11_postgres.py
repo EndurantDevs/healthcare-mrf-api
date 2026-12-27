@@ -835,7 +835,7 @@ async def _assert_v11_loo_complete_debit(pg_conn, schema: str) -> None:
 async def _run_v11_tri_engine_builds(monkeypatch, native, writer, schema: str) -> list[dict]:
     """Run Rust full, SQL full, SQL partial, and pinned Rust partial builds on the same published stats."""
     avail_by_table = {"provider_directory_address_overlay": True, "provider_directory_source": True}
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
+    monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", True)
     ctx_by_key: dict = {}
     await native._run_payer_corroboration_phase(
         schema,
@@ -849,7 +849,7 @@ async def _run_v11_tri_engine_builds(monkeypatch, native, writer, schema: str) -
     stats_entries = ctx_by_key["payer_source_stats"]
     async with writer.transaction():
         await rust_runner.publish_source_stats(writer, schema, stats_entries)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "0")
+    monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", False)
     for stage_table, affected in (("offices_sql", None), ("offices_partial", "affected_npis")):
         await native._run_payer_corroboration_phase(
             schema,
@@ -860,7 +860,7 @@ async def _run_v11_tri_engine_builds(monkeypatch, native, writer, schema: str) -
             is_address_canon_available=False,
             run_id=None,
         )
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
+    monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", True)
     partial_rust_ctx_by_key: dict = {}
     await native._run_payer_corroboration_phase(
         schema,
@@ -894,7 +894,7 @@ async def test_v11_rust_sql_partial_and_loo_consumer_exact_parity_postgres(monke
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "1")
+    monkeypatch.setattr(rust_runner, "_DEFAULT_SAMPLE_MOD", 1)
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         await _seed_v11_parity_schema(pg_conn, schema)
@@ -1010,7 +1010,7 @@ async def test_v11_sample_mod_cross_channel_echo_family_parity_postgres(monkeypa
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "2")
+    monkeypatch.setattr(rust_runner, "_DEFAULT_SAMPLE_MOD", 2)
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         await _seed_v11_parity_schema(pg_conn, schema)

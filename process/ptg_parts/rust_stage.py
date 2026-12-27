@@ -11,8 +11,8 @@ from pathlib import Path
 from db.connection import db
 from process.ptg_parts.config import (
     PTG2_COMPACT_BULK_DROP_INDEXES_ENV,
-    PTG2_FAST_FINAL_REBUILD_ENV,
-    PTG2_UNLOGGED_STAGE_ENV,
+    PTG2_DEFAULT_FAST_FINAL_REBUILD,
+    PTG2_DEFAULT_UNLOGGED_STAGE,
     _env_bool,
     _uses_ptg2_stage_copy_dedupe,
 )
@@ -186,18 +186,18 @@ async def _create_one_rust_copy_stage_table(
         schema_name=schema_name,
         stage_table=stage_table,
     )
-    is_serving_stage = kind == "serving_rate_compact" or kind.startswith(
-        PTG2_SERVING_STAGE_LANE_PREFIX
-    )
+    is_serving_stage = kind == "serving_rate_compact" or kind.startswith(PTG2_SERVING_STAGE_LANE_PREFIX)
     keep_columns = None if is_serving_stage else set(columns) | {"created_at"}
     for column_row in existing_columns:
-        column_name = column_row.get("column_name") if isinstance(column_row, dict) else getattr(column_row, "column_name", None)
+        column_name = (
+            column_row.get("column_name") if isinstance(column_row, dict) else getattr(column_row, "column_name", None)
+        )
         if keep_columns is not None and column_name and column_name not in keep_columns:
             await db.status(
                 f"ALTER TABLE {_quote_ident(schema_name)}.{_quote_ident(stage_table)} "
                 f"DROP COLUMN IF EXISTS {_quote_ident(column_name)};"
             )
-    if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True):
+    if PTG2_DEFAULT_UNLOGGED_STAGE:
         try:
             await db.status(f"ALTER TABLE {_quote_ident(schema_name)}.{_quote_ident(stage_table)} SET UNLOGGED;")
         except Exception as exc:
@@ -222,7 +222,7 @@ async def _create_one_rust_copy_stage_table(
 
 async def _create_rust_copy_stage_tables(token: str, *, serving_lanes: int = 1) -> dict[str, str]:
     schema_name = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     stage_table_by_kind: dict[str, str] = {}
     for kind, (target_table, columns, conflict_targets) in _RUST_COPY_TABLE_SPECS.items():
         stage_table = _rust_copy_stage_table_name(kind, token)
@@ -266,12 +266,14 @@ async def _merge_rust_copy_stage_tables(stage_tables: dict[str, str], *, drop: b
         "provider_set_entry",
         "serving_rate_compact",
     )
-    fast_rebuild = _env_bool(PTG2_FAST_FINAL_REBUILD_ENV, False)
+    fast_rebuild = PTG2_DEFAULT_FAST_FINAL_REBUILD
     for kind in merge_order:
         stage_table_names = (
             _serving_stage_tables(stage_tables)
             if kind == "serving_rate_compact"
-            else [stage_tables[kind]] if stage_tables.get(kind) else []
+            else [stage_tables[kind]]
+            if stage_tables.get(kind)
+            else []
         )
         if not stage_table_names:
             continue

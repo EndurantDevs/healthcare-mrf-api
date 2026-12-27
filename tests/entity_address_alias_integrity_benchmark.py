@@ -138,7 +138,6 @@ def _production_env(schema: str) -> dict[str, str]:
         "DB_SCHEMA": schema,
         "HLTHPRT_DB_SCHEMA": schema,
         "HLTHPRT_IMPORT_ID_OVERRIDE": "20260101010101",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS": "1",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SOURCE_TABLE_SHARDS": "1",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SHARDS": "32",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_CONCURRENCY": "8",
@@ -155,7 +154,6 @@ def _production_env(schema: str) -> dict[str, str]:
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE": "false",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_CODE_BRIDGES": "true",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES": "false",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE": "false",
     }
 
 
@@ -171,9 +169,11 @@ def _bind_runtime_databases(runtime_module, database: Database):
     utils_module = importlib.import_module("process.ext.utils")
     previous_runtime_database = runtime_module.db
     previous_utils_database = utils_module.db
+    previous_min_rows = runtime_module.DEFAULT_MIN_ROWS
     runtime_module.db = database
     utils_module.db = database
-    return utils_module, previous_runtime_database, previous_utils_database
+    runtime_module.DEFAULT_MIN_ROWS = 1
+    return utils_module, previous_runtime_database, previous_utils_database, previous_min_rows
 
 
 def _restore_runtime_databases(
@@ -181,9 +181,11 @@ def _restore_runtime_databases(
     utils_module,
     previous_runtime_database,
     previous_utils_database,
+    previous_min_rows: int,
 ) -> None:
     runtime_module.db = previous_runtime_database
     utils_module.db = previous_utils_database
+    runtime_module.DEFAULT_MIN_ROWS = previous_min_rows
 
 
 def _has_valid_published_outputs(
@@ -359,7 +361,7 @@ async def _benchmark() -> dict[str, object]:
     database = Database()
     environment_by_name = _production_env(schema)
     environment_before_by_name = {name: os.environ.get(name) for name in environment_by_name}
-    runtime_module = utils_module = previous_runtime_database = previous_utils_database = None
+    runtime_module = utils_module = previous_runtime_database = previous_utils_database = previous_min_rows = None
     try:
         os.environ.update(environment_by_name)
         await database.connect()
@@ -369,6 +371,7 @@ async def _benchmark() -> dict[str, object]:
             utils_module,
             previous_runtime_database,
             previous_utils_database,
+            previous_min_rows,
         ) = _bind_runtime_databases(runtime_module, database)
         success_case_by_name = await _run_success_case(database, schema, runtime_module, mrf_address_model, row_count)
         failure_case_by_name = await _run_failure_case(
@@ -389,6 +392,7 @@ async def _benchmark() -> dict[str, object]:
                 utils_module,
                 previous_runtime_database,
                 previous_utils_database,
+                previous_min_rows,
             )
         _restore_environment(environment_before_by_name)
         await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE;')

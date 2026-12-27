@@ -271,8 +271,8 @@ async def _run_parity_case(
     live_tbl, stage_tbl, affected_tbl, seq_rep, par_rep, affected_total = await _seed_parity_tables(
         database, schema, scenario
     )
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", "1")
+    monkeypatch.setattr(replacement, "_DEFAULT_MIN_PAGES", 1)
+    monkeypatch.setattr(replacement, "_DEFAULT_COPY_WORKERS", 1)
     seq_context_by_key: dict[str, Any] = {}
     seq_counts = await replacement.compose_replacement_stage_rows(
         native,
@@ -281,7 +281,7 @@ async def _run_parity_case(
         ),
         context=seq_context_by_key,
     )
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", "4")
+    monkeypatch.setattr(replacement, "_DEFAULT_COPY_WORKERS", 4)
     par_context_by_key: dict[str, Any] = {}
     par_counts = await replacement.compose_replacement_stage_rows(
         native,
@@ -428,8 +428,8 @@ async def test_replacement_inherited_and_small_pool_fallback(monkeypatch: pytest
         await database.status(
             replacement.create_replacement_stage_sql(schema, replacement_stage_table="rep_inh", stage_table="stage_inh")
         )
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES", "1")
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", "4")
+        monkeypatch.setattr(replacement, "_DEFAULT_MIN_PAGES", 1)
+        monkeypatch.setattr(replacement, "_DEFAULT_COPY_WORKERS", 4)
         inh_context_by_key: dict[str, Any] = {}
         counts = await replacement.compose_replacement_stage_rows(
             native,
@@ -501,10 +501,10 @@ async def test_replacement_live_generation_fence_rejects_drift(monkeypatch: pyte
         stale_adoption = replacement.LiveGenerationToken(
             current.local_lineage_id, 7, str(uuid4()), 2, "2026-12-22T11:00:00.000000Z"
         )
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES", "1")
+        monkeypatch.setattr(replacement, "_DEFAULT_MIN_PAGES", 1)
         for expected_token in (stale_local, stale_adoption):
-            for workers in ("4", "1"):
-                monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", workers)
+            for workers in (4, 1):
+                monkeypatch.setattr(replacement, "_DEFAULT_COPY_WORKERS", workers)
                 with pytest.raises(RuntimeError, match="entity_address_replacement_live_generation_changed"):
                     await replacement.compose_replacement_stage_rows(
                         native,
@@ -524,7 +524,7 @@ async def test_replacement_live_generation_fence_rejects_drift(monkeypatch: pyte
             return rowcount
 
         with monkeypatch.context() as mp:
-            mp.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", "1")
+            mp.setattr(replacement, "_DEFAULT_COPY_WORKERS", 1)
             mp.setattr(native.preparation_admission, "tuned_status", _adopt_during_copy)
             with pytest.raises(RuntimeError, match="entity_address_replacement_live_generation_changed"):
                 await replacement.compose_replacement_stage_rows(
@@ -579,8 +579,8 @@ async def _run_injected_abort(
 
     with monkeypatch.context() as mp:
         mp.setattr(replacement, "_run_snapshot_insert_worker", _flaky_worker)
-        mp.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES", "1")
-        mp.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", "4")
+        mp.setattr(replacement, "_DEFAULT_MIN_PAGES", 1)
+        mp.setattr(replacement, "_DEFAULT_COPY_WORKERS", 4)
         with pytest.raises(type(failure_exc)):
             await replacement.compose_replacement_stage_rows(
                 native,

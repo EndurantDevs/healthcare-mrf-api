@@ -18,10 +18,8 @@ from process.ptg_parts.rust_scanner import (
     _await_cancellation_resistant_cleanup,
     _subprocess_session_options,
 )
-from process.uhc_retained_native_process import (
-    cleanup_native_process as _cleanup_native_process,
-    collect_process_output as _collect_process_output,
-)
+from process.uhc_retained_native_process import cleanup_native_process as _cleanup_native_process
+from process.uhc_retained_native_process import collect_process_output as _collect_process_output
 from process.uhc_retained_range_manifest import (
     RANGE_CANONICALIZATION_ID,
     RANGE_CONTRACT_ID,
@@ -37,7 +35,6 @@ from process.uhc_retained_types import (
     _validate_artifact_identity,
     _validate_range_count,
 )
-
 
 _SUMMARY_FIELDS = {
     "record_kind",
@@ -114,9 +111,7 @@ def consume_native_attestation(
         or attestation.consumed
         or attestation.proof_identity != _proof_identity(source)
     ):
-        raise UHCRetainedAdmissionError(
-            "retained UHC source lacks a fresh native attestation"
-        )
+        raise UHCRetainedAdmissionError("retained UHC source lacks a fresh native attestation")
     attestation.consumed = True
     return attestation.file_identities
 
@@ -139,17 +134,9 @@ def _file_identity(path: Path) -> FileIdentity:
     try:
         path_stat = os.stat(path, follow_symlinks=False)
     except OSError as error:
-        raise UHCRetainedAdmissionError(
-            "native-retained UHC source is unavailable"
-        ) from error
-    if (
-        not stat.S_ISREG(path_stat.st_mode)
-        or path_stat.st_nlink != 1
-        or path_stat.st_mode & 0o022
-    ):
-        raise UHCRetainedAdmissionError(
-            "native-retained UHC source permissions or link count are unsafe"
-        )
+        raise UHCRetainedAdmissionError("native-retained UHC source is unavailable") from error
+    if not stat.S_ISREG(path_stat.st_mode) or path_stat.st_nlink != 1 or path_stat.st_mode & 0o022:
+        raise UHCRetainedAdmissionError("native-retained UHC source permissions or link count are unsafe")
     return (
         str(path),
         path_stat.st_dev,
@@ -165,27 +152,19 @@ def _file_identity(path: Path) -> FileIdentity:
 def _native_binary() -> Path:
     configured_binary = os.getenv(PTG2_RUST_SCANNER_BIN_ENV)
     if not configured_binary:
-        raise UHCRetainedAdmissionError(
-            "UHC retained admission requires HLTHPRT_PTG2_RUST_SCANNER_BIN"
-        )
+        raise UHCRetainedAdmissionError("UHC retained admission requires HLTHPRT_PTG2_RUST_SCANNER_BIN")
     binary = Path(configured_binary).resolve()
     if not binary.is_file() or not os.access(binary, os.X_OK):
-        raise UHCRetainedAdmissionError(
-            "configured UHC retained native scanner is unavailable"
-        )
+        raise UHCRetainedAdmissionError("configured UHC retained native scanner is unavailable")
     return binary
 
 
-def _timeout_seconds() -> float:
-    configured = os.getenv("HLTHPRT_UHC_RETAIN_TIMEOUT_SECONDS")
-    if configured is None:
-        return float(_DEFAULT_TIMEOUT_SECONDS)
+def _timeout_seconds(timeout_seconds: Any = None) -> float:
+    raw_value = _DEFAULT_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
-        timeout = float(configured)
-    except ValueError as error:
-        raise UHCRetainedAdmissionError(
-            "UHC native retention timeout is invalid"
-        ) from error
+        timeout = float(raw_value)
+    except (TypeError, ValueError) as error:
+        raise UHCRetainedAdmissionError("UHC native retention timeout is invalid") from error
     if not math.isfinite(timeout) or timeout < 1 or timeout > 24 * 60 * 60:
         raise UHCRetainedAdmissionError("UHC native retention timeout is invalid")
     return timeout
@@ -213,33 +192,22 @@ async def _run_native(arguments: tuple[str, ...]) -> bytes:
         )
         if return_code != 0:
             stderr_tail = stderr.decode("utf-8", errors="replace")[-2000:]
-            raise UHCRetainedAdmissionError(
-                "UHC native retention failed "
-                f"with exit code {return_code}: {stderr_tail}"
-            )
+            raise UHCRetainedAdmissionError(f"UHC native retention failed with exit code {return_code}: {stderr_tail}")
         return stdout
     except BaseException as error:
-        cleanup_task = asyncio.create_task(
-            _cleanup_native_process(process, spawn_task)
-        )
+        cleanup_task = asyncio.create_task(_cleanup_native_process(process, spawn_task))
         await _await_cancellation_resistant_cleanup(cleanup_task)
         if isinstance(error, TimeoutError):
-            raise UHCRetainedAdmissionError(
-                "UHC native retention timed out"
-            ) from error
+            raise UHCRetainedAdmissionError("UHC native retention timed out") from error
         if isinstance(error, OSError):
-            raise UHCRetainedAdmissionError(
-                "UHC native retention could not start"
-            ) from error
+            raise UHCRetainedAdmissionError("UHC native retention could not start") from error
         raise
 
 
 def _required_string(summary: dict[str, object], field: str) -> str:
     value = summary.get(field)
     if not isinstance(value, str) or not value:
-        raise UHCRetainedAdmissionError(
-            f"UHC native retention summary {field} is invalid"
-        )
+        raise UHCRetainedAdmissionError(f"UHC native retention summary {field} is invalid")
     return value
 
 
@@ -251,31 +219,21 @@ def _required_integer(
 ) -> int:
     value = summary.get(field)
     if type(value) is not int or value < minimum or value > 2**63 - 1:
-        raise UHCRetainedAdmissionError(
-            f"UHC native retention summary {field} is invalid"
-        )
+        raise UHCRetainedAdmissionError(f"UHC native retention summary {field} is invalid")
     return value
 
 
 def _build_id(summary: dict[str, object], field: str) -> str:
     build_id = _required_string(summary, field)
-    if (
-        len(build_id) > 256
-        or not build_id.isascii()
-        or not build_id.isprintable()
-    ):
-        raise UHCRetainedAdmissionError(
-            f"UHC native retention summary {field} is invalid"
-        )
+    if len(build_id) > 256 or not build_id.isascii() or not build_id.isprintable():
+        raise UHCRetainedAdmissionError(f"UHC native retention summary {field} is invalid")
     return build_id
 
 
 def _timings(summary: dict[str, object]) -> tuple[tuple[str, float], ...]:
     timing_map = summary.get("timings_seconds")
     if not isinstance(timing_map, dict) or len(timing_map) > _MAX_TIMING_FIELDS:
-        raise UHCRetainedAdmissionError(
-            "UHC native retention summary timings are invalid"
-        )
+        raise UHCRetainedAdmissionError("UHC native retention summary timings are invalid")
     timings = []
     for label, value in timing_map.items():
         if (
@@ -290,9 +248,7 @@ def _timings(summary: dict[str, object]) -> tuple[tuple[str, float], ...]:
             or value < 0
             or value > 24 * 60 * 60
         ):
-            raise UHCRetainedAdmissionError(
-                "UHC native retention summary timings are invalid"
-            )
+            raise UHCRetainedAdmissionError("UHC native retention summary timings are invalid")
         timings.append((label, float(value)))
     return tuple(sorted(timings))
 
@@ -310,13 +266,9 @@ def _strict_summary(encoded_summary: bytes) -> dict[str, object]:
             parse_constant=reject_non_json_constant,
         )
     except (UnicodeDecodeError, ValueError) as error:
-        raise UHCRetainedAdmissionError(
-            "UHC native retention summary is invalid"
-        ) from error
+        raise UHCRetainedAdmissionError("UHC native retention summary is invalid") from error
     if not isinstance(summary, dict) or set(summary) != _SUMMARY_FIELDS:
-        raise UHCRetainedAdmissionError(
-            "UHC native retention summary shape is invalid"
-        )
+        raise UHCRetainedAdmissionError("UHC native retention summary shape is invalid")
     return summary
 
 
@@ -330,9 +282,7 @@ def _validated_native_paths(
         source_stat = os.stat(source_file_path, follow_symlinks=False)
         root_stat = os.stat(retained_root, follow_symlinks=False)
     except OSError as error:
-        raise UHCRetainedAdmissionError(
-            "UHC native retention input is unavailable"
-        ) from error
+        raise UHCRetainedAdmissionError("UHC native retention input is unavailable") from error
     if not stat.S_ISREG(source_stat.st_mode) or not stat.S_ISDIR(root_stat.st_mode):
         raise UHCRetainedAdmissionError("UHC native retention input is invalid")
     return source_file_path, retained_root
@@ -356,9 +306,7 @@ def _validate_summary_contract(
         or type(summary["raw_reused"]) is not bool
         or type(summary["manifest_reused"]) is not bool
     ):
-        raise UHCRetainedAdmissionError(
-            "UHC native retention summary contract is incompatible"
-        )
+        raise UHCRetainedAdmissionError("UHC native retention summary contract is incompatible")
 
 
 def _summary_proof(
@@ -371,12 +319,9 @@ def _summary_proof(
     raw_path = Path(os.path.abspath(_required_string(summary, "raw_artifact_path")))
     manifest_path = Path(os.path.abspath(_required_string(summary, "manifest_path")))
     if raw_path != retained_raw_path(retained_root, expected_sha256) or (
-        manifest_path
-        != range_manifest_path(retained_root, expected_sha256, range_count)
+        manifest_path != range_manifest_path(retained_root, expected_sha256, range_count)
     ):
-        raise UHCRetainedAdmissionError(
-            "UHC native retention returned a noncanonical artifact path"
-        )
+        raise UHCRetainedAdmissionError("UHC native retention returned a noncanonical artifact path")
     return _NativeSummaryProof(
         producer_build_id=_build_id(summary, "producer_build_id"),
         verifier_build_id=_build_id(summary, "verifier_build_id"),
@@ -415,17 +360,13 @@ async def _load_attested_source(
         verify_raw_bytes=False,
     )
     if raw_artifact.record_count != proof.record_count:
-        raise UHCRetainedAdmissionError(
-            "UHC native retention summary record count does not match manifest"
-        )
+        raise UHCRetainedAdmissionError("UHC native retention summary record count does not match manifest")
     identities_after = (
         _file_identity(proof.raw_path),
         _file_identity(proof.manifest_path),
     )
     if identities_after != identities_before:
-        raise UHCRetainedAdmissionError(
-            "native-retained UHC source changed during proof loading"
-        )
+        raise UHCRetainedAdmissionError("native-retained UHC source changed during proof loading")
     attestation = _NativeAttestation(
         authority=_ATTESTATION_AUTHORITY,
         proof_identity=(),

@@ -91,8 +91,8 @@ ALL_STATES = [
 DEFAULT_TEST_STATES = ["tx", "ca", "fl"]
 
 
-def _resolve_test_states() -> list[str]:
-    raw = (os.getenv("HLTHPRT_LODES_TEST_STATES") or "").strip()
+def _resolve_test_states(raw_states: str | None = None) -> list[str]:
+    raw = (raw_states or "").strip()
     if not raw:
         return list(DEFAULT_TEST_STATES)
     parsed_states = []
@@ -105,8 +105,9 @@ def _resolve_test_states() -> list[str]:
 
 TEST_STATES = _resolve_test_states()
 
-LODES_TARGET_YEAR = int(os.getenv("HLTHPRT_LODES_YEAR", "2021"))
-LODES_MIN_YEAR = int(os.getenv("HLTHPRT_LODES_MIN_YEAR", "2010"))
+LODES_TARGET_YEAR = 2021
+LODES_MIN_YEAR = 2010
+REQUIRE_CROSSWALK = True
 LODES_BASE_URL = "https://lehd.ces.census.gov/data/lodes/LODES8"
 
 # HUD USPS ZIP Crosswalk (TRACT-to-ZIP)
@@ -530,18 +531,14 @@ async def process_lodes_data(ctx, task=None):
                 f"ON {db_schema}.{stage_cls.__tablename__} "
                 f"({', '.join(stage_cls.__my_index_elements__)});"
             )
-    batch_size = int(os.getenv("HLTHPRT_LODES_BATCH_SIZE", str(DEFAULT_BATCH_SIZE)))
+    batch_size = int(DEFAULT_BATCH_SIZE)
 
     import aiohttp
 
     client = aiohttp.ClientSession()
     try:
         crosswalk = await _load_tract_to_zip_crosswalk(client)
-        needs_crosswalk = str(os.getenv("HLTHPRT_LODES_REQUIRE_CROSSWALK", "true")).strip().lower() not in {
-            "0",
-            "false",
-            "no",
-        }
+        needs_crosswalk = bool(REQUIRE_CROSSWALK)
         if needs_crosswalk and not crosswalk:
             raise RuntimeError(
                 "LODES crosswalk is required but unavailable. "

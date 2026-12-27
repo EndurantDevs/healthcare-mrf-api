@@ -33,7 +33,6 @@ from process.hospital_price_acquisition import (
     error_details,
     fetch_locator,
     hospital_uncompressed_download_budget,
-    positive_env,
     run_native_parser,
     sync_registry,
 )
@@ -122,13 +121,13 @@ class _SupersededVersionCollector:
 
     @classmethod
     def from_env(cls) -> _SupersededVersionCollector:
-        """Build a collector from configured environment settings."""
+        """Build a collector from default superseded-version reclamation settings."""
         return cls(
-            grace_seconds=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_GRACE_SECONDS", DEFAULT_GC_GRACE_SECONDS),
-            batch_size=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_BATCH_SIZE", DEFAULT_GC_BATCH_SIZE),
-            max_batches=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_MAX_BATCHES", DEFAULT_GC_MAX_BATCHES),
-            interval_seconds=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_INTERVAL_SECONDS", DEFAULT_GC_INTERVAL_SECONDS),
-            lock_timeout_ms=positive_env("HLTHPRT_HOSPITAL_PRICE_GC_LOCK_TIMEOUT_MS", DEFAULT_GC_LOCK_TIMEOUT_MS),
+            grace_seconds=DEFAULT_GC_GRACE_SECONDS,
+            batch_size=DEFAULT_GC_BATCH_SIZE,
+            max_batches=DEFAULT_GC_MAX_BATCHES,
+            interval_seconds=DEFAULT_GC_INTERVAL_SECONDS,
+            lock_timeout_ms=DEFAULT_GC_LOCK_TIMEOUT_MS,
         )
 
     async def sweep(self, ctx: dict[str, Any], task: dict[str, Any], *, max_batches: int | None = None) -> int:
@@ -633,15 +632,9 @@ async def refresh_hospital_prices(ctx: dict[str, Any], task: dict[str, Any] | No
     owner = f"hospital-prices:{task_by_name.get('run_id') or uuid.uuid4().hex}"
     if len(owner) > 128:
         raise ValueError("hospital price run owner is invalid")
-    lease_seconds = max(
-        positive_env(
-            "HLTHPRT_HOSPITAL_PRICE_ATTEMPT_LEASE_SECONDS",
-            DEFAULT_ATTEMPT_LEASE_SECONDS,
-        ),
-        2,
-    )
+    lease_seconds = max(DEFAULT_ATTEMPT_LEASE_SECONDS, 2)
     heartbeat_seconds = min(
-        positive_env("HLTHPRT_HOSPITAL_PRICE_ATTEMPT_HEARTBEAT_SECONDS", DEFAULT_ATTEMPT_HEARTBEAT_SECONDS),
+        DEFAULT_ATTEMPT_HEARTBEAT_SECONDS,
         max(lease_seconds // 3, 1),
     )
 

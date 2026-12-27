@@ -33,6 +33,7 @@ DEFAULT_FETCH_CONCURRENCY = 8
 DEFAULT_LOAD_CONCURRENCY = 2
 DEFAULT_LOCATOR_CONCURRENCY = 16
 MAX_LOCATOR_CONCURRENCY = 32
+DEFAULT_CANCEL_POLL_SECONDS = 2
 HOSPITAL_PRICE_LOCATOR_CONCURRENCY_ENV = "HLTHPRT_HOSPITAL_PRICE_LOCATOR_CONCURRENCY"
 HOSPITAL_PRICE_ARTIFACT_DIR_ENV = "HLTHPRT_HOSPITAL_PRICE_ARTIFACT_DIR"
 _SLOT_SCAN_STARTS = itertools.count()
@@ -447,7 +448,7 @@ async def guard_cancellation(
         loop = asyncio.get_running_loop()
         next_heartbeat = loop.time() + heartbeat_seconds
         while True:
-            await asyncio.sleep(positive_env("HLTHPRT_HOSPITAL_PRICE_CANCEL_POLL_SECONDS", 2))
+            await asyncio.sleep(DEFAULT_CANCEL_POLL_SECONDS)
             await raise_if_cancelled(ctx, task)
             if loop.time() >= next_heartbeat:
                 await renew_attempt_leases(

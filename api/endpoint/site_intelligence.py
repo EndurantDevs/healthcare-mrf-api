@@ -293,11 +293,14 @@ def _haversine_miles(lat1: float, lng1: float, lat2: float, lng2: float) -> floa
     return EARTH_RADIUS_MILES * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 
-def _drive_minutes_to_radius_miles(minutes: int) -> float:
-    speed = float(os.getenv("HLTHPRT_SITE_INTEL_DRIVE_SPEED_MPH", str(DEFAULT_DRIVE_SPEED_MPH)))
-    circuity = float(os.getenv("HLTHPRT_SITE_INTEL_DRIVE_CIRCUITY_FACTOR", str(DEFAULT_DRIVE_CIRCUITY_FACTOR)))
-    circuity = circuity if circuity > 0 else DEFAULT_DRIVE_CIRCUITY_FACTOR
-    return (speed * (minutes / 60.0)) / circuity
+def _drive_minutes_to_radius_miles(
+    minutes: int,
+    *,
+    speed_mph: float = DEFAULT_DRIVE_SPEED_MPH,
+    circuity_factor: float = DEFAULT_DRIVE_CIRCUITY_FACTOR,
+) -> float:
+    circuity = circuity_factor if circuity_factor > 0 else DEFAULT_DRIVE_CIRCUITY_FACTOR
+    return (speed_mph * (minutes / 60.0)) / circuity
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -1454,13 +1457,8 @@ async def get_site_score(request):
             "trade_areas": trade_area_by_minutes,
             "methodology": {
                 "trade_area_minutes": list(TRADE_AREA_MINUTES),
-                "drive_speed_mph": float(os.getenv("HLTHPRT_SITE_INTEL_DRIVE_SPEED_MPH", str(DEFAULT_DRIVE_SPEED_MPH))),
-                "drive_circuity_factor": float(
-                    os.getenv(
-                        "HLTHPRT_SITE_INTEL_DRIVE_CIRCUITY_FACTOR",
-                        str(DEFAULT_DRIVE_CIRCUITY_FACTOR),
-                    )
-                ),
+                "drive_speed_mph": float(DEFAULT_DRIVE_SPEED_MPH),
+                "drive_circuity_factor": float(DEFAULT_DRIVE_CIRCUITY_FACTOR),
                 "state_used_for_economics": nearest_state,
                 "active_pharmacy_radius_miles": round(pharmacy_radius_value, 1),
                 "demand_scope_radius_miles": round(pharmacy_radius_value, 1),

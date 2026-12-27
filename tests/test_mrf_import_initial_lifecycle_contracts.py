@@ -317,7 +317,6 @@ async def test_initial_import_stages_catalog_rows_and_enqueues_bounded_index_job
     current_headers,
 ):
     """Stage catalog records before enqueuing a bounded, deterministic URL set."""
-    monkeypatch.delenv("HLTHPRT_MRF_PLAN_YEAR", raising=False)
     workbook_by_path = _initial_import_workbooks()
     transparency_rows = workbook_by_path["/tmp/transparency.xlsx"]._rows
     if current_headers is True:
@@ -361,11 +360,13 @@ async def test_initial_import_passes_configured_plan_year_to_index_jobs(monkeypa
     progress_events = []
     _install_initial_import_mocks(monkeypatch, workbook_by_path, [], progress_events)
     _install_initial_import_catalog_mocks(monkeypatch, progress_events)
-    monkeypatch.setenv("HLTHPRT_MRF_PLAN_YEAR", "2026")
     redis = SimpleNamespace(enqueue_job=AsyncMock(return_value=SimpleNamespace()))
     context_by_field = {"redis": redis, "context": {"import_date": "20260724", "run": 0}}
 
-    await initial.init_file(context_by_field, {"test_mode": True, "run_id": "run-contract"})
+    await initial.init_file(
+        context_by_field,
+        {"test_mode": True, "run_id": "run-contract", "plan_year": 2026},
+    )
 
     _assert_initial_import_queue_result(progress_events, redis)
     index_calls = [call for call in redis.enqueue_job.await_args_list if call.args[0] == "process_json_index"]

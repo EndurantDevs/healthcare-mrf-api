@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -346,16 +345,6 @@ class GeoProjectionRequest:
     allow_tid_lock: bool = True
 
 
-def _geo_int_env(name: str, default: int, *, minimum: int = 1, maximum: int = 1_000_000) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(minimum, min(maximum, int(raw)))
-    except ValueError:
-        return default
-
-
 async def cleanup_parallel_geo_rewrite(
     database: Any,
     db_schema: str,
@@ -620,7 +609,7 @@ async def _probe_parallel_geo_eligibility(
     )
     if not has_supported_address_storage_columns(columns or ()):
         return None
-    min_pages = _geo_int_env("HLTHPRT_ENTITY_ADDRESS_GEO_REWRITE_PARALLEL_MIN_PAGES", _DEFAULT_PARALLEL_GEO_MIN_PAGES)
+    min_pages = max(1, min(1_000_000, _DEFAULT_PARALLEL_GEO_MIN_PAGES))
     total_pages = int(
         await database.scalar(
             """
@@ -674,9 +663,7 @@ async def project_geo_assurance_parallel(
     """Classify and copy a fresh unprojected stage in parallel directly into durable compact storage."""
     if getattr(database, "engine", None) is None or not callable(getattr(database, "acquire_driver", None)):
         return None
-    requested_workers = _geo_int_env(
-        "HLTHPRT_ENTITY_ADDRESS_GEO_REWRITE_WORKERS", _DEFAULT_PARALLEL_GEO_WORKERS, minimum=1, maximum=16
-    )
+    requested_workers = max(1, min(16, _DEFAULT_PARALLEL_GEO_WORKERS))
     available_workers = min(
         parallel_io._pool_worker_budget(database, requested_workers),
         parallel_io._available_pool_connections(database),

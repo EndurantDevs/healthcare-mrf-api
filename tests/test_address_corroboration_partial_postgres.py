@@ -76,7 +76,7 @@ async def payer_inputs(monkeypatch):
         runtime = SimpleNamespace(corrob_table="pairs", alias_table="aliases", shards=4)
 
         async def load(enabled):
-            monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", str(int(enabled)))
+            monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", bool(enabled))
             await phase._load_corroboration_pairs(request, callbacks, availability, runtime)
             return sorted(map(tuple, await database.all(f"SELECT * FROM {schema}.pairs")))
 

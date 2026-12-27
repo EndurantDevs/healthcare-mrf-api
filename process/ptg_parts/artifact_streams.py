@@ -25,16 +25,13 @@ except ImportError:  # pragma: no cover - dependency is installed in deployed im
     inflate64 = None
 
 from process.ptg_parts.config import (
-    PTG2_DEFER_LOGICAL_HASH_BYTES_ENV,
-    PTG2_ISAL_GZIP_ENV,
-    _env_bool,
-    _env_int,
+    PTG2_DEFAULT_DEFER_LOGICAL_HASH_BYTES,
+    PTG2_DEFAULT_ISAL_GZIP,
     _stream_buffer_bytes,
 )
 from process.ptg_parts.domain import PTG2LogicalArtifact
 
 ZIP_DEFLATE64_METHOD = 9
-PTG2_MAX_DECOMPRESSED_BYTES_ENV = "HLTHPRT_PTG2_MAX_DECOMPRESSED_BYTES"
 PTG2_DEFAULT_MAX_DECOMPRESSED_BYTES = 1024 * 1024 * 1024 * 1024
 
 
@@ -43,10 +40,7 @@ class DecompressedArtifactTooLargeError(RuntimeError):
 
 
 def _max_decompressed_bytes() -> int:
-    return max(
-        _env_int(PTG2_MAX_DECOMPRESSED_BYTES_ENV, PTG2_DEFAULT_MAX_DECOMPRESSED_BYTES),
-        1,
-    )
+    return max(PTG2_DEFAULT_MAX_DECOMPRESSED_BYTES, 1)
 
 
 class _DecompressedByteLimitReader:
@@ -79,8 +73,7 @@ class _DecompressedByteLimitReader:
         self._total += len(chunk)
         if self._total > self._limit:
             raise DecompressedArtifactTooLargeError(
-                f"Decompressed PTG2 artifact {self._label} exceeds "
-                f"{PTG2_MAX_DECOMPRESSED_BYTES_ENV}={self._limit} bytes"
+                f"Decompressed PTG2 artifact {self._label} exceeds limit of {self._limit} bytes"
             )
         return chunk
 
@@ -212,8 +205,7 @@ def _bounded_decompressed_reader(source, *, label: str, declared_size: int | Non
     limit = _max_decompressed_bytes()
     if declared_size is not None and declared_size > limit:
         raise DecompressedArtifactTooLargeError(
-            f"Decompressed PTG2 artifact {label} declares {declared_size} bytes, "
-            f"exceeding {PTG2_MAX_DECOMPRESSED_BYTES_ENV}={limit} bytes"
+            f"Decompressed PTG2 artifact {label} declares {declared_size} bytes, exceeding limit of {limit} bytes"
         )
     return _DecompressedByteLimitReader(source, limit=limit, label=label)
 
@@ -248,9 +240,7 @@ class _Deflate64ZipMemberReader:
         self._decompressed_size += len(payload)
         self._crc = binascii.crc32(payload, self._crc) & 0xFFFFFFFF
         if self._decompressed_size > self._expected_size:
-            raise zipfile.BadZipFile(
-                f"Deflate64 member {self._filename} exceeds declared size {self._expected_size}"
-            )
+            raise zipfile.BadZipFile(f"Deflate64 member {self._filename} exceeds declared size {self._expected_size}")
         return payload
 
     def _inflate_next(self) -> bytes:
@@ -261,9 +251,7 @@ class _Deflate64ZipMemberReader:
         self._remaining -= len(compressed_chunk)
         inflated = self._record_inflated(self._inflater.inflate(compressed_chunk))
         if self._inflater.eof and self._remaining:
-            raise zipfile.BadZipFile(
-                f"Deflate64 member {self._filename} ended before its declared compressed size"
-            )
+            raise zipfile.BadZipFile(f"Deflate64 member {self._filename} ended before its declared compressed size")
         return inflated
 
     def _finish(self) -> bytes:
@@ -277,13 +265,11 @@ class _Deflate64ZipMemberReader:
             raise EOFError(f"Truncated Deflate64 stream for {self._filename}")
         if self._decompressed_size != self._expected_size:
             raise zipfile.BadZipFile(
-                f"Deflate64 member {self._filename} has size {self._decompressed_size}, "
-                f"expected {self._expected_size}"
+                f"Deflate64 member {self._filename} has size {self._decompressed_size}, expected {self._expected_size}"
             )
         if self._crc != self._expected_crc:
             raise zipfile.BadZipFile(
-                f"Bad CRC-32 for Deflate64 member {self._filename}: "
-                f"{self._crc:08x} != {self._expected_crc:08x}"
+                f"Bad CRC-32 for Deflate64 member {self._filename}: {self._crc:08x} != {self._expected_crc:08x}"
             )
         return tail
 
@@ -333,7 +319,7 @@ def open_json_artifact_stream(path: str | Path):
     path_obj = Path(path)
     if _is_raw_file_gzip(path_obj):
         with open(path_obj, "rb") as raw_fp:
-            gzip_cls = igzip.IGzipFile if igzip is not None and _env_bool(PTG2_ISAL_GZIP_ENV, False) else gzip.GzipFile
+            gzip_cls = igzip.IGzipFile if igzip is not None and PTG2_DEFAULT_ISAL_GZIP else gzip.GzipFile
             with gzip_cls(fileobj=raw_fp, mode="rb") as gzip_fp:
                 with io.BufferedReader(gzip_fp, buffer_size=_stream_buffer_bytes()) as buffered_fp:
                     bounded_fp = _bounded_decompressed_reader(buffered_fp, label=str(path_obj))
@@ -382,7 +368,7 @@ def logical_artifact_identity(
     """Return a logical identity, or a marked raw-container identity when deferred."""
     raw_path_obj = Path(raw_path)
     compression, member_name = _compression_for_path(raw_path_obj)
-    threshold = _env_int(PTG2_DEFER_LOGICAL_HASH_BYTES_ENV, 1024 * 1024 * 1024)
+    threshold = PTG2_DEFAULT_DEFER_LOGICAL_HASH_BYTES
     if (
         allow_deferred
         and compression is not None

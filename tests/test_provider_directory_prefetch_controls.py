@@ -281,7 +281,6 @@ async def test_larger_foundation_scans_start_first_and_role_waits_for_every_foun
         (False, None, False),
         (None, True, True),
         (False, True, False),
-        ("invalid", True, False),
         (True, False, False),
         (None, False, False),
     ],
@@ -290,10 +289,7 @@ async def test_prefetch_override_preserves_default_and_explicit_disable(
     monkeypatch, environment_enabled, override, expected
 ):
     page_scan = _RestPageHarness(monkeypatch, prefetch=bool(environment_enabled))
-    if environment_enabled is None:
-        monkeypatch.delenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, raising=False)
-    elif isinstance(environment_enabled, str):
-        monkeypatch.setenv(importer.SOURCE_HTTP_PAGE_PREFETCH_ENV, environment_enabled)
+    monkeypatch.setattr(importer, "SOURCE_HTTP_PAGE_PREFETCH_DEFAULT", environment_enabled)
     token = importer._REST_PAGE_PREFETCH_OVERRIDE.set(override)
     try:
         result = await page_scan.run()

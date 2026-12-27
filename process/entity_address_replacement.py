@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -180,16 +179,6 @@ def copy_stage_entity_rows_sql(
     SELECT {select_list}
       FROM {db_schema}.{source_stage_table} AS stage{where_clause};
     """
-
-
-def _read_int_env(name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(minimum, min(maximum, int(raw)))
-    except ValueError:
-        return default
 
 
 def _operator_sql_limits(native: Any) -> _OperatorSqlLimits:
@@ -863,18 +852,8 @@ async def compose_replacement_stage_rows(
 ) -> tuple[int, int]:
     """Copy unaffected live rows and affected stage rows into the replacement heap."""
     _validate_request_identifiers(request)
-    requested_workers = _read_int_env(
-        "HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS",
-        _DEFAULT_COPY_WORKERS,
-        minimum=1,
-        maximum=_MAX_COPY_WORKERS,
-    )
-    min_pages = _read_int_env(
-        "HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES",
-        _DEFAULT_MIN_PAGES,
-        minimum=1,
-        maximum=100_000_000,
-    )
+    requested_workers = max(1, min(_MAX_COPY_WORKERS, _DEFAULT_COPY_WORKERS))
+    min_pages = max(1, min(100_000_000, _DEFAULT_MIN_PAGES))
     if requested_workers >= 2 and _can_use_parallel_copy(native):
         parallel_compose = await _compose_replacement_parallel(
             native,

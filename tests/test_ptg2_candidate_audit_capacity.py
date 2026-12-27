@@ -5,11 +5,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from api.endpoint import pricing
 from api import ptg2_candidate_audit_capacity as capacity
+from api.endpoint import pricing
 from api.ptg2_candidate_audit_capacity import (
-    PTG2_CANDIDATE_AUDIT_MAX_RETAINED_DECODED_BYTES,
     PTG2_CANDIDATE_AUDIT_MAX_PROCESS_BYTES,
+    PTG2_CANDIDATE_AUDIT_MAX_RETAINED_DECODED_BYTES,
     PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES,
     CandidateAuditDecodedRetentionBudget,
     CandidateAuditDecodedRetentionError,
@@ -37,18 +37,12 @@ def test_default_partition_capacity_fits_one_process_admission_slot():
     assert raw_limit == 512 * 1024 * 1024
     assert partition_weight == 1024 * 1024 * 1024
     assert partition_weight <= pricing.PTG2_CANDIDATE_AUDIT_DEFAULT_PROCESS_BYTES
-    assert (
-        2 * partition_weight
-        > pricing.PTG2_CANDIDATE_AUDIT_DEFAULT_PROCESS_BYTES
-    )
+    assert 2 * partition_weight > pricing.PTG2_CANDIDATE_AUDIT_DEFAULT_PROCESS_BYTES
 
 
 def test_dense_partition_has_bounded_headroom_without_changing_legacy_cap():
     assert PTG2_CANDIDATE_AUDIT_MAX_RETAINED_DECODED_BYTES == 64 * 1024 * 1024
-    assert (
-        PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES
-        == 512 * 1024 * 1024
-    )
+    assert PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES == 512 * 1024 * 1024
     budget = CandidateAuditDecodedRetentionBudget(
         maximum_bytes=PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES
     )
@@ -94,7 +88,7 @@ async def test_candidate_audit_endpoint_rejects_oversized_request_before_auth():
 
 
 def test_raw_audit_capacity_rejects_non_positive_configuration(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_PTG2_AUDIT_BATCH_MAX_RAW_BYTES", "0")
+    monkeypatch.setattr(pricing, "_CANDIDATE_AUDIT_BATCH_MAX_RAW_BYTES", 0)
 
     with pytest.raises(PTG2SharedBlockError, match="must be positive"):
         pricing._candidate_audit_batch_raw_limit()
@@ -187,11 +181,7 @@ def test_unique_integer_helpers_dedupe_and_reject_invalid_bounds():
 
 @pytest.mark.parametrize("with_budget", (False, True))
 def test_unique_integer_tuple_stops_at_bounded_count(with_budget):
-    budget = (
-        CandidateAuditDecodedRetentionBudget(maximum_bytes=4096)
-        if with_budget
-        else None
-    )
+    budget = CandidateAuditDecodedRetentionBudget(maximum_bytes=4096) if with_budget else None
     consumed_keys = []
 
     def integer_keys():

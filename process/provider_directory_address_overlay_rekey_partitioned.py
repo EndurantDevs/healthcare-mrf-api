@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -72,33 +71,12 @@ class _LeafSourcePlan:
     include_tableoid: bool
 
 
-def _env_int(env_name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw = (os.getenv(env_name) or "").strip()
-    if not raw:
-        return default
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return default
-    return max(minimum, min(maximum, parsed))
-
-
 def configured_compact_worker_settings(fhir: Any = None) -> _CompactWorkerConfig:
     """Resolve bounded concurrency and planner settings for partitioned compaction."""
-    raw_work_mem = (os.getenv("HLTHPRT_OVERLAY_COMPACT_WORK_MEM") or "").strip()
-    work_mem = raw_work_mem if overlay_alias_fast._WORK_MEM_RE.fullmatch(raw_work_mem) else DEFAULT_COMPACT_WORK_MEM
-    max_workers = _env_int(
-        "HLTHPRT_OVERLAY_COMPACT_MAX_WORKERS",
-        DEFAULT_COMPACT_MAX_WORKERS,
-        minimum=1,
-        maximum=MAX_COMPACT_MAX_WORKERS,
-    )
-    index_concurrency = _env_int(
-        "HLTHPRT_OVERLAY_COMPACT_INDEX_CONCURRENCY",
-        DEFAULT_COMPACT_INDEX_CONCURRENCY,
-        minimum=1,
-        maximum=MAX_COMPACT_INDEX_CONCURRENCY,
-    )
+    raw_work_mem = str(DEFAULT_COMPACT_WORK_MEM).strip()
+    work_mem = raw_work_mem if overlay_alias_fast._WORK_MEM_RE.fullmatch(raw_work_mem) else "256MB"
+    max_workers = max(1, min(MAX_COMPACT_MAX_WORKERS, DEFAULT_COMPACT_MAX_WORKERS))
+    index_concurrency = max(1, min(MAX_COMPACT_INDEX_CONCURRENCY, DEFAULT_COMPACT_INDEX_CONCURRENCY))
     if fhir is not None:
         available = overlay_verify._available_pool_worker_capacity(fhir)
         if available is not None:
@@ -107,19 +85,9 @@ def configured_compact_worker_settings(fhir: Any = None) -> _CompactWorkerConfig
     return _CompactWorkerConfig(
         max_workers=max_workers,
         work_mem=work_mem,
-        gather_workers=_env_int(
-            "HLTHPRT_OVERLAY_COMPACT_GATHER_WORKERS",
-            DEFAULT_COMPACT_GATHER_WORKERS,
-            minimum=1,
-            maximum=MAX_COMPACT_GATHER_WORKERS,
-        ),
+        gather_workers=max(1, min(MAX_COMPACT_GATHER_WORKERS, DEFAULT_COMPACT_GATHER_WORKERS)),
         index_concurrency=index_concurrency,
-        index_workers=_env_int(
-            "HLTHPRT_OVERLAY_COMPACT_INDEX_WORKERS",
-            DEFAULT_COMPACT_INDEX_WORKERS,
-            minimum=0,
-            maximum=MAX_COMPACT_INDEX_WORKERS,
-        ),
+        index_workers=max(0, min(MAX_COMPACT_INDEX_WORKERS, DEFAULT_COMPACT_INDEX_WORKERS)),
     )
 
 

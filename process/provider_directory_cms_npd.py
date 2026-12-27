@@ -43,6 +43,7 @@ RESOURCE_SET = frozenset(RESOURCE_TYPES)
 ADAPTER_CONTRACT = "cms-npd-bulk-fhir-v1"
 BATCH_SIZE = 4_000
 BATCH_MAX_DECODED_BYTES = 24 * 1024 * 1024
+DEFAULT_STAGE_WORKERS: int | None = None
 IDENTITY_BATCH_SIZE = 1_000
 _NETWORK_ROLE_SQL = (
     'organization.payload_json::jsonb @> \'{"type":[{"text":"ntwk"}]}\'::jsonb '
@@ -1466,17 +1467,17 @@ async def _tax_candidate_followup_status(fhir: Any, directory: Path, candidate: 
         return {"status": "failed", "retryable": True, "retry_via": "same_byte_import"}
 
 
-def _stage_executor():
+def _stage_executor(workers: Any = None):
     """Spare CPUs (at most four) prepare batches in worker processes; 0 keeps staging on the publisher."""
-    configured = os.getenv("HLTHPRT_CMS_NPD_STAGE_WORKERS")
+    configured = DEFAULT_STAGE_WORKERS if workers is None else workers
     try:
-        workers = int(configured) if configured else min(4, max(1, (os.process_cpu_count() or 2) - 1))
-    except ValueError as error:
+        resolved = int(configured) if configured is not None else min(4, max(1, (os.process_cpu_count() or 2) - 1))
+    except (TypeError, ValueError) as error:
         raise RuntimeError("cms_npd_stage_workers_invalid") from error
-    if workers <= 0:
+    if resolved <= 0:
         return None
     # Spawn everywhere: workers are direct children, so joining them reaps their usage into the publisher's.
-    return ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn"))
+    return ProcessPoolExecutor(max_workers=resolved, mp_context=multiprocessing.get_context("spawn"))
 
 
 async def _drain_stage_executor(executor):

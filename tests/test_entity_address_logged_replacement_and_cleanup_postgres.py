@@ -126,8 +126,8 @@ async def test_direct_logged_replacement_heap_sequential_and_parallel_on_postgre
             f'INSERT INTO "{schema}"."{affected_name}" (location_key) '
             f'SELECT location_key FROM "{schema}"."{stage_name}"'
         )
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_MIN_PAGES", "1")
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_REPLACEMENT_COPY_WORKERS", workers)
+        monkeypatch.setattr(replacement, "_DEFAULT_MIN_PAGES", 1)
+        monkeypatch.setattr(replacement, "_DEFAULT_COPY_WORKERS", int(workers))
 
         await database.status(
             replacement.create_replacement_stage_sql(
@@ -1755,7 +1755,7 @@ async def test_failed_second_job_preserves_first_job_shutdown_publish(
 ):
     """After job 2 fails (overwriting test_mode/publish/scope), real shutdown publishes job 1 intact."""
     monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "10")
+    monkeypatch.setattr(native, "DEFAULT_MIN_ROWS", 10)
     _mock_shutdown_dependencies(monkeypatch, [])
     published_calls: list[tuple[str, bool, int]] = []
 

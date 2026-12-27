@@ -12,10 +12,9 @@ from db.models import (
     MRFAddressEvidence,
     PlanBenefitsMarketplace,
     PlanDrugStats,
+    db,
 )
-from db.models import db
 from process.ext.utils import make_class
-
 
 process_initial = importlib.import_module("process.initial")
 
@@ -150,30 +149,17 @@ async def _assert_mrf_copy_duplicate_semantics(stage_cls, qualified_table):
 
 
 async def _assert_mrf_copy_order_and_rollback(stage_cls, qualified_table):
-    ascending_rows = [
-        _marketplace_benefit_row(checksum, "Northstar Batch")
-        for checksum in range(10, 110)
-    ]
-    descending_rows = [
-        _marketplace_benefit_row(checksum, "Bluebird Batch")
-        for checksum in reversed(range(10, 110))
-    ]
+    ascending_rows = [_marketplace_benefit_row(checksum, "Northstar Batch") for checksum in range(10, 110)]
+    descending_rows = [_marketplace_benefit_row(checksum, "Bluebird Batch") for checksum in reversed(range(10, 110))]
     await asyncio.wait_for(
         asyncio.gather(
-            process_initial._push_mrf_duplicate_tolerant_rows(
-                ascending_rows, stage_cls
-            ),
-            process_initial._push_mrf_duplicate_tolerant_rows(
-                descending_rows, stage_cls
-            ),
+            process_initial._push_mrf_duplicate_tolerant_rows(ascending_rows, stage_cls),
+            process_initial._push_mrf_duplicate_tolerant_rows(descending_rows, stage_cls),
         ),
         timeout=30,
     )
     assert await db.scalar(f"SELECT count(*) FROM {qualified_table};") == 102
-    await db.status(
-        f"ALTER TABLE {qualified_table} ADD CONSTRAINT copy_atomic_check "
-        "CHECK (checksum <> 999);"
-    )
+    await db.status(f"ALTER TABLE {qualified_table} ADD CONSTRAINT copy_atomic_check CHECK (checksum <> 999);")
     with pytest.raises(Exception, match="copy_atomic_check"):
         await process_initial._push_mrf_duplicate_tolerant_rows(
             [
@@ -295,7 +281,6 @@ async def test_refresh_mrf_address_summary_materializes_grouped_evidence_rows(mo
     evidence_table = f"{schema}.{evidence_cls.__tablename__}"
 
     monkeypatch.setenv("HLTHPRT_MRF_ADDRESS_SUMMARY_WORK_MEM", "64MB")
-    monkeypatch.delenv("HLTHPRT_MRF_ADDRESS_SUMMARY_STATEMENT_TIMEOUT", raising=False)
 
     await db.status(f"DROP TABLE IF EXISTS {address_table};")
     await db.status(f"DROP TABLE IF EXISTS {evidence_table};")
@@ -320,10 +305,7 @@ async def test_refresh_mrf_address_summary_materializes_grouped_evidence_rows(mo
             ORDER BY type, checksum;
             """
         )
-        summaries_by_type = {
-            summary_row.type: dict(summary_row._mapping)
-            for summary_row in summary_rows
-        }
+        summaries_by_type = {summary_row.type: dict(summary_row._mapping) for summary_row in summary_rows}
 
         _assert_address_summaries(summaries_by_type)
     finally:

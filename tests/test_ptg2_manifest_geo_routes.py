@@ -434,8 +434,6 @@ async def test_manifest_distance_page_uses_deep_offset_sentinel(monkeypatch):
 @pytest.mark.asyncio
 async def test_manifest_descending_distance_keeps_exhaustive_floor(monkeypatch):
     _install_base_dependencies(monkeypatch)
-    monkeypatch.delenv("HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_MULTIPLIER", raising=False)
-    monkeypatch.delenv("HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_FLOOR", raising=False)
     location_lookup = AsyncMock(return_value=(set(), {}))
     monkeypatch.setattr(serving, "_ptg2_manifest_location_provider_matches", location_lookup)
 

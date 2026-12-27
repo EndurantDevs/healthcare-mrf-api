@@ -432,7 +432,7 @@ async def test_centene_partition_runner_bisects_recovers_bleed_and_handles_mhn_s
     """Advance keyset cursor, recover from genuine entry bleed, and terminate self-looping next cursors."""
     centene_partition.clear_runtimes()
     monkeypatch.setattr(centene, "LEAF_SPLIT_THRESHOLD", 2)
-    monkeypatch.setenv(centene.CONCURRENCY_ENV, "2")
+    monkeypatch.setattr(centene, "DEFAULT_CONCURRENCY", 2)
     window_start_ms = centene.parse_last_updated_ms("2026-12-07T00:00:00.000Z")
     assert window_start_ms is not None
     window_end_ms = window_start_ms + 4_000

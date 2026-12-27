@@ -8,6 +8,7 @@ from dataclasses import replace
 
 import pytest
 
+from process.ptg_parts import frozen_rate_files as frozen_rate_files_module
 from process.ptg_parts.domain import PTG2HeadMetadata
 from process.ptg_parts.frozen_rate_files import (
     FrozenRateFileMismatchError,
@@ -23,10 +24,7 @@ from tests.ptg_frozen_test_support import (
     frozen_rate_file_set,
 )
 
-
-source_download = importlib.import_module(
-    "process.ptg_parts.source_download"
-)
+source_download = importlib.import_module("process.ptg_parts.source_download")
 
 
 @pytest.mark.parametrize(
@@ -231,13 +229,11 @@ def test_fresh_artifact_rejects_redirected_final_get_url(tmp_path):
 
 
 def test_frozen_set_rejects_aggregate_byte_budget(monkeypatch):
-    frozen_rate_files = [
-        frozen_descriptor_by_ordinal(ordinal)
-        for ordinal in range(1, 129)
-    ]
-    monkeypatch.setenv(
-        "HLTHPRT_PTG2_FROZEN_TOTAL_MAX_BYTES",
-        "1280000",
+    frozen_rate_files = [frozen_descriptor_by_ordinal(ordinal) for ordinal in range(1, 129)]
+    monkeypatch.setattr(
+        frozen_rate_files_module,
+        "FROZEN_RATE_FILE_TOTAL_MAX_BYTES_DEFAULT",
+        1280000,
     )
 
     with pytest.raises(
@@ -248,17 +244,12 @@ def test_frozen_set_rejects_aggregate_byte_budget(monkeypatch):
 
 
 def test_frozen_set_accepts_max_parts_within_byte_budget(monkeypatch):
-    frozen_rate_files = [
-        frozen_descriptor_by_ordinal(ordinal)
-        for ordinal in range(1, 129)
-    ]
-    expected_total = sum(
-        int(descriptor["content_length"])
-        for descriptor in frozen_rate_files
-    )
-    monkeypatch.setenv(
-        "HLTHPRT_PTG2_FROZEN_TOTAL_MAX_BYTES",
-        str(expected_total),
+    frozen_rate_files = [frozen_descriptor_by_ordinal(ordinal) for ordinal in range(1, 129)]
+    expected_total = sum(int(descriptor["content_length"]) for descriptor in frozen_rate_files)
+    monkeypatch.setattr(
+        frozen_rate_files_module,
+        "FROZEN_RATE_FILE_TOTAL_MAX_BYTES_DEFAULT",
+        expected_total,
     )
 
     assert len(frozen_rate_file_set_sha256(frozen_rate_files)) == 64

@@ -96,7 +96,7 @@ async def test_retained_like_accepts_dropped_column_slots(monkeypatch):
         monkeypatch.setattr(fhir, "db", database)
         monkeypatch.setattr(native, "db", database)
         monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", "all")
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "1")
+        monkeypatch.setattr(native, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
         for extension in ("postgis", "intarray", "btree_gin"):
             await database.status(f"CREATE EXTENSION IF NOT EXISTS {extension}")
         model = next(
@@ -126,8 +126,7 @@ async def test_real_native_family_accepts_declared_gin_gist_and_logging(monkeypa
         monkeypatch.setattr(fhir, "db", database)
         monkeypatch.setattr(native, "db", database)
         monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", "all")
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "1")
-        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", "0")
+        monkeypatch.setattr(native, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
         for extension in ("postgis", "intarray", "btree_gin"):
             await database.status(f"CREATE EXTENSION IF NOT EXISTS {extension}")
         for model in layout.ENTITY_ADDRESS_RESULT_MODELS:

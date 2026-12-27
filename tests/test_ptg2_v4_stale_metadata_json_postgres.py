@@ -21,7 +21,6 @@ from tests.ptg2_v4_stale_metadata_postgres_support import (
     seed_ready_pair,
 )
 
-
 _REPORT_SHAPES = (
     ("object", "'{}'::json", "object", False, "ready"),
     ("json_string", "to_json('{}'::text)", "string", False, "ineligible"),
@@ -34,9 +33,10 @@ _REPORT_SHAPES = (
 
 def _configure_reconciler(monkeypatch, schema_name, test_database) -> None:
     configure_test_schema(monkeypatch, schema_name)
-    monkeypatch.setenv(
-        reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-        "3600",
+    monkeypatch.setattr(
+        reconcile,
+        "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+        3600,
     )
     monkeypatch.setattr(reconcile, "db", test_database)
 
@@ -94,17 +94,9 @@ async def test_database_json_shape_matrix_is_typed_and_digest_distinct(
             plan_by_shape[shape_name] = plan_by_field
             assert plan_by_field["status"] == expected_status
             if expected_status == "ineligible":
-                assert (
-                    "internal_run_report_not_object"
-                    in plan_by_field["reason_codes"]
-                )
+                assert "internal_run_report_not_object" in plan_by_field["reason_codes"]
 
-        assert len(
-            {
-                plan_by_field["plan_digest"]
-                for plan_by_field in plan_by_shape.values()
-            }
-        ) == len(_REPORT_SHAPES)
+        assert len({plan_by_field["plan_digest"] for plan_by_field in plan_by_shape.values()}) == len(_REPORT_SHAPES)
     finally:
         await connection.close()
         await test_database.disconnect()

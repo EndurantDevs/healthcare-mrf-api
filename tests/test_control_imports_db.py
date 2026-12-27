@@ -412,7 +412,7 @@ async def test_cancel_request_does_not_clobber_concurrent_terminal_run(
 async def test_running_status_clears_previous_finished_at(monkeypatch):
     await _reset_import_run_schema()
     try:
-        monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
+        monkeypatch.setattr(control_lifecycle, "CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", 0.0)
         finished_at = control_imports.utc_now()
         await db.execute(
             control_imports.insert(ImportRun).values(
@@ -449,7 +449,7 @@ async def test_running_status_clears_previous_finished_at(monkeypatch):
 
 
 async def _queue_start_failure_run(monkeypatch, run_id: str, importer: str, family: str) -> None:
-    monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
+    monkeypatch.setattr(control_lifecycle, "CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", 0.0)
     monkeypatch.setattr(control_lifecycle, "write_live_progress", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
     queued_at = control_imports.utc_now()
@@ -535,7 +535,7 @@ async def test_claims_chunk_failure_fails_the_run_and_stops_finalize(monkeypatch
     module = claims_pricing if importer == "claims-pricing" else drug_claims
     await _reset_import_run_schema()
     try:
-        monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "0")
+        monkeypatch.setattr(control_lifecycle, "CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", 0.0)
         monkeypatch.setattr(control_lifecycle, "write_live_progress", lambda *_args, **_kwargs: None)
         monkeypatch.setattr(control_lifecycle, "_flush_terminal_status_events", AsyncMock())
         monkeypatch.setattr(module, "ensure_database", AsyncMock(side_effect=LookupError("staging table is gone")))

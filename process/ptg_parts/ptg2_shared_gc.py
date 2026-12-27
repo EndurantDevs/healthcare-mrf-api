@@ -42,14 +42,7 @@ from process.ptg_parts.ptg2_v4_snapshot_maps import (
     v4_layout_advisory_lock_key,
 )
 
-PTG2_V3_BUILDING_MAX_AGE_SECONDS_ENV = "HLTHPRT_PTG2_V3_BUILDING_MAX_AGE_SECONDS"
 PTG2_V3_BLOCK_GC_GRACE_SECONDS_ENV = "HLTHPRT_PTG2_V3_BLOCK_GC_GRACE_SECONDS"
-PTG2_V3_BLOCK_GC_MAX_BYTES_ENV = "HLTHPRT_PTG2_V3_BLOCK_GC_MAX_BYTES"
-PTG2_V3_LAYOUT_GC_BATCH_ROWS_ENV = "HLTHPRT_PTG2_V3_LAYOUT_GC_BATCH_ROWS"
-PTG2_V3_BLOCK_GC_MAX_ROWS_ENV = "HLTHPRT_PTG2_V3_BLOCK_GC_MAX_ROWS"
-PTG2_V4_ABANDONMENT_BATCH_ROWS_ENV = "HLTHPRT_PTG2_V4_ABANDONMENT_BATCH_ROWS"
-PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS_ENV = "HLTHPRT_PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS"
-PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_ENV = "HLTHPRT_PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS"
 
 PTG2_V3_BUILDING_MAX_AGE_SECONDS_DEFAULT = 21_600
 PTG2_V3_BLOCK_GC_GRACE_SECONDS_DEFAULT = 21_600
@@ -276,27 +269,9 @@ def _env_non_negative_int(name: str, default: int) -> int:
         return default
 
 
-def _env_positive_int(name: str, default: int) -> int:
-    return max(_env_non_negative_int(name, default), 1)
-
-
-def _env_positive_float(name: str, default: float) -> float:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    try:
-        return max(float(str(raw_value).strip()), 0.001)
-    except ValueError:
-        return default
-
-
 def _building_max_age_seconds(value: int | None = None) -> int:
-    if value is not None:
-        return max(int(value), 0)
-    return _env_non_negative_int(
-        PTG2_V3_BUILDING_MAX_AGE_SECONDS_ENV,
-        PTG2_V3_BUILDING_MAX_AGE_SECONDS_DEFAULT,
-    )
+    resolved = PTG2_V3_BUILDING_MAX_AGE_SECONDS_DEFAULT if value is None else value
+    return max(int(resolved), 0)
 
 
 def _block_gc_grace_seconds(value: int | None = None) -> int:
@@ -309,62 +284,35 @@ def _block_gc_grace_seconds(value: int | None = None) -> int:
 
 
 def _block_gc_max_bytes(value: int | None = None) -> int:
-    if value is not None:
-        return max(int(value), 0)
-    return _env_non_negative_int(
-        PTG2_V3_BLOCK_GC_MAX_BYTES_ENV,
-        PTG2_V3_BLOCK_GC_MAX_BYTES_DEFAULT,
-    )
+    resolved = PTG2_V3_BLOCK_GC_MAX_BYTES_DEFAULT if value is None else value
+    return max(int(resolved), 0)
 
 
 def _layout_batch_rows(value: int | None = None) -> int:
-    if value is not None:
-        return max(int(value), 1)
-    return _env_positive_int(
-        PTG2_V3_LAYOUT_GC_BATCH_ROWS_ENV,
-        PTG2_V3_LAYOUT_GC_BATCH_ROWS_DEFAULT,
-    )
+    resolved = PTG2_V3_LAYOUT_GC_BATCH_ROWS_DEFAULT if value is None else value
+    return max(int(resolved), 1)
 
 
 def _block_gc_max_rows(value: int | None = None) -> int:
-    if value is not None:
-        return max(int(value), 1)
-    return _env_positive_int(
-        PTG2_V3_BLOCK_GC_MAX_ROWS_ENV,
-        PTG2_V3_BLOCK_GC_MAX_ROWS_DEFAULT,
-    )
+    resolved = PTG2_V3_BLOCK_GC_MAX_ROWS_DEFAULT if value is None else value
+    return max(int(resolved), 1)
 
 
 def _v4_abandonment_batch_rows(value: int | None = None) -> int:
-    configured = (
-        int(value)
-        if value is not None
-        else _env_positive_int(
-            PTG2_V4_ABANDONMENT_BATCH_ROWS_ENV,
-            PTG2_V4_ABANDONMENT_BATCH_ROWS_DEFAULT,
-        )
-    )
-    return min(max(configured, 1), PTG2_V4_ABANDONMENT_MAX_BATCH_ROWS)
+    configured = PTG2_V4_ABANDONMENT_BATCH_ROWS_DEFAULT if value is None else value
+    return min(max(int(configured), 1), PTG2_V4_ABANDONMENT_MAX_BATCH_ROWS)
 
 
 def _v4_abandonment_timeout_seconds(value: float | None = None) -> float:
-    if value is not None:
-        return max(float(value), 0.001)
-    return _env_positive_float(
-        PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS_ENV,
-        PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS_DEFAULT,
-    )
+    resolved = PTG2_V4_ABANDONMENT_TIMEOUT_SECONDS_DEFAULT if value is None else value
+    return max(float(resolved), 0.001)
 
 
 def _v4_abandonment_statement_timeout_seconds(
     value: float | None = None,
 ) -> float:
-    if value is not None:
-        return max(float(value), 0.001)
-    return _env_positive_float(
-        PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_ENV,
-        PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_DEFAULT,
-    )
+    resolved = PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_DEFAULT if value is None else value
+    return max(float(resolved), 0.001)
 
 
 def is_shared_blocks_cleanup_manifest(serving_index: dict[str, Any] | None) -> bool:

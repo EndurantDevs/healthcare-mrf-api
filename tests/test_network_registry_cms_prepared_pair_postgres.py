@@ -145,8 +145,7 @@ class NativePreparationDB:
 async def _staged_address(database, monkeypatch):
     """Create finalized named stages, declarations and native sequence defaults."""
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", "all")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "1")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", "0")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
     stages = []
     suffix = "_cms" + uuid4().hex[:20]
     async with database.engine.begin() as connection:

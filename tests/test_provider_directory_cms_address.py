@@ -43,7 +43,6 @@ async def _address_mock_session():
 def address_build_case(monkeypatch):
     """Bind complete synthetic native inputs to the actual address preparation factory."""
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", raising=False)
     monkeypatch.setattr(address, "_mapping_digest", lambda **_options: "d" * 64)
     datasets = tuple(
         SimpleNamespace(
@@ -288,7 +287,9 @@ def test_changed_semantic_inputs_cannot_use_original_address_reservation(address
         "data": lambda: setattr(fence.datasets[0], "dataset_hash", "c" * 64),
         "mapper": lambda: monkeypatch.setattr(address, "_mapping_digest", lambda **_options: "e" * 64),
         "option": lambda: monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SOURCE_CONCURRENCY", "2"),
-        "facility-option": lambda: monkeypatch.setenv("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", "true"),
+        "facility-option": lambda: monkeypatch.setenv(
+            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES", "false"
+        ),
         "alias": lambda: dependencies.__setitem__("alias_generation", 3),
     }
     mutations_by_name[changed]()
@@ -299,7 +300,7 @@ def test_changed_semantic_inputs_cannot_use_original_address_reservation(address
 
 
 def test_limited_or_shared_native_builds_are_rejected_before_preparation(address_build_case, monkeypatch):
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", "1")
+    monkeypatch.setattr(address._native(), "DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", True)
     with pytest.raises(RuntimeError, match="full_owned_build_required"):
         _factory(address_build_case)
 
@@ -707,7 +708,6 @@ def test_runtime_recipe_matches_between_omitted_and_explicit_defaults(address_bu
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE": "false",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_CODE_BRIDGES": "true",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES": "1",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE": "0",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_INLINE_SOURCE_EVIDENCE": "true",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_RAW_STAGE": "yes",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_EVIDENCE_STAGE": "on",
@@ -717,10 +717,6 @@ def test_runtime_recipe_matches_between_omitted_and_explicit_defaults(address_bu
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE": "none",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_RAW_GROUP_INDEX_PROFILE": "group",
         "HLTHPRT_ENTITY_ADDRESS_UNIFIED_WORK_MEM": "256MB",
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT": "50ms",
-        "HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT": "25",
-        "HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES": "false",
-        "HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER": "0",
         "HLTHPRT_IMPORT_NODE_ID": "   ",
     }
     for env_name, env_value in explicit_defaults_by_name.items():

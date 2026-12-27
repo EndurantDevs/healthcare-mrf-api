@@ -845,7 +845,7 @@ def test_uhc_route_uses_partitions_not_plan_graph(monkeypatch):
     resources = list(importer.UHC_SUPPORTED_RESOURCES)
 
     assert not importer._should_use_uhc_plan_graph(SOURCE, resources, per_resource_limit=0, page_limit=0)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "0")
+    monkeypatch.setattr(importer, "DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED", False)
     assert importer._should_use_uhc_plan_graph(SOURCE, resources, per_resource_limit=0, page_limit=0)
 
 

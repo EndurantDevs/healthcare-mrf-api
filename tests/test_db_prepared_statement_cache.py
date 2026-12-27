@@ -37,8 +37,6 @@ async def test_database_connect_uses_bounded_api_reader_and_worker_cache_default
         return SimpleNamespace(connect=AsyncMock())
 
     monkeypatch.delenv("HLTHPRT_DB_DRIVER", raising=False)
-    monkeypatch.delenv("HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE", raising=False)
-    monkeypatch.delenv("HLTHPRT_DB_QUERY_CACHE_SIZE", raising=False)
     monkeypatch.setattr("db.connection.create_async_engine", fake_create_engine)
     monkeypatch.setattr("db.connection.async_sessionmaker", lambda *_a, **_kw: lambda: "session")
 
@@ -69,7 +67,7 @@ async def test_database_connect_uses_bounded_api_reader_and_worker_cache_default
 
 
 @pytest.mark.asyncio
-async def test_database_connect_validates_cache_env_overrides_and_skips_psycopg(monkeypatch):
+async def test_database_connect_skips_prepared_statement_cache_for_psycopg_and_workers(monkeypatch):
     captured_kwargs_list: list[dict] = []
 
     def fake_create_engine(_url, **kwargs):
@@ -80,24 +78,20 @@ async def test_database_connect_validates_cache_env_overrides_and_skips_psycopg(
     monkeypatch.setattr("db.connection.async_sessionmaker", lambda *_a, **_kw: lambda: "session")
 
     monkeypatch.setenv("HLTHPRT_DB_DRIVER", "asyncpg")
-    monkeypatch.setenv("HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE", "512")
-    monkeypatch.setenv("HLTHPRT_DB_QUERY_CACHE_SIZE", "2000")
     await Database().connect()
-    assert captured_kwargs_list[-1]["query_cache_size"] == 2000
-    assert captured_kwargs_list[-1]["connect_args"] == {"prepared_statement_cache_size": 512}
+    assert captured_kwargs_list[-1]["query_cache_size"] == 500
+    assert "connect_args" not in captured_kwargs_list[-1]
 
     monkeypatch.setenv("HLTHPRT_DB_DRIVER", "psycopg")
     await Database().connect()
+    assert captured_kwargs_list[-1]["query_cache_size"] == 500
     assert "connect_args" not in captured_kwargs_list[-1]
 
-    monkeypatch.setenv("HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE", "5000")
-    with pytest.raises(ValueError, match="HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE"):
-        await Database().connect()
-
-    monkeypatch.setenv("HLTHPRT_DB_PREPARED_STATEMENT_CACHE_SIZE", "256")
-    monkeypatch.setenv("HLTHPRT_DB_QUERY_CACHE_SIZE", "-1")
-    with pytest.raises(ValueError, match="HLTHPRT_DB_QUERY_CACHE_SIZE"):
-        await Database().connect()
+    api_psycopg_db = Database()
+    api_psycopg_db._api_server_started = True
+    await api_psycopg_db.connect()
+    assert captured_kwargs_list[-1]["query_cache_size"] == 1000
+    assert "prepared_statement_cache_size" not in captured_kwargs_list[-1]["connect_args"]
 
 
 @pytest.mark.asyncio

@@ -8,6 +8,11 @@ import os
 
 from arq.connections import RedisSettings
 
+_MIN_REDIS_CONN_TIMEOUT_SECONDS = 10
+_MIN_REDIS_CONN_RETRIES = 10
+_DEFAULT_REDIS_CONN_RETRY_DELAY_SECONDS = 1
+_DEFAULT_REDIS_RETRY_ON_TIMEOUT = True
+
 
 def _env_int(name: str, default: int, minimum: int = 0) -> int:
     raw = os.getenv(name)
@@ -15,7 +20,7 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
         return max(default, minimum)
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return max(default, minimum)
     return max(value, minimum)
 
@@ -45,20 +50,17 @@ def build_redis_settings() -> RedisSettings:
             database=_env_int("HLTHPRT_REDIS_DB", 0, minimum=0),
         )
 
-    settings.conn_timeout = _env_int(
-        "HLTHPRT_REDIS_CONN_TIMEOUT_SECONDS",
-        max(settings.conn_timeout if settings.conn_timeout is not None else 1, 10),
-        minimum=1,
+    settings.conn_timeout = max(
+        settings.conn_timeout if settings.conn_timeout is not None else 1,
+        _MIN_REDIS_CONN_TIMEOUT_SECONDS,
     )
-    settings.conn_retries = _env_int(
-        "HLTHPRT_REDIS_CONN_RETRIES",
-        max(settings.conn_retries if settings.conn_retries is not None else 5, 10),
-        minimum=1,
+    settings.conn_retries = max(
+        settings.conn_retries if settings.conn_retries is not None else 5,
+        _MIN_REDIS_CONN_RETRIES,
     )
-    settings.conn_retry_delay = _env_int(
-        "HLTHPRT_REDIS_CONN_RETRY_DELAY_SECONDS",
-        settings.conn_retry_delay if settings.conn_retry_delay is not None else 1,
-        minimum=0,
+    settings.conn_retry_delay = max(
+        settings.conn_retry_delay if settings.conn_retry_delay is not None else _DEFAULT_REDIS_CONN_RETRY_DELAY_SECONDS,
+        0,
     )
     max_connections_raw = os.getenv("HLTHPRT_REDIS_MAX_CONNECTIONS")
     if max_connections_raw not in (None, ""):
@@ -67,7 +69,7 @@ def build_redis_settings() -> RedisSettings:
             settings.max_connections if settings.max_connections is not None else 100,
             minimum=1,
         )
-    settings.retry_on_timeout = _is_environment_enabled("HLTHPRT_REDIS_RETRY_ON_TIMEOUT", default=True)
+    settings.retry_on_timeout = _DEFAULT_REDIS_RETRY_ON_TIMEOUT
     return settings
 
 

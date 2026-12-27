@@ -271,7 +271,6 @@ def test_optional_progress_redis_uses_one_transport_attempt_without_backoff(monk
     """Optional progress never inherits the installed client's retry/backoff default."""
     client_factory.cache_clear()
     monkeypatch.setenv("HLTHPRT_REDIS_ADDRESS", "redis://127.0.0.1:1/0")
-    monkeypatch.setenv("HLTHPRT_REDIS_CONN_TIMEOUT_SECONDS", "10")
     try:
         client = client_factory()
         settings = client.connection_pool.connection_kwargs

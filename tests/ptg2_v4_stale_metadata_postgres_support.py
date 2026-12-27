@@ -6,8 +6,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import asyncpg
 import pytest
@@ -22,7 +22,6 @@ from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
 )
 from tests.ptg2_v4_stale_metadata_postgres_schema import SCHEMA_DDL
 
-
 SNAPSHOT_ID = "ptg2:202607:synthetic-stale"
 INTERNAL_RUN_ID = "ptg2:synthetic-stale-run"
 
@@ -31,7 +30,7 @@ def configure_reconciler(monkeypatch, schema_name, test_database) -> None:
     """Bind the V4 reconciler to one synthetic schema and database."""
 
     configure_test_schema(monkeypatch, schema_name)
-    monkeypatch.setenv(reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV, "3600")
+    monkeypatch.setattr(reconcile, "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT", 3600)
     monkeypatch.setattr(reconcile, "db", test_database)
 
 
@@ -48,6 +47,7 @@ async def ready_plan() -> dict:
     assert INTERNAL_RUN_ID not in serialized_plan
     return plan_by_field
 
+
 class _OperationRecorder:
     """Capture Alembic SQL so a synthetic schema can run the real migration."""
 
@@ -59,12 +59,7 @@ class _OperationRecorder:
 
 
 def _load_attempt_migration(file_name: str):
-    migration_path = (
-        Path(__file__).resolve().parents[1]
-        / "alembic"
-        / "versions"
-        / file_name
-    )
+    migration_path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / file_name
     module_spec = importlib.util.spec_from_file_location(
         f"test_{migration_path.stem}",
         migration_path,
@@ -83,9 +78,7 @@ def _load_attempt_migration(file_name: str):
 def load_attempt_fence_migration():
     """Load the immutable fence revision for registry parity checks."""
 
-    return _load_attempt_migration(
-        "20260724100000_ptg2_v4_attempt_fence.py"
-    )
+    return _load_attempt_migration("20260724100000_ptg2_v4_attempt_fence.py")
 
 
 def _migration_sql(migration, schema_name: str) -> tuple[str, ...]:
@@ -109,10 +102,10 @@ def _attempt_migration_sql(schema_name: str) -> tuple[str, ...]:
         "20260724104500_ptg2_v4_attempt_lock_order.py",
         "20260724103000_ptg2_v4_attempt_indexes.py",
     ):
-        statements.extend(
-            _migration_sql(_load_attempt_migration(file_name), schema_name)
-        )
+        statements.extend(_migration_sql(_load_attempt_migration(file_name), schema_name))
     return tuple(statements)
+
+
 _PHYSICAL_STATE_SQL = (
     """
     INSERT INTO {schema}.ptg2_v3_snapshot_layout
@@ -158,9 +151,7 @@ def database_for_dsn(dsn: str) -> Database:
     """Build an isolated SQLAlchemy database handle for one test DSN."""
 
     sqlalchemy_dsn = (
-        dsn
-        if dsn.startswith("postgresql+asyncpg://")
-        else "postgresql+asyncpg://" + dsn.removeprefix("postgresql://")
+        dsn if dsn.startswith("postgresql+asyncpg://") else "postgresql+asyncpg://" + dsn.removeprefix("postgresql://")
     )
     engine = create_async_engine(sqlalchemy_dsn)
     return Database(
@@ -202,9 +193,7 @@ async def apply_attempt_migrations(connection, schema_name: str) -> None:
 async def apply_artifact_blob_migration(connection, schema_name: str) -> None:
     """Apply the migration-owned current artifact-blob catalog."""
 
-    migration = _load_attempt_migration(
-        "20260810150000_ptg2_artifact_blob_chunks.py"
-    )
+    migration = _load_attempt_migration("20260810150000_ptg2_artifact_blob_chunks.py")
     for statement in _migration_sql(migration, schema_name):
         await connection.execute(statement)
 
@@ -312,16 +301,8 @@ async def assert_registered_writers_are_fenced(
     """Prove every authoritative attachment writer rejects the pair."""
 
     for attachment in ATTEMPT_ATTACHMENTS:
-        row_by_field = {
-            column: SNAPSHOT_ID
-            for column in attachment.snapshot_columns
-        }
-        row_by_field.update(
-            {
-                column: INTERNAL_RUN_ID
-                for column in attachment.run_columns
-            }
-        )
+        row_by_field = {column: SNAPSHOT_ID for column in attachment.snapshot_columns}
+        row_by_field.update({column: INTERNAL_RUN_ID for column in attachment.run_columns})
         with pytest.raises(
             StaleMetadataFenceError,
             match="metadata-reconciled",
@@ -341,11 +322,10 @@ async def drop_stale_schema(dsn: str, schema_name: str) -> None:
 
     connection = await asyncpg.connect(dsn)
     try:
-        await connection.execute(
-            f"DROP SCHEMA IF EXISTS {quoted(schema_name)} CASCADE"
-        )
+        await connection.execute(f"DROP SCHEMA IF EXISTS {quoted(schema_name)} CASCADE")
     finally:
         await connection.close()
+
 
 def postgres_dsn() -> str:
     """Return the guarded V4 PostgreSQL test DSN or skip."""
