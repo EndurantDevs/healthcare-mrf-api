@@ -27081,13 +27081,8 @@ fn run_cli() -> io::Result<()> {
         return Ok(());
     }
     if first_arg == "--compact-serving" {
-        let compact_path = args.next().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "usage: ptg2_scanner --compact-serving <path>",
-            )
-        })?;
-        return scan_compact(Path::new(&compact_path));
+        let compact_args: Vec<String> = args.collect();
+        return ptg2_scanner::compact_request::run_compact_serving_cli(&compact_args, scan_compact);
     }
     if first_arg == "--hospital-mrf-copy" {
         return run_hospital_mrf_cli(&args.collect::<Vec<_>>());

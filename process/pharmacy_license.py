@@ -197,6 +197,7 @@ _CO_PHARMACY_LICENSE_TYPES = (
 )
 _WA_SOC_R_SRC_URL = "https://data.wa.gov/resource/qxh8-f4bd.csv"
 _NY_ROSA_BASE_URL = "https://api.nysed.gov/rosa/V2/findPharmacies"
+# NYSED's public browser portal gateway key; override via HLTHPRT_NY_ROSA_API_KEY if rotated.
 _NY_ROSA_API_KEY = os.getenv(
     "HLTHPRT_NY_ROSA_API_KEY",
     "BRJF4D6U646A5PNMIB77AAW9544QFQKAYAEWI9EPU0TNP72CEEO3L4KGVN5K3R44",

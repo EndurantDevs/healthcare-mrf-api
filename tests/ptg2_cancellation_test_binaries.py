@@ -4,7 +4,8 @@ import textwrap
 from pathlib import Path
 
 
-def _sigterm_ignoring_child_source(pid_environment_name: str) -> str:
+def _sigterm_ignoring_child_source(pid_environment_name: str, *, pid_path: Path | None = None) -> str:
+    pid_expr = repr(str(pid_path)) if pid_path is not None else f"os.environ[{pid_environment_name!r}]"
     return textwrap.dedent(
         f"""
         import os
@@ -13,14 +14,16 @@ def _sigterm_ignoring_child_source(pid_environment_name: str) -> str:
         from pathlib import Path
 
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        Path(os.environ[{pid_environment_name!r}]).write_text(str(os.getpid()))
+        Path({pid_expr}).write_text(str(os.getpid()))
         while True:
             time.sleep(1)
         """
     )
 
 
-_BLOCKING_SCANNER_SOURCE = f"""\
+def _blocking_scanner_source(parent_pid_path: Path, child_pid_path: Path) -> str:
+    child_source = _sigterm_ignoring_child_source("PTG_SCANNER_CHILD_PID", pid_path=child_pid_path)
+    return f"""\
 #!/usr/bin/env python3
 import os
 import subprocess
@@ -28,16 +31,22 @@ import sys
 import time
 from pathlib import Path
 
-subprocess.Popen(
-    [sys.executable, "-c", {_sigterm_ignoring_child_source("PTG_SCANNER_CHILD_PID")!r}]
-)
-Path(os.environ["PTG_SCANNER_PARENT_PID"]).write_text(str(os.getpid()))
+subprocess.Popen([sys.executable, "-c", {child_source!r}])
+Path({str(parent_pid_path)!r}).write_text(str(os.getpid()))
 while True:
     time.sleep(1)
 """
 
 
-_RETRYING_SCANNER_SOURCE = f"""\
+def _retrying_scanner_source(
+    parent_pid_path: Path,
+    child_pid_path: Path,
+    term_seen_path: Path,
+    output_path: Path,
+    attempts_path: Path,
+) -> str:
+    child_source = _sigterm_ignoring_child_source("PTG_SCANNER_CHILD_PID", pid_path=child_pid_path)
+    return f"""\
 #!/usr/bin/env python3
 import json
 import os
@@ -47,20 +56,18 @@ import sys
 import time
 from pathlib import Path
 
-attempts_path = Path(os.environ["PTG_SCANNER_ATTEMPTS"])
+attempts_path = Path({str(attempts_path)!r})
 attempt = int(attempts_path.read_text()) + 1 if attempts_path.exists() else 1
 attempts_path.write_text(str(attempt))
-output_path = Path(os.environ["PTG_SCANNER_OUTPUT"])
+output_path = Path({str(output_path)!r})
 
 if attempt == 1:
     def hold_sigterm(_signal_number, _frame):
-        Path(os.environ["PTG_SCANNER_TERM_SEEN"]).write_text("term")
+        Path({str(term_seen_path)!r}).write_text("term")
 
     signal.signal(signal.SIGTERM, hold_sigterm)
-    subprocess.Popen(
-        [sys.executable, "-c", {_sigterm_ignoring_child_source("PTG_SCANNER_CHILD_PID")!r}]
-    )
-    Path(os.environ["PTG_SCANNER_PARENT_PID"]).write_text(str(os.getpid()))
+    subprocess.Popen([sys.executable, "-c", {child_source!r}])
+    Path({str(parent_pid_path)!r}).write_text(str(os.getpid()))
     while True:
         output_path.write_text("first-active")
         time.sleep(0.01)
@@ -243,18 +250,46 @@ def _write_executable(path: Path, source: str) -> Path:
     return path
 
 
-def write_blocking_scanner_binary(tmp_path: Path) -> Path:
-    return _write_executable(tmp_path / "blocking-scanner", _BLOCKING_SCANNER_SOURCE)
+def write_blocking_scanner_binary(
+    tmp_path: Path,
+    *,
+    parent_pid_path: Path | None = None,
+    child_pid_path: Path | None = None,
+) -> Path:
+    """Write a blocking fake scanner script bound to explicit fixture paths."""
+    return _write_executable(
+        tmp_path / "blocking-scanner",
+        _blocking_scanner_source(
+            parent_pid_path or (tmp_path / "scanner-parent.pid"),
+            child_pid_path or (tmp_path / "scanner-child.pid"),
+        ),
+    )
 
 
-def write_retrying_scanner_binary(tmp_path: Path) -> Path:
-    return _write_executable(tmp_path / "retrying-scanner", _RETRYING_SCANNER_SOURCE)
+def write_retrying_scanner_binary(
+    tmp_path: Path,
+    *,
+    parent_pid_path: Path | None = None,
+    child_pid_path: Path | None = None,
+    term_seen_path: Path | None = None,
+    output_path: Path | None = None,
+    attempts_path: Path | None = None,
+) -> Path:
+    """Write a retrying fake scanner script bound to explicit fixture paths."""
+    return _write_executable(
+        tmp_path / "retrying-scanner",
+        _retrying_scanner_source(
+            parent_pid_path or (tmp_path / "scanner-parent.pid"),
+            child_pid_path or (tmp_path / "scanner-child.pid"),
+            term_seen_path or (tmp_path / "scanner-term-seen"),
+            output_path or (tmp_path / "scanner-output"),
+            attempts_path or (tmp_path / "scanner-attempts"),
+        ),
+    )
 
 
 def write_retrying_converter_binary(tmp_path: Path) -> Path:
-    return _write_executable(
-        tmp_path / "retrying-converter", _RETRYING_CONVERTER_SOURCE
-    )
+    return _write_executable(tmp_path / "retrying-converter", _RETRYING_CONVERTER_SOURCE)
 
 
 def write_retrying_finalizer_binary(tmp_path: Path) -> Path:

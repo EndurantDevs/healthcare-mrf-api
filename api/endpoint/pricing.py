@@ -297,11 +297,11 @@ from db.procedure_taxonomy_signal_sql import (
 )
 from process.provider_quality_parts.scoring_math import (
     MODEL_VERSION_V3,
-    MODEL_VERSION_V41,
     cost_level_from_rr,
     estimated_confidence_v3,
     evaluate_tier_v3,
     logistic_score_from_rr,
+    resolve_configured_model_version,
     sanitize_svi_score,
 )
 from process.ptg_parts.allowed_amounts import PTG2_ALLOWED_AMOUNT_CONTRACT
@@ -428,9 +428,7 @@ INT_PATTERN = re.compile(r"^-?\d+$")
 PROCEDURE_MATCH_THRESHOLD_DEFAULT = 0.30
 SCORE_VARIANTS_SCOPE_PROVIDER = "provider"
 SCORE_VARIANTS_SCOPE_VALUES = (SCORE_VARIANTS_SCOPE_PROVIDER,)
-PROVIDER_QUALITY_MODEL_VERSION = (
-    str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", MODEL_VERSION_V41)).strip() or MODEL_VERSION_V41
-)
+PROVIDER_QUALITY_MODEL_VERSION = resolve_configured_model_version()
 PROVIDER_QUALITY_MIN_ZIP_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_ZIP_MIN_PEER_N", "30")), 1)
 PROVIDER_QUALITY_MIN_STATE_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_MIN_STATE_PEER_N", "30")), 1)
 PROVIDER_QUALITY_MIN_NATIONAL_PEER_N = max(int(os.getenv("HLTHPRT_PROVIDER_QUALITY_NATIONAL_MIN_PEER_N", "100")), 1)

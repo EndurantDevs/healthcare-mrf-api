@@ -7,6 +7,11 @@ import os
 import re
 from dataclasses import dataclass
 
+from process.provider_quality_parts.scoring_math import (
+    DEFAULT_PROVIDER_QUALITY_MODEL_VERSION,
+    resolve_configured_model_version,
+)
+
 QPP_CSV_URL_TEMPLATE = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URL", "")).strip()
 QPP_CSV_URLS_JSON = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_CSV_URLS_JSON", "")).strip()
 QPP_DATASET_ID = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_QPP_DATASET_ID", "a174-a962")).strip() or "a174-a962"
@@ -164,13 +169,15 @@ _BUILD_MODEL_VERSION_RE = re.compile(r"^v5\.0(?:\.\d+)?$")
 
 def _validated_build_model_version(raw_version: str | None) -> str:
     """Validate that SQL materialization uses a strict numeric v5.0 (or v5.0.x) model_version label."""
-    cleaned = str(raw_version or "v5.0").strip() or "v5.0"
+    cleaned = (
+        str(raw_version or DEFAULT_PROVIDER_QUALITY_MODEL_VERSION).strip() or DEFAULT_PROVIDER_QUALITY_MODEL_VERSION
+    )
     if not _BUILD_MODEL_VERSION_RE.fullmatch(cleaned):
         raise ValueError(f"Provider quality SQL materialization requires a v5.0 model_version, got {cleaned!r}")
     return cleaned
 
 
-PROVIDER_QUALITY_MODEL_VERSION = str(os.getenv("HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION", "v5.0")).strip() or "v5.0"
+PROVIDER_QUALITY_MODEL_VERSION = resolve_configured_model_version()
 PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS = _is_environment_enabled(
     "HLTHPRT_PROVIDER_QUALITY_PRESERVE_PRIOR_YEARS",
     default=False,

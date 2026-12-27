@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-
 COPY_ENV_BY_KIND = {
     "price_atom": "HLTHPRT_PTG2_MANIFEST_PRICE_ATOM_COPY_PATH",
     "price_set_atom": "HLTHPRT_PTG2_MANIFEST_PRICE_SET_ATOM_COPY_PATH",
@@ -145,9 +144,7 @@ def _canonical_rows_digest(rows: tuple[bytes, ...]) -> str:
     return hashlib.sha256(b"\n".join(rows)).hexdigest()
 
 
-def _scanner_environment(
-    workers: int, queue_size: int | None, serving_run_directory: Path
-) -> dict[str, str]:
+def _scanner_environment(workers: int, queue_size: int | None, serving_run_directory: Path) -> dict[str, str]:
     source_witness_scratch_directory = serving_run_directory / "source-witness-scratch"
     source_witness_scratch_directory.mkdir(parents=True, exist_ok=True)
     scanner_env_map = {
@@ -156,9 +153,7 @@ def _scanner_environment(
         "HLTHPRT_PTG2_RAW_SOURCE_SHA256": "00" * 32,
         "HLTHPRT_PTG2_V3_COVERAGE_SCOPE_ID": (b"\xcc" * 32).hex(),
         "HLTHPRT_PTG2_V3_SERVING_RUN_DIR": str(serving_run_directory),
-        "HLTHPRT_PTG2_SOURCE_WITNESS_SCRATCH_DIR": str(
-            source_witness_scratch_directory
-        ),
+        "HLTHPRT_PTG2_SOURCE_WITNESS_SCRATCH_DIR": str(source_witness_scratch_directory),
         "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS": "4",
         "HLTHPRT_PTG2_COMPACT_SNAPSHOT_ID": "snapshot-parallelism-v3",
         "HLTHPRT_PTG2_COMPACT_PLAN_ID": "plan-parallelism-v3",
@@ -209,18 +204,14 @@ def _scanner_run_result(
     sidecar_path_by_kind: dict[str, Path],
     run_dir: Path,
 ) -> dict:
-    copy_rows_by_kind = {
-        kind: _sorted_copy_rows(copy_path)
-        for kind, copy_path in copy_path_by_kind.items()
-    }
+    copy_rows_by_kind = {kind: _sorted_copy_rows(copy_path) for kind, copy_path in copy_path_by_kind.items()}
     serving_records = _serving_run_records(frames)
     return {
         "frames": frames,
         "run_dir": run_dir,
         "copy_rows": copy_rows_by_kind,
         "copy_digests": {
-            kind: _canonical_rows_digest(copy_output_rows)
-            for kind, copy_output_rows in copy_rows_by_kind.items()
+            kind: _canonical_rows_digest(copy_output_rows) for kind, copy_output_rows in copy_rows_by_kind.items()
         },
         "sidecar_digests": {
             kind: hashlib.sha256(sidecar_path.read_bytes()).hexdigest()
@@ -252,21 +243,12 @@ def _run_parallel_scanner(
     selected_copy_kinds = tuple(COPY_ENV_BY_KIND) if copy_kinds is None else copy_kinds
     copy_path_by_kind = {kind: run_dir / f"{kind}.copy" for kind in selected_copy_kinds}
     sidecar_path_by_kind = {kind: run_dir / f"{kind}.sidecar" for kind in sidecar_kinds}
-    scanner_env_map = _scanner_environment(
-        workers, queue_size, run_dir / "serving-runs"
-    )
-    scanner_env_map["HLTHPRT_PTG2_RAW_SOURCE_SHA256"] = hashlib.sha256(
-        artifact.read_bytes()
-    ).hexdigest()
-    scanner_env_map.update(
-        {COPY_ENV_BY_KIND[kind]: str(copy_path) for kind, copy_path in copy_path_by_kind.items()}
-    )
+    scanner_env_map = _scanner_environment(workers, queue_size, run_dir / "serving-runs")
+    scanner_env_map["HLTHPRT_PTG2_RAW_SOURCE_SHA256"] = hashlib.sha256(artifact.read_bytes()).hexdigest()
+    scanner_env_map.update({COPY_ENV_BY_KIND[kind]: str(copy_path) for kind, copy_path in copy_path_by_kind.items()})
     scanner_env_map.update(env_overrides or {})
     scanner_env_map.update(
-        {
-            SIDECAR_ENV_BY_KIND[kind]: str(sidecar_path)
-            for kind, sidecar_path in sidecar_path_by_kind.items()
-        }
+        {SIDECAR_ENV_BY_KIND[kind]: str(sidecar_path) for kind, sidecar_path in sidecar_path_by_kind.items()}
     )
     completed = subprocess.run(
         [str(scanner_binary), "--compact-serving", str(artifact)],
@@ -277,9 +259,7 @@ def _run_parallel_scanner(
         timeout=120,
     )
     frames = _parse_scanner_frames(completed.stdout)
-    return _scanner_run_result(
-        frames, copy_path_by_kind, sidecar_path_by_kind, run_dir
-    )
+    return _scanner_run_result(frames, copy_path_by_kind, sidecar_path_by_kind, run_dir)
 
 
 @pytest.fixture(scope="module")
@@ -327,6 +307,7 @@ def _load_isolated_rust_scanner(monkeypatch):
     config.PTG2_RUST_WORKERS_ENV = "HLTHPRT_PTG2_RUST_WORKERS"
     config._env_bool = lambda _name, default: default
     config._env_int = lambda _name, default: default
+    config.ptg_env_get = lambda name, default=None: os.getenv(name, default)
 
     domain = types.ModuleType("process.ptg_parts.domain")
     domain.PTG2_CONFIDENCE_TIC_RATE_NPI_TIN = "tic_rate_npi_tin"
@@ -384,8 +365,7 @@ def test_scanner_queue_and_buffer_metrics_stay_bounded(scanner_parallelism_runs)
     # per worker. Final zero values prove that this conservative accounting does
     # not leak across the completed scan.
     assert summary["peak_queued_bytes"] <= (
-        (summary["work_queue_high_water"] + len(summary["workers"]) + 1)
-        * summary["raw_chunk_max_bytes"]
+        (summary["work_queue_high_water"] + len(summary["workers"]) + 1) * summary["raw_chunk_max_bytes"]
     )
     assert summary["queued_bytes_at_finish"] == 0
     assert summary["raw_buffer_allocations"] <= summary["raw_chunk_count"] + 1
@@ -393,11 +373,7 @@ def test_scanner_queue_and_buffer_metrics_stay_bounded(scanner_parallelism_runs)
     assert summary["producer_byte_capture_bytes"] == summary["raw_chunk_total_bytes"]
     assert summary["provider_ref_queue_high_water"] <= 2
     assert summary["provider_ref_peak_queued_bytes"] <= (
-        (
-            summary["provider_ref_queue_high_water"]
-            + len(summary["provider_workers"])
-            + 1
-        )
+        (summary["provider_ref_queue_high_water"] + len(summary["provider_workers"]) + 1)
         * summary["provider_ref_raw_chunk_max_bytes"]
     )
     assert summary["provider_ref_queued_bytes_at_finish"] == 0

@@ -20,7 +20,6 @@ from process.ptg_parts.ptg2_shared_graph import (
 )
 from process.ptg_parts.ptg2_shared_publish import shared_graph_bundles_from_artifacts
 
-
 _OUTPUT_NAMES = {
     "block_copy_path": "graph-blocks.copy",
     "owner_copy_path": "graph-owners.copy",
@@ -118,10 +117,7 @@ def _summary(output_directory: Path) -> dict[str, Any]:
         "format": "ptg2_v3_shared_graph_summary_v1",
         "scratch_directory": str(output_directory),
         "output_directory": str(output_directory),
-        **{
-            field_name: str(output_directory / output_name)
-            for field_name, output_name in _OUTPUT_NAMES.items()
-        },
+        **{field_name: str(output_directory / output_name) for field_name, output_name in _OUTPUT_NAMES.items()},
         "block_count": 4,
         "owner_count": 4,
         "provider_group_count": 1,
@@ -215,12 +211,10 @@ async def test_native_shared_graph_bridge_writes_manifest_and_validates_result(
     capture_map: dict[str, Any] = {}
     _install_fake_converter(monkeypatch, binary=binary, capture_map=capture_map)
 
-    conversion_result = (
-        await rust_scanner.convert_membership_shards_to_shared_graph_rust(
-            shards=(bundle,),
-            provider_set_key_map_path=provider_map,
-            output_directory=output_directory,
-        )
+    conversion_result = await rust_scanner.convert_membership_shards_to_shared_graph_rust(
+        shards=(bundle,),
+        provider_set_key_map_path=provider_map,
+        output_directory=output_directory,
     )
 
     assert capture_map["arguments"] == (
@@ -233,9 +227,7 @@ async def test_native_shared_graph_bridge_writes_manifest_and_validates_result(
         "stderr": rust_scanner.asyncio.subprocess.PIPE,
     }
     expected_spawn_option_map.update(
-        rust_scanner._subprocess_session_options(
-            rust_scanner.asyncio.create_subprocess_exec
-        )
+        rust_scanner._subprocess_session_options(rust_scanner.asyncio.create_subprocess_exec)
     )
     assert capture_map["kwargs"] == expected_spawn_option_map
     manifest = capture_map["manifest"]
@@ -309,9 +301,7 @@ def _native_graph_artifacts(tmp_path, provider_set_id, provider_group_id):
         sidecar_metadata_map.update(
             {
                 "name": artifact_name,
-                "path": str(
-                    artifact_directory / str(sidecar_metadata_map["path"])
-                ),
+                "path": str(artifact_directory / str(sidecar_metadata_map["path"])),
                 "source_shard_id": "shard-01",
             }
         )
@@ -325,32 +315,21 @@ async def test_native_shared_graph_bridge_matches_real_cli_when_built(
     monkeypatch,
 ):
     """Verify native shared graph bridge matches real cli when built."""
-    binary = (
-        Path(__file__).resolve().parents[1]
-        / "support"
-        / "ptg2_scanner"
-        / "target"
-        / "debug"
-        / "ptg2_scanner"
-    )
+    binary = Path(__file__).resolve().parents[1] / "support" / "ptg2_scanner" / "target" / "debug" / "ptg2_scanner"
     if not binary.is_file() or not os.access(binary, os.X_OK):
         pytest.skip("build the PTG2 Rust scanner to run the native bridge integration")
     provider_set_id = bytes.fromhex("10" * 16)
     provider_group_id = bytes.fromhex("20" * 16)
-    artifact_entries = _native_graph_artifacts(
-        tmp_path, provider_set_id, provider_group_id
-    )
+    artifact_entries = _native_graph_artifacts(tmp_path, provider_set_id, provider_group_id)
     provider_map = tmp_path / "provider-set-map.tsv"
     provider_map.write_text(f"{provider_set_id.hex()}\t1\n", encoding="ascii")
     output_directory = tmp_path / "native-output"
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
 
-    conversion_result = (
-        await rust_scanner.convert_membership_shards_to_shared_graph_rust(
-            shards=shared_graph_bundles_from_artifacts(artifact_entries),
-            provider_set_key_map_path=provider_map,
-            output_directory=output_directory,
-        )
+    conversion_result = await rust_scanner.convert_membership_shards_to_shared_graph_rust(
+        shards=shared_graph_bundles_from_artifacts(artifact_entries),
+        provider_set_key_map_path=provider_map,
+        output_directory=output_directory,
     )
 
     assert conversion_result.block_count == 4
@@ -430,14 +409,15 @@ def test_compact_scanner_never_exports_source_network_labels(tmp_path, monkeypat
         "serving_run_format": "ptg2_v3_serving_run",
         "serving_run_version": 1,
     }
-    framed_stdout = _frame_named("scanner_config", scanner_config_map) + _frame_named(
-        "scanner_summary", {}
-    )
+    framed_stdout = _frame_named("scanner_config", scanner_config_map) + _frame_named("scanner_summary", {})
     captured_env_map: dict[str, str] = {}
+    captured_request_by_field: dict[str, object] = {}
 
     def popen(arguments, *, stdout, stderr, env):
-        del arguments, stdout, stderr
+        del stdout, stderr
         captured_env_map.update(env)
+        request_path = Path(arguments[arguments.index("--request-file") + 1])
+        captured_request_by_field.update(json.loads(request_path.read_text(encoding="utf-8")))
         return _FakeSyncProcess(stdout=framed_stdout)
 
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
@@ -466,15 +446,9 @@ def test_compact_scanner_never_exports_source_network_labels(tmp_path, monkeypat
         "scanner_summary",
     ]
     assert "HLTHPRT_PTG2_SOURCE_NETWORK_NAMES_JSON" not in captured_env_map
+    assert "source_network_names" not in captured_request_by_field
 
 
 def _frame_named(record_kind: str, payload: dict[str, Any]) -> bytes:
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    return (
-        record_kind.encode("ascii")
-        + b"\t"
-        + str(len(encoded)).encode("ascii")
-        + b"\n"
-        + encoded
-        + b"\n"
-    )
+    return record_kind.encode("ascii") + b"\t" + str(len(encoded)).encode("ascii") + b"\n" + encoded + b"\n"

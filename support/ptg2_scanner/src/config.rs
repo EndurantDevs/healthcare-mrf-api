@@ -1,6 +1,9 @@
-//! Environment-backed scanner settings.
+//! Environment-backed and request-scoped scanner settings.
 
+use std::collections::HashMap;
 use std::env;
+use std::ffi::OsString;
+use std::sync::{Arc, OnceLock, RwLock};
 
 pub const READ_BUF_SIZE: usize = 8 * 1024 * 1024;
 pub const DEFAULT_PROGRESS_BYTES: u64 = 256 * 1024 * 1024;
@@ -12,6 +15,68 @@ pub const DEFAULT_COMPACT_COPY_ROTATE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_RAW_CHUNK_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_PARSE_IN_WORKERS: bool = true;
 pub const DEFAULT_TOP_LEVEL_BYTE_SCAN: bool = true;
+
+struct RequestEnvState {
+    bindings: HashMap<String, String>,
+    isolated_prefixes: &'static [&'static str],
+}
+
+impl RequestEnvState {
+    fn isolates(&self, name: &str) -> bool {
+        self.isolated_prefixes
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+    }
+}
+
+fn active_request_env() -> &'static RwLock<Option<Arc<RequestEnvState>>> {
+    static ACTIVE: OnceLock<RwLock<Option<Arc<RequestEnvState>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(None))
+}
+
+pub struct ScopedRequestEnv {
+    previous: Option<Arc<RequestEnvState>>,
+}
+
+impl Drop for ScopedRequestEnv {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = active_request_env().write() {
+            *guard = self.previous.take();
+        }
+    }
+}
+
+pub fn install_request_env(
+    bindings: HashMap<String, String>,
+    isolated_prefixes: &'static [&'static str],
+) -> ScopedRequestEnv {
+    let state = Arc::new(RequestEnvState {
+        bindings,
+        isolated_prefixes,
+    });
+    let mut guard = active_request_env().write().unwrap();
+    let previous = guard.replace(state);
+    ScopedRequestEnv { previous }
+}
+
+pub fn read_var_os(name: &str) -> Option<OsString> {
+    if let Some(state) = active_request_env().read().unwrap().as_ref() {
+        if let Some(value) = state.bindings.get(name) {
+            return Some(OsString::from(value));
+        }
+        if state.isolates(name) {
+            return None;
+        }
+    }
+    env::var_os(name)
+}
+
+pub fn read_var(name: &str) -> Result<String, env::VarError> {
+    match read_var_os(name) {
+        Some(value) => value.into_string().map_err(env::VarError::NotUnicode),
+        None => Err(env::VarError::NotPresent),
+    }
+}
 
 fn positive_usize(value: Option<&str>, default_value: usize) -> usize {
     value
@@ -35,29 +100,29 @@ fn bool_value(value: Option<&str>, default_value: bool) -> bool {
 }
 
 pub fn split_interval(name: &str, default_value: usize) -> usize {
-    let value = env::var(name).ok();
+    let value = read_var(name).ok();
     positive_usize(value.as_deref(), default_value)
 }
 
 pub fn progress_interval(name: &str, default_value: u64) -> u64 {
-    env::var(name)
+    read_var(name)
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .unwrap_or(default_value)
 }
 
 pub fn env_usize(name: &str, default_value: usize) -> usize {
-    let value = env::var(name).ok();
+    let value = read_var(name).ok();
     positive_usize(value.as_deref(), default_value)
 }
 
 pub fn env_usize_allow_zero(name: &str, default_value: usize) -> usize {
-    let value = env::var(name).ok();
+    let value = read_var(name).ok();
     usize_allow_zero(value.as_deref(), default_value)
 }
 
 pub fn env_bool(name: &str, default_value: bool) -> bool {
-    let value = env::var(name).ok();
+    let value = read_var(name).ok();
     bool_value(value.as_deref(), default_value)
 }
 
