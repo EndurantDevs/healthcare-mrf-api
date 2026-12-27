@@ -285,7 +285,7 @@ async def _return_none_async(*_args, **_kwargs) -> None:
 @pytest.mark.asyncio
 async def test_washington_import_profiles_orchestrates_end_to_end(tmp_path: Path, monkeypatch):
     """Verify Washington import_profiles stages records, facts, and manifest through shared runner."""
-    monkeypatch.setenv("HLTHPRT_WA_DOH_ARTIFACT_ROOT", str(tmp_path))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
     monkeypatch.setattr(runner, "ensure_tables", _noop_async)
     monkeypatch.setattr(wa_profile.store, "read_publication", _return_none_async)
     monkeypatch.setattr(wa_profile.store, "claim_run", _noop_async)

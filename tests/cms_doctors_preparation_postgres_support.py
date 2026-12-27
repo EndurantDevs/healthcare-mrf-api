@@ -171,7 +171,9 @@ async def stage_family(database, schema, *, source_row=None):
 async def _stage_source_family(database, schema, *, source_row=None):
     """Use the actual retained CSV parsers, three COPY paths and map preparation."""
     import_date = uuid4().hex
-    source_path = Path(os.environ["HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT"]) / (import_date + ".csv")
+    doctors_root = Path(os.environ["HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT"]) / "cms-doctors"
+    doctors_root.mkdir(parents=True, exist_ok=True)
+    source_path = doctors_root / (import_date + ".csv")
     source_fields_by_name = {
         "NPI": "1000000004",
         "ind_enrl_id": "enrollment-1",

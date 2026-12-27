@@ -580,6 +580,7 @@ async def run_rust_payer_corroboration(
     config: RustCorroborationConfig,
     *,
     database: Any | None = None,
+    temp_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """Score and update the caller's candidate using its database pool and optional pinned calibration."""
     if database is None:
@@ -587,8 +588,7 @@ async def run_rust_payer_corroboration(
     if config.affected_group_table is not None and config.source_stats_snapshot_json is None:
         raise RuntimeError("Partial Rust corroboration requires an explicit pinned source_stats_snapshot_json.")
     await _require_scorer_protocol(binary)
-    base_temp_dir = os.getenv("HLTHPRT_ADDRESS_CORROBORATION_TMPDIR") or None
-    with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=base_temp_dir) as temp_dir_str:
+    with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=temp_dir) as temp_dir_str:
         temp_dir = Path(temp_dir_str)
         stats_in_path: Path | None = None
         if config.source_stats_snapshot_json is not None:

@@ -421,7 +421,7 @@ async def _assert_revoked_projection(schema, key_by_case) -> None:
 
 async def _materialize_evidence_alias_parity_case(monkeypatch, connection, materializer, schema):
     monkeypatch.setattr(address_evidence_alias_native, "DEFAULT_NATIVE_ENABLED", materializer == "rust")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR", tempfile.gettempdir())
+    monkeypatch.setenv("HLTHPRT_WORKER_STATE_DIR", tempfile.gettempdir())
     await _create_alias_probe_schema(connection, schema, "evidence")
     key_by_case = await _seed_archive_matrix(schema)
     await _seed_visible_matrix(schema, key_by_case)

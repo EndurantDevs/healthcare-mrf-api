@@ -38,8 +38,7 @@ RUNNER_CONFIG = SocrataRunnerConfig(
     categories=CATEGORIES,
     error_prefix="delaware_profile",
     label="Delaware",
-    artifact_root_env="HLTHPRT_DE_DPR_ARTIFACT_ROOT",
-    default_artifact_root="/work/delaware-dpr",
+    artifact_subdir="delaware-dpr",
     socrata_config=DELAWARE_SOCRATA_CONFIG,
     store=store,
     completion=completion,
@@ -51,8 +50,7 @@ RUNNER_CONFIG = SocrataRunnerConfig(
 
 def _artifact_root() -> Path:
     return resolve_socrata_artifact_root(
-        RUNNER_CONFIG.artifact_root_env,
-        RUNNER_CONFIG.default_artifact_root,
+        RUNNER_CONFIG.artifact_subdir,
         RUNNER_CONFIG.error_prefix,
     )
 

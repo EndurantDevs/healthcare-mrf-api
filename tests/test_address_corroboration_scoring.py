@@ -643,7 +643,6 @@ async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, 
     binary = tmp_path / "scorer"
     binary.write_text(f"#!/bin/sh\n{reply}\n")
     binary.chmod(0o700)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_TMPDIR", str(tmp_path / "missing"))
     config = rust_runner.RustCorroborationConfig(
         has_overlay=False,
         has_source=False,
@@ -658,7 +657,13 @@ async def test_incompatible_scorer_refused_before_export(tmp_path, monkeypatch, 
         overlay_table="overlay",
     )
     with pytest.raises(RuntimeError, match=f"Rebuild the Rust scorer or set {scoring.RUST_SCORER_BIN_ENV}"):
-        await rust_runner.run_rust_payer_corroboration(binary, "candidate", "stage", config)
+        await rust_runner.run_rust_payer_corroboration(
+            binary,
+            "candidate",
+            "stage",
+            config,
+            temp_dir=tmp_path / "missing",
+        )
 
 
 @pytest.mark.asyncio

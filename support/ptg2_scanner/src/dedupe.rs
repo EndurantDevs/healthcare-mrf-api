@@ -1,4 +1,4 @@
-use crate::config::env_bool;
+const DEFAULT_DEDUPE_HIGH_CARDINALITY_ENTRIES: bool = false;
 use crate::hashing::{
     hash_text_key, provider_entry_component_key, provider_group_member_key,
     provider_set_component_key, provider_set_entry_key, shard_for_u128, shard_for_u64,
@@ -707,8 +707,7 @@ impl SharedDedupe {
         provider_group_tax_identity: Option<ProviderGroupTaxIdentityDedupe>,
     ) -> Self {
         let shard_count = (worker_count.max(1) * 4).max(16);
-        let dedupe_high_cardinality_entries =
-            env_bool("HLTHPRT_PTG2_RUST_DEDUPE_HIGH_CARDINALITY_ENTRIES", false);
+        let dedupe_high_cardinality_entries = DEFAULT_DEDUPE_HIGH_CARDINALITY_ENTRIES;
         Self {
             serving_rate: serving_rate_dedupe_enabled.then(|| ShardedDedupe64::new(shard_count)),
             procedure: ShardedDedupe64::new(shard_count),

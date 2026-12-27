@@ -904,8 +904,8 @@ def _stub_import_profiles_dependencies(
         persisted_records.extend(records)
         persisted_facts.extend(facts)
 
-    artifact_root = tmp_path / "artifacts"
-    monkeypatch.setenv(trials_importer.ARTIFACT_ROOT_ENV, str(artifact_root))
+    artifact_root = tmp_path / "artifacts" / trials_importer.ARTIFACT_SUBDIR
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path / "artifacts"))
     _stub_store_and_completion(monkeypatch)
     monkeypatch.setattr(trials_importer, "acquire_open_payments_csvs", _fake_acquire)
     monkeypatch.setattr(
@@ -1136,8 +1136,8 @@ def _make_failing_ctgov_fetcher(events: list[str]):
 @pytest.mark.asyncio
 async def test_import_profiles_marks_failed_and_keeps_cache_on_ctgov_error(monkeypatch, tmp_path: Path):
     """Claim before acquisition; on CT.gov failure mark run failed, unlink stage DB, and keep resume caches."""
-    artifact_root = tmp_path / "artifacts"
-    monkeypatch.setenv(trials_importer.ARTIFACT_ROOT_ENV, str(artifact_root))
+    artifact_root = tmp_path / "artifacts" / trials_importer.ARTIFACT_SUBDIR
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path / "artifacts"))
     _stub_store_and_completion(monkeypatch)
     events: list[str] = []
 

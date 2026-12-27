@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -39,9 +38,10 @@ from process.live_progress import enqueue_live_progress
 from process.massachusetts_profile import _hash, _now
 from process.massachusetts_profile_acquisition import write_new_json
 from process.provider_profile_source_store import ensure_tables
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
-ARTIFACT_ROOT_ENV = "HLTHPRT_CMS_ORDER_REFERRING_ARTIFACT_ROOT"
+ARTIFACT_SUBDIR = "cms-order-referring"
 DEFAULT_ARTIFACT_ROOT = "/work/cms-order-referring"
 PERSIST_BATCH_SIZE = 5_000
 
@@ -64,10 +64,10 @@ class OrderReferringRunPlan:
 
 
 def _artifact_root() -> Path:
-    configured = os.environ.get(ARTIFACT_ROOT_ENV, DEFAULT_ARTIFACT_ROOT)
-    if not configured.strip():
-        raise ValueError(f"{ERROR_PREFIX}_artifact_root_invalid")
-    root_path = Path(configured).absolute()
+    try:
+        root_path = work_subdir(ARTIFACT_SUBDIR).absolute()
+    except ValueError:
+        raise ValueError(f"{ERROR_PREFIX}_artifact_root_invalid") from None
     _reject_symlinks(root_path)
     return root_path
 

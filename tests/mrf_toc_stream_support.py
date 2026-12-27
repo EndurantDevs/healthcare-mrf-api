@@ -50,7 +50,7 @@ class TocSession:
 
 def toc_session(monkeypatch, tmp_path, body, *, status=200):
     """Keep worker-state files and every HTTP request within synthetic fixtures."""
-    monkeypatch.setenv("HLTHPRT_MRF_CHUNK_WORKDIR", str(tmp_path))
+    monkeypatch.setenv("HLTHPRT_WORKER_STATE_DIR", str(tmp_path))
     monkeypatch.delenv("HLTHPRT_MRF_DISCOVERY_SPOOL_BYTES", raising=False)
     monkeypatch.setattr(discovery, "_assert_fetch_url_allowed", AsyncMock())
     return TocSession(json.dumps(body).encode() if isinstance(body, dict) else body, status)

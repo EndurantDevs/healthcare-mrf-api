@@ -154,7 +154,6 @@ def _scanner_environment(workers: int, queue_size: int | None, serving_run_direc
         "HLTHPRT_PTG2_V3_COVERAGE_SCOPE_ID": (b"\xcc" * 32).hex(),
         "HLTHPRT_PTG2_V3_SERVING_RUN_DIR": str(serving_run_directory),
         "HLTHPRT_PTG2_SOURCE_WITNESS_SCRATCH_DIR": str(source_witness_scratch_directory),
-        "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS": "4",
         "HLTHPRT_PTG2_COMPACT_SNAPSHOT_ID": "snapshot-parallelism-v3",
         "HLTHPRT_PTG2_COMPACT_PLAN_ID": "plan-parallelism-v3",
         "HLTHPRT_PTG2_COMPACT_PLAN_MONTH_ID": "plan-month-parallelism-v3",
@@ -294,11 +293,11 @@ def _load_isolated_rust_scanner(monkeypatch):
     ptg_parts_package.__path__ = [str(root / "process" / "ptg_parts")]
 
     config = types.ModuleType("process.ptg_parts.config")
+    config.PTG2_DEFAULT_FAST_JSON_LOADS = True
     config.PTG2_DEFAULT_RUST_EVENT_QUEUE = 32
     config.PTG2_DEFAULT_RUST_SPLIT_NEGOTIATED_RATES = 8192
     config.PTG2_DEFAULT_RUST_WORK_QUEUE = 32
     config.PTG2_DEFAULT_RUST_WORKERS = 16
-    config.PTG2_FAST_JSON_LOADS_ENV = "HLTHPRT_PTG2_FAST_JSON_LOADS"
     config.PTG2_RUST_EVENT_QUEUE_ENV = "HLTHPRT_PTG2_RUST_EVENT_QUEUE"
     config.PTG2_RUST_REQUIRE_RELEASE_ENV = "HLTHPRT_PTG2_RUST_REQUIRE_RELEASE"
     config.PTG2_RUST_SCANNER_BIN_ENV = "HLTHPRT_PTG2_RUST_SCANNER_BIN"

@@ -21,13 +21,13 @@ is not supported.
 ```console
 HLTHPRT_UHC_FORMULARY_ACQUISITION_ENABLED=true \
 HLTHPRT_UHC_FORMULARY_PUBLICATION_ENABLED=false \
-HLTHPRT_UHC_FORMULARY_WORK_DIRECTORY=/work/uhc-formulary \
+HLTHPRT_WORK_ROOT=/work \
   /opt/venv/bin/python -B \
   /opt/scripts/smoke/uhc_formulary_operator.py \
   acquire-admit --raw-set-sha256 64_LOWERCASE_HEX_CHARACTERS
 ```
 
-The work directory must already exist, resolve without symlinks, belong to the
+The resolved `<HLTHPRT_WORK_ROOT>/uhc-formulary` directory must already exist, resolve without symlinks, belong to the
 runtime UID, and grant no group or other permissions. The catalog still must
 prove all 48 advertised identities. Each file selected for a run must download
 as a nonempty top-level JSON object array and match the retained identity

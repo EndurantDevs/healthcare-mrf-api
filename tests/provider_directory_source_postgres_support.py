@@ -936,7 +936,6 @@ async def source_component_database(
                 await component.database._connect_reader()
                 with TemporaryDirectory(prefix="source-component-", dir=artifact_parent) as artifacts:
                     component.artifacts = Path(artifacts)
-                    monkeypatch.setenv("HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT", artifacts)
                     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", artifacts)
                     yield component
         finally:

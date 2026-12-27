@@ -42,7 +42,6 @@ PTG2_V3_SHARED_BLOCK_LAYOUT = "dense_shared_blocks_v3"
 PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS = "multiset_v1"
 PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS = "source_multiset_v1"
 PTG2_V3_SHARED_FORMAT_VERSION = 2
-PTG2_V3_BUILD_LEASE_SECONDS_ENV = "HLTHPRT_PTG2_V3_BUILD_LEASE_SECONDS"
 PTG2_V3_BLOCK_GC_GRACE_SECONDS_ENV = "HLTHPRT_PTG2_V3_BLOCK_GC_GRACE_SECONDS"
 PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT = 21_600
 PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT = 3_600
@@ -83,18 +82,21 @@ def _env_non_negative_seconds(name: str, default: int) -> int:
         return default
 
 
-def _lease_deadline(*, sealed: bool = False, sealed_lease_seconds: int | None = None) -> datetime:
+def _lease_deadline(
+    *,
+    sealed: bool = False,
+    build_lease_seconds: int | None = None,
+    sealed_lease_seconds: int | None = None,
+) -> datetime:
     if sealed:
         lease_seconds = (
             PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT if sealed_lease_seconds is None else max(int(sealed_lease_seconds), 0)
         )
         return _utcnow() + timedelta(seconds=lease_seconds)
-    return _utcnow() + timedelta(
-        seconds=_env_non_negative_seconds(
-            PTG2_V3_BUILD_LEASE_SECONDS_ENV,
-            PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT,
-        )
+    lease_seconds = (
+        PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT if build_lease_seconds is None else max(int(build_lease_seconds), 0)
     )
+    return _utcnow() + timedelta(seconds=lease_seconds)
 
 
 def _length_prefixed(value: bytes) -> bytes:

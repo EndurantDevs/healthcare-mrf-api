@@ -29,7 +29,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_NATIVE_ENABLED = True
 ADDRESS_EVIDENCE_ALIAS_NATIVE_CONTRACT = "address_evidence_alias_native_v2"
 DEFAULT_NATIVE_THREADS = 8
-ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV = "HLTHPRT_ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR"
 _CANDIDATE_COLUMNS = (
     "run_id",
     "source_address_key",
@@ -238,7 +237,7 @@ def _sha256_file(source: BinaryIO) -> str:
 
 
 def _native_scratch_directory() -> Path | None:
-    raw_path = os.getenv(ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV) or os.getenv("HLTHPRT_WORKER_STATE_DIR")
+    raw_path = os.getenv("HLTHPRT_WORKER_STATE_DIR")
     if not raw_path:
         return None
     scratch_directory = Path(raw_path)

@@ -377,9 +377,10 @@ class Database:
             database=requested_db,
         )
 
-        prefix = "HLTHPRT_DB_READER" if self._reader_login else "HLTHPRT_DB"
-        pool_min = int(os.getenv(f"{prefix}_POOL_MIN_SIZE", "1"))
-        pool_max = int(os.getenv(f"{prefix}_POOL_MAX_SIZE", "5"))
+        pool_min_env = "HLTHPRT_DB_READER_POOL_MIN_SIZE" if self._reader_login else "HLTHPRT_DB_POOL_MIN_SIZE"
+        pool_max_env = "HLTHPRT_DB_READER_POOL_MAX_SIZE" if self._reader_login else "HLTHPRT_DB_POOL_MAX_SIZE"
+        pool_min = int(os.getenv(pool_min_env, "1"))
+        pool_max = int(os.getenv(pool_max_env, "5"))
         pool_size = max(pool_min, 1)
         max_overflow = max(pool_max - pool_size, 0)
 

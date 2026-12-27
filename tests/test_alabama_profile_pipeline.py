@@ -533,7 +533,7 @@ async def _return_none_async(*_args, **_kwargs) -> None:
 @pytest.mark.asyncio
 async def test_alabama_import_profiles_orchestrates_end_to_end(tmp_path: Path, monkeypatch):
     """Verify Alabama import_profiles stages records, facts, and manifest through shared runner."""
-    monkeypatch.setenv("HLTHPRT_AL_ALBME_ARTIFACT_ROOT", str(tmp_path))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
     monkeypatch.setattr(runner, "ensure_tables", _noop_async)
     monkeypatch.setattr(al_profile.store, "read_publication", _return_none_async)
     monkeypatch.setattr(al_profile.store, "claim_run", _noop_async)

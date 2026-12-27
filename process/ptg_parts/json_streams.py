@@ -16,15 +16,14 @@ except ImportError:  # pragma: no cover - optional acceleration
     orjson = None
 
 from process.ptg_parts.config import (
+    PTG2_DEFAULT_FAST_JSON_LOADS,
     PTG2_DEFAULT_JSON_DECODER_ITERATOR,
-    PTG2_FAST_JSON_LOADS_ENV,
-    _env_bool,
     _stream_buffer_bytes,
 )
 
 
 def _json_loads(value: str | bytes | bytearray) -> Any:
-    if orjson is not None and _env_bool(PTG2_FAST_JSON_LOADS_ENV, True):
+    if orjson is not None and PTG2_DEFAULT_FAST_JSON_LOADS:
         return orjson.loads(value)
     return json.loads(value)
 

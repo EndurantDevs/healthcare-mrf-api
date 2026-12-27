@@ -1017,11 +1017,10 @@ async def _download_file(
     await _maybe_raise_if_cancelled(ctx, task)
     request_headers_by_name = {"Authorization": f"Bearer {token}"}
     retry_task = task or {}
-    retries = _task_or_env_positive_int(
-        retry_task,
-        "download_retries",
-        "HLTHPRT_OPENADDRESSES_DOWNLOAD_RETRIES",
-        DEFAULT_DOWNLOAD_RETRIES,
+    retries = (
+        _positive_int_value(retry_task.get("download_retries"), DEFAULT_DOWNLOAD_RETRIES)
+        if "download_retries" in retry_task and retry_task.get("download_retries") not in {None, ""}
+        else DEFAULT_DOWNLOAD_RETRIES
     )
     max_attempts = max(1, retries + 1)
     for attempt in range(1, max_attempts + 1):
@@ -2030,17 +2029,22 @@ def _openaddresses_zip_restore_insert_sql(
     )
 
 
-async def _is_zip_restore_ready(schema: str, recovery_table: str) -> bool:
+async def _is_zip_restore_ready(
+    schema: str,
+    recovery_table: str,
+    *,
+    require_zip_restore: bool = False,
+) -> bool:
     """Validate that the recovery table and spatial references are available."""
     if not await _is_table_present(schema, recovery_table):
         return False
     if not await _is_table_present("tiger", "zcta5"):
-        if _is_env_flag_enabled("HLTHPRT_OPENADDRESSES_ZIP_RESTORE_REQUIRED"):
+        if require_zip_restore:
             raise RuntimeError("OpenAddresses ZIP restore requires tiger.zcta5, but it is missing.")
         logger.warning("Skipping OpenAddresses ZIP restore: tiger.zcta5 is missing")
         return False
     if not await _is_table_present(schema, "geo_zip_lookup"):
-        if _is_env_flag_enabled("HLTHPRT_OPENADDRESSES_ZIP_RESTORE_REQUIRED"):
+        if require_zip_restore:
             raise RuntimeError("OpenAddresses ZIP restore requires geo_zip_lookup, but it is missing.")
         logger.warning("Skipping OpenAddresses ZIP restore: %s.geo_zip_lookup is missing", schema)
         return False
@@ -2158,9 +2162,10 @@ async def restore_openaddresses_zips(
     recovery_table: str,
     concurrency: int,
     run_id: str | None = None,
+    require_zip_restore: bool = False,
 ) -> OpenAddressesZipRestoreStats:
     """Restore missing ZIP codes from TIGER ZCTA polygons."""
-    if not await _is_zip_restore_ready(schema, recovery_table):
+    if not await _is_zip_restore_ready(schema, recovery_table, require_zip_restore=require_zip_restore):
         return OpenAddressesZipRestoreStats()
     await _create_zip_recovery_indexes(recovery_table, schema)
     candidate_counts_by_bucket = await _zip_restore_candidate_counts(
@@ -3040,10 +3045,19 @@ async def execute_openaddresses_import_task(ctx, task=None):  # pragma: no cover
     if task_import_id:
         ctx["import_date"] = _explicit_import_id(task_import_id)
     ctx["context"]["import_date"] = ctx["import_date"]
-    for key in ("target_schema", "load_only", "publish_only", "bounded_or_sliced", "min_rows", "resume_stage"):
+    for key in (
+        "target_schema",
+        "load_only",
+        "publish_only",
+        "bounded_or_sliced",
+        "min_rows",
+        "resume_stage",
+        "require_zip_restore",
+    ):
         ctx["context"].pop(key, None)
     if task.get("schema"):
         ctx["context"]["target_schema"] = _validate_schema_name(str(task["schema"]))
+    ctx["context"]["require_zip_restore"] = _is_task_flag_enabled(task, "require_zip_restore")
     if _is_task_flag_enabled(task, "publish_only"):
         ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
         ctx["context"]["publish_only"] = True
@@ -3280,6 +3294,7 @@ async def publish_openaddresses_generation(ctx):  # pragma: no cover
                 )
             ),
             run_id=_progress_run_id(ctx, {}),
+            require_zip_restore=bool(context.get("require_zip_restore", False)),
         )
         context["zip_restore"] = {
             "candidates": zip_restore_stats.candidates,
@@ -3289,7 +3304,7 @@ async def publish_openaddresses_generation(ctx):  # pragma: no cover
         }
 
         stage_rows = int(await db.scalar(f"SELECT COUNT(*) FROM {_qtable(schema, stage_table)};") or 0)
-        min_rows = int(context.get("min_rows") or _env_positive_int("HLTHPRT_OPENADDRESSES_MIN_ROWS", DEFAULT_MIN_ROWS))
+        min_rows = int(context.get("min_rows") or DEFAULT_MIN_ROWS)
         if context.get("test_mode"):
             print(f"OpenAddresses test mode: staged rows={stage_rows:,}")
         elif stage_rows < min_rows:

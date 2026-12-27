@@ -33,7 +33,7 @@ DOCUMENT = {
 
 
 def _assert_only_shared_parents(root):
-    assert all(path.is_dir() and len(path.relative_to(root).parts) <= 3 for path in root.rglob("*"))
+    assert all(path.is_dir() and len(path.relative_to(root).parts) <= 4 for path in root.rglob("*"))
 
 
 class ClosedResponse(TocResponse):
@@ -483,7 +483,8 @@ async def _peer_target_scratch(target, entered, proceed, opened, finish):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_peer", [False, True])
 async def test_same_url_sources_keep_shared_leaf_until_peer_scratch_closes(monkeypatch, tmp_path, cancel_peer):
-    monkeypatch.setenv("HLTHPRT_MRF_CHUNK_WORKDIR", str(tmp_path))
+    monkeypatch.delenv("HLTHPRT_WORKER_STATE_DIR", raising=False)
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
     creator_target = discovery.CrawlTarget(source=SOURCE, url=URL)
     peer_target = discovery.CrawlTarget(source={**SOURCE, "source_id": "synthetic-peer"}, url=URL)
     entered, proceed, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()

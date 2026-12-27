@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import os
 import re
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -62,9 +61,10 @@ from process.live_progress import enqueue_live_progress
 from process.massachusetts_profile import _hash, _now
 from process.massachusetts_profile_acquisition import write_new_json
 from process.provider_profile_source_store import ensure_tables
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
-ARTIFACT_ROOT_ENV = "HLTHPRT_CMS_OPEN_PAYMENTS_TRIALS_ARTIFACT_ROOT"
+ARTIFACT_SUBDIR = "cms-open-payments-trials"
 DEFAULT_ARTIFACT_ROOT = "/work/cms-open-payments-trials"
 PERSIST_BATCH_SIZE = 2_000
 NPI_LOOKUP_BATCH_SIZE = 5_000
@@ -108,10 +108,10 @@ class _ClaimedRunContext:
 
 
 def _artifact_root() -> Path:
-    configured = os.environ.get(ARTIFACT_ROOT_ENV, DEFAULT_ARTIFACT_ROOT)
-    if not configured.strip():
-        raise ValueError(f"{ERROR_PREFIX}_artifact_root_invalid")
-    root_path = Path(configured).absolute()
+    try:
+        root_path = work_subdir(ARTIFACT_SUBDIR).absolute()
+    except ValueError:
+        raise ValueError(f"{ERROR_PREFIX}_artifact_root_invalid") from None
     _reject_symlinks(root_path)
     return root_path
 

@@ -257,7 +257,7 @@ def test_json_loads_uses_available_accelerator(monkeypatch):
             return {"decoded": True}
 
     monkeypatch.setattr(json_streams, "orjson", FakeOrjson())
-    monkeypatch.setattr(json_streams, "_env_bool", lambda *_args: True)
+    monkeypatch.setattr(json_streams, "PTG2_DEFAULT_FAST_JSON_LOADS", True)
 
     assert json_streams._json_loads(b"{}") == {"decoded": True}
     assert calls == [b"{}"]

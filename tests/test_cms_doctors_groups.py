@@ -141,18 +141,18 @@ def test_artifact_verification_rejects_changed_missing_and_malformed_receipts(mo
 def test_artifact_rejects_missing_or_temporary_root(tmp_path, monkeypatch):
     source = tmp_path / "source.csv"
     source.write_text("synthetic")
-    monkeypatch.delenv("HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("HLTHPRT_WORK_ROOT", raising=False)
     monkeypatch.delenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", raising=False)
     with pytest.raises(RuntimeError, match="artifact_root_required"):
         artifact.retain_doctors_artifact(str(source), "https://example.test/source.csv")
     for temporary_root in ("/tmp", "/var/tmp", "/private/var/tmp", "/dev/shm", "/run"):
-        monkeypatch.setenv("HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT", f"{temporary_root}/cms-doctors")
+        monkeypatch.setenv("HLTHPRT_WORK_ROOT", temporary_root)
         with pytest.raises(RuntimeError, match="artifact_root_not_durable"):
             artifact.retain_doctors_artifact(str(source), "https://example.test/source.csv")
 
 
 def test_artifact_uses_existing_directory_root_when_dedicated_root_is_unset(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_CMS_DOCTORS_ARTIFACT_ROOT", raising=False)
+    monkeypatch.delenv("HLTHPRT_WORK_ROOT", raising=False)
     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT", "/srv/example-evidence")
     assert str(artifact._artifact_root()) == "/srv/example-evidence/cms-doctors"
 

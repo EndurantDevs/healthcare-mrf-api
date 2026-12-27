@@ -344,8 +344,7 @@ price-atom, price-set, and provider-set identities. Cache hits are accumulated
 locally and merged into the exact global counters once when the worker exits,
 without acquiring the shared sharded-set lock or updating a shared atomic per
 row; cache misses still pass through the authoritative process-wide dedupe set.
-`HLTHPRT_PTG2_RUST_LOCAL_DEDUPE_ENTRIES` controls the per-kind, per-worker
-bound and `0` disables the cache. Worker summaries expose hit and reset counts.
+The per-kind, per-worker cache is bounded at 131,072 entries. Worker summaries expose hit and reset counts.
 
 Gzip scanning uses `rapidgzip` by default. When `provider_references` appears
 after `in_network`, the scanner builds a temporary seek index, reads the

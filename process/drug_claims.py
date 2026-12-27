@@ -66,6 +66,7 @@ from process.ext.utils import (
 from process.live_progress import enqueue_live_progress
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 
@@ -115,8 +116,8 @@ DRUG_CLAIMS_CHUNK_TARGET_MB = 128
 DRUG_CLAIMS_CHUNK_TARGET_BYTES = DRUG_CLAIMS_CHUNK_TARGET_MB * 1024 * 1024
 DRUG_CLAIMS_FINISH_RETRY_SECONDS = 15
 DRUG_CLAIMS_REDIS_TTL_SECONDS = 172800
-DRUG_CLAIMS_WORKDIR = os.getenv(
-    "HLTHPRT_DRUG_CLAIMS_WORKDIR", os.getenv("HLTHPRT_CLAIMS_WORKDIR", "/tmp/healthporta_claims")
+DRUG_CLAIMS_WORKDIR = os.getenv("HLTHPRT_CLAIMS_WORKDIR") or str(
+    work_subdir("drug-claims", fallback_dir="/tmp/healthporta_claims")
 )
 DRUG_CLAIMS_KEEP_WORKDIR = False
 DRUG_CLAIMS_DOWNLOAD_CONCURRENCY = 3

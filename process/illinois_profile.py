@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
-import os
 from collections import defaultdict
 from contextlib import AsyncExitStack
 from dataclasses import dataclass
@@ -44,6 +43,7 @@ from process.live_progress import enqueue_live_progress
 from process.massachusetts_profile import _hash, _now
 from process.massachusetts_profile_acquisition import write_new_json
 from process.provider_profile_source_store import ensure_tables
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 
@@ -87,10 +87,10 @@ def _parse_params(task: dict[str, Any]) -> _RunParams:
 
 
 def _artifact_root() -> Path:
-    configured = os.environ.get("HLTHPRT_IL_IDFPR_ARTIFACT_ROOT", "/work/illinois-idfpr")
-    if not configured.strip():
-        raise ValueError("illinois_profile_artifact_root_invalid")
-    path = Path(configured).absolute()
+    try:
+        path = work_subdir("illinois-idfpr").absolute()
+    except ValueError:
+        raise ValueError("illinois_profile_artifact_root_invalid") from None
     _reject_symlinks(path)
     return path
 

@@ -296,7 +296,7 @@ async def test_colorado_runner_end_to_end_with_mocked_dependencies(monkeypatch, 
     async def fake_complete(ctx, task, run_row, metrics):
         return {"published": False, "run_id": run_row["run_id"], **metrics}
 
-    monkeypatch.setenv("HLTHPRT_CO_DORA_ARTIFACT_ROOT", str(tmp_path / "co"))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path / "co"))
     monkeypatch.setattr(socrata_profile_runner, "ensure_tables", fake_noop)
     monkeypatch.setattr(socrata_profile_runner, "capture_state_npi_snapshot", fake_capture)
     monkeypatch.setattr(socrata_profile_runner, "acquire_socrata_csv_pages", fake_acquire)

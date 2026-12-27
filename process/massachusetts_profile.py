@@ -6,9 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 from datetime import datetime, timezone
-from pathlib import Path
 
 import click
 
@@ -27,6 +25,7 @@ from process.massachusetts_profile_rows import (
     SOURCE_KEY,
     parse_profile,
 )
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +71,7 @@ def validate_request_parameters(params):
 
 
 def _artifact_root():
-    return Path(os.environ.get("HLTHPRT_MA_BORIM_ARTIFACT_ROOT", "/work/massachusetts-borim")).resolve()
+    return work_subdir("massachusetts-borim").resolve()
 
 
 def _retained_directory(artifact_root, run_id):

@@ -26,11 +26,11 @@ except ImportError:  # pragma: no cover - optional acceleration
     orjson = None
 
 from process.ptg_parts.config import (
+    PTG2_DEFAULT_FAST_JSON_LOADS,
     PTG2_DEFAULT_RUST_EVENT_QUEUE,
     PTG2_DEFAULT_RUST_SPLIT_NEGOTIATED_RATES,
     PTG2_DEFAULT_RUST_WORK_QUEUE,
     PTG2_DEFAULT_RUST_WORKERS,
-    PTG2_FAST_JSON_LOADS_ENV,
     PTG2_RUST_EVENT_QUEUE_ENV,
     PTG2_RUST_REQUIRE_RELEASE_ENV,
     PTG2_RUST_SCANNER_BIN_ENV,
@@ -460,7 +460,7 @@ def _ptg2_scanner_binary_profile(path: Path) -> str:
 
 
 def _json_loads(value: str | bytes | bytearray) -> Any:
-    if orjson is not None and _env_bool(PTG2_FAST_JSON_LOADS_ENV, True):
+    if orjson is not None and PTG2_DEFAULT_FAST_JSON_LOADS:
         return orjson.loads(value)
     return json.loads(value)
 

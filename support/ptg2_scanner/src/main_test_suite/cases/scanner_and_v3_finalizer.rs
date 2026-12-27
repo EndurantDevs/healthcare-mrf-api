@@ -1323,8 +1323,6 @@ fn reversed_top_level_order_imports_referenced_rates_end_to_end() {
             "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_MEMBER_COPY_PATH",
             provider_member_path.to_str().unwrap(),
         ),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
     ];
 
     scan_compact_struson(&input_path).unwrap();
@@ -1368,11 +1366,10 @@ fn reversed_top_level_order_imports_referenced_rates_end_to_end() {
 fn scanner_utility_boundaries_are_explicit() {
     let _env_lock = scanner_env_lock().lock().unwrap();
     let input_path = Path::new("/tmp/scanner-utility-boundaries.json");
-    let _progress_env = [
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "1"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "1"),
-        TestEnvVar::set("HLTHPRT_PTG2_RUST_INDEXED_RANGE_PRODUCERS", "invalid"),
-    ];
+    let _progress_env = [TestEnvVar::set(
+        "HLTHPRT_PTG2_RUST_INDEXED_RANGE_PRODUCERS",
+        "invalid",
+    )];
 
     let integer_bytes = [0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut integer_cursor = Cursor::new(&integer_bytes);
@@ -1423,8 +1420,6 @@ fn reversed_top_level_order_quarantines_dangling_rate_end_to_end() {
             "HLTHPRT_PTG2_COMPACT_SERVING_COPY_PATH",
             serving_path.to_str().unwrap(),
         ),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
     ];
 
     scan_compact_struson(&input_path).unwrap();
@@ -1501,8 +1496,6 @@ fn late_procedure_fields_fail_before_partial_rates_can_publish() {
             "HLTHPRT_PTG2_COMPACT_SERVING_COPY_PATH",
             serving_path.to_str().unwrap(),
         ),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
     ];
 
     let error = scan_compact_struson(&input_path).unwrap_err();
@@ -1753,7 +1746,6 @@ fn normal_order_parallel_byte_scan_accepts_identical_provider_definitions() {
         TestEnvVar::set("HLTHPRT_PTG2_RUST_WORKERS", "2"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_WORK_QUEUE", "8"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_PROVIDER_REF_CHUNK_ITEMS", "1"),
-        TestEnvVar::set("HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS", "2"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_TOP_LEVEL_BYTE_SCAN", "true"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_PROVIDER_REFS_IN_WORKERS", "true"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_RAPIDGZIP_ENABLED", "false"),
@@ -1766,8 +1758,6 @@ fn normal_order_parallel_byte_scan_accepts_identical_provider_definitions() {
             "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_MEMBER_COPY_PATH",
             provider_member_path.to_str().unwrap(),
         ),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
     ];
 
     scan_compact_struson(&input_path).unwrap();
@@ -1835,7 +1825,6 @@ fn normal_order_parallel_byte_scan_quarantines_empty_code_rows() {
     let _env = [
         TestEnvVar::set("HLTHPRT_PTG2_RUST_WORKERS", "2"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_WORK_QUEUE", "8"),
-        TestEnvVar::set("HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS", "2"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_TOP_LEVEL_BYTE_SCAN", "true"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_PROVIDER_REFS_IN_WORKERS", "true"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_RAPIDGZIP_ENABLED", "false"),
@@ -1844,8 +1833,6 @@ fn normal_order_parallel_byte_scan_quarantines_empty_code_rows() {
             "HLTHPRT_PTG2_COMPACT_SERVING_COPY_PATH",
             serving_path.to_str().unwrap(),
         ),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
     ];
 
     scan_compact_struson(&input_path).unwrap();
@@ -1902,8 +1889,6 @@ fn compact_byte_scan_rejects_invalid_utf8_outside_captured_values() {
         TestEnvVar::set("HLTHPRT_PTG2_RUST_TOP_LEVEL_BYTE_SCAN", "true"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_PROVIDER_REFS_IN_WORKERS", "true"),
         TestEnvVar::set("HLTHPRT_PTG2_RUST_RAPIDGZIP_ENABLED", "false"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES", "0"),
-        TestEnvVar::set("HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS", "0"),
     ];
 
     let error = scan_compact_struson(&input_path).unwrap_err();

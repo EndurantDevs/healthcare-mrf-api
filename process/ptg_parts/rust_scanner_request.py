@@ -43,10 +43,8 @@ _BOOL_SETTING_ENV_SPECS: tuple[tuple[str, str], ...] = (
     ("rust_top_level_byte_scan", "HLTHPRT_PTG2_RUST_TOP_LEVEL_BYTE_SCAN"),
     ("rust_provider_refs_in_workers", "HLTHPRT_PTG2_RUST_PROVIDER_REFS_IN_WORKERS"),
     ("rust_rapidgzip_enabled", "HLTHPRT_PTG2_RUST_RAPIDGZIP_ENABLED"),
-    ("rust_dedupe_high_cardinality_entries", "HLTHPRT_PTG2_RUST_DEDUPE_HIGH_CARDINALITY_ENTRIES"),
     ("rust_group_negotiated_rate_chunks", "HLTHPRT_PTG2_RUST_GROUP_NEGOTIATED_RATE_CHUNKS"),
     ("rate_schedule_observe", "HLTHPRT_PTG2_RATE_SCHEDULE_OBSERVE"),
-    ("manifest_sidecar_spill", "HLTHPRT_PTG2_MANIFEST_SIDECAR_SPILL"),
 )
 _OPTIONAL_INT_SETTING_ENV_SPECS: tuple[tuple[str, str], ...] = (
     ("rust_provider_ref_workers", "HLTHPRT_PTG2_RUST_PROVIDER_REF_WORKERS"),
@@ -56,15 +54,7 @@ _OPTIONAL_INT_SETTING_ENV_SPECS: tuple[tuple[str, str], ...] = (
     ("rust_provider_ref_raw_chunk_bytes", "HLTHPRT_PTG2_RUST_PROVIDER_REF_RAW_CHUNK_BYTES"),
     ("rust_rapidgzip_threads", "HLTHPRT_PTG2_RUST_RAPIDGZIP_THREADS"),
     ("rust_rapidgzip_index_threads", "HLTHPRT_PTG2_RUST_RAPIDGZIP_INDEX_THREADS"),
-    ("rust_local_dedupe_entries", "HLTHPRT_PTG2_RUST_LOCAL_DEDUPE_ENTRIES"),
-    ("scanner_progress_bytes", "HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES"),
-    ("scanner_progress_objects", "HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS"),
     ("compact_serving_copy_rotate_bytes", "HLTHPRT_PTG2_COMPACT_SERVING_COPY_ROTATE_BYTES"),
-    ("manifest_sidecar_sort_chunk_bytes", "HLTHPRT_PTG2_MANIFEST_SIDECAR_SORT_CHUNK_BYTES"),
-    ("manifest_sidecar_write_workers", "HLTHPRT_PTG2_MANIFEST_SIDECAR_WRITE_WORKERS"),
-    ("v3_serving_run_partitions", "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS"),
-    ("v3_serving_run_partition_buffer_bytes", "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITION_BUFFER_BYTES"),
-    ("source_witness_spool_max_bytes", "HLTHPRT_PTG2_SOURCE_WITNESS_SPOOL_MAX_BYTES"),
 )
 _STRICT_U64_SETTING_ENV_SPECS: tuple[tuple[str, str, bool], ...] = (
     ("v4_inline_transform_cache_max_bytes", "HLTHPRT_PTG2_V4_INLINE_TRANSFORM_CACHE_MAX_BYTES", True),

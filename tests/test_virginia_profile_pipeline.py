@@ -343,7 +343,7 @@ async def test_virginia_runner_end_to_end_and_resume_reuse(monkeypatch, tmp_path
     async def fake_complete(ctx, task, run_row, metrics):
         return {"published": False, "run_id": run_row["run_id"], **metrics}
 
-    monkeypatch.setenv("HLTHPRT_VA_BOM_ARTIFACT_ROOT", str(tmp_path / "va"))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path / "va"))
     monkeypatch.setattr(http_profile_runner, "ensure_tables", fake_noop)
     monkeypatch.setattr(http_profile_runner, "capture_state_npi_snapshot", fake_capture)
     monkeypatch.setattr(http_profile_runner, "_upsert_rows", fake_upsert)

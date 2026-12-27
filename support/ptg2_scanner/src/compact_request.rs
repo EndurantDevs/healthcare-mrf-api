@@ -63,21 +63,11 @@ pub struct CompactScannerSettings {
     pub rust_rapidgzip_threads: Option<usize>,
     pub rust_rapidgzip_index_threads: Option<usize>,
     pub rust_indexed_range_producers: Option<String>,
-    pub rust_local_dedupe_entries: Option<usize>,
-    pub rust_dedupe_high_cardinality_entries: Option<bool>,
     pub rust_group_negotiated_rate_chunks: Option<bool>,
     pub rate_schedule_observe: Option<bool>,
-    pub scanner_progress_bytes: Option<u64>,
-    pub scanner_progress_objects: Option<u64>,
     pub compact_serving_copy_rotate_bytes: Option<u64>,
-    pub manifest_sidecar_sort_chunk_bytes: Option<usize>,
-    pub manifest_sidecar_spill: Option<bool>,
-    pub manifest_sidecar_write_workers: Option<usize>,
-    pub v3_serving_run_partitions: Option<usize>,
-    pub v3_serving_run_partition_buffer_bytes: Option<usize>,
     pub v4_inline_transform_cache_max_bytes: Option<u64>,
     pub v4_factor_cache_max_bytes: Option<u64>,
-    pub source_witness_spool_max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -423,16 +413,6 @@ impl CompactScannerRequest {
             "HLTHPRT_PTG2_RUST_INDEXED_RANGE_PRODUCERS",
             settings.rust_indexed_range_producers.as_deref(),
         );
-        insert_usize(
-            bindings,
-            "HLTHPRT_PTG2_RUST_LOCAL_DEDUPE_ENTRIES",
-            settings.rust_local_dedupe_entries,
-        );
-        insert_bool(
-            bindings,
-            "HLTHPRT_PTG2_RUST_DEDUPE_HIGH_CARDINALITY_ENTRIES",
-            settings.rust_dedupe_high_cardinality_entries,
-        );
         insert_bool(
             bindings,
             "HLTHPRT_PTG2_RUST_GROUP_NEGOTIATED_RATE_CHUNKS",
@@ -445,43 +425,8 @@ impl CompactScannerRequest {
         );
         insert_u64(
             bindings,
-            "HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES",
-            settings.scanner_progress_bytes,
-        );
-        insert_u64(
-            bindings,
-            "HLTHPRT_PTG2_SCANNER_PROGRESS_OBJECTS",
-            settings.scanner_progress_objects,
-        );
-        insert_u64(
-            bindings,
             "HLTHPRT_PTG2_COMPACT_SERVING_COPY_ROTATE_BYTES",
             settings.compact_serving_copy_rotate_bytes,
-        );
-        insert_usize(
-            bindings,
-            "HLTHPRT_PTG2_MANIFEST_SIDECAR_SORT_CHUNK_BYTES",
-            settings.manifest_sidecar_sort_chunk_bytes,
-        );
-        insert_bool(
-            bindings,
-            "HLTHPRT_PTG2_MANIFEST_SIDECAR_SPILL",
-            settings.manifest_sidecar_spill,
-        );
-        insert_usize(
-            bindings,
-            "HLTHPRT_PTG2_MANIFEST_SIDECAR_WRITE_WORKERS",
-            settings.manifest_sidecar_write_workers,
-        );
-        insert_usize(
-            bindings,
-            "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITIONS",
-            settings.v3_serving_run_partitions,
-        );
-        insert_usize(
-            bindings,
-            "HLTHPRT_PTG2_V3_SERVING_RUN_PARTITION_BUFFER_BYTES",
-            settings.v3_serving_run_partition_buffer_bytes,
         );
         insert_u64(
             bindings,
@@ -492,11 +437,6 @@ impl CompactScannerRequest {
             bindings,
             "HLTHPRT_PTG2_V4_FACTOR_CACHE_MAX_BYTES",
             settings.v4_factor_cache_max_bytes,
-        );
-        insert_u64(
-            bindings,
-            "HLTHPRT_PTG2_SOURCE_WITNESS_SPOOL_MAX_BYTES",
-            settings.source_witness_spool_max_bytes,
         );
     }
 }
@@ -581,7 +521,7 @@ mod tests {
                 "rust_provider_refs_in_workers": false,
                 "rust_rapidgzip_enabled": false,
                 "rust_rapidgzip_threads": 2,
-                "scanner_progress_bytes": 1048576
+                "compact_serving_copy_rotate_bytes": 1048576
             }
         })
     }
@@ -614,7 +554,10 @@ mod tests {
             "false"
         );
         assert_eq!(bindings["HLTHPRT_PTG2_RUST_RAPIDGZIP_ENABLED"], "false");
-        assert_eq!(bindings["HLTHPRT_PTG2_SCANNER_PROGRESS_BYTES"], "1048576");
+        assert_eq!(
+            bindings["HLTHPRT_PTG2_COMPACT_SERVING_COPY_ROTATE_BYTES"],
+            "1048576"
+        );
         assert_eq!(
             bindings["HLTHPRT_PTG2_INVALID_PRICE_EXCLUSION_JSON"],
             "{\"mode\":\"strict\"}"

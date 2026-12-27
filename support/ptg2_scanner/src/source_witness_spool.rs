@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-const SOURCE_WITNESS_SPOOL_MAX_BYTES_ENV: &str = "HLTHPRT_PTG2_SOURCE_WITNESS_SPOOL_MAX_BYTES";
 const SOURCE_WITNESS_SCRATCH_DIR_ENV: &str = "HLTHPRT_PTG2_SOURCE_WITNESS_SCRATCH_DIR";
 const DEFAULT_SOURCE_WITNESS_SPOOL_MAX_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 
@@ -16,8 +15,7 @@ pub struct SourceWitnessScratchBudget {
 
 impl SourceWitnessScratchBudget {
     pub fn from_env() -> io::Result<Arc<Self>> {
-        let configured_limit = crate::env::var(SOURCE_WITNESS_SPOOL_MAX_BYTES_ENV).ok();
-        let byte_limit = parse_scratch_byte_limit(configured_limit.as_deref())?;
+        let byte_limit = DEFAULT_SOURCE_WITNESS_SPOOL_MAX_BYTES;
         let configured_scratch_root = crate::env::var_os(SOURCE_WITNESS_SCRATCH_DIR_ENV)
             .filter(|value| !value.is_empty())
             .map(PathBuf::from);
@@ -98,6 +96,7 @@ impl SourceWitnessScratchBudget {
     }
 }
 
+#[cfg(test)]
 fn parse_scratch_byte_limit(value: Option<&str>) -> io::Result<u64> {
     value
         .map(str::parse::<u64>)

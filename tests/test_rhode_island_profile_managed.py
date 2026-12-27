@@ -108,7 +108,7 @@ def managed_storage(monkeypatch):
 def managed_worker(tmp_path, monkeypatch, managed_storage, synthetic_schema_fingerprint):
     retained = managed_storage
     mock_source_transport(monkeypatch)
-    monkeypatch.setenv("HLTHPRT_RI_DOH_ARTIFACT_ROOT", str(tmp_path / "artifacts"))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path / "artifacts"))
     monkeypatch.setattr(worker, "ensure_tables", AsyncMock())
     monkeypatch.setattr(worker, "enqueue_live_progress", lambda **progress: retained.progress.append(progress))
 
@@ -151,7 +151,7 @@ async def test_managed_completion_survives_cleanup_error(tmp_path, managed_worke
     assert result == {"published": True, "retained_source_records": 2}
     assert retained.events == ["commit", "published"]
     assert retained.publication != retained.incumbent
-    directory = tmp_path / "artifacts" / retained.publication
+    directory = tmp_path / "artifacts" / "rhode-island-doh" / retained.publication
     assert json.loads((directory / "snapshot.json").read_text()) == snapshot()
     manifest = json.loads((directory / "manifest.json").read_text())
     assert manifest["source_manifest"]["expected_current_run_id"] == retained.incumbent
@@ -164,7 +164,7 @@ async def test_managed_completion_survives_cleanup_error(tmp_path, managed_worke
     ]
     assert all(progress["run_id"] == "managed" and progress["total"] > 0 for progress in retained.progress)
     store.mark_run_failed.assert_not_awaited()
-    store.retain_source_history.assert_awaited_once_with(tmp_path / "artifacts")
+    store.retain_source_history.assert_awaited_once_with(tmp_path / "artifacts" / "rhode-island-doh")
     assert ("history_cleanup_failed" in caplog.text) is retention_error
 
 
@@ -257,7 +257,7 @@ async def test_managed_capture_refusal_preserves_publication(managed_worker, mon
 @pytest.mark.parametrize("fault", ["artifact_root", "registry_schema"])
 async def test_managed_configuration_refused_before_claim(managed_worker, monkeypatch, fault):
     if fault == "artifact_root":
-        monkeypatch.setenv("HLTHPRT_RI_DOH_ARTIFACT_ROOT", " ")
+        monkeypatch.setenv("HLTHPRT_WORK_ROOT", " ")
         error = "artifact_root_invalid"
     else:
         monkeypatch.setattr(worker.NPIData.__table__, "schema", "other_schema")
@@ -375,7 +375,7 @@ async def test_roster_apostrophe_escape_comparison_preserves_originals(
 
 @pytest.mark.parametrize("failure", [ValueError("source_failed"), __import__("asyncio").CancelledError()])
 async def test_claim_precedes_http_and_failure_never_completes(tmp_path, monkeypatch, failure):
-    monkeypatch.setenv("HLTHPRT_RI_DOH_ARTIFACT_ROOT", str(tmp_path))
+    monkeypatch.setenv("HLTHPRT_WORK_ROOT", str(tmp_path))
     for name in ("raise_if_cancelled", "ensure_tables"):
         monkeypatch.setattr(worker, name, AsyncMock())
     for name in ("reconcile_failed_control_runs", "complete_run"):

@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +34,7 @@ from process.socrata_license_roster import (
     capture_state_npi_snapshot,
 )
 from process.socrata_profile_store import SocrataProfileStore
+from process.work_paths import work_subdir
 
 logger = logging.getLogger(__name__)
 _PERSIST_BATCH_SIZE = 500
@@ -72,8 +72,7 @@ class SocrataRunnerConfig:
     categories: tuple[str, ...]
     error_prefix: str
     label: str
-    artifact_root_env: str
-    default_artifact_root: str
+    artifact_subdir: str
     socrata_config: SocrataRosterConfig
     store: SocrataProfileStore
     completion: SourceProfileCompletion
@@ -94,12 +93,12 @@ def parse_socrata_run_params(task: Mapping[str, Any], error_prefix: str) -> Socr
     return SocrataRunParams(max_providers=max_providers)
 
 
-def resolve_socrata_artifact_root(env_name: str, default_root: str, error_prefix: str) -> Path:
+def resolve_socrata_artifact_root(artifact_subdir: str, error_prefix: str) -> Path:
     """Resolve and symlink-check the artifact directory root for one Socrata importer."""
-    configured = os.environ.get(env_name, default_root)
-    if not configured.strip():
-        raise ValueError(f"{error_prefix}_artifact_root_invalid")
-    root_path = Path(configured).absolute()
+    try:
+        root_path = work_subdir(artifact_subdir).absolute()
+    except ValueError:
+        raise ValueError(f"{error_prefix}_artifact_root_invalid") from None
     _reject_symlinks(root_path)
     return root_path
 
@@ -308,8 +307,7 @@ async def run_socrata_profile_import(
     params = parse_socrata_run_params(task, config.error_prefix)
     await raise_if_cancelled(ctx, task)
     artifact_root = resolve_socrata_artifact_root(
-        config.artifact_root_env,
-        config.default_artifact_root,
+        config.artifact_subdir,
         config.error_prefix,
     )
     await ensure_tables()
