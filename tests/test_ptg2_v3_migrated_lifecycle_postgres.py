@@ -30,6 +30,7 @@ from process.ptg import (
     _ptg2_manifest_stage_table_names,
     _reused_shared_v3_serving_index,
 )
+from process.ptg_parts import ptg2_shared_blocks
 from process.ptg_parts.import_rows import _ptg2_source_trace_rows
 from process.ptg_parts.ptg2_batch_candidate_audit_report import (
     BatchAuditReportInput,
@@ -750,7 +751,7 @@ def _set_lifecycle_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("HLTHPRT_PTG2_SERVING_BINARY_PAYLOAD_COMPRESSION", "none")
     monkeypatch.setenv("HLTHPRT_PTG2_SERVING_BINARY_BLOCK_BYTES", "65536")
     monkeypatch.setenv("HLTHPRT_PTG2_V3_COVERAGE_SCOPE_ID", COVERAGE_SCOPE_ID.hex())
-    monkeypatch.setenv("HLTHPRT_PTG2_V3_SEALED_LEASE_SECONDS", "0")
+    monkeypatch.setattr(ptg2_shared_blocks, "PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT", 0)
     monkeypatch.setenv("HLTHPRT_PTG2_V3_BLOCK_GC_GRACE_SECONDS", "0")
 
 

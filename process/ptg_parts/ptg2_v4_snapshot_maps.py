@@ -31,7 +31,6 @@ from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT,
     PTG2_V3_BUILD_LEASE_SECONDS_ENV,
     PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT,
-    PTG2_V3_SEALED_LEASE_SECONDS_ENV,
     PTG2_V3_SHARED_FORMAT_VERSION,
     SealedSharedLayout,
     SharedBlock,
@@ -194,10 +193,18 @@ def _env_non_negative_seconds(name: str, default: int) -> int:
         return default
 
 
-def _lease_deadline(*, sealed: bool = False) -> datetime:
-    name = PTG2_V3_SEALED_LEASE_SECONDS_ENV if sealed else PTG2_V3_BUILD_LEASE_SECONDS_ENV
-    default = PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT if sealed else PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT
-    return _utcnow() + timedelta(seconds=_env_non_negative_seconds(name, default))
+def _lease_deadline(*, sealed: bool = False, sealed_lease_seconds: int | None = None) -> datetime:
+    if sealed:
+        lease_seconds = (
+            PTG2_V3_SEALED_LEASE_SECONDS_DEFAULT if sealed_lease_seconds is None else max(int(sealed_lease_seconds), 0)
+        )
+        return _utcnow() + timedelta(seconds=lease_seconds)
+    return _utcnow() + timedelta(
+        seconds=_env_non_negative_seconds(
+            PTG2_V3_BUILD_LEASE_SECONDS_ENV,
+            PTG2_V3_BUILD_LEASE_SECONDS_DEFAULT,
+        )
+    )
 
 
 def v4_layout_advisory_lock_key(digest: bytes) -> int:
