@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 from typing import Any, Mapping
 
 from process.provider_directory_projection_types import (
@@ -24,62 +23,44 @@ class ProjectionMaterializerSettings:
     executable: str | None
 
 
+DEFAULT_PROJECTION_NATIVE_ENABLED = False
+DEFAULT_PROJECTION_WORKERS = 4
+DEFAULT_PROJECTION_NATIVE_TIMEOUT_SECONDS = 600
+
+
 def is_projection_materializer_enabled(enabled: bool | None = None) -> bool:
-    """Require an explicit opt-in or the exact dedicated runtime flag."""
+    """Require an explicit opt-in or the configured default runtime setting."""
 
     if enabled is not None:
         if type(enabled) is not bool:
-            raise ProviderDirectoryProjectionError(
-                "provider_directory_projection_native_enabled_invalid"
-            )
+            raise ProviderDirectoryProjectionError("provider_directory_projection_native_enabled_invalid")
         return enabled
-    return os.getenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_ENABLED",
-        "",
-    ).strip().lower() in {"1", "true", "yes", "on"}
+    return DEFAULT_PROJECTION_NATIVE_ENABLED
 
 
 def projection_materializer_worker_count(max_workers: int | None = None) -> int:
     """Resolve the explicit aggregate native-memory concurrency bound."""
 
-    raw_worker_count: Any = max_workers
-    if raw_worker_count is None:
-        raw_worker_count = os.getenv(
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WORKERS",
-            "4",
-        )
+    raw_worker_count: Any = DEFAULT_PROJECTION_WORKERS if max_workers is None else max_workers
     try:
         worker_count = int(raw_worker_count)
     except (TypeError, ValueError) as error:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_worker_count_invalid"
-        ) from error
+        raise ProviderDirectoryProjectionError("provider_directory_projection_worker_count_invalid") from error
     if not 1 <= worker_count <= 4:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_worker_count_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_worker_count_invalid")
     return worker_count
 
 
 def projection_native_timeout_seconds(timeout_seconds: float | None = None) -> float:
     """Resolve one bounded wall-clock limit for a native child."""
 
-    raw_timeout: Any = timeout_seconds
-    if raw_timeout is None:
-        raw_timeout = os.getenv(
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_TIMEOUT_SECONDS",
-            "600",
-        )
+    raw_timeout: Any = DEFAULT_PROJECTION_NATIVE_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
     try:
         timeout = float(raw_timeout)
     except (TypeError, ValueError) as error:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_timeout_invalid"
-        ) from error
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_timeout_invalid") from error
     if not 30 <= timeout <= 3600:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_native_timeout_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_native_timeout_invalid")
     return timeout
 
 
@@ -98,9 +79,7 @@ def projection_materializer_settings(
         "executable",
     }
     if set(materializer_options_map) - allowed_options:
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_materializer_options_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_materializer_options_invalid")
     lease_seconds = materializer_options_map.get("lease_seconds", 300)
     heartbeat_seconds = materializer_options_map.get("heartbeat_seconds", 30)
     if (
@@ -110,9 +89,7 @@ def projection_materializer_settings(
         or not isinstance(heartbeat_seconds, (int, float))
         or not 0 < heartbeat_seconds <= lease_seconds / 2
     ):
-        raise ProviderDirectoryProjectionError(
-            "provider_directory_projection_heartbeat_interval_invalid"
-        )
+        raise ProviderDirectoryProjectionError("provider_directory_projection_heartbeat_interval_invalid")
     return ProjectionMaterializerSettings(
         enabled=materializer_options_map.get("enabled"),
         max_workers=materializer_options_map.get("max_workers"),

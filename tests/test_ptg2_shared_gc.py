@@ -15,32 +15,23 @@ from db.connection import Database
 from process.ptg_parts import ptg2_shared_gc as shared_gc
 from process.ptg_parts import ptg2_source_snapshot_gc as source_snapshot_gc
 from process.ptg_parts import snapshot_cleanup
-
 from tests.ptg2_shared_gc_test_support import (
-    _SharedGCExecutor,
-    _SourceGCProjectionExecutor,
     _hash,
     _patch_v4_abandonment_pipeline,
+    _SharedGCExecutor,
+    _SourceGCProjectionExecutor,
 )
+
 
 def test_shared_schema_requires_all_migration_owned_lifecycle_tables():
     assert "ptg2_v3_snapshot_scope" in shared_gc._SHARED_TABLE_NAMES
     assert "ptg2_v3_snapshot_source" in shared_gc._SHARED_TABLE_NAMES
-    assert (
-        "ptg2_v3_candidate_audit_attestation"
-        in shared_gc.PTG2_V3_MIGRATION_OWNED_TABLE_NAMES
-    )
-    assert (
-        shared_gc._SHARED_TABLE_NAMES
-        == shared_gc.PTG2_V3_MIGRATION_OWNED_TABLE_NAMES
-    )
+    assert "ptg2_v3_candidate_audit_attestation" in shared_gc.PTG2_V3_MIGRATION_OWNED_TABLE_NAMES
+    assert shared_gc._SHARED_TABLE_NAMES == shared_gc.PTG2_V3_MIGRATION_OWNED_TABLE_NAMES
     assert "ptg2_v3_snapshot_scope" in snapshot_cleanup._STRICT_V3_SHARED_TABLE_NAMES
     assert "ptg2_v3_audit_occurrence" in shared_gc._SHARED_TABLE_NAMES
     assert "ptg2_v3_audit_occurrence" in shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES
-    assert (
-        "ptg2_v3_audit_occurrence"
-        in snapshot_cleanup._STRICT_V3_SHARED_TABLE_NAMES
-    )
+    assert "ptg2_v3_audit_occurrence" in snapshot_cleanup._STRICT_V3_SHARED_TABLE_NAMES
     assert shared_gc.PTG2_PROVIDER_TAX_IDENTITY_TABLE_NAMES == (
         "ptg2_provider_tax_identity_legacy_layout",
         "ptg2_provider_tax_identity_manifest",
@@ -51,38 +42,24 @@ def test_shared_schema_requires_all_migration_owned_lifecycle_tables():
         "ptg2_provider_group_tax_identity_source",
     )
     assert shared_gc.PTG2_PROVIDER_TAX_IDENTITY_TABLE_NAMES == (
-        shared_gc.PTG2_PROVIDER_TAX_IDENTITY_BASE_TABLE_NAMES
-        + shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES
+        shared_gc.PTG2_PROVIDER_TAX_IDENTITY_BASE_TABLE_NAMES + shared_gc.PTG2_PROVIDER_TAX_IDENTITY_SOURCE_TABLE_NAMES
     )
 
 
 def test_cleanup_recognizes_current_and_legacy_shared_generations_only():
     for generation in ("shared_blocks_v1", "shared_blocks_v3", "shared_blocks_v4"):
-        assert shared_gc.is_shared_blocks_cleanup_manifest(
-            {"storage_generation": generation}
-        )
-    assert not shared_gc.is_shared_blocks_cleanup_manifest(
-        {"storage_generation": "shared_blocks_v0"}
-    )
+        assert shared_gc.is_shared_blocks_cleanup_manifest({"storage_generation": generation})
+    assert not shared_gc.is_shared_blocks_cleanup_manifest({"storage_generation": "shared_blocks_v0"})
 
 
-def test_shared_gc_helper_defaults_cover_empty_inputs(monkeypatch):
+def test_shared_gc_helper_defaults_cover_empty_inputs():
     assert shared_gc._row_mapping(None) == {}
     assert not shared_gc.is_shared_blocks_cleanup_manifest(None)
-    monkeypatch.delenv(
-        shared_gc.PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_ENV,
-        raising=False,
-    )
     assert (
         shared_gc._v4_abandonment_statement_timeout_seconds()
         == shared_gc.PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_DEFAULT
     )
     assert shared_gc._v4_abandonment_statement_timeout_seconds(0) == 0.001
-    monkeypatch.setenv(
-        shared_gc.PTG2_V4_ABANDONMENT_STATEMENT_TIMEOUT_SECONDS_ENV,
-        "0",
-    )
-    assert shared_gc._v4_abandonment_statement_timeout_seconds() == 0.001
 
 
 @pytest.mark.asyncio
@@ -133,9 +110,7 @@ async def test_owned_v4_abandonment_acquires_connection_without_executor(
     assert context.snapshot_key == 17
     assert context.build_token == "build-token"
     assert context.batch_rows == shared_gc.PTG2_V4_ABANDONMENT_BATCH_ROWS_DEFAULT
-    assert pipeline_mock_by_name["delete_dense"].await_count == len(
-        shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES
-    )
+    assert pipeline_mock_by_name["delete_dense"].await_count == len(shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES)
     pipeline_mock_by_name["finalize"].assert_awaited_once_with(
         connection,
         context=context,
@@ -163,9 +138,7 @@ async def test_owned_v4_abandonment_reports_bounded_work(monkeypatch):
         monkeypatch,
         inventory=inventory,
         final_stats=expected,
-        dense_delete_effect=lambda _connection, **_kwargs: next(
-            dense_deletes
-        ),
+        dense_delete_effect=lambda _connection, **_kwargs: next(dense_deletes),
     )
 
     observed = await shared_gc.abandon_owned_v4_layout(
@@ -173,9 +146,7 @@ async def test_owned_v4_abandonment_reports_bounded_work(monkeypatch):
         snapshot_key=17,
         build_token="build-token",
         executor=object(),
-        progress_callback=lambda metric, amount: progress.append(
-            (metric, amount)
-        ),
+        progress_callback=lambda metric, amount: progress.append((metric, amount)),
         options=shared_gc.PTG2V4AbandonmentOptions(
             batch_rows=2,
             timeout_seconds=5,
@@ -190,10 +161,7 @@ async def test_owned_v4_abandonment_reports_bounded_work(monkeypatch):
         ("candidate_hashes", 1),
         ("dense_rows", 2),
         ("dense_rows", 1),
-        *(
-            ("dense_tables", 1)
-            for _ in shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES
-        ),
+        *(("dense_tables", 1) for _ in shared_gc.PTG2_V3_DENSE_LAYOUT_TABLES),
         ("layouts", 1),
     ]
 
@@ -288,9 +256,7 @@ async def test_shared_gc_cli_dry_run_and_execute(monkeypatch, capsys):
     )
     monkeypatch.setattr(shared_gc, "sweep_ptg2_shared_blocks", sweep)
 
-    await shared_gc._amain(
-        ("--schema", "testing", "--max-layouts", "1", "--max-rows", "2")
-    )
+    await shared_gc._amain(("--schema", "testing", "--max-layouts", "1", "--max-rows", "2"))
     assert "cleanup_executed=false" in capsys.readouterr().out
     build.assert_awaited_once_with(
         schema_name="testing",

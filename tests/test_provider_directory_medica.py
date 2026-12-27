@@ -302,8 +302,7 @@ def test_baked_seed_and_catalog_match_a6_profile(carrier_seed, carrier_source):
     ] == list(medica.RESOURCES)
 
 
-def test_page_counts_timeouts_checkpoint_allowlist_and_request_concurrency(monkeypatch, carrier_source):
-    monkeypatch.delenv(medica.CONCURRENCY_ENV, raising=False)
+def test_page_counts_timeouts_checkpoint_allowlist_and_request_concurrency(carrier_source):
     assert BASE in directory.PAGINATION_CHECKPOINT_API_BASES
     assert directory.source_selection.requires_verified_session(directory, carrier_source) is True
     assert directory._source_request_interval_seconds(carrier_source) == 0.05
@@ -466,7 +465,7 @@ async def test_fetch_json_reports_token_unavailable(monkeypatch, carrier_source)
 
 @pytest.mark.asyncio
 async def test_organization_scan_seeds_payer_and_networks_and_handles_false_empty(monkeypatch, carrier_source):
-    monkeypatch.setenv(medica.CONCURRENCY_ENV, "2")
+    monkeypatch.setattr(medica, "DEFAULT_CONCURRENCY", 2)
     monkeypatch.setattr(medica, "WINDOW_SIZE", 2)
     monkeypatch.setattr(medica, "PAGE_COUNT", 2)
     org_stub = _OrgScanStub()
@@ -504,7 +503,7 @@ async def test_organization_scan_seeds_payer_and_networks_and_handles_false_empt
 
 @pytest.mark.asyncio
 async def test_affiliation_scan_harvests_included_locations_and_organizations(monkeypatch, carrier_source):
-    monkeypatch.setenv(medica.CONCURRENCY_ENV, "2")
+    monkeypatch.setattr(medica, "DEFAULT_CONCURRENCY", 2)
     monkeypatch.setattr(medica, "WINDOW_SIZE", 2)
     monkeypatch.setattr(medica, "PAGE_COUNT", 2)
     harness = _FakePartitionHarness(_affiliation_stub)
@@ -550,7 +549,7 @@ def test_build_offset_partitions_shrinks_windows_past_deep_threshold():
 
 @pytest.mark.asyncio
 async def test_role_scan_uses_unfiltered_offset_windows_and_resumes_from_checkpoint(monkeypatch, carrier_source):
-    monkeypatch.setenv(medica.CONCURRENCY_ENV, "2")
+    monkeypatch.setattr(medica, "DEFAULT_CONCURRENCY", 2)
     monkeypatch.setattr(medica, "WINDOW_SIZE", 2)
     monkeypatch.setattr(medica, "PAGE_COUNT", 2)
     role_stub = _UnfilteredRoleScanStub()

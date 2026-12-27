@@ -137,10 +137,13 @@ async def test_discovery_catalog_rejects_empty_source_and_normalizes_edges() -> 
     with pytest.raises(ValueError, match="source_id is required"):
         await discovery_catalog.list_discovery_source_files_page("  ")
 
-    assert discovery_catalog._normalized_plan_info(
-        {},
-        {"plan_info": [{"plan_name": "No market"}]},
-    ) == []
+    assert (
+        discovery_catalog._normalized_plan_info(
+            {},
+            {"plan_info": [{"plan_name": "No market"}]},
+        )
+        == []
+    )
     assert discovery_catalog._text_list(" Plan A ") == ["Plan A"]
     assert discovery_catalog._text_list("  ") == []
     assert discovery_catalog._text_list(object()) == []
@@ -217,9 +220,7 @@ async def test_rust_stage_builds_worker_lanes_without_optional_ddl(
         serving_lanes=3,
     )
 
-    assert rust_stage._rust_copy_stage_table_name(" Unsafe Kind ", " Token ").endswith(
-        "unsafe_kind_token"
-    )
+    assert rust_stage._rust_copy_stage_table_name(" Unsafe Kind ", " Token ").endswith("unsafe_kind_token")
     assert created_kinds == [
         "serving_rate_compact",
         rust_stage._serving_stage_lane_key(1),
@@ -240,7 +241,7 @@ async def test_rust_stage_logged_mode_and_procedure_merge_preserve_source_table(
 
     monkeypatch.setattr(rust_stage.db, "status", status)
     monkeypatch.setattr(rust_stage.db, "all", AsyncMock(return_value=[]))
-    monkeypatch.setattr(rust_stage, "_env_bool", lambda _name, _default: False)
+    monkeypatch.setattr(rust_stage, "PTG2_DEFAULT_UNLOGGED_STAGE", False)
     await rust_stage._create_one_rust_copy_stage_table(
         kind="procedure",
         schema_name="mrf",
@@ -252,6 +253,7 @@ async def test_rust_stage_logged_mode_and_procedure_merge_preserve_source_table(
     assert not any("SET UNLOGGED" in statement for statement in statements)
 
     statements.clear()
+    monkeypatch.setattr(rust_stage, "PTG2_DEFAULT_FAST_FINAL_REBUILD", True)
     monkeypatch.setattr(rust_stage, "_env_bool", lambda _name, _default: True)
     await rust_stage._merge_rust_copy_stage_tables(
         {"procedure": "procedure_stage"},
@@ -296,8 +298,8 @@ async def test_table_index_maintenance_skips_unavailable_and_redundant_indexes(
     monkeypatch.setattr(table_setup, "_env_bool", lambda _name, _default: True)
     await table_setup._ensure_indexes(table_setup.PTG2PriceSet, "mrf")
 
-    def is_compact_skip_enabled(name: str, _default: bool) -> bool:
-        return name == table_setup.PTG2_SKIP_COMPACT_SERVING_INDEX_ENSURE_ENV
+    def is_compact_skip_enabled(_name: str, default: bool) -> bool:
+        return default
 
     monkeypatch.setattr(table_setup, "_env_bool", is_compact_skip_enabled)
     await table_setup._ensure_indexes(table_setup.PTG2ServingRateCompact, "mrf")
@@ -474,18 +476,26 @@ def test_redis_and_snapshot_helpers_fail_closed_on_malformed_configuration(
 
 def test_index_race_classification_requires_exact_index_identity() -> None:
     matching_error = RuntimeError(
-        "duplicate key value violates unique constraint pg_class_relname_nsp_index "
-        "for provider_idx"
+        "duplicate key value violates unique constraint pg_class_relname_nsp_index for provider_idx"
     )
-    assert table_setup._is_concurrent_index_exists_race(
-        matching_error,
-        "provider_idx",
-    ) is True
-    assert table_setup._is_concurrent_index_exists_race(
-        RuntimeError("provider_idx already exists"),
-        "provider_idx",
-    ) is True
-    assert table_setup._is_concurrent_index_exists_race(
-        RuntimeError("another_idx already exists"),
-        "provider_idx",
-    ) is False
+    assert (
+        table_setup._is_concurrent_index_exists_race(
+            matching_error,
+            "provider_idx",
+        )
+        is True
+    )
+    assert (
+        table_setup._is_concurrent_index_exists_race(
+            RuntimeError("provider_idx already exists"),
+            "provider_idx",
+        )
+        is True
+    )
+    assert (
+        table_setup._is_concurrent_index_exists_race(
+            RuntimeError("another_idx already exists"),
+            "provider_idx",
+        )
+        is False
+    )

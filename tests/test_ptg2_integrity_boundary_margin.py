@@ -51,17 +51,12 @@ def test_canonical_values_preserve_types_and_reject_ambiguous_money(monkeypatch)
         evidence_kind=_EvidenceKind.RATE,
     )
     assert canonical.canonical_json_dumps(evidence) == (
-        '{"evidence_kind":"rate","expiration_date":"2026-07-31",'
-        '"modifiers":["26","TC"],"negotiated_rate":"12.34"}'
+        '{"evidence_kind":"rate","expiration_date":"2026-07-31","modifiers":["26","TC"],"negotiated_rate":"12.34"}'
     )
-    assert canonical.semantic_sha256({"value": 1}) == canonical.sha256_bytes(
-        b'{"value":1}'
-    )
+    assert canonical.semantic_sha256({"value": 1}) == canonical.sha256_bytes(b'{"value":1}')
 
-    monkeypatch.setenv("HLTHPRT_PTG2_HASH_MODE", "sha256")
-    assert len(canonical.semantic_hash(evidence)) == 64
-    monkeypatch.setenv("HLTHPRT_PTG2_HASH_MODE", "blake2")
-    assert len(canonical.semantic_hash(evidence)) == 32
+    assert len(canonical.semantic_hash(evidence, hash_mode="sha256")) == 64
+    assert len(canonical.semantic_hash(evidence, hash_mode="blake2")) == 32
 
 
 def test_canonical_dates_and_months_fail_closed(monkeypatch):
@@ -98,23 +93,16 @@ def test_source_url_normalization_requires_complete_asr_coordinates():
     )
 
     incomplete = (
-        "https://www.asrhealthbenefits.com/home/umbraco/surface/mrfdownload/index"
-        "?groupNumber=group&fileId=file"
+        "https://www.asrhealthbenefits.com/home/umbraco/surface/mrfdownload/index?groupNumber=group&fileId=file"
     )
     assert canonical.normalize_tic_source_url(incomplete) == incomplete
-    assert canonical.canonicalize_url("HTTPS://EXAMPLE.TEST:443") == (
-        "https://example.test/"
-    )
-    assert canonical.canonicalize_url("http://example.test:80/path") == (
-        "http://example.test/path"
-    )
+    assert canonical.canonicalize_url("HTTPS://EXAMPLE.TEST:443") == ("https://example.test/")
+    assert canonical.canonicalize_url("http://example.test:80/path") == ("http://example.test/path")
 
 
 def test_source_url_normalization_repairs_healthsparq_leading_path_slashes():
     malformed = "https://mrf.healthsparq.com//rates/file.json.gz?token=value"
-    tenant_index = (
-        "https://mrf.healthsparq.com/tenant-a/prd/mrf/issuer/latest.json"
-    )
+    tenant_index = "https://mrf.healthsparq.com/tenant-a/prd/mrf/issuer/latest.json"
     missing_tenant = "https://mrf.healthsparq.com//prd/mrf/issuer/rates.json.gz?token=value"
 
     assert canonical.normalize_tic_source_url(malformed) == (
@@ -123,49 +111,49 @@ def test_source_url_normalization_repairs_healthsparq_leading_path_slashes():
     assert canonical.normalize_tic_source_url(
         missing_tenant,
         source_index_url=tenant_index,
-    ) == (
-        "https://mrf.healthsparq.com/tenant-a/prd/mrf/issuer/rates.json.gz?token=value"
-    )
+    ) == ("https://mrf.healthsparq.com/tenant-a/prd/mrf/issuer/rates.json.gz?token=value")
     assert canonical.normalize_tic_source_url(
         "https://mrf.healthsparq.com/prd/mrf/issuer/rates.json.gz?token=value",
         source_index_url=tenant_index,
-    ) == (
-        "https://mrf.healthsparq.com/tenant-a/prd/mrf/issuer/rates.json.gz?token=value"
-    )
+    ) == ("https://mrf.healthsparq.com/tenant-a/prd/mrf/issuer/rates.json.gz?token=value")
     assert canonical.normalize_tic_source_url(missing_tenant) == missing_tenant
-    assert canonical.normalize_tic_source_url(
-        missing_tenant,
-        source_index_url="https://other.example.test/tenant-a/prd/mrf/issuer/latest.json",
-    ) == missing_tenant
-    assert canonical.normalize_tic_source_url(
-        missing_tenant,
-        source_index_url="https://mrf.healthsparq.com/%2E%2E/prd/mrf/issuer/latest.json",
-    ) == missing_tenant
-    assert canonical.normalize_tic_source_url(
-        missing_tenant,
-        source_index_url="https://mrf.healthsparq.com/tenant%2Fchild/prd/mrf/issuer/latest.json",
-    ) == missing_tenant
-    assert canonical.normalize_tic_source_url(
-        "https://example.test//rates/file.json.gz?token=value"
-    ) == "https://example.test//rates/file.json.gz?token=value"
+    assert (
+        canonical.normalize_tic_source_url(
+            missing_tenant,
+            source_index_url="https://other.example.test/tenant-a/prd/mrf/issuer/latest.json",
+        )
+        == missing_tenant
+    )
+    assert (
+        canonical.normalize_tic_source_url(
+            missing_tenant,
+            source_index_url="https://mrf.healthsparq.com/%2E%2E/prd/mrf/issuer/latest.json",
+        )
+        == missing_tenant
+    )
+    assert (
+        canonical.normalize_tic_source_url(
+            missing_tenant,
+            source_index_url="https://mrf.healthsparq.com/tenant%2Fchild/prd/mrf/issuer/latest.json",
+        )
+        == missing_tenant
+    )
+    assert (
+        canonical.normalize_tic_source_url("https://example.test//rates/file.json.gz?token=value")
+        == "https://example.test//rates/file.json.gz?token=value"
+    )
 
 
 def test_healthsparq_toc_location_repair_requires_matching_dated_namespace():
-    index = (
-        "https://mrf.healthsparq.com/tenant-a/prd/mrf/ISSUER_A/BRAND_B/"
-        "2026-09-05/tableOfContents/index.json.gz"
+    index = "https://mrf.healthsparq.com/tenant-a/prd/mrf/ISSUER_A/BRAND_B/2026-09-05/tableOfContents/index.json.gz"
+    malformed = "https://mrf.healthsparq.com//prd/mrf/ISSUER_A/BRAND_B/2026-09-05/inNetworkRates/rate-a.json.gz"
+    assert canonical.normalize_tic_source_url(malformed, source_index_url=index) == malformed.replace(
+        ".com//prd/", ".com/tenant-a/prd/"
     )
-    malformed = (
-        "https://mrf.healthsparq.com//prd/mrf/ISSUER_A/BRAND_B/"
-        "2026-09-05/inNetworkRates/rate-a.json.gz"
-    )
-    assert canonical.normalize_tic_source_url(
-        malformed, source_index_url=index
-    ) == malformed.replace(".com//prd/", ".com/tenant-a/prd/")
     single_slash = malformed.replace(".com//prd/", ".com/prd/")
-    assert canonical.normalize_tic_source_url(
-        single_slash, source_index_url=index
-    ) == malformed.replace(".com//prd/", ".com/tenant-a/prd/")
+    assert canonical.normalize_tic_source_url(single_slash, source_index_url=index) == malformed.replace(
+        ".com//prd/", ".com/tenant-a/prd/"
+    )
 
     for denied in (
         malformed.replace("ISSUER_A", "ISSUER_OTHER"),
@@ -179,19 +167,19 @@ def test_healthsparq_toc_location_repair_requires_matching_dated_namespace():
         malformed.replace("rate-a.json.gz", "../rate-a.json.gz"),
         malformed + "?sig=synthetic",
     ):
-        assert canonical.normalize_tic_source_url(
-            denied, source_index_url=index
-        ) == denied
-    assert canonical.normalize_tic_source_url(
-        malformed, source_index_url=index.replace("tableOfContents", "other")
-    ) == malformed
-    assert canonical.normalize_tic_source_url(
-        malformed, source_index_url=index + "?sig=synthetic"
-    ) == malformed
-    assert canonical.normalize_tic_source_url(
-        malformed,
-        source_index_url=index.replace("tableOfContents/index.json.gz", "tableOfContents/../index.json.gz"),
-    ) == malformed
+        assert canonical.normalize_tic_source_url(denied, source_index_url=index) == denied
+    assert (
+        canonical.normalize_tic_source_url(malformed, source_index_url=index.replace("tableOfContents", "other"))
+        == malformed
+    )
+    assert canonical.normalize_tic_source_url(malformed, source_index_url=index + "?sig=synthetic") == malformed
+    assert (
+        canonical.normalize_tic_source_url(
+            malformed,
+            source_index_url=index.replace("tableOfContents/index.json.gz", "tableOfContents/../index.json.gz"),
+        )
+        == malformed
+    )
 
 
 def test_bounded_reader_enforces_zero_read_readall_and_readinto_contracts():
@@ -269,9 +257,7 @@ def _deflate_reader(
     expected_crc: int = 0,
     inflater=None,
 ):
-    reader = artifact_streams._Deflate64ZipMemberReader.__new__(
-        artifact_streams._Deflate64ZipMemberReader
-    )
+    reader = artifact_streams._Deflate64ZipMemberReader.__new__(artifact_streams._Deflate64ZipMemberReader)
     reader._raw_fp = io.BytesIO()
     reader._remaining = remaining
     reader._chunk_size = 8
@@ -372,6 +358,9 @@ def test_canonical_json_internal_scalar_dispatches():
             1.5,
             key="negotiated_rate",
         )
-    assert canonical._canonicalize_for_json(
-        datetime.date(2026, 8, 7),
-    ) == "2026-08-07"
+    assert (
+        canonical._canonicalize_for_json(
+            datetime.date(2026, 8, 7),
+        )
+        == "2026-08-07"
+    )

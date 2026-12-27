@@ -1014,21 +1014,20 @@ def test_audit_configuration_security_edges(monkeypatch, configuration_case):
         "trusted": ptg_candidate_audit.TRUSTED_CLUSTER_HTTP_ENV,
     }
     monkeypatch.delenv("PTG_AUDIT_API_BASE_URL", raising=False)
-    monkeypatch.delenv(ptg_candidate_audit.AUTH_SCHEME_ENV, raising=False)
     monkeypatch.setenv(
         ptg_candidate_audit.API_BASE_URL_ENV,
         "https://candidate.example",
     )
     monkeypatch.setenv("HLTHPRT_CONTROL_API_TOKEN", "token")
-    monkeypatch.setenv(ptg_candidate_audit.AUTH_HEADER_ENV, "Authorization")
     monkeypatch.setenv(ptg_candidate_audit.TRUSTED_CLUSTER_HTTP_ENV, "false")
 
+    auth_header = None
     if configuration_case == "url":
         monkeypatch.delenv(ptg_candidate_audit.API_BASE_URL_ENV)
     elif configuration_case == "token":
         monkeypatch.delenv("HLTHPRT_CONTROL_API_TOKEN")
     elif configuration_case == "header":
-        monkeypatch.setenv(ptg_candidate_audit.AUTH_HEADER_ENV, "bad\nheader")
+        auth_header = "bad\nheader"
     else:
         monkeypatch.setenv(
             ptg_candidate_audit.TRUSTED_CLUSTER_HTTP_ENV,
@@ -1036,7 +1035,7 @@ def test_audit_configuration_security_edges(monkeypatch, configuration_case):
         )
 
     with pytest.raises(ValueError, match=message_by_case[configuration_case]):
-        ptg_candidate_audit._audit_configuration("candidate-snapshot")
+        ptg_candidate_audit._audit_configuration("candidate-snapshot", auth_header=auth_header)
 
 
 def test_audit_summary_timing_edges():

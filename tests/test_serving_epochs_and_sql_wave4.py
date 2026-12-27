@@ -292,7 +292,7 @@ async def test_serving_epochs_sql_caches_and_handles_missing(monkeypatch):
     assert all(_HEX16_RE.fullmatch(digest) for digest in empty_epochs.values())
     assert empty_epochs != epochs_a1
 
-    monkeypatch.setenv("HLTHPRT_SERVING_EPOCHS_CACHE_TTL_SECONDS", "0")
+    monkeypatch.setattr(serving_epochs, "_DEFAULT_CACHE_TTL_SECONDS", 0.0)
     await serving_epochs.get_serving_epochs(session_a)
     assert len(session_a.executed) == 3
 
@@ -361,9 +361,8 @@ def test_serving_epochs_payload_code_epoch(monkeypatch):
 
 
 def test_organization_cache_ttl_and_snapshot_key(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS", raising=False)
     assert org_read._organization_cache_ttl() == 21600.0
-    monkeypatch.setenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS", "0")
+    monkeypatch.setattr(org_read, "_DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS", 0.0)
     assert org_read._organization_cache_ttl() == 0.0
 
     m1 = SimpleNamespace(
@@ -379,7 +378,6 @@ def test_organization_cache_ttl_and_snapshot_key(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_organization_snapshot_singleflight_and_deepcopy(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS", raising=False)
     manifest = SimpleNamespace(
         generation_id=9, approved_custom_revision=4, source_generations={"fhir_catalog": "g1"}, manifest_sha256="c" * 64
     )
@@ -494,8 +492,7 @@ def test_plan_benefits_prefix_range_predicate_bounds():
 
 @pytest.mark.asyncio
 async def test_geo_single_cte_rollup_and_epoch_cache(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_GEO_STATES_CACHE_TTL_SECONDS", raising=False)
-    assert geo._geo_cache_ttl("HLTHPRT_GEO_STATES_CACHE_TTL_SECONDS") == 3600.0
+    assert geo._GEO_STATES_CACHE_TTL_SECONDS == 3600.0
 
     stmt_sql = str(geo._state_page_statement("population", "desc", 0, 10, 3).compile(dialect=postgresql.dialect()))
     assert "WITH geo_rows AS" in stmt_sql

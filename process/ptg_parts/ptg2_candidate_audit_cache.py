@@ -3,26 +3,12 @@
 
 from __future__ import annotations
 
-import os
 from collections import OrderedDict
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Callable, Iterator, Mapping
 
 _UNSET = object()
-
-
-def _env_positive_int(name: str, default: int, *, maximum: int | None = None) -> int:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = int(str(raw_value).strip())
-    except ValueError:
-        return default
-    if parsed <= 0:
-        return default
-    return min(parsed, maximum) if maximum is not None else parsed
 
 
 class _ByteLRU:
@@ -84,14 +70,8 @@ _ACTIVE_CACHE_SCOPE: ContextVar[tuple[str, str] | None] = ContextVar(
     default=None,
 )
 
-_BLOCK_CACHE_MAX_BYTES = _env_positive_int(
-    "HLTHPRT_PTG2_CANDIDATE_AUDIT_BLOCK_CACHE_BYTES",
-    128 * 1024 * 1024,
-)
-_PACK_CACHE_MAX_BYTES = _env_positive_int(
-    "HLTHPRT_PTG2_CANDIDATE_AUDIT_PACK_CACHE_BYTES",
-    64 * 1024 * 1024,
-)
+_BLOCK_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_PACK_CACHE_MAX_BYTES = 64 * 1024 * 1024
 _ROOT_CACHE_MAX_ENTRIES = 1024
 _NPI_CACHE_MAX_ENTRIES = 65_536
 

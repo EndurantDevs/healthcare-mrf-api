@@ -277,9 +277,8 @@ async def test_candidate_audit_cache_scope_deduplicates_queries_across_partition
     assert session.query_count == first_partition_queries
 
 
-def test_parallel_ptg_candidate_audit_control_admission_and_worker_target(monkeypatch) -> None:
+def test_parallel_ptg_candidate_audit_control_admission_and_worker_target() -> None:
     """Verify parallel candidate-audit admission blocks duplicates and caps active slots."""
-    monkeypatch.delenv("HLTHPRT_PTG_CANDIDATE_AUDIT_MAX_ACTIVE", raising=False)
     payload_by_field = {"params": {"candidate_run_id": "cand_1", "snapshot_id": "snap_1"}}
     assert _is_parallel_active_importer_run_allowed("ptg-candidate-audit", payload_by_field, "idem_1") is True
     assert _is_parallel_active_importer_run_allowed("ptg-candidate-audit", payload_by_field, None) is False

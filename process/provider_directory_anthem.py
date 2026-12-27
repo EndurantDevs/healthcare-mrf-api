@@ -2,7 +2,6 @@
 """Endpoint-scoped Anthem directory configuration for the shared FHIR importer."""
 
 import hashlib
-import os
 import re
 from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
@@ -25,7 +24,6 @@ PAGE_COUNT_TRANSITION_KEY = "anthem_page_count_transition"
 NETWORK_PARTITION_PLAN_KEY = "anthem_network_partition_plan"
 BIDIRECTIONAL_PLAN_KEY = "anthem_bidirectional_plan"
 MAX_PRACTITIONER_ROLE_DECODED_BODY_BYTES = 64 * 1024 * 1024
-NETWORK_PARTITION_CONCURRENCY_ENV = "HLTHPRT_ANTHEM_NETWORK_PARTITION_CONCURRENCY"
 DEFAULT_NETWORK_PARTITION_CONCURRENCY = 24
 MAX_NETWORK_PARTITION_CONCURRENCY = 64
 BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS = 200_000
@@ -39,17 +37,10 @@ NETWORK_REFERENCE_EXTENSION_URLS = frozenset(
 _RESOURCE_ID = re.compile(r"[A-Za-z0-9.-]{1,64}")
 
 
-def network_partition_concurrency() -> int:
+def network_partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded worker concurrency for Anthem network-partitioned role scans."""
-    raw = os.getenv(NETWORK_PARTITION_CONCURRENCY_ENV, "").strip()
-    if raw:
-        try:
-            parsed = int(raw)
-        except ValueError:
-            parsed = DEFAULT_NETWORK_PARTITION_CONCURRENCY
-    else:
-        parsed = DEFAULT_NETWORK_PARTITION_CONCURRENCY
-    return max(1, min(MAX_NETWORK_PARTITION_CONCURRENCY, parsed))
+    resolved = DEFAULT_NETWORK_PARTITION_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_NETWORK_PARTITION_CONCURRENCY, resolved))
 
 
 def request_concurrency(directory, source_records) -> int:

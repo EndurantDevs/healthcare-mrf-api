@@ -584,7 +584,7 @@ async def _run_sql_and_rust_partial_pair(
     avail_by_table: dict[str, bool],
 ) -> dict:
     """Execute SQL partial on ``offices_sql`` and pinned Rust partial on ``offices_rust``."""
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "0")
+    monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", False)
     await native._run_payer_corroboration_phase(
         schema,
         "offices_sql",
@@ -594,7 +594,7 @@ async def _run_sql_and_rust_partial_pair(
         is_address_canon_available=False,
         run_id=None,
     )
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
+    monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", True)
     rust_ctx_by_key: dict = {}
     await native._run_payer_corroboration_phase(
         schema,
@@ -619,8 +619,8 @@ async def test_pinned_rust_partial_exact_parity_with_sql_and_sentinels(monkeypat
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     avail_by_table = {
         "provider_directory_address_overlay": True,

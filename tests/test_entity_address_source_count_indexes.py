@@ -31,7 +31,6 @@ def test_source_count_index_preserves_stored_column_and_profile_defaults(monkeyp
     assert column.server_default.arg == "0"
     monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", raising=False)
     monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", raising=False)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", raising=False)
     assert address._stage_index_profile() == "all"
     assert address._post_publish_index_profile() == "none"
 
@@ -39,7 +38,6 @@ def test_source_count_index_preserves_stored_column_and_profile_defaults(monkeyp
 @pytest.mark.parametrize("profile,enabled", [("all", True), ("serving", True), ("none", False)])
 def test_stage_plan_respects_source_count_index_profiles(monkeypatch, profile, enabled):
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", profile)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", raising=False)
     stage = SimpleNamespace(__tablename__="address_candidate", __main_table__=EntityAddressUnified.__main_table__)
     context_map = {}
     statements = address._stage_index_statements(stage, "example", [_source_count_index()], context_map)
@@ -72,7 +70,6 @@ def test_live_and_network_plans_share_the_plain_source_count_index(concurrent):
 )
 def test_office_cover_is_optional_before_address_publication(monkeypatch, profile, complete, enabled):
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", profile)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", raising=False)
     stage = address.make_class(EntityAddressUnified, "20990101")
     statements_by_name = dict(
         address._stage_index_statements(
@@ -108,7 +105,6 @@ def test_office_cover_preserves_the_admitted_source_stage_layout():
 @pytest.mark.parametrize("profile,enabled", [("all", True), ("serving", True), ("none", False)])
 async def test_native_restore_generates_the_same_source_count_index(monkeypatch, profile, enabled):
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", profile)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", raising=False)
     session = AsyncMock()
     _schema, date, stage_names = restore._stage_plan(db_schema="example", import_date="20990101")
     await restore._create_model_relations(

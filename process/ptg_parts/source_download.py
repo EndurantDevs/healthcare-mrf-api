@@ -56,14 +56,11 @@ from process.ptg_parts.artifacts import (
 from process.ptg_parts.canonical import canonicalize_url, semantic_hash
 from process.ptg_parts.config import (
     PTG2_DEFAULT_DOWNLOAD_TASKS,
-    PTG2_DOWNLOAD_TASKS_ENV,
-    PTG2_KEEP_PARTIAL_ENV,
-    PTG2_RANGE_DOWNLOADS_ENV,
+    PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS,
+    PTG2_DEFAULT_RANGE_DOWNLOADS,
     _download_progress_interval_bytes,
     _download_retry_count,
     _download_retry_delay_seconds,
-    _env_bool,
-    _env_int,
     _range_download_chunk_bytes,
     _range_download_min_bytes,
     _range_download_tasks,
@@ -134,8 +131,8 @@ _SingleGetResult = tuple[
     str | None,
     str | None,
 ]
-_GZIP_REUSE_VALIDATE_MAX_BYTES_ENV = "HLTHPRT_PTG2_REUSE_GZIP_VALIDATE_MAX_BYTES"
-_GZIP_VALIDATE_FRESH_ENV = "HLTHPRT_PTG2_VALIDATE_FRESH_GZIP"
+_DEFAULT_GZIP_REUSE_VALIDATE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+_VALIDATE_FRESH_GZIP_DEFAULT = False
 INCOMPLETE_TLS_CHAIN_HOSTS_ENV = "HLTHPRT_INCOMPLETE_TLS_CHAIN_HOSTS"
 DEFAULT_INCOMPLETE_TLS_CHAIN_HOSTS = frozenset(
     {
@@ -454,7 +451,7 @@ def _gzip_magic_error(url: str, path: str | Path) -> str | None:
 
 
 def _gzip_reuse_validate_max_bytes() -> int:
-    return _env_int(_GZIP_REUSE_VALIDATE_MAX_BYTES_ENV, 2 * 1024 * 1024 * 1024)
+    return _DEFAULT_GZIP_REUSE_VALIDATE_MAX_BYTES
 
 
 def _gzip_integrity_error(url: str, path: str | Path, *, max_bytes: int | None = None) -> str | None:
@@ -2628,7 +2625,7 @@ async def _probe_ranged_artifact_identity(
     range_total = head.content_length
     if (
         exact_get_evidence
-        or not _env_bool(PTG2_RANGE_DOWNLOADS_ENV, True)
+        or not PTG2_DEFAULT_RANGE_DOWNLOADS
         or (proxy_url is None and (not range_total or range_total < _range_download_min_bytes()))
     ):
         return None
@@ -3030,7 +3027,7 @@ def _prepare_raw_download(
     reuse_raw_artifacts: bool,
     keep_partial_artifacts: bool | None,
 ) -> tuple[bool, Path, Path, tempfile.TemporaryDirectory[str] | None]:
-    keep_partials = _env_bool(PTG2_KEEP_PARTIAL_ENV, True) if keep_partial_artifacts is None else keep_partial_artifacts
+    keep_partials = PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS if keep_partial_artifacts is None else keep_partial_artifacts
     partial_path, temporary_path, private_directory = _raw_download_paths(
         store,
         canonical_url=canonical_url,
@@ -3225,7 +3222,7 @@ async def _download_raw_artifact_locked(
     transport = _resolve_active_transport(transport)
     head = await _download_head_metadata(url, transport, exact_get_evidence=exact_get_evidence, max_bytes=max_bytes)
     progress_started_at = time.monotonic()
-    should_validate_downloaded_gzip = _env_bool(_GZIP_VALIDATE_FRESH_ENV, False)
+    should_validate_downloaded_gzip = _VALIDATE_FRESH_GZIP_DEFAULT
     if reuse_raw_artifacts:
         reused, corrupt_candidate = await drain_operation(
             asyncio.to_thread(
@@ -3712,7 +3709,7 @@ async def _iter_downloaded_ptg_jobs(
     progress_end_pct: float = 20.0,
 ):
     """Yield PTG jobs after acquiring their retained artifacts."""
-    download_tasks = max(_env_int(PTG2_DOWNLOAD_TASKS_ENV, PTG2_DEFAULT_DOWNLOAD_TASKS), 1)
+    download_tasks = max(PTG2_DEFAULT_DOWNLOAD_TASKS, 1)
     executor = concurrent.futures.ThreadPoolExecutor(
         max_workers=download_tasks,
         thread_name_prefix="ptg2-download",

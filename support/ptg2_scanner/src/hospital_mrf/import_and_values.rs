@@ -55,7 +55,7 @@ pub fn run_hospital_mrf_cli(args: &[String]) -> io::Result<()> {
         Path::new(&args[2]),
         Path::new(&args[3]),
         HospitalMrfLimits::new(
-            load_max_fanout_rows()?,
+            DEFAULT_MAX_FANOUT_ROWS,
             max_decompressed_bytes,
             max_output_bytes,
         ),
@@ -76,13 +76,12 @@ fn import_hospital_mrf(
     output_directory: &Path,
     max_output_bytes: u64,
 ) -> io::Result<HospitalMrfSummary> {
-    let max_fanout_rows = load_max_fanout_rows()?;
     import_hospital_mrf_with_limits(
         format,
         version_id,
         input_path,
         output_directory,
-        max_fanout_rows,
+        DEFAULT_MAX_FANOUT_ROWS,
         DEFAULT_MAX_DECOMPRESSED_BYTES,
         max_output_bytes,
     )
@@ -261,21 +260,6 @@ fn parse_positive_bytes(value: &str, name: &str) -> io::Result<u64> {
             io::ErrorKind::InvalidInput,
             format!("{name} must be a positive integer"),
         )),
-    }
-}
-
-fn load_max_fanout_rows() -> io::Result<usize> {
-    match std::env::var(MAX_FANOUT_ROWS_ENV) {
-        Ok(value) => match value.parse::<usize>() {
-            Ok(value) if value > 0 => Ok(value),
-            _ => Err(invalid(format!(
-                "{MAX_FANOUT_ROWS_ENV} must be a positive integer"
-            ))),
-        },
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_MAX_FANOUT_ROWS),
-        Err(error) => Err(invalid(format!(
-            "cannot read {MAX_FANOUT_ROWS_ENV}: {error}"
-        ))),
     }
 }
 

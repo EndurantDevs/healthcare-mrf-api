@@ -1113,14 +1113,8 @@ def test_profile_worker_windows_preserve_database_pool_reserve(
     expected_workers,
 ):
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", str(pool_size))
-    monkeypatch.delenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_EVIDENCE_WORKERS",
-        raising=False,
-    )
-    monkeypatch.delenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_COMPACT_WORKERS",
-        raising=False,
-    )
+    monkeypatch.setattr(importer, "PROFILE_EVIDENCE_WORKERS_OVERRIDE", None)
+    monkeypatch.setattr(importer, "PROFILE_COMPACT_WORKERS_OVERRIDE", None)
 
     assert importer._provider_directory_profile_evidence_window_size() == expected_workers
     assert importer._provider_directory_profile_compact_window_size() == expected_workers
@@ -1134,10 +1128,7 @@ def test_profile_worker_windows_reject_pool_or_override_over_admission(
         importer._provider_directory_profile_evidence_window_size()
 
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", "16")
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_EVIDENCE_WORKERS",
-        "3",
-    )
+    monkeypatch.setattr(importer, "PROFILE_EVIDENCE_WORKERS_OVERRIDE", 3)
     with pytest.raises(RuntimeError, match="worker_capacity_exceeded"):
         importer._provider_directory_profile_evidence_window_size()
 

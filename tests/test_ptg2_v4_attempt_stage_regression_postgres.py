@@ -58,13 +58,14 @@ async def _assert_wrong_run_cannot_drop_stage(
             internal_run_id="wrong-run",
             table_names=[stage_table],
         )
-    assert await connection.fetchval(
-        "SELECT to_regclass($1)",
-        f"{schema}.{quoted(stage_table)}",
-    ) is not None
-    assert await connection.fetchval(
-        f"SELECT COUNT(*) FROM {schema}.ptg2_v4_attempt_stage"
-    ) == 1
+    assert (
+        await connection.fetchval(
+            "SELECT to_regclass($1)",
+            f"{schema}.{quoted(stage_table)}",
+        )
+        is not None
+    )
+    assert await connection.fetchval(f"SELECT COUNT(*) FROM {schema}.ptg2_v4_attempt_stage") == 1
 
 
 async def _drop_stage_but_retain_attachment(
@@ -80,13 +81,8 @@ async def _drop_stage_but_retain_attachment(
         internal_run_id=INTERNAL_RUN_ID,
         table_names=[stage_table],
     )
-    await connection.execute(
-        f"CREATE TABLE {quoted(schema_name)}.{quoted(stage_table)} "
-        "(entry_id bigint)"
-    )
-    await _assert_wrong_run_cannot_drop_stage(
-        connection, test_database, schema_name, stage_table
-    )
+    await connection.execute(f"CREATE TABLE {quoted(schema_name)}.{quoted(stage_table)} (entry_id bigint)")
+    await _assert_wrong_run_cannot_drop_stage(connection, test_database, schema_name, stage_table)
     await drop_attempt_stage_tables(
         test_database,
         schema_name=schema_name,
@@ -95,10 +91,13 @@ async def _drop_stage_but_retain_attachment(
         table_names=[stage_table],
         retain_registration=True,
     )
-    assert await connection.fetchval(
-        "SELECT to_regclass($1)",
-        f"{quoted(schema_name)}.{quoted(stage_table)}",
-    ) is None
+    assert (
+        await connection.fetchval(
+            "SELECT to_regclass($1)",
+            f"{quoted(schema_name)}.{quoted(stage_table)}",
+        )
+        is None
+    )
 
 
 async def _assert_crash_gap_safety(
@@ -107,9 +106,7 @@ async def _assert_crash_gap_safety(
     schema_name: str,
 ) -> None:
     configure_test_schema(monkeypatch, schema_name)
-    monkeypatch.setenv(
-        reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV, "3600"
-    )
+    monkeypatch.setattr(reconcile, "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT", 3600)
     monkeypatch.setattr(reconcile, "db", test_database)
     crash_gap_plan = await reconcile.plan_v4_stale_metadata(
         snapshot_id=SNAPSHOT_ID,
@@ -160,9 +157,7 @@ async def test_run_only_guard_lookup_uses_the_snapshot_attempt_index():
             """,
             INTERNAL_RUN_ID,
         )
-        query_plan = "\n".join(
-            str(plan_record[0]) for plan_record in plan_records
-        )
+        query_plan = "\n".join(str(plan_record[0]) for plan_record in plan_records)
         assert "ptg2_snapshot_attempt_run_idx" in query_plan
     finally:
         await connection.close()
@@ -184,12 +179,8 @@ async def test_manifest_stage_attachment_spans_the_crash_gap(monkeypatch):
     try:
         await create_stale_schema(connection, schema_name)
         await seed_ready_pair(connection, schema_name)
-        await _drop_stage_but_retain_attachment(
-            connection, test_database, schema_name, stage_table
-        )
-        await _assert_crash_gap_safety(
-            monkeypatch, test_database, schema_name
-        )
+        await _drop_stage_but_retain_attachment(connection, test_database, schema_name, stage_table)
+        await _assert_crash_gap_safety(monkeypatch, test_database, schema_name)
         await drop_attempt_stage_tables(
             test_database,
             schema_name=schema_name,
@@ -197,10 +188,7 @@ async def test_manifest_stage_attachment_spans_the_crash_gap(monkeypatch):
             internal_run_id=INTERNAL_RUN_ID,
             table_names=[stage_table],
         )
-        assert await connection.fetchval(
-            f"SELECT COUNT(*) FROM "
-            f"{quoted(schema_name)}.ptg2_v4_attempt_stage"
-        ) == 0
+        assert await connection.fetchval(f"SELECT COUNT(*) FROM {quoted(schema_name)}.ptg2_v4_attempt_stage") == 0
     finally:
         await connection.close()
         await test_database.disconnect()
@@ -221,9 +209,7 @@ async def test_serving_stage_registration_is_v4_only(monkeypatch):
         await seed_ready_pair(connection, schema_name)
         monkeypatch.delenv("DB_SCHEMA", raising=False)
         monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
-        monkeypatch.setenv(
-            "HLTHPRT_PTG2_SNAPSHOT_ARCH", "postgres_binary_v3"
-        )
+        monkeypatch.setenv("HLTHPRT_PTG2_SNAPSHOT_ARCH", "postgres_binary_v3")
         monkeypatch.setattr(ptg2_manifest_publish, "db", test_database)
 
         await ptg2_manifest_publish._create_serving_stage_table(
@@ -232,9 +218,7 @@ async def test_serving_stage_registration_is_v4_only(monkeypatch):
             internal_run_id="legacy-run",
             storage_generation=PTG2_V3_SHARED_GENERATION,
         )
-        assert await connection.fetchval(
-            f"SELECT COUNT(*) FROM {schema}.ptg2_v4_attempt_stage"
-        ) == 0
+        assert await connection.fetchval(f"SELECT COUNT(*) FROM {schema}.ptg2_v4_attempt_stage") == 0
 
         v4_stage = await ptg2_manifest_publish._create_serving_stage_table(
             "fenced-stage",
@@ -244,16 +228,12 @@ async def test_serving_stage_registration_is_v4_only(monkeypatch):
         )
         registered_names = {
             stage_record["table_name"]
-            for stage_record in await connection.fetch(
-                f"SELECT table_name FROM {schema}.ptg2_v4_attempt_stage"
-            )
+            for stage_record in await connection.fetch(f"SELECT table_name FROM {schema}.ptg2_v4_attempt_stage")
         }
         assert registered_names == {
             v4_stage,
             *(
-                ptg2_manifest_publish._ptg2_manifest_support_stage_table(
-                    v4_stage, stage_kind
-                )
+                ptg2_manifest_publish._ptg2_manifest_support_stage_table(v4_stage, stage_kind)
                 for stage_kind in (
                     "price_atom",
                     "price_set_atom",

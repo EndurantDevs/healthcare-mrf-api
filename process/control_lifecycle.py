@@ -26,6 +26,7 @@ from db.models import ImportRun, db
 from process.control_cancel import ImportCancelledError, _where_control_attempt, _where_newer_control_attempt_claim
 from process.import_free_space import run_above_free_space_floor
 from process.import_status_events import (
+    IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS,
     bind_status_event_loop,
     flush_terminal_status_event,
     isoformat_utc,
@@ -49,6 +50,7 @@ from process.registry_network_import_progress import NetworkImportFailure
 _TERMINAL_STATUSES = {"succeeded", "failed", "canceled", "cancelled", "dead_letter"}
 _CONTROL_RUN_MARKED = True
 _CONTROL_RUN_NOT_MARKED = False
+CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS = 30.0
 _SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
     "process.massachusetts_profile": "massachusetts-borim-profile",
     "process.kentucky_profile": "kentucky-kbml-profile",
@@ -960,7 +962,7 @@ async def has_control_run_ended(run_id: str) -> bool:
 
 
 async def _flush_terminal_status_events(run_id: str) -> None:
-    timeout = float(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS", "2.25"))
+    timeout = float(IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS)
     if timeout <= 0:
         return
     await flush_terminal_status_event(run_id, timeout_seconds=timeout)
@@ -1375,11 +1377,7 @@ async def _should_update_control_run_db(
 
 
 def _control_run_db_update_throttle_seconds() -> float:
-    raw = os.getenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "30")
-    try:
-        return max(float(raw), 0.0)
-    except TypeError, ValueError:
-        return 30.0
+    return max(float(CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS), 0.0)
 
 
 def _control_run_db_update_slot_key(*, run_id: str, status: str, phase_detail: str) -> str:

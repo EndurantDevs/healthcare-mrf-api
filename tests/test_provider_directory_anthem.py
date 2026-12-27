@@ -141,7 +141,7 @@ def test_full_refresh_prefers_verified_batches_and_bounded_probes_keep_their_req
     )
     source_by_field["metadata_json"]["provider_directory_resource_page_count_caps"]["PractitionerRole"] = 1000
     assert importer._source_resource_page_count(source_by_field, "PractitionerRole", 1000) == 1000
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_PAGE_COUNT", "250")
+    monkeypatch.setattr(importer, "DEFAULT_MAX_PAGE_COUNT", 250)
     assert importer._source_full_refresh_page_count(source_by_field, 100, 0, 0) == 250
     assert importer._source_resource_page_count(source_by_field, "InsurancePlan", 1000) == 250
     assert importer._source_resource_page_count(source_by_field, "PractitionerRole", 1000) == 250

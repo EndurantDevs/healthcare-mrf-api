@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Mapping
 
-
 PTG2_MANIFEST_VERSION = 1
 PTG2_MANIFEST_MAPPING_ARTIFACT_TYPE = "ptg2_manifest_global_local_id_mapping"
 PTG2_MANIFEST_MAPPING_RECORD_FORMAT = "global_id_be16:uint32_be"
@@ -32,7 +31,9 @@ PTG2_MANIFEST_MAPPING_RECORD_SIZE = 20
 PTG2_MANIFEST_MEMBERSHIP_ARTIFACT_TYPE = "ptg2_manifest_global_membership_sidecar"
 PTG2_MANIFEST_MEMBERSHIP_MAGIC = b"PTG2MNSC"
 PTG2_MANIFEST_OLD_MEMBERSHIP_MAGIC = bytes.fromhex("5054473256335343")
-PTG2_MANIFEST_MEMBERSHIP_FORMAT = "magic8:uint32_le_version:uint64_le_entry_count:index(owner16:uint64_le_offset:uint32_le_count):members16"
+PTG2_MANIFEST_MEMBERSHIP_FORMAT = (
+    "magic8:uint32_le_version:uint64_le_entry_count:index(owner16:uint64_le_offset:uint32_le_count):members16"
+)
 
 PTG2_MANIFEST_DENSE_MEMBERSHIP_MAGIC = b"PTG2MNDS"
 PTG2_MANIFEST_OLD_DENSE_MEMBERSHIP_MAGIC = bytes.fromhex("5054473256334453")
@@ -71,6 +72,7 @@ class PTG2ManifestSidecarEntry:
     owner: bytes
     members: tuple[bytes, ...]
 
+
 def _validate_membership_record_format(metadata: Mapping[str, Any]) -> None:
     record_format = metadata.get("record_format")
     if record_format is not None and record_format not in _PTG2_MANIFEST_MEMBERSHIP_FORMATS:
@@ -85,9 +87,11 @@ def _is_dense_membership_magic(magic: bytes) -> bool:
     return magic in _DENSE_MEMBERSHIP_MAGICS
 
 
+PTG2_MANIFEST_SIDECAR_MMAP_CACHE_ENABLED = True
+
+
 def _is_sidecar_mmap_cache_enabled() -> bool:
-    raw = os.getenv("HLTHPRT_PTG2_MANIFEST_SIDECAR_MMAP_CACHE", "true").strip().lower()
-    return raw not in {"0", "false", "no", "off"}
+    return PTG2_MANIFEST_SIDECAR_MMAP_CACHE_ENABLED
 
 
 def _cached_sidecar_mmap(path: Path, *, metadata: Mapping[str, Any] | None = None) -> mmap.mmap:
@@ -168,13 +172,8 @@ def _canonical_mapping(
     local_ids_by_global_id: dict[bytes, set[int]] = {}
     for global_id, local_ids in mapping.items():
         normalized_global_id = _normalize_global_id(global_id)
-        local_ids_by_global_id.setdefault(normalized_global_id, set()).update(
-            _normalize_local_ids(local_ids)
-        )
-    return sorted(
-        (global_id, tuple(sorted(local_ids)))
-        for global_id, local_ids in local_ids_by_global_id.items()
-    )
+        local_ids_by_global_id.setdefault(normalized_global_id, set()).update(_normalize_local_ids(local_ids))
+    return sorted((global_id, tuple(sorted(local_ids))) for global_id, local_ids in local_ids_by_global_id.items())
 
 
 def build_dense_id_mapping(
@@ -196,10 +195,7 @@ def _canonical_membership(
         normalized_owner_id = _normalize_global_id(owner_id)
         members = {_normalize_global_id(member_id) for member_id in member_ids}
         member_ids_by_owner.setdefault(normalized_owner_id, set()).update(members)
-    return sorted(
-        (owner_id, tuple(sorted(member_ids)))
-        for owner_id, member_ids in member_ids_by_owner.items()
-    )
+    return sorted((owner_id, tuple(sorted(member_ids))) for owner_id, member_ids in member_ids_by_owner.items())
 
 
 def _atomic_write_bytes(path: Path, payload: bytes) -> None:
@@ -330,10 +326,7 @@ def read_global_local_id_mapping(manifest_path: str | Path) -> dict[bytes, tuple
             global_id, local_id = _MAPPING_RECORD.unpack(chunk)
             local_ids_by_global_id.setdefault(global_id, []).append(local_id)
 
-    return {
-        global_id: tuple(local_ids)
-        for global_id, local_ids in sorted(local_ids_by_global_id.items())
-    }
+    return {global_id: tuple(local_ids) for global_id, local_ids in sorted(local_ids_by_global_id.items())}
 
 
 def write_global_membership_sidecar(
@@ -357,9 +350,7 @@ def write_global_membership_sidecar(
     canonical = _canonical_membership(mapping)
 
     sidecar_bytes = bytearray()
-    sidecar_bytes.extend(
-        _MEMBERSHIP_HEADER.pack(PTG2_MANIFEST_MEMBERSHIP_MAGIC, PTG2_MANIFEST_VERSION, len(canonical))
-    )
+    sidecar_bytes.extend(_MEMBERSHIP_HEADER.pack(PTG2_MANIFEST_MEMBERSHIP_MAGIC, PTG2_MANIFEST_VERSION, len(canonical)))
     member_offset = 0
     member_count = 0
     for owner_id, member_ids in canonical:
@@ -428,25 +419,17 @@ def _decode_standard_sidecar_entries(
             record_offset,
         )
         if previous_owner is not None and owner_id <= previous_owner:
-            raise PTG2ManifestArtifactError(
-                "global membership sidecar owners must be sorted and unique"
-            )
+            raise PTG2ManifestArtifactError("global membership sidecar owners must be sorted and unique")
         previous_owner = owner_id
         total_members += member_count
         start = member_start + member_offset * 16
         end = start + member_count * 16
         if end > len(sidecar_bytes):
-            raise PTG2ManifestArtifactError(
-                "global membership sidecar member block is truncated"
-            )
+            raise PTG2ManifestArtifactError("global membership sidecar member block is truncated")
         members = tuple(sidecar_bytes[pos : pos + 16] for pos in range(start, end, 16))
         if members != tuple(sorted(set(members))):
-            raise PTG2ManifestArtifactError(
-                "global membership sidecar members must be sorted and unique"
-            )
-        sidecar_entries.append(
-            PTG2ManifestSidecarEntry(owner=owner_id, members=members)
-        )
+            raise PTG2ManifestArtifactError("global membership sidecar members must be sorted and unique")
+        sidecar_entries.append(PTG2ManifestSidecarEntry(owner=owner_id, members=members))
     return tuple(sidecar_entries), total_members
 
 
@@ -594,10 +577,7 @@ def _lookup_standard_sidecar_members(
             raise PTG2ManifestArtifactError("global membership sidecar member block is truncated")
         if max_members is not None:
             end = min(end, start + max(max_members, 0) * 16)
-        return tuple(
-            bytes(mapped_bytes[pos : pos + 16])
-            for pos in range(start, end, 16)
-        )
+        return tuple(bytes(mapped_bytes[pos : pos + 16]) for pos in range(start, end, 16))
     return ()
 
 
@@ -672,36 +652,24 @@ def _decode_dense_sidecar_entries(
     previous_owner: bytes | None = None
     for index in range(entry_count):
         record_offset = index_start + index * PTG2_MANIFEST_MEMBERSHIP_INDEX_RECORD_SIZE
-        owner_id, member_offset, member_count = _MEMBERSHIP_INDEX_RECORD.unpack_from(
-            dense_sidecar_bytes, record_offset
-        )
+        owner_id, member_offset, member_count = _MEMBERSHIP_INDEX_RECORD.unpack_from(dense_sidecar_bytes, record_offset)
         if previous_owner is not None and owner_id <= previous_owner:
-            raise PTG2ManifestArtifactError(
-                "dense global membership sidecar owners must be sorted and unique"
-            )
+            raise PTG2ManifestArtifactError("dense global membership sidecar owners must be sorted and unique")
         previous_owner = owner_id
         total_members += member_count
         start = members_start + member_offset * _DENSE_MEMBER_RECORD.size
         end = start + member_count * _DENSE_MEMBER_RECORD.size
         if end > len(dense_sidecar_bytes):
-            raise PTG2ManifestArtifactError(
-                "dense global membership sidecar member block is truncated"
-            )
+            raise PTG2ManifestArtifactError("dense global membership sidecar member block is truncated")
         members: list[bytes] = []
         for pos in range(start, end, _DENSE_MEMBER_RECORD.size):
             local_id = _DENSE_MEMBER_RECORD.unpack_from(dense_sidecar_bytes, pos)[0]
             if local_id >= member_global_count:
-                raise PTG2ManifestArtifactError(
-                    "dense global membership sidecar member id is out of range"
-                )
+                raise PTG2ManifestArtifactError("dense global membership sidecar member id is out of range")
             members.append(member_globals[local_id])
         if tuple(members) != tuple(sorted(set(members))):
-            raise PTG2ManifestArtifactError(
-                "dense global membership sidecar members must be sorted and unique"
-            )
-        dense_sidecar_entries.append(
-            PTG2ManifestSidecarEntry(owner=owner_id, members=tuple(members))
-        )
+            raise PTG2ManifestArtifactError("dense global membership sidecar members must be sorted and unique")
+        dense_sidecar_entries.append(PTG2ManifestSidecarEntry(owner=owner_id, members=tuple(members)))
     return tuple(dense_sidecar_entries), total_members
 
 
@@ -713,9 +681,7 @@ def _read_dense_sidecar_entries(
     """Validate and decode a dense membership sidecar into manifest entries."""
     if len(dense_sidecar_bytes) < _DENSE_MEMBERSHIP_HEADER.size:
         raise PTG2ManifestArtifactError("dense global membership sidecar is missing its header")
-    magic, version, entry_count, member_global_count = _DENSE_MEMBERSHIP_HEADER.unpack_from(
-        dense_sidecar_bytes, 0
-    )
+    magic, version, entry_count, member_global_count = _DENSE_MEMBERSHIP_HEADER.unpack_from(dense_sidecar_bytes, 0)
     if not _is_dense_membership_magic(magic):
         raise PTG2ManifestArtifactError("dense global membership sidecar has an invalid magic header")
     if version != PTG2_MANIFEST_VERSION:
@@ -736,10 +702,7 @@ def _read_dense_sidecar_entries(
         raise PTG2ManifestArtifactError("dense global membership sidecar ended inside the dictionary")
     members_start = globals_end
 
-    member_globals = [
-        bytes(dense_sidecar_bytes[pos : pos + 16])
-        for pos in range(globals_start, globals_end, 16)
-    ]
+    member_globals = [bytes(dense_sidecar_bytes[pos : pos + 16]) for pos in range(globals_start, globals_end, 16)]
     dense_sidecar_entries, total_members = _decode_dense_sidecar_entries(
         dense_sidecar_bytes,
         entry_count=entry_count,
@@ -767,9 +730,7 @@ def _lookup_dense_sidecar_members(
 ) -> tuple[bytes, ...]:
     if len(dense_sidecar_bytes) < _DENSE_MEMBERSHIP_HEADER.size:
         raise PTG2ManifestArtifactError("dense global membership sidecar is missing its header")
-    magic, version, entry_count, member_global_count = _DENSE_MEMBERSHIP_HEADER.unpack_from(
-        dense_sidecar_bytes, 0
-    )
+    magic, version, entry_count, member_global_count = _DENSE_MEMBERSHIP_HEADER.unpack_from(dense_sidecar_bytes, 0)
     if not _is_dense_membership_magic(magic):
         raise PTG2ManifestArtifactError("dense global membership sidecar has an invalid magic header")
     if version != PTG2_MANIFEST_VERSION:
@@ -897,9 +858,7 @@ def membership_index_fence_metadata(path: str | Path) -> dict[str, Any]:
         elif magic == PTG2_MANIFEST_MEMBERSHIP_MAGIC:
             if len(header) < PTG2_MANIFEST_MEMBERSHIP_HEADER_SIZE:
                 raise PTG2ManifestArtifactError("global membership sidecar is missing its header")
-            _magic, version, owner_count = _MEMBERSHIP_HEADER.unpack(
-                header[:PTG2_MANIFEST_MEMBERSHIP_HEADER_SIZE]
-            )
+            _magic, version, owner_count = _MEMBERSHIP_HEADER.unpack(header[:PTG2_MANIFEST_MEMBERSHIP_HEADER_SIZE])
             header_size = PTG2_MANIFEST_MEMBERSHIP_HEADER_SIZE
             record_format = PTG2_MANIFEST_MEMBERSHIP_FORMAT
         else:
@@ -1062,7 +1021,9 @@ def validate_v3_graph_db_entry(metadata: Mapping[str, Any], default_name: str) -
     try:
         fence_owners = tuple(_normalize_global_id(owner) for owner in raw_fence_owners)
     except (TypeError, ValueError) as exc:
-        raise PTG2ManifestArtifactError(f"v3 provider graph artifact {artifact_name!r} has invalid owner fences") from exc
+        raise PTG2ManifestArtifactError(
+            f"v3 provider graph artifact {artifact_name!r} has invalid owner fences"
+        ) from exc
     expected_fence_count = (owner_count + fence_stride - 1) // fence_stride
     if len(fence_owners) != expected_fence_count or fence_owners != tuple(sorted(set(fence_owners))):
         raise PTG2ManifestArtifactError(f"v3 provider graph artifact {artifact_name!r} has invalid owner fences")
@@ -1081,9 +1042,7 @@ def _named_graph_entries(
     for artifact_name, artifact_value in artifacts.items():
         if artifact_name == "sidecars" and isinstance(artifact_value, list):
             named_entries.extend(
-                (f"sidecar_{index}", entry)
-                for index, entry in enumerate(artifact_value)
-                if isinstance(entry, dict)
+                (f"sidecar_{index}", entry) for index, entry in enumerate(artifact_value) if isinstance(entry, dict)
             )
         elif isinstance(artifact_value, dict):
             named_entries.append((str(artifact_name), artifact_value))
@@ -1110,9 +1069,7 @@ def v3_graph_contract_errors(serving_index: Mapping[str, Any]) -> list[str]:
     contract_errors: list[str] = []
     observed_names_by_shard: dict[str, set[str]] = {}
     for default_name, artifact_entry in _named_graph_entries(serving_index):
-        candidate_name = str(
-            artifact_entry.get("name") or artifact_entry.get("kind") or default_name
-        ).strip()
+        candidate_name = str(artifact_entry.get("name") or artifact_entry.get("kind") or default_name).strip()
         if candidate_name in PTG2_V3_OBSOLETE_PROVIDER_ARTIFACT_NAMES:
             contract_errors.append(f"obsolete:{candidate_name}")
             continue

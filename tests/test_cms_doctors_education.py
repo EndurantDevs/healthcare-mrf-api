@@ -227,7 +227,7 @@ async def test_import_rejects_changed_or_malformed_csv(tmp_path, staged_rows, pa
 
 
 async def test_test_mode_limits_physical_input_rows(tmp_path, staged_rows, monkeypatch):
-    monkeypatch.setenv("HLTHPRT_CMS_DOCTORS_TEST_ROWS", "2")
+    monkeypatch.setattr(education, "DEFAULT_TEST_ROWS", 2)
     source_path = tmp_path / "national.csv"
     source_path.write_text(
         f"NPI,Med_sch,Grd_yr\n{NPI},School,2001\n{NPI},School,2001\ninvalid,School,2002\n",

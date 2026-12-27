@@ -27,7 +27,7 @@ from tests.test_provider_directory_fhir_bulk_resume import _checkpoint_identity,
 def files(monkeypatch):
     """Use real NDJSON and validators with an explicit in-memory durable ledger."""
     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_CHECKPOINT_KEY", "synthetic-bulk-retry-key")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_FETCH_ATTEMPTS", "3")
+    monkeypatch.setattr(directory, "DEFAULT_SOURCE_FETCH_RETRY_ATTEMPTS", 3)
     monkeypatch.setattr(directory, "_source_fetch_retry_delay_seconds", lambda _attempt: 0.01)
     source_record = _source()
     source_record.update(canonical_api_base="https://files.example.org", api_base="https://files.example.org")

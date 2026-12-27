@@ -6,7 +6,6 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-import os
 import urllib.parse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -22,36 +21,22 @@ INCREMENTAL_BASELINE_METADATA_KEY = "fhir_incremental_baseline_v1"
 INCREMENTAL_SUMMARY_METADATA_KEY = "fhir_incremental_execution_v1"
 SOURCE_UPDATE_CHECK_METRIC_KEY = "source_update_check"
 SOURCE_ACQUISITION_UNCHANGED_METRIC_KEY = "source_acquisition_unchanged"
-INCREMENTAL_MAX_AGE_DAYS_ENV = "HLTHPRT_PROVIDER_DIRECTORY_INCREMENTAL_MAX_AGE_DAYS"
-DELTA_OVERLAP_SECONDS_ENV = "HLTHPRT_PROVIDER_DIRECTORY_DELTA_OVERLAP_SECONDS"
 DEFAULT_INCREMENTAL_MAX_AGE_DAYS = 30
 DEFAULT_DELTA_OVERLAP_SECONDS = 300
 MAX_DELTA_ROWS = 25_000
 MAX_UNCHANGED_OVERLAP_VERIFY_ROWS = 500
 
 
-def configured_incremental_max_age_days() -> int:
+def configured_incremental_max_age_days(max_age_days: int | None = None) -> int:
     """Return the maximum age in days before forcing a full reconciliation scan."""
-    raw_env = os.getenv(INCREMENTAL_MAX_AGE_DAYS_ENV, "").strip()
-    if not raw_env:
-        return DEFAULT_INCREMENTAL_MAX_AGE_DAYS
-    try:
-        parsed_days = int(raw_env)
-    except ValueError:
-        return DEFAULT_INCREMENTAL_MAX_AGE_DAYS
-    return max(1, min(365, parsed_days))
+    resolved = DEFAULT_INCREMENTAL_MAX_AGE_DAYS if max_age_days is None else max_age_days
+    return max(1, min(365, resolved))
 
 
-def configured_delta_overlap_seconds() -> int:
+def configured_delta_overlap_seconds(overlap_seconds: int | None = None) -> int:
     """Return the overlap window subtracted from max(meta.lastUpdated) on deltas."""
-    raw_env = os.getenv(DELTA_OVERLAP_SECONDS_ENV, "").strip()
-    if not raw_env:
-        return DEFAULT_DELTA_OVERLAP_SECONDS
-    try:
-        parsed_seconds = int(raw_env)
-    except ValueError:
-        return DEFAULT_DELTA_OVERLAP_SECONDS
-    return max(0, min(86_400, parsed_seconds))
+    resolved = DEFAULT_DELTA_OVERLAP_SECONDS if overlap_seconds is None else overlap_seconds
+    return max(0, min(86_400, resolved))
 
 
 def utc_now_iso() -> str:

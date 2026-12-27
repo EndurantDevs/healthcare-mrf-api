@@ -62,33 +62,12 @@ def test_limited_graph_and_price_filters_stop_at_exact_boundaries():
 def test_manifest_limit_configuration_uses_safe_defaults(monkeypatch):
     """Malformed environment values never create unbounded online work."""
 
-    readers_by_environment_variable = {
-        "HLTHPRT_PTG2_MANIFEST_LOCATION_MATCH_LIMIT": (
-            serving._ptg2_manifest_location_match_limit,
-            5000,
-        ),
-        "HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_MULTIPLIER": (
-            serving._ptg2_manifest_location_candidate_multiplier,
-            2,
-        ),
-        "HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_OVERFETCH_CAP": (
-            serving._location_candidate_overfetch_cap,
-            100,
-        ),
-        "HLTHPRT_PTG2_MANIFEST_LOCATION_CANDIDATE_FLOOR": (
-            serving._ptg2_manifest_location_candidate_floor,
-            100,
-        ),
-        "HLTHPRT_PTG2_MANIFEST_SQL_RATE_SCOPE_MAX_IDS": (
-            serving._ptg2_sql_scope_limit,
-            10000,
-        ),
-    }
-    for variable_name, (reader, default) in (
-        readers_by_environment_variable.items()
-    ):
-        monkeypatch.setenv(variable_name, "malformed")
-        assert reader() == default
+    monkeypatch.setenv("HLTHPRT_PTG2_MANIFEST_LOCATION_MATCH_LIMIT", "malformed")
+    assert serving._ptg2_manifest_location_match_limit() == 5000
+    assert serving._ptg2_manifest_location_candidate_multiplier() == 2
+    assert serving._location_candidate_overfetch_cap() == 100
+    assert serving._ptg2_manifest_location_candidate_floor() == 100
+    assert serving._ptg2_sql_scope_limit() == 10000
 
     assert (
         serving._membership_geo_sql(
@@ -98,10 +77,13 @@ def test_manifest_limit_configuration_uses_safe_defaults(monkeypatch):
         )
         is None
     )
-    assert serving._graph_location_probe_batch_size(
-        candidate_limit=200,
-        taxonomy_filter_requested=True,
-    ) == 2000
+    assert (
+        serving._graph_location_probe_batch_size(
+            candidate_limit=200,
+            taxonomy_filter_requested=True,
+        )
+        == 2000
+    )
 
 
 @pytest.mark.asyncio
@@ -112,23 +94,32 @@ async def test_empty_hydration_paths_avoid_io():
         uses_shared_blocks=True,
         shared_snapshot_key=7,
     )
-    assert await serving._version_three_prices_by_key(
-        object(),
-        serving_tables,
-        (),
-    ) == {}
-    assert await serving._prices_for_price_sets(
-        object(),
-        serving_tables,
-        (),
-    ) == {}
+    assert (
+        await serving._version_three_prices_by_key(
+            object(),
+            serving_tables,
+            (),
+        )
+        == {}
+    )
+    assert (
+        await serving._prices_for_price_sets(
+            object(),
+            serving_tables,
+            (),
+        )
+        == {}
+    )
     assert await serving._taxonomy_rows_for_npis(object(), ()) == {}
-    assert await serving._filter_npis_by_taxonomy(
-        object(),
-        {},
-        (),
-        limit=5,
-    ) == ()
+    assert (
+        await serving._filter_npis_by_taxonomy(
+            object(),
+            {},
+            (),
+            limit=5,
+        )
+        == ()
+    )
 
 
 @pytest.mark.asyncio
@@ -155,9 +146,7 @@ async def test_v4_cold_group_traversal_reads_bounded_owner_prefixes(monkeypatch)
     monkeypatch.setattr(
         serving,
         "v4_npi_values_for_keys",
-        AsyncMock(
-            return_value={1: 1234567890, 2: 2234567890, 3: 3234567890}
-        ),
+        AsyncMock(return_value={1: 1234567890, 2: 2234567890, 3: 3234567890}),
     )
 
     member_ids_by_set = await serving._limited_graph_member_ids_by_set(
@@ -194,59 +183,24 @@ def test_filter_fallbacks_and_cache_eviction_are_bounded(monkeypatch):
 
     assert serving._ptg2_row_address_key({"address_payload": {}}) is None
     assert serving._inferred_provider_taxonomy_rule({"code": "99213"}) is None
-    assert serving._manifest_response_row_order_for_direction(
-        {"price_key": 9},
-        descending=True,
-    )[0] == -9
+    assert serving._manifest_response_row_order_for_direction({"price_key": 9}, descending=True)[0] == -9
     assert serving._next_version_three_code_batch_size(None) is None
 
-    monkeypatch.setattr(
-        serving,
-        "resolve_provider_specialty_filter",
-        lambda _args: SimpleNamespace(active=True),
-    )
+    monkeypatch.setattr(serving, "resolve_provider_specialty_filter", lambda _args: SimpleNamespace(active=True))
     assert serving._is_ptg2_provider_filter_requested({"specialty": "synthetic"})
-    monkeypatch.setattr(
-        serving,
-        "provider_sex_exists_sql",
-        lambda *_args, **_kwargs: "provider_sex_match",
-    )
-    monkeypatch.setattr(
-        serving,
-        "resolve_provider_specialty_filter",
-        lambda _args: SimpleNamespace(active=False),
-    )
+    monkeypatch.setattr(serving, "provider_sex_exists_sql", lambda *_args, **_kwargs: "provider_sex_match")
+    monkeypatch.setattr(serving, "resolve_provider_specialty_filter", lambda _args: SimpleNamespace(active=False))
     assert serving._membership_taxonomy_filters({}, {})[0] == "provider_sex_match"
 
     state = serving._V4NpiPrefixState.for_provider_sets(("01" * 16,))
-    prefix_round = serving._V4GroupPrefixRound(
-        {"01" * 16: ()},
-        {"01" * 16: True},
-    )
+    prefix_round = serving._V4GroupPrefixRound({"01" * 16: ()}, {"01" * 16: True})
     with pytest.raises(serving.PTG2ManifestArtifactError, match="exceeds"):
-        serving._mark_v4_prefix_completion(
-            prefix_round,
-            state,
-            {"01" * 16: 1},
-        )
+        serving._mark_v4_prefix_completion(prefix_round, state, {"01" * 16: 1})
 
-    serving_tables = SimpleNamespace(
-        uses_shared_blocks=True,
-        shared_snapshot_key=7,
-    )
-    monkeypatch.setattr(
-        serving,
-        "_PTG2_PROVIDER_NPI_PREFIX_CACHE_MAX_ENTRIES",
-        0,
-    )
+    serving_tables = SimpleNamespace(uses_shared_blocks=True, shared_snapshot_key=7)
+    monkeypatch.setattr(serving, "_PTG2_PROVIDER_NPI_PREFIX_CACHE_MAX_ENTRIES", 0)
     serving._PTG2_PROVIDER_NPI_PREFIX_CACHE.clear()
-    serving._cache_provider_npi_prefix(
-        serving_tables,
-        "01" * 16,
-        1,
-        (1000000001,),
-        is_complete=True,
-    )
+    serving._cache_provider_npi_prefix(serving_tables, "01" * 16, 1, (1000000001,), is_complete=True)
     assert not serving._PTG2_PROVIDER_NPI_PREFIX_CACHE
 
 

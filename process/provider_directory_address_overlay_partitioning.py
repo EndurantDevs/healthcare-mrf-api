@@ -93,14 +93,7 @@ def record_partition_swap_timings(
 
 def _scoped_swap_max_workers() -> int:
     """Resolve bounded leaf-build concurrency for scoped partition swaps."""
-    raw = os.getenv("HLTHPRT_OVERLAY_SWAP_MAX_WORKERS", "").strip()
-    if not raw:
-        return OVERLAY_SCOPED_SWAP_MAX_WORKERS
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return OVERLAY_SCOPED_SWAP_MAX_WORKERS
-    return max(1, min(parsed, 4))
+    return max(1, min(OVERLAY_SCOPED_SWAP_MAX_WORKERS, 4))
 
 
 OVERLAY_PARTITION_INDEX_SUFFIXES: tuple[str, ...] = (

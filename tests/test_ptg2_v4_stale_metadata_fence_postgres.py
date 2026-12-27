@@ -24,9 +24,10 @@ from tests.ptg2_v4_stale_metadata_postgres_support import (
 
 def _configure_reconciler(monkeypatch, schema_name, test_database) -> None:
     configure_test_schema(monkeypatch, schema_name)
-    monkeypatch.setenv(
-        reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-        "3600",
+    monkeypatch.setattr(
+        reconcile,
+        "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+        3600,
     )
     monkeypatch.setattr(reconcile, "db", test_database)
 
@@ -68,13 +69,11 @@ async def _replace_active_fence(connection, schema: str):
     """Replace one active authority row and return both immutable ids."""
 
     original_nonce = await connection.fetchval(
-        f"SELECT fence_nonce FROM {schema}.ptg2_v4_attempt_fence "
-        "WHERE snapshot_id = $1",
+        f"SELECT fence_nonce FROM {schema}.ptg2_v4_attempt_fence WHERE snapshot_id = $1",
         SNAPSHOT_ID,
     )
     await connection.execute(
-        f"DELETE FROM {schema}.ptg2_v4_attempt_fence "
-        "WHERE snapshot_id = $1",
+        f"DELETE FROM {schema}.ptg2_v4_attempt_fence WHERE snapshot_id = $1",
         SNAPSHOT_ID,
     )
     await connection.execute(
@@ -87,8 +86,7 @@ async def _replace_active_fence(connection, schema: str):
         INTERNAL_RUN_ID,
     )
     replacement_nonce = await connection.fetchval(
-        f"SELECT fence_nonce FROM {schema}.ptg2_v4_attempt_fence "
-        "WHERE snapshot_id = $1",
+        f"SELECT fence_nonce FROM {schema}.ptg2_v4_attempt_fence WHERE snapshot_id = $1",
         SNAPSHOT_ID,
     )
     return original_nonce, replacement_nonce
@@ -157,8 +155,7 @@ async def test_deleted_reviewed_fence_is_not_recreated_on_execute(
             test_database,
         )
         await connection.execute(
-            f"DELETE FROM {schema}.ptg2_v4_attempt_fence "
-            "WHERE snapshot_id = $1",
+            f"DELETE FROM {schema}.ptg2_v4_attempt_fence WHERE snapshot_id = $1",
             SNAPSHOT_ID,
         )
 

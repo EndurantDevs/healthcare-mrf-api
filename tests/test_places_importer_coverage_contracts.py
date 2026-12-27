@@ -97,7 +97,7 @@ async def test_places_detect_and_validation_fail_closed_for_empty_or_sparse_stag
     stage = SimpleNamespace(__tablename__="places_stage")
     monkeypatch.setattr(places, "_is_table_available", AsyncMock(return_value=True))
     monkeypatch.setattr(places.db, "scalar", AsyncMock(return_value=2))
-    monkeypatch.setenv("HLTHPRT_PLACES_ZCTA_MIN_ROWS", "3")
+    monkeypatch.setattr(places, "DEFAULT_MIN_ROWS", 3)
     with pytest.raises(RuntimeError, match="below minimum"):
         await places._validated_places_stage_rows(stage, "mrf", {"test_mode": False})
 
@@ -154,7 +154,7 @@ async def test_places_validation_allows_production_stage_at_minimum(monkeypatch)
     stage = SimpleNamespace(__tablename__="places_stage")
     monkeypatch.setattr(places, "_is_table_available", AsyncMock(return_value=True))
     monkeypatch.setattr(places.db, "scalar", AsyncMock(return_value=3))
-    monkeypatch.setenv("HLTHPRT_PLACES_ZCTA_MIN_ROWS", "3")
+    monkeypatch.setattr(places, "DEFAULT_MIN_ROWS", 3)
     assert await places._validated_places_stage_rows(stage, "mrf", {"test_mode": False}) == 3
 
 

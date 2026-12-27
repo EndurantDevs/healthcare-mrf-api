@@ -1526,14 +1526,11 @@ async def test_relationship_completeness_requires_matching_row_count(monkeypatch
         await cms.relationships.assert_complete(fake_fhir, "dataset-synthetic", "a" * 64)
 
 
-def test_stage_executor_follows_the_worker_setting(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_CMS_NPD_STAGE_WORKERS", "0")
-    assert cms._stage_executor() is None
-    monkeypatch.setenv("HLTHPRT_CMS_NPD_STAGE_WORKERS", "many")
+def test_stage_executor_follows_the_worker_setting():
+    assert cms._stage_executor(0) is None
     with pytest.raises(RuntimeError, match="cms_npd_stage_workers_invalid"):
-        cms._stage_executor()
-    monkeypatch.setenv("HLTHPRT_CMS_NPD_STAGE_WORKERS", "2")
-    executor = cms._stage_executor()
+        cms._stage_executor("many")
+    executor = cms._stage_executor(2)
     try:
         assert executor._max_workers == 2
     finally:

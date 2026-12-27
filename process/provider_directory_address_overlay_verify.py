@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -26,6 +25,7 @@ DEFAULT_VERIFY_MAX_WORKERS = 2
 MAX_VERIFY_MAX_WORKERS = 4
 DEFAULT_VERIFY_GATHER_WORKERS = 4
 MAX_VERIFY_GATHER_WORKERS = 8
+VERIFY_GATHER_WORKERS_OVERRIDE: int | None = None
 DIGEST_MODE_SEEDED = "seeded"
 DIGEST_MODE_LEGACY = "exact_legacy"
 
@@ -492,17 +492,6 @@ def _pick_max_timestamp_text(pairs: list[tuple[Any, str | None]]) -> tuple[Any, 
     return best_raw, best_text
 
 
-def _env_bounded_int(env_name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw = (os.getenv(env_name) or "").strip()
-    if not raw:
-        return default
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return default
-    return max(minimum, min(maximum, parsed))
-
-
 def _raw_pool_total_capacity(fhir: Any) -> int | None:
     """Return configured pool_size + max_overflow without clamping, or None if unavailable."""
     engine = getattr(getattr(fhir, "db", None), "engine", None)
@@ -532,27 +521,20 @@ def _available_pool_worker_capacity(fhir: Any) -> int | None:
 
 
 def _verify_worker_limits(fhir: Any = None) -> tuple[int, int]:
-    max_workers = _env_bounded_int(
-        "HLTHPRT_OVERLAY_VERIFY_MAX_WORKERS",
-        DEFAULT_VERIFY_MAX_WORKERS,
-        minimum=1,
-        maximum=MAX_VERIFY_MAX_WORKERS,
-    )
+    max_workers = max(1, min(MAX_VERIFY_MAX_WORKERS, DEFAULT_VERIFY_MAX_WORKERS))
     if fhir is not None:
         available = _available_pool_worker_capacity(fhir)
         if available is not None:
             max_workers = min(max_workers, available)
-    gather_workers = _env_bounded_int(
-        "HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS",
-        DEFAULT_VERIFY_GATHER_WORKERS,
-        minimum=1,
-        maximum=MAX_VERIFY_GATHER_WORKERS,
+    raw_gather = (
+        DEFAULT_VERIFY_GATHER_WORKERS if VERIFY_GATHER_WORKERS_OVERRIDE is None else VERIFY_GATHER_WORKERS_OVERRIDE
     )
+    gather_workers = max(1, min(MAX_VERIFY_GATHER_WORKERS, raw_gather))
     return max_workers, gather_workers
 
 
 def _explicit_verify_gather_env_limit(fhir: Any) -> int | None:
-    if not (os.getenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS") or "").strip():
+    if VERIFY_GATHER_WORKERS_OVERRIDE is None:
         return None
     return _verify_worker_limits(fhir)[1]
 
@@ -651,9 +633,7 @@ async def _run_on_target_or_leaves(
     )
     if leaves is None:
         return [await query_fn(table_ref, effective_gather if gather_workers is not None else None)]
-    has_explicit_gather = gather_workers is not None or bool(
-        (os.getenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS") or "").strip()
-    )
+    has_explicit_gather = gather_workers is not None or VERIFY_GATHER_WORKERS_OVERRIDE is not None
     leaf_gather_counts = (
         [effective_gather] * len(leaves)
         if has_explicit_gather

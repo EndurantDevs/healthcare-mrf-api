@@ -262,7 +262,7 @@ async def test_retryable_http_exhaustion_is_fixed_and_redacted(
     _clock, sleep = _retry_clock(monkeypatch)
     recorder = Mock(wraps=importer._record_terminal_source_fetch_diagnostic)
     generic_attempts = Mock(side_effect=AssertionError("generic policy used"))
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_FETCH_ATTEMPTS", "99")
+    monkeypatch.setattr(importer, "DEFAULT_SOURCE_FETCH_RETRY_ATTEMPTS", 99)
     monkeypatch.setattr(importer, "_fetch_current_version_census_json_once", attempt)
     monkeypatch.setattr(importer, "_source_fetch_retry_attempts", generic_attempts)
     monkeypatch.setattr(importer, "_record_terminal_source_fetch_diagnostic", recorder)

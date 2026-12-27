@@ -7,7 +7,6 @@ import datetime
 import hashlib
 import html
 import json
-import os
 import re
 from dataclasses import asdict, is_dataclass
 from decimal import Decimal, InvalidOperation
@@ -17,9 +16,8 @@ from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from dateutil.parser import parse as parse_date
 
-from process.ptg_parts.config import PTG2_HASH_MODE_ENV
+from process.ptg_parts.config import PTG2_DEFAULT_HASH_MODE
 from process.ptg_parts.domain import PTG2_MONEY_KEYS, PTG2_SET_LIKE_KEYS, PTG2_STRIPPED_QUERY_PARAMS
-
 
 _HEALTHSPARQ_TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 
@@ -66,7 +64,7 @@ def money_number(value: Any) -> int | float | None:
     """Convert normalized money text to a numeric value."""
     try:
         normalized = normalize_money(value)
-    except (TypeError, ValueError, InvalidOperation):
+    except TypeError, ValueError, InvalidOperation:
         return None
     if normalized is None:
         return None
@@ -125,10 +123,7 @@ def _canonicalize_for_json(input_value: Any, key: str | None = None) -> Any:
     if isinstance(input_value, tuple):
         return _canonicalize_for_json(list(input_value), key=key)
     if isinstance(input_value, list):
-        normalized_list = [
-            _canonicalize_for_json(list_entry, key=key)
-            for list_entry in input_value
-        ]
+        normalized_list = [_canonicalize_for_json(list_entry, key=key) for list_entry in input_value]
         if key_name in PTG2_SET_LIKE_KEYS:
             return sorted(normalized_list, key=_canonical_sort_key)
         return normalized_list
@@ -143,9 +138,7 @@ def _canonicalize_for_json(input_value: Any, key: str | None = None) -> Any:
             elif child_key_name.endswith("_date") or child_key_name in {"expiration_date", "last_updated_on"}:
                 normalized_mapping[child_key_text] = normalize_date(child_value)
             else:
-                normalized_mapping[child_key_text] = _canonicalize_for_json(
-                    child_value, key=child_key_text
-                )
+                normalized_mapping[child_key_text] = _canonicalize_for_json(child_value, key=child_key_text)
         return normalized_mapping
     return input_value
 
@@ -164,11 +157,16 @@ def canonical_json_dumps(value: Any) -> str:
     )
 
 
-def semantic_hash(value: Any, domain: str | None = None) -> str:
+def semantic_hash(
+    value: Any,
+    domain: str | None = None,
+    *,
+    hash_mode: str | None = None,
+) -> str:
     """Return the configured deterministic hash for canonicalized PTG2 data."""
     payload = {"domain": domain, "payload": _canonicalize_for_json(value)} if domain else _canonicalize_for_json(value)
     payload_bytes = canonical_json_dumps(payload).encode("utf-8")
-    mode = str(os.getenv(PTG2_HASH_MODE_ENV, "checksum64")).strip().lower()
+    mode = str(PTG2_DEFAULT_HASH_MODE if hash_mode is None else hash_mode).strip().lower()
     if mode == "sha256":
         return sha256_bytes(payload_bytes)
     if mode in {"blake2", "blake2b", "blake2_128"}:
@@ -212,10 +210,7 @@ def _healthsparq_tenant_from_source_index(
     """Return the bounded HealthSparq tenant segment for one source index."""
 
     source_index = urlsplit(html.unescape(str(source_index_url or "").strip()))
-    if (
-        target_url.hostname != "mrf.healthsparq.com"
-        or source_index.hostname != target_url.hostname
-    ):
+    if target_url.hostname != "mrf.healthsparq.com" or source_index.hostname != target_url.hostname:
         return None
     path_segments = [segment for segment in source_index.path.split("/") if segment]
     if (
@@ -284,11 +279,7 @@ def _normalize_healthsparq_source_url(
         if parsed.path.startswith("//"):
             return raw_url
     if parsed.path.startswith("//"):
-        source_path_segments = [
-            segment
-            for segment in urlsplit(str(source_index_url or "")).path.split("/")
-            if segment
-        ]
+        source_path_segments = [segment for segment in urlsplit(str(source_index_url or "")).path.split("/") if segment]
         if len(source_path_segments) >= 6:
             return raw_url
         return urlunsplit(
@@ -311,16 +302,11 @@ def _normalize_asr_source_url(parsed, raw_url: str) -> str:
     if parsed.path.rstrip("/").lower() != "/home/umbraco/surface/mrfdownload/index":
         return raw_url
     query_parameter_map = {
-        key.lower(): query_value
-        for key, query_value in parse_qsl(parsed.query, keep_blank_values=True)
+        key.lower(): query_value for key, query_value in parse_qsl(parsed.query, keep_blank_values=True)
     }
-    group_number = query_parameter_map.get("g") or query_parameter_map.get(
-        "groupnumber"
-    )
+    group_number = query_parameter_map.get("g") or query_parameter_map.get("groupnumber")
     file_id = query_parameter_map.get("i") or query_parameter_map.get("fileid")
-    file_type = query_parameter_map.get("t") or query_parameter_map.get(
-        "filetype"
-    )
+    file_type = query_parameter_map.get("t") or query_parameter_map.get("filetype")
     if not all((group_number, file_id, file_type)):
         return raw_url
     return urlunsplit(

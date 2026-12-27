@@ -179,9 +179,10 @@ async def test_pg18_clone_capacity_wave_and_target_actual_reuse(
     caplog,
 ):
     async with _artifact_fixture(monkeypatch) as fixture:
-        monkeypatch.setenv(
-            importer.PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV,
-            "1",
+        monkeypatch.setattr(
+            importer,
+            "DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED",
+            True,
         )
         caplog.set_level(logging.INFO, logger=importer.__name__)
         await importer._materialize_artifact_resource_waves(

@@ -73,21 +73,9 @@ CSV_PRIMARY_ENCODING = "utf-8-sig"
 CSV_FALLBACK_ENCODING = "cp1252"
 CSV_PROBE_CHUNK_SIZE = 1024 * 1024
 
-STRICT_SOURCE_PRESENCE = str(os.getenv("HLTHPRT_PROVIDER_ENRICHMENT_STRICT_SOURCE_PRESENCE", "1")).strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-ENABLE_NPPES_GAP_CHECK = str(os.getenv("HLTHPRT_PROVIDER_ENRICHMENT_ENABLE_NPPES_GAP_CHECK", "0")).strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
-INCLUDE_PROVIDER_ENRICHMENT_HISTORY = str(
-    os.getenv("HLTHPRT_PROVIDER_ENRICHMENT_INCLUDE_HISTORY", "0")
-).strip().lower() in {"1", "true", "yes", "on"}
+STRICT_SOURCE_PRESENCE = True
+ENABLE_NPPES_GAP_CHECK = False
+INCLUDE_PROVIDER_ENRICHMENT_HISTORY = False
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -761,16 +749,10 @@ async def _discover_ffs_resource_bundle(
 
 def _provider_enrichment_distribution_limit(test_mode: bool) -> int | None:
     if test_mode:
-        return _env_optional_limit(
-            "HLTHPRT_PROVIDER_ENRICHMENT_TEST_MAX_SOURCES_PER_DATASET",
-            TEST_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET,
-        )
+        return TEST_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET
     if INCLUDE_PROVIDER_ENRICHMENT_HISTORY:
         return None
-    return _env_optional_limit(
-        "HLTHPRT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET",
-        DEFAULT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET,
-    )
+    return DEFAULT_PROVIDER_ENRICHMENT_MAX_SOURCES_PER_DATASET
 
 
 def _catalog_distribution_source(
@@ -1523,14 +1505,8 @@ async def _prepare_provider_enrichment_import(
         test_mode=test_mode,
         db_schema=db_schema,
         sources=discovered_sources,
-        batch_size=_env_positive_int(
-            "HLTHPRT_PROVIDER_ENRICHMENT_BATCH_SIZE",
-            DEFAULT_PROVIDER_ENRICHMENT_BATCH_SIZE,
-        ),
-        max_pending_save_tasks=_env_positive_int(
-            "HLTHPRT_PROVIDER_ENRICHMENT_MAX_PENDING_SAVE_TASKS",
-            DEFAULT_MAX_PENDING_SAVE_TASKS,
-        ),
+        batch_size=int(DEFAULT_PROVIDER_ENRICHMENT_BATCH_SIZE),
+        max_pending_save_tasks=int(DEFAULT_MAX_PENDING_SAVE_TASKS),
     )
     _report_provider_enrichment_discovery(
         enrichment_import,

@@ -4,10 +4,10 @@ import pytest
 
 from process.clinical_reference import (
     _build_clinical_area_rows,
+    _mesh_clinical_area_root,
     _redact_sensitive_url,
     _selected_sources,
     _umls_download_url,
-    _mesh_clinical_area_root,
 )
 
 
@@ -19,7 +19,6 @@ def test_mesh_clinical_area_root_supports_broad_mesh_branches():
 
 
 def test_selected_sources_excludes_restricted_terminologies_by_default(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_CLINICAL_REFERENCE_SOURCES", raising=False)
     monkeypatch.delenv("HLTHPRT_ENABLE_RESTRICTED_TERMINOLOGIES", raising=False)
 
     assert "snomed" not in _selected_sources(None)
@@ -127,14 +126,23 @@ def test_build_clinical_area_rows_maps_mesh_and_rxnorm_to_areas():
 
     assert {clinical_area_row["clinical_area_id"] for clinical_area_row in areas} == {"mesh:C14", "mesh:E04"}
     assert {
-        (area_condition_row["clinical_area_id"], area_condition_row["condition_system"], area_condition_row["condition_code"])
+        (
+            area_condition_row["clinical_area_id"],
+            area_condition_row["condition_system"],
+            area_condition_row["condition_code"],
+        )
         for area_condition_row in area_conditions
     } == {
         ("mesh:C14", "MESH", "D006331"),
         ("mesh:C14", "MESH", "D002318"),
     }
     assert {
-        (area_treatment_row["clinical_area_id"], area_treatment_row["treatment_system"], area_treatment_row["treatment_code"], area_treatment_row["source"])
+        (
+            area_treatment_row["clinical_area_id"],
+            area_treatment_row["treatment_system"],
+            area_treatment_row["treatment_code"],
+            area_treatment_row["source"],
+        )
         for area_treatment_row in area_treatments
     } == {
         ("mesh:E04", "MESH", "D013514", "nlm_mesh_tree"),

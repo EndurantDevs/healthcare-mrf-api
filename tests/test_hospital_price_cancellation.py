@@ -16,7 +16,6 @@ from tests.hospital_price_orchestration_support import (
     orchestrator_module,
 )
 
-
 _ArtifactStore = ArtifactStore
 _orchestrator_module = orchestrator_module
 
@@ -50,16 +49,12 @@ async def test_cancellation_guard_returns_completed_operation():
     async def operation():
         return "done"
 
-    assert await orchestrator._guard_cancellation(
-        {}, {}, operation(), [], "owner", 30, 10
-    ) == "done"
+    assert await orchestrator._guard_cancellation({}, {}, operation(), [], "owner", 30, 10) == "done"
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("heartbeat_seconds", [0, 1_000])
-async def test_cancellation_monitor_checks_and_renews(
-    monkeypatch, heartbeat_seconds
-):
+async def test_cancellation_monitor_checks_and_renews(monkeypatch, heartbeat_seconds):
     orchestrator = _orchestrator_module()
     calls_by_kind = {"checks": 0, "renewals": 0}
 
@@ -74,15 +69,13 @@ async def test_cancellation_monitor_checks_and_renews(
     async def operation():
         await asyncio.Future()
 
-    monkeypatch.setattr(orchestrator._runtime, "positive_env", lambda *_args: 0)
+    monkeypatch.setattr(orchestrator._runtime, "DEFAULT_CANCEL_POLL_SECONDS", 0)
     monkeypatch.setattr(orchestrator._runtime, "raise_if_cancelled", check_cancelled)
     monkeypatch.setattr(orchestrator._runtime, "renew_attempt_leases", renew)
 
     with pytest.raises(RuntimeError, match="cancelled"):
         await asyncio.wait_for(
-            orchestrator._guard_cancellation(
-                {}, {}, operation(), [], "owner", 30, heartbeat_seconds
-            ),
+            orchestrator._guard_cancellation({}, {}, operation(), [], "owner", 30, heartbeat_seconds),
             timeout=1,
         )
     assert calls_by_kind == {
@@ -114,9 +107,7 @@ async def test_bounded_failure_cancels_and_drains_siblings():
 @pytest.mark.asyncio
 async def test_bounded_outer_cancel_does_not_interrupt_async_cleanup():
     orchestrator = _orchestrator_module()
-    operation_started_by_name = {
-        "fast": asyncio.Event(), "slow": asyncio.Event()
-    }
+    operation_started_by_name = {"fast": asyncio.Event(), "slow": asyncio.Event()}
     cleanup_started = asyncio.Event()
     allow_cleanup = asyncio.Event()
     cleanup_finished = asyncio.Event()
@@ -136,12 +127,8 @@ async def test_bounded_outer_cancel_does_not_interrupt_async_cleanup():
                     cleanup_interrupted.set()
                     raise
 
-    bounded_task = asyncio.create_task(
-        orchestrator._bounded(("fast", "slow"), 2, operation)
-    )
-    await asyncio.gather(
-        *(started.wait() for started in operation_started_by_name.values())
-    )
+    bounded_task = asyncio.create_task(orchestrator._bounded(("fast", "slow"), 2, operation))
+    await asyncio.gather(*(started.wait() for started in operation_started_by_name.values()))
     bounded_task.cancel()
     await cleanup_started.wait()
     await asyncio.sleep(0)
@@ -209,9 +196,7 @@ async def test_cancellation_guard_drains_operation_after_repeated_cancel():
             cleanup_finished.set()
 
     guarded = asyncio.create_task(
-        orchestrator._guard_cancellation(
-            {}, {}, operation(), [], "hospital-prices:test", 300, 60
-        )
+        orchestrator._guard_cancellation({}, {}, operation(), [], "hospital-prices:test", 300, 60)
     )
     await operation_started.wait()
     guarded.cancel()
@@ -238,14 +223,8 @@ async def test_cancelled_format_detection_is_drained(tmp_path, monkeypatch):
         return "json"
 
     monkeypatch.setattr(orchestrator, "detect_hospital_mrf_format", detect_format)
-    raw = SimpleNamespace(
-        raw_sha256="a" * 64, raw_path=str(tmp_path / "source.json"), byte_count=2
-    )
-    operation = asyncio.create_task(
-        orchestrator._ensure_content(
-            {}, {}, _ArtifactStore(tmp_path), raw, 2048, 1024, 1
-        )
-    )
+    raw = SimpleNamespace(raw_sha256="a" * 64, raw_path=str(tmp_path / "source.json"), byte_count=2)
+    operation = asyncio.create_task(orchestrator._ensure_content({}, {}, _ArtifactStore(tmp_path), raw, 2048, 1024, 1))
     assert await asyncio.to_thread(detection_started.wait, 1)
 
     operation.cancel()

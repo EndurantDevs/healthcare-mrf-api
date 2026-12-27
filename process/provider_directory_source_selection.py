@@ -5,7 +5,6 @@ import asyncio
 import contextlib
 import contextvars
 import json
-import os
 import posixpath
 import ssl
 import urllib.parse
@@ -883,12 +882,13 @@ async def probe_with_deadline(directory, source_record, *, isolate_tls, timeout,
         )
 
 
-def probe_flush_every():
+DEFAULT_PROBE_FLUSH_EVERY = 50
+SOURCE_PROBE_HARD_TIMEOUT_OVERRIDE: int | None = None
+
+
+def probe_flush_every() -> int:
     """Retain bounded capability and source update batches."""
-    try:
-        return max(1, int(os.getenv("HLTHPRT_PROVIDER_DIRECTORY_PROBE_FLUSH_EVERY", "50")))
-    except ValueError:
-        return 50
+    return max(1, int(DEFAULT_PROBE_FLUSH_EVERY))
 
 
 LOCATOR_ADAPTERS = (
@@ -1424,12 +1424,8 @@ def source_probe_hard_timeout_seconds(directory, source_record, *, timeout):
             {**source_record, "canonical_api_base": api_base}, resource_type, timeout
         )
         request_count = 1
-    env_value = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PROBE_HARD_TIMEOUT")
-    if env_value:
-        try:
-            return max(1, int(env_value))
-        except ValueError:
-            return max(timeout + 1, (timeout * request_count) + 2)
+    if SOURCE_PROBE_HARD_TIMEOUT_OVERRIDE is not None:
+        return max(1, int(SOURCE_PROBE_HARD_TIMEOUT_OVERRIDE))
     return max(timeout + 1, (timeout * request_count) + 2)
 
 

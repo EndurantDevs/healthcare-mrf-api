@@ -182,7 +182,7 @@ def test_download_text_aborts_oversize_body(monkeypatch):
     try:
         port = server.server_address[1]
         monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-        monkeypatch.setenv("HLTHPRT_FETCH_MAX_BYTES", str(16 * 1024))
+        monkeypatch.setattr("process.ms_drg_sources.fetch_max_bytes", lambda _default: 16 * 1024)
 
         with pytest.raises(ValueError, match="exceeds"):
             ms_drg._download_text(f"http://127.0.0.1:{port}/toc.html")

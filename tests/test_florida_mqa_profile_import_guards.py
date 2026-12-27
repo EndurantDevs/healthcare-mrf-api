@@ -138,7 +138,6 @@ async def test_import_rejects_unsafe_publication_and_retention_settings(
 async def test_import_requires_credentials_and_rejects_unknown_sources(monkeypatch):
     monkeypatch.setattr(florida, "load_dotenv", lambda *_args, **_kwargs: None)
     monkeypatch.delenv("HLTHPRT_FL_MQA_USERNAME", raising=False)
-    monkeypatch.delenv("HLTHPRT_FL_MQA_EMAIL", raising=False)
     monkeypatch.delenv("HLTHPRT_FL_MQA_PASSWORD", raising=False)
 
     with pytest.raises(RuntimeError, match="USERNAME and .*PASSWORD are required"):
@@ -241,16 +240,8 @@ async def test_missing_required_header_is_persisted_before_import_fails(
             manage_db=False,
         )
 
-    artifacts = [
-        source_rows
-        for model, source_rows, _key in captured
-        if model is florida.ProviderProfileArtifact
-    ]
-    runs = [
-        source_rows
-        for model, source_rows, _key in captured
-        if model is florida.ProviderProfileImportRun
-    ]
+    artifacts = [source_rows for model, source_rows, _key in captured if model is florida.ProviderProfileArtifact]
+    runs = [source_rows for model, source_rows, _key in captured if model is florida.ProviderProfileImportRun]
     assert artifacts[-1][0]["header"] == ["pro_cde"]
     source_metrics = runs[-1][0]["metrics"]["source_metrics"]["profile_master"]
     assert source_metrics["schema_complete"] is False
@@ -288,11 +279,7 @@ async def test_inconsistent_member_header_is_persisted_before_import_fails(
             manage_db=False,
         )
 
-    runs = [
-        source_rows
-        for model, source_rows, _key in captured
-        if model is florida.ProviderProfileImportRun
-    ]
+    runs = [source_rows for model, source_rows, _key in captured if model is florida.ProviderProfileImportRun]
     source_metrics = runs[-1][0]["metrics"]["source_metrics"]["profile_master"]
     assert source_metrics["schema_complete"] is False
     assert source_metrics["missing_required_fields"] == ["inconsistent_header"]
@@ -469,6 +456,4 @@ async def test_failure_status_persistence_error_is_reported_without_masking_sour
 
     failed = events[-1]
     assert failed["phase"] == "failed"
-    assert failed["error"]["status_persistence_error"] == (
-        "database status write failed"
-    )
+    assert failed["error"]["status_persistence_error"] == ("database status write failed")

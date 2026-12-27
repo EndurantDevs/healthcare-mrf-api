@@ -197,10 +197,10 @@ async def _catalog_source_database(settings, tmp_path, owned, actors):
         else ()
     )
     settings.setenv(imported._DSN_ENV, owned.render_as_string(hide_password=False))
-    settings.setenv("HLTHPRT_CMS_NPD_STAGE_WORKERS", "0")
+    settings.setattr("process.provider_directory_cms_npd.DEFAULT_STAGE_WORKERS", 0)
     settings.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
-    settings.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "true")
-    settings.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "2")
+    settings.setattr(native.entity_address_unified, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
+    settings.setattr(native.entity_address_unified, "DEFAULT_MIN_ROWS", 2)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     async with native.source_native_publication_database(
         settings, tmp_path, commit, metadata_read_roles=metadata_read_roles

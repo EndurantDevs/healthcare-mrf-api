@@ -98,15 +98,7 @@ def test_artifact_progress_emits_truthful_byte_or_item_measurement(
     emitted_lines = []
     live_updates = []
     monkeypatch.setattr(progress.time, "monotonic", lambda: 10)
-    monkeypatch.setattr(
-        progress,
-        "_env_int",
-        lambda name, default: (
-            expected_items
-            if name == progress.PTG2_EXPECTED_IN_NETWORK_ITEMS_ENV
-            else default
-        ),
-    )
+    monkeypatch.setattr(progress, "PTG2_DEFAULT_EXPECTED_IN_NETWORK_ITEMS", expected_items)
     monkeypatch.setattr(progress, "_emit_screen_line", emitted_lines.append)
     monkeypatch.setattr(progress.logger, "info", emitted_lines.append)
     monkeypatch.setattr(

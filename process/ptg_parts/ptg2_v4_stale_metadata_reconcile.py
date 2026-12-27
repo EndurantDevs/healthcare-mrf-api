@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Any, Mapping
 
@@ -31,17 +30,15 @@ from process.ptg_parts.ptg2_v4_stale_metadata_store import (
     load_stale_metadata_context,
 )
 from process.ptg_parts.ptg2_v4_stale_metadata_types import (
+    PTG2_V4_STALE_METADATA_CONTRACT,
+    PTG2_V4_STALE_METADATA_MARKER,
+    PTG2_V4_STALE_METADATA_SECONDS_DEFAULT,
+    PTG2_V4_STALE_METADATA_SECONDS_MINIMUM,
     PTG2V4StaleMetadataConflict,
     PTG2V4StaleMetadataContext,
     PTG2V4StaleMetadataRequest,
     PTG2V4StaleMetadataWrite,
-    PTG2_V4_STALE_METADATA_CONTRACT,
-    PTG2_V4_STALE_METADATA_MARKER,
-    PTG2_V4_STALE_METADATA_SECONDS_DEFAULT,
-    PTG2_V4_STALE_METADATA_SECONDS_ENV,
-    PTG2_V4_STALE_METADATA_SECONDS_MINIMUM,
 )
-
 
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
@@ -51,9 +48,7 @@ _PAIR_LOCK_NAMESPACE = "ptg2-v4-stale-metadata-pair-v1"
 def _normalized_identifier(value: str, *, field_name: str) -> str:
     normalized = str(value or "").strip()
     if not _IDENTIFIER_RE.fullmatch(normalized):
-        raise ValueError(
-            f"{field_name} must be a 1-96 character PTG identifier"
-        )
+        raise ValueError(f"{field_name} must be a 1-96 character PTG identifier")
     return normalized
 
 
@@ -65,19 +60,12 @@ def _normalized_plan_digest(value: str) -> str:
 
 
 def _server_stale_after_seconds() -> int:
-    raw_value = os.getenv(PTG2_V4_STALE_METADATA_SECONDS_ENV)
-    if raw_value is None:
-        return PTG2_V4_STALE_METADATA_SECONDS_DEFAULT
-    try:
-        configured_value = int(str(raw_value).strip())
-    except ValueError as exc:
-        raise RuntimeError(
-            f"{PTG2_V4_STALE_METADATA_SECONDS_ENV} must be an integer"
-        ) from exc
+    configured_value = PTG2_V4_STALE_METADATA_SECONDS_DEFAULT
+    if isinstance(configured_value, bool) or not isinstance(configured_value, int):
+        raise RuntimeError("PTG2 V4 stale metadata threshold must be an integer")
     if configured_value < PTG2_V4_STALE_METADATA_SECONDS_MINIMUM:
         raise RuntimeError(
-            f"{PTG2_V4_STALE_METADATA_SECONDS_ENV} must be at least "
-            f"{PTG2_V4_STALE_METADATA_SECONDS_MINIMUM}"
+            f"PTG2 V4 stale metadata threshold must be at least {PTG2_V4_STALE_METADATA_SECONDS_MINIMUM}"
         )
     return configured_value
 
@@ -163,15 +151,8 @@ async def _lock_stale_target(
         source_key=f"snapshot_{request.snapshot_id}",
     )
     await session.execute(
-        db.text(
-            "SELECT pg_advisory_xact_lock("
-            "hashtextextended(:pair_lock_key, 0))"
-        ),
-        {
-            "pair_lock_key": (
-                f"{_PAIR_LOCK_NAMESPACE}:{request.target_digest}"
-            )
-        },
+        db.text("SELECT pg_advisory_xact_lock(hashtextextended(:pair_lock_key, 0))"),
+        {"pair_lock_key": (f"{_PAIR_LOCK_NAMESPACE}:{request.target_digest}")},
     )
 
 
@@ -189,20 +170,13 @@ def _reviewed_marker(
         )
         assert marker_by_field is not None
         if marker_by_field["plan_digest"] != request.expected_plan_digest:
-            raise PTG2V4StaleMetadataConflict(
-                "expected plan digest does not match the completed "
-                "reconciliation"
-            )
+            raise PTG2V4StaleMetadataConflict("expected plan digest does not match the completed reconciliation")
         return marker_by_field, True
     if plan_by_field["status"] != "ready":
         joined_reasons = ",".join(plan_by_field["reason_codes"])
-        raise PTG2V4StaleMetadataConflict(
-            "stale-build target is not eligible: " + joined_reasons
-        )
+        raise PTG2V4StaleMetadataConflict("stale-build target is not eligible: " + joined_reasons)
     if plan_by_field["plan_digest"] != request.expected_plan_digest:
-        raise PTG2V4StaleMetadataConflict(
-            "stale-build state changed after plan review"
-        )
+        raise PTG2V4StaleMetadataConflict("stale-build state changed after plan review")
     return (
         build_stale_marker(
             plan_by_field=plan_by_field,
@@ -270,9 +244,7 @@ async def reconcile_v4_stale_metadata(
     )
     async with ptg2_lifecycle_transaction(
         db,
-        busy_message=(
-            "PTG V4 stale-metadata lifecycle transaction is busy; retry"
-        ),
+        busy_message=("PTG V4 stale-metadata lifecycle transaction is busy; retry"),
     ) as session:
         marker_by_field, is_idempotent = await _reconcile_locked(
             session,

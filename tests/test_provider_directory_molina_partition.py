@@ -309,7 +309,7 @@ class MolinaCursorMarkHelpersTest(unittest.TestCase):
         )
         with (
             mock.patch.object(directory.source_proxy, "selected_run", return_value=object()),
-            mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: ""}, clear=False),
+            mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", None),
         ):
             self.assertTrue(
                 molina.should_use_partition_scan(directory, source_record_by_field, "PractitionerRole", legacy_resume)
@@ -336,9 +336,8 @@ class MolinaCursorMarkHelpersTest(unittest.TestCase):
             directory, source_record_by_field, f"{molina.API_BASE}/PractitionerRole?_count=50"
         )
         self.assertIs(slots_cls, fhir_response._ProxiedAimdRequestSlots)
-        with mock.patch.dict("os.environ", {molina.PARTITION_CONCURRENCY_ENV: ""}, clear=False):
-            self.assertGreaterEqual(molina.request_concurrency(directory, [source_record_by_field]), 40)
-            self.assertGreaterEqual(bcbs_mi.request_concurrency(directory, [source_record_by_field]), 40)
+        self.assertGreaterEqual(molina.request_concurrency(directory, [source_record_by_field]), 40)
+        self.assertGreaterEqual(bcbs_mi.request_concurrency(directory, [source_record_by_field]), 40)
 
     def test_filter_slice_entries_validates_full_page_after_upper_boundary(self) -> None:
         entries = [
@@ -369,7 +368,8 @@ class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):
 
         request = _build_molina_request("Organization", row_batch_handler=_write_rows)
         with (
-            mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: "true", molina.PARTITION_SLICES_ENV: "6"}),
+            mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", True),
+            mock.patch.object(molina, "DEFAULT_PARTITION_SLICES", 6),
             mock.patch.object(directory.source_proxy, "selected_run", return_value=object()),
         ):
             fetch_result = await bcbs_mi.dispatch_partitioned(
@@ -421,7 +421,8 @@ class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):
 
         request = _build_molina_request("PractitionerRole", resume_state=legacy_resume, row_batch_handler=_write_rows)
         with (
-            mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: "true", molina.PARTITION_SLICES_ENV: "5"}),
+            mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", True),
+            mock.patch.object(molina, "DEFAULT_PARTITION_SLICES", 5),
             mock.patch.object(directory.source_proxy, "selected_run", return_value=object()),
         ):
             fetch_result = await molina_partition.maybe_fetch_partitioned(fake_dir, request)
@@ -452,7 +453,8 @@ class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):
 
         request = _build_molina_request("PractitionerRole", run_id="run_1", row_batch_handler=_write_rows)
         with (
-            mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: "true", molina.PARTITION_SLICES_ENV: "4"}),
+            mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", True),
+            mock.patch.object(molina, "DEFAULT_PARTITION_SLICES", 4),
             mock.patch.object(directory.source_proxy, "selected_run", return_value=object()),
         ):
             first_result = await molina_partition.maybe_fetch_partitioned(fake_dir, request)
@@ -475,7 +477,7 @@ class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):
         resumed_request = _build_molina_request(
             "PractitionerRole", resume_state=resume_state, run_id="run_2", row_batch_handler=_write_rows
         )
-        with mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: "false"}):
+        with mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", False):
             second_result = await molina_partition.maybe_fetch_partitioned(resumed_dir, resumed_request)
 
         assert second_result is not None
@@ -486,7 +488,7 @@ class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):
         server = _FakeSolrServer("Location", ["620000001", "620000002"], total=5000, corrupt_init_cm=True)
         fake_dir = _FakeDirectory(server)
         request = _build_molina_request("Location")
-        with mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: "true"}):
+        with mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", True):
             fetch_result = await molina_partition.maybe_fetch_partitioned(fake_dir, request)
         self.assertIsNone(fetch_result)
 
@@ -495,7 +497,7 @@ class MolinaPartitionScannerTest(unittest.IsolatedAsyncioTestCase):
         server = _FakeSolrServer("Location", ids, total=500, non_monotonic_after_id="700000000")
         fake_dir = _FakeDirectory(server)
         request = _build_molina_request("Location")
-        with mock.patch.dict("os.environ", {molina.PARTITION_ENABLED_ENV: "true"}):
+        with mock.patch.object(molina, "PARTITION_ENABLED_OVERRIDE", True):
             fetch_result = await molina_partition.maybe_fetch_partitioned(fake_dir, request)
         assert fetch_result is not None
         self.assertFalse(fetch_result.complete)

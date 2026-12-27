@@ -9,6 +9,7 @@ import json
 
 import pytest
 
+import process.provider_directory_projection_db as projection_db
 import process.provider_directory_projection_lease as lease_module
 from process.provider_directory_projection_db import (
     assert_stage_trigger,
@@ -37,9 +38,9 @@ from process.provider_directory_projection_types import (
 )
 from tests.provider_directory_projection_semantic_support import digest
 from tests.test_provider_directory_physical_projection import (
-    _StageCatalogDatabase,
     _exact_stage_trigger_fields,
     _prepared_stage,
+    _StageCatalogDatabase,
 )
 from tests.test_provider_directory_projection_workset_contract import _workset
 
@@ -128,24 +129,13 @@ def test_database_value_helpers_preserve_mapping_and_decode_json():
 
 
 def test_maintenance_work_mem_is_bounded_and_applied(monkeypatch):
-    monkeypatch.delenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_MAINTENANCE_WORK_MEM_MB",
-        raising=False,
-    )
     assert projection_maintenance_work_mem_mb() == 256
 
-    for invalid_value in ("not-a-number", "63", "1025"):
-        monkeypatch.setenv(
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_MAINTENANCE_WORK_MEM_MB",
-            invalid_value,
-        )
+    for invalid_value in ("not-a-number", 63, 1025):
         with pytest.raises(ProviderDirectoryProjectionError, match="work_mem_invalid"):
-            projection_maintenance_work_mem_mb()
+            projection_maintenance_work_mem_mb(invalid_value)
 
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_MAINTENANCE_WORK_MEM_MB",
-        "512",
-    )
+    monkeypatch.setattr(projection_db, "DEFAULT_PROJECTION_MAINTENANCE_WORK_MEM_MB", 512)
     database = _StatusDatabase()
     asyncio.run(set_local_projection_maintenance_work_mem(database))
     assert database.statements == ["SET LOCAL maintenance_work_mem = '512MB';"]
@@ -245,18 +235,10 @@ def test_wal_compression_off_and_post_set_verification(monkeypatch):
         async def status(self, _statement: str):
             return None
 
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-        "off",
-    )
-    assert asyncio.run(set_local_projection_wal_compression(WalDatabase())) is None
+    assert asyncio.run(set_local_projection_wal_compression(WalDatabase(), mode="off")) is None
 
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-        "auto",
-    )
     with pytest.raises(ProviderDirectoryProjectionError, match="unavailable"):
-        asyncio.run(set_local_projection_wal_compression(WalDatabase()))
+        asyncio.run(set_local_projection_wal_compression(WalDatabase(), mode="auto"))
 
 
 def test_relation_oid_handles_missing_and_present_catalog_rows():

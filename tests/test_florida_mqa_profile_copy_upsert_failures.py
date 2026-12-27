@@ -6,10 +6,10 @@ from __future__ import annotations
 
 from tests.test_florida_mqa_profile_copy_upsert import (
     ARRAY,
+    JSON,
     AsyncMock,
     Column,
     Date,
-    JSON,
     MetaData,
     Path,
     ProviderProfileImportRun,
@@ -30,7 +30,6 @@ from tests.test_florida_mqa_profile_copy_upsert import (
 )
 
 
-
 @pytest.mark.asyncio
 async def test_copy_data_error_is_not_hidden_by_sqlalchemy_fallback(monkeypatch):
     copy_error = RuntimeError("synthetic COPY failure")
@@ -38,8 +37,8 @@ async def test_copy_data_error_is_not_hidden_by_sqlalchemy_fallback(monkeypatch)
     fallback = AsyncMock()
     monkeypatch.setattr(florida, "db", _AcquireDb(connection))
     monkeypatch.setattr(florida, "_upsert_rows_values", fallback)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "1")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS", "1")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", True)
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_MIN_ROWS", 1)
 
     with pytest.raises(RuntimeError, match="synthetic COPY failure"):
         await florida._upsert_rows(
@@ -57,9 +56,9 @@ async def test_copy_batches_are_bounded_by_configured_row_limit(monkeypatch):
     fallback = AsyncMock()
     monkeypatch.setattr(florida, "_copy_upsert_chunk", copy_upsert)
     monkeypatch.setattr(florida, "_upsert_rows_values", fallback)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "1")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS", "1")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_BATCH_ROWS", "2")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", True)
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_MIN_ROWS", 1)
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_BATCH_ROWS", 2)
     rows = [_source_record(f"{index:064x}") for index in range(5)]
 
     await florida._upsert_rows(
@@ -68,9 +67,7 @@ async def test_copy_batches_are_bounded_by_configured_row_limit(monkeypatch):
         "record_id",
     )
 
-    assert [
-        len(call.args[1]) for call in copy_upsert.await_args_list
-    ] == [2, 2, 1]
+    assert [len(call.args[1]) for call in copy_upsert.await_args_list] == [2, 2, 1]
     fallback.assert_not_awaited()
 
 
@@ -80,8 +77,8 @@ async def test_copy_is_scoped_away_from_run_and_publication_metadata(monkeypatch
     fallback = AsyncMock()
     monkeypatch.setattr(florida, "_copy_upsert_chunk", copy_upsert)
     monkeypatch.setattr(florida, "_upsert_rows_values", fallback)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT", "1")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS", "1")
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_ENABLED", True)
+    monkeypatch.setattr(florida, "DEFAULT_COPY_UPSERT_MIN_ROWS", 1)
     rows = [{"run_id": "run-1", "status": "running"}]
 
     await florida._upsert_rows(ProviderProfileImportRun, rows, "run_id")
@@ -139,17 +136,12 @@ class _FailureStatusDb:
 async def test_failure_status_retries_transient_recovery_without_publication_retry(
     monkeypatch,
 ):
-    statement = _FailureStatusStatement(
-        [CannotConnectNowError("database is recovering"), 1]
-    )
+    statement = _FailureStatusStatement([CannotConnectNowError("database is recovering"), 1])
     sleep = AsyncMock()
     monkeypatch.setattr(florida, "db", _FailureStatusDb(statement))
     monkeypatch.setattr(florida.asyncio, "sleep", sleep)
-    monkeypatch.setenv("HLTHPRT_FL_MQA_FAILURE_STATUS_ATTEMPTS", "3")
-    monkeypatch.setenv(
-        "HLTHPRT_FL_MQA_FAILURE_STATUS_TIMEOUT_SECONDS",
-        "1",
-    )
+    monkeypatch.setattr(florida, "DEFAULT_FAILURE_STATUS_ATTEMPTS", 3)
+    monkeypatch.setattr(florida, "DEFAULT_FAILURE_STATUS_TIMEOUT_SECONDS", 1.0)
     run_row_by_key = {"metrics": {"facts": 12}}
 
     status_error = await florida._mark_failed_run_status(
@@ -178,7 +170,7 @@ async def test_failure_status_returns_secondary_error_without_masking_original(
 ):
     statement = _FailureStatusStatement([ValueError("bad failure payload")])
     monkeypatch.setattr(florida, "db", _FailureStatusDb(statement))
-    monkeypatch.setenv("HLTHPRT_FL_MQA_FAILURE_STATUS_ATTEMPTS", "3")
+    monkeypatch.setattr(florida, "DEFAULT_FAILURE_STATUS_ATTEMPTS", 3)
 
     status_error = await florida._mark_failed_run_status(
         run_id="run-1",
@@ -216,9 +208,7 @@ async def test_failure_status_condition_cannot_overwrite_completed_run(monkeypat
 
 @pytest.mark.asyncio
 async def test_retention_maintenance_is_best_effort_outside_success(monkeypatch):
-    cleanup = AsyncMock(
-        side_effect=RuntimeError("synthetic maintenance failure")
-    )
+    cleanup = AsyncMock(side_effect=RuntimeError("synthetic maintenance failure"))
     monkeypatch.setattr(florida, "_post_success_retention", cleanup)
 
     result = await florida._apply_retention_maintenance(

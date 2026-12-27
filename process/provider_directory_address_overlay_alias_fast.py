@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from typing import Any
 from unittest.mock import NonCallableMock
@@ -22,40 +21,26 @@ DEFAULT_STAGE_INDEX_MAINTENANCE_WORKERS = 2
 _WORK_MEM_RE = re.compile(r"^[1-9][0-9]{0,5}(?:kB|MB|GB)$")
 
 
-def _env_int(env_name: str, default: int, *, minimum: int, maximum: int) -> int:
-    raw_value = os.getenv(env_name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = int(raw_value.strip())
-    except ValueError:
-        return default
-    return max(minimum, min(maximum, parsed))
-
-
-def configured_alias_parallel_workers() -> int:
+def configured_alias_parallel_workers(workers: int | None = None) -> int:
     """Return bounded PostgreSQL parallel gather workers for distinct alias revalidation."""
-    return _env_int(
-        "HLTHPRT_OVERLAY_ALIAS_PARALLEL_WORKERS",
-        DEFAULT_ALIAS_PARALLEL_WORKERS,
-        minimum=2,
-        maximum=MAX_ALIAS_PARALLEL_WORKERS,
-    )
+    resolved = DEFAULT_ALIAS_PARALLEL_WORKERS if workers is None else workers
+    return max(2, min(MAX_ALIAS_PARALLEL_WORKERS, resolved))
 
 
-def configured_alias_work_mem() -> str:
+def configured_alias_work_mem(work_mem: str | None = None) -> str:
     """Return a validated work_mem setting for deduplicated alias staging."""
-    raw_value = (os.getenv("HLTHPRT_OVERLAY_ALIAS_WORK_MEM") or "").strip()
+    raw_value = (DEFAULT_ALIAS_WORK_MEM if work_mem is None else work_mem).strip()
     return raw_value if _WORK_MEM_RE.fullmatch(raw_value) else DEFAULT_ALIAS_WORK_MEM
 
 
-def configured_stage_index_concurrency(fhir: Any) -> int:
+def configured_stage_index_concurrency(fhir: Any, *, requested: int | None = None) -> int:
     """Return bounded concurrency for independent stage-only CREATE INDEX builds."""
-    requested = _env_int(
-        "HLTHPRT_OVERLAY_STAGE_INDEX_CONCURRENCY",
-        DEFAULT_STAGE_INDEX_CONCURRENCY,
-        minimum=1,
-        maximum=MAX_STAGE_INDEX_CONCURRENCY,
+    target = max(
+        1,
+        min(
+            MAX_STAGE_INDEX_CONCURRENCY,
+            DEFAULT_STAGE_INDEX_CONCURRENCY if requested is None else requested,
+        ),
     )
     engine = getattr(fhir.db, "engine", None)
     pool = getattr(engine, "pool", None) if engine is not None else None
@@ -71,7 +56,7 @@ def configured_stage_index_concurrency(fhir: Any) -> int:
     if total_capacity <= 2:
         return 1
     # Reserve two connections for the build-guard lock and control-run heartbeats.
-    return max(1, min(requested, total_capacity - 2))
+    return max(1, min(target, total_capacity - 2))
 
 
 def _uses_real_database(fhir: Any) -> bool:
@@ -305,12 +290,7 @@ async def _should_use_parallel_alias_rewrite(
         or role_parallel._is_admitted_overlay_build(fhir)
     ):
         return False
-    min_pages = _env_int(
-        "HLTHPRT_OVERLAY_ALIAS_PARALLEL_MIN_PAGES",
-        DEFAULT_ALIAS_PARALLEL_MIN_PAGES,
-        minimum=0,
-        maximum=10_000_000,
-    )
+    min_pages = max(0, min(10_000_000, DEFAULT_ALIAS_PARALLEL_MIN_PAGES))
     heap_pages = await role_parallel._relation_heap_pages(fhir, stage_ref)
     return heap_pages is not None and heap_pages >= min_pages
 
@@ -580,12 +560,7 @@ async def create_overlay_indexes(
         for statement in statements:
             await fhir.db.status(statement)
         return
-    maintenance_workers = _env_int(
-        "HLTHPRT_OVERLAY_STAGE_INDEX_MAINTENANCE_WORKERS",
-        DEFAULT_STAGE_INDEX_MAINTENANCE_WORKERS,
-        minimum=0,
-        maximum=4,
-    )
+    maintenance_workers = max(0, min(4, DEFAULT_STAGE_INDEX_MAINTENANCE_WORKERS))
     factories = [
         (lambda stmt=stmt: _run_stage_index_statement(fhir, stmt, maintenance_workers=maintenance_workers))
         for stmt in statements

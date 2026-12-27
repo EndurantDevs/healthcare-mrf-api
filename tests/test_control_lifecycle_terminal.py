@@ -495,7 +495,7 @@ async def test_mark_control_run_throttles_repeated_running_db_update(monkeypatch
         db_updates.append(stmt)
         return 1
 
-    monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "60")
+    monkeypatch.setattr(control_lifecycle, "CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", 60.0)
     monkeypatch.setattr(
         control_lifecycle,
         "_claim_control_run_db_update_slot",
@@ -600,7 +600,7 @@ async def test_mark_control_run_always_persists_terminal_update(monkeypatch):
     def fail_slot(_key, _seconds):
         raise AssertionError("terminal updates must not consult the running throttle")
 
-    monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "60")
+    monkeypatch.setattr(control_lifecycle, "CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", 60.0)
     monkeypatch.setattr(control_lifecycle, "_claim_control_run_db_update_slot", fail_slot)
     monkeypatch.setattr(control_lifecycle, "_execute_control_run_update", fake_update)
     monkeypatch.setattr(
@@ -770,7 +770,7 @@ def _bound_control_update(monkeypatch, result, *, bound=True, borrowed=True):
     transaction_token = db_connection._TRANSACTION.set((binding,) if bound else ())
     reader_token = db_connection._READER.set(None)
     monkeypatch.setenv("HLTHPRT_DB_DATABASE", "synthetic_control")
-    monkeypatch.setenv("HLTHPRT_CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", "30")
+    monkeypatch.setattr(control_lifecycle, "CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS", 30.0)
     monkeypatch.setattr(control_lifecycle, "db", database)
     try:
         yield SimpleNamespace(db=database, session=session, binding=binding)

@@ -287,9 +287,8 @@ async def test_slow_insert_fallback_and_database_selection(monkeypatch):
 
 
 def test_rows_per_insert_and_import_schema_fallbacks(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_ROWS_PER_INSERT", "invalid")
     assert utils._default_rows_per_insert() == 1000
-    monkeypatch.setenv("HLTHPRT_ROWS_PER_INSERT", "0")
+    monkeypatch.setattr(utils, "DEFAULT_ROWS_PER_INSERT", 0)
     assert utils._default_rows_per_insert() == 1
     monkeypatch.delenv("COVERAGE_IMPORT_SCHEMA", raising=False)
     assert (

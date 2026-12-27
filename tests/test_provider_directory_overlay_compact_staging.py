@@ -201,21 +201,19 @@ def test_build_keyset_slices_preserves_pg_collation_order_and_dedupes_consecutiv
     )
 
 
-def test_staging_concurrency_bounds_to_pool_capacity_minus_one(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_OVERLAY_STAGING_CONCURRENCY", "10")
+def test_staging_concurrency_bounds_to_pool_capacity_minus_one():
     fake_pool = SimpleNamespace(size=lambda: 1, _max_overflow=4)
     fake_dir = SimpleNamespace(db=SimpleNamespace(engine=SimpleNamespace(pool=fake_pool)))
-    assert staging.staging_concurrency(fake_dir) == 4
+    assert staging.staging_concurrency(fake_dir, requested=10) == 4
 
     big_pool = SimpleNamespace(size=lambda: 8, _max_overflow=8)
     big_dir = SimpleNamespace(db=SimpleNamespace(engine=SimpleNamespace(pool=big_pool)))
-    assert staging.staging_concurrency(big_dir) == 10
+    assert staging.staging_concurrency(big_dir, requested=10) == 10
 
-    monkeypatch.setenv("HLTHPRT_OVERLAY_STAGING_CONCURRENCY", "invalid")
     assert staging.staging_concurrency(big_dir) == staging.DEFAULT_STAGING_CONCURRENCY
 
     no_pool_dir = SimpleNamespace(db=SimpleNamespace())
-    assert staging.staging_concurrency(no_pool_dir) == 1
+    assert staging.staging_concurrency(no_pool_dir, requested=10) == 1
 
 
 @pytest.mark.asyncio

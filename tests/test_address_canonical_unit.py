@@ -1879,7 +1879,6 @@ async def test_entity_address_unified_sql_phase_uses_scoped_bulk_settings(monkey
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STATEMENT_TIMEOUT", "0")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SYNCHRONOUS_COMMIT", "off")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_JIT", "off")
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAX_PARALLEL_WORKERS_PER_GATHER", raising=False)
 
     class FakeConn:
         async def status(self, statement):
@@ -2166,7 +2165,7 @@ async def test_entity_address_unified_prepare_support_tables_heap_load_drops_pri
         __tablename__ = "entity_address_procedure_bridge_20260614"
         __table__ = object()
 
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_HEAP_LOAD", raising=False)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_SUPPORT_HEAP_LOAD", True)
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
     monkeypatch.setattr(
         entity_address_unified,
@@ -2201,7 +2200,7 @@ async def test_entity_address_unified_prepare_support_tables_can_keep_primary(mo
         __tablename__ = "entity_address_procedure_bridge_20260614"
         __table__ = object()
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_HEAP_LOAD", "0")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_SUPPORT_HEAP_LOAD", False)
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
     monkeypatch.setattr(
         entity_address_unified,
@@ -2325,9 +2324,9 @@ def test_entity_address_unified_support_statements_shard_facility_candidates(mon
     def stage(name):
         return type(f"Stage_{name}", (), {"__tablename__": name})
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_FACILITY_CANDIDATE_SHARDS", "3")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROCEDURE_BRIDGE_SHARDS", "1")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MEDICATION_BRIDGE_SHARDS", "1")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_FACILITY_CANDIDATE_SHARDS", 3)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_PROCEDURE_BRIDGE_SHARDS", 1)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MEDICATION_BRIDGE_SHARDS", 1)
 
     statements = entity_address_unified._support_stage_statements(
         "mrf",
@@ -2369,8 +2368,8 @@ def test_entity_address_unified_support_statements_shard_code_bridges(monkeypatc
     def stage(name):
         return type(f"Stage_{name}", (), {"__tablename__": name})
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROCEDURE_BRIDGE_SHARDS", "3")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MEDICATION_BRIDGE_SHARDS", "2")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_PROCEDURE_BRIDGE_SHARDS", 3)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MEDICATION_BRIDGE_SHARDS", 2)
 
     statements = entity_address_unified._support_stage_statements(
         "mrf",
@@ -2899,7 +2898,7 @@ async def test_provider_directory_partial_shutdown_uses_atomic_publisher(monkeyp
             statements.append(statement)
             return "OK"
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MIN_ROWS", 1)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", "none")
     for attr_name, patch_value in (
         ("db", FakeDB()),
@@ -2932,7 +2931,7 @@ async def test_provider_directory_partial_shutdown_uses_atomic_publisher(monkeyp
 
 
 def test_entity_address_unified_builds_facility_anchor_npi_candidate_stage_sql(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", "true")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", True)
     stage_classes = entity_address_unified._support_stage_classes("20260614")
     sql_blob = "\n".join(
         entity_address_unified._support_stage_sql(
@@ -2988,7 +2987,7 @@ def test_entity_address_unified_builds_facility_anchor_npi_candidate_stage_sql(m
 
 
 def test_facility_anchor_npi_candidate_stage_keeps_indexed_nppes_default(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", raising=False)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", False)
     stage_classes = entity_address_unified._support_stage_classes("20260614")
     sql_blob = "\n".join(
         entity_address_unified._support_stage_sql(
@@ -3071,10 +3070,7 @@ async def test_entity_address_unified_compacts_source_record_ids_by_metadata_res
             statements.append(statement)
             return None
 
-    monkeypatch.delenv(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE",
-        raising=False,
-    )
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", False)
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
 
     compacted_row_count = await entity_address_unified._compact_hot_row_source_record_ids(
@@ -3112,7 +3108,7 @@ async def test_entity_address_unified_can_compact_source_record_ids_by_rewrite(m
                 return 42
             return None
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", "1")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE", True)
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
 
     compacted_row_count = await entity_address_unified._compact_hot_row_source_record_ids(
@@ -3179,7 +3175,7 @@ async def test_entity_address_unified_skips_support_code_location_indexes_by_def
             {"index_elements": ("npi",), "name": "npi"},
         ]
 
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", raising=False)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", False)
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
 
     await entity_address_unified._create_stage_indexes(FakeStage, "mrf", context=index_context_map)
@@ -3205,7 +3201,7 @@ async def test_entity_address_unified_support_code_location_indexes_can_be_enabl
             {"index_elements": ("code_system", "code", "location_key"), "name": "code_location"},
         ]
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "1")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
 
     await entity_address_unified._create_stage_indexes(FakeStage, "mrf", context=index_context_map)
@@ -3533,7 +3529,7 @@ async def test_entity_address_unified_can_defer_all_additional_stage_indexes(mon
             {"index_elements": ("address_key",), "name": "address_key"},
         ]
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", "1")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", "none")
     monkeypatch.setattr(entity_address_unified, "db", FakeDB())
 
     await entity_address_unified._create_stage_indexes(FakeStage, "mrf", context=index_context_map)

@@ -177,7 +177,6 @@ async def test_entity_address_cutover_uses_one_fail_fast_transaction(monkeypatch
     """Keep semantic checks, callbacks and the complete swap inside one bounded transaction."""
     recording_db = _RecordingDB()
     monkeypatch.setattr(entity_address_unified, "db", recording_db)
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT", raising=False)
 
     cutover_context_map = _candidate_context()
     await entity_address_unified._publish_staged_entity_address_tables(

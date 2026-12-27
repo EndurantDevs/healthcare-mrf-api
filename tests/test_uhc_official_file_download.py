@@ -115,25 +115,21 @@ async def test_stream_download_rejects_transport_contract_drift(
 async def test_stream_download_hashes_identity_encoded_chunks():
     catalog_file = _catalog_file("JSON_Providers_ALIEX.json")
     output = BytesIO()
-    digest, byte_count, declared_length = (
-        await acquisition._stream_download_response(
-            _DownloadSession(
-                _ResponseContext(
-                    source_url=catalog_file["source_url"],
-                    headers={"Content-Encoding": "identity"},
-                    content_length=2,
-                    chunks=(b"", b"[", b"]"),
-                )
-            ),
-            catalog_file,
-            output,
-            max_bytes=2,
-        )
+    digest, byte_count, declared_length = await acquisition._stream_download_response(
+        _DownloadSession(
+            _ResponseContext(
+                source_url=catalog_file["source_url"],
+                headers={"Content-Encoding": "identity"},
+                content_length=2,
+                chunks=(b"", b"[", b"]"),
+            )
+        ),
+        catalog_file,
+        output,
+        max_bytes=2,
     )
     assert output.getvalue() == b"[]"
-    assert digest.hexdigest() == (
-        "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
-    )
+    assert digest.hexdigest() == ("4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945")
     assert byte_count == declared_length == 2
 
 
@@ -250,9 +246,7 @@ async def test_download_file_maps_failures_before_temporary_path_exists(
             catalog_file,
             max_bytes=2,
         )
-    acquisition.tempfile.NamedTemporaryFile.side_effect = RuntimeError(
-        "local failure"
-    )
+    acquisition.tempfile.NamedTemporaryFile.side_effect = RuntimeError("local failure")
     with pytest.raises(RuntimeError, match="local failure"):
         await acquisition._download_file(
             _FakeSession(),
@@ -300,10 +294,7 @@ async def test_catalog_file_downloads_use_bounded_parallelism(
     tmp_path,
 ):
     """Downloads overlap without exceeding the configured worker bound."""
-    catalog_files = tuple(
-        _catalog_file(f"JSON_Providers_A{i}IEX.json")
-        for i in range(6)
-    )
+    catalog_files = tuple(_catalog_file(f"JSON_Providers_A{i}IEX.json") for i in range(6))
     counts_by_state = {"active": 0, "maximum_active": 0}
 
     async def download(_session, catalog_file, *, max_bytes):
@@ -319,10 +310,7 @@ async def test_catalog_file_downloads_use_bounded_parallelism(
         counts_by_state["active"] -= 1
         return source_path, "b" * 64, 2
 
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_PROVIDER_FILE_DOWNLOAD_CONCURRENCY",
-        "3",
-    )
+    monkeypatch.setattr(acquisition, "DEFAULT_DOWNLOAD_CONCURRENCY", 3)
     monkeypatch.setattr(
         acquisition,
         "_has_reusable_binding",
@@ -394,24 +382,15 @@ async def test_catalog_file_admission_uses_bounded_worker_connections(
     tmp_path,
 ):
     """Admissions use independent connections within their worker bound."""
-    catalog_files = tuple(
-        _catalog_file(f"JSON_Providers_B{i}IEX.json")
-        for i in range(5)
-    )
+    catalog_files = tuple(_catalog_file(f"JSON_Providers_B{i}IEX.json") for i in range(5))
     counts_by_state = {
         "active": 0,
         "maximum_active": 0,
         "connections": 0,
     }
 
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_PROVIDER_FILE_DOWNLOAD_CONCURRENCY",
-        "4",
-    )
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_PROVIDER_FILE_ADMISSION_CONCURRENCY",
-        "2",
-    )
+    monkeypatch.setattr(acquisition, "DEFAULT_DOWNLOAD_CONCURRENCY", 4)
+    monkeypatch.setattr(acquisition, "DEFAULT_ADMISSION_CONCURRENCY", 2)
     monkeypatch.setattr(
         acquisition,
         "_has_reusable_binding",

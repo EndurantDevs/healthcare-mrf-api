@@ -300,7 +300,6 @@ async def test_refresh_lifecycle_succeeds_and_rejects_long_owner(monkeypatch):
         "selected_hospital_hpt_registry",
         lambda *_args, **_kwargs: (hospital_by_field,),
     )
-    monkeypatch.setattr(orchestrator, "positive_env", lambda _name, default: default)
     run_import = AsyncMock(return_value={"published": 1})
     monkeypatch.setattr(orchestrator, "_run_import", run_import)
 
@@ -332,7 +331,6 @@ async def test_refresh_lifecycle_finishes_attempts_on_failure(monkeypatch, failu
         "selected_hospital_hpt_registry",
         lambda *_args, **_kwargs: (hospital_by_field,),
     )
-    monkeypatch.setattr(orchestrator, "positive_env", lambda _name, default: default)
     monkeypatch.setattr(orchestrator, "error_details", lambda exc: ("runtime", str(exc)))
 
     async def finish_attempts(*_args):

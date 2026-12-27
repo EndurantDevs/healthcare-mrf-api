@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from functools import lru_cache
@@ -28,7 +27,7 @@ from api.npi_address_score_helpers import (
 
 _FAST_LOWER_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _ZERO_UUID = "00000000-0000-0000-0000-000000000000"
-_BACKEND_ENV = "HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND"
+DEFAULT_SITE_COLLAPSE_BACKEND = "auto"
 _VALID_BACKEND_MODES = frozenset({"auto", "rust", "python"})
 _EXPECTED_NATIVE_VERSION = "address_site_collapse.v1"
 LOGGER = logging.getLogger(__name__)
@@ -80,9 +79,9 @@ def _resolve_native_site_collapse_planner() -> Callable[..., list[list[list[int]
 
 
 def _configured_backend_mode() -> str:
-    mode = os.getenv(_BACKEND_ENV, "auto").strip().lower()
+    mode = str(DEFAULT_SITE_COLLAPSE_BACKEND).strip().lower()
     if mode not in _VALID_BACKEND_MODES:
-        raise ValueError(f"Unsupported {_BACKEND_ENV} value: {mode!r}")
+        raise ValueError(f"Unsupported address_site_collapse backend value: {mode!r}")
     return mode
 
 

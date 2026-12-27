@@ -32,12 +32,10 @@ def test_profile_source_arrays_and_primary_taxonomy_are_normalized():
 
     secondary_taxonomy_map = {"taxonomy_code": "207Q00000X", "primary": False}
     primary_taxonomy_map = {"taxonomy_code": "208600000X", "primary": True}
-    assert npi_module._primary_taxonomy(
-        ["ignored", secondary_taxonomy_map, primary_taxonomy_map]
-    ) == primary_taxonomy_map
-    assert npi_module._primary_taxonomy(
-        ["ignored", secondary_taxonomy_map]
-    ) == secondary_taxonomy_map
+    assert (
+        npi_module._primary_taxonomy(["ignored", secondary_taxonomy_map, primary_taxonomy_map]) == primary_taxonomy_map
+    )
+    assert npi_module._primary_taxonomy(["ignored", secondary_taxonomy_map]) == secondary_taxonomy_map
     assert npi_module._primary_taxonomy(["ignored"]) == {}
 
 
@@ -51,9 +49,7 @@ def test_profile_filter_tokens_are_validated_and_deduplicated():
         npi_module._parse_code_tokens("valid,bad code", "codes")
 
     assert npi_module._taxonomy_scope_tokens(None) == ((), ())
-    assert npi_module._taxonomy_scope_tokens(
-        "207Q00000X, 261Q*,;207Q00000X;261Q*"
-    ) == (("207Q00000X",), ("261Q",))
+    assert npi_module._taxonomy_scope_tokens("207Q00000X, 261Q*,;207Q00000X;261Q*") == (("207Q00000X",), ("261Q",))
     with pytest.raises(InvalidUsage, match="NUCC codes or prefixes"):
         npi_module._taxonomy_scope_tokens("bad scope!")
 
@@ -72,12 +68,8 @@ def test_provider_type_matching_uses_exact_prefix_and_classification_evidence():
     }
 
     assert not npi_module._is_provider_type_filter_matched(provider_row_map, {})
-    assert npi_module._is_provider_type_filter_matched(
-        provider_row_map, {"taxonomy_exact": ("207Q00000X",)}
-    )
-    assert npi_module._is_provider_type_filter_matched(
-        provider_row_map, {"taxonomy_prefixes": ("2086",)}
-    )
+    assert npi_module._is_provider_type_filter_matched(provider_row_map, {"taxonomy_exact": ("207Q00000X",)})
+    assert npi_module._is_provider_type_filter_matched(provider_row_map, {"taxonomy_prefixes": ("2086",)})
     assert npi_module._is_provider_type_filter_matched(
         provider_row_map,
         {"provider_type": "surgeon", "specialty_filter": specialty_filter},
@@ -92,16 +84,12 @@ def test_provider_type_matching_uses_exact_prefix_and_classification_evidence():
     )
 
     assert not npi_module._is_provider_type_taxonomy_matched(provider_row_map, {})
-    assert npi_module._is_provider_type_taxonomy_matched(
-        provider_row_map, {"specialty_filter": specialty_filter}
-    )
+    assert npi_module._is_provider_type_taxonomy_matched(provider_row_map, {"specialty_filter": specialty_filter})
     exact_specialty = SimpleNamespace(
         taxonomy_codes=("207Q00000X",),
         classification=None,
     )
-    assert npi_module._is_provider_type_taxonomy_matched(
-        provider_row_map, {"specialty_filter": exact_specialty}
-    )
+    assert npi_module._is_provider_type_taxonomy_matched(provider_row_map, {"specialty_filter": exact_specialty})
     unmatched_specialty = SimpleNamespace(
         taxonomy_codes=("999999999X",),
         classification="Unmatched",
@@ -145,10 +133,6 @@ async def test_filter_year_records_request_environment_and_data_provenance(monke
         "request",
     )
 
-    monkeypatch.setenv("HLTHPRT_NPI_FILTER_DEFAULT_YEAR", "2025")
-    assert await npi_module._resolve_filter_year(None, True, True) == (2025, "env")
-
-    monkeypatch.delenv("HLTHPRT_NPI_FILTER_DEFAULT_YEAR")
     assert await npi_module._resolve_filter_year(None, False, False) == (
         None,
         "none",
@@ -173,25 +157,23 @@ async def test_filter_year_records_request_environment_and_data_provenance(monke
 async def test_internal_filter_codes_report_direct_crosswalk_and_missing_paths(
     monkeypatch,
 ):
-    assert await npi_module._resolve_internal_filter_codes(
-        [], "CPT", "HCPCS", "procedure_codes"
-    ) == ([], "none")
-    assert await npi_module._resolve_internal_filter_codes(
-        ["001", "1", "002"], "CPT", "CPT", "procedure_codes"
-    ) == ([1, 2], "direct")
+    assert await npi_module._resolve_internal_filter_codes([], "CPT", "HCPCS", "procedure_codes") == ([], "none")
+    assert await npi_module._resolve_internal_filter_codes(["001", "1", "002"], "CPT", "CPT", "procedure_codes") == (
+        [1, 2],
+        "direct",
+    )
 
     table_available = AsyncMock(return_value=False)
     monkeypatch.setattr(npi_module, "_is_table_available", table_available)
-    assert await npi_module._resolve_internal_filter_codes(
-        ["A1"], "CPT", "HCPCS", "procedure_codes"
-    ) == ([], "none")
+    assert await npi_module._resolve_internal_filter_codes(["A1"], "CPT", "HCPCS", "procedure_codes") == ([], "none")
 
     table_available.return_value = True
     execute_stmt = AsyncMock(return_value=_Rows([("003",), (None,), ()]))
     monkeypatch.setattr(npi_module, "_execute_stmt", execute_stmt)
-    assert await npi_module._resolve_internal_filter_codes(
-        ["A1"], "CPT", "HCPCS", "procedure_codes"
-    ) == ([3], "crosswalk")
+    assert await npi_module._resolve_internal_filter_codes(["A1"], "CPT", "HCPCS", "procedure_codes") == (
+        [3],
+        "crosswalk",
+    )
     assert execute_stmt.await_args.kwargs["params"] == {
         "from_system": "CPT",
         "target_system": "HCPCS",
@@ -199,45 +181,26 @@ async def test_internal_filter_codes_report_direct_crosswalk_and_missing_paths(
     }
 
     execute_stmt.return_value = _Rows([])
-    assert await npi_module._resolve_internal_filter_codes(
-        ["A2"], "CPT", "HCPCS", "procedure_codes"
-    ) == ([], "none")
+    assert await npi_module._resolve_internal_filter_codes(["A2"], "CPT", "HCPCS", "procedure_codes") == ([], "none")
 
 
 def test_provider_directory_record_keys_are_exact_deduplicated_and_bounded(
     monkeypatch,
 ):
-    role_a = (
-        "provider_directory_fhir:practitioner_role:"
-        "source-a:role-a:location-a"
-    )
-    role_b = (
-        "provider_directory_fhir:practitioner_role:"
-        "source-b:role-b:location-b"
-    )
-    role_c = (
-        "provider_directory_fhir:practitioner_role:"
-        "source-c:role-c:location-c"
-    )
-    affiliation_a = (
-        "provider_directory_fhir:organization_affiliation:"
-        "source-a:affiliation-a:location-a"
-    )
-    affiliation_b = (
-        "provider_directory_fhir:organization_affiliation:"
-        "source-b:affiliation-b:location-b"
-    )
+    role_a = "provider_directory_fhir:practitioner_role:source-a:role-a:location-a"
+    role_b = "provider_directory_fhir:practitioner_role:source-b:role-b:location-b"
+    role_c = "provider_directory_fhir:practitioner_role:source-c:role-c:location-c"
+    affiliation_a = "provider_directory_fhir:organization_affiliation:source-a:affiliation-a:location-a"
+    affiliation_b = "provider_directory_fhir:organization_affiliation:source-b:affiliation-b:location-b"
 
     assert npi_module._directory_source_ids(None) == []
-    assert npi_module._directory_source_ids(
-        ["invalid", role_a, role_a, "provider_directory_fhir:x::id"]
-    ) == ["source-a"]
-    assert npi_module._directory_role_keys_from_records(
-        [None, "invalid", role_a, role_a]
-    ) == [("source-a", "role-a")]
-    assert npi_module._directory_affiliation_keys_from_records(
-        [role_a, affiliation_a, affiliation_a]
-    ) == [("source-a", "affiliation-a")]
+    assert npi_module._directory_source_ids(["invalid", role_a, role_a, "provider_directory_fhir:x::id"]) == [
+        "source-a"
+    ]
+    assert npi_module._directory_role_keys_from_records([None, "invalid", role_a, role_a]) == [("source-a", "role-a")]
+    assert npi_module._directory_affiliation_keys_from_records([role_a, affiliation_a, affiliation_a]) == [
+        ("source-a", "affiliation-a")
+    ]
 
     addresses = [
         "ignored",
@@ -256,9 +219,7 @@ def test_provider_directory_record_keys_are_exact_deduplicated_and_bounded(
         ("source-a", "role-a"),
         ("source-b", "role-b"),
     ]
-    assert npi_module._provider_directory_affiliation_keys_from_addresses(
-        addresses
-    ) == [
+    assert npi_module._provider_directory_affiliation_keys_from_addresses(addresses) == [
         ("source-a", "affiliation-a"),
         ("source-b", "affiliation-b"),
     ]

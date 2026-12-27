@@ -71,7 +71,7 @@ def _now() -> datetime.datetime:
 
 
 def _normalize_import_id(raw_import_id: str | None) -> str:
-    configured_import_id = raw_import_id or os.getenv("HLTHPRT_MS_DRG_IMPORT_ID") or ""
+    configured_import_id = raw_import_id or ""
     cleaned_import_id = "".join(character for character in str(configured_import_id) if character.isalnum())
     if cleaned_import_id:
         return cleaned_import_id[:32]
@@ -95,10 +95,7 @@ def _build_request(
     page_limit = relationship_page_limit
     if test_mode and page_limit is None:
         page_limit = TEST_INDEX_PAGE_LIMIT
-    configured_concurrency = concurrency or os.getenv(
-        "HLTHPRT_MS_DRG_CONCURRENCY",
-        DEFAULT_CONCURRENCY,
-    )
+    configured_concurrency = DEFAULT_CONCURRENCY if concurrency is None else concurrency
     return MsDrgImportRequest(
         test_mode=test_mode,
         include_relationships=include_relationships,

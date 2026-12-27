@@ -58,7 +58,6 @@ NEW_JERSEY_ACQUISITION_CONFIG = HttpProfileAcquisitionConfig(
     error_prefix="new_jersey_profile",
     allowed_groupings=_PHYSICIAN_GROUPINGS,
     concurrency=8,
-    concurrency_env="HLTHPRT_NJ_NJHCP_CONCURRENCY",
     request_interval_seconds=0.08,
     default_encoding="utf-8",
     use_cookie_jar=True,

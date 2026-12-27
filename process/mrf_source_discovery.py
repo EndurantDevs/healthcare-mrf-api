@@ -95,7 +95,6 @@ from process.ptg_parts.source_jobs import parse_toc_catalog_entries
 SOURCE_CONFIG_ENV = "HLTHPRT_MRF_DISCOVERY_SOURCE_CONFIG"
 PRIVATE_SEED_CONTEXT_PATHS_ENV = "HLTHPRT_MRF_DISCOVERY_PRIVATE_SEED_CONTEXT_PATHS"
 PRIVATE_QUERY_CONTEXT_PATHS_ENV = "HLTHPRT_MRF_DISCOVERY_PRIVATE_QUERY_CONTEXT_PATHS"
-PRIVATE_QUERY_CONTEXT_LIMIT_ENV = "HLTHPRT_MRF_DISCOVERY_PRIVATE_QUERY_CONTEXT_LIMIT"
 DEFAULT_SOURCE_CONFIG = Path("specs/mrf_source_discovery_sources.json")
 DISCOVERY_TABLES = (
     MRFPayer,
@@ -108,9 +107,9 @@ DISCOVERY_TABLES = (
     MRFPayerScorecard,
     MRFUrlObservation,
 )
-MAX_TOC_BYTES_DEFAULT = int(os.getenv("HLTHPRT_MRF_DISCOVERY_MAX_TOC_BYTES", str(25 * 1024 * 1024)))
-DEFAULT_CONCURRENCY = max(int(os.getenv("HLTHPRT_MRF_DISCOVERY_CONCURRENCY", "10")), 1)
-WRITE_BATCH_SIZE = max(int(os.getenv("HLTHPRT_MRF_DISCOVERY_WRITE_BATCH_SIZE", "2000")), 1)
+MAX_TOC_BYTES_DEFAULT = 25 * 1024 * 1024
+DEFAULT_CONCURRENCY = 10
+WRITE_BATCH_SIZE = 2000
 WRITE_BATCH_BYTES = max(
     int(
         os.getenv(
@@ -120,17 +119,21 @@ WRITE_BATCH_BYTES = max(
     ),
     1,
 )
-HTTP_TOTAL_TIMEOUT = max(int(os.getenv("HLTHPRT_MRF_DISCOVERY_HTTP_TIMEOUT", "300")), 1)
-HTTP_READ_TIMEOUT = max(int(os.getenv("HLTHPRT_MRF_DISCOVERY_READ_TIMEOUT", "120")), 1)
+HTTP_TOTAL_TIMEOUT = 300
+HTTP_READ_TIMEOUT = 120
 DEFAULT_FILE_PROBE_TYPES = ("in-network", "allowed-amounts")
 DISCOVERY_CATALOG_EXPORT_VERSION = 1
 USER_AGENT = "HealthPorta mrf-source-discovery/1.0"
 DISCOVERY_PROCESS_WORKERS_ENV = "HLTHPRT_MRF_DISCOVERY_PROCESS_WORKERS"
 MAX_DISCOVERY_PROCESS_WORKERS = 8
-DISCOVERY_TARGET_CONCURRENCY_ENV = "HLTHPRT_MRF_DISCOVERY_TARGET_CONCURRENCY"
+DISCOVERY_TARGET_CONCURRENCY = 4
 MAX_DISCOVERY_TARGET_CONCURRENCY = 16
-DISCOVERY_HTTP_CONNECTION_LIMIT_ENV = "HLTHPRT_MRF_DISCOVERY_HTTP_CONNECTION_LIMIT"
+DISCOVERY_HTTP_CONNECTION_LIMIT = 64
 DISCOVERY_HTTP_PER_HOST_LIMIT_ENV = "HLTHPRT_MRF_DISCOVERY_HTTP_PER_HOST_LIMIT"
+SOURCE_RESOLVE_TIMEOUT_SECONDS = 60.0
+TOC_TARGET_TIMEOUT_SECONDS = 180.0
+CRAWL_ROW_WRITE_TIMEOUT_SECONDS = 0.0
+CONTROL_EVENT_FLUSH_SECONDS = 1.0
 BROWSER_FALLBACK_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"
 )
@@ -677,11 +680,7 @@ def _supports_candidate_benefit_line(candidate: SourceCandidate, benefit_line: s
 
 
 def _private_query_context_limit() -> int:
-    configured_limit = str(os.getenv(PRIVATE_QUERY_CONTEXT_LIMIT_ENV) or "").strip()
-    try:
-        return max(1, int(configured_limit or DEFAULT_PRIVATE_QUERY_CONTEXT_LIMIT))
-    except ValueError:
-        return DEFAULT_PRIVATE_QUERY_CONTEXT_LIMIT
+    return max(1, int(DEFAULT_PRIVATE_QUERY_CONTEXT_LIMIT))
 
 
 def _private_context_match_key(context: PrivateQueryContext) -> tuple[str, str]:
@@ -13818,13 +13817,6 @@ class _CrawlTargetResolverContext:
     semaphore: asyncio.Semaphore
 
 
-def _float_env(name: str, default: float) -> float:
-    try:
-        return float(os.getenv(name, str(default)))
-    except ValueError:
-        return default
-
-
 async def _query_probe_targets(
     source_row: dict[str, Any],
     url_text: str,
@@ -13913,7 +13905,7 @@ async def _resolve_crawl_targets(
     total = len(source_items)
     crawl_targets: list[CrawlTarget] = []
     observations: list[dict[str, Any]] = []
-    source_resolve_timeout = _float_env("HLTHPRT_MRF_SOURCE_RESOLVE_TIMEOUT_SECONDS", 60.0)
+    source_resolve_timeout = float(SOURCE_RESOLVE_TIMEOUT_SECONDS)
     pending_label_by_index = {idx: _source_progress_label(source_row, url) for idx, source_row, url in source_items}
     context = _CrawlTargetResolverContext(
         session=session,
@@ -14838,7 +14830,7 @@ async def _persist_incomplete_toc(source, url, error, run_id) -> None:
         [],
         [_crawl_failed_observation(source, url, error, run_id)],
         batch_size=WRITE_BATCH_SIZE,
-        row_write_timeout=_float_env("HLTHPRT_MRF_CRAWL_ROW_WRITE_TIMEOUT_SECONDS", 0.0),
+        row_write_timeout=float(CRAWL_ROW_WRITE_TIMEOUT_SECONDS),
     )
 
 
@@ -15053,8 +15045,8 @@ async def _crawl_toc_metadata(
     worker_count = max(1, int(concurrency or DEFAULT_CONCURRENCY))
     active_context = execution_context or _CrawlExecutionContext()
     timeout = aiohttp.ClientTimeout(total=HTTP_TOTAL_TIMEOUT, connect=15, sock_read=HTTP_READ_TIMEOUT)
-    target_crawl_timeout = _float_env("HLTHPRT_MRF_TOC_TARGET_TIMEOUT_SECONDS", 180.0)
-    row_write_timeout = _float_env("HLTHPRT_MRF_CRAWL_ROW_WRITE_TIMEOUT_SECONDS", 0.0)
+    target_crawl_timeout = float(TOC_TARGET_TIMEOUT_SECONDS)
+    row_write_timeout = float(CRAWL_ROW_WRITE_TIMEOUT_SECONDS)
     async with _discovery_http_session(
         existing_session=active_context.session,
         timeout=timeout,
@@ -15316,7 +15308,7 @@ def _emit_discovery_control_event(
 
 
 async def _flush_discovery_control_events(control_run_id: str) -> None:
-    timeout = float(os.getenv("HLTHPRT_MRF_DISCOVERY_CONTROL_EVENT_FLUSH_SECONDS", "1.0"))
+    timeout = float(CONTROL_EVENT_FLUSH_SECONDS)
     if timeout <= 0:
         return
     await flush_terminal_status_event(control_run_id, timeout_seconds=timeout)
@@ -15382,11 +15374,7 @@ def _bounded_discovery_env_int(
 def _discovery_target_concurrency() -> int:
     """Return bounded async TOC-target workers available to each source."""
 
-    return _bounded_discovery_env_int(
-        DISCOVERY_TARGET_CONCURRENCY_ENV,
-        default=4,
-        maximum=MAX_DISCOVERY_TARGET_CONCURRENCY,
-    )
+    return min(max(int(DISCOVERY_TARGET_CONCURRENCY), 1), MAX_DISCOVERY_TARGET_CONCURRENCY)
 
 
 def _discovery_http_connection_limit(
@@ -15395,11 +15383,7 @@ def _discovery_http_connection_limit(
 ) -> int:
     """Bound shared sockets while allowing source and target overlap."""
 
-    configured_limit = _bounded_discovery_env_int(
-        DISCOVERY_HTTP_CONNECTION_LIMIT_ENV,
-        default=64,
-        maximum=512,
-    )
+    configured_limit = min(max(int(DISCOVERY_HTTP_CONNECTION_LIMIT), 1), 512)
     desired_limit = max(
         int(source_concurrency) * 2,
         int(target_concurrency) * 2,

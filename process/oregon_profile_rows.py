@@ -84,7 +84,6 @@ OREGON_ACQUISITION_CONFIG = HttpProfileAcquisitionConfig(
     allowed_groupings=_PHYSICIAN_GROUPINGS,
     max_response_bytes=1024 * 1024,
     concurrency=4,
-    concurrency_env="HLTHPRT_OR_OMB_CONCURRENCY",
     request_interval_seconds=0.35,
     max_attempts=5,
     retry_delays=(2.0, 6.0, 15.0, 30.0),

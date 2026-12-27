@@ -144,8 +144,8 @@ async def test_pinned_rust_partial_sharded_partitioned_export_and_empty_affected
     monkeypatch.setattr(native, "db", writer)
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
     manifests: list[parallel_io.CorroborationExportManifest] = []
     real_export = parallel_io.export_corroboration_inputs_fast
 
@@ -174,13 +174,13 @@ async def test_pinned_rust_partial_sharded_partitioned_export_and_empty_affected
         await _assert_bit_identical_tables(pg_conn, schema)
 
         # Serial fallback (EXPORT_WORKERS=1) also matches SQL bit-for-bit.
-        monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "1")
+        monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 1)
         await _run_sql_and_rust_partial_pair(monkeypatch, native, schema, avail_by_table)
         assert len(manifests[-1].stage_paths) == 1 and len(manifests[-1].fhir_paths) == 1
         await _assert_bit_identical_tables(pg_conn, schema)
 
         # Zero affected NPIs completes cleanly with 0 scored rows and leaves stage untouched.
-        monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+        monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
         await pg_conn.execute(f"TRUNCATE {schema}.affected_npis")
         rust_zero_ctx = await _run_sql_and_rust_partial_pair(monkeypatch, native, schema, avail_by_table)
         assert rust_zero_ctx["phase_timings"]["entity-address-unified rust v5 payer corroboration"]["rows"] == 0
@@ -244,8 +244,8 @@ async def test_pinned_rust_partial_column_only_npi_privileges_and_isolation_gate
         monkeypatch.setattr(native, "db", role_writer)
         monkeypatch.setattr(rust_runner, "db", None)
         monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
-        monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
-        monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+        monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
+        monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
         avail_by_table = {
             "provider_directory_address_overlay": True,
             "provider_directory_source": True,
@@ -698,14 +698,14 @@ async def _exercise_partial_mrf_threshold_modes(
     }
 
     mrf_observations.clear()
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "1")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 1)
     await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
     assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 3
     assert [obs["gucs"] for obs in mrf_observations] == [_INDEXED_BY_GUC]
     await _assert_bit_identical_tables(pg_conn, schema)
 
     mrf_observations.clear()
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
     await pg_conn.execute(f"INSERT INTO {schema}.affected_npis VALUES (5004)")
     await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
     assert len(manifests[-1].mrf_paths) > 1 and manifests[-1].mrf_rows == 4
@@ -721,7 +721,7 @@ async def _exercise_partial_mrf_threshold_modes(
     )
 
     mrf_observations.clear()
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "1")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 1)
     await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
     assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 4
     assert [obs["gucs"] for obs in mrf_observations] == [_HASH_BY_GUC]
@@ -740,16 +740,16 @@ async def _exercise_partial_mrf_edge_modes(
     avail_by_table = {"mrf_address_evidence": True, "address_archive_v2": True}
 
     mrf_observations.clear()
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS", "10")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "100000")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS", 10)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 100000)
     await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
     assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 4
     assert [obs["gucs"] for obs in mrf_observations] == [_DEFAULT_BY_GUC]
     await _assert_bit_identical_tables(pg_conn, schema)
 
     mrf_observations.clear()
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
     await pg_conn.execute(f"DROP INDEX {schema}.mrf_addr_npi_idx")
     await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
     assert len(manifests[-1].mrf_paths) > 1 and manifests[-1].mrf_rows == 4
@@ -758,7 +758,7 @@ async def _exercise_partial_mrf_edge_modes(
 
     mrf_observations.clear()
     await pg_conn.execute(f"CREATE INDEX mrf_addr_npi_idx ON {schema}.mrf_address_evidence (npi, type)")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS", "1")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS", 1)
     await pg_conn.execute(f"TRUNCATE {schema}.affected_npis")
     await _run_sql_and_rust_partial_pair(monkeypatch, eau_module, schema, avail_by_table)
     assert len(manifests[-1].mrf_paths) == 1 and manifests[-1].mrf_rows == 0
@@ -775,9 +775,9 @@ async def test_partial_mrf_adaptive_sharding_archive_filter_and_serial_fallback(
     monkeypatch.setattr(eau_module, "db", writer)
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_MIN_PAGES", "1")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_EXPORT_WORKERS", "4")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_PARTIAL_MRF_SHARD_MIN_NPIS", "4")
+    monkeypatch.setattr(parallel_io, "_DEFAULT_EXPORT_MIN_PAGES", 1)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_MAX_EXPORT_WORKERS", 4)
+    monkeypatch.setattr(parallel_io, "_DEFAULT_PARTIAL_MRF_SHARD_MIN_NPIS", 4)
 
     manifests: list[parallel_io.CorroborationExportManifest] = []
     mrf_observations: list[dict[str, Any]] = []

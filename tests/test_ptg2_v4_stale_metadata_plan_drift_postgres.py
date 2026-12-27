@@ -27,9 +27,10 @@ from tests.ptg2_v4_stale_metadata_postgres_support import (
 
 def _configure_reconciler(monkeypatch, schema_name, test_database) -> None:
     configure_test_schema(monkeypatch, schema_name)
-    monkeypatch.setenv(
-        reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-        "3600",
+    monkeypatch.setattr(
+        reconcile,
+        "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+        3600,
     )
     monkeypatch.setattr(reconcile, "db", test_database)
 
@@ -39,9 +40,7 @@ async def _change_source_after_creating_stage(
     schema: str,
     stage_table: str,
 ) -> None:
-    await connection.execute(
-        f"CREATE TABLE {schema}.{quoted(stage_table)} (entry_id bigint)"
-    )
+    await connection.execute(f"CREATE TABLE {schema}.{quoted(stage_table)} (entry_id bigint)")
     await connection.execute(
         f"""
         UPDATE {schema}.ptg2_import_run
@@ -73,10 +72,13 @@ async def _assert_attempt_and_stage_remain(
         SNAPSHOT_ID,
     )
     assert tuple(statuses) == ("building", "running")
-    assert await connection.fetchval(
-        "SELECT to_regclass($1)",
-        f"{schema}.{quoted(stage_table)}",
-    ) is not None
+    assert (
+        await connection.fetchval(
+            "SELECT to_regclass($1)",
+            f"{schema}.{quoted(stage_table)}",
+        )
+        is not None
+    )
 
 
 async def _change_report_after_plan(
@@ -227,13 +229,8 @@ async def test_physical_layout_report_is_ineligible_in_postgres(
         )
 
         assert plan_by_field["status"] == "ineligible"
-        assert (
-            "physical_layout_or_recovery_report_present"
-            in plan_by_field["reason_codes"]
-        )
-        assert plan_by_field["observations"][
-            "physical_layout_report_keys"
-        ] == [
+        assert "physical_layout_or_recovery_report_present" in plan_by_field["reason_codes"]
+        assert plan_by_field["observations"]["physical_layout_report_keys"] == [
             "shared_layout_abandonment_deferred",
             "shared_snapshot_key",
         ]

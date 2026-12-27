@@ -282,9 +282,8 @@ def test_quantile_cutpoints_handle_burst_skew_and_identical_timestamps():
     assert cigna.build_slice_definitions([]) == [{"id": "s00", "lo": None, "hi": None}]
 
 
-def test_cigna_page_count_caps_and_request_concurrency(monkeypatch):
+def test_cigna_page_count_caps_and_request_concurrency():
     """Verify per-resource Cigna page caps and connector concurrency reservation."""
-    monkeypatch.delenv(cigna.PARTITION_CONCURRENCY_ENV, raising=False)
     assert cigna.PAGE_COUNT_CAPS["Location"] == 100
     assert cigna.PAGE_COUNT_CAPS["HealthcareService"] == 100
     assert cigna.PAGE_COUNT_CAPS["PractitionerRole"] == 100
@@ -297,10 +296,10 @@ def test_cigna_page_count_caps_and_request_concurrency(monkeypatch):
 @pytest.mark.asyncio
 async def test_quantile_bidirectional_scan_captures_every_row_with_prefetch_and_tail_sweep(monkeypatch):
     """Verify quantile bidirectional scan captures all rows, prefetches pages, and sweeps live updates."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
-    monkeypatch.setenv(cigna.PARTITION_SLICES_ENV, "4")
-    monkeypatch.setenv(cigna.PARTITION_CONCURRENCY_ENV, "8")
-    monkeypatch.setenv(cigna.PREFETCH_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
+    monkeypatch.setattr(cigna, "DEFAULT_PARTITION_SLICES", 4)
+    monkeypatch.setattr(cigna, "DEFAULT_PARTITION_CONCURRENCY", 8)
+    monkeypatch.setattr(cigna, "DEFAULT_PREFETCH_ENABLED", True)
     monkeypatch.setattr(cigna, "SAMPLE_PAGES_PER_DIRECTION", 2)
 
     mock_server = _InMemoryCignaServer("Location", _build_skewed_location_fixtures(80))
@@ -337,7 +336,7 @@ async def test_quantile_bidirectional_scan_captures_every_row_with_prefetch_and_
 @pytest.mark.asyncio
 async def test_bidirectional_only_resource_organization_meets_in_middle(monkeypatch):
     """Verify Organization scans bidirectionally without `_lastUpdated` quantile sampling."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     fixture_resources = [
         _fake_cigna_resource(
             "Organization", f"d16-{index:08x}", cigna.format_utc_instant(_utc(2026, 11, 28, 12, 0, index % 60))
@@ -378,8 +377,8 @@ async def test_bidirectional_only_resource_organization_meets_in_middle(monkeypa
 @pytest.mark.asyncio
 async def test_count_100_crd16_005_downgrades_slice_to_75_and_completes(monkeypatch):
     """Verify `_count=100` OperationOutcome responses downgrade cleanly to `_count=75`."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
-    monkeypatch.setenv(cigna.PARTITION_SLICES_ENV, "2")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
+    monkeypatch.setattr(cigna, "DEFAULT_PARTITION_SLICES", 2)
     monkeypatch.setattr(cigna, "SAMPLE_PAGES_PER_DIRECTION", 1)
 
     fixture_resources = [
@@ -420,7 +419,7 @@ async def test_count_100_crd16_005_downgrades_slice_to_75_and_completes(monkeypa
 @pytest.mark.asyncio
 async def test_resume_heals_expired_slice_cursor_and_skips_completed_slices(monkeypatch):
     """Verify resumed runs skip completed slices and self-heal an expired 410 arm cursor."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     fixture_resources = [
         _fake_cigna_resource("Location", f"d16-{index:08x}", cigna.format_utc_instant(_utc(2026, 1 + (index // 10), 1)))
         for index in range(20)
@@ -465,7 +464,7 @@ async def test_resume_heals_expired_slice_cursor_and_skips_completed_slices(monk
 @pytest.mark.asyncio
 async def test_non_monotonic_page_falls_back_to_exhaustive_asc_drain(monkeypatch):
     """Verify non-monotonic `_id` order disables descending arm and drains ascending exhaustively."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     fixture_resources = [
         _fake_cigna_resource(
             "Organization", f"d16-{index:08x}", cigna.format_utc_instant(_utc(2026, 11, 28, 12, 0, index % 60))
@@ -503,7 +502,7 @@ async def test_non_monotonic_page_falls_back_to_exhaustive_asc_drain(monkeypatch
 
 def test_legacy_single_stream_resume_is_preserved_even_when_partition_enabled(monkeypatch):
     """Ensure retained single-stream checkpoints are not overwritten by partition scanning."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     legacy_resume = importer.PaginationResumeState(
         next_url=f"{cigna.API_BASE}/Location?_getpages=legacy&_count=75",
         pages_processed=20,
@@ -574,7 +573,7 @@ def _build_tail_fixture_resources() -> list[dict]:
 @pytest.mark.asyncio
 async def test_tail_sweep_expired_cursor_resets_to_tail_start_and_completes(monkeypatch):
     """Verify an expired tail continuation cursor resets to `tail.since` and completes."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     tail_since = cigna.format_utc_instant(_utc(2026, 12, 1, 0, 0, 0))
     resume_state = importer.PaginationResumeState(
         next_url=f"{cigna.API_BASE}/Location?_count=5",
@@ -617,7 +616,7 @@ async def test_tail_sweep_expired_cursor_resets_to_tail_start_and_completes(monk
 @pytest.mark.asyncio
 async def test_tail_sweep_expired_cursor_stops_when_reset_budget_exhausted(monkeypatch):
     """Verify tail-sweep cursor reset stops cleanly once the bounded reset limit is reached."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     tail_since = cigna.format_utc_instant(_utc(2026, 12, 1, 0, 0, 0))
     exhausted_resume = importer.PaginationResumeState(
         next_url=f"{cigna.API_BASE}/Location?_count=5",
@@ -761,7 +760,7 @@ def test_cigna_filtered_retry_fallback_and_legacy_checkpoint_hash():
 @pytest.mark.asyncio
 async def test_partition_scan_checks_resource_cancellation_contract(monkeypatch):
     """Verify partition scanning awaits `_raise_if_resource_import_cancelled` when cancel_ctx is set."""
-    monkeypatch.setenv(cigna.PARTITION_ENABLED_ENV, "true")
+    monkeypatch.setattr(cigna, "PARTITION_ENABLED_OVERRIDE", True)
     observed_calls: list[tuple[object, object]] = []
 
     async def fake_raise_cancelled(ctx, task):

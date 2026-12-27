@@ -247,7 +247,7 @@ async def test_ambiguous_continuation_does_not_retry_or_change_page_size(monkeyp
     url = f"{directory.CIGNA_PROVIDER_DIRECTORY_BASE}/Location?_count=100&_getpages=unusable"
     fetch_once = AsyncMock(return_value=(200, {"resourceType": "Bundle", "type": "searchset", "total": 0}, None, 5))
     monkeypatch.setattr(directory, "_fetch_source_json_once", fetch_once)
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_FETCH_ATTEMPTS", "3")
+    monkeypatch.setattr(directory, "DEFAULT_SOURCE_FETCH_RETRY_ATTEMPTS", 3)
 
     fetch_result, smaller_page, retries = await directory._fetch_source_json_candidate(
         source_by_field, url, timeout=3, is_last_candidate=False

@@ -13,7 +13,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from process.ptg_parts.config import (
-    PTG2_EXPECTED_IN_NETWORK_ITEMS_ENV,
+    PTG2_DEFAULT_EXPECTED_IN_NETWORK_ITEMS,
     PTG2_PROGRESS_INTERVAL_SECONDS_ENV,
     _env_int,
 )
@@ -52,9 +52,7 @@ class PTGFileProgressCoordinator:
         self._total_weight = sum(weights)
         self._dominant_index = max(range(len(weights)), key=weights.__getitem__)
         self._fraction_by_index = [0.0 for _ in weights]
-        self._counters_by_index: list[dict[str, Any]] = [
-            {} for _ in weights
-        ]
+        self._counters_by_index: list[dict[str, Any]] = [{} for _ in weights]
         self._completed_indices: set[int] = set()
         self._lock = threading.Lock()
 
@@ -122,10 +120,7 @@ class PTGFileProgressCoordinator:
                 "files_completed": len(self._completed_indices),
                 "files_total": len(self._weights),
                 "active_file_weight_pct": file_weight_pct,
-                "dominant_file_weight_pct": (
-                    self._weights[self._dominant_index] * 100.0
-                    / self._total_weight
-                ),
+                "dominant_file_weight_pct": (self._weights[self._dominant_index] * 100.0 / self._total_weight),
             }
         )
         progress_position_by_field = self._progress_position_by_field(
@@ -138,11 +133,7 @@ class PTGFileProgressCoordinator:
         weight_label = f"{file_weight_pct:.1f}% of compressed input"
         if file_index == self._dominant_index:
             weight_label += "; largest file"
-        original_message = str(
-            scanner_observation.get("message")
-            or scanner_observation.get("phase")
-            or "processing"
-        )
+        original_message = str(scanner_observation.get("message") or scanner_observation.get("phase") or "processing")
         progress_by_field = {
             **dict(scanner_observation),
             "stage_id": self._stage_id,
@@ -155,10 +146,7 @@ class PTGFileProgressCoordinator:
             "file_weight_pct": file_weight_pct,
             "dominant_file": file_index == self._dominant_index,
             "counters": counters,
-            "message": (
-                f"File {file_index + 1}/{len(self._weights)} "
-                f"({weight_label}): {original_message}"
-            )[:512],
+            "message": (f"File {file_index + 1}/{len(self._weights)} ({weight_label}): {original_message}")[:512],
         }
         write_live_progress(**progress_by_field)
 
@@ -172,9 +160,7 @@ class PTGFileProgressCoordinator:
             )
         )
         stage_fraction = weighted_done / self._total_weight
-        run_pct = self._stage_start_pct + (
-            (self._stage_end_pct - self._stage_start_pct) * stage_fraction
-        )
+        run_pct = self._stage_start_pct + ((self._stage_end_pct - self._stage_start_pct) * stage_fraction)
         return weighted_done, stage_fraction, run_pct
 
     def _progress_position_by_field(
@@ -185,9 +171,8 @@ class PTGFileProgressCoordinator:
         stage_fraction: float,
         run_pct: float,
     ) -> dict[str, Any]:
-        is_indeterminate = (
-            file_index not in self._completed_indices
-            and _is_progress_denominator_indeterminate(scanner_observation)
+        is_indeterminate = file_index not in self._completed_indices and _is_progress_denominator_indeterminate(
+            scanner_observation
         )
         if is_indeterminate:
             semantic_work_done = scanner_observation.get("work_done")
@@ -196,25 +181,15 @@ class PTGFileProgressCoordinator:
             return {
                 "stage_pct": None,
                 "phase_pct": None,
-                "unit": (
-                    scanner_observation.get("unit")
-                    or scanner_observation.get("basis")
-                    or "items"
-                ),
-                "basis": (
-                    scanner_observation.get("basis")
-                    or scanner_observation.get("unit")
-                    or "items"
-                ),
+                "unit": (scanner_observation.get("unit") or scanner_observation.get("basis") or "items"),
+                "basis": (scanner_observation.get("basis") or scanner_observation.get("unit") or "items"),
                 "denominator_state": "unknown",
                 "done": scanner_observation.get("done"),
                 "total": None,
                 "work_done": semantic_work_done,
                 "work_total": None,
                 "pct": None,
-                "weighted_compressed_input_bytes_lower_bound": int(
-                    weighted_done
-                ),
+                "weighted_compressed_input_bytes_lower_bound": int(weighted_done),
                 "stage_pct_lower_bound": stage_fraction * 100.0,
                 "pct_lower_bound": min(run_pct, self._stage_end_pct),
                 "eta_seconds": None,
@@ -243,14 +218,14 @@ def _file_progress_fraction(payload: Mapping[str, Any]) -> float | None:
     for field_name in ("phase_pct", "stage_pct"):
         try:
             value = float(payload.get(field_name))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
         if value == value:
             return max(0.0, min(value / 100.0, 1.0))
     try:
         done = float(payload.get("done"))
         total = float(payload.get("total"))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if total <= 0 or done != done or total != total:
         return None
@@ -260,16 +235,9 @@ def _file_progress_fraction(payload: Mapping[str, Any]) -> float | None:
 def _is_progress_denominator_indeterminate(payload: Mapping[str, Any]) -> bool:
     """Return whether a progress payload exposes only lower-bound work."""
 
-    progress_basis = str(
-        payload.get("basis") or payload.get("unit") or ""
-    ).strip().lower()
-    denominator_state = str(
-        payload.get("denominator_state") or ""
-    ).strip().lower()
-    return (
-        progress_basis == "semantic_work"
-        and denominator_state in {"unknown", "lower_bound"}
-    )
+    progress_basis = str(payload.get("basis") or payload.get("unit") or "").strip().lower()
+    denominator_state = str(payload.get("denominator_state") or "").strip().lower()
+    return progress_basis == "semantic_work" and denominator_state in {"unknown", "lower_bound"}
 
 
 def _merge_file_progress_counters(
@@ -310,9 +278,7 @@ def _merge_aggregate_counter(
     value: Any,
 ) -> None:
     if isinstance(value, bool):
-        counters_by_name[name] = bool(
-            counters_by_name.get(name, False) or value
-        )
+        counters_by_name[name] = bool(counters_by_name.get(name, False) or value)
     elif isinstance(value, (int, float)):
         counters_by_name[name] = counters_by_name.get(name, 0) + value
     elif name not in counters_by_name:
@@ -341,7 +307,7 @@ def _artifact_progress_position(stream: Any) -> int | None:
     if hasattr(stream, "tell"):
         try:
             return int(stream.tell())
-        except (OSError, TypeError, ValueError):
+        except OSError, TypeError, ValueError:
             return None
     return None
 
@@ -368,7 +334,7 @@ def _scale_stage_progress_pct(
         phase = float(phase_pct)
         start = float(start_pct)
         end = float(end_pct)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     if end <= start:
         return None
@@ -397,9 +363,7 @@ def _item_progress_details(
     item_eta = remaining_items / item_rate if item_rate > 0 else None
     item_pct = min((item_count / expected_items) * 100, 100)
     item_parts += (
-        f", item_progress={item_pct:.2f}% "
-        f"({item_count}/{expected_items}), "
-        f"item_eta={_format_duration(item_eta)}"
+        f", item_progress={item_pct:.2f}% ({item_count}/{expected_items}), item_eta={_format_duration(item_eta)}"
     )
     return item_parts, item_pct, item_eta
 
@@ -432,7 +396,7 @@ def _maybe_log_artifact_progress(
     rate = position / elapsed if elapsed > 0 else None
     compressed_eta = (total - position) / rate if rate and rate > 0 else None
     compressed_pct = (position / total) * 100
-    expected_items = max(_env_int(PTG2_EXPECTED_IN_NETWORK_ITEMS_ENV, 0), 0)
+    expected_items = max(PTG2_DEFAULT_EXPECTED_IN_NETWORK_ITEMS, 0)
     item_parts, item_pct, item_eta = _item_progress_details(
         state,
         now,
@@ -441,7 +405,7 @@ def _maybe_log_artifact_progress(
     )
     message = (
         f"PTG2 progress {label}: compressed_read={compressed_pct:.2f}% "
-        f"({position / (1024 ** 3):.2f}/{total / (1024 ** 3):.2f} GiB), "
+        f"({position / (1024**3):.2f}/{total / (1024**3):.2f} GiB), "
         f"provider_refs={ref_count}, in_network_items={item_count}, "
         f"elapsed={_format_duration(elapsed)}, compressed_eta={_format_duration(compressed_eta)}"
         f"{item_parts}"

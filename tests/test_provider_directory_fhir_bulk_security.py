@@ -7,19 +7,16 @@ import contextlib
 import datetime
 import hashlib
 import importlib
+from unittest.mock import AsyncMock
 
 import aiohttp
 import pytest
-from unittest.mock import AsyncMock
-
 
 importer = importlib.import_module("process.provider_directory_fhir")
 
 
 def _aetna_source() -> dict:
-    return importer._source_row_from_seed(
-        importer._aetna_provider_directory_data_seed_rows(source_query="Aetna")[0]
-    )
+    return importer._source_row_from_seed(importer._aetna_provider_directory_data_seed_rows(source_query="Aetna")[0])
 
 
 def _manifest_payload(**overrides) -> dict:
@@ -46,16 +43,12 @@ def test_bulk_checkpoint_encryption_fails_closed_without_any_configured_key(monk
     ):
         monkeypatch.delenv(name, raising=False)
 
-    with pytest.raises(
-        RuntimeError, match="bulk_export_checkpoint_encryption_key_missing"
-    ):
+    with pytest.raises(RuntimeError, match="bulk_export_checkpoint_encryption_key_missing"):
         importer._encrypt_bulk_capability("https://status.example/export?token=secret")
 
 
 def test_bulk_checkpoint_capability_ciphertext_roundtrips_without_plaintext(monkeypatch):
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_CHECKPOINT_KEY", "bulk-security-test-key"
-    )
+    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_CHECKPOINT_KEY", "bulk-security-test-key")
     capability = "https://status.example/export?token=super-secret"
 
     ciphertext = importer._encrypt_bulk_capability(capability)
@@ -113,23 +106,15 @@ def test_bulk_checkpoint_decryption_survives_key_rotation(monkeypatch):
 
 
 def test_bulk_checkpoint_crypto_configuration_errors_are_retryable():
-    assert not importer._is_bulk_export_error_terminal(
-        "bulk_export_checkpoint_encryption_key_missing"
-    )
-    assert not importer._is_bulk_export_error_terminal(
-        "bulk_export_checkpoint_decryption_failed"
-    )
-    assert importer._is_bulk_export_error_terminal(
-        "bulk_export_checkpoint_ciphertext_invalid"
-    )
+    assert not importer._is_bulk_export_error_terminal("bulk_export_checkpoint_encryption_key_missing")
+    assert not importer._is_bulk_export_error_terminal("bulk_export_checkpoint_decryption_failed")
+    assert importer._is_bulk_export_error_terminal("bulk_export_checkpoint_ciphertext_invalid")
 
 
 def test_aetna_bulk_output_host_allowlist_is_exact():
     source = _aetna_source()
 
-    assert importer._is_allowed_bulk_output_url(
-        source, "https://storage.googleapis.com/aetna/export.ndjson"
-    )
+    assert importer._is_allowed_bulk_output_url(source, "https://storage.googleapis.com/aetna/export.ndjson")
     assert not importer._is_allowed_bulk_output_url(
         source, "https://attacker.storage.googleapis.com/aetna/export.ndjson"
     )
@@ -155,9 +140,7 @@ def test_bulk_request_paths_reject_ip_literals_before_network_access():
     private_source_map = {
         "api_base": "https://169.254.169.254/fhir",
         "canonical_api_base": "https://169.254.169.254/fhir",
-        "metadata_json": {
-            "provider_directory_bulk_export_output_hosts": ["127.0.0.1"]
-        },
+        "metadata_json": {"provider_directory_bulk_export_output_hosts": ["127.0.0.1"]},
     }
     with pytest.raises(ValueError, match="bulk_export_untrusted_source_url"):
         importer._bulk_export_source_request_options(
@@ -180,9 +163,7 @@ def test_bulk_request_paths_reject_ip_literals_before_network_access():
 )
 def test_bulk_manifest_rejects_missing_or_invalid_transaction_time(transaction_time, error):
     with pytest.raises(ValueError, match=error):
-        importer._bulk_export_manifest_from_payload(
-            _manifest_payload(transactionTime=transaction_time), "Practitioner"
-        )
+        importer._bulk_export_manifest_from_payload(_manifest_payload(transactionTime=transaction_time), "Practitioner")
 
 
 def test_bulk_manifest_rejects_request_mismatch_and_missing_selected_output():
@@ -208,14 +189,8 @@ def test_bulk_manifest_rejects_request_mismatch_and_missing_selected_output():
 
 
 def test_bulk_manifest_transaction_time_is_bounded(monkeypatch):
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_MANIFEST_MAX_AGE_SECONDS",
-        "3600",
-    )
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_MANIFEST_FUTURE_SKEW_SECONDS",
-        "300",
-    )
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_MAX_AGE_SECONDS", 3600)
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_FUTURE_SKEW_SECONDS", 300)
     reference_time = datetime.datetime(2026, 7, 10, 12, tzinfo=datetime.UTC)
     importer._assert_bulk_transaction_time_window(
         "2026-07-10T11:30:00Z",
@@ -236,13 +211,8 @@ def test_bulk_manifest_transaction_time_is_bounded(monkeypatch):
 def test_bulk_promotion_rejects_stale_snapshot_without_prior_bulk_lineage(
     monkeypatch,
 ):
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_MANIFEST_MAX_AGE_SECONDS",
-        "86400",
-    )
-    stale_time = (
-        datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=2)
-    ).isoformat()
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_MAX_AGE_SECONDS", 86400)
+    stale_time = (datetime.datetime.now(datetime.UTC) - datetime.timedelta(days=2)).isoformat()
     with pytest.raises(RuntimeError, match="transaction_time_stale"):
         importer._assert_endpoint_dataset_bulk_freshness(
             {"Practitioner": {"fetch_mode": "checkpointed_bulk_export"}},
@@ -327,51 +297,62 @@ async def test_bulk_worker_guard_conflict_prevents_fetch(monkeypatch):
     owned_fetch.assert_not_awaited()
 
 
+class _ProbeGuardConnection:
+    def __init__(self, concurrency_by_name):
+        self._concurrency_by_name = concurrency_by_name
+
+    def execution_options(self, **_options):
+        return self
+
+    async def is_scalar_query_successful(self, statement, _parameters):
+        sql = str(statement)
+        if "pg_try_advisory_lock" in sql or "pg_advisory_unlock" in sql:
+            return True
+        self._concurrency_by_name["probe_active"] += 1
+        self._concurrency_by_name["probe_maximum"] = max(
+            self._concurrency_by_name["probe_maximum"],
+            self._concurrency_by_name["probe_active"],
+        )
+        try:
+            await asyncio.sleep(0.005)
+        finally:
+            self._concurrency_by_name["probe_active"] -= 1
+        return True
+
+    scalar = is_scalar_query_successful
+
+
+class _ProbeGuardEngine:
+    def __init__(self, connection):
+        self._connection = connection
+
+    @contextlib.asynccontextmanager
+    async def connect(self):
+        yield self._connection
+
+
 @pytest.mark.asyncio
 async def test_bulk_worker_guard_serializes_probes_but_not_download_work(monkeypatch):
     """One guard connection serializes probes without serializing downloads."""
     identity = importer.BulkExportCheckpointIdentity(
-        checkpoint_id="checkpoint-guard-serialization", resource_type="Practitioner",
+        checkpoint_id="checkpoint-guard-serialization",
+        resource_type="Practitioner",
         canonical_api_base=importer.AETNA_PROVIDER_DIRECTORY_DATA_BASE,
-        source_scope_hash="scope-security", acquisition_root_run_id="root-security",
+        source_scope_hash="scope-security",
+        acquisition_root_run_id="root-security",
         strategy_version=importer.BULK_EXPORT_CHECKPOINT_STRATEGY_VERSION,
-        owner_run_id="run-security", retry_of_run_id=None, endpoint_id="endpoint-security",
-        dataset_id="dataset-security", start_url="https://providerdirectory.api.aetna.com/fhir/$export",
+        owner_run_id="run-security",
+        retry_of_run_id=None,
+        endpoint_id="endpoint-security",
+        dataset_id="dataset-security",
+        start_url="https://providerdirectory.api.aetna.com/fhir/$export",
         start_url_hash="a" * 64,
     )
-    concurrency_by_name = {"probe_active": 0, "probe_maximum": 0,
-                           "download_active": 0, "download_maximum": 0}
-
-    class GuardConnection:
-        def execution_options(self, **_options):
-            return self
-
-        async def is_scalar_query_successful(self, statement, _parameters):
-            sql = str(statement)
-            if "pg_try_advisory_lock" in sql or "pg_advisory_unlock" in sql:
-                return True
-            concurrency_by_name["probe_active"] += 1
-            concurrency_by_name["probe_maximum"] = max(
-                concurrency_by_name["probe_maximum"], concurrency_by_name["probe_active"]
-            )
-            try:
-                await asyncio.sleep(0.005)
-            finally:
-                concurrency_by_name["probe_active"] -= 1
-            return True
-
-        scalar = is_scalar_query_successful
-
-    guard_connection = GuardConnection()
-
-    class GuardEngine:
-        @contextlib.asynccontextmanager
-        async def connect(self):
-            yield guard_connection
-
-    monkeypatch.setattr(importer.db, "engine", GuardEngine())
+    concurrency_by_name = {"probe_active": 0, "probe_maximum": 0, "download_active": 0, "download_maximum": 0}
+    monkeypatch.setattr(importer.db, "engine", _ProbeGuardEngine(_ProbeGuardConnection(concurrency_by_name)))
 
     async with importer._bulk_checkpoint_worker_guard(identity) as probe:
+
         async def download_output() -> None:
             await probe()
             concurrency_by_name["download_active"] += 1
@@ -441,10 +422,7 @@ async def test_bulk_transport_errors_redact_query_credentials():
         "api_base": "https://providerdirectory.api.aetna.com/fhir",
         "canonical_api_base": "https://providerdirectory.api.aetna.com/fhir",
     }
-    requested_url = (
-        "https://providerdirectory.api.aetna.com/fhir/status/1"
-        "?access_token=super-secret&sig=another-secret"
-    )
+    requested_url = "https://providerdirectory.api.aetna.com/fhir/status/1?access_token=super-secret&sig=another-secret"
 
     class FailingSession:
         def get(self, *_args, **_kwargs):
@@ -461,10 +439,7 @@ async def test_bulk_transport_errors_redact_query_credentials():
 
 
 def test_bulk_capability_log_identity_redacts_path_and_query():
-    capability_url = (
-        "https://storage.googleapis.com/secret-job-id/output.ndjson"
-        "?signature=super-secret"
-    )
+    capability_url = "https://storage.googleapis.com/secret-job-id/output.ndjson?signature=super-secret"
 
     log_identity = importer._bulk_capability_log_identity(capability_url)
 

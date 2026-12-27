@@ -3,49 +3,43 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-import uuid
 
 import pytest
 from sqlalchemy.ext.asyncio import create_async_engine
 
+import process.formulary_fhir.uhc_drug_acquisition_lease as acquisition_lease
+import process.formulary_fhir.uhc_drug_transport as transport
+from process.formulary_fhir.repository_shared import table_name
 from process.formulary_fhir.uhc_drug_acquisition import (
     acquire_uhc_drug_artifacts,
 )
-import process.formulary_fhir.uhc_drug_acquisition_lease as acquisition_lease
-from process.formulary_fhir.uhc_drug_acquisition_lease import (
-    claim_uhc_drug_source_acquisition,
-)
-from process.formulary_fhir.uhc_drug_acquisition_lease import (
-    heartbeat_uhc_drug_source_acquisition,
-)
-from process.formulary_fhir.uhc_drug_acquisition_lease import (
-    release_uhc_drug_source_acquisition,
-)
-from process.formulary_fhir.uhc_drug_acquisition_lease import (
-    require_active_uhc_drug_source_acquisition,
-)
 from process.formulary_fhir.uhc_drug_acquisition_lease import (
     UHCDrugSourceAcquisitionLeaseError,
+    claim_uhc_drug_source_acquisition,
+    heartbeat_uhc_drug_source_acquisition,
+    release_uhc_drug_source_acquisition,
+    require_active_uhc_drug_source_acquisition,
 )
-from process.formulary_fhir.uhc_source import UHC_FORMULARY_SOURCE_ID
-from process.formulary_fhir.uhc_source import register_uhc_formulary_source
-from process.formulary_fhir.repository_shared import table_name
-from tests.formulary_fhir_twin_admission_pg_support import database_url
-from tests.formulary_fhir_twin_admission_pg_support import drop_schema
-from tests.formulary_fhir_twin_admission_pg_support import FOUNDATION_PATH
-from tests.formulary_fhir_twin_admission_pg_support import load_migration
-from tests.formulary_fhir_twin_admission_pg_support import quoted
-from tests.formulary_fhir_twin_admission_pg_support import run_migration
-from tests.uhc_drug_vertical_postgres_support import acquisition_fixture
-from tests.uhc_drug_vertical_postgres_support import runtime_database
-from tests.uhc_drug_acquisition_lease_pg_support import _bind_with_current_owner
-from tests.uhc_drug_acquisition_lease_pg_support import _PendingBindRace
-from tests.uhc_drug_acquisition_lease_pg_support import _reclaim_after_stale_bind
-from tests.uhc_drug_acquisition_lease_pg_support import _start_pending_bind_race
-
+from process.formulary_fhir.uhc_source import UHC_FORMULARY_SOURCE_ID, register_uhc_formulary_source
+from tests.formulary_fhir_twin_admission_pg_support import (
+    FOUNDATION_PATH,
+    database_url,
+    drop_schema,
+    load_migration,
+    quoted,
+    run_migration,
+)
+from tests.uhc_drug_acquisition_lease_pg_support import (
+    _bind_with_current_owner,
+    _PendingBindRace,
+    _reclaim_after_stale_bind,
+    _start_pending_bind_race,
+)
+from tests.uhc_drug_vertical_postgres_support import acquisition_fixture, runtime_database
 
 pytest_plugins = ("tests.provider_directory_retained_reader_fixtures",)
 
@@ -341,7 +335,7 @@ async def test_pg_concurrent_acquisition_is_busy_and_cancel_releases_for_retry(
     engine = create_async_engine(url.set(drivername="postgresql+asyncpg"))
     monkeypatch.setenv("HLTHPRT_DB_SCHEMA", schema_name)
     monkeypatch.setenv("DB_SCHEMA", schema_name)
-    monkeypatch.setenv("HLTHPRT_UHC_FORMULARY_MIN_FREE_BYTES", "1")
+    monkeypatch.setattr(transport, "DEFAULT_MIN_FREE_BYTES", 1)
     database = runtime_database(url)
     try:
         await _upgrade_schema(engine, schema_name)

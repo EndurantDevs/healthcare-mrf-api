@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 from typing import Any
 from urllib.parse import parse_qsl, quote, unquote, urljoin, urlsplit
@@ -39,7 +38,6 @@ LOCATION_POSTAL_PREFIX_CEILING = 12_000
 LOCATION_POSTAL_MAX_DEPTH = 3
 REQUEST_TIMEOUT_SECONDS = 60
 REQUEST_INTERVAL_SECONDS = 0.05
-CONCURRENCY_ENV = "HLTHPRT_PREMERA_CONCURRENCY"
 DEFAULT_CONCURRENCY = 12
 MAX_CONCURRENCY = 24
 PARTITION_PLAN_KEY = "premera_partition_plan"
@@ -111,12 +109,10 @@ def is_source(directory: Any, source_record: dict[str, Any]) -> bool:
     )
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded worker concurrency for Premera Opala scans."""
-    raw_setting = (os.environ.get(CONCURRENCY_ENV) or "").strip()
-    if raw_setting.isdigit():
-        return max(1, min(int(raw_setting), MAX_CONCURRENCY))
-    return DEFAULT_CONCURRENCY
+    resolved = DEFAULT_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_CONCURRENCY, resolved))
 
 
 def request_concurrency(directory: Any, source_records: list[dict[str, Any]]) -> int:

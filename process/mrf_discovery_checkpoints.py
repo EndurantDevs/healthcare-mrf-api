@@ -7,7 +7,6 @@ import asyncio
 import datetime as dt
 import hashlib
 import json
-import os
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Protocol
 
@@ -16,13 +15,14 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from db.models import ImportRun, MRFDiscoveryBatch, MRFDiscoverySourceCheckpoint, db
 
-
 DISCOVERY_PROOF_VERSION = 2
 SOURCE_SET_CONTRACT = "hp-mrf-discovery-source-set-v1"
 SOURCE_PAYLOAD_SET_CONTRACT = "hp-mrf-discovery-source-payload-set-v1"
 CHECKPOINT_STRATEGY_VERSION = "mrf-discovery-source-checkpoint-v1"
 CHECKPOINT_INSERT_CHUNK_SIZE = 1_000
 MAX_RETRY_LINEAGE_DEPTH = 100
+CHECKPOINT_LEASE_SECONDS = 900
+CHECKPOINT_HEARTBEAT_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -136,15 +136,11 @@ class DiscoveryCheckpointStoreProtocol(Protocol):
         """Return frozen sources that do not have successful checkpoints."""
         raise NotImplementedError
 
-    async def is_source_claimed(
-        self, root_run_id: str, source_id: str, owner_run_id: str
-    ) -> bool:
+    async def is_source_claimed(self, root_run_id: str, source_id: str, owner_run_id: str) -> bool:
         """Claim a pending source for the current batch owner."""
         raise NotImplementedError
 
-    async def is_source_lease_renewed(
-        self, root_run_id: str, source_id: str, owner_run_id: str
-    ) -> bool:
+    async def is_source_lease_renewed(self, root_run_id: str, source_id: str, owner_run_id: str) -> bool:
         """Renew source ownership when the caller still owns the batch."""
         raise NotImplementedError
 
@@ -168,9 +164,7 @@ class DiscoveryCheckpointStoreProtocol(Protocol):
         """Persist a failed source checkpoint under owner fencing."""
         raise NotImplementedError
 
-    async def summarize_batch(
-        self, root_run_id: str, owner_run_id: str
-    ) -> SourceBatchSummary:
+    async def summarize_batch(self, root_run_id: str, owner_run_id: str) -> SourceBatchSummary:
         """Aggregate persisted checkpoints into the final source proof."""
         raise NotImplementedError
 
@@ -178,13 +172,7 @@ class DiscoveryCheckpointStoreProtocol(Protocol):
 def source_set_sha256(source_ids: list[str] | tuple[str, ...] | set[str]) -> str:
     """Digest canonical source IDs using the catalog synchronization contract."""
 
-    normalized_source_ids = sorted(
-        {
-            str(source_id).strip()
-            for source_id in source_ids
-            if str(source_id).strip()
-        }
-    )
+    normalized_source_ids = sorted({str(source_id).strip() for source_id in source_ids if str(source_id).strip()})
     digest_payload = json.dumps(
         {
             "contract": SOURCE_SET_CONTRACT,
@@ -202,10 +190,7 @@ def _source_payload_set_sha256(
     digest_payload = json.dumps(
         {
             "contract": SOURCE_PAYLOAD_SET_CONTRACT,
-            "sources": [
-                [source_id, payload_digest]
-                for source_id, _source_payload, payload_digest in frozen_sources
-            ],
+            "sources": [[source_id, payload_digest] for source_id, _source_payload, payload_digest in frozen_sources],
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -214,10 +199,7 @@ def _source_payload_set_sha256(
 
 
 def _checkpoint_lease_seconds() -> int:
-    configured_seconds = int(
-        os.getenv("HLTHPRT_MRF_DISCOVERY_CHECKPOINT_LEASE_SECONDS", "900")
-    )
-    return max(60, configured_seconds)
+    return max(60, int(CHECKPOINT_LEASE_SECONDS))
 
 
 def _checkpoint_lease_deadline(now: dt.datetime) -> dt.datetime:
@@ -225,10 +207,7 @@ def _checkpoint_lease_deadline(now: dt.datetime) -> dt.datetime:
 
 
 def _checkpoint_heartbeat_seconds() -> float:
-    configured_seconds = float(
-        os.getenv("HLTHPRT_MRF_DISCOVERY_CHECKPOINT_HEARTBEAT_SECONDS", "30")
-    )
-    return max(5.0, min(configured_seconds, _checkpoint_lease_seconds() / 3))
+    return max(5.0, min(float(CHECKPOINT_HEARTBEAT_SECONDS), _checkpoint_lease_seconds() / 3))
 
 
 def _json_default(value: Any) -> str:
@@ -269,14 +248,9 @@ def _unique_source_payloads(
         payload_digest = _source_payload_sha256(source_payload)
         existing_payload = payloads_by_source_id.get(source_id)
         if existing_payload and existing_payload[1] != payload_digest:
-            raise DiscoverySourceBatchMismatch(
-                f"conflicting payloads for MRF discovery source {source_id}"
-            )
+            raise DiscoverySourceBatchMismatch(f"conflicting payloads for MRF discovery source {source_id}")
         payloads_by_source_id[source_id] = (source_payload, payload_digest)
-    return [
-        (source_id, *payloads_by_source_id[source_id])
-        for source_id in sorted(payloads_by_source_id)
-    ]
+    return [(source_id, *payloads_by_source_id[source_id]) for source_id in sorted(payloads_by_source_id)]
 
 
 async def _insert_source_checkpoints(
@@ -286,9 +260,7 @@ async def _insert_source_checkpoints(
     """Insert frozen checkpoints without exceeding driver bind limits."""
 
     for chunk_start in range(0, len(checkpoint_values), CHECKPOINT_INSERT_CHUNK_SIZE):
-        checkpoint_chunk = checkpoint_values[
-            chunk_start : chunk_start + CHECKPOINT_INSERT_CHUNK_SIZE
-        ]
+        checkpoint_chunk = checkpoint_values[chunk_start : chunk_start + CHECKPOINT_INSERT_CHUNK_SIZE]
         checkpoint_statement = (
             pg_insert(MRFDiscoverySourceCheckpoint)
             .values(checkpoint_chunk)
@@ -373,9 +345,7 @@ async def _is_retry_descendant(
             return True
         visited_run_ids.add(current_run_id)
         parent_run_id = await session.scalar(
-            select(ImportRun.retry_of_run_id).where(
-                ImportRun.run_id == current_run_id
-            )
+            select(ImportRun.retry_of_run_id).where(ImportRun.run_id == current_run_id)
         )
         current_run_id = str(parent_run_id or "").strip()
     return False
@@ -397,9 +367,7 @@ async def _validated_retry_checkpoint_owner(
         candidate_run_id=retry_of_run_id,
         ancestor_run_id=checkpoint_owner_run_id,
     ):
-        raise DiscoverySourceBatchMismatch(
-            "MRF discovery retry does not descend from the batch owner"
-        )
+        raise DiscoverySourceBatchMismatch("MRF discovery retry does not descend from the batch owner")
     stale_owner_exists = await session.scalar(
         select(
             exists().where(
@@ -410,9 +378,7 @@ async def _validated_retry_checkpoint_owner(
         )
     )
     if stale_owner_exists:
-        raise DiscoverySourceBatchMismatch(
-            "MRF discovery source checkpoint ownership does not match retry lineage"
-        )
+        raise DiscoverySourceBatchMismatch("MRF discovery source checkpoint ownership does not match retry lineage")
     return checkpoint_owner_run_id
 
 
@@ -442,16 +408,12 @@ async def _adopt_retry_checkpoint_ownership(
     )
     adoption_result = await session.execute(adoption_statement)
     if int(adoption_result.rowcount or 0) != 1:
-        raise DiscoverySourceBatchMismatch(
-            "MRF discovery batch retry ownership was lost"
-        )
+        raise DiscoverySourceBatchMismatch("MRF discovery batch retry ownership was lost")
     checkpoint_adoption_statement = (
         update(MRFDiscoverySourceCheckpoint)
         .where(MRFDiscoverySourceCheckpoint.root_run_id == root_run_id)
         .where(MRFDiscoverySourceCheckpoint.status != "succeeded")
-        .where(
-            MRFDiscoverySourceCheckpoint.owner_run_id == checkpoint_owner_run_id
-        )
+        .where(MRFDiscoverySourceCheckpoint.owner_run_id == checkpoint_owner_run_id)
         .values(
             owner_run_id=owner_run_id,
             status="pending",
@@ -471,32 +433,18 @@ def _batch_summary_from_checkpoints(
 ) -> SourceBatchSummary:
     """Aggregate one repeatable-read checkpoint snapshot."""
 
-    completed_records = [
-        checkpoint
-        for checkpoint in checkpoint_records
-        if checkpoint.status == "succeeded"
-    ]
+    completed_records = [checkpoint for checkpoint in checkpoint_records if checkpoint.status == "succeeded"]
     return SourceBatchSummary(
         root_run_id=root_run_id,
         source_set_count=batch.source_set_count,
         source_set_sha256=batch.source_set_sha256,
         completed_source_count=len(completed_records),
-        completed_source_set_sha256=source_set_sha256(
-            [checkpoint.source_id for checkpoint in completed_records]
-        ),
-        failed_source_count=sum(
-            checkpoint.status == "failed" for checkpoint in checkpoint_records
-        ),
+        completed_source_set_sha256=source_set_sha256([checkpoint.source_id for checkpoint in completed_records]),
+        failed_source_count=sum(checkpoint.status == "failed" for checkpoint in checkpoint_records),
         urls_checked=sum(checkpoint.urls_checked for checkpoint in completed_records),
-        plans_discovered=sum(
-            checkpoint.plans_discovered for checkpoint in completed_records
-        ),
-        files_discovered=sum(
-            checkpoint.files_discovered for checkpoint in completed_records
-        ),
-        bytes_streamed=sum(
-            checkpoint.bytes_streamed for checkpoint in completed_records
-        ),
+        plans_discovered=sum(checkpoint.plans_discovered for checkpoint in completed_records),
+        files_discovered=sum(checkpoint.files_discovered for checkpoint in completed_records),
+        bytes_streamed=sum(checkpoint.bytes_streamed for checkpoint in completed_records),
     )
 
 
@@ -507,13 +455,7 @@ def _apply_batch_summary(
 ) -> None:
     """Persist aggregate checkpoint proof fields on the owning batch row."""
 
-    batch.status = (
-        "succeeded"
-        if summary.is_complete
-        else "failed"
-        if summary.failed_source_count
-        else "running"
-    )
+    batch.status = "succeeded" if summary.is_complete else "failed" if summary.failed_source_count else "running"
     batch.completed_source_count = summary.completed_source_count
     batch.failed_source_count = summary.failed_source_count
     batch.urls_checked = summary.urls_checked
@@ -541,12 +483,8 @@ class DatabaseDiscoveryCheckpointStore:
         source_digest = source_set_sha256(source_ids)
         payload_set_digest = _source_payload_set_sha256(frozen_sources)
         now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
-        batch_values_by_column = _new_batch_values(
-            root_run_id, owner_run_id, frozen_sources, now
-        )
-        checkpoint_values = _new_source_checkpoint_values(
-            root_run_id, owner_run_id, frozen_sources, now
-        )
+        batch_values_by_column = _new_batch_values(root_run_id, owner_run_id, frozen_sources, now)
+        checkpoint_values = _new_source_checkpoint_values(root_run_id, owner_run_id, frozen_sources, now)
         async with db.session() as session:
             reservation_statement = (
                 pg_insert(MRFDiscoveryBatch)
@@ -560,9 +498,7 @@ class DatabaseDiscoveryCheckpointStore:
                 await _insert_source_checkpoints(session, checkpoint_values)
             existing_batch = await session.get(MRFDiscoveryBatch, root_run_id)
             if existing_batch is None:
-                raise DiscoverySourceBatchMismatch(
-                    f"MRF discovery batch reservation was lost: {root_run_id}"
-                )
+                raise DiscoverySourceBatchMismatch(f"MRF discovery batch reservation was lost: {root_run_id}")
             self._validate_batch_identity(
                 existing_batch,
                 source_count=len(source_ids),
@@ -570,9 +506,7 @@ class DatabaseDiscoveryCheckpointStore:
                 payload_set_digest=payload_set_digest,
             )
             if existing_batch.latest_run_id != owner_run_id:
-                raise DiscoverySourceBatchMismatch(
-                    f"MRF discovery batch is owned by another run: {root_run_id}"
-                )
+                raise DiscoverySourceBatchMismatch(f"MRF discovery batch is owned by another run: {root_run_id}")
         return await self._load_validated_source_records(root_run_id)
 
     async def resume_batch(
@@ -585,9 +519,7 @@ class DatabaseDiscoveryCheckpointStore:
 
         now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
         async with db.session() as session:
-            checkpoint_owner_run_id = await _validated_retry_checkpoint_owner(
-                session, root_run_id, retry_of_run_id
-            )
+            checkpoint_owner_run_id = await _validated_retry_checkpoint_owner(session, root_run_id, retry_of_run_id)
             if checkpoint_owner_run_id is None:
                 return None
             await _adopt_retry_checkpoint_ownership(
@@ -614,9 +546,7 @@ class DatabaseDiscoveryCheckpointStore:
             checkpoint_records = checkpoint_result.scalars().all()
         return [dict(checkpoint.source_payload or {}) for checkpoint in checkpoint_records]
 
-    async def is_source_claimed(
-        self, root_run_id: str, source_id: str, owner_run_id: str
-    ) -> bool:
+    async def is_source_claimed(self, root_run_id: str, source_id: str, owner_run_id: str) -> bool:
         """Claim one unfinished source when its lease permits execution."""
 
         now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
@@ -655,9 +585,7 @@ class DatabaseDiscoveryCheckpointStore:
                 await self._renew_batch_lease(session, root_run_id, owner_run_id, now)
         return int(claim_result.rowcount or 0) == 1
 
-    async def is_source_lease_renewed(
-        self, root_run_id: str, source_id: str, owner_run_id: str
-    ) -> bool:
+    async def is_source_lease_renewed(self, root_run_id: str, source_id: str, owner_run_id: str) -> bool:
         """Renew one running source and its parent batch lease."""
 
         now = dt.datetime.now(dt.UTC).replace(tzinfo=None)
@@ -759,9 +687,7 @@ class DatabaseDiscoveryCheckpointStore:
                 await self._renew_batch_lease(session, root_run_id, owner_run_id, now)
         return int(failure_result.rowcount or 0) == 1
 
-    async def summarize_batch(
-        self, root_run_id: str, owner_run_id: str
-    ) -> SourceBatchSummary:
+    async def summarize_batch(self, root_run_id: str, owner_run_id: str) -> SourceBatchSummary:
         """Build and persist an owner-fenced repeatable-read completion proof."""
 
         checkpoint_query = (
@@ -773,18 +699,12 @@ class DatabaseDiscoveryCheckpointStore:
             await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
             existing_batch = await session.get(MRFDiscoveryBatch, root_run_id)
             if existing_batch is None:
-                raise DiscoverySourceBatchMismatch(
-                    f"MRF discovery batch {root_run_id} does not exist"
-                )
+                raise DiscoverySourceBatchMismatch(f"MRF discovery batch {root_run_id} does not exist")
             if existing_batch.latest_run_id != owner_run_id:
-                raise DiscoverySourceBatchMismatch(
-                    "MRF discovery batch ownership changed before final proof"
-                )
+                raise DiscoverySourceBatchMismatch("MRF discovery batch ownership changed before final proof")
             checkpoint_result = await session.execute(checkpoint_query)
             checkpoint_records = checkpoint_result.scalars().all()
-            summary = _batch_summary_from_checkpoints(
-                root_run_id, existing_batch, checkpoint_records
-            )
+            summary = _batch_summary_from_checkpoints(root_run_id, existing_batch, checkpoint_records)
             _apply_batch_summary(
                 existing_batch,
                 summary,
@@ -811,13 +731,9 @@ class DatabaseDiscoveryCheckpointStore:
         )
         renewal_result = await session.execute(renewal_statement)
         if int(renewal_result.rowcount or 0) != 1:
-            raise DiscoverySourceBatchMismatch(
-                "MRF discovery batch lease ownership was lost"
-            )
+            raise DiscoverySourceBatchMismatch("MRF discovery batch lease ownership was lost")
 
-    async def _load_validated_source_records(
-        self, root_run_id: str
-    ) -> list[dict[str, Any]]:
+    async def _load_validated_source_records(self, root_run_id: str) -> list[dict[str, Any]]:
         checkpoint_query = (
             select(MRFDiscoverySourceCheckpoint)
             .where(MRFDiscoverySourceCheckpoint.root_run_id == root_run_id)
@@ -826,18 +742,13 @@ class DatabaseDiscoveryCheckpointStore:
         async with db.session() as session:
             existing_batch = await session.get(MRFDiscoveryBatch, root_run_id)
             if existing_batch is None:
-                raise DiscoverySourceBatchMismatch(
-                    f"MRF discovery batch {root_run_id} does not exist"
-                )
+                raise DiscoverySourceBatchMismatch(f"MRF discovery batch {root_run_id} does not exist")
             checkpoint_result = await session.execute(checkpoint_query)
             checkpoint_records = checkpoint_result.scalars().all()
         source_records: list[dict[str, Any]] = []
         for checkpoint in checkpoint_records:
             source_payload_by_field = dict(checkpoint.source_payload or {})
-            if (
-                _source_payload_sha256(source_payload_by_field)
-                != checkpoint.source_payload_sha256
-            ):
+            if _source_payload_sha256(source_payload_by_field) != checkpoint.source_payload_sha256:
                 raise DiscoverySourceBatchMismatch(
                     f"MRF discovery source payload digest mismatch: {checkpoint.source_id}"
                 )
@@ -875,9 +786,7 @@ class DatabaseDiscoveryCheckpointStore:
             or batch.source_set_sha256 != source_digest
             or batch.source_payload_set_sha256 != payload_set_digest
         ):
-            raise DiscoverySourceBatchMismatch(
-                f"MRF discovery batch source-set mismatch: {batch.root_run_id}"
-            )
+            raise DiscoverySourceBatchMismatch(f"MRF discovery batch source-set mismatch: {batch.root_run_id}")
 
 
 async def _process_claimed_checkpoint_source(
@@ -903,9 +812,7 @@ async def _process_claimed_checkpoint_source(
             source_result,
         )
         if not is_completed:
-            raise RuntimeError(
-                f"lost MRF discovery source checkpoint claim: {source_id}"
-            )
+            raise RuntimeError(f"lost MRF discovery source checkpoint claim: {source_id}")
         return "succeeded"
     except asyncio.CancelledError as error:
         await execution_context.checkpoint_store.is_source_failed(
@@ -944,9 +851,7 @@ async def _drain_checkpoint_source_queue(
             )
             if not is_claimed:
                 continue
-            checkpoint_status = await _process_claimed_checkpoint_source(
-                execution_context, source_record, source_id
-            )
+            checkpoint_status = await _process_claimed_checkpoint_source(execution_context, source_record, source_id)
             async with execution_context.source_progress.lock:
                 execution_context.source_progress.completed_source_count += 1
                 if execution_context.on_source_checkpoint is not None:
@@ -975,9 +880,7 @@ async def execute_checkpointed_source_batch(
     await checkpoint_store.initialize_batch(root_run_id, owner_run_id, source_records)
     pending_source_records = await checkpoint_store.pending_sources(root_run_id)
     total_source_count = len(source_records)
-    source_progress = SourceBatchProgress(
-        completed_source_count=total_source_count - len(pending_source_records)
-    )
+    source_progress = SourceBatchProgress(completed_source_count=total_source_count - len(pending_source_records))
     worker_count = min(max(1, int(concurrency)), max(1, len(pending_source_records)))
     source_queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
     for source_record in pending_source_records:
@@ -994,9 +897,7 @@ async def execute_checkpointed_source_batch(
         on_source_checkpoint=on_source_checkpoint,
     )
     source_workers = [
-        asyncio.create_task(
-            _drain_checkpoint_source_queue(execution_context, source_queue)
-        )
+        asyncio.create_task(_drain_checkpoint_source_queue(execution_context, source_queue))
         for _worker_index in range(worker_count)
     ]
     try:
@@ -1029,13 +930,9 @@ async def _process_source_with_lease_heartbeat(
 
         while True:
             await asyncio.sleep(_checkpoint_heartbeat_seconds())
-            is_renewed = await checkpoint_store.is_source_lease_renewed(
-                root_run_id, source_id, owner_run_id
-            )
+            is_renewed = await checkpoint_store.is_source_lease_renewed(root_run_id, source_id, owner_run_id)
             if not is_renewed:
-                raise RuntimeError(
-                    f"lost MRF discovery source checkpoint lease: {source_id}"
-                )
+                raise RuntimeError(f"lost MRF discovery source checkpoint lease: {source_id}")
 
     processing_task = asyncio.create_task(process_source(source_record))
     heartbeat_task = asyncio.create_task(renew_lease())

@@ -45,7 +45,6 @@ VIRGINIA_ACQUISITION_CONFIG = HttpProfileAcquisitionConfig(
     error_prefix="virginia_profile",
     allowed_groupings=_PHYSICIAN_GROUPINGS,
     concurrency=12,
-    concurrency_env="HLTHPRT_VA_BOM_CONCURRENCY",
     request_interval_seconds=0.05,
     default_encoding="cp1252",
     use_cookie_jar=False,

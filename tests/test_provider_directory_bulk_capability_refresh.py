@@ -81,15 +81,9 @@ def _refresh_error_result(_identity_value, error, polls, **_options):
 
 
 def test_capability_refresh_attempt_limit_is_bounded(monkeypatch):
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_CAPABILITY_REFRESH_ATTEMPTS",
-        "0",
-    )
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS", 0)
     assert importer._bulk_capability_refresh_attempt_limit() == 1
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_CAPABILITY_REFRESH_ATTEMPTS",
-        "999",
-    )
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS", 999)
     assert importer._bulk_capability_refresh_attempt_limit() == importer.BULK_EXPORT_MAX_CAPABILITY_REFRESH_ATTEMPTS
 
 
@@ -173,10 +167,7 @@ async def test_begin_refresh_rejects_ineligible_state(monkeypatch):
             {**_refresh_checkpoint(), "error": "different"},
             [_refresh_output_checkpoint()],
         )
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_CAPABILITY_REFRESH_ATTEMPTS",
-        "1",
-    )
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS", 1)
     with pytest.raises(ValueError, match="refresh_exhausted"):
         await importer._begin_bulk_capability_refresh(
             _refresh_identity(),
@@ -887,7 +878,7 @@ def _refresh_outer_checkpoint_ledger(monkeypatch, checkpoint, outputs):
     [(429, None), (503, None), (None, "bulk_export_transport_sockettimeouterror")],
 )
 async def test_retryable_status_keeps_refresh_intent(monkeypatch, status_code, request_error):
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_BULK_CAPABILITY_REFRESH_ATTEMPTS", "1")
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS", 1)
     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_CHECKPOINT_KEY", "bulk-refresh-test-key")
     source_record = _source()
     source_record["metadata_json"]["provider_directory_bulk_export_range_resume"] = True
@@ -1005,7 +996,7 @@ async def test_initial_status_429_without_retained_proofs_does_not_start_capabil
 
 def _lifecycle_fetch_setup(monkeypatch):
     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_CHECKPOINT_KEY", "bulk-refresh-test-key")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_BULK_CAPABILITY_REFRESH_ATTEMPTS", "1")
+    monkeypatch.setattr(importer, "BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS", 1)
     source_record = _source()
     source_record["metadata_json"]["provider_directory_bulk_export_range_resume"] = True
     context = dataclasses.replace(_checkpoint_context(), lineage_verified=True)

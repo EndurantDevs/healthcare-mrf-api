@@ -6,7 +6,6 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
-import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
@@ -19,7 +18,6 @@ from process import provider_directory_generic_source_policy as policy_scope
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_STAGE2_WORKERS = 4
 _MAX_STAGE2_WORKERS = 16
-_STAGE2_WORKERS_ENV = "HLTHPRT_STAGE2_PARALLEL_WORKERS"
 _FROZEN_READER_POOL: contextvars.ContextVar[tuple[Callable[[], Any], int | None] | None] = contextvars.ContextVar(
     "provider_directory_frozen_reader_pool",
     default=None,
@@ -49,16 +47,8 @@ def has_frozen_reader_pool() -> bool:
 
 
 def _configured_worker_limit(max_workers: int | None = None) -> int:
-    if max_workers is not None:
-        return max(1, min(int(max_workers), _MAX_STAGE2_WORKERS))
-    raw_limit = os.getenv(_STAGE2_WORKERS_ENV, "").strip()
-    if not raw_limit:
-        return _DEFAULT_STAGE2_WORKERS
-    try:
-        parsed_limit = int(raw_limit)
-    except ValueError:
-        return _DEFAULT_STAGE2_WORKERS
-    return max(1, min(parsed_limit, _MAX_STAGE2_WORKERS))
+    resolved = _DEFAULT_STAGE2_WORKERS if max_workers is None else int(max_workers)
+    return max(1, min(resolved, _MAX_STAGE2_WORKERS))
 
 
 def _engine_pool_headroom(engine: Any, *, reserve: int) -> int | None:

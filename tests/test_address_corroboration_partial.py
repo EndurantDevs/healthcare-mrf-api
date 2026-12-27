@@ -47,7 +47,7 @@ def test_only_unbound_partial_writer_with_native_page_support(monkeypatch):
     assert callable(options()["execute"])
     for owner, field, replacement in (
         (config, "affected_group_table", None),
-        (callbacks, "is_env_enabled", lambda *_: False),
+        (loader.scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", False),
         (callbacks, "database", SimpleNamespace()),
         (database, "_transaction_binding", object),
         (database, "_reader_binding", object),

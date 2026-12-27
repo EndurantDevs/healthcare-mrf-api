@@ -192,7 +192,7 @@ async def test_collection_probe_keeps_resource_floor_and_enclosing_deadlines(pro
     if endpoint_only:
         source.update(api_base=None, canonical_api_base=None)
     wait_for = AsyncMock(wraps=asyncio.wait_for)
-    monkeypatch.delenv("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PROBE_HARD_TIMEOUT", raising=False)
+    monkeypatch.setattr(importer.source_selection, "SOURCE_PROBE_HARD_TIMEOUT_OVERRIDE", None)
     monkeypatch.setattr(asyncio, "wait_for", wait_for)
     assert await importer._run_source_probe_batch([source], timeout=15, concurrency=1, run_id="run-example") == (
         1,
@@ -201,7 +201,7 @@ async def test_collection_probe_keeps_resource_floor_and_enclosing_deadlines(pro
     )
     assert probe_io[0].await_args.kwargs["timeout"] == 90
     assert wait_for.await_args.kwargs["timeout"] == 92
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_PROBE_HARD_TIMEOUT", "1")
+    monkeypatch.setattr(importer.source_selection, "SOURCE_PROBE_HARD_TIMEOUT_OVERRIDE", 1)
     assert importer._source_probe_hard_timeout_seconds(source, timeout=15) == 1
     assert importer.source_selection._qualification_probe_timeout_seconds(importer, source, timeout=15) == 92
 

@@ -4,29 +4,21 @@
 from __future__ import annotations
 
 import copy
-import os
 from collections import OrderedDict
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Mapping
 
-
 _DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 _MAX_CONFIGURED_BYTES = 16 * 1024 * 1024
-_MAX_BYTES_ENV = "HLTHPRT_PTG2_PRICE_HYDRATION_CACHE_BYTES"
 
 
-def configured_price_hydration_cache_bytes() -> int:
+def configured_price_hydration_cache_bytes(configured_bytes: int | None = None) -> int:
     """Return a bounded cache size; zero explicitly disables retention."""
 
-    raw_value = os.getenv(_MAX_BYTES_ENV)
-    if raw_value is None:
+    if configured_bytes is None:
         return _DEFAULT_MAX_BYTES
-    try:
-        configured_bytes = int(str(raw_value).strip())
-    except (TypeError, ValueError):
-        return _DEFAULT_MAX_BYTES
-    return min(max(configured_bytes, 0), _MAX_CONFIGURED_BYTES)
+    return min(max(int(configured_bytes), 0), _MAX_CONFIGURED_BYTES)
 
 
 @dataclass(frozen=True)
@@ -117,9 +109,7 @@ class PriceHydrationCache:
             self._rejected_batches += 1
             return
         replaced_bytes = sum(
-            self._entries[entry_key].retained_bytes
-            for entry_key in prepared_entries
-            if entry_key in self._entries
+            self._entries[entry_key].retained_bytes for entry_key in prepared_entries if entry_key in self._entries
         )
         retained_after_replacement = self._retained_bytes - replaced_bytes
         eviction_keys = self._evictions_for(
@@ -220,18 +210,15 @@ def _retained_weight(value: Any, seen_ids: set[int]) -> int:
         return 0
     seen_ids.add(value_id)
     if isinstance(value, Mapping):
-        return 64 + 32 * len(value) + sum(
-            _retained_weight(key, seen_ids) + _retained_weight(item, seen_ids)
-            for key, item in value.items()
+        return (
+            64
+            + 32 * len(value)
+            + sum(_retained_weight(key, seen_ids) + _retained_weight(item, seen_ids) for key, item in value.items())
         )
     if isinstance(value, (list, tuple)):
-        return 56 + 8 * len(value) + sum(
-            _retained_weight(item, seen_ids) for item in value
-        )
+        return 56 + 8 * len(value) + sum(_retained_weight(item, seen_ids) for item in value)
     if isinstance(value, (set, frozenset)):
-        return 216 + 32 * len(value) + sum(
-            _retained_weight(item, seen_ids) for item in value
-        )
+        return 216 + 32 * len(value) + sum(_retained_weight(item, seen_ids) for item in value)
     if isinstance(value, str):
         return 49 + len(value.encode("utf-8"))
     if isinstance(value, bytes):
@@ -241,9 +228,7 @@ def _retained_weight(value: Any, seen_ids: set[int]) -> int:
     return 64 + len(str(value).encode("utf-8"))
 
 
-PRICE_HYDRATION_CACHE = PriceHydrationCache(
-    configured_price_hydration_cache_bytes()
-)
+PRICE_HYDRATION_CACHE = PriceHydrationCache(configured_price_hydration_cache_bytes())
 
 
 def price_hydration_cache_metrics() -> PriceHydrationCacheMetrics:

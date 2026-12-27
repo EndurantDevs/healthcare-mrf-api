@@ -8,17 +8,12 @@ import logging
 from db.connection import db
 from db.models import (
     ImportLog,
-    PTGAllowedItem,
-    PTGAllowedPayment,
-    PTGAllowedProviderPayment,
-    PTGBillingCode,
-    PTGProviderGroup,
-    PTG2ArtifactBlobChunk,
-    PTG2ArtifactManifest,
     PTG2AllowedAmountItem,
     PTG2AllowedAmountPayment,
     PTG2AllowedAmountPlan,
     PTG2AllowedAmountProviderPayment,
+    PTG2ArtifactBlobChunk,
+    PTG2ArtifactManifest,
     PTG2Capability,
     PTG2Confidence,
     PTG2ContentIdentity,
@@ -59,45 +54,48 @@ from db.models import (
     PTG2SourceIdentity,
     PTG2SourceTrace,
     PTG2SourceTraceSet,
+    PTGAllowedItem,
+    PTGAllowedPayment,
+    PTGAllowedProviderPayment,
+    PTGBillingCode,
     PTGFile,
     PTGInNetworkItem,
     PTGNegotiatedPrice,
     PTGNegotiatedRate,
+    PTGProviderGroup,
+)
+from db.ptg2_v4_attempt_schema import (
+    ATTEMPT_FENCE_TABLE,
+    ATTEMPT_IMPORT_JOB_TABLE,
+    ATTEMPT_STAGE_TABLE,
 )
 from process.ext.utils import get_import_schema, make_class
 from process.ptg_parts.config import (
     PTG2_COMPACT_BULK_DROP_INDEXES_ENV,
-    PTG2_SKIP_BULK_INDEX_ENSURE_ENV,
-    PTG2_SKIP_COMPACT_SERVING_INDEX_ENSURE_ENV,
-    PTG2_STAGE_INDEXES_ENV,
-    PTG2_UNLOGGED_STAGE_ENV,
+    PTG2_DEFAULT_STAGE_INDEXES,
+    PTG2_DEFAULT_UNLOGGED_STAGE,
     _env_bool,
 )
 from process.ptg_parts.copy_load import _primary_key_column_names
 from process.ptg_parts.db_tables import _quote_ident
-from process.ptg_parts.ptg2_shared_gc import (
-    require_migration_owned_tables,
-    resolve_ptg2_schema,
+from process.ptg_parts.ptg2_block_build_pins import PTG2_BLOCK_BUILD_PIN_TABLE
+from process.ptg_parts.ptg2_layout_candidate import (
+    PTG2_LAYOUT_BUILD_CANDIDATE_TABLE,
+)
+from process.ptg_parts.ptg2_legacy_global_projection_queue import (
+    PTG2_LEGACY_GLOBAL_PROJECTION_QUEUE_TABLE,
 )
 from process.ptg_parts.ptg2_lifecycle_lock import (
     acquire_ptg2_lifecycle_lock,
     configure_ptg2_lifecycle_transaction,
     is_retryable_lifecycle_database_error,
 )
-from process.ptg_parts.ptg2_layout_candidate import (
-    PTG2_LAYOUT_BUILD_CANDIDATE_TABLE,
-)
-from process.ptg_parts.ptg2_block_build_pins import PTG2_BLOCK_BUILD_PIN_TABLE
 from process.ptg_parts.ptg2_plan_catalog_outbox import (
     PTG2_PLAN_CATALOG_OUTBOX_TABLE,
 )
-from process.ptg_parts.ptg2_legacy_global_projection_queue import (
-    PTG2_LEGACY_GLOBAL_PROJECTION_QUEUE_TABLE,
-)
-from db.ptg2_v4_attempt_schema import (
-    ATTEMPT_FENCE_TABLE,
-    ATTEMPT_IMPORT_JOB_TABLE,
-    ATTEMPT_STAGE_TABLE,
+from process.ptg_parts.ptg2_shared_gc import (
+    require_migration_owned_tables,
+    resolve_ptg2_schema,
 )
 
 logger = logging.getLogger(__name__)
@@ -261,9 +259,7 @@ async def require_ptg2_runtime_schema_ready() -> None:
     except Exception as exc:
         if not is_retryable_lifecycle_database_error(exc):
             raise
-        raise PTG2RuntimeSchemaUnavailable(
-            "PTG runtime schema capability read timed out; retry"
-        ) from exc
+        raise PTG2RuntimeSchemaUnavailable("PTG runtime schema capability read timed out; retry") from exc
     if missing_capabilities:
         raise PTG2RuntimeSchemaUnavailable(
             "PTG runtime schema is missing migration-owned capabilities: "
@@ -289,10 +285,7 @@ async def _require_allowed_amount_migration_tables(db_schema: str) -> None:
         table_name = table_by_field.get("table_name")
         if table_name:
             present_table_names.add(str(table_name))
-    missing_table_names = sorted(
-        set(PTG2_ALLOWED_AMOUNT_MIGRATION_TABLE_NAMES)
-        - present_table_names
-    )
+    missing_table_names = sorted(set(PTG2_ALLOWED_AMOUNT_MIGRATION_TABLE_NAMES) - present_table_names)
     if missing_table_names:
         raise RuntimeError(
             "PTG allowed-amount migration-owned tables are missing from "
@@ -323,10 +316,7 @@ async def _require_v4_attempt_migration_tables(db_schema: str) -> None:
             )
         ).get("table_name")
     }
-    missing_table_names = sorted(
-        set(PTG2_V4_ATTEMPT_MIGRATION_TABLE_NAMES)
-        - present_table_names
-    )
+    missing_table_names = sorted(set(PTG2_V4_ATTEMPT_MIGRATION_TABLE_NAMES) - present_table_names)
     if missing_table_names:
         raise RuntimeError(
             "PTG V4 attempt migration-owned tables are missing from "
@@ -353,10 +343,7 @@ async def _ensure_indexes(model_class, db_schema: str) -> None:
     if not await _is_ptg_table_present(model_class, db_schema):
         logger.warning("Skipping PTG index ensure for missing table %s.%s", db_schema, model_class.__tablename__)
         return
-    if _env_bool(
-        PTG2_SKIP_BULK_INDEX_ENSURE_ENV,
-        _env_bool(PTG2_COMPACT_BULK_DROP_INDEXES_ENV, False),
-    ) and model_class in {
+    if _env_bool(PTG2_COMPACT_BULK_DROP_INDEXES_ENV, False) and model_class in {
         PTG2PriceSet,
         PTG2ProviderSet,
         PTG2Procedure,
@@ -364,13 +351,7 @@ async def _ensure_indexes(model_class, db_schema: str) -> None:
     }:
         logger.info("Skipping PTG2 bulk index ensure for %s before bulk load", model_class.__tablename__)
         return
-    if (
-        model_class is PTG2ServingRateCompact
-        and _env_bool(
-            PTG2_SKIP_COMPACT_SERVING_INDEX_ENSURE_ENV,
-            _env_bool(PTG2_COMPACT_BULK_DROP_INDEXES_ENV, True),
-        )
-    ):
+    if model_class is PTG2ServingRateCompact and _env_bool(PTG2_COMPACT_BULK_DROP_INDEXES_ENV, True):
         logger.info("Skipping PTG2 compact serving index ensure before bulk load")
         return
     if hasattr(model_class, "__my_index_elements__") and model_class.__my_index_elements__:
@@ -422,8 +403,7 @@ def _is_concurrent_index_exists_race(exc: Exception, index_name: str) -> bool:
     if normalized_name and normalized_name not in message:
         return False
     return (
-        "duplicate key value violates unique constraint" in message
-        and "pg_class_relname_nsp_index" in message
+        "duplicate key value violates unique constraint" in message and "pg_class_relname_nsp_index" in message
     ) or "already exists" in message
 
 
@@ -440,8 +420,7 @@ async def _ensure_ptg2_serving_rate_columns(db_schema: str) -> None:
     for column_name, column_type in column_types_by_name.items():
         try:
             await db.status(
-                f"ALTER TABLE {db_schema}.ptg2_serving_rate "
-                f"ADD COLUMN IF NOT EXISTS {column_name} {column_type};"
+                f"ALTER TABLE {db_schema}.ptg2_serving_rate ADD COLUMN IF NOT EXISTS {column_name} {column_type};"
             )
         except Exception as exc:
             logger.debug("Skipping ptg2_serving_rate column %s ensure: %s", column_name, exc)
@@ -500,8 +479,7 @@ async def _ensure_ptg2_price_atom_columns(db_schema: str) -> None:
     for column_name, column_type in column_types_by_name.items():
         try:
             await db.status(
-                f"ALTER TABLE {db_schema}.ptg2_price_atom "
-                f"ADD COLUMN IF NOT EXISTS {column_name} {column_type};"
+                f"ALTER TABLE {db_schema}.ptg2_price_atom ADD COLUMN IF NOT EXISTS {column_name} {column_type};"
             )
         except Exception as exc:
             logger.debug("Skipping ptg2_price_atom column %s ensure: %s", column_name, exc)
@@ -525,7 +503,7 @@ async def _drop_ptg2_columns(db_schema: str, table_name: str, column_names: tupl
 
 
 async def _ensure_price_stage_table_locked(db_schema: str) -> None:
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     await db.status(
         f"""
         CREATE {storage_mode}TABLE IF NOT EXISTS {db_schema}.ptg2_price_set_stage (
@@ -535,14 +513,16 @@ async def _ensure_price_stage_table_locked(db_schema: str) -> None:
         );
         """
     )
-    await _drop_ptg2_columns(db_schema, "ptg2_price_set_stage", ("hash_prefix", "price_atom_hashes", "canonical_payload"))
-    if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True):
+    await _drop_ptg2_columns(
+        db_schema, "ptg2_price_set_stage", ("hash_prefix", "price_atom_hashes", "canonical_payload")
+    )
+    if PTG2_DEFAULT_UNLOGGED_STAGE:
         try:
             async with db.transaction():
                 await db.status(f"ALTER TABLE {db_schema}.ptg2_price_set_stage SET UNLOGGED;")
         except Exception as exc:
             logger.debug("Skipping ptg2_price_set_stage unlogged ensure: %s", exc)
-    if not _env_bool(PTG2_STAGE_INDEXES_ENV, False):
+    if not PTG2_DEFAULT_STAGE_INDEXES:
         return
     try:
         async with db.transaction():
@@ -606,9 +586,9 @@ def _serving_rate_stage_create_sql(db_schema: str, storage_mode: str) -> str:
 
 async def _ensure_rate_stage_table_locked(db_schema: str) -> None:
     """Create and configure the PTG2 staging table for serving-rate rows."""
-    storage_mode = "UNLOGGED " if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True) else ""
+    storage_mode = "UNLOGGED " if PTG2_DEFAULT_UNLOGGED_STAGE else ""
     await db.status(_serving_rate_stage_create_sql(db_schema, storage_mode))
-    if _env_bool(PTG2_UNLOGGED_STAGE_ENV, True):
+    if PTG2_DEFAULT_UNLOGGED_STAGE:
         try:
             async with db.transaction():
                 await db.status(f"ALTER TABLE {db_schema}.ptg2_serving_rate_stage SET UNLOGGED;")
@@ -626,12 +606,11 @@ async def _ensure_rate_stage_table_locked(db_schema: str) -> None:
     try:
         async with db.transaction():
             await db.status(
-                f"ALTER TABLE {db_schema}.ptg2_serving_rate_stage "
-                "ALTER COLUMN canonical_payload DROP NOT NULL;"
+                f"ALTER TABLE {db_schema}.ptg2_serving_rate_stage ALTER COLUMN canonical_payload DROP NOT NULL;"
             )
     except Exception as exc:
         logger.debug("Skipping ptg2_serving_rate_stage canonical_payload nullable ensure: %s", exc)
-    if not _env_bool(PTG2_STAGE_INDEXES_ENV, False):
+    if not PTG2_DEFAULT_STAGE_INDEXES:
         return
     try:
         async with db.transaction():
@@ -717,9 +696,7 @@ PTG_DYNAMIC_TABLE_CLASSES = (
 
 PTG_CONTROL_TABLE_CLASS_NAMES = frozenset({"PTGFile", "ImportLog"})
 PTG_PROVIDER_REFERENCE_TABLE_CLASS_NAMES = frozenset({"PTGProviderGroup"})
-PTG_ALLOWED_AMOUNT_TABLE_CLASS_NAMES = frozenset(
-    {"PTGAllowedItem", "PTGAllowedPayment", "PTGAllowedProviderPayment"}
-)
+PTG_ALLOWED_AMOUNT_TABLE_CLASS_NAMES = frozenset({"PTGAllowedItem", "PTGAllowedPayment", "PTGAllowedProviderPayment"})
 PTG_IN_NETWORK_DENSE_TABLE_CLASS_NAMES = frozenset(
     {
         "PTGProviderGroup",
@@ -779,9 +756,11 @@ async def _prepare_ptg_tables(
             if cls.__name__ in PTG_CONTROL_TABLE_CLASS_NAMES
             else make_class(cls, import_id, schema_override=db_schema)
         )
-    requested_class_names = set(initial_table_class_names) if initial_table_class_names is not None else {
-        cls.__name__ for cls in PTG_DYNAMIC_TABLE_CLASSES
-    }
+    requested_class_names = (
+        set(initial_table_class_names)
+        if initial_table_class_names is not None
+        else {cls.__name__ for cls in PTG_DYNAMIC_TABLE_CLASSES}
+    )
     if requested_class_names:
         await _ensure_ptg_dynamic_tables(
             dynamic_classes_by_name,

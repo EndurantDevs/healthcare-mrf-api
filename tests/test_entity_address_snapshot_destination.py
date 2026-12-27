@@ -811,7 +811,6 @@ async def test_native_frozen_cutover_reader_timeout_preserves_full_family_and_ca
     from process.entity_address_cutover_contract import postgres_sqlstate
 
     async_dsn, _environment = _native_test_connection()
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT", "50ms")
     async with _owned_native_database(async_dsn, monkeypatch) as database:
         await _install_destination_extensions(database)
         schema = "address_reader_rollback"

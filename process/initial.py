@@ -221,8 +221,18 @@ def _safe_int(raw, default: int = 0) -> int:
         return default
 
 
+DEFAULT_MRF_RUN_STATE_TTL_SECONDS = 7 * 24 * 60 * 60
+DEFAULT_MRF_RECOVERY_BATCH_SIZE = 100
+DEFAULT_MRF_RECOVERY_MAX_ATTEMPTS = 3
+DEFAULT_MRF_RECOVERY_FAILURE_WAITS = 5
+DEFAULT_MRF_TRANSIENT_MAX_TRIES = 3
+DEFAULT_MRF_KEEP_CHUNKS = False
+DEFAULT_MRF_ADDRESS_SUMMARY_DEFER_SOURCE_INDEXES = True
+DEFAULT_MRF_OPENADDRESSES_BACKFILL = False
+
+
 def _mrf_run_state_ttl_seconds() -> int:
-    return _env_int("HLTHPRT_MRF_RUN_STATE_TTL_SECONDS", 7 * 24 * 60 * 60)
+    return DEFAULT_MRF_RUN_STATE_TTL_SECONDS
 
 
 def _mrf_run_state_id(ctx: dict) -> str:
@@ -354,8 +364,8 @@ async def _recover_missing_mrf_work(redis, run_id: str) -> dict:
     attempts_key = _mrf_state_key(run_id, "recovery_attempts")
     raw_missing = await redis.sdiff(expected_key, done_key)
     missing_ids = sorted(_decode_redis_text(raw_work_id) for raw_work_id in raw_missing)
-    batch_size = _env_int("HLTHPRT_MRF_RECOVERY_BATCH_SIZE", 100)
-    max_attempts = _env_int("HLTHPRT_MRF_RECOVERY_MAX_ATTEMPTS", 3)
+    batch_size = DEFAULT_MRF_RECOVERY_BATCH_SIZE
+    max_attempts = DEFAULT_MRF_RECOVERY_MAX_ATTEMPTS
     recovery_by_state = {
         "missing": len(missing_ids),
         "recovered": 0,
@@ -443,7 +453,7 @@ async def _run_mrf_job_with_transient_retry(job, ctx, task, *args, **kwargs):
         return await job(ctx, task, *args, **kwargs)
     except (TimeoutError, CannotConnectNowError, TooManyConnectionsError) as error:
         job_try = _safe_int(ctx.get("job_try"), 1)
-        if job.__name__ not in MRF_RECOVERABLE_FUNCTIONS or job_try >= _env_int("HLTHPRT_MRF_TRANSIENT_MAX_TRIES", 3):
+        if job.__name__ not in MRF_RECOVERABLE_FUNCTIONS or job_try >= DEFAULT_MRF_TRANSIENT_MAX_TRIES:
             raise
         logger.warning("Retrying MRF %s after transient %s (try %s)", job.__name__, type(error).__name__, job_try)
         raise Retry(defer=60 * job_try) from error
@@ -715,9 +725,7 @@ async def _has_enqueued_mrf_file_chunks(
 
 def _cleanup_mrf_chunk_file(task: dict) -> None:
     input_url = str(task.get("input_url") or "")
-    if not input_url.startswith("file://") or _is_truthy(
-        os.environ.get("HLTHPRT_MRF_KEEP_CHUNKS"), ("1", "true", "yes", "on")
-    ):
+    if not input_url.startswith("file://") or DEFAULT_MRF_KEEP_CHUNKS:
         return
     parsed = urlparse(input_url)
     try:
@@ -733,7 +741,7 @@ async def _mark_mrf_task_terminal(ctx: dict, task: dict, kind: str, *, cleanup_c
 
 
 def _cleanup_mrf_run_chunks(ctx: dict) -> None:
-    if _is_truthy(os.environ.get("HLTHPRT_MRF_KEEP_CHUNKS"), ("1", "true", "yes", "on")):
+    if DEFAULT_MRF_KEEP_CHUNKS:
         return
     base_dir = Path(
         os.environ.get("HLTHPRT_MRF_CHUNK_WORKDIR")
@@ -848,9 +856,7 @@ def _drop_index_sql(table_name: str, index: dict, db_schema: str) -> str:
 
 
 def _mrf_address_summary_deferred_indexes(address_cls) -> list[dict]:
-    disabled_values = {"0", "false", "no", "off"}
-    raw = os.getenv("HLTHPRT_MRF_ADDRESS_SUMMARY_DEFER_SOURCE_INDEXES", "true").strip().lower()
-    if raw in disabled_values:
+    if not DEFAULT_MRF_ADDRESS_SUMMARY_DEFER_SOURCE_INDEXES:
         return []
     if not _is_truthy(os.getenv("HLTHPRT_MRF_ADDRESS_AGGREGATE_DURING_INGEST"), ("yes", "y", "true", "1")):
         return list(getattr(address_cls, "__my_initial_indexes__", []) or []) + list(
@@ -1493,13 +1499,19 @@ async def _refresh_mrf_address_summary(
     db_schema: str,
     *,
     rebuild_indexes: bool = True,
+    statement_timeout: str | None = None,
 ) -> None:
     """Refresh the materialized MRF address summary for one import date."""
     address_cls = make_class(MRFAddress, import_date, schema_override=db_schema)
     evidence_cls = make_class(MRFAddressEvidence, import_date, schema_override=db_schema)
     deferred_indexes = _mrf_address_summary_deferred_indexes(address_cls) if rebuild_indexes else []
     work_mem = _postgres_setting_value("HLTHPRT_MRF_ADDRESS_SUMMARY_WORK_MEM", "1GB")
-    statement_timeout = os.environ.get("HLTHPRT_MRF_ADDRESS_SUMMARY_STATEMENT_TIMEOUT")
+    validated_timeout: str | None = None
+    if statement_timeout is not None:
+        cleaned_timeout = str(statement_timeout).strip()
+        if not cleaned_timeout or not _POSTGRES_SETTING_RE.fullmatch(cleaned_timeout):
+            raise ValueError("statement_timeout must be a PostgreSQL numeric setting, e.g. '512MB' or '60min'")
+        validated_timeout = cleaned_timeout
     upsert_sql = _MRF_ADDRESS_SUMMARY_UPSERT_SQL.format(
         db_schema=db_schema,
         address_table=address_cls.__tablename__,
@@ -1507,9 +1519,8 @@ async def _refresh_mrf_address_summary(
     )
     async with db.transaction() as session:
         await session.execute(text(f"SET LOCAL work_mem = '{work_mem}';"))
-        if statement_timeout is not None:
-            timeout = _postgres_setting_value("HLTHPRT_MRF_ADDRESS_SUMMARY_STATEMENT_TIMEOUT", "0")
-            await session.execute(text(f"SET LOCAL statement_timeout = '{timeout}';"))
+        if validated_timeout is not None:
+            await session.execute(text(f"SET LOCAL statement_timeout = '{validated_timeout}';"))
         for index in deferred_indexes:
             await session.execute(text(_drop_index_sql(address_cls.__tablename__, index, db_schema)))
         await session.execute(text(f"ANALYZE {db_schema}.{evidence_cls.__tablename__};"))
@@ -3139,10 +3150,10 @@ async def init_file(ctx, task=None):
     redis = ctx["redis"]
     ctx.setdefault("context", {})
     ctx["context"]["test_mode"] = is_test_mode_enabled
-    configured_year = os.getenv("HLTHPRT_MRF_PLAN_YEAR")
+    configured_year = task.get("plan_year")
     plan_year = _coerce_plan_year(configured_year)
     if configured_year is not None and plan_year is None:
-        raise ValueError("Invalid HLTHPRT_MRF_PLAN_YEAR")
+        raise ValueError("Invalid plan_year")
     if plan_year is None:
         ctx["context"].pop("mrf_plan_year", None)
     else:
@@ -3566,7 +3577,7 @@ async def publish_initial_generation(ctx, task):
             if recovery["active"]:
                 message += f"; {recovery['active']} still active"
             blocked_ids = [*recovery["unrecoverable"], *recovery["exhausted"]]
-            failure_waits = _env_int("HLTHPRT_MRF_RECOVERY_FAILURE_WAITS", 5)
+            failure_waits = DEFAULT_MRF_RECOVERY_FAILURE_WAITS
             if blocked_ids and wait_count >= failure_waits:
                 error_dict = {
                     "code": "mrf_parser_recovery_failed",
@@ -3786,7 +3797,7 @@ async def publish_initial_generation(ctx, task):
         )
         logger.info("MRF canonical address resolve complete: %s", address_stats)
         has_address_resolution = True
-        if _is_truthy(os.environ.get("HLTHPRT_MRF_OPENADDRESSES_BACKFILL"), ("yes", "y", "true", "1")):
+        if DEFAULT_MRF_OPENADDRESSES_BACKFILL:
             oa_stats = await refresh_archive_geocodes_from_openaddresses(schema=db_schema)
             logger.info(
                 "OpenAddresses archive backfill after MRF canonical resolve: exact=%s fuzzy=%s relaxed=%s",

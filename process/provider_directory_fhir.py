@@ -793,9 +793,12 @@ PROVIDER_DIRECTORY_PROFILE_ADMISSION_ROW_LOCK_COUNT = 3
 PROVIDER_DIRECTORY_PROFILE_CUTOVER_FIXED_ROW_LOCK_COUNT = 6
 DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_BATCH_SIZE = 100_000
 DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS = 3
+ARTIFACT_SCOPE_WORKERS_OVERRIDE: int | None = None
 MAX_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS = 8
 DEFAULT_PROVIDER_DIRECTORY_PROFILE_EVIDENCE_WINDOW_SIZE = 2
 DEFAULT_PROVIDER_DIRECTORY_PROFILE_COMPACT_WINDOW_SIZE = 2
+PROFILE_EVIDENCE_WORKERS_OVERRIDE: int | None = None
+PROFILE_COMPACT_WORKERS_OVERRIDE: int | None = None
 MAX_PROVIDER_DIRECTORY_PROFILE_WINDOW_SIZE = 2
 PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_LOCK_TIMEOUT = "5s"
 PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_STATEMENT_TIMEOUT = "15min"
@@ -999,10 +1002,7 @@ CANONICAL_RESOURCE_MODELS = (
     ProviderDirectoryProfileBuildCheckpoint,
     ProviderDirectoryReverseLookupCheckpoint,
 )
-USER_AGENT = os.getenv(
-    "HLTHPRT_PROVIDER_DIRECTORY_USER_AGENT",
-    "HealthPortaProviderDirectoryImporter/0.1 (+https://app.healthporta.com)",
-)
+USER_AGENT = "HealthPortaProviderDirectoryImporter/0.1 (+https://app.healthporta.com)"
 ZIP5_RE = re.compile(r"(?<!\d)(\d{5})(?:-\d{4})?(?!\d)")
 US_STATE_FIPS_TO_ABBR = {
     "01": "AL",
@@ -1065,9 +1065,7 @@ US_STATE_FIPS_TO_ABBR = {
 US_STATE_ABBRS = tuple(US_STATE_FIPS_TO_ABBR[fips] for fips in sorted(US_STATE_FIPS_TO_ABBR))
 PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV = "HLTHPRT_PROVIDER_DIRECTORY_CREDENTIALS_JSON"
 PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV = "HLTHPRT_PROVIDER_DIRECTORY_CREDENTIALS_FILE"
-PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV = (
-    "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION"
-)
+DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED = False
 _PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "provider_directory_credentials_file_override",
     default=None,
@@ -1123,7 +1121,23 @@ DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE = 50000
 DEFAULT_LOCATION_ADDRESS_KEY_NATIVE_BATCH_SIZE = 250000
 DEFAULT_LOCATION_COORDINATE_BATCH_SIZE = 50000
-PUBLISH_CORROBORATION_ENV = "HLTHPRT_PROVIDER_DIRECTORY_PUBLISH_CORROBORATION"
+DEFAULT_PUBLISH_CORROBORATION_ENABLED = False
+DEFAULT_REVERSE_LOOKUP_CHECKPOINT_FLUSH_ROWS = 250
+DEFAULT_PARTITION_CHECKPOINT_FLUSH_ROWS = 25
+DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED = True
+DEFAULT_COPY_UPSERT_ENABLED = True
+DEFAULT_SEEN_STAGE_ENABLED = True
+DEFAULT_COPY_UPSERT_MIN_ROWS = 100
+DEFAULT_SOURCE_FETCH_RETRY_ATTEMPTS = 3
+DEFAULT_BULK_EXPORT_ENABLED = False
+DEFAULT_ROLE_LOOKUP_CONCURRENCY = 16
+DEFAULT_MAX_REVERSE_LOOKUP_PAGES = 0
+DEFAULT_LINKED_RESOURCE_FLUSH_ROWS = 1000
+DEFAULT_PROVIDER_DIRECTORY_TIMEOUT_SECONDS = 15
+DEFAULT_PROVIDER_DIRECTORY_CONCURRENCY = 5
+DEFAULT_LINKED_RESOURCE_DEADLINE_SECONDS = 0
+DEFAULT_RESOURCE_DEADLINE_SECONDS = 0
+DEFAULT_SOURCE_CONCURRENCY = 1
 OAUTH_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _OAUTH_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
 FHIR_ONBOARDING_GATEWAY_HOSTS = {
@@ -1480,9 +1494,9 @@ SOURCE_FETCH_DIAGNOSTIC_FIELD = "_healthporta_source_fetch_diagnostic"
 SOURCE_QUOTA_EXHAUSTED_ERROR = "provider_directory_source_quota_exhausted"
 SOURCE_RETRY_NOT_BEFORE_METRIC = "provider_directory_retry_not_before"
 SOURCE_HTTP_KEEPALIVE_ENV = "HLTHPRT_PROVIDER_DIRECTORY_REST_KEEPALIVE"
-SOURCE_HTTP_PAGE_PREFETCH_ENV = "HLTHPRT_PROVIDER_DIRECTORY_REST_PAGE_PREFETCH"
-SOURCE_HTTP_DETERMINISTIC_PAGE_PREFETCH_ENV = "HLTHPRT_PROVIDER_DIRECTORY_REST_PAGE_PREFETCH_DETERMINISTIC"
-SOURCE_HTTP_SUBSET_PAGE_PREFETCH_ENV = "HLTHPRT_PROVIDER_DIRECTORY_REST_PAGE_PREFETCH_SERVER_ISSUED_SUBSET"
+SOURCE_HTTP_PAGE_PREFETCH_DEFAULT: bool | None = None
+DEFAULT_DETERMINISTIC_PAGE_PREFETCH_ENABLED = False
+DEFAULT_SUBSET_PAGE_PREFETCH_ENABLED = False
 SOURCE_RESOURCE_SCAN_CONCURRENCY_ENV = "HLTHPRT_PROVIDER_DIRECTORY_RESOURCE_SCAN_CONCURRENCY"
 SOURCE_HTTP_KEEPALIVE_SECONDS = 60.0
 SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS = 300
@@ -2638,7 +2652,7 @@ def _schema() -> str:
 
 
 def _reverse_lookup_checkpoint_flush_rows() -> int:
-    return max(1, _env_int("HLTHPRT_PROVIDER_DIRECTORY_REVERSE_LOOKUP_CHECKPOINT_FLUSH_ROWS", 250))
+    return max(1, DEFAULT_REVERSE_LOOKUP_CHECKPOINT_FLUSH_ROWS)
 
 
 def _partition_checkpoint_owner_run_id(
@@ -2990,7 +3004,7 @@ def _now() -> datetime.datetime:
 
 
 def _normalize_import_id(raw: str | None) -> str:
-    raw = raw or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_IMPORT_ID") or os.getenv("HLTHPRT_IMPORT_ID_OVERRIDE")
+    raw = raw or os.getenv("HLTHPRT_IMPORT_ID_OVERRIDE")
     if raw:
         cleaned = "".join(ch for ch in str(raw) if ch.isalnum())
         if cleaned:
@@ -3442,13 +3456,7 @@ def _is_placeholder_url(value: str | None) -> bool:
 
 
 def _max_page_count() -> int:
-    raw = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_MAX_PAGE_COUNT")
-    if raw is None:
-        return DEFAULT_MAX_PAGE_COUNT
-    try:
-        return max(1, int(raw))
-    except TypeError, ValueError:
-        return DEFAULT_MAX_PAGE_COUNT
+    return max(1, DEFAULT_MAX_PAGE_COUNT)
 
 
 def _bounded_page_count(page_count: int) -> int:
@@ -3936,9 +3944,7 @@ def _uhc_adaptive_partition_child_urls(
         return []
     if resource_type in uhc_scan.POSTAL_SEARCH_PARAMS:
         child_prefixes = uhc_scan.postal_child_prefixes(prefix)
-    elif len(prefix) < _env_int(
-        "HLTHPRT_PROVIDER_DIRECTORY_UHC_MAX_PREFIX_LENGTH", UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH
-    ):
+    elif len(prefix) < UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH:
         child_prefixes = [prefix + character for character in UHC_TEXT_SEARCH_ALPHABET]
     else:
         child_prefixes = []
@@ -4034,12 +4040,7 @@ def _is_uhc_role_postal_partition_enabled(source: dict[str, Any]) -> bool:
     api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
     if api_base != UHC_PROVIDER_DIRECTORY_BASE:
         return False
-    return os.getenv("HLTHPRT_PROVIDER_DIRECTORY_UHC_ROLE_POSTAL_PARTITIONS", "1").lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return bool(DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED)
 
 
 def _uhc_partition_residual_error(
@@ -4140,10 +4141,7 @@ def _uhc_role_postal_prefix(
 
 
 def _partition_checkpoint_flush_rows() -> int:
-    return max(
-        1,
-        _env_int("HLTHPRT_PROVIDER_DIRECTORY_PARTITION_CHECKPOINT_FLUSH_ROWS", 25),
-    )
+    return max(1, DEFAULT_PARTITION_CHECKPOINT_FLUSH_ROWS)
 
 
 async def _load_partition_checkpoints(
@@ -18235,8 +18233,7 @@ def _provider_directory_artifact_scope_row_limit() -> int:
 
 
 def _provider_directory_artifact_scope_batch_size() -> int:
-    configured = _positive_int(os.getenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_BATCH_SIZE"))
-    return configured or DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_BATCH_SIZE
+    return max(1, DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_BATCH_SIZE)
 
 
 def _provider_directory_positive_config(
@@ -18264,15 +18261,17 @@ def _provider_directory_artifact_scope_workers() -> int:
     capacity_admission = _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get()
     if capacity_admission is not None:
         return int(capacity_admission.geometry.artifact_scope_worker_count)
-    requested_workers, explicitly_configured = _provider_directory_positive_config(
-        "HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS",
-        DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS,
+    is_explicitly_configured = ARTIFACT_SCOPE_WORKERS_OVERRIDE is not None
+    requested_workers = (
+        DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS
+        if ARTIFACT_SCOPE_WORKERS_OVERRIDE is None
+        else ARTIFACT_SCOPE_WORKERS_OVERRIDE
     )
     admitted_workers = min(
         MAX_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS,
         _provider_directory_database_pool_capacity() - 2,
     )
-    if admitted_workers < 1 or (explicitly_configured and requested_workers > admitted_workers):
+    if admitted_workers < 1 or (is_explicitly_configured and requested_workers > admitted_workers):
         raise RuntimeError("provider_directory_artifact_scope_worker_capacity_exceeded")
     return min(requested_workers, admitted_workers)
 
@@ -24388,16 +24387,18 @@ def _provider_directory_profile_capacity_artifact_workers(
     database_pool_size: int,
     pool_reserve_connections: int,
 ) -> int:
-    requested_workers, explicitly_configured = _provider_directory_positive_config(
-        "HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS",
-        DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS,
+    is_explicitly_configured = ARTIFACT_SCOPE_WORKERS_OVERRIDE is not None
+    requested_workers = (
+        DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS
+        if ARTIFACT_SCOPE_WORKERS_OVERRIDE is None
+        else ARTIFACT_SCOPE_WORKERS_OVERRIDE
     )
     admitted_workers = min(
         2,
         len(RESOURCE_MODELS),
         database_pool_size - pool_reserve_connections,
     )
-    if admitted_workers < 1 or (explicitly_configured and requested_workers > admitted_workers):
+    if admitted_workers < 1 or (is_explicitly_configured and requested_workers > admitted_workers):
         raise RuntimeError("provider_directory_profile_capacity_artifact_workers_exceeded")
     return min(requested_workers, admitted_workers)
 
@@ -27461,7 +27462,7 @@ async def _observe_profile_capacity_wave(
     target_actuals_by_field: Mapping[str, Any] | None = None,
 ) -> AsyncIterator[None]:
     """Passively log one disposable-clone write wave."""
-    if os.getenv(PROVIDER_DIRECTORY_PROFILE_CLONE_CAPACITY_OBSERVATION_ENV) != "1":
+    if not DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED:
         yield
         return
     before = after = None
@@ -28985,33 +28986,37 @@ _PROVIDER_DIRECTORY_PROFILE_DELTA_COMPATIBLE_STRATEGIES = frozenset(
 
 
 def _provider_directory_profile_window_size(
-    env_name: str,
+    setting_label: str,
     default_value: int,
+    *,
+    override: int | None = None,
 ) -> int:
-    requested_workers, explicitly_configured = _provider_directory_positive_config(
-        env_name,
-        default_value,
-    )
+    is_explicitly_configured = override is not None
+    requested_workers = default_value if override is None else override
+    if requested_workers < 1:
+        raise RuntimeError("provider_directory_positive_config_invalid:" + setting_label)
     admitted_workers = min(
         MAX_PROVIDER_DIRECTORY_PROFILE_WINDOW_SIZE,
         _provider_directory_database_pool_capacity() - 4,
     )
-    if admitted_workers < 1 or (explicitly_configured and requested_workers > admitted_workers):
-        raise RuntimeError("provider_directory_profile_worker_capacity_exceeded:" + env_name)
+    if admitted_workers < 1 or (is_explicitly_configured and requested_workers > admitted_workers):
+        raise RuntimeError("provider_directory_profile_worker_capacity_exceeded:" + setting_label)
     return min(requested_workers, admitted_workers)
 
 
 def _provider_directory_profile_evidence_window_size() -> int:
     return _provider_directory_profile_window_size(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_EVIDENCE_WORKERS",
+        "profile_evidence_workers",
         DEFAULT_PROVIDER_DIRECTORY_PROFILE_EVIDENCE_WINDOW_SIZE,
+        override=PROFILE_EVIDENCE_WORKERS_OVERRIDE,
     )
 
 
 def _provider_directory_profile_compact_window_size() -> int:
     return _provider_directory_profile_window_size(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_COMPACT_WORKERS",
+        "profile_compact_workers",
         DEFAULT_PROVIDER_DIRECTORY_PROFILE_COMPACT_WINDOW_SIZE,
+        override=PROFILE_COMPACT_WORKERS_OVERRIDE,
     )
 
 
@@ -36555,28 +36560,15 @@ def _max_rows_per_statement(column_count: int) -> int:
 
 
 def _is_copy_upsert_enabled() -> bool:
-    return os.getenv("HLTHPRT_PROVIDER_DIRECTORY_COPY_UPSERT", "1").lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return bool(DEFAULT_COPY_UPSERT_ENABLED)
 
 
 def _is_seen_stage_enabled() -> bool:
-    return os.getenv("HLTHPRT_PROVIDER_DIRECTORY_SEEN_STAGE", "1").lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return bool(DEFAULT_SEEN_STAGE_ENABLED)
 
 
 def _copy_upsert_min_rows() -> int:
-    try:
-        return max(int(os.getenv("HLTHPRT_PROVIDER_DIRECTORY_COPY_UPSERT_MIN_ROWS", "100")), 1)
-    except ValueError:
-        return 100
+    return max(int(DEFAULT_COPY_UPSERT_MIN_ROWS), 1)
 
 
 def _transaction_session_options(
@@ -36674,33 +36666,11 @@ async def _mutable_endpoint_dataset_resource_mutation(
 
 
 def _location_address_key_batch_size() -> int:
-    try:
-        return max(
-            int(
-                os.getenv(
-                    "HLTHPRT_PROVIDER_DIRECTORY_ADDRESS_KEY_BATCH_SIZE",
-                    str(DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE),
-                )
-            ),
-            1,
-        )
-    except ValueError:
-        return DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE
+    return max(int(DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE), 1)
 
 
 def _location_coordinate_batch_size() -> int:
-    try:
-        return max(
-            int(
-                os.getenv(
-                    "HLTHPRT_PROVIDER_DIRECTORY_COORDINATE_BATCH_SIZE",
-                    str(DEFAULT_LOCATION_COORDINATE_BATCH_SIZE),
-                )
-            ),
-            1,
-        )
-    except ValueError:
-        return DEFAULT_LOCATION_COORDINATE_BATCH_SIZE
+    return max(int(DEFAULT_LOCATION_COORDINATE_BATCH_SIZE), 1)
 
 
 def _short_error(err: BaseException) -> str:
@@ -39541,7 +39511,7 @@ async def _fetch_json_with_options(
 
 
 def _source_fetch_retry_attempts() -> int:
-    return max(1, _env_int("HLTHPRT_PROVIDER_DIRECTORY_FETCH_ATTEMPTS", 3))
+    return max(1, DEFAULT_SOURCE_FETCH_RETRY_ATTEMPTS)
 
 
 def _is_transient_source_fetch_failure(
@@ -41466,25 +41436,17 @@ def _bulk_client_session() -> aiohttp.ClientSession:
 
 
 def _bulk_checkpoint_lease_seconds() -> int:
-    configured_seconds = _env_int(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_LEASE_SECONDS",
-        BULK_EXPORT_DEFAULT_LEASE_SECONDS,
-    )
     return max(
         BULK_EXPORT_MIN_LEASE_SECONDS,
-        min(configured_seconds, BULK_EXPORT_MAX_LEASE_SECONDS),
+        min(BULK_EXPORT_DEFAULT_LEASE_SECONDS, BULK_EXPORT_MAX_LEASE_SECONDS),
     )
 
 
 def _bulk_capability_refresh_attempt_limit() -> int:
-    configured_attempts = _env_int(
-        "HLTHPRT_PROVIDER_DIRECTORY_BULK_CAPABILITY_REFRESH_ATTEMPTS",
-        BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS,
-    )
     return max(
         1,
         min(
-            configured_attempts,
+            BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS,
             BULK_EXPORT_MAX_CAPABILITY_REFRESH_ATTEMPTS,
         ),
     )
@@ -41615,9 +41577,7 @@ def _bulk_export_start_url(source: dict[str, Any], resource_type: str) -> str | 
 
 
 def _is_bulk_export_enabled(value: Any) -> bool:
-    if value is None:
-        value = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_BULK_EXPORT")
-    return _is_bool_or_default(value, False)
+    return _is_bool_or_default(value, DEFAULT_BULK_EXPORT_ENABLED)
 
 
 def _is_source_bulk_export_requested(
@@ -41924,23 +41884,8 @@ def _assert_bulk_transaction_time_window(
     if observed_time.tzinfo is None:
         observed_time = observed_time.replace(tzinfo=datetime.UTC)
     observed_time = observed_time.astimezone(datetime.UTC)
-    max_age_seconds = max(
-        24 * 60 * 60,
-        _env_int(
-            "HLTHPRT_PROVIDER_DIRECTORY_BULK_MANIFEST_MAX_AGE_SECONDS",
-            BULK_EXPORT_DEFAULT_MAX_AGE_SECONDS,
-        ),
-    )
-    future_skew_seconds = max(
-        0,
-        min(
-            24 * 60 * 60,
-            _env_int(
-                "HLTHPRT_PROVIDER_DIRECTORY_BULK_MANIFEST_FUTURE_SKEW_SECONDS",
-                BULK_EXPORT_DEFAULT_FUTURE_SKEW_SECONDS,
-            ),
-        ),
-    )
+    max_age_seconds = max(24 * 60 * 60, BULK_EXPORT_DEFAULT_MAX_AGE_SECONDS)
+    future_skew_seconds = max(0, min(24 * 60 * 60, BULK_EXPORT_DEFAULT_FUTURE_SKEW_SECONDS))
     if parsed_time < observed_time - datetime.timedelta(seconds=max_age_seconds):
         raise ValueError("bulk_export_manifest_transaction_time_stale")
     if parsed_time > observed_time + datetime.timedelta(seconds=future_skew_seconds):
@@ -42396,10 +42341,7 @@ def _bulk_export_poll_settings() -> tuple[int, int]:
             "HLTHPRT_PROVIDER_DIRECTORY_BULK_EXPORT_MAX_POLLS",
             DEFAULT_BULK_EXPORT_MAX_POLLS,
         ),
-        _env_int(
-            "HLTHPRT_PROVIDER_DIRECTORY_BULK_EXPORT_POLL_SECONDS",
-            DEFAULT_BULK_EXPORT_POLL_SECONDS,
-        ),
+        DEFAULT_BULK_EXPORT_POLL_SECONDS,
     )
 
 
@@ -50969,12 +50911,7 @@ def _is_prefetch_base_enabled(source_api_base: str | None) -> bool:
     if source_api_base in REST_PAGE_PREFETCH_PILOT_API_BASES:
         return True
     return bool(
-        source_api_base in REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES
-        and os.getenv(
-            SOURCE_HTTP_DETERMINISTIC_PAGE_PREFETCH_ENV,
-            "false",
-        ).lower()
-        in {"1", "true", "yes"}
+        source_api_base in REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES and DEFAULT_DETERMINISTIC_PAGE_PREFETCH_ENABLED
     )
 
 
@@ -50990,7 +50927,7 @@ def _is_rest_page_prefetch_eligible(
     is_reviewed_subset_prefetch = bool(
         census_contract is not None
         and census_contract.is_server_issued_subset_v3
-        and os.getenv(SOURCE_HTTP_SUBSET_PAGE_PREFETCH_ENV, "false").lower() in {"1", "true", "yes"}
+        and DEFAULT_SUBSET_PAGE_PREFETCH_ENABLED
         and checkpoint_context is not None
         and checkpoint_context.dataset_id
         and checkpoint_context.endpoint_id
@@ -51004,17 +50941,13 @@ def _is_rest_page_prefetch_eligible(
     )
     is_generic_prefetch = bool(census_contract is None and _is_prefetch_base_enabled(source_api_base))
     task_prefetch = _REST_PAGE_PREFETCH_OVERRIDE.get()
-    environment_prefetch = os.getenv(SOURCE_HTTP_PAGE_PREFETCH_ENV)
+    default_prefetch = SOURCE_HTTP_PAGE_PREFETCH_DEFAULT
     is_proxied_cigna_default = cigna.is_proxied_prefetch_default(
-        sys.modules[__name__], source_record, source_api_base, task_prefetch, environment_prefetch
+        sys.modules[__name__], source_record, source_api_base, task_prefetch, default_prefetch
     )
     prefetch_enabled = bool(
         task_prefetch is not False
-        and (
-            environment_prefetch.lower() in {"1", "true", "yes"}
-            if environment_prefetch is not None
-            else (task_prefetch is True or is_proxied_cigna_default)
-        )
+        and (default_prefetch if default_prefetch is not None else (task_prefetch is True or is_proxied_cigna_default))
     )
     return bool(
         prefetch_enabled
@@ -51548,11 +51481,7 @@ async def _fetch_resource_rows(
         recent_synthetic_page_fingerprints,
     ) = _synthetic_position_resume_guard(resume_state)
     is_uhc_partition_scan = source_api_base == UHC_PROVIDER_DIRECTORY_BASE and len(start_urls) > 1
-    max_pages = (
-        0
-        if checkpoint_context or is_uhc_partition_scan
-        else _env_int("HLTHPRT_PROVIDER_DIRECTORY_MAX_FULL_PAGES", DEFAULT_FULL_REFRESH_MAX_PAGES)
-    )
+    max_pages = 0 if checkpoint_context or is_uhc_partition_scan else DEFAULT_FULL_REFRESH_MAX_PAGES
     if checkpoint_context and checkpoint_start_url and per_resource_limit <= 0 and page_limit <= 0:
         partitioned = await source_selection.dispatch_resource_scan(
             sys.modules[__name__],
@@ -52855,11 +52784,11 @@ async def _fetch_scan_practitioner_role_rows(
 
 
 def _scan_practitioner_role_reverse_lookup_concurrency() -> int:
-    return max(1, _env_int("HLTHPRT_PROVIDER_DIRECTORY_ROLE_LOOKUP_CONCURRENCY", 16))
+    return max(1, DEFAULT_ROLE_LOOKUP_CONCURRENCY)
 
 
 def _role_lookup_page_limit() -> int:
-    return max(0, _env_int("HLTHPRT_PROVIDER_DIRECTORY_MAX_REVERSE_LOOKUP_PAGES", 0))
+    return max(0, DEFAULT_MAX_REVERSE_LOOKUP_PAGES)
 
 
 def _is_lookup_deadline_elapsed(deadline_at: float | None) -> bool:
@@ -55457,10 +55386,7 @@ def _is_bool_or_default(value: Any, default: bool) -> bool:
 
 
 def _is_publish_corroboration_enabled(value: Any) -> bool:
-    return _is_bool_or_default(
-        value,
-        _is_bool_or_default(os.getenv(PUBLISH_CORROBORATION_ENV), False),
-    )
+    return _is_bool_or_default(value, DEFAULT_PUBLISH_CORROBORATION_ENABLED)
 
 
 def _provider_directory_publish_artifact_targets(raw_targets: Any) -> set[str] | None:
@@ -55516,7 +55442,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def _linked_resource_flush_rows() -> int:
-    return _env_int("HLTHPRT_PROVIDER_DIRECTORY_LINKED_RESOURCE_FLUSH_ROWS", 1000)
+    return DEFAULT_LINKED_RESOURCE_FLUSH_ROWS
 
 
 def _partition_fetch_concurrency() -> int:
@@ -67265,8 +67191,8 @@ async def process_provider_directory_fhir_data(
         raise ValueError("provider_directory_dataset_followup_replay_scope_invalid")
     limit = int(task.get("limit") or 0) or None
     source_query = _clean_text(task.get("source_query"))
-    timeout = int(task.get("timeout") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_TIMEOUT", "15"))
-    concurrency = int(task.get("concurrency") or os.getenv("HLTHPRT_PROVIDER_DIRECTORY_CONCURRENCY", "5"))
+    timeout = int(task.get("timeout") or DEFAULT_PROVIDER_DIRECTORY_TIMEOUT_SECONDS)
+    concurrency = int(task.get("concurrency") or DEFAULT_PROVIDER_DIRECTORY_CONCURRENCY)
     seed_only = bool(task.get("seed_only", False))
     probe = bool(task.get("probe", True))
     import_resources = bool(task.get("import_resources", False))
@@ -67353,34 +67279,31 @@ async def process_provider_directory_fhir_data(
     page_count = _int_or_default(task.get("page_count"), default_page_count)
     linked_resource_limit = _int_or_default(
         task.get("linked_resource_limit"),
-        _env_int("HLTHPRT_PROVIDER_DIRECTORY_LINKED_RESOURCE_LIMIT", resource_limit),
+        resource_limit,
     )
     linked_resource_deadline_seconds = _int_or_default(
         task.get("linked_resource_deadline_seconds"),
-        _env_int("HLTHPRT_PROVIDER_DIRECTORY_LINKED_RESOURCE_DEADLINE_SECONDS", 0),
+        DEFAULT_LINKED_RESOURCE_DEADLINE_SECONDS,
     )
     resource_deadline_seconds = _int_or_default(
         task.get("resource_deadline_seconds"),
-        _env_int("HLTHPRT_PROVIDER_DIRECTORY_RESOURCE_DEADLINE_SECONDS", 0),
+        DEFAULT_RESOURCE_DEADLINE_SECONDS,
     )
     stream_batch_size = _int_or_default(
         task.get("stream_batch_size"),
-        0 if test_mode else _env_int("HLTHPRT_PROVIDER_DIRECTORY_STREAM_BATCH_SIZE", DEFAULT_STREAM_BATCH_SIZE),
+        0 if test_mode else DEFAULT_STREAM_BATCH_SIZE,
     )
     use_bulk_export = _is_bulk_export_enabled(task.get("bulk_export"))
     bulk_export_max_pending_seconds = max(
         1,
         _int_or_default(
             task.get("bulk_export_max_pending_seconds"),
-            _env_int(
-                "HLTHPRT_PROVIDER_DIRECTORY_BULK_EXPORT_MAX_PENDING_SECONDS",
-                DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS,
-            ),
+            DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS,
         ),
     )
     source_concurrency = _int_or_default(
         task.get("source_concurrency"),
-        1 if test_mode else _env_int("HLTHPRT_PROVIDER_DIRECTORY_SOURCE_CONCURRENCY", 1),
+        1 if test_mode else DEFAULT_SOURCE_CONCURRENCY,
     )
     resource_scan_concurrency = _validated_resource_scan_concurrency(
         task.get("resource_scan_concurrency")

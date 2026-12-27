@@ -8,6 +8,7 @@ from sanic.exceptions import InvalidUsage
 from sanic.request.parameters import RequestParameters
 from sqlalchemy import Column, MetaData, SmallInteger, String, Table
 
+from api import address_score_filter as address_score_filter_module
 from api.address_score_filter import (
     ADDRESS_SCORE_FALLBACK_HEADER,
     ADDRESS_SCORE_FILTER_CONTRACT,
@@ -36,7 +37,6 @@ from process.network_stats_sql import DEFAULT_VERIFIED_ADDRESS_SCORE, verified_a
 
 
 def test_parse_min_address_score_defaults_and_overrides(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_DEFAULT_MIN_ADDRESS_SCORE", raising=False)
     assert default_min_address_score() == 45
     assert DEFAULT_MIN_ADDRESS_SCORE == 45
     assert DEFAULT_HYBRID_FALLBACK_SCORE == 20
@@ -53,11 +53,11 @@ def test_parse_min_address_score_defaults_and_overrides(monkeypatch):
     assert parse_min_address_score_with_flag({"min_address_score": 100}) == (100, True)
     assert parse_min_address_score({"min_address_score": "75"}) == 75
 
-    monkeypatch.setenv("HLTHPRT_DEFAULT_MIN_ADDRESS_SCORE", "60")
+    monkeypatch.setattr(address_score_filter_module, "DEFAULT_MIN_ADDRESS_SCORE", 60)
     assert parse_min_address_score_with_flag({}) == (60, False)
     assert parse_min_address_score_with_flag({"min_address_score": "0"}) == (0, True)
 
-    monkeypatch.setenv("HLTHPRT_DEFAULT_HYBRID_FALLBACK_SCORE", "25")
+    monkeypatch.setattr(address_score_filter_module, "DEFAULT_HYBRID_FALLBACK_SCORE", 25)
     assert default_hybrid_fallback_score() == 25
 
 

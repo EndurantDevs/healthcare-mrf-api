@@ -169,7 +169,7 @@ async def test_a_run_still_fails_when_too_much_would_be_left_out(
     monkeypatch, discovery_calls, source_rows, summary, max_failed_percent
 ):
     if max_failed_percent is not None:
-        monkeypatch.setenv(partial_batch.MAX_FAILED_SOURCE_PERCENT_ENV, max_failed_percent)
+        monkeypatch.setattr(partial_batch, "DEFAULT_MAX_FAILED_SOURCE_PERCENT", float(max_failed_percent))
     error = DiscoverySourceBatchIncomplete(summary)
     _fail_batch_with(monkeypatch, error)
     state = _state([_shared_crawl_owner_id(source_rows)])
@@ -198,7 +198,7 @@ async def test_a_url_only_run_withdraws_only_the_failed_source(monkeypatch, disc
 
 
 async def test_the_limit_is_configurable(monkeypatch, discovery_calls):
-    monkeypatch.setenv(partial_batch.MAX_FAILED_SOURCE_PERCENT_ENV, "25")
+    monkeypatch.setattr(partial_batch, "DEFAULT_MAX_FAILED_SOURCE_PERCENT", 25.0)
     source_rows = _discovery_sources(15, shared_count=5)
     _fail_batch_with(monkeypatch, DiscoverySourceBatchIncomplete(_summary(total=20, completed=19, failed=1)))
 

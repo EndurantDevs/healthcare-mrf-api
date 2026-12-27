@@ -61,7 +61,7 @@ def test_small_normalization_edges(monkeypatch):
             importer._payer_alias_key("AmeriHealth Caritas Pennsylvania")
         ]
     )
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_BULK_EXPORT", "true")
+    monkeypatch.setattr(importer, "DEFAULT_BULK_EXPORT_ENABLED", True)
     assert importer._is_bulk_export_enabled(None) is True
     assert importer._is_bulk_export_enabled(False) is False
     assert importer._source_fetch_candidate_urls("https://example.test/fhir/Practitioner?_count=invalid") == [

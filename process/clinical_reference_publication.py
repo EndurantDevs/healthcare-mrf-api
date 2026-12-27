@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from typing import Any, Iterable
 
@@ -26,6 +25,8 @@ from process.reference_stage import _drop_stage_tables, build_reference_stage_su
 from process.scoped_catalog_named_storage import qualified
 
 DEFAULT_BATCH_SIZE = 5000
+DEFAULT_MIN_ROWS = 1000
+DEFAULT_TEST_MIN_ROWS = 1
 CLINICAL_REFERENCE_SOURCES = (
     "cdc_icd10cm",
     "nlm_mesh_descriptor",
@@ -250,7 +251,7 @@ async def _catalog_stage_count(
 ) -> int:
     stage_table = stage_models.stage_by_model[CodeCatalog].__tablename__
     concept_count = int(await db.scalar(f"SELECT COUNT(*) FROM {schema}.{stage_table};") or 0)
-    minimum_count = int(os.getenv("HLTHPRT_CLINICAL_REFERENCE_MIN_ROWS", "1" if test_mode else "1000"))
+    minimum_count = int(DEFAULT_TEST_MIN_ROWS if test_mode else DEFAULT_MIN_ROWS)
     if concept_count < minimum_count:
         raise RuntimeError(f"Clinical reference stage has {concept_count} code rows, below minimum {minimum_count}.")
     return concept_count

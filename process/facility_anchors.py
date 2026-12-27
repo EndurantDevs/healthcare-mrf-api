@@ -544,7 +544,7 @@ async def process_facility_anchors_data(ctx, task=None):
 
     import_date = ctx["import_date"]
     stage_cls = make_class(FacilityAnchor, import_date)
-    batch_size = int(os.getenv("HLTHPRT_FACILITY_ANCHORS_BATCH_SIZE", str(DEFAULT_BATCH_SIZE)))
+    batch_size = int(DEFAULT_BATCH_SIZE)
     test_limit = 500
 
     import aiohttp
@@ -653,12 +653,7 @@ async def publish_facility_anchors_generation(ctx):
         or 0
     )
     hospital_coord_ratio = hospital_with_coords / hospital_rows if hospital_rows else 0.0
-    min_hospital_coord_ratio = float(
-        os.getenv(
-            "HLTHPRT_FACILITY_ANCHORS_MIN_HOSPITAL_COORD_RATIO",
-            str(DEFAULT_MIN_HOSPITAL_COORD_COVERAGE),
-        )
-    )
+    min_hospital_coord_ratio = float(DEFAULT_MIN_HOSPITAL_COORD_COVERAGE)
 
     if context.get("test_mode"):
         logger.info("Facility Anchors test mode: staged rows=%d", stage_rows)

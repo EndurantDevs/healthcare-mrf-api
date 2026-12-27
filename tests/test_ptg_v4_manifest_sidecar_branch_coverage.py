@@ -75,14 +75,12 @@ def test_manifest_environment_switches_cover_every_policy(monkeypatch) -> None:
     monkeypatch.setenv(profile_env, "unknown")
     assert manifest._provider_group_location_index_profile() == "lean"
 
-    parallel_env = manifest.PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS_ENV
-    natural_env = manifest.PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM_ENV
-    monkeypatch.setenv(parallel_env, "false")
-    monkeypatch.setenv(natural_env, "true")
+    monkeypatch.setattr(manifest, "PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS", False)
+    monkeypatch.setattr(manifest, "PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM", True)
     assert manifest._use_parallel_dictionary_rewrite() is False
     assert manifest._is_natural_lean_stream_enabled() is True
-    monkeypatch.delenv(parallel_env)
-    monkeypatch.delenv(natural_env)
+    monkeypatch.setattr(manifest, "PTG2_MANIFEST_LEAN_REWRITE_PARALLEL_DICTS", None)
+    monkeypatch.setattr(manifest, "PTG2_MANIFEST_POSTGRES_BINARY_NATURAL_LEAN_STREAM", None)
     monkeypatch.setattr(
         manifest,
         "_ptg2_manifest_snapshot_arch",
@@ -142,9 +140,7 @@ async def test_materialized_tables_must_be_qualified_and_durable(monkeypatch) ->
     await manifest._ensure_materialized_tables_logged({})
     with pytest.raises(RuntimeError, match="Invalid PTG2 materialized table"):
         await manifest._ensure_materialized_tables_logged({"bad": "unqualified"})
-    await manifest._ensure_materialized_tables_logged(
-        {"first": "mrf.table", "duplicate": "mrf.table"}
-    )
+    await manifest._ensure_materialized_tables_logged({"first": "mrf.table", "duplicate": "mrf.table"})
     status.assert_awaited_once()
     assert "SET LOGGED" in status.await_args.args[0]
 
@@ -242,9 +238,7 @@ def test_duplicate_and_provider_inverted_detection_cover_nested_shapes() -> None
     assert not manifest._is_unique_index_duplicate(RuntimeError("ordinary"))
 
     direct_artifacts_by_name = {"provider_inverted": {"name": "direct"}}
-    assert manifest._manifest_provider_inverted_entry(
-        direct_artifacts_by_name
-    ) == {"name": "direct"}
+    assert manifest._manifest_provider_inverted_entry(direct_artifacts_by_name) == {"name": "direct"}
     listed_artifacts_by_name = {
         "sidecars": [
             "invalid",
@@ -252,16 +246,15 @@ def test_duplicate_and_provider_inverted_detection_cover_nested_shapes() -> None
             {"name": "provider_inverted", "path": "listed"},
         ]
     }
-    assert manifest._manifest_provider_inverted_entry(
-        listed_artifacts_by_name
-    )["path"] == "listed"
-    nested_artifacts_by_name = {
-        "artifact": {"name": "provider_inverted", "path": "nested"}
-    }
-    assert manifest._manifest_provider_inverted_entry(
-        None,
-        nested_artifacts_by_name,
-    )["path"] == "nested"
+    assert manifest._manifest_provider_inverted_entry(listed_artifacts_by_name)["path"] == "listed"
+    nested_artifacts_by_name = {"artifact": {"name": "provider_inverted", "path": "nested"}}
+    assert (
+        manifest._manifest_provider_inverted_entry(
+            None,
+            nested_artifacts_by_name,
+        )["path"]
+        == "nested"
+    )
     assert manifest._manifest_provider_inverted_entry({}, {"artifact": "invalid"}) is None
 
 
@@ -273,29 +266,34 @@ def test_sidecar_paths_resolve_local_manifest(
 
     absolute_path = tmp_path / "absolute"
     absolute_path.write_text("x")
-    assert manifest._ptg2_manifest_publish_sidecar_path(
-        {"path": str(absolute_path)},
-        None,
-    ) == absolute_path
+    assert (
+        manifest._ptg2_manifest_publish_sidecar_path(
+            {"path": str(absolute_path)},
+            None,
+        )
+        == absolute_path
+    )
     manifest_path = tmp_path / "manifest.jsonl"
     manifest_path.write_text("{}")
     relative_path = tmp_path / "relative"
     relative_path.write_text("x")
-    assert manifest._ptg2_manifest_publish_sidecar_path(
-        {"path": "relative"},
-        {"manifest_uri": f"file://{manifest_path}"},
-    ) == relative_path
+    assert (
+        manifest._ptg2_manifest_publish_sidecar_path(
+            {"path": "relative"},
+            {"manifest_uri": f"file://{manifest_path}"},
+        )
+        == relative_path
+    )
     assert manifest._ptg2_manifest_publish_sidecar_path(
         {"path": "absent"},
         {"manifest_uri": f"file://{manifest_path}"},
     ) == Path("absent")
+
 
 def test_v3_layout_guard_rejects_nonlean_serving(monkeypatch) -> None:
     """Require lean provider-key serving only for PostgreSQL V3 snapshots."""
 
     monkeypatch.setattr(manifest, "_ptg2_manifest_serving_layout", lambda: "wrong")
     with pytest.raises(RuntimeError, match="requires the lean"):
-        manifest._require_v3_serving_layout(
-            manifest.PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3
-        )
+        manifest._require_v3_serving_layout(manifest.PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3)
     manifest._require_v3_serving_layout("legacy")

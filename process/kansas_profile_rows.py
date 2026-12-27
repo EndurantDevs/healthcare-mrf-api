@@ -84,7 +84,6 @@ KANSAS_ACQUISITION_CONFIG = HttpProfileAcquisitionConfig(
     allowed_groupings=_PHYSICIAN_GROUPINGS,
     max_response_bytes=1024 * 1024,
     concurrency=8,
-    concurrency_env="HLTHPRT_KS_KSBHA_CONCURRENCY",
     request_interval_seconds=0.08,
     default_encoding="utf-8",
     use_cookie_jar=True,

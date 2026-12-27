@@ -756,7 +756,6 @@ def native_sql_settings() -> list[tuple[str, str]]:
             native.DEFAULT_SQL_SYNCHRONOUS_COMMIT,
         ),
         ("jit", "HLTHPRT_ENTITY_ADDRESS_UNIFIED_JIT", native.DEFAULT_SQL_JIT),
-        ("max_parallel_workers_per_gather", "HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAX_PARALLEL_WORKERS_PER_GATHER", None),
     )
     return sql_settings(
         [

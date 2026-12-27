@@ -89,8 +89,8 @@ def _mock_shutdown_dependencies(monkeypatch, events: list[tuple[str, str]]) -> N
     async def canonical_dependencies(_database, _schema, *, control_context=None):
         yield None
 
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
     monkeypatch.setattr(entity_address_unified, "selected_publication_dependencies", canonical_dependencies)
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MIN_ROWS", 1)
     monkeypatch.setattr(entity_address_unified.db, "scalar", AsyncMock(return_value=100))
     mocks_by_name = {
         "ensure_database": AsyncMock(),
@@ -183,7 +183,7 @@ async def test_provider_directory_partial_validates_replacement_stage_before_rea
 
     events: list[tuple[str, str]] = []
     _mock_shutdown_dependencies(monkeypatch, events)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MIN_ROWS", 1)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "true")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", "all")
 
@@ -210,7 +210,7 @@ async def test_provider_directory_partial_validates_replacement_stage_before_rea
 async def test_deferred_validation_is_read_only_and_precedes_terminal_success(monkeypatch):
     events: list[tuple[str, str]] = []
     _mock_shutdown_dependencies(monkeypatch, events)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "1")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MIN_ROWS", 1)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "true")
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE", "none")
 
@@ -239,7 +239,7 @@ async def test_protected_address_handoff_follows_indexes_without_ordinary_cutove
     events = []
     _mock_shutdown_dependencies(monkeypatch, events)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROTECTED_PUBLICATION", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "100")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MIN_ROWS", 100)
     ctx = _shutdown_context(refresh_mode=entity_address_unified.ENTITY_ADDRESS_REFRESH_MODE_FULL)
     ctx["control_run_id"] = "synthetic_address"
     ctx["context"].update(test_mode=False, serving_only_refresh=False)
@@ -312,7 +312,7 @@ async def test_archive_coordinate_mismatches_are_informational_but_invalid_coord
     stage_counts.return_value = publish_validation.StageArchiveCounts(
         archive_coordinate_mismatch_rows=1233, archive_missing_coordinate_rows=1
     )
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES", "true")
+    monkeypatch.setattr(publish_validation, "DEFAULT_REQUIRE_ARCHIVE_COORDINATES", True)
     with pytest.raises(RuntimeError, match="1 staged rows reference archive addresses without coordinates"):
         await entity_address_unified._validate_publish_integrity(
             "mrf", "entity_address_unified_stage_test", {}, test_mode=False
@@ -326,7 +326,7 @@ async def test_unverified_canonical_v9_blocks_publication_before_cutover(monkeyp
     events: list[tuple[str, str]] = []
     _mock_shutdown_dependencies(monkeypatch, events)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "100")
+    monkeypatch.setattr(entity_address_unified, "DEFAULT_MIN_ROWS", 100)
     ctx = _shutdown_context(refresh_mode=entity_address_unified.ENTITY_ADDRESS_REFRESH_MODE_FULL)
     ctx["context"].update(test_mode=test_mode, canonical_v9_verified=False)
     expected_error = (

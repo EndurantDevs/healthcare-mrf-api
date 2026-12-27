@@ -72,10 +72,8 @@ def test_artifact_blob_environment_parsing_and_uri_validation(monkeypatch):
     monkeypatch.setenv(artifact_blobs.PTG2_ARTIFACT_DB_STORE_ENV, "off")
     assert artifact_blobs.is_artifact_db_store_enabled() is False
 
-    monkeypatch.setenv(artifact_blobs.PTG2_ARTIFACT_DB_CHUNK_BYTES_ENV, "invalid")
     assert artifact_blobs._artifact_db_chunk_bytes() == artifact_blobs._DEFAULT_CHUNK_BYTES
-    monkeypatch.setenv(artifact_blobs.PTG2_ARTIFACT_DB_CHUNK_BYTES_ENV, "1")
-    assert artifact_blobs._artifact_db_chunk_bytes() == 1024 * 1024
+    assert artifact_blobs._artifact_db_chunk_bytes(1) == 1024 * 1024
 
     monkeypatch.setenv(artifact_blobs.PTG2_ARTIFACT_DB_COMPRESSION_LEVEL_ENV, "invalid")
     assert artifact_blobs._artifact_db_compression_level() == 6
@@ -92,9 +90,7 @@ def test_artifact_blob_environment_parsing_and_uri_validation(monkeypatch):
 
 
 def test_artifact_blob_row_mapping_supports_driver_and_plain_rows():
-    assert artifact_blobs._row_mapping(SimpleNamespace(_mapping={"value": 1})) == {
-        "value": 1
-    }
+    assert artifact_blobs._row_mapping(SimpleNamespace(_mapping={"value": 1})) == {"value": 1}
     assert artifact_blobs._row_mapping({"value": 2}) == {"value": 2}
     assert artifact_blobs._row_mapping((("value", 3),)) == {"value": 3}
 
@@ -116,25 +112,15 @@ async def test_delete_artifacts_ignores_blank_snapshot_and_deletes_in_order(monk
     assert "ptg2_artifact_blob_chunk" in fake_db.session.calls[1][0]
     assert "ptg2_artifact_manifest" in fake_db.session.calls[2][0]
     assert not any(
-        sql.lstrip().upper().startswith(("CREATE ", "ALTER ", "DROP "))
-        for sql, _params in fake_db.session.calls
+        sql.lstrip().upper().startswith(("CREATE ", "ALTER ", "DROP ")) for sql, _params in fake_db.session.calls
     )
 
 
 def test_artifact_cache_paths_and_validation(monkeypatch, tmp_path):
-    monkeypatch.setenv(
-        artifact_blobs.PTG2_ARTIFACT_DB_CACHE_DIR_ENV,
-        str(tmp_path),
-    )
+    monkeypatch.setenv(artifact_blobs.PTG2_ARTIFACT_DB_CACHE_DIR_ENV, str(tmp_path))
     artifact_id = "a" * 32
-    named_path = artifact_blobs._artifact_cache_path(
-        artifact_id,
-        {"path": "/transient/provider-forward.ptg2sc"},
-    )
-    generated_path = artifact_blobs._artifact_cache_path(
-        artifact_id,
-        {"name": "provider-forward", "suffix": "ptg2sc"},
-    )
+    named_path = artifact_blobs._artifact_cache_path(artifact_id, {"path": "/transient/provider-forward.ptg2sc"})
+    generated_path = artifact_blobs._artifact_cache_path(artifact_id, {"name": "provider-forward", "suffix": "ptg2sc"})
     assert named_path.name == "provider-forward.ptg2sc"
     assert generated_path.name == f"provider-forward_{artifact_id}.ptg2sc"
     assert named_path.parent == tmp_path / "aa" / "aa"
@@ -142,31 +128,16 @@ def test_artifact_cache_paths_and_validation(monkeypatch, tmp_path):
     assert artifact_blobs._is_cached_file_valid(named_path, {}) is False
     named_path.parent.mkdir(parents=True)
     named_path.write_bytes(b"artifact-bytes")
-    assert artifact_blobs._is_cached_file_valid(
-        named_path,
-        {"byte_count": 1},
-    ) is False
-    assert artifact_blobs._is_cached_file_valid(
-        named_path,
-        {"byte_count": len(b"artifact-bytes")},
-    ) is True
+    assert artifact_blobs._is_cached_file_valid(named_path, {"byte_count": 1}) is False
+    assert artifact_blobs._is_cached_file_valid(named_path, {"byte_count": len(b"artifact-bytes")}) is True
     expected_sha = hashlib.sha256(b"artifact-bytes").hexdigest()
-    assert artifact_blobs._is_cached_file_valid(
-        named_path,
-        {"sha256": expected_sha},
-    ) is True
-    assert artifact_blobs._is_cached_file_valid(
-        named_path,
-        {"sha256": "0" * 64},
-    ) is False
+    assert artifact_blobs._is_cached_file_valid(named_path, {"sha256": expected_sha}) is True
+    assert artifact_blobs._is_cached_file_valid(named_path, {"sha256": "0" * 64}) is False
     broken_cached_path = Mock()
     broken_cached_path.exists.return_value = True
     broken_cached_path.is_file.return_value = True
     broken_cached_path.stat.side_effect = OSError("cache disappeared")
-    assert artifact_blobs._is_cached_file_valid(
-        broken_cached_path,
-        {"byte_count": 1},
-    ) is False
+    assert artifact_blobs._is_cached_file_valid(broken_cached_path, {"byte_count": 1}) is False
 
 
 @pytest.mark.asyncio
@@ -300,10 +271,13 @@ async def test_materialize_rejects_non_database_uri_and_hydrate_handles_both_sto
         "path": "/tmp/local",
         "storage_uri": "file:///tmp/local",
     }
-    assert await artifact_blobs.hydrate_ptg2_artifact_entry(
-        session,
-        local_entry_map,
-    ) == local_entry_map
+    assert (
+        await artifact_blobs.hydrate_ptg2_artifact_entry(
+            session,
+            local_entry_map,
+        )
+        == local_entry_map
+    )
 
     hydrated_path = tmp_path / "hydrated.ptg2sc"
     materialize = AsyncMock(return_value=hydrated_path)

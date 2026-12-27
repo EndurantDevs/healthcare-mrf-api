@@ -36,22 +36,19 @@ from process.ptg_parts.ptg2_shared_publish import (
 from process.ptg_parts.rust_scanner import _ptg2_rust_scanner_binary
 from process.ptg_parts.snapshot_tables import _ptg2_snapshot_index_name
 
-
 logger = logging.getLogger(__name__)
 
 _PRICE_MEMBERSHIP_ARTIFACT_KIND = "price_set_atom_memberships_v3"
 _PRICE_ATOM_ARTIFACT_KIND = "price_atoms_v3"
 _SCANNER_TARGET_COPY_FORMAT_ENV = "HLTHPRT_PTG2_SERVING_BINARY_TARGET_COPY_FORMAT"
 _COPY_WORK_MEM_ENV = "HLTHPRT_PTG2_SERVING_BINARY_COPY_WORK_MEM"
-_COPY_PARALLEL_WORKERS_ENV = (
-    "HLTHPRT_PTG2_SERVING_BINARY_COPY_MAX_PARALLEL_WORKERS_PER_GATHER"
-)
+_DEFAULT_COPY_PARALLEL_WORKERS_PER_GATHER: int | None = None
 _DEFAULT_COPY_WORK_MEM = "128MB"
 _MAX_COPY_PARALLEL_WORKERS_PER_GATHER = 8
 _MAX_DENSE_KEY_COUNT = 1 << 32
 PTG2_V3_PRICE_KEY_ORDER = "minimum_negotiated_rate_then_global_id_128_v1"
-_PRICE_PROGRESS_CALLBACK: contextvars.ContextVar[Callable[[str, int], None] | None] = (
-    contextvars.ContextVar("ptg2_price_progress_callback", default=None)
+_PRICE_PROGRESS_CALLBACK: contextvars.ContextVar[Callable[[str, int], None] | None] = contextvars.ContextVar(
+    "ptg2_price_progress_callback", default=None
 )
 _WORK_MEM_RE = re.compile(r"^[1-9][0-9]*(?:kB|MB|GB|TB)?$")
 _V3_ATTRIBUTE_KEY_COLUMNS = (
@@ -156,9 +153,7 @@ async def _await_cleanup_task(
     return result
 
 
-async def _await_price_tasks(
-    first_task: asyncio.Task[Any], second_task: asyncio.Task[Any]
-) -> tuple[Any, Any]:
+async def _await_price_tasks(first_task: asyncio.Task[Any], second_task: asyncio.Task[Any]) -> tuple[Any, Any]:
     """Join both price lanes before their caller can clean shared tables."""
 
     tasks = (first_task, second_task)
@@ -208,31 +203,23 @@ def _copy_work_mem() -> str | None:
     return _DEFAULT_COPY_WORK_MEM
 
 
-def _copy_parallel_workers_per_gather() -> int | None:
-    raw_setting = os.getenv(_COPY_PARALLEL_WORKERS_ENV)
-    if raw_setting is None:
+def _copy_parallel_workers_per_gather(configured_workers: int | None = None) -> int | None:
+    target_workers = _DEFAULT_COPY_PARALLEL_WORKERS_PER_GATHER if configured_workers is None else configured_workers
+    if target_workers is None:
         return None
-    normalized_setting = raw_setting.strip()
-    try:
-        parallel_workers = (
-            int(normalized_setting)
-            if re.fullmatch(r"[0-9]+", normalized_setting)
-            else None
-        )
-    except ValueError:
-        parallel_workers = None
     if (
-        parallel_workers is None
-        or parallel_workers > _MAX_COPY_PARALLEL_WORKERS_PER_GATHER
+        isinstance(target_workers, bool)
+        or not isinstance(target_workers, int)
+        or target_workers < 0
+        or target_workers > _MAX_COPY_PARALLEL_WORKERS_PER_GATHER
     ):
         logger.warning(
-            "Ignoring invalid %s=%r; expected an integer from 0 to %d",
-            _COPY_PARALLEL_WORKERS_ENV,
-            raw_setting,
+            "Ignoring invalid copy parallel workers=%r; expected an integer from 0 to %d",
+            target_workers,
             _MAX_COPY_PARALLEL_WORKERS_PER_GATHER,
         )
         return None
-    return parallel_workers or None
+    return target_workers or None
 
 
 async def _set_copy_local_settings(
@@ -244,9 +231,7 @@ async def _set_copy_local_settings(
     if work_mem:
         await driver_connection.execute(f"SET LOCAL work_mem TO '{work_mem}'")
     if parallel_workers is not None:
-        await driver_connection.execute(
-            f"SET LOCAL max_parallel_workers_per_gather TO {parallel_workers}"
-        )
+        await driver_connection.execute(f"SET LOCAL max_parallel_workers_per_gather TO {parallel_workers}")
 
 
 def _parse_shared_price_stream_summary(stderr: bytes) -> dict[str, Any]:
@@ -257,14 +242,10 @@ def _parse_shared_price_stream_summary(stderr: bytes) -> dict[str, Any]:
         try:
             payload = json.loads(line.split("\t", 1)[1])
         except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"PTG2 strict price encoder emitted invalid summary JSON: {line}"
-            ) from exc
+            raise RuntimeError(f"PTG2 strict price encoder emitted invalid summary JSON: {line}") from exc
         if isinstance(payload, dict):
             return payload
-    raise RuntimeError(
-        "PTG2 strict price encoder did not emit a summary: " f"{stderr_text[-1000:]}"
-    )
+    raise RuntimeError(f"PTG2 strict price encoder did not emit a summary: {stderr_text[-1000:]}")
 
 
 async def _feed_encoder_stdin(
@@ -276,9 +257,7 @@ async def _feed_encoder_stdin(
 ) -> None:
     if process.stdin is None:
         raise RuntimeError("PTG2 strict price encoder stdin is closed")
-    metrics["source_copy_bytes"] = int(metrics.get("source_copy_bytes") or 0) + len(
-        data
-    )
+    metrics["source_copy_bytes"] = int(metrics.get("source_copy_bytes") or 0) + len(data)
     metrics.setdefault("source_first_byte_seconds", time.monotonic() - started_at)
     process.stdin.write(data)
     await process.stdin.drain()
@@ -290,7 +269,7 @@ async def _close_encoder_stdin(process: Any) -> None:
     process.stdin.close()
     try:
         await process.stdin.wait_closed()
-    except (BrokenPipeError, ConnectionResetError):
+    except BrokenPipeError, ConnectionResetError:
         return
 
 
@@ -306,9 +285,7 @@ async def _encoder_stdout_chunks(
         chunk = await process.stdout.read(1024 * 1024)
         if not chunk:
             break
-        metrics["target_copy_bytes"] = int(metrics.get("target_copy_bytes") or 0) + len(
-            chunk
-        )
+        metrics["target_copy_bytes"] = int(metrics.get("target_copy_bytes") or 0) + len(chunk)
         _report_price_progress("copy_bytes", len(chunk))
         metrics.setdefault("target_first_byte_seconds", time.monotonic() - started_at)
         yield chunk
@@ -336,9 +313,7 @@ async def _copy_price_query_to_encoder(
     try:
         work_mem = _copy_work_mem()
         parallel_workers = _copy_parallel_workers_per_gather()
-        if (work_mem or parallel_workers is not None) and hasattr(
-            source_driver, "transaction"
-        ):
+        if (work_mem or parallel_workers is not None) and hasattr(source_driver, "transaction"):
             async with source_driver.transaction():
                 await _set_copy_local_settings(
                     source_driver,
@@ -410,7 +385,7 @@ async def _copy_through_price_encoder(
         ]
         try:
             await asyncio.gather(*copy_tasks)
-        except (Exception, asyncio.CancelledError):
+        except Exception, asyncio.CancelledError:
             for task in copy_tasks:
                 task.cancel()
             await asyncio.gather(*copy_tasks, return_exceptions=True)
@@ -464,13 +439,12 @@ async def _stream_shared_price_copy(
         await _close_encoder_stdin(process)
         returncode = await process.wait()
         stderr = await stderr_task
-    except (Exception, asyncio.CancelledError):
+    except Exception, asyncio.CancelledError:
         await _stop_price_encoder(process, stderr_task)
         raise
     if returncode != 0:
         raise RuntimeError(
-            f"PTG2 strict price encoder failed for {kind}: "
-            f"stderr={stderr.decode('utf-8', errors='replace')[-2000:]}"
+            f"PTG2 strict price encoder failed for {kind}: stderr={stderr.decode('utf-8', errors='replace')[-2000:]}"
         )
     summary = _parse_shared_price_stream_summary(stderr)
     summary.update(copy_metric_map)
@@ -556,20 +530,11 @@ async def _validate_v3_dense_map(
         dense_map_metrics["distinct_id_count"],
         dense_map_metrics["distinct_key_count"],
     } != {expected_count}:
-        raise RuntimeError(
-            f"PTG2 v3 dense map count mismatch for {schema_name}.{table_name}: "
-            f"{dense_map_metrics}"
-        )
+        raise RuntimeError(f"PTG2 v3 dense map count mismatch for {schema_name}.{table_name}: {dense_map_metrics}")
     expected_minimum = 0 if expected_count else None
     expected_maximum = expected_count - 1 if expected_count else None
-    if (
-        dense_map_metrics["minimum_key"] != expected_minimum
-        or dense_map_metrics["maximum_key"] != expected_maximum
-    ):
-        raise RuntimeError(
-            f"PTG2 v3 dense map bounds mismatch for {schema_name}.{table_name}: "
-            f"{dense_map_metrics}"
-        )
+    if dense_map_metrics["minimum_key"] != expected_minimum or dense_map_metrics["maximum_key"] != expected_maximum:
+        raise RuntimeError(f"PTG2 v3 dense map bounds mismatch for {schema_name}.{table_name}: {dense_map_metrics}")
     return dense_map_metrics
 
 
@@ -621,16 +586,9 @@ async def _create_v3_price_key_table(
                  price_set_global_id_128;
         """
     )
-    if bool(
-        await db.scalar(
-            f"SELECT EXISTS (SELECT 1 FROM {qualified_stage} "
-            "WHERE payload_conflict LIMIT 1)"
-        )
-    ):
+    if bool(await db.scalar(f"SELECT EXISTS (SELECT 1 FROM {qualified_stage} WHERE payload_conflict LIMIT 1)")):
         await db.status(f"DROP TABLE IF EXISTS {qualified_stage} CASCADE;")
-        raise RuntimeError(
-            "strict V3 observed one price-set ID with conflicting minimum rates"
-        )
+        raise RuntimeError("strict V3 observed one price-set ID with conflicting minimum rates")
     await db.status(f"ALTER TABLE {qualified_stage} DROP COLUMN payload_conflict;")
     return created_row_count
 
@@ -644,11 +602,7 @@ async def _create_v3_price_key_stage(
 ) -> dict[str, int | None]:
     """Create dense price keys from scanner-computed exact minimum rates."""
 
-    source_count = (
-        int(price_set_summary_source_count)
-        if price_set_summary_source_count is not None
-        else None
-    )
+    source_count = int(price_set_summary_source_count) if price_set_summary_source_count is not None else None
     if source_count is not None and source_count <= 0:
         raise RuntimeError("strict V3 price-set summary source count must be positive")
     qualified_summary = _qualified(schema_name, price_set_summary_table)
@@ -682,9 +636,7 @@ async def _create_v3_price_key_stage(
         key_column="price_key",
         expected_row_count=(
             int(created_row_count)
-            if isinstance(created_row_count, int)
-            and not isinstance(created_row_count, bool)
-            and created_row_count >= 0
+            if isinstance(created_row_count, int) and not isinstance(created_row_count, bool) and created_row_count >= 0
             else None
         ),
     )
@@ -732,9 +684,7 @@ async def _create_v3_atom_key_stage(
         key_column="atom_key",
         expected_row_count=(
             int(created_row_count)
-            if isinstance(created_row_count, int)
-            and not isinstance(created_row_count, bool)
-            and created_row_count >= 0
+            if isinstance(created_row_count, int) and not isinstance(created_row_count, bool) and created_row_count >= 0
             else None
         ),
     )
@@ -770,13 +720,9 @@ def _v3_price_atom_sql(
     attribute_expressions = []
     for column_name in _V3_ATTRIBUTE_KEY_COLUMNS:
         if column_name in constant_key_by_name:
-            attribute_expressions.append(
-                f"{int(constant_key_by_name[column_name])}::bigint AS {column_name}"
-            )
+            attribute_expressions.append(f"{int(constant_key_by_name[column_name])}::bigint AS {column_name}")
         else:
-            attribute_expressions.append(
-                f"price_atom.{column_name}::bigint AS {column_name}"
-            )
+            attribute_expressions.append(f"price_atom.{column_name}::bigint AS {column_name}")
     return f"""
     SELECT
         atom_key_map.atom_key,
@@ -799,19 +745,14 @@ def _summary_integer(
             try:
                 return int(summary[field_name])
             except (TypeError, ValueError) as exc:
-                raise RuntimeError(
-                    f"PTG2 v3 {label} summary has invalid {field_name}"
-                ) from exc
+                raise RuntimeError(f"PTG2 v3 {label} summary has invalid {field_name}") from exc
     raise RuntimeError(f"PTG2 v3 {label} summary is missing {' or '.join(field_names)}")
 
 
 def _validate_summary_kind(summary: Mapping[str, Any], expected_kind: str) -> None:
     artifact_kind = str(summary.get("artifact_kind") or summary.get("kind") or "")
     if artifact_kind != expected_kind:
-        raise RuntimeError(
-            f"PTG2 v3 stream summary kind mismatch: expected {expected_kind!r}, "
-            f"got {artifact_kind!r}"
-        )
+        raise RuntimeError(f"PTG2 v3 stream summary kind mismatch: expected {expected_kind!r}, got {artifact_kind!r}")
 
 
 def _validate_atom_width(
@@ -875,15 +816,11 @@ def _v3_membership_stats_from_summary(
     if streamed_price_set_count != price_set_count:
         raise RuntimeError("PTG2 v3 price-membership stream price-set count mismatch")
     if maximum_price_key != expected_maximum_price_key:
-        raise RuntimeError(
-            "PTG2 v3 price-membership stream dense price-key bounds mismatch"
-        )
+        raise RuntimeError("PTG2 v3 price-membership stream dense price-key bounds mismatch")
     if row_count < streamed_price_set_count:
         raise RuntimeError("PTG2 v3 price-membership stream omitted a membership")
     if atom_count == 0 and row_count != 0:
-        raise RuntimeError(
-            "PTG2 v3 price-membership stream references an empty atom map"
-        )
+        raise RuntimeError("PTG2 v3 price-membership stream references an empty atom map")
     _validate_atom_width(summary, "price memberships", atom_key_bits)
     return {
         "row_count": row_count,
@@ -900,14 +837,9 @@ def _validate_v3_atom_summary(
     atom_key_bits: int,
 ) -> None:
     _validate_summary_kind(summary, _PRICE_ATOM_ARTIFACT_KIND)
-    if (
-        _summary_integer(summary, "price atoms", "atom_count", "row_count")
-        != atom_count
-    ):
+    if _summary_integer(summary, "price atoms", "atom_count", "row_count") != atom_count:
         raise RuntimeError("PTG2 v3 price-atom stream row count mismatch")
-    if _summary_integer(summary, "price atoms", "attribute_count") != len(
-        _V3_ATTRIBUTE_KEY_COLUMNS
-    ):
+    if _summary_integer(summary, "price atoms", "attribute_count") != len(_V3_ATTRIBUTE_KEY_COLUMNS):
         raise RuntimeError("PTG2 v3 price-atom stream attribute width mismatch")
     _validate_atom_width(summary, "price atoms", atom_key_bits)
 
@@ -918,14 +850,8 @@ async def _has_price_atom_payload_conflict(
 ) -> bool:
     """Return whether one atom ID maps to different payloads."""
 
-    payload_row = ", ".join(
-        f"source.{_quote_ident(column_name)}"
-        for column_name in _PRICE_ATOM_PAYLOAD_COLUMNS
-    )
-    canonical_row = ", ".join(
-        f"canonical.{_quote_ident(column_name)}"
-        for column_name in _PRICE_ATOM_PAYLOAD_COLUMNS
-    )
+    payload_row = ", ".join(f"source.{_quote_ident(column_name)}" for column_name in _PRICE_ATOM_PAYLOAD_COLUMNS)
+    canonical_row = ", ".join(f"canonical.{_quote_ident(column_name)}" for column_name in _PRICE_ATOM_PAYLOAD_COLUMNS)
     return bool(
         await db.scalar(
             f"""
@@ -954,9 +880,7 @@ async def _normalize_strict_price_atom_stage(
     qualified_dedup = _qualified(schema_name, dedup_table)
     before = int(await db.scalar(f"SELECT COUNT(*) FROM {qualified}") or 0)
     await db.status(f"DROP TABLE IF EXISTS {qualified_dedup} CASCADE;")
-    selected_columns = ",\n                ".join(
-        ("price_atom_global_id_128", *_PRICE_ATOM_PAYLOAD_COLUMNS)
-    )
+    selected_columns = ",\n                ".join(("price_atom_global_id_128", *_PRICE_ATOM_PAYLOAD_COLUMNS))
     await db.status(
         f"""
         CREATE UNLOGGED TABLE {qualified_dedup} AS
@@ -975,19 +899,15 @@ async def _normalize_strict_price_atom_stage(
     if before != after:
         await db.status(
             f"""
-            CREATE UNIQUE INDEX {_quote_ident(_ptg2_snapshot_index_name(dedup_table, 'id_uidx'))}
+            CREATE UNIQUE INDEX {_quote_ident(_ptg2_snapshot_index_name(dedup_table, "id_uidx"))}
                 ON {qualified_dedup} (price_atom_global_id_128);
             """
         )
         if await _has_price_atom_payload_conflict(qualified, qualified_dedup):
             await db.status(f"DROP TABLE IF EXISTS {qualified_dedup} CASCADE;")
-            raise RuntimeError(
-                "strict V3 observed one price atom ID with conflicting source payloads"
-            )
+            raise RuntimeError("strict V3 observed one price atom ID with conflicting source payloads")
     await db.status(f"DROP TABLE {qualified};")
-    await db.status(
-        f"ALTER TABLE {qualified_dedup} RENAME TO {_quote_ident(price_atom_table)};"
-    )
+    await db.status(f"ALTER TABLE {qualified_dedup} RENAME TO {_quote_ident(price_atom_table)};")
     return {
         "rows_before": before,
         "rows_after": after,
@@ -1125,20 +1045,14 @@ async def prepare_shared_price_artifacts(
         "v3_atom_key",
     )
     for table_name in (price_attr_dictionary_table, price_key_map, atom_key_map):
-        await db.status(
-            f"DROP TABLE IF EXISTS {_qualified(schema_name, table_name)} CASCADE;"
-        )
+        await db.status(f"DROP TABLE IF EXISTS {_qualified(schema_name, table_name)} CASCADE;")
     try:
         normalized_summary_source_count = (
-            int(price_set_summary_source_count)
-            if price_set_summary_source_count is not None
-            else None
+            int(price_set_summary_source_count) if price_set_summary_source_count is not None else None
         )
         stage_metrics_map: dict[str, Any] = {
             "price_key_source_mode": (
-                "single_scanner_fast_path"
-                if normalized_summary_source_count == 1
-                else "cross_file_canonicalize"
+                "single_scanner_fast_path" if normalized_summary_source_count == 1 else "cross_file_canonicalize"
             ),
             "price_atom_source_mode": (
                 "single_scanner_unique_provenance"
@@ -1148,9 +1062,7 @@ async def prepare_shared_price_artifacts(
         }
         parallel_started_at = time.monotonic()
 
-        async def prepare_atom_stages() -> (
-            tuple[Mapping[str, Any], dict[str, int | None], float]
-        ):
+        async def prepare_atom_stages() -> tuple[Mapping[str, Any], dict[str, int | None], float]:
             """Canonicalize when needed, rewrite attributes, and build atom keys."""
 
             if normalized_summary_source_count == 1:
@@ -1167,23 +1079,17 @@ async def prepare_shared_price_artifacts(
                     "prepared_rows",
                     int(stage_metrics_map.get("rows_after") or 0),
                 )
-                stage_metrics_map["normalization_seconds"] = (
-                    time.monotonic() - stage_started_at
-                )
+                stage_metrics_map["normalization_seconds"] = time.monotonic() - stage_started_at
             stage_started_at = time.monotonic()
             lean_price_manifest = await _rewrite_price_atom_lean_dictionary(
                 schema_name=schema_name,
                 price_atom_table=price_atom_table,
                 price_atom_dictionary_table=price_attr_dictionary_table,
             )
-            stage_metrics_map["dictionary_rewrite_seconds"] = (
-                time.monotonic() - stage_started_at
-            )
+            stage_metrics_map["dictionary_rewrite_seconds"] = time.monotonic() - stage_started_at
             _report_price_progress("publish_batches", 1)
             if not isinstance(lean_price_manifest, dict):
-                raise RuntimeError(
-                    "strict V3 price atom rewrite did not produce a dictionary contract"
-                )
+                raise RuntimeError("strict V3 price atom rewrite did not produce a dictionary contract")
             atom_map_started_at = time.monotonic()
             atom_stats = await _create_v3_atom_key_stage(
                 schema_name=schema_name,
@@ -1220,14 +1126,10 @@ async def prepare_shared_price_artifacts(
                 "prepared_rows",
                 int(price_map_stats.get("row_count") or 0),
             )
-            stage_metrics_map["price_key_build_seconds"] = (
-                time.monotonic() - stage_started_at
-            )
+            stage_metrics_map["price_key_build_seconds"] = time.monotonic() - stage_started_at
             price_set_count = int(price_map_stats.get("row_count") or 0)
             if price_set_count <= 0:
-                raise RuntimeError(
-                    "strict V3 cannot publish an empty price-set dictionary"
-                )
+                raise RuntimeError("strict V3 cannot publish an empty price-set dictionary")
             if price_key_ready is not None:
                 price_key_ready(
                     PreparedSharedPriceKeyMap(
@@ -1240,17 +1142,11 @@ async def prepare_shared_price_artifacts(
 
         price_map_task = asyncio.create_task(prepare_price_key_stage())
         atom_stages_task = asyncio.create_task(prepare_atom_stages())
-        price_map_stats, atom_stage_result = await _await_price_tasks(
-            price_map_task, atom_stages_task
-        )
+        price_map_stats, atom_stage_result = await _await_price_tasks(price_map_task, atom_stages_task)
         lean_manifest, atom_map_stats, atom_map_started_at = atom_stage_result
         parallel_finished_at = time.monotonic()
-        stage_metrics_map["dense_key_build_seconds"] = (
-            parallel_finished_at - atom_map_started_at
-        )
-        stage_metrics_map["parallel_price_prepare_seconds"] = (
-            parallel_finished_at - parallel_started_at
-        )
+        stage_metrics_map["dense_key_build_seconds"] = parallel_finished_at - atom_map_started_at
+        stage_metrics_map["parallel_price_prepare_seconds"] = parallel_finished_at - parallel_started_at
         atom_count = int(atom_map_stats.get("row_count") or 0)
         return PreparedSharedPriceArtifacts(
             schema_name=schema_name,
@@ -1329,9 +1225,7 @@ async def _stage_shared_price_blocks(
     dictionary_table = lean_layout_map.get("price_atom_dictionary_table")
     await create_shared_block_stage(schema_name=schema_name, stage_table=block_stage)
     membership_sql = _v3_price_membership_sql(
-        qualified_price_set_atom_table=_qualified(
-            schema_name, prepared.price_set_atom_table
-        ),
+        qualified_price_set_atom_table=_qualified(schema_name, prepared.price_set_atom_table),
         qualified_price_key_map=_qualified(schema_name, prepared.price_key_map),
         qualified_atom_key_map=_qualified(schema_name, prepared.atom_key_map),
     )
@@ -1362,9 +1256,7 @@ async def _stage_shared_price_blocks(
         atom_count=prepared.atom_count,
         atom_key_bits=prepared.atom_key_bits,
     )
-    _validate_v3_atom_summary(
-        atom_summary, atom_count=prepared.atom_count, atom_key_bits=prepared.atom_key_bits
-    )
+    _validate_v3_atom_summary(atom_summary, atom_count=prepared.atom_count, atom_key_bits=prepared.atom_key_bits)
     return _StagedSharedPriceBlocks(
         membership_summary,
         atom_summary,
@@ -1420,11 +1312,7 @@ async def _publish_staged_price_blocks(
         snapshot_key=int(snapshot_key),
         build_token=build_token,
         expected_generation=expected_generation,
-        **(
-            {"progress_callback": progress_callback}
-            if progress_callback is not None
-            else {}
-        ),
+        **({"progress_callback": progress_callback} if progress_callback is not None else {}),
     )
     price_attribute_count, support_digest = await _publish_price_attributes(
         schema_name=schema_name,
@@ -1458,12 +1346,8 @@ async def publish_shared_price_artifacts(
 
     if expected_price_key_order != PTG2_V3_PRICE_KEY_ORDER:
         raise RuntimeError("strict V3 finalizer uses an unsupported price-key order")
-    if prepared.schema_name != schema_name or prepared.price_set_count != int(
-        expected_price_set_count
-    ):
-        raise RuntimeError(
-            "strict V3 prepared price map disagrees with the direct finalizer"
-        )
+    if prepared.schema_name != schema_name or prepared.price_set_count != int(expected_price_set_count):
+        raise RuntimeError("strict V3 prepared price map disagrees with the direct finalizer")
     block_stage = shared_block_stage_name(f"price-{snapshot_key}")
     try:
         staged = await _stage_shared_price_blocks(schema_name, block_stage, prepared)
@@ -1477,9 +1361,7 @@ async def publish_shared_price_artifacts(
             staged,
         )
     finally:
-        await db.status(
-            f"DROP TABLE IF EXISTS " f"{_qualified(schema_name, block_stage)} CASCADE;"
-        )
+        await db.status(f"DROP TABLE IF EXISTS {_qualified(schema_name, block_stage)} CASCADE;")
 
 
 __all__ = [

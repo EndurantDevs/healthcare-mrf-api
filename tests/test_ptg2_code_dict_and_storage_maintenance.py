@@ -92,14 +92,12 @@ def test_code_dict_sha256_null_safety() -> None:
     assert gid_first != gid_second
 
 
-def test_resolve_code_storage_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_code_storage_mode() -> None:
     """Accept only documented write modes and default to dual during rolling deployment."""
 
-    monkeypatch.delenv("HLTHPRT_PTG2_CODE_STORAGE_MODE", raising=False)
     assert resolve_code_storage_mode() == "dual"
-    monkeypatch.setenv("HLTHPRT_PTG2_CODE_STORAGE_MODE", "DICT_ONLY")
-    assert resolve_code_storage_mode() == "dict_only"
-    with pytest.raises(ValueError, match="HLTHPRT_PTG2_CODE_STORAGE_MODE"):
+    assert resolve_code_storage_mode("DICT_ONLY") == "dict_only"
+    with pytest.raises(ValueError, match="code storage mode"):
         resolve_code_storage_mode("invalid_mode")
 
 

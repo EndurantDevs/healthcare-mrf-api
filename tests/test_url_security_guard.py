@@ -107,26 +107,9 @@ def test_assert_public_ip_allows_global():
     mrf_source_discovery._assert_public_ip(ipaddress.ip_address("8.8.8.8"))
 
 
-@pytest.mark.parametrize("configured_value", ["invalid", "0", "-1"])
-def test_fetch_size_limit_falls_back_for_invalid_configuration(
-    monkeypatch,
-    configured_value,
-):
-    monkeypatch.setenv(url_security.FETCH_MAX_BYTES_ENV, configured_value)
-
+def test_fetch_size_limit_uses_call_site_default():
     assert fetch_max_bytes(1024) == 1024
-
-
-def test_fetch_size_limit_uses_call_site_default_when_unconfigured(monkeypatch):
-    monkeypatch.delenv(url_security.FETCH_MAX_BYTES_ENV, raising=False)
-
-    assert fetch_max_bytes(1024) == 1024
-
-
-def test_fetch_size_limit_accepts_positive_configuration(monkeypatch):
-    monkeypatch.setenv(url_security.FETCH_MAX_BYTES_ENV, "2048")
-
-    assert fetch_max_bytes(1024) == 2048
+    assert fetch_max_bytes(2048) == 2048
 
 
 def test_private_addresses_require_explicit_local_fetch_opt_in(monkeypatch):

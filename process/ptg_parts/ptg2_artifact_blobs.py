@@ -33,7 +33,6 @@ from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
 PTG2_ARTIFACT_DB_URI_PREFIX = "db://ptg2_artifact/"
 PTG2_ARTIFACT_DB_STORE_ENV = "HLTHPRT_PTG2_ARTIFACT_DB_STORE"
 PTG2_ARTIFACT_DB_RETAIN_LOCAL_CACHE_ENV = "HLTHPRT_PTG2_ARTIFACT_DB_RETAIN_LOCAL_CACHE"
-PTG2_ARTIFACT_DB_CHUNK_BYTES_ENV = "HLTHPRT_PTG2_ARTIFACT_DB_CHUNK_BYTES"
 PTG2_ARTIFACT_DB_COMPRESSION_LEVEL_ENV = "HLTHPRT_PTG2_ARTIFACT_DB_COMPRESSION_LEVEL"
 PTG2_ARTIFACT_DB_CACHE_DIR_ENV = "HLTHPRT_PTG2_ARTIFACT_DB_CACHE_DIR"
 _DEFAULT_CHUNK_BYTES = 8 * 1024 * 1024
@@ -69,11 +68,11 @@ def should_retain_artifact_cache() -> bool:
 ptg2_artifact_db_retain_local_cache = should_retain_artifact_cache
 
 
-def _artifact_db_chunk_bytes() -> int:
-    try:
-        return max(int(os.getenv(PTG2_ARTIFACT_DB_CHUNK_BYTES_ENV, str(_DEFAULT_CHUNK_BYTES))), 1024 * 1024)
-    except ValueError:
+def _artifact_db_chunk_bytes(chunk_bytes: int | None = None) -> int:
+    target_bytes = _DEFAULT_CHUNK_BYTES if chunk_bytes is None else chunk_bytes
+    if isinstance(target_bytes, bool) or not isinstance(target_bytes, int):
         return _DEFAULT_CHUNK_BYTES
+    return max(target_bytes, 1024 * 1024)
 
 
 def _artifact_db_compression_level() -> int:
@@ -227,9 +226,7 @@ def _prepare_artifact_upload(
     )
     requested_chunk_bytes = artifact_entry_map.get("chunk_bytes")
     chunk_size = (
-        _artifact_db_chunk_bytes()
-        if requested_chunk_bytes is None
-        else max(int(requested_chunk_bytes), 1024 * 1024)
+        _artifact_db_chunk_bytes() if requested_chunk_bytes is None else max(int(requested_chunk_bytes), 1024 * 1024)
     )
     compression_level = _artifact_db_compression_level()
     compression = "zlib" if compression_level > 0 else "none"
@@ -243,8 +240,14 @@ def _prepare_artifact_upload(
         "compression_level": compression_level,
     }
     return _ArtifactUpload(
-        artifact_path, artifact_sha, byte_count, artifact_id,
-        chunk_size, compression_level, compression, storage_uri,
+        artifact_path,
+        artifact_sha,
+        byte_count,
+        artifact_id,
+        chunk_size,
+        compression_level,
+        compression,
+        storage_uri,
         schema,
         f"{_quote_ident(schema)}.ptg2_artifact_blob_chunk",
         f"{_quote_ident(schema)}.ptg2_artifact_manifest",
@@ -261,9 +264,7 @@ async def _replace_artifact_chunks(session: Any, upload: _ArtifactUpload) -> Non
     with upload.path.open("rb") as artifact_file:
         for raw_chunk in iter(lambda: artifact_file.read(upload.chunk_size), b""):
             stored_chunk_bytes = (
-                zlib.compress(raw_chunk, upload.compression_level)
-                if upload.compression == "zlib"
-                else raw_chunk
+                zlib.compress(raw_chunk, upload.compression_level) if upload.compression == "zlib" else raw_chunk
             )
             await session.execute(
                 text(
@@ -328,6 +329,32 @@ async def _upsert_artifact_manifest(
     )
 
 
+async def _persist_artifact_upload(
+    upload: _ArtifactUpload,
+    *,
+    snapshot_id: str | None,
+    import_run_id: str | None,
+    artifact_kind: str,
+) -> None:
+    async with db.transaction() as session:
+        if snapshot_id or import_run_id:
+            await lock_writable_snapshot(
+                session,
+                db,
+                schema_name=upload.schema,
+                snapshot_id=snapshot_id or "",
+                internal_run_id=import_run_id,
+            )
+        await _replace_artifact_chunks(session, upload)
+        await _upsert_artifact_manifest(
+            session,
+            upload,
+            snapshot_id=snapshot_id,
+            import_run_id=import_run_id,
+            artifact_kind=artifact_kind,
+        )
+
+
 async def store_ptg2_artifact_file(
     path: str | Path,
     *,
@@ -341,39 +368,32 @@ async def store_ptg2_artifact_file(
 ) -> dict[str, Any]:
     """Store an artifact file in PostgreSQL chunks and return manifest metadata."""
 
-    artifact_path, artifact_entry_map, artifact_sha, byte_count = (
-        _artifact_upload_input(path, metadata, name, artifact_kind)
+    artifact_path, artifact_entry_map, artifact_sha, byte_count = _artifact_upload_input(
+        path, metadata, name, artifact_kind
     )
     if artifact_sha is None or byte_count is None:
         return artifact_entry_map
-
     if retain_local_cache is None:
         retain_local_cache = ptg2_artifact_db_retain_local_cache()
     if not retain_local_cache:
         artifact_entry_map.pop("path", None)
         artifact_entry_map.pop("cache_path", None)
-
     upload = _prepare_artifact_upload(
-        artifact_path, artifact_entry_map, snapshot_id=snapshot_id,
-        artifact_kind=artifact_kind, name=name, schema_name=schema_name,
-        artifact_sha=artifact_sha, byte_count=byte_count,
+        artifact_path,
+        artifact_entry_map,
+        snapshot_id=snapshot_id,
+        artifact_kind=artifact_kind,
+        name=name,
+        schema_name=schema_name,
+        artifact_sha=artifact_sha,
+        byte_count=byte_count,
     )
-
-    async with db.transaction() as session:
-        if snapshot_id or import_run_id:
-            await lock_writable_snapshot(
-                session,
-                db,
-                schema_name=upload.schema,
-                snapshot_id=snapshot_id or "",
-                internal_run_id=import_run_id,
-            )
-        await _replace_artifact_chunks(session, upload)
-        await _upsert_artifact_manifest(
-            session, upload, snapshot_id=snapshot_id,
-            import_run_id=import_run_id, artifact_kind=artifact_kind,
-        )
-
+    await _persist_artifact_upload(
+        upload,
+        snapshot_id=snapshot_id,
+        import_run_id=import_run_id,
+        artifact_kind=artifact_kind,
+    )
     artifact_entry_map.update(
         {
             "artifact_id": upload.artifact_id,
@@ -475,6 +495,8 @@ async def materialize_ptg2_artifact_from_db(
         tmp_path.unlink(missing_ok=True)
         raise
     return cache_path
+
+
 async def hydrate_ptg2_artifact_entry(
     session,
     entry: Mapping[str, Any],

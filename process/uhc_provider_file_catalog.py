@@ -7,7 +7,6 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
-import os
 import re
 from collections.abc import Mapping
 from typing import Any
@@ -168,10 +167,11 @@ def _iso_utc(value: Any) -> str | None:
     return value.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
 
 
-def _stale_seconds() -> int:
+def _stale_seconds(stale_seconds: Any = None) -> int:
+    raw_seconds = DEFAULT_STALE_SECONDS if stale_seconds is None else stale_seconds
     try:
-        seconds = int(os.getenv("HLTHPRT_UHC_CATALOG_STALE_SECONDS", str(DEFAULT_STALE_SECONDS)))
-    except ValueError as error:
+        seconds = int(raw_seconds)
+    except (TypeError, ValueError) as error:
         raise UHCFileCatalogError("UHC catalog staleness threshold is invalid") from error
     if seconds <= 0:
         raise UHCFileCatalogError("UHC catalog staleness threshold is invalid")

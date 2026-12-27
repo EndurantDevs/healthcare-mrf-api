@@ -825,8 +825,8 @@ def _configure_native_producer(monkeypatch, module, copy_bounds):
     module._retained_office_resources(monkeypatch)
     install_native_office_seed(monkeypatch)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "true")
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "2")
+    monkeypatch.setattr(native.entity_address_unified, "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES", True)
+    monkeypatch.setattr(native.entity_address_unified, "DEFAULT_MIN_ROWS", 2)
     import pytest
 
     with pytest.raises(RuntimeError, match="stage row count 0 below minimum 2"):

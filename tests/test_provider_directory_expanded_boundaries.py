@@ -10,7 +10,6 @@ import pytest
 
 from api import provider_directory_sources
 
-
 importer = importlib.import_module("process.provider_directory_fhir")
 
 
@@ -63,17 +62,12 @@ def test_public_catalog_rejects_duplicate_documented_resources():
                 "source_ids": ["pdfhir_candidate"],
                 "resources": ["Practitioner"],
             },
-            {
-                "candidate": {
-                    "documented_resources": ["Practitioner", "Practitioner"]
-                }
-            },
+            {"candidate": {"documented_resources": ["Practitioner", "Practitioner"]}},
         )
 
 
 def test_import_and_country_normalization_cover_fallbacks(monkeypatch):
     """Keep generated import IDs stable and preserve non-US country values."""
-    monkeypatch.delenv("HLTHPRT_PROVIDER_DIRECTORY_IMPORT_ID", raising=False)
     monkeypatch.delenv("HLTHPRT_IMPORT_ID_OVERRIDE", raising=False)
     monkeypatch.setattr(
         importer,
@@ -84,7 +78,7 @@ def test_import_and_country_normalization_cover_fallbacks(monkeypatch):
     assert importer._normalize_import_id("run ! 42") == "run42"
     assert importer._normalize_import_id("---") == "20260720010203"
     assert importer._normalize_import_id(None) == "20260720010203"
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_IMPORT_ID", "env-run")
+    monkeypatch.setenv("HLTHPRT_IMPORT_ID_OVERRIDE", "env-run")
     assert importer._normalize_import_id(None) == "envrun"
 
     assert importer._normalize_country_code("ca") == "CA"
@@ -100,10 +94,7 @@ def test_state_coordinate_and_parent_base_boundaries_fail_closed():
 
     assert importer._parent_base_url("relative/path") is None
     assert importer._parent_base_url("https://example.test/") is None
-    assert (
-        importer._resource_or_metadata_parent_base("relative/metadata")
-        is None
-    )
+    assert importer._resource_or_metadata_parent_base("relative/metadata") is None
 
 
 def test_resource_page_cap_reads_legacy_and_resource_specific_metadata():
@@ -125,10 +116,7 @@ def test_resource_page_cap_reads_legacy_and_resource_specific_metadata():
         )
         == 7
     )
-    assert (
-        importer._metadata_resource_page_count_cap(legacy_source, "Practitioner")
-        == 5
-    )
+    assert importer._metadata_resource_page_count_cap(legacy_source, "Practitioner") == 5
     assert (
         importer._metadata_resource_page_count_cap(
             _source_record("https://example.test/fhir"),
@@ -204,9 +192,9 @@ def test_profile_contact_normalizers_drop_invalid_and_duplicate_values():
     """Retain only usable organization contacts, telecom, and addresses."""
     assert importer._normalized_organization_contacts("invalid") == []
     assert importer._normalized_organization_contacts([None, {}]) == []
-    assert importer._normalized_organization_contacts(
-        {"telecom": [None, {"system": "phone", "value": "5550100"}]}
-    ) == [{"telecom": [{"system": "phone", "value": "5550100"}]}]
+    assert importer._normalized_organization_contacts({"telecom": [None, {"system": "phone", "value": "5550100"}]}) == [
+        {"telecom": [{"system": "phone", "value": "5550100"}]}
+    ]
 
     telecom_rows = importer._alohr_telecom(
         None,
@@ -225,9 +213,9 @@ def test_profile_contact_normalizers_drop_invalid_and_duplicate_values():
         {"system": "phone", "value": "5550100"},
         {"system": "email", "value": "directory@example.test"},
     ]
-    assert importer._alohr_telecom(
-        {"contacts": {"system": "fax", "value": "5550199"}}
-    ) == [{"system": "fax", "value": "5550199"}]
+    assert importer._alohr_telecom({"contacts": {"system": "fax", "value": "5550199"}}) == [
+        {"system": "fax", "value": "5550199"}
+    ]
     assert importer._alohr_telecom({"contacts": 1}) == []
 
     address_rows = importer._alohr_address_items(
@@ -291,17 +279,12 @@ async def test_network_catalog_prerequisites_fail_closed_and_complete(monkeypatc
     """Report the first absent relation and accept a complete schema."""
     table_exists = AsyncMock(side_effect=[False])
     monkeypatch.setattr(importer, "_is_table_present", table_exists)
-    assert (
-        await importer._network_catalog_missing_requirement("mrf")
-        == "provider_directory_source_unavailable"
-    )
+    assert await importer._network_catalog_missing_requirement("mrf") == "provider_directory_source_unavailable"
 
     table_exists = AsyncMock(return_value=True)
     monkeypatch.setattr(importer, "_is_table_present", table_exists)
     assert await importer._network_catalog_missing_requirement("mrf") is None
-    assert table_exists.await_count == len(
-        importer.PROVIDER_DIRECTORY_NETWORK_CATALOG_REQUIRED_TABLES
-    )
+    assert table_exists.await_count == len(importer.PROVIDER_DIRECTORY_NETWORK_CATALOG_REQUIRED_TABLES)
 
 
 def test_status_count_and_http_classification_cover_error_boundaries():
@@ -324,22 +307,21 @@ def test_status_count_and_http_classification_cover_error_boundaries():
 def test_source_error_and_retry_classes_cover_malformed_payloads():
     """Extract safe diagnostics without trusting arbitrary OperationOutcome items."""
     assert importer._source_error_payload_text(None) == ""
-    assert importer._source_error_payload_text(
-        {
-            "message": "Top level",
-            "issue": [
-                None,
-                {"diagnostics": "Diagnostic", "details": {"text": "Detail"}},
-            ],
-        }
-    ) == "top level diagnostic detail"
+    assert (
+        importer._source_error_payload_text(
+            {
+                "message": "Top level",
+                "issue": [
+                    None,
+                    {"diagnostics": "Diagnostic", "details": {"text": "Detail"}},
+                ],
+            }
+        )
+        == "top level diagnostic detail"
+    )
 
-    assert importer._source_fetch_response_class(None, "reset") == (
-        "transient_transport_error"
-    )
-    assert importer._source_fetch_response_class(429, None) == (
-        "transient_rate_limited"
-    )
+    assert importer._source_fetch_response_class(None, "reset") == ("transient_transport_error")
+    assert importer._source_fetch_response_class(429, None) == ("transient_rate_limited")
     assert importer._source_fetch_response_class(404, None) is None
 
 
@@ -366,14 +348,11 @@ def test_synthetic_pagination_rejects_unconfigured_and_malformed_urls():
             importer.IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE + "/Practitioner?_count=10",
             10,
         )
-    offset_source = _source_record(
-        importer.SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE
-    )
+    offset_source = _source_record(importer.SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE)
     with pytest.raises(ValueError, match="invalid synthetic offset pagination URL"):
         importer._synthetic_offset_pagination_next_url(
             offset_source,
-            importer.SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE
-            + "/Practitioner?_count=10",
+            importer.SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE + "/Practitioner?_count=10",
             10,
         )
 
@@ -407,9 +386,10 @@ def test_synthetic_resume_guard_rejects_malformed_and_accepts_valid_state():
     guard_key = importer.SYNTHETIC_POSITION_PAGE_GUARD_KEY
     guard_version = importer.SYNTHETIC_POSITION_PAGE_GUARD_VERSION
 
-    assert importer._synthetic_position_resume_guard(
-        _resume_state({guard_key: {"strategy_version": "old"}})
-    ) == ((), ())
+    assert importer._synthetic_position_resume_guard(_resume_state({guard_key: {"strategy_version": "old"}})) == (
+        (),
+        (),
+    )
     assert importer._synthetic_position_resume_guard(
         _resume_state(
             {
@@ -457,16 +437,22 @@ def test_synthetic_resume_guard_rejects_malformed_and_accepts_valid_state():
 
 def test_synthetic_page_guard_detects_repetition_and_serializes_progress():
     """Reject duplicates within or across pages and persist the safe identity."""
-    assert importer._synthetic_position_page_guard_error(
-        (("Practitioner/p1", "Practitioner/p1"), "hash-a"),
-        (),
-        (),
-    ) == "pagination_page_repeated"
-    assert importer._synthetic_position_page_guard_error(
-        (("Practitioner/p2",), "hash-b"),
-        ("Practitioner/p2",),
-        (),
-    ) == "pagination_page_repeated"
+    assert (
+        importer._synthetic_position_page_guard_error(
+            (("Practitioner/p1", "Practitioner/p1"), "hash-a"),
+            (),
+            (),
+        )
+        == "pagination_page_repeated"
+    )
+    assert (
+        importer._synthetic_position_page_guard_error(
+            (("Practitioner/p2",), "hash-b"),
+            ("Practitioner/p2",),
+            (),
+        )
+        == "pagination_page_repeated"
+    )
 
     completeness_by_name = importer._synthetic_position_page_guard_completeness(
         (("Practitioner/p3",), "hash-c"),

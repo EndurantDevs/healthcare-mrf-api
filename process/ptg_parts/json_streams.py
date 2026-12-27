@@ -16,8 +16,8 @@ except ImportError:  # pragma: no cover - optional acceleration
     orjson = None
 
 from process.ptg_parts.config import (
+    PTG2_DEFAULT_JSON_DECODER_ITERATOR,
     PTG2_FAST_JSON_LOADS_ENV,
-    PTG2_JSON_DECODER_ITERATOR_ENV,
     _env_bool,
     _stream_buffer_bytes,
 )
@@ -413,7 +413,7 @@ def _iter_top_level_objects_fast(
     progress_callback=None,
 ):
     del use_float
-    if _env_bool(PTG2_JSON_DECODER_ITERATOR_ENV, True):
+    if PTG2_DEFAULT_JSON_DECODER_ITERATOR:
         yield from _iter_top_level_objects_jsondecoder(
             file_obj,
             item_prefixes,

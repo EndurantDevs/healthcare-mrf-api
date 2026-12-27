@@ -113,16 +113,15 @@ def test_npi_search_taxonomy_projection_has_one_canonical_gin_index(npi_module):
 
 
 def test_npi_requires_nucc_defaults_to_full_imports_only(monkeypatch, npi_module):
-    monkeypatch.delenv("HLTHPRT_NPI_REQUIRE_NUCC", raising=False)
-    monkeypatch.delenv("HLTHPRT_NPI_REQUIRE_NUCC_IN_TEST", raising=False)
-
     assert npi_module._npi_requires_nucc({}) is True
     assert npi_module._npi_requires_nucc({"test_mode": True}) is False
+    assert npi_module._npi_requires_nucc({"require_nucc": False}) is False
+    assert npi_module._npi_requires_nucc({"test_mode": True, "require_nucc": True}) is True
 
-    monkeypatch.setenv("HLTHPRT_NPI_REQUIRE_NUCC", "0")
+    monkeypatch.setattr(npi_module, "DEFAULT_NPI_REQUIRE_NUCC", False)
     assert npi_module._npi_requires_nucc({}) is False
 
-    monkeypatch.setenv("HLTHPRT_NPI_REQUIRE_NUCC_IN_TEST", "1")
+    monkeypatch.setattr(npi_module, "DEFAULT_NPI_REQUIRE_NUCC_IN_TEST", True)
     assert npi_module._npi_requires_nucc({"test_mode": True}) is True
 
 

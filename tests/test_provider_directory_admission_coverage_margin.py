@@ -80,10 +80,7 @@ def _projection_proof(context, *, resource_count=0) -> ProjectionProofShard:
 
 def test_admission_normalizers_retain_blank_preset_and_scalar_source() -> None:
     refresh_options_map = {"refresh_preset": "  ", "import_resources": True}
-    assert (
-        apply_provider_directory_refresh_preset(refresh_options_map)
-        is refresh_options_map
-    )
+    assert apply_provider_directory_refresh_preset(refresh_options_map) is refresh_options_map
     assert _requested_source_ids({"source_id": 123}) == {"123"}
 
 
@@ -244,12 +241,7 @@ async def test_projection_stage_accepts_an_exact_empty_census(monkeypatch) -> No
         _projection_proof(context),
         first_identity=None,
         last_identity=None,
-        proof={
-            "resource_counts": {
-                resource: 0
-                for resource in context.claim.recipe_lease.recipe.selected_resources
-            }
-        },
+        proof={"resource_counts": {resource: 0 for resource in context.claim.recipe_lease.recipe.selected_resources}},
     )
     census = projection_stage._ProjectionStageCensus(
         0,
@@ -349,9 +341,7 @@ def test_native_copy_summary_rejects_specific_resource_mismatch() -> None:
         shard=replace(context.claim.shard, resource_type="Organization"),
     )
     alternate_resource = next(
-        resource
-        for resource in context.claim.recipe_lease.recipe.selected_resources
-        if resource != "Organization"
+        resource for resource in context.claim.recipe_lease.recipe.selected_resources if resource != "Organization"
     )
     with pytest.raises(ProviderDirectoryProjectionError):
         copy_summary._validated_resource_count_map(
@@ -388,19 +378,14 @@ class _WalCompressionDatabase:
 
 
 @pytest.mark.asyncio
-async def test_projection_wal_compression_rejects_unknown_server_algorithm(
-    monkeypatch,
-) -> None:
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-        "on",
-    )
+async def test_projection_wal_compression_rejects_unknown_server_algorithm() -> None:
     with pytest.raises(
         ProviderDirectoryProjectionError,
         match="compression_unavailable",
     ):
         await projection_db.set_local_projection_wal_compression(
-            _WalCompressionDatabase()
+            _WalCompressionDatabase(),
+            mode="on",
         )
 
 
@@ -444,7 +429,5 @@ async def test_uhc_download_admission_uses_the_selected_connection_path(
     )
 
     assert acquired_file[1:] == (artifact_path, "a" * 64, 1)
-    expected_connection = (
-        "worker-connection" if use_factory else "shared-connection"
-    )
+    expected_connection = "worker-connection" if use_factory else "shared-connection"
     assert admit_file.await_args.args[0] == expected_connection

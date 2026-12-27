@@ -60,9 +60,7 @@ def test_session_numeric_validation_and_scoring_helpers(monkeypatch):
     with pytest.raises(RuntimeError, match="session not available"):
         site_intelligence._get_session(SimpleNamespace(ctx=SimpleNamespace()))
     session = object()
-    assert site_intelligence._get_session(
-        SimpleNamespace(ctx=SimpleNamespace(sa_session=session))
-    ) is session
+    assert site_intelligence._get_session(SimpleNamespace(ctx=SimpleNamespace(sa_session=session))) is session
 
     assert site_intelligence._safe_int(None, 7) == 7
     assert site_intelligence._safe_int("12") == 12
@@ -128,21 +126,18 @@ def test_volume_chronic_distance_and_drive_radius_helpers(monkeypatch):
     assert site_intelligence._haversine_miles(41.0, -87.0, 41.0, -87.0) == 0
     assert site_intelligence._haversine_miles(41.0, -87.0, 42.0, -87.0) > 60
 
-    monkeypatch.setenv("HLTHPRT_SITE_INTEL_DRIVE_SPEED_MPH", "30")
-    monkeypatch.setenv("HLTHPRT_SITE_INTEL_DRIVE_CIRCUITY_FACTOR", "0")
-    fallback_radius = site_intelligence._drive_minutes_to_radius_miles(60)
+    fallback_radius = site_intelligence._drive_minutes_to_radius_miles(60, speed_mph=30, circuity_factor=0)
     assert fallback_radius == pytest.approx(30 / site_intelligence.DEFAULT_DRIVE_CIRCUITY_FACTOR)
-    monkeypatch.setenv("HLTHPRT_SITE_INTEL_DRIVE_CIRCUITY_FACTOR", "1.5")
-    assert site_intelligence._drive_minutes_to_radius_miles(30) == pytest.approx(10.0)
+    assert site_intelligence._drive_minutes_to_radius_miles(30, speed_mph=30, circuity_factor=1.5) == pytest.approx(
+        10.0
+    )
 
 
 @pytest.mark.asyncio
 async def test_table_cache_and_zcta_availability_boundaries(monkeypatch):
     site_intelligence._TABLE_EXISTS_CACHE.clear()
     exists_session = _Session(_Result(scalar="mrf.geo_zip_lookup"))
-    assert await site_intelligence._is_table_available(
-        exists_session, site_intelligence.GeoZipLookup
-    ) is True
+    assert await site_intelligence._is_table_available(exists_session, site_intelligence.GeoZipLookup) is True
 
     calls = []
 
@@ -158,9 +153,7 @@ async def test_table_cache_and_zcta_availability_boundaries(monkeypatch):
     table = site_intelligence.GeoZipLookup.__table__
     cache_key = f"{table.schema or 'mrf'}.{table.name}"
     site_intelligence._TABLE_EXISTS_CACHE[cache_key] = (
-        site_intelligence.time.monotonic()
-        - site_intelligence.TABLE_EXISTS_CACHE_TTL_SECONDS
-        - 1,
+        site_intelligence.time.monotonic() - site_intelligence.TABLE_EXISTS_CACHE_TTL_SECONDS - 1,
         True,
     )
     assert await site_intelligence._is_table_cached(object(), site_intelligence.GeoZipLookup)
@@ -173,15 +166,11 @@ async def test_table_cache_and_zcta_availability_boundaries(monkeypatch):
 
     site_intelligence._TABLE_EXISTS_CACHE.clear()
     available_row = SimpleNamespace(has_zcta5=True, has_geom=True, has_postgis=True)
-    assert await site_intelligence._is_zcta_overlap_available(
-        _Session(_Result([available_row]))
-    ) is True
+    assert await site_intelligence._is_zcta_overlap_available(_Session(_Result([available_row]))) is True
 
     site_intelligence._TABLE_EXISTS_CACHE.clear()
     incomplete_row = SimpleNamespace(has_zcta5=True, has_geom=False, has_postgis=True)
-    assert await site_intelligence._is_zcta_overlap_available(
-        _Session(_Result([incomplete_row]))
-    ) is False
+    assert await site_intelligence._is_zcta_overlap_available(_Session(_Result([incomplete_row]))) is False
 
     site_intelligence._TABLE_EXISTS_CACHE.clear()
     failed = _Session(failure=RuntimeError("probe failed"))
@@ -241,19 +230,21 @@ async def test_radius_zip_weights_success_fallback_and_validation(monkeypatch):
         failure=RuntimeError("spatial query failed"),
         rollback_failure=RuntimeError("rollback failed"),
     )
-    assert await site_intelligence._radius_zip_weights(
-        rollback_failed, 41.0, -87.0, 3
-    ) == ({}, "zip_centroid")
+    assert await site_intelligence._radius_zip_weights(rollback_failed, 41.0, -87.0, 3) == ({}, "zip_centroid")
 
 
 @pytest.mark.asyncio
 async def test_nearest_anchor_and_radius_lists_ignore_unusable_rows():
-    assert await site_intelligence._nearest_anchor(
-        object(), 41.0, -87.0, "Hospital", 10, facility_table_available=False
-    ) is None
-    assert await site_intelligence._nearest_anchor(
-        _Session(_Result()), 41.0, -87.0, "Hospital", 10, facility_table_available=True
-    ) is None
+    assert (
+        await site_intelligence._nearest_anchor(object(), 41.0, -87.0, "Hospital", 10, facility_table_available=False)
+        is None
+    )
+    assert (
+        await site_intelligence._nearest_anchor(
+            _Session(_Result()), 41.0, -87.0, "Hospital", 10, facility_table_available=True
+        )
+        is None
+    )
 
     anchor_candidates = [
         SimpleNamespace(name="bad", latitude="bad", longitude=-87.0),
@@ -267,12 +258,18 @@ async def test_nearest_anchor_and_radius_lists_ignore_unusable_rows():
     assert nearest["name"] == "nearest"
     assert nearest["miles"] < 1
 
-    assert await site_intelligence._anchors_within_radius(
-        object(), 41.0, -87.0, "Hospital", 5, facility_table_available=False
-    ) == []
-    assert await site_intelligence._anchors_within_radius(
-        _Session(_Result()), 41.0, -87.0, "Hospital", 5, facility_table_available=True
-    ) == []
+    assert (
+        await site_intelligence._anchors_within_radius(
+            object(), 41.0, -87.0, "Hospital", 5, facility_table_available=False
+        )
+        == []
+    )
+    assert (
+        await site_intelligence._anchors_within_radius(
+            _Session(_Result()), 41.0, -87.0, "Hospital", 5, facility_table_available=True
+        )
+        == []
+    )
 
     listed = await site_intelligence._anchors_within_radius(
         _Session(_Result(anchor_candidates)),

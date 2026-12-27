@@ -441,7 +441,7 @@ async def test_v13_tri_engine_rust_sql_partial_parity_postgres(monkeypatch):
     monkeypatch.setattr(rust_runner, "db", None)
     monkeypatch.setattr(candidate_preparation, "semantic_as_of_date", lambda: _PINNED_AS_OF, raising=False)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "1")
+    monkeypatch.setattr(rust_runner, "_DEFAULT_SAMPLE_MOD", 1)
     pg_conn = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://", 1))
     try:
         await _seed_v13_parity_schema(pg_conn, schema)

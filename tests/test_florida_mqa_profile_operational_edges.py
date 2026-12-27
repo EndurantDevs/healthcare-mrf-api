@@ -210,10 +210,12 @@ async def test_copy_fallback_switches_remaining_batches_to_values(monkeypatch):
 async def test_failure_status_helpers_are_bounded_and_best_effort(
     monkeypatch,
 ):
-    monkeypatch.setenv("HLTHPRT_FL_MQA_FAILURE_STATUS_TIMEOUT_SECONDS", "bad")
-    monkeypatch.setenv("HLTHPRT_FL_MQA_FAILURE_STATUS_WINDOW_SECONDS", "bad")
     assert florida._failure_status_timeout_seconds() == (florida.DEFAULT_FAILURE_STATUS_TIMEOUT_SECONDS)
     assert florida._failure_status_window_seconds() == (florida.DEFAULT_FAILURE_STATUS_WINDOW_SECONDS)
+    monkeypatch.setattr(florida, "DEFAULT_FAILURE_STATUS_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(florida, "DEFAULT_FAILURE_STATUS_WINDOW_SECONDS", 0.0)
+    assert florida._failure_status_timeout_seconds() == 0.1
+    assert florida._failure_status_window_seconds() == 0.1
 
     monkeypatch.setattr(florida.db, "engine", object())
     await florida._dispose_failed_database_pool(1)

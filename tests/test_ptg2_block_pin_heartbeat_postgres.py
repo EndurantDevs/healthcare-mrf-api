@@ -35,8 +35,7 @@ async def _create_schema(engine, schema: str) -> None:
         f"CREATE TABLE {schema}.ptg2_v3_snapshot_layout ("
         "snapshot_key bigint PRIMARY KEY, build_token varchar(96) NOT NULL, "
         "state varchar(16) NOT NULL)",
-        f"CREATE TABLE {schema}.ptg2_v3_block ("
-        "block_hash bytea PRIMARY KEY, stored_byte_count bigint NOT NULL)",
+        f"CREATE TABLE {schema}.ptg2_v3_block (block_hash bytea PRIMARY KEY, stored_byte_count bigint NOT NULL)",
         f"CREATE TABLE {schema}.ptg2_v3_snapshot_block ("
         "snapshot_key bigint NOT NULL, block_hash bytea NOT NULL, "
         "PRIMARY KEY (snapshot_key, block_hash))",
@@ -57,10 +56,7 @@ async def _create_schema(engine, schema: str) -> None:
         for statement in statements:
             await connection.execute(text(statement))
         await connection.execute(
-            text(
-                f"INSERT INTO {schema}.ptg2_v3_snapshot_layout "
-                "VALUES (1, 'build-a', 'building')"
-            )
+            text(f"INSERT INTO {schema}.ptg2_v3_snapshot_layout VALUES (1, 'build-a', 'building')")
         )
         await connection.execute(
             text(
@@ -92,14 +88,17 @@ async def _install_pinned_hashes(
 
     hashes = (b"a" * 32, b"b" * 32)
     async with sessions.begin() as session:
-        assert await build_pins.pin_shared_block_hashes(
-            session,
-            schema_name=schema_name,
-            snapshot_key=1,
-            build_token="build-a",
-            pin_token="attempt-a",
-            block_hashes=hashes,
-        ) == 2
+        assert (
+            await build_pins.pin_shared_block_hashes(
+                session,
+                schema_name=schema_name,
+                snapshot_key=1,
+                build_token="build-a",
+                pin_token="attempt-a",
+                block_hashes=hashes,
+            )
+            == 2
+        )
     async with engine.begin() as connection:
         await connection.execute(
             text(
@@ -123,8 +122,7 @@ async def _assert_live_heartbeat_protection(
     async with sessions.begin() as session:
         await session.execute(
             text(
-                f"UPDATE {schema}.ptg2_block_build_pin "
-                "SET lease_until = transaction_timestamp() - interval '1 second'"
+                f"UPDATE {schema}.ptg2_block_build_pin SET lease_until = transaction_timestamp() - interval '1 second'"
             )
         )
     lease = build_pins.SharedBlockBuildPinLease(
@@ -136,20 +134,17 @@ async def _assert_live_heartbeat_protection(
     await lease.start()
     lease.require_live()
     async with sessions() as observer:
-        assert await observer.scalar(
-            text(
-                f"SELECT COUNT(*) FROM {schema}.ptg2_block_build_pin "
-                "WHERE lease_until > transaction_timestamp()"
+        assert (
+            await observer.scalar(
+                text(f"SELECT COUNT(*) FROM {schema}.ptg2_block_build_pin WHERE lease_until > transaction_timestamp()")
             )
-        ) == 1
+            == 1
+        )
     await asyncio.sleep(1.2)
     lease.require_live()
     async with sessions() as observer:
         live_count = await observer.scalar(
-            text(
-                f"SELECT COUNT(*) FROM {schema}.ptg2_block_build_pin "
-                "WHERE lease_until > transaction_timestamp()"
-            )
+            text(f"SELECT COUNT(*) FROM {schema}.ptg2_block_build_pin WHERE lease_until > transaction_timestamp()")
         )
     assert live_count == 1
     assert await _eligible_hashes(sessions, schema_name) == set()
@@ -211,17 +206,18 @@ async def _assert_expiry_replay_and_attach(
             ),
             {"hashes": list(hashes)},
         )
-        assert await build_pins.delete_shared_block_build_pins(
-            session,
-            schema_name=schema_name,
-            snapshot_key=1,
-            build_token="build-a",
-            pin_token="attempt-a",
-        ) == 2
+        assert (
+            await build_pins.delete_shared_block_build_pins(
+                session,
+                schema_name=schema_name,
+                snapshot_key=1,
+                build_token="build-a",
+                pin_token="attempt-a",
+            )
+            == 2
+        )
         await replay_lease.close()
-    assert await local_db.scalar(
-        f"SELECT COUNT(*) FROM {schema}.ptg2_block_build_pin"
-    ) == 0
+    assert await local_db.scalar(f"SELECT COUNT(*) FROM {schema}.ptg2_block_build_pin") == 0
     assert await _eligible_hashes(sessions, schema_name) == set()
 
 
@@ -234,7 +230,7 @@ async def test_live_group_heartbeat_protects_expired_siblings_until_attach(
     schema_name = "ptg_block_pin_heartbeat"
     schema = _quote(schema_name)
     engine, local_db, sessions = _database()
-    monkeypatch.setenv(build_pins.PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_ENV, "1")
+    monkeypatch.setattr(build_pins, "PTG2_BLOCK_BUILD_PIN_LEASE_SECONDS_DEFAULT", 1)
     monkeypatch.setattr(build_pins, "db", local_db)
     await _create_schema(engine, schema)
     hashes = await _install_pinned_hashes(

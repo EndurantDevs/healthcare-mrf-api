@@ -60,28 +60,11 @@ QUARTERLY_DATASET_TITLE = "Quarterly Prescription Drug Plan Formulary, Pharmacy 
 PARTD_QUEUE_NAME = "arq:PartDFormularyNetwork"
 PARTD_FINISH_QUEUE_NAME = "arq:PartDFormularyNetwork_finish"
 PARTD_WORKDIR = os.getenv("HLTHPRT_PARTD_WORKDIR", "/tmp/healthporta_partd")
-# Keep default near NPI-scale chunking while allowing explicit per-import override.
-PARTD_BATCH_SIZE = max(
-    int(
-        os.getenv(
-            "HLTHPRT_PARTD_BATCH_SIZE",
-            os.getenv("HLTHPRT_CLAIMS_IMPORT_BATCH_SIZE", "300000"),
-        )
-    ),
-    1000,
-)
-PARTD_TEST_MAX_ROWS_PER_FILE = max(
-    int(os.getenv("HLTHPRT_PARTD_TEST_MAX_ROWS_PER_FILE", "5000")),
-    100,
-)
-PARTD_CHUNK_STALL_SECONDS = max(
-    int(os.getenv("HLTHPRT_PARTD_CHUNK_STALL_SECONDS", "900")),
-    60,
-)
-PARTD_PROGRESS_INTERVAL_ROWS = max(
-    int(os.getenv("HLTHPRT_PARTD_PROGRESS_INTERVAL_ROWS", "50000")),
-    1000,
-)
+# Keep default near NPI-scale chunking.
+PARTD_BATCH_SIZE = 300000
+PARTD_TEST_MAX_ROWS_PER_FILE = 5000
+PARTD_CHUNK_STALL_SECONDS = 900
+PARTD_PROGRESS_INTERVAL_ROWS = 50000
 
 _DATE_PATTERN = re.compile(r"(20\d{2})(\d{2})(\d{2})")
 _NON_DIGIT = re.compile(r"[^0-9]+")
@@ -96,11 +79,8 @@ def _is_env_enabled(name: str, default: bool = False) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes", "on", "y"}
 
 
-PARTD_DEFER_ADDITIONAL_INDEXES = _is_env_enabled("HLTHPRT_PARTD_DEFER_ADDITIONAL_INDEXES", default=True)
-PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT = _is_env_enabled(
-    "HLTHPRT_PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT",
-    default=True,
-)
+PARTD_DEFER_ADDITIONAL_INDEXES = True
+PARTD_DROP_ADDITIONAL_INDEXES_BEFORE_IMPORT = True
 
 
 @dataclass(frozen=True)

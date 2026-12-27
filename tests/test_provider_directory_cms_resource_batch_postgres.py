@@ -189,8 +189,8 @@ async def test_one_and_thousand_resources_have_fixed_native_operations(
     resource_candidate, monkeypatch, record_property
 ):
     database, candidate, _directory = resource_candidate
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_COPY_UPSERT", "false")
-    monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_COPY_UPSERT_MIN_ROWS", "2000")
+    monkeypatch.setattr(fhir, "DEFAULT_COPY_UPSERT_ENABLED", False)
+    monkeypatch.setattr(fhir, "DEFAULT_COPY_UPSERT_MIN_ROWS", 2000)
     monkeypatch.setattr(fhir, "_upsert_rows_values", _forbid_values)
     async with source_transaction(database):
         publisher = bound_publisher()

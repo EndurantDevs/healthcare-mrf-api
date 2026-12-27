@@ -58,6 +58,7 @@ DEFAULT_MIN_PUBLISH_RATIO = 0.80
 DEFAULT_FAILED_RUN_RETENTION_DAYS = 7
 DEFAULT_MAX_QUARANTINED_ROWS_PER_SOURCE = 100
 DEFAULT_MAX_QUARANTINED_ROW_RATIO = 0.001
+DEFAULT_COPY_UPSERT_ENABLED = True
 DEFAULT_COPY_UPSERT_MIN_ROWS = 500
 DEFAULT_COPY_UPSERT_BATCH_ROWS = 5_000
 DEFAULT_FAILURE_STATUS_ATTEMPTS = 8
@@ -3403,34 +3404,16 @@ def _retained_source_record(
     }
 
 
-def _env_positive_int(name: str, default: int) -> int:
-    try:
-        return max(int(os.getenv(name, str(default))), 1)
-    except TypeError, ValueError:
-        return default
-
-
 def _is_copy_upsert_enabled() -> bool:
-    return os.getenv("HLTHPRT_FL_MQA_COPY_UPSERT", "1").strip().lower() not in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }
+    return bool(DEFAULT_COPY_UPSERT_ENABLED)
 
 
 def _copy_upsert_min_rows() -> int:
-    return _env_positive_int(
-        "HLTHPRT_FL_MQA_COPY_UPSERT_MIN_ROWS",
-        DEFAULT_COPY_UPSERT_MIN_ROWS,
-    )
+    return max(int(DEFAULT_COPY_UPSERT_MIN_ROWS), 1)
 
 
 def _copy_upsert_batch_rows() -> int:
-    return _env_positive_int(
-        "HLTHPRT_FL_MQA_COPY_UPSERT_BATCH_ROWS",
-        DEFAULT_COPY_UPSERT_BATCH_ROWS,
-    )
+    return max(int(DEFAULT_COPY_UPSERT_BATCH_ROWS), 1)
 
 
 def _validated_identifier(identifier: Any) -> str:
@@ -3734,40 +3717,15 @@ async def _claim_import_run(run_row: Mapping[str, Any]) -> None:
 
 
 def _failure_status_attempts() -> int:
-    return _env_positive_int(
-        "HLTHPRT_FL_MQA_FAILURE_STATUS_ATTEMPTS",
-        DEFAULT_FAILURE_STATUS_ATTEMPTS,
-    )
+    return max(int(DEFAULT_FAILURE_STATUS_ATTEMPTS), 1)
 
 
 def _failure_status_timeout_seconds() -> float:
-    try:
-        return max(
-            float(
-                os.getenv(
-                    "HLTHPRT_FL_MQA_FAILURE_STATUS_TIMEOUT_SECONDS",
-                    str(DEFAULT_FAILURE_STATUS_TIMEOUT_SECONDS),
-                )
-            ),
-            0.1,
-        )
-    except TypeError, ValueError:
-        return DEFAULT_FAILURE_STATUS_TIMEOUT_SECONDS
+    return max(float(DEFAULT_FAILURE_STATUS_TIMEOUT_SECONDS), 0.1)
 
 
 def _failure_status_window_seconds() -> float:
-    try:
-        return max(
-            float(
-                os.getenv(
-                    "HLTHPRT_FL_MQA_FAILURE_STATUS_WINDOW_SECONDS",
-                    str(DEFAULT_FAILURE_STATUS_WINDOW_SECONDS),
-                )
-            ),
-            0.1,
-        )
-    except TypeError, ValueError:
-        return DEFAULT_FAILURE_STATUS_WINDOW_SECONDS
+    return max(float(DEFAULT_FAILURE_STATUS_WINDOW_SECONDS), 0.1)
 
 
 def _exception_chain(exc: BaseException) -> Iterator[BaseException]:
@@ -4769,7 +4727,7 @@ async def import_florida_mqa_profile(
     manage_db = execution_options.get("manage_db", True)
     control_context = execution_options.get("control_context")
     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
-    email = (os.getenv("HLTHPRT_FL_MQA_USERNAME") or os.getenv("HLTHPRT_FL_MQA_EMAIL") or "").strip()
+    email = (os.getenv("HLTHPRT_FL_MQA_USERNAME") or "").strip()
     password = os.getenv("HLTHPRT_FL_MQA_PASSWORD", "")
     if not email or not password:
         raise RuntimeError("HLTHPRT_FL_MQA_USERNAME and HLTHPRT_FL_MQA_PASSWORD are required")

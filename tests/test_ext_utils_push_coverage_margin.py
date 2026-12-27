@@ -10,9 +10,10 @@ from process.ext import utils
 from tests.ext_utils_import_coverage_support import (
     _Acquire,
     _CopyDriver,
-    _InsertStatement,
     _fake_table,
+    _InsertStatement,
 )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -47,8 +48,6 @@ async def test_rewrite_copy_failures_use_bounded_insert_fallback(
         "insert",
         lambda _table: _InsertStatement(status),
     )
-    monkeypatch.setenv("HLTHPRT_MAX_INSERT_PARAMETERS", "invalid")
-    monkeypatch.setenv("HLTHPRT_DRIVER_PARAM_LIMIT", "invalid")
 
     await utils.push_objects(
         [{"id": 2}, {"id": 1}],
@@ -123,9 +122,7 @@ async def test_missing_table_retry_is_bounded_and_race_safe(
     monkeypatch.setattr(utils.db, "create_table", create_table)
     monkeypatch.setattr(utils.asyncio, "sleep", AsyncMock())
 
-    driver = _CopyDriver(
-        SQLAlchemyError("relation rewrite_retry does not exist")
-    )
+    driver = _CopyDriver(SQLAlchemyError("relation rewrite_retry does not exist"))
     fake_cls = SimpleNamespace(
         __tablename__="rewrite_retry",
         __table__=_fake_table(),

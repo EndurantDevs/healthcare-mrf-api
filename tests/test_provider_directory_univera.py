@@ -384,7 +384,7 @@ def test_univera_identity_and_spec_alignment(monkeypatch):
     assert source_selection._uses_gzip_source_transport(directory, source_record) is True
     assert excellus.ORGANIZATION_BATCH_SIZE == 25
 
-    monkeypatch.setenv(univera.CONCURRENCY_ENV, "18")
+    monkeypatch.setattr(excellus, "DEFAULT_CONCURRENCY", 18)
     assert univera.partition_concurrency() == 18
     assert univera.request_concurrency(directory, [source_record]) == 36
     assert univera.request_concurrency(directory, [excellus_source_by_field]) == 0

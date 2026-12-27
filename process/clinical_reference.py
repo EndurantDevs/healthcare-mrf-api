@@ -138,10 +138,12 @@ def _now() -> datetime.datetime:
     return datetime.datetime.utcnow()
 
 
+DEFAULT_SOURCE_TEST_LIMIT = 250
+
+
 def _normalize_import_id(raw_import_id: str | None) -> str:
-    configured_import_id = raw_import_id or os.getenv("HLTHPRT_CLINICAL_REFERENCE_IMPORT_ID")
-    if configured_import_id:
-        cleaned_import_id = "".join(character for character in str(configured_import_id) if character.isalnum())
+    if raw_import_id:
+        cleaned_import_id = "".join(character for character in str(raw_import_id) if character.isalnum())
         if cleaned_import_id:
             return cleaned_import_id[:32]
     return _now().strftime("%Y%m%d")
@@ -155,7 +157,7 @@ def _build_request(
     force_download: bool,
     run_id: str | None,
 ) -> ClinicalReferenceRequest:
-    source_test_limit = int(os.getenv("HLTHPRT_CLINICAL_REFERENCE_TEST_LIMIT", "250")) if test_mode else None
+    source_test_limit = int(DEFAULT_SOURCE_TEST_LIMIT) if test_mode else None
     return ClinicalReferenceRequest(
         test_mode=test_mode,
         import_suffix=_normalize_import_id(import_id),

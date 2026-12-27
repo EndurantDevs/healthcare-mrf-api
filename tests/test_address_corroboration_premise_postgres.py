@@ -619,9 +619,9 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
     native = importlib.import_module("process.entity_address_unified")
     monkeypatch.setattr(native, "db", writer)
     monkeypatch.setattr(rust_runner, "db", None)
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", "1")
+    monkeypatch.setattr(scoring, "DEFAULT_PAYER_CORROBORATION_RUST_ENABLED", True)
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "2")
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CORROBORATION_SAMPLE_MOD", "100")
+    monkeypatch.setattr(rust_runner, "_DEFAULT_SAMPLE_MOD", 100)
     options_by_name = dict(available={}, is_address_canon_available=False, run_id=None)
     read_weight = f"""SELECT (payer_positive_logits->>'ORG:PAYER_TWO')::float8
                       FROM {schema}.offices WHERE location_key=:location"""

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import asyncio
 import math
-import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -774,14 +773,15 @@ def ctid_predicates_for_pages(
     return tuple(predicates) if len(predicates) > 1 else ("",)
 
 
-def staging_concurrency(directory: Any) -> int:
+def staging_concurrency(directory: Any, *, requested: int | None = None) -> int:
     """Return bounded worker concurrency respecting the configured SQLAlchemy pool size."""
-    raw = os.getenv("HLTHPRT_OVERLAY_STAGING_CONCURRENCY", str(DEFAULT_STAGING_CONCURRENCY))
-    try:
-        requested = int(raw)
-    except ValueError:
-        requested = DEFAULT_STAGING_CONCURRENCY
-    requested = max(1, min(MAX_STAGING_CONCURRENCY, requested))
+    resolved = max(
+        1,
+        min(
+            MAX_STAGING_CONCURRENCY,
+            DEFAULT_STAGING_CONCURRENCY if requested is None else requested,
+        ),
+    )
     engine = getattr(directory.db, "engine", None)
     pool = getattr(engine, "pool", None) if engine is not None else None
     if pool is None or not callable(getattr(pool, "size", None)):
@@ -792,7 +792,7 @@ def staging_concurrency(directory: Any) -> int:
     if total_capacity <= 1:
         return 1
     # Reserve one connection for worker heartbeats and control bookkeeping.
-    return max(1, min(requested, total_capacity - 1))
+    return max(1, min(resolved, total_capacity - 1))
 
 
 def compact_ctid_predicates(

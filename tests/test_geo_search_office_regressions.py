@@ -55,7 +55,9 @@ def test_hidden_exact_key_qualifier_variants_block_false_merges(monkeypatch, bac
     """Hidden low-score and group_rank>1 variants sharing a visible address_key preserve qualifier conflicts."""
     import ptg2_address_canon as canon
 
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", backend)
+    from api import npi_address_site_collapse_native as collapse_native
+
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", backend)
     cases = [
         [("", 92, True), ("Suite 100 West Tower", 92, True), ("East Tower", 34, False)],
         [("Suite 100", 92, True), ("Bldg A Ste 100 Fl 3", 92, True), ("Ste 100 Fl 2", 34, False)],

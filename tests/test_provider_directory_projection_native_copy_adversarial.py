@@ -37,17 +37,8 @@ def _digest(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def test_default_thread_budget_leaves_capacity_for_postgres(monkeypatch) -> None:
+def test_default_thread_budget_leaves_capacity_for_postgres() -> None:
     """Four shard workers default to one native thread each."""
-
-    monkeypatch.delenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_THREADS",
-        raising=False,
-    )
-    monkeypatch.delenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_TOTAL_THREADS",
-        raising=False,
-    )
 
     assert native.projection_native_thread_count(4) == 1
 
@@ -59,15 +50,9 @@ async def _consume(context, spool: bytes, transaction=None):
         claim=context.claim,
         child_lease=context.child_lease,
         stage=context.stage,
-        transaction=(
-            transaction
-            if transaction is not None
-            else BinaryCopyTransaction(len(context.fixture.resources))
-        ),
+        transaction=(transaction if transaction is not None else BinaryCopyTransaction(len(context.fixture.resources))),
         framing=context.fixture.framing,
-        raw_census_task=asyncio.create_task(
-            raw_census(len(retained_payload), _digest(retained_payload))
-        ),
+        raw_census_task=asyncio.create_task(raw_census(len(retained_payload), _digest(retained_payload))),
     )
 
 
@@ -77,12 +62,7 @@ def _replace_summary(spool: bytes, replacement) -> bytes:
     summary_start = length_offset + 4
     summary_end = summary_start + summary_length
     summary_payload = replacement(spool[summary_start:summary_end])
-    return (
-        spool[:length_offset]
-        + struct.pack(">I", len(summary_payload))
-        + summary_payload
-        + spool[summary_end:]
-    )
+    return spool[:length_offset] + struct.pack(">I", len(summary_payload)) + summary_payload + spool[summary_end:]
 
 
 @pytest.mark.asyncio
@@ -145,19 +125,15 @@ class _TrackedReader:
         self.read_sizes.append(requested_bytes)
         end_offset = self.offset + requested_bytes
         if end_offset > len(self.payload):
-            raise asyncio.IncompleteReadError(
-                self.payload[self.offset :], requested_bytes
-            )
-        chunk = self.payload[self.offset:end_offset]
+            raise asyncio.IncompleteReadError(self.payload[self.offset :], requested_bytes)
+        chunk = self.payload[self.offset : end_offset]
         self.offset = end_offset
         return chunk
 
 
 @pytest.mark.asyncio
 async def test_oversized_summary_header_is_rejected_before_payload_read() -> None:
-    reader = _TrackedReader(
-        NATIVE_COPY_MAGIC + struct.pack(">I", NATIVE_COPY_SUMMARY_MAX_BYTES + 1)
-    )
+    reader = _TrackedReader(NATIVE_COPY_MAGIC + struct.pack(">I", NATIVE_COPY_SUMMARY_MAX_BYTES + 1))
     with pytest.raises(ProviderDirectoryProjectionError):
         await native_copy._native_copy_header(reader)
     assert reader.read_sizes == [len(NATIVE_COPY_MAGIC), 4]
@@ -170,9 +146,7 @@ async def test_oversized_copy_header_is_rejected_before_copy_read() -> None:
     length_offset = len(NATIVE_COPY_MAGIC)
     summary_length = struct.unpack(">I", spool[length_offset : length_offset + 4])[0]
     summary_end = length_offset + 4 + summary_length
-    reader = _TrackedReader(
-        spool[:summary_end] + struct.pack(">Q", NATIVE_COPY_STREAM_MAX_BYTES + 1)
-    )
+    reader = _TrackedReader(spool[:summary_end] + struct.pack(">Q", NATIVE_COPY_STREAM_MAX_BYTES + 1))
     with pytest.raises(ProviderDirectoryProjectionError):
         await native_copy._native_copy_header(reader)
     assert reader.read_sizes == [len(NATIVE_COPY_MAGIC), 4, summary_length, 8]
@@ -234,9 +208,7 @@ async def test_missing_binary_copy_driver_fails_closed() -> None:
 @pytest.mark.asyncio
 async def test_timing_exponent_is_telemetry_only() -> None:
     context = synthetic_projection_context("ndjson")
-    baseline_proof, baseline_summary, _count = await _consume(
-        context, native_copy_spool(context)
-    )
+    baseline_proof, baseline_summary, _count = await _consume(context, native_copy_spool(context))
     exponent_spool = _replace_summary(
         native_copy_spool(context),
         lambda summary: summary.replace(

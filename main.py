@@ -258,11 +258,15 @@ def _worker_pod_uid() -> str | None:
     return raw_pod_uid.strip() if raw_pod_uid and raw_pod_uid.strip() else None
 
 
+_DEFAULT_WORKER_ONCE_QUEUE_SCAN_LIMIT = 16
+_DEFAULT_WORKER_ONCE_TARGET_SCAN_LIMIT = 10_000
+
+
 def _worker_once_scan_limit(settings) -> int:
-    configured = _positive_int(os.environ.get("HLTHPRT_WORKER_ONCE_QUEUE_SCAN_LIMIT"))
-    if configured:
-        return configured
-    return max(_positive_int(getattr(settings, "queue_read_limit", None)) or 16, 16)
+    return max(
+        _positive_int(getattr(settings, "queue_read_limit", None)) or _DEFAULT_WORKER_ONCE_QUEUE_SCAN_LIMIT,
+        _DEFAULT_WORKER_ONCE_QUEUE_SCAN_LIMIT,
+    )
 
 
 def _worker_once_target_job_id() -> str | None:
@@ -271,7 +275,7 @@ def _worker_once_target_job_id() -> str | None:
 
 
 def _worker_once_target_scan_limit() -> int:
-    return _positive_int(os.environ.get("HLTHPRT_WORKER_ONCE_TARGET_SCAN_LIMIT")) or 10000
+    return _DEFAULT_WORKER_ONCE_TARGET_SCAN_LIMIT
 
 
 def _job_id_text(job_id) -> str:

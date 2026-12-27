@@ -100,8 +100,8 @@ CANDIDATE_AUDIT_MODES = (
 )
 PTG2_BATCH_AUDIT_WRITER_ENABLED = PTG2_CANDIDATE_ATTESTATION_CURRENT_CONTRACT == PTG2_CANDIDATE_ATTESTATION_CONTRACT_V4
 API_BASE_URL_ENV = "HLTHPRT_PTG2_CANDIDATE_AUDIT_API_BASE_URL"
-AUTH_HEADER_ENV = "HLTHPRT_PTG2_CANDIDATE_AUDIT_AUTH_HEADER"
-AUTH_SCHEME_ENV = "HLTHPRT_PTG2_CANDIDATE_AUDIT_AUTH_SCHEME"
+DEFAULT_AUDIT_AUTH_HEADER = "Authorization"
+DEFAULT_AUDIT_AUTH_SCHEME = "Bearer"
 TRUSTED_CLUSTER_HTTP_ENV = "HLTHPRT_PTG2_CANDIDATE_AUDIT_TRUSTED_CLUSTER_HTTP"
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REBUILD_RUN_SUFFIX_RE = re.compile(r":rebuild-[0-9a-f]{24}$")
@@ -925,18 +925,20 @@ def _audit_configuration(
     snapshot_id: str,
     *,
     batch_writer: bool = PTG2_BATCH_AUDIT_WRITER_ENABLED,
+    auth_header: str | None = None,
+    auth_scheme: str | None = None,
 ) -> FastAuditHttpConfig:
     api_base_url = str(os.getenv(API_BASE_URL_ENV) or os.getenv("PTG_AUDIT_API_BASE_URL") or "").strip().rstrip("/")
     token = str(os.getenv("HLTHPRT_CONTROL_API_TOKEN") or "").strip()
-    auth_header = str(os.getenv(AUTH_HEADER_ENV) or "Authorization").strip()
-    default_scheme = "Bearer" if auth_header.lower() == "authorization" else ""
-    auth_scheme = str(os.getenv(AUTH_SCHEME_ENV, default_scheme)).strip()
+    resolved_auth_header = str(DEFAULT_AUDIT_AUTH_HEADER if auth_header is None else auth_header).strip()
+    default_scheme = DEFAULT_AUDIT_AUTH_SCHEME if resolved_auth_header.lower() == "authorization" else ""
+    resolved_auth_scheme = str(default_scheme if auth_scheme is None else auth_scheme).strip()
     trusted_cluster_http_text = str(os.getenv(TRUSTED_CLUSTER_HTTP_ENV, "false")).strip().lower()
     if not api_base_url:
         raise ValueError(f"{API_BASE_URL_ENV} is required")
     if not token:
         raise ValueError("HLTHPRT_CONTROL_API_TOKEN is required")
-    if not auth_header or any(character in auth_header for character in "\r\n"):
+    if not resolved_auth_header or any(character in resolved_auth_header for character in "\r\n"):
         raise ValueError("candidate audit auth header is invalid")
     if trusted_cluster_http_text not in {"true", "false"}:
         raise ValueError(f"{TRUSTED_CLUSTER_HTTP_ENV} must be true or false")
@@ -950,11 +952,11 @@ def _audit_configuration(
         transport_contract = PTG2_TRUSTED_CLUSTER_HTTP_TRANSPORT
     else:
         raise ValueError("candidate audit requires verified HTTPS or explicit cluster HTTP")
-    token_value = f"{auth_scheme} {token}".strip()
+    token_value = f"{resolved_auth_scheme} {token}".strip()
     return FastAuditHttpConfig(
         api_base_url=api_base_url,
         headers={
-            auth_header: token_value,
+            resolved_auth_header: token_value,
             ptg2_v3_source_api_audit.CANDIDATE_AUDIT_HEADER: snapshot_id,
             "Accept": "application/json",
             "User-Agent": (

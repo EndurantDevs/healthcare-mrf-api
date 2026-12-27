@@ -60,7 +60,7 @@ def test_preparation_rejects_unsafe_or_ambiguous_inputs(changed):
 
 
 async def test_internal_scope_requires_indexes_and_restores_after_failure(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", "true")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE", "none")
     monkeypatch.setattr(native.db, "_transaction_binding", lambda: None)
     monkeypatch.setattr(preparation, "_pinned_named_editions", AsyncMock(return_value=()))
 

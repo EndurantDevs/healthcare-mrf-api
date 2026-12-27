@@ -393,14 +393,14 @@ def test_seeded_multi_row_sites_match_between_rust_and_python(monkeypatch):
             *(copy.deepcopy(entry) for entry in ambiguity_entries[len(visible_entries) :]),
         ]
 
-        monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "python")
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "python")
         py_locations, py_merged_by_office = collapse_same_site_addresses(
             py_visible_rows,
             npi=NPI_PARITY,
             allow_specificity_fold=can_fold_specificity,
             ambiguity_rows=py_ambiguity_rows,
         )
-        monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "rust")
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "rust")
         rs_locations, rs_merged_by_office = collapse_same_site_addresses(
             rs_visible_rows,
             npi=NPI_PARITY,
@@ -414,7 +414,7 @@ def test_seeded_multi_row_sites_match_between_rust_and_python(monkeypatch):
 def test_is_ranked_incremental_merge_matches_full_rerank(monkeypatch):
     """Verify incremental binary-search merging matches full provider location re-ranking."""
     ranked_locations = _build_ranked_site_fixture()
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "rust")
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "rust")
     full_locations, full_merged_by_office = collapse_same_site_addresses(
         copy.deepcopy(ranked_locations), npi=NPI_PARITY, is_ranked=False
     )
@@ -476,7 +476,7 @@ def test_pre_bucketing_handles_uppercase_uuid_objects_and_ambiguity_variants(mon
     ak_hidden = "3333333a-1111-411b-811c-11111111111f"
     bare_by_field, suite_by_field, hidden_by_field = _build_uuid_variant_fixture(site_lower, ak_suite, ak_hidden)
     for backend in ("python", "rust"):
-        monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", backend)
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", backend)
         free_locations, free_merged_by_office = collapse_same_site_addresses(
             [copy.deepcopy(bare_by_field), copy.deepcopy(suite_by_field)],
             npi=NPI_PARITY,
@@ -547,7 +547,7 @@ def _assert_backends_match_expected(
 ) -> list[dict]:
     results_by_backend: dict[str, tuple[list[dict], dict]] = {}
     for backend in ("python", "rust", "auto"):
-        monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", backend)
+        monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", backend)
         vis_copy = copy.deepcopy(visible_rows)
         amb_rows = [*vis_copy, *(copy.deepcopy(extra_hidden_rows or []))] if extra_hidden_rows is not None else None
         out_rows, merged_by_office = collapse_same_site_addresses(
@@ -673,17 +673,17 @@ def test_non_overlapping_three_part_suites_and_prefix_floor_guards(monkeypatch):
 
 def test_auto_mode_non_ascii_routing_and_native_fallback(monkeypatch):
     """Verify invalid backend values raise, non-ASCII sites route to Python, and native errors fall back in auto mode."""
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "pythn")
-    with pytest.raises(ValueError, match="HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND"):
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "pythn")
+    with pytest.raises(ValueError, match="address_site_collapse backend"):
         collapse_native.load_native_site_collapse_planner()
 
     non_ascii_rows = [
         _build_canonical_address_row("100 Oak Road", "Suite 100 \u0130stanbul"),
         _build_canonical_address_row("100 Oak Road", "Unit 100 \u0130stanbul"),
     ]
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "python")
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "python")
     py_rows, py_map = collapse_same_site_addresses(copy.deepcopy(non_ascii_rows), npi=NPI_PARITY)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "auto")
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "auto")
     real_native_planner = collapse_native.load_native_site_collapse_planner()
     assert real_native_planner is not None
     native_calls: list[int] = []
@@ -707,12 +707,12 @@ def test_auto_mode_non_ascii_routing_and_native_fallback(monkeypatch):
         _build_canonical_address_row("100 Oak Road", "Unit 0200"),
     ]
     monkeypatch.setattr(collapse_native, "load_native_site_collapse_planner", lambda: _raise_native_planner_error)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "auto")
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "auto")
     fallback_rows, fallback_map = collapse_same_site_addresses(copy.deepcopy(ascii_rows), npi=NPI_PARITY)
     assert len(fallback_rows) == 1
     assert len(fallback_map) == 1
 
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", "rust")
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", "rust")
     with pytest.raises(RuntimeError, match="synthetic native failure"):
         collapse_same_site_addresses(copy.deepcopy(ascii_rows), npi=NPI_PARITY)
 

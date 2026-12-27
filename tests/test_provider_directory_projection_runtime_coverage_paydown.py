@@ -31,13 +31,10 @@ def test_materializer_explicit_enablement_requires_a_boolean(enabled) -> None:
 
 
 def test_materializer_enablement_is_exact_and_off_by_default(monkeypatch) -> None:
-    variable = "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_ENABLED"
-    monkeypatch.delenv(variable, raising=False)
     assert config.is_projection_materializer_enabled() is False
-    monkeypatch.setenv(variable, " YES ")
+    monkeypatch.setattr(config, "DEFAULT_PROJECTION_NATIVE_ENABLED", True)
     assert config.is_projection_materializer_enabled() is True
-    monkeypatch.setenv(variable, "enabled")
-    assert config.is_projection_materializer_enabled() is False
+    assert config.is_projection_materializer_enabled(False) is False
 
 
 @pytest.mark.parametrize("worker_count", (object(), "many", 0, 5))
@@ -49,10 +46,7 @@ def test_materializer_worker_count_is_bounded(worker_count) -> None:
 def test_materializer_worker_count_uses_bounded_environment_value(
     monkeypatch,
 ) -> None:
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WORKERS",
-        "3",
-    )
+    monkeypatch.setattr(config, "DEFAULT_PROJECTION_WORKERS", 3)
     assert config.projection_materializer_worker_count() == 3
 
 
@@ -80,9 +74,7 @@ def test_materializer_options_fail_closed(options) -> None:
 
 
 def test_materializer_options_normalize_timing_values() -> None:
-    settings = config.projection_materializer_settings(
-        {"lease_seconds": 60, "heartbeat_seconds": 10}
-    )
+    settings = config.projection_materializer_settings({"lease_seconds": 60, "heartbeat_seconds": 10})
     assert settings.lease_seconds == 60
     assert settings.heartbeat_seconds == 10.0
 
@@ -92,31 +84,24 @@ def test_materializer_options_normalize_timing_values() -> None:
     (
         ("HLTHPRT_DB_POOL_MAX_SIZE", "invalid", "pool_capacity_invalid"),
         ("HLTHPRT_DB_POOL_MAX_SIZE", "1", "pool_capacity_invalid"),
-        (
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_GLOBAL_WORKERS",
-            "invalid",
-            "worker_limit_invalid",
-        ),
-        (
-            "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_GLOBAL_WORKERS",
-            "5",
-            "worker_limit_invalid",
-        ),
     ),
 )
-def test_global_worker_admission_rejects_invalid_environment(
-    monkeypatch, variable, value, message
-) -> None:
+def test_global_worker_admission_rejects_invalid_environment(monkeypatch, variable, value, message) -> None:
     monkeypatch.setenv(variable, value)
     with pytest.raises(ProviderDirectoryProjectionError, match=message):
         worker_admission.projection_global_worker_limit()
 
 
+@pytest.mark.parametrize("worker_limit", ("invalid", 5))
+def test_global_worker_admission_rejects_invalid_limit(monkeypatch, worker_limit) -> None:
+    monkeypatch.setattr(worker_admission, "DEFAULT_PROJECTION_GLOBAL_WORKERS", worker_limit)
+    with pytest.raises(ProviderDirectoryProjectionError, match="worker_limit_invalid"):
+        worker_admission.projection_global_worker_limit()
+
+
 def test_global_worker_limit_reserves_one_pool_connection(monkeypatch) -> None:
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", "3")
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_GLOBAL_WORKERS", "4"
-    )
+    monkeypatch.setattr(worker_admission, "DEFAULT_PROJECTION_GLOBAL_WORKERS", 4)
     assert worker_admission.projection_global_worker_limit() == 2
 
 
@@ -126,14 +111,10 @@ async def test_worker_admission_is_loop_local_and_configuration_stable(
 ) -> None:
     database = type("Database", (), {})()
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", "5")
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_GLOBAL_WORKERS", "2"
-    )
+    monkeypatch.setattr(worker_admission, "DEFAULT_PROJECTION_GLOBAL_WORKERS", 2)
     admission = worker_admission.projection_worker_admission(database)
     assert worker_admission.projection_worker_admission(database) is admission
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_GLOBAL_WORKERS", "3"
-    )
+    monkeypatch.setattr(worker_admission, "DEFAULT_PROJECTION_GLOBAL_WORKERS", 3)
     with pytest.raises(ProviderDirectoryProjectionError, match="limit_changed"):
         worker_admission.projection_worker_admission(database)
 
@@ -147,13 +128,10 @@ async def test_worker_admission_requires_mutable_database_state() -> None:
         worker_admission.projection_worker_admission(SlottedDatabase())
 
 
-@pytest.mark.parametrize("raw_value", ("bad", "127", "16385"))
-def test_copy_batch_size_is_bounded(monkeypatch, raw_value) -> None:
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_COPY_BATCH_ROWS", raw_value
-    )
+@pytest.mark.parametrize("raw_value", ("bad", 127, 16385))
+def test_copy_batch_size_is_bounded(raw_value) -> None:
     with pytest.raises(ProviderDirectoryProjectionError, match="batch_rows_invalid"):
-        stage_runtime.projection_copy_batch_size()
+        stage_runtime.projection_copy_batch_size(raw_value)
 
 
 def test_stage_binding_is_all_or_nothing() -> None:
@@ -188,21 +166,15 @@ async def test_copy_driver_unwraps_sync_and_async_connections() -> None:
     raw_connection = _RawConnection(driver)
     sql_connection = _SQLConnection(raw_connection)
 
-    sync_transaction = type(
-        "SyncTransaction", (), {"connection": lambda self: sql_connection}
-    )()
+    sync_transaction = type("SyncTransaction", (), {"connection": lambda self: sql_connection})()
     assert await stage_runtime._copy_driver(sync_transaction) is driver
 
     async def async_connection(_self):
         return sql_connection
 
-    async_transaction = type(
-        "AsyncTransaction", (), {"connection": async_connection}
-    )()
+    async_transaction = type("AsyncTransaction", (), {"connection": async_connection})()
     assert await stage_runtime._copy_driver(async_transaction) is driver
-    assert await stage_runtime._copy_driver(
-        type("RawTransaction", (), {"raw_connection": raw_connection})()
-    ) is driver
+    assert await stage_runtime._copy_driver(type("RawTransaction", (), {"raw_connection": raw_connection})()) is driver
 
 
 class _RecordCopyDriver:
@@ -220,30 +192,22 @@ async def test_record_copy_checks_shape_status_and_count() -> None:
     stage = ProjectionStage("mrf", "projection_stage", 1)
     row = (None,) * len(stage_runtime.STAGE_COPY_COLUMNS)
     driver = _RecordCopyDriver(None)
-    assert await stage_runtime.copy_projection_stage_records(
-        stage, (row,), transaction=driver
-    ) == 1
+    assert await stage_runtime.copy_projection_stage_records(stage, (row,), transaction=driver) == 1
     assert driver.options[0] == stage.relation
 
     for invalid_rows in ((), ([None] * len(row),), ((None,),)):
         with pytest.raises(ProviderDirectoryProjectionError, match="batch_invalid"):
-            await stage_runtime.copy_projection_stage_records(
-                stage, invalid_rows, transaction=driver
-            )
+            await stage_runtime.copy_projection_stage_records(stage, invalid_rows, transaction=driver)
     for status, message in (("COPY many", "status_invalid"), ("COPY 2", "mismatch")):
         with pytest.raises(ProviderDirectoryProjectionError, match=message):
-            await stage_runtime.copy_projection_stage_records(
-                stage, (row,), transaction=_RecordCopyDriver(status)
-            )
+            await stage_runtime.copy_projection_stage_records(stage, (row,), transaction=_RecordCopyDriver(status))
 
 
 @pytest.mark.asyncio
 async def test_copy_operations_require_valid_stage_and_matching_driver() -> None:
     invalid_stage = ProjectionStage("mrf", "projection_stage", 0)
     with pytest.raises(ProviderDirectoryProjectionError, match="stage_invalid"):
-        await stage_runtime.copy_projection_stage_records(
-            invalid_stage, ((None,) * 18,), transaction=object()
-        )
+        await stage_runtime.copy_projection_stage_records(invalid_stage, ((None,) * 18,), transaction=object())
     with pytest.raises(ProviderDirectoryProjectionError, match="driver_missing"):
         await stage_runtime.copy_projection_stage_records(
             ProjectionStage("mrf", "projection_stage", 1),
@@ -251,9 +215,7 @@ async def test_copy_operations_require_valid_stage_and_matching_driver() -> None
             transaction=object(),
         )
     with pytest.raises(ProviderDirectoryProjectionError, match="stage_invalid"):
-        await stage_runtime.copy_projection_stage_binary_stream(
-            invalid_stage, object(), transaction=object()
-        )
+        await stage_runtime.copy_projection_stage_binary_stream(invalid_stage, object(), transaction=object())
 
 
 def test_stage_census_helpers_reject_ambiguous_shapes() -> None:
@@ -261,9 +223,10 @@ def test_stage_census_helpers_reject_ambiguous_shapes() -> None:
         stage_runtime._stage_identity(["only-one"])
     with pytest.raises(ProviderDirectoryProjectionError, match="census_invalid"):
         stage_runtime._stage_resource_count_map({"Organization": True}, ())
-    assert stage_runtime._stage_resource_count_map(
-        {"Organization": 2}, ("Organization", "Practitioner")
-    ) == {"Organization": 2, "Practitioner": 0}
+    assert stage_runtime._stage_resource_count_map({"Organization": 2}, ("Organization", "Practitioner")) == {
+        "Organization": 2,
+        "Practitioner": 0,
+    }
 
 
 @pytest.mark.parametrize("workers", (0, 5, True, "4"))
@@ -276,14 +239,9 @@ def test_native_thread_budget_requires_integer_worker_count(workers) -> None:
     ("threads", "total"),
     (("invalid", "8"), (0, "8"), (9, "64"), (2, "1"), (1, "65")),
 )
-def test_native_thread_budget_rejects_invalid_or_oversubscribed_values(
-    monkeypatch, threads, total
-) -> None:
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_NATIVE_TOTAL_THREADS", total
-    )
+def test_native_thread_budget_rejects_invalid_or_oversubscribed_values(threads, total) -> None:
     with pytest.raises(ProviderDirectoryProjectionError, match="threads_invalid"):
-        native.projection_native_thread_count(4, threads)
+        native.projection_native_thread_count(4, threads, total_threads=total)
 
 
 @pytest.mark.parametrize("threads", (0, 9, True, "2"))
@@ -334,9 +292,7 @@ async def test_retained_byte_pump_closes_pipe_on_all_failures() -> None:
     ):
         pipe = _InputPipe()
         with pytest.raises(ProviderDirectoryProjectionError, match=message):
-            await native._pump_retained_bytes(
-                _chunks(*chunks), pipe, expected_bytes
-            )
+            await native._pump_retained_bytes(_chunks(*chunks), pipe, expected_bytes)
         assert pipe.closed is True
     await native._close_native_stdin(_InputPipe(BrokenPipeError()))
     await native._close_native_stdin(_InputPipe(ConnectionResetError()))
@@ -344,9 +300,7 @@ async def test_retained_byte_pump_closes_pipe_on_all_failures() -> None:
 
 @pytest.mark.asyncio
 async def test_stderr_drain_is_bounded_and_marks_overflow() -> None:
-    diagnostics, exceeded = await native._drain_stderr(
-        stream_reader(b"x" * (native._MAX_STDERR_BYTES + 1))
-    )
+    diagnostics, exceeded = await native._drain_stderr(stream_reader(b"x" * (native._MAX_STDERR_BYTES + 1)))
     assert len(diagnostics) == native._MAX_STDERR_BYTES
     assert exceeded is True
 
@@ -397,13 +351,9 @@ async def test_process_stop_handles_exit_terminate_and_kill(monkeypatch) -> None
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("returncode,stderr_exceeded", ((1, False), (0, True)))
-async def test_process_output_rejects_failure_or_stderr_overflow(
-    returncode, stderr_exceeded
-) -> None:
+async def test_process_output_rejects_failure_or_stderr_overflow(returncode, stderr_exceeded) -> None:
     process = _Process(returncode)
-    stderr_task = asyncio.create_task(
-        asyncio.sleep(0, result=("diagnostic", stderr_exceeded))
-    )
+    stderr_task = asyncio.create_task(asyncio.sleep(0, result=("diagnostic", stderr_exceeded)))
     with pytest.raises(ProviderDirectoryProjectionError, match="native_failed"):
         await native._validated_process_output(process, stderr_task)
 
@@ -411,14 +361,10 @@ async def test_process_output_rejects_failure_or_stderr_overflow(
 def test_native_input_contract_rejects_framing_lineage_and_recipe() -> None:
     context = synthetic_projection_context("ndjson")
     with pytest.raises(ProviderDirectoryProjectionError, match="input_invalid"):
-        native._validate_native_copy_input(
-            context.claim, context.child_lease, "xml"
-        )
+        native._validate_native_copy_input(context.claim, context.child_lease, "xml")
     other = synthetic_projection_context("ndjson", label="other")
     with pytest.raises(ProviderDirectoryProjectionError, match="input_invalid"):
-        native._validate_native_copy_input(
-            context.claim, other.child_lease, "ndjson"
-        )
+        native._validate_native_copy_input(context.claim, other.child_lease, "ndjson")
     invalid_recipe = replace(context.claim.recipe_lease.recipe, decoder_contract_id="bad")
     with pytest.raises(ProviderDirectoryProjectionError, match="input_invalid"):
         native.validate_native_projection_recipe(invalid_recipe)
@@ -436,9 +382,7 @@ async def test_launch_rejects_missing_subprocess_pipes(monkeypatch) -> None:
     monkeypatch.setattr(native.asyncio, "create_subprocess_exec", launch)
     settings = native._NativeExecutionSettings(1, "/synthetic-runner")
     with pytest.raises(ProviderDirectoryProjectionError, match="pipe_missing"):
-        await native._launch_native_copy_process(
-            context.claim, "ndjson", settings
-        )
+        await native._launch_native_copy_process(context.claim, "ndjson", settings)
     assert process.terminated is True
 
 
@@ -469,5 +413,5 @@ async def test_materializer_runtime_remains_off_by_default() -> None:
             object(),
             object(),
             "mrf",
-        settings,
-    )
+            settings,
+        )

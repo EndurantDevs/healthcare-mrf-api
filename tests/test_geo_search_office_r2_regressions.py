@@ -708,10 +708,11 @@ def test_null_premise_and_unknown_precision_east_tower_block_cross_tower_collaps
     """Unresolved NULL premise_key and unknown-precision East Tower copies both veto West Tower collapses."""
     import ptg2_address_canon as canon
 
+    from api import npi_address_site_collapse_native as collapse_native
     from process.geo_search_office_key import group_rows_by_site, plan_geo_office_keys
     from tests.test_geo_search_office_collapse import _site_row
 
-    monkeypatch.setenv("HLTHPRT_ADDRESS_SITE_COLLAPSE_BACKEND", backend)
+    monkeypatch.setattr(collapse_native, "DEFAULT_SITE_COLLAPSE_BACKEND", backend)
     canon_bare, canon_west, canon_east = canon.canonicalize_batch(
         [
             ("700 Main St", "", "Chicago", "IL", "60601", "US"),

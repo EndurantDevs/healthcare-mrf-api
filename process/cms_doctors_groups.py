@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import os
 from datetime import datetime
 
 from sqlalchemy import text
@@ -24,6 +23,7 @@ REQUIRED_HEADERS = {
     "facility name",
     "num_org_mem",
 }
+DEFAULT_TEST_ROWS = 5000
 
 
 def doctor_group_site_row(source_row: dict, row_number: int, manifest: dict) -> dict:
@@ -78,7 +78,7 @@ async def import_group_site_rows(source_path, ctx, task, manifest: dict) -> dict
     ctx.setdefault("context", {})["group_site_stage_owned"] = True
     batch_rows = []
     source_rows = 0
-    row_limit = int(os.getenv("HLTHPRT_CMS_DOCTORS_TEST_ROWS", "5000")) if ctx["context"].get("test_mode") else None
+    row_limit = int(DEFAULT_TEST_ROWS) if ctx["context"].get("test_mode") else None
     try:
         with open_doctors_csv(source_path) as reader:
             headers = [str(name).strip().lower() for name in reader.fieldnames or []]

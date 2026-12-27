@@ -307,7 +307,7 @@ async def test_attribute_streaming_flushes_large_batches_and_stops_test_sources(
     monkeypatch.setattr(
         attributes, "plan_attributes_labels_to_key", {"STANDARD COMPONENT ID": "component", "PLAN ID": "plan"}
     )
-    monkeypatch.setenv("HLTHPRT_ATTRIBUTES_TEST_ROW_LIMIT", "1")
+    monkeypatch.setattr(attributes, "DEFAULT_TEST_ROW_LIMIT", 1)
     await attributes.process_state_attributes(
         {"redis": object(), "import_date": "run", "context": {}},
         {"url": "https://example.test/state.zip", "year": "2026", "context": {"test_mode": True}},

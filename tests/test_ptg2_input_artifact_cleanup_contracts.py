@@ -1,43 +1,28 @@
 import asyncio
-
 import datetime
-
 import gzip
-
 import hashlib
-
 import importlib
-
 import json
-
 import os
-
 import runpy
-
 import threading
-
 import zipfile
-
 from concurrent.futures import ThreadPoolExecutor
-
 from pathlib import Path
 
 import pytest
 
 from process.ptg_parts import input_artifact_retention as retention
-
 from process.ptg_parts import source_download
-
 from process.ptg_parts.artifacts import PTG2ArtifactStore, sha256_file
-
 from process.ptg_parts.domain import PTG2HeadMetadata, PTG2RawArtifact
-
 from process.ptg_parts.input_artifact_retention import (
-    PTG2ArtifactLeaseLostError,
     PTG2ArtifactLease,
+    PTG2ArtifactLeaseLostError,
+    _capture_streamed_artifact_stage,
     artifact_lease_context,
     bind_artifact_lease,
-    _capture_streamed_artifact_stage,
     collect_ptg2_input_artifacts,
     guard_artifact_lease,
     protect_artifact_path,
@@ -46,7 +31,6 @@ from process.ptg_parts.input_artifact_retention import (
     publish_artifact_file,
     publish_verified_artifact_stage,
 )
-
 from tests.test_ptg2_input_artifact_retention import (
     NOW,
     _assert_shared_artifact_survives,
@@ -57,6 +41,7 @@ from tests.test_ptg2_input_artifact_retention import (
     _private_verified_stage,
     _stored_zip_artifact,
 )
+
 
 def test_heartbeat_keeps_a_72_hour_import_live(tmp_path, monkeypatch):
     root = tmp_path / "artifacts"
@@ -86,6 +71,7 @@ def test_heartbeat_keeps_a_72_hour_import_live(tmp_path, monkeypatch):
         clock_values[0] = NOW + datetime.timedelta(hours=72)
         lease.release()
 
+
 @pytest.mark.parametrize("error", [RuntimeError("failed"), asyncio.CancelledError()])
 def test_lease_context_releases_references_on_failure_or_cancel(tmp_path, error):
     root = tmp_path / "artifacts"
@@ -104,6 +90,7 @@ def test_lease_context_releases_references_on_failure_or_cancel(tmp_path, error)
     assert not list(store.leases_dir.glob("*.json"))
     assert len(list((root / ".retention" / "unleased").glob("*.json"))) == 1
 
+
 def test_malformed_live_lease_fails_cleanup_closed(tmp_path):
     root = tmp_path / "artifacts"
     store = PTG2ArtifactStore(root)
@@ -119,6 +106,7 @@ def test_malformed_live_lease_fails_cleanup_closed(tmp_path):
     assert raw_path.exists()
     lease.release()
 
+
 def test_gc_is_idempotent_after_explicit_unleased_grace(tmp_path):
     root = tmp_path / "artifacts"
     store = PTG2ArtifactStore(root)
@@ -133,6 +121,7 @@ def test_gc_is_idempotent_after_explicit_unleased_grace(tmp_path):
     assert repeated.deleted_files == ()
     assert repeated.total_bytes_before == 0
     assert not list((root / ".retention" / "unleased").glob("*.json"))
+
 
 def test_identical_raw_bytes_from_different_suffixes_share_one_file(tmp_path, monkeypatch):
     root = tmp_path / "artifacts"
@@ -154,17 +143,17 @@ def test_identical_raw_bytes_from_different_suffixes_share_one_file(tmp_path, mo
 
     monkeypatch.setattr(source_download, "assert_safe_url", safe_url)
     monkeypatch.setattr(source_download, "fetch_head_metadata", local_head)
-    monkeypatch.setenv("HLTHPRT_PTG2_RANGE_DOWNLOADS", "false")
+    monkeypatch.setattr(source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", False)
 
     with artifact_lease_context(store=store, owner="content-sharing", heartbeat_seconds=0):
         artifacts = [
-            asyncio.run(source_download.download_raw_artifact(str(path), store=store))
-            for path in source_paths
+            asyncio.run(source_download.download_raw_artifact(str(path), store=store)) for path in source_paths
         ]
 
     assert artifacts[0].raw_sha256 == artifacts[1].raw_sha256
     assert artifacts[0].raw_path == artifacts[1].raw_path
     assert len([path for path in (root / "raw").rglob("*") if path.is_file()]) == 1
+
 
 def test_cancel_waits_for_running_download_worker_before_releasing_lease(
     tmp_path,
@@ -178,7 +167,7 @@ def test_cancel_waits_for_running_download_worker_before_releasing_lease(
     worker_release = threading.Event()
     lease_paths = []
     monkeypatch.setenv("HLTHPRT_PTG2_ARTIFACT_DIR", str(root))
-    monkeypatch.setenv(source_download.PTG2_DOWNLOAD_TASKS_ENV, "1")
+    monkeypatch.setattr(source_download, "PTG2_DEFAULT_DOWNLOAD_TASKS", 1)
 
     def blocking_download(job, **_kwargs):
         assert retention.current_artifact_lease_id()
@@ -220,6 +209,7 @@ def test_cancel_waits_for_running_download_worker_before_releasing_lease(
     assert not lease_paths[0].exists()
     assert len(list((root / ".retention" / "unleased").glob("*.json"))) == 1
 
+
 @pytest.mark.parametrize("outcome", ["success", "failure", "cancel"])
 def test_ptg_main_releases_input_lease_for_every_terminal_outcome(
     tmp_path,
@@ -248,9 +238,7 @@ def test_ptg_main_releases_input_lease_for_every_terminal_outcome(
     monkeypatch.setattr(ptg, "_main_with_artifact_lease", fake_import)
 
     if outcome == "success":
-        assert asyncio.run(ptg.main(import_id="lifecycle-test")) == {
-            "status": "succeeded"
-        }
+        assert asyncio.run(ptg.main(import_id="lifecycle-test")) == {"status": "succeeded"}
     elif outcome == "failure":
         with pytest.raises(RuntimeError, match="import failed"):
             asyncio.run(ptg.main(import_id="lifecycle-test"))
@@ -262,12 +250,11 @@ def test_ptg_main_releases_input_lease_for_every_terminal_outcome(
     assert not list(store.leases_dir.glob("*.json"))
     assert len(list((root / ".retention" / "unleased").glob("*.json"))) == 1
 
+
 def test_retention_parsing_and_unleased_marker_edges(tmp_path):
     assert retention._parse_timestamp(None) is None
     assert retention._parse_timestamp("not-a-timestamp") is None
-    assert retention._parse_timestamp("2026-07-19T10:00:00") == datetime.datetime(
-        2026, 7, 19, 10, tzinfo=datetime.UTC
-    )
+    assert retention._parse_timestamp("2026-07-19T10:00:00") == datetime.datetime(2026, 7, 19, 10, tzinfo=datetime.UTC)
     with pytest.raises(ValueError):
         retention._normalized_managed_relative_path(None)
     with pytest.raises(ValueError):
@@ -319,27 +306,25 @@ def test_retention_parsing_and_unleased_marker_edges(tmp_path):
         is False
     )
 
+
 def test_retention_prefix_reference_edges(tmp_path):
     """Resolve only regular files beneath a protected prefix."""
     store = PTG2ArtifactStore(tmp_path / "refs")
-    assert retention._lease_referenced_paths_locked(
-        store, {"paths": [], "prefixes": ["raw/missing"]}
-    ) == set()
+    assert retention._lease_referenced_paths_locked(store, {"paths": [], "prefixes": ["raw/missing"]}) == set()
     prefix = store.root / "raw" / "prefix"
     prefix.mkdir(parents=True)
     target_path = prefix / "target"
     target_path.write_text("x", encoding="utf-8")
     (prefix / "link").symlink_to(target_path)
-    assert retention._lease_referenced_paths_locked(
-        store, {"paths": [], "prefixes": ["raw/prefix"]}
-    ) == {"raw/prefix/target"}
+    assert retention._lease_referenced_paths_locked(store, {"paths": [], "prefixes": ["raw/prefix"]}) == {
+        "raw/prefix/target"
+    }
+
 
 def test_retention_lease_lifecycle_edges(tmp_path):
     """Exercise idempotent starts, duplicate markers, and lease binding."""
     store = PTG2ArtifactStore(tmp_path / "lease")
-    lease = PTG2ArtifactLease(
-        store=store, owner="first", heartbeat_seconds=0
-    ).start()
+    lease = PTG2ArtifactLease(store=store, owner="first", heartbeat_seconds=0).start()
     assert lease.start() is lease
     lease.release()
     duplicate = PTG2ArtifactLease(
@@ -357,26 +342,18 @@ def test_retention_lease_lifecycle_edges(tmp_path):
     assert retention.has_released_current_artifact_lease() is False
     with bind_artifact_lease("not-registered"):
         assert retention.has_released_current_artifact_lease() is False
-    assert (
-        retention.has_protected_existing_artifact(
-            store, store.root / "raw" / "missing"
-        )
-        is False
-    )
+    assert retention.has_protected_existing_artifact(store, store.root / "raw" / "missing") is False
     protect_artifact_prefix(store, store.root / "raw" / "unused")
     assert not list(store.leases_dir.glob("*.json"))
-    prefix_lease = PTG2ArtifactLease(
-        store=store, owner="prefix", heartbeat_seconds=0
-    ).start()
+    prefix_lease = PTG2ArtifactLease(store=store, owner="prefix", heartbeat_seconds=0).start()
     try:
         with bind_artifact_lease(prefix_lease.lease_id):
             protect_artifact_prefix(store, store.root / "raw" / "not-created")
-        lease_payload_by_field = json.loads(
-            prefix_lease.marker_path.read_text(encoding="utf-8")
-        )
+        lease_payload_by_field = json.loads(prefix_lease.marker_path.read_text(encoding="utf-8"))
         assert lease_payload_by_field["prefixes"] == ["raw/not-created"]
     finally:
         prefix_lease.release()
+
 
 def test_retention_gc_result_reports_remaining_capacity(tmp_path):
     """Report bytes remaining above the configured retained-input target."""
@@ -401,6 +378,7 @@ def test_retention_gc_result_reports_remaining_capacity(tmp_path):
         manifest_invalid_lines=0,
     )
     assert gc_result.over_target_bytes == 5
+
 
 def test_retention_publish_conflict_edges(tmp_path):
     """Exercise directory, reuse, discard, and checksum publish conflicts."""

@@ -186,10 +186,7 @@ def split_unreadable_first_page(directory, request, fetch_result):
             return False
         child_prefixes = directory.uhc_scan.postal_child_prefixes(prefix)
     else:
-        max_prefix_length = directory._env_int(
-            "HLTHPRT_PROVIDER_DIRECTORY_UHC_MAX_PREFIX_LENGTH",
-            directory.UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH,
-        )
+        max_prefix_length = directory.UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH
         if len(prefix) >= max_prefix_length:
             return False
         child_prefixes = [prefix + character for character in directory.UHC_TEXT_SEARCH_ALPHABET]

@@ -1980,9 +1980,7 @@ def _install_latless_detail_cache_collaborators(monkeypatch):
 
     for environment_name in (
         "HLTHPRT_NPI_DETAIL_SYNC_GEOCODE",
-        "HLTHPRT_NPI_API_SYNC_GEOCODE",
         "HLTHPRT_NPI_DETAIL_LOOKUP_STORED_GEOCODE",
-        "HLTHPRT_NPI_API_LOOKUP_STORED_GEOCODE",
     ):
         monkeypatch.delenv(environment_name, raising=False)
     build_call_npis = []
@@ -2797,7 +2795,7 @@ async def test_get_npi_skip_update_when_lat_present(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_get_npi_v2_archive_is_disabled_without_cutover_flag(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER", raising=False)
+    monkeypatch.setattr(npi_module, "_ADDRESS_ARCHIVE_CUTOVER_ENABLED", False)
     address_entry_map = {
         "npi": 1518379601,
         "type": "primary",
@@ -2855,7 +2853,7 @@ async def test_get_npi_v2_archive_is_disabled_without_cutover_flag(monkeypatch):
 @pytest.mark.asyncio
 async def test_get_npi_v2_archive_cutover_reads_geocodes_for_concurrent_addresses(monkeypatch):
     """Verify get npi v2 archive cutover reads geocodes for concurrent addresses."""
-    monkeypatch.setenv("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER", "1")
+    monkeypatch.setattr(npi_module, "_ADDRESS_ARCHIVE_CUTOVER_ENABLED", True)
     monkeypatch.setenv("HLTHPRT_ADDRESS_ARCHIVE_TABLE", "address_archive_v2")
     addresses = [
         _archive_address_entry(10, "10 Main St", country="US"),
@@ -2910,7 +2908,7 @@ async def test_get_npi_v2_archive_cutover_reads_geocodes_for_concurrent_addresse
 @pytest.mark.asyncio
 async def test_get_npi_v2_archive_geocodeless_row_falls_back_to_legacy(monkeypatch):
     """Verify get npi v2 archive geocodeless row falls back to legacy."""
-    monkeypatch.setenv("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER", "true")
+    monkeypatch.setattr(npi_module, "_ADDRESS_ARCHIVE_CUTOVER_ENABLED", True)
     address_entry = _archive_address_entry(12, "12 Main St", country="US")
     monkeypatch.setattr(
         npi_module,
@@ -3027,7 +3025,7 @@ def _assert_v2_geocode_upsert(fake_db):
 @pytest.mark.asyncio
 async def test_get_npi_v2_archive_geocode_write_uses_deduped_key_upsert(monkeypatch):
     """Verify get npi v2 archive geocode write uses deduped address key upsert."""
-    monkeypatch.setenv("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER", "1")
+    monkeypatch.setattr(npi_module, "_ADDRESS_ARCHIVE_CUTOVER_ENABLED", True)
     address_entry = _archive_address_entry(13, "13 Main St", country="US")
     monkeypatch.setattr(npi_module, "_build_npi_details", _npi_details_builder([address_entry]))
     monkeypatch.setattr(npi_module, "_fetch_other_names", AsyncMock(return_value=[]))

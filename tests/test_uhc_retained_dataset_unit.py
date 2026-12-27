@@ -6,23 +6,23 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import zlib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
-import zlib
 
 import pytest
 
-from process import uhc_retained_dataset as retained
 from process import uhc_publication_sql
+from process import uhc_retained_dataset as retained
+from process.provider_directory_resource_hash import (
+    legacy_resource_payload_sha256,
+    resource_payload_sha256,
+)
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS,
     SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS,
     SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY,
-)
-from process.provider_directory_resource_hash import (
-    legacy_resource_payload_sha256,
-    resource_payload_sha256,
 )
 from process.uhc_provider_file_identity import (
     PROVIDER_MEMBERSHIP,
@@ -41,9 +41,9 @@ from process.uhc_retained_dataset import (
     UhcAdmittedCatalogSet,
     UhcAdmittedFile,
     UhcRetainedDatasetError,
-    _plan_payload,
     _plan_key,
     _plan_key_payload,
+    _plan_payload,
     _provider_resource_rows,
     _summary_input_hash,
     validate_uhc_summary_input,
@@ -63,11 +63,7 @@ def _provider_record(provider_type: str) -> dict[str, object]:
     return {
         "type": provider_type,
         "npi": "1003821380" if is_individual else "1000000491",
-        "name": (
-            {"first": "Ada", "middle": None, "last": "Lovelace"}
-            if is_individual
-            else None
-        ),
+        "name": ({"first": "Ada", "middle": None, "last": "Lovelace"} if is_individual else None),
         "facility_name": None if is_individual else "Example Clinic",
         "facility_type": None if is_individual else ["Clinic"],
         "gender": "F" if is_individual else None,
@@ -156,9 +152,7 @@ def _assert_individual_plan_payload(logical_scope) -> None:
         [{"marketing_name": "Example Group Plan", "years": [2026]}],
     )
     assert plan["name"] == "Example Group Plan"
-    assert plan["plan_identifier"].startswith(
-        "HIOS-PLAN-ID:12345IL0010001:2026:"
-    )
+    assert plan["plan_identifier"].startswith("HIOS-PLAN-ID:12345IL0010001:2026:")
     assert plan["plan_json"]["plan_key"]["jurisdiction"] == "IL"
     assert plan["plan_json"]["detail_available"] is True
 
@@ -200,14 +194,9 @@ def _assert_facility_evidence(
     assert organization["tin_status"] == "unavailable_from_uhc_source"
     assert organization["source_lineage"] == facility_lineage_by_field
     assert affiliation["organization_ref"] is None
-    assert affiliation[
-        "participating_organization_ref"
-    ].startswith("Organization/")
+    assert affiliation["participating_organization_ref"].startswith("Organization/")
     assert affiliation["insurance_plan_refs"]
-    assert (
-        affiliation["relationship_type"]
-        == "payer_reported_provider_plan_membership"
-    )
+    assert affiliation["relationship_type"] == "payer_reported_provider_plan_membership"
     assert affiliation["ownership_status"] == "not_asserted"
     assert affiliation["source_lineage"] == facility_lineage_by_field
 
@@ -241,9 +230,7 @@ def test_provider_semantics_emit_profile_ready_six_family_relationships():
     )
     payload_by_type = {
         resource_type: json.loads(payload_json)
-        for resource_type, _resource_id, _hash, payload_json, _rank in (
-            individual_rows + facility_rows
-        )
+        for resource_type, _resource_id, _hash, payload_json, _rank in (individual_rows + facility_rows)
     }
 
     assert set(payload_by_type) == {
@@ -293,27 +280,18 @@ def _valid_summary_input() -> dict[str, object]:
         "layout_set_sha256": "f" * 64,
         "encoder_digest": "1" * 64,
         "quarantine_proof_sha256": "2" * 64,
-        "count_by_field": {
-            field_name: 0
-            for field_name in SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS
-        },
+        "count_by_field": {field_name: 0 for field_name in SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS},
         "count_by_category": {
             "conflict_counts": {},
             "rejected_counts": {},
             "intentional_drop_counts": {
-                drop_key: (
-                    1
-                    if drop_key == SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY
-                    else 0
-                )
+                drop_key: (1 if drop_key == SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_KEY else 0)
                 for drop_key in SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS
             },
             "unknown_field_counts": {},
         },
     }
-    summary_input_by_field["input_sha256"] = _summary_input_hash(
-        summary_input_by_field
-    )
+    summary_input_by_field["input_sha256"] = _summary_input_hash(summary_input_by_field)
     return summary_input_by_field
 
 
@@ -449,9 +427,7 @@ def test_semantic_binary_resolves_configured_and_sibling_binary(
     binary.chmod(0o700)
     monkeypatch.setenv("HLTHPRT_UHC_SEMANTIC_BIN", str(binary))
     assert retained.uhc_semantic_binary() == binary.resolve()
-    assert retained._sha256_file(binary) == hashlib.sha256(
-        binary.read_bytes()
-    ).hexdigest()
+    assert retained._sha256_file(binary) == hashlib.sha256(binary.read_bytes()).hexdigest()
 
     monkeypatch.delenv("HLTHPRT_UHC_SEMANTIC_BIN")
     monkeypatch.setenv(
@@ -522,9 +498,7 @@ async def test_process_termination_covers_completed_term_and_kill(
     monkeypatch.setattr(
         retained.os,
         "killpg",
-        lambda pid, signal_number: kill_signals.append(
-            (pid, signal_number)
-        ),
+        lambda pid, signal_number: kill_signals.append((pid, signal_number)),
     )
     running = SimpleNamespace(
         returncode=None,
@@ -866,9 +840,7 @@ async def test_consume_semantic_encoder_covers_failure_and_success(
             identity,
             claim,
             failure,
-            asyncio.create_task(
-                asyncio.sleep(0, result=b"native failure")
-            ),
+            asyncio.create_task(asyncio.sleep(0, result=b"native failure")),
         )
 
     seal = AsyncMock(
@@ -940,13 +912,16 @@ async def test_build_semantic_file_quarantines_failure_and_returns_success(
         "_consume_semantic_encoder",
         AsyncMock(return_value=expected),
     )
-    assert await retained._build_semantic_file(
-        object(),
-        admitted,
-        Path("/bin/true"),
-        identity,
-        claim,
-    ) == expected
+    assert (
+        await retained._build_semantic_file(
+            object(),
+            admitted,
+            Path("/bin/true"),
+            identity,
+            claim,
+        )
+        == expected
+    )
 
 
 @pytest.mark.asyncio
@@ -975,20 +950,26 @@ async def test_run_one_semantic_build_selects_reuse_or_new_build(
     )
     build = AsyncMock(return_value=expected)
     monkeypatch.setattr(retained, "_build_semantic_file", build)
-    assert await retained._run_one_semantic_build(
-        object(),
-        admitted,
-        Path("/bin/true"),
-        encoder,
-    ) == expected
+    assert (
+        await retained._run_one_semantic_build(
+            object(),
+            admitted,
+            Path("/bin/true"),
+            encoder,
+        )
+        == expected
+    )
     build.assert_not_awaited()
     retained._reused_semantic_file.return_value = None
-    assert await retained._run_one_semantic_build(
-        object(),
-        admitted,
-        Path("/bin/true"),
-        encoder,
-    ) == expected
+    assert (
+        await retained._run_one_semantic_build(
+            object(),
+            admitted,
+            Path("/bin/true"),
+            encoder,
+        )
+        == expected
+    )
     build.assert_awaited_once()
 
 
@@ -1085,8 +1066,7 @@ async def test_semantic_file_builds_use_bounded_parallel_connections(
     binary.write_bytes(b"binary")
     binary.chmod(0o700)
     admitted_files = tuple(
-        _admitted_file(tmp_path, source_file_id=character * 64)
-        for character in ("a", "b", "c", "d")
+        _admitted_file(tmp_path, source_file_id=character * 64) for character in ("a", "b", "c", "d")
     )
     admitted_set = UhcAdmittedCatalogSet(
         catalog_set_sha256="b" * 64,
@@ -1114,41 +1094,26 @@ async def test_semantic_file_builds_use_bounded_parallel_connections(
         file_concurrency=2,
     )
 
-    assert [
-        sealed_file.admitted.source_file_id
-        for sealed_file in sealed_files
-    ] == [
+    assert [sealed_file.admitted.source_file_id for sealed_file in sealed_files] == [
         admitted_file.source_file_id for admitted_file in admitted_files
     ]
     assert counts_by_state["connections"] == len(admitted_files)
     assert counts_by_state["maximum_active"] == 2
 
 
-def test_semantic_file_concurrency_rejects_invalid_or_unbounded_values(
-    monkeypatch,
-):
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_SEMANTIC_FILE_CONCURRENCY",
-        "not-an-integer",
-    )
+def test_semantic_file_concurrency_rejects_invalid_or_unbounded_values():
     with pytest.raises(UhcRetainedDatasetError, match="is invalid"):
-        retained.uhc_semantic_file_concurrency()
+        retained.uhc_semantic_file_concurrency("not-an-integer")
 
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_SEMANTIC_FILE_CONCURRENCY",
-        str(retained.MAX_SEMANTIC_FILE_CONCURRENCY + 1),
-    )
     with pytest.raises(UhcRetainedDatasetError, match="must be in"):
-        retained.uhc_semantic_file_concurrency()
+        retained.uhc_semantic_file_concurrency(retained.MAX_SEMANTIC_FILE_CONCURRENCY + 1)
 
     for requested_concurrency in (
         0,
         retained.MAX_SEMANTIC_FILE_CONCURRENCY + 1,
     ):
         with pytest.raises(UhcRetainedDatasetError, match="must be in"):
-            retained._validated_semantic_file_concurrency(
-                requested_concurrency
-            )
+            retained._validated_semantic_file_concurrency(requested_concurrency)
 
 
 @pytest.mark.asyncio
@@ -1156,10 +1121,7 @@ async def test_parallel_semantic_build_cancels_unfinished_siblings(
     monkeypatch,
     tmp_path,
 ):
-    admitted_files = tuple(
-        _admitted_file(tmp_path, source_file_id=character * 64)
-        for character in ("a", "b")
-    )
+    admitted_files = tuple(_admitted_file(tmp_path, source_file_id=character * 64) for character in ("a", "b"))
     sibling_cancelled = asyncio.Event()
 
     @contextlib.asynccontextmanager
@@ -1194,12 +1156,8 @@ async def test_parallel_semantic_build_cancels_unfinished_siblings(
 
 
 def test_publication_sql_contracts_are_loaded():
-    assert "__ENDPOINT_DATASET_REF__" in (
-        uhc_publication_sql.PUBLISH_VALIDATED_UHC_DATASET_SQL
-    )
-    assert "selected_resources" in (
-        uhc_publication_sql.PUBLISH_VALIDATED_UHC_DATASET_SQL
-    )
+    assert "__ENDPOINT_DATASET_REF__" in (uhc_publication_sql.PUBLISH_VALIDATED_UHC_DATASET_SQL)
+    assert "selected_resources" in (uhc_publication_sql.PUBLISH_VALIDATED_UHC_DATASET_SQL)
 
 
 def test_retained_catalog_and_resource_shape_guards(monkeypatch):
@@ -1262,9 +1220,9 @@ def test_retained_resource_shape_guards():
         retained._plan_key(_individual_exchange_scope(), {}, 2026)
     assert retained._phone_digits(None) is None
     assert retained._phone_digits("+1 (312) 555-1212") == "3125551212"
-    assert retained._telecom(
-        [{"phone": None}, {"phone": "3125551212"}, {"phone": "3125551212"}]
-    ) == [{"system": "phone", "value": "3125551212"}]
+    assert retained._telecom([{"phone": None}, {"phone": "3125551212"}, {"phone": "3125551212"}]) == [
+        {"system": "phone", "value": "3125551212"}
+    ]
     assert retained._provider_name({"name": []}) == ([], None, [], None)
     with pytest.raises(UhcRetainedDatasetError, match="invalid shape"):
         retained._provider_resource_context({}, "a" * 64, 0, {})
@@ -1349,9 +1307,7 @@ def _fact_record_test_fixture(tmp_path):
 @pytest.mark.asyncio
 async def test_fact_record_stream_validates_every_block_boundary(tmp_path):
     """Fact streaming rejects every missing, changed, or miscounted block."""
-    _compressed, block_by_field, connection, sealed = (
-        _fact_record_test_fixture(tmp_path)
-    )
+    _compressed, block_by_field, connection, sealed = _fact_record_test_fixture(tmp_path)
     sealed_string = retained.UhcSealedSemanticFile(
         sealed.admitted,
         sealed.identity,
@@ -1390,9 +1346,7 @@ async def test_fact_record_stream_rejects_missing_hash_and_count(
     tmp_path,
 ):
     """Fact streaming rejects missing payloads and proof drift."""
-    compressed, block_by_field, connection, sealed = (
-        _fact_record_test_fixture(tmp_path)
-    )
+    compressed, block_by_field, connection, sealed = _fact_record_test_fixture(tmp_path)
     connection.fetchval.return_value = None
     with pytest.raises(UhcRetainedDatasetError, match="block is missing"):
         async for _ in retained._fact_records(connection, sealed):
@@ -1441,9 +1395,7 @@ async def test_copy_and_retained_only_fact_paths():
 def _retained_only_fact_fixture():
     buffers = retained._CanonicalLandingBuffers([], [], [])
     proof_builder = Mock()
-    retained_scope = SimpleNamespace(
-        pairing_status=retained.PAIRING_UNPAIRED_RETAINED_ONLY
-    )
+    retained_scope = SimpleNamespace(pairing_status=retained.PAIRING_UNPAIRED_RETAINED_ONLY)
     admitted = SimpleNamespace(
         source_file_id="a" * 64,
         logical_scope=retained_scope,
@@ -1465,9 +1417,7 @@ def _retained_only_fact_fixture():
 def test_retained_only_quarantine_paths() -> None:
     """Retained-only tombstones stay private and lineage-bound."""
 
-    buffers, proof_builder, admitted, tombstone_by_field = (
-        _retained_only_fact_fixture()
-    )
+    buffers, proof_builder, admitted, tombstone_by_field = _retained_only_fact_fixture()
     retained._append_canonical_fact(
         buffers,
         admitted,
@@ -1550,15 +1500,9 @@ def test_plan_and_lineage_guards_cover_encoded_values(tmp_path):
     sealed = retained.UhcSealedSemanticFile(
         admitted,
         admitted.semantic_identity("d" * 64),
-        {
-            "fact_blocks_json": json.dumps(
-                [{"range_ordinal": 0, "semantic_block_sha256": "e" * 64}]
-            )
-        },
+        {"fact_blocks_json": json.dumps([{"range_ordinal": 0, "semantic_block_sha256": "e" * 64}])},
     )
-    assert retained._semantic_input_lineage((sealed,))[0][
-        "range_ordinal"
-    ] == 0
+    assert retained._semantic_input_lineage((sealed,))[0]["range_ordinal"] == 0
     for blocks in (None, [None]):
         invalid = retained.UhcSealedSemanticFile(
             admitted,
@@ -1648,9 +1592,7 @@ def test_semantic_set_and_evidence_shards_reject_mixed_shapes(tmp_path):
         sealed.identity,
         evidence_build_by_field,
     )
-    assert retained._npi_evidence_proof_shards((evidence_file,))[0][
-        "row_count"
-    ] == 1
+    assert retained._npi_evidence_proof_shards((evidence_file,))[0]["row_count"] == 1
     for ranges in (None, [None]):
         invalid = retained.UhcSealedSemanticFile(
             admitted,
@@ -1665,10 +1607,7 @@ def test_semantic_set_and_evidence_shards_reject_mixed_shapes(tmp_path):
 
 
 def _summary_counters():
-    counter_by_field = {
-        field_name: 0
-        for field_name in retained._SUMMARY_ADDITIVE_COUNTERS
-    }
+    counter_by_field = {field_name: 0 for field_name in retained._SUMMARY_ADDITIVE_COUNTERS}
     counter_by_field.update(
         invalid_npi_individual_records=0,
         invalid_npi_facility_records=0,
@@ -1709,9 +1648,7 @@ def test_summary_accumulator_counts_retained_only_provider_evidence():
             admitted=SimpleNamespace(
                 source_file_id="b" * 64,
                 collection_kind="provider_membership",
-                logical_scope=SimpleNamespace(
-                    pairing_status=retained.PAIRING_UNPAIRED_RETAINED_ONLY
-                ),
+                logical_scope=SimpleNamespace(pairing_status=retained.PAIRING_UNPAIRED_RETAINED_ONLY),
             ),
             build_row={
                 "counters_json": counters,
@@ -1720,13 +1657,11 @@ def test_summary_accumulator_counts_retained_only_provider_evidence():
             stage_ref="mrf.provider",
         ),
     )
-    expected, stages, quarantine_proof = (
-        retained._accumulate_sealed_summary_counts(
-            files,
-            count_by_field,
-            retained_only,
-            rejected,
-        )
+    expected, stages, quarantine_proof = retained._accumulate_sealed_summary_counts(
+        files,
+        count_by_field,
+        retained_only,
+        rejected,
     )
     assert expected == 1
     assert stages == ["mrf.provider"]
@@ -1752,9 +1687,7 @@ def _quarantined_provider_file(
         invalid_npi_individual_records=invalid_count,
         invalid_npi_address_rows=invalid_count,
         invalid_npi_provider_plan_rows=invalid_count,
-        quarantine_identity_set_sha256=hashlib.sha256(
-            source_file_id.encode()
-        ).hexdigest(),
+        quarantine_identity_set_sha256=hashlib.sha256(source_file_id.encode()).hexdigest(),
     )
     return SimpleNamespace(
         admitted=SimpleNamespace(
@@ -1788,13 +1721,11 @@ def test_summary_accumulator_applies_quarantine_rate_per_provider_file():
         _quarantined_provider_file("b" * 64, 1),
     )
 
-    expected, stages, quarantine_proof = (
-        retained._accumulate_sealed_summary_counts(
-            files,
-            count_by_field,
-            retained_only,
-            rejected,
-        )
+    expected, stages, quarantine_proof = retained._accumulate_sealed_summary_counts(
+        files,
+        count_by_field,
+        retained_only,
+        rejected,
     )
 
     assert expected == 0
@@ -1976,9 +1907,7 @@ def _assert_summary_shape_rejections() -> None:
         validate_uhc_summary_input(invalid_build)
 
     invalid_counts = _valid_summary_input()
-    invalid_counts["count_by_field"].pop(
-        next(iter(SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS))
-    )
+    invalid_counts["count_by_field"].pop(next(iter(SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS)))
     with pytest.raises(UhcRetainedDatasetError, match="count fields"):
         validate_uhc_summary_input(invalid_counts)
 
@@ -2017,12 +1946,8 @@ def _assert_summary_dimension_rejections() -> None:
             "invalid_npi_checksum_address_rows": 1,
             "invalid_npi_checksum_provider_plan_rows": 1,
         }
-        invalid_rejection["count_by_category"]["rejected_counts"][
-            rejected_field
-        ] = 0
-        invalid_rejection["input_sha256"] = _summary_input_hash(
-            invalid_rejection
-        )
+        invalid_rejection["count_by_category"]["rejected_counts"][rejected_field] = 0
+        invalid_rejection["input_sha256"] = _summary_input_hash(invalid_rejection)
         with pytest.raises(UhcRetainedDatasetError, match="unaccounted"):
             validate_uhc_summary_input(invalid_rejection)
 

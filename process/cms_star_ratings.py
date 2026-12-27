@@ -689,9 +689,7 @@ async def _validate_staged_family(
         "npi_link_rows": int(await db.scalar(f'SELECT COUNT(*) FROM "{db_schema}"."{npi_stage}";') or 0),
         "hospital_price_link_rows": int(await db.scalar(f'SELECT COUNT(*) FROM "{db_schema}"."{hp_stage}";') or 0),
     }
-    min_facilities = (
-        1 if test_mode else int(os.getenv("HLTHPRT_CMS_STAR_RATINGS_MIN_FACILITIES", str(DEFAULT_MIN_FACILITY_ROWS)))
-    )
+    min_facilities = 1 if test_mode else int(DEFAULT_MIN_FACILITY_ROWS)
     if counts_by_table["facility_rows"] < min_facilities:
         raise RuntimeError(
             f"CMS Care Compare staged facility count {counts_by_table['facility_rows']} below minimum {min_facilities}."
@@ -824,9 +822,7 @@ def _resolve_cms_run_flags(ctx: dict[str, Any], task: Mapping[str, Any]) -> tupl
     test_mode = bool(ctx["context"].get("test_mode", False))
     if test_mode and not (os.getenv("HLTHPRT_TEST_DATABASE_SUFFIX") or "").strip():
         raise RuntimeError("HLTHPRT_TEST_DATABASE_SUFFIX must be set for CMS Star Ratings --test runs.")
-    force_reimport = bool(
-        task.get("force_reimport") or task.get("force") or os.getenv("HLTHPRT_CMS_STAR_RATINGS_FORCE") in {"1", "true"}
-    )
+    force_reimport = bool(task.get("force_reimport") or task.get("force"))
     check_only = bool(task.get("check_only", False))
     return test_mode, force_reimport, check_only
 
@@ -914,11 +910,11 @@ async def process_cms_star_ratings_data(ctx: dict[str, Any], task: dict[str, Any
                 import_date=ctx["import_date"],
                 now=now,
                 test_mode=test_mode,
-                test_row_limit=int(os.getenv("HLTHPRT_CMS_STAR_RATINGS_TEST_ROWS", str(DEFAULT_TEST_ROW_LIMIT))),
+                test_row_limit=int(DEFAULT_TEST_ROW_LIMIT),
             )
 
         await raise_if_cancelled(ctx, task)
-        batch_size = int(os.getenv("HLTHPRT_CMS_STAR_RATINGS_BATCH_SIZE", str(DEFAULT_BATCH_SIZE)))
+        batch_size = int(DEFAULT_BATCH_SIZE)
         npi_link_stats, hp_link_stats = await _stage_and_link_family(
             db_schema, stage_by_model, facility_rows, measure_rows, source_state_rows, batch_size
         )

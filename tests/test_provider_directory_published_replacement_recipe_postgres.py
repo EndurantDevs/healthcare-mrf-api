@@ -276,7 +276,7 @@ async def _recipe_case(monkeypatch, *, archive_complete):
                 monkeypatch.setattr(case.database, "_database_name", url.database)
                 for model in (native.EntityAddressUnified, *native.SUPPORT_TABLE_MODELS):
                     monkeypatch.setattr(model.__table__, "schema", case.schema)
-                monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", "3")
+                monkeypatch.setattr(native, "DEFAULT_MIN_ROWS", 3)
                 await _create_recipe_models(case)
                 await _seed_spatial_inputs(case)
                 await _publish_npi_fixture_generation(case.database, case.schema)

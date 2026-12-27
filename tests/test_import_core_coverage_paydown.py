@@ -138,8 +138,8 @@ def test_status_serialization_and_sink_settings(monkeypatch):
     assert status_events._auth_headers() == {}
     monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_TOKEN", " secret ")
     assert status_events._auth_headers() == {"Authorization": "Bearer secret"}
-    monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_TIMEOUT_SECONDS", "0")
-    monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_THROTTLE_SECONDS", "-1")
+    monkeypatch.setattr(status_events, "IMPORT_STATUS_EVENT_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr(status_events, "IMPORT_STATUS_EVENT_THROTTLE_SECONDS", -1.0)
     assert status_events._timeout_seconds() == 0.1
     assert status_events._throttle_seconds() == 0.0
 
@@ -147,21 +147,15 @@ def test_status_serialization_and_sink_settings(monkeypatch):
 def test_status_enqueue_filters_throttles_and_bounds_queue(monkeypatch):
     loop = _LoopProbe()
     queue = _QueueProbe()
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
     monkeypatch.setattr(status_events.asyncio, "get_running_loop", lambda: loop)
     monkeypatch.setattr(status_events, "_ensure_queue", lambda _loop: queue)
     monkeypatch.setattr(status_events.time, "monotonic", lambda: 10.0)
     monkeypatch.setattr(status_events, "_throttle_seconds", lambda: 30.0)
 
     status_events.enqueue_status_event({"status": "running"})
-    status_events.enqueue_status_event(
-        {"run_id": "run-1", "status": "running", "phase_detail": "read"}
-    )
-    status_events.enqueue_status_event(
-        {"run_id": "run-1", "status": "running", "phase_detail": "read"}
-    )
+    status_events.enqueue_status_event({"run_id": "run-1", "status": "running", "phase_detail": "read"})
+    status_events.enqueue_status_event({"run_id": "run-1", "status": "running", "phase_detail": "read"})
     status_events.enqueue_status_event({"run_id": "run-1", "status": "succeeded"})
 
     assert [event["status"] for event in queue.items] == ["running", "succeeded"]
@@ -182,9 +176,7 @@ def test_status_enqueue_handles_absent_sink_and_event_loop(monkeypatch):
     monkeypatch.setattr(status_events, "_status_event_url", lambda: "")
     status_events.enqueue_status_event({"run_id": "run-1", "status": "running"})
 
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
 
     def no_running_loop():
         raise RuntimeError("no loop")
@@ -196,9 +188,7 @@ def test_status_enqueue_handles_absent_sink_and_event_loop(monkeypatch):
 def test_status_publisher_recovers_stale_loops_and_flushes_edge_states(monkeypatch):
     """Preserve events across stale owners, full pending buffers, and loop changes."""
 
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
 
     def no_running_loop():
         raise RuntimeError("no loop")
@@ -208,9 +198,7 @@ def test_status_publisher_recovers_stale_loops_and_flushes_edge_states(monkeypat
 
     stale_loop = SimpleNamespace(is_running=lambda: False)
     status_events._publisher_state.loop = stale_loop
-    status_events.enqueue_status_event(
-        {"run_id": "run-stale", "status": "running"}
-    )
+    status_events.enqueue_status_event({"run_id": "run-stale", "status": "running"})
     assert status_events._publisher_state.pending[-1]["run_id"] == "run-stale"
 
     class RejectingLoop:
@@ -229,19 +217,13 @@ def test_status_publisher_recovers_stale_loops_and_flushes_edge_states(monkeypat
         "get_running_loop",
         lambda: current_loop,
     )
-    status_events.enqueue_status_event(
-        {"run_id": "run-rejected", "status": "running"}
-    )
+    status_events.enqueue_status_event({"run_id": "run-rejected", "status": "running"})
     assert status_events._publisher_state.pending[-1]["run_id"] == "run-rejected"
 
-    monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_QUEUE_SIZE", "1")
+    monkeypatch.setattr(status_events, "IMPORT_STATUS_EVENT_QUEUE_SIZE", 1)
     status_events._append_pending_event_locked({"status": "missing-run"})
-    status_events._append_pending_event_locked(
-        {"run_id": "run-bounded", "status": "running"}
-    )
-    assert list(status_events._publisher_state.pending) == [
-        {"run_id": "run-bounded", "status": "running"}
-    ]
+    status_events._append_pending_event_locked({"run_id": "run-bounded", "status": "running"})
+    assert list(status_events._publisher_state.pending) == [{"run_id": "run-bounded", "status": "running"}]
 
 
 def test_status_publisher_flushes_missing_and_loop_change_states(monkeypatch):
@@ -262,8 +244,8 @@ def test_status_publisher_flushes_missing_and_loop_change_states(monkeypatch):
             "run-unhandled": {"run_id": "run-unhandled", "status": "running"},
         }
     )
-    status_events._publisher_state.flush_handle_by_run["run-handled"] = (
-        SimpleNamespace(cancel=lambda: cancelled_run_ids.append("run-handled"))
+    status_events._publisher_state.flush_handle_by_run["run-handled"] = SimpleNamespace(
+        cancel=lambda: cancelled_run_ids.append("run-handled")
     )
     status_events._flush_all_coalesced(loop)
     assert cancelled_run_ids == ["run-handled"]
@@ -290,7 +272,7 @@ def test_status_publisher_flushes_missing_and_loop_change_states(monkeypatch):
     old_handle = SimpleNamespace(cancel=lambda: cancelled_run_ids.append("old-loop"))
     status_events._publisher_state.loop = SimpleNamespace(is_running=lambda: False)
     status_events._publisher_state.flush_handle_by_run["old-loop"] = old_handle
-    monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_QUEUE_SIZE", "1")
+    monkeypatch.setattr(status_events, "IMPORT_STATUS_EVENT_QUEUE_SIZE", 1)
     monkeypatch.setattr(
         status_events,
         "_ensure_queue",
@@ -305,9 +287,7 @@ async def test_status_event_bridge_delivers_worker_thread_and_prebound_events(
     monkeypatch,
 ):
     posted_events: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
     monkeypatch.setattr(status_events, "_post_event", posted_events.append)
     monkeypatch.setattr(status_events, "_throttle_seconds", lambda: 0.0)
 
@@ -335,9 +315,7 @@ async def test_status_event_bridge_delivers_worker_thread_and_prebound_events(
 @pytest.mark.asyncio
 async def test_status_event_bridge_worker_loop_cannot_steal_bound_owner(monkeypatch):
     posted_events: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
     monkeypatch.setattr(status_events, "_post_event", posted_events.append)
     monkeypatch.setattr(status_events, "_throttle_seconds", lambda: 0.0)
     status_events.bind_status_event_loop()
@@ -345,9 +323,7 @@ async def test_status_event_bridge_worker_loop_cannot_steal_bound_owner(monkeypa
 
     async def worker_loop() -> None:
         status_events.bind_status_event_loop()
-        status_events.enqueue_status_event(
-            {"run_id": "run-from-worker-loop", "status": "running"}
-        )
+        status_events.enqueue_status_event({"run_id": "run-from-worker-loop", "status": "running"})
 
     await asyncio.to_thread(lambda: asyncio.run(worker_loop()))
     await status_events.flush_status_events()
@@ -361,9 +337,7 @@ async def test_status_event_bridge_coalesces_latest_progress_at_fixed_rate(
     monkeypatch,
 ):
     posted_events: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
     monkeypatch.setattr(status_events, "_post_event", posted_events.append)
     monkeypatch.setattr(status_events, "_throttle_seconds", lambda: 0.02)
     status_events.bind_status_event_loop()
@@ -386,9 +360,7 @@ async def test_status_event_bridge_coalesces_latest_progress_at_fixed_rate(
 @pytest.mark.asyncio
 async def test_status_flush_queue_creation_and_worker_failures(monkeypatch):
     await status_events.flush_status_events()
-    monkeypatch.setattr(
-        status_events, "_status_event_url", lambda: "https://sink.invalid/events"
-    )
+    monkeypatch.setattr(status_events, "_status_event_url", lambda: "https://sink.invalid/events")
     queue = asyncio.Queue()
     status_events._publisher_state.queue = queue
     await status_events.flush_status_events()
@@ -401,7 +373,7 @@ async def test_status_flush_queue_creation_and_worker_failures(monkeypatch):
     monkeypatch.setattr(status_events.asyncio, "wait_for", timeout_wait)
     await status_events.flush_status_events(0.25)
 
-    monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_QUEUE_SIZE", "0")
+    monkeypatch.setattr(status_events, "IMPORT_STATUS_EVENT_QUEUE_SIZE", 0)
     probe = _LoopProbe()
     status_events._publisher_state.queue = None
     status_events._publisher_state.worker = None
@@ -456,9 +428,7 @@ def test_status_post_builds_request_and_reads_response(monkeypatch):
     monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_URL", "https://sink.invalid/events")
     monkeypatch.setenv("HLTHPRT_IMPORT_STATUS_EVENT_TOKEN", "token")
     monkeypatch.setattr(status_events.urllib.request, "urlopen", open_request)
-    status_events._post_event(
-        {"run_id": "run-9", "created_at": dt.datetime(2026, 7, 22)}
-    )
+    status_events._post_event({"run_id": "run-9", "created_at": dt.datetime(2026, 7, 22)})
 
     request = captured_by_name["request"]
     assert request.full_url == "https://sink.invalid/events"

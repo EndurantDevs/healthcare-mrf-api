@@ -131,9 +131,9 @@ def test_evidence_candidate_model_exposes_migrated_audit_columns():
 
 
 def test_native_evidence_settings_and_summary_are_fail_closed(monkeypatch, tmp_path):
-    monkeypatch.setenv(native_alias.ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS_ENV, "8")
+    monkeypatch.setattr(native_alias, "DEFAULT_NATIVE_THREADS", 8)
     assert native_alias._native_threads() == 8
-    monkeypatch.setenv(native_alias.ADDRESS_EVIDENCE_ALIAS_NATIVE_THREADS_ENV, "9")
+    monkeypatch.setattr(native_alias, "DEFAULT_NATIVE_THREADS", 9)
     with pytest.raises(RuntimeError, match="thread count"):
         native_alias._native_threads()
 

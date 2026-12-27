@@ -28,7 +28,6 @@ _IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
 _POINTER_SCHEMA = "provider_directory_editions"
 _FORMULARY_POINTER_SCHEMA = "formulary_editions"
 _FORMULARY_EDITION_RE = re.compile(r"^formulary_edition_[0-9a-f]{32}\Z")
-_CACHE_TTL_ENV = "HLTHPRT_PLATFORM_COVERAGE_CACHE_TTL_SECONDS"
 _DEFAULT_CACHE_TTL_SECONDS = 60.0
 _UNMATERIALIZED_CACHE_TTL_SECONDS = 5.0
 _CACHE_MAX_ENTRIES = 16
@@ -61,13 +60,7 @@ def _qualified(schema_name: str, table_name: str) -> str:
 
 
 def _cache_ttl_seconds() -> float:
-    raw = os.getenv(_CACHE_TTL_ENV)
-    if raw is None or not raw.strip():
-        return _DEFAULT_CACHE_TTL_SECONDS
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return _DEFAULT_CACHE_TTL_SECONDS
+    return _DEFAULT_CACHE_TTL_SECONDS
 
 
 def _session_bind_id(session: Any) -> int | None:

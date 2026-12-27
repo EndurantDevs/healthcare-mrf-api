@@ -46,6 +46,9 @@ ptg_progress = importlib.import_module("process.ptg_parts.progress")
 ptg_config = importlib.import_module("process.ptg_parts.config")
 ptg_provider_quarantine = importlib.import_module("process.ptg_parts.ptg2_provider_quarantine")
 ptg_invalid_price_exclusion = importlib.import_module("process.ptg_parts.ptg2_invalid_price_exclusion")
+ptg_provider_cache = importlib.import_module("process.ptg_parts.provider_cache")
+ptg_source_download = importlib.import_module("process.ptg_parts.source_download")
+ptg_values = importlib.import_module("process.ptg_parts.values")
 
 
 def test_candidate_audit_worker_requires_uvloop_before_startup(monkeypatch):
@@ -317,8 +320,8 @@ def test_default_ptg2_import_id_includes_source_inputs():
 
 
 def test_ptg2_auto_address_refresh_payload_defaults(monkeypatch):
-    monkeypatch.delenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_LIMIT_ENV, raising=False)
-    monkeypatch.delenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_PUBLISH_ENV, raising=False)
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE", 0)
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_PUBLISH", True)
 
     payload = process_ptg._ptg2_auto_address_refresh_payload(
         source_key="source-alpha",
@@ -345,8 +348,8 @@ def test_ptg2_auto_address_refresh_payload_defaults(monkeypatch):
 
 
 def test_ptg2_auto_address_refresh_payload_honors_limit_and_publish_env(monkeypatch):
-    monkeypatch.setenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_LIMIT_ENV, "25")
-    monkeypatch.setenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_PUBLISH_ENV, "false")
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE", 25)
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_PUBLISH", False)
 
     payload = process_ptg._ptg2_auto_address_refresh_payload(
         source_key="source-alpha",
@@ -361,8 +364,8 @@ def test_ptg2_auto_address_refresh_payload_honors_limit_and_publish_env(monkeypa
 
 
 def test_ptg2_auto_address_refresh_skips_test_mode_by_default(monkeypatch):
-    monkeypatch.setenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_ENV, "true")
-    monkeypatch.delenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_TEST_ENV, raising=False)
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_ENABLED", True)
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_TEST_ENABLED", False)
 
     result = asyncio.run(
         process_ptg._enqueue_address_refresh_after_import(
@@ -381,7 +384,7 @@ def test_ptg2_auto_address_refresh_skips_test_mode_by_default(monkeypatch):
 def test_ptg2_auto_address_refresh_enqueues_control_run(monkeypatch):
     control_imports = importlib.import_module("api.control_imports")
     calls = []
-    monkeypatch.setenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_ENV, "true")
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_ENABLED", True)
 
     async def fake_create_import_run(payload):
         calls.append(payload)
@@ -413,7 +416,7 @@ def test_ptg2_auto_address_refresh_enqueues_control_run(monkeypatch):
 
 def test_ptg2_auto_address_refresh_reports_existing_or_enqueue_failure(monkeypatch):
     control_imports = importlib.import_module("api.control_imports")
-    monkeypatch.setenv(process_ptg.PTG2_AUTO_ADDRESS_REFRESH_ENV, "true")
+    monkeypatch.setattr(process_ptg, "PTG2_AUTO_ADDRESS_REFRESH_ENABLED", True)
 
     async def fake_existing_import_run(payload):
         return {"run_id": "run-existing", "importer": payload["importer"]}, False
@@ -1171,8 +1174,9 @@ def test_push_ptg2_objects_uses_each_specialized_copy_path(monkeypatch):
     class BulkTable:
         __tablename__ = "bulk_table"
 
-    monkeypatch.setattr(process_ptg, "_env_bool", lambda *_args: True)
-    monkeypatch.setattr(process_ptg, "_env_int", lambda *_args: 1)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_STREAMING_DEDUPE", True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE", True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_COPY_UPSERT_ROWS", 1)
     monkeypatch.setattr(process_ptg, "_copy_ignore_ptg2_objects", copy_ignore)
     monkeypatch.setattr(process_ptg, "_copy_insert_ptg2_objects", copy_insert)
     monkeypatch.setattr(process_ptg, "_copy_upsert_ptg2_objects", copy_upsert)
@@ -1209,8 +1213,8 @@ def test_push_ptg2_objects_falls_back_to_legacy_push_signature(monkeypatch):
         if "use_copy" in kwargs:
             raise TypeError("unexpected keyword argument 'use_copy'")
 
-    monkeypatch.setattr(process_ptg, "_env_bool", lambda *_args: True)
-    monkeypatch.setattr(process_ptg, "_env_int", lambda *_args: 1)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_STREAMING_DEDUPE", True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_COPY_UPSERT_ROWS", 1)
     monkeypatch.setattr(process_ptg, "_copy_ignore_ptg2_objects", fail_copy)
     monkeypatch.setattr(process_ptg, "_copy_upsert_ptg2_objects", fail_copy)
     monkeypatch.setattr(process_ptg, "push_objects", legacy_push)
@@ -1235,7 +1239,7 @@ def test_push_ptg2_objects_falls_back_to_legacy_push_signature(monkeypatch):
 
 def test_price_set_copy_fence_never_falls_back_to_generic_write(monkeypatch):
     generic_push = AsyncMock()
-    monkeypatch.setattr(process_ptg, "_env_bool", lambda *_args: True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_STREAMING_DEDUPE", True)
     monkeypatch.setattr(
         process_ptg,
         "_copy_ignore_ptg2_objects",
@@ -1259,8 +1263,8 @@ def test_price_set_copy_fence_never_falls_back_to_generic_write(monkeypatch):
 
 def test_push_ptg2_objects_falls_back_after_direct_copy_failure(monkeypatch):
     push_objects = AsyncMock()
-    monkeypatch.setattr(process_ptg, "_env_bool", lambda *_args: True)
-    monkeypatch.setattr(process_ptg, "_env_int", lambda *_args: 250)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE", True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_COPY_UPSERT_ROWS", 250)
     monkeypatch.setattr(
         process_ptg,
         "_copy_insert_ptg2_objects",
@@ -1302,8 +1306,9 @@ def test_push_ptg2_objects_reraises_unrelated_type_errors(monkeypatch):
     class SmallTable:
         __tablename__ = "small_table"
 
-    monkeypatch.setattr(process_ptg, "_env_bool", lambda *_args: False)
-    monkeypatch.setattr(process_ptg, "_env_int", lambda *_args: 250)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_STREAMING_DEDUPE", False)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE", False)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_COPY_UPSERT_ROWS", 250)
     monkeypatch.setattr(process_ptg, "push_objects", fail_push)
 
     with pytest.raises(TypeError, match="database adapter failed"):
@@ -1376,12 +1381,12 @@ def test_ptg2_context_row_hashes_its_canonical_payload():
 def test_source_trace_uses_full_sha256_independent_of_compact_hash_mode(monkeypatch):
     source_url = "https://example.test/in-network-rates.json.gz"
 
-    monkeypatch.setenv("HLTHPRT_PTG2_HASH_MODE", "checksum64")
+    monkeypatch.setattr(ptg_canonical, "PTG2_DEFAULT_HASH_MODE", "checksum64")
     compact_row, compact_set = ptg_import_rows._ptg2_source_trace_rows(
         None,
         source_url,
     )
-    monkeypatch.setenv("HLTHPRT_PTG2_HASH_MODE", "sha256")
+    monkeypatch.setattr(ptg_canonical, "PTG2_DEFAULT_HASH_MODE", "sha256")
     sha256_row, sha256_set = ptg_import_rows._ptg2_source_trace_rows(
         None,
         source_url,
@@ -2831,7 +2836,7 @@ def test_ptg2_toc_parser_accepts_list_shaped_file_fields():
 
 def test_ptg2_toc_parser_accepts_healthsparq_metadata_files(monkeypatch):
     """HealthSparq metadata entries should become normal PTG catalog entries."""
-    monkeypatch.setenv("HLTHPRT_PTG2_HASH_MODE", "checksum64")
+    monkeypatch.setattr(ptg_canonical, "PTG2_DEFAULT_HASH_MODE", "checksum64")
     metadata_url = (
         "https://mrf.healthsparq.com/aetnacvs-egress.nophi.kyruushsq.com/prd/mrf/AETNACVS_I/ASA/latest_metadata.json"
     )
@@ -4016,7 +4021,7 @@ def test_download_raw_artifact_redownloads_bad_gzip_reuse_candidate(monkeypatch,
     store = process_ptg.PTG2ArtifactStore(tmp_path / "store")
 
     monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-    monkeypatch.setenv(process_ptg.PTG2_RANGE_DOWNLOADS_ENV, "false")
+    monkeypatch.setattr(ptg_source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", False)
     artifact = asyncio.run(
         _download_replacement_gzip(
             downloaded_bytes,
@@ -4046,7 +4051,7 @@ def test_download_raw_artifact_redownloads_corrupt_gzip_reuse_candidate(monkeypa
     store = process_ptg.PTG2ArtifactStore(tmp_path / "store")
 
     monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-    monkeypatch.setenv(process_ptg.PTG2_RANGE_DOWNLOADS_ENV, "false")
+    monkeypatch.setattr(ptg_source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", False)
     artifact = asyncio.run(
         _download_replacement_gzip(
             downloaded_bytes,
@@ -4086,18 +4091,20 @@ async def _download_from_test_server(handler, tmp_path):
 
 def _configure_range_download(monkeypatch, *, retries: int | None = None):
     monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-    monkeypatch.setenv(process_ptg.PTG2_RANGE_DOWNLOADS_ENV, "true")
-    monkeypatch.setenv(process_ptg.PTG2_RANGE_DOWNLOAD_MIN_BYTES_ENV, "1")
-    monkeypatch.setenv(
-        process_ptg.PTG2_RANGE_DOWNLOAD_CHUNK_BYTES_ENV,
-        str(1024 * 1024),
+    monkeypatch.setattr(ptg_source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", True)
+    monkeypatch.setattr(ptg_config, "PTG2_DEFAULT_RANGE_DOWNLOAD_MIN_BYTES", 1)
+    monkeypatch.setattr(
+        ptg_config,
+        "PTG2_DEFAULT_RANGE_DOWNLOAD_CHUNK_BYTES",
+        1024 * 1024,
     )
-    monkeypatch.setenv(process_ptg.PTG2_RANGE_DOWNLOAD_TASKS_ENV, "2")
+    monkeypatch.setattr(ptg_config, "PTG2_DEFAULT_RANGE_DOWNLOAD_TASKS", 2)
     if retries is not None:
-        monkeypatch.setenv(process_ptg.PTG2_DOWNLOAD_RETRIES_ENV, str(retries))
-        monkeypatch.setenv(
-            process_ptg.PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV,
-            "0",
+        monkeypatch.setattr(ptg_config, "PTG2_DEFAULT_DOWNLOAD_RETRIES", retries)
+        monkeypatch.setattr(
+            ptg_config,
+            "PTG2_DEFAULT_DOWNLOAD_RETRY_DELAY_SECONDS",
+            0,
         )
 
 
@@ -4206,7 +4213,7 @@ def test_ptg2_packing_helpers_are_order_insensitive_for_sets():
 
 
 def test_ptg2_provider_bucket_count_is_configurable(monkeypatch):
-    monkeypatch.setenv(process_ptg.PTG2_PROVIDER_BUCKET_COUNT_ENV, "16")
+    monkeypatch.setattr(ptg_values, "PTG2_DEFAULT_PROVIDER_BUCKET_COUNT", 16)
 
     assert process_ptg.ptg2_provider_bucket_count() == 16
 
@@ -4296,7 +4303,7 @@ def test_ptg2_provider_reference_cache_round_trips_numeric_and_string_refs(tmp_p
 
 
 def test_ptg2_provider_reference_cache_uses_bounded_memory_lru(tmp_path, monkeypatch):
-    monkeypatch.setenv(process_ptg.PTG2_PROVIDER_CACHE_MEMORY_REFS_ENV, "1")
+    monkeypatch.setattr(ptg_provider_cache, "PTG2_DEFAULT_PROVIDER_CACHE_MEMORY_REFS", 1)
     cache = process_ptg.PTG2ProviderReferenceCache(tmp_path / "provider_refs.sqlite")
     try:
         cache.put(1, [{"__hash__": 1, "npi": [1]}])
@@ -4356,7 +4363,7 @@ def test_ptg2_provider_combo_cache_is_order_insensitive_and_bounded():
 def test_ptg2_fast_provider_union_carries_count_without_npi_materialization(
     monkeypatch,
 ):
-    monkeypatch.setenv(process_ptg.PTG2_FAST_PROVIDER_UNION_ENV, "true")
+    monkeypatch.setattr(ptg_import_rows, "PTG2_DEFAULT_FAST_PROVIDER_UNION", True)
 
     combined_entry, _row = process_ptg._combine_provider_set_entries(
         file_id=1,
@@ -4418,7 +4425,7 @@ def test_ptg2_logical_identity_never_defers_plain_json(monkeypatch, tmp_path):
     raw_path = tmp_path / "rates.json"
     expected = b'{"in_network":[]}'
     raw_path.write_bytes(expected)
-    monkeypatch.setenv(ptg_artifact_streams.PTG2_DEFER_LOGICAL_HASH_BYTES_ENV, "1")
+    monkeypatch.setattr(ptg_artifact_streams, "PTG2_DEFAULT_DEFER_LOGICAL_HASH_BYTES", 1)
 
     logical = process_ptg.logical_artifact_identity(
         raw_path,
@@ -4910,7 +4917,7 @@ def test_ptg2_downloaded_jobs_are_prefetched_concurrently(monkeypatch):
             results.append(downloaded.job["url"])
         return results
 
-    monkeypatch.setenv(process_ptg.PTG2_DOWNLOAD_TASKS_ENV, "2")
+    monkeypatch.setattr(ptg_source_download, "PTG2_DEFAULT_DOWNLOAD_TASKS", 2)
     monkeypatch.setattr(process_ptg, "_download_ptg_job_artifact_sync", fake_download)
 
     yielded = asyncio.run(collect())
@@ -10624,7 +10631,7 @@ def test_download_raw_artifact_aborts_oversize_body(monkeypatch, tmp_path):
             await runner.cleanup()
 
     monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-    monkeypatch.setenv(process_ptg.PTG2_RANGE_DOWNLOADS_ENV, "false")
+    monkeypatch.setattr(ptg_source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", False)
 
     with pytest.raises(RuntimeError, match="max-bytes guard exceeded"):
         asyncio.run(run_download())

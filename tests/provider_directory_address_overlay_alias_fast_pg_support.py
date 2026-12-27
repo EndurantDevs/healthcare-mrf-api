@@ -305,7 +305,7 @@ async def run_parallel_ctas_parity_check(monkeypatch: Any) -> None:
     """Verify parallel CTAS rewrite matches single-statement rewrite row-for-row with zero scratch leak."""
     async with _delta_database(monkeypatch) as (database, schema_name):
         monkeypatch.setattr(fhir, "db", database)
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_PARALLEL_MIN_PAGES", "0")
+        monkeypatch.setattr(alias_fast, "DEFAULT_ALIAS_PARALLEL_MIN_PAGES", 0)
         alias_ref, archive_ref, _state_ref = await _setup_alias_schema(database, schema_name)
         await _seed_archive_and_aliases(database, schema_name, alias_ref, archive_ref)
 
@@ -319,7 +319,7 @@ async def run_parallel_ctas_parity_check(monkeypatch: Any) -> None:
                 parallel_stage, alias_ref, archive_ref, schema=schema_name
             )
 
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_PARALLEL_MIN_PAGES", "9999999")
+        monkeypatch.setattr(alias_fast, "DEFAULT_ALIAS_PARALLEL_MIN_PAGES", 9999999)
         single_mat, single_res = await fhir._rewrite_address_overlay_alias_rows(
             single_stage, alias_ref, archive_ref, schema=schema_name
         )
@@ -482,7 +482,7 @@ async def run_parallel_stage_indexes_check(monkeypatch: Any) -> None:
     """Verify bounded parallel stage-only index builder creates all seven valid indexes."""
     async with _delta_database(monkeypatch) as (database, schema_name):
         monkeypatch.setattr(fhir, "db", database)
-        monkeypatch.setenv("HLTHPRT_OVERLAY_STAGE_INDEX_CONCURRENCY", "3")
+        monkeypatch.setattr(alias_fast, "DEFAULT_STAGE_INDEX_CONCURRENCY", 3)
         stage_table = "provider_directory_address_overlay_stage_idxtest"
         stage_ref = await _create_stage_table(database, schema_name, stage_table)
         await _seed_stage_records(database, stage_ref, duplicate_copies=5)
@@ -518,7 +518,7 @@ async def run_multi_hop_cleanup_check(monkeypatch: Any) -> None:
     """Verify frozen multi-hop alias chains fail closed and leave zero scratch tables."""
     async with _delta_database(monkeypatch) as (database, schema_name):
         monkeypatch.setattr(fhir, "db", database)
-        monkeypatch.setenv("HLTHPRT_OVERLAY_ALIAS_PARALLEL_MIN_PAGES", "0")
+        monkeypatch.setattr(alias_fast, "DEFAULT_ALIAS_PARALLEL_MIN_PAGES", 0)
         qschema = fhir._q(schema_name)
         alias_ref, archive_ref, _state_ref = await _setup_alias_schema(database, schema_name)
         await _seed_archive_and_aliases(database, schema_name, alias_ref, archive_ref)

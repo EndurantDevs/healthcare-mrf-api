@@ -17,28 +17,21 @@ import pytest
 
 import process.formulary_fhir.uhc_drug_acquisition as acquisition
 import process.formulary_fhir.uhc_drug_transport as transport
-from process.provider_directory_retained_artifact_base import RetainedArtifactError
 from process import provider_directory_retained_blob_staging as staging_io
 from process.formulary_fhir.source_artifact_contract import (
     SourceArtifactIdentity,
-)
-from process.formulary_fhir.source_artifact_contract import (
     VerifiedSourceArtifact,
-)
-from process.formulary_fhir.source_artifact_contract import (
     VerifiedSourceArtifactSet,
+    artifact_set_sha256,
 )
-from process.formulary_fhir.source_artifact_contract import artifact_set_sha256
+from process.provider_directory_retained_artifact_base import RetainedArtifactError
 from tests.uhc_drug_parser_test_support import source_record
-
 
 SOURCE_ID = "uhc-official-formulary-mrf"
 FILE_SET = "a" * 64
 PROJECTION = "b" * 64
 VERIFIED_AT = dt.datetime(2026, 8, 10, tzinfo=dt.UTC)
-VALID_BODY = json.dumps(
-    [source_record()], sort_keys=True, separators=(",", ":")
-).encode()
+VALID_BODY = json.dumps([source_record()], sort_keys=True, separators=(",", ":")).encode()
 
 pytest_plugins = ("tests.provider_directory_retained_reader_fixtures",)
 
@@ -53,9 +46,7 @@ def _identity(index: int, body: bytes = VALID_BODY) -> SourceArtifactIdentity:
         raw_listing_projection_sha256=PROJECTION,
         family=family,
         file_name=file_name,
-        source_url=(
-            "https://providermrf.uhc.com/api/stream/" f"ui/{family}/drugs/{file_name}"
-        ),
+        source_url=(f"https://providermrf.uhc.com/api/stream/ui/{family}/drugs/{file_name}"),
         catalog_modified_at="2026-08-10T00:00:00Z",
         catalog_entry_sha256=f"{index + 11:064x}",
         expected_byte_count=len(body),
@@ -194,9 +185,7 @@ def _install_acquisition_mocks(
         "load_complete_source_artifact_set",
         AsyncMock(return_value=verified_artifacts),
     )
-    monkeypatch.setattr(
-        acquisition, "validate_retained_uhc_drug_artifact", lambda *_args, **_kwargs: 1
-    )
+    monkeypatch.setattr(acquisition, "validate_retained_uhc_drug_artifact", lambda *_args, **_kwargs: 1)
     if bind is not None:
         monkeypatch.setattr(transport, "bind_verified_source_artifact", bind)
 
@@ -210,7 +199,7 @@ async def test_acquisition_downloads_pending_once_and_reuses_verified(
         "HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_ROOT",
         str(tmp_path / "artifacts"),
     )
-    monkeypatch.setenv("HLTHPRT_UHC_FORMULARY_MIN_FREE_BYTES", "1")
+    monkeypatch.setattr(transport, "DEFAULT_MIN_FREE_BYTES", 1)
     staging_root = tmp_path / "staging"
     staging_root.mkdir()
     monkeypatch.setattr(transport, "_download_directory", lambda: staging_root)
@@ -249,9 +238,7 @@ async def test_acquisition_downloads_pending_once_and_reuses_verified(
     assert acquisition_result.downloaded_file_count == 2
     assert acquisition_result.reused_file_count == 46
     assert acquisition_result.downloaded_byte_count == 2 * len(VALID_BODY)
-    assert set(session.requested_urls) == {
-        identity.source_url for identity in pending_identities
-    }
+    assert set(session.requested_urls) == {identity.source_url for identity in pending_identities}
     assert bind.await_count == 2
     assert {progress_row[2:] for progress_row in progress_rows} == {
         (identity.family, identity.file_name) for identity in pending_identities
@@ -351,13 +338,9 @@ async def test_current_acquisition_uses_retained_listing_proof_once(
 
     load.side_effect = load_inside_claim
     source_registration = AsyncMock(return_value=source_binding)
-    monkeypatch.setattr(
-        acquisition, "register_uhc_formulary_source", source_registration
-    )
+    monkeypatch.setattr(acquisition, "register_uhc_formulary_source", source_registration)
     claim_guard = AsyncMock()
-    monkeypatch.setattr(
-        acquisition, "require_active_uhc_drug_source_acquisition", claim_guard
-    )
+    monkeypatch.setattr(acquisition, "require_active_uhc_drug_source_acquisition", claim_guard)
     monkeypatch.setattr(
         acquisition,
         "run_with_uhc_drug_source_acquisition_lease",
@@ -394,10 +377,7 @@ def test_staging_directory_is_descriptor_validated_and_private(
     assert staging.is_dir()
     assert os.stat(staging).st_uid == os.geteuid()
     assert os.stat(staging).st_mode & 0o777 == 0o700
-    assert (
-        staging_io.prepare_retained_artifact_staging_directory("uhc-formulary")
-        == staging
-    )
+    assert staging_io.prepare_retained_artifact_staging_directory("uhc-formulary") == staging
 
 
 def test_staging_directory_rejects_symlink_escape(

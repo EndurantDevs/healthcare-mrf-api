@@ -4,27 +4,16 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
-from datetime import UTC, datetime
 import hashlib
 import inspect
 import os
-from pathlib import Path
 import re
 import tempfile
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 
 from process.control_cancel import ImportCancelledError
-from process.nppes_public_evidence_artifacts import (
-    RetainedHttpArtifact as _RetainedHttpArtifact,
-    atomic_write_index as _atomic_write_index,
-    canonical_cms_url as _canonical_cms_url,
-    index_path as _index_path,
-    nppes_artifact_store,
-    retained_path as _retained_path,
-    resolve_nppes_artifact_root,
-    retain_verified_inode as _retain_verified_inode,
-    verified_cached_artifact as _verified_cached_artifact,
-)
 from process.nppes_public_evidence_archive import (
     NPPES_LISTING_URL,
     NppesArchiveCandidate,
@@ -33,15 +22,23 @@ from process.nppes_public_evidence_archive import (
     parse_official_nppes_listing,
     validate_nppes_archive_candidate,
 )
-from process.nppes_public_evidence_http import (
-    HttpStreamResult as _HttpStreamResult,
-    stream_official_url as _stream_official_url,
+from process.nppes_public_evidence_artifacts import RetainedHttpArtifact as _RetainedHttpArtifact
+from process.nppes_public_evidence_artifacts import atomic_write_index as _atomic_write_index
+from process.nppes_public_evidence_artifacts import canonical_cms_url as _canonical_cms_url
+from process.nppes_public_evidence_artifacts import index_path as _index_path
+from process.nppes_public_evidence_artifacts import (
+    nppes_artifact_store,
+    resolve_nppes_artifact_root,
 )
+from process.nppes_public_evidence_artifacts import retain_verified_inode as _retain_verified_inode
+from process.nppes_public_evidence_artifacts import retained_path as _retained_path
+from process.nppes_public_evidence_artifacts import verified_cached_artifact as _verified_cached_artifact
+from process.nppes_public_evidence_http import HttpStreamResult as _HttpStreamResult
+from process.nppes_public_evidence_http import stream_official_url as _stream_official_url
 from process.ptg_parts.artifacts import PTG2ArtifactStore, sha256_file
 from process.ptg_parts.input_artifact_retention import (
     async_named_artifact_lock,
 )
-
 
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", flags=re.ASCII)
 _DEFAULT_MAX_ARCHIVE_BYTES = 4 * 1024**3
@@ -115,10 +112,7 @@ def validate_nppes_listing_snapshot(candidate: object) -> NppesListingSnapshot:
             or not 1 <= candidate.byte_count <= _MAX_LISTING_BYTES
             or type(candidate.candidates) is not tuple
             or not candidate.candidates
-            or any(
-                type(archive_candidate) is not NppesArchiveCandidate
-                for archive_candidate in candidate.candidates
-            )
+            or any(type(archive_candidate) is not NppesArchiveCandidate for archive_candidate in candidate.candidates)
             or type(candidate.acquired_at) is not str
         ):
             raise archive_error()
@@ -130,8 +124,7 @@ def validate_nppes_listing_snapshot(candidate: object) -> NppesListingSnapshot:
         ):
             raise archive_error()
         fixed_candidates = tuple(
-            validate_nppes_archive_candidate(archive_candidate)
-            for archive_candidate in candidate.candidates
+            validate_nppes_archive_candidate(archive_candidate) for archive_candidate in candidate.candidates
         )
         parsed_candidates = parse_official_nppes_listing(raw_listing)
         if fixed_candidates != parsed_candidates:
@@ -248,10 +241,7 @@ async def _published_retained_artifact(
         staged_path,
     )
     await _invoke_cancel(cancel_check)
-    if (
-        staged_digest != stream_result.sha256
-        or staged_bytes != stream_result.byte_count
-    ):
+    if staged_digest != stream_result.sha256 or staged_bytes != stream_result.byte_count:
         raise archive_error()
     durable_path = await asyncio.to_thread(
         _retain_verified_inode,
@@ -317,16 +307,18 @@ async def acquire_nppes_listing(
         if len(raw_html) != retained.byte_count:
             raise archive_error()
         candidates = parse_official_nppes_listing(raw_html)
-        snapshot = validate_nppes_listing_snapshot(NppesListingSnapshot(
-            path=retained.path,
-            listing_sha256=retained.sha256,
-            byte_count=retained.byte_count,
-            candidates=candidates,
-            etag=retained.etag,
-            last_modified=retained.last_modified,
-            acquired_at=retained.acquired_at,
-        ))
-    except (asyncio.CancelledError, ImportCancelledError):
+        snapshot = validate_nppes_listing_snapshot(
+            NppesListingSnapshot(
+                path=retained.path,
+                listing_sha256=retained.sha256,
+                byte_count=retained.byte_count,
+                candidates=candidates,
+                etag=retained.etag,
+                last_modified=retained.last_modified,
+                acquired_at=retained.acquired_at,
+            )
+        )
+    except asyncio.CancelledError, ImportCancelledError:
         raise
     except Exception:
         normalized_error = archive_error()
@@ -348,10 +340,7 @@ async def acquire_nppes_archive(
         fixed_candidate = validate_nppes_archive_candidate(candidate)
         if type(listing_sha256) is not str or _SHA256_RE.fullmatch(listing_sha256) is None:
             raise archive_error()
-        max_bytes = _positive_limit(
-            os.getenv("HLTHPRT_NPPES_MAX_ARCHIVE_BYTES"),
-            _DEFAULT_MAX_ARCHIVE_BYTES,
-        )
+        max_bytes = _DEFAULT_MAX_ARCHIVE_BYTES
         retained = await _acquire_url(
             store,
             fixed_candidate.source_url,
@@ -369,7 +358,7 @@ async def acquire_nppes_archive(
             last_modified=retained.last_modified,
             acquired_at=retained.acquired_at,
         )
-    except (asyncio.CancelledError, ImportCancelledError):
+    except asyncio.CancelledError, ImportCancelledError:
         raise
     except Exception:
         normalized_error = archive_error()

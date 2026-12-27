@@ -14,12 +14,13 @@ from tests.ext_utils_import_coverage_support import (
     _BrokenHeaders,
     _Client,
     _CopyDriver,
+    _fake_table,
+    _fixed_download_timeout,
     _InsertStatement,
     _Request,
     _Response,
-    _fake_table,
-    _fixed_download_timeout,
 )
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -149,16 +150,14 @@ async def test_push_objects_conflict_target_and_status_refusals(monkeypatch):
     monkeypatch.setattr(
         utils,
         "inspect",
-        lambda _table: SimpleNamespace(
-            primary_key=[SimpleNamespace(name="id")]
-        ),
+        lambda _table: SimpleNamespace(primary_key=[SimpleNamespace(name="id")]),
     )
     monkeypatch.setattr(
         utils.db,
         "insert",
         lambda _table: _InsertStatement(successful_status),
     )
-    monkeypatch.setenv("HLTHPRT_MAX_INSERT_PARAMETERS", "0")
+    monkeypatch.setattr(utils, "MAX_INSERT_PARAMETERS", 0)
 
     await utils.push_objects(
         [{"id": 1, "value": "one"}],

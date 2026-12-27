@@ -22,9 +22,7 @@ class _FalseyProgress:
 def test_price_progress_reports_only_positive_amounts() -> None:
     progress_events: list[tuple[str, int]] = []
 
-    with price.observe_shared_price_progress(
-        lambda metric, amount: progress_events.append((metric, amount))
-    ):
+    with price.observe_shared_price_progress(lambda metric, amount: progress_events.append((metric, amount))):
         price._report_price_progress("rows", 0)
         price._report_price_progress("rows", 2)
     price._report_price_progress("rows", 3)
@@ -63,28 +61,22 @@ def test_copy_work_memory_accepts_only_safe_postgres_literals(
     ("value", "expected"),
     (
         (None, None),
-        ("", None),
-        ("0", None),
-        ("1", 1),
+        (0, None),
+        (1, 1),
         (
-            str(price._MAX_COPY_PARALLEL_WORKERS_PER_GATHER),
+            price._MAX_COPY_PARALLEL_WORKERS_PER_GATHER,
             price._MAX_COPY_PARALLEL_WORKERS_PER_GATHER,
         ),
-        ("-1", None),
+        (-1, None),
         ("not-an-int", None),
-        (str(price._MAX_COPY_PARALLEL_WORKERS_PER_GATHER + 1), None),
+        (price._MAX_COPY_PARALLEL_WORKERS_PER_GATHER + 1, None),
     ),
 )
 def test_copy_parallelism_is_bounded_and_zero_disables_it(
-    monkeypatch: pytest.MonkeyPatch,
-    value: str | None,
+    value: object,
     expected: int | None,
 ) -> None:
-    if value is None:
-        monkeypatch.delenv(price._COPY_PARALLEL_WORKERS_ENV, raising=False)
-    else:
-        monkeypatch.setenv(price._COPY_PARALLEL_WORKERS_ENV, value)
-    assert price._copy_parallel_workers_per_gather() == expected
+    assert price._copy_parallel_workers_per_gather(value) == expected
 
 
 @pytest.mark.asyncio
@@ -120,9 +112,7 @@ async def test_copy_settings_skip_absent_limits() -> None:
 async def test_price_encoder_prerequisite_guards(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    chunks = price._encoder_stdout_chunks(
-        SimpleNamespace(stdout=None), metrics={}, started_at=0.0
-    )
+    chunks = price._encoder_stdout_chunks(SimpleNamespace(stdout=None), metrics={}, started_at=0.0)
     with pytest.raises(RuntimeError, match="stdout is closed"):
         await anext(chunks)
 
@@ -160,11 +150,7 @@ def test_price_stream_summary_fails_closed_without_one_object(
 
 
 def test_price_stream_summary_uses_last_authenticated_frame() -> None:
-    stderr = (
-        b'PTG2_SERVING_BINARY_COPY\t{"row_count":1}\n'
-        b"noise\n"
-        b'PTG2_SERVING_BINARY_COPY\t{"row_count":2}\n'
-    )
+    stderr = b'PTG2_SERVING_BINARY_COPY\t{"row_count":1}\nnoise\nPTG2_SERVING_BINARY_COPY\t{"row_count":2}\n'
     assert price._parse_shared_price_stream_summary(stderr) == {"row_count": 2}
 
 
@@ -423,9 +409,7 @@ async def test_publish_price_artifacts_always_drops_its_stage(
     else:
         assert await call is publication
         publish_blocks.assert_awaited_once()
-    status.assert_awaited_once_with(
-        'DROP TABLE IF EXISTS "mrf"."ptg2_v3_block_stage_price7" CASCADE;'
-    )
+    status.assert_awaited_once_with('DROP TABLE IF EXISTS "mrf"."ptg2_v3_block_stage_price7" CASCADE;')
 
 
 @pytest.mark.asyncio
@@ -477,11 +461,7 @@ async def test_staged_publish_keeps_one_layout_snapshot_and_falsey_callback(
         )
 
     assert publish_blocks.await_args.kwargs["progress_callback"] is callback
-    assert (
-        publish_attributes.await_args.kwargs["dictionary_table"] == "frozen_dictionary"
-    )
-    assert publish_attributes.await_args.kwargs["constant_values"] == {
-        "setting": "outpatient"
-    }
+    assert publish_attributes.await_args.kwargs["dictionary_table"] == "frozen_dictionary"
+    assert publish_attributes.await_args.kwargs["constant_values"] == {"setting": "outpatient"}
     assert price_publication.price_atom_constant_keys == {"setting_key": 7}
     assert price_publication.price_atom_constant_values == {"setting": "outpatient"}

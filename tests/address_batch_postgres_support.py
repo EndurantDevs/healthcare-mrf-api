@@ -33,7 +33,7 @@ async def stamp_database(monkeypatch):
     schema = "address_stamp_batch_test_" + uuid4().hex[:12]
     await database.status(f'CREATE SCHEMA "{schema}"')
     monkeypatch.setattr(address_canon, "db", database)
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_ZIP_RESTORE_ENABLED", "0")
+    monkeypatch.setattr(address_canon, "DEFAULT_ZIP_RESTORE_ENABLED", False)
     try:
         path = Path(__file__).resolve().parents[1] / "alembic/versions/20260611100000_address_canonical_foundation.py"
         spec = importlib.util.spec_from_file_location("address_batch_foundation", path)

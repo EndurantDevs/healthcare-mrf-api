@@ -9,6 +9,12 @@ import json
 import pytest
 
 import process.provider_directory_physical_projection as projection_facade
+from process.provider_directory_physical_projection import (
+    PROJECTION_MIXED_RESOURCE_TYPE,
+    ProviderDirectoryProjectionError,
+    projection_completeness_manifest,
+    projection_recipe_identity,
+)
 from process.provider_directory_projection_contract import (
     _basic_physical_projection_proof,
     projection_proof_shard,
@@ -22,12 +28,6 @@ from process.provider_directory_projection_types import (
     PhysicalProjectionProof,
     PreparedProjectionStage,
     ProjectionStage,
-)
-from process.provider_directory_physical_projection import (
-    PROJECTION_MIXED_RESOURCE_TYPE,
-    ProviderDirectoryProjectionError,
-    projection_completeness_manifest,
-    projection_recipe_identity,
 )
 
 
@@ -156,13 +156,9 @@ def test_projection_synchronous_commit_is_validated_after_set():
         asyncio.run(set_local_projection_synchronous_commit(database, "remote_apply"))
 
 
-def test_projection_wal_compression_is_bounded_and_privilege_aware(monkeypatch):
+def test_projection_wal_compression_is_bounded_and_privilege_aware():
     database = _WalCompressionDatabase()
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-        "auto",
-    )
-    assert asyncio.run(set_local_projection_wal_compression(database)) == "zstd"
+    assert asyncio.run(set_local_projection_wal_compression(database, mode="auto")) == "zstd"
     assert database.status_statements == ["SET LOCAL wal_compression = zstd;"]
 
     lz4_fallback = _WalCompressionDatabase(algorithm="lz4")
@@ -177,27 +173,19 @@ def test_projection_wal_compression_is_bounded_and_privilege_aware(monkeypatch):
     assert asyncio.run(set_local_projection_wal_compression(unavailable)) is None
     assert unavailable.status_statements == []
 
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-        "on",
-    )
     with pytest.raises(
         ProviderDirectoryProjectionError,
         match="wal_compression_unavailable",
     ):
-        asyncio.run(set_local_projection_wal_compression(unavailable))
+        asyncio.run(set_local_projection_wal_compression(unavailable, mode="on"))
 
 
-def test_projection_wal_compression_rejects_invalid_configuration(monkeypatch):
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_PROJECTION_WAL_COMPRESSION",
-        "sometimes",
-    )
+def test_projection_wal_compression_rejects_invalid_configuration():
     with pytest.raises(
         ProviderDirectoryProjectionError,
         match="wal_compression_invalid",
     ):
-        asyncio.run(set_local_projection_wal_compression(_WalCompressionDatabase()))
+        asyncio.run(set_local_projection_wal_compression(_WalCompressionDatabase(), mode="sometimes"))
 
 
 def _digest(label: str) -> str:
@@ -300,66 +288,68 @@ def test_recipe_reuse_requires_exact_artifact_and_transform_contract_hashes():
     assert baseline.recipe_id != different_transform.recipe_id
 
 
+_STRUCTURAL_FACADE_SYMBOLS = {
+    "PROJECTION_ADMISSION_CONTRACT_ID",
+    "PROJECTION_INPUT_BLOCK_MAX_BYTES",
+    "PROJECTION_INPUT_BLOCK_MAX_DOCUMENTS",
+    "PROJECTION_INPUT_BLOCK_MAX_RESOURCES",
+    "PROJECTION_MIXED_RESOURCE_TYPE",
+    "PROJECTION_RECIPE_CONTRACT_ID",
+    "PhysicalProjectionRecipeIdentity",
+    "ProjectionChildStreamFactory",
+    "ProjectionAdmissionIdentity",
+    "ProjectionAdmissionInputBlock",
+    "ProjectionAdmissionTerminalZero",
+    "ProjectionClaim",
+    "ProjectionCompletenessManifest",
+    "ProjectionInputBlock",
+    "ProjectionLease",
+    "ProjectionRecipeIdentity",
+    "ProjectionShardClaim",
+    "ProjectionShardSpec",
+    "ProviderDirectoryProjectionBusy",
+    "ProviderDirectoryProjectionError",
+    "ProviderDirectoryProjectionLeaseLost",
+    "claim_projection_recipe",
+    "claim_projection_shard",
+    "finalize_projection",
+    "heartbeat_projection_lease",
+    "heartbeat_projection_shard",
+    "materialize_projection_shards",
+    "projection_admission_consumer_id",
+    "projection_admission_identity",
+    "projection_admission_input_block",
+    "projection_admission_terminal_zero",
+    "projection_completeness_manifest",
+    "projection_input_block",
+    "projection_input_set_sha256",
+    "projection_recipe_identity",
+    "projection_shard_spec",
+    "register_projection_admission",
+    "register_projection_workset",
+    "validated_physical_projection_recipe_identity",
+    "validated_projection_recipe_identity",
+}
+_CANDIDATE_FACADE_SYMBOLS = {
+    "PROJECTION_CONTENT_HASH_CONTRACT_ID",
+    "PROJECTION_PROOF_SHARD_CONTRACT_ID",
+    "PhysicalProjectionProof",
+    "ProjectionProofShard",
+    "canonical_row_digest",
+    "canonical_row_line",
+    "physical_projection_proof",
+    "prepare_projection_proof_shard",
+    "projection_proof_shard",
+    "projection_reducer_proof",
+    "reduced_physical_projection_proof",
+}
+
+
 def test_public_facade_exposes_projection_operations():
     """Expose only supported structural, materialization, and finalization contracts."""
 
-    structural_symbols = {
-        "PROJECTION_ADMISSION_CONTRACT_ID",
-        "PROJECTION_INPUT_BLOCK_MAX_BYTES",
-        "PROJECTION_INPUT_BLOCK_MAX_DOCUMENTS",
-        "PROJECTION_INPUT_BLOCK_MAX_RESOURCES",
-        "PROJECTION_MIXED_RESOURCE_TYPE",
-        "PROJECTION_RECIPE_CONTRACT_ID",
-        "PhysicalProjectionRecipeIdentity",
-        "ProjectionChildStreamFactory",
-        "ProjectionAdmissionIdentity",
-        "ProjectionAdmissionInputBlock",
-        "ProjectionAdmissionTerminalZero",
-        "ProjectionClaim",
-        "ProjectionCompletenessManifest",
-        "ProjectionInputBlock",
-        "ProjectionLease",
-        "ProjectionRecipeIdentity",
-        "ProjectionShardClaim",
-        "ProjectionShardSpec",
-        "ProviderDirectoryProjectionBusy",
-        "ProviderDirectoryProjectionError",
-        "ProviderDirectoryProjectionLeaseLost",
-        "claim_projection_recipe", "claim_projection_shard",
-        "finalize_projection",
-        "heartbeat_projection_lease",
-        "heartbeat_projection_shard",
-        "materialize_projection_shards",
-        "projection_admission_consumer_id",
-        "projection_admission_identity",
-        "projection_admission_input_block",
-        "projection_admission_terminal_zero",
-        "projection_completeness_manifest",
-        "projection_input_block",
-        "projection_input_set_sha256",
-        "projection_recipe_identity",
-        "projection_shard_spec",
-        "register_projection_admission",
-        "register_projection_workset",
-        "validated_physical_projection_recipe_identity",
-        "validated_projection_recipe_identity",
-    }
-    candidate_symbols = {
-        "PROJECTION_CONTENT_HASH_CONTRACT_ID",
-        "PROJECTION_PROOF_SHARD_CONTRACT_ID",
-        "PhysicalProjectionProof",
-        "ProjectionProofShard",
-        "canonical_row_digest",
-        "canonical_row_line",
-        "physical_projection_proof",
-        "prepare_projection_proof_shard",
-        "projection_proof_shard",
-        "projection_reducer_proof",
-        "reduced_physical_projection_proof",
-    }
-
-    assert set(projection_facade.__all__) == structural_symbols
-    assert all(not hasattr(projection_facade, symbol) for symbol in candidate_symbols)
+    assert set(projection_facade.__all__) == _STRUCTURAL_FACADE_SYMBOLS
+    assert all(not hasattr(projection_facade, symbol) for symbol in _CANDIDATE_FACADE_SYMBOLS)
 
 
 def test_candidate_projection_identity_covers_content_counts_and_scope():

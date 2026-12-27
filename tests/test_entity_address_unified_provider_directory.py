@@ -443,16 +443,19 @@ def test_provider_directory_source_id_batches_are_bounded():
     ) == [[]]
 
 
-def test_provider_directory_source_batch_size_accepts_task_and_env(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE", raising=False)
+def test_provider_directory_source_batch_size_uses_task_and_default(monkeypatch):
     assert entity_address_unified._provider_directory_source_batch_size({}) == 100
 
     assert (
         entity_address_unified._provider_directory_source_batch_size({"provider_directory_source_batch_size": 4}) == 4
     )
+    assert (
+        entity_address_unified._provider_directory_source_batch_size({"provider_directory_source_batch_size": 0}) == 0
+    )
+    assert entity_address_unified._provider_directory_source_batch_size({"provider_directory_batch_size": 5}) == 5
 
     monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE", "5")
-    assert entity_address_unified._provider_directory_source_batch_size({}) == 5
+    assert entity_address_unified._provider_directory_source_batch_size({}) == 100
 
 
 def test_provider_directory_source_selects_are_guarded_by_table_availability():

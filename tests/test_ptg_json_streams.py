@@ -157,12 +157,15 @@ def test_jsondecoder_iterator_handles_split_keys_utf8_raw_and_decoded_values():
 
 
 def test_jsondecoder_iterator_empty_contract_and_truncated_object_fail_closed():
-    assert list(
-        json_streams._iter_top_level_objects_jsondecoder(
-            io.BytesIO(b"{}"),
-            {"ignored": "not-an-item-prefix"},
+    assert (
+        list(
+            json_streams._iter_top_level_objects_jsondecoder(
+                io.BytesIO(b"{}"),
+                {"ignored": "not-an-item-prefix"},
+            )
         )
-    ) == []
+        == []
+    )
 
     with pytest.raises(json.JSONDecodeError):
         list(
@@ -183,13 +186,16 @@ def test_jsondecoder_iterator_empty_contract_and_truncated_object_fail_closed():
     ],
 )
 def test_jsondecoder_iterator_stops_before_an_incomplete_array_object(payload):
-    assert list(
-        json_streams._iter_top_level_objects_jsondecoder(
-            io.BytesIO(payload),
-            {"network": "in_network.item"},
-            chunk_size=3,
+    assert (
+        list(
+            json_streams._iter_top_level_objects_jsondecoder(
+                io.BytesIO(payload),
+                {"network": "in_network.item"},
+                chunk_size=3,
+            )
         )
-    ) == []
+        == []
+    )
 
 
 def test_jsondecoder_iterator_reports_large_reads():
@@ -223,7 +229,7 @@ def test_fast_iterator_selects_decoder_or_byte_scanner(monkeypatch):
     payload = b'{"in_network":[{"code":"99213"}]}'
     item_prefix_by_name = {"network": "in_network.item"}
 
-    monkeypatch.setattr(json_streams, "_env_bool", lambda *_args: True)
+    monkeypatch.setattr(json_streams, "PTG2_DEFAULT_JSON_DECODER_ITERATOR", True)
     assert list(
         json_streams._iter_top_level_objects_fast(
             io.BytesIO(payload),
@@ -231,7 +237,7 @@ def test_fast_iterator_selects_decoder_or_byte_scanner(monkeypatch):
         )
     ) == [("network", {"code": "99213"})]
 
-    monkeypatch.setattr(json_streams, "_env_bool", lambda *_args: False)
+    monkeypatch.setattr(json_streams, "PTG2_DEFAULT_JSON_DECODER_ITERATOR", False)
     monkeypatch.setattr(json_streams, "orjson", None)
     assert list(
         json_streams._iter_top_level_objects_fast(

@@ -17,10 +17,8 @@ from typing import Any
 from urllib.parse import urlsplit
 
 # Streaming cap counted on bytes actually read (never on Content-Length, which a
-# malicious origin controls). ``HLTHPRT_FETCH_MAX_BYTES`` overrides every caller's
-# default when set; otherwise each call site supplies a path-appropriate default
+# malicious origin controls). Each call site supplies a path-appropriate default
 # (TOC/preview fetches use a tighter cap than bulk MRF downloads).
-FETCH_MAX_BYTES_ENV = "HLTHPRT_FETCH_MAX_BYTES"
 FETCH_ALLOW_LOCAL_ENV = "HLTHPRT_FETCH_ALLOW_LOCAL"
 
 
@@ -34,14 +32,6 @@ def _is_local_allowed() -> bool:
 
 def fetch_max_bytes(default: int) -> int:
     """Return the configured maximum safe response size in bytes."""
-    raw = os.getenv(FETCH_MAX_BYTES_ENV)
-    if raw:
-        try:
-            value = int(raw)
-        except ValueError:
-            value = 0
-        if value > 0:
-            return value
     return default
 
 

@@ -5,32 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from dataclasses import dataclass
 from typing import Any, Mapping
-
-
-def _env_positive_int(name: str, default: int, *, maximum: int = 32) -> int:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = int(str(raw_value).strip())
-    except ValueError:
-        return default
-    return min(parsed, maximum) if parsed > 0 else default
-
-
-def _env_allowed_float(name: str, default: float, *, allowed: tuple[float, ...]) -> float:
-    raw_value = os.getenv(name)
-    if raw_value is None:
-        return default
-    try:
-        parsed = float(str(raw_value).strip())
-    except ValueError:
-        return default
-    return parsed if parsed in allowed else default
-
 
 PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT = "ptg2_v3_partitioned_candidate_audit_request_v1"
 PTG2_PARTITIONED_CANDIDATE_AUDIT_RESULT_CONTRACT = "ptg2_v3_partitioned_candidate_audit_result_v1"
@@ -44,16 +20,8 @@ PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES = 2 * 1024 * 1024
 PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_NETWORK_DIGESTS = PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES // 67
 PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT = 32
 PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES = (2.0, 50.0, 200.0)
-PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT = _env_positive_int(
-    "HLTHPRT_PTG2_CANDIDATE_AUDIT_MAX_IN_FLIGHT",
-    8,
-    maximum=PTG2_PARTITIONED_CANDIDATE_AUDIT_CEILING_IN_FLIGHT,
-)
-PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND = _env_allowed_float(
-    "HLTHPRT_PTG2_CANDIDATE_AUDIT_REQUESTS_PER_SECOND",
-    200.0,
-    allowed=PTG2_PARTITIONED_CANDIDATE_AUDIT_SUPPORTED_REQUEST_RATES,
-)
+PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_IN_FLIGHT = 8
+PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUESTS_PER_SECOND = 200.0
 
 REQUEST_FIELDS = frozenset(
     {

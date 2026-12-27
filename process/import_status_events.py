@@ -22,6 +22,10 @@ from process.ptg_parts.frozen_rate_privacy import (
 ENGINE_NAME = "healthcare-mrf-api"
 TERMINAL_STATUSES = {"succeeded", "failed", "canceled", "cancelled", "dead_letter"}
 _TIMESTAMP_KEYS = ("created_at", "started_at", "finished_at", "heartbeat_at")
+IMPORT_STATUS_EVENT_QUEUE_SIZE = 256
+IMPORT_STATUS_EVENT_TIMEOUT_SECONDS = 1.0
+IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS = 2.25
+IMPORT_STATUS_EVENT_THROTTLE_SECONDS = 5.0
 logger = logging.getLogger(__name__)
 
 
@@ -134,10 +138,7 @@ def _event_stage_signature(event: dict[str, Any]) -> str:
 
 
 def _append_pending_event_locked(event: dict[str, Any]) -> None:
-    pending_limit = max(
-        int(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_QUEUE_SIZE", "256")),
-        1,
-    )
+    pending_limit = max(int(IMPORT_STATUS_EVENT_QUEUE_SIZE), 1)
     run_id = str(event.get("run_id") or "").strip()
     if run_id:
         has_pending_terminal = any(
@@ -352,12 +353,7 @@ def _ensure_queue(loop: asyncio.AbstractEventLoop) -> asyncio.Queue[dict[str, An
             _publisher_state.queue = None
             _publisher_state.worker = None
         if _publisher_state.queue is None:
-            _publisher_state.queue = asyncio.Queue(
-                maxsize=max(
-                    int(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_QUEUE_SIZE", "256")),
-                    1,
-                )
-            )
+            _publisher_state.queue = asyncio.Queue(maxsize=max(int(IMPORT_STATUS_EVENT_QUEUE_SIZE), 1))
         queue = _publisher_state.queue
         pending_events = tuple(_publisher_state.pending)
         _publisher_state.pending.clear()
@@ -441,14 +437,12 @@ def _status_event_url() -> str:
 
 
 def _timeout_seconds() -> float:
-    return max(float(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_TIMEOUT_SECONDS", "1.0")), 0.1)
+    return max(float(IMPORT_STATUS_EVENT_TIMEOUT_SECONDS), 0.1)
 
 
 def _terminal_flush_timeout_seconds(timeout_seconds: float | None) -> float:
     configured = (
-        float(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS", "2.25"))
-        if timeout_seconds is None
-        else float(timeout_seconds)
+        float(IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS) if timeout_seconds is None else float(timeout_seconds)
     )
     if configured <= 0:
         return 0.0
@@ -456,4 +450,4 @@ def _terminal_flush_timeout_seconds(timeout_seconds: float | None) -> float:
 
 
 def _throttle_seconds() -> float:
-    return max(float(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_THROTTLE_SECONDS", "5.0")), 0.0)
+    return max(float(IMPORT_STATUS_EVENT_THROTTLE_SECONDS), 0.0)

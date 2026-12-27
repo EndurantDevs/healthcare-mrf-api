@@ -405,12 +405,8 @@ _project_provider_network_metadata = provider_detail_network_metadata.project_pr
 
 blueprint = Blueprint("npi", url_prefix="/npi", version=1)
 logger = logging.getLogger(__name__)
-ENABLE_TRGM_FUZZY_NAME_SEARCH = os.getenv("HLTHPRT_ENABLE_TRGM_FUZZY_NAME_SEARCH", "").strip().lower() in {
-    "1",
-    "true",
-    "yes",
-    "on",
-}
+ENABLE_TRGM_FUZZY_NAME_SEARCH = False
+_ADDRESS_ARCHIVE_CUTOVER_ENABLED = False
 INTERNAL_MEDICATION_CODE_SYSTEM = INTERNAL_RX_CODE_SYSTEM
 PROCEDURE_ALLOWED_CODE_SYSTEMS = {
     INTERNAL_PROCEDURE_CODE_SYSTEM,
@@ -776,10 +772,7 @@ def _normalize_ccn_filter(raw_value: Any) -> Optional[str]:
     return normalized
 
 
-ENABLE_NPI_SCHEMA_CACHE = _is_environment_flag_enabled(
-    "HLTHPRT_ENABLE_NPI_SCHEMA_CACHE",
-    "HLTHPRT_ENABLE_SCHEMA_CACHE",
-)
+ENABLE_NPI_SCHEMA_CACHE = False
 ENABLE_NPI_SEARCH_TAXONOMY_PROJECTION = _is_environment_flag_enabled("HLTHPRT_NPI_SEARCH_TAXONOMY_PROJECTION_ENABLED")
 _NPI_SEARCH_TAXONOMY_PROJECTION_READY_SQL = """
 SELECT EXISTS (
@@ -832,23 +825,20 @@ _TABLE_COLUMNS_CACHE: dict[str, tuple[float, set[str]]] = {}
 _NPI_FILTER_CAPABILITIES_CACHE_STATE: dict[str, Optional[tuple[float, str, dict[str, bool]]]] = {"entry": None}
 _NPI_PRIMARY_TOTAL_CACHE_STATE: dict[str, Optional[tuple[float, str, int]]] = {"entry": None}
 _NPI_HAS_INSURANCE_TOTAL_CACHE: dict[str, tuple[float, int]] = {}
-_NPI_ALL_TOTAL_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_NPI_ALL_TOTAL_TIMEOUT_SECONDS", "3.0"))
+_NPI_ALL_TOTAL_TIMEOUT_SECONDS = 3.0
 _MATCH_CANDIDATES_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_MATCH_CANDIDATES_TIMEOUT_SECONDS", "8.0"))
 _MATCH_CANDIDATES_MAX_INTERNAL_ROWS = _MATCH_CANDIDATES_MAX_LIMIT * 8
 _MATCH_CANDIDATES_DEFAULT_RADIUS_MILES = 1.0
 _MATCH_CANDIDATES_MAX_RADIUS_MILES = 100.0
-_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS = max(
-    float(os.getenv("HLTHPRT_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS", "300")),
-    0.0,
-)
-_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS = max(int(os.getenv("HLTHPRT_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS", "4096")), 0)
+_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS = 300.0
+_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS = 4096
 _NPI_DETAIL_RESPONSE_CACHE: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
 _NPI_DETAIL_RESPONSE_CACHE_MERGED: dict[str, tuple[tuple[int, str, tuple[str, ...]], ...]] = {}
 _TAXONOMY_CODES_CACHE_TTL_SECONDS = 600.0
 _CLASSIFICATION_TAXONOMY_CODES_CACHE: dict[str, tuple[float, list[str]]] = {}
 _CLASSIFICATION_NPI_CACHE_TTL_SECONDS = 600.0
 _CLASSIFICATION_NPI_CACHE: dict[str, tuple[float, list[int]]] = {}
-_CLASSIFICATION_CACHE_MAX_KEYS = max(1, int(os.getenv("HLTHPRT_CLASSIFICATION_CACHE_MAX_KEYS", "4")))
+_CLASSIFICATION_CACHE_MAX_KEYS = 4
 
 
 async def _get_taxonomy_codes_for_classification(classification: str, *, session=None) -> list[str]:
@@ -5694,10 +5684,6 @@ async def _resolve_filter_year(
 ) -> tuple[Optional[int], str]:
     if requested_year is not None:
         return requested_year, "request"
-
-    env_raw = str(os.getenv("HLTHPRT_NPI_FILTER_DEFAULT_YEAR", "")).strip()
-    if env_raw:
-        return _parse_optional_year(env_raw, "HLTHPRT_NPI_FILTER_DEFAULT_YEAR"), "env"
 
     year_queries: list[str] = []
     if include_procedures and await _is_table_available("pricing_provider_procedure", session=session):
@@ -11132,9 +11118,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
         args.get("sync_geocode"),
         default=network_scope is None
         and not plan_scope_selection.has_plan_scope_args(args)
-        and _is_environment_flag_enabled(
-            "HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", "HLTHPRT_NPI_API_SYNC_GEOCODE", default=False
-        ),
+        and _is_environment_flag_enabled("HLTHPRT_NPI_DETAIL_SYNC_GEOCODE", default=False),
     )
     plan_release_id = plan_member_read.parse_detail_plan_release_id(
         args,
@@ -11144,11 +11128,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
     )
     should_lookup_stored_geocode = _is_truthy_arg(
         args.get("lookup_stored_geocode"),
-        default=_is_environment_flag_enabled(
-            "HLTHPRT_NPI_DETAIL_LOOKUP_STORED_GEOCODE",
-            "HLTHPRT_NPI_API_LOOKUP_STORED_GEOCODE",
-            default=False,
-        ),
+        default=_is_environment_flag_enabled("HLTHPRT_NPI_DETAIL_LOOKUP_STORED_GEOCODE", default=False),
     )
     include_chain_enrichment = _include_chain_provider_enrichment(args.get("show"))
     provider_enrichment_view = _normalize_provider_enrichment_view(args.get("view"))
@@ -11200,7 +11180,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
     )
     npi = int(npi)
     db_schema = _runtime_db_schema()
-    is_address_archive_cutover = _is_environment_flag_enabled("HLTHPRT_ADDRESS_ARCHIVE_CUTOVER")
+    is_address_archive_cutover = _ADDRESS_ARCHIVE_CUTOVER_ENABLED
     v2_archive_table_cache = SimpleNamespace(resolved=False, table_name=None)
     v2_archive_table_lock = asyncio.Lock()
 

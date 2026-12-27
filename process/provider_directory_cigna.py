@@ -5,16 +5,13 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-import os
 import urllib.parse
 from typing import Any, Mapping, Sequence
 
 API_BASE = "https://fhir.cigna.com/ProviderDirectory/v1"
 PARTITION_PLAN_KEY = "cigna_partition_plan"
-PARTITION_ENABLED_ENV = "HLTHPRT_CIGNA_PARTITION_ENABLED"
-PARTITION_CONCURRENCY_ENV = "HLTHPRT_CIGNA_PARTITION_CONCURRENCY"
-PARTITION_SLICES_ENV = "HLTHPRT_CIGNA_PARTITION_SLICES"
-PREFETCH_ENABLED_ENV = "HLTHPRT_CIGNA_PARTITION_PREFETCH"
+PARTITION_ENABLED_OVERRIDE: bool | None = None
+DEFAULT_PREFETCH_ENABLED = True
 
 DEFAULT_PARTITION_CONCURRENCY = 32
 MAX_PARTITION_CONCURRENCY = 48
@@ -42,38 +39,23 @@ PAGE_COUNT_CAPS: dict[str, int] = {
 
 _VALID_ARM_STATES = frozenset({"a", "c"})
 _VALID_SLICE_STATES = frozenset({"a", "c"})
-_TRUE_VALUES = frozenset({"1", "true", "yes"})
-_FALSE_VALUES = frozenset({"0", "false", "no"})
 
 
-def partition_concurrency() -> int:
+def partition_concurrency(concurrency: int | None = None) -> int:
     """Return bounded Cigna cross-resource arm concurrency."""
-    raw = os.getenv(PARTITION_CONCURRENCY_ENV, "").strip()
-    if not raw:
-        return DEFAULT_PARTITION_CONCURRENCY
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return DEFAULT_PARTITION_CONCURRENCY
-    return max(1, min(MAX_PARTITION_CONCURRENCY, parsed))
+    resolved = DEFAULT_PARTITION_CONCURRENCY if concurrency is None else concurrency
+    return max(1, min(MAX_PARTITION_CONCURRENCY, resolved))
 
 
-def target_slice_count() -> int:
+def target_slice_count(slices: int | None = None) -> int:
     """Return bounded target number of `_lastUpdated` quantile slices per large resource."""
-    raw = os.getenv(PARTITION_SLICES_ENV, "").strip()
-    if not raw:
-        return DEFAULT_PARTITION_SLICES
-    try:
-        parsed = int(raw)
-    except ValueError:
-        return DEFAULT_PARTITION_SLICES
-    return max(MIN_PARTITION_SLICES, min(MAX_PARTITION_SLICES, parsed))
+    resolved = DEFAULT_PARTITION_SLICES if slices is None else slices
+    return max(MIN_PARTITION_SLICES, min(MAX_PARTITION_SLICES, resolved))
 
 
 def is_prefetch_enabled() -> bool:
     """Return whether 1-page-ahead arm prefetch is enabled (on by default)."""
-    raw = os.getenv(PREFETCH_ENABLED_ENV, "").strip().lower()
-    return raw not in _FALSE_VALUES
+    return DEFAULT_PREFETCH_ENABLED
 
 
 def is_source(directory, source_record: Mapping[str, Any]) -> bool:
@@ -93,7 +75,7 @@ def is_proxied_prefetch_default(
     source_record: Mapping[str, Any],
     source_api_base: str | None,
     task_prefetch: bool | None,
-    environment_prefetch: str | None,
+    environment_prefetch: bool | str | None,
 ) -> bool:
     """Enable REST page prefetch automatically for proxied Cigna acquisitions."""
     return bool(
@@ -229,11 +211,8 @@ def should_use_partition_scan(
         return True
     if resume_state is not None and resume_state.resumed and resume_state.pages_processed > 0:
         return False
-    env_override = os.getenv(PARTITION_ENABLED_ENV, "").strip().lower()
-    if env_override in _TRUE_VALUES:
-        return True
-    if env_override in _FALSE_VALUES:
-        return False
+    if PARTITION_ENABLED_OVERRIDE is not None:
+        return PARTITION_ENABLED_OVERRIDE
     return directory.source_proxy.selected_run(directory, source_record) is not None
 
 

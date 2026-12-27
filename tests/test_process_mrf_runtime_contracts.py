@@ -2,16 +2,15 @@
 
 import asyncio
 import datetime
+import importlib
+import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import importlib
-import os
-
-from asyncpg.exceptions import DeadlockDetectedError
 import pytest
+from asyncpg.exceptions import DeadlockDetectedError
 from sqlalchemy import BigInteger
 
 os.environ.setdefault("HLTHPRT_REDIS_ADDRESS", "redis://localhost")
@@ -43,22 +42,14 @@ _MRF_STAGE_MODELS = (
 @pytest.mark.parametrize("model", _MRF_STAGE_MODELS)
 def test_mrf_stage_conflict_columns_match_primary_key(model):
     """Every staged model must publish its constraint-backed primary index."""
-    assert list(model.__my_index_elements__) == [
-        column.name for column in model.__table__.primary_key.columns
-    ]
+    assert list(model.__my_index_elements__) == [column.name for column in model.__table__.primary_key.columns]
 
 
 def test_worker_aliases_preserve_registered_names():
     assert process_npi.process_data is process_npi.execute_npi_import_attempt
     assert process_npi.shutdown is process_npi.finalize_npi_import_attempt
-    assert (
-        process_openaddresses.process_data
-        is process_openaddresses.execute_openaddresses_import_task
-    )
-    assert (
-        process_openaddresses.shutdown
-        is process_openaddresses.publish_openaddresses_generation
-    )
+    assert process_openaddresses.process_data is process_openaddresses.execute_openaddresses_import_task
+    assert process_openaddresses.shutdown is process_openaddresses.publish_openaddresses_generation
     assert process_npi.process_data.__name__ == "process_data"
     assert process_npi.shutdown.__name__ == "shutdown"
     assert process_openaddresses.process_data.__name__ == "process_data"
@@ -133,18 +124,23 @@ def test_claims_pricing_cli_accepts_test_flag(monkeypatch):
 
     fake_initiate.assert_called_once_with(test_mode=True, import_id="dev1")
 
+
 @pytest.mark.asyncio
 async def test_mrf_startup_sets_utc_time(monkeypatch):
     monkeypatch.setenv("HLTHPRT_CONTROL_RUN_ID", "run_worker_context")
     monkeypatch.setattr(process_initial, "my_init_db", AsyncMock())
     monkeypatch.setattr(process_initial.db, "status", AsyncMock())
     monkeypatch.setattr(process_initial.db, "create_table", AsyncMock())
-    monkeypatch.setattr(process_initial, "make_class", lambda cls, suffix: SimpleNamespace(
-        __main_table__=cls.__tablename__,
-        __tablename__=f"{cls.__tablename__}_{suffix}",
-        __table__=SimpleNamespace(name=f"{cls.__tablename__}_{suffix}", schema="mrf"),
-        __my_index_elements__=["id"]
-    ))
+    monkeypatch.setattr(
+        process_initial,
+        "make_class",
+        lambda cls, suffix: SimpleNamespace(
+            __main_table__=cls.__tablename__,
+            __tablename__=f"{cls.__tablename__}_{suffix}",
+            __table__=SimpleNamespace(name=f"{cls.__tablename__}_{suffix}", schema="mrf"),
+            __my_index_elements__=["id"],
+        ),
+    )
 
     context_by_field = {}
     await process_initial.startup(context_by_field)
@@ -162,10 +158,7 @@ async def test_prepare_mrf_stages_reuses_constraint_primary_indexes(monkeypatch)
         statements.append(statement)
 
     def fake_make_class(cls, suffix, schema_override=None):
-        primary_columns = [
-            SimpleNamespace(name=name)
-            for name in cls.__my_index_elements__
-        ]
+        primary_columns = [SimpleNamespace(name=name) for name in cls.__my_index_elements__]
         return SimpleNamespace(
             __tablename__=f"{cls.__tablename__}_{suffix}",
             __table__=SimpleNamespace(
@@ -195,13 +188,10 @@ async def test_prepare_mrf_stages_reuses_constraint_primary_indexes(monkeypatch)
         if statement.startswith("CREATE UNIQUE INDEX")
     )
     assert not any(
-        statement.startswith("CREATE INDEX")
-        and "mrf_address_20260829_idx_" in statement
-        for statement in statements
+        statement.startswith("CREATE INDEX") and "mrf_address_20260829_idx_" in statement for statement in statements
     )
     assert not any(
-        statement.startswith("CREATE INDEX")
-        and "mrf_address_evidence_20260829_idx_" in statement
+        statement.startswith("CREATE INDEX") and "mrf_address_evidence_20260829_idx_" in statement
         for statement in statements
     )
 
@@ -256,7 +246,6 @@ async def test_refresh_mrf_address_summary_sets_local_work_mem_and_analyzes(monk
         return SimpleNamespace(__tablename__=f"{cls.__tablename__}_{suffix}")
 
     monkeypatch.setenv("HLTHPRT_MRF_ADDRESS_SUMMARY_WORK_MEM", "2GB")
-    monkeypatch.delenv("HLTHPRT_MRF_ADDRESS_SUMMARY_STATEMENT_TIMEOUT", raising=False)
     monkeypatch.setattr(process_initial.db, "transaction", fake_transaction)
     monkeypatch.setattr(process_initial, "make_class", fake_make_class)
 
@@ -300,13 +289,14 @@ async def test_refresh_mrf_address_summary_defers_source_array_indexes(monkeypat
         return evidence_cls
 
     monkeypatch.setenv("HLTHPRT_MRF_ADDRESS_AGGREGATE_DURING_INGEST", "1")
-    monkeypatch.delenv("HLTHPRT_MRF_ADDRESS_SUMMARY_DEFER_SOURCE_INDEXES", raising=False)
     monkeypatch.setattr(process_initial.db, "transaction", fake_transaction)
     monkeypatch.setattr(process_initial, "make_class", fake_make_class)
 
     await process_initial._refresh_mrf_address_summary("20260612", "mrf")
 
-    upsert_index = next(i for i, statement in enumerate(statements) if "INSERT INTO mrf.mrf_address_20260612" in statement)
+    upsert_index = next(
+        i for i, statement in enumerate(statements) if "INSERT INTO mrf.mrf_address_20260612" in statement
+    )
     assert statements[1:4] == [
         "DROP INDEX IF EXISTS mrf.mrf_address_20260612_idx_address_sources;",
         "DROP INDEX IF EXISTS mrf.mrf_address_20260612_idx_source_issuer_ids;",
@@ -351,7 +341,6 @@ async def test_skipped_aggregate_defers_address_indexes(monkeypatch):
         return evidence_cls
 
     monkeypatch.delenv("HLTHPRT_MRF_ADDRESS_AGGREGATE_DURING_INGEST", raising=False)
-    monkeypatch.delenv("HLTHPRT_MRF_ADDRESS_SUMMARY_DEFER_SOURCE_INDEXES", raising=False)
     monkeypatch.setattr(process_initial.db, "transaction", fake_transaction)
     monkeypatch.setattr(process_initial, "make_class", fake_make_class)
 
@@ -360,8 +349,14 @@ async def test_skipped_aggregate_defers_address_indexes(monkeypatch):
     assert "DROP INDEX IF EXISTS mrf.mrf_address_20260612_idx_checksum;" in statements
     assert "DROP INDEX IF EXISTS mrf.mrf_address_20260612_idx_type_npi;" in statements
     assert "DROP INDEX IF EXISTS mrf.mrf_address_20260612_idx_address_sources;" in statements
-    upsert_index = next(i for i, statement in enumerate(statements) if "INSERT INTO mrf.mrf_address_20260612" in statement)
-    recreate_index = next(i for i, statement in enumerate(statements) if "CREATE INDEX IF NOT EXISTS mrf_address_20260612_idx_checksum" in statement)
+    upsert_index = next(
+        i for i, statement in enumerate(statements) if "INSERT INTO mrf.mrf_address_20260612" in statement
+    )
+    recreate_index = next(
+        i
+        for i, statement in enumerate(statements)
+        if "CREATE INDEX IF NOT EXISTS mrf_address_20260612_idx_checksum" in statement
+    )
     assert upsert_index < recreate_index
 
 
@@ -378,7 +373,6 @@ async def test_refresh_mrf_address_summary_accepts_statement_timeout(monkeypatch
     async def fake_transaction():
         yield FakeSession()
 
-    monkeypatch.setenv("HLTHPRT_MRF_ADDRESS_SUMMARY_STATEMENT_TIMEOUT", "45min")
     monkeypatch.setattr(process_initial.db, "transaction", fake_transaction)
     monkeypatch.setattr(
         process_initial,
@@ -386,7 +380,7 @@ async def test_refresh_mrf_address_summary_accepts_statement_timeout(monkeypatch
         lambda cls, suffix, schema_override=None: SimpleNamespace(__tablename__=f"{cls.__tablename__}_{suffix}"),
     )
 
-    await process_initial._refresh_mrf_address_summary("20260612", "mrf")
+    await process_initial._refresh_mrf_address_summary("20260612", "mrf", statement_timeout="45min")
 
     assert statements[0] == "SET LOCAL work_mem = '1GB';"
     assert statements[1] == "SET LOCAL statement_timeout = '45min';"
@@ -419,6 +413,7 @@ async def test_plan_summary_dependencies_ready(monkeypatch):
 
     assert ready is False
     assert missing == ["plan_prices"]
+
 
 def test_ptg_timeout_default(monkeypatch):
     monkeypatch.delenv("HLTHPRT_PTG_JOB_TIMEOUT", raising=False)

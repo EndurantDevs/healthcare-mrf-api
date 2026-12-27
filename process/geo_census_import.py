@@ -17,6 +17,7 @@ from process.geo_census_contract import (
     ACS_PROFILE_FIELDS,
     ACS_SUBJECT_FIELDS,
     CENSUS_API_BASE,
+    DECENNIAL_DHC_FIELDS,
     DEFAULT_ACS5_YEAR,
     DEFAULT_CBP_YEAR,
     DEFAULT_DECENNIAL_YEAR,
@@ -24,12 +25,11 @@ from process.geo_census_contract import (
     DEFAULT_RETRY_DELAY_SECONDS,
     DEFAULT_TEST_ROW_LIMIT,
     DEFAULT_TIMEOUT_SECONDS,
-    DECENNIAL_DHC_FIELDS,
-    DatasetSpec,
     PROFILE_COLUMN_DDLS,
     RACE_COUNT_FIELDS,
     SUPPRESSED_VALUES,
     ZIP_TOKEN,
+    DatasetSpec,
     _dataset_specs,
 )
 
@@ -45,7 +45,7 @@ def _resolve_int_env(name: str, default: int) -> int:
         return default
     try:
         return int(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.warning("Invalid %s=%r; using default %s", name, raw, default)
         return default
 
@@ -56,7 +56,7 @@ def _resolve_float_env(name: str, default: float) -> float:
         return default
     try:
         return float(raw)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         logger.warning("Invalid %s=%r; using default %s", name, raw, default)
         return default
 
@@ -95,7 +95,7 @@ def _to_int(value: object) -> int | None:
         return None
     try:
         return int(float(text.replace(",", "")))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -105,7 +105,7 @@ def _to_float(value: object) -> float | None:
         return None
     try:
         return float(text.replace(",", ""))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
 
 
@@ -114,7 +114,7 @@ def _to_pct(numerator: int | float | None, denominator: int | float | None) -> f
         return None
     try:
         return (float(numerator) / float(denominator)) * 100.0
-    except (TypeError, ValueError, ZeroDivisionError):
+    except TypeError, ValueError, ZeroDivisionError:
         return None
 
 
@@ -154,10 +154,7 @@ async def _request_census_payload(
     ) as response:
         response_body = await response.text()
         if response.status >= 400:
-            raise RuntimeError(
-                f"Census API {spec.name} failed status={response.status}: "
-                f"{response_body[:220]}"
-            )
+            raise RuntimeError(f"Census API {spec.name} failed status={response.status}: {response_body[:220]}")
         return await response.json(content_type=None)
 
 
@@ -190,9 +187,7 @@ async def _fetch_census_payload(
             await asyncio.sleep(min(retry_delay_seconds * attempt, 20.0))
 
     if response_payload is None:
-        raise RuntimeError(
-            f"Unable to fetch Census dataset {spec.name} from {dataset_url}: {last_error!r}"
-        )
+        raise RuntimeError(f"Unable to fetch Census dataset {spec.name} from {dataset_url}: {last_error!r}")
     return response_payload
 
 
@@ -202,9 +197,7 @@ def _validate_census_payload(
 ) -> tuple[list[object], list[object]]:
     """Return a Census response header and data rows after shape validation."""
     if not isinstance(response_payload, list) or not response_payload:
-        raise RuntimeError(
-            f"Unexpected Census payload for {spec.name}: {type(response_payload)!r}"
-        )
+        raise RuntimeError(f"Unexpected Census payload for {spec.name}: {type(response_payload)!r}")
     response_header = response_payload[0]
     if not isinstance(response_header, list):
         raise RuntimeError(f"Census header malformed for {spec.name}")
@@ -216,14 +209,9 @@ def _map_census_header(
     response_header: list[object],
 ) -> dict[str, int]:
     """Map Census column names to their response positions."""
-    column_index_by_name = {
-        str(column_name): column_index
-        for column_index, column_name in enumerate(response_header)
-    }
+    column_index_by_name = {str(column_name): column_index for column_index, column_name in enumerate(response_header)}
     if spec.zip_column not in column_index_by_name:
-        raise RuntimeError(
-            f"Census payload for {spec.name} missing geography column {spec.zip_column!r}"
-        )
+        raise RuntimeError(f"Census payload for {spec.name} missing geography column {spec.zip_column!r}")
     return column_index_by_name
 
 
@@ -237,10 +225,7 @@ def _convert_census_response_row(
         return None
     geography_column_index = column_index_by_name[spec.zip_column]
     if geography_column_index >= len(census_response_row):
-        raise RuntimeError(
-            f"Census payload row for {spec.name} missing geography value "
-            f"for column {spec.zip_column!r}"
-        )
+        raise RuntimeError(f"Census payload row for {spec.name} missing geography value for column {spec.zip_column!r}")
     zip_code = _normalize_zip(census_response_row[geography_column_index])
     if not zip_code:
         return None
@@ -365,19 +350,13 @@ async def _collect_profile_map(test_mode: bool = False) -> Dict[str, Dict[str, o
     if not api_key:
         logger.warning("HLTHPRT_CENSUS_API_KEY not set; continuing with anonymous Census API access")
 
-    acs5_year = _resolve_int_env("HLTHPRT_CENSUS_ACS5_YEAR", DEFAULT_ACS5_YEAR)
-    decennial_year = _resolve_int_env("HLTHPRT_CENSUS_DECENNIAL_YEAR", DEFAULT_DECENNIAL_YEAR)
-    cbp_year = _resolve_int_env("HLTHPRT_CENSUS_CBP_YEAR", DEFAULT_CBP_YEAR)
-    timeout_seconds = _resolve_int_env("HLTHPRT_CENSUS_HTTP_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS)
-    retries = max(1, _resolve_int_env("HLTHPRT_CENSUS_DOWNLOAD_RETRIES", DEFAULT_RETRIES))
-    retry_delay_seconds = max(
-        0.1,
-        _resolve_float_env("HLTHPRT_CENSUS_RETRY_DELAY_SECONDS", DEFAULT_RETRY_DELAY_SECONDS),
-    )
-    test_row_limit = max(
-        1,
-        _resolve_int_env("HLTHPRT_CENSUS_TEST_ROW_LIMIT", DEFAULT_TEST_ROW_LIMIT),
-    )
+    acs5_year = DEFAULT_ACS5_YEAR
+    decennial_year = DEFAULT_DECENNIAL_YEAR
+    cbp_year = DEFAULT_CBP_YEAR
+    timeout_seconds = DEFAULT_TIMEOUT_SECONDS
+    retries = max(1, DEFAULT_RETRIES)
+    retry_delay_seconds = max(0.1, DEFAULT_RETRY_DELAY_SECONDS)
+    test_row_limit = max(1, DEFAULT_TEST_ROW_LIMIT)
 
     specs = _dataset_specs(acs5_year, decennial_year, cbp_year)
     profile_map: Dict[str, Dict[str, object]] = {}
@@ -417,9 +396,7 @@ async def _flush_rows(rows: list[dict[str, object]]) -> None:
     table = GeoZipCensusProfile.__table__
     insert_stmt = db.insert(table).values(rows)
     update_columns_by_name = {
-        column.name: getattr(insert_stmt.excluded, column.name)
-        for column in table.c
-        if not column.primary_key
+        column.name: getattr(insert_stmt.excluded, column.name) for column in table.c if not column.primary_key
     }
     insert_stmt = insert_stmt.on_conflict_do_update(
         index_elements=GeoZipCensusProfile.__my_index_elements__,
@@ -432,8 +409,7 @@ async def _flush_rows(rows: list[dict[str, object]]) -> None:
 async def _ensure_profile_columns(schema: str) -> None:
     for column_ddl in PROFILE_COLUMN_DDLS:
         await db.status(
-            f"ALTER TABLE {schema}.{GeoZipCensusProfile.__tablename__} "
-            f"ADD COLUMN IF NOT EXISTS {column_ddl};"
+            f"ALTER TABLE {schema}.{GeoZipCensusProfile.__tablename__} ADD COLUMN IF NOT EXISTS {column_ddl};"
         )
 
 

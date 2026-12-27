@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
-import os
 import uuid
 from typing import Any
 
@@ -14,7 +13,11 @@ from process.control_lifecycle import (
     _stop_live_progress_heartbeat,
     mark_control_run,
 )
-from process.import_status_events import bind_status_event_loop, flush_terminal_status_event
+from process.import_status_events import (
+    IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS,
+    bind_status_event_loop,
+    flush_terminal_status_event,
+)
 from process.live_progress import (
     reset_live_progress_context,
     set_live_progress_context,
@@ -498,7 +501,7 @@ async def _mark_exact_wave_preexecution_failure(
 
 
 async def _flush_terminal_status_events(run_id: str) -> None:
-    timeout = float(os.getenv("HLTHPRT_IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS", "2.25"))
+    timeout = float(IMPORT_STATUS_EVENT_TERMINAL_FLUSH_SECONDS)
     if timeout <= 0:
         return
     await flush_terminal_status_event(run_id, timeout_seconds=timeout)

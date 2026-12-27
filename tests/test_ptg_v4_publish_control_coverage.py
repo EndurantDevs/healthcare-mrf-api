@@ -467,9 +467,8 @@ def test_reconcile_validates_policy_and_reviewed_state(monkeypatch) -> None:
     assert reconcile._normalized_identifier(" snap ", field_name="snapshot_id") == "snap"
     with pytest.raises(ValueError, match="PTG identifier"):
         reconcile._normalized_identifier("/", field_name="snapshot_id")
-    monkeypatch.delenv(reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV, raising=False)
     assert reconcile._server_stale_after_seconds() > 300
-    monkeypatch.setenv(reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV, "bad")
+    monkeypatch.setattr(reconcile, "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT", "bad")
     with pytest.raises(RuntimeError, match="integer"):
         reconcile._server_stale_after_seconds()
     request = SimpleNamespace(expected_plan_digest="a" * 64, target_digest="b" * 64)

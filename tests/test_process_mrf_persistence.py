@@ -62,8 +62,8 @@ async def test_push_objects_rewrite_respects_parameter_limit(monkeypatch):
         import_rows.append(import_row_by_field)
 
     monkeypatch.setattr(utils_module.db, "insert", _fake_insert)
-    monkeypatch.setenv("HLTHPRT_MAX_INSERT_PARAMETERS", "120")
-    monkeypatch.setenv("HLTHPRT_DRIVER_PARAM_LIMIT", "32767")
+    monkeypatch.setattr(utils_module, "MAX_INSERT_PARAMETERS", 120)
+    monkeypatch.setattr(utils_module, "DRIVER_PARAM_LIMIT", 32767)
 
     await utils_module.push_objects(import_rows, fake_cls, rewrite=True, use_copy=False)
 

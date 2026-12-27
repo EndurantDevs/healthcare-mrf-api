@@ -17,9 +17,7 @@ def test_toc_url_file_reader_handles_absent_empty_and_line_sources(tmp_path):
     lines = tmp_path / "lines.txt"
     empty.write_text(" \n", encoding="utf-8")
     lines.write_text(
-        " https://example.test/first.json \n\n"
-        "https://example.test/second.json\n"
-        "https://example.test/first.json\n",
+        " https://example.test/first.json \n\nhttps://example.test/second.json\nhttps://example.test/first.json\n",
         encoding="utf-8",
     )
 
@@ -35,8 +33,7 @@ def test_toc_url_file_reader_validates_json_lists(tmp_path):
     valid = tmp_path / "valid.json"
     invalid = tmp_path / "invalid.json"
     valid.write_text(
-        '[" https://example.test/one.json ", "", 7, '
-        '"https://example.test/one.json", "https://example.test/two.json"]',
+        '[" https://example.test/one.json ", "", 7, "https://example.test/one.json", "https://example.test/two.json"]',
         encoding="utf-8",
     )
     invalid.write_text("[not-json", encoding="utf-8")
@@ -125,10 +122,13 @@ def test_source_job_helpers_retain_unkeyed_rows_and_reject_market_mismatch():
         {"key": 1, "value": "new"},
         {"value": "unkeyed"},
     ]
-    assert source_jobs._is_plan_matching_filters(
-        {"plan_market_type": "group"},
-        plan_market_types=["individual"],
-    ) is False
+    assert (
+        source_jobs._is_plan_matching_filters(
+            {"plan_market_type": "group"},
+            plan_market_types=["individual"],
+        )
+        is False
+    )
 
 
 class _RecordingProviderCache:
@@ -164,8 +164,8 @@ def _install_provider_reader_fakes(monkeypatch, reader_case):
     )
     monkeypatch.setattr(
         provider_references,
-        "_env_int",
-        lambda *_args: reader_case.batch_row_count,
+        "PTG2_DEFAULT_PROVIDER_REF_BATCH_ROWS",
+        reader_case.batch_row_count,
     )
     monkeypatch.setattr(
         provider_references,

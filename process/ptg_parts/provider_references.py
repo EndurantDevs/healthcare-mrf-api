@@ -8,7 +8,7 @@ from typing import Any
 import ijson
 
 from process.ptg_parts.artifact_streams import load_json_artifact, open_json_artifact_stream
-from process.ptg_parts.config import PTG2_PROVIDER_REF_BATCH_ROWS_ENV, _env_int
+from process.ptg_parts.config import PTG2_DEFAULT_PROVIDER_REF_BATCH_ROWS
 from process.ptg_parts.import_rows import _build_provider_set_entry
 from process.ptg_parts.provider_cache import (
     PTG2ProviderReferenceCache,
@@ -18,7 +18,6 @@ from process.ptg_parts.provider_cache import (
 from process.ptg_parts.row_helpers import _normalized_npi_list, _provider_group_identity_hash
 from process.ptg_parts.source_files import _build_file_row
 from process.ptg_parts.source_jobs import _dedupe_rows_by
-
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +48,7 @@ async def _load_provider_references_from_file(
 ) -> None:
     provider_rows: list[dict[str, Any]] = []
     seen_hashes: set[int] = set()
-    provider_ref_batch_rows = max(_env_int(PTG2_PROVIDER_REF_BATCH_ROWS_ENV, 5000), 1)
+    provider_ref_batch_rows = max(PTG2_DEFAULT_PROVIDER_REF_BATCH_ROWS, 1)
     with open_json_artifact_stream(file_path) as afp:
         ref_count = 0
         for ref in ijson.items(afp, "provider_references.item"):
@@ -80,9 +79,7 @@ async def _load_provider_references_from_file(
     if isinstance(provider_map, PTG2ProviderReferenceCache):
         provider_map.commit()
     if provider_rows:
-        await _push_objects_from_facade(
-            _dedupe_rows_by(provider_rows, "provider_group_hash"), provider_cls
-        )
+        await _push_objects_from_facade(_dedupe_rows_by(provider_rows, "provider_group_hash"), provider_cls)
     await _ptg_facade().flush_error_log(log_cls)
     return None
 
@@ -96,14 +93,12 @@ async def _load_provider_reference_content(
     keep_partial_artifacts: bool | None,
 ) -> dict[str, Any] | None:
     try:
-        raw_artifact, logical_artifact = (
-            await _ptg_facade().materialize_json_source(
-                url,
-                temp_directory,
-                reuse_raw_artifacts=reuse_raw_artifacts,
-                max_bytes=max_bytes,
-                keep_partial_artifacts=keep_partial_artifacts,
-            )
+        raw_artifact, logical_artifact = await _ptg_facade().materialize_json_source(
+            url,
+            temp_directory,
+            reuse_raw_artifacts=reuse_raw_artifacts,
+            max_bytes=max_bytes,
+            keep_partial_artifacts=keep_partial_artifacts,
         )
     except Exception as exc:
         logger.warning(
@@ -136,9 +131,7 @@ def _provider_reference_rows(
         tin_info = group.get("tin") or {}
         normalized_npi = _normalized_npi_list(group.get("npi") or [])
         provider_group_ref = _normalize_provider_ref(
-            group.get("provider_group_id")
-            or group.get("provider_group_ref")
-            or (index + 1)
+            group.get("provider_group_id") or group.get("provider_group_ref") or (index + 1)
         )
         provider_hash = _provider_group_identity_hash(tin_info, normalized_npi)
         provider_rows.append(
@@ -146,11 +139,7 @@ def _provider_reference_rows(
                 "provider_group_hash": provider_hash,
                 "provider_group_ref": provider_group_ref,
                 "file_id": file_id,
-                "network_names": (
-                    group.get("network_name")
-                    or group.get("network_names")
-                    or []
-                ),
+                "network_names": (group.get("network_name") or group.get("network_names") or []),
                 "tin_type": tin_info.get("type"),
                 "tin_value": tin_info.get("value"),
                 "tin_business_name": tin_info.get("business_name"),
@@ -182,9 +171,7 @@ async def _process_provider_reference_file(
     """Materialize one provider-reference artifact and return grouped providers."""
 
     provider_map: dict[int, list[dict[str, Any]]] = {}
-    with tempfile.TemporaryDirectory(
-        dir=_ptg_facade().ptg2_temp_parent()
-    ) as temp_directory:
+    with tempfile.TemporaryDirectory(dir=_ptg_facade().ptg2_temp_parent()) as temp_directory:
         provider_content = await _load_provider_reference_content(
             url,
             temp_directory,

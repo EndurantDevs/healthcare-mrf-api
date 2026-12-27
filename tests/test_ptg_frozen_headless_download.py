@@ -3,17 +3,15 @@
 
 from __future__ import annotations
 
-import hashlib
 import gzip
+import hashlib
 import importlib
 
 import pytest
 
+from process.ptg_parts import artifact_streams
+from process.ptg_parts.artifact_streams import logical_artifact_identity
 from process.ptg_parts.artifacts import PTG2ArtifactStore
-from process.ptg_parts.artifact_streams import (
-    PTG2_DEFER_LOGICAL_HASH_BYTES_ENV,
-    logical_artifact_identity,
-)
 from process.ptg_parts.domain import PTG2HeadMetadata
 from process.ptg_parts.frozen_rate_files import (
     FrozenRateFileMismatchError,
@@ -22,10 +20,7 @@ from process.ptg_parts.frozen_rate_files import (
 )
 from tests.ptg_frozen_test_support import frozen_descriptor_by_ordinal
 
-
-source_download = importlib.import_module(
-    "process.ptg_parts.source_download"
-)
+source_download = importlib.import_module("process.ptg_parts.source_download")
 
 
 class _HeadlessDownloadHarness:
@@ -133,7 +128,7 @@ async def test_fresh_headless_download_preserves_exact_get_evidence(
         existing_cas_path,
     ) = harness.prepared_store(tmp_path)
     harness.install(monkeypatch)
-    monkeypatch.setenv(PTG2_DEFER_LOGICAL_HASH_BYTES_ENV, "1")
+    monkeypatch.setattr(artifact_streams, "PTG2_DEFAULT_DEFER_LOGICAL_HASH_BYTES", 1)
 
     raw_artifact, logical_artifact = await _download_headless_artifacts(
         harness,

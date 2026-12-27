@@ -105,10 +105,10 @@ async def test_child_key_propagation_rejects_nonpositive_limits(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_zip_restore_short_circuits_and_validates_shards(monkeypatch):
-    monkeypatch.setenv(address_canon.ADDRESS_ZIP_RESTORE_ENABLED_ENV, "0")
+    monkeypatch.setattr(address_canon, "DEFAULT_ZIP_RESTORE_ENABLED", False)
     assert await address_canon.restore_missing_zip_from_tiger_zcta("stage", {"zip": "postal_code"}, schema="mrf") == 0
 
-    monkeypatch.setenv(address_canon.ADDRESS_ZIP_RESTORE_ENABLED_ENV, "1")
+    monkeypatch.setattr(address_canon, "DEFAULT_ZIP_RESTORE_ENABLED", True)
     assert await address_canon.restore_missing_zip_from_tiger_zcta("stage", {}, schema="mrf") == 0
     monkeypatch.setattr(address_canon.db, "transaction", Mock(), raising=False)
     monkeypatch.setenv(address_canon.ADDRESS_ZIP_RESTORE_SHARDS_ENV, "-1")

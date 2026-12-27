@@ -116,8 +116,8 @@ def test_process_worker_count_is_bounded(monkeypatch):
 
 
 def test_async_discovery_limits_are_bounded(monkeypatch):
-    monkeypatch.setenv("HLTHPRT_MRF_DISCOVERY_TARGET_CONCURRENCY", "200")
-    monkeypatch.setenv("HLTHPRT_MRF_DISCOVERY_HTTP_CONNECTION_LIMIT", "40")
+    monkeypatch.setattr(discovery, "DISCOVERY_TARGET_CONCURRENCY", 200)
+    monkeypatch.setattr(discovery, "DISCOVERY_HTTP_CONNECTION_LIMIT", 40)
     monkeypatch.setenv("HLTHPRT_MRF_DISCOVERY_HTTP_PER_HOST_LIMIT", "3")
 
     assert _discovery_target_concurrency() == 16

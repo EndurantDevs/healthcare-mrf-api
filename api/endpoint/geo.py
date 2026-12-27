@@ -55,6 +55,9 @@ _GEO_STATES_CACHE_MAX_KEYS = 128
 _GEO_ZIP_CACHE_MAX_KEYS = 4096
 _GEO_STATE_CITIES_CACHE_MAX_KEYS = 256
 _DEFAULT_GEO_CACHE_TTL_SECONDS = 3600.0
+_GEO_ZIP_CACHE_TTL_SECONDS = _DEFAULT_GEO_CACHE_TTL_SECONDS
+_GEO_STATES_CACHE_TTL_SECONDS = _DEFAULT_GEO_CACHE_TTL_SECONDS
+_GEO_STATE_CITIES_CACHE_TTL_SECONDS = _DEFAULT_GEO_CACHE_TTL_SECONDS
 
 
 def _is_geo_cache_session_eligible(session) -> bool:
@@ -83,16 +86,6 @@ async def _geo_cache_prefix(session, ttl_seconds: float) -> tuple[int, str] | No
         return None
     geo_epoch = await get_domain_serving_epoch(session, "geo")
     return (bind_id, geo_epoch)
-
-
-def _geo_cache_ttl(env_name: str, default_seconds: float = _DEFAULT_GEO_CACHE_TTL_SECONDS) -> float:
-    raw = os.getenv(env_name)
-    if raw is None:
-        return default_seconds
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return default_seconds
 
 
 def _geo_cache_get(cache: OrderedDict, key):
@@ -519,7 +512,7 @@ async def get_geo(request, zip_code):
 
     zip_code = zip_code.strip().rjust(5, "0")
     session = _get_session(request)
-    ttl_seconds = _geo_cache_ttl("HLTHPRT_GEO_ZIP_CACHE_TTL_SECONDS")
+    ttl_seconds = _GEO_ZIP_CACHE_TTL_SECONDS
     cache_prefix = await _geo_cache_prefix(session, ttl_seconds)
     cache_key = (*cache_prefix, zip_code) if cache_prefix is not None else None
     cached_zip = _geo_cache_get(_GEO_ZIP_CACHE, cache_key) if cache_key is not None else None
@@ -862,7 +855,7 @@ def _serialize_state_page_rows(page_rows) -> tuple[int, list[dict]]:
 
 
 async def _load_geo_states(session, sort: str, order: str, pagination, top_zip_limit: int):
-    ttl_seconds = _geo_cache_ttl("HLTHPRT_GEO_STATES_CACHE_TTL_SECONDS")
+    ttl_seconds = _GEO_STATES_CACHE_TTL_SECONDS
     cache_prefix = await _geo_cache_prefix(session, ttl_seconds)
     states_cache_key = (
         (*cache_prefix, sort, order, pagination.offset, pagination.limit, top_zip_limit)
@@ -991,7 +984,7 @@ async def get_top_cities_by_state(request, state):
     offset = pagination.offset
 
     session = _get_session(request)
-    ttl_seconds = _geo_cache_ttl("HLTHPRT_GEO_STATE_CITIES_CACHE_TTL_SECONDS")
+    ttl_seconds = _GEO_STATE_CITIES_CACHE_TTL_SECONDS
     cache_prefix = await _geo_cache_prefix(session, ttl_seconds)
     cities_cache_key = (*cache_prefix, state, offset, limit) if cache_prefix is not None else None
     cached_cities = _geo_cache_get(_GEO_STATE_CITIES_CACHE, cities_cache_key) if cities_cache_key is not None else None

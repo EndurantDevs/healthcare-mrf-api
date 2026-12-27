@@ -73,10 +73,7 @@ def test_artifact_config_and_scope_naming_edges(monkeypatch):
     finally:
         importer._PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.reset(token)
 
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS",
-        "2",
-    )
+    monkeypatch.setattr(importer, "ARTIFACT_SCOPE_WORKERS_OVERRIDE", 2)
     monkeypatch.setenv("HLTHPRT_DB_POOL_MAX_SIZE", "2")
     with pytest.raises(RuntimeError, match="worker_capacity_exceeded"):
         importer._provider_directory_artifact_scope_workers()
@@ -253,10 +250,7 @@ def test_capacity_artifact_worker_pool_edges(
     database_pool_size,
     reserve,
 ):
-    monkeypatch.setenv(
-        "HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS",
-        "1",
-    )
+    monkeypatch.setattr(importer, "ARTIFACT_SCOPE_WORKERS_OVERRIDE", 1)
     with pytest.raises(RuntimeError, match="artifact_workers_exceeded"):
         importer._provider_directory_profile_capacity_artifact_workers(
             database_pool_size=database_pool_size,

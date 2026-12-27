@@ -73,9 +73,7 @@ def test_retained_zip_logical_artifact_marks_default_reuse(tmp_path):
         owner="logical-default-reuse-test",
         heartbeat_seconds=0,
     ):
-        fresh_logical_artifact, reused_logical_artifact = asyncio.run(
-            materialize_twice()
-        )
+        fresh_logical_artifact, reused_logical_artifact = asyncio.run(materialize_twice())
 
     assert fresh_logical_artifact.reused is False
     assert reused_logical_artifact.reused is True
@@ -123,9 +121,7 @@ def test_disabled_raw_reuse_forces_fresh_zip_logical_expansion(
         owner="logical-forced-fresh-test",
         heartbeat_seconds=0,
     ):
-        seeded_logical_artifact = asyncio.run(
-            source_download._retained_logical_artifact(store, raw_artifact)
-        )
+        seeded_logical_artifact = asyncio.run(source_download._retained_logical_artifact(store, raw_artifact))
         old_inode = Path(seeded_logical_artifact.logical_path).stat().st_ino
         expansion_paths.clear()
         downloaded_job = asyncio.run(
@@ -141,9 +137,7 @@ def test_disabled_raw_reuse_forces_fresh_zip_logical_expansion(
     assert downloaded_job.logical_artifact is not None
     assert downloaded_job.logical_artifact.reused is False
     assert expansion_paths == [Path(raw_artifact.raw_path)]
-    assert Path(downloaded_job.logical_artifact.logical_path).stat().st_ino != (
-        old_inode
-    )
+    assert Path(downloaded_job.logical_artifact.logical_path).stat().st_ino != (old_inode)
 
 
 def test_fresh_raw_publish_replaces_retained_target_without_post_hash(
@@ -296,9 +290,7 @@ def test_stage_tracker_fails_immediately_when_raw_stage_reports_reuse(
 
     monkeypatch.setattr(source_download, "download_raw_artifact", fake_download)
 
-    with pytest.raises(
-        source_download.PTG2ArtifactStageFreshnessError
-    ) as exc_info:
+    with pytest.raises(source_download.PTG2ArtifactStageFreshnessError) as exc_info:
         asyncio.run(
             source_download._download_ptg_job_artifact(
                 {"type": "in_network", "url": raw_artifact.original_url},
@@ -326,9 +318,7 @@ def test_stage_tracker_fails_on_duplicate_identity_without_exposing_it(tmp_path)
     )
     tracker.observe(observation)
 
-    with pytest.raises(
-        source_download.PTG2ArtifactStageFreshnessError
-    ) as exc_info:
+    with pytest.raises(source_download.PTG2ArtifactStageFreshnessError) as exc_info:
         tracker.observe(observation)
 
     counts = exc_info.value.counts
@@ -372,7 +362,7 @@ def test_download_prefetch_does_not_refill_after_freshness_error(
         ):
             raise AssertionError("freshness failure must precede yielded downloads")
 
-    monkeypatch.setenv(source_download.PTG2_DOWNLOAD_TASKS_ENV, "1")
+    monkeypatch.setattr(source_download, "PTG2_DEFAULT_DOWNLOAD_TASKS", 1)
     monkeypatch.setattr(
         source_download.concurrent.futures,
         "ThreadPoolExecutor",

@@ -1,44 +1,36 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
 import asyncio
-
-import importlib
-
-from pathlib import Path
-
-from types import SimpleNamespace
-
-from unittest.mock import AsyncMock
-
-import os
-
 import datetime
-
+import importlib
+import os
 import uuid
-
 from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from process.nppes_public_evidence_import import NPPES_RIGHTS_PROOF_SHA256
-
 from tests.test_process_npi_unit import (
     ROOT,
     _AmbiguousPublicationConnection,
-    _ShutdownRawConnection,
     _build_minimal_row,
     _fake_make_class_factory,
     _install_shutdown_success_collaborators,
     _shutdown_stage_classes,
+    _ShutdownRawConnection,
     npi_module,
 )
+
 
 @pytest.mark.asyncio
 async def test_resolve_npi_address_archive_uses_single_shard_for_small_missing_set(monkeypatch, npi_module):
     stamp_address_keys = AsyncMock()
     resolve_into_archive = AsyncMock(return_value=SimpleNamespace(staged=10, distinct_keys=5))
 
-    monkeypatch.setenv("HLTHPRT_ADDRESS_CANON_NPI_SHARDS", "24")
+    monkeypatch.setattr(npi_module, "DEFAULT_ADDRESS_CANON_NPI_SHARDS", 24)
     monkeypatch.setattr(npi_module.db, "scalar", AsyncMock(return_value=42))
     monkeypatch.setattr(npi_module, "stamp_address_keys", stamp_address_keys)
     monkeypatch.setattr(npi_module, "resolve_into_archive", resolve_into_archive)
@@ -54,6 +46,7 @@ async def test_resolve_npi_address_archive_uses_single_shard_for_small_missing_s
     assert stamp_address_keys.await_args.kwargs["shards"] == 1
     assert stamp_address_keys.await_args.kwargs["update_existing"] is False
     assert stamp_address_keys.await_args.kwargs["honor_env_override"] is False
+
 
 @pytest.mark.asyncio
 async def test_resolve_npi_address_archive_repairs_only_on_mismatch(monkeypatch, npi_module):
@@ -81,12 +74,11 @@ async def test_resolve_npi_address_archive_repairs_only_on_mismatch(monkeypatch,
     stamp_address_keys.assert_awaited_once()
     assert stamp_address_keys.await_args.kwargs["update_existing"] is True
 
+
 @pytest.mark.asyncio
 async def test_main_creates_one_controlled_import_run(monkeypatch, npi_module):
     control_imports = importlib.import_module("api.control_imports")
-    create_run = AsyncMock(
-        return_value=({"run_id": "run_npi", "status": "queued"}, True)
-    )
+    create_run = AsyncMock(return_value=({"run_id": "run_npi", "status": "queued"}, True))
     ensure_table = AsyncMock(side_effect=AssertionError("workers must not run schema DDL"))
     monkeypatch.setattr(control_imports, "create_import_run", create_run)
     monkeypatch.setattr(control_imports, "ensure_import_run_table", ensure_table)
@@ -102,6 +94,7 @@ async def test_main_creates_one_controlled_import_run(monkeypatch, npi_module):
             "triggered_by": "manual",
         }
     )
+
 
 @pytest.mark.asyncio
 async def test_main_rejects_live_queue_test_mode(monkeypatch, npi_module):

@@ -304,17 +304,14 @@ async def test_native_nonzero_oversized_output_and_timeout_fail_closed(
 
 
 @pytest.mark.parametrize("configured", ["bad", "0", "nan", "86401"])
-def test_native_timeout_configuration_is_bounded(monkeypatch, configured):
-    monkeypatch.setenv("HLTHPRT_UHC_RETAIN_TIMEOUT_SECONDS", configured)
+def test_native_timeout_configuration_is_bounded(configured):
     with pytest.raises(UHCRetainedAdmissionError):
-        retained_native._timeout_seconds()
+        retained_native._timeout_seconds(configured)
 
 
-def test_native_timeout_default_and_valid_override(monkeypatch):
-    monkeypatch.delenv("HLTHPRT_UHC_RETAIN_TIMEOUT_SECONDS", raising=False)
+def test_native_timeout_default_and_valid_override():
     assert retained_native._timeout_seconds() == 3600
-    monkeypatch.setenv("HLTHPRT_UHC_RETAIN_TIMEOUT_SECONDS", "12.5")
-    assert retained_native._timeout_seconds() == 12.5
+    assert retained_native._timeout_seconds(12.5) == 12.5
 
 
 @pytest.mark.asyncio
@@ -327,9 +324,7 @@ async def test_native_cancellation_terminates_and_reaps_worker(tmp_path, monkeyp
     pid_path = tmp_path / "worker.pid"
     _write_process_script(
         binary,
-        "import os, pathlib, time\n"
-        f"pathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\n"
-        "time.sleep(60)\n",
+        f"import os, pathlib, time\npathlib.Path({str(pid_path)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n",
     )
     monkeypatch.setenv("HLTHPRT_PTG2_RUST_SCANNER_BIN", str(binary))
     task = asyncio.create_task(

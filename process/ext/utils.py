@@ -36,7 +36,7 @@ from db.connection import db, init_db
 from db.json_mixin import JSONOutputMixin
 
 HTTP_CHUNK_SIZE = 1024 * 1024
-PARALLEL_DOWNLOAD_THRESHOLD_BYTES = int(os.getenv("HLTHPRT_PARALLEL_DOWNLOAD_THRESHOLD_BYTES", str(100 * 1024 * 1024)))
+PARALLEL_DOWNLOAD_THRESHOLD_BYTES = 100 * 1024 * 1024
 PARALLEL_DOWNLOAD_WORKERS = max(int(os.getenv("HLTHPRT_PARALLEL_DOWNLOAD_WORKERS", "8")), 2)
 DEFAULT_PARALLEL_DOWNLOAD_DISABLED_HOSTS = "www22.elevancehealth.com"
 
@@ -114,14 +114,8 @@ def _parse_size_bytes(raw_value: str, default_bytes: int) -> int:
     return number * multiplier
 
 
-PARALLEL_DOWNLOAD_RANGE_SIZE = max(
-    _parse_size_bytes(
-        os.getenv("HLTHPRT_PARALLEL_DOWNLOAD_RANGE_SIZE", str(8 * 1024 * 1024)),
-        8 * 1024 * 1024,
-    ),
-    HTTP_CHUNK_SIZE,
-)
-PROGRESS_INTERVAL_SECONDS = max(float(os.getenv("HLTHPRT_DOWNLOAD_PROGRESS_INTERVAL_SECONDS", "2")), 0.5)
+PARALLEL_DOWNLOAD_RANGE_SIZE = 8 * 1024 * 1024
+PROGRESS_INTERVAL_SECONDS = 2.0
 PREFER_COMPRESSED_STREAM = os.getenv("HLTHPRT_PREFER_COMPRESSED_STREAM", "false").lower() in {
     "1",
     "true",
@@ -133,17 +127,20 @@ headers = {
     "accept-encoding": "gzip, br, deflate",
 }
 timeout = aiohttp.ClientTimeout(total=120.0)
-SECONDS_PER_MEGABYTE = float(os.getenv("HLTHPRT_SECONDS_PER_MB", "3.0"))
-HEAD_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_HEAD_TIMEOUT_SECONDS", "20.0"))
-MIN_STREAM_TIMEOUT = float(os.getenv("HLTHPRT_MIN_STREAM_TIMEOUT", "120.0"))
-MAX_STREAM_TIMEOUT = float(os.getenv("HLTHPRT_MAX_STREAM_TIMEOUT", "14400.0"))
-DOWNLOAD_TIMEOUT_MULTIPLIER = float(os.getenv("HLTHPRT_DOWNLOAD_TIMEOUT_MULTIPLIER", "1.0"))
-CONNECT_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_CONNECT_TIMEOUT_SECONDS", "120.0"))
+SECONDS_PER_MEGABYTE = 3.0
+HEAD_TIMEOUT_SECONDS = 20.0
+MIN_STREAM_TIMEOUT = 120.0
+MAX_STREAM_TIMEOUT = 14400.0
+DOWNLOAD_TIMEOUT_MULTIPLIER = 1.0
+CONNECT_TIMEOUT_SECONDS = 120.0
 TEST_DATABASE_SUFFIX = os.getenv("HLTHPRT_TEST_DATABASE_SUFFIX")
 _PROGRESS_BAR_WIDTH = 28
-PARALLEL_CHUNK_RETRIES = max(int(os.getenv("HLTHPRT_PARALLEL_CHUNK_RETRIES", "4")), 1)
-PARALLEL_CHUNK_BACKOFF_SECONDS = max(float(os.getenv("HLTHPRT_PARALLEL_CHUNK_BACKOFF_SECONDS", "1.0")), 0.1)
+PARALLEL_CHUNK_RETRIES = 4
+PARALLEL_CHUNK_BACKOFF_SECONDS = 1.0
 LARGE_FILE_TIMEOUT_LOG_THRESHOLD_BYTES = 1024 * 1024 * 1024
+DEFAULT_ROWS_PER_INSERT = 1000
+MAX_INSERT_PARAMETERS = 30_000
+DRIVER_PARAM_LIMIT = 32_767
 
 
 def _resolve_download_cache_dir(cache_dir):
@@ -472,10 +469,7 @@ async def _download_parallel_by_ranges(
 
 
 def _default_rows_per_insert() -> int:
-    try:
-        return max(int(os.getenv("HLTHPRT_ROWS_PER_INSERT", "1000")), 1)
-    except ValueError:
-        return 1000
+    return max(int(DEFAULT_ROWS_PER_INSERT), 1)
 
 
 ROWS_PER_INSERT = _default_rows_per_insert()
@@ -1023,7 +1017,6 @@ async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int
     """Persist objects in bounded batches with retry safeguards."""
     if obj_list:
         max_missing_table_retries = 5
-        default_max_params = 30000
 
         def _is_missing_table_error(err: BaseException) -> bool:
             err_text = str(err).lower()
@@ -1129,15 +1122,8 @@ async def push_objects(obj_list, cls, rewrite=False, _missing_table_attempt: int
             return primary_keys or None
 
         def _max_insert_parameters() -> int:
-            try:
-                requested = int(os.getenv("HLTHPRT_MAX_INSERT_PARAMETERS", str(default_max_params)))
-            except ValueError:
-                requested = default_max_params
-            try:
-                driver_limit = int(os.getenv("HLTHPRT_DRIVER_PARAM_LIMIT", "32767"))
-            except ValueError:
-                driver_limit = 32767
-            driver_limit = max(driver_limit, 1)
+            driver_limit = max(int(DRIVER_PARAM_LIMIT), 1)
+            requested = int(MAX_INSERT_PARAMETERS)
             if requested <= 0:
                 return driver_limit
             return max(1, min(requested, driver_limit))

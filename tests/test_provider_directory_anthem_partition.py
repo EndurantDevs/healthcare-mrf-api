@@ -447,7 +447,7 @@ async def test_network_partitioned_roles_completes_all_networks_and_resumes_clea
     write_batch, written_ids, saved_checkpoints = _install_checkpoint_harness(
         monkeypatch, "PractitionerRole", flaky_fetch
     )
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "1")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 1)
 
     first = await _run_full_fetch("PractitionerRole", write_batch, run_id="run-1")
     assert not first.complete and first.next_url_remaining and first.error == "http_503"
@@ -504,7 +504,7 @@ async def test_network_partition_resets_single_drifted_network_without_losing_ot
     write_batch, written_ids, saved_checkpoints = _install_checkpoint_harness(
         monkeypatch, "PractitionerRole", drifted_fetch
     )
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "2")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 2)
 
     outcome = await _run_full_fetch("PractitionerRole", write_batch)
     assert outcome.complete and outcome.error is None and outcome.rows_fetched == 5
@@ -564,7 +564,6 @@ async def test_anthem_outer_session_sizes_request_concurrency_and_resource_timeo
     from process import provider_directory_generic_source_artifacts as generic_artifacts
 
     source_record = _source()
-    monkeypatch.delenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, raising=False)
     assert anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY == 24
     assert anthem.MAX_NETWORK_PARTITION_CONCURRENCY == 64
     assert anthem.request_concurrency(importer, [source_record]) == anthem.DEFAULT_NETWORK_PARTITION_CONCURRENCY + 8
@@ -702,7 +701,7 @@ def test_network_descending_plan_validation():
 async def test_bidirectional_network_partition_exact_coverage(monkeypatch, large_count):
     """Bidirectional large-network scanning produces exact zero-gap, zero-duplicate coverage."""
     monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 4)
     large_ids = [f"r-big-{i:04d}" for i in range(large_count)]
     small_ids = ["r-sm-0001", "r-sm-0002"]
     server = _make_mock_anthem_server({"net-big": large_ids, "net-small": small_ids})
@@ -735,7 +734,7 @@ async def test_bidirectional_network_partition_exact_coverage(monkeypatch, large
 async def test_bidirectional_network_partition_upgrades_legacy_v1_checkpoint_without_refetch(monkeypatch):
     """Existing persisted v1 ascending-only checkpoints upgrade cleanly into bidirectional mode."""
     monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 4)
     all_ids = [f"r-b{i:02d}" for i in range(1, 10)]
     server = _make_mock_anthem_server({"net-big": all_ids})
     requested_urls: list[str] = []
@@ -799,7 +798,7 @@ async def test_bidirectional_network_partition_resumes_after_transient_error(mon
     """Bidirectional networks checkpoint cleanly on 503 and resume with exact zero-duplicate coverage."""
     monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
     monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", ())
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 4)
     big_ids = [f"r-d{i:02d}" for i in range(1, 13)]
     small_ids = ["r-s01", "r-s02"]
     server = _make_mock_anthem_server({"net-big": big_ids, "net-small": small_ids})
@@ -840,7 +839,11 @@ async def test_bidirectional_network_partition_resumes_after_transient_error(mon
 async def test_bidirectional_network_partition_fails_closed_on_drift_after_commit(monkeypatch, commit_mode):
     """Bidirectional drift after either arm commits rows fails closed instead of abandoning writes."""
     monkeypatch.setattr(anthem, "BIDIRECTIONAL_NETWORK_MIN_EXPECTED_ROWS", 4)
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "1" if commit_mode == "asc_only_committed" else "4")
+    monkeypatch.setattr(
+        anthem,
+        "DEFAULT_NETWORK_PARTITION_CONCURRENCY",
+        1 if commit_mode == "asc_only_committed" else 4,
+    )
     big_ids = [f"r-d{i:02d}" for i in range(1, 13)]
     server = _make_mock_anthem_server({"net-big": big_ids})
 
@@ -894,7 +897,7 @@ async def test_anthem_request_slots_slow_starts_and_handles_mid_run_waf_403():
 async def test_anthem_waf_403_recovery_and_cold_denial(monkeypatch):
     """Mid-run WAF 403 backs off and recovers cleanly, while initial 403 fails closed immediately."""
     monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0))
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "2")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 2)
     all_ids = [f"loc-{i:02d}" for i in range(1, 7)]
     server = _make_location_server(all_ids)
     fault_counts_by_name = {"waf_403": 0}
@@ -927,7 +930,7 @@ async def test_anthem_waf_403_recovery_and_cold_denial(monkeypatch):
 async def test_anthem_first_page_403_fails_closed_after_counts(monkeypatch, resource_type):
     """Preflight count successes must not classify a first data-page HTTP 403 as transient."""
     monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.0, 0.0))
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "1")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 1)
     location_server = _make_location_server(["loc-1", "loc-2"])
     role_server = _make_mock_anthem_server({"net-a": ["r-1", "r-2"]})
     data_counts_by_name = {"calls": 0}
@@ -954,7 +957,7 @@ async def test_anthem_shared_cooldown_gate_serializes_single_probe_recovery(monk
     assert anthem_partition._cooldown_delay_seconds(importer, None, 0, is_waf_block=True) == 60.0
     monkeypatch.setattr(anthem_partition, "_TRANSIENT_COOLDOWN_DELAYS", (0.01, 0.01, 0.01))
     monkeypatch.setattr(anthem_partition, "_WAF_BLOCK_MIN_COOLDOWN_SECONDS", 0.01)
-    monkeypatch.setenv(anthem.NETWORK_PARTITION_CONCURRENCY_ENV, "4")
+    monkeypatch.setattr(anthem, "DEFAULT_NETWORK_PARTITION_CONCURRENCY", 4)
     roles_by_network = {f"net-{i}": [f"r-{i}-1", f"r-{i}-2", f"r-{i}-3", f"r-{i}-4"] for i in range(4)}
     server = _make_mock_anthem_server(roles_by_network)
     state_by_name = {"throttled": False, "recovery_probes": 0, "in_flight_during_recovery": 0}

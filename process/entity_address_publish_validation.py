@@ -16,6 +16,7 @@ _RESIDUAL_NESTLOOP_MAX_ACTIVE_ALIASES = 500_000
 _RESIDUAL_NESTLOOP_MAX_MATCH_PROBE = 100_000
 _COMBINED_SCAN_NESTLOOP_OFF_MIN_PAGES = 16_384
 _ORDINARY_VALIDATION_WORK_MEM = "512MB"
+DEFAULT_REQUIRE_ARCHIVE_COORDINATES = False
 
 _LEADING_ADDRESS_KEY_BTREE_SQL = """
 SELECT EXISTS (
@@ -863,10 +864,7 @@ def _collect_integrity_failures(
         failures.append(
             f"{counts.missing_archive_address_key_rows} staged rows have address_key values missing from address_archive_v2"
         )
-    if counts.archive_missing_coordinate_rows and native._is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES",
-        False,
-    ):
+    if counts.archive_missing_coordinate_rows and DEFAULT_REQUIRE_ARCHIVE_COORDINATES:
         failures.append(
             f"{counts.archive_missing_coordinate_rows} staged rows reference archive addresses without coordinates"
         )

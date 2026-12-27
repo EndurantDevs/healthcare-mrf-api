@@ -4,7 +4,6 @@
 import asyncio
 import copy
 import json
-import os
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
@@ -200,13 +199,7 @@ _SNAPSHOT_SQL = """WITH pinned_organizations AS MATERIALIZED (
 
 
 def _organization_cache_ttl() -> float:
-    raw = os.getenv("HLTHPRT_REGISTRY_ORGANIZATION_CACHE_TTL_SECONDS")
-    if raw is None:
-        return _DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return _DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS
+    return _DEFAULT_ORGANIZATION_CACHE_TTL_SECONDS
 
 
 @asynccontextmanager

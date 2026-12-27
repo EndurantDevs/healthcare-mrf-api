@@ -7,17 +7,11 @@ import datetime as dt
 from dataclasses import dataclass
 from typing import Any, Mapping
 
-
 PTG2_V4_STALE_METADATA_CONTRACT = "ptg2_v4_stale_metadata_reconcile_v1"
 PTG2_V4_STALE_METADATA_MARKER = "ptg2_v4_stale_metadata_reconciliation"
-PTG2_V4_STALE_METADATA_SECONDS_ENV = (
-    "HLTHPRT_PTG2_V4_METADATA_STALE_SECONDS"
-)
 PTG2_V4_STALE_METADATA_SECONDS_DEFAULT = 21_600
 PTG2_V4_STALE_METADATA_SECONDS_MINIMUM = 300
-PTG2_V4_STALE_METADATA_ERROR = (
-    "authenticated metadata-only stale PTG V4 build reconciliation"
-)
+PTG2_V4_STALE_METADATA_ERROR = "authenticated metadata-only stale PTG V4 build reconciliation"
 PTG2_V4_STALE_METADATA_ZERO_EFFECTS = {
     "deleted_rows": 0,
     "released_layouts": 0,
@@ -78,7 +72,6 @@ __all__ = [
     "PTG2_V4_STALE_METADATA_ERROR",
     "PTG2_V4_STALE_METADATA_MARKER",
     "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
-    "PTG2_V4_STALE_METADATA_SECONDS_ENV",
     "PTG2_V4_STALE_METADATA_SECONDS_MINIMUM",
     "PTG2_V4_STALE_METADATA_ZERO_EFFECTS",
 ]

@@ -53,7 +53,7 @@ async def source_host(monkeypatch, tmp_path):
     await site.start()
     monkeypatch.delenv(FETCH_ALLOW_LOCAL_ENV, raising=False)
     monkeypatch.setenv("HLTHPRT_PTG2_ARTIFACT_DIR", str(tmp_path / "store"))
-    monkeypatch.setenv(ptg.PTG2_DOWNLOAD_RETRIES_ENV, "0")
+    monkeypatch.setattr(source_download, "_download_retry_count", lambda: 0)
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     monkeypatch.setattr(asyncio.selector_events.BaseSelectorEventLoop, "sock_connect", record_connect)
     yield SimpleNamespace(

@@ -8,6 +8,7 @@ import datetime
 import importlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
 import pytest
 
 from tests.ptg_v4_import_orchestration_support import (
@@ -17,8 +18,10 @@ from tests.ptg_v4_import_orchestration_support import (
     TaskState,
     transaction_factory,
 )
+
 process_ptg = importlib.import_module("process.ptg")
 ptg_domain = importlib.import_module("process.ptg_parts.domain")
+
 
 @pytest.mark.asyncio
 async def test_terminal_stage_names_are_returned_in_database_order(monkeypatch):
@@ -72,9 +75,7 @@ async def test_terminal_retry_requires_a_terminal_row_before_stage_drop(
 ):
     """Drop retained stages only after the terminal transition succeeds."""
 
-    session = RecordingSession(
-        [FirstResult(terminal_row), AllResult([("stage_b",), ("stage_a",)])]
-    )
+    session = RecordingSession([FirstResult(terminal_row), AllResult([("stage_b",), ("stage_a",)])])
     stage_drop = AsyncMock()
     monkeypatch.setattr(process_ptg.db, "transaction", transaction_factory(session))
     monkeypatch.setattr(process_ptg, "lock_writable_snapshot", AsyncMock())
@@ -114,11 +115,7 @@ async def test_cleanup_continues_after_each_ordinary_boundary_failure(
     """Best-effort cleanup reaches later stores after an ordinary failure."""
 
     cleanup_by_name = {
-        name: AsyncMock(
-            side_effect=RuntimeError(f"{name} unavailable")
-            if name == failing_boundary
-            else None
-        )
+        name: AsyncMock(side_effect=RuntimeError(f"{name} unavailable") if name == failing_boundary else None)
         for name in _CLEANUP_BOUNDARIES
     }
     for name, cleanup in cleanup_by_name.items():
@@ -142,9 +139,7 @@ async def test_cleanup_translates_each_fence_and_stops_destructive_work(
     """Surface reconciliation fences instead of continuing destructive cleanup."""
 
     cleanup_by_name = {name: AsyncMock() for name in _CLEANUP_BOUNDARIES}
-    cleanup_by_name[failing_boundary].side_effect = (
-        process_ptg.StaleMetadataFenceError("reconciled")
-    )
+    cleanup_by_name[failing_boundary].side_effect = process_ptg.StaleMetadataFenceError("reconciled")
     for name, cleanup in cleanup_by_name.items():
         monkeypatch.setattr(process_ptg, name, cleanup)
 
@@ -156,9 +151,9 @@ async def test_cleanup_translates_each_fence_and_stops_destructive_work(
         )
 
     failure_index = _CLEANUP_BOUNDARIES.index(failing_boundary)
-    assert [
-        cleanup_by_name[name].await_count for name in _CLEANUP_BOUNDARIES
-    ] == [1 if index <= failure_index else 0 for index in range(4)]
+    assert [cleanup_by_name[name].await_count for name in _CLEANUP_BOUNDARIES] == [
+        1 if index <= failure_index else 0 for index in range(4)
+    ]
 
 
 @pytest.mark.asyncio
@@ -178,8 +173,9 @@ async def test_copy_fences_never_fall_back_to_direct_writes(
     """Keep all COPY boundary fences fatal instead of invoking fallback writes."""
 
     direct_write = AsyncMock()
-    monkeypatch.setattr(process_ptg, "_env_bool", lambda *_arguments: True)
-    monkeypatch.setattr(process_ptg, "_env_int", lambda *_arguments: 1)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_STREAMING_DEDUPE", True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE", True)
+    monkeypatch.setattr(process_ptg, "PTG2_DEFAULT_COPY_UPSERT_ROWS", 1)
     monkeypatch.setattr(
         process_ptg,
         copy_name,
@@ -278,11 +274,7 @@ async def test_failure_persistence_distinguishes_storage_errors_from_fences(
 ):
     """Return incomplete for ordinary storage errors but rethrow a fence."""
 
-    storage_error = (
-        process_ptg.StaleMetadataFenceError("reconciled")
-        if fenced
-        else RuntimeError("database offline")
-    )
+    storage_error = process_ptg.StaleMetadataFenceError("reconciled") if fenced else RuntimeError("database offline")
     monkeypatch.setattr(process_ptg.db, "transaction", transaction_factory(object()))
     monkeypatch.setattr(
         process_ptg,

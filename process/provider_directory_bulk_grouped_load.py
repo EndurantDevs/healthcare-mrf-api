@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import datetime
 import multiprocessing
-import os
 from collections import deque
 from compression import zstd
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
@@ -36,7 +35,7 @@ from process.provider_directory_fhir_response import BULK_EXPORT_WAIT_CALLBACK
 from process.provider_directory_resource_hash import is_semantic_resource_hash_contract
 from process.provider_directory_role_merge import is_role_repeat_source
 
-WORKERS_ENV = "HLTHPRT_PROVIDER_DIRECTORY_BULK_GROUP_WORKERS"
+GROUP_WORKERS_OVERRIDE: int | None = None
 # Cancellation and the deadline are observed this often while workers run; the lease is renewed less often.
 _PROBE_SECONDS = 1.0
 _RENEW_SECONDS = 60.0
@@ -60,9 +59,10 @@ def uses_grouped_load(directory, source_record, identity, options) -> bool:
     return scope is not None and is_semantic_resource_hash_contract(scope.resource_hash_contract)
 
 
-def group_workers() -> int:
+def group_workers(workers: int | None = None) -> int:
     """Worker processes for the Job's CPU limit, one CPU left for this process; 0 runs the work in process."""
-    if configured := os.getenv(WORKERS_ENV):
+    configured = GROUP_WORKERS_OVERRIDE if workers is None else workers
+    if configured is not None:
         if int(configured) < 0:
             raise ValueError("bulk_export_group_workers_invalid")
         return int(configured)

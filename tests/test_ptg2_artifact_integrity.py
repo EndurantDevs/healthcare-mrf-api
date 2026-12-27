@@ -18,11 +18,11 @@ from process.ptg_parts.domain import PTG2_ARTIFACT_RAW, PTG2HeadMetadata
 
 def _configure_range_downloads(monkeypatch) -> None:
     monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-    monkeypatch.setenv(config.PTG2_RANGE_DOWNLOADS_ENV, "true")
-    monkeypatch.setenv(config.PTG2_RANGE_DOWNLOAD_MIN_BYTES_ENV, "1")
-    monkeypatch.setenv(config.PTG2_RANGE_DOWNLOAD_TASKS_ENV, "1")
-    monkeypatch.setenv(config.PTG2_DOWNLOAD_RETRIES_ENV, "0")
-    monkeypatch.setenv(config.PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV, "0")
+    monkeypatch.setattr(source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", True)
+    monkeypatch.setattr(config, "PTG2_DEFAULT_RANGE_DOWNLOAD_MIN_BYTES", 1)
+    monkeypatch.setattr(config, "PTG2_DEFAULT_RANGE_DOWNLOAD_TASKS", 1)
+    monkeypatch.setattr(config, "PTG2_DEFAULT_DOWNLOAD_RETRIES", 0)
+    monkeypatch.setattr(config, "PTG2_DEFAULT_DOWNLOAD_RETRY_DELAY_SECONDS", 0)
 
 
 async def _download_from_handler(tmp_path: Path, handler, prepare=None, *, query: str = ""):
@@ -57,50 +57,61 @@ def _zip_bytes(payload: bytes = b'{"in_network":[]}') -> bytes:
 
 def _configure_single_get_downloads(monkeypatch, *, retries: int = 1) -> None:
     monkeypatch.setenv("HLTHPRT_FETCH_ALLOW_LOCAL", "true")
-    monkeypatch.setenv(config.PTG2_RANGE_DOWNLOADS_ENV, "false")
-    monkeypatch.setenv(config.PTG2_DOWNLOAD_RETRIES_ENV, str(retries))
-    monkeypatch.setenv(config.PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV, "0")
+    monkeypatch.setattr(source_download, "PTG2_DEFAULT_RANGE_DOWNLOADS", False)
+    monkeypatch.setattr(config, "PTG2_DEFAULT_DOWNLOAD_RETRIES", retries)
+    monkeypatch.setattr(config, "PTG2_DEFAULT_DOWNLOAD_RETRY_DELAY_SECONDS", 0)
 
 
 def test_completed_range_sidecar_ignores_invalid_state(tmp_path):
     sidecar_path = tmp_path / "artifact.ranges.json"
 
-    assert artifacts._load_completed_ranges(
-        sidecar_path,
-        total_bytes=10,
-        etag="v1",
-    ) == set()
+    assert (
+        artifacts._load_completed_ranges(
+            sidecar_path,
+            total_bytes=10,
+            etag="v1",
+        )
+        == set()
+    )
 
     sidecar_path.write_text("{", encoding="utf-8")
-    assert artifacts._load_completed_ranges(
-        sidecar_path,
-        total_bytes=10,
-        etag="v1",
-    ) == set()
+    assert (
+        artifacts._load_completed_ranges(
+            sidecar_path,
+            total_bytes=10,
+            etag="v1",
+        )
+        == set()
+    )
 
     sidecar_path.write_text(
         '{"total_bytes": 11, "etag": "v1", "completed": []}',
         encoding="utf-8",
     )
-    assert artifacts._load_completed_ranges(
-        sidecar_path,
-        total_bytes=10,
-        etag="v1",
-    ) == set()
+    assert (
+        artifacts._load_completed_ranges(
+            sidecar_path,
+            total_bytes=10,
+            etag="v1",
+        )
+        == set()
+    )
 
     sidecar_path.write_text(
         '{"total_bytes": 10, "etag": "v2", "completed": []}',
         encoding="utf-8",
     )
-    assert artifacts._load_completed_ranges(
-        sidecar_path,
-        total_bytes=10,
-        etag="v1",
-    ) == set()
+    assert (
+        artifacts._load_completed_ranges(
+            sidecar_path,
+            total_bytes=10,
+            etag="v1",
+        )
+        == set()
+    )
 
     sidecar_path.write_text(
-        '{"total_bytes": 10, "etag": "v1", '
-        '"completed": [[0, 4], ["bad", 6], [-1, 2], [5, 9]]}',
+        '{"total_bytes": 10, "etag": "v1", "completed": [[0, 4], ["bad", 6], [-1, 2], [5, 9]]}',
         encoding="utf-8",
     )
     assert artifacts._load_completed_ranges(
@@ -150,9 +161,7 @@ def test_query_named_container_retries_http_200_html(
         for entry in artifacts.PTG2ArtifactStore(tmp_path)._manifest_entries()
         if entry.get("status") == "available"
     ]
-    assert [entry["raw_sha256"] for entry in available_manifest_entries] == [
-        hashlib.sha256(artifact_bytes).hexdigest()
-    ]
+    assert [entry["raw_sha256"] for entry in available_manifest_entries] == [hashlib.sha256(artifact_bytes).hexdigest()]
 
 
 def test_query_named_zip_rejects_cached_html(monkeypatch, tmp_path):
@@ -197,8 +206,7 @@ def test_query_named_zip_rejects_cached_html(monkeypatch, tmp_path):
     assert len(get_requests) == 1
     manifest_entries = artifacts.PTG2ArtifactStore(tmp_path)._manifest_entries()
     assert any(
-        entry.get("status") == "corrupt"
-        and entry.get("raw_sha256") == hashlib.sha256(html_bytes).hexdigest()
+        entry.get("status") == "corrupt" and entry.get("raw_sha256") == hashlib.sha256(html_bytes).hexdigest()
         for entry in manifest_entries
     )
 
@@ -255,9 +263,7 @@ def test_shifted_content_range_falls_back_to_full_get(monkeypatch, tmp_path):
 
     async def handle(request):
         if request.method == "HEAD":
-            return web.Response(
-                headers={"Content-Length": str(len(artifact_bytes)), "ETag": '"stable"'}
-            )
+            return web.Response(headers={"Content-Length": str(len(artifact_bytes)), "ETag": '"stable"'})
         range_header = request.headers.get("Range")
         requests.append(range_header)
         if range_header == "bytes=0-0":
@@ -346,7 +352,7 @@ def test_no_etag_retry_restarts_full_get_after_version_change(monkeypatch, tmp_p
         return web.Response(body=current_payload)
 
     _configure_range_downloads(monkeypatch)
-    monkeypatch.setenv(config.PTG2_DOWNLOAD_RETRIES_ENV, "1")
+    monkeypatch.setattr(config, "PTG2_DEFAULT_DOWNLOAD_RETRIES", 1)
     artifact = asyncio.run(_download_from_handler(tmp_path, handle))
 
     assert Path(artifact.raw_path).read_bytes() == current_payload
@@ -448,7 +454,7 @@ def test_logical_artifact_decompression_limit(monkeypatch, tmp_path, compression
     else:
         with zipfile.ZipFile(raw_path, "w", compression=zipfile.ZIP_DEFLATED) as zip_ref:
             zip_ref.writestr("rates.json", payload)
-    monkeypatch.setenv(artifact_streams.PTG2_MAX_DECOMPRESSED_BYTES_ENV, str(len(payload) - 1))
+    monkeypatch.setattr(artifact_streams, "PTG2_DEFAULT_MAX_DECOMPRESSED_BYTES", len(payload) - 1)
 
     with pytest.raises(artifact_streams.DecompressedArtifactTooLargeError):
         artifact_streams.logical_artifact_identity(raw_path)

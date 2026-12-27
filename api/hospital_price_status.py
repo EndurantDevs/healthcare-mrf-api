@@ -37,13 +37,7 @@ class _DbEpochAdapter:
 
 
 def _status_rows_cache_ttl() -> float:
-    raw = os.getenv("HLTHPRT_HOSPITAL_PRICE_STATUS_CACHE_TTL_SECONDS")
-    if raw is None:
-        return _DEFAULT_STATUS_ROWS_CACHE_TTL_SECONDS
-    try:
-        return max(0.0, float(raw))
-    except ValueError:
-        return _DEFAULT_STATUS_ROWS_CACHE_TTL_SECONDS
+    return _DEFAULT_STATUS_ROWS_CACHE_TTL_SECONDS
 
 
 async def _status_rows_cache_key(include_metadata: bool, ttl_seconds: float) -> tuple[int, bool, str] | None:

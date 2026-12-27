@@ -636,12 +636,8 @@ async def test_rolling_helpers_and_pre_verified_scope_edge_cases(monkeypatch):
         assert overlay_verify._PRE_VERIFIED_POST_SWAP.get() is outer
     assert overlay_verify._PRE_VERIFIED_POST_SWAP.get() is None
 
-    monkeypatch.delenv("TEST_ROLL_FLAG", raising=False)
-    assert compact_rolling._is_env_enabled("TEST_ROLL_FLAG", True) is True
-    monkeypatch.setenv("TEST_ROLL_FLAG", "maybe")
-    assert compact_rolling._is_env_enabled("TEST_ROLL_FLAG", True) is False
-    monkeypatch.setenv("TEST_ROLL_FLAG", "on")
-    assert compact_rolling._is_env_enabled("TEST_ROLL_FLAG", False) is True
+    assert compact_rolling.DEFAULT_SKIP_CLEAN_LEAVES is True
+    assert 0.0 <= compact_rolling.DEFAULT_SKIP_MAX_DEAD_RATIO <= 1.0
 
     ordered_ts = [
         compact_rolling._sortable_timestamp("-infinity"),
@@ -703,7 +699,7 @@ async def test_rolling_reconciliation_bound_check_pg_bools_and_gather_env(monkey
     assert (metrics["rows"], metrics["partition_count"], metrics["partial_observation"]) == (12, 1, False)
     assert metrics["storage_bytes"]["compacted"]["total_bytes"] == 170
 
-    monkeypatch.setenv("HLTHPRT_OVERLAY_VERIFY_GATHER_WORKERS", "1")
+    monkeypatch.setattr(overlay_verify, "VERIFY_GATHER_WORKERS_OVERRIDE", 1)
     executed_sqls: list[str] = []
 
     @asynccontextmanager

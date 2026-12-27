@@ -256,8 +256,8 @@ async def _load_places_attempt(ctx, task, target_cls):
     """Load one source and publish only an explicitly controlled attempt."""
     test_mode = bool(ctx["context"].get("test_mode", False))
 
-    batch_size = _env_positive_int("HLTHPRT_PLACES_ZCTA_BATCH_SIZE", DEFAULT_BATCH_SIZE)
-    test_row_limit = _env_positive_int("HLTHPRT_PLACES_ZCTA_TEST_ROWS", DEFAULT_TEST_ROWS)
+    batch_size = int(DEFAULT_BATCH_SIZE)
+    test_row_limit = int(DEFAULT_TEST_ROWS)
     source_url = os.getenv("HLTHPRT_PLACES_ZCTA_DOWNLOAD_URL", DEFAULT_DOWNLOAD_URL)
 
     with tempfile.TemporaryDirectory() as tmpdirname:
@@ -354,7 +354,7 @@ async def _validated_places_stage_rows(stage_cls, db_schema: str, context) -> in
         )
 
     stage_rows = int(await db.scalar(f"SELECT COUNT(*) FROM {db_schema}.{stage_cls.__tablename__};") or 0)
-    min_rows = _env_positive_int("HLTHPRT_PLACES_ZCTA_MIN_ROWS", DEFAULT_MIN_ROWS)
+    min_rows = int(DEFAULT_MIN_ROWS)
 
     if context.get("test_mode"):
         print(f"PLACES ZCTA test mode: staged rows={stage_rows:,}")

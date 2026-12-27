@@ -3,32 +3,33 @@
 from __future__ import annotations
 
 from tests.ptg2_source_download_security_support import (
-    asyncio,
-    gzip,
-    hashlib,
-    sys,
-    types,
-    zipfile,
-    asynccontextmanager,
     Path,
-    aiohttp,
-    pytest,
-    source_download,
     PTG2ArtifactStore,
-    _range_sidecar_path,
     PTG2DownloadedJob,
     PTG2HeadMetadata,
     PTG2LogicalArtifact,
     PTG2RawArtifact,
     UnsafeUrlError,
     _Content,
-    _Response,
-    _Session,
-    _raw,
     _logical,
+    _range_sidecar_path,
+    _raw,
+    _Response,
     _run_range_selection_download,
+    _Session,
     _state,
+    aiohttp,
+    asynccontextmanager,
+    asyncio,
+    gzip,
+    hashlib,
+    pytest,
+    source_download,
+    sys,
+    types,
+    zipfile,
 )
+
 
 def test_single_get_retry_and_terminal_error_branches(tmp_path, monkeypatch) -> None:
     attempts = []
@@ -217,9 +218,7 @@ def test_retained_logical_skips_invalid_size_and_external_candidates(tmp_path, m
         lambda *_args: (_ for _ in ()).throw(ValueError("external")),
     )
     monkeypatch.setattr(source_download, "protect_artifact_prefix", lambda *_args: None)
-    retained_artifact = asyncio.run(
-        source_download._retained_logical_artifact(store, raw)
-    )
+    retained_artifact = asyncio.run(source_download._retained_logical_artifact(store, raw))
     assert not retained_artifact.reused
     assert Path(retained_artifact.logical_path).read_bytes() == b"{}"
 
@@ -298,7 +297,7 @@ def test_sync_facade_resets_context_on_failure_and_plain_path(monkeypatch) -> No
 
 
 def test_download_scheduler_assigns_monotonic_indexes_without_job_metadata(monkeypatch) -> None:
-    monkeypatch.setenv(source_download.PTG2_DOWNLOAD_TASKS_ENV, "1")
+    monkeypatch.setattr(source_download, "PTG2_DEFAULT_DOWNLOAD_TASKS", 1)
     captured_contexts = []
 
     def download(job, **kwargs):
@@ -357,11 +356,7 @@ def test_stage_tracker_logical_and_validation_failures() -> None:
         }
         observation_values_by_field.update(changes)
         with pytest.raises(ValueError):
-            tracker.observe(
-                source_download.PTG2ArtifactStageObservation(
-                    **observation_values_by_field
-                )
-            )
+            tracker.observe(source_download.PTG2ArtifactStageObservation(**observation_values_by_field))
 
 
 def test_range_validation_etag_status_and_resume_sidecar(tmp_path) -> None:

@@ -13,7 +13,6 @@ from process.ptg_parts.ptg2_v4_snapshot_maps import (
     PTG2_V4_SHARED_GENERATION,
 )
 
-
 SNAPSHOT_ID = "ptg2:202607:synthetic"
 INTERNAL_RUN_ID = "ptg2:synthetic-run"
 FENCE_NONCE = "11111111-1111-4111-8111-111111111111"
@@ -88,11 +87,7 @@ def _ready_context(
             **dict(internal_run_overrides or {}),
         },
         attempt_fence_by_field=_active_fence(),
-        attachment_count_by_name=(
-            dict(ZERO_ATTACHMENTS)
-            if attachments is None
-            else dict(attachments)
-        ),
+        attachment_count_by_name=(dict(ZERO_ATTACHMENTS) if attachments is None else dict(attachments)),
     )
 
 
@@ -116,9 +111,7 @@ def _completed_context(
     fence_overrides: dict | None = None,
     attachments: dict[str, int] | None = None,
 ):
-    marker_envelope_by_field = {
-        reconcile.PTG2_V4_STALE_METADATA_MARKER: marker_by_field
-    }
+    marker_envelope_by_field = {reconcile.PTG2_V4_STALE_METADATA_MARKER: marker_by_field}
     marker_digest = hashlib.sha256(
         json.dumps(
             marker_by_field,
@@ -152,11 +145,7 @@ def _completed_context(
             "reconciled_at": NOW,
             **dict(fence_overrides or {}),
         },
-        attachment_count_by_name=(
-            dict(ZERO_ATTACHMENTS)
-            if attachments is None
-            else dict(attachments)
-        ),
+        attachment_count_by_name=(dict(ZERO_ATTACHMENTS) if attachments is None else dict(attachments)),
     )
 
 
@@ -178,15 +167,10 @@ def test_ready_plan_is_redacted_and_has_only_metadata_updates():
 
 def test_plan_digest_is_stable_while_stale_age_advances():
     first_plan = _plan(_ready_context(observed_at=NOW))
-    later_plan = _plan(
-        _ready_context(observed_at=NOW + dt.timedelta(minutes=10))
-    )
+    later_plan = _plan(_ready_context(observed_at=NOW + dt.timedelta(minutes=10)))
 
     assert first_plan["plan_digest"] == later_plan["plan_digest"]
-    assert (
-        first_plan["observations"]["stale_age_seconds"]
-        < later_plan["observations"]["stale_age_seconds"]
-    )
+    assert first_plan["observations"]["stale_age_seconds"] < later_plan["observations"]["stale_age_seconds"]
 
 
 def test_plan_digest_binds_the_redacted_stage_source_identity():
@@ -203,12 +187,8 @@ def test_plan_digest_binds_the_redacted_stage_source_identity():
 
 
 def test_plan_digest_binds_the_complete_run_report_observation():
-    first_plan = _plan(
-        _ready_context(report={"progress_seq": 7, "phase": "scan"})
-    )
-    changed_plan = _plan(
-        _ready_context(report={"progress_seq": 8, "phase": "scan"})
-    )
+    first_plan = _plan(_ready_context(report={"progress_seq": 7, "phase": "scan"}))
+    changed_plan = _plan(_ready_context(report={"progress_seq": 8, "phase": "scan"}))
 
     assert first_plan["status"] == "ready"
     assert changed_plan["status"] == "ready"
@@ -260,11 +240,7 @@ def test_plan_rejects_terminal_or_publication_evidence(
 
 def test_plan_digest_binds_previous_snapshot_identity():
     first_plan = _plan(_ready_context())
-    changed_plan = _plan(
-        _ready_context(
-            snapshot_overrides={"previous_snapshot_id": "ptg2:previous"}
-        )
-    )
+    changed_plan = _plan(_ready_context(snapshot_overrides={"previous_snapshot_id": "ptg2:previous"}))
 
     assert first_plan["status"] == changed_plan["status"] == "ready"
     assert first_plan["plan_digest"] != changed_plan["plan_digest"]
@@ -284,18 +260,11 @@ def test_plan_digest_binds_previous_snapshot_identity():
 def test_plan_rejects_physical_layout_or_recovery_report_fields(
     report_field,
 ):
-    plan_by_field = _plan(
-        _ready_context(report={report_field: "observed"})
-    )
+    plan_by_field = _plan(_ready_context(report={report_field: "observed"}))
 
     assert plan_by_field["status"] == "ineligible"
-    assert (
-        "physical_layout_or_recovery_report_present"
-        in plan_by_field["reason_codes"]
-    )
-    assert plan_by_field["observations"][
-        "physical_layout_report_keys"
-    ] == [report_field]
+    assert "physical_layout_or_recovery_report_present" in plan_by_field["reason_codes"]
+    assert plan_by_field["observations"]["physical_layout_report_keys"] == [report_field]
 
 
 @pytest.mark.parametrize(
@@ -434,9 +403,10 @@ def test_weak_marker_or_audit_does_not_authorize_idempotent_retry(
 def test_server_threshold_rejects_dangerously_small_configuration(
     monkeypatch,
 ):
-    monkeypatch.setenv(
-        reconcile.PTG2_V4_STALE_METADATA_SECONDS_ENV,
-        "0",
+    monkeypatch.setattr(
+        reconcile,
+        "PTG2_V4_STALE_METADATA_SECONDS_DEFAULT",
+        0,
     )
 
     with pytest.raises(RuntimeError, match="must be at least 300"):

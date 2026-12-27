@@ -170,8 +170,8 @@ def test_attribute_helpers_cover_strict_flags_ids_and_bounds(monkeypatch):
     assert process_attributes._normalize_plan_ids("123", "") == (None, None)
     assert process_attributes._normalize_plan_ids("", "-01") == (None, "-01")
 
-    monkeypatch.setenv("HLTHPRT_ATTRIBUTES_TEST_FILE_LIMIT", "0")
-    monkeypatch.setenv("HLTHPRT_ATTRIBUTES_TEST_ROW_LIMIT", "0")
+    monkeypatch.setattr(process_attributes, "DEFAULT_TEST_FILE_LIMIT", 0)
+    monkeypatch.setattr(process_attributes, "DEFAULT_TEST_ROW_LIMIT", 0)
     assert process_attributes._test_file_limit() == 1
     assert process_attributes._test_row_limit() == 1
     assert process_attributes._bounded_test_files(range(3), True) == [0]

@@ -48,7 +48,6 @@ MARYLAND_ACQUISITION_CONFIG = HttpProfileAcquisitionConfig(
     error_prefix="maryland_profile",
     allowed_groupings=_PHYSICIAN_GROUPINGS,
     concurrency=8,
-    concurrency_env="HLTHPRT_MD_MBP_CONCURRENCY",
     request_interval_seconds=0.08,
     default_encoding="cp1252",
     use_cookie_jar=True,

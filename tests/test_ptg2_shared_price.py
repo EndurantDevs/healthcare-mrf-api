@@ -82,7 +82,7 @@ async def test_strict_price_stage_deduplicates_identical_cross_file_atoms(monkey
     status_statements = [call.args[0] for call in status.await_args_list]
     assert any("SELECT DISTINCT ON (price_atom_global_id_128)" in sql for sql in status_statements)
     assert any("CREATE UNIQUE INDEX" in sql for sql in status_statements)
-    assert any("RENAME TO \"price_atoms\"" in sql for sql in status_statements)
+    assert any('RENAME TO "price_atoms"' in sql for sql in status_statements)
 
 
 @pytest.mark.asyncio
@@ -98,10 +98,7 @@ async def test_strict_price_stage_rejects_same_id_with_different_payload(monkeyp
             price_atom_table="price_atoms",
         )
 
-    assert not any(
-        "RENAME TO \"price_atoms\"" in call.args[0]
-        for call in status.await_args_list
-    )
+    assert not any('RENAME TO "price_atoms"' in call.args[0] for call in status.await_args_list)
 
 
 @pytest.mark.asyncio
@@ -223,8 +220,8 @@ async def test_dense_map_uses_exact_ctas_count_and_index_bounds(monkeypatch):
     }
     validation_sql = first.await_args.args[0]
     assert "COUNT(" not in validation_sql
-    assert "ORDER BY \"price_key\" ASC" in validation_sql
-    assert "ORDER BY \"price_key\" DESC" in validation_sql
+    assert 'ORDER BY "price_key" ASC' in validation_sql
+    assert 'ORDER BY "price_key" DESC' in validation_sql
 
 
 @pytest.mark.asyncio
@@ -249,7 +246,7 @@ async def test_lean_price_atom_skips_missing_stage(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_lean_price_atom_does_not_repeat_numeric_rate_conversion(monkeypatch):
-    monkeypatch.delenv(manifest_publish.PTG2_UNLOGGED_STAGE_ENV, raising=False)
+    monkeypatch.setattr(manifest_publish, "PTG2_DEFAULT_UNLOGGED_STAGE", True)
     status = AsyncMock()
     monkeypatch.setattr(manifest_publish.db, "status", status)
     monkeypatch.setattr(manifest_publish.db, "scalar", AsyncMock(return_value=0))
@@ -278,9 +275,7 @@ async def test_lean_price_atom_does_not_repeat_numeric_rate_conversion(monkeypat
     assert "hash_array_extended" in sql
     assert "IS NOT DISTINCT FROM" in sql
     dictionary_sql = next(
-        call.args[0]
-        for call in status.await_args_list
-        if "WITH dictionary_source AS" in call.args[0]
+        call.args[0] for call in status.await_args_list if "WITH dictionary_source AS" in call.args[0]
     )
     assert dictionary_sql.count('FROM "mrf"."price_atoms"') == 1
     assert "UNION ALL" not in dictionary_sql
@@ -300,7 +295,7 @@ async def test_lean_price_atom_does_not_repeat_numeric_rate_conversion(monkeypat
 
 @pytest.mark.asyncio
 async def test_lean_price_atom_respects_logged_stage_override(monkeypatch):
-    monkeypatch.setenv(manifest_publish.PTG2_UNLOGGED_STAGE_ENV, "false")
+    monkeypatch.setattr(manifest_publish, "PTG2_DEFAULT_UNLOGGED_STAGE", False)
     status = AsyncMock()
     monkeypatch.setattr(manifest_publish.db, "status", status)
     monkeypatch.setattr(manifest_publish.db, "scalar", AsyncMock(return_value=0))
@@ -382,7 +377,7 @@ async def test_lean_price_atom_v1_keeps_and_indexes_dictionary(monkeypatch):
     assert manifest["price_atom_dictionary_table"] == "mrf.price_attributes"
     sql = "\n".join(call.args[0] for call in status.await_args_list)
     assert 'CREATE UNIQUE INDEX "price_attributes_key_idx_' in sql
-    assert '(attr_kind, attr_key)' in sql
+    assert "(attr_kind, attr_key)" in sql
     assert status.await_args_list[-1].args[0] == 'ANALYZE "mrf"."price_attributes";'
 
 
@@ -425,6 +420,4 @@ async def test_lean_price_atom_v2_drops_all_constant_dictionary(monkeypatch):
         if "price_atom.negotiated_rate::text AS negotiated_rate" in call.args[0]
     )
     assert " JOIN " not in lean_sql
-    assert status.await_args_list[-1].args[0] == (
-        'DROP TABLE IF EXISTS "mrf"."price_attributes" CASCADE;'
-    )
+    assert status.await_args_list[-1].args[0] == ('DROP TABLE IF EXISTS "mrf"."price_attributes" CASCADE;')

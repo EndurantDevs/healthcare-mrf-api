@@ -94,12 +94,12 @@ def test_frozen_logical_flag_and_container_shape_are_strict():
             rate_files.frozen_rate_file_set_sha256(frozen_set)
 
 
-@pytest.mark.parametrize("raw_limit", ["not-an-int", "0", "-1"])
+@pytest.mark.parametrize("raw_limit", ["not-an-int", 0, -1])
 def test_frozen_aggregate_limit_configuration_fails_closed(
     monkeypatch,
     raw_limit,
 ):
-    monkeypatch.setenv(rate_files.FROZEN_RATE_FILE_TOTAL_MAX_BYTES_ENV, raw_limit)
+    monkeypatch.setattr(rate_files, "FROZEN_RATE_FILE_TOTAL_MAX_BYTES_DEFAULT", raw_limit)
 
     with pytest.raises(FrozenRateFileValidationError, match="positive integer"):
         rate_files.frozen_rate_file_set_sha256(_descriptors())
@@ -190,9 +190,7 @@ def test_binding_internal_run_length_guard_is_independent(monkeypatch):
 
 def test_stored_binding_parses_json_and_rejects_ambiguous_rows():
     _, frozen_binding, _, _ = _binding_fixture()
-    stored_options_by_name = {
-        binding.FROZEN_RATE_FILE_BINDING_OPTION: json.dumps(frozen_binding)
-    }
+    stored_options_by_name = {binding.FROZEN_RATE_FILE_BINDING_OPTION: json.dumps(frozen_binding)}
     binding.assert_existing_frozen_binding(
         stored_options_by_name,
         frozen_binding,
@@ -422,9 +420,7 @@ def test_binding_store_row_boundaries():
     _, frozen_binding, _, _ = _binding_fixture()
     binding_row_by_name = {
         "source_file_import_id": frozen_binding["source_file_import_id"],
-        "internal_run_id": binding.frozen_internal_run_id(
-            frozen_binding["source_file_import_id"]
-        ),
+        "internal_run_id": binding.frozen_internal_run_id(frozen_binding["source_file_import_id"]),
         "binding_sha256": binding.frozen_rate_binding_sha256(frozen_binding),
         "binding_payload": json.dumps(frozen_binding),
     }

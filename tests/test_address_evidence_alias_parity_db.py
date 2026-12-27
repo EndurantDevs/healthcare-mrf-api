@@ -198,10 +198,7 @@ async def test_postgres_evidence_rules_match_python_exact_oracle():
 
 
 async def _null_completion_shadow(monkeypatch, schema, *, native):
-    monkeypatch.setenv(
-        address_evidence_alias_native.ADDRESS_EVIDENCE_ALIAS_NATIVE_ENV,
-        str(native).lower(),
-    )
+    monkeypatch.setattr(address_evidence_alias_native, "DEFAULT_NATIVE_ENABLED", bool(native))
     monkeypatch.setenv(
         address_evidence_alias_native.ADDRESS_EVIDENCE_ALIAS_SCRATCH_DIR_ENV,
         tempfile.gettempdir(),

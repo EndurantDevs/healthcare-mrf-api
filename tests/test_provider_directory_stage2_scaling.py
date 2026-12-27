@@ -299,11 +299,11 @@ def test_available_sibling_readers_respects_pool_headroom_and_env(monkeypatch):
     factory: Any = SimpleNamespace(transaction=lambda *_a, **_kw: None)
     token = policy_scope._FACTORY.set(factory)
     try:
-        monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "8")
+        monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 8)
         assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 2
-        monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "1")
+        monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 1)
         assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 0
-        monkeypatch.delenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", raising=False)
+        monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 4)
         assert stage2_parallel.available_sibling_readers(database, include_primary=True) == 2
     finally:
         policy_scope._FACTORY.reset(token)
@@ -438,7 +438,7 @@ def _wire_split_tx_mocks(monkeypatch, directory, database, trace_events):
 @pytest.mark.asyncio
 async def test_validate_endpoint_dataset_candidate_splits_tx_for_parallel_readers(monkeypatch):
     """Commit prepared output in Tx 1 before parallel proof rebuild and content proof in Tx 2."""
-    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "2")
+    monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 2)
     directory = import_module("process.provider_directory_fhir")
     database = Database()
     database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 6, checkedout=lambda: 0, _max_overflow=0))
@@ -929,7 +929,7 @@ async def test_idle_timeout_guards_stage2_and_stage3(monkeypatch):
     active_conn.execute.assert_awaited_once_with("SET LOCAL idle_in_transaction_session_timeout = '0'")
     idle_conn.execute.assert_not_awaited()
 
-    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "2")
+    monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 2)
     directory = import_module("process.provider_directory_fhir")
     database = Database()
     database.engine = SimpleNamespace(pool=SimpleNamespace(size=lambda: 6, checkedout=lambda: 0, _max_overflow=0))

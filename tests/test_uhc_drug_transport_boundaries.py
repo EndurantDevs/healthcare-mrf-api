@@ -5,8 +5,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import replace
 import io
+from dataclasses import replace
 from types import SimpleNamespace
 
 import aiohttp
@@ -24,32 +24,24 @@ def _identity(*, expected_byte_count=10):
     artifacts, _bodies = artifact_set()
     return replace(
         artifacts.artifacts[0].identity,
-        source_url=("https://providermrf.uhc.com/" "api/stream/ui/cs/drugs/test.json"),
+        source_url=("https://providermrf.uhc.com/api/stream/ui/cs/drugs/test.json"),
         expected_byte_count=expected_byte_count,
     )
 
 
-def test_environment_limits_reject_invalid_positive_values(
-    monkeypatch,
-) -> None:
-    variable_name = "SYNTHETIC_POSITIVE_INTEGER"
+def test_environment_limits_reject_invalid_positive_values() -> None:
     for raw_value in ("not-an-integer", "0"):
-        monkeypatch.setenv(variable_name, raw_value)
         with pytest.raises(
             transport.UHCDrugArtifactAcquisitionError,
             match="positive integer",
         ):
-            transport._positive_environment_integer(variable_name, 1)
+            transport._validated_positive_int("SYNTHETIC_POSITIVE_INTEGER", raw_value)
 
-    monkeypatch.setenv(
-        "HLTHPRT_UHC_FORMULARY_DOWNLOAD_CONCURRENCY",
-        str(transport.MAX_CONCURRENCY + 1),
-    )
     with pytest.raises(
         transport.UHCDrugArtifactAcquisitionError,
         match="exceeds",
     ):
-        transport.uhc_drug_download_concurrency()
+        transport.uhc_drug_download_concurrency(transport.MAX_CONCURRENCY + 1)
 
 
 @pytest.mark.asyncio
@@ -205,9 +197,7 @@ def test_object_array_validator_normalizes_parser_failure(
     monkeypatch.setattr(
         transport,
         "uhc_drug_object_array_item_count",
-        lambda *_arguments, **_keywords: (_ for _ in ()).throw(
-            UHCDrugPayloadError("invalid")
-        ),
+        lambda *_arguments, **_keywords: (_ for _ in ()).throw(UHCDrugPayloadError("invalid")),
     )
     with pytest.raises(
         transport.UHCDrugArtifactAcquisitionError,
@@ -305,7 +295,7 @@ def test_preflight_rejects_file_aggregate_and_storage_bounds(
             concurrency=1,
         )
 
-    monkeypatch.setenv("HLTHPRT_UHC_FORMULARY_TOTAL_MAX_BYTES", "9")
+    monkeypatch.setattr(transport, "DEFAULT_MAX_TOTAL_BYTES", 9)
     with pytest.raises(
         transport.UHCDrugArtifactAcquisitionError,
         match="aggregate byte limit",
@@ -316,8 +306,8 @@ def test_preflight_rejects_file_aggregate_and_storage_bounds(
             concurrency=1,
         )
 
-    monkeypatch.setenv("HLTHPRT_UHC_FORMULARY_TOTAL_MAX_BYTES", "1000")
-    monkeypatch.setenv("HLTHPRT_UHC_FORMULARY_MIN_FREE_BYTES", "1")
+    monkeypatch.setattr(transport, "DEFAULT_MAX_TOTAL_BYTES", 1000)
+    monkeypatch.setattr(transport, "DEFAULT_MIN_FREE_BYTES", 1)
     monkeypatch.setattr(transport, "_download_directory", lambda: tmp_path)
     monkeypatch.setattr(
         transport.shutil,

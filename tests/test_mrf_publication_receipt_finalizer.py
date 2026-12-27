@@ -24,7 +24,6 @@ async def test_shared_finalizer_claims_before_live_effects(monkeypatch, tracked,
     monkeypatch.setattr(process_initial, "source_enabled", lambda _source: True)
     monkeypatch.setattr(process_initial, "stamp_address_keys", AsyncMock())
     monkeypatch.setattr(process_initial, "propagate_child_address_keys", AsyncMock())
-    monkeypatch.setenv("HLTHPRT_MRF_OPENADDRESSES_BACKFILL", "false")
     effects = []
 
     async def claim(*_args):
@@ -70,7 +69,6 @@ async def test_success_records_actual_address_resolution_branch(monkeypatch, ena
     monkeypatch.setattr(process_initial, "propagate_child_address_keys", AsyncMock())
     resolver = AsyncMock(return_value=SimpleNamespace())
     monkeypatch.setattr(process_initial, "resolve_into_archive", resolver)
-    monkeypatch.setenv("HLTHPRT_MRF_OPENADDRESSES_BACKFILL", "false")
     monkeypatch.setattr(process_initial, "begin_publication", AsyncMock(return_value="attempt"))
 
     async def publish(*_args):

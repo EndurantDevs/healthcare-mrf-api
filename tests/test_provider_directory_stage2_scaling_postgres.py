@@ -155,7 +155,7 @@ async def test_shared_body_tid_range_scan_and_parallel_validation_parity(intake_
     """Sequential Tid Range Scan + parallel workers match serial validation and reject tampers."""
     case, converted = await _setup_shared_body_candidate(intake_case, monkeypatch, "stage2_shared_tid", batches=6)
     monkeypatch.setattr(compact_completion, "_SHARED_BODY_VALIDATION_CHUNK_ROWS", 10)
-    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "4")
+    monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 4)
     tables = compact_completion.layout.payload_tables(case.factory.policy, converted["tables"])
     shared = tables.relation("shared_bodies")
     tokens = tables.relation("reference_tokens")
@@ -265,7 +265,7 @@ async def test_parallel_proof_rebuild_and_content_proof_match_sequential_byte_fo
     )
     monkeypatch.setattr(completion, "_PROOF_SHARD_REBUILD_ROWS", 3)
     monkeypatch.setattr(completion, "_PROOF_SHARD_FETCH_ROWS", 2)
-    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "4")
+    monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 4)
     payload_types: set[type] = set()
     build_from_texts = proof_store.build_dataset_proof_shard_from_texts
 
@@ -474,7 +474,7 @@ async def test_compact_reader_matches_view_and_avoids_rt_joins(intake_case, monk
     )
     monkeypatch.setattr(completion, "_PROOF_SHARD_REBUILD_ROWS", 3)
     monkeypatch.setattr(completion, "_PROOF_SHARD_FETCH_ROWS", 2)
-    monkeypatch.setenv("HLTHPRT_STAGE2_PARALLEL_WORKERS", "4")
+    monkeypatch.setattr(stage2_parallel, "_DEFAULT_STAGE2_WORKERS", 4)
     monkeypatch.setattr(directory, "ENDPOINT_DATASET_HASH_BATCH_SIZE", 2)
 
     await _assert_compact_reader_shard_parity(case, prepared, candidate, monkeypatch)

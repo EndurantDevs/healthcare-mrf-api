@@ -101,7 +101,7 @@ async def test_worker_task_closes_client_when_required_crosswalk_is_missing(
         "make_class",
         lambda *_args: SimpleNamespace(__tablename__="lodes_stage"),
     )
-    monkeypatch.setenv("HLTHPRT_LODES_REQUIRE_CROSSWALK", "true")
+    monkeypatch.setattr(lodes, "REQUIRE_CROSSWALK", True)
 
     with pytest.raises(RuntimeError, match="crosswalk is required"):
         await lodes.process_data(
@@ -139,12 +139,8 @@ async def test_startup_creates_fresh_indexed_stage(monkeypatch):
     assert worker_context_by_key["import_date"] == "run01"
     assert worker_context_by_key["context"]["run"] == 0
     ensure_database.assert_awaited_once_with(False)
-    assert execute_status.await_args_list[0].args[0] == (
-        "DROP TABLE IF EXISTS tenant.lodes_stage_run01;"
-    )
-    assert "CREATE UNIQUE INDEX IF NOT EXISTS" in (
-        execute_status.await_args_list[1].args[0]
-    )
+    assert execute_status.await_args_list[0].args[0] == ("DROP TABLE IF EXISTS tenant.lodes_stage_run01;")
+    assert "CREATE UNIQUE INDEX IF NOT EXISTS" in (execute_status.await_args_list[1].args[0])
 
 
 @pytest.mark.asyncio
