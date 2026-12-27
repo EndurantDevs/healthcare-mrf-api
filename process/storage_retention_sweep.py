@@ -827,17 +827,31 @@ async def _sweep_directory_editions(
         "SELECT nspname FROM pg_catalog.pg_namespace WHERE nspname ~ $1 ORDER BY nspname", _DIRECTORY_EDITION_REGEX
     )
     candidate_schemas: list[str] = []
+    deferred_schemas: list[str] = []
     for entry in schema_entries:
         schema_name = entry["nspname"]
         if schema_name in active_editions or schema_name in referenced_tokens:
             continue
-        if await _is_stale_published_directory_edition(connection, schema_name, stale_after):
+        try:
+            is_stale = await _is_stale_published_directory_edition(connection, schema_name, stale_after)
+        except asyncpg.InsufficientPrivilegeError as error:
+            _logger.warning(
+                "Deferred retention inspection of directory edition %s due to insufficient privilege: %s",
+                schema_name,
+                error,
+            )
+            deferred_schemas.append(schema_name)
+            continue
+        if is_stale:
             candidate_schemas.append(schema_name)
     if not should_execute:
-        return {"state": "listed", "schemas": candidate_schemas}
+        return (
+            {"state": "listed", "schemas": candidate_schemas, "deferred": deferred_schemas}
+            if deferred_schemas
+            else {"state": "listed", "schemas": candidate_schemas}
+        )
     locked_schemas = await _locked_schema_names(connection, candidate_schemas)
     dropped_schemas: list[str] = []
-    deferred_schemas: list[str] = []
     for schema_name in candidate_schemas:
         if schema_name in locked_schemas:
             deferred_schemas.append(schema_name)
