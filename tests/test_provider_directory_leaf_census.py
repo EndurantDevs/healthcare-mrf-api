@@ -477,3 +477,115 @@ async def test_source_pacing_retains_full_census_delay_without_sleeping(monkeypa
             census_clock["now"] += datetime.timedelta(seconds=3600)
             assert (await importer._fetch_source_json_once(source_by_field, request_url, timeout=1))[0] == 200
     assert unpaced.await_count == 2 and waits == ([600] if mode == "legacy" else [])
+
+
+def _assert_tampered_split_checkpoints_rejected(config, split_json, partial_json, split_window):
+    left_id, right_id = f"{split_window.window_id}.0", f"{split_window.window_id}.1"
+    bad_post = json.loads(partial_json)
+    bad_post["control"]["census"]["leaf_sum"]["count_post"] = 6
+    with pytest.raises(RuntimeError, match="checkpoint_invalid"):
+        importer._last_updated_partition_resume_from_checkpoint(json.dumps(bad_post), config)
+
+    bad_overflow = json.loads(partial_json)
+    for win in bad_overflow["control"]["windows"]:
+        if win["window_id"] == left_id:
+            win["count"] = split_window.count + 1
+    with pytest.raises(RuntimeError, match="checkpoint_invalid"):
+        importer._last_updated_partition_resume_from_checkpoint(json.dumps(bad_overflow), config)
+
+    bad_sum = json.loads(partial_json)
+    for win in bad_sum["control"]["windows"]:
+        if win["window_id"] == right_id:
+            win["state"] = "ready"
+            win["count"] = 1
+    with pytest.raises(RuntimeError, match="checkpoint_invalid"):
+        importer._last_updated_partition_resume_from_checkpoint(json.dumps(bad_sum), config)
+
+    bad_planned = json.loads(split_json)
+    for win in bad_planned["control"]["windows"]:
+        if win["window_id"] == split_window.window_id:
+            win["count"] = None
+            win["split_reason"] = "planned"
+    bad_planned["control"]["census"]["leaf_sum"]["refinements"][split_window.window_id] = {
+        "error": "http_503",
+        "request_sha256": "a" * 64,
+        "retry_not_before": "2025-01-01T00:00:00Z",
+    }
+    with pytest.raises(RuntimeError, match="checkpoint_invalid"):
+        importer._last_updated_partition_resume_from_checkpoint(json.dumps(bad_planned), config)
+
+
+@pytest.mark.asyncio
+async def test_leaf_census_restores_mid_acquisition_counted_split_and_rejects_tampering(
+    monkeypatch, unit_source_factory
+):
+    """Allow crash-safe resume after a counted acquisition split while rejecting tampered subtrees."""
+    recorder = _PartitionResumeRecorder()
+    with pytest.raises(asyncio.CancelledError):
+        await run_fetch(
+            monkeypatch, leaf_source(), LeafCollection().fetch, save_plan_callback=recorder._save_and_interrupt
+        )
+    config, _ = importer._last_updated_partition_config(leaf_source(), "Practitioner")
+    resume = recorder.persisted_resume
+    assert resume.census.leaf_sum["count_pre"] == 6
+    split_window = next(win for win in resume.plan.leaf_windows() if (win.count or 0) > 0 and not win.passes)
+    assert resume.plan.split_acquisition_window(split_window.window_id) is split_window
+
+    split_json = importer._last_updated_partition_checkpoint_payload(config, resume.plan, resume.census)
+    restored = importer._last_updated_partition_resume_from_checkpoint(split_json, config)
+    assert restored.plan.status is importer.PlanStatus.COUNTING
+
+    left_id, right_id = f"{split_window.window_id}.0", f"{split_window.window_id}.1"
+    restored.plan.observe_count(left_id, importer.CountObservation.exact(split_window.count))
+    partial_json = importer._last_updated_partition_checkpoint_payload(config, restored.plan, restored.census)
+    partial_restored = importer._last_updated_partition_resume_from_checkpoint(partial_json, config)
+    assert partial_restored.plan.windows[left_id].count == split_window.count
+    assert partial_restored.plan.windows[right_id].state is leaf.WindowState.NEEDS_COUNT
+    _assert_tampered_split_checkpoints_rejected(config, split_json, partial_json, split_window)
+
+
+@pytest.mark.parametrize("has_unfiltered_post", [True, False])
+@pytest.mark.asyncio
+async def test_leaf_post_census_skips_recount_leaves_when_count_post_already_recorded(
+    monkeypatch, unit_source_factory, has_unfiltered_post
+):
+    """Resuming a checkpoint with count_post already verified skips redundant leaf recount HTTP calls."""
+    collection = LeafCollection()
+    saved_resumes = []
+
+    async def capture(_ctx, _rt, cfg, plan, *, census=None, pages_processed=0, rows_processed=0, **_kwargs):
+        checkpoint_json = importer._last_updated_partition_checkpoint_payload(cfg, plan, census)
+        restored = importer._last_updated_partition_resume_from_checkpoint(checkpoint_json, cfg)
+        saved_resumes.append(importer.replace(restored, pages_processed=pages_processed, rows_processed=rows_processed))
+
+    fingerprints_by_window = {}
+    directory_source = leaf_source()
+    partition_config, config_error = importer._last_updated_partition_config(directory_source, "Practitioner")
+    assert config_error is None and partition_config is not None
+    outcome, staged, _ = await run_fetch(
+        monkeypatch,
+        directory_source,
+        collection.fetch,
+        save_plan_callback=capture,
+        fingerprints_by_window_and_pass=fingerprints_by_window,
+    )
+    assert outcome.complete is True
+    completed_resume = saved_resumes[-1]
+    assert completed_resume.census.leaf_sum["count_post"] == 6
+    assert completed_resume.census.unfiltered_post == 6
+    if not has_unfiltered_post:
+        completed_resume.census.unfiltered_post = None
+
+    prior_requests = list(collection.requests)
+    resumed_harness = _LastUpdatedPartitionFetchHarness(directory_source, fingerprints_by_window)
+    resumed_harness.staged_resources_by_id.update(staged)
+    resumed_harness._install_importer_mocks(monkeypatch, collection.fetch, completed_resume, None)
+    resumed_outcome = await resumed_harness._fetch_resource_rows(partition_config)
+    assert resumed_outcome.complete is True
+    assert resumed_outcome.fetch_diagnostic["verified"] is True
+    new_requests = collection.requests[len(prior_requests) :]
+    if has_unfiltered_post:
+        assert new_requests == []
+    else:
+        assert len(new_requests) == 1
+        assert "_lastUpdated" not in new_requests[0] and "_summary=count" in new_requests[0]

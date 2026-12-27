@@ -49,6 +49,32 @@ def retry_fallback_seconds(fetch_error, default_seconds):
     return EXPIRED_CONTINUATION_RETRY_DELAY_SECONDS if fetch_error == EXPIRED_CONTINUATION_ERROR else default_seconds
 
 
+def _gateway_timeout(fetched):
+    return fetched.transient and fetched.error == "http_504" and fetched.pages_fetched >= 1
+
+
+async def split_timed_out_window(directory, source_record, resource_type, config, state, window, fetched):
+    """Keep exact leaf-sum counts while subdividing gateway-timed-out Highmark windows."""
+    api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    if not (
+        api_base in CHUNKED_API_BASES
+        and _gateway_timeout(fetched)
+        and state.plan.split_acquisition_window(window.window_id)
+    ):
+        return None
+    state.pages_fetched += fetched.pages_fetched
+    await directory._save_last_updated_partition_plan(
+        state.context,
+        resource_type,
+        config,
+        state.plan,
+        census=state.census,
+        pages_processed=state.pages_fetched,
+        rows_processed=state.rows_fetched,
+    )
+    return window
+
+
 def chunked_resource_timeouts():
     """Apply the chunked request timeout to every date-partitioned Highmark resource."""
     return {

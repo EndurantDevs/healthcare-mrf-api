@@ -349,6 +349,15 @@ async def run_partition_passes[FetchResult, FailureResult](
         await _close_partition_downloads(passes_by_task, admission, slots)
 
 
+async def split_timed_out_window(directory, source_record, resource_type, config, state, window, fetched):
+    """Subdivide a timed-out data window for any carrier that opts into acquisition splitting."""
+    return await directory.bcbs_minnesota.split_timed_out_window(
+        directory, source_record, resource_type, config, state, window, fetched
+    ) or await directory.highmark.split_timed_out_window(
+        directory, source_record, resource_type, config, state, window, fetched
+    )
+
+
 async def fetch_window_for_pass(directory, source_record, resource_type, config, state, fetch_options, window):
     """Fetch a partition window with the carrier-specific recovery if applicable."""
     request_url = last_updated_partition_url(

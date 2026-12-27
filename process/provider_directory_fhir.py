@@ -49967,7 +49967,7 @@ async def _persist_fetched_partition_pass(
     request_url, window_fetch = fetched_window
     if pass_number == 2:
         await _restore_pass_one_proof(state, resource_type, window)
-    if await bcbs_minnesota.split_timed_out_window(
+    if await time_partition.split_timed_out_window(
         sys.modules[__name__], source_record, resource_type, config, state, window, window_fetch
     ):
         return None
