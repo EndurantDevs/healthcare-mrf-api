@@ -615,13 +615,12 @@ def resource_search_payload_error(
         and directory._has_fhir_continuation_query(request_url)
     )
     medmutual_module = directory.source_selection.medmutual
-    if (
-        status_code == 200
-        and is_root_continuation
-        and payload_by_field is None
-        and api_base == medmutual_module.API_BASE
-    ):
-        return medmutual_module.EXPIRED_CONTINUATION_ERROR
+    highmark_module = directory.source_selection.highmark
+    if status_code == 200 and is_root_continuation and payload_by_field is None:
+        if api_base == medmutual_module.API_BASE:
+            return medmutual_module.EXPIRED_CONTINUATION_ERROR
+        if api_base in highmark_module.API_BASES:
+            return highmark_module.EXPIRED_CONTINUATION_ERROR
     if status_code != 200 or not (resource_type or is_root_continuation) or not isinstance(payload_by_field, dict):
         return None
     if payload_by_field.get("resourceType") == "OperationOutcome":

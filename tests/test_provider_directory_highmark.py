@@ -2,6 +2,7 @@
 """Highmark reuses the shared importer with independent tenant scopes."""
 
 import importlib
+from contextlib import nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock
@@ -77,8 +78,8 @@ def test_highmark_role_chunks_use_count_only_requests_and_bounded_windows(tenant
                 companion_config, _ = directory._last_updated_partition_config(tenant_source, companion)
                 assert companion_config is not None
                 assert companion_config.census_mode == "unfiltered-leaf-sum-v1"
-                assert companion_config.page_count == 500 and 0 < companion_config.ceiling <= 10000
-                assert 0 < companion_config.maximum_pages_per_window <= 24
+                assert companion_config.page_count == 500 and companion_config.ceiling == 4000
+                assert companion_config.maximum_pages_per_window == 12
                 assert directory._source_resource_timeout(tenant_source, companion, 15) >= 60
         else:
             for companion in directory.highmark.COMPANION_RESOURCES:
@@ -88,8 +89,8 @@ def test_highmark_role_chunks_use_count_only_requests_and_bounded_windows(tenant
     tenant_source = tenant_sources["HM"]
     config = chunk_config_by_tenant["HM"]
     assert config.census_mode == "unfiltered-leaf-sum-v1"
-    assert config.page_count == 500 and 0 < config.ceiling <= 25000
-    assert 0 < config.maximum_pages_per_window <= 64
+    assert config.page_count == 500 and config.ceiling == 4000
+    assert config.maximum_pages_per_window == 12
     assert directory._source_resource_timeout(tenant_source, "PractitionerRole", 15) >= 60
     resource_url = directory._resource_start_url(tenant_source, "PractitionerRole", page_count=500)
     begin = datetime(2024, 1, 1, tzinfo=UTC)
@@ -479,3 +480,93 @@ async def test_highmark_key_is_required_and_used_only_in_verified_requests(monke
         "extra_headers": {"x-hmhs-keyId": "synthetic-key"},
         "allow_gzip": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_expired_empty_continuation_is_retryable_in_partition_windows(monkeypatch, tenant_sources):
+    """Treat HTTP 200 empty continuation replies as transient while keeping page-1 failures fatal."""
+    tenant_source = tenant_sources["HMDE"]
+    begin = datetime(2024, 1, 1, tzinfo=UTC)
+    window = directory.TimeWindow("root", begin, begin + timedelta(days=1), count=1000)
+    first_url = directory._last_updated_partition_url(
+        f"{BASE}/HMDE/HealthcareService", window, page_count=500, count_only=False
+    )
+    continuation_url = f"{BASE}/HMDE?_getpages=synthetic-cursor&_getpagesoffset=500&_count=500"
+
+    assert (
+        directory._resource_search_payload_error(tenant_source, continuation_url, 200, None)
+        == directory.highmark.EXPIRED_CONTINUATION_ERROR
+    )
+    assert directory._resource_search_payload_error(tenant_source, first_url, 200, None) is None
+
+    empty_send = AsyncMock(return_value=(200, None, None, 1))
+    monkeypatch.setattr(directory, "_fetch_source_json_once", empty_send)
+    expired_page = await directory._fetch_last_updated_window_page(
+        tenant_source, "HealthcareService", continuation_url, window, timeout=3
+    )
+    empty_send.assert_awaited_once()
+    assert expired_page.error == directory.highmark.EXPIRED_CONTINUATION_ERROR
+    assert expired_page.transient is True and expired_page.retry_not_before is not None
+    window_fetch = directory.LastUpdatedWindowFetch(
+        (), 2, False, error=expired_page.error, transient=True, retry_not_before=expired_page.retry_not_before
+    )
+    assert directory._is_partition_window_fetch_retryable(window_fetch) is True
+
+    empty_first = await directory._fetch_last_updated_window_page(
+        tenant_source, "HealthcareService", first_url, window, timeout=3
+    )
+    assert empty_first.error == "non_searchset_bundle" and empty_first.transient is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_cursor_expires", [False, True], ids=["recovers", "once-only"])
+async def test_expired_empty_continuation_restarts_resumed_checkpoint_once(
+    monkeypatch, tenant_sources, second_cursor_expires
+):
+    """Restart an ordinary resumed Highmark checkpoint once on cursor eviction, never twice."""
+    highmark_source = tenant_sources["HMPAMS"]
+    start_url = f"{BASE}/HMPAMS/InsurancePlan?_count=500"
+    resumed_url = f"{BASE}/HMPAMS?_getpages=expired-cursor&_getpagesoffset=500&_count=500"
+    fresh_cursor = f"{BASE}/HMPAMS?_getpages=fresh-cursor&_getpagesoffset=1&_count=500"
+    context = directory._pagination_checkpoint_context(
+        highmark_source,
+        [highmark_source["source_id"]],
+        run_id="retry-run",
+        retry_of_run_id="prior-run",
+        pagination_root_run_id="prior-run",
+    )
+    resume_state = directory.PaginationResumeState(resumed_url, 1, 500, (), resumed=True)
+    first_page_by_field = {
+        "resourceType": "Bundle",
+        "type": "searchset",
+        "entry": [{"resource": {"resourceType": "InsurancePlan", "id": "synthetic-plan-1"}}],
+        **({"link": [{"relation": "next", "url": fresh_cursor}]} if second_cursor_expires else {}),
+    }
+    responses = [(200, None, None, 1), (200, first_page_by_field, None, 1)]
+    if second_cursor_expires:
+        responses.append((200, None, None, 1))
+    send, reset = AsyncMock(side_effect=responses), AsyncMock()
+    monkeypatch.setattr(directory, "_load_or_initialize_pagination_checkpoint", AsyncMock(return_value=resume_state))
+    monkeypatch.setattr(directory, "_fetch_source_json_once", send)
+    monkeypatch.setattr(directory, "_reset_pagination_checkpoint", reset)
+    monkeypatch.setattr(directory, "_save_pagination_checkpoint", AsyncMock())
+    monkeypatch.setattr(directory, "source_checkpoint_transaction", lambda *_args, **_options: nullcontext())
+    scan_outcome = await directory._fetch_resource_rows(
+        highmark_source,
+        "InsurancePlan",
+        per_resource_limit=0,
+        page_limit=0,
+        page_count=500,
+        timeout=3,
+        run_id="retry-run",
+        row_batch_handler=AsyncMock(return_value=1),
+        retain_rows=False,
+        pagination_checkpoint=context,
+    )
+    reset.assert_awaited_once()
+    assert reset.await_args.args[1:3] == ("InsurancePlan", start_url)
+    assert [call.args[1] for call in send.await_args_list[:2]] == [resumed_url, start_url]
+    if second_cursor_expires:
+        assert not scan_outcome.complete and scan_outcome.error == directory.highmark.EXPIRED_CONTINUATION_ERROR
+    else:
+        assert scan_outcome.complete and scan_outcome.error is None and scan_outcome.rows_fetched == 1
