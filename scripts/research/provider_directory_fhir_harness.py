@@ -126,10 +126,7 @@ def _fixture_link_resources() -> list[dict[str, Any]]:
             "availabilityExceptions": "Call for holiday hours",
             "extension": [
                 {
-                    "url": (
-                        "http://hl7.org/fhir/us/davinci-pdex-plan-net/"
-                        "StructureDefinition/newpatients"
-                    ),
+                    "url": ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/newpatients"),
                     "extension": [
                         {
                             "url": "acceptingPatients",
@@ -186,10 +183,7 @@ def _parse_fixture_resources(importer: Any) -> list[tuple[type, dict[str, Any]] 
                 resource_url=f"https://fixture.example/fhir/{resource_type}/{resource_id}",
                 acquisition=importer.FHIRAcquisitionContext(
                     self_url=f"https://fixture.example/fhir/{resource_type}/{resource_id}",
-                    fetch_url=(
-                        f"https://fixture.example/fhir/{resource_type}"
-                        "?_page_token=fixture-secret"
-                    ),
+                    fetch_url=(f"https://fixture.example/fhir/{resource_type}?_page_token=fixture-secret"),
                     fetch_mode="rest_bundle",
                 ),
                 run_id="fixture-run",
@@ -242,18 +236,19 @@ def _run_fixture_case() -> CaseResult:
                     }
                 ],
             },
-            {"status": "valid", "http_status": 200, "response_time_ms": 12, "url": "https://fixture.example/fhir/metadata"},
+            {
+                "status": "valid",
+                "http_status": 200,
+                "response_time_ms": 12,
+                "url": "https://fixture.example/fhir/metadata",
+            },
         )
         parsed = _parse_fixture_resources(importer)
         resource_count_by_table: dict[str, int] = {}
         for model, _row in (parsed_resource for parsed_resource in parsed if parsed_resource):
             resource_count_by_table[model.__tablename__] = resource_count_by_table.get(model.__tablename__, 0) + 1
         completeness_checks = _fixture_completeness_checks(parsed)
-        is_complete = (
-            capability["fhir_version"] == "4.0.1"
-            and len(parsed) == 6
-            and all(completeness_checks.values())
-        )
+        is_complete = capability["fhir_version"] == "4.0.1" and len(parsed) == 6 and all(completeness_checks.values())
         status = "succeeded" if is_complete else "failed"
         return CaseResult(
             case_id="fixture-parser",
@@ -355,9 +350,7 @@ async def _assert_sql_typing_queries(engine: Any, schema: str) -> None:
             schema,
             run_id="run_sql_typing",
         )
-        batch_result_row = (
-            await conn.execute(text(sql), query_params_by_name)
-        ).fetchone()
+        batch_result_row = (await conn.execute(text(sql), query_params_by_name)).fetchone()
         assert batch_result_row is not None
         assert batch_result_row.candidate_rows == 0
         seen_sql = importer.provider_directory_location_address_key_batch_sql(
@@ -365,9 +358,7 @@ async def _assert_sql_typing_queries(engine: Any, schema: str) -> None:
             run_id="run_sql_typing",
             seen_table="provider_directory_import_seen_stage_test",
         )
-        seen_row = (
-            await conn.execute(text(seen_sql), query_params_by_name)
-        ).fetchone()
+        seen_row = (await conn.execute(text(seen_sql), query_params_by_name)).fetchone()
         assert seen_row is not None and seen_row.candidate_rows == 0
 
 
@@ -408,11 +399,7 @@ async def _run_sql_typing_case_async(args: argparse.Namespace) -> CaseResult:
     finally:
         if engine is not None:
             await engine.dispose()
-        if (
-            is_schema_created
-            and raw_execute is not None
-            and not args.keep_sql_schema
-        ):
+        if is_schema_created and raw_execute is not None and not args.keep_sql_schema:
             try:
                 await raw_execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE;")
             except Exception as exc:
@@ -496,9 +483,7 @@ def _cli_base_command(args: argparse.Namespace) -> list[str]:
     return command_parts
 
 
-def _add_cli_resource_options(
-    command_parts: list[str], args: argparse.Namespace
-) -> None:
+def _add_cli_resource_options(command_parts: list[str], args: argparse.Namespace) -> None:
     if not args.import_resources:
         return
     command_parts.append("--import-resources")
@@ -521,9 +506,7 @@ def _add_cli_resource_options(
     ):
         argument_value = getattr(args, argument_name)
         if argument_value is not None:
-            command_parts.extend(
-                [f"--{argument_name.replace('_', '-')}", str(argument_value)]
-            )
+            command_parts.extend([f"--{argument_name.replace('_', '-')}", str(argument_value)])
     if args.publish_artifacts is True:
         command_parts.append("--publish-artifacts")
     elif args.publish_artifacts is False:
@@ -549,12 +532,7 @@ def _run_cli_case(case_id: str, args: argparse.Namespace) -> CaseResult:
     started = time.monotonic()
     command_parts = _cli_command(args)
     env = os.environ.copy()
-    env.update(
-        {
-            key: str(environment_value)
-            for key, environment_value in (args.env or {}).items()
-        }
-    )
+    env.update({key: str(environment_value) for key, environment_value in (args.env or {}).items()})
     try:
         proc = subprocess.run(
             command_parts,
@@ -575,9 +553,24 @@ def _run_cli_case(case_id: str, args: argparse.Namespace) -> CaseResult:
             status = "failed"
             error = proc.stdout[-4000:]
         metrics["returncode"] = proc.returncode
-        return CaseResult(case_id=case_id, kind="cli", status=status, elapsed_seconds=elapsed, command=command_parts, metrics=metrics, error=error)
+        return CaseResult(
+            case_id=case_id,
+            kind="cli",
+            status=status,
+            elapsed_seconds=elapsed,
+            command=command_parts,
+            metrics=metrics,
+            error=error,
+        )
     except Exception as exc:
-        return CaseResult(case_id=case_id, kind="cli", status="failed", elapsed_seconds=time.monotonic() - started, command=command_parts, error=str(exc))
+        return CaseResult(
+            case_id=case_id,
+            kind="cli",
+            status="failed",
+            elapsed_seconds=time.monotonic() - started,
+            command=command_parts,
+            error=str(exc),
+        )
 
 
 def _run_control_case(case_id: str, args: argparse.Namespace) -> CaseResult:
@@ -586,7 +579,9 @@ def _run_control_case(case_id: str, args: argparse.Namespace) -> CaseResult:
     control_url = str(args.control_url or "").rstrip("/")
     token = args.control_token or os.getenv("HLTHPRT_CONTROL_API_TOKEN")
     if not control_url or not token:
-        return CaseResult(case_id=case_id, kind="control", status="skipped", elapsed_seconds=0, error="control URL/token not supplied")
+        return CaseResult(
+            case_id=case_id, kind="control", status="skipped", elapsed_seconds=0, error="control URL/token not supplied"
+        )
     request_payload_by_field = _control_request_payload(args)
     request = urllib.request.Request(
         f"{control_url}/imports",
@@ -601,7 +596,12 @@ def _control_request_payload(args: argparse.Namespace) -> dict[str, Any]:
     request_payload_by_field = {
         "importer": "provider-directory-fhir",
         "idempotency_key": f"provider-directory-fhir-harness-{dt.datetime.now(dt.UTC).strftime('%Y%m%d%H%M%S')}",
-        "params": {"import_resources": True, "full_refresh": args.full_refresh, "concurrency": args.concurrency, "timeout": args.timeout},
+        "params": {
+            "import_resources": True,
+            "full_refresh": args.full_refresh,
+            "concurrency": args.concurrency,
+            "timeout": args.timeout,
+        },
     }
     if args.refresh_preset:
         request_payload_by_field["params"]["refresh_preset"] = args.refresh_preset
@@ -636,9 +636,7 @@ def _control_request_payload(args: argparse.Namespace) -> dict[str, Any]:
     return request_payload_by_field
 
 
-def _post_control_request(
-    case_id: str, request: urllib.request.Request, started: float, timeout: float
-) -> CaseResult:
+def _post_control_request(case_id: str, request: urllib.request.Request, started: float, timeout: float) -> CaseResult:
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = response.read(1024 * 1024)
@@ -661,18 +659,16 @@ def _post_control_request(
             error=body,
         )
     except Exception as exc:
-        return CaseResult(case_id=case_id, kind="control", status="failed", elapsed_seconds=time.monotonic() - started, error=str(exc))
+        return CaseResult(
+            case_id=case_id, kind="control", status="failed", elapsed_seconds=time.monotonic() - started, error=str(exc)
+        )
 
 
 def _coverage_audit_metrics(report: dict[str, Any]) -> dict[str, Any]:
     source_summary = report.get("source_summary") if isinstance(report, dict) else {}
     resource_summary = report.get("resource_summary") if isinstance(report, dict) else {}
     serving_readiness = report.get("serving_readiness") if isinstance(report, dict) else {}
-    readiness_checks = [
-        check
-        for check in (serving_readiness or {}).get("checks") or []
-        if isinstance(check, dict)
-    ]
+    readiness_checks = [check for check in (serving_readiness or {}).get("checks") or [] if isinstance(check, dict)]
     required_check_names = [
         str(check.get("name") or "")
         for check in readiness_checks
@@ -684,11 +680,7 @@ def _coverage_audit_metrics(report: dict[str, Any]) -> dict[str, Any]:
         if check.get("required") is True and check.get("status") != "pass" and check.get("name")
     ]
     phone_readiness_metrics = next(
-        (
-            check.get("metrics") or {}
-            for check in readiness_checks
-            if check.get("name") == "searchable_phone_overlay"
-        ),
+        (check.get("metrics") or {} for check in readiness_checks if check.get("name") == "searchable_phone_overlay"),
         {},
     )
     resource_row_count_by_table = {
@@ -854,7 +846,9 @@ def render_markdown(report: dict[str, Any]) -> str:
                     f"- phone rows: `{metrics.get('serving_phone_rows')}` ({metrics.get('serving_phone_pct')}%)",
                 ]
             )
-    lines.extend(["", "## Raw Results", "", "```json", json.dumps(report["results"], indent=2, sort_keys=True), "```", ""])
+    lines.extend(
+        ["", "## Raw Results", "", "```json", json.dumps(report["results"], indent=2, sort_keys=True), "```", ""]
+    )
     return "\n".join(lines)
 
 
@@ -894,25 +888,76 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _add_harness_case_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--output-dir", help="Report output directory. Defaults to reports/provider-directory-fhir/run-<timestamp>.")
+    """Register harness output, SQL typing, local CLI, and control API arguments."""
+    parser.add_argument(
+        "--output-dir", help="Report output directory. Defaults to reports/provider-directory-fhir/run-<timestamp>."
+    )
     parser.add_argument("--python", help="Python executable for local CLI case. Defaults to current interpreter.")
-    parser.add_argument("--sql-typing", action="store_true", help="Run disposable DB-backed SQL typing checks through SQLAlchemy asyncpg.")
-    parser.add_argument("--sql-schema", default=os.getenv("HLTHPRT_PROVIDER_DIRECTORY_SQL_HARNESS_SCHEMA") or _sql_typing_schema())
-    parser.add_argument("--keep-sql-schema", action="store_true", help="Keep the disposable SQL typing schema after the run.")
+    parser.add_argument(
+        "--sql-typing",
+        action="store_true",
+        help="Run disposable DB-backed SQL typing checks through SQLAlchemy asyncpg.",
+    )
+    parser.add_argument(
+        "--sql-schema", default=os.getenv("HLTHPRT_PROVIDER_DIRECTORY_SQL_HARNESS_SCHEMA") or _sql_typing_schema()
+    )
+    parser.add_argument(
+        "--keep-sql-schema", action="store_true", help="Keep the disposable SQL typing schema after the run."
+    )
     parser.add_argument("--local-cli", action="store_true", help="Run the local DB-backed CLI importer case.")
-    parser.add_argument("--control-url", help="Control API base URL, for example https://app-dev.healthporta.com/control/v1.")
+    parser.add_argument(
+        "--control-url", help="Control API base URL, for example https://control.example.invalid/control/v1."
+    )
     parser.add_argument("--control-token", help="Control API bearer token. Defaults to HLTHPRT_CONTROL_API_TOKEN.")
-    parser.add_argument("--coverage-audit", action="store_true", help="Run a pod-safe Provider Directory coverage audit against the selected DB.")
-    parser.add_argument("--coverage-audit-timeout", type=int, default=300, help="Coverage audit subprocess timeout in seconds.")
-    parser.add_argument("--coverage-audit-statement-timeout-ms", type=int, default=0, help="Optional PostgreSQL statement_timeout for coverage audit queries.")
-    parser.add_argument("--coverage-audit-full", dest="coverage_audit_pod_safe", action="store_false", help="Run the full coverage audit instead of pod-safe source/resource checks.")
-    parser.add_argument("--coverage-audit-require-serving-ready", action="store_true", help="Fail the harness audit case unless serving_readiness is ready.")
-    parser.add_argument("--coverage-audit-fast-serving-readiness", action="store_true", help="Use bounded serving-readiness existence probes in full audit mode.")
-    parser.set_defaults(coverage_audit_pod_safe=True)
     cli_test_group = parser.add_mutually_exclusive_group()
-    cli_test_group.add_argument("--cli-test-mode", dest="cli_test_mode", action="store_true", help="Pass --test to local CLI imports for bounded smoke defaults.")
-    cli_test_group.add_argument("--no-cli-test-mode", dest="cli_test_mode", action="store_false", help="Run the local CLI without --test, useful for scheduled monthly command-shape checks.")
+    cli_test_group.add_argument(
+        "--cli-test-mode",
+        dest="cli_test_mode",
+        action="store_true",
+        help="Pass --test to local CLI imports for bounded smoke defaults.",
+    )
+    cli_test_group.add_argument(
+        "--no-cli-test-mode",
+        dest="cli_test_mode",
+        action="store_false",
+        help="Run the local CLI without --test, useful for scheduled monthly command-shape checks.",
+    )
     parser.set_defaults(cli_test_mode=True)
+
+
+def _add_coverage_audit_args(parser: argparse.ArgumentParser) -> None:
+    """Register Provider Directory coverage audit options on the harness parser."""
+    parser.add_argument(
+        "--coverage-audit",
+        action="store_true",
+        help="Run a pod-safe Provider Directory coverage audit against the selected DB.",
+    )
+    parser.add_argument(
+        "--coverage-audit-timeout", type=int, default=300, help="Coverage audit subprocess timeout in seconds."
+    )
+    parser.add_argument(
+        "--coverage-audit-statement-timeout-ms",
+        type=int,
+        default=0,
+        help="Optional PostgreSQL statement_timeout for coverage audit queries.",
+    )
+    parser.add_argument(
+        "--coverage-audit-full",
+        dest="coverage_audit_pod_safe",
+        action="store_false",
+        help="Run the full coverage audit instead of pod-safe source/resource checks.",
+    )
+    parser.add_argument(
+        "--coverage-audit-require-serving-ready",
+        action="store_true",
+        help="Fail the harness audit case unless serving_readiness is ready.",
+    )
+    parser.add_argument(
+        "--coverage-audit-fast-serving-readiness",
+        action="store_true",
+        help="Use bounded serving-readiness existence probes in full audit mode.",
+    )
+    parser.set_defaults(coverage_audit_pod_safe=True)
 
 
 def _add_database_args(parser: argparse.ArgumentParser) -> None:
@@ -926,56 +971,126 @@ def _add_database_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_source_catalog_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed-db-path", help="SQLite seed database path for local CLI runs.")
-    parser.add_argument("--seed-db-url", help="SQLite seed database URL for local CLI runs. Omit path and URL to use the importer default.")
-    parser.add_argument("--retest-results-path", help="Optional provider-directory-db retest_results.json path for local/control runs.")
-    parser.add_argument("--retest-results-url", help="Optional provider-directory-db retest_results.json URL for local/control runs.")
-    parser.add_argument("--credential-config-file", help="Optional Provider Directory credentials JSON file for local CLI runs.")
+    parser.add_argument(
+        "--seed-db-url",
+        help="SQLite seed database URL for local CLI runs. Omit path and URL to use the importer default.",
+    )
+    parser.add_argument(
+        "--retest-results-path", help="Optional provider-directory-db retest_results.json path for local/control runs."
+    )
+    parser.add_argument(
+        "--retest-results-url", help="Optional provider-directory-db retest_results.json URL for local/control runs."
+    )
+    parser.add_argument(
+        "--credential-config-file", help="Optional Provider Directory credentials JSON file for local CLI runs."
+    )
     parser.add_argument("--limit", type=int, default=10, help="Source limit for bounded runs.")
     parser.add_argument("--source-query", help="Optional source org/plan filter.")
-    parser.add_argument("--refresh-preset", choices=("monthly-full",), help="Named importer defaults, matching scheduled Provider Directory runs.")
+    parser.add_argument(
+        "--refresh-preset",
+        choices=("monthly-full",),
+        help="Named importer defaults, matching scheduled Provider Directory runs.",
+    )
     supplemental_group = parser.add_mutually_exclusive_group()
-    supplemental_group.add_argument("--include-supplemental-catalogs", dest="include_supplemental_catalogs", action="store_true", help="Include payer-specific supplemental Provider Directory catalog pages.")
-    supplemental_group.add_argument("--no-include-supplemental-catalogs", dest="include_supplemental_catalogs", action="store_false", help="Skip payer-specific supplemental Provider Directory catalog pages.")
+    supplemental_group.add_argument(
+        "--include-supplemental-catalogs",
+        dest="include_supplemental_catalogs",
+        action="store_true",
+        help="Include payer-specific supplemental Provider Directory catalog pages.",
+    )
+    supplemental_group.add_argument(
+        "--no-include-supplemental-catalogs",
+        dest="include_supplemental_catalogs",
+        action="store_false",
+        help="Skip payer-specific supplemental Provider Directory catalog pages.",
+    )
     parser.set_defaults(include_supplemental_catalogs=None)
 
 
 def _add_import_behavior_args(parser: argparse.ArgumentParser) -> None:
+    """Register local CLI mode, cleanup, and artifact publication flags."""
     parser.add_argument("--seed-only", action="store_true", help="Local CLI: only load source rows.")
     parser.add_argument("--no-probe", action="store_true", help="Local CLI: skip metadata probing.")
     parser.add_argument("--import-resources", action="store_true", help="Local CLI: fetch FHIR resources.")
-    parser.add_argument("--full-refresh", action="store_true", help="Use full-refresh importer defaults instead of sample defaults.")
+    parser.add_argument(
+        "--full-refresh", action="store_true", help="Use full-refresh importer defaults instead of sample defaults."
+    )
     stale_group = parser.add_mutually_exclusive_group()
-    stale_group.add_argument("--stale-cleanup", dest="stale_cleanup", action="store_true", help="Explicitly enable stale-row cleanup.")
-    stale_group.add_argument("--no-stale-cleanup", dest="stale_cleanup", action="store_false", help="Explicitly disable stale-row cleanup.")
+    stale_group.add_argument(
+        "--stale-cleanup", dest="stale_cleanup", action="store_true", help="Explicitly enable stale-row cleanup."
+    )
+    stale_group.add_argument(
+        "--no-stale-cleanup", dest="stale_cleanup", action="store_false", help="Explicitly disable stale-row cleanup."
+    )
     parser.set_defaults(stale_cleanup=None)
     publish_group = parser.add_mutually_exclusive_group()
-    publish_group.add_argument("--publish-artifacts", dest="publish_artifacts", action="store_true", help="Refresh derived Provider Directory address/search artifacts.")
-    publish_group.add_argument("--no-publish-artifacts", dest="publish_artifacts", action="store_false", help="Skip derived Provider Directory artifact refresh.")
+    publish_group.add_argument(
+        "--publish-artifacts",
+        dest="publish_artifacts",
+        action="store_true",
+        help="Refresh derived Provider Directory address/search artifacts.",
+    )
+    publish_group.add_argument(
+        "--no-publish-artifacts",
+        dest="publish_artifacts",
+        action="store_false",
+        help="Skip derived Provider Directory artifact refresh.",
+    )
     parser.set_defaults(publish_artifacts=None)
-    parser.add_argument("--include-credentialed", action="store_true", help="Local CLI: include sources not marked open/none.")
+    parser.add_argument(
+        "--include-credentialed", action="store_true", help="Local CLI: include sources not marked open/none."
+    )
     parser.add_argument("--resources", help="Comma-separated resource list for local CLI imports.")
+
+
+def _add_import_limit_args(parser: argparse.ArgumentParser) -> None:
+    """Register resource bounds, concurrency, timeout, and env override options."""
     parser.add_argument("--resource-limit", type=int, default=None, help="Rows per source/resource; 0 means unbounded.")
-    parser.add_argument("--resource-deadline-seconds", type=int, default=None, help="Seconds to spend fetching one regular resource endpoint; 0 disables the deadline.")
+    parser.add_argument(
+        "--resource-deadline-seconds",
+        type=int,
+        default=None,
+        help="Seconds to spend fetching one regular resource endpoint; 0 disables the deadline.",
+    )
     parser.add_argument("--linked-resource-limit", type=int, default=None, help="Referenced FHIR resources per source.")
-    parser.add_argument("--linked-resource-deadline-seconds", type=int, default=None, help="Seconds to spend fetching linked resources per source; 0 disables the deadline.")
-    parser.add_argument("--page-limit", type=int, default=None, help="FHIR pages per source/resource; 0 means unbounded.")
+    parser.add_argument(
+        "--linked-resource-deadline-seconds",
+        type=int,
+        default=None,
+        help="Seconds to spend fetching linked resources per source; 0 disables the deadline.",
+    )
+    parser.add_argument(
+        "--page-limit", type=int, default=None, help="FHIR pages per source/resource; 0 means unbounded."
+    )
     parser.add_argument("--page-count", type=int, default=None, help="FHIR _count page size.")
-    parser.add_argument("--stream-batch-size", type=int, default=None, help="Rows per streaming upsert batch; 0 disables streaming.")
+    parser.add_argument(
+        "--stream-batch-size", type=int, default=None, help="Rows per streaming upsert batch; 0 disables streaming."
+    )
     parser.add_argument("--source-concurrency", type=int, default=None, help="Concurrent source resource imports.")
-    parser.add_argument("--resource-scan-concurrency", type=int, choices=(1, 2, 3), default=None, help="Concurrent independent resource cursors for eligible imports.")
+    parser.add_argument(
+        "--resource-scan-concurrency",
+        type=int,
+        choices=(1, 2, 3),
+        default=None,
+        help="Concurrent independent resource cursors for eligible imports.",
+    )
     parser.add_argument("--concurrency", type=int, default=4, help="Concurrent metadata probes.")
     parser.add_argument("--timeout", type=int, default=15, help="Per-request timeout.")
     parser.add_argument("--command-timeout", type=int, default=900, help="Local CLI command timeout.")
-    parser.add_argument("--env", action="append", default=[], help="Environment override KEY=VALUE for local CLI; repeatable.")
+    parser.add_argument(
+        "--env", action="append", default=[], help="Environment override KEY=VALUE for local CLI; repeatable."
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse harness options and normalize repeated environment overrides."""
     parser = argparse.ArgumentParser(description="Run Provider Directory FHIR self-harness cases.")
     _add_harness_case_args(parser)
+    _add_coverage_audit_args(parser)
     _add_database_args(parser)
     _add_source_catalog_args(parser)
     _add_import_behavior_args(parser)
+    _add_import_limit_args(parser)
     args = parser.parse_args(argv)
     environment_by_name: dict[str, str] = {}
     for item in args.env:

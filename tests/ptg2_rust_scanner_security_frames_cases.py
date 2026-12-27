@@ -1,26 +1,27 @@
 from __future__ import annotations
 
 from tests.ptg2_rust_scanner_security_support import (
+    _COMPACT_OPTIONAL_PATH_NAMES,
+    _SHARED_GRAPH_DIRECTION_SPECS,
+    Path,
+    SimpleNamespace,
+    WitnessPayloadLimitError,
+    _binary,
+    _compact_kwargs,
+    _config,
+    _factor_frame_process,
+    _frame,
+    _Process,
+    _valid_shared_graph_summary,
     asyncio,
     io,
     json,
     os,
-    signal,
-    Path,
-    SimpleNamespace,
     pytest,
     rust_scanner,
-    WitnessPayloadLimitError,
-    _SHARED_GRAPH_DIRECTION_SPECS,
-    _COMPACT_OPTIONAL_PATH_NAMES,
-    _frame,
-    _Process,
-    _binary,
-    _config,
-    _compact_kwargs,
-    _factor_frame_process,
-    _valid_shared_graph_summary,
+    signal,
 )
+
 
 def test_compact_scanner_all_optional_paths_and_factor_frames(
     tmp_path,
@@ -30,9 +31,12 @@ def test_compact_scanner_all_optional_paths_and_factor_frames(
     binary = _binary(tmp_path)
     process = _factor_frame_process()
     observed_environment_by_name: dict[str, str] = {}
+    observed_request_by_field: dict[str, object] = {}
 
-    def popen(*_args, **kwargs):
+    def popen(command, **kwargs):
         observed_environment_by_name.update(kwargs["env"])
+        request_path = Path(command[command.index("--request-file") + 1])
+        observed_request_by_field.update(json.loads(request_path.read_text(encoding="utf-8")))
         return process
 
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
@@ -55,27 +59,16 @@ def test_compact_scanner_all_optional_paths_and_factor_frames(
         "v3_serving_code_dictionary_file",
         "scanner_summary",
     ]
-    assert (
-        observed_records[-1][1]["serving_run_partition_files"][0]["path"]
-        == "partition.bin"
-    )
-    assert (
-        observed_records[-1][1]["serving_run_code_dictionary_files"][0]["path"]
-        == "dictionary.bin"
-    )
-    assert (
-        observed_environment_by_name[rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV]
-        == "true"
-    )
-    assert observed_environment_by_name["HLTHPRT_PTG2_MANIFEST_ONLY"] == "true"
-    assert (
-        "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH"
-        in observed_environment_by_name
-    )
-    assert (
-        "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_SIDECAR_PATH"
-        in observed_environment_by_name
-    )
+    assert observed_records[-1][1]["serving_run_partition_files"][0]["path"] == "partition.bin"
+    assert observed_records[-1][1]["serving_run_code_dictionary_files"][0]["path"] == "dictionary.bin"
+    assert observed_request_by_field["provider_graph_v4"] is True
+    assert observed_request_by_field["provider_graph_v4_factors"] is True
+    assert observed_request_by_field["manifest_only"] is True
+    outputs_by_name = observed_request_by_field["outputs"]
+    assert "manifest_provider_set_component_sidecar_path" in outputs_by_name
+    assert "manifest_provider_group_tax_identity_sidecar_path" in outputs_by_name
+    assert rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV not in observed_environment_by_name
+    assert "HLTHPRT_PTG2_MANIFEST_ONLY" not in observed_environment_by_name
 
 
 @pytest.mark.parametrize("attach_failure", [False, True])
@@ -88,10 +81,10 @@ def test_compact_scanner_setup_failure_reaps_process_and_scratch(
     process = _Process(None, returncode=None)
     observed_scratch_paths: list[Path] = []
 
-    def popen(*_args, **kwargs):
-        observed_scratch_paths.append(
-            Path(kwargs["env"][rust_scanner._SOURCE_WITNESS_SCRATCH_DIR_ENV])
-        )
+    def popen(command, **_kwargs):
+        request_path = Path(command[command.index("--request-file") + 1])
+        request_by_field = json.loads(request_path.read_text(encoding="utf-8"))
+        observed_scratch_paths.append(Path(request_by_field["source_witness_scratch_dir"]))
         return process
 
     class Control:
@@ -281,9 +274,7 @@ def test_json_fallback_and_progress_basis_formatting_branches(monkeypatch) -> No
             "in_network_objects_total": "6",
         }
     )
-    compressed = rust_scanner._parse_scanner_progress(
-        {"compressed_bytes": "2", "total_bytes": "4"}
-    )
+    compressed = rust_scanner._parse_scanner_progress({"compressed_bytes": "2", "total_bytes": "4"})
     objects = rust_scanner._parse_scanner_progress({"objects": "5"})
     assert (indexed.work_done, indexed.work_total) == (4, 8)
     assert (plain.work_done, plain.work_total) == (3, 6)
@@ -302,8 +293,7 @@ def test_live_progress_derived_percent_and_metric_observer(monkeypatch) -> None:
     observed_progress_events = []
     rust_scanner._emit_scanner_live_progress("not progress", phase="scan")
     rust_scanner._emit_scanner_live_progress(
-        rust_scanner._SCANNER_PROGRESS_PREFIX
-        + "progress_basis=indexed_objects\tindexed_objects_completed=1"
+        rust_scanner._SCANNER_PROGRESS_PREFIX + "progress_basis=indexed_objects\tindexed_objects_completed=1"
         "\tindexed_objects_total=4",
         phase="scan",
         progress_observer=observed_progress_events.append,
@@ -334,8 +324,7 @@ def test_top_level_scanner_success_stderr_and_missing_binary(
     stderr_lines = [
         "",
         *[f"warning-{index}" for index in range(21)],
-        rust_scanner._SCANNER_PROGRESS_PREFIX
-        + "progress_basis=indexed_objects\tindexed_objects_completed=1"
+        rust_scanner._SCANNER_PROGRESS_PREFIX + "progress_basis=indexed_objects\tindexed_objects_completed=1"
         "\tindexed_objects_total=2",
     ]
     process = _Process(

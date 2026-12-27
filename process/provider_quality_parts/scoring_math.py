@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -14,8 +15,19 @@ MODEL_VERSION_V3 = "v3.1"
 MODEL_VERSION_V4 = "v4.0"
 MODEL_VERSION_V41 = "v4.1"
 MODEL_VERSION_V50 = "v5.0"
+DEFAULT_PROVIDER_QUALITY_MODEL_VERSION = MODEL_VERSION_V50
+PROVIDER_QUALITY_MODEL_VERSION_ENV = "HLTHPRT_PROVIDER_QUALITY_MODEL_VERSION"
 MODEL_VERSION_UNSUPPORTED = "unsupported"
 _SEMVER_KERNEL_RE = re.compile(r"^v(\d+)\.(\d+)(?:\.\d+)?$")
+
+
+def resolve_configured_model_version() -> str:
+    """Resolve the active provider-quality model version from environment or canonical default."""
+    return (
+        str(os.getenv(PROVIDER_QUALITY_MODEL_VERSION_ENV, DEFAULT_PROVIDER_QUALITY_MODEL_VERSION)).strip()
+        or DEFAULT_PROVIDER_QUALITY_MODEL_VERSION
+    )
+
 
 # Frozen v3.1 domain weights retained for rolling-deploy compatibility against v3.1 generations.
 WEIGHT_COST_V3 = 0.40

@@ -92,6 +92,7 @@ async def test_ptg_control_resolves_retained_direct_context_before_engine(
         has_fake_marked_control_run,
     )
     monkeypatch.setattr(ptg_control, "_stale_ptg_job_result", _allow_active_run)
+
     async def passthrough_worker_validation(_task_payload, params_by_name):
         return dict(params_by_name)
 
@@ -110,20 +111,14 @@ async def test_ptg_control_resolves_retained_direct_context_before_engine(
                 "import_id": "source-import",
                 "source_file_import_id": "source-import",
                 "source_key": "example_source_a",
-                "in_network_url": (
-                    "https://mrf.healthsparq.com/prd/rates.json.gz"
-                ),
-                "direct_source_index_url": (
-                    "https://mrf.healthsparq.com/example-tenant/prd/index.json"
-                ),
+                "in_network_url": ("https://mrf.healthsparq.com/prd/rates.json.gz"),
+                "direct_source_index_url": ("https://mrf.healthsparq.com/example-tenant/prd/index.json"),
                 "max_files": 1,
             },
         },
     )
 
-    assert calls[0]["in_network_url"] == (
-        "https://mrf.healthsparq.com/example-tenant/prd/rates.json.gz"
-    )
+    assert calls[0]["in_network_url"] == ("https://mrf.healthsparq.com/example-tenant/prd/rates.json.gz")
     assert calls[0]["toc_urls"] is None
     assert "direct_source_index_url" not in calls[0]
 
@@ -135,27 +130,21 @@ async def test_ptg_control_resolves_retained_direct_context_before_engine(
             "import_id": "source-import",
             "source_file_import_id": "source-import",
             "in_network_url": "https://mrf.healthsparq.com/prd/rates.json.gz",
-            "direct_source_index_url": (
-                "https://mrf.healthsparq.com/example-tenant/prd/index.json"
-            ),
+            "direct_source_index_url": ("https://mrf.healthsparq.com/example-tenant/prd/index.json"),
             "ordinary_cutover_operation_id": "operation",
         },
         {
             "import_id": "source-import",
             "source_file_import_id": "source-import",
             "in_network_url": "https://mrf.healthsparq.com/prd/rates.json.gz",
-            "direct_source_index_url": (
-                "https://mrf.healthsparq.com/example-tenant/prd/index.json"
-            ),
+            "direct_source_index_url": ("https://mrf.healthsparq.com/example-tenant/prd/index.json"),
             "direct_rate_file_intent_sha256": "protected",
         },
         {
             "import_id": "source-import",
             "source_file_import_id": "source-import",
             "in_network_url": "https://mrf.healthsparq.com/prd/rates.json.gz",
-            "direct_source_index_url": (
-                "https://mrf.healthsparq.com/example-tenant/prd/index.json"
-            ),
+            "direct_source_index_url": ("https://mrf.healthsparq.com/example-tenant/prd/index.json"),
             "frozen_rate_file_set_contract": "protected",
         },
     ],
@@ -172,18 +161,14 @@ def test_retained_direct_context_rejects_protected_or_cutover_payloads(
     [
         {
             "in_network_url": "https://mrf.healthsparq.com/prd/rates.json.gz",
-            "direct_source_index_url": (
-                "https://mrf.healthsparq.com/example-tenant/prd/index.json"
-            ),
+            "direct_source_index_url": ("https://mrf.healthsparq.com/example-tenant/prd/index.json"),
             "max_files": 1,
         },
         {
             "import_id": "source-import",
             "source_file_import_id": "source-import",
             "in_network_url": "https://mrf.healthsparq.com/prd/rates.json.gz",
-            "direct_source_index_url": (
-                "https://mrf.healthsparq.com/example-tenant/prd/index.json"
-            ),
+            "direct_source_index_url": ("https://mrf.healthsparq.com/example-tenant/prd/index.json"),
             "max_files": 2,
         },
     ],
@@ -206,9 +191,7 @@ def test_retained_direct_context_requires_singleton_identity(params_by_name):
         {
             "import_id": "source-import",
             "source_file_import_id": "source-import",
-            "in_network_url": (
-                "https://example.com/rates.json?first=value&amp;second=value"
-            ),
+            "in_network_url": ("https://example.com/rates.json?first=value&amp;second=value"),
             "direct_source_index_url": "https://example.com/index.json",
             "max_files": 1,
         },
@@ -267,12 +250,7 @@ async def test_ptg_control_surfaces_nested_source_witness_budget_failure(monkeyp
     async def fake_ptg_main(**_kwargs):
         raise ExceptionGroup(
             "publication lanes failed",
-            [
-                WitnessPayloadLimitError(
-                    "strict V3 source witness exceeds its 512 MiB logical "
-                    "payload safety bound"
-                )
-            ],
+            [WitnessPayloadLimitError("strict V3 source witness exceeds its 512 MiB logical payload safety bound")],
         )
 
     async def has_fake_marked_control_run(*args, **kwargs):
@@ -303,10 +281,7 @@ async def test_ptg_control_surfaces_nested_source_witness_budget_failure(monkeyp
 
     assert marks[-1][1]["error"] == {
         "code": "ptg_source_witness_payload_budget_exceeded",
-        "message": (
-            "strict V3 source witness exceeds its 512 MiB logical "
-            "payload safety bound"
-        ),
+        "message": ("strict V3 source witness exceeds its 512 MiB logical payload safety bound"),
         "retryable": False,
     }
 
@@ -319,15 +294,11 @@ async def test_ptg_control_surfaces_nested_source_witness_budget_failure(monkeyp
         "duplicate provider_group_id definition: 1232062",
     ],
 )
-async def test_ptg_control_classifies_provider_group_definition_failures(
-    monkeypatch, scanner_message
-):
+async def test_ptg_control_classifies_provider_group_definition_failures(monkeypatch, scanner_message):
     marks = []
 
     async def fake_ptg_main(**_kwargs):
-        raise RuntimeError(
-            "PTG2 Rust compact scanner failed with exit code 1: " + scanner_message
-        )
+        raise RuntimeError("PTG2 Rust compact scanner failed with exit code 1: " + scanner_message)
 
     async def has_fake_marked_control_run(*args, **kwargs):
         marks.append((args, kwargs))
@@ -357,10 +328,7 @@ async def test_ptg_control_classifies_provider_group_definition_failures(
 
     assert marks[-1][1]["error"] == {
         "code": "ptg_provider_group_definition_conflict",
-        "message": (
-            "PTG2 Rust compact scanner failed with exit code 1: "
-            + scanner_message
-        ),
+        "message": ("PTG2 Rust compact scanner failed with exit code 1: " + scanner_message),
     }
 
 
@@ -447,10 +415,7 @@ async def test_ptg_control_start_runs_live_progress_heartbeat(monkeypatch):
     heartbeat_args, heartbeat_kwargs = heartbeat_calls[0]
     assert heartbeat_args[:3] == ("run_ptg", "ptg", "ptg_control_start")
     assert heartbeat_kwargs["attempt_id"].startswith("run_ptg:")
-    assert (
-        heartbeat_kwargs["attempt_started_at"]
-        == heartbeat_args[3]
-    )
+    assert heartbeat_kwargs["attempt_started_at"] == heartbeat_args[3]
     assert stopped_tasks
 
 
@@ -517,10 +482,7 @@ _EXPECTED_LANE_ENV = {
 def _lane_environment_observer(observed_env_map):
     async def observe_lane_environment(**_kwargs):
         observed_env_map.update(
-            {
-                result_key: ptg_control.os.environ.get(env_name)
-                for result_key, env_name in _LANE_ENV_BY_RESULT_KEY.items()
-            }
+            {result_key: ptg_control.ptg_env_get(env_name) for result_key, env_name in _LANE_ENV_BY_RESULT_KEY.items()}
         )
         return {}
 
@@ -595,7 +557,9 @@ def test_ptg_lane_helpers_reject_mismatch_and_restore_environment(monkeypatch):
     environment_name = ptg_control.PTG2_RUST_WORKERS_ENV
     monkeypatch.setenv(environment_name, "original")
     with ptg_control._ptg_lane_environment({"_scanner_rust_workers": "2"}):
-        assert ptg_control.os.environ[environment_name] == "2"
+        assert ptg_control.ptg_env_get(environment_name) == "2"
+        assert ptg_control.os.environ[environment_name] == "original"
+    assert ptg_control.ptg_env_get(environment_name) == "original"
     assert ptg_control.os.environ[environment_name] == "original"
 
 

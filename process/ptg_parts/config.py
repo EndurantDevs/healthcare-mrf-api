@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 
 TEST_TOC_FILES = 2
 TEST_TOC_JOBS = 2
@@ -112,24 +115,14 @@ PTG2_RUST_PROVIDER_REF_RAW_CHUNK_BYTES_ENV = "HLTHPRT_PTG2_RUST_PROVIDER_REF_RAW
 PTG2_MANIFEST_MERGE_CHUNK_BYTES_ENV = "HLTHPRT_PTG2_MANIFEST_MERGE_CHUNK_BYTES"
 PTG2_MANIFEST_MERGE_SORT_WORKERS_ENV = "HLTHPRT_PTG2_MANIFEST_MERGE_SORT_WORKERS"
 PTG2_V3_FINALIZER_WORKERS_ENV = "HLTHPRT_PTG2_V3_FINALIZER_WORKERS"
-PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES_ENV = (
-    "HLTHPRT_PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES"
-)
-PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES_ENV = (
-    "HLTHPRT_PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES"
-)
-PTG2_V3_FINALIZER_LEGACY_MEMORY_RECORDS_ENV = (
-    "HLTHPRT_PTG2_V3_FINALIZER_MEMORY_RECORDS"
-)
+PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES_ENV = "HLTHPRT_PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES"
+PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES_ENV = "HLTHPRT_PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES"
+PTG2_V3_FINALIZER_LEGACY_MEMORY_RECORDS_ENV = "HLTHPRT_PTG2_V3_FINALIZER_MEMORY_RECORDS"
 PTG2_SNAPSHOT_ARCH_ENV = "HLTHPRT_PTG2_SNAPSHOT_ARCH"
 
 PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3 = "postgres_binary_v3"
-PTG2_POSTGRES_BINARY_SNAPSHOT_ARCHES = frozenset(
-    {PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3}
-)
-PTG2_POSTGRES_BINARY_PROVIDER_MEMBERSHIP_ARCHES = frozenset(
-    {PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3}
-)
+PTG2_POSTGRES_BINARY_SNAPSHOT_ARCHES = frozenset({PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3})
+PTG2_POSTGRES_BINARY_PROVIDER_MEMBERSHIP_ARCHES = frozenset({PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3})
 PTG2_PROVIDER_SCOPE_STRATEGY_MATERIALIZED_RATE_SCOPE = "materialized_rate_scope"
 PTG2_PROVIDER_SCOPE_STRATEGY_COMPONENT_TABLE = "component_table"
 PTG2_PROVIDER_SCOPE_STRATEGY_SIDECAR = "sidecar_provider_scope"
@@ -171,8 +164,41 @@ PTG2_STAGE_COPY_DEDUPE_DEFAULT_KINDS = frozenset(
 )
 
 
+_PTG_LANE_ENV_OVERRIDES: contextvars.ContextVar[Mapping[str, str]] = contextvars.ContextVar(
+    "ptg_lane_env_overrides",
+    default={},
+)
+
+
+def ptg_lane_env_overrides() -> Mapping[str, str]:
+    """Return active task-local PTG lane overrides without reading global os.environ."""
+    return _PTG_LANE_ENV_OVERRIDES.get()
+
+
+def ptg_env_get(name: str, default: str | None = None) -> str | None:
+    """Resolve one PTG setting from task-local lane overrides first, then process env."""
+    overrides_by_name = _PTG_LANE_ENV_OVERRIDES.get()
+    if name in overrides_by_name:
+        return overrides_by_name[name]
+    return os.getenv(name, default)
+
+
+@contextmanager
+def scoped_ptg_lane_overrides(overrides_by_name: Mapping[str, str]) -> Iterator[None]:
+    """Bind task-local PTG lane overrides for the current async/thread context only."""
+    if not overrides_by_name:
+        yield
+        return
+    merged_by_name = {**_PTG_LANE_ENV_OVERRIDES.get(), **overrides_by_name}
+    token = _PTG_LANE_ENV_OVERRIDES.set(merged_by_name)
+    try:
+        yield
+    finally:
+        _PTG_LANE_ENV_OVERRIDES.reset(token)
+
+
 def _is_env_enabled(name: str, default: bool = False) -> bool:
-    raw = os.getenv(name)
+    raw = ptg_env_get(name)
     if raw is None:
         return default
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
@@ -182,7 +208,7 @@ _env_bool = _is_env_enabled
 
 
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name)
+    raw = ptg_env_get(name)
     if raw is None:
         return default
     try:
@@ -203,7 +229,7 @@ def _should_auto_activate_ptg2_candidates() -> bool:
 
 
 def _ptg2_snapshot_arch_from_env() -> str:
-    raw = os.getenv(PTG2_SNAPSHOT_ARCH_ENV)
+    raw = ptg_env_get(PTG2_SNAPSHOT_ARCH_ENV)
     if raw is None or not str(raw).strip():
         return PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3
     normalized = str(raw).strip().lower()
@@ -293,7 +319,7 @@ def _download_retry_count() -> int:
 
 
 def _download_retry_delay_seconds() -> float:
-    raw = os.getenv(PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV)
+    raw = ptg_env_get(PTG2_DOWNLOAD_RETRY_DELAY_SECONDS_ENV)
     if raw is None:
         return 2.0
     try:

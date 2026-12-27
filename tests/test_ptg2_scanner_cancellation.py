@@ -23,10 +23,7 @@ from tests.ptg2_cancellation_test_binaries import (
     write_retrying_scanner_binary,
 )
 
-
-pytestmark = pytest.mark.skipif(
-    os.name != "posix", reason="process-group cancellation requires POSIX"
-)
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="process-group cancellation requires POSIX")
 
 
 async def _wait_for_file(path: Path, timeout: float = 5.0) -> None:
@@ -97,8 +94,7 @@ def _reader_threads() -> list[threading.Thread]:
     return [
         thread
         for thread in threading.enumerate()
-        if thread.is_alive()
-        and thread.name in {"ptg2-rust-compact-stdout", "ptg2-rust-compact-stderr"}
+        if thread.is_alive() and thread.name in {"ptg2-rust-compact-stdout", "ptg2-rust-compact-stderr"}
     ]
 
 
@@ -126,20 +122,18 @@ async def test_async_scanner_cancellation_reaps_executing_reader_process_group(
     tmp_path,
     monkeypatch,
 ):
-    scanner_binary = write_blocking_scanner_binary(tmp_path)
     parent_pid_path = tmp_path / "scanner-parent.pid"
     child_pid_path = tmp_path / "scanner-child.pid"
-    monkeypatch.setenv("PTG_SCANNER_PARENT_PID", str(parent_pid_path))
-    monkeypatch.setenv("PTG_SCANNER_CHILD_PID", str(child_pid_path))
-    monkeypatch.setattr(
-        rust_scanner, "_ptg2_rust_scanner_binary", lambda: scanner_binary
+    scanner_binary = write_blocking_scanner_binary(
+        tmp_path,
+        parent_pid_path=parent_pid_path,
+        child_pid_path=child_pid_path,
     )
+    monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: scanner_binary)
     monkeypatch.setattr(rust_scanner, "_PROCESS_GROUP_TERM_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(rust_scanner, "_PROCESS_GROUP_KILL_TIMEOUT_SECONDS", 2.0)
 
-    scanner_records = rust_scanner._aiter_compact_serving_records_rust(
-        **_scanner_invocation(tmp_path)
-    )
+    scanner_records = rust_scanner._aiter_compact_serving_records_rust(**_scanner_invocation(tmp_path))
     next_record = asyncio.create_task(scanner_records.__anext__())
     await _wait_for_pid_file(parent_pid_path)
     await _wait_for_pid_file(child_pid_path)
@@ -163,20 +157,20 @@ async def test_repeated_cancellation_finishes_cleanup_before_same_path_retry(
 ):
     """Repeated cancellation must finish cleanup before a same-path retry."""
 
-    scanner_binary = write_retrying_scanner_binary(tmp_path)
     parent_pid_path = tmp_path / "scanner-parent.pid"
     child_pid_path = tmp_path / "scanner-child.pid"
     term_seen_path = tmp_path / "scanner-term-seen"
     output_path = tmp_path / "scanner-output"
     attempts_path = tmp_path / "scanner-attempts"
-    monkeypatch.setenv("PTG_SCANNER_PARENT_PID", str(parent_pid_path))
-    monkeypatch.setenv("PTG_SCANNER_CHILD_PID", str(child_pid_path))
-    monkeypatch.setenv("PTG_SCANNER_TERM_SEEN", str(term_seen_path))
-    monkeypatch.setenv("PTG_SCANNER_OUTPUT", str(output_path))
-    monkeypatch.setenv("PTG_SCANNER_ATTEMPTS", str(attempts_path))
-    monkeypatch.setattr(
-        rust_scanner, "_ptg2_rust_scanner_binary", lambda: scanner_binary
+    scanner_binary = write_retrying_scanner_binary(
+        tmp_path,
+        parent_pid_path=parent_pid_path,
+        child_pid_path=child_pid_path,
+        term_seen_path=term_seen_path,
+        output_path=output_path,
+        attempts_path=attempts_path,
     )
+    monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: scanner_binary)
     monkeypatch.setattr(rust_scanner, "_PROCESS_GROUP_TERM_TIMEOUT_SECONDS", 0.3)
     monkeypatch.setattr(rust_scanner, "_PROCESS_GROUP_KILL_TIMEOUT_SECONDS", 2.0)
     invocation = _scanner_invocation(tmp_path)
@@ -201,10 +195,7 @@ async def test_repeated_cancellation_finishes_cleanup_before_same_path_retry(
     assert is_cleanup_finished_before_return
 
     retry_records = [
-        scanner_record
-        async for scanner_record in rust_scanner._aiter_compact_serving_records_rust(
-            **invocation
-        )
+        scanner_record async for scanner_record in rust_scanner._aiter_compact_serving_records_rust(**invocation)
     ]
     await asyncio.sleep(0.35)
 
@@ -234,9 +225,7 @@ async def test_shared_graph_converter_double_cancel_allows_same_path_retry(
     }
     for environment_name, environment_path in environment_path_by_name.items():
         monkeypatch.setenv(environment_name, str(environment_path))
-    monkeypatch.setattr(
-        rust_scanner, "_ptg2_rust_scanner_binary", lambda: converter_binary
-    )
+    monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: converter_binary)
     monkeypatch.setattr(rust_scanner, "_PROCESS_GROUP_TERM_TIMEOUT_SECONDS", 0.2)
     monkeypatch.setattr(rust_scanner, "_PROCESS_GROUP_KILL_TIMEOUT_SECONDS", 2.0)
     monkeypatch.setattr(
@@ -267,12 +256,10 @@ async def test_shared_graph_converter_double_cancel_allows_same_path_retry(
     _assert_pid_exits(child_pid)
     assert not manifest_path.exists()
     assert not output_directory.exists()
-    retry_result = (
-        await rust_scanner.convert_membership_shards_to_shared_graph_rust(
-            shards=(_shared_graph_bundle(tmp_path),),
-            provider_set_key_map_path=provider_map_path,
-            output_directory=output_directory,
-        )
+    retry_result = await rust_scanner.convert_membership_shards_to_shared_graph_rust(
+        shards=(_shared_graph_bundle(tmp_path),),
+        provider_set_key_map_path=provider_map_path,
+        output_directory=output_directory,
     )
     assert retry_result == "converted"
     assert environment_path_by_name["PTG_CONVERTER_ATTEMPTS"].read_text() == "2"

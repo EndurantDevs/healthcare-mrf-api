@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import inspect
 import json
@@ -60,6 +61,13 @@ from process.ptg_parts.ptg2_shared_graph import (
 )
 from process.ptg_parts.ptg2_source_witness_contract import (
     WitnessPayloadLimitError,
+)
+from process.ptg_parts.rust_scanner_request import (
+    CompactScannerRequestSpec,
+    build_compact_scanner_request,
+    build_scanner_child_env,
+    remove_scanner_request_file,
+    write_private_scanner_request_file,
 )
 from process.ptg_parts.screen import _emit_screen_line
 
@@ -1793,6 +1801,7 @@ def _start_top_level_scanner(
         [str(binary), str(path), *sorted(array_names)],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=build_scanner_child_env(),
         **_subprocess_session_options(subprocess.Popen),
     )
     process_control = _ScannerProcessControl()
@@ -1901,18 +1910,6 @@ def _iter_compact_serving_records_rust(
     _log_ptg2_rust_scanner_binary(binary)
     if live_progress_context is None:
         live_progress_context = current_live_progress_context()
-    scanner_environment_map = {
-        **os.environ,
-        "HLTHPRT_PTG2_SNAPSHOT_ARCH": "postgres_binary_v3",
-        "HLTHPRT_PTG2_RAW_SOURCE_SHA256": raw_source_sha256,
-        "HLTHPRT_PTG2_COMPACT_SNAPSHOT_ID": snapshot_id,
-        "HLTHPRT_PTG2_COMPACT_PLAN_ID": plan_id,
-        "HLTHPRT_PTG2_V3_COVERAGE_SCOPE_ID": coverage_scope_id,
-        "HLTHPRT_PTG2_COMPACT_PLAN_MONTH_ID": plan_month_id,
-        "HLTHPRT_PTG2_COMPACT_SOURCE_TRACE_SET_HASH": source_trace_set_hash,
-        "HLTHPRT_PTG2_COMPACT_CONFIDENCE_CODE": confidence_code,
-    }
-    scanner_environment_map.pop(_INVALID_PRICE_EXCLUSION_ENV, None)
     if invalid_price_exclusion is not None:
         try:
             invalid_price_exclusion_source_evidence(invalid_price_exclusion)
@@ -1920,118 +1917,84 @@ def _iter_compact_serving_records_rust(
             raise RuntimeError("strict V3 scanner invalid-price exclusion expectation is invalid") from exc
         if invalid_price_exclusion.get("raw_source_sha256") != raw_source_sha256:
             raise RuntimeError("strict V3 scanner invalid-price exclusion source does not match")
-        scanner_environment_map[_INVALID_PRICE_EXCLUSION_ENV] = json.dumps(
-            dict(invalid_price_exclusion),
-            sort_keys=True,
-            separators=(",", ":"),
-        )
     is_factor_mode_expected = _use_v4_provider_factors(
-        scanner_environment_map,
+        {},
         provider_set_component_path=manifest_provider_set_component_sidecar_path,
         provider_component_group_path=manifest_provider_component_group_sidecar_path,
         provider_group_tax_identity_path=(manifest_provider_group_tax_identity_sidecar_path),
     )
-    scanner_environment_map.pop("HLTHPRT_PTG2_SOURCE_NETWORK_NAMES_JSON", None)
-    if compact_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_COMPACT_SERVING_COPY_PATH"] = str(compact_copy_path)
-    if procedure_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROCEDURE_COPY_PATH"] = str(procedure_copy_path)
-    if price_code_set_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PRICE_CODE_SET_COPY_PATH"] = str(price_code_set_copy_path)
-    if price_atom_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PRICE_ATOM_COPY_PATH"] = str(price_atom_copy_path)
-    if price_set_entry_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PRICE_SET_ENTRY_COPY_PATH"] = str(price_set_entry_copy_path)
-    if provider_set_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_COPY_PATH"] = str(provider_set_copy_path)
-    if provider_group_member_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_GROUP_MEMBER_COPY_PATH"] = str(provider_group_member_copy_path)
-    if provider_set_component_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_COMPONENT_COPY_PATH"] = str(provider_set_component_copy_path)
-    if provider_set_entry_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_SET_ENTRY_COPY_PATH"] = str(provider_set_entry_copy_path)
-    if provider_entry_component_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_PROVIDER_ENTRY_COMPONENT_COPY_PATH"] = str(
-            provider_entry_component_copy_path
-        )
-    if manifest_serving_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_SERVING_COPY_PATH"] = str(manifest_serving_copy_path)
-    if manifest_lean_serving_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_LEAN_SERVING_COPY_PATH"] = str(manifest_lean_serving_copy_path)
     if v3_serving_run_directory is None:
         raise RuntimeError("strict V3 scanner requires an explicit serving-run directory")
     serving_run_path = Path(v3_serving_run_directory)
-    scanner_environment_map["HLTHPRT_PTG2_V3_SERVING_RUN_DIR"] = str(serving_run_path)
-    scanner_environment_map["HLTHPRT_PTG2_MANIFEST_SPILL_DIR"] = str(serving_run_path)
-    if manifest_provider_forward_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH"] = str(
-            manifest_provider_forward_sidecar_path
-        )
-    if manifest_provider_inverted_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_INVERTED_SIDECAR_PATH"] = str(
-            manifest_provider_inverted_sidecar_path
-        )
-    if manifest_provider_set_component_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH"] = str(
-            manifest_provider_set_component_sidecar_path
-        )
-    if manifest_provider_component_group_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_COMPONENT_GROUP_SIDECAR_PATH"] = str(
-            manifest_provider_component_group_sidecar_path
-        )
-    if manifest_provider_group_tax_identity_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_SIDECAR_PATH"] = str(
-            manifest_provider_group_tax_identity_sidecar_path
-        )
-    if manifest_provider_npi_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_NPI_SIDECAR_PATH"] = str(
-            manifest_provider_npi_sidecar_path
-        )
-    if manifest_price_forward_sidecar_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_FORWARD_SIDECAR_PATH"] = str(
-            manifest_price_forward_sidecar_path
-        )
-    if manifest_price_atom_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_ATOM_COPY_PATH"] = str(manifest_price_atom_copy_path)
-    if manifest_price_set_atom_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_SET_ATOM_COPY_PATH"] = str(
-            manifest_price_set_atom_copy_path
-        )
-    if manifest_price_set_summary_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PRICE_SET_SUMMARY_COPY_PATH"] = str(
-            manifest_price_set_summary_copy_path
-        )
-    if manifest_provider_group_member_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_MEMBER_COPY_PATH"] = str(
-            manifest_provider_group_member_copy_path
-        )
-    if manifest_code_count_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_CODE_COUNT_COPY_PATH"] = str(manifest_code_count_copy_path)
-    if manifest_provider_set_dictionary_copy_path is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_DICTIONARY_COPY_PATH"] = str(
-            manifest_provider_set_dictionary_copy_path
-        )
-    if manifest_only is not None:
-        scanner_environment_map["HLTHPRT_PTG2_MANIFEST_ONLY"] = "true" if manifest_only else "false"
-    scanner_environment_map.setdefault(PTG2_RUST_WORKERS_ENV, str(PTG2_DEFAULT_RUST_WORKERS))
-    scanner_environment_map.setdefault(PTG2_RUST_WORK_QUEUE_ENV, str(PTG2_DEFAULT_RUST_WORK_QUEUE))
-    scanner_environment_map.setdefault(PTG2_RUST_EVENT_QUEUE_ENV, str(PTG2_DEFAULT_RUST_EVENT_QUEUE))
-    scanner_environment_map.setdefault(
-        PTG2_RUST_SPLIT_NEGOTIATED_RATES_ENV,
-        str(PTG2_DEFAULT_RUST_SPLIT_NEGOTIATED_RATES),
-    )
     source_witness_scratch_path = _prepare_source_witness_scratch_directory(serving_run_path)
-    scanner_environment_map[_SOURCE_WITNESS_SCRATCH_DIR_ENV] = str(source_witness_scratch_path)
+    request_file_path: Path | None = None
     process_control = _process_control or _ScannerProcessControl()
     try:
+        request_by_field = build_compact_scanner_request(
+            CompactScannerRequestSpec(
+                input_path=path,
+                raw_source_sha256=raw_source_sha256,
+                snapshot_id=snapshot_id,
+                plan_id=plan_id,
+                coverage_scope_id=coverage_scope_id,
+                plan_month_id=plan_month_id,
+                source_trace_set_hash=source_trace_set_hash,
+                confidence_code=confidence_code,
+                serving_run_path=serving_run_path,
+                source_witness_scratch_path=source_witness_scratch_path,
+                is_factor_mode_expected=is_factor_mode_expected,
+                manifest_only=manifest_only,
+                invalid_price_exclusion=invalid_price_exclusion,
+                outputs_by_name={
+                    "compact_serving_copy_path": compact_copy_path,
+                    "procedure_copy_path": procedure_copy_path,
+                    "price_code_set_copy_path": price_code_set_copy_path,
+                    "price_atom_copy_path": price_atom_copy_path,
+                    "price_set_entry_copy_path": price_set_entry_copy_path,
+                    "provider_set_copy_path": provider_set_copy_path,
+                    "provider_group_member_copy_path": provider_group_member_copy_path,
+                    "provider_set_component_copy_path": provider_set_component_copy_path,
+                    "provider_set_entry_copy_path": provider_set_entry_copy_path,
+                    "provider_entry_component_copy_path": provider_entry_component_copy_path,
+                    "manifest_serving_copy_path": manifest_serving_copy_path,
+                    "manifest_lean_serving_copy_path": manifest_lean_serving_copy_path,
+                    "manifest_provider_forward_sidecar_path": manifest_provider_forward_sidecar_path,
+                    "manifest_provider_inverted_sidecar_path": manifest_provider_inverted_sidecar_path,
+                    "manifest_provider_set_component_sidecar_path": manifest_provider_set_component_sidecar_path,
+                    "manifest_provider_component_group_sidecar_path": manifest_provider_component_group_sidecar_path,
+                    "manifest_provider_group_tax_identity_sidecar_path": (
+                        manifest_provider_group_tax_identity_sidecar_path
+                    ),
+                    "manifest_provider_npi_sidecar_path": manifest_provider_npi_sidecar_path,
+                    "manifest_price_forward_sidecar_path": manifest_price_forward_sidecar_path,
+                    "manifest_price_atom_copy_path": manifest_price_atom_copy_path,
+                    "manifest_price_set_atom_copy_path": manifest_price_set_atom_copy_path,
+                    "manifest_price_set_summary_copy_path": manifest_price_set_summary_copy_path,
+                    "manifest_provider_group_member_copy_path": manifest_provider_group_member_copy_path,
+                    "manifest_code_count_copy_path": manifest_code_count_copy_path,
+                    "manifest_provider_set_dictionary_copy_path": manifest_provider_set_dictionary_copy_path,
+                },
+            )
+        )
+        request_file_path = write_private_scanner_request_file(
+            source_witness_scratch_path,
+            request_by_field,
+        )
         process = subprocess.Popen(
-            [str(binary), "--compact-serving", str(path)],
+            [
+                str(binary),
+                "--compact-serving",
+                "--request-file",
+                str(request_file_path),
+                str(path),
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env=scanner_environment_map,
+            env=build_scanner_child_env(),
             **_subprocess_session_options(subprocess.Popen),
         )
     except BaseException:
+        remove_scanner_request_file(request_file_path)
         try:
             _is_source_witness_scratch_removed(
                 source_witness_scratch_path,
@@ -2094,6 +2057,7 @@ def _iter_compact_serving_records_rust(
             if stderr_thread is not None:
                 stderr_thread.join()
         finally:
+            remove_scanner_request_file(request_file_path)
             try:
                 _is_source_witness_scratch_removed(
                     source_witness_scratch_path,
@@ -2217,6 +2181,7 @@ def _iter_compact_serving_records_rust(
             if stderr_thread is not None:
                 stderr_thread.join()
         finally:
+            remove_scanner_request_file(request_file_path)
             try:
                 _is_source_witness_scratch_removed(
                     source_witness_scratch_path,
@@ -2370,8 +2335,10 @@ async def _aiter_compact_serving_records_rust(
             has_enqueued_reader_event(sentinel)
             notify_event_ready()
 
+    caller_context = contextvars.copy_context()
     reader_thread = threading.Thread(
-        target=read_records,
+        target=caller_context.run,
+        args=(read_records,),
         name="ptg2-rust-compact-stdout",
         daemon=True,
     )

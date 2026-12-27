@@ -1,10 +1,10 @@
 pub use std::env::{args, current_dir, temp_dir, VarError};
 
 #[cfg(not(test))]
-pub use std::env::{var, var_os};
+pub use ptg2_scanner::config::{read_var as var, read_var_os as var_os};
 
 #[cfg(not(test))]
-pub const READ_VAR: fn(&'static str) -> Result<String, VarError> = std::env::var::<&'static str>;
+pub const READ_VAR: fn(&'static str) -> Result<String, VarError> = var;
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -26,7 +26,7 @@ pub fn var_os(name: &str) -> Option<OsString> {
         .unwrap()
         .get(name)
         .cloned()
-        .unwrap_or_else(|| std::env::var_os(name))
+        .unwrap_or_else(|| ptg2_scanner::config::read_var_os(name))
 }
 
 #[cfg(test)]

@@ -74,6 +74,27 @@ def test_round_half_up_matches_postgres_numeric_rounding():
     assert round_half_up_2(float("inf")) == 0.0
 
 
+def test_configured_model_version_default_is_unified_across_worker_and_api(monkeypatch):
+    """Worker config and Pricing API share one canonical v5.0 model-version default."""
+    from api.endpoint import pricing as pricing_module
+    from process.provider_quality_parts import config as quality_config
+    from process.provider_quality_parts.scoring_math import (
+        DEFAULT_PROVIDER_QUALITY_MODEL_VERSION,
+        MODEL_VERSION_V50,
+        PROVIDER_QUALITY_MODEL_VERSION_ENV,
+        resolve_configured_model_version,
+    )
+
+    monkeypatch.delenv(PROVIDER_QUALITY_MODEL_VERSION_ENV, raising=False)
+    assert DEFAULT_PROVIDER_QUALITY_MODEL_VERSION == MODEL_VERSION_V50
+    assert resolve_configured_model_version() == MODEL_VERSION_V50
+    assert quality_config.PROVIDER_QUALITY_MODEL_VERSION == pricing_module.PROVIDER_QUALITY_MODEL_VERSION
+    monkeypatch.setenv(PROVIDER_QUALITY_MODEL_VERSION_ENV, " v5.0.2 ")
+    assert resolve_configured_model_version() == "v5.0.2"
+    monkeypatch.setenv(PROVIDER_QUALITY_MODEL_VERSION_ENV, "   ")
+    assert resolve_configured_model_version() == MODEL_VERSION_V50
+
+
 def test_sanitize_svi_score_rejects_sentinels_and_non_finite():
     assert sanitize_svi_score(0.0) == 0.0
     assert sanitize_svi_score(0.5432) == pytest.approx(0.5432)

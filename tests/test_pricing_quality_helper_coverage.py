@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from api import provider_quality_split as split_module
 from api.endpoint import pricing
 from tests.test_pricing_api import FakeResult, make_request, pricing_module
 
@@ -321,10 +322,14 @@ def _patch_quality_tables(monkeypatch, *, include_peer_target: bool = False):
     async def is_table_available(_session, table_name):
         return table_name in available_tables
 
+    async def is_schema_table_available(_session, _schema, table_name):
+        return table_name in available_tables
+
     async def fake_resolve_active_model_version(_session, **_kwargs):
         return pricing_module.PROVIDER_QUALITY_MODEL_VERSION
 
     monkeypatch.setattr(pricing_module, "_is_table_available", is_table_available)
+    monkeypatch.setattr(split_module, "_is_schema_table_available", is_schema_table_available)
     monkeypatch.setattr(pricing_module, "resolve_active_quality_model_version", fake_resolve_active_model_version)
 
 

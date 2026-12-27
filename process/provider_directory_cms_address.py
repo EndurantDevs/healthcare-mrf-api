@@ -163,26 +163,198 @@ def _dataset_pins(fence) -> tuple[ProviderDirectoryAddressDatasetPin, ...]:
     )
 
 
-def _runtime_recipe() -> dict[str, str]:
-    """Reject limited/reused builds and bind every native environment option."""
-    native = _native()
-    options_by_name = {
-        name: value
-        for name, value in os.environ.items()
-        if name.startswith("HLTHPRT_ENTITY_ADDRESS_UNIFIED_") or name in _SEMANTIC_OPTIONS
+_BOOL_OPTION_SPECS: tuple[tuple[str, bool | str], ...] = (
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SOURCE_RECORD_IDS", "DEFAULT_AGGREGATE_SOURCE_RECORD_IDS"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_CODE_BRIDGES", "DEFAULT_BUILD_CODE_BRIDGES"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES", "DEFAULT_BUILD_FACILITY_CANDIDATES"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE", "DEFAULT_BUILD_NETWORK_BRIDGE"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CHUNKED_LOAD", True),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS", "DEFAULT_COMPACT_SOURCE_RECORD_IDS"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_ADDITIONAL_INDEXES", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION", "DEFAULT_DEFER_PUBLISH_VALIDATION"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NAME_FALLBACK_INFERENCE", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_BROAD_INFERENCE", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_NPPES_NAME_INFERENCE", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_FINAL_SUMMARY_COUNTS", "DEFAULT_FINAL_SUMMARY_COUNTS"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_INLINE_SOURCE_EVIDENCE", "DEFAULT_INLINE_SOURCE_EVIDENCE"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEY_V2", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION", True),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PAYER_CORROBORATION_RUST", True),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_CONCURRENTLY", "DEFAULT_POST_PUBLISH_INDEX_CONCURRENTLY"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PUBLISH", True),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_ARCHIVE_COORDINATES", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_INLINE_SOURCE_EVIDENCE", "DEFAULT_REQUIRE_INLINE_SOURCE_EVIDENCE"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SERVING_ONLY", "DEFAULT_SERVING_ONLY_REFRESH"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SKIP_PUBLISH", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SPLIT_ARRAY_AGGREGATES", "DEFAULT_SPLIT_ARRAY_AGGREGATES"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CODE_LOCATION_INDEXES", "DEFAULT_SUPPORT_CODE_LOCATION_INDEXES"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_HEAP_LOAD", "DEFAULT_SUPPORT_HEAP_LOAD"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEST_ENABLE_INFERENCE", False),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TRUST_SOURCE_ADDRESS_KEY", True),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_EVIDENCE_STAGE", True),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_RAW_STAGE", True),
+    ("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES", False),
+    ("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER", False),
+)
+_INT_OPTION_SPECS: tuple[tuple[str, int | str, int], ...] = (
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_CONCURRENCY", "DEFAULT_AGGREGATE_CONCURRENCY", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SHARDS", "DEFAULT_AGGREGATE_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_ATTEMPTS", "DEFAULT_CUTOVER_RETRY_ATTEMPTS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_BACKOFF_MS", "DEFAULT_CUTOVER_RETRY_BACKOFF_MS", 0),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_MAX_BACKOFF_MS", "DEFAULT_CUTOVER_RETRY_MAX_BACKOFF_MS", 0),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENRICH_CONCURRENCY", "DEFAULT_ENRICH_CONCURRENCY", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENRICH_SHARDS", "DEFAULT_ENRICH_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_CONCURRENCY", "DEFAULT_EVIDENCE_CONCURRENCY", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_EVIDENCE_SHARDS", "DEFAULT_EVIDENCE_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_FACILITY_CANDIDATE_SHARDS", "DEFAULT_FACILITY_CANDIDATE_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MEDICATION_BRIDGE_SHARDS", "DEFAULT_MEDICATION_BRIDGE_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROCEDURE_BRIDGE_SHARDS", "DEFAULT_PROCEDURE_BRIDGE_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SOURCE_CONCURRENCY", "DEFAULT_SOURCE_CONCURRENCY", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SOURCE_TABLE_SHARDS", "DEFAULT_SOURCE_TABLE_SHARDS", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CONCURRENCY", "DEFAULT_SUPPORT_STAGE_CONCURRENCY", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_INDEX_CONCURRENCY", "DEFAULT_SUPPORT_INDEX_CONCURRENCY", 1),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEST_LIMIT_PER_SOURCE", "DEFAULT_TEST_LIMIT_PER_SOURCE", 1),
+    ("HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT", 25, 1),
+)
+_SQL_OPTION_SPECS: tuple[tuple[str, str | None], ...] = (
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT", "DEFAULT_CUTOVER_LOCK_TIMEOUT"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_JIT", "DEFAULT_SQL_JIT"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_LOCK_TIMEOUT", "DEFAULT_SQL_LOCK_TIMEOUT"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAINTENANCE_WORK_MEM", "DEFAULT_SQL_MAINTENANCE_WORK_MEM"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MAX_PARALLEL_WORKERS_PER_GATHER", None),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STATEMENT_TIMEOUT", "DEFAULT_SQL_STATEMENT_TIMEOUT"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_SYNCHRONOUS_COMMIT", "DEFAULT_SQL_SYNCHRONOUS_COMMIT"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TEMP_FILE_LIMIT", "DEFAULT_SQL_TEMP_FILE_LIMIT"),
+    ("HLTHPRT_ENTITY_ADDRESS_UNIFIED_WORK_MEM", "DEFAULT_SQL_WORK_MEM"),
+)
+_OPTIONAL_TEXT_OPTIONS = (
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_RUN_ID",
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_ID",
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_IDS",
+    "HLTHPRT_IMPORT_NODE_ID",
+)
+_FORBIDDEN_OWNED_BUILD_FLAGS = (
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE",
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE",
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE",
+    "HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE",
+)
+_ALIAS_RUNTIME_OPTIONS = frozenset(
+    {
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_LIMIT_PER_SOURCE",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_BATCH_SIZE",
+        *_FORBIDDEN_OWNED_BUILD_FLAGS,
     }
-    if options_by_name.get("HLTHPRT_ENTITY_ADDRESS_UNIFIED_LIMIT_PER_SOURCE", "").strip() or any(
-        native._is_env_enabled(name, False)
-        for name in (
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_STAGE",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REUSE_RAW_STAGE",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEEP_RAW_STAGE",
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE",
+)
+
+
+def _native_default(native, spec_default: Any) -> Any:
+    return getattr(native, spec_default) if isinstance(spec_default, str) else spec_default
+
+
+def _resolved_bool_runtime_options(native) -> dict[str, bool]:
+    """Resolve effective boolean entity-address options so omitted keys equal explicit defaults."""
+    resolved_by_name = {
+        name: native._is_env_enabled(name, _native_default(native, spec_default))
+        for name, spec_default in _BOOL_OPTION_SPECS
+    }
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROTECTED_PUBLICATION"] = (
+        os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROTECTED_PUBLICATION", "false").strip().lower() == "true"
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE"] = True
+    return resolved_by_name
+
+
+def _resolved_int_runtime_options(native) -> dict[str, int]:
+    """Resolve effective integer entity-address options against their canonical defaults."""
+    resolved_by_name = {
+        name: native._env_int(name, _native_default(native, spec_default), minimum=minimum)
+        for name, spec_default, minimum in _INT_OPTION_SPECS
+    }
+    stage_index_concurrency = native._env_int(
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_CONCURRENCY",
+        native.DEFAULT_STAGE_INDEX_CONCURRENCY,
+        minimum=1,
+    )
+    source_batch_raw = (
+        os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE")
+        or os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_BATCH_SIZE")
+        or ""
+    ).strip()
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_CONCURRENCY"] = stage_index_concurrency
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_CONCURRENCY"] = native._env_int(
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_CONCURRENCY",
+        stage_index_concurrency,
+        minimum=1,
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE"] = (
+        max(int(source_batch_raw), 1) if source_batch_raw else native.DEFAULT_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LONG_BLOCKER_SECONDS"] = (
+        native.cutover_blockers.long_blocker_seconds()
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS"] = int(
+        os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_MIN_ROWS", str(native.DEFAULT_MIN_ROWS))
+    )
+    return resolved_by_name
+
+
+def _resolved_text_runtime_options(native) -> dict[str, str | None]:
+    """Resolve effective string and SQL entity-address options against canonical defaults."""
+    resolved_by_name: dict[str, str | None] = {
+        name: native._env_sql_setting(name, _native_default(native, spec_default))
+        for name, spec_default in _SQL_OPTION_SPECS
+    }
+    for name in _OPTIONAL_TEXT_OPTIONS:
+        resolved_by_name[name] = native._clean_optional(os.getenv(name))
+    raw_stage_profile = (
+        (os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE") or native.DEFAULT_STAGE_INDEX_PROFILE)
+        .strip()
+        .lower()
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE"] = (
+        raw_stage_profile if raw_stage_profile in native.STAGE_INDEX_PROFILES else native.DEFAULT_STAGE_INDEX_PROFILE
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE"] = native._post_publish_index_profile()
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_RAW_GROUP_INDEX_PROFILE"] = native._raw_group_index_profile()
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE"] = (
+        (os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_REFRESH_MODE") or native.ENTITY_ADDRESS_REFRESH_MODE_FULL)
+        .strip()
+        .lower()
+    )
+    resolved_by_name["HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_PARTIAL_SCOPE"] = (
+        (
+            os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_PROVIDER_DIRECTORY_PARTIAL_SCOPE")
+            or native.DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE
         )
+        .strip()
+        .lower()
+    )
+    return resolved_by_name
+
+
+def _runtime_recipe() -> dict[str, Any]:
+    """Reject limited/reused builds and bind resolved semantic entity-address options."""
+    native = _native()
+    if os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_LIMIT_PER_SOURCE", "").strip() or any(
+        native._is_env_enabled(name, False) for name in _FORBIDDEN_OWNED_BUILD_FLAGS
     ):
         raise RuntimeError("cms_address_full_owned_build_required")
     if not native._is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", native.DEFAULT_UNLOGGED_STAGE):
         raise RuntimeError("cms_address_unlogged_preparation_required")
+    options_by_name: dict[str, Any] = {
+        **_resolved_bool_runtime_options(native),
+        **_resolved_int_runtime_options(native),
+        **_resolved_text_runtime_options(native),
+    }
+    known_names = set(options_by_name) | _ALIAS_RUNTIME_OPTIONS
+    for name, raw_value in os.environ.items():
+        if (
+            name.startswith("HLTHPRT_ENTITY_ADDRESS_UNIFIED_") or name in _SEMANTIC_OPTIONS
+        ) and name not in known_names:
+            options_by_name[name] = raw_value
     return options_by_name
 
 

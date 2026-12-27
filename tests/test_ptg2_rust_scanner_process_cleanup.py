@@ -26,22 +26,29 @@ class _RunningScannerProcess:
 
 def _frame(record_kind: str, payload: dict[str, object]) -> bytes:
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    return (
-        record_kind.encode("ascii")
-        + b"\t"
-        + str(len(encoded)).encode("ascii")
-        + b"\n"
-        + encoded
-        + b"\n"
-    )
+    return record_kind.encode("ascii") + b"\t" + str(len(encoded)).encode("ascii") + b"\n" + encoded + b"\n"
 
 
-def test_compact_scanner_reaps_process_still_running_after_stdout(
-    tmp_path,
-    monkeypatch,
-):
+def _record_request_and_scratch(
+    command: list[str],
+    observed_request_paths: list[Path],
+    observed_scratch_paths: list[Path],
+    *,
+    require_marker: bool,
+) -> None:
+    request_path = Path(command[command.index("--request-file") + 1])
+    assert request_path.is_file()
+    request_by_field = json.loads(request_path.read_text(encoding="utf-8"))
+    scratch_path = Path(request_by_field["source_witness_scratch_dir"])
+    assert scratch_path.is_dir()
+    if require_marker:
+        assert rust_scanner._source_witness_scratch_marker(scratch_path).is_file()
+    observed_request_paths.append(request_path)
+    observed_scratch_paths.append(scratch_path)
+
+
+def test_compact_scanner_reaps_process_still_running_after_stdout(tmp_path, monkeypatch):
     """Prove framed EOF cannot leave the scanner process or scratch alive."""
-
     binary = tmp_path / "ptg2_scanner"
     binary.write_text("fake", encoding="ascii")
     binary.chmod(0o755)
@@ -52,29 +59,22 @@ def test_compact_scanner_reaps_process_still_running_after_stdout(
         "serving_run_format": "ptg2_v3_serving_run",
         "serving_run_version": 1,
     }
-    process = _RunningScannerProcess(
-        _frame("scanner_config", scanner_config_map) + _frame("scanner_summary", {})
-    )
+    process = _RunningScannerProcess(_frame("scanner_config", scanner_config_map) + _frame("scanner_summary", {}))
     terminated_process_list = []
     observed_scratch_paths: list[Path] = []
+    observed_request_paths: list[Path] = []
+
     def terminate(running_process):
         terminated_process_list.append(running_process)
         running_process.returncode = -15
         return running_process.returncode
-    monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
-    def fake_popen(*_args, **kwargs):
-        scratch_path = Path(
-            kwargs["env"][rust_scanner._SOURCE_WITNESS_SCRATCH_DIR_ENV]
-        )
-        assert scratch_path.is_dir()
-        assert rust_scanner._source_witness_scratch_marker(scratch_path).is_file()
-        observed_scratch_paths.append(scratch_path)
+
+    def fake_popen(command, **_kwargs):
+        _record_request_and_scratch(command, observed_request_paths, observed_scratch_paths, require_marker=True)
         return process
-    monkeypatch.setattr(
-        rust_scanner.subprocess,
-        "Popen",
-        fake_popen,
-    )
+
+    monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
+    monkeypatch.setattr(rust_scanner.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(rust_scanner, "_terminate_subprocess_group", terminate)
     scanner_records = list(
         rust_scanner._iter_compact_serving_records_rust(
@@ -88,14 +88,11 @@ def test_compact_scanner_reaps_process_still_running_after_stdout(
             v3_serving_run_directory=tmp_path / "runs",
         )
     )
-    assert [record_kind for record_kind, _payload in scanner_records] == [
-        "scanner_config",
-        "scanner_summary",
-    ]
+    assert [record_kind for record_kind, _payload in scanner_records] == ["scanner_config", "scanner_summary"]
     assert terminated_process_list == [process]
     assert process.wait_calls == 1
-    assert len(observed_scratch_paths) == 1
-    assert not observed_scratch_paths[0].exists()
+    assert len(observed_request_paths) == 1 and not observed_request_paths[0].exists()
+    assert len(observed_scratch_paths) == 1 and not observed_scratch_paths[0].exists()
 
 
 def test_compact_scanner_removes_scratch_when_spawn_fails(tmp_path, monkeypatch):
@@ -103,12 +100,15 @@ def test_compact_scanner_removes_scratch_when_spawn_fails(tmp_path, monkeypatch)
     binary.write_text("fake", encoding="ascii")
     binary.chmod(0o755)
     observed_scratch_paths: list[Path] = []
+    observed_request_paths: list[Path] = []
 
-    def fail_spawn(*_args, **kwargs):
-        scratch_path = Path(
-            kwargs["env"][rust_scanner._SOURCE_WITNESS_SCRATCH_DIR_ENV]
-        )
+    def fail_spawn(command, **_kwargs):
+        request_path = Path(command[command.index("--request-file") + 1])
+        assert request_path.is_file()
+        request_by_field = json.loads(request_path.read_text(encoding="utf-8"))
+        scratch_path = Path(request_by_field["source_witness_scratch_dir"])
         assert scratch_path.is_dir()
+        observed_request_paths.append(request_path)
         observed_scratch_paths.append(scratch_path)
         raise OSError("spawn failed")
 
@@ -133,6 +133,8 @@ def test_compact_scanner_removes_scratch_when_spawn_fails(tmp_path, monkeypatch)
     else:
         raise AssertionError("scanner spawn failure was not propagated")
 
+    assert len(observed_request_paths) == 1
+    assert not observed_request_paths[0].exists()
     assert len(observed_scratch_paths) == 1
     assert not observed_scratch_paths[0].exists()
 
@@ -212,8 +214,6 @@ def test_top_level_scanner_frames_and_reaps_process(
         )
     )
 
-    assert scanner_records == [
-        ("in_network", json.dumps(frame_by_field, separators=(",", ":")).encode())
-    ]
+    assert scanner_records == [("in_network", json.dumps(frame_by_field, separators=(",", ":")).encode())]
     assert terminated_process_list == [process]
     assert process.wait_calls == 1

@@ -685,3 +685,44 @@ def test_captured_tiger_desired_geo_keeps_exact_native_heaps_and_separate_doctor
     changed_by_name["tiger.zcta5"]["table_name"] = "another_zcta"
     with pytest.raises(RuntimeError, match="desired_geo_bindings_changed"):
         address._desired_geo_bindings("fixture", native_fence, doctors, changed_by_name)
+
+
+def test_runtime_recipe_matches_between_omitted_and_explicit_defaults(address_build_case, monkeypatch):
+    """Omitting default-matching address options yields the same recipe hash as explicit defaults."""
+    for env_name in list(address.os.environ):
+        if env_name.startswith("HLTHPRT_ENTITY_ADDRESS_UNIFIED_") or env_name in address._SEMANTIC_OPTIONS:
+            monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE", "true")
+    baseline = _factory(address_build_case)
+
+    explicit_defaults_by_name = {
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_STAGE": "1",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE": "false",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_CODE_BRIDGES": "true",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_FACILITY_CANDIDATES": "1",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_ENABLE_INFERENCE": "0",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_INLINE_SOURCE_EVIDENCE": "true",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_RAW_STAGE": "yes",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_UNLOGGED_EVIDENCE_STAGE": "on",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SOURCE_CONCURRENCY": "3",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SHARDS": " 16 ",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE": "ALL",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE": "none",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_RAW_GROUP_INDEX_PROFILE": "group",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_WORK_MEM": "256MB",
+        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_LOCK_TIMEOUT": "50ms",
+        "HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT": "25",
+        "HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES": "false",
+        "HLTHPRT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER": "0",
+        "HLTHPRT_IMPORT_NODE_ID": "   ",
+    }
+    for env_name, env_value in explicit_defaults_by_name.items():
+        monkeypatch.setenv(env_name, env_value)
+    explicit = _factory(address_build_case)
+
+    assert explicit.input_json == baseline.input_json
+    assert explicit.input_hash == baseline.input_hash
+
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_BUILD_NETWORK_BRIDGE", "true")
+    changed = _factory(address_build_case)
+    assert changed.input_hash != baseline.input_hash
