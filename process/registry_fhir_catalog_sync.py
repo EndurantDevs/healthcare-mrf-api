@@ -1064,10 +1064,8 @@ async def _copy_previous_catalog(
 async def _preserve_disappeared_catalog_if_needed(
     loader, copy_target, snapshot, previous, current_by_generation, control_schema, *, source_companies_only
 ):
-    """Carry disappeared catalog networks forward during imported-inventory catalog builds."""
-    from process.registry_imported_catalog_preparation import current_catalog_inventory
-
-    if not previous or source_companies_only or current_catalog_inventory() is None:
+    """Carry disappeared catalog networks forward after retiring replaced and carried prior sources."""
+    if not previous or source_companies_only:
         return None
     from process.registry_network_preservation import preserve_disappeared_catalog_networks
 

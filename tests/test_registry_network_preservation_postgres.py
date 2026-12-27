@@ -943,6 +943,23 @@ async def _assert_preserved_catalog_passes_validation(
     await catalog_validation._validate_sets(
         connection, f'"{cand_schema}"', cand_gen, inputs_map, control_schema, prior_namespace=prior_ns
     )
+    standalone_inputs_map = dict(inputs_map)
+    standalone_inputs_map.pop("imported_source_inventory")
+    standalone_prior_ns = await catalog_validation._resolve_prior_catalog_namespace(
+        connection,
+        f'"{control_schema}"',
+        {"metadata_generation": cand_gen, "custody_json": {"preparation": {"previous_metadata_generation": prev_gen}}},
+        standalone_inputs_map,
+    )
+    assert standalone_prior_ns == f'"{prev_schema}"'
+    await catalog_validation._validate_sets(
+        connection,
+        f'"{cand_schema}"',
+        cand_gen,
+        standalone_inputs_map,
+        control_schema,
+        prior_namespace=standalone_prior_ns,
+    )
     await _assert_catalog_tamper_rejection(
         connection, cand_schema, cand_gen, control_schema, inputs_map, prior_ns, ids_tuple
     )

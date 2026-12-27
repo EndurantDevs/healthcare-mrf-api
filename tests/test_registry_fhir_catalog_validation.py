@@ -304,6 +304,45 @@ async def test_imported_inventory_successor_skips_the_published_network_check():
     connection.fetchrow.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("inputs", [{}, {"imported_source_inventory": {"token": "t"}}])
+async def test_resolve_prior_catalog_namespace_supports_standalone_and_imported_catalogs(inputs):
+    prev_gen = "a" * 64
+    prev_schema = "fhir_catalog_" + "b" * 32
+    connection = SimpleNamespace(fetchval=AsyncMock(side_effect=[prev_schema, True]))
+    snapshot_by_field = {
+        "metadata_generation": "c" * 64,
+        "custody_json": {"preparation": {"previous_metadata_generation": prev_gen}},
+    }
+
+    resolved = await validation._resolve_prior_catalog_namespace(connection, '"registry"', snapshot_by_field, inputs)
+    assert resolved == f'"{prev_schema}"'
+    assert connection.fetchval.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_prior_catalog_namespace_handles_initial_and_serving_fallback():
+    initial_conn = SimpleNamespace(fetchval=AsyncMock())
+    assert (
+        await validation._resolve_prior_catalog_namespace(
+            initial_conn,
+            '"registry"',
+            {"metadata_generation": "c" * 64, "custody_json": {"preparation": {"previous_metadata_generation": None}}},
+            {},
+        )
+        is None
+    )
+    initial_conn.fetchval.assert_not_awaited()
+
+    prev_schema = "fhir_catalog_" + "d" * 32
+    serving_conn = SimpleNamespace(fetchval=AsyncMock(side_effect=[True, prev_schema, True]))
+    resolved = await validation._resolve_prior_catalog_namespace(
+        serving_conn, '"registry"', {"metadata_generation": "c" * 64, "custody_json": {}}, {}
+    )
+    assert resolved == f'"{prev_schema}"'
+    assert serving_conn.fetchval.await_count == 3
+
+
 def test_source_vector_validates_network_hygiene_pin():
     from process.registry_fhir_catalog_network_policy import SUPPORTED_NETWORK_HYGIENE_POLICIES
 

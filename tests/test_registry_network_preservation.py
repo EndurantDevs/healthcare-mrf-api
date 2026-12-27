@@ -397,3 +397,49 @@ async def test_retire_skips_carried_prior_when_source_companies_only():
 
     assert connection.fetch_calls == []
     assert connection.execute_calls == []
+
+
+@pytest.mark.asyncio
+async def test_standalone_catalog_sync_preserves_disappeared_networks(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from process import registry_fhir_catalog_sync as sync
+    from process import registry_network_preservation as preservation
+
+    preserved_by_kind = {"preserved_networks": 2, "preserved_bindings": 4, "preserved_relationships": 6}
+    preserve_mock = AsyncMock(return_value=preserved_by_kind)
+    monkeypatch.setattr(preservation, "preserve_disappeared_catalog_networks", preserve_mock)
+    monkeypatch.setattr(sync, "hygiene_reprojected_generations", lambda _current: ("c" * 64,))
+
+    loader = object()
+    copy_target = SimpleNamespace(schema_name="fhir_catalog_" + "3" * 32)
+    snapshot_by_field = {"metadata_generation": "a" * 64}
+    previous_by_field = {"metadata_generation": "b" * 64, "schema_name": "fhir_catalog_" + "4" * 32}
+
+    assert (
+        await sync._preserve_disappeared_catalog_if_needed(
+            loader, copy_target, snapshot_by_field, None, {}, "registry", source_companies_only=False
+        )
+        is None
+    )
+    assert (
+        await sync._preserve_disappeared_catalog_if_needed(
+            loader, copy_target, snapshot_by_field, previous_by_field, {}, "registry", source_companies_only=True
+        )
+        is None
+    )
+    preserve_mock.assert_not_awaited()
+
+    report = await sync._preserve_disappeared_catalog_if_needed(
+        loader, copy_target, snapshot_by_field, previous_by_field, {}, "registry", source_companies_only=False
+    )
+    assert report == preserved_by_kind
+    preserve_mock.assert_awaited_once_with(
+        loader,
+        copy_target,
+        snapshot_by_field,
+        previous_by_field,
+        control_schema="registry",
+        skip_generations=("c" * 64,),
+    )
