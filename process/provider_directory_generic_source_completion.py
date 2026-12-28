@@ -102,6 +102,116 @@ def _stored_latest_observation_api_base(selection, candidate):
     return next(iter(api_base_set)) if len(api_base_set) == 1 else None
 
 
+def _latest_observation_api_bases(directory) -> tuple[str, ...]:
+    """Return canonical API bases whose multi-day scans may observe differing versions of one resource."""
+    api_bases: list[str] = []
+    uhc_api_base = getattr(directory, "UHC_PROVIDER_DIRECTORY_BASE", None)
+    if isinstance(uhc_api_base, str) and uhc_api_base:
+        api_bases.append(uhc_api_base)
+    for module_name in ("selecthealth", "molina"):
+        source_module = getattr(directory, module_name, None)
+        api_base = getattr(source_module, "API_BASE", None)
+        if isinstance(api_base, str) and api_base:
+            api_bases.append(api_base)
+    selection = getattr(directory, "source_selection", None)
+    for module_name in _SELECTION_LATEST_MODULES:
+        source_module = getattr(selection, module_name, None)
+        api_base = getattr(source_module, "API_BASE", None)
+        if isinstance(api_base, str) and api_base:
+            api_bases.append(api_base)
+    return tuple(api_bases)
+
+
+def is_ordered_replay_observation(directory, resource_row_by_field) -> bool:
+    """Return whether one staged observation came from a replay-ordered FHIR source."""
+    if not isinstance(resource_row_by_field, dict):
+        return False
+    if uhc_scan.has_ambiguous_resource_id_tag(resource_row_by_field):
+        return False
+    source_id = resource_row_by_field.get("source_id")
+    if source_id and is_role_repeat_source((source_id,)):
+        return False
+    fetch_url = resource_row_by_field.get("fhir_fetch_url")
+    if not isinstance(fetch_url, str) or not fetch_url:
+        return False
+    if any(
+        directory._is_url_within_api_base(fetch_url, api_base) for api_base in _latest_observation_api_bases(directory)
+    ):
+        return True
+    selection = getattr(directory, "source_selection", None)
+    subject_token_module = getattr(selection, "subject_token_fhir", None)
+    return bool(subject_token_module is not None and subject_token_module.is_request_url(directory, fetch_url))
+
+
+def split_ordered_observation_batches(
+    resource_rows: list[dict[str, Any]],
+    clean_text,
+) -> list[list[dict[str, Any]]]:
+    """Split repeated resource IDs into ordered sub-batches preserving arrival order."""
+    ordered_batches: list[list[dict[str, Any]]] = []
+    current_batch_rows: list[dict[str, Any]] = []
+    seen_resource_ids: set[str] = set()
+    for resource_row_by_field in resource_rows:
+        resource_id = clean_text(resource_row_by_field.get("resource_id"))
+        if resource_id and resource_id in seen_resource_ids:
+            ordered_batches.append(current_batch_rows)
+            current_batch_rows = []
+            seen_resource_ids = set()
+        current_batch_rows.append(resource_row_by_field)
+        if resource_id:
+            seen_resource_ids.add(resource_id)
+    if current_batch_rows:
+        ordered_batches.append(current_batch_rows)
+    return ordered_batches
+
+
+async def persist_ordered_endpoint_dataset_rows(
+    directory,
+    model: type,
+    resource_rows: list[dict[str, Any]],
+    dataset_id: str | None,
+    *,
+    resource_hash_contract: str,
+    semantic_projection_as_of: str | None,
+) -> list[dict[str, Any]]:
+    """Prepare and append one batch, splitting ordered replay conflicts into sequential sub-batches."""
+    from process.provider_directory_bulk_prepare import persist_prepared_rows
+
+    async def _persist_batch(batch_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        prepared_rows = directory._endpoint_dataset_resource_rows(
+            model, batch_rows, dataset_id=dataset_id, resource_hash_contract=resource_hash_contract
+        )
+        prepared_rows = directory.merged_role_rows(prepared_rows, batch_rows, resource_hash_contract)
+        if prepared_rows:
+            directory._assert_practitioner_semantic_projection_as_of(
+                model, batch_rows, resource_hash_contract, semantic_projection_as_of
+            )
+        return await persist_prepared_rows(
+            directory,
+            prepared_rows,
+            dataset_id=dataset_id,
+            resource_hash_contract=resource_hash_contract,
+            semantic_projection_as_of=semantic_projection_as_of,
+        )
+
+    try:
+        return await _persist_batch(resource_rows)
+    except ValueError as error:
+        if str(error) != "provider_directory_resource_payload_conflict":
+            raise
+        if not resource_rows or not all(
+            is_ordered_replay_observation(directory, resource_row_by_field) for resource_row_by_field in resource_rows
+        ):
+            raise
+        ordered_batches = split_ordered_observation_batches(resource_rows, directory._clean_text)
+        if len(ordered_batches) <= 1:
+            raise
+        persisted_rows: list[dict[str, Any]] = []
+        for ordered_batch in ordered_batches:
+            persisted_rows.extend(await _persist_batch(ordered_batch))
+        return persisted_rows
+
+
 def _uses_latest_observation_merge(directory, candidate):
     """Keep the latest observation for signed postal completion or cursor replays."""
     if is_role_repeat_source(getattr(candidate, "source_ids", None)):

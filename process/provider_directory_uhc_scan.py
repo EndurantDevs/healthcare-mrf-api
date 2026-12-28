@@ -65,6 +65,24 @@ def _resource_id_tag_index(tags):
     return None
 
 
+def has_ambiguous_resource_id_tag(payload):
+    """Return whether a payload carries duplicate or malformed Optum resourceid tags."""
+    metadata_by_field = payload.get("fhir_meta")
+    if not isinstance(metadata_by_field, dict):
+        return False
+    tags = metadata_by_field.get("tag")
+    if not isinstance(tags, list):
+        return False
+    matching_tags = [tag for tag in tags if isinstance(tag, dict) and tag.get("system") == _OPTUM_RESOURCE_ID_TAG]
+    if not matching_tags:
+        return False
+    if len(matching_tags) != 1:
+        return True
+    tag_by_field = matching_tags[0]
+    code = tag_by_field.get("code")
+    return not (tag_by_field.keys() == {"system", "code"} and isinstance(code, str) and bool(code))
+
+
 def _is_optum_resource_observation(payload, api_base, resource_url):
     """Require the importer-recorded fetch location as well as the supplied full URL."""
     fetch_url = payload.get("fhir_fetch_url")
