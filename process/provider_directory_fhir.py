@@ -39804,15 +39804,12 @@ async def _fetch_source_json_attempt(
     bool,
     bool,
 ]:
-    fetch_result = _source_fetch_result_with_payload_error(
-        source_record,
-        candidate_url,
-        await _fetch_source_json_once(
-            source_record,
-            candidate_url,
-            timeout=timeout,
-        ),
-    )
+    page_response = await _fetch_source_json_once(source_record, candidate_url, timeout=timeout)
+    if page_response[0] == 502 and candidate_url.startswith(f"{humana.API_BASE}/"):
+        page_response = await humana.retry_oversized_page(
+            sys.modules[__name__], source_record, candidate_url, page_response, timeout
+        )
+    fetch_result = _source_fetch_result_with_payload_error(source_record, candidate_url, page_response)
     status_code, fhir_payload, fetch_error, _elapsed_ms = fetch_result
     if fhir_response.is_optum_partition_page_error(fetch_result) or cigna.is_oversized_page_outcome(
         sys.modules[__name__], source_record, candidate_url, fetch_result
