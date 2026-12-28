@@ -1200,6 +1200,7 @@ def _po_bbox_prefilter(
     geo_type_clause: str,
 ) -> Any | None:
     """Build an index-only bbox prefilter when retained-base PO geo runs without provider_geo_search."""
+    from api.network_provider_only_scope import _po_evidence_network_ids_expr
     from api.provider_geo_sql import PoBboxPrefilter
     from api.ptg2_address_assurance_sql import geo_envelope_bounds
 
@@ -1230,10 +1231,13 @@ def _po_bbox_prefilter(
             confidence_predicate = f"b.confidence_score >= {min_score}"
         elif "global_logit" in context.unified_cols:
             confidence_predicate = f"(b.confidence_score IS NULL OR b.confidence_score >= {min_score})"
+    carry_network_ids = bool(context.po_scope.mixed_network_ids and po_member_sql is None)
     return PoBboxPrefilter(
         physical_base_sql=context.po_scope.base_relation_sql,
         evidence_probe_sql=provider_only_evidence_probe_sql(context.po_scope, npi_expr="b.npi"),
         confidence_predicate_sql=confidence_predicate,
+        evidence_relation_sql=context.po_scope.evidence_relation_sql if carry_network_ids else None,
+        network_ids_expr_sql=_po_evidence_network_ids_expr(context.po_scope) if carry_network_ids else None,
     )
 
 
@@ -1383,6 +1387,11 @@ def _build_po_branch_query(
             base_query.geo_precision_clause,
             base_query.geo_type_clause,
         )
+        if bbox_prefilter is not None:
+            base_query = replace(
+                base_query,
+                extra_clause=_strip_redundant_po_evidence_probe(base_query.extra_clause, context.po_scope),
+            )
     return replace(
         base_query,
         plan_member_sql=po_member_sql,

@@ -256,7 +256,7 @@ from api.provider_geo_sql import (
     native_geo_entity_scope,
     nearby_batch_identities,
     nearby_extra_clauses,
-    page_total,
+    resolved_page_total,
 )
 from api.provider_geo_sql import normalize_state_filter as _normalize_state_filter
 from api.provider_list_sql import (
@@ -10490,14 +10490,14 @@ async def get_near_npi(
         )
         carried_total = carried_cursor_total(cursor_raw, counted_with) if initial_cursor is not None else None
 
-        async def fetch_page_total(page_rows=()) -> int:
-            """Reuse the total a cursor or the page itself carries; count otherwise."""
-            known_total = carried_total if carried_total is not None else page_total(page_rows)
+        async def fetch_page_total(page_rows: Sequence[Any] | None = None) -> int:
+            """Reuse cursor/page total and skip empty page-1 recount."""
+            known_total = resolved_page_total(carried_total, page_rows, has_cursor=initial_cursor is not None)
             return known_total if known_total is not None else await fetch_exact_total()
 
         if imported_statements is not None:
             res_q = await fetch_nearby_rows()
-            total_count = page_total(res_q) if include_total else None
+            total_count = resolved_page_total(None, res_q, has_cursor=True) if include_total else None
             if include_total and total_count is None:
                 raise RuntimeError("custom-import geo count is required")
         elif not include_total or not is_pagination_requested:
