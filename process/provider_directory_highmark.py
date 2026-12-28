@@ -44,21 +44,39 @@ PARTITIONS = {
 API_BASES = frozenset(f"{API_ROOT}/{partition}" for partition in PARTITIONS)
 
 
+SPLITTABLE_WINDOW_ERRORS = frozenset({"http_500", "http_502", "http_503", "http_504"})
+PASS_TWO_SPLIT_LIMIT = 64
+
+
 def retry_fallback_seconds(fetch_error, default_seconds):
     """Use a short backoff when retrying an evicted Highmark continuation cursor."""
     return EXPIRED_CONTINUATION_RETRY_DELAY_SECONDS if fetch_error == EXPIRED_CONTINUATION_ERROR else default_seconds
 
 
-def _gateway_timeout(fetched):
-    return fetched.transient and fetched.error == "http_504" and fetched.pages_fetched >= 1
+def _is_splittable_window_failure(fetched):
+    if not (
+        fetched.transient
+        and not fetched.deadline_reached
+        and fetched.pages_fetched >= 1
+        and isinstance(fetched.error, str)
+    ):
+        return False
+    if fetched.error in SPLITTABLE_WINDOW_ERRORS:
+        return True
+    normalized_error = fetched.error.lower()
+    return "deadline" not in normalized_error and ("timeout" in normalized_error or "timed out" in normalized_error)
+
+
+def _is_chunked_source(directory, source_record):
+    api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    return api_base in CHUNKED_API_BASES
 
 
 async def split_timed_out_window(directory, source_record, resource_type, config, state, window, fetched):
-    """Keep exact leaf-sum counts while subdividing gateway-timed-out Highmark windows."""
-    api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    """Keep exact leaf-sum counts while subdividing timed-out or 5xx Highmark windows."""
     if not (
-        api_base in CHUNKED_API_BASES
-        and _gateway_timeout(fetched)
+        _is_chunked_source(directory, source_record)
+        and _is_splittable_window_failure(fetched)
         and state.plan.split_acquisition_window(window.window_id)
     ):
         return None
@@ -73,6 +91,131 @@ async def split_timed_out_window(directory, source_record, resource_type, config
         rows_processed=state.rows_fetched,
     )
     return window
+
+
+async def _count_subwindow(directory, source_record, config, state, options, subwindow, pages):
+    if options.cancel_ctx is not None:
+        await directory._raise_if_resource_import_cancelled(options.cancel_ctx, options.cancel_task)
+    if state.deadline_at is not None and directory._last_updated_partition_monotonic() >= state.deadline_at:
+        return (
+            None,
+            pages,
+            directory.LastUpdatedWindowFetch(
+                (), pages, False, bounded=True, error="deadline_reached", deadline_reached=True
+            ),
+        )
+    count_url = directory._last_updated_partition_count_url(state, config, subwindow)
+    count_fetch = await directory._fetch_last_updated_partition_count(
+        source_record, count_url, timeout=options.timeout, deadline_at=state.deadline_at
+    )
+    pages += count_fetch.pages_fetched
+    if count_fetch.transient:
+        is_deadline = bool(count_fetch.error and "deadline" in count_fetch.error.lower())
+        return (
+            None,
+            pages,
+            directory.LastUpdatedWindowFetch(
+                (),
+                pages,
+                False,
+                bounded=is_deadline,
+                error=count_fetch.error or "window_pass_two_count_transient",
+                transient=True,
+                retry_not_before=count_fetch.retry_not_before,
+                deadline_reached=is_deadline,
+            ),
+        )
+    if (
+        count_fetch.observation is None
+        or count_fetch.observation.kind is not directory.CountKind.EXACT
+        or count_fetch.observation.count is None
+    ):
+        return (
+            None,
+            pages,
+            directory.LastUpdatedWindowFetch((), pages, False, error="window_pass_two_split_count_unknown"),
+        )
+    subwindow.count = count_fetch.observation.count
+    return subwindow, pages, None
+
+
+async def _split_counted_subwindow(directory, source_record, config, state, options, parent, pages):
+    midpoint = state.plan._split_midpoint(parent)
+    left = directory.TimeWindow(f"{parent.window_id}.0", parent.start, midpoint)
+    right = directory.TimeWindow(f"{parent.window_id}.1", midpoint, parent.end)
+    left, pages, failure = await _count_subwindow(directory, source_record, config, state, options, left, pages)
+    if failure is not None:
+        return (), pages, failure
+    right, pages, failure = await _count_subwindow(directory, source_record, config, state, options, right, pages)
+    if failure is not None:
+        return (), pages, failure
+    if left.count + right.count != parent.count:
+        return (
+            (),
+            pages,
+            directory.LastUpdatedWindowFetch((), pages, False, error="window_pass_two_split_count_mismatch"),
+        )
+    return tuple(child for child in (right, left) if child.count > 0), pages, None
+
+
+async def verify_timed_out_pass_two_window(
+    directory, source_record, resource_type, config, state, options, window, fetched
+):
+    """Verify a Pass-1-committed Highmark window by bisecting Pass 2 across exact sub-intervals."""
+    if not (
+        _is_chunked_source(directory, source_record)
+        and _is_splittable_window_failure(fetched)
+        and set(window.passes) == {1}
+        and window.count is not None
+        and window.count > 0
+    ):
+        return fetched
+    min_width = state.plan.config.minimum_width
+    if window.end - window.start < 2 * min_width:
+        return fetched
+    pages = fetched.pages_fetched
+    children, pages, failure = await _split_counted_subwindow(
+        directory, source_record, config, state, options, window, pages
+    )
+    if failure is not None:
+        return failure
+    pending_subwindows = list(children)
+    collected_resources = []
+    splits_used = 1
+    while pending_subwindows:
+        subwindow = pending_subwindows.pop()
+        sub_url = directory._last_updated_partition_url(
+            state.start_url, subwindow, page_count=config.page_count, count_only=False
+        )
+        sub_fetch = await directory._fetch_last_updated_partition_window(
+            source_record,
+            resource_type,
+            sub_url,
+            subwindow,
+            timeout=options.timeout,
+            cancel_ctx=options.cancel_ctx,
+            cancel_task=options.cancel_task,
+            deadline_at=state.deadline_at,
+        )
+        pages += sub_fetch.pages_fetched
+        if sub_fetch.complete and not sub_fetch.bounded:
+            collected_resources.extend(sub_fetch.resources)
+            continue
+        if (
+            _is_splittable_window_failure(sub_fetch)
+            and subwindow.end - subwindow.start >= 2 * min_width
+            and splits_used < PASS_TWO_SPLIT_LIMIT
+        ):
+            splits_used += 1
+            sub_children, pages, failure = await _split_counted_subwindow(
+                directory, source_record, config, state, options, subwindow, pages
+            )
+            if failure is not None:
+                return failure
+            pending_subwindows.extend(sub_children)
+            continue
+        return replace(sub_fetch, resources=(), pages_fetched=pages)
+    return directory.LastUpdatedWindowFetch(tuple(collected_resources), pages, True)
 
 
 def chunked_resource_timeouts():

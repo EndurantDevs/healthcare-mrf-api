@@ -602,8 +602,11 @@ def _highmark_timeout_source(tenant_sources):
     return source_by_field
 
 
-def _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls):
+def _highmark_timeout_fetcher(
+    base, fixture_entries, fail_page, timed_out_urls, *, fail_status=504, fail_error=None, fail_on_pass=1
+):
     cursor_entries_by_token = {}
+    pass_count_by_range = {}
 
     def _matching_entries(bounds):
         start_text = next(bound[2:] for bound in bounds if bound.startswith("ge"))
@@ -616,6 +619,11 @@ def _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls):
             if start <= directory.parse_utc_instant(entry["meta"]["lastUpdated"]) < end
         ]
 
+    def _fail_response():
+        if fail_error is not None:
+            return None, None, fail_error, 60_000
+        return fail_status, None, None, 30_000
+
     async def _fake_fetch(_src, url, *, timeout):
         query_by_name = parse_qs(urlsplit(url).query)
         if query_by_name.get("_summary") == ["count"]:
@@ -623,22 +631,26 @@ def _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls):
                 return 200, bundle([], total=len(fixture_entries)), None, 1
             return 200, bundle([], total=len(_matching_entries(query_by_name["_lastUpdated"]))), None, 1
         if "_getpages" in query_by_name:
-            matched_entries = cursor_entries_by_token[query_by_name["_getpages"][0]]
+            token = query_by_name["_getpages"][0]
+            matched_entries, attempt = cursor_entries_by_token[token]
             offset = int(query_by_name["_getpagesoffset"][0])
-            if fail_page == 2 and len(matched_entries) == 4:
+            if fail_page == 2 and len(matched_entries) == 4 and attempt >= fail_on_pass:
                 timed_out_urls.append(url)
-                return 504, None, None, 30_000
+                return _fail_response()
             page_entries = matched_entries[offset : offset + 2]
             return 200, {"resourceType": "Bundle", "entry": [{"resource": entry} for entry in page_entries]}, None, 1
+        range_bounds = tuple(sorted(query_by_name["_lastUpdated"]))
+        attempt = pass_count_by_range.get(range_bounds, 0) + 1
+        pass_count_by_range[range_bounds] = attempt
         matched_entries = _matching_entries(query_by_name["_lastUpdated"])
-        if fail_page == 1 and len(matched_entries) == 4:
+        if fail_page == 1 and len(matched_entries) == 4 and attempt >= fail_on_pass:
             timed_out_urls.append(url)
-            return 504, None, None, 30_000
+            return _fail_response()
         page_entries = matched_entries[:2]
         links = [{"relation": "self", "url": url}]
         if len(matched_entries) > 2:
             token = f"tok-{len(cursor_entries_by_token)}"
-            cursor_entries_by_token[token] = matched_entries
+            cursor_entries_by_token[token] = (matched_entries, attempt)
             links.append({"relation": "next", "url": f"{base}?_getpages={token}&_getpagesoffset=2&_count=2"})
         payload_by_field = {
             "resourceType": "Bundle",
@@ -652,11 +664,22 @@ def _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fail_page", [1, 2], ids=["page-1-504", "deep-page-504"])
+@pytest.mark.parametrize(
+    ("fail_page", "fail_status", "fail_error"),
+    [
+        (1, 504, None),
+        (2, 504, None),
+        (1, 500, None),
+        (2, 500, None),
+        (1, 502, None),
+        (1, None, "SocketTimeoutError"),
+    ],
+    ids=["page-1-504", "deep-page-504", "page-1-500", "deep-page-500", "page-1-502", "page-1-timeout"],
+)
 async def test_highmark_504_timeout_splits_window_and_completes_both_passes(
-    monkeypatch, tenant_sources, unit_source_factory, fail_page
+    monkeypatch, tenant_sources, unit_source_factory, fail_page, fail_status, fail_error
 ):
-    """Subdivide Highmark leaf windows on gateway 504 at page 1 or deeper pages while conserving leaf counts."""
+    """Subdivide Highmark leaf windows on transient 5xx or timeout at any page while conserving leaf counts."""
     source_by_field = _highmark_timeout_source(tenant_sources)
     base = source_by_field["api_base"]
     monkeypatch.setattr(
@@ -692,7 +715,9 @@ async def test_highmark_504_timeout_splits_window_and_completes_both_passes(
     outcome, staged, _written = await run_fetch(
         monkeypatch,
         source_by_field,
-        _highmark_timeout_fetcher(base, fixture_entries, fail_page, timed_out_urls),
+        _highmark_timeout_fetcher(
+            base, fixture_entries, fail_page, timed_out_urls, fail_status=fail_status, fail_error=fail_error
+        ),
         save_plan_callback=_capture_save,
     )
     assert outcome.complete is True and outcome.error is None and timed_out_urls
@@ -705,6 +730,201 @@ async def test_highmark_504_timeout_splits_window_and_completes_both_passes(
     assert window_by_id["root.0"]["state"] == "split" and window_by_id["root.0"].get("split_reason") is None
     assert window_by_id["root.0"]["count"] == 4
     assert window_by_id["root.0.0"]["count"] == 2 and window_by_id["root.0.1"]["count"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail_page", "fail_status", "fail_error"),
+    [(1, 504, None), (2, 500, None), (1, None, "TimeoutError")],
+    ids=["pass2-page1-504", "pass2-deep-500", "pass2-timeout"],
+)
+async def test_highmark_pass_two_timeout_bisects_without_mutating_plan(
+    monkeypatch, tenant_sources, unit_source_factory, fail_page, fail_status, fail_error
+):
+    """Complete Pass 2 via exact sub-interval bisection after Pass 1 is committed, preserving twin-pass proof."""
+    source_by_field = _highmark_timeout_source(tenant_sources)
+    base = source_by_field["api_base"]
+    monkeypatch.setattr(
+        directory,
+        "_credential_spec_for_source",
+        lambda _src: {
+            "api_key": {"header": "x-hmhs-keyId", "value": "synthetic-key"},
+            "_matched_by": [f"api_bases:{base}"],
+        },
+    )
+    fixture_entries = [
+        {
+            "resourceType": "Practitioner",
+            "id": record_id,
+            "meta": {"lastUpdated": updated_at},
+            "name": [{"family": f"Synthetic-{record_id}"}],
+        }
+        for record_id, updated_at in (
+            ("r1", "2024-01-01T03:00:00Z"),
+            ("r2", "2024-01-01T06:00:00Z"),
+            ("r3", "2024-01-01T15:00:00Z"),
+            ("r4", "2024-01-01T18:00:00Z"),
+            ("r5", "2024-01-02T06:00:00Z"),
+            ("r6", "2024-01-02T18:00:00Z"),
+        )
+    ]
+    timed_out_urls = []
+    saved_plans = []
+
+    async def _capture_save(_ctx, _rt, _cfg, plan, **_kwargs):
+        saved_plans.append(plan.to_dict())
+
+    outcome, staged, _written = await run_fetch(
+        monkeypatch,
+        source_by_field,
+        _highmark_timeout_fetcher(
+            base,
+            fixture_entries,
+            fail_page,
+            timed_out_urls,
+            fail_status=fail_status,
+            fail_error=fail_error,
+            fail_on_pass=2,
+        ),
+        save_plan_callback=_capture_save,
+    )
+    assert outcome.complete is True and outcome.error is None and timed_out_urls
+    assert set(staged) == {entry["id"] for entry in fixture_entries}
+    assert outcome.rows_written == len(fixture_entries)
+    assert outcome.fetch_diagnostic["verified"] is True
+    window_by_id = {win["window_id"]: win for win in saved_plans[-1]["windows"]}
+    assert window_by_id["root.0"]["state"] == "ready"
+    assert sorted(window_by_id["root.0"]["passes"]) == ["1", "2"]
+    assert "root.0.0" not in window_by_id
+
+
+def _make_highmark_partition_config(begin):
+    return directory.LastUpdatedPartitionConfig(
+        start=begin,
+        end=begin + timedelta(days=2),
+        end_mode="fixed",
+        ceiling=4,
+        minimum_width=timedelta(seconds=1),
+        boundary_precision=timedelta(seconds=1),
+        page_count=2,
+        volatile_metadata_paths=(),
+        maximum_pages_per_window=12,
+        census_mode="unfiltered-leaf-sum-v1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_highmark_pass_two_bisection_fails_closed_on_count_mismatch(monkeypatch, tenant_sources):
+    """Reject Pass-2 bisection if child sub-interval counts contradict the parent window count."""
+    begin = datetime(2024, 1, 1, tzinfo=UTC)
+    partition_config = _make_highmark_partition_config(begin)
+    partition_state = _make_highmark_guard_state(begin, committed_pass=True)
+    fetch_options = directory.LastUpdatedPartitionFetchOptions(0, 0, 60, None, None, 2, False, None, None, 0, None)
+    monkeypatch.setattr(
+        directory,
+        "_fetch_last_updated_partition_count",
+        AsyncMock(
+            side_effect=[
+                directory.LastUpdatedCountFetch(directory.CountObservation.exact(1), pages_fetched=1),
+                directory.LastUpdatedCountFetch(directory.CountObservation.exact(2), pages_fetched=1),
+            ]
+        ),
+    )
+    fetched_504 = directory.LastUpdatedWindowFetch((), 1, False, error="http_504", transient=True)
+    bisection_outcome = await directory.highmark.verify_timed_out_pass_two_window(
+        directory,
+        tenant_sources["HMWV"],
+        "Organization",
+        partition_config,
+        partition_state,
+        fetch_options,
+        partition_state.plan.windows["root"],
+        fetched_504,
+    )
+    assert bisection_outcome.complete is False and bisection_outcome.transient is False
+    assert bisection_outcome.error == "window_pass_two_split_count_mismatch"
+    assert bisection_outcome.pages_fetched == 3
+
+
+@pytest.mark.asyncio
+async def test_highmark_pass_two_bisection_preserves_transient_count_retry(monkeypatch, tenant_sources):
+    """Surface transient child count failures during Pass-2 bisection with retry_not_before intact."""
+    begin = datetime(2024, 1, 1, tzinfo=UTC)
+    partition_config = _make_highmark_partition_config(begin)
+    fetch_options = directory.LastUpdatedPartitionFetchOptions(0, 0, 60, None, None, 2, False, None, None, 0, None)
+    fetched_504 = directory.LastUpdatedWindowFetch((), 1, False, error="http_504", transient=True)
+    transient_state = _make_highmark_guard_state(begin, committed_pass=True)
+    monkeypatch.setattr(
+        directory,
+        "_fetch_last_updated_partition_count",
+        AsyncMock(
+            return_value=directory.LastUpdatedCountFetch(
+                None, pages_fetched=1, error="http_503", transient=True, retry_not_before="2026-01-01T00:05:00+00:00"
+            )
+        ),
+    )
+    transient_outcome = await directory.highmark.verify_timed_out_pass_two_window(
+        directory,
+        tenant_sources["HMWV"],
+        "Organization",
+        partition_config,
+        transient_state,
+        fetch_options,
+        transient_state.plan.windows["root"],
+        fetched_504,
+    )
+    assert transient_outcome.complete is False and transient_outcome.transient is True
+    assert transient_outcome.error == "http_503"
+    assert transient_outcome.retry_not_before == "2026-01-01T00:05:00+00:00"
+    assert transient_outcome.pages_fetched == 2
+
+
+@pytest.mark.asyncio
+async def test_highmark_pass_two_bisection_recurses_and_skips_empty_half(monkeypatch, tenant_sources):
+    """Recurse when a Pass-2 child fails with 5xx, skip empty halves, and merge disjoint resources."""
+    begin = datetime(2024, 1, 1, tzinfo=UTC)
+    partition_config = _make_highmark_partition_config(begin)
+    fetch_options = directory.LastUpdatedPartitionFetchOptions(0, 0, 60, None, None, 2, False, None, None, 0, None)
+    fetched_504 = directory.LastUpdatedWindowFetch((), 1, False, error="http_504", transient=True)
+    recurse_state = _make_highmark_guard_state(begin, committed_pass=True)
+    monkeypatch.setattr(
+        directory,
+        "_fetch_last_updated_partition_count",
+        AsyncMock(
+            side_effect=[
+                directory.LastUpdatedCountFetch(directory.CountObservation.exact(2), pages_fetched=1),
+                directory.LastUpdatedCountFetch(directory.CountObservation.exact(0), pages_fetched=1),
+                directory.LastUpdatedCountFetch(directory.CountObservation.exact(1), pages_fetched=1),
+                directory.LastUpdatedCountFetch(directory.CountObservation.exact(1), pages_fetched=1),
+            ]
+        ),
+    )
+    org_a_by_field = {"resourceType": "Organization", "id": "org-a", "meta": {"lastUpdated": "2024-01-01T01:00:00Z"}}
+    org_b_by_field = {"resourceType": "Organization", "id": "org-b", "meta": {"lastUpdated": "2024-01-01T09:00:00Z"}}
+    monkeypatch.setattr(
+        directory,
+        "_fetch_last_updated_partition_window",
+        AsyncMock(
+            side_effect=[
+                directory.LastUpdatedWindowFetch((), 1, False, error="http_500", transient=True),
+                directory.LastUpdatedWindowFetch((org_a_by_field,), 1, True),
+                directory.LastUpdatedWindowFetch((org_b_by_field,), 1, True),
+            ]
+        ),
+    )
+    combined_outcome = await directory.highmark.verify_timed_out_pass_two_window(
+        directory,
+        tenant_sources["HMWV"],
+        "Organization",
+        partition_config,
+        recurse_state,
+        fetch_options,
+        recurse_state.plan.windows["root"],
+        fetched_504,
+    )
+    assert combined_outcome.complete is True and combined_outcome.error is None
+    assert [resource["id"] for resource in combined_outcome.resources] == ["org-a", "org-b"]
+    assert combined_outcome.pages_fetched == 8
 
 
 def _make_highmark_guard_state(begin, *, width_seconds=86400, committed_pass=False):
@@ -731,7 +951,7 @@ def _make_highmark_guard_state(begin, *, width_seconds=86400, committed_pass=Fal
 
 @pytest.mark.asyncio
 async def test_highmark_split_timed_out_window_guards(monkeypatch, tenant_sources):
-    """Only split chunked Highmark tenants on transient 504 when Pass 1 proof is not yet committed."""
+    """Only split chunked Highmark tenants on transient 5xx or timeout when Pass 1 proof is not yet committed."""
     begin = datetime(2024, 1, 1, tzinfo=UTC)
     config = directory.LastUpdatedPartitionConfig(
         start=begin,
@@ -758,7 +978,13 @@ async def test_highmark_split_timed_out_window_guards(monkeypatch, tenant_source
         is None
     )
     for bad_fetch in (
-        directory.LastUpdatedWindowFetch((), 1, False, error="http_503", transient=True),
+        directory.LastUpdatedWindowFetch((), 1, False, error="http_429", transient=True),
+        directory.LastUpdatedWindowFetch(
+            (), 1, False, error=directory.highmark.EXPIRED_CONTINUATION_ERROR, transient=True
+        ),
+        directory.LastUpdatedWindowFetch(
+            (), 1, False, error="TimeoutError: resource deadline reached", transient=True, deadline_reached=True
+        ),
         directory.LastUpdatedWindowFetch((), 1, False, error="http_504", transient=False),
         directory.LastUpdatedWindowFetch((), 0, False, error="http_504", transient=True),
     ):
