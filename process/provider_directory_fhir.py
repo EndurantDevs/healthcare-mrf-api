@@ -49860,12 +49860,10 @@ async def _persist_completed_partition_fetch(
     """Record and atomically persist one complete partition pass."""
 
     _record_partition_window(
-        request.state,
-        request.window,
-        request.pass_number,
-        request.window_fetch,
-        request.proof_resources,
+        request.state, request.window, request.pass_number, request.window_fetch, request.proof_resources
     )
+    if request.state.plan.failure and await highmark.split_duplicate_pass(sys.modules[__name__], request):
+        return
     candidate_stage = await _partition_candidate_hashes(request)
     await _persist_partition_pass(
         request.resource_type,

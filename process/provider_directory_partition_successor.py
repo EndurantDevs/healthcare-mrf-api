@@ -101,6 +101,25 @@ def _renew_highmark_pre_request_failure(directory, checkpoint, resource, config,
     return _renewed_partition_payload(directory, checkpoint, config, resume.plan)
 
 
+def _split_duplicate_checkpoint(directory, base, resource, config, checkpoint, resume):
+    """Project the same repair for transition checks and verified acquisition retries."""
+    if (
+        resume.plan.failure is None
+        or base not in directory.highmark.CHUNKED_API_BASES
+        or _json(checkpoint["source_ids"]) != [directory.highmark.companion_source_id(directory, base)]
+        or checkpoint["resource_type"] != directory._last_updated_partition_checkpoint_resource_type(resource)
+        or checkpoint["state"] != "active"
+        or checkpoint["completed_at"] is not None
+        or type(checkpoint["pages_processed"]) is not int
+        or checkpoint["pages_processed"] <= 0
+        or _json(checkpoint["completeness_json"]) != {}
+    ):
+        return None
+    return directory.highmark.split_duplicate_window(
+        directory, base, resource, config, resume.plan, resume.census, checkpoint["rows_processed"]
+    )
+
+
 def _verify_partition(directory, checkpoint, resource, counts, retained_rows=0):
     """Compare committed pass markers and candidate rows without declaring completion."""
     try:
@@ -112,6 +131,9 @@ def _verify_partition(directory, checkpoint, resource, counts, retained_rows=0):
     renewed_payload = _renew_highmark_pre_request_failure(directory, checkpoint, resource, config, resume)
     if can_renew and plan.failure is not None and plan.failure.code == "split_count_mismatch":
         renewed_payload = _renewed_partition_payload(directory, checkpoint, config, plan)
+    committed_rows = _split_duplicate_checkpoint(
+        directory, checkpoint["canonical_api_base"], resource, config, checkpoint, resume
+    )
     expected_count = directory.capped_partition.expected_count(census)
     _require(
         renewed_payload is not None
@@ -142,7 +164,7 @@ def _verify_partition(directory, checkpoint, resource, counts, retained_rows=0):
             == count
             for number, count in enumerate(pass_counts, 1)
         )
-        and checkpoint["rows_processed"] == sum(pass_counts)
+        and (checkpoint["rows_processed"] if committed_rows is None else committed_rows) == sum(pass_counts)
         and retained_rows + sum(bool(window.count) and 2 in window.passes for window in plan.leaf_windows())
         <= counts[resource]
         <= retained_rows + pass_counts[1],
@@ -499,8 +521,30 @@ async def resume_partition_plan(directory, context, resource_type, config, check
         )
         if renewed is not None:
             return renewed
+    rows_processed = int(checkpoint.get("rows_processed") or 0)
+    if context.retry_of_run_id and context.lineage_verified and context.dataset_id and checkpoint_resume.plan.failure:
+        failed_window_id = checkpoint_resume.plan.failure.window_id
+        committed_rows = _split_duplicate_checkpoint(
+            directory, context.canonical_api_base, resource_type, config, checkpoint, checkpoint_resume
+        )
+        if committed_rows is not None:
+            for number in (1, 2):
+                if await directory._load_last_updated_partition_window_fingerprints(
+                    context, resource_type, failed_window_id, number
+                ):
+                    raise RuntimeError("provider_directory_last_updated_partition_checkpoint_invalid")
+            rows_processed = committed_rows
+            await directory._save_last_updated_partition_plan(
+                context,
+                resource_type,
+                config,
+                checkpoint_resume.plan,
+                census=checkpoint_resume.census,
+                pages_processed=checkpoint["pages_processed"],
+                rows_processed=rows_processed,
+            )
     return replace(
         checkpoint_resume,
         pages_processed=int(checkpoint.get("pages_processed") or 0),
-        rows_processed=int(checkpoint.get("rows_processed") or 0),
+        rows_processed=rows_processed,
     )
