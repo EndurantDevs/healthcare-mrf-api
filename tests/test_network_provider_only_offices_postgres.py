@@ -1281,6 +1281,43 @@ async def test_geo_search_retained_base_po_evidence_prefilter_parity(po_pg):
             po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
 
 
+async def test_geo_search_retained_base_po_gated_evidence_parity(po_pg, monkeypatch):
+    """Oversized PO evidence with primary taxonomy returns identical offices via the capped arm or the spatial arm."""
+    from api import network_provider_only_npi as po_npi_mod
+    from api import network_provider_only_scope as po_scope_mod
+
+    await _ensure_retained_npi_indexes(po_pg)
+    po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
+    expected_pairs = {
+        (_NPI_MIXED_HAS_OFFICE, _ADDR_4_OFFICE),
+        (_NPI_MIXED_PO_ONLY, _ADDR_5_PUB),
+        (_NPI_MIXED_MANUAL_OFFICE, _ADDR_6_MANUAL),
+    }
+    primary_params_map = {"radius": "50", "codes": "208D00000X", "primary_only": "true", "entity_type_code": "1"}
+    # Raw upper bound is 3: a filtered cap of 2 forces the gated plan at 50 mi; the caps pick the arm that runs.
+    monkeypatch.setattr(po_npi_mod, "_PO_EVIDENCE_PREFILTER_FILTERED_MAX_ROWS", 2)
+    async with async_sessionmaker(po_pg.engine)() as session:
+        po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE[("mrf", "entity_address_unified_retained_1")] = (
+            True,
+            False,
+            False,
+        )
+        try:
+            native_pages = await _walk_near_pages(
+                po_pg, session, (_NET_MIXED,), primary_params_map, manifest=po_pg.retained_manifest
+            )
+        finally:
+            po_scope_mod._PO_BASE_INDEX_CAPABILITIES_CACHE.clear()
+        assert set(native_pages) == expected_pairs
+        for arm, narrowed_cap, raw_cap in (("evidence", 3, 10), ("narrowed-overflow", 0, 10), ("raw-overflow", 3, 1)):
+            monkeypatch.setattr(po_npi_mod, "_PO_EVIDENCE_NARROWED_CAP", narrowed_cap)
+            monkeypatch.setattr(po_npi_mod, "_PO_EVIDENCE_GATED_RAW_CAP", raw_cap)
+            gated_pages = await _walk_near_pages(
+                po_pg, session, (_NET_MIXED,), primary_params_map, manifest=po_pg.retained_manifest
+            )
+            assert gated_pages == native_pages, f"{arm} arm changed ordered pages"
+
+
 async def _walk_uncounted_near_pages(
     po_pg, session, network_ids: tuple[int, ...], extra_args_by_name: dict[str, str], *, manifest=None
 ) -> list[tuple[int, str]]:

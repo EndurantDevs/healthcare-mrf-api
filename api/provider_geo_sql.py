@@ -167,6 +167,10 @@ class PoEvidencePrefilter:
     evidence_npis_sql: str
     npi_lookup_predicate_sql: str
     npi_filter_sql: str = ""
+    narrowed_cap: int | None = None
+    raw_rows_sql: str | None = None
+    raw_cap: int | None = None
+    spatial_fallback_probe_sql: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -400,7 +404,7 @@ def _prepare_imported_geo_nearby(
     is_spatial_first = (
         plan_member_sql is None and import_context.require_match and not import_context.prepared.normalized_order_terms
     )
-    if nearby.combined_po_branch is not None:
+    if nearby.combined_po_branch is not None or _has_po_retained_prefilter(nearby):
         return nearby, is_spatial_first, None, ""
     deferred_split = (
         _deferred_import_provider_filter(nearby)
@@ -600,6 +604,8 @@ def _build_native_geo_cte(
     """Build the native_eligible_geo CTE using prefilter, combined PO, or standard spatial scan."""
     if nearby.combined_po_branch is not None:
         return _combined_eligible_geo_cte(nearby, spatial_first=is_spatial_first)
+    if _has_po_retained_prefilter(nearby) and prefilter_plan is None and not is_deferred_collapse:
+        return _po_branch_eligible_geo_cte(nearby, spatial_first=is_spatial_first)
     if prefilter_plan is not None:
         npi_column, _geo_source, filters = _native_geo_source(nearby, spatial_first=is_spatial_first)
         raw_projection = raw_geo_projection_sql(
@@ -998,6 +1004,7 @@ def _native_eligible_geo_cte(
     defer_provider_checks: bool = False,
     raw_only: bool = False,
     use_combined_name_probe: bool = False,
+    relation_name: str = _NATIVE_GEO_RELATION,
 ) -> str:
     """Build the deduplicated eligible-address CTE for cursor and custom-import geo queries."""
     on_search = bool(nearby.search_table_sql)
@@ -1046,6 +1053,7 @@ def _native_eligible_geo_cte(
         radius=radius,
         preceding_ctes=preceding_ctes,
         raw_only=raw_only,
+        relation_name=relation_name,
     )
 
 
@@ -1609,8 +1617,10 @@ def _po_bbox_primary_taxonomy_ctes(nearby: NearbySqlQuery) -> str:
         if nearby.use_resolved_taxonomy_arrays
         else f"ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
     )
+    # Appending '' preserves NULL semantics while steering PG to a single-probe index-only scan on
+    # (npi, healthcare_provider_taxonomy_code) WHERE primary='Y' instead of N array index descents.
     return f"""_po_bbox_npis AS MATERIALIZED (
-    SELECT DISTINCT npi FROM _po_bbox_keys
+    SELECT DISTINCT npi FROM _po_bbox_keys ORDER BY npi
 ),
 _po_bbox_tax_npis AS MATERIALIZED (
     SELECT _bn.npi
@@ -1619,7 +1629,7 @@ _po_bbox_tax_npis AS MATERIALIZED (
           SELECT 1
             FROM mrf.npi_taxonomy AS provider_taxonomy
            WHERE provider_taxonomy.npi = _bn.npi
-             AND provider_taxonomy.healthcare_provider_taxonomy_code = ANY ({codes_expr})
+             AND (provider_taxonomy.healthcare_provider_taxonomy_code || '') = ANY ({codes_expr})
              AND UPPER(COALESCE(provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'
            LIMIT 1
       ) AS _pt_ok
@@ -1752,23 +1762,84 @@ def _po_evidence_narrowing_cte(nearby: NearbySqlQuery, prefilter: PoEvidencePref
             if nearby.use_resolved_taxonomy_arrays
             else f"ARRAY(SELECT code FROM mrf.nucc_taxonomy WHERE {nearby.taxonomy_conditions})"
         )
+        # Appending '' preserves NULL semantics while steering PG to a single-probe index-only scan on
+        # (npi, healthcare_provider_taxonomy_code) WHERE primary='Y' instead of N array index descents.
         taxonomy_join = (
             "\n      CROSS JOIN LATERAL (\n"
             "          SELECT 1\n"
             "            FROM mrf.npi_taxonomy AS provider_taxonomy\n"
             "           WHERE provider_taxonomy.npi = _pn.npi\n"
-            f"             AND provider_taxonomy.healthcare_provider_taxonomy_code = ANY ({codes_expr})\n"
+            f"             AND (provider_taxonomy.healthcare_provider_taxonomy_code || '') = ANY ({codes_expr})\n"
             "             AND UPPER(COALESCE(provider_taxonomy.healthcare_provider_primary_taxonomy_switch, '')) = 'Y'\n"
             "           LIMIT 1\n"
             "      ) AS _pt_ok"
         )
+    cap = prefilter.narrowed_cap
+    limit_line = f"\n     LIMIT {cap + 1}" if cap is not None else ""
+    count_cte = (
+        f"_po_ev_candidates_count AS MATERIALIZED (\n    SELECT {_po_ev_candidates_count_expr(prefilter)} AS n\n),\n"
+        if cap is not None
+        else ""
+    )
+    if has_primary_taxonomy and prefilter.npi_filter_sql:
+        # Filter selective primary taxonomy before touching mrf.npi heap rows.
+        from_clause = (
+            "(\n"
+            "          SELECT _pn.npi\n"
+            f"            FROM _po_ev_npis AS _pn{taxonomy_join}\n"
+            "          OFFSET 0\n"
+            f"      ) AS _pn{provider_join}"
+        )
+    else:
+        from_clause = f"_po_ev_npis AS _pn{provider_join}{taxonomy_join}"
     cte_sql = (
         "_po_ev_candidates AS MATERIALIZED (\n"
         "    SELECT _pn.npi\n"
-        f"      FROM _po_ev_npis AS _pn{provider_join}{taxonomy_join}{provider_where}\n"
-        "),\n"
+        f"      FROM {from_clause}{provider_where}{limit_line}\n"
+        f"),\n{count_cte}"
     )
     return cte_sql, "_po_ev_candidates AS _pk"
+
+
+def _po_ev_candidates_count_expr(prefilter: PoEvidencePrefilter) -> str:
+    """Count narrowed candidates, reporting overflow (cap + 1) without narrowing when raw evidence exceeds its cap."""
+    count_sql = "(SELECT COUNT(*) FROM _po_ev_candidates)"
+    if prefilter.raw_cap is None or prefilter.narrowed_cap is None:
+        return count_sql
+    overflow = prefilter.narrowed_cap + 1
+    return f"CASE WHEN (SELECT n FROM _po_ev_raw_count) > {prefilter.raw_cap} THEN {overflow} ELSE {count_sql} END"
+
+
+def _po_ev_npis_cte(prefilter: PoEvidencePrefilter, *, use_combined_name_probe: bool) -> str:
+    """Return the evidence NPI CTE, optionally raw-capped and gated by the shared combined name probe."""
+    preceding, source_sql = "", f"({prefilter.evidence_npis_sql})"
+    if prefilter.raw_cap is not None and prefilter.raw_rows_sql:
+        raw_body = (
+            f"SELECT _raw_ev.npi FROM ({prefilter.raw_rows_sql}) AS _raw_ev\n     WHERE {COMBINED_NAME_PROBE_GATE_SQL}"
+            if use_combined_name_probe
+            else prefilter.raw_rows_sql
+        )
+        preceding = (
+            f"_po_ev_raw AS MATERIALIZED (\n    {raw_body}\n     LIMIT {prefilter.raw_cap + 1}\n),\n"
+            "_po_ev_raw_count AS MATERIALIZED (\n    SELECT COUNT(*) AS n FROM _po_ev_raw\n),\n"
+        )
+        source_sql = (
+            f"(SELECT DISTINCT npi FROM _po_ev_raw WHERE (SELECT n FROM _po_ev_raw_count) <= {prefilter.raw_cap})"
+        )
+    if not use_combined_name_probe:
+        return (
+            f"{preceding}_po_ev_npis AS MATERIALIZED (\n"
+            f"    SELECT _ev_raw.npi FROM {source_sql} AS _ev_raw ORDER BY _ev_raw.npi\n),\n"
+        )
+    return (
+        f"{preceding}_po_ev_npis AS MATERIALIZED (\n"
+        f"    SELECT _ev_raw.npi FROM {source_sql} AS _ev_raw\n"
+        f"     WHERE {COMBINED_NAME_PROBE_GATE_SQL}\n"
+        f"       AND ((SELECT n FROM _combined_name_probe_count) > {_MAX_NETWORK_NAME_PROBE_NPIS}"
+        " OR _ev_raw.npi = ANY(ARRAY(SELECT npi FROM _combined_name_probe)))\n"
+        "     ORDER BY _ev_raw.npi\n"
+        "),\n"
+    )
 
 
 def _po_evidence_eligible_geo_cte(
@@ -1777,24 +1848,14 @@ def _po_evidence_eligible_geo_cte(
     spatial_first: bool = False,
     cursor_bounded: bool = False,
     use_combined_name_probe: bool = False,
+    relation_name: str = _NATIVE_GEO_RELATION,
 ) -> str:
     """Drive retained-base PO geo from bounded evidence NPIs via the NPI address index."""
     prefilter = nearby.po_evidence_prefilter
     if prefilter is None:
         raise ValueError("po_evidence_prefilter is required")
-    if use_combined_name_probe:
-        preceding = (
-            "_po_ev_npis AS MATERIALIZED (\n"
-            f"    SELECT _ev_raw.npi FROM ({prefilter.evidence_npis_sql}) AS _ev_raw\n"
-            f"     WHERE {COMBINED_NAME_PROBE_GATE_SQL}\n"
-            f"       AND ((SELECT n FROM _combined_name_probe_count) > {_MAX_NETWORK_NAME_PROBE_NPIS}"
-            " OR _ev_raw.npi = ANY(ARRAY(SELECT npi FROM _combined_name_probe)))\n"
-            "),\n"
-        )
-    else:
-        preceding = f"_po_ev_npis AS MATERIALIZED (\n    {prefilter.evidence_npis_sql}\n),\n"
     narrow_cte, candidate_from = _po_evidence_narrowing_cte(nearby, prefilter)
-    preceding += narrow_cte
+    preceding = _po_ev_npis_cte(prefilter, use_combined_name_probe=use_combined_name_probe) + narrow_cte
     defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
     taxonomy_where = _taxonomy_filter_where(
         nearby,
@@ -1828,6 +1889,35 @@ def _po_evidence_eligible_geo_cte(
         filters=filters,
         radius=radius,
         preceding_ctes=preceding,
+        relation_name=relation_name,
+    )
+
+
+_PO_EV_GEO_RELATION = "_po_ev_eligible_geo"
+_PO_SPATIAL_GEO_RELATION = "_po_sp_eligible_geo"
+
+
+def _po_gated_evidence_geo_cte(po_base: NearbySqlQuery, **geo_flags: bool) -> str:
+    """Run evidence-first PO geo when narrowed NPIs fit the cap, else the spatial scan; exactly one arm executes."""
+    prefilter = po_base.po_evidence_prefilter
+    if prefilter is None or prefilter.narrowed_cap is None:
+        raise ValueError("po_evidence_prefilter with narrowed_cap is required")
+    evidence_cte = _po_evidence_eligible_geo_cte(po_base, relation_name=_PO_EV_GEO_RELATION, **geo_flags)
+    spatial_extra = po_base.extra_clause
+    if prefilter.spatial_fallback_probe_sql and prefilter.spatial_fallback_probe_sql not in spatial_extra:
+        spatial_extra = f"{spatial_extra}{prefilter.spatial_fallback_probe_sql}"
+    spatial_cte = _native_eligible_geo_cte(
+        replace(po_base, extra_clause=spatial_extra, po_evidence_prefilter=None),
+        relation_name=_PO_SPATIAL_GEO_RELATION,
+        **geo_flags,
+    )
+    # Gating the arm consumers keeps the unchosen materialized arm from ever being pulled (zero work).
+    count = "(SELECT n FROM _po_ev_candidates_count)"
+    return (
+        f"{evidence_cte},\n{spatial_cte},\n{_NATIVE_GEO_RELATION} AS MATERIALIZED (\n"
+        f"    SELECT * FROM {_PO_EV_GEO_RELATION} WHERE {count} <= {prefilter.narrowed_cap}\n"
+        "    UNION ALL\n"
+        f"    SELECT * FROM {_PO_SPATIAL_GEO_RELATION} WHERE {count} > {prefilter.narrowed_cap}\n)"
     )
 
 
@@ -1839,6 +1929,13 @@ def _po_branch_eligible_geo_cte(
     use_combined_name_probe: bool = False,
 ) -> str:
     if not po_base.search_table_sql:
+        if po_base.po_evidence_prefilter is not None and po_base.po_evidence_prefilter.narrowed_cap is not None:
+            return _po_gated_evidence_geo_cte(
+                po_base,
+                spatial_first=spatial_first,
+                cursor_bounded=cursor_bounded,
+                use_combined_name_probe=use_combined_name_probe,
+            )
         if po_base.po_evidence_prefilter is not None:
             return _po_evidence_eligible_geo_cte(
                 po_base,
@@ -2198,6 +2295,49 @@ def _native_fallback_page(
     )
 
 
+def _has_po_retained_prefilter(nearby: NearbySqlQuery) -> bool:
+    """True when a non-projected pure-PO query carries an evidence or covering-bbox prefilter."""
+    return not nearby.search_table_sql and (
+        nearby.po_evidence_prefilter is not None or nearby.po_bbox_prefilter is not None
+    )
+
+
+def _po_single_nearby_page_sql(
+    nearby: NearbySqlQuery,
+    cursor_clause: str,
+    *,
+    cursor_bounded: bool = False,
+) -> str:
+    """Build one native first or cursor page for a prefiltered pure provider-only geo query."""
+    eligible_cte = _po_branch_eligible_geo_cte(nearby, spatial_first=False, cursor_bounded=cursor_bounded)
+    edge_clause = f"\n       AND a.cursor_distance_meters <= {_PAGE_EDGE}" if cursor_bounded else ""
+    total_select = (
+        f",\n       (SELECT COUNT(*) FROM {_NATIVE_GEO_RELATION}) AS _geo_total"
+        if nearby.include_total and not cursor_bounded
+        else ""
+    )
+    cursor_key_col = nearby_cursor_key_column(nearby.use_office_identity)
+    page_geo_cte = f"""page_geo AS MATERIALIZED (
+    SELECT a.*,
+           ROW_NUMBER() OVER (ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC) AS _geo_page_position
+      FROM {_NATIVE_GEO_RELATION} AS a
+     WHERE TRUE{cursor_clause}{edge_clause}
+     ORDER BY a.cursor_distance_meters ASC, a.npi_code ASC, a.{cursor_key_col} ASC
+     LIMIT :limit
+)"""
+    return f"""WITH {eligible_cte},
+{page_geo_cte},
+{_hydrated_geo_cte(None, nearby, use_office_public_distance=True)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display{total_select}
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc
+    ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo._geo_page_position ASC,
+          hydrated_geo.npi_code ASC,
+          hydrated_geo.address_key ASC"""
+
+
 def build_native_nearby_sql(
     nearby: NearbySqlQuery,
     *,
@@ -2212,6 +2352,8 @@ def build_native_nearby_sql(
     """
     if nearby.combined_po_branch is not None:
         return _combined_nearby_page_sql(nearby, cursor_clause, cursor_bounded=cursor_bounded)
+    if _has_po_retained_prefilter(nearby):
+        return _po_single_nearby_page_sql(nearby, cursor_clause, cursor_bounded=cursor_bounded)
     if nearby.search_table_sql and use_search_page and not cursor_clause:
         return _native_search_page(nearby)
     if cursor_clause:
@@ -2576,6 +2718,7 @@ async def fetch_nearby_batch(
     use_bounded_continuation = (
         is_requested_continuation
         and nearby.combined_po_branch is None
+        and not _has_po_retained_prefilter(nearby)
         and not (nearby.search_provider_facts and nearby.claims_scope is not None)
         and not (bool(nearby.ilike_clause) and (nearby.search_provider_facts or nearby.name_has_trigram))
     )
@@ -2758,6 +2901,11 @@ def build_native_nearby_count_sql(
     if nearby.combined_po_branch is not None:
         return (
             f"WITH {_combined_eligible_geo_cte(nearby, spatial_first=True)}\n"
+            f"SELECT COUNT(*) AS total_count FROM {_NATIVE_GEO_RELATION};"
+        )
+    if _has_po_retained_prefilter(nearby):
+        return (
+            f"WITH {_po_branch_eligible_geo_cte(nearby, spatial_first=True)}\n"
             f"SELECT COUNT(*) AS total_count FROM {_NATIVE_GEO_RELATION};"
         )
     if nearby.search_table_sql:

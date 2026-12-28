@@ -10242,7 +10242,7 @@ async def get_near_npi(
             and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)
         ):
             provider_search = None
-        po_base_extra_filters = list(extra_filters) if is_combined_po_geo else None
+        po_base_extra_filters = list(extra_filters) if (is_combined_po_geo or is_pure_po_geo) else None
         po_base_plan_pos = plan_filter_position
         po_geo_filter = (min_score, score_explicit, in_lat, in_long, radius, state_filter)
         plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
@@ -10321,50 +10321,50 @@ async def get_near_npi(
                 _resolved_taxonomy_int_codes=resolved_taxonomy[0], _resolved_taxonomy_codes=resolved_taxonomy[1]
             )
         geo_precision_clause = _exact_geo_precision_clause(address_table_sql)
-        combined_po_branch = (
-            await po_npi.build_combined_po_branch(
-                po_npi.CombinedPoGeoContext(
-                    po_scope,
-                    po_base_extra_filters,
-                    po_base_plan_pos,
-                    provider_search,
-                    minimum,
-                    po_geo_filter,
-                    ilike_clause,
-                    taxonomy_conditions,
-                    (bool(taxonomy_clauses), is_primary_only, resolved_taxonomy is not None, name_has_trigram),
-                    unified_cols,
-                    claims_scope,
+        nearby_query = geo_office.apply_geo_office_identity(
+            await po_npi.apply_nearby_po_queries(
+                replace(
+                    claims_geo.attach_claims_scope_to_nearby(
+                        _nearby_sql_query(
+                            taxonomy_conditions,
+                            extra_clause,
+                            ilike_clause,
+                            use_taxonomy_filter=bool(taxonomy_clauses),
+                            primary_only=is_primary_only,
+                            address_table_sql=address_table_sql,
+                            geo_precision_clause=geo_precision_clause,
+                            provider_search=office_provider_search,
+                        ),
+                        office_provider_search,
+                        claims_scope,
+                    ),
+                    plan_member_sql=plan_member_sql,
+                    use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
+                    name_has_trigram=name_has_trigram,
+                    include_total=include_total and is_pagination_requested,
                 ),
+                (
+                    po_npi.CombinedPoGeoContext(
+                        po_scope,
+                        po_base_extra_filters,
+                        po_base_plan_pos,
+                        provider_search,
+                        minimum,
+                        po_geo_filter,
+                        ilike_clause,
+                        taxonomy_conditions,
+                        (bool(taxonomy_clauses), is_primary_only, resolved_taxonomy is not None, name_has_trigram),
+                        unified_cols,
+                        claims_scope,
+                    )
+                    if (is_combined_po_geo or is_pure_po_geo) and po_base_extra_filters is not None
+                    else None
+                ),
+                is_combined_po_geo=is_combined_po_geo,
                 score_ctx_cls=_NearbyScoreFilterContext,
                 append_scores=_append_nearby_score_and_ownership_filters,
                 build_nearby_query=_nearby_sql_query,
                 exact_geo_precision=_exact_geo_precision_clause,
-            )
-            if is_combined_po_geo and po_base_extra_filters is not None
-            else None
-        )
-        nearby_query = geo_office.apply_geo_office_identity(
-            replace(
-                claims_geo.attach_claims_scope_to_nearby(
-                    _nearby_sql_query(
-                        taxonomy_conditions,
-                        extra_clause,
-                        ilike_clause,
-                        use_taxonomy_filter=bool(taxonomy_clauses),
-                        primary_only=is_primary_only,
-                        address_table_sql=address_table_sql,
-                        geo_precision_clause=geo_precision_clause,
-                        provider_search=office_provider_search,
-                    ),
-                    office_provider_search,
-                    claims_scope,
-                ),
-                plan_member_sql=plan_member_sql,
-                combined_po_branch=combined_po_branch,
-                use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
-                name_has_trigram=name_has_trigram,
-                include_total=include_total and is_pagination_requested,
             ),
             min_score=min_score,
         )
