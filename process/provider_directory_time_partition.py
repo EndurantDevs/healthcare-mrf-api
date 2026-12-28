@@ -382,8 +382,11 @@ async def fetch_window_for_pass(directory, source_record, resource_type, config,
         if resource_type == "Organization"
         else bcbs_minnesota.verify_timed_out_practitioner_window
     )
-    return request_url, await recovery(
+    recovered_fetch = await recovery(
         directory, source_record, resource_type, config, state, fetch_options, window, window_fetch
+    )
+    return request_url, await highmark.verify_timed_out_pass_two_window(
+        directory, source_record, resource_type, config, state, fetch_options, window, recovered_fetch
     )
 
 
