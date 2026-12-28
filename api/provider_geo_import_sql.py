@@ -194,6 +194,7 @@ def resolve_import_prefilter_plan(
         or not should_defer_geo_collapse(import_context, nearby)
         or source_spec.plan_member_sql is not None
         or nearby.plan_member_sql is not None
+        or getattr(nearby, "claims_scope", None) is not None
         or source_spec.deferred_provider_sql
         or not nearby.search_provider_facts
         or not nearby.search_has_npi_index

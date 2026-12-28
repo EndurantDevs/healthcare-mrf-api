@@ -14,6 +14,7 @@ from sanic.exceptions import InvalidUsage
 from sqlalchemy import BigInteger, bindparam, column, select, table, text
 
 from api.custom_import_provider_sql import ProviderImportQuery, merge_native_params
+from api.provider_geo_claims_sql import rewrite_projected_claims_clause
 from api.provider_geo_import_sql import (
     COLLAPSED_GEO_RELATION,
     FilteredCollapseSpec,
@@ -180,6 +181,7 @@ class NearbySqlQuery:
     use_office_identity: bool = False
     use_resolved_taxonomy_arrays: bool = False
     plan_member_sql: str | None = None
+    claims_scope: Any | None = None
     name_has_trigram: bool = True
     include_total: bool = True
     address_has_entity_type: bool = False
@@ -195,6 +197,8 @@ class NearbySqlQuery:
     def search_extra_clause(self) -> str:
         """Rewrite base-table predicates to baked projection columns without altering cursor filters."""
         clause = self.extra_clause
+        if self.search_provider_facts and self.claims_scope is not None:
+            clause = rewrite_projected_claims_clause(clause, self.claims_scope)
         if self.search_has_entity_type_code:
             clause = clause.replace(GEO_ENTITY_TYPE_PREDICATE, "a.entity_type_code = :entity_type_code")
         if self.search_has_address_score:
@@ -704,6 +708,32 @@ def _native_geo_source(
     return npi_column, geo_source, filters
 
 
+def _page_edge_scope_source(nearby: NearbySqlQuery) -> tuple[str, str, str, str]:
+    """Resolve the FROM source, filters, and optional scope CTE for bounded page-edge probes."""
+    scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = (
+        search_scope_cte(nearby)
+        if nearby.search_table_sql and nearby.search_provider_facts
+        else ("", "", "", "", False)
+    )
+    if not scope_cte:
+        npi_column, geo_source, filters = _native_geo_source(nearby)
+        return "", npi_column, geo_source, filters
+    scoped_nearby = replace(
+        nearby,
+        extra_clause=local_extra,
+        ilike_clause="" if clears_ilike else nearby.ilike_clause,
+        plan_member_sql=None,
+        claims_scope=None,
+    )
+    npi_column, geo_source, filters = _native_geo_source(scoped_nearby)
+    if scope_name == "claims_members":
+        geo_source += f"\n      JOIN {scope_name} AS _claims_scope ON _claims_scope.npi = a.npi"
+        filters += deferred_exists.replace("a._claims_in_filter_year", "_claims_scope._claims_in_filter_year")
+    else:
+        filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
+    return f"WITH {scope_cte}\n", npi_column, geo_source, filters
+
+
 def build_nearby_page_edge_sql(
     nearby: NearbySqlQuery,
     *,
@@ -733,22 +763,7 @@ def build_nearby_page_edge_sql(
         filters += f"\n   AND {_provider_exists_sql('a.npi', provider_predicates)}"
         scope_prefix = ""
     else:
-        scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = (
-            search_scope_cte(nearby) if on_search and nearby.search_provider_facts else ("", "", "", "", False)
-        )
-        if scope_cte:
-            scoped_nearby = replace(
-                nearby,
-                extra_clause=local_extra,
-                ilike_clause="" if clears_ilike else nearby.ilike_clause,
-                plan_member_sql=None,
-            )
-            npi_column, geo_source, filters = _native_geo_source(scoped_nearby)
-            filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
-            scope_prefix = f"WITH {scope_cte}\n"
-        else:
-            npi_column, geo_source, filters = _native_geo_source(nearby)
-            scope_prefix = ""
+        scope_prefix, npi_column, geo_source, filters = _page_edge_scope_source(nearby)
     distance = f"{_nearby_geography(nearby)} <-> {_GEO_CENTER}"
     id_col = nearby_identity_column(nearby)
     cursor_filter = (
@@ -811,10 +826,14 @@ def _projected_eligible_geo_cte(
     if not scope_cte:
         return None
     scoped_nearby = replace(
-        nearby, extra_clause=local_extra, ilike_clause="" if clears_ilike else nearby.ilike_clause, plan_member_sql=None
+        nearby,
+        extra_clause=local_extra,
+        ilike_clause="" if clears_ilike else nearby.ilike_clause,
+        plan_member_sql=None,
+        claims_scope=None,
     )
     npi_column, geo_source, filters = _native_geo_source(scoped_nearby, spatial_first=spatial_first)
-    if not (cursor_bounded and not clears_ilike):
+    if not (cursor_bounded and not clears_ilike and scope_name != "claims_members"):
         row_keys = _address_row_key_columns(nearby.address_table_sql)
         scope_args = (scope_cte, scope_name, deferred_exists)
         if raw_only:
@@ -2307,6 +2326,7 @@ async def fetch_nearby_batch(
     use_bounded_continuation = (
         is_requested_continuation
         and nearby.combined_po_branch is None
+        and not (nearby.search_provider_facts and nearby.claims_scope is not None)
         and not (bool(nearby.ilike_clause) and (nearby.search_provider_facts or nearby.name_has_trigram))
     )
     if use_bounded_continuation:
@@ -2663,13 +2683,15 @@ def _native_search_page(nearby: NearbySqlQuery) -> str:
             hydrated_geo_cte=_hydrated_geo_cte,
         )
     scope = search_scope_cte(nearby)
-    if scope[0] and scope[4]:
+    if scope[0] and (scope[4] or scope[1] == "claims_members"):
         return projected_full_join_page_sql(
             nearby,
             scope[:4],
             taxonomy_where=taxonomy_where,
             search_geo_predicates=_search_geo_predicates,
             hydrated_geo_cte=_hydrated_geo_cte,
+            clears_ilike=scope[4],
+            search_npi_source=_search_npi_source,
         )
     scope_prefix, npi_column, npi_join, predicates = _native_search_page_source(nearby, taxonomy_where, scope)
     id_col = nearby_identity_column(nearby)

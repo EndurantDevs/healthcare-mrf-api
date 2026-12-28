@@ -59,6 +59,7 @@ class CombinedPoGeoContext:
     taxonomy_conditions: str
     query_flags: tuple[bool, bool, bool, bool]
     unified_cols: set[str]
+    claims_scope: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -1332,6 +1333,16 @@ def _po_score_filter_context(
     )
 
 
+def _po_branch_claims_scope(context: CombinedPoGeoContext, po_address_table_sql: str) -> Any | None:
+    if (
+        context.po_scope.uses_live_base
+        and context.claims_scope is not None
+        and context.claims_scope.address_table_sql == po_address_table_sql
+    ):
+        return context.claims_scope
+    return None
+
+
 def _build_po_branch_query(
     context: CombinedPoGeoContext,
     po_address_table_sql: str,
@@ -1341,16 +1352,22 @@ def _build_po_branch_query(
     build_nearby_query: Callable[..., Any],
     exact_geo_precision: Callable[[str], str],
 ) -> Any:
+    from api.provider_geo_claims_sql import attach_claims_scope_to_nearby
+
     has_taxonomy, is_primary, has_resolved, has_trigram = context.query_flags
-    base_query = build_nearby_query(
-        context.taxonomy_conditions,
-        po_extra_clause,
-        context.ilike_clause,
-        use_taxonomy_filter=has_taxonomy,
-        primary_only=is_primary,
-        address_table_sql=po_address_table_sql,
-        geo_precision_clause=exact_geo_precision(po_address_table_sql),
-        provider_search=context.provider_search,
+    base_query = attach_claims_scope_to_nearby(
+        build_nearby_query(
+            context.taxonomy_conditions,
+            po_extra_clause,
+            context.ilike_clause,
+            use_taxonomy_filter=has_taxonomy,
+            primary_only=is_primary,
+            address_table_sql=po_address_table_sql,
+            geo_precision_clause=exact_geo_precision(po_address_table_sql),
+            provider_search=context.provider_search,
+        ),
+        context.provider_search,
+        _po_branch_claims_scope(context, po_address_table_sql),
     )
     evidence_prefilter = _po_evidence_prefilter(context, po_member_sql, base_query.geo_type_clause)
     if evidence_prefilter is not None:
@@ -1413,6 +1430,7 @@ async def build_combined_po_branch(
             "pre_extra_clause": nearby_extra_clauses(po_filters, po_member_sql, po_plan_pos)[0],
             "ilike_clause": context.ilike_clause,
             "is_unified_geo": True,
+            "claims_scope": _po_branch_claims_scope(context, po_address_table_sql),
         },
         {"scoped_relation": lambda *_args: None, "has_network_source_count": lambda: False},
     )

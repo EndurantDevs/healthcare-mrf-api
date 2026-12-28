@@ -10,6 +10,19 @@ from typing import Any
 
 from sqlalchemy import text
 
+from api.provider_geo_claims_sql import (
+    _medication_filter_clause as _medication_filter_clause,
+)
+from api.provider_geo_claims_sql import (
+    _procedure_filter_clause as _procedure_filter_clause,
+)
+from api.provider_geo_claims_sql import (
+    build_claims_scope_cte,
+    strip_claims_clauses,
+)
+from api.provider_geo_claims_sql import (
+    nearby_claims_code_filters as nearby_claims_code_filters,
+)
 from api.provider_geo_office import (
     OfficeEligibleCteSpec,
     nearby_identity_column,
@@ -160,7 +173,7 @@ def extract_probe_npis(probe_entries: Sequence[Any]) -> list[int]:
 
 def unscoped_name_scope(nearby: Any) -> tuple[str, str, bool] | None:
     """Return local filters, deferred EXISTS, and capped-probe eligibility for unscoped name geo reads."""
-    if not nearby.search_provider_facts or not nearby.ilike_clause:
+    if not nearby.search_provider_facts or not nearby.ilike_clause or getattr(nearby, "claims_scope", None) is not None:
         return None
     stripped_extra, has_plan = strip_plan_membership_clause(nearby.search_extra_clause, nearby.plan_member_sql)
     if has_plan or _PROVIDER_COLUMN.search(stripped_extra):
@@ -170,11 +183,30 @@ def unscoped_name_scope(nearby: Any) -> tuple[str, str, bool] | None:
     return local_extra, deferred_exists, use_capped_probe
 
 
+def _scope_extra_projection(scope_name: str, deferred_exists: str) -> str:
+    if "_claims_in_filter_year" in deferred_exists:
+        return f", {scope_name}._claims_in_filter_year"
+    return ""
+
+
 def search_scope_cte(nearby: Any) -> tuple[str, str, str, str, bool]:
-    """Build a materialized plan-scope (or plan+name) NPI CTE for provider_geo_search queries."""
+    """Build a materialized plan-, claims-, or name-scope NPI CTE for provider_geo_search queries."""
     if not nearby.search_provider_facts:
         return "", "", nearby.search_extra_clause, "", False
     stripped_extra, has_plan = strip_plan_membership_clause(nearby.search_extra_clause, nearby.plan_member_sql)
+    claims_scope = getattr(nearby, "claims_scope", None)
+    if claims_scope is not None:
+        without_claims, has_claims = strip_claims_clauses(stripped_extra, claims_scope)
+        if has_claims:
+            local_extra, other_deferred = split_deferred_npi_exists(without_claims)
+            can_materialize_name = bool(nearby.ilike_clause) and not _PROVIDER_COLUMN.search(without_claims)
+            cte_sql, scope_name, deferred_claims = build_claims_scope_cte(
+                claims_scope,
+                plan_member_sql=nearby.plan_member_sql if has_plan else None,
+                ilike_clause=nearby.ilike_clause,
+                can_materialize_name=can_materialize_name,
+            )
+            return cte_sql, scope_name, local_extra, deferred_claims + other_deferred, can_materialize_name
     if not has_plan:
         return "", "", nearby.search_extra_clause, "", False
     local_extra, deferred_exists = split_deferred_npi_exists(stripped_extra)
@@ -202,7 +234,7 @@ def _radius_rows_sql(nearby: Any, scope_name: str, columns: str, source_sql: str
     min_score = _MIN_ADDRESS_SCORE.search(nearby.search_extra_clause)
     can_look_up = (
         nearby.search_has_npi_index
-        and scope_name in {"matched_npis", "plan_members"}
+        and scope_name in {"matched_npis", "plan_members", "claims_members"}
         and source_sql == f"{nearby.search_table_sql} AS a"
         and min_score is not None
         and int(min_score[1]) >= DEFAULT_MIN_ADDRESS_SCORE
@@ -312,10 +344,11 @@ def projected_full_join_count_sql(
         )
     source_sql = f"{nearby.search_table_sql} AS a{join_sql}"
     radius_rows = _radius_rows_sql(nearby, scope_name, inner_cols, source_sql, predicates)
+    scope_extra = _scope_extra_projection(scope_name, deferred_exists)
     return f"""WITH {scope_cte}
 SELECT {total_expr} AS total_count
   FROM (
-      SELECT {local_cols}, {scope_name}.npi AS _scope_npi
+      SELECT {local_cols}, {scope_name}.npi AS _scope_npi{scope_extra}
         FROM (
             {radius_rows}
         ) AS local_a
@@ -327,6 +360,38 @@ SELECT {total_expr} AS total_count
    AND a._scope_npi IS NOT NULL{deferred_exists};"""
 
 
+def _projected_page_tail_sql(
+    nearby: Any,
+    *,
+    id_col: str,
+    office_tie_order: str,
+    office_page_cols: str,
+    score_order: str,
+    total_select: str,
+    hydrated_geo_cte,
+) -> str:
+    return f"""page_geo AS MATERIALIZED (
+    SELECT pg_rows.*,
+           ROW_NUMBER() OVER () AS _geo_page_position
+      FROM (
+          SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
+                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
+            FROM named_geo AS a
+           ORDER BY a.geo <-> {_GEO_CENTER},
+                    a.npi, a.{id_col},
+                    {office_tie_order}{score_order}{_TYPE_ORDER.format(alias="a")},
+                    a.location_key
+           LIMIT :limit
+      ) AS pg_rows
+),
+{hydrated_geo_cte(None, nearby, include_position=True)}
+SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display{total_select}
+  FROM hydrated_geo
+  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
+  LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
+ ORDER BY hydrated_geo._geo_page_position ASC, hydrated_geo.npi_code ASC, hydrated_geo.address_key ASC;"""
+
+
 def projected_full_join_page_sql(
     nearby: Any,
     scope: tuple[str, str, str, str],
@@ -334,26 +399,42 @@ def projected_full_join_page_sql(
     taxonomy_where: str,
     search_geo_predicates,
     hydrated_geo_cte,
+    clears_ilike: bool = True,
+    search_npi_source=None,
 ) -> str:
-    """Build a name-filtered projected first page, with the total, via a hash-forced FULL JOIN."""
+    """Build a scoped projected first page, with optional total, via a hash-forced FULL JOIN."""
     scope_cte, scope_name, local_extra, deferred_exists = scope
-    scoped_nearby = replace(nearby, extra_clause=local_extra, ilike_clause="", plan_member_sql=None)
-    predicates = search_geo_predicates(scoped_nearby, taxonomy_where)
-    score_col = ", a.address_score" if nearby.search_has_address_score else ""
-    id_col = nearby_identity_column(nearby)
-    shares_col = nearby_shares_column(nearby)
-    office_cols = ", a.office_key" if getattr(nearby, "use_office_identity", False) else ""
-    page_columns = f"a.npi, a.address_key, a.location_key, a.type, a.geo, a.{shares_col}{score_col}{office_cols}"
-    office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
-    office_page_cols = nearby_office_page_columns(nearby, alias="a")
-    score_order = "a.address_score DESC NULLS LAST,\n              " if nearby.search_has_address_score else ""
-    total_sql = nearby_projected_total_sql(nearby)
-    radius_rows = _radius_rows_sql(nearby, scope_name, page_columns, f"{nearby.search_table_sql} AS a", predicates)
+    scoped_nearby = replace(
+        nearby, extra_clause=local_extra, ilike_clause="" if clears_ilike else nearby.ilike_clause, plan_member_sql=None
+    )
+    id_col, page_columns, office_tie_order, office_page_cols, score_order, total_sql = _projected_name_page_spec(nearby)
+    join_sql = search_npi_source(scoped_nearby)[1] if (not clears_ilike and search_npi_source is not None) else ""
+    radius_rows = _radius_rows_sql(
+        nearby,
+        scope_name,
+        page_columns,
+        f"{nearby.search_table_sql} AS a{join_sql}",
+        search_geo_predicates(scoped_nearby, taxonomy_where),
+    )
+    total_select = (
+        f",\n       (SELECT {total_sql} FROM named_geo AS a) AS _geo_total"
+        if getattr(nearby, "include_total", True)
+        else ""
+    )
+    tail_sql = _projected_page_tail_sql(
+        nearby,
+        id_col=id_col,
+        office_tie_order=office_tie_order,
+        office_page_cols=office_page_cols,
+        score_order=score_order,
+        total_select=total_select,
+        hydrated_geo_cte=hydrated_geo_cte,
+    )
     return f"""WITH {scope_cte},
 named_geo AS MATERIALIZED (
     SELECT a.*
       FROM (
-          SELECT local_a.*, {scope_name}.npi AS _scope_npi
+          SELECT local_a.*, {scope_name}.npi AS _scope_npi{_scope_extra_projection(scope_name, deferred_exists)}
             FROM (
             {radius_rows}
             ) AS local_a
@@ -364,27 +445,7 @@ named_geo AS MATERIALIZED (
      WHERE a.npi IS NOT NULL
        AND a._scope_npi IS NOT NULL{deferred_exists}
 ),
-page_geo AS MATERIALIZED (
-    SELECT pg_rows.*,
-           ROW_NUMBER() OVER () AS _geo_page_position
-      FROM (
-          SELECT a.npi AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
-                 a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
-            FROM named_geo AS a
-           ORDER BY a.geo <-> {_GEO_CENTER},
-                    a.npi, a.{id_col},
-                    {office_tie_order}{score_order}CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
-                    a.location_key
-           LIMIT :limit
-      ) AS pg_rows
-),
-{hydrated_geo_cte(None, nearby, include_position=True)}
-SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display,
-       (SELECT {total_sql} FROM named_geo AS a) AS _geo_total
-  FROM hydrated_geo
-  LEFT JOIN mrf.npi_taxonomy AS taxonomy ON hydrated_geo.npi_code = taxonomy.npi
-  LEFT JOIN mrf.nucc_taxonomy AS nucc ON nucc.code = taxonomy.healthcare_provider_taxonomy_code
- ORDER BY hydrated_geo._geo_page_position ASC, hydrated_geo.npi_code ASC, hydrated_geo.address_key ASC;"""
+{tail_sql}"""
 
 
 def _eligible_projected_columns(nearby: Any, row_keys: tuple[str, ...]) -> tuple[str, ...]:
@@ -408,8 +469,9 @@ def _full_join_scope_from_where(
     joined_columns = ", ".join(f"local_a.{column}" for column in projected_columns)
     predicates = f"ST_DWithin(a.geo, {_GEO_CENTER}, {radius}){filters}"
     radius_rows = _radius_rows_sql(nearby, scope_name, local_columns, geo_source, predicates)
+    scope_extra = _scope_extra_projection(scope_name, deferred_exists)
     joined_from = (
-        f"(\n          SELECT {joined_columns}, {scope_name}.npi AS _scope_npi\n"
+        f"(\n          SELECT {joined_columns}, {scope_name}.npi AS _scope_npi{scope_extra}\n"
         f"            FROM (\n            {radius_rows}\n            ) AS local_a\n"
         f"       FULL JOIN {scope_name}\n              ON {scope_name}.npi = local_a.npi\n"
         "          OFFSET 0\n      ) AS a"
@@ -992,94 +1054,3 @@ def projected_unscoped_name_eligible_cte(
      ORDER BY a.npi ASC, a.{id_col} ASC, a.geo <-> {_GEO_CENTER} ASC,
               {nearby_office_member_tie_order(nearby, alias="a")}{score_order}{_TYPE_ORDER.format(alias="a")} ASC, {tiebreaker}
 )"""
-
-
-def _procedure_filter_clause(
-    relation: str,
-    parameter_name: str,
-    *,
-    filter_year: int | None,
-    has_array: bool,
-    has_table: bool,
-) -> str:
-    array_clause = f"a.procedures_array @> ARRAY[:{parameter_name}]::INTEGER[]"
-    year_clause = " AND pp.year = :filter_year" if filter_year is not None else ""
-    exists_clause = (
-        f"EXISTS (SELECT 1 FROM {relation} AS pp "
-        f"WHERE pp.npi = a.npi AND pp.procedure_code = :{parameter_name}{year_clause})"
-    )
-    if has_array:
-        return f"({array_clause} OR {exists_clause})" if has_table else array_clause
-    return exists_clause if has_table else "1=0"
-
-
-def _medication_filter_clause(
-    relation: str,
-    parameter_name: str,
-    *,
-    filter_year: int | None,
-    has_array: bool,
-    has_table: bool,
-) -> str:
-    array_clause = f"a.medications_array @> ARRAY[:{parameter_name}]::INTEGER[]"
-    year_clause = "AND pr.year = :filter_year " if filter_year is not None else ""
-    exists_clause = (
-        f"EXISTS (SELECT 1 FROM {relation} AS pr WHERE pr.npi = a.npi "
-        f"AND pr.rx_code_system = 'HP_RX_CODE' {year_clause}"
-        f"AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END = :{parameter_name})"
-    )
-    if has_array:
-        return f"({array_clause} OR {exists_clause})" if has_table else array_clause
-    return exists_clause if has_table else "1=0"
-
-
-def nearby_claims_code_filters(
-    *,
-    procedure_codes: Sequence[int],
-    medication_codes: Sequence[int],
-    filter_year: int | None,
-    capabilities_by_name: Mapping[str, Any],
-    is_verified_reader: bool,
-) -> tuple[list[str], dict[str, int]]:
-    """Build procedure and medication filter clauses and parameter bindings for nearby search."""
-    from api.network_read_execution import qualified_relation_sql
-
-    clauses: list[str] = []
-    parameters_by_name: dict[str, int] = {}
-    if filter_year is not None and (procedure_codes or medication_codes):
-        parameters_by_name["filter_year"] = int(filter_year)
-    pp_relation = (
-        qualified_relation_sql("mrf", "pricing_provider_procedure")
-        if is_verified_reader
-        else "mrf.pricing_provider_procedure"
-    )
-    pr_relation = (
-        qualified_relation_sql("mrf", "pricing_provider_prescription")
-        if is_verified_reader
-        else "mrf.pricing_provider_prescription"
-    )
-    for index, code in enumerate(procedure_codes):
-        parameter_name = f"procedure_code_{index}"
-        parameters_by_name[parameter_name] = int(code)
-        clauses.append(
-            _procedure_filter_clause(
-                pp_relation,
-                parameter_name,
-                filter_year=filter_year,
-                has_array=bool(capabilities_by_name.get("npi_procedures_array_available", True)),
-                has_table=bool(capabilities_by_name.get("pricing_provider_procedure_available", False)),
-            )
-        )
-    for index, code in enumerate(medication_codes):
-        parameter_name = f"medication_code_{index}"
-        parameters_by_name[parameter_name] = int(code)
-        clauses.append(
-            _medication_filter_clause(
-                pr_relation,
-                parameter_name,
-                filter_year=filter_year,
-                has_array=bool(capabilities_by_name.get("npi_medications_array_available", True)),
-                has_table=bool(capabilities_by_name.get("pricing_provider_prescription_available", False)),
-            )
-        )
-    return clauses, parameters_by_name
