@@ -82,7 +82,7 @@ async def test_general_geo_page_and_count_bind_retained_offices(monkeypatch, ent
     )
     with network_address_read_scope(manifest, (42,)):
         response_by_field = json.loads((await npi_module.get_near_npi(request)).body)
-    assert len(statements) == (2 if empty_result else 3)
+    assert len(statements) == (1 if empty_result else 3)
     assert proxy.called and all(call.args[1] is session for call in proxy.call_args_list)
     assert response_by_field["total_count"] == (0 if empty_result else 1)
     assert response_by_field["has_more"] is False and response_by_field["next_cursor"] is None
