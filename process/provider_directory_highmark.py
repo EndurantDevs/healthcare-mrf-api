@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Highmark's partitioned Provider Directory REST contract."""
 
+import re
 from dataclasses import replace
 
 API_ROOT = "https://apicms.hmhs.com/fhir/v4/providers"
@@ -70,6 +71,75 @@ def _is_splittable_window_failure(fetched):
 def _is_chunked_source(directory, source_record):
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
     return api_base in CHUNKED_API_BASES
+
+
+def split_duplicate_window(directory, base, resource, config, plan, census, rows_processed):
+    """Retry only a full, uncommitted first pass with a duplicate inside one counted leaf."""
+    failure = plan.failure
+    if (
+        base not in CHUNKED_API_BASES
+        or resource not in CHUNKED_RESOURCES
+        or config.census_mode != directory.leaf_census.CONTRACT
+        or failure is None
+        or failure.code != "duplicate_resource_id"
+        or not isinstance(failure.message, str)
+        or not re.fullmatch(r"duplicate resource id '[A-Za-z0-9.-]{1,64}'", failure.message)
+        or not isinstance(failure.window_id, str)
+        or census.failure is not None
+        or not census.leaf_sum
+        or census.leaf_sum["count_pre"] is None
+        or census.leaf_sum["count_post"] is not None
+        or any(
+            window.passes and window.state is not directory.time_partition.WindowState.READY
+            for window in plan.windows.values()
+        )
+    ):
+        return None
+    window = plan.windows.get(failure.window_id)
+    root = plan.windows["root"]
+    if (
+        not window
+        or window.passes
+        or any(f"{window.window_id}.{index}" in plan.windows for index in (0, 1))
+        or window.count is None
+        or window.count < 2
+        or root.start != config.start
+        or (config.end is not None and root.end != config.end)
+    ):
+        return None
+    # Failed passes were included in the fetched row counter but never wrote proof.
+    committed_rows = sum((leaf.count or 0) * len(leaf.passes) for leaf in plan.leaf_windows())
+    if type(rows_processed) is not int or rows_processed != committed_rows + window.count:
+        return None
+    directory.leaf_census.validate(census, plan)
+    # Share the windows so the acquisition loop observes the split. Keep the
+    # terminal failure on the original plan until the split has succeeded.
+    if replace(plan, failure=None).split_acquisition_window(window.window_id) is None:
+        return None
+    plan.failure = None
+    return committed_rows
+
+
+async def split_duplicate_pass(directory, request):
+    """Checkpoint the exact parent before the normal child counts and twin passes."""
+    state = request.state
+    source = request.source_record
+    base = directory._canonical_base(source.get("canonical_api_base") or source.get("api_base"))
+    if (
+        request.pass_number != 1
+        or base not in CHUNKED_API_BASES
+        or source.get("source_id") != companion_source_id(directory, base)
+        or len(request.window_fetch.resources) != request.window.count
+    ):
+        return None
+    committed_rows = split_duplicate_window(
+        directory, base, request.resource_type, request.config, state.plan, state.census, state.rows_fetched
+    )
+    if committed_rows is None:
+        return None
+    state.rows_fetched = committed_rows
+    await directory.capped_partition._save(directory, request.resource_type, request.config, state)
+    return request.window
 
 
 async def split_timed_out_window(directory, source_record, resource_type, config, state, window, fetched):
