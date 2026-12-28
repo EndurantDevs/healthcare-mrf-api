@@ -86,6 +86,7 @@ def test_freshness_validation_rejects_stale_active_observation():
         ("cigna", "supports configured _count=100 and _count=75 searches"),
         ("aetna-commercial-medicare", "OAuth2 client credentials and Bulk"),
         ("humana", "catalog product aliases are neutralized"),
+        ("humana", "requires X-APIKEY on every request"),
         ("iehp", "Normalizes portal and resource paths"),
         ("arkansas", "synthetic _skip pagination with stable _id sorting"),
         ("hap", "throttles requests to 20 seconds"),
