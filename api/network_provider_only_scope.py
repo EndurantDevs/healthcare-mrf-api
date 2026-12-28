@@ -58,6 +58,7 @@ class NetworkProviderOnlyScope:
     has_bbox_indexes: bool = False
     has_npi_score_index: bool = False
     has_npi_index: bool = False
+    has_provider_c_set_index: bool = False
     membership_collation_sql: str = '"default"'
 
     def __post_init__(self) -> None:
@@ -275,6 +276,7 @@ async def _resolve_po_location_policy(
 _PO_BBOX_INDEX_CACHE: dict[tuple[str, str], bool] = {}
 _PO_BBOX_INDEX_CACHE_LIMIT = 64
 _PO_BASE_INDEX_CAPABILITIES_CACHE: dict[tuple[str, str], tuple[bool, bool, bool]] = {}
+_PO_MEMBERSHIP_C_INDEX_CACHE: dict[str, bool] = {}
 _PO_EVIDENCE_PROBE_LIMIT = 15_000
 
 
@@ -284,6 +286,7 @@ class _PoScopeCapabilities:
     has_bbox_indexes: bool = False
     has_npi_score_index: bool = False
     has_npi_index: bool = False
+    has_provider_c_set_index: bool = False
     membership_collation_sql: str = '"default"'
     probed_po_evidence_count: int | None = None
 
@@ -439,6 +442,35 @@ async def _resolve_membership_collation_sql(driver: Any, manifest: Any) -> str:
     return f"{_quote_pg_ident(coll_schema)}.{_quote_pg_ident(coll_name)}"
 
 
+async def _has_provider_c_set_index(driver: Any, manifest: Any) -> bool:
+    """Verify factored network_office_membership has the covering COLLATE C provider->set index."""
+    if not bool(getattr(manifest, "is_factored_membership", False)):
+        return False
+    schema_name = manifest.schema_name
+    if schema_name in _PO_MEMBERSHIP_C_INDEX_CACHE:
+        return _PO_MEMBERSHIP_C_INDEX_CACHE[schema_name]
+    try:
+        has_index = bool(
+            await driver.fetchval(
+                "SELECT COALESCE(bool_or("
+                '  pg_get_indexdef(i.indexrelid) LIKE \'%USING btree (provider_system COLLATE "C", provider_id COLLATE "C", network_set_id)%\''
+                "  AND i.indpred IS NULL"
+                "), false) "
+                "FROM pg_index AS i "
+                "JOIN pg_class AS t ON t.oid = i.indrelid "
+                "JOIN pg_namespace AS n ON n.oid = t.relnamespace "
+                "WHERE n.nspname = $1 AND t.relname = 'network_office_membership' AND i.indisvalid AND i.indisready",
+                schema_name,
+            )
+        )
+    except Exception:
+        return False
+    if len(_PO_MEMBERSHIP_C_INDEX_CACHE) >= _PO_BBOX_INDEX_CACHE_LIMIT:
+        _PO_MEMBERSHIP_C_INDEX_CACHE.clear()
+    _PO_MEMBERSHIP_C_INDEX_CACHE[schema_name] = has_index
+    return has_index
+
+
 def _stats_po_upper_bound(classification_entries: Sequence[Mapping[str, Any]]) -> int | None:
     po_entries = [entry for entry in classification_entries if bool(entry["has_po"])]
     if not po_entries:
@@ -504,6 +536,7 @@ def _build_po_scope_from_entries(
         has_bbox_indexes=capabilities.has_bbox_indexes,
         has_npi_score_index=capabilities.has_npi_score_index,
         has_npi_index=capabilities.has_npi_index,
+        has_provider_c_set_index=capabilities.has_provider_c_set_index,
         membership_collation_sql=capabilities.membership_collation_sql,
     )
 
@@ -553,12 +586,14 @@ async def _resolve_po_scope_capabilities(
         driver, layout.base.schema_name, layout.base.table_name
     )
     membership_collation_sql = await _resolve_membership_collation_sql(driver, manifest)
+    has_provider_c_set_idx = await _has_provider_c_set_index(driver, manifest)
     probed_count = await _probe_po_evidence_upper_bound(driver, manifest, po_network_ids)
     return _PoScopeCapabilities(
         location_policy=location_policy,
         has_bbox_indexes=has_bbox,
         has_npi_score_index=has_npi_score,
         has_npi_index=has_npi,
+        has_provider_c_set_index=has_provider_c_set_idx,
         membership_collation_sql=membership_collation_sql,
         probed_po_evidence_count=probed_count,
     )
@@ -939,29 +974,66 @@ def eligible_provider_only_npi_sql(po_scope: NetworkProviderOnlyScope) -> str:
     return f"SELECT npi FROM (({arms[0]}) UNION ({arms[1]})) _po_union"
 
 
-def _spatial_mixed_factored_ctes(po_scope: NetworkProviderOnlyScope, schema_sql: str) -> tuple[list[str], str]:
-    """Build factored CTEs and anti-join SELECT arm for spatially narrowed mixed-network NPIs."""
-    custom_has_office = _factored_mixed_custom_office_arm_sql(po_scope, schema_sql, "_po_spatial_mixed_pids")
-    ctes = [
-        "_po_spatial_mixed_sets AS MATERIALIZED ("
-        "SELECT network_set_id, network_ids "
-        f"FROM ONLY {schema_sql}.network_set_dict "
-        "WHERE network_ids && CAST(:_po_mixed_network_ids AS integer[]))",
+def _spatial_mixed_evidence_cte_sql(
+    po_scope: NetworkProviderOnlyScope,
+    *,
+    hits_cte_name: str | None,
+    pure_skip_clause: str,
+) -> str:
+    if hits_cte_name is not None:
+        return (
+            "_po_spatial_mixed_ev AS MATERIALIZED ("
+            "SELECT DISTINCT _h.network_id, _sn.provider_id, _sn.npi "
+            "FROM _po_spatial_npis _sn "
+            f"JOIN {hits_cte_name} _h ON _h.npi = _sn.npi "
+            f"WHERE _h.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])){pure_skip_clause})"
+        )
+    where_tail = f" WHERE {pure_skip_clause.removeprefix(' AND ')}" if pure_skip_clause else ""
+    return (
         "_po_spatial_mixed_ev AS MATERIALIZED ("
         "SELECT DISTINCT _po.network_id, _po.provider_id, _sn.npi "
         "FROM _po_spatial_npis _sn "
         f"JOIN {po_scope.evidence_relation_sql} _po "
         "ON _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
         "AND _po.provider_system = 'npi' "
-        "AND _po.provider_id = _sn.provider_id)",
+        f"AND _po.provider_id = _sn.provider_id{where_tail})"
+    )
+
+
+def _spatial_mixed_factored_ctes(
+    po_scope: NetworkProviderOnlyScope,
+    schema_sql: str,
+    *,
+    hits_cte_name: str | None = None,
+    pure_skip_clause: str = "",
+) -> tuple[list[str], str]:
+    """Build factored CTEs and anti-join SELECT arm using candidate-driven deduplicated set PK lookups."""
+    custom_has_office = _factored_mixed_custom_office_arm_sql(po_scope, schema_sql, "_po_spatial_mixed_pids")
+    if po_scope.has_provider_c_set_index:
+        membership_join = (
+            'ON _mo.provider_system COLLATE "C" = \'npi\' COLLATE "C" AND _mo.provider_id COLLATE "C" = _mp.provider_id'
+        )
+    else:
+        membership_join = (
+            "ON _mo.provider_system = 'npi' "
+            f"AND _mo.provider_id = (_mp.provider_id COLLATE {po_scope.membership_collation_sql})"
+        )
+    ctes = [
+        _spatial_mixed_evidence_cte_sql(po_scope, hits_cte_name=hits_cte_name, pure_skip_clause=pure_skip_clause),
         "_po_spatial_mixed_pids AS MATERIALIZED (SELECT DISTINCT provider_id, npi FROM _po_spatial_mixed_ev)",
-        "_po_spatial_has_office AS MATERIALIZED ("
-        'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id, _mu.network_id '
+        "_po_spatial_used_sets AS MATERIALIZED ("
+        'SELECT DISTINCT _mo.provider_id COLLATE "C" AS provider_id, _mo.network_set_id '
         "FROM _po_spatial_mixed_pids _mp "
-        f"JOIN ONLY {schema_sql}.network_office_membership _mo "
-        "ON _mo.provider_system = 'npi' "
-        f"AND _mo.provider_id = (_mp.provider_id COLLATE {po_scope.membership_collation_sql}) "
-        "JOIN _po_spatial_mixed_sets _ms ON _ms.network_set_id = _mo.network_set_id "
+        f"JOIN ONLY {schema_sql}.network_office_membership _mo {membership_join})",
+        "_po_spatial_matched_sets AS MATERIALIZED ("
+        "SELECT _ms.network_set_id, _ms.network_ids "
+        "FROM (SELECT DISTINCT network_set_id FROM _po_spatial_used_sets) _us "
+        f"JOIN ONLY {schema_sql}.network_set_dict _ms ON _ms.network_set_id = _us.network_set_id "
+        "WHERE _ms.network_ids && CAST(:_po_mixed_network_ids AS integer[]))",
+        "_po_spatial_has_office AS MATERIALIZED ("
+        "SELECT DISTINCT _uo.provider_id, _mu.network_id "
+        "FROM _po_spatial_used_sets _uo "
+        "JOIN _po_spatial_matched_sets _ms ON _ms.network_set_id = _uo.network_set_id "
         "CROSS JOIN LATERAL unnest(_ms.network_ids) AS _mu(network_id) "
         f"WHERE _mu.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])){custom_has_office})",
     ]
@@ -975,17 +1047,66 @@ def _spatial_mixed_factored_ctes(po_scope: NetworkProviderOnlyScope, schema_sql:
     return ctes, arm
 
 
+def _spatial_pure_arm_sql(po_scope: NetworkProviderOnlyScope, *, hits_cte_name: str | None) -> str:
+    if hits_cte_name is not None:
+        return (
+            "SELECT DISTINCT _sn.npi "
+            "FROM _po_spatial_npis _sn "
+            f"JOIN {hits_cte_name} _h ON _h.npi = _sn.npi "
+            "WHERE _h.network_id = ANY(CAST(:_po_pure_network_ids AS integer[]))"
+        )
+    return (
+        "SELECT DISTINCT _sn.npi "
+        "FROM _po_spatial_npis _sn "
+        f"WHERE EXISTS (SELECT 1 FROM {po_scope.evidence_relation_sql} _po "
+        "WHERE _po.network_id = ANY(CAST(:_po_pure_network_ids AS integer[])) "
+        "AND _po.provider_system = 'npi' "
+        "AND _po.provider_id = _sn.provider_id)"
+    )
+
+
+def _spatial_flat_mixed_arm_sql(
+    po_scope: NetworkProviderOnlyScope,
+    *,
+    hits_cte_name: str | None,
+    pure_skip_clause: str,
+) -> str:
+    office_exists = _flat_mixed_office_exists_sql(
+        po_scope,
+        provider_id_expr="_sn.provider_id" if hits_cte_name is not None else "_po.provider_id",
+        network_id_expr="_h.network_id" if hits_cte_name is not None else "_po.network_id",
+    )
+    if hits_cte_name is not None:
+        return (
+            "SELECT DISTINCT _sn.npi "
+            "FROM _po_spatial_npis _sn "
+            f"JOIN {hits_cte_name} _h ON _h.npi = _sn.npi "
+            "WHERE _h.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[]))"
+            f"{pure_skip_clause} AND NOT {office_exists}"
+        )
+    return (
+        "SELECT DISTINCT _sn.npi "
+        "FROM _po_spatial_npis _sn "
+        f"JOIN {po_scope.evidence_relation_sql} _po "
+        "ON _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
+        "AND _po.provider_system = 'npi' "
+        "AND _po.provider_id = _sn.provider_id "
+        f"WHERE NOT {office_exists}{pure_skip_clause}"
+    )
+
+
 def spatial_eligible_po_npis_ctes_sql(
     po_scope: NetworkProviderOnlyScope,
     *,
     spatial_cte_name: str,
     npi_column: str = "npi_code",
     output_cte_name: str = "_po_eligible_spatial_npis",
+    hits_cte_name: str | None = None,
 ) -> str:
     """Filter already-spatially-narrowed candidate NPIs by pure and mixed PO eligibility.
 
     Evaluates the mixed-network office anti-join strictly on NPIs surviving the spatial
-    and address-quality filters, avoiding nationwide office-membership scans.
+    and address-quality filters that are not already authorized by a pure-PO network.
     """
     schema_sql = compact_identifier(po_scope.schema_name)
     ctes: list[str] = [
@@ -995,32 +1116,25 @@ def spatial_eligible_po_npis_ctes_sql(
         f"FROM {spatial_cte_name} WHERE {npi_column} IS NOT NULL)"
     ]
     union_arms: list[str] = []
+    pure_skip_clause = ""
     if po_scope.pure_po_network_ids:
-        union_arms.append(
-            "SELECT DISTINCT _sn.npi "
-            "FROM _po_spatial_npis _sn "
-            f"WHERE EXISTS (SELECT 1 FROM {po_scope.evidence_relation_sql} _po "
-            "WHERE _po.network_id = ANY(CAST(:_po_pure_network_ids AS integer[])) "
-            "AND _po.provider_system = 'npi' "
-            "AND _po.provider_id = _sn.provider_id)"
-        )
+        pure_arm = _spatial_pure_arm_sql(po_scope, hits_cte_name=hits_cte_name)
+        if po_scope.mixed_network_ids:
+            ctes.append(f"_po_spatial_pure_npis AS MATERIALIZED ({pure_arm})")
+            union_arms.append("SELECT npi FROM _po_spatial_pure_npis")
+            pure_skip_clause = " AND _sn.npi NOT IN (SELECT npi FROM _po_spatial_pure_npis)"
+        else:
+            union_arms.append(pure_arm)
     if po_scope.mixed_network_ids:
         if po_scope.is_factored_membership:
-            mixed_ctes, mixed_arm = _spatial_mixed_factored_ctes(po_scope, schema_sql)
+            mixed_ctes, mixed_arm = _spatial_mixed_factored_ctes(
+                po_scope, schema_sql, hits_cte_name=hits_cte_name, pure_skip_clause=pure_skip_clause
+            )
             ctes.extend(mixed_ctes)
             union_arms.append(mixed_arm)
         else:
-            office_exists = _flat_mixed_office_exists_sql(
-                po_scope, provider_id_expr="_po.provider_id", network_id_expr="_po.network_id"
-            )
             union_arms.append(
-                "SELECT DISTINCT _sn.npi "
-                "FROM _po_spatial_npis _sn "
-                f"JOIN {po_scope.evidence_relation_sql} _po "
-                "ON _po.network_id = ANY(CAST(:_po_mixed_network_ids AS integer[])) "
-                "AND _po.provider_system = 'npi' "
-                "AND _po.provider_id = _sn.provider_id "
-                f"AND NOT {office_exists}"
+                _spatial_flat_mixed_arm_sql(po_scope, hits_cte_name=hits_cte_name, pure_skip_clause=pure_skip_clause)
             )
     body = " UNION ".join(union_arms) if union_arms else "SELECT NULL::bigint AS npi WHERE FALSE"
     ctes.append(f"{output_cte_name} AS MATERIALIZED ({body})")

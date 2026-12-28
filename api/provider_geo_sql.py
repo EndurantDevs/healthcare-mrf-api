@@ -29,6 +29,19 @@ from api.provider_geo_import_sql import (
     resolve_import_prefilter_plan,
     should_defer_geo_collapse,
 )
+from api.provider_geo_network_perf_sql import (
+    COMBINED_NAME_PROBE_GATE_SQL,
+    EligibleGeoScanRequest,
+    combined_name_probe_ctes_sql,
+    combined_name_probe_matched_npis_sql,
+    combined_name_probe_spatial_gate_sql,
+    combined_po_probed_evidence_prefilter,
+    optimize_native_search_page_scan,
+    optimize_network_geo_scan,
+    render_isolated_deferred_count_sql,
+    render_optimized_network_count_sql,
+    resolve_eligible_geo_scan,
+)
 from api.provider_geo_office import (
     OfficeEligibleCteSpec,
     nearby_cursor_key_column,
@@ -143,6 +156,8 @@ class PoBboxPrefilter:
     physical_base_sql: str
     evidence_probe_sql: str
     confidence_predicate_sql: str | None = None
+    evidence_relation_sql: str | None = None
+    network_ids_expr_sql: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -774,9 +789,18 @@ def build_nearby_page_edge_sql(
         if include_cursor
         else ""
     )
+    edge_where = f"ST_DWithin({_nearby_geography(nearby)}, {_GEO_CENTER}, {_GEO_RADIUS} * :page_edge_share){filters}{cursor_filter}"
+    edge_plan = optimize_network_geo_scan(
+        nearby,
+        from_sql=geo_source,
+        where_sql=edge_where,
+        default_score_expr=None,
+        need_order_score=False,
+        isolate_ownership=False,
+    )
     return f"""{scope_prefix}SELECT {distance} AS page_edge_meters
-  FROM {geo_source}
- WHERE ST_DWithin({_nearby_geography(nearby)}, {_GEO_CENTER}, {_GEO_RADIUS} * :page_edge_share){filters}{cursor_filter}
+  FROM {edge_plan.from_sql}
+ WHERE {edge_plan.where_sql}
  ORDER BY {distance}
 OFFSET :limit - 1 LIMIT 1"""
 
@@ -906,7 +930,12 @@ def _verified_geo_row_projection(nearby: NearbySqlQuery, scoped_nearby: NearbySq
 
 
 def _distinct_npi_verified_geo_cte(
-    nearby: NearbySqlQuery, *, spatial_first: bool, radius: str, raw_only: bool = False
+    nearby: NearbySqlQuery,
+    *,
+    spatial_first: bool,
+    radius: str,
+    raw_only: bool = False,
+    use_combined_name_probe: bool = False,
 ) -> str | None:
     """Deduplicate spatial offices first, then verify mrf.npi at most once per distinct NPI."""
     split = _split_provider_filters(nearby.search_extra_clause, nearby.ilike_clause)
@@ -923,11 +952,18 @@ def _distinct_npi_verified_geo_cte(
     _npi_col, geo_source, filters = _native_geo_source(
         scoped_nearby, spatial_first=spatial_first, defer_provider_checks=True
     )
+    spatial_gate = ""
+    if nearby.ilike_clause:
+        spatial_gate = (
+            combined_name_probe_spatial_gate_sql(_MAX_NETWORK_NAME_PROBE_NPIS)
+            if use_combined_name_probe
+            else "\n       AND EXISTS (SELECT 1 FROM matched_provider_npis)"
+        )
     spatial_cte = _eligible_geo_cte_sql(
         scoped_nearby,
         npi_column="a.npi",
         geo_source=geo_source,
-        filters=f"{filters}\n       AND a.npi IS NOT NULL",
+        filters=f"{filters}\n       AND a.npi IS NOT NULL{spatial_gate}",
         radius=radius,
         preceding_ctes="",
         relation_name="spatial_eligible_geo",
@@ -937,17 +973,14 @@ def _distinct_npi_verified_geo_cte(
     row_projection = _verified_geo_row_projection(nearby, scoped_nearby, raw_only=raw_only)
     if nearby.ilike_clause:
         verified_cte = _full_join_verified_geo_sql(
-            row_projection,
-            "matched_provider_npis",
-            "m",
-            "npi",
-            primary_check.replace("u.npi_code", "joined.npi_code"),
+            row_projection, "matched_provider_npis", "m", "npi", primary_check.replace("u.npi_code", "joined.npi_code")
         )
-        return f"""matched_provider_npis AS MATERIALIZED (
-    SELECT d.npi FROM mrf.npi AS d WHERE TRUE{provider_predicates}
-),
-{spatial_cte},
-{verified_cte}"""
+        matched_body = (
+            combined_name_probe_matched_npis_sql(provider_predicates, _MAX_NETWORK_NAME_PROBE_NPIS)
+            if use_combined_name_probe
+            else f"    SELECT d.npi FROM mrf.npi AS d WHERE TRUE{provider_predicates}"
+        )
+        return f"matched_provider_npis AS MATERIALIZED (\n{matched_body}\n),\n{spatial_cte},\n{verified_cte}"
     distinct_verified_sql = (
         "(SELECT u.npi_code FROM (SELECT DISTINCT npi_code FROM spatial_eligible_geo) AS u "
         f"WHERE {_provider_exists_sql('u.npi_code', provider_predicates)}{primary_check})"
@@ -964,6 +997,7 @@ def _native_eligible_geo_cte(
     cursor_bounded: bool = False,
     defer_provider_checks: bool = False,
     raw_only: bool = False,
+    use_combined_name_probe: bool = False,
 ) -> str:
     """Build the deduplicated eligible-address CTE for cursor and custom-import geo queries."""
     on_search = bool(nearby.search_table_sql)
@@ -982,13 +1016,23 @@ def _native_eligible_geo_cte(
         and _search_npi_source(nearby) == _LIVE_NPI_SOURCE
     ):
         verified_cte = _distinct_npi_verified_geo_cte(
-            nearby, spatial_first=spatial_first, radius=radius, raw_only=raw_only
+            nearby,
+            spatial_first=spatial_first,
+            radius=radius,
+            raw_only=raw_only,
+            use_combined_name_probe=use_combined_name_probe,
         )
         if verified_cte is not None:
             return verified_cte
     npi_column, geo_source, filters = _native_geo_source(
         nearby, spatial_first=spatial_first, defer_provider_checks=defer_provider_checks
     )
+    if use_combined_name_probe:
+        filters = (
+            f"\n       AND {COMBINED_NAME_PROBE_GATE_SQL}"
+            f"\n       AND ((SELECT n FROM _combined_name_probe_count) > {_MAX_NETWORK_NAME_PROBE_NPIS}"
+            " OR a.npi = ANY(ARRAY(SELECT npi FROM _combined_name_probe)))" + filters
+        )
     preceding_ctes = ""
     if projected_plan_membership is not None:
         preceding_ctes, npi_column, geo_source, filters = _plan_prefilter_source(
@@ -1088,7 +1132,11 @@ def _render_distinct_eligible_geo_sql(spec: RawGeoCteSpec, office_page_cols: str
     address_key_columns = ",\n           ".join(f"a.{col} AS _geo_address_{col}" for col in spec.row_keys)
     id_col = nearby_identity_column(spec.nearby)
     office_tie_order = nearby_office_member_tie_order(spec.nearby, alias="a")
-    score_order = _nearby_effective_score_order_sql(spec.nearby)
+    score_order = (
+        f"{spec.score_expr} DESC NULLS LAST,\n              "
+        if spec.nearby.search_table_sql and spec.score_expr
+        else _nearby_effective_score_order_sql(spec.nearby)
+    )
     return f"""{spec.preceding_ctes}{spec.relation_name} AS MATERIALIZED (
     SELECT DISTINCT ON ({spec.npi_column}, a.{id_col})
            {spec.npi_column} AS npi_code, a.address_key,
@@ -1117,7 +1165,20 @@ def _eligible_geo_cte_sql(
     """Render the standard DISTINCT ON eligible-address CTE."""
     row_keys = _address_row_key_columns(nearby.address_table_sql)
     geography = _nearby_geography(nearby)
-    where_sql = f"ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}"
+    preceding_ctes, npi_column, geography, geo_source, where_sql, score_expr, cal_score = resolve_eligible_geo_scan(
+        nearby,
+        EligibleGeoScanRequest(
+            preceding_ctes=preceding_ctes,
+            relation_name=relation_name,
+            npi_column=npi_column,
+            geography=geography,
+            geo_source=geo_source,
+            where_sql=f"ST_DWithin({geography}, {_GEO_CENTER}, {radius}){filters}",
+            row_keys=row_keys,
+            default_score=nearby_effective_score_expr_sql(nearby, alias="a"),
+            cal_score=nearby_calibrated_score_expr_sql(nearby, alias="a"),
+        ),
+    )
     spec = RawGeoCteSpec(
         nearby,
         preceding_ctes,
@@ -1127,8 +1188,8 @@ def _eligible_geo_cte_sql(
         geo_source,
         where_sql,
         row_keys,
-        nearby_effective_score_expr_sql(nearby, alias="a"),
-        nearby_calibrated_score_expr_sql(nearby, alias="a"),
+        score_expr,
+        cal_score,
     )
     if raw_only:
         return render_raw_geo_cte_sql(spec)
@@ -1571,9 +1632,42 @@ _po_bbox_candidates AS MATERIALIZED (
 """
 
 
-def _po_bbox_keys_cte(prefilter: PoBboxPrefilter) -> str:
+def _po_bbox_keys_cte(prefilter: PoBboxPrefilter, *, use_combined_name_probe: bool = False) -> str:
     """Build the index-only bounding-box candidate key CTE against the retained base heap."""
     confidence_line = f"\n       AND {prefilter.confidence_predicate_sql}" if prefilter.confidence_predicate_sql else ""
+    probe_gate = ""
+    inner_probe_gate = ""
+    if use_combined_name_probe:
+        inner_probe_gate = f"\n                 AND {COMBINED_NAME_PROBE_GATE_SQL}"
+        probe_gate = (
+            f"\n       AND {COMBINED_NAME_PROBE_GATE_SQL}"
+            f"\n       AND ((SELECT n FROM _combined_name_probe_count) > {_MAX_NETWORK_NAME_PROBE_NPIS}"
+            " OR b.npi = ANY(ARRAY(SELECT npi FROM _combined_name_probe)))"
+        )
+    if prefilter.evidence_relation_sql and prefilter.network_ids_expr_sql:
+        return f"""_po_bbox_hits AS MATERIALIZED (
+    SELECT DISTINCT b.npi, b.address_key, _pe.network_id
+      FROM {prefilter.physical_base_sql} AS b
+      JOIN (
+          SELECT DISTINCT _po.network_id, _po.provider_id
+            FROM {prefilter.evidence_relation_sql} AS _po
+           WHERE _po.network_id = ANY({prefilter.network_ids_expr_sql})
+             AND _po.provider_system = 'npi'{inner_probe_gate}
+      ) AS _pe
+        ON _pe.provider_id = lpad(b.npi::text, 10, '0') COLLATE "C"
+     WHERE b.lat BETWEEN :_po_bbox_min_lat AND :_po_bbox_max_lat
+       AND b.long BETWEEN :_po_bbox_min_long AND :_po_bbox_max_long
+       AND b.lat IS NOT NULL
+       AND b.long IS NOT NULL
+       AND b.npi IS NOT NULL
+       AND b.address_key IS NOT NULL
+       AND COALESCE(b.address_precision, '') <> 'city_zip'
+       AND b.type IN ('primary', 'secondary', 'practice', 'site'){confidence_line}{probe_gate}
+),
+_po_bbox_keys AS MATERIALIZED (
+    SELECT DISTINCT npi, address_key FROM _po_bbox_hits
+),
+"""
     return f"""_po_bbox_keys AS MATERIALIZED (
     SELECT DISTINCT b.npi, b.address_key
       FROM {prefilter.physical_base_sql} AS b
@@ -1584,7 +1678,7 @@ def _po_bbox_keys_cte(prefilter: PoBboxPrefilter) -> str:
        AND b.npi IS NOT NULL
        AND b.address_key IS NOT NULL
        AND COALESCE(b.address_precision, '') <> 'city_zip'
-       AND b.type IN ('primary', 'secondary', 'practice', 'site'){confidence_line}
+       AND b.type IN ('primary', 'secondary', 'practice', 'site'){confidence_line}{probe_gate}
        AND {prefilter.evidence_probe_sql}
 ),
 """
@@ -1595,12 +1689,13 @@ def _po_bbox_eligible_geo_cte(
     *,
     spatial_first: bool = False,
     cursor_bounded: bool = False,
+    use_combined_name_probe: bool = False,
 ) -> str:
     """Narrow retained unified base rows through the covering (lat, long) index before heap hydration."""
     prefilter = nearby.po_bbox_prefilter
     if prefilter is None:
         raise ValueError("po_bbox_prefilter is required")
-    preceding = _po_bbox_keys_cte(prefilter)
+    preceding = _po_bbox_keys_cte(prefilter, use_combined_name_probe=use_combined_name_probe)
     defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
     candidate_from = "_po_bbox_keys AS _bk"
     if defer_primary:
@@ -1681,12 +1776,23 @@ def _po_evidence_eligible_geo_cte(
     *,
     spatial_first: bool = False,
     cursor_bounded: bool = False,
+    use_combined_name_probe: bool = False,
 ) -> str:
     """Drive retained-base PO geo from bounded evidence NPIs via the NPI address index."""
     prefilter = nearby.po_evidence_prefilter
     if prefilter is None:
         raise ValueError("po_evidence_prefilter is required")
-    preceding = f"_po_ev_npis AS MATERIALIZED (\n    {prefilter.evidence_npis_sql}\n),\n"
+    if use_combined_name_probe:
+        preceding = (
+            "_po_ev_npis AS MATERIALIZED (\n"
+            f"    SELECT _ev_raw.npi FROM ({prefilter.evidence_npis_sql}) AS _ev_raw\n"
+            f"     WHERE {COMBINED_NAME_PROBE_GATE_SQL}\n"
+            f"       AND ((SELECT n FROM _combined_name_probe_count) > {_MAX_NETWORK_NAME_PROBE_NPIS}"
+            " OR _ev_raw.npi = ANY(ARRAY(SELECT npi FROM _combined_name_probe)))\n"
+            "),\n"
+        )
+    else:
+        preceding = f"_po_ev_npis AS MATERIALIZED (\n    {prefilter.evidence_npis_sql}\n),\n"
     narrow_cte, candidate_from = _po_evidence_narrowing_cte(nearby, prefilter)
     preceding += narrow_cte
     defer_primary = nearby.use_taxonomy_filter and nearby.primary_only
@@ -1730,13 +1836,29 @@ def _po_branch_eligible_geo_cte(
     *,
     spatial_first: bool = False,
     cursor_bounded: bool = False,
+    use_combined_name_probe: bool = False,
 ) -> str:
     if not po_base.search_table_sql:
         if po_base.po_evidence_prefilter is not None:
-            return _po_evidence_eligible_geo_cte(po_base, spatial_first=spatial_first, cursor_bounded=cursor_bounded)
+            return _po_evidence_eligible_geo_cte(
+                po_base,
+                spatial_first=spatial_first,
+                cursor_bounded=cursor_bounded,
+                use_combined_name_probe=use_combined_name_probe,
+            )
         if po_base.po_bbox_prefilter is not None:
-            return _po_bbox_eligible_geo_cte(po_base, spatial_first=spatial_first, cursor_bounded=cursor_bounded)
-    return _native_eligible_geo_cte(po_base, spatial_first=spatial_first, cursor_bounded=cursor_bounded)
+            return _po_bbox_eligible_geo_cte(
+                po_base,
+                spatial_first=spatial_first,
+                cursor_bounded=cursor_bounded,
+                use_combined_name_probe=use_combined_name_probe,
+            )
+    return _native_eligible_geo_cte(
+        po_base,
+        spatial_first=spatial_first,
+        cursor_bounded=cursor_bounded,
+        use_combined_name_probe=use_combined_name_probe,
+    )
 
 
 def _combined_po_geo_body(
@@ -1746,6 +1868,7 @@ def _combined_po_geo_body(
     *,
     spatial_first: bool = False,
     cursor_bounded: bool = False,
+    use_combined_name_probe: bool = False,
 ) -> str:
     """Build the provider-only CTE body for combined office + PO geo search."""
     po_spatial_scope = po_branch.po_spatial_scope
@@ -1753,12 +1876,25 @@ def _combined_po_geo_body(
         from api.network_provider_only_scope import spatial_eligible_po_npis_ctes_sql
 
         po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None, plan_member_sql=None)
-        po_inner = _po_branch_eligible_geo_cte(po_base, spatial_first=spatial_first, cursor_bounded=cursor_bounded)
+        po_inner = _po_branch_eligible_geo_cte(
+            po_base,
+            spatial_first=spatial_first,
+            cursor_bounded=cursor_bounded,
+            use_combined_name_probe=use_combined_name_probe,
+        )
+        has_bbox_hits = (
+            not po_base.search_table_sql
+            and po_base.po_evidence_prefilter is None
+            and po_base.po_bbox_prefilter is not None
+            and bool(po_base.po_bbox_prefilter.evidence_relation_sql)
+            and bool(po_base.po_bbox_prefilter.network_ids_expr_sql)
+        )
         po_filter_ctes = spatial_eligible_po_npis_ctes_sql(
             po_spatial_scope,
             spatial_cte_name=_NATIVE_GEO_RELATION,
             npi_column="npi_code",
             output_cte_name="_po_eligible_spatial_npis",
+            hits_cte_name="_po_bbox_hits" if has_bbox_hits else None,
         )
         prefixed_keys = ", ".join(f"_s._geo_address_{col}" for col in row_keys)
         return (
@@ -1769,12 +1905,38 @@ def _combined_po_geo_body(
             "     WHERE _s.npi_code IN (SELECT npi FROM _po_eligible_spatial_npis)"
         )
     po_base = replace(po_branch, combined_po_branch=None, po_spatial_scope=None)
-    po_inner = _po_branch_eligible_geo_cte(po_base, spatial_first=spatial_first, cursor_bounded=cursor_bounded)
+    po_inner = _po_branch_eligible_geo_cte(
+        po_base,
+        spatial_first=spatial_first,
+        cursor_bounded=cursor_bounded,
+        use_combined_name_probe=use_combined_name_probe,
+    )
     return (
         f"WITH {po_inner}\n"
         f"    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 1 AS _geo_arm\n"
         f"      FROM {_NATIVE_GEO_RELATION}"
     )
+
+
+def _shared_combined_name_predicates(
+    office_nearby: NearbySqlQuery, po_branch: NearbySqlQuery
+) -> tuple[str, str, str] | None:
+    """Return ``(office_a_extra, po_a_extra, provider_predicates)`` when both combined branches share a trigram name probe."""
+    if not office_nearby.ilike_clause or not office_nearby.name_has_trigram or office_nearby.search_provider_facts:
+        return None
+    if po_branch.ilike_clause != office_nearby.ilike_clause:
+        return None
+    office_split = _split_provider_filters(
+        office_nearby.search_extra_clause if office_nearby.search_table_sql else office_nearby.extra_clause,
+        office_nearby.ilike_clause,
+    )
+    po_split = _split_provider_filters(
+        po_branch.search_extra_clause if po_branch.search_table_sql else po_branch.extra_clause,
+        po_branch.ilike_clause,
+    )
+    if office_split is None or po_split is None or office_split[1] != po_split[1] or not office_split[1].strip():
+        return None
+    return office_split[0], po_split[0], office_split[1]
 
 
 def _combined_eligible_geo_cte(
@@ -1791,11 +1953,24 @@ def _combined_eligible_geo_cte(
     row_keys = _address_row_key_columns(office_nearby.address_table_sql)
     key_cols = ", ".join(f"_geo_address_{col}" for col in row_keys)
     key_order = ", ".join(f"_geo_address_{col} ASC" for col in row_keys)
-    office_inner = _native_eligible_geo_cte(office_nearby, spatial_first=spatial_first, cursor_bounded=cursor_bounded)
-    po_body = _combined_po_geo_body(
-        po_branch, row_keys, key_cols, spatial_first=spatial_first, cursor_bounded=cursor_bounded
+    shared_name = _shared_combined_name_predicates(office_nearby, po_branch)
+    probe_ctes = combined_name_probe_ctes_sql(shared_name[2]) if shared_name is not None else ""
+    use_probe = shared_name is not None
+    office_inner = _native_eligible_geo_cte(
+        office_nearby,
+        spatial_first=spatial_first,
+        cursor_bounded=cursor_bounded,
+        use_combined_name_probe=use_probe,
     )
-    return f"""_office_eligible_geo AS MATERIALIZED (
+    po_body = _combined_po_geo_body(
+        po_branch,
+        row_keys,
+        key_cols,
+        spatial_first=spatial_first,
+        cursor_bounded=cursor_bounded,
+        use_combined_name_probe=use_probe,
+    )
+    return f"""{probe_ctes}_office_eligible_geo AS MATERIALIZED (
     WITH {office_inner}
     SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 0 AS _geo_arm
       FROM {_NATIVE_GEO_RELATION}
@@ -2048,10 +2223,25 @@ def build_native_nearby_sql(
     return _native_fallback_page(nearby, extra_clause, cursor_clause)
 
 
-def page_total(page_rows: Sequence[Any]) -> int | None:
+def page_total(page_rows: Sequence[Any] | None) -> int | None:
     """Return the total that a page statement counted along with its rows."""
     total = getattr(page_rows[0], "_mapping", {}).get("_geo_total") if page_rows else None
     return None if total is None else int(total)
+
+
+def resolved_page_total(
+    carried_total: int | None,
+    page_rows: Sequence[Any] | None,
+    *,
+    has_cursor: bool,
+) -> int | None:
+    """Resolve known total from cursor, page metadata, or an empty page-1 result."""
+    known_total = carried_total if carried_total is not None else page_total(page_rows)
+    if known_total is not None:
+        return known_total
+    if not has_cursor and page_rows is not None and not page_rows:
+        return 0
+    return None
 
 
 _COMBINED_EDGE_MULTIPLIERS = (1, 4, 16)
@@ -2265,6 +2455,64 @@ def _can_use_bounded_combined_po(nearby: NearbySqlQuery) -> bool:
     )
 
 
+async def _try_combined_po_name_probe_batch(
+    connection,
+    nearby: NearbySqlQuery,
+    cursor_clause: str,
+    batch_parameters_by_name: Mapping[str, object],
+    clean_options_by_name: Mapping[str, Any],
+    probe_cache_by_key: dict[tuple[str, int], list[int] | None] | None,
+) -> Sequence[Any] | None:
+    """Run one bounded mrf.npi name probe shared by both combined office + PO geo branches."""
+    po_branch = nearby.combined_po_branch
+    if po_branch is None:
+        return None
+    office_nearby = replace(nearby, combined_po_branch=None, po_spatial_scope=None)
+    shared_name = _shared_combined_name_predicates(office_nearby, po_branch)
+    if shared_name is None:
+        return None
+    office_a_extra, po_a_extra, provider_predicates = shared_name
+    probed_npis = await _cached_probe_npis(
+        connection,
+        nearby,
+        provider_predicates,
+        batch_parameters_by_name,
+        _MAX_NETWORK_NAME_PROBE_NPIS,
+        probe_cache_by_key,
+    )
+    if probed_npis is None:
+        return None
+    if not probed_npis:
+        return []
+    npi_filter = "\n          AND a.npi = ANY(CAST(:_probe_matched_npis AS bigint[]))"
+    probed_ev = combined_po_probed_evidence_prefilter(po_branch)
+    if probed_ev is not None:
+        from api.network_provider_only_npi import _strip_redundant_po_evidence_probe
+
+        cleaned_po_extra = _strip_redundant_po_evidence_probe(po_a_extra, po_branch.po_spatial_scope)
+        probed_po = replace(
+            po_branch,
+            extra_clause=cleaned_po_extra,
+            ilike_clause="",
+            po_bbox_prefilter=None,
+            po_evidence_prefilter=probed_ev,
+        )
+    else:
+        probed_po = replace(po_branch, extra_clause=po_a_extra + npi_filter, ilike_clause="")
+    probed_nearby = replace(
+        nearby,
+        extra_clause=office_a_extra + npi_filter,
+        ilike_clause="",
+        combined_po_branch=probed_po,
+    )
+    probed_sql = build_native_nearby_sql(probed_nearby, cursor_clause=cursor_clause, **clean_options_by_name)
+    return await connection.all(
+        text(probed_sql),
+        **batch_parameters_by_name,
+        _probe_matched_npis=probed_npis,
+    )
+
+
 async def _try_name_probe_nearby_batch(
     connection,
     nearby: NearbySqlQuery,
@@ -2274,7 +2522,9 @@ async def _try_name_probe_nearby_batch(
     probe_cache_by_key: dict[tuple[str, int], list[int] | None] | None,
 ) -> Sequence[Any] | None:
     if nearby.combined_po_branch is not None:
-        return None
+        return await _try_combined_po_name_probe_batch(
+            connection, nearby, cursor_clause, batch_parameters_by_name, clean_options_by_name, probe_cache_by_key
+        )
     if clean_options_by_name.get("use_search_page") and nearby.search_table_sql:
         if not cursor_clause:
             uncounted_rows = await fetch_unscoped_name_page(
@@ -2358,10 +2608,26 @@ def _deferred_nearby_count_sql(
     primary_check = _primary_taxonomy_exists_sql(nearby, npi_expr="nearby_npis.npi") if defer_primary else ""
     plan_check = f"nearby_npis.npi IN ({plan_member_sql})\n   AND " if plan_member_sql is not None else ""
     provider_check = _provider_exists_sql("nearby_npis.npi", provider_predicates)
+    plan = optimize_network_geo_scan(
+        nearby,
+        from_sql=f"{source_table_sql} AS a",
+        where_sql=predicates,
+        default_score_expr=None,
+        need_order_score=False,
+        isolate_ownership=True,
+    )
+    if plan.needs_candidate_isolation:
+        return render_isolated_deferred_count_sql(
+            plan=plan,
+            id_col=id_col,
+            plan_check=plan_check,
+            provider_check=provider_check,
+            primary_check=primary_check,
+        )
     return f"""WITH nearby_npis AS MATERIALIZED (
     SELECT a.npi, COUNT(DISTINCT a.{id_col}) AS office_count
-      FROM {source_table_sql} AS a
-     WHERE {predicates}
+      FROM {plan.from_sql}
+     WHERE {plan.where_sql}
      GROUP BY a.npi
 )
 SELECT COALESCE(sum(nearby_npis.office_count), 0)::bigint AS total_count
@@ -2588,9 +2854,8 @@ def _search_nearby_count_sql(nearby: NearbySqlQuery, bbox_clause: str) -> str:
             search_npi_source=_search_npi_source,
         )
     predicates = _search_geo_predicates(nearby, taxonomy_where) + "\n   " + bbox_clause
-    return f"""SELECT {total} AS total_count
-  FROM {nearby.search_table_sql} AS a{_search_npi_source(nearby)[1]}
- WHERE {predicates};"""
+    from_sql = f"{nearby.search_table_sql} AS a{_search_npi_source(nearby)[1]}"
+    return render_optimized_network_count_sql(nearby, from_sql=from_sql, where_sql=predicates, total_expr=total)
 
 
 GEO_ENTITY_TYPE_PREDICATE = "d.entity_type_code = :entity_type_code"
@@ -2697,15 +2962,21 @@ def _native_search_page(nearby: NearbySqlQuery) -> str:
     id_col = nearby_identity_column(nearby)
     office_tie_order = nearby_office_member_tie_order(nearby, alias="a")
     office_page_cols = nearby_office_page_columns(nearby, alias="a")
-    score_order = _nearby_effective_score_order_sql(nearby, alias="a")
+    page_from, page_where, score_order = optimize_native_search_page_scan(
+        nearby,
+        from_sql=f"{nearby.search_table_sql} AS a{npi_join}",
+        where_sql=predicates,
+        default_score_expr=nearby_effective_score_expr_sql(nearby, alias="a"),
+        fallback_order_sql=_nearby_effective_score_order_sql(nearby, alias="a"),
+    )
     return f"""WITH {scope_prefix}page_geo AS MATERIALIZED (
     SELECT pg_rows.*,
            ROW_NUMBER() OVER () AS _geo_page_position
       FROM (
           SELECT {npi_column} AS npi_code, a.address_key, a.location_key AS _geo_address_location_key,
                  a.geo <-> {_GEO_CENTER} AS cursor_distance_meters{office_page_cols}
-            FROM {nearby.search_table_sql} AS a{npi_join}
-           WHERE {predicates}
+            FROM {page_from}
+           WHERE {page_where}
            ORDER BY a.geo <-> {_GEO_CENTER},
                     a.npi, a.{id_col},
                     {office_tie_order}{score_order}CASE a.type WHEN 'primary' THEN 0 WHEN 'practice' THEN 1 WHEN 'site' THEN 2 WHEN 'secondary' THEN 3 ELSE 9 END,
