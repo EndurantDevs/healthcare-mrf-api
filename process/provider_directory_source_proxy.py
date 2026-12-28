@@ -105,7 +105,7 @@ def _credential_url(url, pairs):
 def is_humana_continuation_token_url(directory, url: str) -> bool:
     """Detect Humana continuation URLs carrying the server-issued continuation token."""
     canonical_url = directory._canonical_base(url)
-    humana_base = directory.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_base = directory.humana.LEGACY_BASE
     if not canonical_url or not (canonical_url == humana_base or canonical_url.startswith(f"{humana_base}/")):
         return False
     return any(
@@ -282,6 +282,7 @@ class SourceProxyRun:
         if any(
             directory._uses_uhc_official_file_connector(source_record)
             or directory._uses_alohr_graphql_connector(source_record)
+            or self._identity(source_record)[1] == directory.humana.API_BASE
             for source_record in enabled_sources
         ):
             raise SourceProxyError("source_proxy_transport_unsupported")

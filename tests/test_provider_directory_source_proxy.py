@@ -931,8 +931,17 @@ def _configure_source_proxy(monkeypatch, source_record):
 
 
 @pytest.mark.asyncio
+async def test_humana_gateway_requires_direct_transport(monkeypatch):
+    source_by_field = {"source_id": "synthetic-humana", "canonical_api_base": importer.humana.API_BASE}
+    _configure_source_proxy(monkeypatch, source_by_field)
+    with pytest.raises(proxy.SourceProxyError, match="source_proxy_transport_unsupported"):
+        async with scope(monkeypatch, [], [source_by_field]):
+            pytest.fail("the gateway must reject proxy binding before dispatch")
+
+
+@pytest.mark.asyncio
 async def test_humana_continuation_403_defers_blocked_proxy_and_rotates(monkeypatch):
-    humana_base = importer.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_base = importer.humana.LEGACY_BASE
     humana_source_by_field = {
         "source_id": "synthetic-humana",
         "canonical_api_base": humana_base,
@@ -952,7 +961,7 @@ async def test_humana_continuation_403_defers_blocked_proxy_and_rotates(monkeypa
 
 @pytest.mark.asyncio
 async def test_humana_cold_page_403_does_not_rotate_proxies(monkeypatch):
-    humana_base = importer.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_base = importer.humana.LEGACY_BASE
     humana_source_by_field = {
         "source_id": "synthetic-humana",
         "canonical_api_base": humana_base,
@@ -992,7 +1001,7 @@ async def test_cigna_429_defers_proxy_and_rotates(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_humana_all_proxies_403_returns_403_with_retry_audit(monkeypatch):
-    humana_base = importer.HUMANA_PROVIDER_DIRECTORY_BASE
+    humana_base = importer.humana.LEGACY_BASE
     humana_source_by_field = {
         "source_id": "synthetic-humana",
         "canonical_api_base": humana_base,

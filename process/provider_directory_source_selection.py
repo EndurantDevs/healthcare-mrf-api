@@ -64,6 +64,7 @@ from process import provider_directory_generic_source_policy as source_policy
 from process import provider_directory_healthpartners as healthpartners
 from process import provider_directory_highmark as highmark
 from process import provider_directory_hmsa as hmsa
+from process import provider_directory_humana as humana
 from process import provider_directory_mclaren as mclaren
 from process import provider_directory_medica as medica
 from process import provider_directory_medmutual as medmutual
@@ -435,11 +436,14 @@ def pagination_start_url(directory, source, url):
     return directory._url_with_replaced_query_item(sorted_url, offset_parameter, "0")
 
 
+API_KEY_HEADERS = {**dict.fromkeys(highmark.API_BASES, highmark.KEY_HEADER), humana.API_BASE: humana.KEY_HEADER}
+
+
 def is_credentialed_rest_source(directory, source_record):
     """Keep authenticated connection reuse limited to reviewed directories."""
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
     return (
-        api_base in highmark.API_BASES
+        api_base in API_KEY_HEADERS
         or api_base == healthpartners.API_BASE
         or bool(api_base and api_base == getattr(getattr(directory, "anthem", None), "API_BASE", None))
     )
@@ -536,6 +540,8 @@ def credentialed_rest_request_allowed(directory, source_record, url):
     if not is_credentialed_rest_source(directory, source_record):
         return False
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
+    if api_base == humana.API_BASE and url.partition("?")[0] not in humana.REQUEST_PATHS:
+        return False
     try:
         parsed = urllib.parse.urlsplit(url)
         normalized = parsed._replace(path=posixpath.normpath(urllib.parse.unquote(parsed.path))).geturl()
@@ -578,7 +584,7 @@ def require_credentialed_rest_spec(directory, source_record, spec):
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
     approved_token_url = healthpartners.TOKEN_URL if api_base == healthpartners.API_BASE else directory.anthem.TOKEN_URL
     if oauth and (
-        api_base in highmark.API_BASES
+        api_base in API_KEY_HEADERS
         or directory._resolve_secret_text(oauth.get("token_url") or oauth.get("tokenUrl")) != approved_token_url
     ):
         raise ValueError("provider_directory_credential_token_url_unapproved")
@@ -653,11 +659,14 @@ async def credentialed_rest_options(directory, source_record, url, *, rejected_a
     spec = directory._credential_spec_for_source(source_record)
     require_credentialed_rest_spec(directory, source_record, spec)
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base in highmark.API_BASES:
+    if api_base in API_KEY_HEADERS:
+        header = API_KEY_HEADERS[api_base]
         api_key = directory._api_key_header(spec)
         headers_by_name = {}
-        if api_key and api_key[0].lower() == highmark.KEY_HEADER.lower():
-            headers_by_name[highmark.KEY_HEADER] = api_key[1]
+        if api_key and api_key[0].lower() == header.lower():
+            headers_by_name[header] = api_key[1]
+            if api_base == humana.API_BASE:
+                headers_by_name["Accept"] = "application/json"
         return {"headers": headers_by_name}
     oauth = directory._oauth2_spec(spec)
 
@@ -1691,7 +1700,7 @@ async def send_authenticated_page(directory, source_record, url, *, timeout, hea
     """Send one authorized page with the existing verified transport and exact URL bytes."""
     session = directory.source_selection.credentialed_rest_session(directory, source_record, url)
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if session is not None or api_base in highmark.API_BASES:
+    if session is not None or api_base in API_KEY_HEADERS:
         owner = (
             contextlib.nullcontext(session)
             if session is not None
@@ -1716,7 +1725,7 @@ async def fetch_credentialed_rest_json(directory, source_record, url, *, timeout
     """Keep missing credentials and unverified sessions out of anonymous transport."""
     options = await directory.source_selection.credentialed_rest_options(directory, source_record, url, timeout=timeout)
     api_base = directory._canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    required_header = highmark.KEY_HEADER.lower() if api_base in highmark.API_BASES else "authorization"
+    required_header = API_KEY_HEADERS.get(api_base, "authorization").lower()
     if not any(name.lower() == required_header and header_value for name, header_value in options["headers"].items()):
         return None, None, "provider_directory_credentials_unavailable", 0
     total_elapsed_ms = 0
@@ -2115,6 +2124,8 @@ def is_empty_self_cursor_base(canonical_api_base: str | None) -> bool:
 
 def resolved_source_next_url(api_base: str | None, current_url: str, next_link: str) -> str | None:
     """Resolve source-specific continuation links before generic urljoin normalization."""
+    if api_base == humana.API_BASE:
+        return humana.next_url(current_url, next_link)
     if carefirst.is_api_base(api_base):
         assert api_base is not None
         return carefirst.resolved_next_url(api_base, current_url, next_link)

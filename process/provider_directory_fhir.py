@@ -100,6 +100,7 @@ from process import provider_directory_compact_v2 as compact_v2
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
 from process import provider_directory_highmark as highmark
+from process import provider_directory_humana as humana
 from process import provider_directory_import_completion as import_completion_policy
 from process import provider_directory_incremental_baseline as incremental_baseline
 from process import provider_directory_incremental_probe as incremental_probe
@@ -1325,7 +1326,7 @@ AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES = (
 UHC_INTEROPERABILITY_APIS_URL = "https://www.uhc.com/legal/interoperability-apis"
 UHC_PROVIDER_DIRECTORY_BASE = "https://flex.optum.com/fhirpublic/R4"
 UHC_PROVIDER_DIRECTORY_METADATA_URL = f"{UHC_PROVIDER_DIRECTORY_BASE}/metadata"
-HUMANA_PROVIDER_DIRECTORY_BASE = "https://fhir.humana.com/api"
+HUMANA_PROVIDER_DIRECTORY_BASE = humana.API_BASE
 HUMANA_PROVIDER_DIRECTORY_METADATA_URL = f"{HUMANA_PROVIDER_DIRECTORY_BASE}/metadata"
 IEHP_PROVIDER_DIRECTORY_BASE = "https://fhir.iehp.org/provider-directory"
 IEHP_PROVIDER_DIRECTORY_METADATA_URL = f"{IEHP_PROVIDER_DIRECTORY_BASE}/metadata"
@@ -3403,6 +3404,8 @@ def _candidate_base_urls(source_record: dict[str, Any]) -> list[str]:
 def _candidate_metadata_urls(
     source_record: dict[str, Any],
 ) -> list[tuple[str, str]]:
+    if _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base")) == humana.API_BASE:
+        return [(humana.API_BASE, HUMANA_PROVIDER_DIRECTORY_METADATA_URL)]
     census_contract = current_version_census_contract(source_record)
     if census_contract is not None:
         api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
@@ -5776,51 +5779,14 @@ def _humana_provider_directory_override(
     source_detail = (_clean_text(seed_row_by_field.get("source_detail")) or "").lower()
     should_override = (
         api_base == HUMANA_PROVIDER_DIRECTORY_BASE
-        or bool(api_base and api_base.startswith(f"{HUMANA_PROVIDER_DIRECTORY_BASE}/"))
+        or api_base == humana.LEGACY_BASE
+        or bool(api_base and api_base.startswith(f"{humana.LEGACY_BASE}/"))
         or any("fhir.humana.com/api" in url for url in (portal_url, source_url))
         or ("humana" in source_detail and "fhir.humana.com" in source_detail)
     )
     if not should_override:
         return None
-    supported_resources = [
-        "InsurancePlan",
-        "Location",
-        "Organization",
-        "OrganizationAffiliation",
-        "Practitioner",
-        "PractitionerRole",
-    ]
-    return {
-        "api_base": HUMANA_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": HUMANA_PROVIDER_DIRECTORY_BASE,
-        "plan_name": None,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": {
-            field: f"{endpoint}?_total=none"
-            for field, endpoint in _source_override_endpoint_fields(HUMANA_PROVIDER_DIRECTORY_BASE).items()
-        },
-        "metadata": {
-            "provider_directory_override": "humana_public_fhir_api",
-            "provider_directory_override_reason": "Public carrier-wide FHIR; ignore stale OAuth and product labels.",
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": HUMANA_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_metadata_url": HUMANA_PROVIDER_DIRECTORY_METADATA_URL,
-            "provider_directory_supported_resources": supported_resources,
-            "provider_directory_fully_enumerable_resources": supported_resources,
-            "provider_directory_expected_nonempty_resources": supported_resources,
-            "provider_directory_coverage_mode": "carrier_directory",
-            "provider_directory_directory_scope": "carrier",
-            "provider_directory_plan_provenance_neutralized": True,
-            "provider_directory_acquisition_enabled": True,
-            "provider_directory_original_alias": {
-                "org_name": _clean_text(seed_row_by_field.get("org_name")),
-                "plan_name": _clean_text(seed_row_by_field.get("plan_name")),
-                "api_base": _canonical_base(seed_row_by_field.get("api_base")),
-            },
-        },
-    }
+    return humana.gateway_override(sys.modules[__name__], seed_row_by_field)
 
 
 def _iehp_provider_directory_override(seed_row: dict[str, Any]) -> dict[str, Any] | None:
@@ -55767,8 +55733,11 @@ def _resource_import_group_key(source: dict[str, Any]) -> tuple[str, str, tuple[
     proxy_run = source_proxy.current_run()
     if source_selection.is_anonymous_directory_source(sys.modules[__name__], source):
         credential_descriptor_by_field = None
-    elif api_base in highmark.API_BASES:
-        credential_descriptor_by_field = {"header_names": [highmark.KEY_HEADER], "query_param_names": []}
+    elif api_base in source_selection.API_KEY_HEADERS:
+        credential_descriptor_by_field = {
+            "header_names": [source_selection.API_KEY_HEADERS[api_base]],
+            "query_param_names": [],
+        }
     elif proxy_run is not None and source.get("source_id") in proxy_run.descriptors:
         credential_descriptor_by_field = proxy_run.descriptors[source["source_id"]]
     else:
