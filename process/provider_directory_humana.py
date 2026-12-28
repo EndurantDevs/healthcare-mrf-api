@@ -66,3 +66,41 @@ def gateway_override(directory, seed_row_by_field):
             },
         },
     }
+
+
+def _smaller_continuation(url, payload):
+    """Change only a literal page size, keeping the issued cursor byte for byte."""
+    fault = payload.get("fault") if isinstance(payload, dict) else None
+    detail = fault.get("detail") if isinstance(fault, dict) else None
+    if not isinstance(detail, dict) or detail.get("errorcode") != "protocol.http.TooBigBody":
+        return None
+    try:
+        next_url(url, url)
+    except ValueError:
+        return None
+    collection, _, query = url.partition("?")
+    counts = parse_qs(query, keep_blank_values=True).get("_count", [])
+    if len(counts) != 1 or counts[0] not in {"100", "10"}:
+        return None
+    parts = query.split("&")
+    field = f"_count={counts[0]}"
+    if field not in parts:
+        return None
+    parts[parts.index(field)] = "_count=10" if counts[0] == "100" else "_count=1"
+    return f"{collection}?{'&'.join(parts)}"
+
+
+async def retry_oversized_page(directory, source, url, result, timeout):
+    """Retry a gateway size fault through normal admission, stopping at one resource."""
+    base = directory._canonical_base(source.get("canonical_api_base") or source.get("api_base"))
+    if base != API_BASE:
+        return result
+    while result[0] == 502 and result[2] is None and directory._source_retry_after_seconds(result[1]) is None:
+        smaller = _smaller_continuation(url, result[1])
+        if not smaller:
+            break
+        elapsed = result[3]
+        url = smaller
+        result = await directory._fetch_source_json_once(source, url, timeout=timeout)
+        result = directory._source_fetch_result_with_elapsed(result, elapsed + result[3])
+    return result

@@ -131,3 +131,75 @@ async def test_humana_requires_named_header_and_restricts_its_destination(monkey
         with pytest.raises(ValueError, match="outside_scope"):
             await fetch(importer, source_by_field, url, timeout=1, send=send)
     send.assert_not_called()
+
+
+def _size_fault():
+    return {"fault": {"detail": {"errorcode": "protocol.http.TooBigBody"}}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sizes", [(100, 10), (100, 10, 1), (10, 1)])
+async def test_humana_retries_size_fault_at_same_cursor(monkeypatch, sizes):
+    base = importer.humana.API_BASE
+    source_by_field = {"canonical_api_base": base}
+    cursor_parameter = "_continuationToken=a%2Bb%2f%3D+%25"
+    urls = [f"{base}/InsurancePlan?{cursor_parameter}&_count={size}&_total=none" for size in sizes]
+    calls = []
+    bundle_by_field = {"resourceType": "Bundle", "link": [{"relation": "next", "url": "?_continuationToken=new"}]}
+
+    async def fetch(record, url, *, timeout):
+        assert record is source_by_field and timeout == 20
+        calls.append(url)
+        if url == urls[-1]:
+            return 200, bundle_by_field, None, 7
+        return 502, _size_fault(), None, 3
+
+    monkeypatch.setattr(importer, "_fetch_source_json_once", fetch)
+    result = await importer._fetch_source_json(source_by_field, urls[0], timeout=20)
+    assert calls == urls
+    assert result == (200, bundle_by_field, None, 7 + 3 * (len(sizes) - 1))
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "InsurancePlan?_count=1&_continuationToken=x",
+        "InsurancePlan?_count=100",
+        "InsurancePlan?_count=100&_continuationToken=x&_continuationToken=y",
+        "InsurancePlan?_count=100&_continuationToken=x&%5Fcount=10",
+        "InsurancePlan?%5Fcount=100&_continuationToken=x",
+        "InsurancePlan?_count=100&_continuationToken=x#fragment",
+        "Endpoint?_count=100&_continuationToken=x",
+    ],
+)
+def test_humana_preserves_unsupported_or_ambiguous_size_requests(suffix):
+    assert importer.humana._smaller_continuation(f"{importer.humana.API_BASE}/{suffix}", _size_fault()) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status", "payload", "error", "other_source"),
+    [
+        (403, _size_fault(), None, False),
+        (502, {"fault": {"detail": None}}, None, False),
+        (502, None, None, False),
+        (502, {**_size_fault(), importer.SOURCE_RETRY_AFTER_FIELD: "50"}, None, False),
+        (502, _size_fault(), "timeout", False),
+        (502, _size_fault(), None, True),
+    ],
+)
+async def test_humana_preserves_other_failures(monkeypatch, status, payload, error, other_source):
+    base = importer.humana.API_BASE
+    source_by_field = {"api_base": "https://example.org/fhir" if other_source else base}
+    url = f"{base}/InsurancePlan?_count=100&_continuationToken=x"
+    original = status, payload, error, 5
+
+    async def fetch(record, request_url, *, timeout):
+        assert request_url == url
+        return original
+
+    monkeypatch.setattr(importer, "_fetch_source_json_once", fetch)
+    result, reduce_size, *_ = await importer._fetch_source_json_attempt(
+        source_by_field, url, timeout=20, empty_collection_retry_delays=()
+    )
+    assert result == original and not reduce_size
