@@ -1348,3 +1348,239 @@ async def test_duplicate_zcta_stage_rows_never_multiply_projected_rows(geo_db):
     count = await conn.fetchval("SELECT count(*) FROM mrf.dup_zcta_out WHERE location_key = 'loc-1-a'")
     is_valid = await conn.fetchval("SELECT zip5_valid FROM mrf.dup_zcta_out WHERE location_key = 'loc-1-a'")
     assert count == 1 and is_valid is True
+
+
+_CLAIMS_FIXTURE_SQL = """
+ALTER TABLE mrf.entity_address_unified
+    ADD COLUMN procedures_array integer[] DEFAULT ARRAY[0]::integer[],
+    ADD COLUMN medications_array integer[] DEFAULT ARRAY[0]::integer[],
+    ADD COLUMN entity_type varchar(32) DEFAULT 'npi';
+CREATE TABLE mrf.pricing_provider_procedure (
+    npi bigint NOT NULL,
+    year integer NOT NULL,
+    procedure_code integer NOT NULL,
+    PRIMARY KEY (npi, year, procedure_code)
+);
+CREATE INDEX pricing_provider_proc_year_npi_idx
+    ON mrf.pricing_provider_procedure USING btree (year, procedure_code, npi);
+CREATE TABLE mrf.pricing_provider_prescription (
+    npi bigint NOT NULL,
+    year integer NOT NULL,
+    rx_code_system varchar(32) NOT NULL,
+    rx_code varchar(64) NOT NULL,
+    PRIMARY KEY (npi, year, rx_code_system, rx_code)
+);
+CREATE INDEX pricing_provider_rx_year_code_idx
+    ON mrf.pricing_provider_prescription USING btree (year, rx_code_system, rx_code);
+CREATE INDEX entity_address_unified_idx_procedures_array
+    ON mrf.entity_address_unified USING gin (procedures_array gin__int_ops)
+    WHERE ((type)::text = 'primary'::text);
+CREATE INDEX entity_address_unified_idx_medications_array
+    ON mrf.entity_address_unified USING gin (medications_array gin__int_ops)
+    WHERE ((type)::text = 'primary'::text);
+INSERT INTO mrf.npi (npi, entity_type_code, provider_last_name)
+VALUES (301, 1, 'SecondaryOnly'), (302, 1, 'FacilityMatch'), (303, 1, 'FacilityStale');
+INSERT INTO mrf.entity_address_unified
+    (location_key, npi, address_key, lat, long, state_name, type, entity_type,
+     taxonomy_array, procedures_array, medications_array, confidence_score, source_count)
+VALUES
+    ('loc-301-sec', 301, '00000000-0000-0000-0000-000000000301', 41.881, -87.631, 'IL',
+     'secondary', 'npi', ARRAY[1], ARRAY[1654637488], ARRAY[0], 70, 1),
+    ('loc-302-fa', 302, '00000000-0000-0000-0000-000000000302', 41.882, -87.632, 'IL',
+     'site', 'facility_anchor', ARRAY[1], ARRAY[0], ARRAY[0], 70, 1),
+    ('loc-303-fa', 303, '00000000-0000-0000-0000-000000000303', 41.883, -87.633, 'IL',
+     'site', 'facility_anchor', ARRAY[1], ARRAY[0], ARRAY[0], 70, 1);
+UPDATE mrf.entity_address_unified
+   SET type = 'primary', procedures_array = ARRAY[1654637488], medications_array = ARRAY[1003287471]
+ WHERE npi = 2;
+UPDATE mrf.entity_address_unified
+   SET type = 'primary', procedures_array = ARRAY[1654637488]
+ WHERE npi IN (4, 6);
+UPDATE mrf.entity_address_unified
+   SET type = 'primary', procedures_array = ARRAY[20202]
+ WHERE npi = 8;
+UPDATE mrf.entity_address_unified
+   SET type = 'primary', medications_array = ARRAY[1003287471]
+ WHERE npi IN (10, 12);
+INSERT INTO mrf.pricing_provider_procedure (npi, year, procedure_code) VALUES
+    (2, 2024, 1654637488), (4, 2023, 1654637488), (301, 2023, 1654637488),
+    (302, 2024, 1654637488), (303, 2023, 1654637488), (8, 2024, 1654637488), (8, 2023, 20202);
+INSERT INTO mrf.pricing_provider_prescription (npi, year, rx_code_system, rx_code) VALUES
+    (2, 2023, 'HP_RX_CODE', '1003287471'), (10, 2023, 'HP_RX_CODE', '1003287471');
+ANALYZE mrf.entity_address_unified;
+ANALYZE mrf.pricing_provider_procedure;
+ANALYZE mrf.pricing_provider_prescription;
+"""
+_CLAIMS_CAPS_BY_NAME = {
+    "npi_procedures_array_available": True,
+    "npi_medications_array_available": True,
+    "pricing_provider_procedure_available": True,
+    "pricing_provider_prescription_available": True,
+}
+_CLAIMS_PARITY_CASES = (
+    ("single_proc_2024", (1654637488,), (), 2024, "", 45, {2, 4, 6, 8, 301, 302}),
+    ("multi_proc_asymmetric", (1654637488, 20202), (), 2024, "", 45, {8}),
+    ("single_med_2024", (), (1003287471,), 2024, "", 45, {2, 10, 12}),
+    ("proc_and_med_2024", (1654637488,), (1003287471,), 2024, "", 45, {2}),
+    ("proc_zero_matches", (999999999,), (), 2024, "", 45, set()),
+    ("proc_with_name", (1654637488,), (), 2024, "FacilityMatch", 45, {302}),
+    ("proc_low_score", (1654637488,), (), 2024, "", 0, {2, 4, 6, 8, 301, 302}),
+)
+
+
+def _collect_plan_nodes(plan_node: dict) -> list[dict]:
+    """Flatten a PostgreSQL EXPLAIN (FORMAT JSON) plan tree into a preorder node list."""
+    nodes = [plan_node]
+    for child in plan_node.get("Plans") or ():
+        nodes.extend(_collect_plan_nodes(child))
+    return nodes
+
+
+def _build_claims_test_queries(search, case_spec):
+    from api.endpoint.npi import _nearby_name_filter_clause
+    from api.provider_geo_claims_sql import resolve_nearby_claims_filters
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    _name, proc_codes, med_codes, year_val, raw_q, min_score, _expected = case_spec
+    claims_clauses, code_params, claims_scope = resolve_nearby_claims_filters(
+        procedure_codes=proc_codes,
+        medication_codes=med_codes,
+        filter_year=year_val,
+        capabilities_by_name=_CLAIMS_CAPS_BY_NAME,
+        is_verified_reader=False,
+        address_table_sql="mrf.entity_address_unified",
+        is_unified_geo=True,
+    )
+    ilike_clause, name_params, has_trigram = _nearby_name_filter_clause("d", raw_q) if raw_q else ("", {}, True)
+    extra_clause, _ = nearby_extra_clauses(
+        ["d.entity_type_code = :entity_type_code", *claims_clauses, f"a.confidence_score >= {min_score}"], None, 0
+    )
+    params_by_name = {**_CHICAGO, "radius": 25.0, "entity_type_code": 1, **code_params, **name_params}
+    live_q = _query(None, extra_clause=extra_clause, ilike_clause=ilike_clause)
+    proj_q = replace(
+        _query(search, extra_clause=extra_clause, ilike_clause=ilike_clause),
+        claims_scope=claims_scope,
+        name_has_trigram=has_trigram,
+    )
+    return live_q, proj_q, params_by_name
+
+
+async def _verify_claims_cursor_continuation(read, proj_q, params_by_name, expected_ids):
+    from api.endpoint.npi import _nearby_cursor_filter
+    from api.provider_geo_sql import fetch_nearby_batch
+
+    first_two = await fetch_nearby_batch(
+        read,
+        replace(proj_q, include_total=False),
+        "",
+        {**params_by_name, "limit": 2},
+        {"use_search_page": True, "legacy_page_clauses": None},
+        is_requested_continuation=False,
+    )
+    first_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in first_two))
+    last_map = first_two[-1]._mapping
+    cursor_clause, cursor_params = _nearby_cursor_filter(
+        (float(last_map["cursor_distance_meters"]), int(last_map["npi_code"]), str(last_map["address_key"]))
+    )
+    rest_rows = await fetch_nearby_batch(
+        read,
+        replace(proj_q, include_total=False),
+        cursor_clause,
+        {**params_by_name, **cursor_params, "limit": 50},
+        {"use_search_page": True, "legacy_page_clauses": None},
+        is_requested_continuation=True,
+    )
+    rest_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in rest_rows))
+    assert first_ids + rest_ids == expected_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lookups_per_mile", [1_000.0, 0.0])
+async def test_claims_code_geo_postgres_parity_and_cursor_continuation(geo_db, monkeypatch, lookups_per_mile):
+    """Claims-code projection matches live entity_address_unified across all edge cases and regimes."""
+    from api import provider_geo_scope_sql
+
+    monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", lookups_per_mile)
+    await geo_db.connection.execute(_CLAIMS_FIXTURE_SQL)
+    assert (await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True))[
+        "status"
+    ] == "published"
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None and search.has_npi_index
+        for case_spec in _CLAIMS_PARITY_CASES:
+            case_name, expected_npis = case_spec[0], case_spec[-1]
+            live_q, proj_q, params_by_name = _build_claims_test_queries(search, case_spec)
+            live_total = (await read.all(text(build_native_nearby_count_sql(live_q)), **params_by_name))[0][0]
+            proj_total = (await read.all(text(build_native_nearby_count_sql(proj_q)), **params_by_name))[0][0]
+            assert proj_total == live_total, case_name
+            live_page = await read.all(text(build_native_nearby_sql(live_q)), limit=200, **params_by_name)
+            proj_page = await read.all(
+                text(build_native_nearby_sql(proj_q, use_search_page=True)), limit=200, **params_by_name
+            )
+            live_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in live_page))
+            proj_ids = list(dict.fromkeys((rec._mapping["npi_code"], rec._mapping["address_key"]) for rec in proj_page))
+            assert proj_ids == live_ids and {npi_val for npi_val, _ in proj_ids} == expected_npis, case_name
+            assert 303 not in {npi_val for npi_val, _ in proj_ids}
+            assert page_total(proj_page) == (proj_total if proj_page else None)
+            if case_name == "single_proc_2024":
+                await _verify_claims_cursor_continuation(read, proj_q, params_by_name, proj_ids)
+
+
+@pytest.mark.asyncio
+async def test_claims_code_geo_explain_plan_regression_guard(geo_db, monkeypatch):
+    """Guard EXPLAIN (ANALYZE, FORMAT JSON) against raw entity_address_unified geo scans and over-cap GIN scans."""
+    from api import provider_geo_claims_sql, provider_geo_scope_sql
+
+    await geo_db.connection.execute(_CLAIMS_FIXTURE_SQL)
+    assert (await builder.rebuild_provider_geo_search(geo_db.connection, uses_service_locations=True))[
+        "status"
+    ] == "published"
+    await geo_db.connection.execute("ANALYZE mrf.provider_geo_search_g1")
+    async with geo_db.engine.connect() as connection:
+        read = _ReadConnection(connection)
+        search = await _lookup(read)
+        assert search is not None and search.has_npi_index
+        _live_q, proj_q, params_by_name = _build_claims_test_queries(search, _CLAIMS_PARITY_CASES[0])
+        params_by_name = {**params_by_name, "limit": 15}
+
+        monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", 1_000.0)
+        await connection.execute(text("SET LOCAL enable_seqscan = off"))
+        under_plan = (
+            await read.all(
+                text(f"EXPLAIN (ANALYZE, FORMAT JSON) {build_native_nearby_sql(proj_q, use_search_page=True)}"),
+                **params_by_name,
+            )
+        )[0][0]
+        await connection.execute(text("SET LOCAL enable_seqscan = on"))
+        under_nodes = _collect_plan_nodes(under_plan[0]["Plan"])
+        assert any(
+            node.get("Index Name") == "provider_geo_search_g1_npi_def45" and node.get("Actual Loops", 0) > 0
+            for node in under_nodes
+        )
+        assert not any(
+            node.get("Relation Name") == "entity_address_unified"
+            and node.get("Node Type") == "Seq Scan"
+            and node.get("Actual Loops", 0) > 0
+            for node in under_nodes
+        )
+
+        monkeypatch.setattr(provider_geo_scope_sql, "_NPI_LOOKUPS_PER_MILE", 0.0)
+        monkeypatch.setattr(provider_geo_claims_sql, "_CLAIMS_ARRAY_UNION_CAP", 1)
+        over_plan = (
+            await read.all(
+                text(f"EXPLAIN (ANALYZE, FORMAT JSON) {build_native_nearby_count_sql(proj_q)}"),
+                **params_by_name,
+            )
+        )[0][0]
+        over_nodes = _collect_plan_nodes(over_plan[0]["Plan"])
+        assert any(node.get("Node Type") == "Hash Join" and node.get("Join Type") == "Full" for node in over_nodes)
+        assert any(
+            node.get("Relation Name") == "provider_geo_search_g1" and node.get("Actual Loops", 0) > 0
+            for node in over_nodes
+        )
+        assert not any(
+            node.get("Index Name") == "entity_address_unified_idx_procedures_array" and node.get("Actual Loops", 0) > 0
+            for node in over_nodes
+        )

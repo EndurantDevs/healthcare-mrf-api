@@ -35,6 +35,7 @@ import api.provider_autocomplete_sql as provider_autocomplete_sql
 import api.provider_search_sql as provider_search_sql
 from api import network_provider_only_npi as po_npi
 from api import provider_detail_network_metadata
+from api import provider_geo_claims_sql as claims_geo
 from api import provider_geo_office as geo_office
 from api.address_score_filter import (
     address_score_filter,
@@ -254,7 +255,6 @@ from api.provider_geo_sql import (
     fetch_nearby_batch,
     native_geo_entity_scope,
     nearby_batch_identities,
-    nearby_claims_code_filters,
     nearby_extra_clauses,
     page_total,
 )
@@ -10150,17 +10150,11 @@ async def get_near_npi(
                 )
             return response.json([], default=str)
 
-        capability_by_name = {
-            "npi_procedures_array_available": True,
-            "npi_medications_array_available": True,
-            "pricing_provider_procedure_available": False,
-            "pricing_provider_prescription_available": False,
-        }
-        if requested_procedure_codes or requested_medication_codes:
-            if request_session is not None:
-                capability_by_name = await _resolve_npi_filter_capabilities(session=request_session)
-            else:
-                capability_by_name = await _resolve_npi_filter_capabilities()
+        capability_by_name = await claims_geo.resolve_claims_capabilities(
+            request_session,
+            has_codes=bool(requested_procedure_codes or requested_medication_codes),
+            resolve_fn=_resolve_npi_filter_capabilities,
+        )
 
         if not has_coordinates and zip_codes and zip_codes[0]:
             async with _provider_list_connection(db, import_context, request_session) as conn_zip:
@@ -10196,54 +10190,50 @@ async def get_near_npi(
         )
 
         providers_by_identity: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
-        extra_filters: list[str] = []
-        if state_filter is not None:
-            extra_filters.append("a.state_name = :state")
-        if unresolved_code_filter:
-            extra_filters.append("1=0")
-        if exclude_npi:
-            extra_filters.append("a.npi <> :exclude_npi")
-        if near_exact_npi is not None:
-            extra_filters.append("a.npi = :q_npi")
-        if plan_network_ids:
-            extra_filters.append("a.plans_network_array && (:plan_network_array)")
-        if entity_type_code is not None:
-            extra_filters.append("d.entity_type_code = :entity_type_code")
+        extra_filters = [
+            clause
+            for is_active, clause in (
+                (state_filter is not None, "a.state_name = :state"),
+                (unresolved_code_filter, "1=0"),
+                (bool(exclude_npi), "a.npi <> :exclude_npi"),
+                (near_exact_npi is not None, "a.npi = :q_npi"),
+                (bool(plan_network_ids), "a.plans_network_array && (:plan_network_array)"),
+                (entity_type_code is not None, "d.entity_type_code = :entity_type_code"),
+            )
+            if is_active
+        ]
         plan_filter_position = len(extra_filters)
         if provider_sex_code is not None:
             extra_filters.append(
-                "EXISTS ("
-                "SELECT 1 FROM mrf.npi AS sex_provider "
-                "WHERE sex_provider.npi = a.npi "
-                "AND sex_provider.provider_sex_code = :provider_sex_code"
-                ")"
+                "EXISTS (SELECT 1 FROM mrf.npi AS sex_provider "
+                "WHERE sex_provider.npi = a.npi AND sex_provider.provider_sex_code = :provider_sex_code)"
             )
-        claims_code_clauses, dynamic_code_parameters_by_name = nearby_claims_code_filters(
+        is_unified_geo = _is_unified_address_table(address_table_sql)
+        claims_code_clauses, dynamic_code_parameters_by_name, claims_scope = claims_geo.resolve_nearby_claims_filters(
             procedure_codes=procedure_internal_codes,
             medication_codes=medication_internal_codes,
             filter_year=filter_year,
             capabilities_by_name=capability_by_name,
             is_verified_reader=getattr(request_session, "info", {}).get("api_reader_verified") is True,
+            address_table_sql=address_table_sql,
+            is_unified_geo=is_unified_geo,
         )
         extra_filters.extend(claims_code_clauses)
 
-        taxonomy_clauses: list[str] = []
         if zip_codes and (args.get("lat") or args.get("long") or len(zip_codes) > 1 or in_lat is None):
             extra_filters.append(_address_zip5_filter("a", address_table_sql, any_array=True))
-
-        if classification:
-            taxonomy_clauses.append("classification = :classification")
-        if specialization:
-            taxonomy_clauses.append("specialization = :specialization")
-        if section:
-            taxonomy_clauses.append("section = :section")
-        if display_name:
-            taxonomy_clauses.append("display_name = :display_name")
-        if codes:
-            taxonomy_clauses.append("code = ANY(:codes)")
-
+        taxonomy_clauses = [
+            clause
+            for is_active, clause in (
+                (bool(classification), "classification = :classification"),
+                (bool(specialization), "specialization = :specialization"),
+                (bool(section), "section = :section"),
+                (bool(display_name), "display_name = :display_name"),
+                (bool(codes), "code = ANY(:codes)"),
+            )
+            if is_active
+        ]
         taxonomy_conditions = " AND ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
-        is_unified_geo = _is_unified_address_table(address_table_sql)
         unified_cols = await _warm_unified_table_columns(is_unified_geo, request_session)
         if (
             provider_search is not None
@@ -10268,6 +10258,7 @@ async def get_near_npi(
                 "pre_extra_clause": nearby_extra_clauses(extra_filters, plan_member_sql, plan_filter_position)[0],
                 "ilike_clause": ilike_clause,
                 "is_unified_geo": is_unified_geo,
+                "claims_scope": claims_scope,
             },
             {
                 "scoped_relation": scoped_geo_search_relation_sql,
@@ -10326,8 +10317,9 @@ async def get_near_npi(
             else None
         )
         if resolved_taxonomy is not None:
-            query_parameters_by_name["_resolved_taxonomy_int_codes"] = resolved_taxonomy[0]
-            query_parameters_by_name["_resolved_taxonomy_codes"] = resolved_taxonomy[1]
+            query_parameters_by_name.update(
+                _resolved_taxonomy_int_codes=resolved_taxonomy[0], _resolved_taxonomy_codes=resolved_taxonomy[1]
+            )
         geo_precision_clause = _exact_geo_precision_clause(address_table_sql)
         combined_po_branch = (
             await po_npi.build_combined_po_branch(
@@ -10342,6 +10334,7 @@ async def get_near_npi(
                     taxonomy_conditions,
                     (bool(taxonomy_clauses), is_primary_only, resolved_taxonomy is not None, name_has_trigram),
                     unified_cols,
+                    claims_scope,
                 ),
                 score_ctx_cls=_NearbyScoreFilterContext,
                 append_scores=_append_nearby_score_and_ownership_filters,
@@ -10353,15 +10346,19 @@ async def get_near_npi(
         )
         nearby_query = geo_office.apply_geo_office_identity(
             replace(
-                _nearby_sql_query(
-                    taxonomy_conditions,
-                    extra_clause,
-                    ilike_clause,
-                    use_taxonomy_filter=bool(taxonomy_clauses),
-                    primary_only=is_primary_only,
-                    address_table_sql=address_table_sql,
-                    geo_precision_clause=geo_precision_clause,
-                    provider_search=office_provider_search,
+                claims_geo.attach_claims_scope_to_nearby(
+                    _nearby_sql_query(
+                        taxonomy_conditions,
+                        extra_clause,
+                        ilike_clause,
+                        use_taxonomy_filter=bool(taxonomy_clauses),
+                        primary_only=is_primary_only,
+                        address_table_sql=address_table_sql,
+                        geo_precision_clause=geo_precision_clause,
+                        provider_search=office_provider_search,
+                    ),
+                    office_provider_search,
+                    claims_scope,
                 ),
                 plan_member_sql=plan_member_sql,
                 combined_po_branch=combined_po_branch,
@@ -10422,6 +10419,7 @@ async def get_near_npi(
                     initial_cursor is None
                     and bool(active_query.search_table_sql)
                     and active_query.combined_po_branch is None
+                    and active_query.claims_scope is None
                     and not active_query.ilike_clause
                 )
                 cursor_filter_cb = (
@@ -10504,7 +10502,7 @@ async def get_near_npi(
                 raise RuntimeError("custom-import geo count is required")
         elif not include_total or not is_pagination_requested:
             res_q, total_count = await fetch_nearby_rows(), None
-        elif nearby_query.ilike_clause or current_network_address_scope() is not None:
+        elif nearby_query.ilike_clause or nearby_query.claims_scope or current_network_address_scope() is not None:
             res_q = await fetch_nearby_rows()
             total_count = await fetch_page_total(res_q)
         else:

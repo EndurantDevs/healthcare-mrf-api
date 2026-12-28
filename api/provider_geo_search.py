@@ -240,12 +240,18 @@ def prepare_nearby_projection_filters(
     callbacks_by_name: dict[str, object],
 ) -> tuple[bool, bool, int]:
     """Resolve active geo projections and prepend an inline or fallback min_address_sources clause."""
+    from api.provider_geo_claims_sql import rewrite_projected_claims_clause
+
     minimum = int(query_context["minimum"])
     scoped_relation_fn = callbacks_by_name["scoped_relation"]
     pre_extra = str(query_context["pre_extra_clause"])
     ilike_clause = str(query_context["ilike_clause"])
+    claims_scope = query_context.get("claims_scope")
     has_network = scoped_relation_fn(address_table_sql, pre_extra, ilike_clause) is not None
-    has_provider = not has_network and provider_geo_search_sql(provider_search, pre_extra, ilike_clause) is not None
+    provider_pre_extra = rewrite_projected_claims_clause(pre_extra, claims_scope)
+    has_provider = (
+        not has_network and provider_geo_search_sql(provider_search, provider_pre_extra, ilike_clause) is not None
+    )
     if not minimum:
         return has_network, has_provider, 0
     has_network_source = bool(callbacks_by_name["has_network_source_count"]()) if has_network else False

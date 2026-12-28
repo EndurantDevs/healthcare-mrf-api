@@ -559,7 +559,14 @@ def test_few_matched_names_use_npi_lookups():
         assert looked_up not in build_native_nearby_count_sql(other)
 
 
-def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows=(), probe_rows=()):
+def _install_claims_projection_fakes(
+    monkeypatch,
+    *,
+    has_arrays: bool,
+    has_tables: bool = True,
+    page_rows=(),
+    probe_rows=(),
+):
     """Stub nearby dependencies to verify claims-code projection eligibility and fallback."""
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
@@ -599,8 +606,8 @@ def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows
     capabilities_by_name = {
         "npi_procedures_array_available": has_arrays,
         "npi_medications_array_available": has_arrays,
-        "pricing_provider_procedure_available": True,
-        "pricing_provider_prescription_available": True,
+        "pricing_provider_procedure_available": has_tables,
+        "pricing_provider_prescription_available": has_tables,
     }
     monkeypatch.setattr(npi, "_resolve_npi_filter_capabilities", AsyncMock(return_value=capabilities_by_name))
     projection = ProviderGeoSearch('"mrf".provider_geo_search_g7', has_entity_type_code=True, has_address_score=True)
@@ -611,7 +618,7 @@ def _install_claims_projection_fakes(monkeypatch, *, has_arrays: bool, page_rows
 @pytest.mark.provider_geo_search
 @pytest.mark.asyncio
 async def test_near_claims_filters_projection_and_array_fallback(monkeypatch):
-    """Stay on provider_geo_search when arrays are absent; keep live array-or-year parity when present."""
+    """Keep claims geo on provider_geo_search with pricing tables; fall back only when tables are absent."""
     import json
     from types import SimpleNamespace
 
@@ -625,30 +632,46 @@ async def test_near_claims_filters_projection_and_array_fallback(monkeypatch):
         "include_total": "1",
         "limit": "10",
     }
-    table_only_sql, table_only_bitmap = _install_claims_projection_fakes(monkeypatch, has_arrays=False)
+    table_only_sql, table_only_bitmap = _install_claims_projection_fakes(monkeypatch, has_arrays=False, has_tables=True)
     reply = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
     assert json.loads(reply.body)["items"] == []
     assert table_only_bitmap == [False]
     assert len(table_only_sql) == 2
     for sql in table_only_sql:
         assert '"mrf".provider_geo_search_g7' in sql
+        assert "claims_members AS MATERIALIZED (" in sql
         assert "a.procedures_array" not in sql and "a.medications_array" not in sql
-        assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
-        assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql
+        assert "pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year" in sql
+        assert "pr.rx_code = CAST(CAST(:medication_code_0 AS integer) AS text) AND pr.year = :filter_year" in sql
 
-    with_arrays_sql, _ = _install_claims_projection_fakes(monkeypatch, has_arrays=True, probe_rows=[(1234567890,)])
+    with_arrays_sql, with_arrays_bitmap = _install_claims_projection_fakes(
+        monkeypatch, has_arrays=True, has_tables=True
+    )
     reply_arrays = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
     assert json.loads(reply_arrays.body)["items"] == []
-    assert len(with_arrays_sql) == 3
-    assert "LIMIT :_name_probe_limit" in with_arrays_sql[0]
-    for sql in with_arrays_sql[1:]:
+    assert with_arrays_bitmap == [False]
+    assert len(with_arrays_sql) == 2
+    for sql in with_arrays_sql:
+        assert '"mrf".provider_geo_search_g7' in sql
+        assert "claims_members AS MATERIALIZED (" in sql
+        assert "_claims_in_filter_year" in sql
+        assert "claims_address.location_key = a.location_key" in sql
+        assert "claims_address.procedures_array @> ARRAY[:procedure_code_0]::INTEGER[]" in sql
+        assert "claims_address.medications_array @> ARRAY[:medication_code_0]::INTEGER[]" in sql
+
+    arrays_only_sql, _ = _install_claims_projection_fakes(
+        monkeypatch, has_arrays=True, has_tables=False, probe_rows=[(1234567890,)]
+    )
+    reply_arrays_only = await npi.get_near_npi(SimpleNamespace(args=query_args_by_name, app=SimpleNamespace()))
+    assert json.loads(reply_arrays_only.body)["items"] == []
+    assert len(arrays_only_sql) == 3
+    assert "LIMIT :_name_probe_limit" in arrays_only_sql[0]
+    for sql in arrays_only_sql[1:]:
         assert '"mrf".provider_geo_search_g7' not in sql
         assert "a.procedures_array @> ARRAY[:procedure_code_0]::INTEGER[]" in sql
         assert "a.medications_array @> ARRAY[:medication_code_0]::INTEGER[]" in sql
-        assert "AND pp.procedure_code = :procedure_code_0 AND pp.year = :filter_year)" in sql
-        assert "AND pr.year = :filter_year AND CASE WHEN pr.rx_code ~ '^-?[0-9]+$' THEN pr.rx_code::INTEGER END" in sql
-    assert "UNNEST(CAST(:_probe_matched_npis AS bigint[]))" in with_arrays_sql[1]
-    assert "OFFSET 0" in with_arrays_sql[1]
+    assert "UNNEST(CAST(:_probe_matched_npis AS bigint[]))" in arrays_only_sql[1]
+    assert "OFFSET 0" in arrays_only_sql[1]
 
 
 @pytest.mark.asyncio
