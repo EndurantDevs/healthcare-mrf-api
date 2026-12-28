@@ -1106,12 +1106,278 @@ def test_po_evidence_prefilter_gates_and_index_selection():
 
     for bad_ctx, member_sql in (
         (_po_evidence_context(upper_bound=None), None),
-        (_po_evidence_context(upper_bound=15_001), None),
+        (_po_evidence_context(upper_bound=15_001, query_flags=(True, False, False, False)), None),
         (_po_evidence_context(upper_bound=4_001, query_flags=(False, False, False, False)), None),
         (_po_evidence_context(has_npi_score_index=False, has_npi_index=False), None),
         (_po_evidence_context(), "SELECT 1"),
     ):
         assert _po_evidence_prefilter(bad_ctx, member_sql, geo_type) is None
+
+
+def test_po_evidence_prefilter_gates_wide_primary_taxonomy_only():
+    """Above the filtered cap only wide (> bbox radius) primary-taxonomy searches without an exact NPI are gated."""
+    from api.network_provider_only_npi import _po_evidence_prefilter
+
+    geo_type = "AND a.type IN ('primary', 'secondary', 'practice', 'site')"
+    assert _po_evidence_prefilter(_po_evidence_context(upper_bound=11_153), None, geo_type).narrowed_cap is None
+    gated_pf = _po_evidence_prefilter(_po_evidence_context(upper_bound=15_001), None, geo_type)
+    assert gated_pf is not None and gated_pf.narrowed_cap == 15_000 and gated_pf.raw_cap == 150_000
+    assert gated_pf.raw_rows_sql and not gated_pf.raw_rows_sql.startswith("SELECT DISTINCT")
+    for not_gated_ctx in (
+        _po_evidence_context(upper_bound=15_001, score_and_geo=(45, False, 41.8785, -87.6298, 25.0)),
+        _po_evidence_context(upper_bound=15_001, base_extra_filters=("a.npi = :q_npi",)),
+    ):
+        assert _po_evidence_prefilter(not_gated_ctx, None, geo_type) is None
+
+
+def test_po_gated_evidence_geo_cte_runs_exactly_one_arm():
+    """Oversized PO evidence with primary taxonomy renders a capped evidence arm plus a gated spatial fallback."""
+    from api.network_provider_only_npi import _build_po_branch_query
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE, NearbySqlQuery, _combined_po_geo_body
+
+    ctx = _po_evidence_context(upper_bound=15_001, score_and_geo=(45, False, 38.98, -76.74, 50.0))
+    probe = provider_only_evidence_probe_sql(ctx.po_scope, npi_expr="a.npi")
+    branch = _build_po_branch_query(
+        ctx,
+        "mrf.entity_address_unified",
+        f"\n          AND {probe}",
+        None,
+        build_nearby_query=lambda tax, extra, ilike, **kw: NearbySqlQuery(
+            tax,
+            extra,
+            ilike,
+            kw["use_taxonomy_filter"],
+            kw["primary_only"],
+            kw["address_table_sql"],
+            kw["geo_precision_clause"],
+            "AND a.type IN ('primary', 'secondary', 'practice', 'site')",
+        ),
+        exact_geo_precision=lambda _t: EXACT_GEO_PRECISION_CLAUSE,
+    )
+    assert branch.po_evidence_prefilter is not None and branch.po_evidence_prefilter.narrowed_cap == 15_000
+    assert probe not in branch.extra_clause, "the evidence arm must not re-run the redundant evidence probe"
+    assert branch.po_evidence_prefilter.spatial_fallback_probe_sql == f"\n          AND {probe}"
+
+    body = _combined_po_geo_body(branch, ("location_key",), "_geo_address_location_key")
+    assert "LIMIT 150001" in body and "_po_ev_raw_count AS MATERIALIZED (" in body
+    assert "WHERE (SELECT n FROM _po_ev_raw_count) <= 150000" in body
+    assert "ORDER BY _ev_raw.npi" in body
+    assert "(provider_taxonomy.healthcare_provider_taxonomy_code || '') = ANY (" in body
+    assert "LIMIT 15001" in body and "_po_ev_candidates_count AS MATERIALIZED (" in body
+    assert "CASE WHEN (SELECT n FROM _po_ev_raw_count) > 150000 THEN 15001 ELSE" in body
+    assert "_po_ev_eligible_geo AS MATERIALIZED (" in body and "_po_sp_eligible_geo AS MATERIALIZED (" in body
+    ev_section, sp_section = body.split("_po_sp_eligible_geo AS MATERIALIZED (", 1)
+    assert probe not in ev_section and probe in sp_section
+    assert "SELECT * FROM _po_ev_eligible_geo WHERE (SELECT n FROM _po_ev_candidates_count) <= 15000" in body
+    assert "SELECT * FROM _po_sp_eligible_geo WHERE (SELECT n FROM _po_ev_candidates_count) > 15000" in body
+    assert body.count("native_eligible_geo AS MATERIALIZED (") == 1
+    assert "_po_eligible_spatial_npis" in body
+
+
+def _pure_po_context(
+    *,
+    upper_bound: int | None = 15_001,
+    score_and_geo: tuple[object, ...] = (45, False, 42.5263, -88.58, 50.0, None),
+    base_extra_filters: tuple[str, ...] = ("d.entity_type_code = :entity_type_code",),
+    service_area_states: tuple[str, ...] = (),
+):
+    from dataclasses import replace
+
+    from api.network_provider_only_location_policy import ProviderOnlyLocationPolicy
+    from api.network_provider_only_npi import CombinedPoGeoContext
+
+    po_scope = replace(
+        _po_scope(office_ids=(), pure_po_ids=(1229961,), mixed_ids=(), is_factored=True),
+        base_schema="mrf",
+        base_table="entity_address_unified_retained_synthetic",
+        location_policy=ProviderOnlyLocationPolicy(service_area_states=service_area_states),
+        po_raw_npi_upper_bound=upper_bound,
+        has_bbox_indexes=True,
+        has_npi_score_index=True,
+        has_npi_index=True,
+    )
+    cols = {
+        "lat",
+        "long",
+        "npi",
+        "inferred_npi",
+        "address_key",
+        "address_precision",
+        "type",
+        "confidence_score",
+        "global_logit",
+    }
+    return CombinedPoGeoContext(
+        po_scope,
+        base_extra_filters,
+        0,
+        None,
+        45,
+        score_and_geo,
+        "",
+        "code = ANY(:codes)",
+        (True, True, True, True),
+        cols,
+    )
+
+
+def test_pure_po_geo_prefilters_and_sql_builders():
+    """Retained-base pure-PO geo attaches bounded/gated evidence or bbox prefilters and renders page/count SQL."""
+    from api.network_provider_only_npi import apply_po_bbox_parameters, attach_pure_po_geo_prefilters
+    from api.provider_geo_sql import (
+        EXACT_GEO_PRECISION_CLAUSE,
+        NearbySqlQuery,
+        build_native_nearby_count_sql,
+        build_native_nearby_sql,
+    )
+
+    wide_ctx = _pure_po_context(upper_bound=15_001, score_and_geo=(45, False, 42.5263, -88.58, 50.0, None))
+    probe = pure_provider_only_npi_probe_sql(wide_ctx.po_scope, npi_expr="a.npi")
+    base_query = NearbySqlQuery(
+        "code = ANY(:codes)",
+        f"\n          AND d.entity_type_code = :entity_type_code\n          AND {probe}",
+        "",
+        True,
+        True,
+        "mrf.entity_address_unified",
+        EXACT_GEO_PRECISION_CLAUSE,
+        "AND a.type IN ('primary', 'secondary', 'practice', 'site')",
+        use_resolved_taxonomy_arrays=True,
+        include_total=True,
+    )
+    gated = attach_pure_po_geo_prefilters(base_query, wide_ctx)
+    assert gated.po_evidence_prefilter is not None and gated.po_evidence_prefilter.narrowed_cap == 15_000
+    assert probe not in gated.extra_clause and gated.po_evidence_prefilter.spatial_fallback_probe_sql is not None
+    page_sql = build_native_nearby_sql(gated)
+    count_sql = build_native_nearby_count_sql(gated)
+    assert "_po_ev_eligible_geo AS MATERIALIZED (" in page_sql and "_geo_total" in page_sql
+    assert "_po_sp_eligible_geo AS MATERIALIZED (" in count_sql and "SELECT COUNT(*) AS total_count" in count_sql
+
+    small_ctx = _pure_po_context(upper_bound=2_000)
+    bounded = attach_pure_po_geo_prefilters(base_query, small_ctx)
+    assert bounded.po_evidence_prefilter is not None and bounded.po_evidence_prefilter.narrowed_cap is None
+    assert probe not in bounded.extra_clause
+
+    narrow_ctx = _pure_po_context(upper_bound=15_001, score_and_geo=(45, False, 42.5263, -88.58, 10.0, None))
+    bboxed = attach_pure_po_geo_prefilters(base_query, narrow_ctx)
+    assert bboxed.po_bbox_prefilter is not None and bboxed.po_evidence_prefilter is None
+    assert probe not in bboxed.extra_clause
+    params_by_name: dict[str, object] = {}
+    apply_po_bbox_parameters(params_by_name, bboxed, 42.5263, -88.58, 10.0)
+    assert set(params_by_name) == {"_po_bbox_min_lat", "_po_bbox_max_lat", "_po_bbox_min_long", "_po_bbox_max_long"}
+
+
+def test_pure_po_geo_prefilters_skip_guards():
+    """Pure-PO prefilter attachment skips projected, combined, exact-NPI, empty, and out-of-area queries."""
+    from dataclasses import replace
+
+    from api.network_provider_only_npi import attach_pure_po_geo_prefilters
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE, NearbySqlQuery
+
+    base_query = NearbySqlQuery(
+        "code = ANY(:codes)",
+        "",
+        "",
+        True,
+        True,
+        "mrf.entity_address_unified",
+        EXACT_GEO_PRECISION_CLAUSE,
+        "AND a.type IN ('primary', 'secondary', 'practice', 'site')",
+    )
+    wide_ctx = _pure_po_context()
+    for query, ctx in (
+        (base_query, None),
+        (replace(base_query, search_table_sql="mrf.provider_geo_search"), wide_ctx),
+        (replace(base_query, plan_member_sql="SELECT 1"), wide_ctx),
+        (replace(base_query, combined_po_branch=base_query), wide_ctx),
+        (base_query, _pure_po_context(base_extra_filters=("1=0",))),
+        (base_query, _pure_po_context(base_extra_filters=("a.npi = :q_npi",))),
+        (base_query, _pure_po_context(upper_bound=2_000, base_extra_filters=("a.npi = :q_npi",))),
+        (
+            base_query,
+            _pure_po_context(
+                upper_bound=15_001,
+                score_and_geo=(45, False, 42.5263, -88.58, 10.0, None),
+                base_extra_filters=("a.npi = :q_npi",),
+            ),
+        ),
+        (
+            base_query,
+            _pure_po_context(score_and_geo=(45, False, 25.76, -80.19, 50.0, None), service_area_states=("WI",)),
+        ),
+        (base_query, _po_evidence_context(upper_bound=15_001)),
+    ):
+        attached = attach_pure_po_geo_prefilters(query, ctx)
+        assert attached.po_evidence_prefilter is None and attached.po_bbox_prefilter is None
+
+
+def _gated_pure_po_query():
+    from api.network_provider_only_npi import attach_pure_po_geo_prefilters
+    from api.provider_geo_sql import EXACT_GEO_PRECISION_CLAUSE, NearbySqlQuery
+
+    return attach_pure_po_geo_prefilters(
+        NearbySqlQuery(
+            "code = ANY(:codes)",
+            "",
+            "",
+            True,
+            True,
+            "mrf.entity_address_unified",
+            EXACT_GEO_PRECISION_CLAUSE,
+            "AND a.type IN ('primary', 'secondary', 'practice', 'site')",
+        ),
+        _pure_po_context(),
+    )
+
+
+def test_combined_name_probe_gates_po_ev_raw_before_limit():
+    """Zero-match combined name searches gate _po_ev_raw before LIMIT so raw evidence is not scanned."""
+    from api.provider_geo_sql import COMBINED_NAME_PROBE_GATE_SQL, _po_ev_npis_cte
+
+    gated_query = _gated_pure_po_query()
+    assert gated_query.po_evidence_prefilter is not None
+    raw_gated_sql = _po_ev_npis_cte(gated_query.po_evidence_prefilter, use_combined_name_probe=True)
+    raw_section = raw_gated_sql.split("_po_ev_raw_count", 1)[0]
+    assert COMBINED_NAME_PROBE_GATE_SQL in raw_section
+    assert raw_section.index(COMBINED_NAME_PROBE_GATE_SQL) < raw_section.index("LIMIT 150001")
+
+
+@pytest.mark.asyncio
+async def test_pure_po_collector_uses_single_batch_unless_distinct_npis():
+    """Prefiltered pure-PO short pages run once with exact limit while fuzzy distinct-NPI mode keeps looping."""
+    from dataclasses import replace
+
+    from api.provider_geo_search import collect_nearby_page_rows
+
+    gated_query = _gated_pure_po_query()
+    seen_limits: list[int] = []
+
+    async def _fetch_batch(_conn, _query, _cursor_clause, params_by_name, _opts, *, is_requested_continuation):
+        del is_requested_continuation
+        seen_limits.append(int(params_by_name["limit"]))
+        if len(seen_limits) > 1:
+            return []
+        return [
+            SimpleNamespace(_mapping={"npi_code": 1000000004, "address_key": "addr-4", "cursor_distance_meters": 100.0})
+        ]
+
+    collected_records = await collect_nearby_page_rows(
+        None, gated_query, {}, None, 10, {"use_search_page": False}, lambda _c: ("", {}), _fetch_batch
+    )
+    assert len(collected_records) == 1 and seen_limits == [10]
+
+    seen_limits.clear()
+    await collect_nearby_page_rows(
+        None,
+        replace(gated_query, count_distinct_npis=True),
+        {},
+        None,
+        10,
+        {"use_search_page": False},
+        lambda _c: ("", {}),
+        _fetch_batch,
+    )
+    assert len(seen_limits) == 2 and seen_limits[0] > 10
 
 
 def test_po_evidence_eligible_geo_cte_narrows_and_strips_redundant_probe():

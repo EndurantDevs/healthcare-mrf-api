@@ -358,6 +358,20 @@ def _nearby_batch_progress(
     return set(batch_identities), last_cursor
 
 
+def _is_single_batch_po_query(nearby_query: Any) -> bool:
+    """True when the query already deduplicates PO identities before LIMIT and is not in distinct-NPI fuzzy mode."""
+    if getattr(nearby_query, "combined_po_branch", None) is not None:
+        return True
+    return (
+        not getattr(nearby_query, "search_table_sql", None)
+        and (
+            getattr(nearby_query, "po_evidence_prefilter", None) is not None
+            or getattr(nearby_query, "po_bbox_prefilter", None) is not None
+        )
+        and not getattr(nearby_query, "count_distinct_npis", False)
+    )
+
+
 async def collect_nearby_page_rows(
     connection,
     nearby_query,
@@ -378,7 +392,7 @@ async def collect_nearby_page_rows(
         is_continuation=initial_cursor is not None,
         is_office_identity=is_office_identity,
     )
-    is_combined_po = getattr(nearby_query, "combined_po_branch", None) is not None
+    is_single_batch_po = _is_single_batch_po_query(nearby_query)
     query_for_batch = nearby_query if use_search_page else replace(nearby_query, search_table_sql=None)
     options_by_name = {**options_by_name, "_name_probe_cache": {}}
     batch_cursor = initial_cursor
@@ -387,7 +401,7 @@ async def collect_nearby_page_rows(
     for batch_number in range(6 if getattr(nearby_query, "count_distinct_npis", False) else 100):
         remaining_identities = max(target_identities - len(collected_identities), 1)
         batch_limit = _batch_row_limit(
-            is_combined_po=is_combined_po,
+            is_combined_po=is_single_batch_po,
             is_projected_search=is_projected_search,
             is_office_identity=is_office_identity,
             target_identities=target_identities,
@@ -411,7 +425,7 @@ async def collect_nearby_page_rows(
             batch_rows, nearby_query, is_office_identity=is_office_identity
         )
         collected_identities.update(batch_identities)
-        if is_combined_po or len(collected_identities) >= target_identities:
+        if is_single_batch_po or len(collected_identities) >= target_identities:
             break
         if last_cursor is None or last_cursor == batch_cursor:
             break

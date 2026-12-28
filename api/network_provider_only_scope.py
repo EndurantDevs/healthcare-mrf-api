@@ -758,9 +758,14 @@ def _po_evidence_network_ids_expr(po_scope: NetworkProviderOnlyScope) -> str:
 
 def provider_only_evidence_npis_sql(po_scope: NetworkProviderOnlyScope) -> str:
     """Return distinct valid 10-digit NPIs from provider-only evidence across pure and mixed networks."""
+    return "SELECT DISTINCT " + provider_only_evidence_npi_rows_sql(po_scope).removeprefix("SELECT ")
+
+
+def provider_only_evidence_npi_rows_sql(po_scope: NetworkProviderOnlyScope) -> str:
+    """Return one valid 10-digit NPI per provider-only evidence row (not deduplicated) across selected networks."""
     network_ids_expr = _po_evidence_network_ids_expr(po_scope)
     return (
-        "SELECT DISTINCT "
+        "SELECT "
         f"CASE WHEN _po.provider_id ~ {_NPI_REGEX_SQL} THEN _po.provider_id::bigint END AS npi "
         f"FROM {po_scope.evidence_relation_sql} _po "
         f"WHERE _po.network_id = ANY({network_ids_expr}) "

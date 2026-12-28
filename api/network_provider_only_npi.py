@@ -31,6 +31,7 @@ from api.network_provider_only_scope import (
     custom_shadow_exclusion_sql,
     eligible_provider_only_npi_sql,
     merge_address_rows_by_location,
+    provider_only_evidence_npi_rows_sql,
     provider_only_evidence_npis_sql,
     provider_only_evidence_probe_sql,
     public_base_address_relation_sql,
@@ -1092,6 +1093,10 @@ _SMALL_MIXED_PO_NPI_LIMIT = 2_000
 _PO_BBOX_MAX_RADIUS_MILES = 25.0
 _PO_EVIDENCE_PREFILTER_MAX_ROWS = 4_000
 _PO_EVIDENCE_PREFILTER_FILTERED_MAX_ROWS = 15_000
+# Wide primary-taxonomy searches above the filtered cap: narrow evidence by taxonomy in SQL and run the
+# evidence-first arm only when <= narrowed cap NPIs survive from <= raw-cap evidence rows (else spatial).
+_PO_EVIDENCE_GATED_RAW_CAP = 150_000
+_PO_EVIDENCE_NARROWED_CAP = 15_000
 _PO_EVIDENCE_NPI_FILTERS = (
     ("d.entity_type_code = :entity_type_code", "d.entity_type_code = :entity_type_code"),
     ("sex_provider.provider_sex_code = :provider_sex_code", "d.provider_sex_code = :provider_sex_code"),
@@ -1108,28 +1113,20 @@ def _po_evidence_npi_filter_sql(base_extra_filters: Sequence[str]) -> str:
     return "".join(f"\n       AND {clause}" for clause in matched_clauses)
 
 
-def _po_evidence_prefilter(
-    context: CombinedPoGeoContext,
-    po_member_sql: str | None,
-    geo_type_clause: str,
-) -> Any | None:
-    """Build an NPI-first evidence prefilter for bounded retained-base PO geo scans."""
-    from api.provider_geo_sql import PoEvidencePrefilter
+def _has_exact_npi_filter(base_extra_filters: Sequence[str]) -> bool:
+    return any("a.npi = :q_npi" in clause for clause in base_extra_filters)
 
-    if context.provider_search is not None or po_member_sql is not None:
-        return None
-    upper_bound = getattr(context.po_scope, "po_raw_npi_upper_bound", None)
-    if type(upper_bound) is not int or upper_bound < 0:
-        return None
-    has_primary_taxonomy = bool(context.query_flags[0]) and bool(context.query_flags[1])
-    npi_filter_sql = _po_evidence_npi_filter_sql(context.base_extra_filters)
-    max_rows = (
-        _PO_EVIDENCE_PREFILTER_FILTERED_MAX_ROWS
-        if (has_primary_taxonomy or bool(npi_filter_sql))
-        else _PO_EVIDENCE_PREFILTER_MAX_ROWS
-    )
-    if upper_bound > max_rows:
-        return None
+
+def _is_wide_taxonomy_po_search(context: CombinedPoGeoContext, has_primary_taxonomy: bool) -> bool:
+    """Return True for primary-taxonomy PO searches wider than the covering bbox path serves (no exact NPI)."""
+    if not has_primary_taxonomy or _has_exact_npi_filter(context.base_extra_filters):
+        return False
+    coords = _finite_geo_coordinates(*context.score_and_geo[2:5]) if len(context.score_and_geo) >= 5 else None
+    return coords is not None and coords[2] > _PO_BBOX_MAX_RADIUS_MILES
+
+
+def _po_evidence_lookup_predicate(context: CombinedPoGeoContext, geo_type_clause: str) -> str | None:
+    """Choose the scored or plain NPI index predicate for retained-base PO evidence lookups."""
     min_score, is_score_explicit = (
         (int(context.score_and_geo[0]), bool(context.score_and_geo[1]))
         if len(context.score_and_geo) >= 2
@@ -1147,31 +1144,71 @@ def _po_evidence_prefilter(
     )
     if can_use_scored_index:
         npi_expr = context.po_scope.effective_npi_expr("a")
-        lookup_predicate = (
+        return (
             f"{npi_expr} = _pk.npi\n"
             "             AND a.type IN ('primary', 'secondary', 'practice', 'site')\n"
             "             AND (a.confidence_score IS NULL OR a.confidence_score >= 45)"
         )
-    elif bool(getattr(context.po_scope, "has_npi_index", False)):
-        lookup_predicate = "a.npi = _pk.npi"
-    else:
+    if bool(getattr(context.po_scope, "has_npi_index", False)):
+        return "a.npi = _pk.npi"
+    return None
+
+
+def _po_evidence_prefilter(
+    context: CombinedPoGeoContext,
+    po_member_sql: str | None,
+    geo_type_clause: str,
+) -> Any | None:
+    """Build an NPI-first evidence prefilter for bounded retained-base PO geo scans."""
+    from api.provider_geo_sql import PoEvidencePrefilter
+
+    if (
+        context.provider_search is not None
+        or po_member_sql is not None
+        or _has_exact_npi_filter(context.base_extra_filters)
+    ):
+        return None
+    upper_bound = getattr(context.po_scope, "po_raw_npi_upper_bound", None)
+    if type(upper_bound) is not int or upper_bound < 0:
+        return None
+    has_primary_taxonomy = bool(context.query_flags[0]) and bool(context.query_flags[1])
+    npi_filter_sql = _po_evidence_npi_filter_sql(context.base_extra_filters)
+    max_rows = (
+        _PO_EVIDENCE_PREFILTER_FILTERED_MAX_ROWS
+        if (has_primary_taxonomy or bool(npi_filter_sql))
+        else _PO_EVIDENCE_PREFILTER_MAX_ROWS
+    )
+    narrowed_cap = None
+    if upper_bound > max_rows:
+        if not _is_wide_taxonomy_po_search(context, has_primary_taxonomy):
+            return None
+        narrowed_cap = _PO_EVIDENCE_NARROWED_CAP
+    lookup_predicate = _po_evidence_lookup_predicate(context, geo_type_clause)
+    if lookup_predicate is None:
         return None
     return PoEvidencePrefilter(
         evidence_npis_sql=provider_only_evidence_npis_sql(context.po_scope),
         npi_lookup_predicate_sql=lookup_predicate,
         npi_filter_sql=npi_filter_sql,
+        narrowed_cap=narrowed_cap,
+        raw_rows_sql=provider_only_evidence_npi_rows_sql(context.po_scope) if narrowed_cap is not None else None,
+        raw_cap=_PO_EVIDENCE_GATED_RAW_CAP if narrowed_cap is not None else None,
     )
 
 
-def _strip_redundant_po_evidence_probe(po_extra_clause: str, po_scope: Any) -> str:
+def _strip_po_evidence_probe_with_match(po_extra_clause: str, po_scope: Any) -> tuple[str, str | None]:
     for probe in (
         provider_only_evidence_probe_sql(po_scope, npi_expr="a.npi"),
         pure_provider_only_npi_probe_sql(po_scope, npi_expr="a.npi"),
     ):
         clause = f"\n          AND {probe}"
         if clause in po_extra_clause:
-            return po_extra_clause.replace(clause, "", 1)
-    return po_extra_clause
+            return po_extra_clause.replace(clause, "", 1), clause
+    return po_extra_clause, None
+
+
+def _strip_redundant_po_evidence_probe(po_extra_clause: str, po_scope: Any) -> str:
+    return _strip_po_evidence_probe_with_match(po_extra_clause, po_scope)[0]
 
 
 _PO_BBOX_REQUIRED_COLS = frozenset({"lat", "long", "npi", "address_key", "address_precision", "type"})
@@ -1204,7 +1241,11 @@ def _po_bbox_prefilter(
     from api.provider_geo_sql import PoBboxPrefilter
     from api.ptg2_address_assurance_sql import geo_envelope_bounds
 
-    if context.provider_search is not None or po_member_sql is not None:
+    if (
+        context.provider_search is not None
+        or po_member_sql is not None
+        or _has_exact_npi_filter(context.base_extra_filters)
+    ):
         return None
     if not getattr(context.po_scope, "has_bbox_indexes", False):
         return None
@@ -1242,11 +1283,14 @@ def _po_bbox_prefilter(
 
 
 def po_bbox_parameters(nearby_query: Any, in_lat: Any, in_long: Any, radius: Any) -> dict[str, float]:
-    """Return execution-only bbox bounds for a combined PO branch using the covering bbox prefilter."""
+    """Return execution-only bbox bounds for a pure or combined PO query using the covering bbox prefilter."""
     from api.ptg2_address_assurance_sql import geo_envelope_bounds
 
     po_branch = getattr(nearby_query, "combined_po_branch", None)
-    if po_branch is None or getattr(po_branch, "po_bbox_prefilter", None) is None:
+    has_bbox = getattr(nearby_query, "po_bbox_prefilter", None) is not None or (
+        po_branch is not None and getattr(po_branch, "po_bbox_prefilter", None) is not None
+    )
+    if not has_bbox:
         return {}
     coords = _finite_geo_coordinates(in_lat, in_long, radius)
     if coords is None:
@@ -1347,6 +1391,88 @@ def _po_branch_claims_scope(context: CombinedPoGeoContext, po_address_table_sql:
     return None
 
 
+def _apply_po_retained_prefilters(
+    base_query: Any,
+    context: CombinedPoGeoContext,
+    po_member_sql: str | None,
+) -> Any:
+    """Attach evidence-first or covering-bbox prefilters to a retained-base PO NearbySqlQuery."""
+    evidence_prefilter = _po_evidence_prefilter(context, po_member_sql, base_query.geo_type_clause)
+    if evidence_prefilter is not None:
+        stripped_extra, matched_probe = _strip_po_evidence_probe_with_match(base_query.extra_clause, context.po_scope)
+        base_query = replace(base_query, extra_clause=stripped_extra)
+        if evidence_prefilter.narrowed_cap is not None and matched_probe is not None:
+            # Keep the evidence arm free of the redundant probe while preserving it for the spatial fallback arm.
+            evidence_prefilter = replace(evidence_prefilter, spatial_fallback_probe_sql=matched_probe)
+        bbox_prefilter = None
+    else:
+        bbox_prefilter = _po_bbox_prefilter(
+            context,
+            po_member_sql,
+            base_query.geo_precision_clause,
+            base_query.geo_type_clause,
+        )
+        if bbox_prefilter is not None:
+            base_query = replace(
+                base_query,
+                extra_clause=_strip_redundant_po_evidence_probe(base_query.extra_clause, context.po_scope),
+            )
+    return replace(
+        base_query,
+        po_bbox_prefilter=bbox_prefilter,
+        po_evidence_prefilter=evidence_prefilter,
+    )
+
+
+def attach_pure_po_geo_prefilters(nearby_query: Any, context: CombinedPoGeoContext | None) -> Any:
+    """Attach evidence-first or covering-bbox prefilters to retained-base pure-PO geo queries."""
+    if context is None:
+        return nearby_query
+    po_scope = context.po_scope
+    if (
+        po_scope is None
+        or not po_scope.is_pure_provider_only
+        or nearby_query.search_table_sql
+        or nearby_query.plan_member_sql is not None
+        or nearby_query.combined_po_branch is not None
+    ):
+        return nearby_query
+    if any(clause.strip() in {"1=0", "FALSE"} for clause in context.base_extra_filters):
+        return nearby_query
+    min_score, is_score_explicit = int(context.score_and_geo[0]), bool(context.score_and_geo[1])
+    geo_bounds = tuple(context.score_and_geo[2:6]) if len(context.score_and_geo) >= 6 else None
+    if _is_geo_outside_po_policy(
+        po_scope, min_score=min_score, score_explicit=is_score_explicit, geo_bounds=geo_bounds
+    ):
+        return nearby_query
+    return _apply_po_retained_prefilters(nearby_query, context, None)
+
+
+async def apply_nearby_po_queries(
+    nearby_query: Any,
+    context: CombinedPoGeoContext | None,
+    *,
+    is_combined_po_geo: bool,
+    score_ctx_cls: Any,
+    append_scores: Callable[[list[str], Any, set[str]], Awaitable[Any]],
+    build_nearby_query: Callable[..., Any],
+    exact_geo_precision: Callable[[str], str],
+) -> Any:
+    """Attach a combined PO branch or pure-PO retained prefilters to a NearbySqlQuery."""
+    if context is None:
+        return nearby_query
+    if is_combined_po_geo:
+        po_branch = await build_combined_po_branch(
+            context,
+            score_ctx_cls=score_ctx_cls,
+            append_scores=append_scores,
+            build_nearby_query=build_nearby_query,
+            exact_geo_precision=exact_geo_precision,
+        )
+        return replace(nearby_query, combined_po_branch=po_branch)
+    return attach_pure_po_geo_prefilters(nearby_query, context)
+
+
 def _build_po_branch_query(
     context: CombinedPoGeoContext,
     po_address_table_sql: str,
@@ -1373,31 +1499,11 @@ def _build_po_branch_query(
         context.provider_search,
         _po_branch_claims_scope(context, po_address_table_sql),
     )
-    evidence_prefilter = _po_evidence_prefilter(context, po_member_sql, base_query.geo_type_clause)
-    if evidence_prefilter is not None:
-        base_query = replace(
-            base_query,
-            extra_clause=_strip_redundant_po_evidence_probe(base_query.extra_clause, context.po_scope),
-        )
-        bbox_prefilter = None
-    else:
-        bbox_prefilter = _po_bbox_prefilter(
-            context,
-            po_member_sql,
-            base_query.geo_precision_clause,
-            base_query.geo_type_clause,
-        )
-        if bbox_prefilter is not None:
-            base_query = replace(
-                base_query,
-                extra_clause=_strip_redundant_po_evidence_probe(base_query.extra_clause, context.po_scope),
-            )
+    prefiltered = _apply_po_retained_prefilters(base_query, context, po_member_sql)
     return replace(
-        base_query,
+        prefiltered,
         plan_member_sql=po_member_sql,
         po_spatial_scope=context.po_scope if (context.po_scope.mixed_network_ids and po_member_sql is None) else None,
-        po_bbox_prefilter=bbox_prefilter,
-        po_evidence_prefilter=evidence_prefilter,
         use_resolved_taxonomy_arrays=has_resolved,
         name_has_trigram=has_trigram,
         include_total=False,
