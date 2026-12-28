@@ -1484,3 +1484,199 @@ def test_latest_observation_merge_covers_molina_relisted_resources(monkeypatch):
         checkpoint_context=SimpleNamespace(canonical_api_base=f"{directory.molina.API_BASE}/"),
     )
     assert completion._uses_latest_observation_merge(directory, candidate) is True
+
+
+@pytest.mark.parametrize(
+    ("resource_type", "outcome"),
+    [
+        *[
+            (family, "replay")
+            for family in ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")
+        ],
+        *[
+            ("PractitionerRole", conflict)
+            for conflict in (
+                "other-endpoint",
+                "changed-content",
+                "changed-classification",
+                "ambiguous-tag",
+                "forged-full-url",
+            )
+        ],
+    ],
+)
+def test_in_batch_optum_resource_id_tag_alignment_preserves_semantic_content(resource_type, outcome):
+    import importlib
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    model = directory.RESOURCE_MODELS_BY_TYPE[resource_type]
+    source_base = "https://example.test/fhir" if outcome == "other-endpoint" else directory.UHC_PROVIDER_DIRECTORY_BASE
+    observations = [
+        _replayed_optum_observation(directory, resource_type, code, source_base=source_base, outcome=outcome)[
+            "payload_json"
+        ]
+        for code in ("first", "second")
+    ]
+    if outcome != "replay":
+        with pytest.raises(ValueError, match="provider_directory_.*payload_conflict"):
+            directory._endpoint_dataset_resource_rows(
+                model,
+                observations,
+                dataset_id="dataset-inbatch",
+                resource_hash_contract=directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+            )
+        return
+    retained_rows = directory._endpoint_dataset_resource_rows(
+        model,
+        observations,
+        dataset_id="dataset-inbatch",
+        resource_hash_contract=directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+    )
+    assert len(retained_rows) == 1
+    assert retained_rows[0]["payload_json"] == observations[1]
+    assert retained_rows[0]["payload_hash"] == directory.resource_payload_sha256_for_contract(
+        observations[1],
+        directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+        resource_type=resource_type,
+    )
+    canonical_rows = directory._canonical_resource_rows(
+        model,
+        observations,
+        canonical_api_base=source_base,
+        run_id="run_test",
+        resource_hash_contract=directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+    )
+    assert len(canonical_rows) == 1
+    assert canonical_rows[0]["payload_json"] == observations[1]
+
+
+def _replay_role_observation(fetch_url: str, resource_id: str, telecom_entries: list[dict[str, str]]) -> dict:
+    return {
+        "source_id": "synthetic-source",
+        "resource_id": resource_id,
+        "resource_url": f"{fetch_url.split('?')[0]}/{resource_id}",
+        "fhir_fetch_url": fetch_url,
+        "fhir_fetch_mode": "rest_bundle",
+        "active": True,
+        "telecom": telecom_entries,
+    }
+
+
+def _replay_fetch_url_for_kind(directory, source_kind: str) -> str:
+    subject_token_api_base = directory.source_selection.subject_token_fhir.API_BASES[0]
+    fetch_url_by_kind = {
+        "optum_reordered_telecom": f"{directory.UHC_PROVIDER_DIRECTORY_BASE}/PractitionerRole?_count=100",
+        "optum_live_mutation": directory.UHC_PROVIDER_DIRECTORY_BASE,
+        "molina": f"{directory.molina.API_BASE}/PractitionerRole?_count=100",
+        "bcbs_mi": f"{directory.source_selection.bcbs_mi.API_BASE}/PractitionerRole?_count=100",
+        "subject_token": f"{subject_token_api_base}/PractitionerRole?_count=100",
+        "strict_other_endpoint": "https://example.test/fhir/PractitionerRole?_count=100",
+        "forged_optum_host": "https://flex.optum.com.example.test/fhirpublic/R4/PractitionerRole",
+        "merged_role_opted_in": directory.UHC_PROVIDER_DIRECTORY_BASE,
+        "ambiguous_optum_tag": directory.UHC_PROVIDER_DIRECTORY_BASE,
+    }
+    return fetch_url_by_kind[source_kind]
+
+
+def _conflicting_replay_rows(fetch_url: str, source_kind: str) -> tuple[list[dict], list[dict], list[dict]]:
+    first_telecom_entries = [
+        {"system": "phone", "use": "work", "value": "555-0100"},
+        {"system": "email", "use": "work", "value": "a@example.test"},
+    ]
+    second_telecom_entries = (
+        list(reversed(first_telecom_entries))
+        if source_kind == "optum_reordered_telecom"
+        else [{"system": "phone", "use": "work", "value": "555-0100"}]
+    )
+    incoming_rows = [
+        _replay_role_observation(fetch_url, "role-conflict", first_telecom_entries),
+        _replay_role_observation(fetch_url, "role-between", first_telecom_entries),
+        _replay_role_observation(fetch_url, "role-conflict", second_telecom_entries),
+        _replay_role_observation(fetch_url, "role-after", second_telecom_entries),
+    ]
+    if source_kind == "ambiguous_optum_tag":
+        optum_tag_by_field = {"system": "http://optum.com/fhir/wm/system/2021/07/resourceid", "code": "first"}
+        incoming_rows[0]["fhir_meta"] = {"tag": [optum_tag_by_field]}
+        incoming_rows[2]["fhir_meta"] = {"tag": [optum_tag_by_field, {**optum_tag_by_field, "code": "second"}]}
+        incoming_rows[2]["telecom"] = first_telecom_entries
+    return incoming_rows, first_telecom_entries, second_telecom_entries
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_kind",
+    ["optum_reordered_telecom", "optum_live_mutation", "molina", "bcbs_mi", "subject_token"],
+)
+async def test_persist_endpoint_dataset_rows_splits_replay_conflicts_in_order(monkeypatch, source_kind):
+    """Preserve arrival order across sub-batches for replay-ordered sources."""
+    import importlib
+
+    from process import provider_directory_bulk_prepare as bulk_prepare
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    fetch_url = _replay_fetch_url_for_kind(directory, source_kind)
+    monkeypatch.setattr(completion, "is_role_repeat_source", lambda _source_ids: False)
+    incoming_rows, first_telecom_entries, second_telecom_entries = _conflicting_replay_rows(fetch_url, source_kind)
+    persisted_batches: list[list[dict]] = []
+
+    async def _capture_persist(_directory, prepared_rows, **_kwargs):
+        persisted_batches.append(list(prepared_rows))
+        return list(prepared_rows)
+
+    monkeypatch.setattr(bulk_prepare, "persist_prepared_rows", _capture_persist)
+    persisted_rows = await directory._persist_endpoint_dataset_rows(
+        directory.ProviderDirectoryPractitionerRole,
+        incoming_rows,
+        "dataset-replay-split",
+        resource_hash_contract=directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+        semantic_projection_as_of="2026-12-28",
+    )
+    assert len(persisted_batches) == 2
+    assert [persisted["resource_id"] for persisted in persisted_batches[0]] == ["role-between", "role-conflict"]
+    assert [persisted["resource_id"] for persisted in persisted_batches[1]] == ["role-after", "role-conflict"]
+    first_conflict = next(
+        persisted for persisted in persisted_batches[0] if persisted["resource_id"] == "role-conflict"
+    )
+    second_conflict = next(
+        persisted for persisted in persisted_batches[1] if persisted["resource_id"] == "role-conflict"
+    )
+    assert first_conflict["payload_json"]["telecom"] == first_telecom_entries
+    assert second_conflict["payload_json"]["telecom"] == second_telecom_entries
+    assert len(persisted_rows) == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "source_kind",
+    ["strict_other_endpoint", "forged_optum_host", "merged_role_opted_in", "ambiguous_optum_tag"],
+)
+async def test_persist_endpoint_dataset_rows_refuses_non_replay_conflicts(monkeypatch, source_kind):
+    """Reject in-batch payload conflicts for strict, forged, or merged-role sources."""
+    import importlib
+
+    from process import provider_directory_bulk_prepare as bulk_prepare
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    fetch_url = _replay_fetch_url_for_kind(directory, source_kind)
+    monkeypatch.setattr(
+        completion,
+        "is_role_repeat_source",
+        lambda source_ids: source_kind == "merged_role_opted_in" and bool(source_ids),
+    )
+    incoming_rows, _, _ = _conflicting_replay_rows(fetch_url, source_kind)
+    persisted_batches: list[list[dict]] = []
+
+    async def _capture_persist(_directory, prepared_rows, **_kwargs):
+        persisted_batches.append(list(prepared_rows))
+        return list(prepared_rows)
+
+    monkeypatch.setattr(bulk_prepare, "persist_prepared_rows", _capture_persist)
+    with pytest.raises(ValueError, match="provider_directory_resource_payload_conflict"):
+        await directory._persist_endpoint_dataset_rows(
+            directory.ProviderDirectoryPractitionerRole,
+            incoming_rows,
+            "dataset-replay-split",
+            resource_hash_contract=directory.SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+            semantic_projection_as_of="2026-12-28",
+        )
+    assert persisted_batches == []

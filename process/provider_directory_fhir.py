@@ -37241,23 +37241,19 @@ def _merge_resource_payload_for_contract(
     resource_hash_contract: str,
 ) -> dict[str, Any]:
     if is_semantic_resource_hash_contract(resource_hash_contract):
-        if model is ProviderDirectoryPractitioner:
-            return merge_practitioner_semantic_payloads(
-                first_payload,
-                second_payload,
+        resource_type = RESOURCE_TYPES_BY_MODEL.get(model)
+        if resource_type is not None:
+            first_payload = uhc_scan.align_replayed_resource_id_tag(
+                sys.modules[__name__], resource_type, first_payload, second_payload
             )
+        if model is ProviderDirectoryPractitioner:
+            return merge_practitioner_semantic_payloads(first_payload, second_payload)
         if (
             model is ProviderDirectoryOrganization
             and resource_hash_contract == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
         ):
-            return merge_organization_semantic_payloads(
-                first_payload,
-                second_payload,
-            )
-        return merge_semantic_resource_payloads(
-            first_payload,
-            second_payload,
-        )
+            return merge_organization_semantic_payloads(first_payload, second_payload)
+        return merge_semantic_resource_payloads(first_payload, second_payload)
     return second_payload
 
 
@@ -54616,20 +54612,13 @@ async def _persist_endpoint_dataset_rows(
     semantic_projection_as_of: str | None,
 ) -> list[dict[str, Any]]:
     """Prepare purely, then append observations and page proof within the original publisher transaction."""
-    from process.provider_directory_bulk_prepare import persist_prepared_rows
+    from process.provider_directory_generic_source_completion import persist_ordered_endpoint_dataset_rows
 
-    prepared_rows = _endpoint_dataset_resource_rows(
-        model, resource_rows, dataset_id=dataset_id, resource_hash_contract=resource_hash_contract
-    )
-    prepared_rows = merged_role_rows(prepared_rows, resource_rows, resource_hash_contract)
-    if prepared_rows:
-        _assert_practitioner_semantic_projection_as_of(
-            model, resource_rows, resource_hash_contract, semantic_projection_as_of
-        )
-    return await persist_prepared_rows(
+    return await persist_ordered_endpoint_dataset_rows(
         sys.modules[__name__],
-        prepared_rows,
-        dataset_id=dataset_id,
+        model,
+        resource_rows,
+        dataset_id,
         resource_hash_contract=resource_hash_contract,
         semantic_projection_as_of=semantic_projection_as_of,
     )
