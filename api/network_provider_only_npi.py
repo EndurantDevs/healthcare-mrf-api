@@ -15,6 +15,7 @@ from api.network_address_scope import (
     current_network_address_scope,
     scoped_address_parameters,
     scoped_address_relation_sql,
+    scoped_default_public_geo_relation_sql,
     scoped_discovery_address_relation_sql,
     scoped_public_base_address_relation_sql,
 )
@@ -1107,7 +1108,9 @@ async def resolve_nearby_po_sources(
             scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True),
         )
     if active_network_scope is not None and in_long is not None and in_lat is not None:
-        address_table_sql = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
+        address_table_sql = scoped_default_public_geo_relation_sql() or scoped_address_relation_sql(
+            f"{schema_name}.entity_address_unified", location_lookup=True
+        )
     else:
         address_table_sql = await default_address_sql()
     return po_scope, is_pure_po_geo, is_combined_po_geo, address_table_sql
