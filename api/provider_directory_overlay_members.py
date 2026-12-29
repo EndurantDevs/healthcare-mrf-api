@@ -33,9 +33,14 @@ FHIR_RECORD_PREFIX = "provider_directory_fhir:"
 
 # Keep the resource lookup tied to each overlay key so named dataset unions cannot scan history.
 _OVERLAY_QUERY_TEMPLATE = """
-        WITH {current_dataset_ctes_sql}, matched_overlays AS MATERIALIZED (
+        WITH {current_dataset_ctes_sql}, visible_current_datasets AS MATERIALIZED (
+            SELECT dataset.*
+              FROM current_datasets AS dataset
+             WHERE TRUE{unified_watermark_filter}
+        ), matched_overlays AS MATERIALIZED (
             SELECT overlay.* FROM {overlay_table_sql} AS overlay
              WHERE overlay.npi = ANY(:npis)
+               AND EXISTS (SELECT 1 FROM visible_current_datasets)
                AND (CAST(:address_key AS uuid) IS NULL
                    OR overlay.address_key = CAST(:address_key AS uuid))
                {premise_filter}
@@ -45,8 +50,8 @@ _OVERLAY_QUERY_TEMPLATE = """
                    COALESCE(current_resource.is_visible, FALSE) AS is_visible
               FROM matched_overlays AS overlay
               JOIN {schema}.provider_directory_source AS source ON source.source_id = overlay.source_id
-              JOIN current_datasets AS dataset
-                ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id{unified_watermark_filter}{member_unnest_join}
+              JOIN visible_current_datasets AS dataset
+                ON dataset.endpoint_id = source.endpoint_id AND dataset.run_id = overlay.last_seen_run_id{member_unnest_join}
          LEFT JOIN LATERAL (
                   SELECT TRUE AS is_visible,
                          CASE
