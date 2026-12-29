@@ -450,6 +450,62 @@ async def test_request_geo_search_gating_for_po_scopes(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_request_geo_search_gating_for_unfiltered_managed_scopes(monkeypatch):
+    """Unfiltered custom-free live-base managed scopes use provider_geo_search; retained/custom/legacy do not."""
+    fake_search = geo_search_module.ProviderGeoSearch("mrf.provider_geo_search_g50", has_address_score=True)
+    geo_search_mock = AsyncMock(return_value=fake_search)
+    monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
+
+    class _DummyConnScope:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *_args):
+            return False
+
+    live_no_custom = _compact_manifest(with_custom=False)
+    with scope_module.network_address_read_scope(
+        live_no_custom, None, access_scope_sha256="b" * 64, excluded_network_ids=()
+    ):
+        pub_geo_rel = scope_module.scoped_default_public_geo_relation_sql()
+        assert pub_geo_rel is not None
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_geo_rel, schema="mrf") is fake_search
+        assert geo_search_mock.await_args is not None
+        assert geo_search_mock.await_args.kwargs["require_current_inputs"] is True
+        # Pre-layout-10 projections lacking public-origin filtering are rejected.
+        stale_search = geo_search_module.ProviderGeoSearch(
+            "mrf.provider_geo_search_g49", layout=9, has_address_score=True
+        )
+        monkeypatch.setattr(geo_search_module, "current_provider_geo_search", AsyncMock(return_value=stale_search))
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_geo_rel, schema="mrf") is None
+        monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
+
+    # Retained-base unfiltered managed scope -> disabled (None; must not cross generations).
+    retained_no_custom = _compact_manifest(base_table="entity_address_unified_retained_42", with_custom=False)
+    with scope_module.network_address_read_scope(
+        retained_no_custom, None, access_scope_sha256="b" * 64, excluded_network_ids=()
+    ):
+        pub_geo_rel = scope_module.scoped_default_public_geo_relation_sql()
+        assert pub_geo_rel is not None
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_geo_rel, schema="mrf") is None
+
+    # Live-base unfiltered managed scope with custom offices -> disabled (None).
+    live_with_custom = _compact_manifest(with_custom=True)
+    with scope_module.network_address_read_scope(
+        live_with_custom, None, access_scope_sha256="b" * 64, excluded_network_ids=()
+    ):
+        full_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), full_rel, schema="mrf") is None
+
+    # Legacy checksum scope -> disabled (None).
+    with scope_module.network_address_read_scope(
+        live_no_custom, (10,), access_scope_sha256="b" * 64, legacy_checksums=(99,)
+    ):
+        legacy_rel = scope_module.scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), legacy_rel, schema="mrf") is None
+
+
+@pytest.mark.asyncio
 async def test_combined_geo_sql_and_continuation_disabled(monkeypatch):
     """Verify combined office+PO geo SQL dedup/hydration and disabled bounded continuation."""
     manifest = _compact_manifest()

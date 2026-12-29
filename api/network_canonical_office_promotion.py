@@ -569,67 +569,11 @@ async def _fetch_public_base_by_sites(
     return by_npi
 
 
-def _collect_geo_promotion_targets(
-    provider_results: Sequence[dict[str, Any]],
-) -> list[tuple[dict[str, Any], int, str, str]]:
-    promotion_entries: list[tuple[dict[str, Any], int, str, str]] = []
-    for provider_row in provider_results:
-        if not isinstance(provider_row, dict) or _is_custom_origin(provider_row):
-            continue
-        raw_npi = resolved_row_npi(provider_row)
-        shown_ak = _canonical_uuid(provider_row.get("address_key"))
-        office_key = _canonical_uuid(provider_row.get("_geo_office_key"))
-        if raw_npi is None or not shown_ak or not office_key or shown_ak == office_key:
-            continue
-        promotion_entries.append((provider_row, raw_npi, shown_ak, office_key))
-    return promotion_entries
+def has_geo_site_promotion_candidates(provider_results: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True when a geo page has non-custom public street rows eligible for site-level promotion."""
+    from api.network_geo_canonical_promotion import has_geo_site_promotion_candidates as _has_candidates
 
-
-def _resolved_geo_matched_keys(
-    provider_row: Mapping[str, Any],
-    provider_npi: int,
-    shown_ak: str,
-    merged_keys_by_office: dict[tuple[int, str], tuple[str, ...]],
-) -> tuple[str, ...]:
-    prior_merged = merged_keys_by_office.pop((provider_npi, shown_ak), None)
-    if prior_merged is None:
-        raw_public = provider_row.get(PUBLIC_MERGED_ADDRESS_KEYS_FIELD)
-        prior_merged = tuple(raw_public) if isinstance(raw_public, (list, tuple)) and raw_public else (shown_ak,)
-    return tuple(dict.fromkeys(ak for raw in prior_merged if (ak := _canonical_uuid(raw))))
-
-
-async def _fetch_geo_base_and_statuses(
-    connection: Any,
-    scope: Any,
-    promotion_entries: Sequence[tuple[dict[str, Any], int, str, str]],
-    apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None,
-) -> tuple[dict[tuple[int, str], dict[str, Any]], dict[tuple[int, str], str]]:
-    """Fetch public base winners and resolve real location statuses without mutating geo rows."""
-    lookup_pairs = {(provider_npi, office_key) for _, provider_npi, _, office_key in promotion_entries}
-    if apply_statuses is not None:
-        lookup_pairs.update(
-            (provider_npi, shown_ak)
-            for provider_row, provider_npi, shown_ak, _ in promotion_entries
-            if "location_status" not in provider_row
-        )
-    base_by_pair = await _fetch_public_base_by_keys(connection, scope, sorted(lookup_pairs))
-    if apply_statuses is None:
-        return base_by_pair, {}
-    probe_by_pair: dict[tuple[int, str], dict[str, Any]] = {}
-    for provider_row, provider_npi, shown_ak, office_key in promotion_entries:
-        winner_map = base_by_pair.get((provider_npi, office_key))
-        if winner_map is None:
-            continue
-        probe_by_pair[(provider_npi, office_key)] = winner_map
-        if "location_status" not in provider_row:
-            matched_base = base_by_pair.get((provider_npi, shown_ak))
-            probe_by_pair[(provider_npi, shown_ak)] = (
-                dict(matched_base) if matched_base is not None else dict(provider_row)
-            )
-    if not probe_by_pair:
-        return base_by_pair, {}
-    await apply_statuses(list(probe_by_pair.values()))
-    return base_by_pair, {pair: _normalized_status(probe) for pair, probe in probe_by_pair.items()}
+    return _has_candidates(provider_results)
 
 
 async def promote_geo_page_canonical_offices(
@@ -641,55 +585,21 @@ async def promote_geo_page_canonical_offices(
     allowed_lks_by_office: dict[tuple[int, str], tuple[str, ...]],
     min_score: int = _PUBLIC_OFFICE_FLOOR,
     apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None = None,
+    include_site_fallback: bool = True,
 ) -> dict[tuple[int, str], tuple[str, ...]]:
-    """Promote matched network geo rows to their precomputed public canonical office winner."""
-    if public_base_relation_sql(scope) is None:
-        return {}
-    promotion_entries = _collect_geo_promotion_targets(provider_results)
-    if not promotion_entries:
-        return {}
-    base_by_pair, status_by_pair = await _fetch_geo_base_and_statuses(
-        connection, scope, promotion_entries, apply_statuses
+    """Promote matched network geo rows to their public canonical office winner."""
+    from api.network_geo_canonical_promotion import promote_geo_page_canonical_offices as _promote_geo
+
+    return await _promote_geo(
+        connection,
+        provider_results,
+        scope=scope,
+        merged_keys_by_office=merged_keys_by_office,
+        allowed_lks_by_office=allowed_lks_by_office,
+        min_score=min_score,
+        apply_statuses=apply_statuses,
+        include_site_fallback=include_site_fallback,
     )
-    effective_floor = max(_PUBLIC_OFFICE_FLOOR, int(min_score or 0))
-    promoted_members_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
-    for provider_row, provider_npi, shown_ak, office_key in promotion_entries:
-        winner_map = base_by_pair.get((provider_npi, office_key))
-        if winner_map is None:
-            continue
-        matched_site = _canonical_uuid(provider_row.get("premise_key") or provider_row.get("address_site_key"))
-        winner_site = _canonical_uuid(winner_map.get("premise_key") or winner_map.get("address_site_key"))
-        winner_score = _resolved_score(winner_map)
-        if not matched_site or matched_site != winner_site or winner_score is None or winner_score < effective_floor:
-            continue
-        matched_status = (
-            _normalized_status(provider_row)
-            if "location_status" in provider_row
-            else status_by_pair.get((provider_npi, shown_ak), "unknown")
-        )
-        winner_status = status_by_pair.get((provider_npi, office_key), _normalized_status(winner_map))
-        if not can_merge_status(matched_status, winner_status):
-            continue
-        matched_aks = _resolved_geo_matched_keys(provider_row, provider_npi, shown_ak, merged_keys_by_office)
-        if not matched_aks:
-            continue
-        _apply_promoted_display_fields(
-            provider_row,
-            winner_map,
-            (dict(provider_row),),
-            canonical_ak=office_key,
-            matched_aks=matched_aks,
-            preserve_geo_distance=True,
-        )
-        merged_keys_by_office[(provider_npi, office_key)] = (
-            office_key,
-            *(ak for ak in matched_aks if ak != office_key),
-        )
-        promoted_members_by_office[(provider_npi, office_key)] = matched_aks
-        raw_loc = str(provider_row.get("_geo_location_key") or provider_row.get("location_key") or "").strip()
-        if raw_loc and (provider_npi, shown_ak) not in allowed_lks_by_office:
-            allowed_lks_by_office[(provider_npi, shown_ak)] = (raw_loc,)
-    return promoted_members_by_office
 
 
 def _plan_public_clusters_for_npi(

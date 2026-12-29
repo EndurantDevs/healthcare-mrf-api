@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
 
 from api import network_compact_address as compact
+from api import network_provider_only_npi as po_npi
 from api import plan_pricing_em_managed as managed
 from api import provider_list_sql
 from api.network_address_scope import (
@@ -20,6 +21,7 @@ from api.network_address_scope import (
     network_address_read_scope,
     scoped_address_cache_key,
     scoped_address_relation_sql,
+    scoped_default_public_geo_relation_sql,
 )
 from api.network_read_execution import qualified_relation_sql
 from api.provider_geo_sql import nearby_row_tiebreaker
@@ -270,3 +272,45 @@ def test_office_rows_keeps_union_arms_filter_free_without_leaking_columns():
     no_custom = compact._office_rows(replace(layout, custom=None), "location_key,city_name")
     assert "UNION ALL" not in no_custom and "_compact_is_base" not in no_custom
     assert no_custom.endswith("WHERE row_origin<>'network_custom'")
+
+
+@pytest.mark.asyncio
+async def test_default_public_geo_relation_omits_canonical_network_subplan_when_custom_absent():
+    """Unfiltered custom-free geo scopes omit the unused canonical_network_ids correlated SubPlan."""
+    assert scoped_default_public_geo_relation_sql() is None
+    no_custom_manifest = _lookup_manifest(replace(_layout(), custom=None))
+    with_custom_manifest = _lookup_manifest(_layout())
+
+    async def _unused_default_sql():
+        return "mrf.entity_address_unified"
+
+    with network_address_read_scope(
+        no_custom_manifest, None, access_scope_sha256="b" * 64, excluded_network_ids=(99,)
+    ) as scope:
+        fast_rel = scoped_default_public_geo_relation_sql()
+        assert fast_rel is not None
+        assert "row_origin IN ('base','ptg_overlay')" in fast_rel
+        assert "canonical_network_ids" not in fast_rel
+        assert "network_office_edge" not in fast_rel
+        assert "policy_network" not in fast_rel
+        assert is_scoped_address_relation(fast_rel)
+        assert provider_list_sql._is_unified_address_table(fast_rel)
+        _po, _pure, _comb, resolved_sql = await po_npi.resolve_nearby_po_sources(
+            scope, in_lat=30.4, in_long=-86.8, schema_name="mrf", default_address_sql=_unused_default_sql
+        )
+        assert resolved_sql == fast_rel
+
+    with network_address_read_scope(
+        with_custom_manifest, None, access_scope_sha256="b" * 64, excluded_network_ids=(99,)
+    ) as scope:
+        assert scoped_default_public_geo_relation_sql() is None
+        _po, _pure, _comb, resolved_sql = await po_npi.resolve_nearby_po_sources(
+            scope, in_lat=30.4, in_long=-86.8, schema_name="mrf", default_address_sql=_unused_default_sql
+        )
+        assert resolved_sql == scoped_address_relation_sql("mrf.entity_address_unified", location_lookup=True)
+
+    with network_address_read_scope(no_custom_manifest, (42,)):
+        assert scoped_default_public_geo_relation_sql() is None
+
+    with network_address_read_scope(no_custom_manifest, (42,), access_scope_sha256="b" * 64, legacy_checksums=(11,)):
+        assert scoped_default_public_geo_relation_sql() is None

@@ -105,9 +105,14 @@ async def test_near_count_uses_exact_pinned_filter(
         assert parameters["_network_approved_revision"] == manifest.approved_custom_revision
 
 
-@pytest.mark.parametrize("selected_ids,excluded_ids", (((42, 84), None), (None, (84,))))
+@pytest.mark.parametrize(
+    "selected_ids,excluded_ids,has_custom",
+    (((42, 84), None, False), (None, (84,), False), (None, (84,), True)),
+)
 @pytest.mark.parametrize("generation", (12, 13))
-async def test_near_compact_count_keeps_generation_arrays(count_reader, selected_ids, excluded_ids, generation):
+async def test_near_compact_count_keeps_generation_arrays(
+    count_reader, selected_ids, excluded_ids, has_custom, generation
+):
     manifest = _pinned_manifest(generation)
     artifact_id = UUID(int=generation + 100)
     artifact_schema = "network_candidate_" + artifact_id.hex
@@ -115,6 +120,7 @@ async def test_near_compact_count_keeps_generation_arrays(count_reader, selected
         CompactAddressRelation(manifest.schema_name, "network_slice_ref"),
         CompactAddressRelation("retained_addresses", "entity_address_unified"),
         (CompactEdgeArtifact(str(artifact_id), artifact_schema),),
+        custom=CompactAddressRelation(manifest.schema_name, "network_custom_address") if has_custom else None,
     )
     object.__setattr__(manifest, "_compact_layout", layout)
     object.__setattr__(manifest, "address_relation", manifest.compact_layout.base)
@@ -129,11 +135,19 @@ async def test_near_compact_count_keeps_generation_arrays(count_reader, selected
         document = json.loads((await npi.get_near_npi(request)).body)
     assert document == {"rows": 7} and len(count_reader.calls) == 1
     sql, parameters = count_reader.calls[0]
-    assert 'FROM ONLY "retained_addresses"."entity_address_unified" base' in sql
-    assert f'FROM ONLY "{manifest.schema_name}"."network_slice_ref" ref' in sql
-    assert f'JOIN ONLY "{artifact_schema}".network_office_edge edge' in sql
-    assert "ARRAY(SELECT DISTINCT membership.network_id" in sql
+    if has_custom:
+        assert 'FROM ONLY "retained_addresses"."entity_address_unified"' in sql
+    else:
+        assert 'FROM ONLY "retained_addresses"."entity_address_unified" base' in sql
     assert parameters["_compact_artifact_0"] == str(artifact_id)
+    if selected_ids is not None or has_custom:
+        assert f'FROM ONLY "{manifest.schema_name}"."network_slice_ref" ref' in sql
+        assert f'JOIN ONLY "{artifact_schema}".network_office_edge edge' in sql
+        assert "ARRAY(SELECT DISTINCT membership.network_id" in sql
+    else:
+        assert "row_origin IN ('base','ptg_overlay')" in sql
+        assert "canonical_network_ids" not in sql
+        assert "ARRAY(SELECT DISTINCT membership.network_id" not in sql
     if selected_ids is not None:
         assert parameters["_canonical_network_ids"] == list(selected_ids)
     else:

@@ -627,6 +627,33 @@ def scoped_discovery_address_relation_sql(*, location_lookup=False, has_inferred
     return relation
 
 
+_DEFAULT_PUBLIC_GEO_COLUMNS = tuple(
+    column.name for column in EntityAddressUnified.__table__.columns if column.name != "canonical_network_ids"
+)
+
+
+def scoped_default_public_geo_relation_sql():
+    """Return the compact public base relation without unused canonical_network_ids when no custom offices exist."""
+    scope = _SCOPE.get()
+    if (
+        scope is None
+        or scope.network_ids is not None
+        or scope.legacy_checksums is not None
+        or scope.manifest.compact_layout is None
+        or scope.manifest.compact_layout.custom is not None
+    ):
+        return None
+    from api.network_compact_address import compact_address_relation_sql
+
+    return compact_address_relation_sql(
+        scope.manifest.compact_layout,
+        network_ids=None,
+        visible_membership_sql=None,
+        location_lookup=False,
+        columns=_DEFAULT_PUBLIC_GEO_COLUMNS,
+    )
+
+
 def _is_office_scoped_address_relation(table_ref):
     scope = _SCOPE.get()
     return scope is not None and any(
@@ -641,6 +668,9 @@ def is_scoped_address_relation(table_ref):
     if scope is None:
         return False
     if _is_office_scoped_address_relation(table_ref):
+        return True
+    default_public_geo = scoped_default_public_geo_relation_sql()
+    if default_public_geo is not None and table_ref == default_public_geo:
         return True
     po_scope = _provider_only_of(scope)
     if po_scope is not None:

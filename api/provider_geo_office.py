@@ -15,8 +15,11 @@ from api.network_address_scope import current_network_address_scope
 from api.network_canonical_office_promotion import (
     bind_promoted_office_members,
     is_eligible_promotion_scope,
-    promote_geo_page_canonical_offices,
     record_promoted_office_members,
+)
+from api.network_geo_canonical_promotion import (
+    has_geo_site_promotion_candidates,
+    promote_geo_page_canonical_offices,
 )
 from api.npi_address_alias_hydration import (
     _FAX_TUPLE_FIELDS,
@@ -758,11 +761,11 @@ async def _hydrate_page_office_plan(
     nearby: Any,
     query_parameters_by_name: Mapping[str, Any],
     populate_row: Callable[[dict[str, Any], Mapping[str, Any], int, Any, str], None],
-    scope_flags: tuple[Any, bool, bool, int],
+    scope_flags: tuple[Any, bool, bool, int, bool],
     singleton_lks: dict[tuple[int, str], tuple[str, ...]],
     apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None = None,
 ) -> PageOfficeHydrationPlan:
-    scope, is_managed_scope, is_unmanaged_full, min_score = scope_flags
+    scope, is_managed_scope, is_unmanaged_full, min_score, include_site_fallback = scope_flags
     resolution = await resolve_page_office_siblings(
         conn, provider_results, nearby=nearby, query_parameters_by_name=query_parameters_by_name
     )
@@ -799,6 +802,7 @@ async def _hydrate_page_office_plan(
         allowed_lks_by_office=plan.allowed_location_keys_by_office,
         min_score=min_score,
         apply_statuses=apply_statuses,
+        include_site_fallback=include_site_fallback,
     )
     if not promoted_by_office:
         return plan
@@ -827,7 +831,13 @@ async def prepare_near_office_page_hydration(
     is_managed_scope = scope is not None and scope.access_scope_sha256 is not None
     is_unmanaged_full = view_mode != "card" and not is_managed_scope
     singleton_lks = _seed_managed_singleton_location_bounds(provider_results) if is_managed_scope else {}
-    if not _has_office_hydration_candidates(provider_results):
+    include_site_fallback = view_mode != "card"
+    has_site_promo = (
+        include_site_fallback
+        and is_eligible_promotion_scope(scope)
+        and has_geo_site_promotion_candidates(provider_results)
+    )
+    if not _has_office_hydration_candidates(provider_results) and not has_site_promo:
         return PageOfficeHydrationPlan({}, singleton_lks)
     async with connection_factory() as conn:
         return await _hydrate_page_office_plan(
@@ -836,7 +846,13 @@ async def prepare_near_office_page_hydration(
             nearby=nearby,
             query_parameters_by_name=query_parameters_by_name,
             populate_row=populate_row,
-            scope_flags=(scope, is_managed_scope, is_unmanaged_full, int(min_score or OFFICE_MIN_ADDRESS_SCORE)),
+            scope_flags=(
+                scope,
+                is_managed_scope,
+                is_unmanaged_full,
+                int(min_score or OFFICE_MIN_ADDRESS_SCORE),
+                include_site_fallback,
+            ),
             singleton_lks=singleton_lks,
             apply_statuses=apply_statuses,
         )

@@ -273,14 +273,27 @@ def prepare_nearby_projection_filters(
 
 
 async def request_geo_search(connection_scope, address_table_sql: str, **lookup_by_name: Any):
-    """Look up the projection for an unscoped read or provider-only network discovery on live unified addresses."""
+    """Look up the projection for unscoped, live-base default managed, or live-base PO nearby reads."""
     from api.network_address_scope import current_network_address_scope
     from api.provider_list_sql import _is_unified_address_table
 
     scope = current_network_address_scope()
     if scope is not None:
         po_scope = getattr(scope, "provider_only", None)
-        if po_scope is None or not po_scope.has_provider_only or not po_scope.uses_live_base:
+        is_live_po = bool(po_scope is not None and po_scope.has_provider_only and po_scope.uses_live_base)
+        compact_layout = getattr(getattr(scope, "manifest", None), "compact_layout", None)
+        base_ref = getattr(compact_layout, "base", None)
+        is_live_default = bool(
+            compact_layout is not None
+            and getattr(scope, "network_ids", None) is None
+            and getattr(scope, "legacy_checksums", None) is None
+            and compact_layout.custom is None
+            and base_ref is not None
+            and base_ref.schema_name == lookup_by_name.get("schema")
+            and base_ref.table_name == "entity_address_unified"
+            and _is_unified_address_table(address_table_sql)
+        )
+        if not is_live_po and not is_live_default:
             return None
         lookup_by_name = {**lookup_by_name, "require_current_inputs": True}
     elif not _is_unified_address_table(address_table_sql):

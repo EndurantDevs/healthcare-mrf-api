@@ -743,3 +743,220 @@ async def test_already_matched_canonical_copies_full_score_bundle_and_keeps_inco
         dedupe_and_rank=lambda candidates: list(candidates),
     )
     assert sorted(entry["address_key"] for entry in split_by_npi[_TEST_NPI]) == sorted([_BARE_AK, _SUITE_D_AK])
+
+
+@pytest.mark.asyncio
+async def test_geo_site_fallback_promotes_unrepresented_canonical_suite():
+    """Singleton geo bare rows whose canonical suite is absent from network_geo_search promote via site fallback."""
+    scope = _compact_scope()
+    bare_public = _public_office_row(
+        _BARE_AK, None, "loc-bare", score=94, phone_number="8214146194", telephone_number="821-414-6194"
+    )
+    suite_public = _public_office_row(
+        _SUITE_D_AK, "Ste D", "loc-suite-d", score=94, phone_number="8214960108", telephone_number="821-496-0108"
+    )
+    geo_row_map = {
+        **_sample_geo_bare_row(),
+        "address_score": 72,
+        "confidence_score": 72,
+        "distance": 0.85,
+        "_geo_office_key": _BARE_AK,
+        "_cursor_office_key": _BARE_AK,
+        "_geo_shares_office": False,
+    }
+    merged_keys_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    allowed_lks_by_office: dict[tuple[int, str], tuple[str, ...]] = {(_TEST_NPI, _BARE_AK): ("loc-bare",)}
+
+    promoted = await office_promotion.promote_geo_page_canonical_offices(
+        _FakeBaseConn([bare_public, suite_public]),
+        [geo_row_map],
+        scope=scope,
+        merged_keys_by_office=merged_keys_by_office,
+        allowed_lks_by_office=allowed_lks_by_office,
+    )
+    assert (geo_row_map["address_key"], geo_row_map["second_line"], geo_row_map["phone_number"]) == (
+        _SUITE_D_AK,
+        "Ste D",
+        "8214960108",
+    )
+    assert (geo_row_map["address_score"], geo_row_map["distance"], geo_row_map["_cursor_office_key"]) == (
+        72,
+        0.85,
+        _BARE_AK,
+    )
+    assert geo_row_map[PUBLIC_MERGED_ADDRESS_KEYS_FIELD] == [_SUITE_D_AK, _BARE_AK]
+    assert promoted == {(_TEST_NPI, _SUITE_D_AK): (_BARE_AK,)}
+    assert merged_keys_by_office == {(_TEST_NPI, _SUITE_D_AK): (_SUITE_D_AK, _BARE_AK)}
+    assert allowed_lks_by_office == {(_TEST_NPI, _BARE_AK): ("loc-bare",)}
+
+
+@pytest.mark.asyncio
+async def test_geo_site_fallback_keeps_matched_phone_and_guards_duplicates():
+    """Site fallback retains matched bare phone when canonical has none and avoids duplicate page offices."""
+    scope = _compact_scope()
+    bare_public = _public_office_row(
+        _BARE_AK, None, "loc-bare", score=94, phone_number="8214146194", telephone_number="821-414-6194"
+    )
+    suite_public = _public_office_row(
+        _SUITE_D_AK, "Ste D", "loc-suite-d", score=94, phone_number=None, telephone_number=None
+    )
+    phoneless_geo_map = {**_sample_geo_bare_row(), "_geo_office_key": _BARE_AK, "_geo_shares_office": False}
+    promoted = await office_promotion.promote_geo_page_canonical_offices(
+        _FakeBaseConn([bare_public, suite_public]),
+        [phoneless_geo_map],
+        scope=scope,
+        merged_keys_by_office={},
+        allowed_lks_by_office={},
+    )
+    assert promoted == {(_TEST_NPI, _SUITE_D_AK): (_BARE_AK,)}
+    assert (phoneless_geo_map["address_key"], phoneless_geo_map["phone_number"]) == (_SUITE_D_AK, "8214146194")
+
+    existing_suite_map = {
+        **_sample_geo_bare_row(),
+        "address_key": _SUITE_D_AK,
+        "second_line": "Ste D",
+        "_geo_office_key": _SUITE_D_AK,
+        "_geo_location_key": "loc-suite-d",
+        "_geo_shares_office": False,
+    }
+    sibling_bare_map = {**_sample_geo_bare_row(), "_geo_office_key": _BARE_AK, "_geo_shares_office": False}
+    blocked = await office_promotion.promote_geo_page_canonical_offices(
+        _FakeBaseConn([bare_public, suite_public]),
+        [existing_suite_map, sibling_bare_map],
+        scope=scope,
+        merged_keys_by_office={},
+        allowed_lks_by_office={},
+    )
+    assert blocked == {} and sibling_bare_map["address_key"] == _BARE_AK
+
+
+@pytest.mark.asyncio
+async def test_geo_site_fallback_vetoes_ambiguous_and_inactive_winners():
+    """Site fallback enforces multi-suite ambiguity and status-compatibility vetoes."""
+    scope = _compact_scope()
+    bare_public = _public_office_row(_BARE_AK, None, "loc-bare", score=92)
+    suite_d = _public_office_row(_SUITE_D_AK, "Ste D", "loc-d", score=92)
+    suite_a = _public_office_row(_SUITE_A_AK, "Ste A", "loc-a", score=92)
+
+    ambiguous_row_map = {**_sample_geo_bare_row(), "_geo_office_key": _BARE_AK, "_geo_shares_office": False}
+    assert (
+        await office_promotion.promote_geo_page_canonical_offices(
+            _FakeBaseConn([bare_public, suite_d, suite_a]),
+            [ambiguous_row_map],
+            scope=scope,
+            merged_keys_by_office={},
+            allowed_lks_by_office={},
+        )
+        == {}
+    )
+    assert ambiguous_row_map["address_key"] == _BARE_AK
+
+    status_row_map = {**_sample_geo_bare_row(), "_geo_office_key": _BARE_AK, "_geo_shares_office": False}
+
+    async def _mark_suite_inactive(rows):
+        for entry in rows:
+            entry["location_status"] = "inactive" if entry.get("address_key") == _SUITE_D_AK else "active"
+
+    assert (
+        await office_promotion.promote_geo_page_canonical_offices(
+            _FakeBaseConn([bare_public, suite_d]),
+            [status_row_map],
+            scope=scope,
+            merged_keys_by_office={},
+            allowed_lks_by_office={},
+            apply_statuses=_mark_suite_inactive,
+        )
+        == {}
+    )
+    assert status_row_map["address_key"] == _BARE_AK
+
+
+@pytest.mark.asyncio
+async def test_geo_site_fallback_vetoes_low_score_and_custom_origin_rows():
+    """Site fallback enforces min_score floors and skips network_custom rows without querying base."""
+    scope = _compact_scope()
+    low_bare = _public_office_row(_BARE_AK, None, "loc-bare", score=65)
+    low_suite = _public_office_row(_SUITE_D_AK, "Ste D", "loc-d", score=65)
+    floor_row_map = {**_sample_geo_bare_row(), "_geo_office_key": _BARE_AK, "_geo_shares_office": False}
+    assert (
+        await office_promotion.promote_geo_page_canonical_offices(
+            _FakeBaseConn([low_bare, low_suite]),
+            [floor_row_map],
+            scope=scope,
+            merged_keys_by_office={},
+            allowed_lks_by_office={},
+            min_score=80,
+        )
+        == {}
+    )
+    assert floor_row_map["address_key"] == _BARE_AK
+
+    custom_conn = _FakeBaseConn([low_bare, low_suite])
+    custom_row_map = {
+        **_sample_geo_bare_row(),
+        "row_origin": "network_custom",
+        "_geo_office_key": _BARE_AK,
+        "_geo_shares_office": False,
+    }
+    assert (
+        await office_promotion.promote_geo_page_canonical_offices(
+            custom_conn,
+            [custom_row_map],
+            scope=scope,
+            merged_keys_by_office={},
+            allowed_lks_by_office={},
+        )
+        == {}
+    )
+    assert custom_conn.queries == []
+
+
+@pytest.mark.asyncio
+async def test_geo_hydration_runs_site_fallback_and_skips_card():
+    """Geo office hydration invokes site fallback for singleton managed rows except in card view."""
+    from contextlib import asynccontextmanager
+
+    from api import provider_geo_office as geo_office
+
+    scope = _compact_scope()
+    bare_public = _public_office_row(_BARE_AK, None, "loc-bare", score=92)
+    suite_public = _public_office_row(_SUITE_D_AK, "Ste D", "loc-d", score=92)
+    conn = _FakeBaseConn([bare_public, suite_public])
+    opened_calls: list[int] = []
+
+    @asynccontextmanager
+    async def _conn_factory():
+        opened_calls.append(1)
+        yield conn
+
+    nearby = SimpleNamespace(use_office_identity=True, search_table_sql="network_candidate.network_geo_search")
+    full_row_map = {**_sample_geo_bare_row(), "_geo_office_key": _BARE_AK, "_geo_shares_office": False}
+    card_row_map = dict(full_row_map)
+
+    with network_address_scope.network_address_read_scope(scope.manifest, scope.network_ids):
+        card_plan = await geo_office.prepare_near_office_page_hydration(
+            [card_row_map],
+            nearby=nearby,
+            query_parameters_by_name={},
+            connection_factory=_conn_factory,
+            populate_row=lambda *_args: None,
+            view_mode="card",
+            min_score=45,
+        )
+        assert not opened_calls and card_row_map["address_key"] == _BARE_AK
+        assert card_plan.promoted_members_by_office == {}
+
+        full_plan = await geo_office.prepare_near_office_page_hydration(
+            [full_row_map],
+            nearby=nearby,
+            query_parameters_by_name={},
+            connection_factory=_conn_factory,
+            populate_row=lambda *_args: None,
+            view_mode="",
+            min_score=45,
+        )
+        assert len(opened_calls) == 1
+        assert (full_row_map["address_key"], full_row_map["second_line"]) == (_SUITE_D_AK, "Ste D")
+        assert full_plan.promoted_members_by_office == {(_TEST_NPI, _SUITE_D_AK): (_BARE_AK,)}
+        assert full_plan.merged_keys_by_office == {(_TEST_NPI, _SUITE_D_AK): (_SUITE_D_AK, _BARE_AK)}
+        assert full_plan.allowed_location_keys_by_office == {(_TEST_NPI, _BARE_AK): ("loc-bare",)}
