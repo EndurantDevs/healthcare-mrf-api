@@ -577,3 +577,29 @@ async def test_bulk_output_identity_and_checkpoint_transport_guards(monkeypatch:
     )
     source_entries = [{"source_id": "synthetic-src", "endpoint_id": "synthetic-ep"}]
     assert await plan_incremental_source_group(aetna_dir, source_entries, ["Practitioner"], aetna_opts) is None
+
+
+def test_can_reuse_partial_collections_uses_real_source_matchers() -> None:
+    """Verify can_reuse_partial_collections passes (directory, source_record) to real source matchers."""
+    from process import provider_directory_carefirst as carefirst
+    from process import provider_directory_paramount as paramount
+    from process import provider_directory_priority_health as priority_health
+    from process.provider_directory_incremental_probe import can_reuse_partial_collections
+
+    directory = _fake_standard_directory()
+    directory._canonical_base = lambda base: str(base or "").rstrip("/")
+    directory.source_selection = SimpleNamespace(
+        carefirst=carefirst,
+        priority_health=priority_health,
+        paramount=paramount,
+        search_directory_adapter=lambda _src: None,
+    )
+
+    standard_source_by_field = {"canonical_api_base": "https://fhir.example.test/api/fhir/provider-directory"}
+    assert can_reuse_partial_collections(directory, standard_source_by_field, ["Practitioner", "Organization"]) is True
+
+    for indexed_base in (carefirst.API_BASES[0], priority_health.API_BASE, paramount.API_BASE):
+        assert can_reuse_partial_collections(directory, {"canonical_api_base": indexed_base}, ["Practitioner"]) is False
+
+    directory._needs_practitioner_role_reverse_lookup = lambda _src, rt: rt == "PractitionerRole"
+    assert can_reuse_partial_collections(directory, standard_source_by_field, ["PractitionerRole"]) is False

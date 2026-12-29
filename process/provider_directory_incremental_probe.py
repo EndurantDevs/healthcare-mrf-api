@@ -287,13 +287,15 @@ def can_reuse_partial_collections(directory: Any, source_by_field: Mapping[str, 
     """Return True when unchanged collections can be reused alongside re-fetched ones."""
     if any(directory._needs_practitioner_role_reverse_lookup(source_by_field, rt) for rt in resources):
         return False
-    api_base = directory._canonical_base(source_by_field.get("canonical_api_base") or source_by_field.get("api_base"))
-    carefirst_mod = getattr(directory.source_selection, "carefirst", None)
-    priority_mod = getattr(directory.source_selection, "priority_health", None)
-    if carefirst_mod is not None and hasattr(carefirst_mod, "is_source") and carefirst_mod.is_source(api_base):
-        return False
-    if priority_mod is not None and hasattr(priority_mod, "is_source") and priority_mod.is_source(api_base):
-        return False
+    source_record_by_field = dict(source_by_field)
+    for module_attr in ("carefirst", "priority_health", "paramount"):
+        indexed_mod = getattr(directory.source_selection, module_attr, None)
+        if (
+            indexed_mod is not None
+            and hasattr(indexed_mod, "is_source")
+            and indexed_mod.is_source(directory, source_record_by_field)
+        ):
+            return False
     return True
 
 
