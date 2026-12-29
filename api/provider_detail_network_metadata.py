@@ -5,6 +5,8 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from dataclasses import dataclass
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
@@ -17,7 +19,11 @@ from api.network_address_scope import (
     scoped_address_parameters,
     scoped_address_relation_sql,
 )
-from api.npi_address_alias_hydration import current_merged_office_location_keys
+from api.network_canonical_office_promotion import (
+    bind_promoted_office_members,
+    current_promoted_office_members,
+)
+from api.npi_address_alias_hydration import bind_merged_office_location_keys, current_merged_office_location_keys
 from api.npi_address_site_collapse import (
     bind_merged_office_address_keys,
     current_merged_office_address_keys,
@@ -432,6 +438,44 @@ def _append_unmatched_member_entries(
             unmatched_offices.append((provider_npi, member_key, loc_key if member_key == address_key else None))
 
 
+@dataclass(frozen=True)
+class _OfficeVerificationState:
+    merged_lookup: Mapping[tuple[int, str], Sequence[str]]
+    promoted_lookup: Mapping[tuple[int, str], Sequence[str]]
+    location_lookup: Mapping[tuple[int, str], Sequence[str]]
+    memberships_by_office: Mapping[tuple[int, str], object]
+    matched_locations: set[tuple[int, str, str]] | None
+
+
+def _verify_office_memberships(
+    provider_npi: int,
+    address: Mapping[str, Any],
+    *,
+    is_selected: bool,
+    state: _OfficeVerificationState,
+    unmatched_offices: list[tuple[int, str, str | None]],
+) -> None:
+    address_key = _address_key(address, selected=is_selected)
+    if address_key is None:
+        return
+    promoted_members = state.promoted_lookup.get((provider_npi, address_key))
+    member_keys = (
+        promoted_members if promoted_members else state.merged_lookup.get((provider_npi, address_key), (address_key,))
+    )
+    raw_loc = address.get("location_key")
+    loc_key = raw_loc.strip() if isinstance(raw_loc, str) and raw_loc.strip() else None
+    _append_unmatched_member_entries(
+        unmatched_offices,
+        provider_npi,
+        address_key,
+        loc_key,
+        member_keys=member_keys,
+        memberships_by_office=state.memberships_by_office,
+        location_lookup=state.location_lookup,
+        matched_locations=state.matched_locations,
+    )
+
+
 async def _verify_selected_po_metadata(
     session,
     scope,
@@ -445,9 +489,13 @@ async def _verify_selected_po_metadata(
     """Fail closed if any unmatched selected office (including collapsed aliases) or addressless PO provider lacks verified PO provenance."""
     unmatched_offices: list[tuple[int, str, str | None]] = []
     zero_address_npis: list[int] = []
-    is_selected = True
-    merged_lookup = active_merged_by_office or {}
-    location_lookup = allowed_location_keys_by_office or {}
+    state = _OfficeVerificationState(
+        merged_lookup=active_merged_by_office or {},
+        promoted_lookup=current_promoted_office_members(),
+        location_lookup=allowed_location_keys_by_office or {},
+        memberships_by_office=memberships_by_office,
+        matched_locations=matched_locations,
+    )
     for provider_by_field in provider_rows:
         provider_npi = provider_by_field["npi"]
         addresses = _addresses(provider_by_field)
@@ -455,21 +503,12 @@ async def _verify_selected_po_metadata(
             zero_address_npis.append(provider_npi)
             continue
         for address in addresses:
-            address_key = _address_key(address, selected=is_selected)
-            if address_key is None:
-                continue
-            member_keys = merged_lookup.get((provider_npi, address_key), (address_key,))
-            raw_loc = address.get("location_key")
-            loc_key = raw_loc.strip() if isinstance(raw_loc, str) and raw_loc.strip() else None
-            _append_unmatched_member_entries(
-                unmatched_offices,
+            _verify_office_memberships(
                 provider_npi,
-                address_key,
-                loc_key,
-                member_keys=member_keys,
-                memberships_by_office=memberships_by_office,
-                location_lookup=location_lookup,
-                matched_locations=matched_locations,
+                address,
+                is_selected=True,
+                state=state,
+                unmatched_offices=unmatched_offices,
             )
     if unmatched_offices:
         if not getattr(scope, "has_provider_only", False):
@@ -485,8 +524,35 @@ async def _verify_selected_po_metadata(
             raise _unavailable()
 
 
-def _expanded_office_keys(copies_by_office, merged_by_office):
-    if not merged_by_office:
+def _expand_non_promoted_office_keys(
+    office_key: tuple[int, str],
+    copies: int,
+    merged_by_office: Mapping[tuple[int, str], Sequence[str]],
+    expanded_copies_by_office: dict[tuple[int, str], int],
+    active_merged_by_office: dict[tuple[int, str], tuple[str, ...]],
+) -> None:
+    provider_npi, winner_key = office_key
+    expanded_copies_by_office[office_key] = copies
+    raw_merged_keys = merged_by_office.get(office_key)
+    if not raw_merged_keys or len(raw_merged_keys) <= 1:
+        return
+    validated_keys = tuple(
+        dict.fromkeys(
+            [winner_key] + [_address_key({"address_key": alias_key}, selected=True) for alias_key in raw_merged_keys]
+        )
+    )
+    if len(validated_keys) <= 1:
+        return
+    active_merged_by_office[office_key] = validated_keys
+    for alias_key in validated_keys[1:]:
+        expanded_copies_by_office[(provider_npi, alias_key)] = expanded_copies_by_office.get(
+            (provider_npi, alias_key), 1
+        )
+
+
+def _expanded_office_keys(copies_by_office, merged_by_office, promoted_by_office=None):
+    promoted_lookup = promoted_by_office or {}
+    if not merged_by_office and not promoted_lookup:
         if len(copies_by_office) > MAX_MEMBERSHIP_FACTS:
             raise RegistryNetworkCatalogError("registry_network_catalog_response_bounds")
         return copies_by_office, {}
@@ -494,45 +560,41 @@ def _expanded_office_keys(copies_by_office, merged_by_office):
     active_merged_by_office = {}
     for office_key, copies in copies_by_office.items():
         provider_npi, winner_key = office_key
-        expanded_copies_by_office[office_key] = copies
-        raw_merged_keys = merged_by_office.get(office_key)
-        if raw_merged_keys and len(raw_merged_keys) > 1:
-            validated_keys = tuple(
-                dict.fromkeys(
-                    [winner_key]
-                    + [_address_key({"address_key": alias_key}, selected=True) for alias_key in raw_merged_keys]
-                )
+        promoted_members = promoted_lookup.get(office_key)
+        if promoted_members:
+            validated_members = tuple(
+                dict.fromkeys(_address_key({"address_key": alias_key}, selected=True) for alias_key in promoted_members)
             )
-            if len(validated_keys) > 1:
-                active_merged_by_office[office_key] = validated_keys
-                for alias_key in validated_keys[1:]:
-                    expanded_copies_by_office[(provider_npi, alias_key)] = expanded_copies_by_office.get(
-                        (provider_npi, alias_key), 1
-                    )
+            if not validated_members:
+                raise _unavailable()
+            active_merged_by_office[office_key] = tuple(dict.fromkeys([winner_key, *validated_members]))
+            for alias_key in validated_members:
+                expanded_copies_by_office[(provider_npi, alias_key)] = expanded_copies_by_office.get(
+                    (provider_npi, alias_key), copies
+                )
+        else:
+            _expand_non_promoted_office_keys(
+                office_key, copies, merged_by_office, expanded_copies_by_office, active_merged_by_office
+            )
         if len(expanded_copies_by_office) > MAX_MEMBERSHIP_FACTS:
             raise RegistryNetworkCatalogError("registry_network_catalog_response_bounds")
     return expanded_copies_by_office, active_merged_by_office
 
 
 async def _read_projected_memberships(
-    session,
-    manifest,
-    provider_rows,
-    copies_by_office,
-    scope,
-    *,
-    include_evidence,
-    merged_address_keys_by_office,
+    session, manifest, provider_rows, copies_by_office, scope, *, include_evidence, merged_address_keys_by_office
 ):
+    """Read verified membership facts for visible, merged, and promoted offices and roll them up."""
     merged_by_office = (
         merged_address_keys_by_office
         if merged_address_keys_by_office is not None
         else current_merged_office_address_keys()
     )
     allowed_location_keys_by_office = current_merged_office_location_keys() or None
+    promoted_by_office = current_promoted_office_members() or None
     if getattr(scope, "is_pure_provider_only", False):
         if scope.network_ids is not None and scope.legacy_checksums is None:
-            _, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
+            _, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office, promoted_by_office)
             await _verify_selected_po_metadata(
                 session,
                 scope,
@@ -542,7 +604,9 @@ async def _read_projected_memberships(
                 allowed_location_keys_by_office=allowed_location_keys_by_office,
             )
         return {}
-    query_copies_by_office, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
+    query_copies_by_office, active_merged_by_office = _expanded_office_keys(
+        copies_by_office, merged_by_office, promoted_by_office
+    )
     if allowed_location_keys_by_office:
         raw_memberships, matched_locations = await _read_memberships(
             session,
@@ -741,7 +805,7 @@ async def _project_direct_detail_response(request, npi, session):
 
     from api.endpoint import npi as provider
 
-    with bind_merged_office_address_keys():
+    with bind_merged_office_address_keys(), bind_merged_office_location_keys(), bind_promoted_office_members():
         http_response = await provider.read_npi_detail(request, npi)
         scope = current_network_address_scope()
         if scope is None or scope.access_scope_sha256 is None or http_response.status >= 400:

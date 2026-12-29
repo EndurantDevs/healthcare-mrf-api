@@ -41,6 +41,7 @@ from process import entity_address_candidate_preparation as candidate_preparatio
 from process import entity_address_cutover_blockers as cutover_blockers
 from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_partial_projection as partial_projection
+from process import entity_address_phone_consensus as phone_consensus
 from process import entity_address_post_stage_fast as post_stage_fast
 from process import entity_address_pre_cutover as pre_cutover
 from process import entity_address_preparation_admission as preparation_admission
@@ -5777,12 +5778,7 @@ def _same_provider_coordinate_aggregate(column_name: str) -> str:
 
 def _same_provider_update_needed_sql(target_coordinate_missing: str) -> str:
     return f"""
-            (target_row.telephone_number IS NULL AND grouped_fields.telephone_number IS NOT NULL)
-         OR (target_row.phone_number IS NULL AND grouped_fields.phone_number IS NOT NULL)
-         OR (target_row.phone_extension IS NULL AND grouped_fields.phone_extension IS NOT NULL)
-         OR (target_row.fax_number IS NULL AND grouped_fields.fax_number IS NOT NULL)
-         OR (target_row.fax_number_digits IS NULL AND grouped_fields.fax_number_digits IS NOT NULL)
-         OR (target_row.fax_extension IS NULL AND grouped_fields.fax_extension IS NOT NULL)
+            {phone_consensus.same_provider_contact_update_needed_sql()}
          OR (({target_coordinate_missing}) AND grouped_fields.lat IS NOT NULL AND grouped_fields.long IS NOT NULL)
     """
 
@@ -5824,12 +5820,7 @@ def _same_provider_grouped_fields_sql() -> str:
         SELECT
             provider_npi,
             address_key,
-            {_same_provider_field_aggregate("telephone_number")},
-            {_same_provider_field_aggregate("phone_number")},
-            {_same_provider_field_aggregate("phone_extension")},
-            {_same_provider_field_aggregate("fax_number")},
-            {_same_provider_field_aggregate("fax_number_digits")},
-            {_same_provider_field_aggregate("fax_extension")},
+            {phone_consensus.same_provider_atomic_phone_grouped_sql()},
             {_same_provider_coordinate_aggregate("lat")},
             {_same_provider_coordinate_aggregate("long")}
           FROM source_rows
@@ -5847,13 +5838,14 @@ def _same_provider_grouped_fields_sql() -> str:
 
 
 def _same_provider_set_clause_sql(target_coordinate_missing: str) -> str:
+    contact_exprs = phone_consensus.same_provider_atomic_contact_expressions()
     return f"""
-           telephone_number = COALESCE(target_row.telephone_number, grouped_fields.telephone_number),
-           phone_number = COALESCE(target_row.phone_number, grouped_fields.phone_number),
-           phone_extension = COALESCE(target_row.phone_extension, grouped_fields.phone_extension),
-           fax_number = COALESCE(target_row.fax_number, grouped_fields.fax_number),
-           fax_number_digits = COALESCE(target_row.fax_number_digits, grouped_fields.fax_number_digits),
-           fax_extension = COALESCE(target_row.fax_extension, grouped_fields.fax_extension),
+           telephone_number = {contact_exprs["telephone_number"]},
+           phone_number = {contact_exprs["phone_number"]},
+           phone_extension = {contact_exprs["phone_extension"]},
+           fax_number = {contact_exprs["fax_number"]},
+           fax_number_digits = {contact_exprs["fax_number_digits"]},
+           fax_extension = {contact_exprs["fax_extension"]},
            lat = CASE WHEN {target_coordinate_missing} THEN grouped_fields.lat ELSE target_row.lat END,
            long = CASE WHEN {target_coordinate_missing} THEN grouped_fields.long ELSE target_row.long END
     """
@@ -6508,12 +6500,7 @@ def _raw_materialize_aggregate_address_sql(
             (ARRAY_AGG(state_name ORDER BY address_is_aliased ASC, source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
             (ARRAY_AGG(postal_code ORDER BY address_is_aliased ASC, source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
             (ARRAY_AGG(country_code ORDER BY address_is_aliased ASC, source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
-            (ARRAY_AGG(telephone_number ORDER BY (telephone_number IS NULL), source_priority ASC, LENGTH(COALESCE(telephone_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS telephone_number,
-            (ARRAY_AGG(fax_number ORDER BY (fax_number IS NULL), source_priority ASC, LENGTH(COALESCE(fax_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS fax_number,
-            (ARRAY_AGG(phone_number ORDER BY (phone_number IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS phone_number,
-            (ARRAY_AGG(phone_extension ORDER BY (phone_extension IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS phone_extension,
-            (ARRAY_AGG(fax_number_digits ORDER BY (fax_number_digits IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS fax_number_digits,
-            (ARRAY_AGG(fax_extension ORDER BY (fax_extension IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS fax_extension,
+{phone_consensus.aggregated_contact_columns_sql()}
             (ARRAY_AGG(lat ORDER BY (lat IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS lat,
             (ARRAY_AGG(long ORDER BY (long IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS long,
             CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
@@ -6755,12 +6742,7 @@ def _direct_materialize_aggregated_cte_sql(
             (ARRAY_AGG(state_name ORDER BY source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
             (ARRAY_AGG(postal_code ORDER BY source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
             (ARRAY_AGG(country_code ORDER BY source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
-            (ARRAY_AGG(telephone_number ORDER BY (telephone_number IS NULL), source_priority ASC, LENGTH(COALESCE(telephone_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS telephone_number,
-            (ARRAY_AGG(fax_number ORDER BY (fax_number IS NULL), source_priority ASC, LENGTH(COALESCE(fax_number, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS fax_number,
-            (ARRAY_AGG(phone_number ORDER BY (phone_number IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS phone_number,
-            (ARRAY_AGG(phone_extension ORDER BY (phone_extension IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS phone_extension,
-            (ARRAY_AGG(fax_number_digits ORDER BY (fax_number_digits IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS fax_number_digits,
-            (ARRAY_AGG(fax_extension ORDER BY (fax_extension IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS fax_extension,
+{phone_consensus.aggregated_contact_columns_sql()}
             (ARRAY_AGG(lat ORDER BY (lat IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS lat,
             (ARRAY_AGG(long ORDER BY (long IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS long,
             CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
@@ -11984,6 +11966,14 @@ async def process_entity_address_unified_data(ctx, task=None):
             context=context,
             run_id=run_id,
         )
+    await phone_consensus.reconcile_stage_cross_role_phones(
+        importlib.import_module(__name__),
+        db_schema,
+        stage_table,
+        raw_table=raw_table,
+        context=context,
+        run_id=run_id,
+    )
 
     node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
     cached_support_counts = context.get("support_counts")

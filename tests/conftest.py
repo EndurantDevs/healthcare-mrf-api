@@ -57,8 +57,13 @@ def clear_npi_detail_response_cache():
     # Unrelated tests should not load the endpoint just to clear an empty cache.
     def _clear_module(module):
         module._NPI_DETAIL_RESPONSE_CACHE.clear()
-        if hasattr(module, "_NPI_DETAIL_RESPONSE_CACHE_MERGED"):
-            module._NPI_DETAIL_RESPONSE_CACHE_MERGED.clear()
+        for attr_name in (
+            "_NPI_DETAIL_RESPONSE_CACHE_MERGED",
+            "_NPI_DETAIL_RESPONSE_CACHE_PROMOTED",
+            "_NPI_DETAIL_RESPONSE_CACHE_LOCATIONS",
+        ):
+            if hasattr(module, attr_name):
+                getattr(module, attr_name).clear()
 
     npi_module = sys.modules.get("api.endpoint.npi")
     if npi_module is not None:

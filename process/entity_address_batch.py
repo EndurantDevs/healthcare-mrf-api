@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from db.plan_release_storage import storage_relation
 from process import entity_address_partial_projection as projection
+from process import entity_address_phone_consensus as phone_consensus
 from process import entity_address_preparation_admission as admission
 from process import provider_directory_generic_source_policy as source
 from process.ext import address_batch_stage as stage
@@ -456,6 +457,8 @@ def raw_materialize_select_address_sql(db_schema: str, array_join: str, *, defer
     """Build address fields and the final raw aggregation join."""
     label, label_source = _formatted_fields_sql(db_schema, defer_labels)
     joined = join_sql("aggregated")
+    contact_selects = phone_consensus.consensus_phone_select_columns_sql("aggregated")
+    consensus_join = phone_consensus.consensus_phone_lateral_join_sql("aggregated")
     return f"""
         base_address_version,
         checksum,
@@ -470,12 +473,7 @@ def raw_materialize_select_address_sql(db_schema: str, array_join: str, *, defer
         state_name,
         postal_code,
         country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        phone_extension,
-        fax_number_digits,
-        fax_extension,
+        {contact_selects},
         {label} AS formatted_address,
         {ADDRESS_FORMAT_VERSION}::smallint AS formatted_address_version,
         {label_source} AS formatted_address_source,
@@ -486,13 +484,15 @@ def raw_materialize_select_address_sql(db_schema: str, array_join: str, *, defer
         address_key,
         updated_at,
         updated_at AS last_seen_at
-      FROM aggregated{array_join}{joined};
+      FROM aggregated{array_join}{joined}{consensus_join};
     """
 
 
 def direct_materialize_select_sql(db_schema: str, *, defer_labels=False) -> str:
     """Build the final direct materialization projection."""
     label, label_source = _formatted_fields_sql(db_schema, defer_labels)
+    contact_selects = phone_consensus.consensus_phone_select_columns_sql("aggregated")
+    consensus_join = phone_consensus.consensus_phone_lateral_join_sql("aggregated")
     return f"""
     SELECT
         entity_type,
@@ -520,12 +520,7 @@ def direct_materialize_select_sql(db_schema: str, *, defer_labels=False) -> str:
         state_name,
         postal_code,
         country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        phone_extension,
-        fax_number_digits,
-        fax_extension,
+        {contact_selects},
         {label} AS formatted_address,
         {ADDRESS_FORMAT_VERSION}::smallint AS formatted_address_version,
         {label_source} AS formatted_address_source,
@@ -535,7 +530,7 @@ def direct_materialize_select_sql(db_schema: str, *, defer_labels=False) -> str:
         place_id,
         address_key,
         updated_at
-      FROM aggregated{join_sql("aggregated")};
+      FROM aggregated{join_sql("aggregated")}{consensus_join};
     """
 
 

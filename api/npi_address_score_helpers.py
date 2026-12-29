@@ -21,6 +21,8 @@ from api.address_score_filter import (
 )
 from api.address_source_filter import parse_min_address_sources
 from api.npi_address_alias_hydration import (
+    _FAX_TUPLE_FIELDS,
+    _PHONE_TUPLE_FIELDS,
     ALIAS_IDENTITY_TARGETS_FIELD,
     ALIAS_ROW_IDENTITIES_FIELD,
     DEDUPED_LINE_VARIANTS_FIELD,
@@ -32,6 +34,7 @@ from api.npi_address_alias_hydration import (
     _is_hydrated_key_compatible,
     _json_merge_identity_marker,
     _merge_alias_hydrated_evidence,
+    _merge_contact_tuple,
     _merge_unique_list_values,
     _preserve_collapsed_counts,
     attach_public_merged_address_keys,
@@ -217,13 +220,9 @@ def _merge_address_lists(base: dict[str, Any], duplicate: Mapping[str, Any]) -> 
 
 
 def _fill_address_scalars(base: dict[str, Any], duplicate: Mapping[str, Any]) -> None:
+    _merge_contact_tuple(base, duplicate, _PHONE_TUPLE_FIELDS)
+    _merge_contact_tuple(base, duplicate, _FAX_TUPLE_FIELDS)
     for key in (
-        "telephone_number",
-        "phone_number",
-        "phone_extension",
-        "fax_number",
-        "fax_number_digits",
-        "fax_extension",
         "formatted_address",
         "lat",
         "long",
@@ -1409,6 +1408,8 @@ def _build_search_location_from_mapping(
                 location_by_field[key] = row_mapping.get(key)
         if "source_record_ids" in row_mapping:
             location_by_field["source_record_ids"] = row_mapping.get("source_record_ids")
+        if "row_origin" in row_mapping:
+            location_by_field["row_origin"] = row_mapping.get("row_origin")
         _attach_unified_score_internals(location_by_field, row_mapping, include_evidence_fields=True)
     base_identity = _base_address_row_identity(location_by_field)
     if base_identity:
