@@ -470,10 +470,18 @@ def test_provider_directory_overlay_excludes_datasets_superseded_by_unified_gene
         exclude_superseded_by_unified=True,
     )
 
-    assert "FROM mrf.entity_address_result_generation AS unified_gen" in sql
-    assert "unified_gen.singleton IS TRUE" in sql
-    assert "unified_gen.published_at IS NOT NULL" in sql
-    assert "(dataset.published_at AT TIME ZONE 'UTC') <= unified_gen.published_at" in sql
+    eligible_datasets, remainder = sql.split("visible_current_datasets AS MATERIALIZED (", 1)[1].split(
+        "), matched_overlays AS MATERIALIZED (", 1
+    )
+    matched_overlays, visible_overlay = remainder.split("), visible_overlay AS MATERIALIZED (", 1)
+
+    assert "FROM mrf.entity_address_result_generation AS unified_gen" in eligible_datasets
+    assert "unified_gen.singleton IS TRUE" in eligible_datasets
+    assert "unified_gen.published_at IS NOT NULL" in eligible_datasets
+    assert "(dataset.published_at AT TIME ZONE 'UTC') <= unified_gen.published_at" in eligible_datasets
+    assert "EXISTS (SELECT 1 FROM visible_current_datasets)" in matched_overlays
+    assert "JOIN visible_current_datasets AS dataset" in visible_overlay
+    assert "entity_address_result_generation" not in visible_overlay
 
 
 @pytest.mark.asyncio
