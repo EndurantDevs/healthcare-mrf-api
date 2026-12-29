@@ -144,8 +144,9 @@ def test_same_provider_address_backfill_only_uses_same_npi_and_address_key():
     assert "GROUP BY provider_npi, address_key" in sql
     assert "target_row.address_key = grouped_fields.address_key" in sql
     assert "= grouped_fields.provider_npi" in sql
-    assert "telephone_number = COALESCE(target_row.telephone_number, grouped_fields.telephone_number)" in sql
+    assert "COALESCE(target_row.telephone_number, grouped_fields.telephone_number)" in sql
     assert "phone_number = COALESCE(target_row.phone_number, grouped_fields.phone_number)" in sql
+    assert "WHEN target_row.phone_number = grouped_fields.phone_number" in sql
     assert "ABS(target_row.lat) < 0.0000001" in sql
 
 
@@ -164,20 +165,18 @@ def test_unified_contact_aggregation_prefers_present_lower_priority_evidence():
     ]
 
     for materialization_sql in materialization_queries:
-        for column_name in (
-            "telephone_number",
-            "phone_number",
-            "phone_extension",
-            "fax_number",
-            "fax_number_digits",
-            "fax_extension",
-        ):
+        for column_name in ("telephone_number", "phone_number", "phone_extension"):
             assert (
-                f"ARRAY_AGG({column_name} ORDER BY ({column_name} IS NULL), source_priority ASC"
-            ) in materialization_sql
+                f"ARRAY_AGG({column_name} ORDER BY (phone_number IS NULL), (telephone_number IS NULL)"
+                in materialization_sql
+            )
+        for column_name in ("fax_number", "fax_number_digits", "fax_extension"):
             assert (
-                f"ARRAY_AGG({column_name} ORDER BY source_priority ASC, ({column_name} IS NULL)"
-            ) not in materialization_sql
+                f"ARRAY_AGG({column_name} ORDER BY (fax_number_digits IS NULL), (fax_number IS NULL)"
+                in materialization_sql
+            )
+        assert "AS consensus_phone ON (aggregated.phone_voter_pairs IS NOT NULL)" in materialization_sql
+        assert "ORDER BY source_priority ASC, (telephone_number IS NULL)" not in materialization_sql
 
 
 def test_provider_directory_source_selects_precompute_primary_npi_attributes():

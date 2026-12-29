@@ -33,6 +33,7 @@ import api.plan_member_read as plan_member_read
 import api.plan_scope_selection as plan_scope_selection
 import api.provider_autocomplete_sql as provider_autocomplete_sql
 import api.provider_search_sql as provider_search_sql
+from api import network_canonical_office_promotion as office_promotion
 from api import network_provider_only_npi as po_npi
 from api import provider_detail_network_metadata
 from api import provider_geo_claims_sql as claims_geo
@@ -91,6 +92,10 @@ from api.network_address_scope import (
 )
 from api.network_provider_only_location_policy import PO_FALLBACK_ROW_FLAG
 from api.network_read_execution import qualified_relation_sql
+from api.npi_address_alias_hydration import group_provider_locations_by_premise as _group_provider_locations_by_premise
+from api.npi_address_alias_hydration import premise_group_identity as _premise_group_identity
+from api.npi_address_alias_hydration import premise_group_pagination as _address_group_pagination
+from api.npi_address_alias_hydration import premise_member_pagination as _member_pagination
 from api.npi_address_score_helpers import (
     ALIAS_IDENTITY_TARGETS_FIELD,
     ALIAS_ROW_IDENTITIES_FIELD,
@@ -440,6 +445,7 @@ PUBLIC_ADDRESS_EXCLUDED_COLUMNS = {
     ALIAS_ROW_IDENTITIES_FIELD,
     ALIAS_IDENTITY_TARGETS_FIELD,
     "_deduped_line_variants",
+    *office_promotion.PROMOTED_INTERNAL_FIELDS,
 }
 PUBLIC_NPI_EXCLUDED_COLUMNS = {
     "employer_identification_number",
@@ -834,6 +840,8 @@ _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS = 300.0
 _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS = 4096
 _NPI_DETAIL_RESPONSE_CACHE: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
 _NPI_DETAIL_RESPONSE_CACHE_MERGED: dict[str, tuple[tuple[int, str, tuple[str, ...]], ...]] = {}
+_NPI_DETAIL_RESPONSE_CACHE_PROMOTED: dict[str, tuple[tuple[int, str, tuple[str, ...]], ...]] = {}
+_NPI_DETAIL_RESPONSE_CACHE_LOCATIONS: dict[str, tuple[tuple[int, str, tuple[str, ...]], ...]] = {}
 _TAXONOMY_CODES_CACHE_TTL_SECONDS = 600.0
 _CLASSIFICATION_TAXONOMY_CODES_CACHE: dict[str, tuple[float, list[str]]] = {}
 _CLASSIFICATION_NPI_CACHE_TTL_SECONDS = 600.0
@@ -1195,37 +1203,44 @@ def _npi_detail_cache_key(identity: _NpiDetailCacheIdentity) -> str:
 
 
 def _npi_detail_response_cache_get(cache_key: str) -> bytes | None:
-    if _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS <= 0 or _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS <= 0:
-        return None
-    entry = _NPI_DETAIL_RESPONSE_CACHE.get(cache_key)
-    if entry is None:
-        return None
-    cached_at, payload = entry
-    if (time.monotonic() - cached_at) > _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS:
-        _NPI_DETAIL_RESPONSE_CACHE.pop(cache_key, None)
-        _NPI_DETAIL_RESPONSE_CACHE_MERGED.pop(cache_key, None)
-        return None
-    _NPI_DETAIL_RESPONSE_CACHE.move_to_end(cache_key)
-    restore_merged_office_address_keys(_NPI_DETAIL_RESPONSE_CACHE_MERGED.get(cache_key))
-    return payload
+    caches = (
+        _NPI_DETAIL_RESPONSE_CACHE,
+        _NPI_DETAIL_RESPONSE_CACHE_MERGED,
+        _NPI_DETAIL_RESPONSE_CACHE_PROMOTED,
+        _NPI_DETAIL_RESPONSE_CACHE_LOCATIONS,
+    )
+    return office_promotion.detail_cache_get(
+        caches,
+        cache_key,
+        ttl_seconds=_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS,
+        max_keys=_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS,
+        now_monotonic=time.monotonic(),
+    )
 
 
 def _npi_detail_response_cache_set(
     cache_key: str,
     payload: bytes,
     merged_keys: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
+    *,
+    promoted_members: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
+    promoted_locations: Mapping[tuple[int, str], tuple[str, ...]] | None = None,
 ) -> bytes:
-    if _NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS <= 0 or _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS <= 0:
-        return payload
-    sync_detail_cache_merged_entry(
-        _NPI_DETAIL_RESPONSE_CACHE_MERGED, _NPI_DETAIL_RESPONSE_CACHE, cache_key, merged_keys
+    caches = (
+        _NPI_DETAIL_RESPONSE_CACHE,
+        _NPI_DETAIL_RESPONSE_CACHE_MERGED,
+        _NPI_DETAIL_RESPONSE_CACHE_PROMOTED,
+        _NPI_DETAIL_RESPONSE_CACHE_LOCATIONS,
     )
-    _NPI_DETAIL_RESPONSE_CACHE[cache_key] = (time.monotonic(), payload)
-    _NPI_DETAIL_RESPONSE_CACHE.move_to_end(cache_key)
-    while len(_NPI_DETAIL_RESPONSE_CACHE) > _NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS:
-        evicted_key, _ = _NPI_DETAIL_RESPONSE_CACHE.popitem(last=False)
-        _NPI_DETAIL_RESPONSE_CACHE_MERGED.pop(evicted_key, None)
-    return payload
+    return office_promotion.detail_cache_set(
+        caches,
+        cache_key,
+        payload,
+        (merged_keys, promoted_members, promoted_locations),
+        ttl_seconds=_NPI_DETAIL_RESPONSE_CACHE_TTL_SECONDS,
+        max_keys=_NPI_DETAIL_RESPONSE_CACHE_MAX_KEYS,
+        now_monotonic=time.monotonic(),
+    )
 
 
 def _is_npi_detail_response_cacheable(
@@ -1276,86 +1291,6 @@ def _dedupe_addresses_by_key(addresses: Sequence[Any]) -> list[dict[str, Any]]:
     """Merge every nonempty canonical address key into one public member."""
     deduped, unkeyed = _dedupe_keyed_addresses(addresses)
     return [_add_canonical_contact_fields_to_address(address) for address in (deduped + unkeyed)]
-
-
-def _premise_group_identity(
-    address: Mapping[str, Any],
-    singleton_index: int,
-) -> tuple[tuple[str, str], dict[str, Any]]:
-    """Choose a strict stored-key grouping identity without fuzzy inference."""
-    site_keys = _address_site_keys(address)
-    address_key = _normalized_address_identity(address.get("address_key"))
-    if len(site_keys) == 1:
-        site_key = site_keys[0]
-        return ("site", site_key), {
-            "group_key": site_key,
-            "grouping_basis": "address_site_key",
-            "address_site_key": site_key,
-            "address_site_key_status": "available",
-        }
-    if address_key:
-        return ("address", address_key), {
-            "group_key": address_key,
-            "grouping_basis": "address_key_fallback",
-            "address_site_key": None,
-            "address_site_key_status": ("conflicting" if len(site_keys) > 1 else "missing"),
-        }
-    singleton_key = f"singleton:{singleton_index}"
-    return ("singleton", singleton_key), {
-        "group_key": None,
-        "grouping_basis": "singleton",
-        "address_site_key": None,
-        "address_site_key_status": ("conflicting" if len(site_keys) > 1 else "missing"),
-    }
-
-
-def _group_provider_locations_by_premise(
-    addresses: Sequence[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Group ranked members by exact stored premise keys, preserving all units."""
-    group_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
-    for singleton_index, address in enumerate(addresses):
-        group_identity, group_fields = _premise_group_identity(
-            address,
-            singleton_index,
-        )
-        group_map = group_by_identity.get(group_identity)
-        if group_map is None:
-            group_map = {**group_fields, "members": []}
-            group_by_identity[group_identity] = group_map
-        group_map["members"].append(address)
-    return list(group_by_identity.values())
-
-
-def _member_pagination(total: int, returned: int) -> dict[str, Any]:
-    has_more = returned < total
-    return {
-        "limit": NPI_DETAIL_ADDRESS_GROUP_MEMBER_LIMIT,
-        "offset": 0,
-        "returned": returned,
-        "total": total,
-        "has_more": has_more,
-        "next_offset": returned if has_more else None,
-    }
-
-
-def _address_group_pagination(
-    *,
-    limit: int,
-    offset: int,
-    returned: int,
-    total: int,
-) -> dict[str, Any]:
-    next_offset = offset + returned
-    has_more = next_offset < total
-    return {
-        "limit": limit,
-        "offset": offset,
-        "returned": returned,
-        "total": total,
-        "has_more": has_more,
-        "next_offset": next_offset if has_more else None,
-    }
 
 
 def _finalize_public_provider_address(
@@ -8524,6 +8459,8 @@ async def list_providers(
         return _project_sitemap_provider_rows(rows_iter)
 
     list_merged_keys_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    list_promoted_members_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    list_promoted_locations_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
 
     async def get_results(start, limit, filters_by_name):
         """Return one provider result page for normalized search filters."""
@@ -9217,6 +9154,9 @@ async def list_providers(
                 NPI_SEARCH_ADDRESS_DEFAULT_LIMIT,
             ),
             rank_candidates=lambda candidates: _rank_provider_locations(_dedupe_addresses_by_key(candidates)),
+            apply_statuses=lambda rows: _apply_location_statuses(
+                rows, session=request_session, use_request_session=True, fail_closed=True
+            ),
         )
 
         selected_location_keys = [] if is_fast_card_mode else collect_list_selected_location_keys(provider_results)
@@ -9297,6 +9237,12 @@ async def list_providers(
                 raise sanic.exceptions.ServiceUnavailable("provider location hydration is unavailable") from exc
             list_merged_keys_by_office.update(
                 extract_merged_office_address_keys(locations, default_npi=provider_result.get("npi"))
+            )
+            list_promoted_members_by_office.update(
+                office_promotion.extract_promoted_office_members(locations, default_npi=provider_result.get("npi"))
+            )
+            list_promoted_locations_by_office.update(
+                office_promotion.extract_promoted_office_locations(locations, default_npi=provider_result.get("npi"))
             )
             finalized_locations = [
                 _finalize_public_provider_address(
@@ -9481,10 +9427,15 @@ async def list_providers(
             "session": request_session,
             "include_sources": include_sources,
             "include_evidence": include_evidence,
+            **({"merged_address_keys_by_office": list_merged_keys_by_office} if list_merged_keys_by_office else {}),
         }
-        if list_merged_keys_by_office:
-            project_options_by_name["merged_address_keys_by_office"] = list_merged_keys_by_office
-        result_rows = await _project_provider_network_metadata(result_rows, **project_options_by_name)
+        result_rows = await office_promotion.project_with_promoted_bindings(
+            result_rows,
+            project_fn=_project_provider_network_metadata,
+            project_options_by_name=project_options_by_name,
+            promoted_members=list_promoted_members_by_office,
+            promoted_locations=list_promoted_locations_by_office,
+        )
     if view_mode != "card" and (include_sources or include_evidence):
         source_detail_targets = list(result_rows)
         source_detail_targets.extend(
@@ -9915,6 +9866,8 @@ def _populate_near_provider_mapping(
     _populate_near_provider_fields(
         provider_by_field, row_dict, npi_value, address_key_value, cols, _is_unified_address_table(address_table_sql)
     )
+    if "row_origin" in row_dict:
+        provider_by_field["row_origin"] = row_dict["row_origin"]
     _attach_public_address_site_key(provider_by_field, row_dict)
 
 
@@ -10581,6 +10534,10 @@ async def get_near_npi(
             connection_factory=lambda: _provider_list_connection(db, import_context, request_session),
             populate_row=_populate_near_provider_mapping,
             view_mode=view_mode,
+            min_score=min_score,
+            apply_statuses=lambda rows: _apply_location_statuses(
+                rows, session=request_session, use_request_session=True
+            ),
         )
         next_cursor, next_import_anchor_parts = geo_office.build_near_next_cursor(
             provider_results,
@@ -11751,6 +11708,26 @@ async def read_npi_detail(request, npi, *, native_args=None):
                 **({"min_address_sources": minimum} if minimum else {}),
             )
         )
+        promoted_exact_winner: dict[str, Any] | None = None
+        if not base_candidates:
+            base_candidates, promoted_exact_winner = await office_promotion.resolve_exact_promoted_detail(
+                npi,
+                address_key,
+                eligibility_and_score=(
+                    address_grouping == ADDRESS_GROUPING_FLAT and not minimum,
+                    min_score,
+                    score_explicit,
+                ),
+                session=request_session,
+                scope=network_scope,
+                fetch_site_candidates=lambda site_key: _fetch_npi_location_candidates(
+                    npi, address_site_key=site_key, session=request_session
+                ),
+                dedupe_and_rank=lambda candidates: _rank_provider_locations(_dedupe_addresses_by_key(candidates)),
+                apply_statuses=lambda rows: _apply_location_statuses(
+                    rows, session=request_session, use_request_session=True
+                ),
+            )
         # A compatibility builder may retain direct rows despite its empty address
         # window. Keep that evidence without replacing the complete candidate set.
         base_candidates.extend(initial_base_addresses)
@@ -11766,7 +11743,7 @@ async def read_npi_detail(request, npi, *, native_args=None):
             use_request_session=True,
         )
         addresses = base_candidates + (overlay_addresses if network_scope is None else [])
-        if address_key is not None:
+        if address_key is not None and promoted_exact_winner is None:
             addresses = [
                 address
                 for address in addresses
@@ -11795,6 +11772,22 @@ async def read_npi_detail(request, npi, *, native_args=None):
         )
         addresses, score_fallback_floor = po_npi.finalize_detail_locations(
             addresses, pre_score_addresses, network_scope, npi, detail_flags=po_detail_flags
+        )
+        addresses = await office_promotion.promote_detail_addresses(
+            npi,
+            addresses,
+            exact_target=(address_key, promoted_exact_winner),
+            can_promote_flat=address_grouping == ADDRESS_GROUPING_FLAT
+            and address_key is None
+            and address_site_key is None
+            and not minimum,
+            session=request_session,
+            scope=network_scope,
+            min_score=score_fallback_floor if score_fallback_floor is not None else min_score,
+            callbacks=(
+                lambda candidates: _rank_provider_locations(_dedupe_addresses_by_key(candidates)),
+                lambda rows: _apply_location_statuses(rows, session=request_session, use_request_session=True),
+            ),
         )
         has_authorized_address = had_pre_score_addresses and bool(min_score) and not addresses
         if (
@@ -11846,19 +11839,18 @@ async def read_npi_detail(request, npi, *, native_args=None):
             selected_candidates = addresses
             if address_limit is not None:
                 selected_candidates = selected_candidates[address_offset : address_offset + address_limit]
-        page_merged_keys = (
-            extract_merged_office_address_keys(selected_candidates, default_npi=npi)
-            if address_grouping == ADDRESS_GROUPING_FLAT and selected_candidates
-            else {}
+        page_merged_keys, page_promoted_members, page_promoted_locations = (
+            office_promotion.record_detail_office_bindings(
+                selected_candidates, provider_npi=npi, is_flat=address_grouping == ADDRESS_GROUPING_FLAT
+            )
         )
-        record_merged_office_address_keys(page_merged_keys)
         addresses = await _hydrate_selected_provider_locations(
             npi,
             selected_candidates,
             already_hydrated=False,
             include_sources=include_sources,
             include_evidence=include_evidence,
-            address_key=address_key,
+            address_key=None if promoted_exact_winner is not None else address_key,
             session=request_session,
         )
         if addresses and (include_sources or include_evidence):
@@ -12014,7 +12006,13 @@ async def read_npi_detail(request, npi, *, native_args=None):
         force_address_update=should_force_address_update,
         sync_geocode=should_sync_geocode,
     ):
-        _npi_detail_response_cache_set(cache_key, response_body, page_merged_keys)
+        _npi_detail_response_cache_set(
+            cache_key,
+            response_body,
+            page_merged_keys,
+            promoted_members=page_promoted_members,
+            promoted_locations=page_promoted_locations,
+        )
     return plan_member_read.detail_cache_hit_response(
         response_body, plan_release_id, is_fallback_applied=bool(score_fallback_floor)
     )
@@ -12037,6 +12035,7 @@ NPI_LOCATION_CANDIDATE_COLUMNS = (
     "phone_number",
     "formatted_address",
     "location_key",
+    "row_origin",
     "address_key",
     "premise_key",
     "building_key",

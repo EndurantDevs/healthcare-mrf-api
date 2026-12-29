@@ -145,22 +145,25 @@ def _same_provider_candidate_ctes_sql(native: Any, db_schema: str, stage_table: 
 
 def same_provider_delta_sql(native: Any, db_schema: str, stage_table: str, delta_table: str) -> str:
     """Compute same-provider contact/coordinate updates in parallel using one sort per group."""
+    from process import entity_address_phone_consensus as phone_consensus
+
     scoring._validate_identifier(db_schema, "schema")
     scoring._validate_identifier(stage_table, "stage_table")
     scoring._validate_identifier(delta_table, "delta_table")
     target_coord_missing = native._coordinate_missing_or_invalid_sql("target_row")
     candidate_ctes = _same_provider_candidate_ctes_sql(native, db_schema, stage_table)
+    contact_exprs = phone_consensus.same_provider_atomic_contact_expressions()
     return f"""
     CREATE TEMP TABLE {delta_table} ON COMMIT DROP AS
     WITH {candidate_ctes},
     {native._same_provider_grouped_fields_sql()}
     SELECT target_row.target_ctid, target_row.location_key,
-           COALESCE(target_row.telephone_number, grouped_fields.telephone_number) AS telephone_number,
-           COALESCE(target_row.phone_number, grouped_fields.phone_number) AS phone_number,
-           COALESCE(target_row.phone_extension, grouped_fields.phone_extension) AS phone_extension,
-           COALESCE(target_row.fax_number, grouped_fields.fax_number) AS fax_number,
-           COALESCE(target_row.fax_number_digits, grouped_fields.fax_number_digits) AS fax_number_digits,
-           COALESCE(target_row.fax_extension, grouped_fields.fax_extension) AS fax_extension,
+           {contact_exprs["telephone_number"]} AS telephone_number,
+           {contact_exprs["phone_number"]} AS phone_number,
+           {contact_exprs["phone_extension"]} AS phone_extension,
+           {contact_exprs["fax_number"]} AS fax_number,
+           {contact_exprs["fax_number_digits"]} AS fax_number_digits,
+           {contact_exprs["fax_extension"]} AS fax_extension,
            CASE WHEN {target_coord_missing} THEN grouped_fields.lat ELSE target_row.lat END AS lat,
            CASE WHEN {target_coord_missing} THEN grouped_fields.long ELSE target_row.long END AS long
       FROM source_rows AS target_row

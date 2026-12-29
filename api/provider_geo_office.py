@@ -5,16 +5,24 @@ from __future__ import annotations
 
 import os
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
 
 from api.network_address_scope import current_network_address_scope
+from api.network_canonical_office_promotion import (
+    bind_promoted_office_members,
+    is_eligible_promotion_scope,
+    promote_geo_page_canonical_offices,
+    record_promoted_office_members,
+)
 from api.npi_address_alias_hydration import (
     _FAX_TUPLE_FIELDS,
     _PHONE_TUPLE_FIELDS,
+    MERGED_ADDRESS_KEYS_FIELD,
+    PROMOTED_INTERNAL_FIELDS,
     PUBLIC_MERGED_ADDRESS_KEYS_FIELD,
     _merge_collapsed_source_counts,
     _merge_contact_tuple,
@@ -76,10 +84,11 @@ class OfficeSiblingResolution:
 
 @dataclass(frozen=True, slots=True)
 class PageOfficeHydrationPlan:
-    """Request-scoped merged address-key and physical location-key bindings for managed hydration."""
+    """Request-scoped merged address-key, promoted-member, and physical location-key bindings."""
 
     merged_keys_by_office: dict[tuple[int, str], tuple[str, ...]]
     allowed_location_keys_by_office: dict[tuple[int, str], tuple[str, ...]]
+    promoted_members_by_office: dict[tuple[int, str], tuple[str, ...]] = field(default_factory=dict)
 
 
 def is_geo_office_collapse_enabled() -> bool:
@@ -727,41 +736,39 @@ def _apply_page_office_hydration(
     )
 
 
-async def prepare_near_office_page_hydration(
+def _has_office_hydration_candidates(provider_results: Sequence[dict[str, Any]]) -> bool:
+    return any(
+        isinstance(entry, Mapping)
+        and (
+            entry.get("_geo_shares_office")
+            or entry.get("_geo_office_location_keys")
+            or (
+                entry.get("_geo_office_key") is not None
+                and fast_canonical_uuid(entry.get("address_key")) != fast_canonical_uuid(entry.get("_geo_office_key"))
+            )
+        )
+        for entry in provider_results
+    )
+
+
+async def _hydrate_page_office_plan(
+    conn: Any,
     provider_results: Sequence[dict[str, Any]],
     *,
     nearby: Any,
     query_parameters_by_name: Mapping[str, Any],
-    connection_factory: Callable[[], Any],
     populate_row: Callable[[dict[str, Any], Mapping[str, Any], int, Any, str], None],
-    view_mode: str,
+    scope_flags: tuple[Any, bool, bool, int],
+    singleton_lks: dict[tuple[int, str], tuple[str, ...]],
+    apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None = None,
 ) -> PageOfficeHydrationPlan:
-    """Upgrade displayed office winners, union unmanaged sibling arrays, and collect managed hydration bounds."""
-    empty = PageOfficeHydrationPlan({}, {})
-    if not getattr(nearby, "use_office_identity", False):
-        return empty
-    scope = current_network_address_scope()
-    is_managed_scope = scope is not None and scope.access_scope_sha256 is not None
-    is_unmanaged_full = view_mode != "card" and not is_managed_scope
-    singleton_lks = _seed_managed_singleton_location_bounds(provider_results) if is_managed_scope else {}
-    has_shared = any(
-        isinstance(entry, Mapping) and (entry.get("_geo_shares_office") or entry.get("_geo_office_location_keys"))
-        for entry in provider_results
+    scope, is_managed_scope, is_unmanaged_full, min_score = scope_flags
+    resolution = await resolve_page_office_siblings(
+        conn, provider_results, nearby=nearby, query_parameters_by_name=query_parameters_by_name
     )
-    if not has_shared:
-        return PageOfficeHydrationPlan({}, singleton_lks)
-
-    async with connection_factory() as conn:
-        resolution = await resolve_page_office_siblings(
-            conn,
-            provider_results,
-            nearby=nearby,
-            query_parameters_by_name=query_parameters_by_name,
-        )
-        if is_managed_scope:
-            _verify_managed_shared_offices_resolved(provider_results, resolution)
-        if not resolution.best_by_office:
-            return PageOfficeHydrationPlan({}, singleton_lks)
+    if is_managed_scope:
+        _verify_managed_shared_offices_resolved(provider_results, resolution)
+    if resolution.best_by_office:
         row_targets, hydrate_npis, hydrate_lks = _collect_hydration_targets(
             provider_results, resolution, is_unmanaged_full=is_unmanaged_full
         )
@@ -770,16 +777,69 @@ async def prepare_near_office_page_hydration(
             if hydrate_lks
             else {}
         )
-    return _apply_page_office_hydration(
-        row_targets,
-        resolution,
-        hydrated_by_key,
-        address_table_sql=nearby.address_table_sql,
-        populate_row=populate_row,
-        is_managed_scope=is_managed_scope,
-        is_unmanaged_full=is_unmanaged_full,
-        singleton_lks_by_office=singleton_lks,
+        plan = _apply_page_office_hydration(
+            row_targets,
+            resolution,
+            hydrated_by_key,
+            address_table_sql=nearby.address_table_sql,
+            populate_row=populate_row,
+            is_managed_scope=is_managed_scope,
+            is_unmanaged_full=is_unmanaged_full,
+            singleton_lks_by_office=singleton_lks,
+        )
+    else:
+        plan = PageOfficeHydrationPlan({}, singleton_lks)
+    if not is_eligible_promotion_scope(scope):
+        return plan
+    promoted_by_office = await promote_geo_page_canonical_offices(
+        conn,
+        provider_results,
+        scope=scope,
+        merged_keys_by_office=plan.merged_keys_by_office,
+        allowed_lks_by_office=plan.allowed_location_keys_by_office,
+        min_score=min_score,
+        apply_statuses=apply_statuses,
     )
+    if not promoted_by_office:
+        return plan
+    return PageOfficeHydrationPlan(
+        merged_keys_by_office=plan.merged_keys_by_office,
+        allowed_location_keys_by_office=plan.allowed_location_keys_by_office,
+        promoted_members_by_office=promoted_by_office,
+    )
+
+
+async def prepare_near_office_page_hydration(
+    provider_results: Sequence[dict[str, Any]],
+    *,
+    nearby: Any,
+    query_parameters_by_name: Mapping[str, Any],
+    connection_factory: Callable[[], Any],
+    populate_row: Callable[[dict[str, Any], Mapping[str, Any], int, Any, str], None],
+    view_mode: str,
+    min_score: int = OFFICE_MIN_ADDRESS_SCORE,
+    apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None = None,
+) -> PageOfficeHydrationPlan:
+    """Upgrade displayed office winners, union unmanaged sibling arrays, and collect managed hydration bounds."""
+    if not getattr(nearby, "use_office_identity", False):
+        return PageOfficeHydrationPlan({}, {})
+    scope = current_network_address_scope()
+    is_managed_scope = scope is not None and scope.access_scope_sha256 is not None
+    is_unmanaged_full = view_mode != "card" and not is_managed_scope
+    singleton_lks = _seed_managed_singleton_location_bounds(provider_results) if is_managed_scope else {}
+    if not _has_office_hydration_candidates(provider_results):
+        return PageOfficeHydrationPlan({}, singleton_lks)
+    async with connection_factory() as conn:
+        return await _hydrate_page_office_plan(
+            conn,
+            provider_results,
+            nearby=nearby,
+            query_parameters_by_name=query_parameters_by_name,
+            populate_row=populate_row,
+            scope_flags=(scope, is_managed_scope, is_unmanaged_full, int(min_score or OFFICE_MIN_ADDRESS_SCORE)),
+            singleton_lks=singleton_lks,
+            apply_statuses=apply_statuses,
+        )
 
 
 async def project_near_provider_network_metadata(
@@ -793,13 +853,16 @@ async def project_near_provider_network_metadata(
     strip_internal_geo_office_fields(provider_results)
     merged_keys = hydration_plan.merged_keys_by_office if hydration_plan is not None else {}
     allowed_lks = hydration_plan.allowed_location_keys_by_office if hydration_plan is not None else {}
-    if not merged_keys and not allowed_lks:
+    promoted_members = hydration_plan.promoted_members_by_office if hydration_plan is not None else {}
+    if not merged_keys and not allowed_lks and not promoted_members:
         return await project_metadata(provider_results, session=session, include_sources=False, include_evidence=False)
-    with bind_merged_office_address_keys(), bind_merged_office_location_keys():
+    with bind_merged_office_address_keys(), bind_merged_office_location_keys(), bind_promoted_office_members():
         if merged_keys:
             record_merged_office_address_keys(merged_keys)
         if allowed_lks:
             record_merged_office_location_keys(allowed_lks)
+        if promoted_members:
+            record_promoted_office_members(promoted_members)
         return await project_metadata(provider_results, session=session, include_sources=False, include_evidence=False)
 
 
@@ -812,6 +875,9 @@ def strip_internal_geo_office_fields(provider_results: Sequence[Any]) -> None:
             provider_result.pop("_geo_office_location_keys", None)
             provider_result.pop("_geo_location_key", None)
             provider_result.pop("_cursor_office_key", None)
+            provider_result.pop(MERGED_ADDRESS_KEYS_FIELD, None)
+            for field_name in PROMOTED_INTERNAL_FIELDS:
+                provider_result.pop(field_name, None)
 
 
 def apply_geo_office_identity(nearby_query: Any, *, min_score: int) -> Any:

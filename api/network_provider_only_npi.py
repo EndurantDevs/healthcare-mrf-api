@@ -342,6 +342,70 @@ async def prepare_list_finalize_options(
     return options_by_name
 
 
+async def _promote_list_ranked_map(
+    ranked_by_npi: dict[int, list[dict[str, Any]]],
+    *,
+    network_scope: Any,
+    filters_by_name: Mapping[str, Any],
+    options_by_name: Mapping[str, Any],
+    request_session: Any,
+    rank_candidates: Callable[[Sequence[dict[str, Any]]], list[dict[str, Any]]],
+    apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    from api.network_canonical_office_promotion import is_eligible_promotion_scope, promote_network_addresses_map
+
+    is_promotion_blocked = (
+        options_by_name["is_fast_card_mode"]
+        or not options_by_name["can_collapse"]
+        or bool(options_by_name.get("minimum"))
+        or bool(filters_by_name.get("address_key"))
+        or bool(filters_by_name.get("address_site_key"))
+        or bool(filters_by_name.get("phone") or filters_by_name.get("phone_digits"))
+        or bool(filters_by_name.get("has_insurance"))
+        or bool(filters_by_name.get("plan_network"))
+        or bool(filters_by_name.get("plan_release_id"))
+    )
+    if (
+        is_promotion_blocked
+        or request_session is None
+        or not is_eligible_promotion_scope(network_scope)
+        or not ranked_by_npi
+    ):
+        return ranked_by_npi
+    return await promote_network_addresses_map(
+        request_session,
+        ranked_by_npi,
+        scope=network_scope,
+        min_score=int(options_by_name["min_score"]),
+        dedupe_and_rank=rank_candidates,
+        apply_statuses=apply_statuses,
+    )
+
+
+def _attach_list_selected_locations(
+    ranked_entries: Sequence[tuple[dict[str, Any], int | None, list[dict[str, Any]], bool, int]],
+    promoted_by_npi: Mapping[int, list[dict[str, Any]]],
+    default_limit: int,
+) -> None:
+    for (
+        provider_result,
+        provider_npi,
+        pre_promo_locations,
+        candidates_are_complete,
+        raw_address_total,
+    ) in ranked_entries:
+        final_locations = (
+            promoted_by_npi.get(provider_npi, pre_promo_locations) if provider_npi is not None else pre_promo_locations
+        )
+        if candidates_are_complete:
+            address_total = len(final_locations)
+        else:
+            collapsed_delta = max(0, len(pre_promo_locations) - len(final_locations))
+            address_total = max(len(final_locations), raw_address_total - collapsed_delta)
+        provider_result["_selected_locations"] = final_locations[:default_limit]
+        provider_result["_selected_location_total"] = address_total
+
+
 async def finalize_list_page_candidates(
     provider_results: Sequence[dict[str, Any]],
     network_scope: Any,
@@ -350,8 +414,9 @@ async def finalize_list_page_candidates(
     session_and_cols: tuple[Any, set[str] | frozenset[str] | None],
     score_and_mode: tuple[int, int, bool, bool, bool, int],
     rank_candidates: Callable[[Sequence[dict[str, Any]]], list[dict[str, Any]]],
+    apply_statuses: Callable[[list[dict[str, Any]]], Awaitable[Any]] | None = None,
 ) -> None:
-    """Rank, qualify, and attach selected locations onto every provider row on one list page."""
+    """Rank, qualify, promote, and attach selected locations onto every provider row on one list page."""
     request_session, available_columns = session_and_cols
     minimum, min_score, score_explicit, is_fast_card_mode, has_narrowed_filter, default_limit = score_and_mode
     options_by_name = await prepare_list_finalize_options(
@@ -362,22 +427,39 @@ async def finalize_list_page_candidates(
         available_columns=available_columns,
         score_and_mode=(minimum, min_score, score_explicit, is_fast_card_mode, has_narrowed_filter),
     )
+    options_by_name["minimum"] = minimum
+    ranked_entries: list[tuple[dict[str, Any], int | None, list[dict[str, Any]], bool, int]] = []
+    ranked_by_npi: dict[int, list[dict[str, Any]]] = {}
     for provider_result in provider_results:
         provider_result["do_business_as"] = provider_result.get("do_business_as") or []
-        address_candidates = provider_result.pop("_address_candidates", [])
         ranked_locations = finalize_list_ranked_locations(
-            rank_candidates(address_candidates),
+            rank_candidates(provider_result.pop("_address_candidates", [])),
             network_scope=network_scope,
             npi=provider_result.get("npi"),
             options_by_name=options_by_name,
         )
-        candidates_are_complete = bool(provider_result.pop("_address_candidates_complete", False))
-        raw_address_total = int(provider_result.pop("_address_total", 0) or 0)
-        address_total = (
-            len(ranked_locations) if candidates_are_complete else max(raw_address_total, len(ranked_locations))
+        provider_npi = int(provider_result["npi"]) if provider_result.get("npi") is not None else None
+        ranked_entries.append(
+            (
+                provider_result,
+                provider_npi,
+                ranked_locations,
+                bool(provider_result.pop("_address_candidates_complete", False)),
+                int(provider_result.pop("_address_total", 0) or 0),
+            )
         )
-        provider_result["_selected_locations"] = ranked_locations[:default_limit]
-        provider_result["_selected_location_total"] = address_total
+        if provider_npi is not None and ranked_locations:
+            ranked_by_npi[provider_npi] = ranked_locations
+    promoted_by_npi = await _promote_list_ranked_map(
+        ranked_by_npi,
+        network_scope=network_scope,
+        filters_by_name=filters_by_name,
+        options_by_name=options_by_name,
+        request_session=request_session,
+        rank_candidates=rank_candidates,
+        apply_statuses=apply_statuses,
+    )
+    _attach_list_selected_locations(ranked_entries, promoted_by_npi, default_limit)
 
 
 def sync_list_root_address(

@@ -24,6 +24,13 @@ from api.address_score_filter import (
 from api.address_source_filter import filter_address_source_rows, parse_min_address_sources
 from api.endpoint import npi
 from api.endpoint.pagination import parse_pagination
+from api.network_canonical_office_promotion import (
+    extract_promoted_office_locations,
+    extract_promoted_office_members,
+    is_eligible_promotion_scope,
+    project_with_promoted_bindings,
+    promote_network_addresses_map,
+)
 from api.network_provider_only_location_policy import qualify_provider_only_addresses
 from api.npi_address_alias_hydration import CollapsedAliasHydrationError
 from api.npi_address_site_collapse import (
@@ -939,63 +946,183 @@ def _collect_batch_merged_office_keys(
     return merged_by_office
 
 
+def _collect_batch_promoted_office_bindings(
+    npis: Sequence[int],
+    selected_addresses_by_npi: Mapping[int, Sequence[Mapping[str, Any]]],
+) -> tuple[dict[tuple[int, str], tuple[str, ...]], dict[tuple[int, str], tuple[str, ...]]]:
+    promoted_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    locations_by_office: dict[tuple[int, str], tuple[str, ...]] = {}
+    for identity in npis:
+        selected = selected_addresses_by_npi.get(identity, ())
+        promoted_by_office.update(extract_promoted_office_members(selected, default_npi=identity))
+        locations_by_office.update(extract_promoted_office_locations(selected, default_npi=identity))
+    return promoted_by_office, locations_by_office
+
+
+async def _promote_batch_ranked_addresses(
+    npis: Sequence[int],
+    ranked_by_npi: dict[int, list[dict[str, Any]]],
+    *,
+    session: Any,
+    min_score: int,
+    fallback_floors_by_npi: Mapping[int, int] | None = None,
+    can_promote: bool,
+) -> dict[int, list[dict[str, Any]]]:
+    scope = npi.current_network_address_scope()
+    if not can_promote or session is None or not is_eligible_promotion_scope(scope):
+        return ranked_by_npi
+    floors_by_npi = {identity: int((fallback_floors_by_npi or {}).get(identity, min_score)) for identity in npis}
+    return await promote_network_addresses_map(
+        session,
+        {identity: ranked_by_npi[identity] for identity in npis},
+        scope=scope,
+        min_score=floors_by_npi,
+        dedupe_and_rank=lambda candidates: npi._rank_provider_locations(npi._dedupe_addresses_by_key(candidates)),
+        apply_statuses=lambda rows: npi._apply_location_statuses(rows, session=session, use_request_session=True),
+    )
+
+
+def _is_batch_flat_promotion_eligible(native_args: Mapping[str, Any]) -> bool:
+    return (
+        native_args.get("view") != "card"
+        and native_args.get("address_grouping", "flat").strip().lower() != npi.ADDRESS_GROUPING_PREMISE
+        and not native_args.get("address_key")
+        and not native_args.get("address_site_key")
+        and not native_args.get("phone")
+        and not parse_min_address_sources(native_args)
+        and not any(
+            native_args.get(key) for key in ("has_insurance", "plan_network", "healthporta_plan_id", "plan_release_id")
+        )
+    )
+
+
+async def _promote_native_batch_selection(
+    npis: Sequence[int],
+    selected_by_npi: dict[int, list[dict[str, Any]]],
+    ranked_by_npi: dict[int, list[dict[str, Any]]],
+    *,
+    state: _NativeBatchState,
+    params: Mapping[str, Any],
+    native_args: Mapping[str, Any],
+    session: Any,
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, list[dict[str, Any]]]]:
+    if not _is_batch_flat_promotion_eligible(native_args):
+        return selected_by_npi, ranked_by_npi
+    min_score, _ = parse_min_address_score_with_flag(native_args)
+    promoted_ranked_by_npi = await _promote_batch_ranked_addresses(
+        npis,
+        ranked_by_npi,
+        session=session,
+        min_score=min_score,
+        fallback_floors_by_npi=state.score_fallback_floors,
+        can_promote=True,
+    )
+    if promoted_ranked_by_npi is ranked_by_npi:
+        return selected_by_npi, ranked_by_npi
+    address_limit = params["address_limit"]
+    address_offset = params["address_offset"]
+    promoted_selected_by_npi = {
+        identity: (
+            promoted_ranked_by_npi[identity][address_offset : address_offset + address_limit]
+            if address_limit
+            else promoted_ranked_by_npi[identity]
+        )
+        for identity in npis
+    }
+    return promoted_selected_by_npi, promoted_ranked_by_npi
+
+
+def _build_native_batch_item(
+    identity: int,
+    *,
+    state: _NativeBatchState,
+    maps: tuple[Mapping[int, Any], Mapping[int, Any], Mapping[int, Any], Mapping[int, Any], Mapping[int, Any]],
+    params: Mapping[str, Any],
+    native_args: Mapping[str, Any],
+    include_chain: bool,
+    witness_rows: Mapping[int, Any] | None,
+) -> dict[str, Any]:
+    ranked_by_npi, hydrated_by_npi, groups_by_npi, names_by_npi, enrichment_by_npi = maps
+    provider_item, was_found = npi._npi_batch_provider_result(
+        identity,
+        state.details.get(identity),
+        ranked_by_npi[identity],
+        hydrated_by_npi[identity],
+        names_by_npi.get(identity, ()),
+        enrichment_by_npi.get(identity),
+        params,
+        **({"authorized_without_addresses": True} if identity in state.address_members else {}),
+    )
+    if not was_found:
+        raise CustomImportReadUnavailableError("native batch provider is unavailable")
+    provider_by_field = provider_item["provider"]
+    provider_by_field["provider_enrichment"]["ffs_visibility"] = npi._provider_enrichment_visibility(
+        enrichment_by_npi.get(identity), include_chain=include_chain
+    )
+    if identity in groups_by_npi:
+        _apply_premise_groups(provider_by_field, groups_by_npi[identity], hydrated_by_npi[identity], params)
+    apply_score_fallback_meta(
+        provider_by_field, state.score_fallback_floors.get(identity) if ranked_by_npi[identity] else None
+    )
+    if native_args.get("view") == "card":
+        first_address = hydrated_by_npi[identity][0] if hydrated_by_npi[identity] else {}
+        card_by_field = (
+            dict(witness_rows[identity])
+            if witness_rows and identity in witness_rows
+            else npi._provider_card_from_mapping({**provider_by_field, **first_address, "npi": identity})
+        )
+        apply_score_fallback_meta(card_by_field, state.score_fallback_floors.get(identity))
+        provider_item["provider"] = card_by_field
+    return provider_item
+
+
 async def _hydrate_native_batch(npis, state, params, native_args, session, *, witness_rows=None):
+    """Hydrate selected native batch addresses, apply promotion bindings, and project metadata."""
     if not npis:
         return []
-    selected, groups, ranked_by_npi = _batch_address_selection(npis, state, params, native_args)
-    hydrated = await npi._hydrate_npi_batch_addresses(
+    selected_by_npi, groups_by_npi, ranked_by_npi = _batch_address_selection(npis, state, params, native_args)
+    selected_by_npi, ranked_by_npi = await _promote_native_batch_selection(
+        npis, selected_by_npi, ranked_by_npi, state=state, params=params, native_args=native_args, session=session
+    )
+    hydrated_by_npi = await npi._hydrate_npi_batch_addresses(
         npis,
-        selected,
+        selected_by_npi,
         address_limit=0,
         address_offset=0,
         include_sources=params["include_sources"],
         include_evidence=params["include_evidence"],
         session=session,
     )
-    merged_keys = _collect_batch_merged_office_keys(npis, hydrated)
-    names = await npi._fetch_other_names_map(npis, session=session)
+    office_bindings = (
+        _collect_batch_merged_office_keys(npis, hydrated_by_npi),
+        *_collect_batch_promoted_office_bindings(npis, hydrated_by_npi),
+    )
+    names_by_npi = await npi._fetch_other_names_map(npis, session=session)
     include_chain = npi._include_chain_provider_enrichment(native_args.get("show"))
-    enrichment = await npi._fetch_provider_enrichment_summary_map(npis, include_chain=include_chain, session=session)
-    provider_items = []
-    for identity in npis:
-        provider_item, was_found = npi._npi_batch_provider_result(
+    enrichment_by_npi = await npi._fetch_provider_enrichment_summary_map(
+        npis, include_chain=include_chain, session=session
+    )
+    item_maps = (ranked_by_npi, hydrated_by_npi, groups_by_npi, names_by_npi, enrichment_by_npi)
+    provider_items = [
+        _build_native_batch_item(
             identity,
-            state.details.get(identity),
-            ranked_by_npi[identity],
-            hydrated[identity],
-            names.get(identity, ()),
-            enrichment.get(identity),
-            params,
-            **({"authorized_without_addresses": True} if identity in state.address_members else {}),
+            state=state,
+            maps=item_maps,
+            params=params,
+            native_args=native_args,
+            include_chain=include_chain,
+            witness_rows=witness_rows,
         )
-        if not was_found:
-            raise CustomImportReadUnavailableError("native batch provider is unavailable")
-        provider_by_field = provider_item["provider"]
-        provider_by_field["provider_enrichment"]["ffs_visibility"] = npi._provider_enrichment_visibility(
-            enrichment.get(identity), include_chain=include_chain
-        )
-        if identity in groups:
-            _apply_premise_groups(provider_by_field, groups[identity], hydrated[identity], params)
-        apply_score_fallback_meta(
-            provider_by_field, state.score_fallback_floors.get(identity) if ranked_by_npi[identity] else None
-        )
-        if native_args.get("view") == "card":
-            first_address = hydrated[identity][0] if hydrated[identity] else {}
-            card_by_field = (
-                dict(witness_rows[identity])
-                if witness_rows and identity in witness_rows
-                else npi._provider_card_from_mapping({**provider_by_field, **first_address, "npi": identity})
-            )
-            apply_score_fallback_meta(card_by_field, state.score_fallback_floors.get(identity))
-            provider_item["provider"] = card_by_field
-        provider_items.append(provider_item)
+        for identity in npis
+    ]
     if native_args.get("view") != "card":
-        await _project_batch_provider_metadata(provider_items, params, session, merged_keys=merged_keys)
+        await _project_batch_provider_metadata(provider_items, params, session, office_bindings=office_bindings)
     return provider_items
 
 
-async def _project_batch_provider_metadata(items, params, session, *, merged_keys=None):
+async def _project_batch_provider_metadata(items, params, session, *, office_bindings=(None, None, None)):
     """Project successful providers once without changing per-item absence or legacy reads."""
+    merged_keys, promoted_members, promoted_locations = office_bindings
     successful_items = [item for item in items if item["status"] == 200]
     project_options_by_name: dict[str, Any] = {
         "session": session,
@@ -1004,9 +1131,12 @@ async def _project_batch_provider_metadata(items, params, session, *, merged_key
     }
     if merged_keys:
         project_options_by_name["merged_address_keys_by_office"] = merged_keys
-    provider_rows = await npi._project_provider_network_metadata(
+    provider_rows = await project_with_promoted_bindings(
         [item["provider"] for item in successful_items],
-        **project_options_by_name,
+        project_fn=npi._project_provider_network_metadata,
+        project_options_by_name=project_options_by_name,
+        promoted_members=promoted_members,
+        promoted_locations=promoted_locations,
     )
     for item_by_field, provider_by_field in zip(successful_items, provider_rows, strict=True):
         item_by_field["provider"] = provider_by_field
@@ -1197,6 +1327,47 @@ def _assemble_batch_items(
     return response_items, found_count
 
 
+async def _rank_and_promote_batch_addresses(
+    npis: Sequence[int],
+    batch_params: Mapping[str, Any],
+    member_npis: set[int],
+    *,
+    session: Any,
+) -> tuple[dict[int, list[dict[str, Any]]], dict[int, int]]:
+    """Rank, collapse, and canonically promote candidate addresses for a native batch request."""
+    minimum = batch_params.get("min_address_sources", 0)
+    min_score, is_score_explicit = parse_min_address_score_with_flag(batch_params)
+    filter_options = _build_batch_filter_options(
+        minimum,
+        min_score,
+        member_npis,
+        is_score_explicit=is_score_explicit,
+        is_strict_score=bool(batch_params.get("strict_address_score", False)),
+    )
+    rank_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
+    ranked_raw_by_npi, pre_score_by_npi, fallback_floors_by_npi = await _rank_batch_capturing_pre_score(
+        npis, session=session, use_request_session=session is not None, **rank_kwargs_by_name
+    )
+    collapsed_by_npi = _collapse_batch_ranked_map(
+        npis,
+        ranked_raw_by_npi,
+        min_address_sources=minimum,
+        min_address_score=min_score,
+        is_score_explicit=is_score_explicit,
+        pre_score_by_npi=pre_score_by_npi,
+        fallback_floors_by_npi=fallback_floors_by_npi,
+    )
+    promoted_by_npi = await _promote_batch_ranked_addresses(
+        npis,
+        collapsed_by_npi,
+        session=session,
+        min_score=min_score,
+        fallback_floors_by_npi=fallback_floors_by_npi,
+        can_promote=not minimum,
+    )
+    return promoted_by_npi, fallback_floors_by_npi
+
+
 async def build_native_batch_payload(
     batch_params: Mapping[str, Any],
     *,
@@ -1205,25 +1376,10 @@ async def build_native_batch_payload(
     """Assemble ordered provider summaries with set-based database reads."""
     npis = list(batch_params["npis"])
     minimum = batch_params.get("min_address_sources", 0)
-    min_score, is_score_explicit = parse_min_address_score_with_flag(batch_params)
-    is_strict_score = bool(batch_params.get("strict_address_score", False))
     detail_by_npi = await npi._build_npi_identity_details_map(npis, session=session)
     member_npis = set(await _verified_po_batch_members(npis, detail_by_npi, session))
-    filter_options = _build_batch_filter_options(
-        minimum, min_score, member_npis, is_score_explicit=is_score_explicit, is_strict_score=is_strict_score
-    )
-    rank_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
-    ranked_raw_by_npi, pre_score_by_npi, fallback_floors_by_npi = await _rank_batch_capturing_pre_score(
-        npis, session=session, use_request_session=session is not None, **rank_kwargs_by_name
-    )
-    ranked_addresses_by_npi = _collapse_batch_ranked_map(
-        npis,
-        ranked_raw_by_npi,
-        min_address_sources=minimum,
-        min_address_score=min_score,
-        is_score_explicit=is_score_explicit,
-        pre_score_by_npi=pre_score_by_npi,
-        fallback_floors_by_npi=fallback_floors_by_npi,
+    ranked_addresses_by_npi, fallback_floors_by_npi = await _rank_and_promote_batch_addresses(
+        npis, batch_params, member_npis, session=session
     )
     selected_addresses_by_npi = await npi._hydrate_npi_batch_addresses(
         npis,
@@ -1234,7 +1390,10 @@ async def build_native_batch_payload(
         include_evidence=bool(batch_params["include_evidence"]),
         session=session,
     )
-    merged_keys = _collect_batch_merged_office_keys(npis, selected_addresses_by_npi)
+    office_bindings = (
+        _collect_batch_merged_office_keys(npis, selected_addresses_by_npi),
+        *_collect_batch_promoted_office_bindings(npis, selected_addresses_by_npi),
+    )
     other_names_by_npi = await npi._fetch_other_names_map(npis, session=session)
     enrichment_by_npi = await npi._fetch_provider_enrichment_summary_map(npis, session=session)
     response_items, found_count = _assemble_batch_items(
@@ -1244,7 +1403,7 @@ async def build_native_batch_payload(
         member_npis,
         fallback_floors_by_npi,
     )
-    await _project_batch_provider_metadata(response_items, batch_params, session, merged_keys=merged_keys)
+    await _project_batch_provider_metadata(response_items, batch_params, session, office_bindings=office_bindings)
     if minimum:
         response_items = npi._without_uncounted_postal_addresses(response_items)
     return {"items": response_items, "requested": len(npis), "found": found_count, "not_found": len(npis) - found_count}

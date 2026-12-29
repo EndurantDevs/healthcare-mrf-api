@@ -3140,13 +3140,19 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display
  ORDER BY hydrated_geo._geo_page_position ASC, hydrated_geo.npi_code ASC, hydrated_geo.address_key ASC;"""
 
 
-def _anchor_ctes(_nearby: NearbySqlQuery | None = None) -> str:
+def _anchor_ctes(nearby: NearbySqlQuery | None = None) -> str:
+    key_match = (
+        f"(address_key = CAST(:{_CURSOR_ADDRESS_KEY_PARAMETER} AS uuid)"
+        f" OR _geo_office_key = CAST(:{_CURSOR_ADDRESS_KEY_PARAMETER} AS uuid))"
+        if nearby is not None and getattr(nearby, "use_office_identity", False)
+        else f"address_key = CAST(:{_CURSOR_ADDRESS_KEY_PARAMETER} AS uuid)"
+    )
     return (
         "cursor_anchor_rows AS MATERIALIZED (\n"
         "    SELECT *\n"
         "      FROM selected_geo\n"
         f"     WHERE npi_code::text = :{_CURSOR_NPI_PARAMETER}\n"
-        f"       AND address_key = CAST(:{_CURSOR_ADDRESS_KEY_PARAMETER} AS uuid)\n"
+        f"       AND {key_match}\n"
         ")"
     )
 

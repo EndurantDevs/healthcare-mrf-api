@@ -16,6 +16,9 @@ PUBLIC_MERGED_ADDRESS_KEYS_FIELD = "merged_address_keys"
 ALIAS_ROW_IDENTITIES_FIELD = "_alias_row_identities"
 ALIAS_IDENTITY_TARGETS_FIELD = "_alias_identity_targets"
 DEDUPED_LINE_VARIANTS_FIELD = "_deduped_line_variants"
+PROMOTED_VERIFIED_MEMBERS_FIELD = "_promoted_verified_member_keys"
+PROMOTED_MATCHED_LOCATIONS_FIELD = "_promoted_matched_location_keys"
+PROMOTED_INTERNAL_FIELDS = frozenset({PROMOTED_VERIFIED_MEMBERS_FIELD, PROMOTED_MATCHED_LOCATIONS_FIELD})
 _MERGED_OFFICE_ADDRESS_KEYS: ContextVar[dict[tuple[int, str], tuple[str, ...]] | None] = ContextVar(
     "merged_office_address_keys",
     default=None,
@@ -87,6 +90,8 @@ def _merge_contact_tuple(
         for field_name in fields:
             if alias_row.get(field_name) not in (None, ""):
                 target_by_field[field_name] = alias_row[field_name]
+            else:
+                target_by_field.pop(field_name, None)
         return
     if target_digits != alias_digits:
         return
@@ -756,3 +761,93 @@ def can_symmetrically_merge_status(first_status: str, second_status: str) -> boo
     if first_status == "inactive" or second_status == "inactive":
         return first_status == second_status
     return True
+
+
+def _normalized_group_identity(raw_value: Any) -> str:
+    return str(raw_value or "").strip().lower()
+
+
+def _group_address_site_keys(address: Mapping[str, Any]) -> list[str]:
+    raw_site_keys: list[Any] = []
+    stored_site_keys = address.get("_address_site_keys")
+    if isinstance(stored_site_keys, (list, tuple, set)):
+        raw_site_keys.extend(stored_site_keys)
+    raw_site_keys.extend((address.get("address_site_key"), address.get("premise_key")))
+    return sorted(
+        {
+            normalized_key
+            for raw_site_key in raw_site_keys
+            if (normalized_key := _normalized_group_identity(raw_site_key))
+        }
+    )
+
+
+def premise_group_identity(
+    address: Mapping[str, Any],
+    singleton_index: int,
+) -> tuple[tuple[str, str], dict[str, Any]]:
+    """Choose a strict stored-key grouping identity without fuzzy inference."""
+    site_keys = _group_address_site_keys(address)
+    address_key = _normalized_group_identity(address.get("address_key"))
+    if len(site_keys) == 1:
+        site_key = site_keys[0]
+        return ("site", site_key), {
+            "group_key": site_key,
+            "grouping_basis": "address_site_key",
+            "address_site_key": site_key,
+            "address_site_key_status": "available",
+        }
+    if address_key:
+        return ("address", address_key), {
+            "group_key": address_key,
+            "grouping_basis": "address_key_fallback",
+            "address_site_key": None,
+            "address_site_key_status": ("conflicting" if len(site_keys) > 1 else "missing"),
+        }
+    singleton_key = f"singleton:{singleton_index}"
+    return ("singleton", singleton_key), {
+        "group_key": None,
+        "grouping_basis": "singleton",
+        "address_site_key": None,
+        "address_site_key_status": ("conflicting" if len(site_keys) > 1 else "missing"),
+    }
+
+
+def group_provider_locations_by_premise(addresses: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group ranked members by exact stored premise keys, preserving all units."""
+    group_by_identity: dict[tuple[str, str], dict[str, Any]] = {}
+    for singleton_index, address in enumerate(addresses):
+        group_identity, group_fields = premise_group_identity(address, singleton_index)
+        group_map = group_by_identity.get(group_identity)
+        if group_map is None:
+            group_map = {**group_fields, "members": []}
+            group_by_identity[group_identity] = group_map
+        group_map["members"].append(address)
+    return list(group_by_identity.values())
+
+
+def premise_member_pagination(total: int, returned: int, *, member_limit: int = 5) -> dict[str, Any]:
+    """Build member pagination metadata for one premise group."""
+    has_more = returned < total
+    return {
+        "limit": member_limit,
+        "offset": 0,
+        "returned": returned,
+        "total": total,
+        "has_more": has_more,
+        "next_offset": returned if has_more else None,
+    }
+
+
+def premise_group_pagination(*, limit: int, offset: int, returned: int, total: int) -> dict[str, Any]:
+    """Build group pagination metadata for premise-grouped address responses."""
+    next_offset = offset + returned
+    has_more = next_offset < total
+    return {
+        "limit": limit,
+        "offset": offset,
+        "returned": returned,
+        "total": total,
+        "has_more": has_more,
+        "next_offset": next_offset if has_more else None,
+    }
