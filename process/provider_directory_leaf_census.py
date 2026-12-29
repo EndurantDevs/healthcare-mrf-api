@@ -66,34 +66,37 @@ def validate(census, plan=None):
 
 
 def _counted_frontier_sum(plan):
-    """Sum exact counted leaves, or their counted split ancestor while subdividing."""
+    """Retain a frozen leaf's exact count while its descendants are being counted."""
 
-    def _walk(window_id):
+    def _walk(window_id, *, within_leaf=False):
+        """Return the known subtotal and whether it is exact, or reject conflicting evidence."""
         window = plan.windows.get(window_id)
         if window is None:
             return None
         if window.state is WindowState.READY:
             return (window.count, True) if window.count is not None else None
         if window.state is WindowState.NEEDS_COUNT:
-            return (None, False) if window.count is None and not window.passes else None
-        left = _walk(f"{window_id}.0")
-        right = _walk(f"{window_id}.1")
+            return (0, False) if window.count is None and not window.passes else None
+        # Only a previously fetchable leaf can anchor a deferred count during acquisition.
+        covered = within_leaf or (window.count is not None and window.count <= plan.config.ceiling)
+        left = _walk(f"{window_id}.0", within_leaf=covered)
+        right = _walk(f"{window_id}.1", within_leaf=covered)
         if left is None or right is None:
             return None
-        left_sum, left_complete = left
-        right_sum, right_complete = right
-        if left_sum is not None and right_sum is not None:
-            total = left_sum + right_sum
-            if window.count is not None and total != window.count:
-                return None
-            return total, left_complete and right_complete
+        subtotal = left[0] + right[0]
+        exact = left[1] and right[1]
         if window.count is None:
+            if not exact and not (covered and window.split_reason == "planned"):
+                return None
+            return subtotal, exact
+        if subtotal > window.count or (exact and subtotal != window.count):
             return None
-        if (left_sum is not None and left_sum > window.count) or (right_sum is not None and right_sum > window.count):
-            return None
-        return window.count, False
+        return window.count, True
 
-    return _walk("root")
+    root = _walk("root")
+    if root is None or not root[1]:
+        return None
+    return root[0], not plan.pending_count_windows()
 
 
 def _validate_plan(census, plan):

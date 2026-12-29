@@ -589,3 +589,59 @@ async def test_leaf_post_census_skips_recount_leaves_when_count_post_already_rec
     else:
         assert len(new_requests) == 1
         assert "_lastUpdated" not in new_requests[0] and "_summary=count" in new_requests[0]
+
+
+async def _deferred_child_count(monkeypatch, census_clock):
+    directory_source = leaf_source(ceiling=3)
+    config, _ = importer._last_updated_partition_config(directory_source, "Practitioner")
+    plan = importer._new_last_updated_partition_plan(config)
+    plan.observe_count("root", importer.CountObservation.split("planned"))
+    for child in ("root.0", "root.1"):
+        plan.observe_count(child, importer.CountObservation.exact(3))
+    assert plan.split_acquisition_window("root.0") is not None
+    census = importer.LastUpdatedCompletenessCensus(
+        unfiltered_pre=6, leaf_sum={"contract": leaf.CONTRACT, "count_pre": 6, "count_post": None, "refinements": {}}
+    )
+    resume = importer.LastUpdatedPartitionResume(plan, census=census)
+    collection, recorder = LeafCollection(), _PartitionResumeRecorder()
+    for _ in range(2):
+        collection.failure = (503, {importer.SOURCE_RETRY_AFTER_FIELD: "300"}, None, 1)
+        outcome, staged, _ = await run_fetch(
+            monkeypatch,
+            directory_source,
+            collection.fetch,
+            partition_resume=resume,
+            save_plan_callback=recorder._save_and_interrupt,
+        )
+        assert not outcome.complete and outcome.retry_not_before and not staged
+        resume = recorder.persisted_resume
+        census_clock["now"] += datetime.timedelta(seconds=300)
+    assert len(resume.plan.pending_count_windows()) == 3
+    return config, resume, collection
+
+
+@pytest.mark.asyncio
+async def test_nested_deferred_counts_resume_below_a_frozen_leaf(monkeypatch, unit_source_factory, census_clock):
+    _, resume, collection = await _deferred_child_count(monkeypatch, census_clock)
+    outcome, staged, _ = await run_fetch(monkeypatch, leaf_source(ceiling=3), collection.fetch, partition_resume=resume)
+    assert outcome.complete and len(staged) == 6
+    assert outcome.fetch_diagnostic["leaf_sum_census"]["count_post"] == 6
+    assert collection.unfiltered_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_partial_refinement_counts_stay_within_the_frozen_parent(monkeypatch, unit_source_factory, census_clock):
+    config, resume, _ = await _deferred_child_count(monkeypatch, census_clock)
+    plan = resume.plan
+    planned_windows = [w for w in plan.windows.values() if w.window_id.startswith("root.0.") and w.split_reason]
+    (planned,) = planned_windows
+    sibling = "root.0.1" if planned.window_id.endswith(".0") else "root.0.0"
+    plan.observe_count(sibling, importer.CountObservation.exact(2))
+    partial = importer._last_updated_partition_checkpoint_payload(config, plan, resume.census)
+    restored = importer._last_updated_partition_resume_from_checkpoint(partial, config)
+    assert restored.plan.windows[sibling].count == 2
+    child = next(w for w in plan.pending_count_windows() if w.window_id not in resume.census.leaf_sum["refinements"])
+    plan.observe_count(child.window_id, importer.CountObservation.exact(2))
+    overflow = importer._last_updated_partition_checkpoint_payload(config, plan, resume.census)
+    with pytest.raises(RuntimeError, match="checkpoint_invalid"):
+        importer._last_updated_partition_resume_from_checkpoint(overflow, config)
