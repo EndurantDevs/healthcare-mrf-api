@@ -179,9 +179,6 @@ from process.ptg_singleton_direct_control import (
 from process.redis_config import build_redis_settings
 from process.scoped_catalog_handoff import has_catalog_handoff
 from process.serialization import deserialize_job, serialize_job
-from process.uhc_provider_file_admission import (
-    validate_uhc_official_file_admission,
-)
 
 ENGINE_NAME = "healthcare-mrf-api"
 ACTIVE_STATUSES = {"queued", "starting", "running", "finalizing", "canceling"}
@@ -3528,7 +3525,6 @@ async def create_import_run(
         effective_params_by_name = validated_hospital_params
     if importer == "provider-directory-fhir":
         validated_publication_candidate_from_params(effective_params_by_name)
-        validate_uhc_official_file_admission(effective_params_by_name)
     normalized_params_by_name = (
         normalize_protected_rate_params(effective_params_by_name)
         if importer == "ptg"

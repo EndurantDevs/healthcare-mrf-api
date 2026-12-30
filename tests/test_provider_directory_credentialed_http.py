@@ -1005,7 +1005,11 @@ async def test_ordinary_probe_keeps_tls_verified_before_resolving_credentials(mo
     source_by_field["source_id"] = "reviewed-source"
     credential_spec_by_field.clear()
     credential_spec_by_field["bearer_token"] = "synthetic-token"
-    monkeypatch.setattr(directory, "_source_row_from_seed", lambda _row: dict(source_by_field))
+    monkeypatch.setattr(
+        directory,
+        "_source_row_from_seed",
+        lambda _row: {"source_id": "ordinary-source", "api_base": "https://ordinary.example/fhir"},
+    )
     monkeypatch.setenv(directory.SOURCE_HTTP_KEEPALIVE_ENV, "true")
     monkeypatch.setenv("HLTHPRT_PROVIDER_DIRECTORY_TLS_VERIFY", "false")
     calls = []

@@ -42,7 +42,7 @@ def _resources(dataset_id):
 
 
 def _official_metadata(resources, dataset_id, root_run_id):
-    from process.uhc_retained_dataset import _summary_input_hash
+    from process.uhc_retained_summary_contract import _summary_input_hash
     from tests.test_provider_directory_uhc_flex_practitioner_twin_postgres import _bound_official_content_proof
     from tests.uhc_final_publication_test_support import _build_summary_input, _materialization_identity
 

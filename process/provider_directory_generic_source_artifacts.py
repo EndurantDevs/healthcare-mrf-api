@@ -289,7 +289,6 @@ def source_publication_request(directory, source_records, enabled):
         and source_record_by_field.get("source_id") not in {None, "cms-npd", directory.UHC_RETAINED_SOURCE_ID}
         and not directory.is_uhc_flex_profile_source(source_record_by_field["source_id"])
         and not directory._uses_alohr_graphql_connector(source_record_by_field)
-        and not directory._uses_uhc_official_file_connector(source_record_by_field)
         and not vsp_directory.is_source(source_record_by_field),
         "rest_source_publication_source_invalid",
     )

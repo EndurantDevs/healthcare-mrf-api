@@ -833,12 +833,6 @@ async def probe_source(directory, source_record, *, timeout, run_id):
         return await vsp_directory.probe(directory, source_record, timeout=timeout, run_id=run_id)
     if upmc.is_source(directory, source_record):
         return await upmc.probe(directory, source_record, timeout=timeout, run_id=run_id)
-    if directory._uses_uhc_official_file_connector(source_record):
-        return await directory._probe_uhc_official_file_connector(
-            source_record,
-            timeout=timeout,
-            run_id=run_id,
-        )
     if directory._uses_alohr_graphql_connector(source_record):
         return await directory._probe_alohr_graphql_connector(source_record, timeout=timeout, run_id=run_id)
     metadata_urls = directory._candidate_metadata_urls(source_record)
@@ -1423,8 +1417,6 @@ def resource_import_selection_metrics(source_count: int) -> dict[str, int]:
 
 def source_probe_hard_timeout_seconds(directory, source_record, *, timeout):
     """Bound the shared probe above its request budget unless explicitly overridden."""
-    if directory._uses_uhc_official_file_connector(source_record):
-        return max(timeout + 1, 35)
     request_count = max(1, len(directory._candidate_metadata_urls(source_record))) * 2
     probe_target = declared_probe_target(directory, source_record)
     if probe_target is not None:
@@ -1519,7 +1511,6 @@ async def qualify_stale_isolated_source(directory, source_rows, task, *, timeout
         or directory._clean_text(source_record.get("last_validated_status")) != "valid_non_fhir"
         or directory.current_version_census_contract(source_record) is not None
         or directory._uses_alohr_graphql_connector(source_record)
-        or directory._uses_uhc_official_file_connector(source_record)
         or search_directory_adapter(source_record)
     ):
         return source_rows

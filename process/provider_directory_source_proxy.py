@@ -280,8 +280,7 @@ class SourceProxyRun:
                 raise SourceProxyError("source_proxy_binding_changed")
             return
         if any(
-            directory._uses_uhc_official_file_connector(source_record)
-            or directory._uses_alohr_graphql_connector(source_record)
+            directory._uses_alohr_graphql_connector(source_record)
             or self._identity(source_record)[1] == directory.humana.API_BASE
             for source_record in enabled_sources
         ):

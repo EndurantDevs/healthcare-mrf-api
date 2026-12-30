@@ -158,7 +158,6 @@ def _fake_standard_directory() -> Any:
         ),
         current_version_census_contract=lambda _src: None,
         _uses_alohr_graphql_connector=lambda _src: False,
-        _uses_uhc_official_file_connector=lambda _src: False,
         _is_aetna_medicaid_targeted_source=lambda _src: False,
         _schema=lambda: "mrf",
         _source_metadata=lambda _src: {},
