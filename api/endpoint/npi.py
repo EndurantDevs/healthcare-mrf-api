@@ -8981,7 +8981,7 @@ async def list_providers(
                 search_npi_projection,
                 search_npi_column_names,
                 candidate_projection,
-                hydration_source,
+                hydration_source if network_page is not None or not npi_where else f"{address_table_sql} as c",
                 tuple(hydration_clauses),
                 lateral_order_sql,
                 search_row_column_names,

@@ -806,3 +806,25 @@ async def test_nearby_fallbacks_stop_when_shared_deadline_expires(monkeypatch):
     )
     fallback_entries = await provider_autocomplete_sql.fetch_nearby_rows_with_fallbacks(ctx)
     assert fallback_entries == [] and len(calls) == 2 and applied_timeouts == ["2500ms"] and not fuzzy_calls
+
+
+def test_list_fuzzy_hydration_omits_filtered_npi_cte():
+    from pathlib import Path
+
+    source = (Path(__file__).resolve().parents[1] / "api/endpoint/npi.py").read_text(encoding="utf-8")
+    snippet = "if network_page is not None or not npi_where"
+    assert snippet in source
+    assert 'else f"{address_table_sql} as c"' in source
+
+    sql = provider_autocomplete_sql.build_fuzzy_hydration_sql(
+        search_npi_projection="b.npi",
+        candidate_projection="c.checksum",
+        hydration_source="mrf.entity_address_unified as c",
+        hydration_clauses=("c.type IN ('primary')",),
+        provider_npi_sql="COALESCE(c.npi, c.inferred_npi)",
+        lateral_order_sql="c.location_key ASC",
+        is_card_mode=False,
+    )
+    assert "FROM mrf.entity_address_unified as c" in sql
+    assert "filtered_npi" not in sql
+    assert "AND COALESCE(c.npi, c.inferred_npi) = pn.npi" in sql
