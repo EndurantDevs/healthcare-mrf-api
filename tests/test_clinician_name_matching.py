@@ -6,6 +6,7 @@ import pytest
 from process.clinician_name_matching import (
     CLINICIAN_NAME_RULES,
     classify_clinician_name,
+    is_given_sequence_compatible,
     is_sibling_middle_compatible,
     is_surname_group_compatible,
     parse_clinician_display_name,
@@ -201,3 +202,36 @@ def test_office_pool_preserves_ambiguity_and_exact_only_scope():
     )
     with pytest.raises(ValueError, match="context"):
         classify_clinician_name(name, first_by_field, context="unknown")
+
+
+def test_initial_plus_full_middle_name_and_office_given_variants():
+    """Match first-initial+middle names across tiers, and nicknames/prefixes/preferred middle only at verified offices."""
+    initial_middle_cand = {
+        "provider_last_name": "Alder",
+        "provider_first_name": "Christopher",
+        "provider_middle_name": "Cale",
+    }
+    initial_middle_query = prepare_clinician_name("Alder", "C. Cale")
+    assert classify_clinician_name(initial_middle_query, initial_middle_cand, context="exact") == "exact"
+    assert classify_clinician_name(initial_middle_query, initial_middle_cand, context="zip") == "exact"
+    assert not is_given_sequence_compatible(["C", "CALE"], ["CHRISTOPHER"], ["CALE"])
+    assert is_given_sequence_compatible(["C", "CALE"], ["CHRISTOPHER"], ["CALE"], allow_initial_middle=True)
+    assert (
+        classify_clinician_name(prepare_clinician_name("Alder", "D. Cale"), initial_middle_cand, context="exact")
+        is None
+    )
+
+    prefix_cand = {"provider_last_name": "Benson", "provider_first_name": "Bradley", "provider_middle_name": ""}
+    prefix_query = prepare_clinician_name("Benson", "Brad")
+    assert classify_clinician_name(prefix_query, prefix_cand, context="office") == "relaxed_first"
+    assert classify_clinician_name(prefix_query, prefix_cand, context="zip") is None
+
+    nickname_cand = {"provider_last_name": "Mercer", "provider_first_name": "Michael", "provider_middle_name": "Scott"}
+    nickname_query = prepare_clinician_name("Mercer", "Mike")
+    assert classify_clinician_name(nickname_query, nickname_cand, context="office") == "relaxed_first"
+    assert classify_clinician_name(nickname_query, nickname_cand, context="exact") is None
+
+    middle_cand = {"provider_last_name": "Carter", "provider_first_name": "Raymond", "provider_middle_name": "Louis"}
+    middle_query = prepare_clinician_name("Carter", "Louie")
+    assert classify_clinician_name(middle_query, middle_cand, context="office") == "relaxed_first"
+    assert classify_clinician_name(middle_query, middle_cand, context="zip") is None

@@ -26,6 +26,7 @@ from process import ohio_health_choice_directory_capture as ohio_health_choice
 from process import ohio_ppo_connect_directory_capture as ohio_ppo_connect
 from process import parkview_signature_care_directory_capture as parkview_signature_care
 from process import phpkc_directory_capture as phpkc
+from process import primary_health_partners_directory_capture as primary_health_partners
 from process import prime_health_services_directory_capture as prime_health_services
 from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_storage as storage
@@ -94,6 +95,7 @@ def retry_locator(checkpoint):
         trinity_health_michigan,
         henry_ford,
         valenz_health,
+        primary_health_partners,
         *ROSTER_ADAPTERS,
     ):
         if (

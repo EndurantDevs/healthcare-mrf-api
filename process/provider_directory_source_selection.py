@@ -34,6 +34,7 @@ from process import ohio_health_choice_directory_integration as ohio_health_choi
 from process import ohio_ppo_connect_directory_integration as ohio_ppo_connect_directory
 from process import parkview_signature_care_directory_integration as parkview_signature_care_directory
 from process import phpkc_directory_integration as phpkc_directory
+from process import primary_health_partners_directory_integration as primary_health_partners_directory
 from process import prime_health_services_directory_integration as prime_health_services_directory
 from process import principal_directory_integration as principal_directory
 from process import provider_directory_allcare as allcare
@@ -934,6 +935,7 @@ LOCATOR_ADAPTERS = (
     trinity_health_michigan_directory,
     henry_ford_directory,
     valenz_health_directory,
+    primary_health_partners_directory,
     *ROSTER_ADAPTERS,
 )
 DIRECTORY_SOURCE_IDS = frozenset(a.SOURCE_ID for a in (vsp_directory, *LOCATOR_ADAPTERS))
