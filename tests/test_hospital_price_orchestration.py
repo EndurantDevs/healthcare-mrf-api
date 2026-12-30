@@ -414,7 +414,7 @@ def test_control_plane_wiring_names_one_dedicated_queue():
     from api.control_workers import _START_WORKERS
 
     catalog_source = (ROOT / "process/registry/catalog.py").read_text()
-    imports_source = (ROOT / "api/control_imports.py").read_text()
+    control_catalog_source = (ROOT / "process/registry/control_catalog.py").read_text()
 
     assert 'class_name="HospitalPrices"' in catalog_source
     assert 'queue_name="arq:HospitalPrices"' in catalog_source
@@ -423,7 +423,7 @@ def test_control_plane_wiring_names_one_dedicated_queue():
     assert any(
         spec.queue == "arq:HospitalPrices" and spec.worker_class == "process.HospitalPrices" for spec in _START_WORKERS
     )
-    assert '"hospital-prices": {' in imports_source
+    assert '"hospital-prices"' in control_catalog_source
     assert _SINGLE_JOB_ADAPTERS["hospital-prices"]["queue"] == "arq:HospitalPrices"
 
 

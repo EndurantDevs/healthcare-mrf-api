@@ -53,7 +53,7 @@ from process.ptg_parts.ptg_wave_admission_fence import (
     require_no_capacity_owning_wave,
     require_not_wave_owned_run,
 )
-from process.registry import WORKER_DEFS
+from process.registry import PROFILE_JOB_RESOURCES_BY_WORKER_CLASS, WORKER_DEFS
 
 
 @dataclass(frozen=True)
@@ -2328,31 +2328,9 @@ def _worker_job_resources(spec: WorkerSpec, payload_by_field: dict[str, Any] | N
     profile = _worker_job_resource_profile(spec, payload_by_field or {})
     if profile:
         return profile
-    if spec.worker_class == "process.TennesseeTDHProfile":
-        return {"requests": {"cpu": "1", "memory": "4Gi"}, "limits": {"cpu": "4", "memory": "8Gi"}}
-    if spec.worker_class in {
-        "process.MassachusettsBORIMProfile",
-        "process.KentuckyKBMLProfile",
-        "process.RhodeIslandDOHProfile",
-        "process.IllinoisIDFPRProfile",
-    }:
-        return {"requests": {"cpu": "500m", "memory": "512Mi"}, "limits": {"cpu": "4", "memory": "4Gi"}}
-    if spec.worker_class in {
-        "process.TexasTMBProfile",
-        "process.WashingtonDOHProfile",
-        "process.ConnecticutDCPProfile",
-        "process.ColoradoDORAProfile",
-        "process.VirginiaBOMProfile",
-        "process.NewJerseyNJHCPProfile",
-        "process.MarylandMBPProfile",
-        "process.AlabamaALBMEProfile",
-        "process.DelawareDPRProfile",
-        "process.OregonOMBProfile",
-        "process.KansasKSBHAProfile",
-        "process.CMSOrderReferring",
-        "process.CMSOpenPaymentsTrials",
-    }:
-        return {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "4", "memory": "4Gi"}}
+    profile_resources = PROFILE_JOB_RESOURCES_BY_WORKER_CLASS.get(spec.worker_class)
+    if profile_resources is not None:
+        return copy.deepcopy(profile_resources)
     requests_dict = {
         key: resource_value
         for key, resource_value in {

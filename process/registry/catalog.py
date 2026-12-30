@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .spec import ProfileImporterDef, StopCommandDef, WorkerDef, WorkerFuncRef
+from .spec import ProfileImporterDef, StopCommandDef, WorkerDef, WorkerFuncRef, state_profile_spec
 
 PROVIDER_DIRECTORY_MIN_JOB_TIMEOUT_SECONDS = 144 * 60 * 60
 
@@ -15,155 +15,40 @@ _PTG_CONTROL = WorkerFuncRef("process.ptg_control", "ptg_control_start", max_tri
 _DB_STARTUP = ("process.ext.utils", "db_startup")
 
 PROFILE_IMPORTERS: tuple[ProfileImporterDef, ...] = (
-    ProfileImporterDef(
-        slug="florida-mqa-profile",
-        source_key="florida-mqa",
-        display_name="Florida MQA",
-        worker_class="FloridaMQAProfile",
+    state_profile_spec(
+        "florida-mqa",
+        "Florida MQA",
+        "FloridaMQAProfile",
         module="process.florida_mqa_profile",
-        cli_attr="florida_mqa_profile",
-        target_function="process_data",
-        payload="control_wrapped_kwargs",
-        cancelable=False,
+        resource_tier=None,
+        entrypoint=("process_data", "control_wrapped_kwargs"),
+        can_cancel=False,
     ),
-    ProfileImporterDef(
-        slug="massachusetts-borim-profile",
-        source_key="massachusetts-borim",
-        display_name="Massachusetts BORIM",
-        worker_class="MassachusettsBORIMProfile",
-        module="process.massachusetts_profile",
-        cli_attr="massachusetts_borim_profile",
+    state_profile_spec(
+        "massachusetts-borim", "Massachusetts BORIM", "MassachusettsBORIMProfile", resource_tier="compact"
     ),
-    ProfileImporterDef(
-        slug="kentucky-kbml-profile",
-        source_key="kentucky-kbml",
-        display_name="Kentucky KBML",
-        worker_class="KentuckyKBMLProfile",
-        module="process.kentucky_profile",
-        cli_attr="kentucky_kbml_profile",
+    state_profile_spec("kentucky-kbml", "Kentucky KBML", "KentuckyKBMLProfile", resource_tier="compact"),
+    state_profile_spec("tennessee-tdh", "Tennessee TDH", "TennesseeTDHProfile", resource_tier="large"),
+    state_profile_spec("rhode-island-doh", "Rhode Island DOH", "RhodeIslandDOHProfile", resource_tier="compact"),
+    state_profile_spec(
+        "new-york-nypp",
+        "New York Physician Profile",
+        "NewYorkNYPPProfile",
+        resource_tier=None,
+        timeout_env=("HLTHPRT_NYPP_DEADLINE_SECONDS", 300),
     ),
-    ProfileImporterDef(
-        slug="tennessee-tdh-profile",
-        source_key="tennessee-tdh",
-        display_name="Tennessee TDH",
-        worker_class="TennesseeTDHProfile",
-        module="process.tennessee_profile",
-        cli_attr="tennessee_tdh_profile",
-    ),
-    ProfileImporterDef(
-        slug="rhode-island-doh-profile",
-        source_key="rhode-island-doh",
-        display_name="Rhode Island DOH",
-        worker_class="RhodeIslandDOHProfile",
-        module="process.rhode_island_profile",
-        cli_attr="rhode_island_doh_profile",
-    ),
-    ProfileImporterDef(
-        slug="new-york-nypp-profile",
-        source_key="new-york-nypp",
-        display_name="New York Physician Profile",
-        worker_class="NewYorkNYPPProfile",
-        module="process.new_york_profile",
-        cli_attr="new_york_nypp_profile",
-        job_timeout_env="HLTHPRT_NYPP_DEADLINE_SECONDS",
-        job_timeout_offset=300,
-    ),
-    ProfileImporterDef(
-        slug="illinois-idfpr-profile",
-        source_key="illinois-idfpr",
-        display_name="Illinois IDFPR",
-        worker_class="IllinoisIDFPRProfile",
-        module="process.illinois_profile",
-        cli_attr="illinois_idfpr_profile",
-    ),
-    ProfileImporterDef(
-        slug="texas-tmb-profile",
-        source_key="texas-tmb",
-        display_name="Texas Medical Board",
-        worker_class="TexasTMBProfile",
-        module="process.texas_profile",
-        cli_attr="texas_tmb_profile",
-    ),
-    ProfileImporterDef(
-        slug="washington-doh-profile",
-        source_key="washington-doh",
-        display_name="Washington DOH",
-        worker_class="WashingtonDOHProfile",
-        module="process.washington_profile",
-        cli_attr="washington_doh_profile",
-    ),
-    ProfileImporterDef(
-        slug="connecticut-dcp-profile",
-        source_key="connecticut-dcp",
-        display_name="Connecticut DPH/DCP",
-        worker_class="ConnecticutDCPProfile",
-        module="process.connecticut_profile",
-        cli_attr="connecticut_dcp_profile",
-    ),
-    ProfileImporterDef(
-        slug="colorado-dora-profile",
-        source_key="colorado-dora",
-        display_name="Colorado DORA",
-        worker_class="ColoradoDORAProfile",
-        module="process.colorado_profile",
-        cli_attr="colorado_dora_profile",
-    ),
-    ProfileImporterDef(
-        slug="virginia-bom-profile",
-        source_key="virginia-bom",
-        display_name="Virginia Board of Medicine",
-        worker_class="VirginiaBOMProfile",
-        module="process.virginia_profile",
-        cli_attr="virginia_bom_profile",
-    ),
-    ProfileImporterDef(
-        slug="new-jersey-njhcp-profile",
-        source_key="new-jersey-njhcp",
-        display_name="New Jersey NJHCP",
-        worker_class="NewJerseyNJHCPProfile",
-        module="process.new_jersey_profile",
-        cli_attr="new_jersey_njhcp_profile",
-    ),
-    ProfileImporterDef(
-        slug="maryland-mbp-profile",
-        source_key="maryland-mbp",
-        display_name="Maryland Board of Physicians",
-        worker_class="MarylandMBPProfile",
-        module="process.maryland_profile",
-        cli_attr="maryland_mbp_profile",
-    ),
-    ProfileImporterDef(
-        slug="alabama-albme-profile",
-        source_key="alabama-albme",
-        display_name="Alabama ALBME",
-        worker_class="AlabamaALBMEProfile",
-        module="process.alabama_profile",
-        cli_attr="alabama_albme_profile",
-    ),
-    ProfileImporterDef(
-        slug="delaware-dpr-profile",
-        source_key="delaware-dpr",
-        display_name="Delaware DPR",
-        worker_class="DelawareDPRProfile",
-        module="process.delaware_profile",
-        cli_attr="delaware_dpr_profile",
-    ),
-    ProfileImporterDef(
-        slug="oregon-omb-profile",
-        source_key="oregon-omb",
-        display_name="Oregon OMB",
-        worker_class="OregonOMBProfile",
-        module="process.oregon_profile",
-        cli_attr="oregon_omb_profile",
-    ),
-    ProfileImporterDef(
-        slug="kansas-ksbha-profile",
-        source_key="kansas-ksbha",
-        display_name="Kansas KSBHA",
-        worker_class="KansasKSBHAProfile",
-        module="process.kansas_profile",
-        cli_attr="kansas_ksbha_profile",
-    ),
+    state_profile_spec("illinois-idfpr", "Illinois IDFPR", "IllinoisIDFPRProfile", resource_tier="compact"),
+    state_profile_spec("texas-tmb", "Texas Medical Board", "TexasTMBProfile"),
+    state_profile_spec("washington-doh", "Washington DOH", "WashingtonDOHProfile"),
+    state_profile_spec("connecticut-dcp", "Connecticut DPH/DCP", "ConnecticutDCPProfile"),
+    state_profile_spec("colorado-dora", "Colorado DORA", "ColoradoDORAProfile"),
+    state_profile_spec("virginia-bom", "Virginia Board of Medicine", "VirginiaBOMProfile"),
+    state_profile_spec("new-jersey-njhcp", "New Jersey NJHCP", "NewJerseyNJHCPProfile"),
+    state_profile_spec("maryland-mbp", "Maryland Board of Physicians", "MarylandMBPProfile"),
+    state_profile_spec("alabama-albme", "Alabama ALBME", "AlabamaALBMEProfile"),
+    state_profile_spec("delaware-dpr", "Delaware DPR", "DelawareDPRProfile"),
+    state_profile_spec("oregon-omb", "Oregon OMB", "OregonOMBProfile"),
+    state_profile_spec("kansas-ksbha", "Kansas KSBHA", "KansasKSBHAProfile"),
     ProfileImporterDef(
         slug="cms-order-referring",
         source_key="cms-order-referring",
@@ -171,6 +56,7 @@ PROFILE_IMPORTERS: tuple[ProfileImporterDef, ...] = (
         worker_class="CMSOrderReferring",
         module="process.cms_order_referring",
         cli_attr="cms_order_referring_profile",
+        k8s_resource_tier="standard",
     ),
     ProfileImporterDef(
         slug="cms-open-payments-trials",
@@ -179,8 +65,21 @@ PROFILE_IMPORTERS: tuple[ProfileImporterDef, ...] = (
         worker_class="CMSOpenPaymentsTrials",
         module="process.cms_open_payments_trials",
         cli_attr="cms_open_payments_trials_profile",
+        k8s_resource_tier="standard",
     ),
 )
+
+PROFILE_JOB_RESOURCES_BY_TIER: dict[str, dict[str, dict[str, str]]] = {
+    "compact": {"requests": {"cpu": "500m", "memory": "512Mi"}, "limits": {"cpu": "4", "memory": "4Gi"}},
+    "standard": {"requests": {"cpu": "500m", "memory": "1Gi"}, "limits": {"cpu": "4", "memory": "4Gi"}},
+    "large": {"requests": {"cpu": "1", "memory": "4Gi"}, "limits": {"cpu": "4", "memory": "8Gi"}},
+}
+
+PROFILE_JOB_RESOURCES_BY_WORKER_CLASS: dict[str, dict[str, dict[str, str]]] = {
+    f"process.{profile.worker_class}": PROFILE_JOB_RESOURCES_BY_TIER[profile.k8s_resource_tier]
+    for profile in PROFILE_IMPORTERS
+    if profile.k8s_resource_tier is not None
+}
 
 SOURCE_PROFILE_IMPORTERS_BY_MODULE: dict[str, str] = {
     profile.module: profile.slug for profile in PROFILE_IMPORTERS if profile.slug != "florida-mqa-profile"
@@ -784,6 +683,14 @@ WORKER_DEFS: tuple[WorkerDef, ...] = (
 
 WORKER_DEFS_BY_NAME: dict[str, WorkerDef] = {worker.class_name: worker for worker in WORKER_DEFS}
 
+PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS: dict[str, str] = {
+    "legacy": WORKER_DEFS_BY_NAME["PTG"].queue_name,
+    "small": WORKER_DEFS_BY_NAME["PTGSmall"].queue_name,
+    "normal": WORKER_DEFS_BY_NAME["PTGNormal"].queue_name,
+    "large": WORKER_DEFS_BY_NAME["PTGLarge"].queue_name,
+    "huge": WORKER_DEFS_BY_NAME["PTGHuge"].queue_name,
+}
+
 _CLI_MOD = "process.registry.cli_commands"
 
 START_CLI_COMMANDS: dict[str, tuple[str, str]] = {
@@ -845,6 +752,8 @@ FINISH_CLI_COMMANDS: dict[str, tuple[str, str]] = {
     "partd-formulary-network": (_CLI_MOD, "partd_formulary_network_end"),
     "pharmacy-license": (_CLI_MOD, "pharmacy_license_end"),
 }
+
+FINISH_IMPORTERS: frozenset[str] = frozenset(FINISH_CLI_COMMANDS)
 
 CLI_COMMAND_ALIASES: dict[str, tuple[str, str]] = {
     attr_name: (module_name, attr_name)

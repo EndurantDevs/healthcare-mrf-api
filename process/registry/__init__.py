@@ -7,10 +7,14 @@ from __future__ import annotations
 from .catalog import (
     CLI_COMMAND_ALIASES,
     FINISH_CLI_COMMANDS,
+    FINISH_IMPORTERS,
     LAZY_SYMBOL_ALIASES,
     PROFILE_IMPORTERS,
+    PROFILE_JOB_RESOURCES_BY_TIER,
+    PROFILE_JOB_RESOURCES_BY_WORKER_CLASS,
     PROFILE_SOURCES,
     PROVIDER_DIRECTORY_MIN_JOB_TIMEOUT_SECONDS,
+    PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS,
     SOURCE_PROFILE_IMPORTERS_BY_MODULE,
     START_CLI_COMMANDS,
     STATE_PROFILE_CANCELABLE_IMPORTERS,
@@ -19,6 +23,15 @@ from .catalog import (
     STOP_COMMAND_DEFS,
     WORKER_DEFS,
     WORKER_DEFS_BY_NAME,
+)
+from .control_catalog import (
+    ALL_STATUS_IDEMPOTENCY_IMPORTERS,
+    CANCELABLE_IMPORTERS,
+    CONTROL_IMPORTER_DEFS,
+    IMPORTER_FAMILY_BY_SLUG,
+    REGISTRY_EXPOSED_FUNCTION_IMPORTERS,
+    build_single_job_adapters,
+    importer_family,
 )
 from .factory import (
     LazyCommandGroup,
@@ -31,18 +44,28 @@ from .factory import (
     build_worker_class,
     lazy_module_proxy,
 )
-from .spec import ProfileImporterDef, StopCommandDef, WorkerDef, WorkerFuncRef
+from .spec import ControlImporterDef, ProfileImporterDef, StopCommandDef, WorkerDef, WorkerFuncRef, state_profile_spec
 
 __all__ = [
+    "ALL_STATUS_IDEMPOTENCY_IMPORTERS",
+    "CANCELABLE_IMPORTERS",
     "CLI_COMMAND_ALIASES",
+    "CONTROL_IMPORTER_DEFS",
+    "ControlImporterDef",
     "FINISH_CLI_COMMANDS",
+    "FINISH_IMPORTERS",
+    "IMPORTER_FAMILY_BY_SLUG",
     "LAZY_SYMBOL_ALIASES",
     "LazyCommandGroup",
     "LazyCommandMapping",
     "PROFILE_IMPORTERS",
+    "PROFILE_JOB_RESOURCES_BY_TIER",
+    "PROFILE_JOB_RESOURCES_BY_WORKER_CLASS",
     "PROFILE_SOURCES",
     "PROVIDER_DIRECTORY_MIN_JOB_TIMEOUT_SECONDS",
+    "PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS",
     "ProfileImporterDef",
+    "REGISTRY_EXPOSED_FUNCTION_IMPORTERS",
     "SOURCE_PROFILE_IMPORTERS_BY_MODULE",
     "START_CLI_COMMANDS",
     "STATE_PROFILE_CANCELABLE_IMPORTERS",
@@ -59,6 +82,9 @@ __all__ = [
     "_ptg_max_jobs",
     "_ptg_queue_read_limit",
     "_worker_int_env",
+    "build_single_job_adapters",
     "build_worker_class",
+    "importer_family",
     "lazy_module_proxy",
+    "state_profile_spec",
 ]

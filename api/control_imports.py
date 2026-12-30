@@ -35,7 +35,6 @@ from api import control_failed_worker_arq as failed_worker_arq
 from api import control_overlay_admission as overlay_admission
 from api import plan_pricing_build_admission as factor_admission
 from api import provider_directory_cms_registry_stop as cms_registry_stop
-from api.care_compare_serving import CMS_STAR_RATINGS_CONTROL_ADAPTER
 from api.cigna_collection_worker import (
     _locked_ptg_source_replay,
     recheck_collection_attempt,
@@ -43,17 +42,6 @@ from api.cigna_collection_worker import (
     require_collection_request_match,
 )
 from api.control_imports_profiles import PROFILE_SOURCES as _PROFILE_SOURCES
-from api.control_imports_profiles import (
-    STATE_PROFILE_CANCELABLE_IMPORTERS,
-    STATE_PROFILE_JOB_ADAPTERS,
-    STATE_PROFILE_PROVIDER_IMPORTERS,
-)
-from api.control_plan_pricing_em_attribution import (
-    ADAPTER as EM_ATTRIBUTION_ADAPTER,
-)
-from api.control_plan_pricing_em_attribution import (
-    IMPORTER as EM_ATTRIBUTION_IMPORTER,
-)
 from api.control_plan_pricing_em_attribution import (
     em_attribution_registry_entry,
     validate_em_attribution_params,
@@ -73,7 +61,6 @@ from api.scoped_catalog_publisher_worker import request_cancel as request_catalo
 from db.models import ImportRun, PTG2ImportRun, PTG2Snapshot, db
 from process import mrf_discovery_acquisition_guard as mrf_acquisition
 from process import plan_pricing_admission as pricing_admission
-from process.cms_npd_typed_schema import CONTROL_ADAPTER as CMS_NPD_CONTROL_ADAPTER
 from process.control_cancel import (
     _cancel_attempt_pair,
     _cancel_progress_by_name,
@@ -177,28 +164,21 @@ from process.ptg_singleton_direct_control import (
     protected_singleton_direct_presence,
 )
 from process.redis_config import build_redis_settings
+from process.registry import (
+    ALL_STATUS_IDEMPOTENCY_IMPORTERS,
+    CANCELABLE_IMPORTERS,
+    FINISH_IMPORTERS,
+    PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS,
+    REGISTRY_EXPOSED_FUNCTION_IMPORTERS,
+    build_single_job_adapters,
+    importer_family,
+)
 from process.scoped_catalog_handoff import has_catalog_handoff
 from process.serialization import deserialize_job, serialize_job
 
 ENGINE_NAME = "healthcare-mrf-api"
 ACTIVE_STATUSES = {"queued", "starting", "running", "finalizing", "canceling"}
 TERMINAL_STATUSES = {"succeeded", "failed", "canceled", "dead_letter"}
-ALL_STATUS_IDEMPOTENCY_IMPORTERS = frozenset(
-    {
-        "registry-publication-worker",
-        "registry-cms-source-worker",
-        "registry-ptg-source-worker",
-        "registry-aca-source-worker",
-        "registry-source-check",
-        "registry-fhir-catalog-sync",
-        "plan-pricing-projection",
-        "plan-pricing-prewarm",
-        "plan-pricing-em-distance",
-        "ptg-provider-membership-projection",
-        "plan-pricing-code-projection",
-        EM_ATTRIBUTION_IMPORTER,
-    }
-)
 STALE_WORKER_RECONCILIATION_IMPORTERS = ALL_STATUS_IDEMPOTENCY_IMPORTERS
 TERMINAL_QUEUE_RESIDUE_IMPORTERS = STALE_WORKER_RECONCILIATION_IMPORTERS | {"ptg"}
 STALE_WORKER_RECONCILIATION_MIN_AGE_SECONDS = 60
@@ -241,354 +221,9 @@ class _ImportRunEnsureState:
 
 _IMPORT_RUN_ENSURE_STATE = _ImportRunEnsureState()
 
-_SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = {
-    "plan-pricing-code-projection": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "api.plan_pricing_code_build",
-        "target_function": "control_start",
-        "job_prefix": "plan_pricing_code_projection",
-    },
-    "ptg-provider-membership-projection": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "api.ptg_provider_membership_build",
-        "target_function": "build_provider_membership_projection",
-        "job_prefix": "ptg_provider_membership_projection",
-    },
-    "registry-source-check": {
-        "queue": "arq:RegistrySourceCheck",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.registry_source_check",
-        "target_function": "control_start",
-        "job_prefix": "registry_source_check",
-    },
-    "registry-fhir-catalog-sync": {
-        "queue": "arq:RegistryFHIRCatalogSync",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.registry_fhir_catalog_worker",
-        "target_function": "control_start",
-        "job_prefix": "registry_fhir_catalog_sync",
-    },
-    "registry-ptg-source-worker": {
-        "queue": "arq:RegistryPTGSource",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.registry_ptg_source_worker",
-        "target_function": "control_start",
-        "job_prefix": "registry_ptg_source",
-    },
-    "registry-aca-source-worker": {
-        "queue": "arq:RegistryACASource",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.registry_aca_source_worker",
-        "target_function": "control_start",
-        "job_prefix": "registry_aca_source",
-    },
-    "registry-publication-worker": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.registry_publication_worker",
-        "target_function": "control_start",
-        "job_prefix": "registry_publication",
-    },
-    "registry-cms-source-worker": {
-        "queue": "arq:RegistryCMSSource",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.registry_cms_source_worker",
-        "target_function": "control_start",
-        "job_prefix": "registry_cms_source",
-    },
-    EM_ATTRIBUTION_IMPORTER: EM_ATTRIBUTION_ADAPTER,
-    "ptg": {"queue": "arq:PTG", "function": "ptg_control_start", "payload": "ptg_control", "job_prefix": "ptg_start"},
-    "ptg-candidate-audit": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.ptg_candidate_audit",
-        "target_function": "main",
-        "job_prefix": "ptg_candidate_audit",
-    },
-    "plan-pricing-projection": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "api.plan_pricing_projection",
-        "target_function": "build_plan_pricing_projection",
-        "job_prefix": "plan_pricing_projection",
-    },
-    "plan-pricing-prewarm": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "api.plan_pricing_prewarm",
-        "target_function": "prewarm_plan_pricing",
-        "job_prefix": "plan_pricing_prewarm",
-    },
-    "plan-pricing-em-distance": {
-        "queue": "arq:PTGCandidateAudit",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "api.plan_pricing_em_distance_build",
-        "target_function": "build_plan_pricing_em_distance",
-        "job_prefix": "plan_pricing_em_distance",
-    },
-    "mrf": {"queue": "arq:MRF", "function": "init_file", "payload": "test_mode"},
-    "npi": {
-        "queue": "arq:NPI",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.npi",
-        "target_function": "process_data",
-        "run_shutdown": True,
-        "job_prefix": "npi_start",
-    },
-    "nucc": {
-        "job_prefix": "nucc_start",
-        "queue": "arq:NUCC",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.nucc",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "code-sets": {
-        "job_prefix": "code_sets_start",
-        "queue": "arq:CodeSets",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.code_sets",
-        "target_function": "main",
-    },
-    "ms-drg": {
-        "queue": "arq:MSDRG",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.ms_drg",
-        "target_function": "managed_main",
-    },
-    "clinical-reference": {
-        "queue": "arq:ClinicalReference",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.clinical_reference",
-        "target_function": "main",
-    },
-    "terminology-synonyms": {
-        "queue": "arq:TerminologySynonyms",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.terminology_synonyms",
-        "target_function": "main",
-    },
-    "geo": {
-        "queue": "arq:Geo",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.geo_import",
-        "target_function": "main",
-    },
-    "geo-census": {
-        "queue": "arq:GeoCensus",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.geo_census_import",
-        "target_function": "load_geo_census_lookup",
-    },
-    "plan-attributes": {
-        "queue": "arq:Attributes",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.attributes",
-        "target_function": "plan_attributes_control_start",
-    },
-    "mrf-source-discovery": {
-        "queue": "arq:MRFSourceDiscovery",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped_kwargs",
-        "target_module": "process.mrf_source_discovery",
-        "target_function": "main",
-    },
-    "claims-pricing": {
-        "queue": "arq:ClaimsPricing",
-        "function": "claims_pricing_start",
-        "payload": "run_import",
-        "job_prefix": "claims_start",
-    },
-    "claims-procedures": {
-        "queue": "arq:ClaimsPricing",
-        "function": "claims_pricing_start",
-        "payload": "run_import",
-        "job_prefix": "claims_procedures_start",
-    },
-    "drug-claims": {
-        "queue": "arq:DrugClaims",
-        "function": "drug_claims_start",
-        "payload": "run_import",
-        "job_prefix": "drug_claims_start",
-    },
-    "provider-quality": {
-        "queue": "arq:ProviderQuality",
-        "function": "provider_quality_start",
-        "payload": "run_import",
-        "job_prefix": "provider_quality_start",
-    },
-    "partd-formulary-network": {
-        "queue": "arq:PartDFormularyNetwork",
-        "function": "partd_formulary_network_start",
-        "payload": "run_import",
-    },
-    "pharmacy-license": {"queue": "arq:PharmacyLicense", "function": "pharmacy_license_start", "payload": "run_import"},
-    "places-zcta": {
-        "queue": "arq:PlacesZcta",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.places_zcta",
-        "target_function": "process_data",
-        "run_shutdown": True,
-        "job_prefix": "places_zcta_start",
-    },
-    "lodes": {
-        "queue": "arq:LODES",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.lodes",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "medicare-enrollment": {
-        "queue": "arq:MedicareEnrollment",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.medicare_enrollment",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "cms-doctors": {
-        "queue": "arq:CMSDoctors",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.cms_doctors",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "cms-npd": CMS_NPD_CONTROL_ADAPTER,
-    "facility-anchors": {
-        "queue": "arq:FacilityAnchors",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.facility_anchors",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "cms-star-ratings": CMS_STAR_RATINGS_CONTROL_ADAPTER,
-    "pharmacy-economics": {
-        "queue": "arq:PharmacyEconomics",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.pharmacy_economics",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "provider-enrichment": {
-        "queue": "arq:ProviderEnrichment",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.provider_enrichment",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "provider-directory-fhir": {
-        "queue": "arq:ProviderDirectoryFHIR",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.provider_directory_fhir",
-        "target_function": "process_data",
-        "run_shutdown": True,
-        "job_prefix": "provider_directory_start",
-    },
-    **STATE_PROFILE_JOB_ADAPTERS,
-    "entity-address-unified": {
-        "queue": "arq:EntityAddressUnified",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.entity_address_unified",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "address-archive-v2-migrate": {
-        "queue": "arq:AddressArchive",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.address_archive_migration",
-        "target_function": "process_data",
-    },
-    "address-formatted-address": {
-        "queue": "arq:AddressArchive",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.address_formatted_address",
-        "target_function": "process_address_formatted_address",
-    },
-    "address-numeric-grid-alias": {
-        "queue": "arq:AddressArchive",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.address_numeric_grid_alias_worker",
-        "target_function": "process_data",
-    },
-    "address-strict-source-backfill": {
-        "queue": "arq:AddressArchive",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.address_numeric_grid_alias_worker",
-        "target_function": "process_address_strict_source_backfill",
-    },
-    "address-numeric-grid-alias-revoke": {
-        "queue": "arq:AddressArchive",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.address_numeric_grid_alias_worker",
-        "target_function": "process_address_numeric_grid_alias_revoke",
-    },
-    "openaddresses": {
-        "queue": "arq:OpenAddresses",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.openaddresses",
-        "target_function": "process_data",
-        "run_shutdown": True,
-    },
-    "hospital-prices": {
-        "queue": "arq:HospitalPrices",
-        "function": "control_single_job_start",
-        "payload": "control_wrapped",
-        "target_module": "process.hospital_prices",
-        "target_function": "process_data",
-        "job_prefix": "hospital_prices_start",
-    },
-}
-for _importer_name, _adapter_spec in list(_SINGLE_JOB_ADAPTERS.items()):
-    if not _adapter_spec.get("job_prefix"):
-        _SINGLE_JOB_ADAPTERS[_importer_name] = {
-            **_adapter_spec,
-            "job_prefix": f"{_importer_name.replace('-', '_')}_start",
-        }
+_SINGLE_JOB_ADAPTERS: dict[str, dict[str, Any]] = build_single_job_adapters()
 
-_PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS = {
-    "legacy": "arq:PTG",
-    "small": "arq:PTGSmall",
-    "normal": "arq:PTGNormal",
-    "large": "arq:PTGLarge",
-    "huge": "arq:PTGHuge",
-}
+_PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS = dict(PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS)
 _PTG_CONTROL_QUEUES = frozenset(_PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS.values())
 _PTG_FULL_REBUILD_TOKEN_PARAM = "_full_rebuild_token"
 _PTG_FULL_REBUILD_SCOPE_PARAM = "_full_rebuild_scope_digest"
@@ -627,41 +262,8 @@ _CONTROL_HIDDEN_PARAM_NAMES_BY_IMPORTER = {
     ),
 }
 
-_CANCELABLE_IMPORTERS = {
-    "registry-publication-worker",
-    "registry-ptg-source-worker",
-    "registry-aca-source-worker",
-    "registry-cms-source-worker",
-    "registry-source-check",
-    "registry-fhir-catalog-sync",
-    *STATE_PROFILE_CANCELABLE_IMPORTERS,
-    "ptg",
-    "ptg-candidate-audit",
-    "npi",
-    "nucc",
-    "places-zcta",
-    "cms-doctors",
-    "mrf-source-discovery",
-    "provider-directory-fhir",
-    "address-archive-v2-migrate",
-    "address-formatted-address",
-    "address-numeric-grid-alias",
-    "address-strict-source-backfill",
-    "address-numeric-grid-alias-revoke",
-    "clinical-reference",
-    "ms-drg",
-    "openaddresses",
-    "hospital-prices",
-}
-_FINISH_IMPORTERS = {
-    "mrf",
-    "claims-pricing",
-    "claims-procedures",
-    "drug-claims",
-    "provider-quality",
-    "partd-formulary-network",
-    "pharmacy-license",
-}
+_CANCELABLE_IMPORTERS = set(CANCELABLE_IMPORTERS)
+_FINISH_IMPORTERS = set(FINISH_IMPORTERS)
 
 
 def utc_now() -> dt.datetime:
@@ -928,15 +530,7 @@ def importer_registry() -> list[dict[str, Any]]:
                 "params_schema": _control_param_schema(name, command),
                 **(
                     {"function": _SINGLE_JOB_ADAPTERS[name]["function"]}
-                    if name
-                    in {
-                        "registry-publication-worker",
-                        "registry-cms-source-worker",
-                        "registry-ptg-source-worker",
-                        "registry-aca-source-worker",
-                        "registry-source-check",
-                        "registry-fhir-catalog-sync",
-                    }
+                    if name in REGISTRY_EXPOSED_FUNCTION_IMPORTERS
                     else {}
                 ),
                 **({"profile_source": dict(_PROFILE_SOURCES[name])} if name in _PROFILE_SOURCES else {}),
@@ -966,46 +560,7 @@ def importer_names() -> set[str]:
 
 
 def _importer_family(importer: str) -> str:
-    if importer in {
-        "ptg",
-        "ptg-candidate-audit",
-        "plan-pricing-projection",
-        "plan-pricing-prewarm",
-        "plan-pricing-em-distance",
-        "ptg-provider-membership-projection",
-        "plan-pricing-code-projection",
-        EM_ATTRIBUTION_IMPORTER,
-        "mrf",
-        "mrf-source-discovery",
-        "hospital-prices",
-    }:
-        return "mrf"
-    if importer in {"claims-pricing", "claims-procedures", "drug-claims"}:
-        return "claims"
-    if importer in {
-        "npi",
-        "nucc",
-        "provider-quality",
-        "provider-enrichment",
-        "provider-directory-fhir",
-        *STATE_PROFILE_PROVIDER_IMPORTERS,
-        "entity-address-unified",
-        "cms-doctors",
-        "cms-npd",
-        "address-archive-v2-migrate",
-        "address-formatted-address",
-        "address-numeric-grid-alias",
-        "address-strict-source-backfill",
-        "address-numeric-grid-alias-revoke",
-    }:
-        return "provider"
-    if importer in {"partd-formulary-network", "pharmacy-license", "pharmacy-economics"}:
-        return "pharmacy"
-    if importer in {"geo", "geo-census", "places-zcta", "lodes", "openaddresses"}:
-        return "geo"
-    if importer in {"code-sets", "ms-drg", "clinical-reference", "terminology-synonyms", "plan-attributes"}:
-        return "reference"
-    return "other"
+    return importer_family(importer)
 
 
 def _new_run_id() -> str:
