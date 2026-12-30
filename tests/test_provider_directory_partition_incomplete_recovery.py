@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Uncommitted first-pass incomplete windows recover safely on direct failed retries."""
+"""Uncommitted incomplete partition window passes recover safely on direct failed retries."""
 
 import importlib
 from copy import deepcopy
@@ -85,8 +85,9 @@ def _incomplete_checkpoint(
     partial=2,
     first_count=4,
     complete_failure=True,
+    failed_pass=1,
 ):
-    """Build a failed partition checkpoint whose pass 1 stopped before committing proof."""
+    """Build a failed partition checkpoint whose active pass stopped before committing proof."""
     config = _partition_config(
         census_mode=directory.leaf_census.CONTRACT if mode == "leaf_sum" else None,
         versioned_search_limit=10 if mode == "capped" else None,
@@ -103,11 +104,14 @@ def _incomplete_checkpoint(
     if committed:
         for number in (1, 2):
             plan.record_pass("root.1", number, _entries()[4:], complete=True)
+    if failed_pass == 2:
+        plan.record_pass("root.0", 1, _entries()[:first_count], complete=True)
     if complete_failure:
-        plan.record_pass("root.0", 1, _entries()[:partial], complete=False)
+        plan.record_pass("root.0", failed_pass, _entries()[:partial], complete=False)
     else:
-        plan.record_pass("root.0", 1, _entries()[:2] * 2, complete=True)
+        plan.record_pass("root.0", failed_pass, _entries()[:2] * 2, complete=True)
     census = _census_for_mode(mode, first_count + 2)
+    committed_root_zero = first_count if failed_pass == 2 else 0
     return config, {
         "canonical_api_base": SYNTHETIC_API_BASE,
         "source_ids": [SYNTHETIC_SOURCE_ID],
@@ -119,14 +123,23 @@ def _incomplete_checkpoint(
         "state": "active",
         "completed_at": None,
         "pages_processed": 12,
-        "rows_processed": (4 if committed else 0) + (partial if complete_failure else first_count),
+        "rows_processed": (
+            (4 if committed else 0) + committed_root_zero + (partial if complete_failure else first_count)
+        ),
         "completeness_json": {},
         "start_url_hash": directory._last_updated_partition_start_hash("PractitionerRole", config),
         "next_url": directory._last_updated_partition_checkpoint_payload(config, plan, census),
     }
 
 
-async def _run_direct_retry(monkeypatch, config, checkpoint_by_field, *, stored_pass=None):
+async def _run_direct_retry(
+    monkeypatch,
+    config,
+    checkpoint_by_field,
+    *,
+    stored_pass=None,
+    stored_passes=None,
+):
     """Exercise resume_partition_plan for a direct verified retry."""
     root_id = "run_" + "1" * 32
     retry_id = "run_" + "2" * 32
@@ -143,6 +156,8 @@ async def _run_direct_retry(monkeypatch, config, checkpoint_by_field, *, stored_
 
     async def read_pass(_context, resource, window_id, number):
         assert (resource, window_id) == ("PractitionerRole", "root.0")
+        if stored_passes is not None:
+            return dict(stored_passes.get(number, {}))
         return {"r0": "fingerprint"} if number == stored_pass else {}
 
     adopt_mock = AsyncMock()
@@ -161,20 +176,26 @@ async def _run_direct_retry(monkeypatch, config, checkpoint_by_field, *, stored_
 @pytest.mark.parametrize("mode", ["standard", "capped", "leaf_sum"])
 @pytest.mark.parametrize("committed", [True, False])
 @pytest.mark.parametrize("partial", [0, 2])
-async def test_direct_failed_retry_reopens_uncommitted_incomplete_window(monkeypatch, mode, committed, partial):
-    config, checkpoint_by_field = _incomplete_checkpoint(mode=mode, committed=committed, partial=partial)
+@pytest.mark.parametrize("failed_pass", [1, 2])
+async def test_direct_failed_retry_reopens_uncommitted_incomplete_window(
+    monkeypatch, mode, committed, partial, failed_pass
+):
+    config, checkpoint_by_field = _incomplete_checkpoint(
+        mode=mode, committed=committed, partial=partial, failed_pass=failed_pass
+    )
     before = deepcopy(checkpoint_by_field)
-    expected_proof_count = 2 if committed else 0
-    expected_rows = 4 if committed else 0
+    expected_pass_two_count = 2 if committed else 0
+    expected_pass_one_count = expected_pass_two_count + (4 if failed_pass == 2 else 0)
+    expected_rows = expected_pass_one_count + expected_pass_two_count
     identity_by_field = {
         "failed_run_id": checkpoint_by_field["owner_run_id"],
         "dataset_id": checkpoint_by_field["dataset_id"],
         "acquisition_root_run_id": checkpoint_by_field["acquisition_root_run_id"],
     }
     counts_by_resource = {
-        "PractitionerRole": expected_proof_count,
-        "LU:PractitionerRole:pass:1": expected_proof_count,
-        "LU:PractitionerRole:pass:2": expected_proof_count,
+        "PractitionerRole": expected_pass_two_count,
+        "LU:PractitionerRole:pass:1": expected_pass_one_count,
+        "LU:PractitionerRole:pass:2": expected_pass_two_count,
     }
     assert await successor.partition_checkpoint_renewals(
         [checkpoint_by_field],
@@ -193,14 +214,15 @@ async def test_direct_failed_retry_reopens_uncommitted_incomplete_window(monkeyp
         )
     assert checkpoint_by_field == before
 
-    resume, save_mock = await _run_direct_retry(monkeypatch, config, checkpoint_by_field)
+    stored_passes = {1: {f"r{index}": f"fp{index}" for index in range(4)}} if failed_pass == 2 else {}
+    resume, save_mock = await _run_direct_retry(monkeypatch, config, checkpoint_by_field, stored_passes=stored_passes)
     save_mock.assert_awaited_once()
     assert resume.rows_processed == save_mock.await_args.kwargs["rows_processed"] == expected_rows
     assert resume.pages_processed == 12
     assert resume.plan.status is directory.PlanStatus.ACQUIRING
     assert resume.plan.failure is None
     assert set(resume.plan.windows["root.1"].passes) == ({1, 2} if committed else set())
-    assert not resume.plan.windows["root.0"].passes
+    assert set(resume.plan.windows["root.0"].passes) == ({1} if failed_pass == 2 else set())
     assert resume.plan.windows["root.0"].count == 4
 
 
@@ -210,6 +232,22 @@ async def test_incomplete_window_retry_rejects_stored_window_proof(monkeypatch, 
     config, checkpoint_by_field = _incomplete_checkpoint(mode="standard", partial=2)
     with pytest.raises(RuntimeError, match="partition_checkpoint_invalid"):
         await _run_direct_retry(monkeypatch, config, checkpoint_by_field, stored_pass=stored_pass)
+    directory._save_last_updated_partition_plan.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_passes",
+    [
+        {},
+        {1: {f"r{index}": f"fp{index}" for index in range(3)}},
+        {1: {f"r{index}": f"fp{index}" for index in range(4)}, 2: {"r0": "fp0"}},
+    ],
+)
+async def test_pass_two_incomplete_window_rejects_invalid_proofs(monkeypatch, stored_passes):
+    config, checkpoint_by_field = _incomplete_checkpoint(mode="standard", partial=0, failed_pass=2)
+    with pytest.raises(RuntimeError, match="partition_checkpoint_invalid"):
+        await _run_direct_retry(monkeypatch, config, checkpoint_by_field, stored_passes=stored_passes)
     directory._save_last_updated_partition_plan.assert_not_awaited()
 
 
@@ -241,8 +279,11 @@ def _apply_fail_closed_mutation(checkpoint_by_field, resume_snapshot, reason):
         resume_snapshot.census.capped["after_end_post"] = 0
         return
     if reason == "committed_pass":
-        resume_snapshot.plan.windows["root.0"].passes = {1: directory.WindowPass({})}
-        checkpoint_by_field["rows_processed"] = 8
+        resume_snapshot.plan.windows["root.0"].passes = {
+            1: directory.WindowPass({}),
+            2: directory.WindowPass({}),
+        }
+        checkpoint_by_field["rows_processed"] = 12
 
 
 @pytest.mark.asyncio

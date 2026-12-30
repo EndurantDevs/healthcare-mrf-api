@@ -102,7 +102,7 @@ def _renew_highmark_pre_request_failure(directory, checkpoint, resource, config,
 
 
 def _has_open_pre_census(directory, config, plan, census) -> bool:
-    """Confirm pre-census integrity before post-census for an incomplete first pass."""
+    """Confirm pre-census integrity before post-census for an incomplete pass."""
     if census.failure is not None or plan.pending_count_windows():
         return False
     leaf_total = sum(leaf.count or 0 for leaf in plan.leaf_windows())
@@ -146,7 +146,7 @@ def _has_open_pre_census(directory, config, plan, census) -> bool:
 
 
 def _recover_uncommitted_incomplete_window(directory, config, plan, census, rows_processed):
-    """Reopen one uncommitted first-pass incomplete window on direct failed retry."""
+    """Reopen one uncommitted incomplete window pass on direct failed retry."""
     failure = plan.failure
     if (
         failure is None
@@ -164,7 +164,7 @@ def _recover_uncommitted_incomplete_window(directory, config, plan, census, rows
     root = plan.windows["root"]
     if (
         not window
-        or window.passes
+        or set(window.passes) not in (set(), {1})
         or window.state is not directory.time_partition.WindowState.READY
         or any(f"{window.window_id}.{index}" in plan.windows for index in (0, 1))
         or window.count is None
@@ -644,10 +644,13 @@ async def resume_partition_plan(directory, context, resource_type, config, check
             retry_incomplete=adopted and previous_owner == context.retry_of_run_id,
         )
         if committed_rows is not None:
+            failed_window = checkpoint_resume.plan.windows[failed_window_id]
             for number in (1, 2):
-                if await directory._load_last_updated_partition_window_fingerprints(
+                fingerprints = await directory._load_last_updated_partition_window_fingerprints(
                     context, resource_type, failed_window_id, number
-                ):
+                )
+                expected_count = failed_window.count if number in failed_window.passes else 0
+                if len(fingerprints) != expected_count:
                     raise RuntimeError("provider_directory_last_updated_partition_checkpoint_invalid")
             rows_processed = committed_rows
             await directory._save_last_updated_partition_plan(
