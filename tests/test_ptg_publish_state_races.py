@@ -8,7 +8,6 @@ import pytest
 
 from process.ptg_parts import source_pointers
 
-
 process_ptg = importlib.import_module("process.ptg")
 
 SERVING_INDEX = {
@@ -48,6 +47,7 @@ def _run_source_import():
             import_month="2026-07",
             import_id="publish_race_candidate",
             source_key="source_a",
+            provider_graph_v4=False,
         )
     )
 
@@ -74,14 +74,10 @@ def _patch_already_published_rerun(monkeypatch):
     create_stage = AsyncMock()
     cleanup = AsyncMock()
     finalize_terminal_retry = AsyncMock()
-    publish_pointers = AsyncMock(
-        return_value={"status": "promoted", "global_pointer": "reconciled"}
-    )
+    publish_pointers = AsyncMock(return_value={"status": "promoted", "global_pointer": "reconciled"})
 
     monkeypatch.setattr(process_ptg, "ensure_database", AsyncMock())
-    monkeypatch.setattr(
-        process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock()
-    )
+    monkeypatch.setattr(process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock())
     monkeypatch.setattr(
         process_ptg,
         "_current_source_snapshot_id",
@@ -146,10 +142,7 @@ def test_deterministic_rerun_returns_already_published_without_table_work(monkey
     create_stage.assert_not_awaited()
     cleanup.assert_not_awaited()
     finalize_terminal_retry.assert_awaited_once()
-    assert (
-        finalize_terminal_retry.await_args.kwargs["internal_run_id"]
-        == "ptg2:publish_race_candidate"
-    )
+    assert finalize_terminal_retry.await_args.kwargs["internal_run_id"] == "ptg2:publish_race_candidate"
     assert publish_pointers.await_args.kwargs["previous_snapshot_id"] == "snap_previous"
     assert publish_pointers.await_args.kwargs["snapshot_attributes"]["status"] == "published"
 
@@ -170,9 +163,7 @@ def test_building_snapshot_collision_fails_closed(monkeypatch):
         }
 
     monkeypatch.setattr(process_ptg, "ensure_database", AsyncMock())
-    monkeypatch.setattr(
-        process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock()
-    )
+    monkeypatch.setattr(process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock())
     monkeypatch.setattr(
         process_ptg,
         "_current_source_snapshot_id",
@@ -206,9 +197,7 @@ def test_exact_retry_reenters_main_after_terminal_commit_rollback(
 ):
     """Resume the same building pair instead of reporting a collision."""
 
-    prepare_tables = AsyncMock(
-        side_effect=RuntimeError("exact retry reached import pipeline")
-    )
+    prepare_tables = AsyncMock(side_effect=RuntimeError("exact retry reached import pipeline"))
     persist_failure = AsyncMock(return_value={})
 
     async def existing_exact_claim(object_entries, cls, **_kwargs):
@@ -220,9 +209,7 @@ def test_exact_retry_reenters_main_after_terminal_commit_rollback(
         }
 
     monkeypatch.setattr(process_ptg, "ensure_database", AsyncMock())
-    monkeypatch.setattr(
-        process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock()
-    )
+    monkeypatch.setattr(process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock())
     monkeypatch.setattr(
         process_ptg,
         "_current_source_snapshot_id",
@@ -258,9 +245,7 @@ def test_exact_retry_reenters_main_after_terminal_commit_rollback(
 def test_source_pointer_read_failure_leaves_no_building_claim(monkeypatch):
     push = AsyncMock()
     monkeypatch.setattr(process_ptg, "ensure_database", AsyncMock())
-    monkeypatch.setattr(
-        process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock()
-    )
+    monkeypatch.setattr(process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock())
     monkeypatch.setattr(
         process_ptg,
         "_current_source_snapshot_id",
@@ -281,7 +266,7 @@ def test_source_pointer_compare_and_swap_rejects_stale_candidate(monkeypatch):
         async def execute(self, statement, params=None):
             sql = str(statement)
             executed_statements.append((sql, params or {}))
-            if "FROM \"mrf\".ptg2_snapshot AS snapshot" in sql:
+            if 'FROM "mrf".ptg2_snapshot AS snapshot' in sql:
                 return _Result(
                     {
                         "snapshot_id": "snap_stale",
@@ -307,15 +292,13 @@ def test_source_pointer_compare_and_swap_rejects_stale_candidate(monkeypatch):
                 import_month=datetime.date(2026, 7, 1),
                 updated_at=datetime.datetime(2026, 7, 10),
             )
-    )
+        )
 
     assert transaction.entered == 1
     assert len(executed_statements) == 6
     assert "set_config('lock_timeout'" in executed_statements[0][0]
     assert "pg_advisory_xact_lock_shared" in executed_statements[1][0]
-    assert executed_statements[1][1] == {
-        "gc_lock_key": source_pointers.PTG2_SOURCE_POINTER_GC_LOCK_KEY
-    }
+    assert executed_statements[1][1] == {"gc_lock_key": source_pointers.PTG2_SOURCE_POINTER_GC_LOCK_KEY}
     assert "pg_advisory_xact_lock(" in executed_statements[2][0]
     assert "guard_ptg2_v4_attempt" in executed_statements[3][0]
     assert "FOR UPDATE OF snapshot" in executed_statements[4][0]

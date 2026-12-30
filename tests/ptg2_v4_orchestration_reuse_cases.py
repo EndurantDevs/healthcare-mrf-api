@@ -10,6 +10,7 @@ from tests.ptg2_v4_orchestration_support import (
     pytest,
 )
 
+
 def _assert_complete_reuse_contract(monkeypatch):
     monkeypatch.setattr(
         ptg,
@@ -32,9 +33,7 @@ def _assert_complete_reuse_contract(monkeypatch):
     assert reused["shared_snapshot_key"] == 17
     assert reused["storage_generation"] == ptg.PTG2_V4_SHARED_GENERATION
     assert reused["source_witness"]["validated"] == {"contract": "test"}
-    assert reused["provider_identifier_quarantine"]["validated"] == {
-        "contract": "test"
-    }
+    assert reused["provider_identifier_quarantine"]["validated"] == {"contract": "test"}
     assert reused["serving_binary_table"] is None
     assert reused["materialized_tables"] == {}
 
@@ -59,11 +58,7 @@ def _assert_incompatible_reuse_markers(serving_index) -> None:
                 field_name: invalid_value,
             }
         }
-        expected_error = (
-            "incompatible architecture"
-            if field_name == "arch_version"
-            else "shared cold-read contract"
-        )
+        expected_error = "incompatible architecture" if field_name == "arch_version" else "shared cold-read contract"
         with pytest.raises(RuntimeError, match=expected_error):
             ptg._reused_shared_v3_serving_index(
                 candidate_manifest_by_field,
@@ -208,23 +203,32 @@ def test_reused_v4_serving_index_rejects_invalid_counts_and_evidence(
 async def test_failed_v4_layout_is_left_for_generation_aware_gc(
     monkeypatch,
 ) -> None:
-    assert await ptg._is_failed_shared_layout_abandoned(
-        None,
-        build_token="token",
-    ) is None
-    assert await ptg._is_failed_shared_layout_abandoned(
-        SimpleNamespace(reused=True, snapshot_key=17),
-        build_token="token",
-    ) is None
+    assert (
+        await ptg._is_failed_shared_layout_abandoned(
+            None,
+            build_token="token",
+        )
+        is None
+    )
+    assert (
+        await ptg._is_failed_shared_layout_abandoned(
+            SimpleNamespace(reused=True, snapshot_key=17),
+            build_token="token",
+        )
+        is None
+    )
 
     transaction = AsyncMock()
     monkeypatch.setattr(ptg.db, "transaction", transaction)
     reservation = SimpleNamespace(reused=False, snapshot_key=17)
-    assert await ptg._is_failed_shared_layout_abandoned(
-        reservation,
-        build_token="token",
-        expected_generation=ptg.PTG2_V4_SHARED_GENERATION,
-    ) is None
+    assert (
+        await ptg._is_failed_shared_layout_abandoned(
+            reservation,
+            build_token="token",
+            expected_generation=ptg.PTG2_V4_SHARED_GENERATION,
+        )
+        is None
+    )
     transaction.assert_not_called()
 
 
@@ -248,10 +252,13 @@ async def test_failed_v3_layout_abandonment_retries_without_masking_failure(
     monkeypatch.setattr(ptg.db, "transaction", transaction)
     monkeypatch.setattr(ptg, "is_shared_layout_build_abandoned", abandon)
     monkeypatch.setattr(ptg.asyncio, "sleep", AsyncMock())
-    assert await ptg._is_failed_shared_layout_abandoned(
-        reservation,
-        build_token="token",
-    ) is True
+    assert (
+        await ptg._is_failed_shared_layout_abandoned(
+            reservation,
+            build_token="token",
+        )
+        is True
+    )
     assert ptg.asyncio.sleep.await_count == 2
 
     async def always_fail(*_args, **_kwargs):
@@ -259,10 +266,13 @@ async def test_failed_v3_layout_abandonment_retries_without_masking_failure(
 
     monkeypatch.setattr(ptg, "is_shared_layout_build_abandoned", always_fail)
     ptg.asyncio.sleep.reset_mock()
-    assert await ptg._is_failed_shared_layout_abandoned(
-        reservation,
-        build_token="token",
-    ) is None
+    assert (
+        await ptg._is_failed_shared_layout_abandoned(
+            reservation,
+            build_token="token",
+        )
+        is None
+    )
     assert ptg.asyncio.sleep.await_count == 2
 
 
@@ -278,18 +288,15 @@ def test_scanner_identity_binds_v4_compiler_and_policy(
     monkeypatch.setattr(
         ptg,
         "sha256_file",
-        lambda path: (
-            ("aa" * 32, 7)
-            if Path(path) == scanner
-            else ("bb" * 32, 8)
-        ),
+        lambda path: ("aa" * 32, 7) if Path(path) == scanner else ("bb" * 32, 8),
     )
-    monkeypatch.setattr(ptg, "_env_bool", lambda *_args, **_kwargs: False)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     identity = ptg._shared_v3_scanner_identity()
     assert identity["contract_version"] == 3
     assert "provider_graph_compiler_sha256" not in identity
 
-    monkeypatch.setattr(ptg, "_env_bool", lambda *_args, **_kwargs: True)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "true")
+    monkeypatch.setenv("HLTHPRT_PTG2_TIN_TOKEN_POLICY_ID", "ptg-tin-hmac-sha256-v1:test")
     monkeypatch.setattr(
         ptg,
         "_resolve_v4_graph_compiler_binary",
@@ -305,9 +312,7 @@ def test_scanner_identity_binds_v4_compiler_and_policy(
     assert identity["storage_generation"] == ptg.PTG2_V4_SHARED_GENERATION
     assert identity["provider_graph_compiler_sha256"] == "bb" * 32
     assert identity["provider_graph_compiler_bytes"] == 8
-    assert identity["provider_graph_encoding_policy"] == {
-        "member_page_bytes": 16_384
-    }
+    assert identity["provider_graph_encoding_policy"] == {"member_page_bytes": 16_384}
 
     monkeypatch.setattr(
         ptg,

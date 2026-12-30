@@ -612,6 +612,7 @@ async def _exact_billing_groups_from_rate_sets(session, serving_tables, *, npi, 
             projection_relation="set_patterns",
             projected_member_relation="pattern_groups",
             max_members=ptg2_serving._PTG2_EXACT_BILLING_MAX_ASSOCIATION_EDGES,
+            enforce_hot_component_degree=True,
         )
     if set(groups_by_set) != set(provider_set_keys_by_id.values()):
         raise PTG2ManifestArtifactError("PTG2 V4 exact billing-association projection is incomplete")

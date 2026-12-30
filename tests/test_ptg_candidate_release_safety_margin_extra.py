@@ -14,7 +14,6 @@ from process.ptg_parts import ptg2_v4_audit as audit
 from process.ptg_parts import ptg2_v4_stale_metadata_reconcile as stale_reconcile
 from process.ptg_parts.ptg2_shared_audit import AuditCandidate, _ReadBudget
 
-
 ptg_candidate_audit = importlib.import_module("process.ptg_candidate_audit")
 
 
@@ -85,9 +84,7 @@ def _map_row(
     }
 
 
-def _patch_map_decoder(
-    monkeypatch, coordinates: tuple[audit.V4SnapshotMapCoordinate, ...]
-) -> None:
+def _patch_map_decoder(monkeypatch, coordinates: tuple[audit.V4SnapshotMapCoordinate, ...]) -> None:
     monkeypatch.setattr(
         audit,
         "_validated_physical_payload",
@@ -150,9 +147,7 @@ async def test_packed_map_decoder_and_cache_conflict_fail_closed(monkeypatch) ->
     monkeypatch.setattr(
         audit,
         "_validated_physical_payload",
-        lambda *_args, **_kwargs: audit._V4PhysicalBlock(
-            b"m" * 32, "kind", 1, b"payload"
-        ),
+        lambda *_args, **_kwargs: audit._V4PhysicalBlock(b"m" * 32, "kind", 1, b"payload"),
     )
     monkeypatch.setattr(
         audit,
@@ -160,19 +155,13 @@ async def test_packed_map_decoder_and_cache_conflict_fail_closed(monkeypatch) ->
         lambda *_args, **_kwargs: (_ for _ in ()).throw(ValueError("bad")),
     )
     with pytest.raises(RuntimeError, match="map pack is invalid"):
-        await reader._map_coordinates(
-            object_kind="kind", coordinate_pairs=((0, 0),)
-        )
+        await reader._map_coordinates(object_kind="kind", coordinate_pairs=((0, 0),))
 
     conflicting_reader = _reader((_map_row(),))
-    conflicting_reader._coordinate_cache[("kind", 0, 0)] = _coordinate(
-        entry_count=2
-    )
+    conflicting_reader._coordinate_cache[("kind", 0, 0)] = _coordinate(entry_count=2)
     _patch_map_decoder(monkeypatch, (_coordinate(entry_count=1),))
     with pytest.raises(RuntimeError, match="coordinate conflicts"):
-        await conflicting_reader._map_coordinates(
-            object_kind="kind", coordinate_pairs=((1, 0),)
-        )
+        await conflicting_reader._map_coordinates(object_kind="kind", coordinate_pairs=((1, 0),))
 
 
 @pytest.mark.asyncio
@@ -221,9 +210,7 @@ def _heavy_owner() -> audit._V4HeavyOwner:
 
 
 async def _patch_heavy_storage(monkeypatch, reader, *, entry_count: int, payload: bytes):
-    coordinate = audit.V4SnapshotMapCoordinate(
-        "heavy-kind", 0, 0, entry_count, b"h" * 32
-    )
+    coordinate = audit.V4SnapshotMapCoordinate("heavy-kind", 0, 0, entry_count, b"h" * 32)
 
     async def map_coordinates(**_kwargs):
         return {(0, 0): coordinate}
@@ -262,9 +249,7 @@ async def test_heavy_payload_integrity_rejects_count_size_and_header_drift(
     message: str,
 ) -> None:
     reader = _reader()
-    await _patch_heavy_storage(
-        monkeypatch, reader, entry_count=entry_count, payload=b"stored"
-    )
+    await _patch_heavy_storage(monkeypatch, reader, entry_count=entry_count, payload=b"stored")
     monkeypatch.setattr(
         audit,
         "_unframe_heavy_bitmap_fragment",
@@ -363,12 +348,7 @@ async def test_scalar_heavy_bitmap_cardinality_drift_fails_closed(
         return {}
 
     async def cardinality_drift(_manifest, _owners):
-        return {
-            0: audit._HEAVY_HEADER.pack(
-                audit.PTG2_V4_HEAVY_BITMAP_MAGIC, 0, 10, 8, 1
-            )
-            + b"\x03"
-        }
+        return {0: audit._HEAVY_HEADER.pack(audit.PTG2_V4_HEAVY_BITMAP_MAGIC, 0, 10, 8, 1) + b"\x03"}
 
     monkeypatch.setattr(scalar_reader, "_manifest", manifest_loader)
     monkeypatch.setattr(scalar_reader, "_heavy_owners", heavy_owner_loader)
@@ -377,7 +357,6 @@ async def test_scalar_heavy_bitmap_cardinality_drift_fails_closed(
     monkeypatch.setattr(scalar_reader, "_heavy_payloads", cardinality_drift)
     with pytest.raises(RuntimeError, match="scalar bitmap changed cardinality"):
         await scalar_reader.single_members(manifest.relation, (0,))
-
 
 
 @pytest.mark.asyncio
@@ -405,7 +384,6 @@ async def test_pattern_witness_membership_fails_closed() -> None:
         )
 
 
-
 @pytest.mark.asyncio
 async def test_direct_witness_group_membership_fails_closed(monkeypatch) -> None:
     candidate = AuditCandidate(1, 7, 2, 3, 1, candidate_ordinal=4)
@@ -415,7 +393,9 @@ async def test_direct_witness_group_membership_fails_closed(monkeypatch) -> None
         representation = "direct_v1"
 
         async def contains_edges(self, relation, _edges):
-            return {(7, 9): True} if relation == "set_groups_direct" else {(9, 3): False}
+            if relation in {"set_groups_direct", "group_sets_direct"}:
+                return {(7, 9): True}
+            return {(9, 3): False}
 
     async def npi_dictionary(*_args, **_kwargs):
         return {1_111_111_111: 3}
@@ -464,9 +444,7 @@ def test_stale_marker_refuses_digest_drift_for_completed_work() -> None:
     reconciliation_plan_by_field = {"status": "already_reconciled"}
     original = stale_reconcile.exact_stale_marker
     try:
-        stale_reconcile.exact_stale_marker = lambda *_args, **_kwargs: {
-            "plan_digest": "b" * 64
-        }
+        stale_reconcile.exact_stale_marker = lambda *_args, **_kwargs: {"plan_digest": "b" * 64}
         with pytest.raises(
             stale_reconcile.PTG2V4StaleMetadataConflict,
             match="does not match the completed",

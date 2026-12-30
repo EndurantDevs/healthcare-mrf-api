@@ -8,7 +8,7 @@ from typing import Any, Mapping
 
 from db.connection import db
 from process.ptg_parts.ptg2_lifecycle_lock import (
-    acquire_ptg2_source_lifecycle_lock,
+    acquire_ptg2_lifecycle_lock,
     ptg2_lifecycle_transaction,
 )
 from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
@@ -144,12 +144,9 @@ async def _lock_stale_target(
     session: Any,
     request: PTG2V4StaleMetadataRequest,
 ) -> None:
-    """Serialize the lifecycle before loading the existing reviewed fence."""
+    """Acquire the global exclusive lifecycle fence before reconciling stale metadata."""
 
-    await acquire_ptg2_source_lifecycle_lock(
-        session,
-        source_key=f"snapshot_{request.snapshot_id}",
-    )
+    await acquire_ptg2_lifecycle_lock(session)
     await session.execute(
         db.text("SELECT pg_advisory_xact_lock(hashtextextended(:pair_lock_key, 0))"),
         {"pair_lock_key": (f"{_PAIR_LOCK_NAMESPACE}:{request.target_digest}")},

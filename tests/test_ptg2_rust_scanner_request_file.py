@@ -78,6 +78,7 @@ def test_compact_scanner_uses_private_request_file_and_blocks_secret_env(tmp_pat
     """Scanner subprocess receives a 0600 --request-file, unlinks it, and never inherits secrets."""
     binary = _write_fake_scanner_binary(tmp_path)
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setenv("HLTHPRT_DB_PASSWORD", "db-secret-value")
     monkeypatch.setenv("HLTHPRT_REDIS_ADDRESS", "redis://:redis-secret@127.0.0.1:6379")
     monkeypatch.setenv("HLTHPRT_CONTROL_API_TOKEN", "control-api-secret-token")
@@ -169,6 +170,7 @@ async def test_ptg_lane_environment_isolates_concurrent_async_tasks(tmp_path, mo
     """Concurrent async tasks never see each other's lane overrides and never mutate os.environ."""
     binary = _write_fake_scanner_binary(tmp_path)
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setenv(ptg_config.PTG2_RUST_WORKERS_ENV, "16")
     monkeypatch.setenv(ptg_config.PTG2_RUST_EVENT_QUEUE_ENV, "128")
     monkeypatch.setenv(ptg_config.PTG2_FILE_PROCESS_CONCURRENCY_ENV, "1")
@@ -213,6 +215,7 @@ def test_real_rust_scanner_executes_request_file_with_isolated_env(tmp_path, mon
         encoding="utf-8",
     )
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: scanner_binary)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setenv("HLTHPRT_DB_PASSWORD", "never-forwarded-db-secret")
     monkeypatch.setenv("HLTHPRT_REDIS_ADDRESS", "redis://:never-forwarded@127.0.0.1:6379")
     monkeypatch.setenv("HLTHPRT_CONTROL_API_TOKEN", "never-forwarded-control-token")

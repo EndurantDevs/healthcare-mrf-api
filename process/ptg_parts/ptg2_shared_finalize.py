@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from process.ptg_parts.config import (
+    PTG2_PROVIDER_GRAPH_V4_ENV,
     PTG2_V3_FINALIZER_CONFIGURED_MEMORY_DENOMINATOR,
     PTG2_V3_FINALIZER_CONFIGURED_MEMORY_NUMERATOR,
     PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES_ENV,
@@ -33,6 +34,8 @@ from process.ptg_parts.config import (
     PTG2_V3_FINALIZER_MIN_UNBUDGETED_MEMORY_BYTES,
     PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES_ENV,
     PTG2_V3_FINALIZER_WORKERS_ENV,
+    is_provider_graph_v4_enabled,
+    ptg_lane_env_overrides,
 )
 from process.ptg_parts.ptg2_shared_blocks import (
     PTG2_V3_COLD_LOOKUP_CONTRACT,
@@ -51,7 +54,6 @@ from process.ptg_parts.rust_scanner import (
     _terminate_asyncio_subprocess_group,
 )
 
-
 PTG2_V3_FINALIZER_FORMAT = "ptg2_v3_direct_finalizer_v3"
 PTG2_V3_FINALIZER_RESOURCE_CONTRACT = "ptg2_v3_finalizer_resources_v1"
 PTG2_V3_SCRATCH_DURABILITY_CONTRACT = "ptg2_v3_scratch_durability_v1"
@@ -63,9 +65,9 @@ PTG2_V3_SERVING_RUN_RECORD_BYTES = 52
 PTG2_V3_CODE_DICTIONARY_FORMAT = "ptg2_v3_serving_code_dictionary"
 PTG2_V3_CODE_DICTIONARY_VERSION = 4
 PTG2_V3_SOURCE_RUN_CONTRACT_VERSION = 1
-_FINALIZER_PROGRESS_CALLBACK: contextvars.ContextVar[
-    Callable[[str, int], None] | None
-] = contextvars.ContextVar("ptg2_finalizer_progress_callback", default=None)
+_FINALIZER_PROGRESS_CALLBACK: contextvars.ContextVar[Callable[[str, int], None] | None] = contextvars.ContextVar(
+    "ptg2_finalizer_progress_callback", default=None
+)
 PTG2_V3_CODE_DICTIONARY_SOURCE_CONTRACT_VERSION = 1
 PTG2_V3_PROVIDER_SET_METADATA_FORMAT = "ptg2_v3_provider_set_metadata_copy"
 PTG2_V3_PROVIDER_SET_METADATA_VERSION = 1
@@ -93,9 +95,7 @@ _CODE_DICTIONARY_SOURCE_CONTRACT_FIELDS = frozenset(
         "files",
     }
 )
-_CODE_DICTIONARY_SOURCE_FILE_FIELDS = frozenset(
-    {"row_count", "bytes", "sha256"}
-)
+_CODE_DICTIONARY_SOURCE_FILE_FIELDS = frozenset({"row_count", "bytes", "sha256"})
 _PHYSICAL_IDENTITY_FIELDS = (
     "source_type",
     "identity_kind",
@@ -124,9 +124,7 @@ _FINALIZER_RESOURCE_CONFIGURATION_FIELDS = frozenset(
 )
 _FINALIZER_SORT_MEMORY_SCOPE = "process_total_across_workers_v1"
 _FINALIZER_SCRATCH_DURABILITY_SCOPE = "selected_rebuildable_categories_v1"
-_FINALIZER_SCRATCH_CATEGORIES = frozenset(
-    {"assigned_final_runs", "price_copy_output", "serving_copy_output"}
-)
+_FINALIZER_SCRATCH_CATEGORIES = frozenset({"assigned_final_runs", "price_copy_output", "serving_copy_output"})
 _FINALIZER_SCRATCH_SYNC_FIELDS = frozenset(
     {
         "sync_calls",
@@ -191,16 +189,11 @@ class V3FinalizerResourceConfiguration:
         """Return wrapper-side evidence suitable for progress and reports."""
 
         return {
-            "configured_memory_budget_bytes": (
-                self.identity_map_max_bytes + self.total_sort_memory_bytes
-            ),
-            "sort_memory_bytes_per_worker": (
-                self.total_sort_memory_bytes // self.workers
-            ),
+            "configured_memory_budget_bytes": (self.identity_map_max_bytes + self.total_sort_memory_bytes),
+            "sort_memory_bytes_per_worker": (self.total_sort_memory_bytes // self.workers),
             "finite_process_memory_limit_bytes": self.process_memory_limit_bytes,
             "configured_memory_limit_fraction": (
-                f"{PTG2_V3_FINALIZER_CONFIGURED_MEMORY_NUMERATOR}/"
-                f"{PTG2_V3_FINALIZER_CONFIGURED_MEMORY_DENOMINATOR}"
+                f"{PTG2_V3_FINALIZER_CONFIGURED_MEMORY_NUMERATOR}/{PTG2_V3_FINALIZER_CONFIGURED_MEMORY_DENOMINATOR}"
             ),
         }
 
@@ -210,11 +203,7 @@ def _required_positive_decimal_env(name: str) -> int:
     normalized = str(raw_value or "").strip()
     if raw_value is None or not normalized:
         raise RuntimeError(f"strict V3 finalization requires {name}")
-    if (
-        not normalized.isascii()
-        or not normalized.isdecimal()
-        or normalized.startswith("0")
-    ):
+    if not normalized.isascii() or not normalized.isdecimal() or normalized.startswith("0"):
         raise RuntimeError(f"invalid {name}={raw_value!r}; expected a positive decimal")
     return int(normalized)
 
@@ -224,7 +213,7 @@ def _finite_process_memory_limit_bytes() -> int | None:
     for path in _CGROUP_MEMORY_LIMIT_PATHS:
         try:
             raw_value = path.read_text(encoding="ascii").strip()
-        except (FileNotFoundError, OSError, UnicodeError):
+        except FileNotFoundError, OSError, UnicodeError:
             continue
         if not raw_value or raw_value == "max":
             continue
@@ -237,12 +226,9 @@ def _finite_process_memory_limit_bytes() -> int | None:
 
     try:
         address_space_limit, _ = resource.getrlimit(resource.RLIMIT_AS)
-    except (AttributeError, OSError, ValueError):
+    except AttributeError, OSError, ValueError:
         address_space_limit = resource.RLIM_INFINITY
-    if (
-        address_space_limit != resource.RLIM_INFINITY
-        and 0 < address_space_limit < _PRACTICALLY_UNLIMITED_BYTES
-    ):
+    if address_space_limit != resource.RLIM_INFINITY and 0 < address_space_limit < _PRACTICALLY_UNLIMITED_BYTES:
         limits.append(int(address_space_limit))
     return min(limits) if limits else None
 
@@ -264,14 +250,8 @@ def _validate_finalizer_resource_bounds(
     workers = configuration.workers
     identity_bytes = configuration.identity_map_max_bytes
     sort_bytes = configuration.total_sort_memory_bytes
-    if (
-        type(workers) is not int
-        or not 1 <= workers <= PTG2_V3_FINALIZER_MAX_WORKERS
-    ):
-        raise RuntimeError(
-            f"{PTG2_V3_FINALIZER_WORKERS_ENV} must be between 1 and "
-            f"{PTG2_V3_FINALIZER_MAX_WORKERS}"
-        )
+    if type(workers) is not int or not 1 <= workers <= PTG2_V3_FINALIZER_MAX_WORKERS:
+        raise RuntimeError(f"{PTG2_V3_FINALIZER_WORKERS_ENV} must be between 1 and {PTG2_V3_FINALIZER_MAX_WORKERS}")
     if (
         type(identity_bytes) is not int
         or not PTG2_V3_FINALIZER_MIN_IDENTITY_MAP_MAX_BYTES
@@ -284,9 +264,7 @@ def _validate_finalizer_resource_bounds(
             f"value between {PTG2_V3_FINALIZER_MIN_IDENTITY_MAP_MAX_BYTES} and "
             f"{PTG2_V3_FINALIZER_MAX_IDENTITY_MAP_MAX_BYTES}"
         )
-    minimum_sort_bytes = (
-        workers * PTG2_V3_FINALIZER_MIN_SORT_MEMORY_BYTES_PER_WORKER
-    )
+    minimum_sort_bytes = workers * PTG2_V3_FINALIZER_MIN_SORT_MEMORY_BYTES_PER_WORKER
     if (
         type(sort_bytes) is not int
         or sort_bytes < minimum_sort_bytes
@@ -311,13 +289,9 @@ def _validate_finalizer_process_headroom(
         return
     if type(process_limit) is not int or process_limit <= 0:
         raise RuntimeError("strict V3 finalizer process memory limit is invalid")
-    configured_bytes = (
-        configuration.identity_map_max_bytes
-        + configuration.total_sort_memory_bytes
-    )
+    configured_bytes = configuration.identity_map_max_bytes + configuration.total_sort_memory_bytes
     fraction_limit = (
-        process_limit * PTG2_V3_FINALIZER_CONFIGURED_MEMORY_NUMERATOR
-        // PTG2_V3_FINALIZER_CONFIGURED_MEMORY_DENOMINATOR
+        process_limit * PTG2_V3_FINALIZER_CONFIGURED_MEMORY_NUMERATOR // PTG2_V3_FINALIZER_CONFIGURED_MEMORY_DENOMINATOR
     )
     reserve_limit = max(
         0,
@@ -333,8 +307,7 @@ def _validate_finalizer_process_headroom(
         )
 
 
-def _load_v3_finalizer_resource_configuration(
-) -> V3FinalizerResourceConfiguration:
+def _load_v3_finalizer_resource_configuration() -> V3FinalizerResourceConfiguration:
     """Load the required strict resource contract without permissive fallbacks."""
 
     legacy_value = os.getenv(PTG2_V3_FINALIZER_LEGACY_MEMORY_RECORDS_ENV)
@@ -346,12 +319,8 @@ def _load_v3_finalizer_resource_configuration(
         )
     return V3FinalizerResourceConfiguration(
         workers=_required_positive_decimal_env(PTG2_V3_FINALIZER_WORKERS_ENV),
-        identity_map_max_bytes=_required_positive_decimal_env(
-            PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES_ENV
-        ),
-        total_sort_memory_bytes=_required_positive_decimal_env(
-            PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES_ENV
-        ),
+        identity_map_max_bytes=_required_positive_decimal_env(PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES_ENV),
+        total_sort_memory_bytes=_required_positive_decimal_env(PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES_ENV),
         process_memory_limit_bytes=_finite_process_memory_limit_bytes(),
     )
 
@@ -367,9 +336,7 @@ def _canonical_json_sha256(payload: Mapping[str, Any]) -> str:
 
 
 def _required_sha256(value: Any, *, field_name: str) -> str:
-    if type(value) is not str or len(value) != 64 or any(
-        character not in "0123456789abcdef" for character in value
-    ):
+    if type(value) is not str or len(value) != 64 or any(character not in "0123456789abcdef" for character in value):
         raise RuntimeError(f"strict V3 finalizer entry has invalid {field_name}")
     return value
 
@@ -436,16 +403,10 @@ def _validate_file_metadata(
 ) -> None:
     if type(entry.get("format")) is not str or entry["format"] != expected_format:
         raise RuntimeError(f"strict V3 {label} entry has an incompatible format")
-    if _required_non_negative_integer(
-        entry.get("version"), field_name=f"{label} version"
-    ) != int(expected_version):
+    if _required_non_negative_integer(entry.get("version"), field_name=f"{label} version") != int(expected_version):
         raise RuntimeError(f"strict V3 {label} entry has an incompatible version")
-    row_count = _required_non_negative_integer(
-        entry.get("row_count"), field_name=f"{label} row_count"
-    )
-    byte_count = _required_non_negative_integer(
-        entry.get("bytes"), field_name=f"{label} bytes"
-    )
+    row_count = _required_non_negative_integer(entry.get("row_count"), field_name=f"{label} row_count")
+    byte_count = _required_non_negative_integer(entry.get("bytes"), field_name=f"{label} bytes")
     path_size = Path(str(entry["path"])).stat().st_size
     if row_count <= 0 or byte_count <= 0 or byte_count != path_size:
         raise RuntimeError(f"strict V3 {label} entry metadata does not match its file")
@@ -465,39 +426,30 @@ def _validated_source_run_descriptor(
     partition_count = _required_non_negative_integer(
         entry.get("partition_count"), field_name="serving-run partition_count"
     )
-    partition = _required_non_negative_integer(
-        entry.get("partition"), field_name="serving-run partition"
-    )
+    partition = _required_non_negative_integer(entry.get("partition"), field_name="serving-run partition")
     if partition_count != expected_partition_count or partition >= expected_partition_count:
-        raise RuntimeError(
-            "strict V3 serving-run partition metadata disagrees with scanner config"
-        )
-    row_count = _required_non_negative_integer(
-        entry.get("row_count"), field_name="serving-run row_count"
-    )
-    byte_count = _required_non_negative_integer(
-        entry.get("bytes"), field_name="serving-run bytes"
-    )
+        raise RuntimeError("strict V3 serving-run partition metadata disagrees with scanner config")
+    row_count = _required_non_negative_integer(entry.get("row_count"), field_name="serving-run row_count")
+    byte_count = _required_non_negative_integer(entry.get("bytes"), field_name="serving-run bytes")
     if row_count * PTG2_V3_SERVING_RUN_RECORD_BYTES != byte_count:
-        raise RuntimeError(
-            "strict V3 serving-run row and byte counts are inconsistent"
-        )
-    file_sha256 = _required_sha256(
-        entry.get("sha256"), field_name="serving-run sha256"
-    )
+        raise RuntimeError("strict V3 serving-run row and byte counts are inconsistent")
+    file_sha256 = _required_sha256(entry.get("sha256"), field_name="serving-run sha256")
     for field_name, expected_value in identity.as_dict().items():
         observed_value = entry.setdefault(field_name, expected_value)
         if observed_value != expected_value:
-            raise RuntimeError(
-                "strict V3 serving-run entry has conflicting physical identity"
-            )
+            raise RuntimeError("strict V3 serving-run entry has conflicting physical identity")
     entry["source_run_file_sha256"] = file_sha256
-    return partition, row_count, byte_count, {
-        "partition": partition,
-        "row_count": row_count,
-        "bytes": byte_count,
-        "sha256": file_sha256,
-    }
+    return (
+        partition,
+        row_count,
+        byte_count,
+        {
+            "partition": partition,
+            "row_count": row_count,
+            "bytes": byte_count,
+            "sha256": file_sha256,
+        },
+    )
 
 
 def _source_run_contract(
@@ -526,9 +478,7 @@ def _source_run_contract(
         or expected_row_count != total_rows
         or expected_byte_count != total_bytes
     ):
-        raise RuntimeError(
-            "strict V3 serving-run files do not match the scanner aggregate summary"
-        )
+        raise RuntimeError("strict V3 serving-run files do not match the scanner aggregate summary")
     file_descriptors.sort(
         key=lambda value: (
             int(value["partition"]),
@@ -572,12 +522,10 @@ def attach_v3_source_run_contract(
     total_rows = 0
     total_bytes = 0
     for entry in normalized:
-        partition, row_count, byte_count, file_descriptor = (
-            _validated_source_run_descriptor(
-                entry,
-                identity,
-                expected_partition_count,
-            )
+        partition, row_count, byte_count, file_descriptor = _validated_source_run_descriptor(
+            entry,
+            identity,
+            expected_partition_count,
         )
         partition_rows[partition] += row_count
         total_rows += row_count
@@ -625,19 +573,11 @@ def _attach_dictionary_entry_metadata(
         expected_format=PTG2_V3_CODE_DICTIONARY_FORMAT,
         expected_version=PTG2_V3_CODE_DICTIONARY_VERSION,
     )
-    identity_field_presence_flags = [
-        field_name in entry for field_name in _PHYSICAL_IDENTITY_FIELDS
-    ]
+    identity_field_presence_flags = [field_name in entry for field_name in _PHYSICAL_IDENTITY_FIELDS]
     if any(identity_field_presence_flags) and not all(identity_field_presence_flags):
-        raise RuntimeError(
-            "strict V3 code-dictionary entry has an incomplete physical identity"
-        )
-    if all(identity_field_presence_flags) and (
-        normalized_physical_artifact_identity(entry) != identity
-    ):
-        raise RuntimeError(
-            "strict V3 code-dictionary entry has conflicting physical identity"
-        )
+        raise RuntimeError("strict V3 code-dictionary entry has an incomplete physical identity")
+    if all(identity_field_presence_flags) and (normalized_physical_artifact_identity(entry) != identity):
+        raise RuntimeError("strict V3 code-dictionary entry has conflicting physical identity")
     raw_source_run_digest = entry.get("source_run_contract_sha256")
     if raw_source_run_digest is not None and (
         _required_sha256(
@@ -646,18 +586,10 @@ def _attach_dictionary_entry_metadata(
         )
         != source_run_digest
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary entry has conflicting source contract"
-        )
-    row_count = _required_non_negative_integer(
-        entry.get("row_count"), field_name="code-dictionary row_count"
-    )
-    byte_count = _required_non_negative_integer(
-        entry.get("bytes"), field_name="code-dictionary bytes"
-    )
-    file_sha256 = _required_sha256(
-        entry.get("sha256"), field_name="code-dictionary sha256"
-    )
+        raise RuntimeError("strict V3 code-dictionary entry has conflicting source contract")
+    row_count = _required_non_negative_integer(entry.get("row_count"), field_name="code-dictionary row_count")
+    byte_count = _required_non_negative_integer(entry.get("bytes"), field_name="code-dictionary bytes")
+    file_sha256 = _required_sha256(entry.get("sha256"), field_name="code-dictionary sha256")
     entry.update(identity.as_dict())
     entry["source_run_contract_sha256"] = source_run_digest
     return {"row_count": row_count, "bytes": byte_count, "sha256": file_sha256}
@@ -710,17 +642,9 @@ def attach_v3_dictionary_contract(
     total_rows = sum(int(descriptor["row_count"]) for descriptor in file_descriptors)
     total_bytes = sum(int(descriptor["bytes"]) for descriptor in file_descriptors)
 
-    expected_file_count, expected_row_count, expected_byte_count = (
-        _dictionary_scanner_aggregates(scanner_summary)
-    )
-    if (
-        expected_file_count != len(normalized)
-        or expected_row_count != total_rows
-        or expected_byte_count != total_bytes
-    ):
-        raise RuntimeError(
-            "strict V3 code-dictionary files do not match the scanner aggregate summary"
-        )
+    expected_file_count, expected_row_count, expected_byte_count = _dictionary_scanner_aggregates(scanner_summary)
+    if expected_file_count != len(normalized) or expected_row_count != total_rows or expected_byte_count != total_bytes:
+        raise RuntimeError("strict V3 code-dictionary files do not match the scanner aggregate summary")
 
     file_descriptors.sort(key=_code_dictionary_descriptor_key)
     contract_map = {
@@ -756,44 +680,27 @@ def _validate_serving_entry(
     try:
         source_key = source_key_by_identity[identity]
     except KeyError as exc:
-        raise RuntimeError(
-            "strict V3 serving-run entry is not part of the complete physical input set"
-        ) from exc
+        raise RuntimeError("strict V3 serving-run entry is not part of the complete physical input set") from exc
     observed_partition_count = _required_non_negative_integer(
         entry.get("partition_count"), field_name="serving-run partition_count"
     )
-    partition = _required_non_negative_integer(
-        entry.get("partition"), field_name="serving-run partition"
-    )
+    partition = _required_non_negative_integer(entry.get("partition"), field_name="serving-run partition")
     if observed_partition_count <= 0 or partition >= observed_partition_count:
         raise RuntimeError("strict V3 serving-run partition metadata is invalid")
     if partition_count is None:
         partition_count = observed_partition_count
     elif partition_count != observed_partition_count:
         raise RuntimeError("strict V3 serving-run partition counts are inconsistent")
-    row_count = _required_non_negative_integer(
-        entry.get("row_count"), field_name="serving-run row_count"
-    )
-    byte_count = _required_non_negative_integer(
-        entry.get("bytes"), field_name="serving-run bytes"
-    )
+    row_count = _required_non_negative_integer(entry.get("row_count"), field_name="serving-run row_count")
+    byte_count = _required_non_negative_integer(entry.get("bytes"), field_name="serving-run bytes")
     if row_count * PTG2_V3_SERVING_RUN_RECORD_BYTES != byte_count:
-        raise RuntimeError(
-            "strict V3 serving-run row and byte counts are inconsistent"
-        )
+        raise RuntimeError("strict V3 serving-run row and byte counts are inconsistent")
     expected_file_sha256 = _required_sha256(
         entry.get("source_run_file_sha256"),
         field_name="source_run_file_sha256",
     )
-    if (
-        _required_sha256(
-            entry.get("sha256"), field_name="serving-run sha256"
-        )
-        != expected_file_sha256
-    ):
-        raise RuntimeError(
-            "strict V3 serving-run content digest does not match its source contract"
-        )
+    if _required_sha256(entry.get("sha256"), field_name="serving-run sha256") != expected_file_sha256:
+        raise RuntimeError("strict V3 serving-run content digest does not match its source contract")
     return source_key, partition_count, expected_file_sha256
 
 
@@ -814,24 +721,16 @@ def _prepare_serving_run_entry(
         entry.get("source_run_contract_sha256"),
         field_name="source_run_contract_sha256",
     )
-    previous_digest = contract_digest_by_source.setdefault(
-        source_key, contract_digest
-    )
+    previous_digest = contract_digest_by_source.setdefault(source_key, contract_digest)
     if previous_digest != contract_digest:
-        raise RuntimeError(
-            "strict V3 serving-run files disagree on their source contract"
-        )
+        raise RuntimeError("strict V3 serving-run files disagree on their source contract")
     raw_contract = entry.get("source_run_contract")
     if raw_contract is not None:
         if not isinstance(raw_contract, Mapping) or source_key in contract_by_source:
-            raise RuntimeError(
-                "strict V3 serving-run source contract must appear exactly once"
-            )
+            raise RuntimeError("strict V3 serving-run source contract must appear exactly once")
         source_contract_map = dict(raw_contract)
         if _canonical_json_sha256(source_contract_map) != contract_digest:
-            raise RuntimeError(
-                "strict V3 serving-run source contract digest is invalid"
-            )
+            raise RuntimeError("strict V3 serving-run source contract digest is invalid")
         contract_by_source[source_key] = source_contract_map
     for field_name in _PHYSICAL_IDENTITY_FIELDS:
         entry.pop(field_name, None)
@@ -841,12 +740,16 @@ def _prepare_serving_run_entry(
     entry["sha256"] = expected_file_sha256
     entry["source_key"] = source_key
     entry["source_count"] = source_count
-    return source_key, partition_count, {
-        "partition": entry["partition"],
-        "row_count": entry["row_count"],
-        "bytes": entry["bytes"],
-        "sha256": expected_file_sha256,
-    }
+    return (
+        source_key,
+        partition_count,
+        {
+            "partition": entry["partition"],
+            "row_count": entry["row_count"],
+            "bytes": entry["bytes"],
+            "sha256": expected_file_sha256,
+        },
+    )
 
 
 def _validate_serving_source_header(
@@ -857,15 +760,16 @@ def _validate_serving_source_header(
     """Require one exact source identity and the complete partition geometry."""
 
     if source_contract_map is None:
-        raise RuntimeError(
-            "strict V3 finalizer is missing a complete source-run contract"
-        )
+        raise RuntimeError("strict V3 finalizer is missing a complete source-run contract")
     if set(source_contract_map) != set(_SOURCE_RUN_CONTRACT_FIELDS):
         raise RuntimeError("strict V3 source-run contract fields are incompatible")
-    if _required_non_negative_integer(
-        source_contract_map.get("version"),
-        field_name="source-run contract version",
-    ) != PTG2_V3_SOURCE_RUN_CONTRACT_VERSION:
+    if (
+        _required_non_negative_integer(
+            source_contract_map.get("version"),
+            field_name="source-run contract version",
+        )
+        != PTG2_V3_SOURCE_RUN_CONTRACT_VERSION
+    ):
         raise RuntimeError("strict V3 source-run contract version is incompatible")
     raw_contract_identity = source_contract_map.get("source_identity")
     if (
@@ -873,17 +777,13 @@ def _validate_serving_source_header(
         or set(raw_contract_identity) != set(_PHYSICAL_IDENTITY_FIELDS)
         or dict(raw_contract_identity) != identity.as_dict()
     ):
-        raise RuntimeError(
-            "strict V3 source-run contract is bound to another physical source"
-        )
+        raise RuntimeError("strict V3 source-run contract is bound to another physical source")
     contract_partition_count = _required_non_negative_integer(
         source_contract_map.get("partition_count"),
         field_name="source-run contract partition_count",
     )
     if contract_partition_count != partition_count:
-        raise RuntimeError(
-            "strict V3 source-run contract has incomplete partition coverage"
-        )
+        raise RuntimeError("strict V3 source-run contract has incomplete partition coverage")
     return source_contract_map, contract_partition_count
 
 
@@ -895,12 +795,8 @@ def _validate_serving_source_counts(
     """Match every partition and aggregate count against authenticated runs."""
 
     raw_partition_rows = source_contract_map.get("partition_rows")
-    if not isinstance(raw_partition_rows, list) or len(raw_partition_rows) != int(
-        contract_partition_count
-    ):
-        raise RuntimeError(
-            "strict V3 source-run contract has incomplete partition coverage"
-        )
+    if not isinstance(raw_partition_rows, list) or len(raw_partition_rows) != int(contract_partition_count):
+        raise RuntimeError("strict V3 source-run contract has incomplete partition coverage")
     expected_partition_rows = [
         _required_non_negative_integer(
             partition_row_count,
@@ -910,13 +806,9 @@ def _validate_serving_source_counts(
     ]
     observed_partition_rows = [0] * int(contract_partition_count)
     for descriptor in observed_files:
-        observed_partition_rows[int(descriptor["partition"])] += int(
-            descriptor["row_count"]
-        )
+        observed_partition_rows[int(descriptor["partition"])] += int(descriptor["row_count"])
     if observed_partition_rows != expected_partition_rows:
-        raise RuntimeError(
-            "strict V3 serving-run partition rows do not match the complete source contract"
-        )
+        raise RuntimeError("strict V3 serving-run partition rows do not match the complete source contract")
 
     expected_file_count = _required_non_negative_integer(
         source_contract_map.get("file_count"),
@@ -932,16 +824,10 @@ def _validate_serving_source_counts(
     )
     if (
         expected_file_count != len(observed_files)
-        or expected_row_count != sum(
-            int(descriptor["row_count"]) for descriptor in observed_files
-        )
-        or expected_byte_count != sum(
-            int(descriptor["bytes"]) for descriptor in observed_files
-        )
+        or expected_row_count != sum(int(descriptor["row_count"]) for descriptor in observed_files)
+        or expected_byte_count != sum(int(descriptor["bytes"]) for descriptor in observed_files)
     ):
-        raise RuntimeError(
-            "strict V3 serving-run aggregates do not match the complete source contract"
-        )
+        raise RuntimeError("strict V3 serving-run aggregates do not match the complete source contract")
 
 
 def _validate_serving_source_files(
@@ -958,9 +844,7 @@ def _validate_serving_source_files(
         if not isinstance(raw_descriptor, Mapping):
             raise RuntimeError("strict V3 source-run contract has an invalid file digest")
         if set(raw_descriptor) != set(_SOURCE_RUN_FILE_FIELDS):
-            raise RuntimeError(
-                "strict V3 source-run contract file fields are incompatible"
-            )
+            raise RuntimeError("strict V3 source-run contract file fields are incompatible")
         expected_files.append(
             {
                 "partition": _required_non_negative_integer(
@@ -994,20 +878,14 @@ def _validate_serving_source_files(
             int(descriptor["bytes"]),
         )
 
-    if sorted(expected_files, key=descriptor_key) != sorted(
-        observed_files, key=descriptor_key
-    ):
-        raise RuntimeError(
-            "strict V3 serving-run file digests do not match the complete source contract"
-        )
+    if sorted(expected_files, key=descriptor_key) != sorted(observed_files, key=descriptor_key):
+        raise RuntimeError("strict V3 serving-run file digests do not match the complete source contract")
 
 
 def _prepare_serving_entries(
     entries: Iterable[Mapping[str, Any]],
     *,
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ],
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity],
 ) -> tuple[list[dict[str, Any]], int, list[dict[str, Any]]]:
     """Validate serving runs and return keyed entries, source count, and contracts."""
 
@@ -1032,9 +910,7 @@ def _prepare_serving_entries(
         observed_source_keys.add(source_key)
         entries_by_source[source_key].append(descriptor)
     if observed_source_keys != set(range(source_count)):
-        raise RuntimeError(
-            "strict V3 finalizer requires complete dense source keys before finalization"
-        )
+        raise RuntimeError("strict V3 finalizer requires complete dense source keys before finalization")
 
     prepared_contracts: list[dict[str, Any]] = []
     for source_key, identity in dense:
@@ -1043,9 +919,7 @@ def _prepare_serving_entries(
             source_contract_map, identity, partition_count
         )
         observed_files = entries_by_source[source_key]
-        _validate_serving_source_counts(
-            source_contract_map, contract_partition_count, observed_files
-        )
+        _validate_serving_source_counts(source_contract_map, contract_partition_count, observed_files)
         _validate_serving_source_files(source_contract_map, observed_files)
         prepared_contracts.append(
             {
@@ -1065,18 +939,11 @@ def _source_contracts_by_identity(
     contract_by_identity: dict[SharedPhysicalArtifactIdentity, Mapping[str, Any]] = {}
     for contract in source_run_contracts:
         raw_identity = contract.get("source_identity")
-        if (
-            not isinstance(raw_identity, Mapping)
-            or set(raw_identity) != set(_PHYSICAL_IDENTITY_FIELDS)
-        ):
-            raise RuntimeError(
-                "strict V3 source-run contract is missing its physical identity"
-            )
+        if not isinstance(raw_identity, Mapping) or set(raw_identity) != set(_PHYSICAL_IDENTITY_FIELDS):
+            raise RuntimeError("strict V3 source-run contract is missing its physical identity")
         identity = normalized_physical_artifact_identity(raw_identity)
         if dict(raw_identity) != identity.as_dict():
-            raise RuntimeError(
-                "strict V3 source-run contract physical identity is not canonical"
-            )
+            raise RuntimeError("strict V3 source-run contract physical identity is not canonical")
         if identity in contract_by_identity:
             raise RuntimeError("strict V3 source-run contracts repeat physical identity")
         contract_by_identity[identity] = contract
@@ -1085,9 +952,7 @@ def _source_contracts_by_identity(
 
 def _dictionary_entry_source_binding(
     entry: dict[str, Any],
-    contract_by_identity: Mapping[
-        SharedPhysicalArtifactIdentity, Mapping[str, Any]
-    ],
+    contract_by_identity: Mapping[SharedPhysicalArtifactIdentity, Mapping[str, Any]],
 ) -> tuple[int, str]:
     """Return the authenticated source key and source-run digest for one shard."""
 
@@ -1098,16 +963,12 @@ def _dictionary_entry_source_binding(
         expected_version=PTG2_V3_CODE_DICTIONARY_VERSION,
     )
     if not all(field_name in entry for field_name in _PHYSICAL_IDENTITY_FIELDS):
-        raise RuntimeError(
-            "strict V3 code-dictionary entry has an incomplete physical identity"
-        )
+        raise RuntimeError("strict V3 code-dictionary entry has an incomplete physical identity")
     identity = normalized_physical_artifact_identity(entry)
     try:
         source_run_contract = contract_by_identity[identity]
     except KeyError as exc:
-        raise RuntimeError(
-            "strict V3 code-dictionary entry is not part of the complete physical input set"
-        ) from exc
+        raise RuntimeError("strict V3 code-dictionary entry is not part of the complete physical input set") from exc
     source_key = _required_non_negative_integer(
         source_run_contract.get("source_key"), field_name="source-run source_key"
     )
@@ -1122,9 +983,7 @@ def _dictionary_entry_source_binding(
         )
         != source_run_digest
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary entry is bound to another source contract"
-        )
+        raise RuntimeError("strict V3 code-dictionary entry is bound to another source contract")
     return source_key, source_run_digest
 
 
@@ -1141,18 +1000,12 @@ def _register_dictionary_source_contract(
     if raw_dictionary_contract is None:
         return
     if not isinstance(raw_dictionary_contract, Mapping):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract is incompatible"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract is incompatible")
     if source_key in dictionary_contract_by_source:
-        raise RuntimeError(
-            "strict V3 code-dictionary source contracts repeat physical identity"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contracts repeat physical identity")
     dictionary_contract_map = dict(raw_dictionary_contract)
     if _canonical_json_sha256(dictionary_contract_map) != dictionary_contract_sha256:
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract digest is invalid"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract digest is invalid")
     dictionary_contract_by_source[source_key] = dictionary_contract_map
 
 
@@ -1167,20 +1020,14 @@ def _bind_code_dictionary_entry(
 ) -> int:
     """Validate one dictionary shard and bind it to one source contract."""
 
-    source_key, source_run_contract_sha256 = _dictionary_entry_source_binding(
-        entry, contract_by_identity
-    )
+    source_key, source_run_contract_sha256 = _dictionary_entry_source_binding(entry, contract_by_identity)
     dictionary_contract_sha256 = _required_sha256(
         entry.get("code_dictionary_contract_sha256"),
         field_name="code_dictionary_contract_sha256",
     )
-    previous_dictionary_digest = contract_digest_by_source.setdefault(
-        source_key, dictionary_contract_sha256
-    )
+    previous_dictionary_digest = contract_digest_by_source.setdefault(source_key, dictionary_contract_sha256)
     if previous_dictionary_digest != dictionary_contract_sha256:
-        raise RuntimeError(
-            "strict V3 code-dictionary files disagree on their source contract"
-        )
+        raise RuntimeError("strict V3 code-dictionary files disagree on their source contract")
     _register_dictionary_source_contract(
         entry,
         source_key=source_key,
@@ -1188,15 +1035,9 @@ def _bind_code_dictionary_entry(
         dictionary_contract_by_source=dictionary_contract_by_source,
     )
 
-    row_count = _required_non_negative_integer(
-        entry.get("row_count"), field_name="code-dictionary row_count"
-    )
-    byte_count = _required_non_negative_integer(
-        entry.get("bytes"), field_name="code-dictionary bytes"
-    )
-    file_sha256 = _required_sha256(
-        entry.get("sha256"), field_name="code-dictionary sha256"
-    )
+    row_count = _required_non_negative_integer(entry.get("row_count"), field_name="code-dictionary row_count")
+    byte_count = _required_non_negative_integer(entry.get("bytes"), field_name="code-dictionary bytes")
+    file_sha256 = _required_sha256(entry.get("sha256"), field_name="code-dictionary sha256")
     entries_by_source[source_key].append(
         {
             "row_count": row_count,
@@ -1225,9 +1066,7 @@ def _source_run_contract_binding(
     )
     raw_source_identity = source_run_contract.get("source_identity")
     if not isinstance(raw_source_identity, Mapping):
-        raise RuntimeError(
-            "strict V3 source-run contract is missing its physical identity"
-        )
+        raise RuntimeError("strict V3 source-run contract is missing its physical identity")
     identity = normalized_physical_artifact_identity(raw_source_identity)
     source_run_digest = _required_sha256(
         source_run_contract.get("contract_sha256"),
@@ -1242,35 +1081,24 @@ def _validated_dictionary_source_contract(
 ) -> tuple[int, dict[str, Any]]:
     """Authenticate one dictionary source contract against its source-run contract."""
 
-    source_key, identity, source_run_digest = _source_run_contract_binding(
-        source_run_contract
-    )
+    source_key, identity, source_run_digest = _source_run_contract_binding(source_run_contract)
     dictionary_contract = dictionary_contract_by_source.get(source_key)
     if dictionary_contract is None:
-        raise RuntimeError(
-            "strict V3 finalizer is missing a complete code-dictionary source contract"
-        )
+        raise RuntimeError("strict V3 finalizer is missing a complete code-dictionary source contract")
     if set(dictionary_contract) != set(_CODE_DICTIONARY_SOURCE_CONTRACT_FIELDS):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract fields are incompatible"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract fields are incompatible")
     if (
         type(dictionary_contract.get("version")) is not int
-        or dictionary_contract["version"]
-        != PTG2_V3_CODE_DICTIONARY_SOURCE_CONTRACT_VERSION
+        or dictionary_contract["version"] != PTG2_V3_CODE_DICTIONARY_SOURCE_CONTRACT_VERSION
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract version is incompatible"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract version is incompatible")
     raw_contract_identity = dictionary_contract.get("source_identity")
     if (
         not isinstance(raw_contract_identity, Mapping)
         or set(raw_contract_identity) != set(_PHYSICAL_IDENTITY_FIELDS)
         or dict(raw_contract_identity) != identity.as_dict()
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract is bound to another physical source"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract is bound to another physical source")
     if (
         _required_sha256(
             dictionary_contract.get("source_run_contract_sha256"),
@@ -1278,9 +1106,7 @@ def _validated_dictionary_source_contract(
         )
         != source_run_digest
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract is bound to another source-run contract"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract is bound to another source-run contract")
     return source_key, dictionary_contract
 
 
@@ -1291,26 +1117,18 @@ def _validated_dictionary_file_descriptors(
 
     raw_expected_files = dictionary_contract.get("files")
     if not isinstance(raw_expected_files, list):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract is missing file digests"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract is missing file digests")
     expected_files: list[dict[str, Any]] = []
     for raw_descriptor in raw_expected_files:
-        if not isinstance(raw_descriptor, Mapping) or set(raw_descriptor) != set(
-            _CODE_DICTIONARY_SOURCE_FILE_FIELDS
-        ):
-            raise RuntimeError(
-                "strict V3 code-dictionary source contract file fields are incompatible"
-            )
+        if not isinstance(raw_descriptor, Mapping) or set(raw_descriptor) != set(_CODE_DICTIONARY_SOURCE_FILE_FIELDS):
+            raise RuntimeError("strict V3 code-dictionary source contract file fields are incompatible")
         if (
             type(raw_descriptor.get("row_count")) is not int
             or type(raw_descriptor.get("bytes")) is not int
             or int(raw_descriptor["row_count"]) < 0
             or int(raw_descriptor["bytes"]) < 0
         ):
-            raise RuntimeError(
-                "strict V3 code-dictionary source contract file counts are incompatible"
-            )
+            raise RuntimeError("strict V3 code-dictionary source contract file counts are incompatible")
         expected_files.append(
             {
                 "row_count": int(raw_descriptor["row_count"]),
@@ -1322,9 +1140,7 @@ def _validated_dictionary_file_descriptors(
             }
         )
     if expected_files != sorted(expected_files, key=_code_dictionary_descriptor_key):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract file order is incompatible"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract file order is incompatible")
     return expected_files
 
 
@@ -1336,29 +1152,18 @@ def _validate_dictionary_contract_files(
 
     exact_integer_fields = ("file_count", "row_count", "byte_count")
     if any(
-        type(dictionary_contract.get(field_name)) is not int
-        or int(dictionary_contract[field_name]) < 0
+        type(dictionary_contract.get(field_name)) is not int or int(dictionary_contract[field_name]) < 0
         for field_name in exact_integer_fields
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary source contract aggregates are incompatible"
-        )
+        raise RuntimeError("strict V3 code-dictionary source contract aggregates are incompatible")
     if (
         int(dictionary_contract["file_count"]) != len(observed_files)
-        or int(dictionary_contract["row_count"])
-        != sum(int(descriptor["row_count"]) for descriptor in observed_files)
-        or int(dictionary_contract["byte_count"])
-        != sum(int(descriptor["bytes"]) for descriptor in observed_files)
+        or int(dictionary_contract["row_count"]) != sum(int(descriptor["row_count"]) for descriptor in observed_files)
+        or int(dictionary_contract["byte_count"]) != sum(int(descriptor["bytes"]) for descriptor in observed_files)
     ):
-        raise RuntimeError(
-            "strict V3 code-dictionary aggregates do not match the complete source contract"
-        )
-    if _validated_dictionary_file_descriptors(dictionary_contract) != list(
-        observed_files
-    ):
-        raise RuntimeError(
-            "strict V3 code-dictionary file digests do not match the complete source contract"
-        )
+        raise RuntimeError("strict V3 code-dictionary aggregates do not match the complete source contract")
+    if _validated_dictionary_file_descriptors(dictionary_contract) != list(observed_files):
+        raise RuntimeError("strict V3 code-dictionary file digests do not match the complete source contract")
 
 
 def _prepared_dictionary_source_contract(
@@ -1373,9 +1178,7 @@ def _prepared_dictionary_source_contract(
     source_key, dictionary_contract = _validated_dictionary_source_contract(
         source_run_contract, dictionary_contract_by_source
     )
-    observed_files = sorted(
-        entries_by_source[source_key], key=_code_dictionary_descriptor_key
-    )
+    observed_files = sorted(entries_by_source[source_key], key=_code_dictionary_descriptor_key)
     _validate_dictionary_contract_files(dictionary_contract, observed_files)
     return {
         "source_key": source_key,
@@ -1409,9 +1212,7 @@ def _prepare_code_dictionary_entries(
         for entry in normalized
     }
     if observed_source_keys != set(range(source_count)):
-        raise RuntimeError(
-            "strict V3 finalizer requires complete dense code-dictionary source keys"
-        )
+        raise RuntimeError("strict V3 finalizer requires complete dense code-dictionary source keys")
     prepared_contracts = [
         _prepared_dictionary_source_contract(
             source_run_contract,
@@ -1438,33 +1239,26 @@ def _bind_provider_metadata_entry(
         expected_version=PTG2_V3_PROVIDER_SET_METADATA_VERSION,
     )
     if not all(field_name in entry for field_name in _PHYSICAL_IDENTITY_FIELDS):
-        raise RuntimeError(
-            "strict V3 provider-set metadata has an incomplete physical identity"
-        )
+        raise RuntimeError("strict V3 provider-set metadata has an incomplete physical identity")
     identity = normalized_physical_artifact_identity(entry)
     try:
         source_contract = contract_by_identity[identity]
     except KeyError as exc:
-        raise RuntimeError(
-            "strict V3 provider-set metadata is outside the complete physical input set"
-        ) from exc
-    source_key, _identity, source_run_digest = _source_run_contract_binding(
-        source_contract
-    )
-    if _required_sha256(
-        entry.get("source_run_contract_sha256"),
-        field_name="provider-set metadata source_run_contract_sha256",
-    ) != source_run_digest:
-        raise RuntimeError(
-            "strict V3 provider-set metadata is bound to another source contract"
+        raise RuntimeError("strict V3 provider-set metadata is outside the complete physical input set") from exc
+    source_key, _identity, source_run_digest = _source_run_contract_binding(source_contract)
+    if (
+        _required_sha256(
+            entry.get("source_run_contract_sha256"),
+            field_name="provider-set metadata source_run_contract_sha256",
         )
+        != source_run_digest
+    ):
+        raise RuntimeError("strict V3 provider-set metadata is bound to another source contract")
     for field_name in _PHYSICAL_IDENTITY_FIELDS:
         entry.pop(field_name, None)
     entry["source_key"] = source_key
     entry["source_count"] = source_count
-    entry["sha256"] = _required_sha256(
-        entry.get("sha256"), field_name="provider-set metadata sha256"
-    )
+    entry["sha256"] = _required_sha256(entry.get("sha256"), field_name="provider-set metadata sha256")
     entry["source_run_contract_sha256"] = source_run_digest
     return source_key
 
@@ -1487,9 +1281,7 @@ def _prepare_provider_set_metadata_entries(
         for entry in normalized
     }
     if observed_source_keys != set(range(source_count)):
-        raise RuntimeError(
-            "strict V3 finalizer requires complete dense provider-set metadata source keys"
-        )
+        raise RuntimeError("strict V3 finalizer requires complete dense provider-set metadata source keys")
     normalized.sort(
         key=lambda entry: (
             int(entry["source_key"]),
@@ -1510,18 +1302,10 @@ def _source_run_manifest_fields(
 
     return {
         "source_run_contracts": source_run_contracts,
-        "source_run_contract_set_sha256": _canonical_json_sha256(
-            {"source_run_contracts": source_run_contracts}
-        ),
-        "expected_serving_run_files": sum(
-            int(contract["file_count"]) for contract in source_run_contracts
-        ),
-        "expected_serving_run_rows": sum(
-            int(contract["row_count"]) for contract in source_run_contracts
-        ),
-        "expected_serving_run_bytes": sum(
-            int(contract["byte_count"]) for contract in source_run_contracts
-        ),
+        "source_run_contract_set_sha256": _canonical_json_sha256({"source_run_contracts": source_run_contracts}),
+        "expected_serving_run_files": sum(int(contract["file_count"]) for contract in source_run_contracts),
+        "expected_serving_run_rows": sum(int(contract["row_count"]) for contract in source_run_contracts),
+        "expected_serving_run_bytes": sum(int(contract["byte_count"]) for contract in source_run_contracts),
         "serving_run_partition_files": prepared_serving_entries,
     }
 
@@ -1539,32 +1323,23 @@ def _code_dictionary_manifest_fields(
             "bytes": int(entry["bytes"]),
             "sha256": str(entry["sha256"]),
             "source_run_contract_sha256": str(entry["source_run_contract_sha256"]),
-            "code_dictionary_contract_sha256": str(
-                entry["code_dictionary_contract_sha256"]
-            ),
+            "code_dictionary_contract_sha256": str(entry["code_dictionary_contract_sha256"]),
         }
         for entry in prepared_dictionary_entries
     ]
     return {
         "code_dictionary_source_contracts": code_dictionary_source_contracts,
         "code_dictionary_source_contract_set_sha256": _canonical_json_sha256(
-            {
-                "code_dictionary_source_contracts": (
-                    code_dictionary_source_contracts
-                )
-            }
+            {"code_dictionary_source_contracts": (code_dictionary_source_contracts)}
         ),
         "expected_code_dictionary_files": sum(
-            int(contract["file_count"])
-            for contract in code_dictionary_source_contracts
+            int(contract["file_count"]) for contract in code_dictionary_source_contracts
         ),
         "expected_code_dictionary_rows": sum(
-            int(contract["row_count"])
-            for contract in code_dictionary_source_contracts
+            int(contract["row_count"]) for contract in code_dictionary_source_contracts
         ),
         "expected_code_dictionary_bytes": sum(
-            int(contract["byte_count"])
-            for contract in code_dictionary_source_contracts
+            int(contract["byte_count"]) for contract in code_dictionary_source_contracts
         ),
         "code_dictionary_contract_set_sha256": _canonical_json_sha256(
             {"code_dictionary_contracts": dictionary_contracts}
@@ -1584,20 +1359,14 @@ def _provider_set_metadata_manifest_fields(
             "row_count": int(entry["row_count"]),
             "bytes": int(entry["bytes"]),
             "sha256": str(entry["sha256"]),
-            "source_run_contract_sha256": str(
-                entry["source_run_contract_sha256"]
-            ),
+            "source_run_contract_sha256": str(entry["source_run_contract_sha256"]),
         }
         for entry in prepared_entries
     ]
     return {
         "expected_provider_set_metadata_files": len(prepared_entries),
-        "expected_provider_set_metadata_rows": sum(
-            int(entry["row_count"]) for entry in prepared_entries
-        ),
-        "expected_provider_set_metadata_bytes": sum(
-            int(entry["bytes"]) for entry in prepared_entries
-        ),
+        "expected_provider_set_metadata_rows": sum(int(entry["row_count"]) for entry in prepared_entries),
+        "expected_provider_set_metadata_bytes": sum(int(entry["bytes"]) for entry in prepared_entries),
         "provider_set_metadata_contract_set_sha256": _canonical_json_sha256(
             {"provider_set_metadata_contracts": descriptors}
         ),
@@ -1611,9 +1380,7 @@ def write_v3_finalizer_input_manifest(
     serving_run_entries: Iterable[Mapping[str, Any]],
     code_dictionary_entries: Iterable[Mapping[str, Any]],
     provider_set_metadata_entries: Iterable[Mapping[str, Any]],
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ],
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity],
     resource_configuration: V3FinalizerResourceConfiguration | None = None,
 ) -> Path:
     """Write the small validated manifest consumed by the Rust finalizer."""
@@ -1644,17 +1411,11 @@ def write_v3_finalizer_input_manifest(
             prepared_code_dictionary_entries,
             code_dictionary_source_contracts,
         ),
-        **_provider_set_metadata_manifest_fields(
-            prepared_provider_set_metadata_entries
-        ),
+        **_provider_set_metadata_manifest_fields(prepared_provider_set_metadata_entries),
     }
     if resource_configuration is not None:
-        manifest_payload_map["resource_configuration"] = (
-            resource_configuration.contract_metadata()
-        )
-        manifest_payload_map["resource_validation"] = (
-            resource_configuration.validation_metadata()
-        )
+        manifest_payload_map["resource_configuration"] = resource_configuration.contract_metadata()
+        manifest_payload_map["resource_validation"] = resource_configuration.validation_metadata()
     with manifest_path.open("x", encoding="ascii") as output:
         json.dump(
             manifest_payload_map,
@@ -1689,9 +1450,7 @@ def _validated_finalizer_resource_contract(
     ):
         value = contract_map.get(field_name)
         if type(value) is not int or value <= 0:
-            raise RuntimeError(
-                f"strict V3 finalizer {label} has invalid {field_name}"
-            )
+            raise RuntimeError(f"strict V3 finalizer {label} has invalid {field_name}")
     return contract_map
 
 
@@ -1702,9 +1461,7 @@ def _validated_scratch_sync_metrics(
 ) -> dict[str, int | float]:
     """Validate exact counters and timings for one scratch category."""
 
-    if not isinstance(sync_metrics_by_field, Mapping) or set(
-        sync_metrics_by_field
-    ) != set(
+    if not isinstance(sync_metrics_by_field, Mapping) or set(sync_metrics_by_field) != set(
         _FINALIZER_SCRATCH_SYNC_FIELDS
     ):
         raise RuntimeError(f"strict V3 finalizer {label} sync metrics are incomplete")
@@ -1719,22 +1476,11 @@ def _validated_scratch_sync_metrics(
         )
     for field_name in ("sync_seconds", "sync_max_seconds"):
         metric_value = sync_metrics_by_field.get(field_name)
-        if (
-            type(metric_value) not in (int, float)
-            or not math.isfinite(metric_value)
-            or metric_value < 0
-        ):
-            raise RuntimeError(
-                f"strict V3 finalizer {label} has invalid {field_name}"
-            )
+        if type(metric_value) not in (int, float) or not math.isfinite(metric_value) or metric_value < 0:
+            raise RuntimeError(f"strict V3 finalizer {label} has invalid {field_name}")
         normalized_metrics_by_field[field_name] = float(metric_value)
-    if (
-        normalized_metrics_by_field["sync_max_seconds"]
-        > normalized_metrics_by_field["sync_seconds"]
-    ):
-        raise RuntimeError(
-            f"strict V3 finalizer {label} sync maxima are inconsistent"
-        )
+    if normalized_metrics_by_field["sync_max_seconds"] > normalized_metrics_by_field["sync_seconds"]:
+        raise RuntimeError(f"strict V3 finalizer {label} sync maxima are inconsistent")
     return normalized_metrics_by_field
 
 
@@ -1757,9 +1503,7 @@ def _validated_scratch_contract(
         PTG2_V3_DURABLE_SCRATCH_DURABILITY,
         PTG2_V3_EPHEMERAL_SCRATCH_DURABILITY,
     }:
-        raise RuntimeError(
-            "strict V3 finalizer expected scratch durability is incompatible"
-        )
+        raise RuntimeError("strict V3 finalizer expected scratch durability is incompatible")
     if not isinstance(scratch_metadata, Mapping):
         raise RuntimeError("strict V3 finalizer scratch durability is missing")
     scratch_map = dict(scratch_metadata)
@@ -1773,18 +1517,13 @@ def _validated_scratch_contract(
         "sync_max_seconds_definition": "maximum_single_sync_all_call_elapsed_v1",
         "crash_recovery": _expected_scratch_crash_recovery(expected_policy),
     }
-    if any(
-        scratch_map.get(field_name) != expected_value
-        for field_name, expected_value in expected_by_field.items()
-    ):
+    if any(scratch_map.get(field_name) != expected_value for field_name, expected_value in expected_by_field.items()):
         raise RuntimeError("strict V3 finalizer scratch durability is incompatible")
     sync_metrics_by_category = scratch_map.get("categories")
-    if not isinstance(sync_metrics_by_category, Mapping) or set(
-        sync_metrics_by_category
-    ) != set(_FINALIZER_SCRATCH_CATEGORIES):
-        raise RuntimeError(
-            "strict V3 finalizer scratch durability categories are incomplete"
-        )
+    if not isinstance(sync_metrics_by_category, Mapping) or set(sync_metrics_by_category) != set(
+        _FINALIZER_SCRATCH_CATEGORIES
+    ):
+        raise RuntimeError("strict V3 finalizer scratch durability categories are incomplete")
     return scratch_map, sync_metrics_by_category
 
 
@@ -1795,15 +1534,8 @@ def _validate_scratch_metric_totals(
     """Require totals to exactly describe all bounded sync categories."""
 
     for field_name in _FINALIZER_SCRATCH_SYNC_FIELDS:
-        category_values = [
-            metrics_by_field[field_name]
-            for metrics_by_field in sync_metrics_by_category.values()
-        ]
-        category_total = (
-            max(category_values)
-            if field_name == "sync_max_seconds"
-            else sum(category_values)
-        )
+        category_values = [metrics_by_field[field_name] for metrics_by_field in sync_metrics_by_category.values()]
+        category_total = max(category_values) if field_name == "sync_max_seconds" else sum(category_values)
         totals_match = (
             math.isclose(
                 float(total_metrics_by_field[field_name]),
@@ -1815,9 +1547,7 @@ def _validate_scratch_metric_totals(
             else total_metrics_by_field[field_name] == category_total
         )
         if not totals_match:
-            raise RuntimeError(
-                f"strict V3 finalizer scratch total {field_name} is inconsistent"
-            )
+            raise RuntimeError(f"strict V3 finalizer scratch total {field_name} is inconsistent")
 
 
 def _validate_scratch_policy_metrics(
@@ -1845,9 +1575,7 @@ def _validate_scratch_policy_metrics(
                 and metrics_by_field["sync_bytes"] > 0
             )
         if not is_policy_honored:
-            raise RuntimeError(
-                f"strict V3 finalizer did not honor {expected_policy} scratch durability"
-            )
+            raise RuntimeError(f"strict V3 finalizer did not honor {expected_policy} scratch durability")
 
 
 def _validated_scratch_durability(
@@ -1862,9 +1590,7 @@ def _validated_scratch_durability(
         expected_policy=expected_policy,
     )
     sync_metrics_by_category = {
-        category: _validated_scratch_sync_metrics(
-            raw_metrics_by_category[category], label=f"scratch {category}"
-        )
+        category: _validated_scratch_sync_metrics(raw_metrics_by_category[category], label=f"scratch {category}")
         for category in sorted(_FINALIZER_SCRATCH_CATEGORIES)
     }
     total_metrics_by_field = _validated_scratch_sync_metrics(
@@ -1901,9 +1627,7 @@ def _validate_finalizer_runtime_contracts(
             label="expected resource configuration",
         )
         if normalized_observed_resources != normalized_expected_resources:
-            raise RuntimeError(
-                "strict V3 finalizer did not confirm the invoked resource configuration"
-            )
+            raise RuntimeError("strict V3 finalizer did not confirm the invoked resource configuration")
     observed_scratch_durability = finalizer_summary_map.get("scratch_durability")
     if expected_scratch_durability is not None:
         _validated_scratch_durability(
@@ -1912,14 +1636,10 @@ def _validate_finalizer_runtime_contracts(
         )
     elif observed_scratch_durability is not None:
         observed_policy = (
-            observed_scratch_durability.get("policy")
-            if isinstance(observed_scratch_durability, Mapping)
-            else None
+            observed_scratch_durability.get("policy") if isinstance(observed_scratch_durability, Mapping) else None
         )
         if observed_policy not in {"durable", "ephemeral"}:
-            raise RuntimeError(
-                "strict V3 finalizer scratch durability is incompatible"
-            )
+            raise RuntimeError("strict V3 finalizer scratch durability is incompatible")
         _validated_scratch_durability(
             observed_scratch_durability,
             expected_policy=observed_policy,
@@ -1933,14 +1653,10 @@ def _validate_finalizer_blocks(finalizer_summary_map: Mapping[str, Any]) -> None
     for section_name, expected_kinds in _FINALIZER_BLOCK_KINDS.items():
         section = blocks.get(section_name)
         if not isinstance(section, Mapping):
-            raise RuntimeError(
-                f"strict V3 finalizer summary is missing {section_name} blocks"
-            )
+            raise RuntimeError(f"strict V3 finalizer summary is missing {section_name} blocks")
         artifact_counts = section.get("artifact_record_counts")
         if not isinstance(artifact_counts, Mapping):
-            raise RuntimeError(
-                f"strict V3 finalizer {section_name} object markers are missing"
-            )
+            raise RuntimeError(f"strict V3 finalizer {section_name} object markers are missing")
         if (
             _required_non_negative_integer(
                 section.get("copy_bytes"),
@@ -1948,9 +1664,7 @@ def _validate_finalizer_blocks(finalizer_summary_map: Mapping[str, Any]) -> None
             )
             <= 0
         ):
-            raise RuntimeError(
-                f"strict V3 finalizer {section_name} COPY is empty"
-            )
+            raise RuntimeError(f"strict V3 finalizer {section_name} COPY is empty")
         _required_sha256(
             section.get("copy_sha256"),
             field_name=f"{section_name} COPY sha256",
@@ -1965,9 +1679,7 @@ def _validate_finalizer_blocks(finalizer_summary_map: Mapping[str, Any]) -> None
             > 0
         }
         if observed_kinds != set(expected_kinds):
-            raise RuntimeError(
-                f"strict V3 finalizer {section_name} object markers are incompatible"
-            )
+            raise RuntimeError(f"strict V3 finalizer {section_name} object markers are incompatible")
 
 
 def _validate_finalizer_price_keys(finalizer_summary_map: Mapping[str, Any]) -> None:
@@ -1976,23 +1688,15 @@ def _validate_finalizer_price_keys(finalizer_summary_map: Mapping[str, Any]) -> 
     price_key_map = finalizer_summary_map.get("price_key_map")
     if not isinstance(price_keys, Mapping) or not isinstance(price_key_map, Mapping):
         raise RuntimeError("strict V3 finalizer summary is missing its price-key contract")
-    price_count = _required_non_negative_integer(
-        price_keys.get("count"), field_name="price key count"
-    )
-    if price_count <= 0 or price_keys.get("ordering") != (
-        "minimum_negotiated_rate_then_global_id_128_v1"
-    ):
+    price_count = _required_non_negative_integer(price_keys.get("count"), field_name="price key count")
+    if price_count <= 0 or price_keys.get("ordering") != ("minimum_negotiated_rate_then_global_id_128_v1"):
         raise RuntimeError("strict V3 finalizer returned incompatible dense price keys")
     if (
-        _required_non_negative_integer(
-            price_key_map.get("row_count"), field_name="price map row count"
-        )
-        != price_count
+        _required_non_negative_integer(price_key_map.get("row_count"), field_name="price map row count") != price_count
         or price_key_map.get("copy_format") != "postgresql_binary_copy"
         or price_key_map.get("keys_unique_dense_contiguous") is not True
         or price_key_map.get("source_ids_exact_match") is not True
-        or price_key_map.get("dense_price_ordering")
-        != "minimum_negotiated_rate_then_global_id_128_v1"
+        or price_key_map.get("dense_price_ordering") != "minimum_negotiated_rate_then_global_id_128_v1"
     ):
         raise RuntimeError("strict V3 finalizer returned an incompatible price-key map")
 
@@ -2020,13 +1724,8 @@ def validate_v3_finalizer_summary(
         expected_resource_configuration,
         expected_scratch_durability,
     )
-    source_count = _required_non_negative_integer(
-        finalizer_summary_map.get("source_count"), field_name="source_count"
-    )
-    if source_count <= 0 or (
-        expected_source_count is not None
-        and source_count != int(expected_source_count)
-    ):
+    source_count = _required_non_negative_integer(finalizer_summary_map.get("source_count"), field_name="source_count")
+    if source_count <= 0 or (expected_source_count is not None and source_count != int(expected_source_count)):
         raise RuntimeError("strict V3 finalizer returned an incompatible source_count")
     _validate_finalizer_blocks(finalizer_summary_map)
     _validate_finalizer_price_keys(finalizer_summary_map)
@@ -2082,9 +1781,7 @@ def _cleanup_unacknowledged_finalizer_attempt(
 
     _remove_finalizer_attempt_path(output_directory)
     if process_id is not None:
-        staging_pattern = (
-            f".{output_directory.name}.ptg2-finalizer-{process_id}-*.tmp"
-        )
+        staging_pattern = f".{output_directory.name}.ptg2-finalizer-{process_id}-*.tmp"
         for staging_path in output_directory.parent.glob(staging_pattern):
             _remove_finalizer_attempt_path(staging_path)
     _remove_finalizer_attempt_path(manifest_path)
@@ -2109,11 +1806,7 @@ def _finalizer_output_usage(
     """Measure durable or in-flight finalizer artifacts without opening them."""
 
     roots = [output_directory]
-    roots.extend(
-        output_directory.parent.glob(
-            f".{output_directory.name}.ptg2-finalizer-{process_id}-*.tmp"
-        )
-    )
+    roots.extend(output_directory.parent.glob(f".{output_directory.name}.ptg2-finalizer-{process_id}-*.tmp"))
     byte_count = 0
     file_count = 0
     for root in roots:
@@ -2144,15 +1837,9 @@ def _parse_process_cpu_milliseconds(raw_cpu_time: str) -> int:
             seconds = Decimal(clock_parts[1])
         else:
             return 0
-    except (InvalidOperation, TypeError, ValueError):
+    except InvalidOperation, TypeError, ValueError:
         return 0
-    if (
-        min(days, hours, minutes) < 0
-        or minutes >= 60
-        or not seconds.is_finite()
-        or seconds < 0
-        or seconds >= 60
-    ):
+    if min(days, hours, minutes) < 0 or minutes >= 60 or not seconds.is_finite() or seconds < 0 or seconds >= 60:
         return 0
     total_seconds = Decimal(((days * 24 + hours) * 60 + minutes) * 60) + seconds
     return int(total_seconds * 1_000)
@@ -2172,12 +1859,9 @@ def _finalizer_process_usage(process_id: int) -> tuple[int, int]:
             for raw_line in (proc_root / "io").read_text(encoding="ascii").splitlines():
                 field_name, raw_count = raw_line.split(":", 1)
                 io_by_name[field_name] = int(raw_count.strip())
-            io_bytes = (
-                io_by_name.get("read_bytes", 0)
-                + io_by_name.get("write_bytes", 0)
-            )
+            io_bytes = io_by_name.get("read_bytes", 0) + io_by_name.get("write_bytes", 0)
             return (cpu_ticks * 1_000) // clock_ticks, io_bytes
-        except (FileNotFoundError, IndexError, OSError, ValueError):
+        except FileNotFoundError, IndexError, OSError, ValueError:
             return 0, 0
     try:
         completed = subprocess.run(
@@ -2187,7 +1871,7 @@ def _finalizer_process_usage(process_id: int) -> tuple[int, int]:
             text=True,
             timeout=1.0,
         )
-    except (OSError, subprocess.SubprocessError):
+    except OSError, subprocess.SubprocessError:
         return 0, 0
     return _parse_process_cpu_milliseconds(completed.stdout), 0
 
@@ -2285,9 +1969,7 @@ def _validated_v3_finalizer_inputs(
         PTG2_V3_DURABLE_SCRATCH_DURABILITY,
         PTG2_V3_EPHEMERAL_SCRATCH_DURABILITY,
     }:
-        raise RuntimeError(
-            "strict V3 finalizer scratch durability must be durable or ephemeral"
-        )
+        raise RuntimeError("strict V3 finalizer scratch durability must be durable or ephemeral")
     resource_configuration = _load_v3_finalizer_resource_configuration()
     binary = _ptg2_rust_scanner_binary()
     if binary is None:
@@ -2296,9 +1978,7 @@ def _validated_v3_finalizer_inputs(
     work_root.mkdir(parents=True, exist_ok=True)
     output_directory = work_root / "finalized"
     if output_directory.exists() or output_directory.is_symlink():
-        raise RuntimeError(
-            f"strict V3 finalizer output already exists: {output_directory}"
-        )
+        raise RuntimeError(f"strict V3 finalizer output already exists: {output_directory}")
     price_key_map_path = Path(price_key_map_input).resolve()
     if not price_key_map_path.is_file() or price_key_map_path.stat().st_size <= 0:
         raise RuntimeError("strict V3 finalization requires a non-empty price-key map")
@@ -2354,10 +2034,7 @@ def _validated_v3_finalizer_result(
         expected_resource_configuration=resource_configuration.contract_metadata(),
         expected_scratch_durability=scratch_durability,
     )
-    if (
-        Path(str(summary.get("output_directory") or "")).resolve()
-        != output_directory.resolve()
-    ):
+    if Path(str(summary.get("output_directory") or "")).resolve() != output_directory.resolve():
         raise RuntimeError("strict V3 finalizer reported another output directory")
     summary["resource_validation"] = resource_configuration.validation_metadata()
     return summary
@@ -2377,9 +2054,7 @@ async def _cleanup_failed_finalizer_process(
     process_id = int(process.pid) if process is not None else None
     try:
         if process is not None:
-            termination_task = asyncio.create_task(
-                _terminate_asyncio_subprocess_group(process)
-            )
+            termination_task = asyncio.create_task(_terminate_asyncio_subprocess_group(process))
             await _await_cleanup_task(termination_task)
     finally:
         _cleanup_unacknowledged_finalizer_attempt(
@@ -2387,6 +2062,32 @@ async def _cleanup_failed_finalizer_process(
             output_directory=output_directory,
             process_id=process_id,
         )
+
+
+_STALE_FINALIZER_SIDECAR_ENVS = (
+    "HLTHPRT_PTG2_PROVIDER_GRAPH_V4_FACTORS",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_INVERTED_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_COMPONENT_GROUP_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_V2_SIDECAR_PATH",
+)
+
+
+def _finalizer_subprocess_env(
+    *,
+    provider_graph_v4: bool | None = None,
+) -> dict[str, str]:
+    """Build explicit finalizer env so V4 default and lane overrides match Rust."""
+
+    env_by_name = dict(os.environ)
+    env_by_name.update(ptg_lane_env_overrides())
+    for stale_env_name in _STALE_FINALIZER_SIDECAR_ENVS:
+        env_by_name.pop(stale_env_name, None)
+    is_v4 = is_provider_graph_v4_enabled(provider_graph_v4)
+    env_by_name[PTG2_PROVIDER_GRAPH_V4_ENV] = "true" if is_v4 else "false"
+    return env_by_name
 
 
 async def _execute_v3_finalizer(
@@ -2399,12 +2100,14 @@ async def _execute_v3_finalizer(
 ) -> dict[str, Any]:
     process: asyncio.subprocess.Process | None = None
     spawn_task: asyncio.Task[asyncio.subprocess.Process] | None = None
+    subprocess_env = _finalizer_subprocess_env()
     try:
         spawn_task = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *command_args,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=subprocess_env,
                 **_subprocess_session_options(asyncio.create_subprocess_exec),
             )
         )
@@ -2415,10 +2118,7 @@ async def _execute_v3_finalizer(
         )
         if process.returncode != 0:
             stderr_text = stderr.decode("utf-8", errors="replace")[-4000:]
-            raise RuntimeError(
-                "strict V3 Rust finalizer failed with exit "
-                f"{process.returncode}: {stderr_text}"
-            )
+            raise RuntimeError(f"strict V3 Rust finalizer failed with exit {process.returncode}: {stderr_text}")
         return _validated_v3_finalizer_result(
             stdout,
             expected_source_count,
@@ -2442,9 +2142,7 @@ async def run_v3_direct_finalizer(
     serving_run_entries: Iterable[Mapping[str, Any]] | OwnedServingRunInputs,
     code_dictionary_entries: Iterable[Mapping[str, Any]],
     provider_set_metadata_entries: Iterable[Mapping[str, Any]],
-    expected_source_identities: Iterable[
-        Mapping[str, Any] | SharedPhysicalArtifactIdentity
-    ],
+    expected_source_identities: Iterable[Mapping[str, Any] | SharedPhysicalArtifactIdentity],
     price_key_map_input: str | Path,
     price_key_map_row_count: int,
     scratch_durability: str = PTG2_V3_DURABLE_SCRATCH_DURABILITY,

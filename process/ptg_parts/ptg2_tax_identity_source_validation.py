@@ -7,8 +7,8 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from db.connection import db
-from process.ptg_parts.ptg2_snapshot_candidates import snapshot_candidate_relation
 from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.ptg2_snapshot_candidates import snapshot_candidate_relation
 from process.ptg_parts.ptg2_tax_identity_source_aggregate_reuse import (
     validate_reused_tax_identity_aggregate_manifest,
 )
@@ -73,10 +73,7 @@ async def validate_stored_tax_identity_source_counts(
     if tuple(int(stored_count) for stored_count in stored_counts) != expected_counts:
         raise _fail()
     distinct_stage_groups = await session.scalar(
-        db.text(
-            f"SELECT COUNT(DISTINCT provider_group_global_id_128)::bigint "
-            f"FROM {stage}"
-        )
+        db.text(f"SELECT COUNT(DISTINCT provider_group_global_id_128)::bigint FROM {stage}")
     )
     merged_group_count = await session.scalar(
         db.text(f"""
@@ -343,22 +340,26 @@ async def validate_reused_tax_identity_source_projection(
     expected_bindings: Iterable[Mapping[str, Any]],
     sealed_metadata: Mapping[str, Any],
     aggregate_metadata: Mapping[str, Any],
+    expected_token_policy_id: str | None = None,
 ) -> TaxIdentitySourcePublication:
     """Validate sealed pathless evidence without rescanning deleted sidecars."""
 
     bindings = tuple(expected_bindings)
     try:
         async with db.transaction() as session:
-            expected, stored_bindings = (
-                await _validate_tax_identity_source_projection_state(
-                    session,
-                    schema_name=schema_name,
-                    snapshot_key=snapshot_key,
-                    sealed_metadata=sealed_metadata,
-                    aggregate_metadata=aggregate_metadata,
-                    require_sealed_layout=True,
-                )
+            expected, stored_bindings = await _validate_tax_identity_source_projection_state(
+                session,
+                schema_name=schema_name,
+                snapshot_key=snapshot_key,
+                sealed_metadata=sealed_metadata,
+                aggregate_metadata=aggregate_metadata,
+                require_sealed_layout=True,
             )
+            if expected_token_policy_id is not None and (
+                expected.token_policy_id != expected_token_policy_id
+                or aggregate_metadata.get("token_policy_id") != expected_token_policy_id
+            ):
+                raise _fail()
             if len(bindings) != expected.source_count:
                 raise _fail()
             _validate_reused_binding_identities(

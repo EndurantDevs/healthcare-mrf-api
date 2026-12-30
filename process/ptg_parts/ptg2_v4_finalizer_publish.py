@@ -17,6 +17,7 @@ from process.ptg_parts.ptg2_block_build_pins import (
     is_pin_lease_renewed,
 )
 from process.ptg_parts.ptg2_lifecycle_lock import (
+    PTG2_LIFECYCLE_LOCK_TIMEOUT,
     PTG2_SOURCE_POINTER_GC_LOCK_KEY,
     configure_ptg2_lifecycle_transaction,
     ptg2_lifecycle_transaction,
@@ -430,7 +431,8 @@ async def _seal_and_unpin(session: Any, names: dict[str, str], parameters: dict[
         raise RuntimeError("packed finalizer root completion changed")
     await _require_pin_lease(session, schema_name, parameters)
     await session.execute(
-        db.text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
+        db.text("SELECT set_config('lock_timeout', :lock_timeout, true), set_config('statement_timeout', '0', true)"),
+        {"lock_timeout": PTG2_LIFECYCLE_LOCK_TIMEOUT},
     )
     deleted = await session.execute(
         db.text(f"""
@@ -477,7 +479,8 @@ async def _prepare_atomic_map_session(session: Any, ctx: _AtomicMapContext) -> N
         db.text(f"LOCK TABLE {names['schema']}.{names['stage']}, {names['schema']}.{names['pack_stage']} IN SHARE MODE")
     )
     await session.execute(
-        db.text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
+        db.text("SELECT set_config('lock_timeout', :lock_timeout, true), set_config('statement_timeout', '0', true)"),
+        {"lock_timeout": PTG2_LIFECYCLE_LOCK_TIMEOUT},
     )
     pinned = await session.execute(db.text(_SENTINEL_PIN_SQL.format(**names)), ctx.parameters_by_name)
     if int(pinned.one()[0]) != 1:
@@ -509,7 +512,10 @@ async def _publish_atomic_map_once(ctx: _AtomicMapContext) -> None:
         _validate_packs(pub, packs.one())
         await _require_pin_lease(session, ctx.schema_name, params)
         await session.execute(
-            db.text("SELECT set_config('lock_timeout', '0', true), set_config('statement_timeout', '0', true)")
+            db.text(
+                "SELECT set_config('lock_timeout', :lock_timeout, true), set_config('statement_timeout', '0', true)"
+            ),
+            {"lock_timeout": PTG2_LIFECYCLE_LOCK_TIMEOUT},
         )
         _report(
             ctx.progress_callback,

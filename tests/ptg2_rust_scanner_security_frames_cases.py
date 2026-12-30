@@ -102,6 +102,7 @@ def test_compact_scanner_setup_failure_reaps_process_and_scratch(
         process.returncode = -15
         return -15
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", popen)
     monkeypatch.setattr(rust_scanner, "_terminate_subprocess_group", terminate)
@@ -345,6 +346,7 @@ def test_top_level_scanner_success_stderr_and_missing_binary(
 
 
 def test_compact_missing_binary_and_run_directory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: None)
     with pytest.raises(RuntimeError, match="no scanner binary"):
         list(
@@ -358,13 +360,19 @@ def test_compact_missing_binary_and_run_directory(tmp_path, monkeypatch) -> None
     kwargs = _compact_kwargs(tmp_path)
     kwargs["v3_serving_run_directory"] = None
     with pytest.raises(RuntimeError, match="serving-run directory"):
-        list(rust_scanner._iter_compact_serving_records_rust(tmp_path / "input", **kwargs))
+        list(
+            rust_scanner._iter_compact_serving_records_rust(
+                tmp_path / "input",
+                **kwargs,
+            )
+        )
 
 
 def test_compact_spawn_failure_tolerates_scratch_cleanup_error(
     tmp_path,
     monkeypatch,
 ) -> None:
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: _binary(tmp_path))
     monkeypatch.setattr(
         rust_scanner.subprocess,
@@ -401,6 +409,7 @@ def test_compact_rejects_malformed_or_incomplete_frame_contract(
 ) -> None:
     binary = _binary(tmp_path)
     process = _Process(stdout, returncode=0)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_args, **_kwargs: process)
     with pytest.raises(RuntimeError):
@@ -436,6 +445,7 @@ def test_compact_stderr_tail_failure_and_cleanup_warning(
             raise OSError("busy")
         return original_remove(*args, **kwargs)
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_args, **_kwargs: process)
     monkeypatch.setattr(rust_scanner, "_is_source_witness_scratch_removed", remove)

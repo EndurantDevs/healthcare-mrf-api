@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 from tests.ptg2_v4_coverage_support import (
+    PTG2_V3_SHARED_FORMAT_VERSION,
     AuditCandidate,
     PTG2SharedBlockError,
-    PTG2_V3_SHARED_FORMAT_VERSION,
-    _ReadBudget,
-    _Result,
-    _ScriptedSession,
     _owner_row,
+    _ReadBudget,
     _reference,
     _relation_row,
+    _Result,
+    _ScriptedSession,
     audit,
     graph,
     pytest,
@@ -17,6 +17,7 @@ from tests.ptg2_v4_coverage_support import (
     snapshot_maps,
     struct,
 )
+
 
 async def _graph_root_fixture(monkeypatch):
     monkeypatch.setattr(graph, "_ROOT_CACHE", graph.OrderedDict())
@@ -59,17 +60,18 @@ async def _assert_relation_manifest_reads():
         schema_name="mrf",
     )
     assert manifest.members_per_page == 4
-    assert await graph.load_v4_relation_manifest(
-        relation_session,
-        snapshot_key=17,
-        relation="group_patterns",
-        schema_name="mrf",
-    ) == manifest
+    assert (
+        await graph.load_v4_relation_manifest(
+            relation_session,
+            snapshot_key=17,
+            relation="group_patterns",
+            schema_name="mrf",
+        )
+        == manifest
+    )
     with pytest.raises(PTG2SharedBlockError, match="inconsistent"):
         await graph.load_v4_relation_manifest(
-            _ScriptedSession(
-                _Result(rows=({**relation_row_by_field, "member_width": 8},))
-            ),
+            _ScriptedSession(_Result(rows=({**relation_row_by_field, "member_width": 8},))),
             snapshot_key=19,
             relation="group_patterns",
             schema_name="mrf",
@@ -217,11 +219,7 @@ def _audit_reader_values():
         member_span=8,
         fragment_count=1,
     )
-    heavy_payload = (
-        audit.PTG2_V4_HEAVY_BITMAP_MAGIC
-        + struct.pack("<IIII", 2, 100, 8, 1)
-        + b"\x08"
-    )
+    heavy_payload = audit.PTG2_V4_HEAVY_BITMAP_MAGIC + struct.pack("<IIII", 2, 100, 8, 1) + b"\x08"
     return manifest, heavy_owner, heavy_payload
 
 
@@ -245,19 +243,12 @@ def _configure_audit_reader(monkeypatch):
 
     async def fake_locators(_manifest, owner_keys):
         return {
-            owner_key: (
-                (0, 1)
-                if owner_key == 1 and scalar_lookup_flags[0]
-                else ((0, 4) if owner_key == 1 else (4, 0))
-            )
+            owner_key: ((0, 1) if owner_key == 1 and scalar_lookup_flags[0] else ((0, 4) if owner_key == 1 else (4, 0)))
             for owner_key in set(owner_keys)
         }
 
     async def fake_pages(_manifest, page_keys):
-        return {
-            page_key: ((10, 20, 30, 40) if page_key == 0 else ())
-            for page_key in set(page_keys)
-        }
+        return {page_key: ((10, 20, 30, 40) if page_key == 0 else ()) for page_key in set(page_keys)}
 
     async def fake_heavy_payloads(_manifest, owners):
         return {owner_key: heavy_payload for owner_key in owners}
@@ -304,6 +295,19 @@ class _ProviderReader:
         self.calls.append((relation, normalized_edges))
         return {edge: True for edge in normalized_edges}
 
+    async def ordered_members(self, relation, owner_keys):
+        keys = tuple(sorted(owner_keys))
+        self.calls.append((relation, keys))
+        return {key: ((3,) if key == 7 else ()) for key in keys}
+
+
+class _PrefixSession:
+    def __init__(self, rows):
+        self._rows = rows
+
+    async def execute(self, _statement, _parameters):
+        return self._rows
+
 
 async def _provider_witness_fixture(monkeypatch):
     candidates = (
@@ -320,7 +324,7 @@ async def _provider_witness_fixture(monkeypatch):
     monkeypatch.setattr(audit, "_npi_keys_for_values", fake_npi_keys)
     pattern_reader = _ProviderReader("pattern_v1")
     pattern_result = await audit._verified_provider_npis_by_candidate(
-        object(),
+        _PrefixSession(()),
         schema_name="mrf",
         snapshot_key=17,
         candidates=candidates,
@@ -332,18 +336,37 @@ async def _provider_witness_fixture(monkeypatch):
         "group_patterns",
         "set_patterns",
         "pattern_groups",
+        "pattern_sets",
         "group_npis_exact",
+        "npi_groups_exact",
+        "npi_patterns",
     ]
     direct_reader = _ProviderReader("direct_v1")
-    assert await audit._verified_provider_npis_by_candidate(
-        object(),
-        schema_name="mrf",
-        snapshot_key=17,
-        candidates=candidates,
-        witnesses=witness_by_set,
-        reader=direct_reader,
-    ) == pattern_result
+    direct_prefix_rows = (
+        {
+            "provider_set_key": 7,
+            "member_count": 1,
+            "member_digest": audit._v4_npi_prefix_digest((3,)),
+        },
+        {
+            "provider_set_key": 8,
+            "member_count": 0,
+            "member_digest": audit._v4_npi_prefix_digest(()),
+        },
+    )
+    assert (
+        await audit._verified_provider_npis_by_candidate(
+            _PrefixSession(direct_prefix_rows),
+            schema_name="mrf",
+            snapshot_key=17,
+            candidates=candidates,
+            witnesses=witness_by_set,
+            reader=direct_reader,
+        )
+        == pattern_result
+    )
     assert direct_reader.calls[0][0] == "set_groups_direct"
+    assert direct_reader.calls[-1][0] == "set_npi_prefix_override"
     return candidates, witness_by_set, direct_reader
 
 
@@ -382,7 +405,6 @@ async def test_audit_reader_scalar_edges_and_provider_witnesses(monkeypatch) -> 
     await _assert_provider_witness_rejections(*witness_fixture)
 
 
-
 async def _audit_manifest_fixture():
     manifest_row = _relation_row("group_patterns")
     reader = audit._V4PersistedGraphReader(
@@ -404,9 +426,7 @@ async def _audit_manifest_fixture():
         )._manifest("group_patterns")
     with pytest.raises(RuntimeError, match="inconsistent"):
         await audit._V4PersistedGraphReader(
-            _ScriptedSession(
-                _Result(rows=({**manifest_row, "member_width": 8},))
-            ),
+            _ScriptedSession(_Result(rows=({**manifest_row, "member_width": 8},))),
             schema_name="mrf",
             snapshot_key=17,
             representation="pattern_v1",
@@ -428,9 +448,7 @@ async def _assert_audit_heavy_owners(reader, manifest) -> None:
     assert owners[1].member_count == 2
     with pytest.raises(RuntimeError, match="inconsistent"):
         await audit._V4PersistedGraphReader(
-            _ScriptedSession(
-                _Result(rows=({**owner_row, "object_kind": "wrong"},))
-            ),
+            _ScriptedSession(_Result(rows=({**owner_row, "object_kind": "wrong"},))),
             schema_name="mrf",
             snapshot_key=17,
             representation="pattern_v1",

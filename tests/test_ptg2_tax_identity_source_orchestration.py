@@ -151,9 +151,7 @@ def test_fresh_orchestration_binds_exact_source_key_without_mutating_manifest():
         "identity_sha256": "1" * 64,
         "source_key": 0,
     }
-    original = file_result["summary"]["manifest"]["sidecars"][
-        "provider_group_tax_identity"
-    ]
+    original = file_result["summary"]["manifest"]["sidecars"]["provider_group_tax_identity"]
     assert "source_shard_id" not in original
     assert "physical_source_binding" not in original
 
@@ -236,7 +234,7 @@ def _reuse_publication_and_evidence():
         coverage_scope_id=b"c" * 32,
         shared_input_identity=SimpleNamespace(
             source_count=1,
-            payload={"physical_options": {}},
+            payload={"physical_options": {"tin_token_policy_id": "ptg-tin-hmac-sha256-v1:test-v1"}},
         ),
         snapshot_id="snapshot",
     )
@@ -349,5 +347,6 @@ async def test_reuse_validates_sealed_source_projection_without_rescanning(
         ),
         sealed_metadata=metadata_by_field,
         aggregate_metadata=aggregate_metadata_by_field,
+        expected_token_policy_id="ptg-tin-hmac-sha256-v1:test-v1",
     )
     validate_sources.assert_awaited_once()

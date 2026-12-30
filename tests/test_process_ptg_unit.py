@@ -5080,6 +5080,7 @@ def _install_concurrent_layout_mocks(monkeypatch, publish):
 
 
 def _install_concurrent_file_import_mocks(monkeypatch, state):
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(
         process_ptg,
         "_persist_plan_months_and_catalog_request",
@@ -5201,6 +5202,7 @@ def test_ptg2_main_rolls_back_claim_when_import_run_start_fails(monkeypatch):
                 import_month="2026-07",
                 import_id="import_run_start_failure",
                 source_key="source_a",
+                provider_graph_v4=False,
             )
         )
 
@@ -5265,6 +5267,7 @@ def test_ptg2_main_exits_fenced_without_failure_cleanup(monkeypatch):
                 import_month="2026-07",
                 import_id="fenced_import_run_start",
                 source_key="source_a",
+                provider_graph_v4=False,
             )
         )
 
@@ -5344,6 +5347,7 @@ def test_ptg2_main_cleans_complete_stage_family_when_stage_creation_fails(monkey
                 import_month="2026-07",
                 import_id="stage_creation_failure",
                 source_key="source_a",
+                provider_graph_v4=False,
             )
         )
 
@@ -6843,6 +6847,7 @@ def test_ptg2_rust_compact_uses_bounded_event_queue_default(monkeypatch, tmp_pat
         )
         return FakeProcess()
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.delenv(process_ptg.PTG2_RUST_EVENT_QUEUE_ENV, raising=False)
     monkeypatch.setenv(ptg_rust_scanner._INVALID_PRICE_EXCLUSION_ENV, "untrusted")
     monkeypatch.setattr(ptg_rust_scanner, "_ptg2_rust_scanner_binary", lambda: tmp_path / "ptg2_scanner")
@@ -6926,6 +6931,7 @@ def _run_rust_scanner_with_exclusion(
         )
         return FakeProcess()
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(
         ptg_rust_scanner,
         "_ptg2_rust_scanner_binary",
@@ -7284,6 +7290,7 @@ def test_ptg2_rust_compact_retries_short_pipe_reads(monkeypatch, tmp_path):
         def wait(self, timeout=None):
             return 0
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(ptg_rust_scanner, "_ptg2_rust_scanner_binary", lambda: tmp_path / "ptg2_scanner")
     monkeypatch.setattr(ptg_rust_scanner.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
 
@@ -7334,6 +7341,7 @@ def test_ptg2_rust_compact_reports_truncated_frame_process_status(monkeypatch, t
         def wait(self, timeout=None):
             return -9
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(ptg_rust_scanner, "_ptg2_rust_scanner_binary", lambda: tmp_path / "ptg2_scanner")
     monkeypatch.setattr(ptg_rust_scanner.subprocess, "Popen", lambda *args, **kwargs: FakeProcess())
 
@@ -8507,6 +8515,7 @@ def _strict_v3_publication(serving_rates):
 
 def _install_strict_v3_publish_mocks(monkeypatch, *, serving_rates: int):
     """Install a successful strict V3 publisher and return its async mock."""
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(
         process_ptg,
         "_persist_plan_months_and_catalog_request",
@@ -8793,6 +8802,7 @@ def test_shared_v3_physical_identity_binds_source_witness_publisher(
 ):
     scanner_binary = tmp_path / "ptg2_scanner"
     scanner_binary.write_bytes(b"scanner")
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(
         process_ptg,
         "_ptg2_rust_scanner_binary",
@@ -8832,7 +8842,8 @@ def test_scanner_fingerprint_isolates_v4_sources_when_disabled(
         "_resolve_v4_graph_compiler_binary",
         lambda: compiler_binary,
     )
-    monkeypatch.delenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", raising=False)
+    monkeypatch.setenv("HLTHPRT_PTG2_TIN_TOKEN_POLICY_ID", "ptg-tin-hmac-sha256-v1:test")
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     v3_baseline = process_ptg._shared_v3_scanner_identity()
     monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "1")
     v4_baseline = process_ptg._shared_v3_scanner_identity()
@@ -8846,7 +8857,7 @@ def test_scanner_fingerprint_isolates_v4_sources_when_disabled(
         return source_bytes
 
     monkeypatch.setattr(Path, "read_bytes", changed_v4_source)
-    monkeypatch.delenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", raising=False)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     v3_after_v4_change = process_ptg._shared_v3_scanner_identity()
     monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "1")
     v4_after_v4_change = process_ptg._shared_v3_scanner_identity()
@@ -8914,6 +8925,7 @@ def _patch_v4_identity_binaries(tmp_path, monkeypatch) -> None:
     scanner_binary.write_bytes(b"scanner")
     compiler_binary.write_bytes(b"compiler")
     monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "1")
+    monkeypatch.setenv("HLTHPRT_PTG2_TIN_TOKEN_POLICY_ID", "ptg-tin-hmac-sha256-v1:test")
     monkeypatch.setattr(
         process_ptg,
         "_ptg2_rust_scanner_binary",
@@ -10754,6 +10766,7 @@ def _install_serving_only_recovery_mocks(monkeypatch, tmp_path, state):
     scanner, row_counter, membership_builder = callbacks
     async_noop = AsyncMock(return_value=None)
     monkeypatch.setenv("HLTHPRT_PTG2_SNAPSHOT_ARCH", "postgres_binary_v3")
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(process_ptg, "ptg2_temp_parent", lambda: tmp_path)
     monkeypatch.setattr(
         process_ptg,

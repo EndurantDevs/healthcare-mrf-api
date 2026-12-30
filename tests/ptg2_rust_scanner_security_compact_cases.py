@@ -1,26 +1,27 @@
 from __future__ import annotations
 
 from tests.ptg2_rust_scanner_security_support import (
+    _COMPACT_OPTIONAL_PATH_NAMES,
+    _SHARED_GRAPH_DIRECTION_SPECS,
+    Path,
+    SimpleNamespace,
+    WitnessPayloadLimitError,
+    _binary,
+    _compact_kwargs,
+    _config,
+    _factor_frame_process,
+    _frame,
+    _Process,
+    _valid_shared_graph_summary,
     asyncio,
     io,
     json,
     os,
-    signal,
-    Path,
-    SimpleNamespace,
     pytest,
     rust_scanner,
-    WitnessPayloadLimitError,
-    _SHARED_GRAPH_DIRECTION_SPECS,
-    _COMPACT_OPTIONAL_PATH_NAMES,
-    _frame,
-    _Process,
-    _binary,
-    _config,
-    _compact_kwargs,
-    _factor_frame_process,
-    _valid_shared_graph_summary,
+    signal,
 )
+
 
 @pytest.mark.asyncio
 async def test_shared_graph_conversion_precondition_failures(tmp_path, monkeypatch) -> None:
@@ -176,16 +177,20 @@ def test_compact_no_stderr_and_setup_cleanup_paths(tmp_path, monkeypatch) -> Non
     binary = _binary(tmp_path)
     valid = _frame("scanner_config", _config()) + _frame("scanner_summary", {})
     process = _Process(valid, stderr=None, returncode=0)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_args, **_kwargs: process)
-    assert len(
-        list(
-            rust_scanner._iter_compact_serving_records_rust(
-                tmp_path / "input",
-                **_compact_kwargs(tmp_path),
+    assert (
+        len(
+            list(
+                rust_scanner._iter_compact_serving_records_rust(
+                    tmp_path / "input",
+                    **_compact_kwargs(tmp_path),
+                )
             )
         )
-    ) == 2
+        == 2
+    )
 
     process = _Process(None, stderr=b"", returncode=0)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_args, **_kwargs: process)
@@ -220,6 +225,7 @@ def test_compact_setup_joins_started_thread_on_late_setup_failure(
         def join(self, *_args, **_kwargs):
             self.joined = True
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_args, **_kwargs: process)
     monkeypatch.setattr(rust_scanner.threading, "Thread", Thread)
@@ -243,6 +249,7 @@ def test_compact_mid_frame_timeout_reports_running_status(tmp_path, monkeypatch)
             return 0
 
     process = TimeoutProcess(b"item\t2\nx", stderr=None, returncode=None)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_args, **_kwargs: process)
     with pytest.raises(RuntimeError, match="still running after stdout closed"):

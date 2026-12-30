@@ -17,7 +17,6 @@ from process.ptg_parts.ptg2_shared_blocks import (
     shared_block_hash,
 )
 
-
 _PG_COPY_HEADER = b"PGCOPY\n\xff\r\n\0" + struct.pack(">II", 0, 0)
 
 
@@ -56,7 +55,16 @@ def _graph_compilation(
 
 
 class _FixtureSession:
-    async def execute(self, _statement, _parameters):
+    async def execute(self, statement, _parameters):
+        sql = str(statement)
+        if "ptg2_v4_provider_set_npi_prefix" in sql:
+            return (
+                {
+                    "provider_set_key": 5,
+                    "member_count": 1,
+                    "member_digest": v4_audit._v4_npi_prefix_digest((4,)),
+                },
+            )
         return ({"npi": 1_234_567_890, "npi_key": 4},)
 
 
@@ -77,22 +85,31 @@ class _FixtureReader:
         self.calls.append((relation, edges))
         return {edge: True for edge in edges}
 
+    async def ordered_members(self, relation, owner_keys):
+        owner_keys = tuple(sorted(owner_keys))
+        self.calls.append((relation, owner_keys))
+        assert relation == "set_npi_prefix_override"
+        return {owner_key: (4,) for owner_key in owner_keys}
+
 
 def _fragmented_bitmap_fixture():
     object_kind = "v4_npi_groups_exact_heavy_bitmap_v1"
     header = b"PTG2V4BM" + struct.pack("<IIII", 7, 100, 24, 6)
 
     def frame(fragment_no, entry_count, fragment_payload):
-        return struct.pack(
-            "<8sIIIIII",
-            b"PTG2V4BF",
-            7,
-            100,
-            24,
-            6,
-            fragment_no,
-            entry_count,
-        ) + fragment_payload
+        return (
+            struct.pack(
+                "<8sIIIIII",
+                b"PTG2V4BF",
+                7,
+                100,
+                24,
+                6,
+                fragment_no,
+                entry_count,
+            )
+            + fragment_payload
+        )
 
     logical_payloads = (
         header + bytes((0b00000111,)),
@@ -103,20 +120,12 @@ def _fragmented_bitmap_fixture():
         frame(1, 3, logical_payloads[1]),
     )
     coordinates_by_pair = {
-        (7, 0): v4_audit.V4SnapshotMapCoordinate(
-            object_kind, 7, 0, 3, b"a" * 32
-        ),
-        (7, 1): v4_audit.V4SnapshotMapCoordinate(
-            object_kind, 7, 1, 3, b"b" * 32
-        ),
+        (7, 0): v4_audit.V4SnapshotMapCoordinate(object_kind, 7, 0, 3, b"a" * 32),
+        (7, 1): v4_audit.V4SnapshotMapCoordinate(object_kind, 7, 1, 3, b"b" * 32),
     }
     blocks_by_hash = {
-        b"a" * 32: v4_audit._V4PhysicalBlock(
-            b"a" * 32, object_kind, 3, framed_payloads[0]
-        ),
-        b"b" * 32: v4_audit._V4PhysicalBlock(
-            b"b" * 32, object_kind, 3, framed_payloads[1]
-        ),
+        b"a" * 32: v4_audit._V4PhysicalBlock(b"a" * 32, object_kind, 3, framed_payloads[0]),
+        b"b" * 32: v4_audit._V4PhysicalBlock(b"b" * 32, object_kind, 3, framed_payloads[1]),
     }
     return object_kind, logical_payloads, coordinates_by_pair, blocks_by_hash
 
@@ -175,9 +184,27 @@ def test_provider_set_witness_rejects_digest_or_order_corruption(tmp_path):
     [
         (
             "pattern_v1",
-            ("group_patterns", "set_patterns", "pattern_groups", "group_npis_exact"),
+            (
+                "group_patterns",
+                "set_patterns",
+                "pattern_groups",
+                "pattern_sets",
+                "group_npis_exact",
+                "npi_groups_exact",
+                "npi_patterns",
+                "set_npi_prefix_override",
+            ),
         ),
-        ("direct_v1", ("set_groups_direct", "group_npis_exact")),
+        (
+            "direct_v1",
+            (
+                "set_groups_direct",
+                "group_sets_direct",
+                "group_npis_exact",
+                "npi_groups_exact",
+                "set_npi_prefix_override",
+            ),
+        ),
     ],
 )
 async def test_v4_one_member_witness_matches_v3_occurrence_fixture(
@@ -309,12 +336,8 @@ async def test_audit_heavy_bitmap_fragments_use_physical_entry_counts(
         fragment_count=2,
     )
 
-    assert await reader._heavy_payloads(manifest, {7: owner}) == {
-        7: b"".join(logical_payloads)
-    }
-    coordinates_by_pair[(7, 0)] = v4_audit.V4SnapshotMapCoordinate(
-        object_kind, 7, 0, 2, b"a" * 32
-    )
+    assert await reader._heavy_payloads(manifest, {7: owner}) == {7: b"".join(logical_payloads)}
+    coordinates_by_pair[(7, 0)] = v4_audit.V4SnapshotMapCoordinate(object_kind, 7, 0, 2, b"a" * 32)
     with pytest.raises(RuntimeError, match="fragment conflicts"):
         await reader._heavy_payloads(manifest, {7: owner})
 

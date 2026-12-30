@@ -11,36 +11,35 @@ import pytest
 from process.ptg_parts import ptg2_legacy_v3_metadata_contract as contract
 from process.ptg_parts import ptg2_legacy_v3_metadata_reconcile as reconcile
 from process.ptg_parts import ptg2_legacy_v3_metadata_store as store
-from tests.ptg2_legacy_v3_coverage_contract_support import (
-    DIGEST as _DIGEST,
-    INTERNAL_RUN_ID as _INTERNAL_RUN_ID,
-    OUTER_RUN_ID as _OUTER_RUN_ID,
-    SNAPSHOT_ID as _SNAPSHOT_ID,
-    SOURCE_IMPORT_ID as _SOURCE_IMPORT_ID,
-    QueryResult as _QueryResult,
-    Session as _Session,
-    coordinates as _coordinates,
-    database as _database,
-    ready_plan as _ready_plan,
-    reconcile_write as _reconcile_write,
-)
+from tests.ptg2_legacy_v3_coverage_contract_support import DIGEST as _DIGEST
+from tests.ptg2_legacy_v3_coverage_contract_support import INTERNAL_RUN_ID as _INTERNAL_RUN_ID
+from tests.ptg2_legacy_v3_coverage_contract_support import OUTER_RUN_ID as _OUTER_RUN_ID
+from tests.ptg2_legacy_v3_coverage_contract_support import SNAPSHOT_ID as _SNAPSHOT_ID
+from tests.ptg2_legacy_v3_coverage_contract_support import SOURCE_IMPORT_ID as _SOURCE_IMPORT_ID
+from tests.ptg2_legacy_v3_coverage_contract_support import QueryResult as _QueryResult
+from tests.ptg2_legacy_v3_coverage_contract_support import Session as _Session
+from tests.ptg2_legacy_v3_coverage_contract_support import coordinates as _coordinates
+from tests.ptg2_legacy_v3_coverage_contract_support import database as _database
+from tests.ptg2_legacy_v3_coverage_contract_support import ready_plan as _ready_plan
+from tests.ptg2_legacy_v3_coverage_contract_support import reconcile_write as _reconcile_write
+
 
 def test_contract_payload_timestamp_and_stale_age_edges() -> None:
     assert contract._payload(None) == {}
     assert contract._payload({"payload": "not-a-map"}) == {}
-    assert contract._payload({"payload": {"status": "running"}}) == {
-        "status": "running"
-    }
+    assert contract._payload({"payload": {"status": "running"}}) == {"status": "running"}
     assert contract._timestamp(None) is None
     assert contract._timestamp("not-a-date") is None
     assert contract._timestamp(dt.datetime(2026, 8, 1)).tzinfo is dt.UTC
-    assert contract._timestamp("2026-08-01T02:00:00+02:00") == dt.datetime(
-        2026, 8, 1, tzinfo=dt.UTC
+    assert contract._timestamp("2026-08-01T02:00:00+02:00") == dt.datetime(2026, 8, 1, tzinfo=dt.UTC)
+    assert (
+        contract._stale_age_seconds(
+            {"internal_run": {"payload": {"heartbeat_at": "2026-08-02Z"}}},
+            dt.datetime(2026, 8, 1, tzinfo=dt.UTC),
+        )
+        == 0
     )
-    assert contract._stale_age_seconds(
-        {"internal_run": {"payload": {"heartbeat_at": "2026-08-02Z"}}},
-        dt.datetime(2026, 8, 1, tzinfo=dt.UTC),
-    ) == 0
+
 
 def test_contract_attachment_reasons_report_every_catalog_failure() -> None:
     counts_by_name = {name: 1 for name in contract.ALLOWED_ATTACHMENT_NAMES}
@@ -65,6 +64,7 @@ def test_contract_attachment_reasons_report_every_catalog_failure() -> None:
         "legacy_suffix_unproved",
         "legacy_dynamic_relation_present",
     }
+
 
 def test_contract_state_reasons_report_all_invalid_state_views() -> None:
     reasons, source_import_id = contract._state_reasons(
@@ -143,13 +143,9 @@ def test_contract_existing_audit_paths(monkeypatch) -> None:
         "capabilities_ready": True,
     }
     monkeypatch.setattr(contract, "reconciled_state_reasons", lambda _review: ["audit_changed"])
-    rejected = contract._existing_audit_plan(
-        observation_by_field, {}, **arguments_by_name
-    )
+    rejected = contract._existing_audit_plan(observation_by_field, {}, **arguments_by_name)
     monkeypatch.setattr(contract, "reconciled_state_reasons", lambda _review: [])
-    accepted = contract._existing_audit_plan(
-        observation_by_field, {}, **arguments_by_name
-    )
+    accepted = contract._existing_audit_plan(observation_by_field, {}, **arguments_by_name)
     assert rejected["reason_codes"] == ["audit_changed"]
     assert accepted["status"] == "already_reconciled"
     assert accepted["plan_digest"] == _DIGEST
@@ -231,7 +227,7 @@ async def test_reconcile_lock_target_uses_both_durable_locks(monkeypatch) -> Non
     relation_lock = AsyncMock()
     monkeypatch.setattr(
         reconcile,
-        "acquire_ptg2_source_lifecycle_lock",
+        "acquire_ptg2_lifecycle_lock",
         lifecycle_lock,
     )
     monkeypatch.setattr(reconcile, "lock_legacy_v3_reconcile_relations", relation_lock)
@@ -247,10 +243,7 @@ async def test_reconcile_lock_target_uses_both_durable_locks(monkeypatch) -> Non
     assert len(session.calls) == 3
     assert session.calls[1][1]["lock_key"].endswith(_SOURCE_IMPORT_ID)
     assert session.calls[2][1]["pair_lock_key"].startswith(reconcile._PAIR_LOCK_NAMESPACE)
-    lifecycle_lock.assert_awaited_once_with(
-        session,
-        source_key=_SOURCE_IMPORT_ID,
-    )
+    lifecycle_lock.assert_awaited_once_with(session)
     assert relation_lock.await_args.kwargs["control_schema_name"] == "source_authority"
 
 
@@ -300,9 +293,9 @@ def test_reconcile_review_locked_plan(monkeypatch, status, plan_digest, error) -
         with pytest.raises(reconcile.LegacyV3MetadataConflict, match=error):
             reconcile._review_locked_plan({}, {}, coordinates=_coordinates(), reviewed_digest=_DIGEST)
     else:
-        assert reconcile._review_locked_plan(
-            {}, {}, coordinates=_coordinates(), reviewed_digest=_DIGEST
-        ) is plan_by_field
+        assert (
+            reconcile._review_locked_plan({}, {}, coordinates=_coordinates(), reviewed_digest=_DIGEST) is plan_by_field
+        )
 
 
 @pytest.mark.asyncio
@@ -351,7 +344,11 @@ async def test_reconcile_transaction_handles_new_and_existing_fence(monkeypatch,
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("status", "postcheck_absence", "expected_state"),
-    (("already_reconciled", None, "already_reconciled"), ("ready", False, "applied_postcheck_red"), ("ready", True, "applied")),
+    (
+        ("already_reconciled", None, "already_reconciled"),
+        ("ready", False, "applied_postcheck_red"),
+        ("ready", True, "applied"),
+    ),
 )
 async def test_reconcile_public_execution_reports_terminal_state(
     monkeypatch, status: str, postcheck_absence, expected_state: str
@@ -409,9 +406,7 @@ async def test_store_relation_lock_includes_present_attachments(monkeypatch) -> 
         "has_relation",
         AsyncMock(side_effect=lambda _session, _schema, table_name: table_name == first_table),
     )
-    await store.lock_legacy_v3_reconcile_relations(
-        session, schema_name="mrf", control_schema_name="source_authority"
-    )
+    await store.lock_legacy_v3_reconcile_relations(session, schema_name="mrf", control_schema_name="source_authority")
     statement = session.calls[0][0]
     assert statement.startswith("LOCK TABLE")
     assert f'"mrf"."{first_table}"' in statement

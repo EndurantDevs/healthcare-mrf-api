@@ -16,19 +16,18 @@ from typing import Any
 
 import pytest
 
+from process.ptg_parts.ptg2_provider_quarantine import (
+    provider_identifier_quarantine_payload,
+)
 from process.ptg_parts.ptg2_shared_finalize import (
     attach_v3_dictionary_contract,
     attach_v3_source_run_contract,
     write_v3_finalizer_input_manifest,
 )
-from process.ptg_parts.ptg2_provider_quarantine import (
-    provider_identifier_quarantine_payload,
-)
 from process.ptg_parts.ptg2_source_witness import (
     build_persisted_source_witness,
     decode_persisted_source_witness,
 )
-
 from tests.ptg2_scanner_v3_release_support import (
     _AUDIT_CANDIDATE_RECORD,
     _MIB,
@@ -51,6 +50,7 @@ from tests.ptg2_scanner_v3_release_support import (
     _v3_finalizer_test_resource_args,
 )
 
+
 def _bridge_scanner_frames(tmp_path: Path, monkeypatch) -> tuple[list, Path]:
     scanner_binary = _built_scanner_binary()
     artifact = tmp_path / "bridge-input.json"
@@ -60,6 +60,7 @@ def _bridge_scanner_frames(tmp_path: Path, monkeypatch) -> tuple[list, Path]:
     )
     rust_scanner = _load_isolated_rust_scanner(monkeypatch)
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: scanner_binary)
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setenv("HLTHPRT_PTG2_SNAPSHOT_ARCH", "postgres_binary_v3")
     monkeypatch.setenv("HLTHPRT_PTG2_RUST_TOP_LEVEL_BYTE_SCAN", "true")
     lean_copy_path = tmp_path / "bridge-manifest-lean.copy"
@@ -87,11 +88,7 @@ def _summary_file_entries(
     frame_kind: str,
     keys: tuple[str, ...],
 ) -> list[dict]:
-    return [
-        {key: frame_payload[key] for key in keys}
-        for kind, frame_payload in scanner_frames
-        if kind == frame_kind
-    ]
+    return [{key: frame_payload[key] for key in keys} for kind, frame_payload in scanner_frames if kind == frame_kind]
 
 
 def _assert_bridge_source_run_contracts(summary: dict, config: dict) -> None:
@@ -119,15 +116,9 @@ def _assert_bridge_source_run_contracts(summary: dict, config: dict) -> None:
         scanner_summary=summary,
     )
     dictionary_contract = dictionaries[0]["code_dictionary_source_contract"]
-    assert dictionary_contract["file_count"] == summary[
-        "serving_code_dictionary_files"
-    ]
-    assert dictionary_contract["row_count"] == summary[
-        "serving_code_dictionary_rows"
-    ]
-    assert dictionary_contract["byte_count"] == summary[
-        "serving_code_dictionary_bytes"
-    ]
+    assert dictionary_contract["file_count"] == summary["serving_code_dictionary_files"]
+    assert dictionary_contract["row_count"] == summary["serving_code_dictionary_rows"]
+    assert dictionary_contract["byte_count"] == summary["serving_code_dictionary_bytes"]
     assert dictionary_contract["files"] == sorted(
         dictionary_contract["files"],
         key=lambda value: (value["sha256"], value["row_count"], value["bytes"]),
@@ -159,12 +150,7 @@ def test_python_bridge_collects_partition_paths_in_scanner_summary(tmp_path, mon
         "v3_serving_code_dictionary_file",
         ("path", "row_count", "bytes", "format", "version", "sha256"),
     )
-    for entry in (
-        summary["serving_run_partition_files"]
-        + summary["serving_run_code_dictionary_files"]
-    ):
-        assert entry["sha256"] == hashlib.sha256(
-            Path(entry["path"]).read_bytes()
-        ).hexdigest()
+    for entry in summary["serving_run_partition_files"] + summary["serving_run_code_dictionary_files"]:
+        assert entry["sha256"] == hashlib.sha256(Path(entry["path"]).read_bytes()).hexdigest()
     _assert_bridge_source_run_contracts(summary, config)
     assert not lean_copy_path.exists()

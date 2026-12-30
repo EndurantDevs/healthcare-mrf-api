@@ -29,6 +29,7 @@ from process.ptg_parts.live_progress import (
     current_live_progress_context,
     write_live_progress,
 )
+from process.ptg_parts.ptg2_shared_finalize import _finite_process_memory_limit_bytes
 
 PTG2_V4_GRAPH_COMPILER_BIN_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4_BIN"
 PTG2_V4_GRAPH_SUMMARY_FORMAT = "ptg2_provider_graph_v4_factor_adaptive_v1"
@@ -1341,14 +1342,34 @@ PTG2_V4_GRAPH_ENCODING_POLICY: Mapping[str, int] = MappingProxyType(
 )
 
 
+_V4_GRAPH_MODEL_MEMORY_RESERVE_BYTES = 1024 * 1024 * 1024
+
+
+def _default_max_estimated_model_bytes() -> int:
+    """Resolve compiler model memory ceiling, clamping defaults to container memory."""
+
+    env_name = graph_admission_environment_name(PTG2_V4_GRAPH_MAX_MODEL_BYTES_ENV)
+    raw = os.getenv(env_name)
+    if raw is not None and raw.strip():
+        return _positive_env_int(env_name, PTG2_V4_GRAPH_DEFAULT_MAX_MODEL_BYTES)
+    process_memory_limit = _finite_process_memory_limit_bytes()
+    if process_memory_limit is None or process_memory_limit <= 0:
+        return PTG2_V4_GRAPH_DEFAULT_MAX_MODEL_BYTES
+    headroom_budget = min(
+        (process_memory_limit * 3) // 4,
+        max(
+            process_memory_limit - _V4_GRAPH_MODEL_MEMORY_RESERVE_BYTES,
+            process_memory_limit // 2,
+        ),
+    )
+    return max(1, min(PTG2_V4_GRAPH_DEFAULT_MAX_MODEL_BYTES, headroom_budget))
+
+
 def _resource_admission_option_defaults() -> dict[str, int]:
     """Read build-time memory and factor-edge admission limits."""
 
     return {
-        "max_estimated_model_bytes": _positive_env_int(
-            graph_admission_environment_name(PTG2_V4_GRAPH_MAX_MODEL_BYTES_ENV),
-            PTG2_V4_GRAPH_DEFAULT_MAX_MODEL_BYTES,
-        ),
+        "max_estimated_model_bytes": _default_max_estimated_model_bytes(),
         "max_factor_edges": _positive_env_int(
             graph_admission_environment_name(PTG2_V4_GRAPH_MAX_FACTOR_EDGES_ENV),
             PTG2_V4_GRAPH_DEFAULT_MAX_FACTOR_EDGES,
