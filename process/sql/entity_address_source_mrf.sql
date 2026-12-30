@@ -1,0 +1,42 @@
+            SELECT
+                'npi'::varchar AS entity_type,
+                a.npi::varchar AS entity_id,
+                a.npi::bigint AS npi,
+                NULL::bigint AS inferred_npi,
+                NULL::float8 AS inference_confidence,
+                NULL::varchar AS inference_method,
+                {{ENTITY_NAME_SQL}} AS entity_name,
+                {{ENTITY_SUBTYPE_SQL}} AS entity_subtype,
+                COALESCE(NULLIF(a.type, ''), 'practice')::varchar AS type,
+                {{TAXONOMY_ARRAY_SQL}} AS taxonomy_array,
+                {{PLANS_NETWORK_ARRAY_SQL}} AS plans_network_array,
+                {{PROCEDURES_ARRAY_SQL}} AS procedures_array,
+                {{MEDICATIONS_ARRAY_SQL}} AS medications_array,
+                ARRAY[]::varchar[] AS aca_plan_array,
+                ARRAY[]::varchar[] AS aca_network_array,
+                ARRAY[]::varchar[] AS ptg_plan_array,
+                ARRAY[]::varchar[] AS ptg_source_array,
+                ARRAY[]::varchar[] AS group_plan_array,
+                '{{BASE_ADDRESS_VERSION}}'::varchar AS base_address_version,
+                a.first_line::varchar AS first_line,
+                a.second_line::varchar AS second_line,
+                a.city_name::varchar AS city_name,
+                a.state_name::varchar AS state_name,
+                a.postal_code::varchar AS postal_code,
+                COALESCE(NULLIF(a.country_code, ''), 'US')::varchar AS country_code,
+                a.telephone_number::varchar AS telephone_number,
+                a.fax_number::varchar AS fax_number,
+                a.formatted_address::varchar AS formatted_address,
+                a.lat::numeric AS lat,
+                a.long::numeric AS long,
+                a.date_added::date AS date_added,
+                a.place_id::varchar AS place_id,
+                {{ADDRESS_KEY_SQL}} AS address_key,
+                {{SEMANTIC_NOW_SQL}}::timestamp AS updated_at,
+                'mrf'::varchar AS address_source,
+                ('mrf:' || a.npi::varchar || ':' || COALESCE(a.type, '') || ':' || COALESCE(a.checksum::varchar, '0'))::varchar AS source_record_id
+              FROM {{DB_SCHEMA}}.mrf_address AS a
+              {{NPI_JOIN_SQL}}
+              {{PA_FROM_SQL}}
+             WHERE a.npi IS NOT NULL
+               AND {{ADDRESS_PREDICATE_SQL}}
