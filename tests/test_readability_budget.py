@@ -738,3 +738,119 @@ def test_importer_guards_block_custody_rehash_and_paged_copy_loops(tmp_path):
         if issue["reason"] == "python_paged_copy_loop"
     } == {"paged_loop", "paged_for", "paged_async_for", "paged_nested_loop"}
     assert readability_budget.main(["--repo-root", str(tmp_path)]) == 1
+
+
+def test_readability_budget_blocks_existing_oversized_function_growth(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    module = package / "module.py"
+    module.write_text(
+        textwrap.dedent(
+            """\
+            def oversized():
+                \"\"\"Existing oversized function.\"\"\"
+                first = 1
+                second = 2
+                third = 3
+                return first + second + third
+            """
+        ),
+        encoding="utf-8",
+    )
+    _write_config(tmp_path)
+    assert readability_budget.main(["--repo-root", str(tmp_path), "--write-baseline"]) == 0
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 0
+
+    module.write_text(
+        textwrap.dedent(
+            """\
+            def oversized():
+                \"\"\"Existing oversized function.\"\"\"
+                first = 1
+                second = 2
+                third = 3
+                fourth = 4
+                return first + second + third + fourth
+            """
+        ),
+        encoding="utf-8",
+    )
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 1
+
+
+def test_readability_budget_blocks_new_or_newly_crossed_huge_file(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    existing = package / "growing.py"
+    existing.write_text("answer = 1\n" * 4, encoding="utf-8")
+    _write_config(tmp_path)
+    config_path = tmp_path / "readability-budget.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["thresholds"]["huge_file_lines"] = 5
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    _commit_paths(tmp_path, "baseline", "pkg/growing.py")
+    base_revision = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert readability_budget.main(["--repo-root", str(tmp_path), "--write-baseline"]) == 0
+
+    existing.write_text("answer = 1\n" * 6, encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path), "--base", base_revision]) == 1
+
+    existing.write_text("answer = 1\n" * 4, encoding="utf-8")
+    (package / "brand_new.py").write_text("answer = 1\n" * 6, encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path), "--base", base_revision]) == 1
+
+
+def test_readability_budget_ergonomic_naming_and_short_docstring_rules(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "clean.py").write_text(
+        textwrap.dedent(
+            """\
+            class ResponseBox:
+                @property
+                def status_code(self) -> int:
+                    return 200
+
+            def _table_exists(existing_names: list[str]) -> bool:
+                return bool(existing_names)
+
+            def short_helper() -> dict[str, int]:
+                response = {"ok": 1}
+                def nested_step() -> int:
+                    return response["ok"]
+                return {"ok": nested_step()}
+
+            def summarize_rows(plan_rows: list[dict[str, int]]) -> list[int]:
+                \"\"\"Collect positive identifiers from plan rows.\"\"\"
+                collected_ids = [row["id"] for row in plan_rows]
+                for row in plan_rows:
+                    if row["id"] > 0:
+                        collected_ids.append(row["id"])
+                return collected_ids
+            """
+        ),
+        encoding="utf-8",
+    )
+    _write_config(tmp_path)
+    config_path = tmp_path / "readability-budget.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["thresholds"]["min_public_docstring_lines"] = 6
+    config["thresholds"]["min_docstring_function_lines"] = 20
+    config["thresholds"]["max_function_lines"] = 20
+    config["thresholds"]["min_ambiguous_variable_scope_lines"] = 4
+    config["thresholds"]["max_single_letter_scope_lines"] = 10
+    config["readability"]["enforce_dict_name_markers"] = False
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    snapshot = readability_budget.build_snapshot(tmp_path, config)
+    assert snapshot["issue_counts"]["collection_name_mismatch"] == 0
+    assert snapshot["issue_counts"]["boolean_name_mismatch"] == 0
+    assert snapshot["issue_counts"]["missing_contract_docstrings"] == 0
+    assert snapshot["issue_counts"]["ambiguous_variable_names"] == 0

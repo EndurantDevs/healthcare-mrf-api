@@ -49,6 +49,7 @@
     "min_ambiguous_variable_scope_lines": 30,
     "max_single_letter_scope_lines": 15,
     "min_docstring_function_lines": 60,
+    "min_public_docstring_lines": 15,
     "max_parameters": 8,
     "max_locals": 25
   },
@@ -162,6 +163,7 @@
       "use_",
       "uses_"
     ],
+    "enforce_dict_name_markers": false,
     "dict_name_markers": [
       "by_",
       "_by_",

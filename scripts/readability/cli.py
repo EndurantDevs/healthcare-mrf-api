@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,12 @@ from .source_files import collect_issues
 
 DEFAULT_CONFIG = "readability-budget.json"
 DEFAULT_BASELINE = "readability-baseline.json"
+_GROWTH_METRIC_BY_CATEGORY = {
+    "deep_nesting": "depth",
+    "long_functions": "lines",
+    "too_many_locals": "locals",
+    "too_many_parameters": "parameters",
+}
 
 
 def build_snapshot(
@@ -27,13 +33,9 @@ def build_snapshot(
         "rules": _rules_snapshot(config),
         "thresholds": config["thresholds"],
         "issues": {
-            category: [issue.to_json() for issue in values]
-            for category, values in sorted(issues_by_category.items())
+            category: [issue.to_json() for issue in values] for category, values in sorted(issues_by_category.items())
         },
-        "issue_counts": {
-            category: len(values)
-            for category, values in sorted(issues_by_category.items())
-        },
+        "issue_counts": {category: len(values) for category, values in sorted(issues_by_category.items())},
     }
 
 
@@ -88,9 +90,7 @@ def _rules_snapshot(config: dict[str, Any]) -> dict[str, Any]:
     return {
         "exclude_globs": config.get("exclude_globs", []),
         "include_suffixes": config.get("include_suffixes", [".py"]),
-        "inline_suppression_patterns": config.get(
-            "inline_suppression_patterns", []
-        ),
+        "inline_suppression_patterns": config.get("inline_suppression_patterns", []),
         "readability": config.get("readability", {}),
         "source_roots": config.get("source_roots", []),
         "thresholds": config.get("thresholds", {}),
@@ -104,10 +104,25 @@ def _baseline_snapshot(snapshot: dict[str, Any]) -> dict[str, Any]:
         "thresholds": snapshot.get("thresholds", {}),
         "issue_counts": snapshot.get("issue_counts", {}),
         "issue_ids": {
-            category: sorted(issue["id"] for issue in issues)
-            for category, issues in snapshot.get("issues", {}).items()
+            category: sorted(issue["id"] for issue in issues) for category, issues in snapshot.get("issues", {}).items()
         },
+        "issue_metrics": _baseline_issue_metrics(snapshot),
     }
+
+
+def _baseline_issue_metrics(snapshot: dict[str, Any]) -> dict[str, dict[str, int]]:
+    metrics_by_category: dict[str, dict[str, int]] = {}
+    for category, metric_key in _GROWTH_METRIC_BY_CATEGORY.items():
+        ceiling_by_id: dict[str, int] = {}
+        for issue in snapshot.get("issues", {}).get(category, []):
+            raw_value = issue.get(metric_key)
+            if isinstance(raw_value, int) and not isinstance(raw_value, bool):
+                issue_id = _comparison_issue_id(category, issue["id"])
+                previous = ceiling_by_id.get(issue_id)
+                ceiling_by_id[issue_id] = raw_value if previous is None else max(previous, raw_value)
+        if ceiling_by_id:
+            metrics_by_category[category] = dict(sorted(ceiling_by_id.items()))
+    return metrics_by_category
 
 
 def _comparison_issue_id(category: str, issue_id: str) -> str:
@@ -127,25 +142,44 @@ def _comparison_issue_id(category: str, issue_id: str) -> str:
 def _issue_ids(snapshot: dict[str, Any], category: str) -> Counter[str]:
     issue_ids = snapshot.get("issue_ids", {}).get(category)
     if issue_ids is None:
-        issue_ids = [
-            issue["id"] for issue in snapshot.get("issues", {}).get(category, [])
-        ]
+        issue_ids = [issue["id"] for issue in snapshot.get("issues", {}).get(category, [])]
     return Counter(_comparison_issue_id(category, issue_id) for issue_id in issue_ids)
+
+
+def _exceeds_metric_ceiling(
+    issue: dict[str, Any],
+    issue_id: str,
+    metric_key: str | None,
+    metric_limits: dict[str, int],
+) -> int | None:
+    if not metric_key or issue_id not in metric_limits:
+        return None
+    current_metric = issue.get(metric_key)
+    baseline_limit = metric_limits[issue_id]
+    if isinstance(current_metric, int) and not isinstance(current_metric, bool) and current_metric > baseline_limit:
+        return baseline_limit
+    return None
 
 
 def _new_issues(current: dict[str, Any], baseline: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     new_by_category: dict[str, list[dict[str, Any]]] = {}
+    baseline_metrics = baseline.get("issue_metrics") or {}
     for category, current_issues in current.get("issues", {}).items():
         if category == "long_files":
             continue
         remaining_ids = _issue_ids(baseline, category)
+        metric_key = _GROWTH_METRIC_BY_CATEGORY.get(category)
+        metric_limits = baseline_metrics.get(category, {}) if metric_key else {}
         new_items = []
         for issue in current_issues:
             issue_id = _comparison_issue_id(category, issue["id"])
-            if remaining_ids[issue_id]:
-                remaining_ids[issue_id] -= 1
-            else:
+            if not remaining_ids[issue_id]:
                 new_items.append(issue)
+                continue
+            remaining_ids[issue_id] -= 1
+            baseline_limit = _exceeds_metric_ceiling(issue, issue_id, metric_key, metric_limits)
+            if baseline_limit is not None:
+                new_items.append({**issue, "baseline_limit": baseline_limit})
         if new_items:
             new_by_category[category] = new_items
     return new_by_category
