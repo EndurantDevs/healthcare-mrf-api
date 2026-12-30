@@ -578,6 +578,108 @@ def _is_first_health_route_parent(launch, ancestor_by_field, current_params):
     return True
 
 
+def _specialized_stopped_route_scopes():
+    """Return source scopes handled by dedicated stopped-retry validators."""
+    from process import first_health_directory_integration as first_health
+    from process import provider_directory_anthem as anthem
+    from process import provider_directory_bcbs_mi as bcbs_mi
+    from process import provider_directory_centene as centene
+    from process import provider_directory_molina as molina
+    from process.provider_directory_rooted_graph_source_contract import (
+        PROVIDER_DIRECTORY_ROOTED_GRAPH_API_BASE,
+        PROVIDER_DIRECTORY_ROOTED_GRAPH_SOURCE_ID,
+    )
+
+    return frozenset(
+        {
+            (PROVIDER_DIRECTORY_ROOTED_GRAPH_SOURCE_ID, PROVIDER_DIRECTORY_ROOTED_GRAPH_API_BASE),
+            (anthem.SOURCE_ID, anthem.API_BASE),
+            (molina.SOURCE_ID, molina.API_BASE),
+            (bcbs_mi.SOURCE_ID, bcbs_mi.API_BASE),
+            (centene.SOURCE_ID, centene.API_BASE),
+            (first_health.SOURCE_ID, first_health.ENDPOINT_SCOPE),
+        }
+    )
+
+
+def _stopped_proxy_mode(launch, ancestor_by_field):
+    """Return True for valid proxied lineage, False for direct, or None on proxy drift."""
+    from api.provider_directory_source_worker import FHIRSourcePublicationLaunch
+
+    binding = ancestor_by_field.get("source_http_proxy_binding")
+    cooldowns = ancestor_by_field.get("source_http_proxy_cooldowns")
+    if binding is None and cooldowns is None:
+        return None if launch.pool_secret_name else False
+    is_publication_launch = type(launch) is FHIRSourcePublicationLaunch
+    has_expected_pool = (
+        not launch.pool_secret_name
+        if is_publication_launch and not launch.edition_secret
+        else bool(launch.pool_secret_name)
+    )
+    if (
+        not has_expected_pool
+        or type(binding) is not dict
+        or binding.get("source_id") != launch.source_id
+        or binding.get("endpoint_scope") != launch.endpoint_scope
+        or cooldowns is None
+    ):
+        return None
+    return True
+
+
+def _has_valid_checkpointed_paged_scans(selected_resources, group, resource_rows):
+    """Verify sequential checkpointed-paged scan snapshots and untouched omitted resources."""
+    timings, scans = group.get("resource_fetch_timing"), group.get("resource_scans")
+    active_modes = {"initializing", "census", "checkpointed_paged", "checkpoint_complete"}
+    if (
+        not selected_resources
+        or type(timings) is not dict
+        or type(scans) is not dict
+        or not selected_resources.issubset(timings)
+        or not scans
+        or not set(scans).issubset(selected_resources)
+    ):
+        return False
+    if any(
+        not _is_unserved_partition_resource(timings, resource_rows, name) for name in selected_resources - set(scans)
+    ):
+        return False
+    has_active_scan = False
+    for name, scan in scans.items():
+        timing = timings.get(name)
+        if type(timing) is not dict:
+            return False
+        fetch_mode = timing.get("fetch_mode")
+        if _is_unserved_scan(scan):
+            if fetch_mode != "not_started":
+                return False
+            continue
+        if fetch_mode not in active_modes or not _is_valid_anthem_scan(scan):
+            return False
+        has_active_scan = True
+    return has_active_scan
+
+
+def _is_checkpointed_paged_route_parent(launch, ancestor_by_field, current_params):
+    """Admit stopped standard checkpointed-paged runs with verified stop proof and proxy parity."""
+    from process.control_cancel import has_terminalized_active_worker_cancel_signal
+    from process.provider_directory_fhir import _selected_resources
+
+    if (launch.source_id, launch.endpoint_scope) in _specialized_stopped_route_scopes():
+        return False
+    if not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal")):
+        return False
+    allow_proxy_audit = _stopped_proxy_mode(launch, ancestor_by_field)
+    if allow_proxy_audit is None:
+        return False
+    group = _partition_audit_group(launch, ancestor_by_field, current_params, allow_proxy_audit=allow_proxy_audit)
+    if group is None:
+        return False
+    selected_resources = set(_selected_resources(ancestor_by_field["params"].get("resources")))
+    resource_rows = ancestor_by_field.get("source_audit", {}).get("resource_rows")
+    return _has_valid_checkpointed_paged_scans(selected_resources, group, resource_rows)
+
+
 async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, current_params, *, intermediates=()):
     """Admit a checked predecessor only while its exact worker is freshly stopped."""
     from api import control_workers as workers
@@ -611,6 +713,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
         or _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params)
         or _is_centene_route_parent(launch, ancestor_by_field, current_params)
         or _is_first_health_route_parent(launch, ancestor_by_field, current_params)
+        or _is_checkpointed_paged_route_parent(launch, ancestor_by_field, current_params)
         or has_no_proxy_audit
         and (
             type(launch) is FHIRSourceWorkerLaunch
