@@ -237,6 +237,7 @@ def test_retention_policy_survives_both_prepared_doctors_extension_orders(addres
         "process.address_corroboration_aliases",
         "process.entity_address_rows_native",
         "process.entity_address_rows_preparation",
+        "db.models.schema_helpers",
     ],
 )
 def test_mapper_digest_binds_desired_projection_code(monkeypatch, module_name):

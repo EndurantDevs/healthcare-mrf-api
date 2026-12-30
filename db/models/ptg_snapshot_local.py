@@ -21,7 +21,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 
 from db.connection import Base
-from db.models._legacy import _PTG2_DATABASE_SCHEMA
+from db.models.schema_helpers import PTG2_DATABASE_SCHEMA as _PTG2_DATABASE_SCHEMA
 
 __all__ = (
     "PTG2V4NPIPrefix",

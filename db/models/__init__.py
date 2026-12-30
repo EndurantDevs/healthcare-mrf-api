@@ -1,89 +1,1014 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
+"""Explicit public registry of ORM models for Alembic metadata and runtime queries."""
 
-from db.connection import Base, db
-from db.models._legacy import *
-from db.models.cms_care_compare import *
-from db.models.company_group_registry import *
-from db.models.company_registry import *
-from db.models.company_registry_assertions import *
-from db.models.company_registry_links import *
-from db.models.custom_import import *
-from db.models.custom_import_build_scratch import *
-from db.models.custom_import_continuation import *
-from db.models.custom_import_post_seal_audit import *
-from db.models.custom_import_query_projection import *
-from db.models.custom_import_raw_capture import *
-from db.models.custom_import_storage import *
-from db.models.facility_address_contribution import *
-from db.models.formulary_fhir import *
-from db.models.formulary_fhir_admission import *
-from db.models.hospital_price import *
-from db.models.hospital_price_facts import *
-from db.models.hospital_price_header import *
-from db.models.hospital_pricing_analytics import *
-from db.models.manual_directory_registry import *
-from db.models.network_membership_draft import *
-from db.models.network_registry import *
-from db.models.network_serving import *
-from db.models.provider_directory_cms_npd_resource_witness import *
-from db.models.provider_directory_entity_identity import *
-from db.models.provider_directory_entity_redirect import *
-from db.models.provider_directory_insurance_network_identity import *
-from db.models.provider_directory_mrf_payer_binding import *
-from db.models.provider_directory_resource_identity import *
-from db.models.provider_directory_rooted_graph import *
-from db.models.provider_directory_rooted_graph_publication import *
-from db.models.provider_directory_rooted_graph_twin import *
-from db.models.provider_directory_uhc_flex import *
-from db.models.provider_directory_uhc_flex_practitioner import *
-from db.models.provider_directory_uhc_flex_practitioner_publication import *
-from db.models.provider_directory_uhc_flex_practitioner_twin import *
-from db.models.provider_profile import *
-from db.models.provider_quality import *
-from db.models.ptg_code_dict import (
-    PTG2CodeDict as PTG2CodeDict,
+from db.connection import Base as Base
+from db.connection import db as db
+from db.json_mixin import JSONOutputMixin as JSONOutputMixin
+from db.models.address_archive import (
+    AddressArchiveV2 as AddressArchiveV2,
 )
-from db.models.ptg_code_dict import (
-    PTG2CodeToken as PTG2CodeToken,
+from db.models.addresses import AddressAliasArtifactStateV1 as AddressAliasArtifactStateV1
+from db.models.addresses import AddressAliasCandidateV1 as AddressAliasCandidateV1
+from db.models.addresses import AddressAliasRunV1 as AddressAliasRunV1
+from db.models.addresses import AddressAliasStateV1 as AddressAliasStateV1
+from db.models.addresses import AddressAliasV1 as AddressAliasV1
+from db.models.addresses import AddressArchive as AddressArchive
+from db.models.addresses import AddressPrototype as AddressPrototype
+from db.models.addresses import DoctorClinicianAddress as DoctorClinicianAddress
+from db.models.addresses import EntityAddressEvidence as EntityAddressEvidence
+from db.models.addresses import EntityAddressMedicationBridge as EntityAddressMedicationBridge
+from db.models.addresses import EntityAddressNetworkBridge as EntityAddressNetworkBridge
+from db.models.addresses import EntityAddressPlanBridge as EntityAddressPlanBridge
+from db.models.addresses import EntityAddressProcedureBridge as EntityAddressProcedureBridge
+from db.models.addresses import FacilityAnchor as FacilityAnchor
+from db.models.addresses import FacilityAnchorNPICandidate as FacilityAnchorNPICandidate
+from db.models.addresses import FacilityAnchorNPIOverride as FacilityAnchorNPIOverride
+from db.models.addresses import MRFAddress as MRFAddress
+from db.models.addresses import MRFAddressEvidence as MRFAddressEvidence
+from db.models.addresses import NPIAddress as NPIAddress
+from db.models.addresses import OpenAddressesGeocode as OpenAddressesGeocode
+from db.models.addresses import OpenAddressesZipRecovery as OpenAddressesZipRecovery
+from db.models.cms_care_compare import CMSCareCompareFacility as CMSCareCompareFacility
+from db.models.cms_care_compare import CMSCareCompareHospitalPriceLink as CMSCareCompareHospitalPriceLink
+from db.models.cms_care_compare import CMSCareCompareMeasure as CMSCareCompareMeasure
+from db.models.cms_care_compare import CMSCareCompareNPILink as CMSCareCompareNPILink
+from db.models.cms_care_compare import CMSCareCompareSourceState as CMSCareCompareSourceState
+from db.models.code_relationship import (
+    CodeRelationship as CodeRelationship,
 )
-from db.models.ptg_code_dict import (
-    PTG2SnapshotCodeMap as PTG2SnapshotCodeMap,
+from db.models.company_group_registry import (
+    CompanyGroupRegistry as CompanyGroupRegistry,
 )
-from db.models.ptg_code_dict import (
-    PTG2SnapshotCodeScope as PTG2SnapshotCodeScope,
+from db.models.company_registry import CompanyRegistry as CompanyRegistry
+from db.models.company_registry import HIOSIssuerRegistry as HIOSIssuerRegistry
+from db.models.company_registry_assertions import CompanyRegistryGroupAssertion as CompanyRegistryGroupAssertion
+from db.models.company_registry_assertions import (
+    CompanyRegistryIdentifierAssertion as CompanyRegistryIdentifierAssertion,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2GroupTaxIdentitySource as PTG2GroupTaxIdentitySource,
+from db.models.company_registry_assertions import CompanyRegistryRoleAssertion as CompanyRegistryRoleAssertion
+from db.models.company_registry_links import CompanyRegistryLinks as CompanyRegistryLinks
+from db.models.company_registry_links import RegistryCompanyLinkBatch as RegistryCompanyLinkBatch
+from db.models.custom_import import CustomImportBuildAttempt as CustomImportBuildAttempt
+from db.models.custom_import import CustomImportBuildCandidateContext as CustomImportBuildCandidateContext
+from db.models.custom_import import CustomImportBuildFamily as CustomImportBuildFamily
+from db.models.custom_import import CustomImportBuildOccurrence as CustomImportBuildOccurrence
+from db.models.custom_import import CustomImportBuildStream as CustomImportBuildStream
+from db.models.custom_import import CustomImportBuildVerification as CustomImportBuildVerification
+from db.models.custom_import import CustomImportCapture as CustomImportCapture
+from db.models.custom_import import CustomImportCaptureBundle as CustomImportCaptureBundle
+from db.models.custom_import import CustomImportCaptureParquetPart as CustomImportCaptureParquetPart
+from db.models.custom_import import CustomImportCaptureUsage as CustomImportCaptureUsage
+from db.models.custom_import import CustomImportChildCollection as CustomImportChildCollection
+from db.models.custom_import import CustomImportChildRevision as CustomImportChildRevision
+from db.models.custom_import import CustomImportChildScalar as CustomImportChildScalar
+from db.models.custom_import import CustomImportCurrentGeneration as CustomImportCurrentGeneration
+from db.models.custom_import import CustomImportDataset as CustomImportDataset
+from db.models.custom_import import CustomImportDefinitionRevision as CustomImportDefinitionRevision
+from db.models.custom_import import CustomImportEntityBinding as CustomImportEntityBinding
+from db.models.custom_import import CustomImportExecution as CustomImportExecution
+from db.models.custom_import import CustomImportFamilyChild as CustomImportFamilyChild
+from db.models.custom_import import CustomImportFamilyRevision as CustomImportFamilyRevision
+from db.models.custom_import import CustomImportField as CustomImportField
+from db.models.custom_import import CustomImportFieldAlias as CustomImportFieldAlias
+from db.models.custom_import import CustomImportFieldSlot as CustomImportFieldSlot
+from db.models.custom_import import CustomImportGeneration as CustomImportGeneration
+from db.models.custom_import import CustomImportGenerationFamily as CustomImportGenerationFamily
+from db.models.custom_import import CustomImportGenerationSeal as CustomImportGenerationSeal
+from db.models.custom_import import CustomImportLease as CustomImportLease
+from db.models.custom_import import CustomImportNoChangeSeal as CustomImportNoChangeSeal
+from db.models.custom_import import CustomImportPack as CustomImportPack
+from db.models.custom_import import CustomImportPublicationEvent as CustomImportPublicationEvent
+from db.models.custom_import import CustomImportRegistrationAuthority as CustomImportRegistrationAuthority
+from db.models.custom_import import CustomImportRejection as CustomImportRejection
+from db.models.custom_import import CustomImportRootRecord as CustomImportRootRecord
+from db.models.custom_import import CustomImportRootRevision as CustomImportRootRevision
+from db.models.custom_import import CustomImportRootScalar as CustomImportRootScalar
+from db.models.custom_import import CustomImportSchemaRevision as CustomImportSchemaRevision
+from db.models.custom_import import CustomImportSelectionProfile as CustomImportSelectionProfile
+from db.models.custom_import import CustomImportSourceBindingRevision as CustomImportSourceBindingRevision
+from db.models.custom_import import CustomImportSourceStream as CustomImportSourceStream
+from db.models.custom_import import CustomImportWinner as CustomImportWinner
+from db.models.custom_import_build_scratch import (
+    CustomImportBuildScratchCleanup as CustomImportBuildScratchCleanup,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2ProviderGroupTaxIdentity as PTG2ProviderGroupTaxIdentity,
+from db.models.custom_import_continuation import (
+    CustomImportBuildContinuation as CustomImportBuildContinuation,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2ProviderTaxIdentity as PTG2ProviderTaxIdentity,
+from db.models.custom_import_post_seal_audit import CustomImportPostSealAudit as CustomImportPostSealAudit
+from db.models.custom_import_post_seal_audit import (
+    CustomImportPostSealAuditCheckpoint as CustomImportPostSealAuditCheckpoint,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2ProviderTaxIdentityManifest as PTG2ProviderTaxIdentityManifest,
+from db.models.custom_import_query_projection import (
+    CustomImportQueryProjection as CustomImportQueryProjection,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2TaxIdentitySourceBinding as PTG2TaxIdentitySourceBinding,
+from db.models.custom_import_raw_capture import (
+    CustomImportCaptureRawObject as CustomImportCaptureRawObject,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2TaxIdentitySourceManifest as PTG2TaxIdentitySourceManifest,
+from db.models.custom_import_storage import CustomImportRevisionHome as CustomImportRevisionHome
+from db.models.custom_import_storage import CustomImportSnapshotFamily as CustomImportSnapshotFamily
+from db.models.custom_import_storage import CustomImportSnapshotRelation as CustomImportSnapshotRelation
+from db.models.custom_import_storage import CustomImportSnapshotRetirement as CustomImportSnapshotRetirement
+from db.models.entity_address_unified import (
+    EntityAddressUnified as EntityAddressUnified,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2V4InferredTaxonomyCandidate as PTG2V4InferredTaxonomyCandidate,
+from db.models.facility_address_contribution import (
+    FacilityAddressContribution as FacilityAddressContribution,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2V4NPIPrefix as PTG2V4NPIPrefix,
+from db.models.formulary_fhir import FHIRFormularyAlias as FHIRFormularyAlias
+from db.models.formulary_fhir import FHIRFormularyAliasMembership as FHIRFormularyAliasMembership
+from db.models.formulary_fhir import FHIRFormularyAliasVersion as FHIRFormularyAliasVersion
+from db.models.formulary_fhir import FHIRFormularyAlternative as FHIRFormularyAlternative
+from db.models.formulary_fhir import FHIRFormularyCheckpoint as FHIRFormularyCheckpoint
+from db.models.formulary_fhir import FHIRFormularyCoveragePlan as FHIRFormularyCoveragePlan
+from db.models.formulary_fhir import FHIRFormularyCoveragePlanVersion as FHIRFormularyCoveragePlanVersion
+from db.models.formulary_fhir import FHIRFormularyCurrent as FHIRFormularyCurrent
+from db.models.formulary_fhir import FHIRFormularyDataset as FHIRFormularyDataset
+from db.models.formulary_fhir import FHIRFormularyDatasetAlias as FHIRFormularyDatasetAlias
+from db.models.formulary_fhir import FHIRFormularyDatasetCoveragePlan as FHIRFormularyDatasetCoveragePlan
+from db.models.formulary_fhir import FHIRFormularyMedication as FHIRFormularyMedication
+from db.models.formulary_fhir import FHIRFormularySource as FHIRFormularySource
+from db.models.formulary_fhir import FHIRFormularySourceAcquisitionLease as FHIRFormularySourceAcquisitionLease
+from db.models.formulary_fhir import FHIRFormularySourceArtifact as FHIRFormularySourceArtifact
+from db.models.formulary_fhir import FHIRFormularySourceArtifactObservation as FHIRFormularySourceArtifactObservation
+from db.models.formulary_fhir import FHIRFormularySourceArtifactSet as FHIRFormularySourceArtifactSet
+from db.models.formulary_fhir import FHIRFormularyUHCAdmissionReceipt as FHIRFormularyUHCAdmissionReceipt
+from db.models.formulary_fhir_admission import FHIRFormularyTwinAdmission as FHIRFormularyTwinAdmission
+from db.models.formulary_fhir_admission import FHIRFormularyTwinAttempt as FHIRFormularyTwinAttempt
+from db.models.geo import GeoZipCensusProfile as GeoZipCensusProfile
+from db.models.geo import GeoZipLookup as GeoZipLookup
+from db.models.geo import LODESWorkplaceAggregate as LODESWorkplaceAggregate
+from db.models.geo import MedicareEnrollmentCountyStats as MedicareEnrollmentCountyStats
+from db.models.geo import MedicareEnrollmentStats as MedicareEnrollmentStats
+from db.models.hospital_price import HospitalPriceContent as HospitalPriceContent
+from db.models.hospital_price import HospitalPriceCurrent as HospitalPriceCurrent
+from db.models.hospital_price import HospitalPriceHospital as HospitalPriceHospital
+from db.models.hospital_price import HospitalPriceHospitalNPI as HospitalPriceHospitalNPI
+from db.models.hospital_price import HospitalPriceHospitalTaxIdentity as HospitalPriceHospitalTaxIdentity
+from db.models.hospital_price import HospitalPriceImportAttempt as HospitalPriceImportAttempt
+from db.models.hospital_price import HospitalPriceLocator as HospitalPriceLocator
+from db.models.hospital_price import HospitalPriceLocatorObservation as HospitalPriceLocatorObservation
+from db.models.hospital_price_facts import HospitalPriceCharge as HospitalPriceCharge
+from db.models.hospital_price_facts import HospitalPriceDataBlock as HospitalPriceDataBlock
+from db.models.hospital_price_facts import HospitalPriceModifier as HospitalPriceModifier
+from db.models.hospital_price_facts import HospitalPriceModifierPayer as HospitalPriceModifierPayer
+from db.models.hospital_price_facts import HospitalPricePackedRoot as HospitalPricePackedRoot
+from db.models.hospital_price_facts import HospitalPricePayerCharge as HospitalPricePayerCharge
+from db.models.hospital_price_facts import HospitalPriceService as HospitalPriceService
+from db.models.hospital_price_facts import HospitalPriceServiceCode as HospitalPriceServiceCode
+from db.models.hospital_price_header import HospitalPriceContractProvision as HospitalPriceContractProvision
+from db.models.hospital_price_header import HospitalPriceVersion as HospitalPriceVersion
+from db.models.hospital_price_header import HospitalPriceVersionHospital as HospitalPriceVersionHospital
+from db.models.hospital_price_header import HospitalPriceVersionLicense as HospitalPriceVersionLicense
+from db.models.hospital_price_header import HospitalPriceVersionLocation as HospitalPriceVersionLocation
+from db.models.hospital_price_header import HospitalPriceVersionNPI as HospitalPriceVersionNPI
+from db.models.hospital_pricing_analytics import HospitalPricingProcedureSummary as HospitalPricingProcedureSummary
+from db.models.hospital_pricing_analytics import HospitalPricingReportSummary as HospitalPricingReportSummary
+from db.models.manual_directory_registry import ManualLocationRegistry as ManualLocationRegistry
+from db.models.manual_directory_registry import ManualProviderLocationBinding as ManualProviderLocationBinding
+from db.models.manual_directory_registry import ManualProviderRegistry as ManualProviderRegistry
+from db.models.network_membership_draft import (
+    NetworkMembershipDraft as NetworkMembershipDraft,
 )
-from db.models.ptg_snapshot_local import (
-    PTG2V4ProviderGraphDiagnostic as PTG2V4ProviderGraphDiagnostic,
+from db.models.network_registry import NetworkRegistryAlias as NetworkRegistryAlias
+from db.models.network_registry import NetworkRegistryIdentity as NetworkRegistryIdentity
+from db.models.network_registry import NetworkRegistryRecord as NetworkRegistryRecord
+from db.models.network_serving import NetworkCandidateCustody as NetworkCandidateCustody
+from db.models.network_serving import NetworkMembershipBatch as NetworkMembershipBatch
+from db.models.network_serving import NetworkMembershipCandidate as NetworkMembershipCandidate
+from db.models.network_serving import NetworkServingControl as NetworkServingControl
+from db.models.network_serving import NetworkServingManifest as NetworkServingManifest
+from db.models.npi import NAME_SEARCH_VECTOR as NAME_SEARCH_VECTOR
+from db.models.npi import NAME_SEARCH_VECTOR_WITH_OP as NAME_SEARCH_VECTOR_WITH_OP
+from db.models.npi import NPIData as NPIData
+from db.models.npi import NPIDataOtherIdentifier as NPIDataOtherIdentifier
+from db.models.npi import NPIDataTaxonomy as NPIDataTaxonomy
+from db.models.npi import NPIDataTaxonomyGroup as NPIDataTaxonomyGroup
+from db.models.npi import NPIPhoneStaffing as NPIPhoneStaffing
+from db.models.npi import NUCCTaxonomy as NUCCTaxonomy
+from db.models.npi import ProviderEnrichmentSummary as ProviderEnrichmentSummary
+from db.models.npi import ProviderEnrollmentBase as ProviderEnrollmentBase
+from db.models.npi import ProviderEnrollmentFFS as ProviderEnrollmentFFS
+from db.models.npi import ProviderEnrollmentFFSAdditionalNPI as ProviderEnrollmentFFSAdditionalNPI
+from db.models.npi import ProviderEnrollmentFFSAddress as ProviderEnrollmentFFSAddress
+from db.models.npi import ProviderEnrollmentFFSLinkedBase as ProviderEnrollmentFFSLinkedBase
+from db.models.npi import ProviderEnrollmentFFSReassignment as ProviderEnrollmentFFSReassignment
+from db.models.npi import ProviderEnrollmentFFSSecondarySpecialty as ProviderEnrollmentFFSSecondarySpecialty
+from db.models.npi import ProviderEnrollmentFQHC as ProviderEnrollmentFQHC
+from db.models.npi import ProviderEnrollmentHomeHealthAgency as ProviderEnrollmentHomeHealthAgency
+from db.models.npi import ProviderEnrollmentHospice as ProviderEnrollmentHospice
+from db.models.npi import ProviderEnrollmentHospital as ProviderEnrollmentHospital
+from db.models.npi import ProviderEnrollmentRHC as ProviderEnrollmentRHC
+from db.models.npi import ProviderEnrollmentSNF as ProviderEnrollmentSNF
+from db.models.pharmacy import PartDMedicationCost as PartDMedicationCost
+from db.models.pharmacy import PartDMedicationCostStage as PartDMedicationCostStage
+from db.models.pharmacy import PartDPharmacyActivity as PartDPharmacyActivity
+from db.models.pharmacy import PartDPharmacyActivityStage as PartDPharmacyActivityStage
+from db.models.pharmacy import PharmacyEconomicsSummary as PharmacyEconomicsSummary
+from db.models.pharmacy import PharmacyLicenseImportRun as PharmacyLicenseImportRun
+from db.models.pharmacy import PharmacyLicenseRecord as PharmacyLicenseRecord
+from db.models.pharmacy import PharmacyLicenseRecordHistory as PharmacyLicenseRecordHistory
+from db.models.pharmacy import PharmacyLicenseRecordStage as PharmacyLicenseRecordStage
+from db.models.pharmacy import PharmacyLicenseSnapshot as PharmacyLicenseSnapshot
+from db.models.pharmacy import PharmacyLicenseStateCoverage as PharmacyLicenseStateCoverage
+from db.models.plan_release_storage import PlanReleaseSnapshotBinding as PlanReleaseSnapshotBinding
+from db.models.plan_release_storage import PlanReleaseSnapshotPin as PlanReleaseSnapshotPin
+from db.models.plans import Issuer as Issuer
+from db.models.plans import Plan as Plan
+from db.models.plans import PlanAttributes as PlanAttributes
+from db.models.plans import PlanBenefits as PlanBenefits
+from db.models.plans import PlanBenefitsMarketplace as PlanBenefitsMarketplace
+from db.models.plans import PlanDrugRaw as PlanDrugRaw
+from db.models.plans import PlanDrugStats as PlanDrugStats
+from db.models.plans import PlanDrugTierStats as PlanDrugTierStats
+from db.models.plans import PlanFacility as PlanFacility
+from db.models.plans import PlanFormulary as PlanFormulary
+from db.models.plans import PlanIndividual as PlanIndividual
+from db.models.plans import PlanNetworkTierRaw as PlanNetworkTierRaw
+from db.models.plans import PlanNPIRaw as PlanNPIRaw
+from db.models.plans import PlanPrices as PlanPrices
+from db.models.plans import PlanRatingAreas as PlanRatingAreas
+from db.models.plans import PlanReleaseServingRevision as PlanReleaseServingRevision
+from db.models.plans import PlanSearchSummary as PlanSearchSummary
+from db.models.plans import PlanTransparency as PlanTransparency
+from db.models.pricing import PricingPlacesZcta as PricingPlacesZcta
+from db.models.pricing import PricingPrescription as PricingPrescription
+from db.models.pricing import PricingProcedure as PricingProcedure
+from db.models.pricing import PricingProcedureGeoBenchmark as PricingProcedureGeoBenchmark
+from db.models.pricing import PricingProcedurePeerStats as PricingProcedurePeerStats
+from db.models.pricing import PricingProcedureTaxonomySignal as PricingProcedureTaxonomySignal
+from db.models.pricing import PricingProvider as PricingProvider
+from db.models.pricing import PricingProviderPrescription as PricingProviderPrescription
+from db.models.pricing import PricingProviderPrescriptionAutocomplete as PricingProviderPrescriptionAutocomplete
+from db.models.pricing import PricingProviderProcedure as PricingProviderProcedure
+from db.models.pricing import PricingProviderProcedureCostProfile as PricingProviderProcedureCostProfile
+from db.models.pricing import PricingProviderProcedureLocation as PricingProviderProcedureLocation
+from db.models.provider_directory_cms_npd_resource_witness import (
+    ProviderDirectoryCMSNPDResourceWitness as ProviderDirectoryCMSNPDResourceWitness,
 )
-from db.models.registry_aca_source_notification import *
-from db.models.registry_approval import *
-from db.models.registry_evidence import *
-from db.models.registry_network_binding import *
-from db.models.registry_publication_request import *
-from db.models.registry_revision import *
-from db.models.registry_site_binding import *
-from db.models.system import *
+from db.models.provider_directory_entity_identity import (
+    ProviderDirectoryCMSDoctorsGroupBinding as ProviderDirectoryCMSDoctorsGroupBinding,
+)
+from db.models.provider_directory_entity_identity import (
+    ProviderDirectoryCMSDoctorsSiteBinding as ProviderDirectoryCMSDoctorsSiteBinding,
+)
+from db.models.provider_directory_entity_identity import (
+    ProviderDirectoryEntityReleaseEvidence as ProviderDirectoryEntityReleaseEvidence,
+)
+from db.models.provider_directory_entity_identity import (
+    ProviderDirectoryEntitySourceBinding as ProviderDirectoryEntitySourceBinding,
+)
+from db.models.provider_directory_entity_identity import (
+    ProviderDirectoryOrganizationIdentity as ProviderDirectoryOrganizationIdentity,
+)
+from db.models.provider_directory_entity_identity import ProviderDirectorySiteIdentity as ProviderDirectorySiteIdentity
+from db.models.provider_directory_entity_redirect import (
+    ProviderDirectoryEntityRedirect as ProviderDirectoryEntityRedirect,
+)
+from db.models.provider_directory_entity_redirect import (
+    ProviderDirectoryEntityRedirectDecision as ProviderDirectoryEntityRedirectDecision,
+)
+from db.models.provider_directory_insurance_network_identity import (
+    ProviderDirectoryInsuranceNetworkIdentity as ProviderDirectoryInsuranceNetworkIdentity,
+)
+from db.models.provider_directory_insurance_network_identity import (
+    ProviderDirectoryInsuranceNetworkPlanEvidence as ProviderDirectoryInsuranceNetworkPlanEvidence,
+)
+from db.models.provider_directory_insurance_network_identity import (
+    ProviderDirectoryInsuranceNetworkSourceBinding as ProviderDirectoryInsuranceNetworkSourceBinding,
+)
+from db.models.provider_directory_mrf_payer_binding import (
+    ProviderDirectoryMRFPayerBinding as ProviderDirectoryMRFPayerBinding,
+)
+from db.models.provider_directory_mrf_payer_binding import (
+    ProviderDirectoryMRFPayerReviewDecision as ProviderDirectoryMRFPayerReviewDecision,
+)
+from db.models.provider_directory_resource_identity import (
+    ProviderDirectoryResourceIdentity as ProviderDirectoryResourceIdentity,
+)
+from db.models.provider_directory_rooted_graph import (
+    ProviderDirectoryRootedGraphAcquisition as ProviderDirectoryRootedGraphAcquisition,
+)
+from db.models.provider_directory_rooted_graph import (
+    ProviderDirectoryRootedGraphEdge as ProviderDirectoryRootedGraphEdge,
+)
+from db.models.provider_directory_rooted_graph import (
+    ProviderDirectoryRootedGraphResource as ProviderDirectoryRootedGraphResource,
+)
+from db.models.provider_directory_rooted_graph import (
+    ProviderDirectoryRootedGraphWork as ProviderDirectoryRootedGraphWork,
+)
+from db.models.provider_directory_rooted_graph_publication import (
+    ProviderDirectoryRootedGraphDataset as ProviderDirectoryRootedGraphDataset,
+)
+from db.models.provider_directory_rooted_graph_publication import (
+    ProviderDirectoryRootedGraphDatasetResource as ProviderDirectoryRootedGraphDatasetResource,
+)
+from db.models.provider_directory_rooted_graph_twin import (
+    ProviderDirectoryRootedGraphTwinAdmission as ProviderDirectoryRootedGraphTwinAdmission,
+)
+from db.models.provider_directory_rooted_graph_twin import (
+    ProviderDirectoryRootedGraphTwinAttempt as ProviderDirectoryRootedGraphTwinAttempt,
+)
+from db.models.provider_directory_uhc_flex import ProviderDirectoryUHCFlexNPICohort as ProviderDirectoryUHCFlexNPICohort
+from db.models.provider_directory_uhc_flex import ProviderDirectoryUHCFlexNPIMember as ProviderDirectoryUHCFlexNPIMember
+from db.models.provider_directory_uhc_flex_practitioner import (
+    ProviderDirectoryUHCFlexPractitionerAcquisition as ProviderDirectoryUHCFlexPractitionerAcquisition,
+)
+from db.models.provider_directory_uhc_flex_practitioner import (
+    ProviderDirectoryUHCFlexPractitionerResource as ProviderDirectoryUHCFlexPractitionerResource,
+)
+from db.models.provider_directory_uhc_flex_practitioner import (
+    ProviderDirectoryUHCFlexPractitionerWork as ProviderDirectoryUHCFlexPractitionerWork,
+)
+from db.models.provider_directory_uhc_flex_practitioner_publication import (
+    ProviderDirectoryUHCFlexPractitionerDataset as ProviderDirectoryUHCFlexPractitionerDataset,
+)
+from db.models.provider_directory_uhc_flex_practitioner_publication import (
+    ProviderDirectoryUHCFlexPractitionerDatasetResource as ProviderDirectoryUHCFlexPractitionerDatasetResource,
+)
+from db.models.provider_directory_uhc_flex_practitioner_twin import (
+    ProviderDirectoryUHCFlexPractitionerTwinAdmission as ProviderDirectoryUHCFlexPractitionerTwinAdmission,
+)
+from db.models.provider_directory_uhc_flex_practitioner_twin import (
+    ProviderDirectoryUHCFlexPractitionerTwinAttempt as ProviderDirectoryUHCFlexPractitionerTwinAttempt,
+)
+from db.models.provider_profile import CMSDoctorEducation as CMSDoctorEducation
+from db.models.provider_profile import CMSDoctorGroupSite as CMSDoctorGroupSite
+from db.models.provider_profile import ProviderProfileArtifact as ProviderProfileArtifact
+from db.models.provider_profile import ProviderProfileFact as ProviderProfileFact
+from db.models.provider_profile import ProviderProfileImportRun as ProviderProfileImportRun
+from db.models.provider_profile import ProviderProfileProjection as ProviderProfileProjection
+from db.models.provider_profile import ProviderProfileSourcePin as ProviderProfileSourcePin
+from db.models.provider_profile import ProviderProfileSourcePublication as ProviderProfileSourcePublication
+from db.models.provider_profile import ProviderProfileSourceRecord as ProviderProfileSourceRecord
+from db.models.provider_quality import PROVIDER_QUALITY_FAMILY_MODELS as PROVIDER_QUALITY_FAMILY_MODELS
+from db.models.provider_quality import PricingCmsPublicMeasure as PricingCmsPublicMeasure
+from db.models.provider_quality import PricingProviderEpisodeProfile as PricingProviderEpisodeProfile
+from db.models.provider_quality import PricingProviderFacilityAffiliation as PricingProviderFacilityAffiliation
+from db.models.provider_quality import PricingProviderQualityDomain as PricingProviderQualityDomain
+from db.models.provider_quality import PricingProviderQualityFeature as PricingProviderQualityFeature
+from db.models.provider_quality import PricingProviderQualityMeasure as PricingProviderQualityMeasure
+from db.models.provider_quality import PricingProviderQualityPeerTarget as PricingProviderQualityPeerTarget
+from db.models.provider_quality import PricingProviderQualityProcedureLSH as PricingProviderQualityProcedureLSH
+from db.models.provider_quality import PricingProviderQualityScore as PricingProviderQualityScore
+from db.models.provider_quality import PricingQppProvider as PricingQppProvider
+from db.models.provider_quality import PricingQualityRun as PricingQualityRun
+from db.models.provider_quality import PricingSviZcta as PricingSviZcta
+from db.models.ptg_code_dict import PTG2CodeDict as PTG2CodeDict
+from db.models.ptg_code_dict import PTG2CodeToken as PTG2CodeToken
+from db.models.ptg_code_dict import PTG2SnapshotCodeMap as PTG2SnapshotCodeMap
+from db.models.ptg_code_dict import PTG2SnapshotCodeScope as PTG2SnapshotCodeScope
+from db.models.ptg_layouts import PTG2V3AuditOccurrence as PTG2V3AuditOccurrence
+from db.models.ptg_layouts import PTG2V3Block as PTG2V3Block
+from db.models.ptg_layouts import PTG2V3CandidateAuditAttestation as PTG2V3CandidateAuditAttestation
+from db.models.ptg_layouts import PTG2V3Code as PTG2V3Code
+from db.models.ptg_layouts import PTG2V3GCCandidate as PTG2V3GCCandidate
+from db.models.ptg_layouts import PTG2V3GraphOwner as PTG2V3GraphOwner
+from db.models.ptg_layouts import PTG2V3LayoutFingerprint as PTG2V3LayoutFingerprint
+from db.models.ptg_layouts import PTG2V3NPIScope as PTG2V3NPIScope
+from db.models.ptg_layouts import PTG2V3PriceAttr as PTG2V3PriceAttr
+from db.models.ptg_layouts import PTG2V3ProviderGroup as PTG2V3ProviderGroup
+from db.models.ptg_layouts import PTG2V3ProviderSet as PTG2V3ProviderSet
+from db.models.ptg_layouts import PTG2V3SnapshotBinding as PTG2V3SnapshotBinding
+from db.models.ptg_layouts import PTG2V3SnapshotBlock as PTG2V3SnapshotBlock
+from db.models.ptg_layouts import PTG2V3SnapshotLayout as PTG2V3SnapshotLayout
+from db.models.ptg_layouts import PTG2V3SnapshotPlanScope as PTG2V3SnapshotPlanScope
+from db.models.ptg_layouts import PTG2V3SnapshotScope as PTG2V3SnapshotScope
+from db.models.ptg_layouts import PTG2V3SnapshotSource as PTG2V3SnapshotSource
+from db.models.ptg_layouts import PTG2V3SourceAuditWitness as PTG2V3SourceAuditWitness
+from db.models.ptg_layouts import PTG2WitnessPart as PTG2WitnessPart
+from db.models.ptg_maps import PTG2V4FinalizerMapPack as PTG2V4FinalizerMapPack
+from db.models.ptg_maps import PTG2V4FinalizerMapRoot as PTG2V4FinalizerMapRoot
+from db.models.ptg_maps import PTG2V4FinalizerMapTarget as PTG2V4FinalizerMapTarget
+from db.models.ptg_maps import PTG2V4HeavyOwner as PTG2V4HeavyOwner
+from db.models.ptg_maps import PTG2V4NPIScope as PTG2V4NPIScope
+from db.models.ptg_maps import PTG2V4Pattern as PTG2V4Pattern
+from db.models.ptg_maps import PTG2V4ProviderComponent as PTG2V4ProviderComponent
+from db.models.ptg_maps import PTG2V4RelationManifest as PTG2V4RelationManifest
+from db.models.ptg_maps import PTG2V4SnapshotMapPack as PTG2V4SnapshotMapPack
+from db.models.ptg_maps import PTG2V4SnapshotMapRoot as PTG2V4SnapshotMapRoot
+from db.models.ptg_serving import PTG2Capability as PTG2Capability
+from db.models.ptg_serving import PTG2Confidence as PTG2Confidence
+from db.models.ptg_serving import PTG2FactChunk as PTG2FactChunk
+from db.models.ptg_serving import PTG2GCCandidate as PTG2GCCandidate
+from db.models.ptg_serving import PTG2LocationSet as PTG2LocationSet
+from db.models.ptg_serving import PTG2LocationSetMember as PTG2LocationSetMember
+from db.models.ptg_serving import PTG2Plan as PTG2Plan
+from db.models.ptg_serving import PTG2PlanAlias as PTG2PlanAlias
+from db.models.ptg_serving import PTG2PlanMonth as PTG2PlanMonth
+from db.models.ptg_serving import PTG2PlanRateSet as PTG2PlanRateSet
+from db.models.ptg_serving import PTG2PriceAtom as PTG2PriceAtom
+from db.models.ptg_serving import PTG2PriceCodeSet as PTG2PriceCodeSet
+from db.models.ptg_serving import PTG2PriceSet as PTG2PriceSet
+from db.models.ptg_serving import PTG2PriceSetEntry as PTG2PriceSetEntry
+from db.models.ptg_serving import PTG2Procedure as PTG2Procedure
+from db.models.ptg_serving import PTG2ProviderEntryComponent as PTG2ProviderEntryComponent
+from db.models.ptg_serving import PTG2ProviderGroup as PTG2ProviderGroup
+from db.models.ptg_serving import PTG2ProviderGroupMember as PTG2ProviderGroupMember
+from db.models.ptg_serving import PTG2ProviderLocation as PTG2ProviderLocation
+from db.models.ptg_serving import PTG2ProviderSet as PTG2ProviderSet
+from db.models.ptg_serving import PTG2ProviderSetComponent as PTG2ProviderSetComponent
+from db.models.ptg_serving import PTG2ProviderSetEntry as PTG2ProviderSetEntry
+from db.models.ptg_serving import PTG2ProviderSetMember as PTG2ProviderSetMember
+from db.models.ptg_serving import PTG2RatePack as PTG2RatePack
+from db.models.ptg_serving import PTG2RateSet as PTG2RateSet
+from db.models.ptg_serving import PTG2RateSetContext as PTG2RateSetContext
+from db.models.ptg_serving import PTG2RelatedCodeSet as PTG2RelatedCodeSet
+from db.models.ptg_serving import PTG2ServingRate as PTG2ServingRate
+from db.models.ptg_serving import PTG2ServingRateCompact as PTG2ServingRateCompact
+from db.models.ptg_serving import PTG2SourceTrace as PTG2SourceTrace
+from db.models.ptg_serving import PTG2SourceTraceSet as PTG2SourceTraceSet
+from db.models.ptg_snapshot_local import PTG2GroupTaxIdentitySource as PTG2GroupTaxIdentitySource
+from db.models.ptg_snapshot_local import PTG2ProviderGroupTaxIdentity as PTG2ProviderGroupTaxIdentity
+from db.models.ptg_snapshot_local import PTG2ProviderTaxIdentity as PTG2ProviderTaxIdentity
+from db.models.ptg_snapshot_local import PTG2ProviderTaxIdentityManifest as PTG2ProviderTaxIdentityManifest
+from db.models.ptg_snapshot_local import PTG2TaxIdentitySourceBinding as PTG2TaxIdentitySourceBinding
+from db.models.ptg_snapshot_local import PTG2TaxIdentitySourceManifest as PTG2TaxIdentitySourceManifest
+from db.models.ptg_snapshot_local import PTG2V4InferredTaxonomyCandidate as PTG2V4InferredTaxonomyCandidate
+from db.models.ptg_snapshot_local import PTG2V4NPIPrefix as PTG2V4NPIPrefix
+from db.models.ptg_snapshot_local import PTG2V4ProviderGraphDiagnostic as PTG2V4ProviderGraphDiagnostic
+from db.models.ptg_snapshots import PTG2AllowedAmountItem as PTG2AllowedAmountItem
+from db.models.ptg_snapshots import PTG2AllowedAmountPayment as PTG2AllowedAmountPayment
+from db.models.ptg_snapshots import PTG2AllowedAmountPlan as PTG2AllowedAmountPlan
+from db.models.ptg_snapshots import PTG2AllowedAmountProviderPayment as PTG2AllowedAmountProviderPayment
+from db.models.ptg_snapshots import PTG2ArtifactBlobChunk as PTG2ArtifactBlobChunk
+from db.models.ptg_snapshots import PTG2ArtifactManifest as PTG2ArtifactManifest
+from db.models.ptg_snapshots import PTG2ContentIdentity as PTG2ContentIdentity
+from db.models.ptg_snapshots import PTG2CurrentPlanSource as PTG2CurrentPlanSource
+from db.models.ptg_snapshots import PTG2CurrentSnapshot as PTG2CurrentSnapshot
+from db.models.ptg_snapshots import PTG2CurrentSourceSnapshot as PTG2CurrentSourceSnapshot
+from db.models.ptg_snapshots import PTG2ImportJob as PTG2ImportJob
+from db.models.ptg_snapshots import PTG2ImportRun as PTG2ImportRun
+from db.models.ptg_snapshots import PTG2PredecessorRetirementAudit as PTG2PredecessorRetirementAudit
+from db.models.ptg_snapshots import PTG2Snapshot as PTG2Snapshot
+from db.models.ptg_snapshots import PTG2SnapshotPin as PTG2SnapshotPin
+from db.models.ptg_snapshots import PTG2SourceCatalog as PTG2SourceCatalog
+from db.models.ptg_snapshots import PTG2SourceFileVersion as PTG2SourceFileVersion
+from db.models.ptg_snapshots import PTG2SourceIdentity as PTG2SourceIdentity
+from db.models.ptg_snapshots import PTG2V4AttemptFence as PTG2V4AttemptFence
+from db.models.ptg_snapshots import PTG2V4AttemptStage as PTG2V4AttemptStage
+from db.models.ptg_snapshots import PTGAllowedItem as PTGAllowedItem
+from db.models.ptg_snapshots import PTGAllowedPayment as PTGAllowedPayment
+from db.models.ptg_snapshots import PTGAllowedProviderPayment as PTGAllowedProviderPayment
+from db.models.ptg_snapshots import PTGBillingCode as PTGBillingCode
+from db.models.ptg_snapshots import PTGFile as PTGFile
+from db.models.ptg_snapshots import PTGInNetworkItem as PTGInNetworkItem
+from db.models.ptg_snapshots import PTGNegotiatedPrice as PTGNegotiatedPrice
+from db.models.ptg_snapshots import PTGNegotiatedRate as PTGNegotiatedRate
+from db.models.ptg_snapshots import PTGProviderGroup as PTGProviderGroup
+from db.models.registry_aca_source_notification import (
+    RegistryACASourceNotification as RegistryACASourceNotification,
+)
+from db.models.registry_approval import RegistryApprovalHistory as RegistryApprovalHistory
+from db.models.registry_approval import RegistryApprovedRecord as RegistryApprovedRecord
+from db.models.registry_evidence import RegistryCompanyGroupAssertion as RegistryCompanyGroupAssertion
+from db.models.registry_evidence import RegistryIdentifierBinding as RegistryIdentifierBinding
+from db.models.registry_evidence import RegistryIdentifierObservation as RegistryIdentifierObservation
+from db.models.registry_evidence import RegistryIssuerCompanyAssertion as RegistryIssuerCompanyAssertion
+from db.models.registry_evidence import RegistrySourceAdmissionReceipt as RegistrySourceAdmissionReceipt
+from db.models.registry_evidence import RegistrySourceObservation as RegistrySourceObservation
+from db.models.registry_evidence import RegistrySourceSnapshot as RegistrySourceSnapshot
+from db.models.registry_network_binding import RegistryNetworkBinding as RegistryNetworkBinding
+from db.models.registry_network_binding import RegistryNetworkBindingBatch as RegistryNetworkBindingBatch
+from db.models.registry_publication_request import (
+    RegistryPublicationRequest as RegistryPublicationRequest,
+)
+from db.models.registry_revision import RegistryRecordHistory as RegistryRecordHistory
+from db.models.registry_revision import RegistryRevisionControl as RegistryRevisionControl
+from db.models.registry_site_binding import (
+    RegistrySiteBinding as RegistrySiteBinding,
+)
+from db.models.system import EntityAddressResultGeneration as EntityAddressResultGeneration
+from db.models.system import ImportHistory as ImportHistory
+from db.models.system import ImportLog as ImportLog
+from db.models.system import ImportRun as ImportRun
+from db.models.system import MRFCrawlRun as MRFCrawlRun
+from db.models.system import MRFDiscoveryBatch as MRFDiscoveryBatch
+from db.models.system import MRFDiscoverySourceCheckpoint as MRFDiscoverySourceCheckpoint
+from db.models.system import MRFFile as MRFFile
+from db.models.system import MRFPayer as MRFPayer
+from db.models.system import MRFPayerScorecard as MRFPayerScorecard
+from db.models.system import MRFPlan as MRFPlan
+from db.models.system import MRFSource as MRFSource
+from db.models.system import MRFUrlObservation as MRFUrlObservation
+from db.models.system import PartDFormularySnapshot as PartDFormularySnapshot
+from db.models.system import PartDImportRun as PartDImportRun
+from db.models.system import ProviderDirectoryAPIEndpoint as ProviderDirectoryAPIEndpoint
+from db.models.system import ProviderDirectoryBulkAcquisitionCheckpoint as ProviderDirectoryBulkAcquisitionCheckpoint
+from db.models.system import ProviderDirectoryBulkOutputCheckpoint as ProviderDirectoryBulkOutputCheckpoint
+from db.models.system import ProviderDirectoryCanonicalResource as ProviderDirectoryCanonicalResource
+from db.models.system import ProviderDirectoryCapability as ProviderDirectoryCapability
+from db.models.system import (
+    ProviderDirectoryDatasetAffiliationOrganization as ProviderDirectoryDatasetAffiliationOrganization,
+)
+from db.models.system import ProviderDirectoryDatasetInsurancePlan as ProviderDirectoryDatasetInsurancePlan
+from db.models.system import ProviderDirectoryDatasetNetworkPlan as ProviderDirectoryDatasetNetworkPlan
+from db.models.system import (
+    ProviderDirectoryDatasetRehydrationCheckpoint as ProviderDirectoryDatasetRehydrationCheckpoint,
+)
+from db.models.system import ProviderDirectoryDatasetResource as ProviderDirectoryDatasetResource
+from db.models.system import ProviderDirectoryEndpoint as ProviderDirectoryEndpoint
+from db.models.system import ProviderDirectoryEndpointDataset as ProviderDirectoryEndpointDataset
+from db.models.system import ProviderDirectoryHealthcareService as ProviderDirectoryHealthcareService
+from db.models.system import ProviderDirectoryInsurancePlan as ProviderDirectoryInsurancePlan
+from db.models.system import ProviderDirectoryLocation as ProviderDirectoryLocation
+from db.models.system import ProviderDirectoryOrganization as ProviderDirectoryOrganization
+from db.models.system import ProviderDirectoryOrganizationAffiliation as ProviderDirectoryOrganizationAffiliation
+from db.models.system import ProviderDirectoryPaginationCheckpoint as ProviderDirectoryPaginationCheckpoint
+from db.models.system import ProviderDirectoryPractitioner as ProviderDirectoryPractitioner
+from db.models.system import ProviderDirectoryPractitionerRole as ProviderDirectoryPractitionerRole
+from db.models.system import ProviderDirectoryProfileBuildCheckpoint as ProviderDirectoryProfileBuildCheckpoint
+from db.models.system import (
+    ProviderDirectoryProfileCapacityLeaseConsumption as ProviderDirectoryProfileCapacityLeaseConsumption,
+)
+from db.models.system import (
+    ProviderDirectoryProfileCapacityPreflightReceipt as ProviderDirectoryProfileCapacityPreflightReceipt,
+)
+from db.models.system import ProviderDirectoryProfileDeltaReceipt as ProviderDirectoryProfileDeltaReceipt
+from db.models.system import ProviderDirectoryProfileSelectionAuthority as ProviderDirectoryProfileSelectionAuthority
+from db.models.system import (
+    ProviderDirectoryProfileSelectionObservation as ProviderDirectoryProfileSelectionObservation,
+)
+from db.models.system import ProviderDirectoryProfileSelectionProof as ProviderDirectoryProfileSelectionProof
+from db.models.system import ProviderDirectoryProfileServingGeneration as ProviderDirectoryProfileServingGeneration
+from db.models.system import ProviderDirectoryReverseLookupCheckpoint as ProviderDirectoryReverseLookupCheckpoint
+from db.models.system import ProviderDirectorySource as ProviderDirectorySource
+from db.models.system import ProviderDirectorySourceResource as ProviderDirectorySourceResource
+from db.models.system import PTGImportWave as PTGImportWave
+from db.models.system import PTGImportWaveAdmissionRollback as PTGImportWaveAdmissionRollback
+from db.models.system import PTGImportWaveClaim as PTGImportWaveClaim
+from db.models.system import PTGImportWaveIntent as PTGImportWaveIntent
+from db.models.system import PTGImportWaveOrdinaryTerminalReceipt as PTGImportWaveOrdinaryTerminalReceipt
+from db.models.system import PTGImportWaveOutcome as PTGImportWaveOutcome
+from db.models.system import PTGImportWaveQuarantine as PTGImportWaveQuarantine
+from db.models.system import PTGImportWaveSupersession as PTGImportWaveSupersession
+from db.models.terminology import ClinicalArea as ClinicalArea
+from db.models.terminology import ClinicalAreaCondition as ClinicalAreaCondition
+from db.models.terminology import ClinicalAreaTreatment as ClinicalAreaTreatment
+from db.models.terminology import CodeCatalog as CodeCatalog
+from db.models.terminology import CodeCrosswalk as CodeCrosswalk
+from db.models.terminology import CodeSynonym as CodeSynonym
+from db.models.terminology import TerminologySynonym as TerminologySynonym
+from db.ptg2_v4_attempt_schema import ATTEMPT_FENCE_TABLE as ATTEMPT_FENCE_TABLE
+from db.ptg2_v4_attempt_schema import ATTEMPT_STAGE_RUN_INDEX as ATTEMPT_STAGE_RUN_INDEX
+from db.ptg2_v4_attempt_schema import ATTEMPT_STAGE_TABLE as ATTEMPT_STAGE_TABLE
+from db.ptg2_v4_attempt_schema import fence_table_elements as fence_table_elements
+from db.ptg2_v4_attempt_schema import stage_table_elements as stage_table_elements
+
+__all__ = (
+    "ATTEMPT_FENCE_TABLE",
+    "ATTEMPT_STAGE_RUN_INDEX",
+    "ATTEMPT_STAGE_TABLE",
+    "AddressAliasArtifactStateV1",
+    "AddressAliasCandidateV1",
+    "AddressAliasRunV1",
+    "AddressAliasStateV1",
+    "AddressAliasV1",
+    "AddressArchive",
+    "AddressArchiveV2",
+    "AddressPrototype",
+    "Base",
+    "CMSCareCompareFacility",
+    "CMSCareCompareHospitalPriceLink",
+    "CMSCareCompareMeasure",
+    "CMSCareCompareNPILink",
+    "CMSCareCompareSourceState",
+    "CMSDoctorEducation",
+    "CMSDoctorGroupSite",
+    "ClinicalArea",
+    "ClinicalAreaCondition",
+    "ClinicalAreaTreatment",
+    "CodeCatalog",
+    "CodeCrosswalk",
+    "CodeRelationship",
+    "CodeSynonym",
+    "CompanyGroupRegistry",
+    "CompanyRegistry",
+    "CompanyRegistryGroupAssertion",
+    "CompanyRegistryIdentifierAssertion",
+    "CompanyRegistryLinks",
+    "CompanyRegistryRoleAssertion",
+    "CustomImportBuildAttempt",
+    "CustomImportBuildCandidateContext",
+    "CustomImportBuildContinuation",
+    "CustomImportBuildFamily",
+    "CustomImportBuildOccurrence",
+    "CustomImportBuildScratchCleanup",
+    "CustomImportBuildStream",
+    "CustomImportBuildVerification",
+    "CustomImportCapture",
+    "CustomImportCaptureBundle",
+    "CustomImportCaptureParquetPart",
+    "CustomImportCaptureRawObject",
+    "CustomImportCaptureUsage",
+    "CustomImportChildCollection",
+    "CustomImportChildRevision",
+    "CustomImportChildScalar",
+    "CustomImportCurrentGeneration",
+    "CustomImportDataset",
+    "CustomImportDefinitionRevision",
+    "CustomImportEntityBinding",
+    "CustomImportExecution",
+    "CustomImportFamilyChild",
+    "CustomImportFamilyRevision",
+    "CustomImportField",
+    "CustomImportFieldAlias",
+    "CustomImportFieldSlot",
+    "CustomImportGeneration",
+    "CustomImportGenerationFamily",
+    "CustomImportGenerationSeal",
+    "CustomImportLease",
+    "CustomImportNoChangeSeal",
+    "CustomImportPack",
+    "CustomImportPostSealAudit",
+    "CustomImportPostSealAuditCheckpoint",
+    "CustomImportPublicationEvent",
+    "CustomImportQueryProjection",
+    "CustomImportRegistrationAuthority",
+    "CustomImportRejection",
+    "CustomImportRevisionHome",
+    "CustomImportRootRecord",
+    "CustomImportRootRevision",
+    "CustomImportRootScalar",
+    "CustomImportSchemaRevision",
+    "CustomImportSelectionProfile",
+    "CustomImportSnapshotFamily",
+    "CustomImportSnapshotRelation",
+    "CustomImportSnapshotRetirement",
+    "CustomImportSourceBindingRevision",
+    "CustomImportSourceStream",
+    "CustomImportWinner",
+    "DoctorClinicianAddress",
+    "EntityAddressEvidence",
+    "EntityAddressMedicationBridge",
+    "EntityAddressNetworkBridge",
+    "EntityAddressPlanBridge",
+    "EntityAddressProcedureBridge",
+    "EntityAddressResultGeneration",
+    "EntityAddressUnified",
+    "FHIRFormularyAlias",
+    "FHIRFormularyAliasMembership",
+    "FHIRFormularyAliasVersion",
+    "FHIRFormularyAlternative",
+    "FHIRFormularyCheckpoint",
+    "FHIRFormularyCoveragePlan",
+    "FHIRFormularyCoveragePlanVersion",
+    "FHIRFormularyCurrent",
+    "FHIRFormularyDataset",
+    "FHIRFormularyDatasetAlias",
+    "FHIRFormularyDatasetCoveragePlan",
+    "FHIRFormularyMedication",
+    "FHIRFormularySource",
+    "FHIRFormularySourceAcquisitionLease",
+    "FHIRFormularySourceArtifact",
+    "FHIRFormularySourceArtifactObservation",
+    "FHIRFormularySourceArtifactSet",
+    "FHIRFormularyTwinAdmission",
+    "FHIRFormularyTwinAttempt",
+    "FHIRFormularyUHCAdmissionReceipt",
+    "FacilityAddressContribution",
+    "FacilityAnchor",
+    "FacilityAnchorNPICandidate",
+    "FacilityAnchorNPIOverride",
+    "GeoZipCensusProfile",
+    "GeoZipLookup",
+    "HIOSIssuerRegistry",
+    "HospitalPriceCharge",
+    "HospitalPriceContent",
+    "HospitalPriceContractProvision",
+    "HospitalPriceCurrent",
+    "HospitalPriceDataBlock",
+    "HospitalPriceHospital",
+    "HospitalPriceHospitalNPI",
+    "HospitalPriceHospitalTaxIdentity",
+    "HospitalPriceImportAttempt",
+    "HospitalPriceLocator",
+    "HospitalPriceLocatorObservation",
+    "HospitalPriceModifier",
+    "HospitalPriceModifierPayer",
+    "HospitalPricePackedRoot",
+    "HospitalPricePayerCharge",
+    "HospitalPriceService",
+    "HospitalPriceServiceCode",
+    "HospitalPriceVersion",
+    "HospitalPriceVersionHospital",
+    "HospitalPriceVersionLicense",
+    "HospitalPriceVersionLocation",
+    "HospitalPriceVersionNPI",
+    "HospitalPricingProcedureSummary",
+    "HospitalPricingReportSummary",
+    "ImportHistory",
+    "ImportLog",
+    "ImportRun",
+    "Issuer",
+    "JSONOutputMixin",
+    "LODESWorkplaceAggregate",
+    "MRFAddress",
+    "MRFAddressEvidence",
+    "MRFCrawlRun",
+    "MRFDiscoveryBatch",
+    "MRFDiscoverySourceCheckpoint",
+    "MRFFile",
+    "MRFPayer",
+    "MRFPayerScorecard",
+    "MRFPlan",
+    "MRFSource",
+    "MRFUrlObservation",
+    "ManualLocationRegistry",
+    "ManualProviderLocationBinding",
+    "ManualProviderRegistry",
+    "MedicareEnrollmentCountyStats",
+    "MedicareEnrollmentStats",
+    "NAME_SEARCH_VECTOR",
+    "NAME_SEARCH_VECTOR_WITH_OP",
+    "NPIAddress",
+    "NPIData",
+    "NPIDataOtherIdentifier",
+    "NPIDataTaxonomy",
+    "NPIDataTaxonomyGroup",
+    "NPIPhoneStaffing",
+    "NUCCTaxonomy",
+    "NetworkCandidateCustody",
+    "NetworkMembershipBatch",
+    "NetworkMembershipCandidate",
+    "NetworkMembershipDraft",
+    "NetworkRegistryAlias",
+    "NetworkRegistryIdentity",
+    "NetworkRegistryRecord",
+    "NetworkServingControl",
+    "NetworkServingManifest",
+    "OpenAddressesGeocode",
+    "OpenAddressesZipRecovery",
+    "PROVIDER_QUALITY_FAMILY_MODELS",
+    "PTG2AllowedAmountItem",
+    "PTG2AllowedAmountPayment",
+    "PTG2AllowedAmountPlan",
+    "PTG2AllowedAmountProviderPayment",
+    "PTG2ArtifactBlobChunk",
+    "PTG2ArtifactManifest",
+    "PTG2Capability",
+    "PTG2CodeDict",
+    "PTG2CodeToken",
+    "PTG2Confidence",
+    "PTG2ContentIdentity",
+    "PTG2CurrentPlanSource",
+    "PTG2CurrentSnapshot",
+    "PTG2CurrentSourceSnapshot",
+    "PTG2FactChunk",
+    "PTG2GCCandidate",
+    "PTG2GroupTaxIdentitySource",
+    "PTG2ImportJob",
+    "PTG2ImportRun",
+    "PTG2LocationSet",
+    "PTG2LocationSetMember",
+    "PTG2Plan",
+    "PTG2PlanAlias",
+    "PTG2PlanMonth",
+    "PTG2PlanRateSet",
+    "PTG2PredecessorRetirementAudit",
+    "PTG2PriceAtom",
+    "PTG2PriceCodeSet",
+    "PTG2PriceSet",
+    "PTG2PriceSetEntry",
+    "PTG2Procedure",
+    "PTG2ProviderEntryComponent",
+    "PTG2ProviderGroup",
+    "PTG2ProviderGroupMember",
+    "PTG2ProviderGroupTaxIdentity",
+    "PTG2ProviderLocation",
+    "PTG2ProviderSet",
+    "PTG2ProviderSetComponent",
+    "PTG2ProviderSetEntry",
+    "PTG2ProviderSetMember",
+    "PTG2ProviderTaxIdentity",
+    "PTG2ProviderTaxIdentityManifest",
+    "PTG2RatePack",
+    "PTG2RateSet",
+    "PTG2RateSetContext",
+    "PTG2RelatedCodeSet",
+    "PTG2ServingRate",
+    "PTG2ServingRateCompact",
+    "PTG2Snapshot",
+    "PTG2SnapshotCodeMap",
+    "PTG2SnapshotCodeScope",
+    "PTG2SnapshotPin",
+    "PTG2SourceCatalog",
+    "PTG2SourceFileVersion",
+    "PTG2SourceIdentity",
+    "PTG2SourceTrace",
+    "PTG2SourceTraceSet",
+    "PTG2TaxIdentitySourceBinding",
+    "PTG2TaxIdentitySourceManifest",
+    "PTG2V3AuditOccurrence",
+    "PTG2V3Block",
+    "PTG2V3CandidateAuditAttestation",
+    "PTG2V3Code",
+    "PTG2V3GCCandidate",
+    "PTG2V3GraphOwner",
+    "PTG2V3LayoutFingerprint",
+    "PTG2V3NPIScope",
+    "PTG2V3PriceAttr",
+    "PTG2V3ProviderGroup",
+    "PTG2V3ProviderSet",
+    "PTG2V3SnapshotBinding",
+    "PTG2V3SnapshotBlock",
+    "PTG2V3SnapshotLayout",
+    "PTG2V3SnapshotPlanScope",
+    "PTG2V3SnapshotScope",
+    "PTG2V3SnapshotSource",
+    "PTG2V3SourceAuditWitness",
+    "PTG2V4AttemptFence",
+    "PTG2V4AttemptStage",
+    "PTG2V4FinalizerMapPack",
+    "PTG2V4FinalizerMapRoot",
+    "PTG2V4FinalizerMapTarget",
+    "PTG2V4HeavyOwner",
+    "PTG2V4InferredTaxonomyCandidate",
+    "PTG2V4NPIPrefix",
+    "PTG2V4NPIScope",
+    "PTG2V4Pattern",
+    "PTG2V4ProviderComponent",
+    "PTG2V4ProviderGraphDiagnostic",
+    "PTG2V4RelationManifest",
+    "PTG2V4SnapshotMapPack",
+    "PTG2V4SnapshotMapRoot",
+    "PTG2WitnessPart",
+    "PTGAllowedItem",
+    "PTGAllowedPayment",
+    "PTGAllowedProviderPayment",
+    "PTGBillingCode",
+    "PTGFile",
+    "PTGImportWave",
+    "PTGImportWaveAdmissionRollback",
+    "PTGImportWaveClaim",
+    "PTGImportWaveIntent",
+    "PTGImportWaveOrdinaryTerminalReceipt",
+    "PTGImportWaveOutcome",
+    "PTGImportWaveQuarantine",
+    "PTGImportWaveSupersession",
+    "PTGInNetworkItem",
+    "PTGNegotiatedPrice",
+    "PTGNegotiatedRate",
+    "PTGProviderGroup",
+    "PartDFormularySnapshot",
+    "PartDImportRun",
+    "PartDMedicationCost",
+    "PartDMedicationCostStage",
+    "PartDPharmacyActivity",
+    "PartDPharmacyActivityStage",
+    "PharmacyEconomicsSummary",
+    "PharmacyLicenseImportRun",
+    "PharmacyLicenseRecord",
+    "PharmacyLicenseRecordHistory",
+    "PharmacyLicenseRecordStage",
+    "PharmacyLicenseSnapshot",
+    "PharmacyLicenseStateCoverage",
+    "Plan",
+    "PlanAttributes",
+    "PlanBenefits",
+    "PlanBenefitsMarketplace",
+    "PlanDrugRaw",
+    "PlanDrugStats",
+    "PlanDrugTierStats",
+    "PlanFacility",
+    "PlanFormulary",
+    "PlanIndividual",
+    "PlanNPIRaw",
+    "PlanNetworkTierRaw",
+    "PlanPrices",
+    "PlanRatingAreas",
+    "PlanReleaseServingRevision",
+    "PlanReleaseSnapshotBinding",
+    "PlanReleaseSnapshotPin",
+    "PlanSearchSummary",
+    "PlanTransparency",
+    "PricingCmsPublicMeasure",
+    "PricingPlacesZcta",
+    "PricingPrescription",
+    "PricingProcedure",
+    "PricingProcedureGeoBenchmark",
+    "PricingProcedurePeerStats",
+    "PricingProcedureTaxonomySignal",
+    "PricingProvider",
+    "PricingProviderEpisodeProfile",
+    "PricingProviderFacilityAffiliation",
+    "PricingProviderPrescription",
+    "PricingProviderPrescriptionAutocomplete",
+    "PricingProviderProcedure",
+    "PricingProviderProcedureCostProfile",
+    "PricingProviderProcedureLocation",
+    "PricingProviderQualityDomain",
+    "PricingProviderQualityFeature",
+    "PricingProviderQualityMeasure",
+    "PricingProviderQualityPeerTarget",
+    "PricingProviderQualityProcedureLSH",
+    "PricingProviderQualityScore",
+    "PricingQppProvider",
+    "PricingQualityRun",
+    "PricingSviZcta",
+    "ProviderDirectoryAPIEndpoint",
+    "ProviderDirectoryBulkAcquisitionCheckpoint",
+    "ProviderDirectoryBulkOutputCheckpoint",
+    "ProviderDirectoryCMSDoctorsGroupBinding",
+    "ProviderDirectoryCMSDoctorsSiteBinding",
+    "ProviderDirectoryCMSNPDResourceWitness",
+    "ProviderDirectoryCanonicalResource",
+    "ProviderDirectoryCapability",
+    "ProviderDirectoryDatasetAffiliationOrganization",
+    "ProviderDirectoryDatasetInsurancePlan",
+    "ProviderDirectoryDatasetNetworkPlan",
+    "ProviderDirectoryDatasetRehydrationCheckpoint",
+    "ProviderDirectoryDatasetResource",
+    "ProviderDirectoryEndpoint",
+    "ProviderDirectoryEndpointDataset",
+    "ProviderDirectoryEntityRedirect",
+    "ProviderDirectoryEntityRedirectDecision",
+    "ProviderDirectoryEntityReleaseEvidence",
+    "ProviderDirectoryEntitySourceBinding",
+    "ProviderDirectoryHealthcareService",
+    "ProviderDirectoryInsuranceNetworkIdentity",
+    "ProviderDirectoryInsuranceNetworkPlanEvidence",
+    "ProviderDirectoryInsuranceNetworkSourceBinding",
+    "ProviderDirectoryInsurancePlan",
+    "ProviderDirectoryLocation",
+    "ProviderDirectoryMRFPayerBinding",
+    "ProviderDirectoryMRFPayerReviewDecision",
+    "ProviderDirectoryOrganization",
+    "ProviderDirectoryOrganizationAffiliation",
+    "ProviderDirectoryOrganizationIdentity",
+    "ProviderDirectoryPaginationCheckpoint",
+    "ProviderDirectoryPractitioner",
+    "ProviderDirectoryPractitionerRole",
+    "ProviderDirectoryProfileBuildCheckpoint",
+    "ProviderDirectoryProfileCapacityLeaseConsumption",
+    "ProviderDirectoryProfileCapacityPreflightReceipt",
+    "ProviderDirectoryProfileDeltaReceipt",
+    "ProviderDirectoryProfileSelectionAuthority",
+    "ProviderDirectoryProfileSelectionObservation",
+    "ProviderDirectoryProfileSelectionProof",
+    "ProviderDirectoryProfileServingGeneration",
+    "ProviderDirectoryResourceIdentity",
+    "ProviderDirectoryReverseLookupCheckpoint",
+    "ProviderDirectoryRootedGraphAcquisition",
+    "ProviderDirectoryRootedGraphDataset",
+    "ProviderDirectoryRootedGraphDatasetResource",
+    "ProviderDirectoryRootedGraphEdge",
+    "ProviderDirectoryRootedGraphResource",
+    "ProviderDirectoryRootedGraphTwinAdmission",
+    "ProviderDirectoryRootedGraphTwinAttempt",
+    "ProviderDirectoryRootedGraphWork",
+    "ProviderDirectorySiteIdentity",
+    "ProviderDirectorySource",
+    "ProviderDirectorySourceResource",
+    "ProviderDirectoryUHCFlexNPICohort",
+    "ProviderDirectoryUHCFlexNPIMember",
+    "ProviderDirectoryUHCFlexPractitionerAcquisition",
+    "ProviderDirectoryUHCFlexPractitionerDataset",
+    "ProviderDirectoryUHCFlexPractitionerDatasetResource",
+    "ProviderDirectoryUHCFlexPractitionerResource",
+    "ProviderDirectoryUHCFlexPractitionerTwinAdmission",
+    "ProviderDirectoryUHCFlexPractitionerTwinAttempt",
+    "ProviderDirectoryUHCFlexPractitionerWork",
+    "ProviderEnrichmentSummary",
+    "ProviderEnrollmentBase",
+    "ProviderEnrollmentFFS",
+    "ProviderEnrollmentFFSAdditionalNPI",
+    "ProviderEnrollmentFFSAddress",
+    "ProviderEnrollmentFFSLinkedBase",
+    "ProviderEnrollmentFFSReassignment",
+    "ProviderEnrollmentFFSSecondarySpecialty",
+    "ProviderEnrollmentFQHC",
+    "ProviderEnrollmentHomeHealthAgency",
+    "ProviderEnrollmentHospice",
+    "ProviderEnrollmentHospital",
+    "ProviderEnrollmentRHC",
+    "ProviderEnrollmentSNF",
+    "ProviderProfileArtifact",
+    "ProviderProfileFact",
+    "ProviderProfileImportRun",
+    "ProviderProfileProjection",
+    "ProviderProfileSourcePin",
+    "ProviderProfileSourcePublication",
+    "ProviderProfileSourceRecord",
+    "RegistryACASourceNotification",
+    "RegistryApprovalHistory",
+    "RegistryApprovedRecord",
+    "RegistryCompanyGroupAssertion",
+    "RegistryCompanyLinkBatch",
+    "RegistryIdentifierBinding",
+    "RegistryIdentifierObservation",
+    "RegistryIssuerCompanyAssertion",
+    "RegistryNetworkBinding",
+    "RegistryNetworkBindingBatch",
+    "RegistryPublicationRequest",
+    "RegistryRecordHistory",
+    "RegistryRevisionControl",
+    "RegistrySiteBinding",
+    "RegistrySourceAdmissionReceipt",
+    "RegistrySourceObservation",
+    "RegistrySourceSnapshot",
+    "TerminologySynonym",
+    "db",
+    "fence_table_elements",
+    "stage_table_elements",
+)
