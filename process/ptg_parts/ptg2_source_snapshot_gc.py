@@ -29,7 +29,12 @@ from process.ptg_parts.ptg2_shared_gc import (
 from process.ptg_parts.snapshot_cleanup import (
     is_shared_snapshot_control_manifest,
 )
-from process.ptg_parts.source_snapshot_references import source_binding_schema
+from process.ptg_parts.source_snapshot_references import (
+    control_reference_schemas,
+    source_binding_schema,
+)
+
+_DEFAULT_SOURCE_BINDING_SCHEMA = source_binding_schema
 
 _GC_CANDIDATE_STATUSES = frozenset({"published", "failed"})
 _AGE_GC_PROTECTED_STATUSES = frozenset({"validated"})
@@ -102,8 +107,16 @@ SELECT DISTINCT snapshot_key
  ORDER BY snapshot_key
 """
 _DELETE_SNAPSHOT_SCOPE_SQL = """
-DELETE FROM __SCHEMA__.ptg2_v3_snapshot_scope
- WHERE snapshot_id = ANY(:snapshot_ids)
+WITH locked_snapshots AS MATERIALIZED (
+    SELECT snapshot_id
+      FROM __SCHEMA__.ptg2_snapshot
+     WHERE snapshot_id = ANY(:snapshot_ids)
+     ORDER BY snapshot_id
+       FOR UPDATE
+)
+DELETE FROM __SCHEMA__.ptg2_v3_snapshot_scope AS scope
+ WHERE scope.snapshot_id = ANY(:snapshot_ids)
+   AND (SELECT COUNT(*) FROM locked_snapshots) >= 0
 """
 _DELETE_SNAPSHOT_BINDING_SQL = """
 DELETE FROM __SCHEMA__.ptg2_v3_snapshot_binding
@@ -122,34 +135,68 @@ DELETE FROM __SCHEMA__.ptg2_artifact_manifest
  WHERE snapshot_id = ANY(:snapshot_ids)
 """
 _DELETE_GC_SNAPSHOTS_SQL = """
-DELETE FROM __SCHEMA__.ptg2_snapshot
- WHERE snapshot_id = ANY(:snapshot_ids)
-   AND status IN ('published', 'failed', 'building')
+DELETE FROM __SCHEMA__.ptg2_snapshot AS snapshot
+ WHERE snapshot.snapshot_id = ANY(:snapshot_ids)
+   AND snapshot.status IN ('published', 'failed', 'building')
+   AND NOT EXISTS (
+        SELECT 1
+          FROM __SCHEMA__.ptg2_current_snapshot AS current_global
+         WHERE current_global.snapshot_id = snapshot.snapshot_id
+            OR current_global.previous_snapshot_id = snapshot.snapshot_id
+   )
+   AND NOT EXISTS (
+        SELECT 1
+          FROM __SCHEMA__.ptg2_current_source_snapshot AS current_source
+         WHERE current_source.snapshot_id = snapshot.snapshot_id
+            OR current_source.previous_snapshot_id = snapshot.snapshot_id
+   )
+   AND NOT EXISTS (
+        SELECT 1
+          FROM __SCHEMA__.ptg2_current_plan_source AS current_plan
+         WHERE current_plan.snapshot_id = snapshot.snapshot_id
+            OR current_plan.previous_snapshot_id = snapshot.snapshot_id
+   )
+   AND NOT EXISTS (
+        SELECT 1
+          FROM __SCHEMA__.ptg2_snapshot_pin AS pin
+         WHERE pin.snapshot_id = snapshot.snapshot_id
+   )
+   AND NOT EXISTS (
+        SELECT 1
+          FROM __SCHEMA__.plan_release_snapshot_pin AS release_pin
+         WHERE release_pin.snapshot_id = snapshot.snapshot_id
+   )
+   AND NOT EXISTS (
+        SELECT 1
+          FROM __SCHEMA__.plan_release_snapshot_binding AS release_binding
+         WHERE release_binding.snapshot_id = snapshot.snapshot_id
+   )
+   /* __CONTROL_ANTI_JOINS__ */
    AND (
         (
-            lower(COALESCE(manifest->'serving_index'->>'arch_version', ''))
+            lower(COALESCE(snapshot.manifest->'serving_index'->>'arch_version', ''))
                 = 'postgres_binary_v3'
-            AND lower(COALESCE(manifest->'serving_index'->>'storage_generation', ''))
+            AND lower(COALESCE(snapshot.manifest->'serving_index'->>'storage_generation', ''))
                 = ANY(CAST(:shared_generations AS text[]))
         )
         OR (
-            manifest->'allowed_amount_index'->>'contract'
+            snapshot.manifest->'allowed_amount_index'->>'contract'
                 = :allowed_amount_contract
             AND lower(COALESCE(
-                manifest->'allowed_amount_index'->>'arch_version',
+                snapshot.manifest->'allowed_amount_index'->>'arch_version',
                 ''
             )) = 'postgres_binary_v3'
             AND lower(COALESCE(
-                manifest->'allowed_amount_index'->>'storage',
+                snapshot.manifest->'allowed_amount_index'->>'storage',
                 ''
             )) = 'postgresql'
             AND lower(COALESCE(
-                manifest->'allowed_amount_index'->>'snapshot_scoped',
+                snapshot.manifest->'allowed_amount_index'->>'snapshot_scoped',
                 ''
             )) = 'true'
         )
    )
-RETURNING snapshot_id
+RETURNING snapshot.snapshot_id
 """
 
 
@@ -179,6 +226,8 @@ class _SnapshotGCPlanContext:
     retained_table_refs: frozenset[str]
     last_candidate_index_by_table: dict[str, int]
     size_by_table: dict[str, int]
+    control_binding_schemas: tuple[str, ...] = ()
+    control_pin_schemas: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -191,6 +240,8 @@ class PTG2SourceSnapshotGCPlan:
     shared_layout_count: int = 0
     shared_candidate_hash_count: int = 0
     shared_stored_bytes: int = 0
+    control_binding_schemas: tuple[str, ...] = ()
+    control_pin_schemas: tuple[str, ...] = ()
 
     @property
     def total_bytes(self) -> int:
@@ -294,22 +345,48 @@ def _schema_sql(sql_template: str, schema_name: str) -> str:
     return sql_template.replace("__SCHEMA__", _quote_ident(schema_name))
 
 
+async def _resolve_control_reference_schemas(
+    executor: Any,
+    schema_name: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    if source_binding_schema is not _DEFAULT_SOURCE_BINDING_SCHEMA:
+        control_schema = await source_binding_schema(executor, schema_name)
+        return ((control_schema,) if control_schema is not None else ()), ()
+    control_schemas = await control_reference_schemas(executor, schema_name)
+    return control_schemas.binding_schemas, control_schemas.pin_schemas
+
+
+async def _load_current_snapshot_ids_with_schemas(
+    executor: Any,
+    schema_name: str,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    binding_schemas, pin_schemas = await _resolve_control_reference_schemas(executor, schema_name)
+    source_unions = [
+        f"UNION ALL SELECT snapshot_id FROM {_quote_ident(binding_schema)}.hp_plan_release_binding "
+        "WHERE snapshot_id IS NOT NULL"
+        for binding_schema in binding_schemas
+    ]
+    source_unions.extend(
+        f"UNION ALL SELECT snapshot_id FROM {_quote_ident(pin_schema)}.hp_snapshot_pin WHERE snapshot_id IS NOT NULL"
+        for pin_schema in pin_schemas
+    )
+    statement = _schema_sql(_CURRENT_SNAPSHOT_IDS_SQL, schema_name).replace(
+        "/* __SOURCE_BINDINGS__ */", "\n        ".join(source_unions)
+    )
+    pointer_records = await executor.all(statement)
+    snapshot_ids = tuple(str(_row_mapping(pointer_record).get("snapshot_id")) for pointer_record in pointer_records)
+    return snapshot_ids, binding_schemas, pin_schemas
+
+
 async def _load_current_snapshot_ids(
     executor: Any,
     schema_name: str,
 ) -> tuple[str, ...]:
-    control_schema = await source_binding_schema(executor, schema_name)
-    source_bindings = (
-        f"UNION ALL SELECT snapshot_id FROM {_quote_ident(control_schema)}.hp_plan_release_binding "
-        "WHERE snapshot_id IS NOT NULL"
-        if control_schema is not None
-        else ""
+    snapshot_ids, _binding_schemas, _pin_schemas = await _load_current_snapshot_ids_with_schemas(
+        executor,
+        schema_name,
     )
-    statement = _schema_sql(_CURRENT_SNAPSHOT_IDS_SQL, schema_name).replace(
-        "/* __SOURCE_BINDINGS__ */", source_bindings
-    )
-    pointer_records = await executor.all(statement)
-    return tuple(str(_row_mapping(pointer_record).get("snapshot_id")) for pointer_record in pointer_records)
+    return snapshot_ids
 
 
 async def _load_snapshot_gc_rows(
@@ -498,6 +575,8 @@ async def _gc_plan_for_candidate_count(
         shared_layout_count=shared_layout_count,
         shared_candidate_hash_count=shared_candidate_hash_count,
         shared_stored_bytes=shared_stored_bytes,
+        control_binding_schemas=plan_context.control_binding_schemas,
+        control_pin_schemas=plan_context.control_pin_schemas,
     )
 
 
@@ -546,7 +625,7 @@ async def build_source_gc_plan(
     schema_name = resolve_ptg2_schema(schema_name)
     executor = executor or db
     await require_migration_owned_tables(executor, schema_name)
-    current_snapshot_ids = await _load_current_snapshot_ids(
+    current_snapshot_ids, binding_schemas, pin_schemas = await _load_current_snapshot_ids_with_schemas(
         executor,
         schema_name,
     )
@@ -570,6 +649,17 @@ async def build_source_gc_plan(
         candidates=candidates,
         retained_table_refs=retained_table_refs,
         snapshot_limit=snapshot_limit,
+    )
+    plan_context = _SnapshotGCPlanContext(
+        schema_name=plan_context.schema_name,
+        executor=plan_context.executor,
+        current_snapshot_ids=plan_context.current_snapshot_ids,
+        candidates=plan_context.candidates,
+        retained_table_refs=plan_context.retained_table_refs,
+        last_candidate_index_by_table=plan_context.last_candidate_index_by_table,
+        size_by_table=plan_context.size_by_table,
+        control_binding_schemas=binding_schemas,
+        control_pin_schemas=pin_schemas,
     )
     return await _select_bounded_gc_plan(
         plan_context,
@@ -612,24 +702,12 @@ async def _lock_ptg2_pointer_state(
     *,
     lock_timeout: str,
 ) -> None:
+    """Acquire the exclusive lifecycle advisory fence without taking table locks."""
+    del schema_name
     await acquire_ptg2_lifecycle_lock(
         connection,
         lock_timeout=lock_timeout,
         statement_timeout="30s",
-    )
-    await connection.status(
-        f"""
-        LOCK TABLE {_quote_ident(schema_name)}.ptg2_snapshot
-        IN SHARE ROW EXCLUSIVE MODE
-        """
-    )
-    await connection.status(
-        f"""
-        LOCK TABLE {_quote_ident(schema_name)}.ptg2_current_snapshot,
-                   {_quote_ident(schema_name)}.ptg2_current_source_snapshot,
-                   {_quote_ident(schema_name)}.ptg2_current_plan_source
-        IN SHARE MODE
-        """
     )
 
 
@@ -649,10 +727,30 @@ async def _candidate_layout_keys(
     )
 
 
+def _control_snapshot_anti_joins_sql(
+    control_binding_schemas: tuple[str, ...] = (),
+    control_pin_schemas: tuple[str, ...] = (),
+) -> str:
+    clauses = [
+        f"AND NOT EXISTS (SELECT 1 FROM {_quote_ident(binding_schema)}.hp_plan_release_binding "
+        "AS ctrl_binding WHERE ctrl_binding.snapshot_id = snapshot.snapshot_id)"
+        for binding_schema in control_binding_schemas
+    ]
+    clauses.extend(
+        f"AND NOT EXISTS (SELECT 1 FROM {_quote_ident(pin_schema)}.hp_snapshot_pin "
+        "AS ctrl_pin WHERE ctrl_pin.snapshot_id = snapshot.snapshot_id)"
+        for pin_schema in control_pin_schemas
+    )
+    return "\n   ".join(clauses)
+
+
 async def _delete_snapshot_gc_metadata(
     connection: Any,
     schema_name: str,
     candidate_snapshot_ids: list[str],
+    *,
+    control_binding_schemas: tuple[str, ...] = (),
+    control_pin_schemas: tuple[str, ...] = (),
 ) -> int:
     query_parameters_by_name = {"snapshot_ids": candidate_snapshot_ids}
     await connection.status(
@@ -671,8 +769,12 @@ async def _delete_snapshot_gc_metadata(
         _schema_sql(_DELETE_ARTIFACT_MANIFEST_SQL, schema_name),
         **query_parameters_by_name,
     )
+    delete_snapshots_sql = _schema_sql(_DELETE_GC_SNAPSHOTS_SQL, schema_name).replace(
+        "/* __CONTROL_ANTI_JOINS__ */",
+        _control_snapshot_anti_joins_sql(control_binding_schemas, control_pin_schemas),
+    )
     deleted_snapshots = await connection.all(
-        _schema_sql(_DELETE_GC_SNAPSHOTS_SQL, schema_name),
+        delete_snapshots_sql,
         **query_parameters_by_name,
         allowed_amount_contract=PTG2_ALLOWED_AMOUNT_CONTRACT,
         shared_generations=list(_PTG2_SOURCE_GC_SHARED_GENERATIONS),
@@ -705,6 +807,8 @@ async def _execute_snapshot_gc_actions(
         connection,
         schema_name,
         candidate_snapshot_ids,
+        control_binding_schemas=plan.control_binding_schemas,
+        control_pin_schemas=plan.control_pin_schemas,
     )
     if deleted_binding_count > 0:
         await release_unbound_ptg2_shared_layouts(

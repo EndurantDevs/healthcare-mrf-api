@@ -26,8 +26,10 @@ from process.ptg_parts.source_snapshot_control_lifecycle import (
 from process.ptg_parts.source_snapshot_control_policy import (
     SUPPORTED_SHARED_SNAPSHOT_CONTROL_MESSAGE,
     manifest_dict,
+    normalize_expected_generation,
     retirement_manifest_source_key,
     snapshot_remove_reasons,
+    successor_removal_reasons,
 )
 from process.ptg_parts.source_snapshot_control_results import (
     executed_empty_remove_plan as _executed_empty_remove_plan,
@@ -127,14 +129,44 @@ async def promote_ptg2_source_snapshot(
     return promotion_by_field
 
 
+async def _load_successor_guard_reasons(
+    schema: str,
+    *,
+    snapshot_id: str,
+    target_source_key: str | None,
+    storage_generation: str,
+    expected_generation: str | None,
+    expected_active_v4_successor: str | None,
+) -> list[str]:
+    active_snapshot_id: str | None = None
+    successor_snapshot: dict[str, Any] | None = None
+    if expected_active_v4_successor is not None:
+        if target_source_key:
+            active_snapshot_id, _previous_id = await _current_source_snapshot_state(schema, target_source_key)
+        successor_snapshot = await _snapshot_row(schema, expected_active_v4_successor)
+    return successor_removal_reasons(
+        snapshot_id=snapshot_id,
+        target_source_key=target_source_key,
+        storage_generation=storage_generation,
+        expected_generation=expected_generation,
+        expected_active_v4_successor=expected_active_v4_successor,
+        active_snapshot_id=active_snapshot_id,
+        successor_snapshot=successor_snapshot,
+    )
+
+
 async def build_source_snapshot_remove_plan(
     *,
     snapshot_id: str,
     source_key: str | None = None,
+    expected_generation: str | None = None,
+    expected_active_v4_successor: str | None = None,
 ) -> dict[str, Any]:
     """Describe whether a source-scoped snapshot can be safely removed."""
     snapshot_id = str(snapshot_id or "").strip()
     source_key = str(source_key or "").strip() or None
+    normalized_generation = normalize_expected_generation(expected_generation)
+    normalized_successor = str(expected_active_v4_successor or "").strip() or None
     if not snapshot_id:
         raise ValueError("snapshot_id is required")
     schema = _schema_name()
@@ -162,6 +194,16 @@ async def build_source_snapshot_remove_plan(
         manifest_snapshot_key=serving_index.get("shared_snapshot_key"),
         snapshot_status=snapshot_status,
         references=references,
+    )
+    reasons.extend(
+        await _load_successor_guard_reasons(
+            schema,
+            snapshot_id=snapshot_id,
+            target_source_key=source_key or manifest_source_key,
+            storage_generation=storage_generation,
+            expected_generation=normalized_generation,
+            expected_active_v4_successor=normalized_successor,
+        )
     )
     return _supported_snapshot_remove_plan(
         snapshot_id=snapshot_id,
@@ -221,6 +263,36 @@ async def _delete_snapshot_metadata(
     return count_by_field
 
 
+async def _expire_unbound_layout_leases(
+    session: Any,
+    *,
+    schema: str,
+    layout_keys: tuple[int, ...],
+) -> None:
+    """Expire sealed leases on layouts whose last snapshot binding was just deleted."""
+
+    if not layout_keys:
+        return
+    quoted_schema = _quote_ident(schema)
+    await session.execute(
+        text(
+            f"""
+            UPDATE {quoted_schema}.ptg2_v3_snapshot_layout AS layout
+               SET lease_until = transaction_timestamp()
+             WHERE layout.snapshot_key = ANY(CAST(:layout_keys AS bigint[]))
+               AND layout.state = 'sealed'
+               AND COALESCE(layout.lease_until, '-infinity'::timestamptz) > transaction_timestamp()
+               AND NOT EXISTS (
+                   SELECT 1
+                     FROM {quoted_schema}.ptg2_v3_snapshot_binding AS binding
+                    WHERE binding.snapshot_key = layout.snapshot_key
+               )
+            """
+        ),
+        {"layout_keys": [int(layout_key) for layout_key in layout_keys]},
+    )
+
+
 async def _release_removed_snapshot_layout(
     session: Any,
     *,
@@ -231,6 +303,7 @@ async def _release_removed_snapshot_layout(
 
     if not layout_keys:
         return None
+    await _expire_unbound_layout_leases(session, schema=schema, layout_keys=layout_keys)
     return await release_unbound_ptg2_shared_layouts(
         schema_name=schema,
         executor=_TransactionExecutor(session),
@@ -243,10 +316,14 @@ async def remove_ptg2_source_snapshot(
     *,
     snapshot_id: str,
     source_key: str | None = None,
+    expected_generation: str | None = None,
+    expected_active_v4_successor: str | None = None,
 ) -> dict[str, Any]:
     """Remove an unreferenced source snapshot after validating its removal plan."""
     snapshot_id = str(snapshot_id or "").strip()
     source_key = str(source_key or "").strip() or None
+    normalized_generation = normalize_expected_generation(expected_generation)
+    normalized_successor = str(expected_active_v4_successor or "").strip() or None
     if not snapshot_id:
         raise ValueError("snapshot_id is required")
     schema = _schema_name()
@@ -258,6 +335,8 @@ async def remove_ptg2_source_snapshot(
         plan = await build_source_snapshot_remove_plan(
             snapshot_id=snapshot_id,
             source_key=source_key,
+            expected_generation=normalized_generation,
+            expected_active_v4_successor=normalized_successor,
         )
         if not plan.get("removable"):
             raise ValueError(str(plan.get("reason") or "snapshot is not removable"))
@@ -422,6 +501,7 @@ async def _current_references(schema: str, snapshot_id: str) -> dict[str, list[s
         snapshot_id,
         _snapshot_reference_rows,
         db,
+        include_control_pins=True,
     )
     return {
         "global_slots": reference_string_values(reference_rows_by_kind["global"], "slot", _row_mapping),
@@ -456,6 +536,16 @@ async def _current_references(schema: str, snapshot_id: str) -> dict[str, list[s
             f"{_row_mapping(reference_row).get('binding_ordinal')}"
             for reference_row in reference_rows_by_kind["release_binding"]
         ],
+        **(
+            {
+                "control_snapshot_pins": [
+                    f"{_row_mapping(reference_row).get('owner_type')}:{_row_mapping(reference_row).get('owner_id')}"
+                    for reference_row in reference_rows_by_kind.get("control_pin") or ()
+                ]
+            }
+            if reference_rows_by_kind.get("control_pin")
+            else {}
+        ),
     }
 
 
