@@ -68,6 +68,20 @@ _OPTIONAL_TEXT_SETTING_ENV_SPECS: tuple[tuple[str, str], ...] = (
 _TAX_IDENTITY_V2_SIDECAR_ENV = "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_V2_SIDECAR_PATH"
 _TIN_TOKEN_POLICY_ID_ENV = "HLTHPRT_PTG2_TIN_TOKEN_POLICY_ID"
 _TIN_TOKEN_SECRET_FILE_ENV = "HLTHPRT_PTG2_TIN_TOKEN_SECRET_FILE"
+_V3_ONLY_OUTPUT_FIELDS = frozenset(
+    {
+        "manifest_provider_forward_sidecar_path",
+        "manifest_provider_inverted_sidecar_path",
+    }
+)
+_V4_ONLY_OUTPUT_FIELDS = frozenset(
+    {
+        "manifest_provider_set_component_sidecar_path",
+        "manifest_provider_component_group_sidecar_path",
+        "manifest_provider_group_tax_identity_sidecar_path",
+        "manifest_provider_group_tax_identity_v2_sidecar_path",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -180,21 +194,30 @@ def _resolved_scanner_settings() -> dict[str, Any]:
     return settings_by_name
 
 
-def _resolved_output_paths(outputs_by_name: Mapping[str, str | Path | None]) -> dict[str, str]:
+def _resolved_output_paths(
+    outputs_by_name: Mapping[str, str | Path | None],
+    *,
+    is_factor_mode_expected: bool,
+) -> dict[str, str]:
+    disallowed_fields = _V3_ONLY_OUTPUT_FIELDS if is_factor_mode_expected else _V4_ONLY_OUTPUT_FIELDS
     resolved_by_name = {
-        field_name: str(output_path) for field_name, output_path in outputs_by_name.items() if output_path is not None
+        field_name: str(output_path)
+        for field_name, output_path in outputs_by_name.items()
+        if output_path is not None and field_name not in disallowed_fields
     }
-    tax_v2_path = ptg_env_get(_TAX_IDENTITY_V2_SIDECAR_ENV)
-    if tax_v2_path is not None and str(tax_v2_path).strip():
-        resolved_by_name.setdefault(
-            "manifest_provider_group_tax_identity_v2_sidecar_path",
-            str(tax_v2_path).strip(),
-        )
+    if is_factor_mode_expected:
+        tax_v2_path = ptg_env_get(_TAX_IDENTITY_V2_SIDECAR_ENV)
+        if tax_v2_path is not None and str(tax_v2_path).strip():
+            resolved_by_name.setdefault(
+                "manifest_provider_group_tax_identity_v2_sidecar_path",
+                str(tax_v2_path).strip(),
+            )
     return resolved_by_name
 
 
 def build_compact_scanner_request(spec: CompactScannerRequestSpec) -> dict[str, Any]:
     """Assemble the serde-validated JSON request document for ptg2_scanner."""
+    is_factor_mode = bool(spec.is_factor_mode_expected)
     request_by_field: dict[str, Any] = {
         "contract_version": COMPACT_SCANNER_REQUEST_CONTRACT_VERSION,
         "input_path": str(spec.input_path),
@@ -209,22 +232,25 @@ def build_compact_scanner_request(spec: CompactScannerRequestSpec) -> dict[str, 
         "v3_serving_run_dir": str(spec.serving_run_path),
         "manifest_spill_dir": str(spec.serving_run_path),
         "source_witness_scratch_dir": str(spec.source_witness_scratch_path),
-        "outputs": _resolved_output_paths(spec.outputs_by_name),
+        "provider_graph_v4": is_factor_mode,
+        "outputs": _resolved_output_paths(
+            spec.outputs_by_name,
+            is_factor_mode_expected=is_factor_mode,
+        ),
         "settings": _resolved_scanner_settings(),
     }
     if spec.manifest_only is not None:
         request_by_field["manifest_only"] = bool(spec.manifest_only)
-    if spec.is_factor_mode_expected:
-        request_by_field["provider_graph_v4"] = True
+    if is_factor_mode:
         request_by_field["provider_graph_v4_factors"] = True
+        tin_policy_id = ptg_env_get(_TIN_TOKEN_POLICY_ID_ENV)
+        if tin_policy_id is not None and str(tin_policy_id).strip():
+            request_by_field["tin_token_policy_id"] = str(tin_policy_id).strip()
+        tin_secret_file = ptg_env_get(_TIN_TOKEN_SECRET_FILE_ENV)
+        if tin_secret_file is not None and str(tin_secret_file).strip():
+            request_by_field["tin_token_secret_file"] = str(tin_secret_file).strip()
     if spec.invalid_price_exclusion is not None:
         request_by_field["invalid_price_exclusion"] = dict(spec.invalid_price_exclusion)
-    tin_policy_id = ptg_env_get(_TIN_TOKEN_POLICY_ID_ENV)
-    if tin_policy_id is not None and str(tin_policy_id).strip():
-        request_by_field["tin_token_policy_id"] = str(tin_policy_id).strip()
-    tin_secret_file = ptg_env_get(_TIN_TOKEN_SECRET_FILE_ENV)
-    if tin_secret_file is not None and str(tin_secret_file).strip():
-        request_by_field["tin_token_secret_file"] = str(tin_secret_file).strip()
     return request_by_field
 
 

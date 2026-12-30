@@ -749,7 +749,7 @@ pub struct V4TaxIdentitySummary {
     pub content_digest: String,
 }
 
-#[derive(Clone, Debug, Serialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Eq, PartialEq)]
 pub struct V4ObserveCounters {
     pub component_count: u64,
     pub group_count: u64,
@@ -2525,26 +2525,31 @@ impl OnlineGroupNpiWork {
     }
 }
 
-fn group_npi_physical_layout(
-    group_npis: &[Vec<u32>],
+fn relation_physical_layout(
+    relation: &'static str,
+    owner_base: u32,
+    lists: &[Vec<u32>],
     options: &ProviderGraphV4Options,
 ) -> ProviderGraphV4Result<GroupNpiPhysicalLayout> {
     let member_page_bytes = aligned_page_bytes(options.member_page_bytes, 4) as u64;
     let locator_page_bytes = aligned_page_bytes(options.locator_page_bytes, LOCATOR_BYTES) as u64;
-    let mut regular_member_offsets = Vec::with_capacity(group_npis.len());
-    let mut heavy_plans = Vec::with_capacity(group_npis.len());
+    let mut regular_member_offsets = Vec::with_capacity(lists.len());
+    let mut heavy_plans = Vec::with_capacity(lists.len());
     let mut regular_member_offset = 0u64;
-    for (group_key, members) in group_npis.iter().enumerate() {
-        let owner_key = invalid_conversion(
-            u32::try_from(group_key),
-            "V4 group-to-NPI owner key exceeds uint32",
+    for (owner_index, members) in lists.iter().enumerate() {
+        let owner_offset = invalid_conversion(
+            u32::try_from(owner_index),
+            "V4 relation owner key exceeds uint32",
         )?;
-        let heavy_plan = maybe_heavy_bitmap("group_npis_exact", owner_key, members, options)?;
+        let owner_key = owner_base
+            .checked_add(owner_offset)
+            .ok_or(invalid("V4 relation owner key exceeds uint32"))?;
+        let heavy_plan = maybe_heavy_bitmap(relation, owner_key, members, options)?;
         regular_member_offsets.push(regular_member_offset);
         if heavy_plan.is_none() {
             regular_member_offset = regular_member_offset
                 .checked_add(members.len() as u64)
-                .ok_or(invalid("V4 group-to-NPI vector offset overflows"))?;
+                .ok_or(invalid("V4 relation vector offset overflows"))?;
         }
         heavy_plans.push(heavy_plan);
     }
@@ -2556,6 +2561,13 @@ fn group_npi_physical_layout(
         members_per_page: member_page_bytes / 4,
         owners_per_locator_page: locator_page_bytes / LOCATOR_BYTES as u64,
     })
+}
+
+fn group_npi_physical_layout(
+    group_npis: &[Vec<u32>],
+    options: &ProviderGraphV4Options,
+) -> ProviderGraphV4Result<GroupNpiPhysicalLayout> {
+    relation_physical_layout("group_npis_exact", 0, group_npis, options)
 }
 
 fn heavy_prefix_fragment_count(
@@ -2875,21 +2887,6 @@ fn retain_worst_online_owner(
     }
 }
 
-fn dense_member_offsets(lists: &[Vec<u32>]) -> ProviderGraphV4Result<Vec<u64>> {
-    let mut offsets = Vec::with_capacity(lists.len() + 1);
-    offsets.push(0u64);
-    for members in lists {
-        let next = offsets
-            .last()
-            .copied()
-            .expect("offset sentinel exists")
-            .checked_add(members.len() as u64)
-            .ok_or(invalid("V4 dense relation member offsets overflow"))?;
-        offsets.push(next);
-    }
-    Ok(offsets)
-}
-
 fn pages_for_member_range(offset: u64, count: usize, members_per_page: u64) -> u64 {
     if count == 0 {
         return 0;
@@ -2944,17 +2941,11 @@ fn locator_pages_for_owners(owners: &[u32], owners_per_page: u64) -> u64 {
     pages
 }
 
-struct SourceWorkInputs<'a> {
-    set_index: usize,
-    patterns: &'a [u32],
-    components: &'a [u32],
-    set_pattern_offsets: &'a [u64],
-    set_component_offsets: &'a [u64],
-    pattern_group_offsets: &'a [u64],
-    component_group_offsets: &'a [u64],
-    pattern_groups: &'a [Vec<u32>],
-    component_groups: &'a [Vec<u32>],
-}
+#[path = "provider_graph_v4_admission.rs"]
+mod provider_graph_v4_admission;
+use provider_graph_v4_admission::{
+    dual_ineligibility_summary, online_source_work, SourceWorkInputs,
+};
 
 struct NpiPrefixInputs<'a> {
     set_base: u32,
@@ -2963,78 +2954,6 @@ struct NpiPrefixInputs<'a> {
     set_patterns: &'a [Vec<u32>],
     pattern_groups: &'a [Vec<u32>],
     group_npis: &'a [Vec<u32>],
-}
-
-fn online_source_work(
-    inputs: SourceWorkInputs<'_>,
-    options: &ProviderGraphV4Options,
-) -> OnlineSourceWork {
-    let member_page_bytes = aligned_page_bytes(options.member_page_bytes, 4);
-    let locator_page_bytes = aligned_page_bytes(options.locator_page_bytes, LOCATOR_BYTES);
-    let members_per_page = (member_page_bytes / 4) as u64;
-    let owners_per_locator_page = (locator_page_bytes / LOCATOR_BYTES) as u64;
-    let pattern_path = inputs.patterns.len() <= options.max_set_patterns_per_set;
-    let (sources, source_groups, source_offsets) = if pattern_path {
-        (
-            inputs.patterns,
-            inputs.pattern_groups,
-            inputs.pattern_group_offsets,
-        )
-    } else {
-        (
-            inputs.components,
-            inputs.component_groups,
-            inputs.component_group_offsets,
-        )
-    };
-    let first_pattern_count = inputs
-        .patterns
-        .len()
-        .min(options.max_set_patterns_per_set.saturating_add(1));
-    let mut locator_pages = 1u64;
-    let mut member_pages = pages_for_member_range(
-        inputs.set_pattern_offsets[inputs.set_index],
-        first_pattern_count,
-        members_per_page,
-    );
-    let mut owners = 1u64 + sources.len() as u64;
-    let mut members = first_pattern_count as u64;
-    if !pattern_path {
-        locator_pages = locator_pages.saturating_add(1);
-        member_pages = member_pages.saturating_add(pages_for_member_range(
-            inputs.set_component_offsets[inputs.set_index],
-            inputs.components.len(),
-            members_per_page,
-        ));
-        owners = owners.saturating_add(1);
-        members = members.saturating_add(inputs.components.len() as u64);
-    }
-    locator_pages =
-        locator_pages.saturating_add(locator_pages_for_owners(sources, owners_per_locator_page));
-    member_pages = member_pages.saturating_add(pages_for_owner_prefixes(
-        sources,
-        source_groups,
-        source_offsets,
-        options.max_online_group_keys_per_set.saturating_add(1),
-        members_per_page,
-    ));
-    members = sources.iter().fold(members, |total, source| {
-        total.saturating_add(
-            source_groups[*source as usize]
-                .len()
-                .min(options.max_online_group_keys_per_set.saturating_add(1)) as u64,
-        )
-    });
-    let pages = locator_pages.saturating_add(member_pages);
-    let bytes = locator_pages
-        .saturating_mul(locator_page_bytes as u64)
-        .saturating_add(member_pages.saturating_mul(member_page_bytes as u64));
-    OnlineSourceWork {
-        owners,
-        members,
-        pages,
-        bytes,
-    }
 }
 
 fn group_npi_work_exceeds_limits(
@@ -3063,7 +2982,19 @@ fn derive_npi_prefix_overrides(
     } = inputs;
     let online_cap = options.max_online_group_keys_per_set;
     let target = options.npi_prefix_target;
-    let mut lists = vec![Vec::new(); set_components.len()];
+    let set_count = set_components.len();
+    admission.reserve_projection(
+        "complete direct-layout NPI prefix candidate",
+        checked_estimated_sum(
+            [
+                estimated_vec_owner_bytes(set_count)?,
+                estimated_vec_owner_bytes(set_count)?,
+                (set_count as u64).saturating_mul(16),
+            ],
+            "resource_admission: NPI prefix override bytes overflow",
+        )?,
+    )?;
+    let mut lists = vec![Vec::new(); set_count];
     let mut metadata = Vec::new();
     let mut groups_to_target = Vec::new();
     let mut total_members = 0usize;
@@ -3089,10 +3020,14 @@ fn derive_npi_prefix_overrides(
     let mut worst_source_work = OnlineSourceWork::default();
     let mut worst_group_npi_work = OnlineGroupNpiWork::default();
     let mut worst_online_owner = None;
-    let set_pattern_offsets = dense_member_offsets(set_patterns)?;
-    let set_component_offsets = dense_member_offsets(set_components)?;
-    let pattern_group_offsets = dense_member_offsets(pattern_groups)?;
-    let component_group_offsets = dense_member_offsets(component_groups)?;
+    let set_patterns_physical =
+        relation_physical_layout("set_patterns", set_base, set_patterns, options)?;
+    let set_components_physical =
+        relation_physical_layout("set_components", set_base, set_components, options)?;
+    let pattern_groups_physical =
+        relation_physical_layout("pattern_groups", 0, pattern_groups, options)?;
+    let component_groups_physical =
+        relation_physical_layout("component_groups", 0, component_groups, options)?;
     let group_npi_physical = group_npi_physical_layout(group_npis, options)?;
     for (set_index, (components, patterns)) in set_components.iter().zip(set_patterns).enumerate() {
         let exact_group_degree = patterns.iter().try_fold(0usize, |total, pattern| {
@@ -3106,15 +3041,15 @@ fn derive_npi_prefix_overrides(
                 set_index,
                 patterns,
                 components,
-                set_pattern_offsets: &set_pattern_offsets,
-                set_component_offsets: &set_component_offsets,
-                pattern_group_offsets: &pattern_group_offsets,
-                component_group_offsets: &component_group_offsets,
+                set_patterns_physical: &set_patterns_physical,
+                set_components_physical: &set_components_physical,
+                pattern_groups_physical: &pattern_groups_physical,
+                component_groups_physical: &component_groups_physical,
                 pattern_groups,
                 component_groups,
             },
             options,
-        );
+        )?;
         let owner_key = set_base
             .checked_add(set_index as u32)
             .ok_or(invalid("V4 NPI prefix override owner key overflows"))?;
@@ -3256,6 +3191,10 @@ fn derive_npi_prefix_overrides(
                     prefix_members: Some(bounded.members.clone()),
                 },
             );
+            admission.reserve_projection(
+                "complete direct-layout NPI prefix candidate",
+                estimated_u32_capacity_bytes(bounded.members.len())?,
+            )?;
             complete_total_members = complete_total_members
                 .checked_add(bounded.members.len())
                 .ok_or(invalid("V4 complete NPI prefix member count overflows"))?;
@@ -3324,6 +3263,10 @@ fn derive_npi_prefix_overrides(
         metadata.push((owner_key, member_count, npi_prefix_digest(&exact.members)));
         sparse_eligible = metadata.len() <= options.max_npi_prefix_override_owners
             && raw_bytes <= options.max_npi_prefix_override_bytes;
+        admission.reserve_projection(
+            "complete direct-layout NPI prefix candidate",
+            estimated_u32_capacity_bytes(exact.members.len())?,
+        )?;
         complete_total_members = complete_total_members
             .checked_add(exact.members.len())
             .ok_or(invalid("V4 complete NPI prefix member count overflows"))?;
@@ -3344,10 +3287,6 @@ fn derive_npi_prefix_overrides(
         "complete direct-layout NPI prefix candidate",
         checked_estimated_sum(
             [
-                estimated_vec_owner_bytes(lists.len())?,
-                estimated_u32_capacity_bytes(complete_total_members)?,
-                estimated_vec_owner_bytes(lists.len())?,
-                (groups_to_target.len() as u64).saturating_mul(16),
                 estimated_u32_capacity_bytes(worst_prefix_members.len())?,
                 estimated_u32_capacity_bytes(worst_online_prefix_members.map_or(0, Vec::len))?,
             ],
@@ -5115,14 +5054,13 @@ fn choose_complete_layout(
     direct_eligible: bool,
     pattern_bytes: u64,
     pattern_eligible: bool,
+    ineligibility_detail: impl FnOnce() -> String,
 ) -> ProviderGraphV4Result<ProviderGraphV4Layout> {
     match (direct_eligible, pattern_eligible) {
         (true, true) => Ok(choose_layout(direct_bytes, pattern_bytes, true)),
         (true, false) => Ok(ProviderGraphV4Layout::Direct),
         (false, true) => Ok(ProviderGraphV4Layout::Pattern),
-        (false, false) => Err(invalid(
-            "V4 graph has no bounded complete online representation",
-        )),
+        (false, false) => Err(invalid(ineligibility_detail())),
     }
 }
 
@@ -5193,7 +5131,7 @@ fn select_npi_prefix_projection(
                     .checked_add(set_index as u32)
                     .ok_or(invalid("V4 sparse NPI prefix owner key overflows"))?;
                 if !exact_prefix_owners.contains(&owner_key) {
-                    members.clear();
+                    *members = Vec::new();
                 }
             }
         }
@@ -8017,6 +7955,15 @@ fn compile_provider_graph_v4_inner(
         direct_layout_eligible,
         sizes.pattern,
         pattern_layout_eligible,
+        || {
+            dual_ineligibility_summary(
+                &model,
+                &observe,
+                &direct_inferred_taxonomy,
+                &pattern_inferred_taxonomy,
+                options,
+            )
+        },
     )?;
     select_npi_prefix_projection(&mut model, &mut observe, selected_layout)?;
     progress.emit("select_layout", 1, 1, "stage", false);
@@ -13428,3 +13375,7 @@ mod tests {
         assert!(summary.estimated_peak_bytes <= 50);
     }
 }
+
+#[cfg(test)]
+#[path = "provider_graph_v4_hardening_tests.rs"]
+mod hardening_tests;

@@ -2706,11 +2706,17 @@ def _decode_v4_owner_members(
     member_offset: int,
     member_count: int,
     members_by_page: Mapping[int, tuple[int, ...]],
+    *,
+    allowed_members: frozenset[int] | None = None,
 ) -> tuple[int, ...]:
     selected_members: list[int] = []
     previous_member: int | None = None
     seen_members: set[int] | None = set() if lookup.relation in PTG2_V4_ORDER_PRESERVING_RELATIONS else None
-    allowed_members = None if lookup.allowed_member_keys is None else frozenset(lookup.allowed_member_keys)
+    effective_allowed_members = (
+        allowed_members
+        if allowed_members is not None or lookup.allowed_member_keys is None
+        else frozenset(lookup.allowed_member_keys)
+    )
     remaining = int(member_count)
     cursor = int(member_offset)
     while remaining:
@@ -2727,7 +2733,7 @@ def _decode_v4_owner_members(
             page[local_offset : local_offset + take],
             previous_member=previous_member,
             seen_members=seen_members,
-            allowed_members=allowed_members,
+            allowed_members=effective_allowed_members,
         )
         selected_members.extend(selected)
         cursor += take
@@ -2742,12 +2748,14 @@ def _decode_v4_regular_members(
     total_members: int,
 ) -> dict[int, tuple[int, ...]]:
     members_by_owner: dict[int, tuple[int, ...]] = {}
+    allowed_members = None if lookup.allowed_member_keys is None else frozenset(lookup.allowed_member_keys)
     for owner_key, (member_offset, member_count) in locator_by_owner.items():
         members = _decode_v4_owner_members(
             lookup,
             member_offset,
             member_count,
             members_by_page,
+            allowed_members=allowed_members,
         )
         members_by_owner[owner_key] = members
         if lookup.is_intersection:

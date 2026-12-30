@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-
 _SOURCE_ATTEMPT_GUARD_TEMPLATE = """
 CREATE OR REPLACE FUNCTION {function_name}(
     requested_source_file_import_id text
@@ -80,7 +79,7 @@ BEGIN
     -- Source-attempt authority is acquired at start/retry/ensure/finalize and
     -- worker-start boundaries. This writer guard retains the predecessor
     -- lifecycle order and checks the immutable legacy fence by coordinates.
-    PERFORM pg_advisory_xact_lock(hashtext('ptg2_source_pointer_gc_v1'));
+    PERFORM {lifecycle_lock_fn}(hashtext('ptg2_source_pointer_gc_v1'));
     IF EXISTS (
         SELECT 1 FROM {legacy_audit}
          WHERE snapshot_id = locked_snapshot_id
@@ -196,6 +195,7 @@ def common_attempt_guard_sql(
     snapshot: str,
     internal_run: str,
     fence: str,
+    shared_lifecycle_lock: bool = False,
 ) -> str:
     """Render V4 behavior plus the coordinate-first legacy fence."""
 
@@ -205,6 +205,7 @@ def common_attempt_guard_sql(
         snapshot=snapshot,
         internal_run=internal_run,
         fence=fence,
+        lifecycle_lock_fn=("pg_advisory_xact_lock_shared" if shared_lifecycle_lock else "pg_advisory_xact_lock"),
     )
 
 

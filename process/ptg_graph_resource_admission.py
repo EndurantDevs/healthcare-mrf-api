@@ -43,6 +43,7 @@ class V4GraphResourceAdmissionError(RuntimeError):
 def graph_admission_environment_name(name: str) -> str:
     """Select an explicitly configured large-worker admission policy."""
     lane = {
+        "process.PTGSmall": "SMALL",
         "process.PTGLarge": "LARGE",
         "process.PTGHuge": "HUGE",
     }.get(os.getenv("HLTHPRT_ACTIVE_WORKER_CLASS", "").strip())

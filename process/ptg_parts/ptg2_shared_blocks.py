@@ -1438,17 +1438,13 @@ async def seal_shared_layout(
     if len(normalized_support_digest) != 32:
         raise ValueError("shared PTG support digest must contain 32 bytes")
     normalized_layout_manifest = json.loads(
-        json.dumps(
-            dict(layout_manifest),
-            ensure_ascii=True,
-            sort_keys=True,
-            separators=(",", ":"),
-        )
+        json.dumps(dict(layout_manifest), ensure_ascii=True, sort_keys=True, separators=(",", ":"))
     )
     schema = _quote_ident(schema_name)
     await acquire_ptg2_source_lifecycle_lock(
         session,
         source_key=f"layout_{build_token}",
+        statement_timeout="0",
     )
     owner_result = await session.execute(
         text(

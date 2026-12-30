@@ -73,6 +73,7 @@ def test_compact_scanner_reaps_process_still_running_after_stdout(tmp_path, monk
         _record_request_and_scratch(command, observed_request_paths, observed_scratch_paths, require_marker=True)
         return process
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", fake_popen)
     monkeypatch.setattr(rust_scanner, "_terminate_subprocess_group", terminate)
@@ -112,6 +113,7 @@ def test_compact_scanner_removes_scratch_when_spawn_fails(tmp_path, monkeypatch)
         observed_scratch_paths.append(scratch_path)
         raise OSError("spawn failed")
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", fail_spawn)
 

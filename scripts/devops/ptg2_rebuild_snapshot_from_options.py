@@ -169,7 +169,9 @@ async def _load_snapshot_options(snapshot_id: str) -> dict[str, Any]:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--snapshot-id", required=True, help="Existing snapshot id to rebuild from stored import options.")
+    parser.add_argument(
+        "--snapshot-id", required=True, help="Existing snapshot id to rebuild from stored import options."
+    )
     parser.add_argument("--import-id", help="Import id suffix to use for the rebuild run.")
     parser.add_argument(
         "--reuse-raw-artifacts",
@@ -182,8 +184,15 @@ def _build_parser() -> argparse.ArgumentParser:
         "--keep-partial-artifacts",
         dest="keep_partial_artifacts",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=False,
         help="Keep partial artifacts for post-run debugging.",
+    )
+    parser.add_argument(
+        "--provider-graph-v4",
+        dest="provider_graph_v4",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Explicitly enable or disable PTG provider-graph V4 (defaults to active config).",
     )
     parser.add_argument(
         "--refresh-toc-urls",
@@ -227,6 +236,7 @@ async def _execute_rebuild(cli_args: argparse.Namespace) -> dict[str, Any]:
         source_network_names=_as_list(options.get("source_network_names")),
         reuse_raw_artifacts=bool(cli_args.reuse_raw_artifacts and _is_truthy(options.get("reuse_raw_artifacts", True))),
         keep_partial_artifacts=bool(cli_args.keep_partial_artifacts),
+        provider_graph_v4=cli_args.provider_graph_v4,
     )
     return {
         "status": ptg_run_result.get("status"),

@@ -15,6 +15,7 @@ from db.connection import db
 from db.migration_ptg2_legacy_v3_metadata_reconcile import (
     LEGACY_V3_RECONCILE_CONTRACT,
 )
+from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_legacy_v3_metadata_contract import (
     build_legacy_v3_reconcile_plan,
     legacy_v3_target_digest,
@@ -29,18 +30,16 @@ from process.ptg_parts.ptg2_legacy_v3_operational_absence import (
     load_exact_operational_absence,
 )
 from process.ptg_parts.ptg2_lifecycle_lock import (
-    acquire_ptg2_source_lifecycle_lock,
+    acquire_ptg2_lifecycle_lock,
     ptg2_lifecycle_transaction,
 )
 from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
-from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg_source_attempt_guard import (
     canonical_digest,
     normalize_source_file_import_id,
     require_source_attempt_capabilities,
     source_attempt_lock_key,
 )
-
 
 _IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,96}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -75,9 +74,7 @@ def _coordinates(
 def _identifier(value: str, field_name: str) -> str:
     normalized = str(value or "").strip()
     if _IDENTIFIER_RE.fullmatch(normalized) is None:
-        raise ValueError(
-            f"{field_name} must be a 1-96 character PTG identifier"
-        )
+        raise ValueError(f"{field_name} must be a 1-96 character PTG identifier")
     return normalized
 
 
@@ -91,18 +88,13 @@ def _digest(value: str) -> str:
 def _attempt_authority_schema_name() -> str:
     schema_name = str(os.getenv(_ATTEMPT_AUTHORITY_SCHEMA_ENV) or "")
     if _SCHEMA_IDENTIFIER_RE.fullmatch(schema_name) is None:
-        raise LegacyV3MetadataConflict(
-            "source-attempt authority schema is not configured correctly"
-        )
+        raise LegacyV3MetadataConflict("source-attempt authority schema is not configured correctly")
     return schema_name
 
 
 def _is_capability_unavailable(error: BaseException) -> bool:
     error_text = str(error)
-    return (
-        "PTG_SOURCE_ATTEMPT_CAPABILITY" in error_text
-        or "does not exist" in error_text
-    )
+    return "PTG_SOURCE_ATTEMPT_CAPABILITY" in error_text or "does not exist" in error_text
 
 
 async def _has_required_capabilities(session: Any) -> bool:
@@ -126,9 +118,7 @@ async def _require_complete_capabilities(session: Any) -> None:
         )
     except Exception as error:
         if _is_capability_unavailable(error):
-            raise LegacyV3MetadataConflict(
-                "source-attempt authority capability is unavailable"
-            ) from error
+            raise LegacyV3MetadataConflict("source-attempt authority capability is unavailable") from error
         raise
 
 
@@ -216,15 +206,9 @@ async def _lock_reconcile_target(
         schema_name=schema_name,
         internal_run_id=internal_run_id,
     )
-    await acquire_ptg2_source_lifecycle_lock(
-        session,
-        source_key=source_file_import_id,
-    )
+    await acquire_ptg2_lifecycle_lock(session)
     await session.execute(
-        text(
-            "SELECT pg_advisory_xact_lock("
-            "hashtextextended(:lock_key, 0))"
-        ),
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
         {"lock_key": source_attempt_lock_key(source_file_import_id)},
     )
     target_digest = legacy_v3_target_digest(
@@ -233,10 +217,7 @@ async def _lock_reconcile_target(
         outer_run_id=outer_run_id,
     )
     await session.execute(
-        text(
-            "SELECT pg_advisory_xact_lock("
-            "hashtextextended(:pair_lock_key, 0))"
-        ),
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:pair_lock_key, 0))"),
         {"pair_lock_key": f"{_PAIR_LOCK_NAMESPACE}:{target_digest}"},
     )
     await lock_legacy_v3_reconcile_relations(
@@ -296,9 +277,7 @@ async def _locked_observation(
         lock_rows=True,
     )
     if observation.get("source_file_import_id") != source_file_import_id:
-        raise LegacyV3MetadataConflict(
-            "source attempt changed while acquiring lifecycle authority"
-        )
+        raise LegacyV3MetadataConflict("source attempt changed while acquiring lifecycle authority")
     return source_file_import_id, observation
 
 
@@ -320,19 +299,12 @@ def _review_locked_plan(
     )
     if plan["status"] == "already_reconciled":
         if plan["plan_digest"] != reviewed_digest:
-            raise LegacyV3MetadataConflict(
-                "completed reconciliation does not match reviewed digest"
-            )
+            raise LegacyV3MetadataConflict("completed reconciliation does not match reviewed digest")
         return plan
     if plan["status"] != "ready":
-        raise LegacyV3MetadataConflict(
-            "legacy V3 target is not eligible: "
-            + ",".join(plan["reason_codes"])
-        )
+        raise LegacyV3MetadataConflict("legacy V3 target is not eligible: " + ",".join(plan["reason_codes"]))
     if plan["plan_digest"] != reviewed_digest:
-        raise LegacyV3MetadataConflict(
-            "legacy V3 state changed after plan review"
-        )
+        raise LegacyV3MetadataConflict("legacy V3 state changed after plan review")
     return plan
 
 
@@ -381,9 +353,7 @@ async def _apply_reconcile_transaction(
     schema_name = resolve_ptg2_schema()
     async with ptg2_lifecycle_transaction(
         db,
-        busy_message=(
-            "legacy PTG V3 metadata lifecycle transaction is busy; retry"
-        ),
+        busy_message=("legacy PTG V3 metadata lifecycle transaction is busy; retry"),
     ) as session:
         source_file_import_id, observation = await _locked_observation(
             session,
@@ -426,9 +396,7 @@ def _terminal_report(
     if reconciliation_id is not None:
         report_by_field["reconciliation_id"] = reconciliation_id
     if postcheck_exact_external_absence is not None:
-        report_by_field["postcheck_exact_external_absence"] = (
-            postcheck_exact_external_absence
-        )
+        report_by_field["postcheck_exact_external_absence"] = postcheck_exact_external_absence
     return report_by_field
 
 

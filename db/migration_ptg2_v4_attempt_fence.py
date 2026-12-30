@@ -8,15 +8,14 @@ from typing import Any
 
 import sqlalchemy as sa
 
+from db.migration_expression_adoption import _normalized_expression
 from db.migration_ptg2_v4_attempt_catalog import (
     validate_current_attempt_authority,
 )
-from db.migration_expression_adoption import _normalized_expression
 from db.ptg2_v4_attempt_schema import (
     ATTEMPT_FENCE_TABLE,
     ATTEMPT_STAGE_TABLE,
 )
-
 
 _LIFECYCLE_LOCK_KEY = "ptg2_source_pointer_gc_v1"
 _LIFECYCLE_FUNCTION = "lock_ptg2_v4_attempt_lifecycle"
@@ -58,6 +57,31 @@ def execute_when_table_exists(
             END IF;
         END;
         $guard$
+        """
+    )
+
+
+def replace_lifecycle_lock_function(
+    operations: Any,
+    schema: str,
+    *,
+    shared: bool,
+) -> None:
+    """Replace the attempt lifecycle trigger function without locking user tables."""
+
+    lock_fn = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+    lifecycle_function = f"{_q(schema)}.{_q(_LIFECYCLE_FUNCTION)}"
+    operations.execute(
+        f"""
+        CREATE OR REPLACE FUNCTION {lifecycle_function}()
+        RETURNS trigger
+        LANGUAGE plpgsql
+        AS $$
+        BEGIN
+            PERFORM {lock_fn}(hashtext('{_LIFECYCLE_LOCK_KEY}'));
+            RETURN NULL;
+        END;
+        $$;
         """
     )
 
@@ -131,8 +155,7 @@ def _is_exact_lifecycle_function(
         function_mapping["lanname"] == "plpgsql"
         and int(function_mapping["pronargs"]) == 0
         and function_mapping["return_type"] == "trigger"
-        and _normalized_expression(function_mapping["prosrc"])
-        == _normalized_expression(_LIFECYCLE_FUNCTION_BODY)
+        and _normalized_expression(function_mapping["prosrc"]) == _normalized_expression(_LIFECYCLE_FUNCTION_BODY)
     )
 
 
@@ -242,9 +265,7 @@ def _lock_downgrade_catalog(operations: Any, schema: str) -> None:
     root = _qt(schema, "ptg2_v4_snapshot_map_root")
     fence = _qt(schema, ATTEMPT_FENCE_TABLE)
     stage = _qt(schema, ATTEMPT_STAGE_TABLE)
-    execute_lock(
-        f"SELECT pg_advisory_xact_lock(hashtext('{_LIFECYCLE_LOCK_KEY}'));"
-    )
+    execute_lock(f"SELECT pg_advisory_xact_lock(hashtext('{_LIFECYCLE_LOCK_KEY}'));")
     execute_lock(
         f"""
         LOCK TABLE {snapshot}, {internal_run}, {layout}, {root}

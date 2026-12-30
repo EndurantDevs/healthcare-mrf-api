@@ -133,6 +133,7 @@ from process.ptg_parts.config import (
     PTG2_DEFAULT_STREAMING_DEDUPE,
     PTG2_FILE_PROCESS_CONCURRENCY_ENV,
     PTG2_MANIFEST_DIRECT_COPY_TASKS_ENV,
+    PTG2_PROVIDER_GRAPH_V4_ENV,
     PTG2_RUST_EVENT_QUEUE_ENV,
     PTG2_RUST_SCANNER_BIN_ENV,
     PTG2_RUST_WORKERS_ENV,
@@ -144,6 +145,8 @@ from process.ptg_parts.config import (
     _is_postgres_binary_v3_arch,
     _ptg2_snapshot_arch_from_env,
     _should_auto_activate_ptg2_candidates,
+    is_provider_graph_v4_enabled,
+    scoped_ptg_lane_overrides,
 )
 from process.ptg_parts.copy_load import (
     _cancel_and_wait_tasks,
@@ -369,6 +372,12 @@ from process.ptg_parts.ptg2_v4_finalizer_maps import (
 from process.ptg_parts.ptg2_v4_graph_compiler import (
     _resolve_v4_graph_compiler_binary,
     v4_graph_encoding_policy,
+)
+from process.ptg_parts.ptg2_v4_preflight import (
+    build_manifest_sidecar_paths,
+    check_v4_preflight_stage,
+    configured_tin_token_policy_id,
+    v4_compressed_acquisition_entries,
 )
 from process.ptg_parts.ptg2_v4_snapshot_maps import (
     PTG2_V4_MAP_FORMAT,
@@ -2379,35 +2388,12 @@ async def _parse_strict_v3_file(
             dir=manifest_artifact_parent,
         )
     )
-    provider_graph_v4 = _env_bool("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", False)
-    manifest_sidecar_paths_by_kind = {
-        "provider_forward": (
-            None if provider_graph_v4 else manifest_artifact_dir / f"provider_forward_{manifest_file_token}.ptg2sc"
-        ),
-        "provider_inverted": (
-            None if provider_graph_v4 else manifest_artifact_dir / f"provider_inverted_{manifest_file_token}.ptg2sc"
-        ),
-        "provider_set_component": (
-            manifest_artifact_dir / f"provider_set_component_{manifest_file_token}.ptg2sc"
-            if provider_graph_v4
-            else None
-        ),
-        "provider_component_group": (
-            manifest_artifact_dir / f"provider_component_group_{manifest_file_token}.ptg2sc"
-            if provider_graph_v4
-            else None
-        ),
-        "provider_group_tax_identity": (
-            manifest_artifact_dir / f"provider_group_tax_identity_{manifest_file_token}.ptg2tax"
-            if provider_graph_v4
-            else None
-        ),
-        "provider_group_npi": manifest_artifact_dir / f"provider_group_npi_{manifest_file_token}.ptg2sc",
-        "provider_npi_group": manifest_artifact_dir / f"provider_npi_group_{manifest_file_token}.ptg2sc",
-        "provider_npi_scope": (
-            manifest_artifact_dir / f"provider_npi_scope_{manifest_file_token}.copy" if provider_graph_v4 else None
-        ),
-    }
+    is_provider_graph_v4 = is_provider_graph_v4_enabled()
+    manifest_sidecar_paths_by_kind = build_manifest_sidecar_paths(
+        manifest_artifact_dir,
+        manifest_file_token,
+        is_provider_graph_v4=is_provider_graph_v4,
+    )
 
     def discard_file_scratch() -> None:
         """Remove all file-local COPY, run, and sidecar scratch artifacts."""
@@ -2528,7 +2514,7 @@ async def _parse_strict_v3_file(
                 deferred_copy_entries_by_kind["source_audit_witness"].append(witness_entry_by_field)
                 continue
             if record_kind == "manifest_provider_group_tax_identity_sidecar_file":
-                if not provider_graph_v4:
+                if not is_provider_graph_v4:
                     raise RuntimeError("strict V3 scanner emitted an unexpected provider-group tax identity artifact")
                 if provider_group_tax_identity_artifact_by_field is not None:
                     raise RuntimeError("PTG V4 scanner emitted duplicate provider-group tax identity evidence")
@@ -2560,7 +2546,7 @@ async def _parse_strict_v3_file(
                     {"path": str(candidate_copy_path), "row_count": 0},
                     from_recovery=True,
                 )
-        if provider_graph_v4 and provider_group_tax_identity_artifact_by_field is None:
+        if is_provider_graph_v4 and provider_group_tax_identity_artifact_by_field is None:
             raise RuntimeError("PTG V4 scanner omitted provider-group tax identity evidence")
         is_scan_complete = True
     finally:
@@ -2588,45 +2574,44 @@ async def _parse_strict_v3_file(
             discard_file_scratch()
 
     membership_graph_metrics_map: dict[str, Any] = {}
-    provider_npi_scope_copy_path = (
-        manifest_sidecar_paths_by_kind["provider_npi_scope"]
-        if provider_graph_v4
-        else _new_copy_path("ptg2_manifest_provider_npi_scope_")
-    )
-    if provider_npi_scope_copy_path is None:
-        raise RuntimeError("PTG2 provider NPI scope path is unavailable")
-    provider_npi_scope_copy_path.unlink(missing_ok=True)
-    provider_group_member_paths = [
-        Path(copy_metadata["path"])
-        for copy_metadata in deferred_copy_entries_by_kind["provider_group_member"]
-        if copy_metadata.get("path")
-    ]
+    provider_npi_scope_copy_path: Path | None = None
     try:
+        provider_npi_scope_copy_path = (
+            manifest_sidecar_paths_by_kind["provider_npi_scope"]
+            if is_provider_graph_v4
+            else _new_copy_path("ptg2_manifest_provider_npi_scope_")
+        )
+        if provider_npi_scope_copy_path is None:
+            raise RuntimeError("PTG2 provider NPI scope path is unavailable")
+        provider_npi_scope_copy_path.unlink(missing_ok=True)
+        provider_group_member_paths = [
+            Path(copy_metadata["path"])
+            for copy_metadata in deferred_copy_entries_by_kind["provider_group_member"]
+            if copy_metadata.get("path")
+        ]
         membership_graph_metrics_map = await _build_ptg2_provider_membership_sidecars(
             provider_group_npi_path=manifest_sidecar_paths_by_kind["provider_group_npi"],
             provider_npi_group_path=manifest_sidecar_paths_by_kind["provider_npi_group"],
             provider_npi_scope_copy_path=provider_npi_scope_copy_path,
             input_paths=provider_group_member_paths,
         )
-    except BaseException:
-        provider_npi_scope_copy_path.unlink(missing_ok=True)
-        discard_file_scratch()
-        raise
-    if not provider_graph_v4:
-        provider_npi_scope_copy_path.unlink(missing_ok=True)
-    _cleanup_manifest_copy_entries({"provider_group_member": deferred_copy_entries_by_kind["provider_group_member"]})
-    deferred_copy_entries_by_kind["provider_group_member"] = []
-
-    try:
+        if not is_provider_graph_v4:
+            provider_npi_scope_copy_path.unlink(missing_ok=True)
+        _cleanup_manifest_copy_entries(
+            {"provider_group_member": deferred_copy_entries_by_kind["provider_group_member"]}
+        )
+        deferred_copy_entries_by_kind["provider_group_member"] = []
         await flush_error_log(import_log_cls)
+        manifest_artifacts = _collect_ptg2_manifest_sidecar_artifacts(
+            manifest_sidecar_paths_by_kind,
+            provider_group_tax_identity_artifact=provider_group_tax_identity_artifact_by_field,
+            membership_graph_metrics=membership_graph_metrics_map,
+        )
     except BaseException:
+        if provider_npi_scope_copy_path is not None:
+            provider_npi_scope_copy_path.unlink(missing_ok=True)
         discard_file_scratch()
         raise
-    manifest_artifacts = _collect_ptg2_manifest_sidecar_artifacts(
-        manifest_sidecar_paths_by_kind,
-        provider_group_tax_identity_artifact=(provider_group_tax_identity_artifact_by_field),
-        membership_graph_metrics=membership_graph_metrics_map,
-    )
     import_summary_by_field = {
         "provider_refs": 0,
         "in_network_items": len(procedure_hashes),
@@ -5656,6 +5641,7 @@ def _shared_v3_publisher_sources(source_root: Path, *, include_provider_graph_v4
         source_root / "ptg_parts" / "ptg2_v4_finalizer_native.py",
         source_root / "ptg_parts" / "ptg2_v4_finalizer_publish.py",
         source_root / "ptg_parts" / "ptg2_v4_graph_compiler.py",
+        source_root / "ptg_parts" / "ptg2_v4_preflight.py",
         source_root / "ptg_parts" / "ptg2_v4_snapshot_maps.py",
         source_root / "ptg_parts" / "ptg2_v4_taxonomy_candidates.py",
         source_root / "ptg_parts" / "ptg2_tax_identity_source_binding.py",
@@ -5700,23 +5686,14 @@ def _shared_v3_publisher_digest(
 def _shared_v3_scanner_identity() -> dict[str, Any]:
     """Bind reuse to the exact scanner/finalizer executable that defines output."""
 
-    provider_graph_v4_enabled = _env_bool(
-        "HLTHPRT_PTG2_PROVIDER_GRAPH_V4",
-        False,
-    )
+    is_provider_graph_v4 = is_provider_graph_v4_enabled()
     binary = _ptg2_rust_scanner_binary()
     if binary is None:
         raise RuntimeError("strict shared V3 requires the PTG2 Rust scanner binary")
     digest, byte_count = sha256_file(binary)
     source_root = Path(__file__).resolve().parent
-    publisher_sources = _shared_v3_publisher_sources(
-        source_root,
-        include_provider_graph_v4=provider_graph_v4_enabled,
-    )
-    publisher_digest, publisher_byte_count = _shared_v3_publisher_digest(
-        source_root,
-        publisher_sources,
-    )
+    publisher_sources = _shared_v3_publisher_sources(source_root, include_provider_graph_v4=is_provider_graph_v4)
+    publisher_digest, publisher_byte_count = _shared_v3_publisher_digest(source_root, publisher_sources)
     scanner_identity_by_field = {
         "contract_version": 3,
         "scanner_binary_sha256": digest,
@@ -5724,7 +5701,7 @@ def _shared_v3_scanner_identity() -> dict[str, Any]:
         "publisher_source_sha256": publisher_digest,
         "publisher_source_bytes": publisher_byte_count,
     }
-    if provider_graph_v4_enabled:
+    if is_provider_graph_v4:
         compiler_binary = _resolve_v4_graph_compiler_binary()
         if compiler_binary is None:
             raise RuntimeError("strict PTG V4 requires its provider graph compiler")
@@ -5736,9 +5713,10 @@ def _shared_v3_scanner_identity() -> dict[str, Any]:
                 "provider_graph_compiler_sha256": compiler_digest,
                 "provider_graph_compiler_bytes": int(compiler_bytes),
                 "provider_graph_encoding_policy": v4_graph_encoding_policy(),
-                "inferred_taxonomy_rule_set_sha256": (
-                    inferred_provider_taxonomy_rule_set_digest(INFERRED_PROVIDER_TAXONOMY_RULES).hex()
-                ),
+                "tin_token_policy_id": configured_tin_token_policy_id(),
+                "inferred_taxonomy_rule_set_sha256": inferred_provider_taxonomy_rule_set_digest(
+                    INFERRED_PROVIDER_TAXONOMY_RULES
+                ).hex(),
             }
         )
     return scanner_identity_by_field
@@ -5919,12 +5897,19 @@ async def _validate_reused_tax_identity_source_metadata(
             key=lambda binding: int(binding["source_key"]),
         )
     )
+    physical_options = publication.shared_input_identity.payload.get("physical_options")
+    expected_token_policy_id = (
+        physical_options.get("tin_token_policy_id") if isinstance(physical_options, Mapping) else None
+    )
+    if expected_token_policy_id is None:
+        expected_token_policy_id = configured_tin_token_policy_id()
     await validate_reused_tax_identity_source_projection(
         schema_name=resolve_ptg2_schema(),
         snapshot_key=int(publication.shared_snapshot_key),
         expected_bindings=expected_bindings,
         sealed_metadata=source_metadata,
         aggregate_metadata=aggregate_metadata,
+        expected_token_policy_id=expected_token_policy_id,
     )
 
 
@@ -6868,11 +6853,8 @@ async def _main_with_artifact_lease(
     import_month_value = normalize_import_month(import_month)
     source_key_val = _normalize_source_key(source_key)
     snapshot_arch_version = _ptg2_snapshot_arch_from_env()
-    provider_graph_v4_enabled = _env_bool(
-        "HLTHPRT_PTG2_PROVIDER_GRAPH_V4",
-        False,
-    )
-    shared_storage_generation = PTG2_V4_SHARED_GENERATION if provider_graph_v4_enabled else PTG2_V3_SHARED_GENERATION
+    is_provider_graph_v4 = is_provider_graph_v4_enabled()
+    shared_storage_generation = PTG2_V4_SHARED_GENERATION if is_provider_graph_v4 else PTG2_V3_SHARED_GENERATION
     normalized_direct_frozen_params_by_name = _normalized_direct_frozen_params(
         {
             "source_file_import_id": source_file_import_id,
@@ -7069,6 +7051,14 @@ async def _main_with_artifact_lease(
             "frozen rate file content_length exceeds the configured streaming "
             f"cap at ordinal(s) {oversized_frozen_files}"
         )
+    check_v4_preflight_stage(
+        is_v4_enabled=is_provider_graph_v4,
+        is_upfront=True,
+        import_inputs=locals(),
+        scanner_binary=_ptg2_rust_scanner_binary(),
+        compiler_binary=_resolve_v4_graph_compiler_binary(),
+        on_error=lambda: reset_live_progress_context(live_token),
+    )
     write_live_progress(phase="initializing", pct=1, message="initializing PTG import")
     await ensure_database(test_mode)
     setup_stage_timer.mark("ensure_database")
@@ -7576,6 +7566,13 @@ async def _main_with_artifact_lease(
                 allowed_snapshot_state_by_name,
                 full_rebuild_metrics=pre_rate_rebuild_metrics,
             )
+        check_v4_preflight_stage(
+            is_v4_enabled=is_provider_graph_v4,
+            is_upfront=False,
+            import_inputs=locals(),
+            scanner_binary=_ptg2_rust_scanner_binary(),
+            compiler_binary=_resolve_v4_graph_compiler_binary(),
+        )
         ptg2_manifest_stage_table = _ptg2_manifest_stage_table_name(stage_token)
         await _create_serving_stage_table(
             stage_token,
@@ -7795,7 +7792,7 @@ async def _main_with_artifact_lease(
                 snapshot_id=snapshot_id,
                 import_month=import_month_value,
             )
-            reserve_layout = reserve_v4_shared_layout if provider_graph_v4_enabled else reserve_shared_layout
+            reserve_layout = reserve_v4_shared_layout if is_provider_graph_v4 else reserve_shared_layout
             shared_layout_reservation = await layout_self_heal.reserve_shared_layout_with_retry(
                 db,
                 reserve_layout,
@@ -8070,7 +8067,7 @@ async def _main_with_artifact_lease(
         )
         provider_identifier_quarantine = _shared_v3_provider_identifier_quarantine(successful_files)
         empty_npi_tin_only_normalization_count = (
-            _sum_v4_tin_only_audits(successful_files) if provider_graph_v4_enabled else None
+            _sum_v4_tin_only_audits(successful_files) if is_provider_graph_v4 else None
         )
         invalid_price_exclusion_publication_evidence = _invalid_price_exclusion_publication_evidence(
             options_by_name.get(INVALID_PRICE_EXCLUSION_POLICY_FIELD),
@@ -8088,7 +8085,7 @@ async def _main_with_artifact_lease(
         publish_started_monotonic = _ptg2_monotonic()
         write_live_progress(
             phase="publishing",
-            pct=90 if provider_graph_v4_enabled else 92,
+            pct=90 if is_provider_graph_v4 else 92,
             message="publishing PTG snapshot",
         )
         publish_progress_total = 8
@@ -8099,7 +8096,7 @@ async def _main_with_artifact_lease(
                 "stage_id": "ptg2_v4_precompile",
                 "stage_ordinal": 4,
             }
-            if provider_graph_v4_enabled
+            if is_provider_graph_v4
             else {}
         )
         _emit_ptg2_publish_progress(
@@ -8153,7 +8150,7 @@ async def _main_with_artifact_lease(
                 successful_files + skipped_files,
                 source_assignments,
             )
-            if provider_graph_v4_enabled
+            if is_provider_graph_v4
             else None
         )
         pending_strict_v3.graph_artifacts_map = manifest_artifacts
@@ -8236,28 +8233,15 @@ async def _main_with_artifact_lease(
                     tax_identity_source_artifacts=tax_identity_source_artifacts,
                     provider_identifier_quarantine=provider_identifier_quarantine,
                     invalid_price_exclusion=(invalid_price_exclusion_publication_evidence),
-                    compressed_acquisition_entries=(
-                        tuple(
-                            {
-                                "raw_sha256": downloaded.raw_artifact.raw_sha256,
-                                "byte_count": downloaded.raw_artifact.byte_count,
-                            }
-                            for downloaded in buffered_downloads
-                            if downloaded.raw_artifact is not None
-                        )
-                        if provider_graph_v4_enabled
-                        else None
+                    compressed_acquisition_entries=v4_compressed_acquisition_entries(
+                        buffered_downloads, is_provider_graph_v4=is_provider_graph_v4
                     ),
                     scratch_parent=ptg2_temp_parent(),
-                    provider_graph_v4=provider_graph_v4_enabled,
+                    provider_graph_v4=is_provider_graph_v4,
+                    **({"progress_callback": report_snapshot_publication_progress} if is_provider_graph_v4 else {}),
                     **(
-                        {"progress_callback": (report_snapshot_publication_progress)}
-                        if provider_graph_v4_enabled
-                        else {}
-                    ),
-                    **(
-                        {"empty_npi_tin_only_normalization_count": (empty_npi_tin_only_normalization_count)}
-                        if provider_graph_v4_enabled
+                        {"empty_npi_tin_only_normalization_count": empty_npi_tin_only_normalization_count}
+                        if is_provider_graph_v4
                         else {}
                     ),
                     **({"full_rebuild_scope_digest": rebuild_scope_digest} if rebuild_scope_digest is not None else {}),
@@ -8316,7 +8300,7 @@ async def _main_with_artifact_lease(
                         "stage_id": "ptg2_v4_publication",
                         "stage_ordinal": 6,
                     }
-                    if provider_graph_v4_enabled
+                    if is_provider_graph_v4
                     else {}
                 ),
             )
@@ -8649,6 +8633,7 @@ def _forwarded_main_arguments(
         "control_attempt_started_at",
         "full_rebuild_scope_digest",
         "cigna_toc_collection_proof",
+        "provider_graph_v4",
     }
     unsupported_options = sorted(set(runtime_options_by_name) - allowed_runtime_options)
     if unsupported_options:
@@ -8707,6 +8692,7 @@ async def _guard_ptg_main_artifact_lease(
         forwarded_arguments.pop("full_rebuild_scope_digest", None)
     if forwarded_arguments.get("cigna_toc_collection_proof") is None:
         forwarded_arguments.pop("cigna_toc_collection_proof", None)
+    is_provider_graph_v4 = is_provider_graph_v4_enabled(forwarded_arguments.pop("provider_graph_v4", None))
     validate_collection_main_inputs(forwarded_arguments)
     lease_owner = str(
         forwarded_arguments.get("control_run_id")
@@ -8714,11 +8700,9 @@ async def _guard_ptg_main_artifact_lease(
         or forwarded_arguments.get("source_key")
         or f"standalone-{uuid.uuid4().hex}"
     )
-    with artifact_lease_context(owner=f"ptg:{lease_owner}") as lease:
-        return await guard_artifact_lease(
-            lease,
-            _main_with_artifact_lease(**forwarded_arguments),
-        )
+    with scoped_ptg_lane_overrides({PTG2_PROVIDER_GRAPH_V4_ENV: "true" if is_provider_graph_v4 else "false"}):
+        with artifact_lease_context(owner=f"ptg:{lease_owner}") as lease:
+            return await guard_artifact_lease(lease, _main_with_artifact_lease(**forwarded_arguments))
 
 
 main = run_ptg_command

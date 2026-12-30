@@ -36,6 +36,7 @@ from process.ptg_parts.ptg2_invalid_price_exclusion import (
 )
 from process.ptg_parts.ptg2_lifecycle_lock import (
     acquire_ptg2_source_lifecycle_lock,
+    ptg2_lifecycle_transaction,
     run_with_ptg2_lifecycle_retry,
 )
 from process.ptg_parts.ptg2_provider_quarantine import (
@@ -996,42 +997,27 @@ async def delete_unpublished_snapshot_sources(
     """Remove failed logical metadata without releasing or changing shared layouts."""
 
     schema = _quote_ident(schema_name)
-    async with db.transaction() as session:
-        await acquire_ptg2_source_lifecycle_lock(
-            session,
-            source_key=f"snapshot_{snapshot_id}",
-        )
-        await lock_writable_snapshot(
-            session,
-            db,
-            schema_name=schema_name,
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-        snapshot_result = await session.execute(
-            db.text(
-                f"""
-                SELECT snapshot.status,
-                       EXISTS (
-                           SELECT 1
-                             FROM {schema}.ptg2_v3_snapshot_binding AS binding
-                            WHERE binding.snapshot_id = snapshot.snapshot_id
-                       ) AS is_bound
-                  FROM {schema}.ptg2_snapshot AS snapshot
-                 WHERE snapshot.snapshot_id = :snapshot_id
-                 FOR UPDATE
-                """
-            ),
-            {"snapshot_id": str(snapshot_id)},
-        )
-        snapshot_row = snapshot_result.first()
-        if not _can_delete_unpublished_sources(snapshot_row):
-            return
-        await _delete_unbound_snapshot_source_metadata(
-            session,
-            schema=schema,
-            snapshot_id=snapshot_id,
-        )
+
+    async def _delete_tx() -> None:
+        async with ptg2_lifecycle_transaction(
+            db, busy_message=f"PTG snapshot cleanup fence is busy for {snapshot_id}; retry"
+        ) as session:
+            await acquire_ptg2_source_lifecycle_lock(session, source_key=f"snapshot_{snapshot_id}")
+            await lock_writable_snapshot(
+                session, db, schema_name=schema_name, snapshot_id=snapshot_id, internal_run_id=internal_run_id
+            )
+            snapshot_result = await session.execute(
+                db.text(
+                    f"SELECT snapshot.status, EXISTS (SELECT 1 FROM {schema}.ptg2_v3_snapshot_binding AS b "
+                    f"WHERE b.snapshot_id = snapshot.snapshot_id) AS is_bound "
+                    f"FROM {schema}.ptg2_snapshot AS snapshot WHERE snapshot.snapshot_id = :snapshot_id FOR UPDATE"
+                ),
+                {"snapshot_id": str(snapshot_id)},
+            )
+            if _can_delete_unpublished_sources(snapshot_result.first()):
+                await _delete_unbound_snapshot_source_metadata(session, schema=schema, snapshot_id=snapshot_id)
+
+    await run_with_ptg2_lifecycle_retry(_delete_tx)
 
 
 def _can_delete_unpublished_sources(snapshot_row: Any) -> bool:
@@ -1660,6 +1646,8 @@ async def _await_v4_dictionary_statement(
                 )
                 return statement_result, time.monotonic() - started_at
             except asyncio.TimeoutError:
+                if statement_task.done():
+                    return statement_task.result(), time.monotonic() - started_at
                 if heartbeat_callback is not None:
                     heartbeat_callback()
     except BaseException:
@@ -4336,6 +4324,11 @@ async def _sealed_or_published_audit_metadata(session: Any, **metadata_by_field:
     )
 
 
+async def _seal_with_retry(seal_tx: Callable[[], Any]) -> Any:
+    """Retry sealed-layout transactions across bounded lifecycle/digest lock contention."""
+    return await run_with_ptg2_lifecycle_retry(seal_tx, max_attempts=24, base_delay_seconds=0.25, max_delay_seconds=2.5)
+
+
 async def _publish_prepared_shared_layout(
     *,
     schema_name: str,
@@ -4914,7 +4907,7 @@ async def _publish_prepared_shared_layout(
                 )
                 return tx_sealed, tx_audit_metadata
 
-        sealed, sealed_audit_metadata_map = await run_with_ptg2_lifecycle_retry(_seal_shared_layout_tx)
+        sealed, sealed_audit_metadata_map = await _seal_with_retry(_seal_shared_layout_tx)
         if seal_progress is not None:
             seal_progress.flush()
         record_stage("seal", stage_started_at)

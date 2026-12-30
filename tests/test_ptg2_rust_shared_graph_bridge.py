@@ -420,6 +420,7 @@ def test_compact_scanner_never_exports_source_network_labels(tmp_path, monkeypat
         captured_request_by_field.update(json.loads(request_path.read_text(encoding="utf-8")))
         return _FakeSyncProcess(stdout=framed_stdout)
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(rust_scanner, "_ptg2_rust_scanner_binary", lambda: binary)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", popen)
     monkeypatch.setenv(

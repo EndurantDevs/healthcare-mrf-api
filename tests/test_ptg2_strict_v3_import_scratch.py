@@ -11,7 +11,6 @@ import pytest
 
 from process.ptg_parts.domain import PTG2SourceVersion
 
-
 process_ptg = importlib.import_module("process.ptg")
 
 
@@ -52,6 +51,7 @@ def _run_parse(tmp_path: Path):
 def _install_scratch_test_environment(tmp_path, monkeypatch):
     artifact_root = tmp_path / "artifacts"
     monkeypatch.setenv("HLTHPRT_PTG2_SNAPSHOT_ARCH", "postgres_binary_v3")
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(process_ptg, "ptg2_temp_parent", lambda: tmp_path)
     monkeypatch.setattr(process_ptg, "resolve_ptg2_artifact_dir", lambda: artifact_root)
 
@@ -93,11 +93,14 @@ def test_graph_conversion_failure_removes_scanner_outputs(tmp_path, monkeypatch)
         membership_path.parent.mkdir(parents=True, exist_ok=True)
         membership_path.write_bytes(b"synthetic")
         summary_path.write_bytes(b"synthetic-summary")
-        yield "scanner_summary", {
-            "serving_run_rows": 1,
-            "serving_run_partition_files": [],
-            "serving_run_code_dictionary_files": [],
-        }
+        yield (
+            "scanner_summary",
+            {
+                "serving_run_rows": 1,
+                "serving_run_partition_files": [],
+                "serving_run_code_dictionary_files": [],
+            },
+        )
 
     async def failed_graph(**_kwargs):
         raise RuntimeError("synthetic graph failure")
@@ -127,11 +130,14 @@ def test_fresh_layout_collects_all_four_graph_directions(tmp_path, monkeypatch):
         ):
             graph_path = Path(kwargs[argument_name])
             _write_empty_dense_graph(graph_path)
-        yield "scanner_summary", {
-            "serving_run_rows": 1,
-            "serving_run_partition_files": [],
-            "serving_run_code_dictionary_files": [],
-        }
+        yield (
+            "scanner_summary",
+            {
+                "serving_run_rows": 1,
+                "serving_run_partition_files": [],
+                "serving_run_code_dictionary_files": [],
+            },
+        )
 
     async def build_reverse_graphs(**kwargs):
         _write_empty_dense_graph(Path(kwargs["provider_group_npi_path"]))
@@ -171,11 +177,14 @@ def test_repeated_snapshot_scans_use_attempt_owned_sidecar_directories(
         sidecar_directories.append(provider_forward.parent)
         _write_empty_dense_graph(provider_forward)
         _write_empty_dense_graph(provider_inverted)
-        yield "scanner_summary", {
-            "serving_run_rows": 1,
-            "serving_run_partition_files": [],
-            "serving_run_code_dictionary_files": [],
-        }
+        yield (
+            "scanner_summary",
+            {
+                "serving_run_rows": 1,
+                "serving_run_partition_files": [],
+                "serving_run_code_dictionary_files": [],
+            },
+        )
 
     async def build_reverse_graphs(**kwargs):
         _write_empty_dense_graph(Path(kwargs["provider_group_npi_path"]))
@@ -195,7 +204,4 @@ def test_repeated_snapshot_scans_use_attempt_owned_sidecar_directories(
 
     assert len(sidecar_directories) == 2
     assert sidecar_directories[0] != sidecar_directories[1]
-    assert all(
-        directory.parent == artifact_root / "serving"
-        for directory in sidecar_directories
-    )
+    assert all(directory.parent == artifact_root / "serving" for directory in sidecar_directories)

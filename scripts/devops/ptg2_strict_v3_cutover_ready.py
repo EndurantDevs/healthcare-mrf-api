@@ -13,7 +13,6 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-
 _STALE_ACTIVITY_SECONDS_ENV = "HLTHPRT_PTG2_STALE_BUILD_SECONDS"
 _STALE_ACTIVITY_SECONDS_DEFAULT = 21_600
 _STALE_ACTIVITY_SECONDS_MINIMUM = 300
@@ -43,14 +42,17 @@ _POINTER_READINESS_SQL = """
                    COALESCE(snapshot.manifest_jsonb->'serving_index'->>'arch_version', '')
                        = 'postgres_binary_v3' AS manifest_arch_valid,
                    COALESCE(snapshot.manifest_jsonb->'serving_index'->>'storage_generation', '')
-                       = 'shared_blocks_v3' AS manifest_generation_valid,
+                       IN ('shared_blocks_v3', 'shared_blocks_v4') AS manifest_generation_valid,
                    jsonb_typeof(snapshot.manifest_jsonb->'serving_index'->'source_set')
                        = 'object' AS source_set_sealed,
                    jsonb_typeof(snapshot.manifest_jsonb->'serving_index'->'audit_sample')
                        = 'object' AS audit_sample_sealed,
                    binding.snapshot_id IS NOT NULL AS binding_exists,
                    layout.state = 'sealed' AS layout_sealed,
-                   layout.generation = 'shared_blocks_v3' AS layout_generation_valid,
+                   layout.generation IN ('shared_blocks_v3', 'shared_blocks_v4')
+                       AND layout.generation
+                           = COALESCE(snapshot.manifest_jsonb->'serving_index'->>'storage_generation', '')
+                       AS layout_generation_valid,
                    CASE
                        WHEN snapshot.manifest_jsonb->'serving_index'->>'shared_snapshot_key'
                             ~ '^[1-9][0-9]*$'
@@ -178,7 +180,7 @@ def _stale_activity_seconds(value: int | None) -> int:
     )
     try:
         return max(int(raw_value), _STALE_ACTIVITY_SECONDS_MINIMUM)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return _STALE_ACTIVITY_SECONDS_DEFAULT
 
 
@@ -192,9 +194,7 @@ async def collect_cutover_readiness(
 
     schema = _quote_ident(schema_name)
     stale_seconds = _stale_activity_seconds(stale_activity_seconds)
-    pointer_rows = await executor.all(
-        _POINTER_READINESS_SQL.replace("{schema}", schema)
-    )
+    pointer_rows = await executor.all(_POINTER_READINESS_SQL.replace("{schema}", schema))
     activity_rows = await executor.all(
         _ACTIVITY_READINESS_SQL.replace("{schema}", schema),
         stale_activity_seconds=stale_seconds,
@@ -213,16 +213,12 @@ def _readiness_payload(
     activity: Mapping[str, Any],
     stale_seconds: int,
 ) -> dict[str, Any]:
-    failure_count_by_field = {
-        field: int(pointer.get(field) or 0) for field in _FAILURE_COUNT_FIELDS
-    }
+    failure_count_by_field = {field: int(pointer.get(field) or 0) for field in _FAILURE_COUNT_FIELDS}
     pointer_count = int(pointer.get("pointer_count") or 0)
     active_import_run_count = int(activity.get("active_import_run_count") or 0)
     building_snapshot_count = int(activity.get("building_snapshot_count") or 0)
     stale_import_run_count = int(activity.get("stale_import_run_count") or 0)
-    stale_building_snapshot_count = int(
-        activity.get("stale_building_snapshot_count") or 0
-    )
+    stale_building_snapshot_count = int(activity.get("stale_building_snapshot_count") or 0)
     is_ready = (
         pointer_count > 0
         and not any(failure_count_by_field.values())
@@ -282,9 +278,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = _parse_arguments(argv)
     try:
-        readiness = asyncio.run(
-            _run(args.schema, args.stale_activity_seconds)
-        )
+        readiness = asyncio.run(_run(args.schema, args.stale_activity_seconds))
     except Exception:
         print(
             json.dumps(

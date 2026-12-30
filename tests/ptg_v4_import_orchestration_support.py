@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
 import asyncio
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -150,10 +150,9 @@ def install_import_boundary(
         process_ptg,
     )
 
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(process_ptg, "ensure_database", AsyncMock())
-    monkeypatch.setattr(
-        process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock()
-    )
+    monkeypatch.setattr(process_ptg, "require_ptg2_runtime_schema_ready", AsyncMock())
     monkeypatch.setattr(process_ptg, "_ptg2_source_import_lock", lambda _key: lock)
     monkeypatch.setattr(
         process_ptg,

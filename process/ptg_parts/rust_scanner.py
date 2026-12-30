@@ -31,6 +31,7 @@ from process.ptg_parts.config import (
     PTG2_DEFAULT_RUST_SPLIT_NEGOTIATED_RATES,
     PTG2_DEFAULT_RUST_WORK_QUEUE,
     PTG2_DEFAULT_RUST_WORKERS,
+    PTG2_PROVIDER_GRAPH_V4_ENV,
     PTG2_RUST_EVENT_QUEUE_ENV,
     PTG2_RUST_REQUIRE_RELEASE_ENV,
     PTG2_RUST_SCANNER_BIN_ENV,
@@ -39,6 +40,7 @@ from process.ptg_parts.config import (
     PTG2_RUST_WORKERS_ENV,
     _env_bool,
     _env_int,
+    is_provider_graph_v4_enabled,
 )
 from process.ptg_parts.domain import PTG2_CONFIDENCE_TIC_RATE_NPI_TIN
 from process.ptg_parts.live_progress import (
@@ -101,8 +103,18 @@ _SCANNER_PROGRESS_WORK_FIELDS = {
     "semantic_work": ("semantic_work_completed", None),
 }
 _SCANNER_METRIC_RECORD_KINDS = {"scanner_config", "scanner_summary"}
-_PROVIDER_GRAPH_V4_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4"
+_PROVIDER_GRAPH_V4_ENV = PTG2_PROVIDER_GRAPH_V4_ENV
 _PROVIDER_GRAPH_V4_FACTORS_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4_FACTORS"
+_V3_ONLY_SCANNER_SIDECAR_ENVS = (
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_INVERTED_SIDECAR_PATH",
+)
+_V4_ONLY_SCANNER_SIDECAR_ENVS = (
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_COMPONENT_GROUP_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_SIDECAR_PATH",
+    "HLTHPRT_PTG2_MANIFEST_PROVIDER_GROUP_TAX_IDENTITY_V2_SIDECAR_PATH",
+)
 _V4_EMPTY_NPI_NORMALIZATION_CONTRACT = "ptg2_v4_empty_npi_tin_only_normalization_v1"
 _V4_EMPTY_NPI_NORMALIZATION_HASH_DOMAIN = b"PTG2_V4_EMPTY_NPI_TIN_ONLY_NORMALIZATION_V1\0"
 _V4_EMPTY_NPI_NORMALIZATION_FIELDS = frozenset(
@@ -1167,21 +1179,27 @@ def _use_v4_provider_factors(
         raise RuntimeError(
             "V4 provider factor outputs require both set-to-component and component-to-group sidecar paths"
         )
-    expect_factor_mode = _env_bool(_PROVIDER_GRAPH_V4_ENV, False)
-    if expect_factor_mode and (not has_set_component_path or not has_tax_identity_path):
+    is_factor_mode_expected = is_provider_graph_v4_enabled()
+    if is_factor_mode_expected and (not has_set_component_path or not has_tax_identity_path):
         raise RuntimeError(
             f"{_PROVIDER_GRAPH_V4_ENV} requires both V4 provider factor "
             "sidecar paths and the provider-group tax identity sidecar path"
         )
-    if not expect_factor_mode and has_tax_identity_path:
+    if not is_factor_mode_expected and has_tax_identity_path:
         raise RuntimeError("provider-group tax identity output requires V4 provider factor mode")
     scanner_environment_map.pop(_PROVIDER_GRAPH_V4_FACTORS_ENV, None)
-    if expect_factor_mode:
+    if is_factor_mode_expected:
         scanner_environment_map[_PROVIDER_GRAPH_V4_ENV] = "true"
         # Keep older scanner binaries compatible, but derive this value here;
         # deployment no longer has to configure an independent feature flag.
         scanner_environment_map[_PROVIDER_GRAPH_V4_FACTORS_ENV] = "true"
-    return expect_factor_mode
+        for stale_v3_env in _V3_ONLY_SCANNER_SIDECAR_ENVS:
+            scanner_environment_map.pop(stale_v3_env, None)
+    else:
+        scanner_environment_map[_PROVIDER_GRAPH_V4_ENV] = "false"
+        for stale_v4_env in _V4_ONLY_SCANNER_SIDECAR_ENVS:
+            scanner_environment_map.pop(stale_v4_env, None)
+    return is_factor_mode_expected
 
 
 def _ptg2_rust_scanner_binary() -> Path | None:

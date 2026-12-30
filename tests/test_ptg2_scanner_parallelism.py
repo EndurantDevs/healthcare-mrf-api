@@ -286,6 +286,7 @@ def _single_frame(run: dict, record_kind: str) -> dict:
 
 
 def _load_isolated_rust_scanner(monkeypatch):
+    """Load rust_scanner in isolation against minimal synthetic process.ptg_parts stubs."""
     root = Path(__file__).resolve().parents[1]
     process_package = types.ModuleType("process")
     process_package.__path__ = [str(root / "process")]
@@ -298,6 +299,7 @@ def _load_isolated_rust_scanner(monkeypatch):
     config.PTG2_DEFAULT_RUST_SPLIT_NEGOTIATED_RATES = 8192
     config.PTG2_DEFAULT_RUST_WORK_QUEUE = 32
     config.PTG2_DEFAULT_RUST_WORKERS = 16
+    config.PTG2_PROVIDER_GRAPH_V4_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4"
     config.PTG2_RUST_EVENT_QUEUE_ENV = "HLTHPRT_PTG2_RUST_EVENT_QUEUE"
     config.PTG2_RUST_REQUIRE_RELEASE_ENV = "HLTHPRT_PTG2_RUST_REQUIRE_RELEASE"
     config.PTG2_RUST_SCANNER_BIN_ENV = "HLTHPRT_PTG2_RUST_SCANNER_BIN"
@@ -306,6 +308,11 @@ def _load_isolated_rust_scanner(monkeypatch):
     config.PTG2_RUST_WORKERS_ENV = "HLTHPRT_PTG2_RUST_WORKERS"
     config._env_bool = lambda _name, default: default
     config._env_int = lambda _name, default: default
+    config.is_provider_graph_v4_enabled = lambda override=None: (
+        bool(override)
+        if override is not None
+        else str(os.getenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "true")).strip().lower() in {"1", "true", "yes", "on"}
+    )
     config.ptg_env_get = lambda name, default=None: os.getenv(name, default)
 
     domain = types.ModuleType("process.ptg_parts.domain")

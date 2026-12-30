@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import contextvars
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 
 TEST_TOC_FILES = 2
@@ -50,6 +50,8 @@ PTG2_V3_FINALIZER_IDENTITY_MAP_MAX_BYTES_ENV = "HLTHPRT_PTG2_V3_FINALIZER_IDENTI
 PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES_ENV = "HLTHPRT_PTG2_V3_FINALIZER_TOTAL_SORT_MEMORY_BYTES"
 PTG2_V3_FINALIZER_LEGACY_MEMORY_RECORDS_ENV = "HLTHPRT_PTG2_V3_FINALIZER_MEMORY_RECORDS"
 PTG2_SNAPSHOT_ARCH_ENV = "HLTHPRT_PTG2_SNAPSHOT_ARCH"
+PTG2_PROVIDER_GRAPH_V4_ENV = "HLTHPRT_PTG2_PROVIDER_GRAPH_V4"
+PTG2_DEFAULT_PROVIDER_GRAPH_V4 = True
 
 PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3 = "postgres_binary_v3"
 PTG2_POSTGRES_BINARY_SNAPSHOT_ARCHES = frozenset({PTG2_SNAPSHOT_ARCH_POSTGRES_BINARY_V3})
@@ -76,7 +78,7 @@ PTG2_DEFAULT_RANGE_DOWNLOAD_TASKS = 4
 PTG2_DEFAULT_RANGE_DOWNLOAD_CHUNK_BYTES = 128 * 1024 * 1024
 PTG2_DEFAULT_RANGE_DOWNLOAD_MIN_BYTES = 512 * 1024 * 1024
 PTG2_DEFAULT_INDEX_TASKS = 4
-PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS = True
+PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS = False
 PTG2_DEFAULT_DEFER_LOGICAL_HASH_BYTES = 1024 * 1024 * 1024
 PTG2_DEFAULT_PROVIDER_REF_BATCH_ROWS = 5000
 PTG2_DEFAULT_PROVIDER_SET_INLINE_NPI_LIMIT = 0
@@ -143,7 +145,7 @@ def ptg_env_get(name: str, default: str | None = None) -> str | None:
 
 
 @contextmanager
-def scoped_ptg_lane_overrides(overrides_by_name: Mapping[str, str]) -> Iterator[None]:
+def scoped_ptg_lane_overrides(overrides_by_name: Mapping[str, str]) -> Generator[None]:
     """Bind task-local PTG lane overrides for the current async/thread context only."""
     if not overrides_by_name:
         yield
@@ -164,6 +166,23 @@ def _is_env_enabled(name: str, default: bool = False) -> bool:
 
 
 _env_bool = _is_env_enabled
+
+
+def is_provider_graph_v4_enabled(override: bool | None = None) -> bool:
+    """Resolve whether PTG imports use provider-graph V4, defaulting to enabled."""
+    if override is not None:
+        if not isinstance(override, bool):
+            raise ValueError("provider_graph_v4 override must be a boolean")
+        return override
+    raw = ptg_env_get(PTG2_PROVIDER_GRAPH_V4_ENV)
+    if raw is None:
+        return PTG2_DEFAULT_PROVIDER_GRAPH_V4
+    normalized = str(raw).strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid {PTG2_PROVIDER_GRAPH_V4_ENV}={raw!r}; expected one of true/false/1/0/yes/no/on/off")
 
 
 def _env_int(name: str, default: int) -> int:

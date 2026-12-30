@@ -104,6 +104,7 @@ _NAMED_GENERATION_REVISIONS = (
     "20261222180000_grant_terminology_and_places_reader",
     "20261224010000_custom_import_edition_copy",
     "20261226120000_fhir_formulary_named_edition_pointer",
+    "20261230120000_ptg2_v4_shared_lifecycle_lock",
 )
 
 
@@ -176,7 +177,7 @@ def test_projection_migration_extends_the_single_installed_head():
     script = ScriptDirectory.from_config(config)
     module = migration()
     assert module.down_revision == "20261013010000_registry_custom_history_events"
-    assert script.get_heads() == ["20261226120000_fhir_formulary_named_edition_pointer"]
+    assert script.get_heads() == ["20261230120000_ptg2_v4_shared_lifecycle_lock"]
     assert (
         script.get_revision("20261119090000_cms_npd_typed_release").down_revision
         == "20261116090000_profile_capacity_logical_names"

@@ -19,7 +19,6 @@ from process.ptg_parts.ptg_source_attempt_guard import (
 from tests.ptg_frozen_test_support import protected_control_payload
 from tests.ptg_singleton_direct_test_support import _direct_params
 
-
 ptg = importlib.import_module("process.ptg")
 
 
@@ -93,9 +92,7 @@ async def test_worker_binding_recheck_is_terminal_inside_lifecycle(
         harness.flush_status,
     )
     monkeypatch.setattr(ptg_control, "ptg_main", harness.run_main)
-    request_payload_by_name = control._validated_control_import_payload(
-        protected_control_payload()
-    )
+    request_payload_by_name = control._validated_control_import_payload(protected_control_payload())
 
     with pytest.raises(
         FrozenRateFileBindingMismatchError,
@@ -105,26 +102,20 @@ async def test_worker_binding_recheck_is_terminal_inside_lifecycle(
             {},
             {
                 "run_id": "run-protected",
-                "source_file_import_id": request_payload_by_name[
-                    "source_file_import_id"
-                ],
+                "source_file_import_id": request_payload_by_name["source_file_import_id"],
                 "import_id": request_payload_by_name["import_id"],
                 "params": request_payload_by_name["params"],
             },
         )
 
     assert harness.main_calls == []
-    assert [
-        mark_call["status"] for mark_call in harness.mark_calls
-    ] == ["running", "failed"]
+    assert [mark_call["status"] for mark_call in harness.mark_calls] == ["running", "failed"]
     assert harness.mark_calls[1]["error"] == {
         "code": "ptg_frozen_rate_file_contract_failed",
         "message": "immutable retry drift",
         "retryable": False,
     }
-    assert harness.mark_calls[0]["attempt_id"] == (
-        harness.mark_calls[1]["attempt_id"]
-    )
+    assert harness.mark_calls[0]["attempt_id"] == (harness.mark_calls[1]["attempt_id"])
 
 
 @pytest.mark.asyncio
@@ -163,9 +154,7 @@ async def test_singleton_worker_rejects_existing_frozen_binding(
             {},
             {
                 "run_id": "run-direct",
-                "source_file_import_id": params_by_name[
-                    "source_file_import_id"
-                ],
+                "source_file_import_id": params_by_name["source_file_import_id"],
                 "import_id": params_by_name["import_id"],
                 "params": params_by_name,
             },
@@ -206,9 +195,7 @@ async def test_worker_outer_identity_mismatch_is_terminal_inside_lifecycle(
         harness.flush_status,
     )
     monkeypatch.setattr(ptg_control, "ptg_main", harness.run_main)
-    request_payload_by_name = control._validated_control_import_payload(
-        protected_control_payload()
-    )
+    request_payload_by_name = control._validated_control_import_payload(protected_control_payload())
 
     lifecycle_response = await ptg_control.ptg_control_start(
         {},
@@ -281,17 +268,13 @@ async def test_worker_rejected_claim_skips_before_frozen_validation(
 
     harness = _RejectedClaimHarness()
     _install_rejected_claim_harness(monkeypatch, harness)
-    request_payload_by_name = control._validated_control_import_payload(
-        protected_control_payload()
-    )
+    request_payload_by_name = control._validated_control_import_payload(protected_control_payload())
 
     control_result = await ptg_control.ptg_control_start(
         {},
         {
             "run_id": "run-protected",
-            "source_file_import_id": request_payload_by_name[
-                "source_file_import_id"
-            ],
+            "source_file_import_id": request_payload_by_name["source_file_import_id"],
             "import_id": request_payload_by_name["import_id"],
             "params": request_payload_by_name["params"],
         },
@@ -329,13 +312,8 @@ class _DirectEngineOrderHarness:
 
     async def bind(self, params_by_name):
         self.event_names.append("binding_cas")
-        assert params_by_name["source_file_import_id"] == (
-            "source-file-import-001"
-        )
-        assert (
-            ptg.current_live_progress_context()["import_run_id"]
-            == self.expected_import_run_id
-        )
+        assert params_by_name["source_file_import_id"] == ("source-file-import-001")
+        assert ptg.current_live_progress_context()["import_run_id"] == self.expected_import_run_id
 
     async def stop_at_snapshot_lookup(self, _source_key):
         self.event_names.append("snapshot_lookup")
@@ -347,13 +325,10 @@ async def test_direct_engine_binding_precedes_snapshot_lookup(monkeypatch):
     """The engine CAS must follow schema and source lock, then precede lookup."""
 
     harness = _DirectEngineOrderHarness()
-    request_payload_by_name = control._validated_control_import_payload(
-        protected_control_payload()
-    )
+    request_payload_by_name = control._validated_control_import_payload(protected_control_payload())
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(ptg, "ensure_database", harness.ensure_database)
-    monkeypatch.setattr(
-        ptg, "require_ptg2_runtime_schema_ready", harness.ensure_tables
-    )
+    monkeypatch.setattr(ptg, "require_ptg2_runtime_schema_ready", harness.ensure_tables)
     monkeypatch.setattr(
         ptg,
         "_ptg2_source_import_lock",
@@ -374,24 +349,16 @@ async def test_direct_engine_binding_precedes_snapshot_lookup(monkeypatch):
     with pytest.raises(RuntimeError, match="stop after ordering proof"):
         await ptg._main_with_artifact_lease(
             test_mode=True,
-            source_file_import_id=request_payload_by_name[
-                "source_file_import_id"
-            ],
+            source_file_import_id=request_payload_by_name["source_file_import_id"],
             import_id=request_payload_by_name["import_id"],
             source_key=params_by_name["source_key"],
             import_month=params_by_name["import_month"],
             plan_ids=params_by_name["plan_ids"],
             plan_market_types=params_by_name["plan_market_types"],
-            frozen_rate_file_set_contract=params_by_name[
-                "frozen_rate_file_set_contract"
-            ],
+            frozen_rate_file_set_contract=params_by_name["frozen_rate_file_set_contract"],
             frozen_rate_files=params_by_name["frozen_rate_files"],
-            frozen_rate_file_set_sha256=params_by_name[
-                "frozen_rate_file_set_sha256"
-            ],
-            frozen_rate_file_count=params_by_name[
-                "frozen_rate_file_count"
-            ],
+            frozen_rate_file_set_sha256=params_by_name["frozen_rate_file_set_sha256"],
+            frozen_rate_file_count=params_by_name["frozen_rate_file_count"],
         )
 
     assert harness.event_names == [
@@ -409,10 +376,9 @@ async def test_anonymous_import_skips_frozen_binding_store(monkeypatch):
     """Imports without a control identity need no frozen-binding lookup."""
 
     harness = _DirectEngineOrderHarness()
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(ptg, "ensure_database", harness.ensure_database)
-    monkeypatch.setattr(
-        ptg, "require_ptg2_runtime_schema_ready", harness.ensure_tables
-    )
+    monkeypatch.setattr(ptg, "require_ptg2_runtime_schema_ready", harness.ensure_tables)
     monkeypatch.setattr(
         ptg,
         "_ptg2_source_import_lock",
@@ -455,10 +421,9 @@ async def test_markerless_control_import_checks_frozen_binding_store(
     harness = _DirectEngineOrderHarness(
         expected_import_run_id="ptg2:markerless_import",
     )
+    monkeypatch.setenv("HLTHPRT_PTG2_PROVIDER_GRAPH_V4", "false")
     monkeypatch.setattr(ptg, "ensure_database", harness.ensure_database)
-    monkeypatch.setattr(
-        ptg, "require_ptg2_runtime_schema_ready", harness.ensure_tables
-    )
+    monkeypatch.setattr(ptg, "require_ptg2_runtime_schema_ready", harness.ensure_tables)
     monkeypatch.setattr(
         ptg,
         "_ptg2_source_import_lock",

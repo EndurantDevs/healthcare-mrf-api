@@ -1,26 +1,27 @@
 from __future__ import annotations
 
 from tests.ptg2_rust_scanner_security_support import (
+    _COMPACT_OPTIONAL_PATH_NAMES,
+    _SHARED_GRAPH_DIRECTION_SPECS,
+    Path,
+    SimpleNamespace,
+    WitnessPayloadLimitError,
+    _binary,
+    _compact_kwargs,
+    _config,
+    _factor_frame_process,
+    _frame,
+    _Process,
+    _valid_shared_graph_summary,
     asyncio,
     io,
     json,
     os,
-    signal,
-    Path,
-    SimpleNamespace,
     pytest,
     rust_scanner,
-    WitnessPayloadLimitError,
-    _SHARED_GRAPH_DIRECTION_SPECS,
-    _COMPACT_OPTIONAL_PATH_NAMES,
-    _frame,
-    _Process,
-    _binary,
-    _config,
-    _compact_kwargs,
-    _factor_frame_process,
-    _valid_shared_graph_summary,
+    signal,
 )
+
 
 @pytest.mark.parametrize(
     ("error", "expected"),
@@ -240,8 +241,7 @@ def test_scanner_error_frames_and_progress_field_parser_cover_malformed_edges() 
         [
             rust_scanner._SCANNER_ERROR_PREFIX + "{bad",
             rust_scanner._SCANNER_ERROR_PREFIX + "[]",
-            rust_scanner._SCANNER_ERROR_PREFIX
-            + json.dumps({"code": "witness_payload_limit", "message": ""}),
+            rust_scanner._SCANNER_ERROR_PREFIX + json.dumps({"code": "witness_payload_limit", "message": ""}),
         ],
     )
     assert type(error) is RuntimeError
@@ -250,15 +250,16 @@ def test_scanner_error_frames_and_progress_field_parser_cover_malformed_edges() 
         "scanner",
         2,
         [
-            "prefix " + rust_scanner._SCANNER_ERROR_PREFIX
+            "prefix "
+            + rust_scanner._SCANNER_ERROR_PREFIX
             + json.dumps({"code": "witness_payload_limit", "message": "too large"})
         ],
     )
     assert isinstance(typed, WitnessPayloadLimitError)
     assert rust_scanner._scanner_progress_fields("not progress") is None
-    assert rust_scanner._scanner_progress_fields(
-        rust_scanner._SCANNER_PROGRESS_PREFIX + "bad\t =x\tok= 2 "
-    ) == {"ok": "2"}
+    assert rust_scanner._scanner_progress_fields(rust_scanner._SCANNER_PROGRESS_PREFIX + "bad\t =x\tok= 2 ") == {
+        "ok": "2"
+    }
 
 
 def test_progress_parsing_and_messages_cover_all_basis_and_counter_shapes() -> None:
@@ -316,8 +317,7 @@ def test_progress_and_metric_observer_failures_are_nonfatal(monkeypatch) -> None
         lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("sink down")),
     )
     rust_scanner._emit_scanner_live_progress(
-        rust_scanner._SCANNER_PROGRESS_PREFIX
-        + "objects=2\telapsed_seconds=1\tprogress_basis=objects",
+        rust_scanner._SCANNER_PROGRESS_PREFIX + "objects=2\telapsed_seconds=1\tprogress_basis=objects",
         phase="scan",
     )
     rust_scanner._emit_scanner_live_progress(
@@ -358,8 +358,11 @@ def test_factor_mode_summary_validation(payload) -> None:
 
 
 def test_factor_mode_environment_requires_paired_outputs(monkeypatch) -> None:
-    environment_by_name = {rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV: "stale"}
-    monkeypatch.setattr(rust_scanner, "_env_bool", lambda *_args: False)
+    environment_by_name = {
+        rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV: "stale",
+        "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH": "stale-v4",
+    }
+    monkeypatch.setenv(rust_scanner._PROVIDER_GRAPH_V4_ENV, "false")
     with pytest.raises(RuntimeError, match="require both"):
         rust_scanner._use_v4_provider_factors(
             environment_by_name,
@@ -373,9 +376,11 @@ def test_factor_mode_environment_requires_paired_outputs(monkeypatch) -> None:
         provider_component_group_path=None,
         provider_group_tax_identity_path=None,
     )
+    assert environment_by_name[rust_scanner._PROVIDER_GRAPH_V4_ENV] == "false"
     assert rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV not in environment_by_name
+    assert "HLTHPRT_PTG2_MANIFEST_PROVIDER_SET_COMPONENT_SIDECAR_PATH" not in environment_by_name
 
-    monkeypatch.setattr(rust_scanner, "_env_bool", lambda *_args: True)
+    monkeypatch.setenv(rust_scanner._PROVIDER_GRAPH_V4_ENV, "true")
     with pytest.raises(RuntimeError, match="requires both"):
         rust_scanner._use_v4_provider_factors(
             {},
@@ -383,7 +388,9 @@ def test_factor_mode_environment_requires_paired_outputs(monkeypatch) -> None:
             provider_component_group_path=None,
             provider_group_tax_identity_path=None,
         )
-    enabled_environment_by_name: dict[str, str] = {}
+    enabled_environment_by_name: dict[str, str] = {
+        "HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH": "stale-v3",
+    }
     assert rust_scanner._use_v4_provider_factors(
         enabled_environment_by_name,
         provider_set_component_path="one",
@@ -391,10 +398,8 @@ def test_factor_mode_environment_requires_paired_outputs(monkeypatch) -> None:
         provider_group_tax_identity_path="three",
     )
     assert enabled_environment_by_name[rust_scanner._PROVIDER_GRAPH_V4_ENV] == "true"
-    assert (
-        enabled_environment_by_name[rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV]
-        == "true"
-    )
+    assert enabled_environment_by_name[rust_scanner._PROVIDER_GRAPH_V4_FACTORS_ENV] == "true"
+    assert "HLTHPRT_PTG2_MANIFEST_PROVIDER_FORWARD_SIDECAR_PATH" not in enabled_environment_by_name
 
 
 def test_top_level_scanner_malformed_frames_and_typed_failure(
@@ -422,9 +427,7 @@ def test_top_level_scanner_malformed_frames_and_typed_failure(
             )
 
     stderr = (
-        rust_scanner._SCANNER_ERROR_PREFIX
-        + json.dumps({"code": "witness_payload_limit", "message": "too much"})
-        + "\n"
+        rust_scanner._SCANNER_ERROR_PREFIX + json.dumps({"code": "witness_payload_limit", "message": "too much"}) + "\n"
     ).encode()
     process = _Process(b"", stderr=stderr, returncode=2)
     monkeypatch.setattr(rust_scanner.subprocess, "Popen", lambda *_a, **_k: process)

@@ -4685,7 +4685,7 @@ async def _v4_groups_via_sources(
     provider_set_keys: Iterable[int],
     max_members: int | None,
     maximum_pattern_degree: int,
-    maximum_component_degree: int,
+    maximum_component_degree: int | None,
     schema_name: str = PTG2_SCHEMA,
 ) -> dict[int, tuple[int, ...]]:
     """Resolve exact set groups through a bounded per-set pattern/component hop."""
@@ -4852,6 +4852,7 @@ async def _v4_members_through_projection(
     projection_relation: str,
     projected_member_relation: str,
     max_members: int | None = None,
+    enforce_hot_component_degree: bool = False,
 ) -> dict[int, tuple[int, ...]]:
     """Resolve a direct or pattern-factored relation without flat expansion."""
 
@@ -4884,7 +4885,9 @@ async def _v4_members_through_projection(
             provider_set_keys=normalized_owner_keys,
             max_members=member_budget,
             maximum_pattern_degree=hot_limits.maximum_patterns_per_set,
-            maximum_component_degree=(hot_limits.maximum_components_per_fallback_set),
+            maximum_component_degree=(
+                hot_limits.maximum_components_per_fallback_set if enforce_hot_component_degree else None
+            ),
             schema_name=_payload_schema(serving_tables),
         )
     return await _v4_members_via_projection(
@@ -6471,6 +6474,7 @@ class _V4NpiPrefixState:
     seen_npi_keys_by_set: dict[str, set[int]]
     group_keys_by_set: dict[str, tuple[int, ...]]
     completed_provider_set_ids: set[str]
+    batch_target_count_by_set: dict[str, int] = field(default_factory=dict)
 
     @classmethod
     def for_provider_sets(
@@ -6561,9 +6565,21 @@ async def _load_v4_component_sources(
     *,
     snapshot_key: int,
     overflow_set_keys: tuple[int, ...],
-    maximum_component_degree: int,
+    maximum_component_degree: int | None,
     schema_name: str = PTG2_SCHEMA,
 ) -> dict[int, tuple[int, ...]]:
+    if maximum_component_degree is None:
+        component_members = await lookup_v4_relation_members(
+            session,
+            snapshot_key=int(snapshot_key),
+            relation="set_components",
+            owner_keys=overflow_set_keys,
+            schema_name=schema_name,
+        )
+        if set(component_members) != set(overflow_set_keys):
+            raise PTG2ManifestArtifactError("PTG2 V4 set-component fallback relation is incomplete")
+        record_v4_component_fallback_sets(len(overflow_set_keys))
+        return {set_key: component_members[set_key] for set_key in overflow_set_keys}
     component_prefixes = await lookup_v4_relation_member_prefixes(
         session,
         snapshot_key=int(snapshot_key),
@@ -6588,7 +6604,7 @@ async def _load_v4_group_sources(
     snapshot_key: int,
     provider_set_keys: Iterable[int],
     maximum_pattern_degree: int,
-    maximum_component_degree: int,
+    maximum_component_degree: int | None,
     schema_name: str = PTG2_SCHEMA,
 ) -> _V4SetGroupSources:
     """Choose the bounded pattern or exact component first hop per set."""
@@ -6949,7 +6965,7 @@ async def _collect_v4_npi_batches(
     batch_size = _v4_npi_batch_size(
         provider_set_ids_by_group,
         state,
-        target_count_by_set,
+        state.batch_target_count_by_set or target_count_by_set,
         maximum_batch_size,
     )
     for batch_start in range(0, len(ordered_group_keys), batch_size):
@@ -7064,20 +7080,10 @@ async def _walk_v4_npi_prefixes(
     if normalized_group_limit <= 0:
         raise PTG2ManifestArtifactError("PTG2 V4 hot group-work limit must be positive")
     raw_prefix_round = await _read_v4_group_prefixes(
-        session,
-        snapshot_key,
-        group_sources,
-        active_provider_set_ids,
-        normalized_group_limit + 1,
+        session, snapshot_key, group_sources, active_provider_set_ids, normalized_group_limit + 1
     )
-    prefix_round = _bounded_v4_prefix_round(
-        raw_prefix_round,
-        normalized_group_limit,
-    )
-    provider_set_ids_by_group = _index_new_v4_groups(
-        prefix_round,
-        state,
-    )
+    prefix_round = _bounded_v4_prefix_round(raw_prefix_round, normalized_group_limit)
+    provider_set_ids_by_group = _index_new_v4_groups(prefix_round, state)
     await _collect_v4_npi_batches(
         session,
         snapshot_key,
@@ -7087,11 +7093,7 @@ async def _walk_v4_npi_prefixes(
         maximum_batch_size,
         schema_name=group_sources.schema_name,
     )
-    _mark_v4_prefix_completion(
-        prefix_round,
-        state,
-        target_count_by_set,
-    )
+    _mark_v4_prefix_completion(prefix_round, state, target_count_by_set)
     if state.active_provider_set_ids(provider_set_ids):
         raise PTG2ManifestArtifactError("PTG2 V4 hot provider traversal exceeds its sealed group-work limit")
 
@@ -7178,22 +7180,11 @@ async def _v4_npi_prefixes_by_set(
             ),
             _v4_npi_scope(hot_limits, len(provider_set_ids)),
         ):
-            group_sources = await _load_v4_npi_group_sources(
-                session,
-                serving_tables,
-                provider_set_ids,
-            )
-            target_count_by_set = _v4_npi_targets_by_set(
-                group_sources,
-                requested_limit,
-            )
+            group_sources = await _load_v4_npi_group_sources(session, serving_tables, provider_set_ids)
+            target_count_by_set = _v4_npi_targets_by_set(group_sources, requested_limit)
+            state.batch_target_count_by_set = _v4_npi_targets_by_set(group_sources, hot_limits.target)
             await _apply_v4_npi_prefix_overrides(
-                session,
-                snapshot_key,
-                group_sources,
-                target_count_by_set,
-                state,
-                hot_limits.target,
+                session, snapshot_key, group_sources, target_count_by_set, state, hot_limits.target
             )
             await _walk_v4_npi_prefixes(
                 session,

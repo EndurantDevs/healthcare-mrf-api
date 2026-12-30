@@ -20,17 +20,17 @@ from typing import Any, Iterable, Mapping, Sequence
 from db.connection import db
 from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_shared_audit import (
+    _CORE_LAYOUT_DOMAIN,
     PTG2_V3_AUDIT_MAX_BLOCK_BYTES,
     AuditCandidate,
     SharedAuditPublication,
     _BuildingBlockReader,
-    _CORE_LAYOUT_DOMAIN,
     _HydrationWork,
-    _ReadBudget,
     _insert_occurrences,
     _integer,
     _price_memberships,
     _publication_metadata,
+    _ReadBudget,
     _validate_candidate_provider_counts,
     _validate_snapshot_source_dictionary,
     build_audit_occurrences,
@@ -47,13 +47,13 @@ from process.ptg_parts.ptg2_v4_snapshot_maps import (
     PTG2_V4_MAP_BLOCK_KIND,
     PTG2_V4_MAP_FORMAT,
     PTG2_V4_MAP_FORMAT_VERSION,
+    PTG2_V4_NPI_PREFIX_TABLE,
     PTG2_V4_NPI_TABLE,
     PTG2_V4_PROJECTION_ID_SCOPE,
     PTG2_V4_SHARED_GENERATION,
     V4SnapshotMapCoordinate,
     decode_v4_snapshot_map_pack,
 )
-
 
 PTG2_V4_AUDIT_PROVIDER_SELECTION = "compiler_witness_graph_verified_v1"
 PTG2_V4_AUDIT_MAX_MAP_PACK_BYTES = 4 * 1024 * 1024
@@ -71,12 +71,14 @@ _LOCATOR = struct.Struct("<QI")
 _HEAVY_HEADER = struct.Struct("<8sIIII")
 _HEAVY_FRAGMENT_HEADER = struct.Struct("<8sIIIIII")
 
+_PTG2_V4_NPI_PREFIX_DIGEST_DOMAIN = b"PTG2V4NPI-PREFIX\x01"
 _COMMON_RELATIONS = frozenset(
     {
         "set_components",
         "component_groups",
         "npi_groups_exact",
         "group_npis_exact",
+        "set_npi_prefix_override",
     }
 )
 _DIRECT_RELATIONS = frozenset({"group_sets_direct", "set_groups_direct"})
@@ -196,20 +198,13 @@ def _unframe_heavy_bitmap_fragment(
         or stored_fragment_no != int(fragment_no)
         or stored_entry_count != int(entry_count)
     ):
-        raise RuntimeError(
-            "PTG V4 audit heavy bitmap fragment conflicts with its coordinate"
-        )
-    logical_payload = fragment_payload[
-        PTG2_V4_HEAVY_BITMAP_FRAGMENT_HEADER_BYTES:
-    ]
+        raise RuntimeError("PTG V4 audit heavy bitmap fragment conflicts with its coordinate")
+    logical_payload = fragment_payload[PTG2_V4_HEAVY_BITMAP_FRAGMENT_HEADER_BYTES:]
     bitmap_offset = max(
         PTG2_V4_HEAVY_BITMAP_HEADER_BYTES - int(logical_offset),
         0,
     )
-    if (
-        sum(byte.bit_count() for byte in logical_payload[bitmap_offset:])
-        != int(entry_count)
-    ):
+    if sum(byte.bit_count() for byte in logical_payload[bitmap_offset:]) != int(entry_count):
         raise RuntimeError("PTG V4 audit heavy bitmap fragment count changed")
     return logical_payload
 
@@ -252,17 +247,13 @@ def _provider_witness_artifact(
     graph_compilation: V4GraphCompilationResult,
 ) -> tuple[Path, int, str]:
     artifacts = tuple(
-        artifact
-        for artifact in graph_compilation.output_artifacts
-        if artifact.name == "provider_set_audit_npi"
+        artifact for artifact in graph_compilation.output_artifacts if artifact.name == "provider_set_audit_npi"
     )
     if len(artifacts) != 1:
         raise RuntimeError("PTG V4 audit witness artifact is missing or duplicated")
     artifact = artifacts[0]
     path = Path(artifact.path).resolve()
-    expected_path = Path(
-        graph_compilation.provider_set_audit_npi_copy_path
-    ).resolve()
+    expected_path = Path(graph_compilation.provider_set_audit_npi_copy_path).resolve()
     if path != expected_path or path.is_symlink() or not path.is_file():
         raise RuntimeError("PTG V4 audit witness artifact path changed")
     if (
@@ -282,9 +273,7 @@ def _read_exact(source: Any, byte_count: int, *, label: str) -> bytes:
 
 
 def _read_v4_witness_fields(copy_file: Any) -> tuple[bytes, bytes, bytes] | None:
-    field_count = struct.unpack(
-        ">h", _read_exact(copy_file, 2, label="COPY row header")
-    )[0]
+    field_count = struct.unpack(">h", _read_exact(copy_file, 2, label="COPY row header"))[0]
     if field_count == _PG_COPY_TRAILER:
         if copy_file.read(1):
             raise RuntimeError("PTG V4 audit witness has trailing COPY bytes")
@@ -293,14 +282,9 @@ def _read_v4_witness_fields(copy_file: Any) -> tuple[bytes, bytes, bytes] | None
         raise RuntimeError("PTG V4 audit witness has an invalid COPY row width")
     fields: list[bytes] = []
     for field_index, expected_width in enumerate((4, 4, 8)):
-        width = struct.unpack(
-            ">i", _read_exact(copy_file, 4, label="COPY field width")
-        )[0]
+        width = struct.unpack(">i", _read_exact(copy_file, 4, label="COPY field width"))[0]
         if width != expected_width:
-            raise RuntimeError(
-                "PTG V4 audit witness has an invalid COPY field width "
-                f"at column {field_index}"
-            )
+            raise RuntimeError(f"PTG V4 audit witness has an invalid COPY field width at column {field_index}")
         fields.append(_read_exact(copy_file, width, label="COPY field"))
     return fields[0], fields[1], fields[2]
 
@@ -318,10 +302,7 @@ def _validated_v4_witness(
         witness.provider_set_key < 0
         or witness.provider_group_key < 0
         or not 1_000_000_000 <= witness.npi <= 9_999_999_999
-        or (
-            previous_provider_set_key is not None
-            and witness.provider_set_key <= previous_provider_set_key
-        )
+        or (previous_provider_set_key is not None and witness.provider_set_key <= previous_provider_set_key)
     ):
         raise RuntimeError("PTG V4 audit witness rows are invalid or unordered")
     return witness
@@ -335,10 +316,7 @@ def _stream_v4_audit_witnesses(
     previous_provider_set_key: int | None = None
     observed_row_count = 0
     with path.open("rb") as copy_file:
-        if (
-            _read_exact(copy_file, len(_PG_COPY_HEADER), label="COPY header")
-            != _PG_COPY_HEADER
-        ):
+        if _read_exact(copy_file, len(_PG_COPY_HEADER), label="COPY header") != _PG_COPY_HEADER:
             raise RuntimeError("PTG V4 audit witness has an invalid COPY header")
         while (fields := _read_v4_witness_fields(copy_file)) is not None:
             witness = _validated_v4_witness(fields, previous_provider_set_key)
@@ -356,16 +334,9 @@ def load_v4_audit_witnesses(
 ) -> dict[int, V4ProviderSetAuditWitness]:
     """Authenticate and stream the compiler witness, retaining requested sets only."""
 
-    path, expected_row_count, expected_sha256 = _provider_witness_artifact(
-        graph_compilation
-    )
-    requested_keys = {
-        int(provider_set_key) for provider_set_key in provider_set_keys
-    }
-    if any(
-        provider_set_key < 0 or provider_set_key > 0x7FFFFFFF
-        for provider_set_key in requested_keys
-    ):
+    path, expected_row_count, expected_sha256 = _provider_witness_artifact(graph_compilation)
+    requested_keys = {int(provider_set_key) for provider_set_key in provider_set_keys}
+    if any(provider_set_key < 0 or provider_set_key > 0x7FFFFFFF for provider_set_key in requested_keys):
         raise RuntimeError("PTG V4 audit provider-set key is outside int4 range")
     witnesses_by_set, observed_row_count = _stream_v4_audit_witnesses(
         path,
@@ -395,9 +366,7 @@ def _validate_relation_for_representation(representation: str, relation: str) ->
         return
     if representation == "pattern_v1" and relation in _PATTERN_RELATIONS:
         return
-    raise RuntimeError(
-        f"PTG V4 audit {representation} layout does not publish {relation}"
-    )
+    raise RuntimeError(f"PTG V4 audit {representation} layout does not publish {relation}")
 
 
 def _validated_physical_payload(
@@ -409,18 +378,10 @@ def _validated_physical_payload(
 ) -> _V4PhysicalBlock:
     block_hash = bytes(block_row.get(fields.hash) or b"")
     block_payload = bytes(block_row.get(fields.payload) or b"")
-    format_version = _nonnegative_int(
-        block_row.get(fields.version), label="CAS format version"
-    )
-    entry_count = _nonnegative_int(
-        block_row.get(fields.entry_count), label="CAS entry count"
-    )
-    raw_byte_count = _nonnegative_int(
-        block_row.get(fields.raw_byte_count), label="CAS raw bytes"
-    )
-    stored_byte_count = _nonnegative_int(
-        block_row.get(fields.stored_byte_count), label="CAS stored bytes"
-    )
+    format_version = _nonnegative_int(block_row.get(fields.version), label="CAS format version")
+    entry_count = _nonnegative_int(block_row.get(fields.entry_count), label="CAS entry count")
+    raw_byte_count = _nonnegative_int(block_row.get(fields.raw_byte_count), label="CAS raw bytes")
+    stored_byte_count = _nonnegative_int(block_row.get(fields.stored_byte_count), label="CAS stored bytes")
     codec = str(block_row.get(fields.codec) or "")
     object_kind = str(block_row.get(fields.kind) or "")
     if (
@@ -513,8 +474,7 @@ def _validate_relation_manifest(
         or manifest.locator_page_bytes < _LOCATOR.size
         or manifest.locator_page_bytes % _LOCATOR.size
         or manifest.locator_owner_span <= 0
-        or manifest.locator_page_bytes
-        != manifest.locator_owner_span * _LOCATOR.size
+        or manifest.locator_page_bytes != manifest.locator_owner_span * _LOCATOR.size
         or manifest.owner_base + manifest.owner_count > 0x100000000
         or manifest.vector_member_count > manifest.logical_member_count
     ):
@@ -603,25 +563,18 @@ def _validate_heavy_bitmap_payload(
     owner: _V4HeavyOwner,
     heavy_payload: bytes,
 ) -> None:
-    expected_size = (
-        PTG2_V4_HEAVY_BITMAP_HEADER_BYTES + (owner.member_span + 7) // 8
-    )
+    expected_size = PTG2_V4_HEAVY_BITMAP_HEADER_BYTES + (owner.member_span + 7) // 8
     if len(heavy_payload) != expected_size:
         raise RuntimeError("PTG V4 audit heavy bitmap size changed")
-    magic, stored_owner, member_base, member_span, member_count = (
-        _HEAVY_HEADER.unpack_from(heavy_payload)
-    )
-    bitmap = heavy_payload[PTG2_V4_HEAVY_BITMAP_HEADER_BYTES :]
+    magic, stored_owner, member_base, member_span, member_count = _HEAVY_HEADER.unpack_from(heavy_payload)
+    bitmap = heavy_payload[PTG2_V4_HEAVY_BITMAP_HEADER_BYTES:]
     if (
         magic != PTG2_V4_HEAVY_BITMAP_MAGIC
         or stored_owner != owner.owner_key
         or member_base != owner.member_base
         or member_span != owner.member_span
         or member_count != owner.member_count
-        or (
-            owner.member_span % 8
-            and bitmap[-1] & (0xFF << (owner.member_span % 8))
-        )
+        or (owner.member_span % 8 and bitmap[-1] & (0xFF << (owner.member_span % 8)))
         or sum(byte.bit_count() for byte in bitmap) != owner.member_count
     ):
         raise RuntimeError("PTG V4 audit heavy bitmap is inconsistent")
@@ -689,9 +642,7 @@ class _V4PersistedGraphReader:
         self.snapshot_key = int(snapshot_key)
         self.representation = str(representation)
         self.budget = budget
-        self._coordinate_cache: dict[
-            tuple[str, int, int], V4SnapshotMapCoordinate
-        ] = {}
+        self._coordinate_cache: dict[tuple[str, int, int], V4SnapshotMapCoordinate] = {}
         self._physical_cache: dict[bytes, _V4PhysicalBlock] = {}
         self._manifest_cache: dict[str, _V4RelationManifest] = {}
         self._member_page_cache: dict[tuple[str, int], tuple[int, ...]] = {}
@@ -732,9 +683,7 @@ class _V4PersistedGraphReader:
             ),
             {"snapshot_key": self.snapshot_key, "relation": normalized},
         )
-        manifest_rows = [
-            _row_mapping(manifest_row) for manifest_row in query_result
-        ]
+        manifest_rows = [_row_mapping(manifest_row) for manifest_row in query_result]
         if len(manifest_rows) != 1:
             raise RuntimeError("PTG V4 audit relation manifest is missing or duplicated")
         manifest = _relation_manifest_from_row(manifest_rows[0])
@@ -752,17 +701,9 @@ class _V4PersistedGraphReader:
         coordinate_pairs: Iterable[tuple[int, int]],
     ) -> tuple[tuple[int, int], ...]:
         requested_pairs = tuple(
-            sorted(
-                {
-                    (int(block_key), int(fragment_no))
-                    for block_key, fragment_no in coordinate_pairs
-                }
-            )
+            sorted({(int(block_key), int(fragment_no)) for block_key, fragment_no in coordinate_pairs})
         )
-        if any(
-            block_key < 0 or fragment_no < 0
-            for block_key, fragment_no in requested_pairs
-        ):
+        if any(block_key < 0 or fragment_no < 0 for block_key, fragment_no in requested_pairs):
             raise RuntimeError("PTG V4 audit map coordinate is negative")
         return requested_pairs
 
@@ -777,9 +718,7 @@ class _V4PersistedGraphReader:
         result_by_pair: dict[tuple[int, int], V4SnapshotMapCoordinate] = {}
         missing_pairs: list[tuple[int, int]] = []
         for pair in requested_pairs:
-            cached = self._coordinate_cache.get(
-                (object_kind, pair[0], pair[1])
-            )
+            cached = self._coordinate_cache.get((object_kind, pair[0], pair[1]))
             if cached is None:
                 missing_pairs.append(pair)
             else:
@@ -983,9 +922,7 @@ class _V4PersistedGraphReader:
     ) -> dict[int, _V4HeavyOwner]:
         """Load exact heavy-owner metadata for only the requested keys."""
 
-        requested_keys = tuple(
-            sorted({int(owner_key) for owner_key in owner_keys})
-        )
+        requested_keys = tuple(sorted({int(owner_key) for owner_key in owner_keys}))
         if not requested_keys:
             return {}
         schema = _quote_ident(self.schema_name)
@@ -1025,19 +962,13 @@ class _V4PersistedGraphReader:
         manifest: _V4RelationManifest,
         owner_keys: Iterable[int],
     ) -> dict[int, tuple[int, int]]:
-        requested_keys = tuple(
-            sorted({int(owner_key) for owner_key in owner_keys})
-        )
+        requested_keys = tuple(sorted({int(owner_key) for owner_key in owner_keys}))
         owner_limit = manifest.owner_base + manifest.owner_count
-        if any(
-            owner_key < manifest.owner_base or owner_key >= owner_limit
-            for owner_key in requested_keys
-        ):
+        if any(owner_key < manifest.owner_base or owner_key >= owner_limit for owner_key in requested_keys):
             raise RuntimeError("PTG V4 audit relation owner is outside its manifest")
         page_keys = {
             manifest.owner_base
-            + ((owner_key - manifest.owner_base) // manifest.locator_owner_span)
-            * manifest.locator_owner_span
+            + ((owner_key - manifest.owner_base) // manifest.locator_owner_span) * manifest.locator_owner_span
             for owner_key in requested_keys
         }
         coordinates = await self._map_coordinates(
@@ -1051,9 +982,10 @@ class _V4PersistedGraphReader:
         )
         locators_by_owner: dict[int, tuple[int, int]] = {}
         for owner_key in requested_keys:
-            page_key = manifest.owner_base + (
-                (owner_key - manifest.owner_base) // manifest.locator_owner_span
-            ) * manifest.locator_owner_span
+            page_key = (
+                manifest.owner_base
+                + ((owner_key - manifest.owner_base) // manifest.locator_owner_span) * manifest.locator_owner_span
+            )
             coordinate = coordinates[(page_key, 0)]
             block = blocks[bytes(coordinate.block_hash)]
             expected_bytes = block.entry_count * _LOCATOR.size
@@ -1066,9 +998,7 @@ class _V4PersistedGraphReader:
                 or local_index >= block.entry_count
             ):
                 raise RuntimeError("PTG V4 audit locator page is malformed")
-            member_offset, member_count = _LOCATOR.unpack_from(
-                block.payload, local_index * _LOCATOR.size
-            )
+            member_offset, member_count = _LOCATOR.unpack_from(block.payload, local_index * _LOCATOR.size)
             if member_offset + member_count > manifest.vector_member_count:
                 raise RuntimeError("PTG V4 audit locator exceeds its relation")
             locators_by_owner[owner_key] = (member_offset, member_count)
@@ -1109,10 +1039,7 @@ class _V4PersistedGraphReader:
                     or len(block.payload) != block.entry_count * manifest.member_width
                 ):
                     raise RuntimeError("PTG V4 audit member page is malformed")
-                members = tuple(
-                    member_field[0]
-                    for member_field in struct.iter_unpack("<I", block.payload)
-                )
+                members = tuple(member_field[0] for member_field in struct.iter_unpack("<I", block.payload))
                 # One physical page may straddle several owners.  Each owner's
                 # locator span is ordered, but the next owner may restart at a
                 # lower member key.
@@ -1142,9 +1069,7 @@ class _V4PersistedGraphReader:
             ),
         )
         object_kind = next(iter(owners_by_key.values())).object_kind
-        if any(
-            owner.object_kind != object_kind for owner in owners_by_key.values()
-        ):
+        if any(owner.object_kind != object_kind for owner in owners_by_key.values()):
             raise RuntimeError("PTG V4 audit heavy owners mix object kinds")
         blocks = await self._physical_blocks(
             object_kind=object_kind,
@@ -1168,16 +1093,13 @@ class _V4PersistedGraphReader:
         locators: Mapping[int, tuple[int, int]],
     ) -> dict[int, int]:
         page_keys = {
-            (member_offset // manifest.members_per_page)
-            * manifest.members_per_page
+            (member_offset // manifest.members_per_page) * manifest.members_per_page
             for member_offset, _member_count in locators.values()
         }
         pages = await self._member_pages(manifest, page_keys)
         members_by_owner: dict[int, int] = {}
         for owner_key, (member_offset, _member_count) in locators.items():
-            page_key = (
-                member_offset // manifest.members_per_page
-            ) * manifest.members_per_page
+            page_key = (member_offset // manifest.members_per_page) * manifest.members_per_page
             local_offset = member_offset - page_key
             page = pages.get(page_key, ())
             if local_offset >= len(page):
@@ -1194,19 +1116,12 @@ class _V4PersistedGraphReader:
         payloads = await self._heavy_payloads(manifest, heavy)
         members_by_owner: dict[int, int] = {}
         for owner_key, owner in heavy.items():
-            bitmap = payloads[owner_key][
-                PTG2_V4_HEAVY_BITMAP_HEADER_BYTES:
-            ]
+            bitmap = payloads[owner_key][PTG2_V4_HEAVY_BITMAP_HEADER_BYTES:]
             set_offsets = [
-                byte_index * 8 + bit
-                for byte_index, byte in enumerate(bitmap)
-                for bit in range(8)
-                if byte & (1 << bit)
+                byte_index * 8 + bit for byte_index, byte in enumerate(bitmap) for bit in range(8) if byte & (1 << bit)
             ]
             if len(set_offsets) != 1:
-                raise RuntimeError(
-                    "PTG V4 audit scalar bitmap changed cardinality"
-                )
+                raise RuntimeError("PTG V4 audit scalar bitmap changed cardinality")
             self.budget.add_members(1)
             members_by_owner[owner_key] = owner.member_base + set_offsets[0]
         return members_by_owner
@@ -1218,14 +1133,10 @@ class _V4PersistedGraphReader:
     ) -> dict[int, int]:
         """Return the sole member for scalar relations, failing on cardinality drift."""
 
-        requested_keys = tuple(
-            sorted({int(owner_key) for owner_key in owner_keys})
-        )
+        requested_keys = tuple(sorted({int(owner_key) for owner_key in owner_keys}))
         manifest = await self._manifest(relation)
         heavy = await self._heavy_owners(manifest, requested_keys)
-        regular_keys = tuple(
-            owner_key for owner_key in requested_keys if owner_key not in heavy
-        )
+        regular_keys = tuple(owner_key for owner_key in requested_keys if owner_key not in heavy)
         locators = await self._locators(manifest, regular_keys)
         if any(member_count != 1 for _offset, member_count in locators.values()) or any(
             owner.member_count != 1 for owner in heavy.values()
@@ -1235,9 +1146,37 @@ class _V4PersistedGraphReader:
             manifest,
             locators,
         )
-        members_by_owner.update(
-            await self._heavy_scalar_members(manifest, heavy)
-        )
+        members_by_owner.update(await self._heavy_scalar_members(manifest, heavy))
+        return members_by_owner
+
+    async def ordered_members(
+        self,
+        relation: str,
+        owner_keys: Iterable[int],
+    ) -> dict[int, tuple[int, ...]]:
+        """Read exact ordered unique member lists for one order-preserving relation."""
+
+        requested_keys = tuple(sorted({int(owner_key) for owner_key in owner_keys}))
+        if not requested_keys:
+            return {}
+        manifest = await self._manifest(relation)
+        heavy = await self._heavy_owners(manifest, requested_keys)
+        if heavy:
+            raise RuntimeError("PTG V4 audit ordered prefix relation cannot use heavy bitmaps")
+        locators = await self._locators(manifest, requested_keys)
+        page_keys = _locator_member_page_keys(manifest, locators.values())
+        pages = await self._member_pages(manifest, page_keys)
+        members_by_owner: dict[int, tuple[int, ...]] = {}
+        for owner_key in requested_keys:
+            member_offset, member_count = locators[owner_key]
+            members = _slice_ordered_members(
+                manifest,
+                pages,
+                member_offset=member_offset,
+                member_count=member_count,
+            )
+            self.budget.add_members(len(members))
+            members_by_owner[owner_key] = members
         return members_by_owner
 
     def _heavy_edge_membership(
@@ -1256,12 +1195,8 @@ class _V4PersistedGraphReader:
             if offset < 0 or offset >= owner.member_span:
                 membership_by_edge[(owner_key, member_key)] = False
                 continue
-            bitmap = payloads[owner_key][
-                PTG2_V4_HEAVY_BITMAP_HEADER_BYTES:
-            ]
-            membership_by_edge[(owner_key, member_key)] = bool(
-                bitmap[offset // 8] & (1 << (offset % 8))
-            )
+            bitmap = payloads[owner_key][PTG2_V4_HEAVY_BITMAP_HEADER_BYTES:]
+            membership_by_edge[(owner_key, member_key)] = bool(bitmap[offset // 8] & (1 << (offset % 8)))
         return membership_by_edge
 
     @staticmethod
@@ -1292,30 +1227,19 @@ class _V4PersistedGraphReader:
         while search_bounds_by_edge:
             rounds += 1
             if rounds > PTG2_V4_AUDIT_MAX_BINARY_SEARCH_ROUNDS:
-                raise RuntimeError(
-                    "PTG V4 audit member search exceeded its round cap"
-                )
-            middle_by_edge = {
-                edge: (bounds[0] + bounds[1]) // 2
-                for edge, bounds in search_bounds_by_edge.items()
-            }
+                raise RuntimeError("PTG V4 audit member search exceeded its round cap")
+            middle_by_edge = {edge: (bounds[0] + bounds[1]) // 2 for edge, bounds in search_bounds_by_edge.items()}
             page_keys = {
-                (middle // manifest.members_per_page)
-                * manifest.members_per_page
-                for middle in middle_by_edge.values()
+                (middle // manifest.members_per_page) * manifest.members_per_page for middle in middle_by_edge.values()
             }
             pages = await self._member_pages(manifest, page_keys)
             completed_edges: list[tuple[int, int]] = []
             for edge, middle in middle_by_edge.items():
-                page_key = (
-                    middle // manifest.members_per_page
-                ) * manifest.members_per_page
+                page_key = (middle // manifest.members_per_page) * manifest.members_per_page
                 page = pages.get(page_key, ())
                 local_offset = middle - page_key
                 if local_offset >= len(page):
-                    raise RuntimeError(
-                        "PTG V4 audit member locator is truncated"
-                    )
+                    raise RuntimeError("PTG V4 audit member locator is truncated")
                 self.budget.add_members(1)
                 observed_member = page[local_offset]
                 target_member = edge[1]
@@ -1326,11 +1250,7 @@ class _V4PersistedGraphReader:
                     search_bounds_by_edge[edge][0] = middle + 1
                 else:
                     search_bounds_by_edge[edge][1] = middle - 1
-                if (
-                    search_bounds_by_edge[edge][0]
-                    > search_bounds_by_edge[edge][1]
-                    and edge not in completed_edges
-                ):
+                if search_bounds_by_edge[edge][0] > search_bounds_by_edge[edge][1] and edge not in completed_edges:
                     membership_by_edge[edge] = False
                     completed_edges.append(edge)
             for edge in completed_edges:
@@ -1344,14 +1264,9 @@ class _V4PersistedGraphReader:
     ) -> dict[tuple[int, int], bool]:
         """Prove exact edges using bitmap tests or page-bounded binary searches."""
 
-        requested_edges = tuple(
-            sorted({(int(owner_key), int(member_key)) for owner_key, member_key in edges})
-        )
+        requested_edges = tuple(sorted({(int(owner_key), int(member_key)) for owner_key, member_key in edges}))
         if any(
-            owner_key < 0
-            or owner_key > 0xFFFFFFFF
-            or member_key < 0
-            or member_key > 0xFFFFFFFF
+            owner_key < 0 or owner_key > 0xFFFFFFFF or member_key < 0 or member_key > 0xFFFFFFFF
             for owner_key, member_key in requested_edges
         ):
             raise RuntimeError("PTG V4 audit graph edge is outside uint32 range")
@@ -1364,12 +1279,8 @@ class _V4PersistedGraphReader:
             heavy,
             heavy_payloads,
         )
-        regular_edges = tuple(
-            edge for edge in requested_edges if edge[0] not in heavy
-        )
-        locators = await self._locators(
-            manifest, (owner_key for owner_key, _member_key in regular_edges)
-        )
+        regular_edges = tuple(edge for edge in requested_edges if edge[0] not in heavy)
+        locators = await self._locators(manifest, (owner_key for owner_key, _member_key in regular_edges))
         search_bounds_by_edge = self._regular_edge_search_bounds(
             regular_edges,
             locators,
@@ -1438,24 +1349,19 @@ def _validate_building_v4_root_row(
         "heavy_owner_count",
     )
     if (
-        int(root_row.get("snapshot_key") or 0)
-        != int(build_ownership.snapshot_key)
+        int(root_row.get("snapshot_key") or 0) != int(build_ownership.snapshot_key)
         or root_row.get("generation") != PTG2_V4_SHARED_GENERATION
         or root_row.get("layout_state") != "building"
         or root_row.get("build_token") != build_ownership.build_token
         or root_row.get("root_state") != "building"
-        or int(root_row.get("format_version") or 0)
-        != PTG2_V4_MAP_FORMAT_VERSION
+        or int(root_row.get("format_version") or 0) != PTG2_V4_MAP_FORMAT_VERSION
         or root_row.get("map_format") != PTG2_V4_MAP_FORMAT
         or root_row.get("representation") != representation
         or root_row.get("projection_id_scope") != PTG2_V4_PROJECTION_ID_SCOPE
         or root_row.get("map_digest") is not None
         or root_row.get("completed_at") is not None
         or any(
-            _nonnegative_int(
-                root_row.get(field_name), label=f"root {field_name}"
-            )
-            != 0
+            _nonnegative_int(root_row.get(field_name), label=f"root {field_name}") != 0
             for field_name in completion_count_fields
         )
     ):
@@ -1510,9 +1416,7 @@ async def _npi_keys_for_values(
     observed_keys: set[int] = set()
     for raw_row in query_result:
         npi_row = _row_mapping(raw_row)
-        npi = _nonnegative_int(
-            npi_row.get("npi"), label="NPI", maximum=9_999_999_999
-        )
+        npi = _nonnegative_int(npi_row.get("npi"), label="NPI", maximum=9_999_999_999)
         npi_key = _nonnegative_int(
             npi_row.get("npi_key"),
             label="dense NPI key",
@@ -1531,66 +1435,125 @@ def _selected_witnesses_by_set(
     candidates: Sequence[AuditCandidate],
     witnesses: Mapping[int, V4ProviderSetAuditWitness],
 ) -> dict[int, V4ProviderSetAuditWitness]:
-    expected_positive_sets = {
-        candidate.provider_set_key
-        for candidate in candidates
-        if candidate.provider_count > 0
-    }
-    expected_empty_sets = {
-        candidate.provider_set_key
-        for candidate in candidates
-        if candidate.provider_count == 0
-    }
+    expected_positive_sets = {candidate.provider_set_key for candidate in candidates if candidate.provider_count > 0}
+    expected_empty_sets = {candidate.provider_set_key for candidate in candidates if candidate.provider_count == 0}
     if expected_positive_sets - set(witnesses) or expected_empty_sets & set(witnesses):
         raise RuntimeError("PTG V4 audit witness disagrees with candidate provider counts")
-    return {
-        provider_set_key: witnesses[provider_set_key]
-        for provider_set_key in expected_positive_sets
-    }
+    return {provider_set_key: witnesses[provider_set_key] for provider_set_key in expected_positive_sets}
+
+
+def _v4_npi_prefix_digest(npi_keys: Iterable[int]) -> bytes:
+    normalized_keys = tuple(int(npi_key) for npi_key in npi_keys)
+    digest = hashlib.sha256()
+    digest.update(_PTG2_V4_NPI_PREFIX_DIGEST_DOMAIN)
+    digest.update(len(normalized_keys).to_bytes(8, "big"))
+    for npi_key in normalized_keys:
+        if npi_key < 0 or npi_key > 0xFFFFFFFF:
+            raise RuntimeError("PTG V4 audit ordered NPI prefix contains an invalid key")
+        digest.update(npi_key.to_bytes(4, "big"))
+    return digest.digest()
+
+
+def _locator_member_page_keys(
+    manifest: _V4RelationManifest,
+    locators: Iterable[tuple[int, int]],
+) -> set[int]:
+    page_keys: set[int] = set()
+    span = manifest.members_per_page
+    for member_offset, member_count in locators:
+        if member_count <= 0:
+            continue
+        first_page = (member_offset // span) * span
+        last_page = ((member_offset + member_count - 1) // span) * span
+        for page_key in range(first_page, last_page + 1, span):
+            page_keys.add(page_key)
+    return page_keys
+
+
+def _slice_ordered_members(
+    manifest: _V4RelationManifest,
+    pages: Mapping[int, tuple[int, ...]],
+    *,
+    member_offset: int,
+    member_count: int,
+) -> tuple[int, ...]:
+    members: list[int] = []
+    seen_members: set[int] = set()
+    remaining = int(member_count)
+    cursor = int(member_offset)
+    span = manifest.members_per_page
+    while remaining > 0:
+        page_key = (cursor // span) * span
+        local_offset = cursor - page_key
+        page = pages.get(page_key, ())
+        if local_offset >= len(page):
+            raise RuntimeError("PTG V4 audit ordered member locator is truncated")
+        take = min(remaining, len(page) - local_offset)
+        if take <= 0:
+            raise RuntimeError("PTG V4 audit ordered member page cannot advance")
+        for member in page[local_offset : local_offset + take]:
+            if member in seen_members:
+                raise RuntimeError("PTG V4 audit ordered prefix contains duplicate NPI keys")
+            seen_members.add(member)
+            members.append(member)
+        cursor += take
+        remaining -= take
+    return tuple(members)
+
+
+async def _verify_pattern_witness_edges(
+    reader: _V4PersistedGraphReader,
+    witnesses_by_set: Mapping[int, V4ProviderSetAuditWitness],
+) -> dict[int, int]:
+    """Verify forward and reverse witness edges for a pattern_v1 V4 graph."""
+    pattern_by_group = await reader.single_members(
+        "group_patterns",
+        (witness.provider_group_key for witness in witnesses_by_set.values()),
+    )
+    set_pattern_membership = await reader.contains_edges(
+        "set_patterns",
+        {(set_key, pattern_by_group[witness.provider_group_key]) for set_key, witness in witnesses_by_set.items()},
+    )
+    pattern_group_membership = await reader.contains_edges(
+        "pattern_groups",
+        {
+            (pattern_by_group[witness.provider_group_key], witness.provider_group_key)
+            for witness in witnesses_by_set.values()
+        },
+    )
+    pattern_set_membership = await reader.contains_edges(
+        "pattern_sets",
+        {(pattern_by_group[witness.provider_group_key], set_key) for set_key, witness in witnesses_by_set.items()},
+    )
+    if not (
+        all(set_pattern_membership.values())
+        and all(pattern_group_membership.values())
+        and all(pattern_set_membership.values())
+    ):
+        raise RuntimeError("PTG V4 audit witness is absent from the pattern graph")
+    return pattern_by_group
 
 
 async def _verify_witness_set_groups(
     reader: _V4PersistedGraphReader,
     witnesses_by_set: Mapping[int, V4ProviderSetAuditWitness],
-) -> None:
+) -> dict[int, int]:
+    """Verify forward and reverse set-group edges for every audit witness."""
     if reader.representation == "pattern_v1":
-        pattern_by_group = await reader.single_members(
-            "group_patterns",
-            (
-                witness.provider_group_key
-                for witness in witnesses_by_set.values()
-            ),
-        )
-        set_pattern_edges = {
-            (provider_set_key, pattern_by_group[witness.provider_group_key])
-            for provider_set_key, witness in witnesses_by_set.items()
-        }
-        pattern_group_edges = {
-            (pattern_by_group[witness.provider_group_key], witness.provider_group_key)
-            for witness in witnesses_by_set.values()
-        }
-        set_pattern_membership = await reader.contains_edges(
-            "set_patterns", set_pattern_edges
-        )
-        pattern_group_membership = await reader.contains_edges(
-            "pattern_groups", pattern_group_edges
-        )
-        if not all(set_pattern_membership.values()) or not all(
-            pattern_group_membership.values()
-        ):
-            raise RuntimeError("PTG V4 audit witness is absent from the pattern graph")
-    elif reader.representation == "direct_v1":
-        direct_edges = {
-            (provider_set_key, witness.provider_group_key)
-            for provider_set_key, witness in witnesses_by_set.items()
-        }
+        return await _verify_pattern_witness_edges(reader, witnesses_by_set)
+    if reader.representation == "direct_v1":
         direct_membership = await reader.contains_edges(
-            "set_groups_direct", direct_edges
+            "set_groups_direct",
+            {(set_key, witness.provider_group_key) for set_key, witness in witnesses_by_set.items()},
         )
-        if not all(direct_membership.values()):
+        reverse_direct_membership = await reader.contains_edges(
+            "group_sets_direct",
+            {(witness.provider_group_key, set_key) for set_key, witness in witnesses_by_set.items()},
+        )
+        if not all(direct_membership.values()) or not all(reverse_direct_membership.values()):
             raise RuntimeError("PTG V4 audit witness is absent from the direct graph")
-    else:
-        raise RuntimeError("PTG V4 audit representation is unsupported")
+        return {}
+    raise RuntimeError("PTG V4 audit representation is unsupported")
 
 
 async def _verify_witness_group_npis(
@@ -1599,8 +1562,9 @@ async def _verify_witness_group_npis(
     schema_name: str,
     snapshot_key: int,
     witnesses_by_set: Mapping[int, V4ProviderSetAuditWitness],
+    pattern_by_group: Mapping[int, int],
     reader: _V4PersistedGraphReader,
-) -> None:
+) -> dict[int, int]:
     npi_key_by_value = await _npi_keys_for_values(
         session,
         schema_name=schema_name,
@@ -1608,14 +1572,117 @@ async def _verify_witness_group_npis(
         npis=(witness.npi for witness in witnesses_by_set.values()),
     )
     group_npi_edges = {
-        (witness.provider_group_key, npi_key_by_value[witness.npi])
-        for witness in witnesses_by_set.values()
+        (witness.provider_group_key, npi_key_by_value[witness.npi]) for witness in witnesses_by_set.values()
     }
-    group_npi_membership = await reader.contains_edges(
-        "group_npis_exact", group_npi_edges
-    )
+    group_npi_membership = await reader.contains_edges("group_npis_exact", group_npi_edges)
     if not all(group_npi_membership.values()):
         raise RuntimeError("PTG V4 audit witness NPI is absent from its exact group")
+    reverse_npi_group_edges = {
+        (npi_key_by_value[witness.npi], witness.provider_group_key) for witness in witnesses_by_set.values()
+    }
+    reverse_npi_group_membership = await reader.contains_edges("npi_groups_exact", reverse_npi_group_edges)
+    if not all(reverse_npi_group_membership.values()):
+        raise RuntimeError("PTG V4 audit witness NPI is absent from reverse group index")
+    if reader.representation == "pattern_v1":
+        npi_pattern_edges = {
+            (npi_key_by_value[witness.npi], pattern_by_group[witness.provider_group_key])
+            for witness in witnesses_by_set.values()
+        }
+        npi_pattern_membership = await reader.contains_edges("npi_patterns", npi_pattern_edges)
+        if not all(npi_pattern_membership.values()):
+            raise RuntimeError("PTG V4 audit witness NPI is absent from reverse pattern index")
+    return npi_key_by_value
+
+
+async def _load_prefix_override_metadata(
+    session: Any,
+    *,
+    schema_name: str,
+    snapshot_key: int,
+    provider_set_keys: Sequence[int],
+) -> dict[int, tuple[int, bytes]]:
+    if not provider_set_keys:
+        return {}
+    schema = _quote_ident(schema_name)
+    query_result = await session.execute(
+        db.text(
+            f"""
+            SELECT provider_set_key, member_count, member_digest
+              FROM {schema}.{PTG2_V4_NPI_PREFIX_TABLE}
+             WHERE snapshot_key = :snapshot_key
+               AND provider_set_key = ANY(CAST(:provider_set_keys AS int[]))
+             ORDER BY provider_set_key
+            """
+        ),
+        {
+            "snapshot_key": int(snapshot_key),
+            "provider_set_keys": list(provider_set_keys),
+        },
+    )
+    metadata_by_set: dict[int, tuple[int, bytes]] = {}
+    for raw_row in query_result:
+        override_row = _row_mapping(raw_row)
+        set_key = _nonnegative_int(
+            override_row.get("provider_set_key"), label="prefix provider_set_key", maximum=0x7FFFFFFF
+        )
+        member_count = _nonnegative_int(
+            override_row.get("member_count"), label="prefix member_count", maximum=0x7FFFFFFF
+        )
+        digest_bytes = bytes(override_row.get("member_digest") or b"")
+        if len(digest_bytes) != 32:
+            raise RuntimeError("PTG V4 audit NPI prefix digest has invalid length")
+        metadata_by_set[set_key] = (member_count, digest_bytes)
+    return metadata_by_set
+
+
+async def _verify_witness_npi_prefix_overrides(
+    session: Any,
+    *,
+    schema_name: str,
+    snapshot_key: int,
+    candidates: Sequence[AuditCandidate],
+    witnesses_by_set: Mapping[int, V4ProviderSetAuditWitness],
+    npi_key_by_value: Mapping[int, int],
+    reader: _V4PersistedGraphReader,
+) -> None:
+    provider_count_by_set: dict[int, int] = {}
+    for candidate in candidates:
+        previous = provider_count_by_set.setdefault(
+            candidate.provider_set_key,
+            int(candidate.provider_count),
+        )
+        if previous != int(candidate.provider_count):
+            raise RuntimeError("PTG V4 audit candidate provider counts disagree")
+    candidate_set_keys = tuple(sorted(provider_count_by_set))
+    prefix_metadata_by_set = await _load_prefix_override_metadata(
+        session,
+        schema_name=schema_name,
+        snapshot_key=snapshot_key,
+        provider_set_keys=candidate_set_keys,
+    )
+    if reader.representation == "direct_v1" and set(prefix_metadata_by_set) != set(candidate_set_keys):
+        raise RuntimeError("PTG V4 audit direct layout is missing required NPI prefix rows")
+    if not prefix_metadata_by_set:
+        return
+    prefixes_by_set = await reader.ordered_members(
+        "set_npi_prefix_override",
+        prefix_metadata_by_set.keys(),
+    )
+    for provider_set_key, (stored_count, stored_digest) in prefix_metadata_by_set.items():
+        prefix_members = prefixes_by_set.get(provider_set_key)
+        if (
+            prefix_members is None
+            or len(prefix_members) != stored_count
+            or _v4_npi_prefix_digest(prefix_members) != stored_digest
+        ):
+            raise RuntimeError("PTG V4 audit NPI prefix override failed authentication")
+        candidate_count = provider_count_by_set[provider_set_key]
+        if candidate_count == 0 and stored_count != 0:
+            raise RuntimeError("PTG V4 audit empty provider set has non-empty NPI prefix")
+        if candidate_count > 0 and candidate_count <= stored_count:
+            witness_npi_key = npi_key_by_value[witnesses_by_set[provider_set_key].npi]
+            if witness_npi_key not in prefix_members:
+                raise RuntimeError("PTG V4 audit witness NPI is absent from its complete NPI prefix")
 
 
 async def _verified_provider_npis_by_candidate(
@@ -1627,22 +1694,30 @@ async def _verified_provider_npis_by_candidate(
     witnesses: Mapping[int, V4ProviderSetAuditWitness],
     reader: _V4PersistedGraphReader,
 ) -> dict[int, tuple[int, ...]]:
-    """Prove compiler witnesses through the persisted graph and NPI dictionary."""
+    """Prove compiler witnesses through forward, reverse, and hot-prefix relations."""
 
     selected_witnesses = _selected_witnesses_by_set(candidates, witnesses)
-    await _verify_witness_set_groups(reader, selected_witnesses)
-    await _verify_witness_group_npis(
+    pattern_by_group = await _verify_witness_set_groups(reader, selected_witnesses)
+    npi_key_by_value = await _verify_witness_group_npis(
         session,
         schema_name=schema_name,
         snapshot_key=snapshot_key,
         witnesses_by_set=selected_witnesses,
+        pattern_by_group=pattern_by_group,
+        reader=reader,
+    )
+    await _verify_witness_npi_prefix_overrides(
+        session,
+        schema_name=schema_name,
+        snapshot_key=snapshot_key,
+        candidates=candidates,
+        witnesses_by_set=selected_witnesses,
+        npi_key_by_value=npi_key_by_value,
         reader=reader,
     )
     return {
         candidate.candidate_ordinal: (
-            (witnesses[candidate.provider_set_key].npi,)
-            if candidate.provider_count > 0
-            else ()
+            (witnesses[candidate.provider_set_key].npi,) if candidate.provider_count > 0 else ()
         )
         for candidate in candidates
     }
@@ -1681,23 +1756,15 @@ def _prepare_v4_audit(
     if len(normalized_core_support) != 32:
         raise ValueError("PTG V4 audit core support digest must contain 32 bytes")
     try:
-        representation = _REPRESENTATION_BY_COMPILER_LAYOUT[
-            str(graph_compilation.selected_layout)
-        ]
+        representation = _REPRESENTATION_BY_COMPILER_LAYOUT[str(graph_compilation.selected_layout)]
     except KeyError as exc:
         raise RuntimeError("PTG V4 audit compiler layout is unsupported") from exc
     candidates, candidate_summary = load_audit_candidates(finalizer_summary)
     witnesses = load_v4_audit_witnesses(
         graph_compilation,
-        provider_set_keys=(
-            candidate.provider_set_key for candidate in candidates
-        ),
+        provider_set_keys=(candidate.provider_set_key for candidate in candidates),
     )
-    core_layout_id = hashlib.sha256(
-        _CORE_LAYOUT_DOMAIN
-        + normalized_mapping_digest
-        + normalized_core_support
-    ).digest()
+    core_layout_id = hashlib.sha256(_CORE_LAYOUT_DOMAIN + normalized_mapping_digest + normalized_core_support).digest()
     return _V4AuditPreparation(
         representation=representation,
         candidates=candidates,
@@ -1817,9 +1884,7 @@ async def _validate_v4_audit_transaction(
         schema_name=schema_name,
         logical_snapshot_id=logical_snapshot_id,
         source_count=preparation.source_count,
-        required_source_keys=(
-            candidate.source_key for candidate in preparation.candidates
-        ),
+        required_source_keys=(candidate.source_key for candidate in preparation.candidates),
     )
 
 
@@ -1833,14 +1898,9 @@ def _v4_audit_metadata(
     hydration_work = _HydrationWork(
         price_candidate_count=len(preparation.candidates),
         provider_candidate_count=len(preparation.candidates),
-        represented_source_count=len(
-            {candidate.source_key for candidate in preparation.candidates}
-        ),
+        represented_source_count=len({candidate.source_key for candidate in preparation.candidates}),
         provider_selection_budget=len(preparation.candidates),
-        provider_selection_count=sum(
-            len(provider_npis)
-            for provider_npis in execution.provider_npis.values()
-        ),
+        provider_selection_count=sum(len(provider_npis) for provider_npis in execution.provider_npis.values()),
     )
     metadata = _publication_metadata(
         audit_occurrences=execution.audit_occurrences,
@@ -1859,9 +1919,7 @@ def _v4_audit_metadata(
         if preparation.representation == "pattern_v1"
         else "set_groups_direct_group_npis_exact_v1"
     )
-    metadata["inferred_taxonomy_candidates"] = dict(
-        inferred_taxonomy_candidates
-    )
+    metadata["inferred_taxonomy_candidates"] = dict(inferred_taxonomy_candidates)
     return metadata
 
 
