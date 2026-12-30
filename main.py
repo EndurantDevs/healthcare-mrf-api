@@ -413,110 +413,43 @@ def _run_worker_command(target: str, burst: bool, env: dict[str, str]):
     subprocess.run(command_parts, check=True, env=env)
 
 
-@stop.command("mrf")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_mrf(burst: bool, import_id: str | None):
-    """Drain remaining MRF jobs and run the finish queue."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
+def _build_stop_callback(start_worker: str, finish_worker: str, help_text: str):
+    def _stop_callback(burst: bool, import_id: str | None) -> None:
+        env = os.environ.copy()
+        if import_id:
+            env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
+        else:
+            env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
+        _run_worker_command(start_worker, burst, env)
+        _run_worker_command(finish_worker, True, env)
 
-    _run_worker_command("process.MRF", burst, env)
-    # Always run the finish queue in burst mode so table swaps happen once jobs are drained.
-    _run_worker_command("process.MRF_finish", True, env)
+    _stop_callback.__doc__ = help_text
+    return _stop_callback
 
 
-@stop.command("claims-pricing")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_claims_pricing(burst: bool, import_id: str | None):
-    """Drain claims pricing chunk jobs and run the finalize queue."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
+def _register_stop_commands() -> None:
+    from process.registry import STOP_COMMAND_DEFS
 
-    _run_worker_command("process.ClaimsPricing", burst, env)
-    _run_worker_command("process.ClaimsPricing_finish", True, env)
-
-
-@stop.command("claims-procedures")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_claims_procedures(burst: bool, import_id: str | None):
-    """Drain procedures claims jobs and run the finalize queue."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
-
-    _run_worker_command("process.ClaimsProcedures", burst, env)
-    _run_worker_command("process.ClaimsProcedures_finish", True, env)
+    for spec in STOP_COMMAND_DEFS:
+        command = click.command(spec.command_name, help=spec.help_text)(
+            click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")(
+                click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")(
+                    _build_stop_callback(spec.start_worker, spec.finish_worker, spec.help_text)
+                )
+            )
+        )
+        stop.add_command(command, name=spec.command_name)
 
 
-@stop.command("drug-claims")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_drug_claims(burst: bool, import_id: str | None):
-    """Drain drug claims jobs and run the finalize queue."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
+_register_stop_commands()
 
-    _run_worker_command("process.DrugClaims", burst, env)
-    _run_worker_command("process.DrugClaims_finish", True, env)
-
-
-@stop.command("provider-enrichment")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_provider_enrichment(burst: bool, import_id: str | None):
-    """Drain provider enrichment jobs and trigger NPI-style shutdown publish."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
-
-    _run_worker_command("process.ProviderEnrichment", burst, env)
-    _run_worker_command("process.ProviderEnrichment_finish", True, env)
-
-
-@stop.command("partd-formulary-network")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_partd_formulary_network(burst: bool, import_id: str | None):
-    """Drain Part D formulary jobs and run the finalize queue."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
-
-    _run_worker_command("process.PartDFormularyNetwork", burst, env)
-    _run_worker_command("process.PartDFormularyNetwork_finish", True, env)
-
-
-@stop.command("pharmacy-license")
-@click.option("--burst/--no-burst", default=True, help="Match arq worker burst mode (defaults to burst).")
-@click.option("--import-id", help="Override the import_id/import_date passed to worker startup.")
-def stop_pharmacy_license(burst: bool, import_id: str | None):
-    """Drain pharmacy-license jobs and run the finalize queue."""
-    env = os.environ.copy()
-    if import_id:
-        env["HLTHPRT_IMPORT_ID_OVERRIDE"] = import_id
-    else:
-        env.pop("HLTHPRT_IMPORT_ID_OVERRIDE", None)
-
-    _run_worker_command("process.PharmacyLicense", burst, env)
-    _run_worker_command("process.PharmacyLicense_finish", True, env)
+stop_mrf = stop.commands["mrf"]
+stop_claims_pricing = stop.commands["claims-pricing"]
+stop_claims_procedures = stop.commands["claims-procedures"]
+stop_drug_claims = stop.commands["drug-claims"]
+stop_provider_enrichment = stop.commands["provider-enrichment"]
+stop_partd_formulary_network = stop.commands["partd-formulary-network"]
+stop_pharmacy_license = stop.commands["pharmacy-license"]
 
 
 cli.add_command(stop, name="stop")

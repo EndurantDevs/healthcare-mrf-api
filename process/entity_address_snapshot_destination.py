@@ -12,7 +12,6 @@ from typing import Any, Mapping
 
 from sqlalchemy import text
 
-from api import ptg2_geo_projection as geo_projection
 from db.connection import db
 from process.entity_address_cutover_contract import preserve_transaction_sql_settings
 from process.entity_address_result_generation import (
@@ -47,10 +46,12 @@ from process.entity_address_snapshot_receipt import (
     validate_entity_address_archive_receipt,
     validate_entity_address_stage_integrity_receipt,
 )
+from process.registry.factory import lazy_module_proxy
 
+geo_projection = lazy_module_proxy("api.ptg2_geo_projection")
 adoption = importlib.import_module("process.entity_address_snapshot_adoption")
 restore = importlib.import_module("process.entity_address_snapshot_restore")
-entity_address_unified = importlib.import_module("process.entity_address_unified")
+entity_address_unified = lazy_module_proxy("process.entity_address_unified")
 
 CONTRACT = "entity_address_snapshot_destination.postgres.v1"
 SET_CONTRACT = "entity_address_snapshot_destination.postgres.v2"

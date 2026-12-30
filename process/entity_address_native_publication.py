@@ -19,12 +19,14 @@ from sqlalchemy import Column, ForeignKeyConstraint, MetaData, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from api import ptg2_geo_projection as projection
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_result_generation as generation
 from process.control_cancel import raise_if_cancelled
 from process.control_lifecycle import suppress_control_run_heartbeat_persistence
 from process.entity_address_preparation_admission import stage_indexes
+from process.registry.factory import lazy_module_proxy
+
+projection = lazy_module_proxy("api.ptg2_geo_projection")
 
 LEGACY_HANDOFF_CONTRACT = "entity-address-native-handoff.v1"
 HANDOFF_CONTRACT = "entity-address-native-handoff.v2"

@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import importlib
 import re
 from dataclasses import dataclass, replace
 from typing import Any, Mapping
@@ -12,12 +11,13 @@ from uuid import UUID
 
 from sqlalchemy import text
 
-from api import ptg2_geo_projection as geo_projection
 from process import entity_address_result_generation as result_generation
 from process.entity_address_dependency_bindings import lock_active_dependencies, read_active_bindings
 from process.ext import address_alias_sql
+from process.registry.factory import lazy_module_proxy
 
-entity_address_unified = importlib.import_module("process.entity_address_unified")
+geo_projection = lazy_module_proxy("api.ptg2_geo_projection")
+entity_address_unified = lazy_module_proxy("process.entity_address_unified")
 CONTRACT = "entity_address_observed_serving.postgres.v1"
 NAMED_CONTRACT = "entity_address_observed_serving.postgres.v2"
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

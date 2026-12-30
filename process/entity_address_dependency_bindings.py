@@ -9,8 +9,10 @@ from dataclasses import dataclass
 
 from sqlalchemy import text
 
-from api import ptg2_geo_projection as projection
 from db.models import EntityAddressUnified
+from process.registry.factory import lazy_module_proxy
+
+projection = lazy_module_proxy("api.ptg2_geo_projection")
 
 PUBLISHER_SELECTED_INPUTS_CONTRACT = "entity-address-publisher-selected-inputs.v1"
 

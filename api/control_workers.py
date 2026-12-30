@@ -53,6 +53,7 @@ from process.ptg_parts.ptg_wave_admission_fence import (
     require_no_capacity_owning_wave,
     require_not_wave_owned_run,
 )
+from process.registry import WORKER_DEFS
 
 
 @dataclass(frozen=True)
@@ -84,116 +85,16 @@ _PROVIDER_DIRECTORY_WORKER_CLASS = "process.ProviderDirectoryFHIR"
 _PROVIDER_DIRECTORY_MIN_ACTIVE_DEADLINE_SECONDS = 144 * 60 * 60
 
 
-_START_WORKERS: tuple[WorkerSpec, ...] = (
-    WorkerSpec("arq:RegistryFHIRCatalogSync", "process.RegistryFHIRCatalogSync", ("registry-fhir-catalog-sync",)),
-    WorkerSpec("arq:RegistrySourceCheck", "process.RegistrySourceCheck", ("registry-source-check",)),
-    WorkerSpec("arq:RegistryACASource", "process.RegistryACASource", ("registry-aca-source-worker",)),
-    WorkerSpec("arq:RegistryPTGSource", "process.RegistryPTGSource", ("registry-ptg-source-worker",)),
-    WorkerSpec("arq:RegistryCMSSource", "process.RegistryCMSSource", ("registry-cms-source-worker",)),
-    WorkerSpec("arq:PTG", "process.PTG", ("ptg",)),
-    WorkerSpec("arq:PTGSmall", "process.PTGSmall", ("ptg",)),
-    WorkerSpec("arq:PTGNormal", "process.PTGNormal", ("ptg",)),
-    WorkerSpec("arq:PTGLarge", "process.PTGLarge", ("ptg",)),
-    WorkerSpec("arq:PTGHuge", "process.PTGHuge", ("ptg",)),
-    WorkerSpec(
-        "arq:PTGCandidateAudit",
-        "process.PTGCandidateAudit",
-        (
-            "registry-publication-worker",
-            "ptg-candidate-audit",
-            "plan-pricing-projection",
-            "plan-pricing-prewarm",
-            "plan-pricing-em-distance",
-            "ptg-provider-membership-projection",
-            "plan-pricing-code-projection",
-            "plan-pricing-em-attribution",
-        ),
-    ),
-    WorkerSpec("arq:MRF", "process.MRF", ("mrf",)),
-    WorkerSpec("arq:NPI", "process.NPI", ("npi",)),
-    WorkerSpec("arq:NUCC", "process.NUCC", ("nucc",)),
-    WorkerSpec("arq:CodeSets", "process.CodeSets", ("code-sets",)),
-    WorkerSpec("arq:MSDRG", "process.MSDRG", ("ms-drg",)),
-    WorkerSpec("arq:ClinicalReference", "process.ClinicalReference", ("clinical-reference",)),
-    WorkerSpec("arq:TerminologySynonyms", "process.TerminologySynonyms", ("terminology-synonyms",)),
-    WorkerSpec("arq:Geo", "process.Geo", ("geo",)),
-    WorkerSpec("arq:GeoCensus", "process.GeoCensus", ("geo-census",)),
-    WorkerSpec("arq:Attributes", "process.Attributes", ("plan-attributes",)),
-    WorkerSpec("arq:MRFSourceDiscovery", "process.MRFSourceDiscovery", ("mrf-source-discovery",)),
-    WorkerSpec("arq:HospitalPrices", "process.HospitalPrices", ("hospital-prices",)),
-    WorkerSpec("arq:ClaimsPricing", "process.ClaimsPricing", ("claims-pricing", "claims-procedures")),
-    WorkerSpec("arq:DrugClaims", "process.DrugClaims", ("drug-claims",)),
-    WorkerSpec("arq:ProviderQuality", "process.ProviderQuality", ("provider-quality",)),
-    WorkerSpec("arq:ProviderEnrichment", "process.ProviderEnrichment", ("provider-enrichment",)),
-    WorkerSpec("arq:ProviderDirectoryFHIR", "process.ProviderDirectoryFHIR", ("provider-directory-fhir",)),
-    WorkerSpec("arq:FloridaMQAProfile", "process.FloridaMQAProfile", ("florida-mqa-profile",)),
-    WorkerSpec("arq:MassachusettsBORIMProfile", "process.MassachusettsBORIMProfile", ("massachusetts-borim-profile",)),
-    WorkerSpec("arq:KentuckyKBMLProfile", "process.KentuckyKBMLProfile", ("kentucky-kbml-profile",)),
-    WorkerSpec("arq:TennesseeTDHProfile", "process.TennesseeTDHProfile", ("tennessee-tdh-profile",)),
-    WorkerSpec("arq:RhodeIslandDOHProfile", "process.RhodeIslandDOHProfile", ("rhode-island-doh-profile",)),
-    WorkerSpec("arq:NewYorkNYPPProfile", "process.NewYorkNYPPProfile", ("new-york-nypp-profile",)),
-    WorkerSpec("arq:IllinoisIDFPRProfile", "process.IllinoisIDFPRProfile", ("illinois-idfpr-profile",)),
-    WorkerSpec("arq:TexasTMBProfile", "process.TexasTMBProfile", ("texas-tmb-profile",)),
-    WorkerSpec("arq:WashingtonDOHProfile", "process.WashingtonDOHProfile", ("washington-doh-profile",)),
-    WorkerSpec("arq:ConnecticutDCPProfile", "process.ConnecticutDCPProfile", ("connecticut-dcp-profile",)),
-    WorkerSpec("arq:ColoradoDORAProfile", "process.ColoradoDORAProfile", ("colorado-dora-profile",)),
-    WorkerSpec("arq:VirginiaBOMProfile", "process.VirginiaBOMProfile", ("virginia-bom-profile",)),
-    WorkerSpec("arq:NewJerseyNJHCPProfile", "process.NewJerseyNJHCPProfile", ("new-jersey-njhcp-profile",)),
-    WorkerSpec("arq:MarylandMBPProfile", "process.MarylandMBPProfile", ("maryland-mbp-profile",)),
-    WorkerSpec("arq:AlabamaALBMEProfile", "process.AlabamaALBMEProfile", ("alabama-albme-profile",)),
-    WorkerSpec("arq:DelawareDPRProfile", "process.DelawareDPRProfile", ("delaware-dpr-profile",)),
-    WorkerSpec("arq:OregonOMBProfile", "process.OregonOMBProfile", ("oregon-omb-profile",)),
-    WorkerSpec("arq:KansasKSBHAProfile", "process.KansasKSBHAProfile", ("kansas-ksbha-profile",)),
-    WorkerSpec("arq:CMSOrderReferring", "process.CMSOrderReferring", ("cms-order-referring",)),
-    WorkerSpec("arq:CMSOpenPaymentsTrials", "process.CMSOpenPaymentsTrials", ("cms-open-payments-trials",)),
-    WorkerSpec("arq:PartDFormularyNetwork", "process.PartDFormularyNetwork", ("partd-formulary-network",)),
-    WorkerSpec("arq:PharmacyLicense", "process.PharmacyLicense", ("pharmacy-license",)),
-    WorkerSpec("arq:PlacesZcta", "process.PlacesZcta", ("places-zcta",)),
-    WorkerSpec("arq:LODES", "process.LODES", ("lodes",)),
-    WorkerSpec("arq:MedicareEnrollment", "process.MedicareEnrollment", ("medicare-enrollment",)),
-    WorkerSpec("arq:CMSDoctors", "process.CMSDoctors", ("cms-doctors",)),
-    WorkerSpec("arq:CMSNPD", "process.CMSNPD", ("cms-npd",)),
-    WorkerSpec("arq:FacilityAnchors", "process.FacilityAnchors", ("facility-anchors",)),
-    WorkerSpec("arq:CMSStarRatings", "process.CMSStarRatings", ("cms-star-ratings",)),
-    WorkerSpec("arq:PharmacyEconomics", "process.PharmacyEconomics", ("pharmacy-economics",)),
-    WorkerSpec("arq:EntityAddressUnified", "process.EntityAddressUnified", ("entity-address-unified",)),
-    WorkerSpec(
-        "arq:AddressArchive",
-        "process.AddressArchive",
-        (
-            "address-archive-v2-migrate",
-            "address-formatted-address",
-            "address-numeric-grid-alias",
-            "address-numeric-grid-alias-revoke",
-            "address-strict-source-backfill",
-        ),
-    ),
-    WorkerSpec("arq:OpenAddresses", "process.OpenAddresses", ("openaddresses",)),
+_START_WORKERS: tuple[WorkerSpec, ...] = tuple(
+    WorkerSpec(worker.queue_name, f"process.{worker.class_name}", worker.importers, role=worker.role)
+    for worker in WORKER_DEFS
+    if worker.include_in_control and worker.role == "start"
 )
 
-_FINISH_WORKERS: tuple[WorkerSpec, ...] = (
-    WorkerSpec(
-        "arq:SourceProfile_finish",
-        "process.SourceProfile_finish",
-        tuple(_SOURCE_PROFILE_IMPORTERS_BY_MODULE.values()),
-        role="finish",
-    ),
-    WorkerSpec("arq:MRF_finish", "process.MRF_finish", ("mrf",), role="finish"),
-    WorkerSpec(
-        "arq:ClaimsPricing_finish",
-        "process.ClaimsPricing_finish",
-        ("claims-pricing", "claims-procedures"),
-        role="finish",
-    ),
-    WorkerSpec("arq:DrugClaims_finish", "process.DrugClaims_finish", ("drug-claims",), role="finish"),
-    WorkerSpec("arq:ProviderQuality_finish", "process.ProviderQuality_finish", ("provider-quality",), role="finish"),
-    WorkerSpec(
-        "arq:PartDFormularyNetwork_finish",
-        "process.PartDFormularyNetwork_finish",
-        ("partd-formulary-network",),
-        role="finish",
-    ),
-    WorkerSpec("arq:PharmacyLicense_finish", "process.PharmacyLicense_finish", ("pharmacy-license",), role="finish"),
+_FINISH_WORKERS: tuple[WorkerSpec, ...] = tuple(
+    WorkerSpec(worker.queue_name, f"process.{worker.class_name}", worker.importers, role=worker.role)
+    for worker in WORKER_DEFS
+    if worker.include_in_control and worker.role == "finish"
 )
 
 _WORKERS = (*_START_WORKERS, *_FINISH_WORKERS)

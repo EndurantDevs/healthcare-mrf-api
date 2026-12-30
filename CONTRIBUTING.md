@@ -130,6 +130,9 @@ Both finalize paths touch shared `code_catalog` and `code_crosswalk` tables.
 
 ## Adding Importers
 
-Add new importer implementation modules under `process/<name>.py`. Register
-their CLI entrypoints and ARQ worker classes in `process/__init__.py`, then add
-or update the matching runbook under `docs/imports/`.
+Add new importer implementation modules under `process/<name>.py` (or a domain
+package under `process/<name>/`). Register the importer once in
+`process/registry/catalog.py` (which lazily exposes its ARQ worker class on
+`process`, wires `process_group` / `process_group_end`, and feeds the control
+plane worker specs), then add or update the matching runbook under
+`docs/imports/`.

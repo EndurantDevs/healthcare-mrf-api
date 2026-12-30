@@ -10,9 +10,15 @@ from typing import Any, Mapping
 
 from arq import create_pool
 
-from api.control_workers import worker_state
 from process.redis_config import build_redis_settings
 from process.serialization import deserialize_job, serialize_job
+
+
+def worker_state(*args: Any, **kwargs: Any) -> Any:
+    """Resolve worker state lazily to keep operational absence free of API import cycles."""
+    from api.control_workers import worker_state as _worker_state
+
+    return _worker_state(*args, **kwargs)
 
 
 _PTG_QUEUES = (
@@ -54,8 +60,7 @@ def _worker_identity_payload(
         "importer": "ptg",
         "status": outer_run.get("status"),
         "worker_class": worker_class,
-        "import_id": outer_run.get("import_id")
-        or params_by_name.get("import_id"),
+        "import_id": outer_run.get("import_id") or params_by_name.get("import_id"),
     }
     return {
         field_name: field_value
@@ -74,9 +79,7 @@ def _operational_run_rows(
         if run_id:
             run_by_id[run_id] = outer_run
     for event_by_field in event_rows:
-        event_run_id = str(
-            event_by_field.get("outer_run_id") or ""
-        ).strip()
+        event_run_id = str(event_by_field.get("outer_run_id") or "").strip()
         if event_run_id and event_run_id not in run_by_id:
             run_by_id[event_run_id] = {"run_id": event_run_id}
     return [run_by_id[run_id] for run_id in sorted(run_by_id)]
@@ -162,9 +165,7 @@ async def load_exact_operational_absence(
     events = event_rows or []
     run_rows = _operational_run_rows(outer_runs, events)
     job_ids = _operational_job_ids(run_rows, events)
-    if os.getenv("HLTHPRT_WORKER_LAUNCHER", "process").strip().lower() != (
-        "kubernetes"
-    ):
+    if os.getenv("HLTHPRT_WORKER_LAUNCHER", "process").strip().lower() != ("kubernetes"):
         return {
             "contract": "ptg_source_attempt_external_absence_v1",
             "job_identity_count": len(job_ids),
@@ -177,17 +178,10 @@ async def load_exact_operational_absence(
             "worker_probe_supported": False,
             "exact_external_absence": False,
         }
-    queue_memberships, redis_key_count = await _redis_operational_counts(
-        job_ids
-    )
-    worker_running_count, worker_present_count = (
-        await _worker_operational_counts(run_rows)
-    )
+    queue_memberships, redis_key_count = await _redis_operational_counts(job_ids)
+    worker_running_count, worker_present_count = await _worker_operational_counts(run_rows)
     has_exact_absence = (
-        queue_memberships == 0
-        and redis_key_count == 0
-        and worker_running_count == 0
-        and worker_present_count == 0
+        queue_memberships == 0 and redis_key_count == 0 and worker_running_count == 0 and worker_present_count == 0
     )
     return {
         "contract": "ptg_source_attempt_external_absence_v1",

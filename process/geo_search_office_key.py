@@ -17,17 +17,9 @@ from uuid import UUID
 
 import asyncpg
 
-from api.npi_address_site_collapse import (
-    DEDUPED_LINE_VARIANTS_FIELD,
-    _plan_site_group_python,
-    _site_collapse_identity,
-)
-from api.npi_address_site_collapse_native import (
-    _configured_backend_mode,
-    fast_canonical_uuid,
-    plan_multi_site_groups,
-)
+from process.registry.factory import lazy_module_proxy
 
+_site_collapse_native = lazy_module_proxy("api.npi_address_site_collapse_native")
 logger = logging.getLogger(__name__)
 _EXPECTED_COPY_PLANNER_VERSION = "office_copy_planner.v1"
 _OFFICE_COPY_SPOOL_BYTES = 32 * 1024 * 1024
@@ -77,12 +69,12 @@ def _normalize_row_for_collapse(
         address_key = canonical_ak
     else:
         raw_ak = raw_get("address_key")
-        address_key = fast_canonical_uuid(raw_ak) or str(raw_ak or "")
+        address_key = _site_collapse_native.fast_canonical_uuid(raw_ak) or str(raw_ak or "")
     if canonical_pk is not None:
         premise_key = canonical_pk
     else:
         raw_pk = raw_get("premise_key")
-        premise_key = fast_canonical_uuid(raw_pk) or str(raw_pk or "")
+        premise_key = _site_collapse_native.fast_canonical_uuid(raw_pk) or str(raw_pk or "")
     calibrated_score = raw_get("address_score")
     if calibrated_score is None:
         calibrated_score = raw_get("confidence_score")
@@ -154,6 +146,8 @@ def _dedupe_exact_visible_rows(
     raw_rows: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, set[str]], dict[str, set[tuple[str, str]]]]:
     """Collapse duplicate physical rows sharing one (npi, address_key), keeping line variants."""
+    from api.npi_address_site_collapse import DEDUPED_LINE_VARIANTS_FIELD, _site_collapse_identity
+
     rows_by_ak: dict[str, list[dict[str, Any]]] = defaultdict(list)
     location_keys_by_ak: dict[str, set[str]] = defaultdict(set)
     for raw in raw_rows:
@@ -283,6 +277,9 @@ def plan_geo_office_keys(
     if not prepared_sites:
         return OfficeKeyPlanResult(records=[], candidate_site_count=0, merged_cluster_count=0, mapped_identity_count=0)
 
+    from api.npi_address_site_collapse import _plan_site_group_python
+    from api.npi_address_site_collapse_native import plan_multi_site_groups
+
     mapped_records: list[tuple[int, UUID, UUID, list[str]]] = []
     merged_cluster_count = 0
     for chunk_start in range(0, len(prepared_sites), _PLAN_SITE_CHUNK_SIZE):
@@ -331,6 +328,8 @@ def group_rows_by_site(
     min_score: int = OFFICE_KEY_MIN_SCORE,
 ) -> tuple[dict[tuple[int, str], list[Mapping[str, Any]]], dict[tuple[int, str], list[Mapping[str, Any]]]]:
     """Split raw staged site rows into >=min_score visible rows and ambiguity rows per (npi, premise_key)."""
+    from api.npi_address_site_collapse_native import fast_canonical_uuid
+
     materialized_rows = candidate_rows if isinstance(candidate_rows, Sequence) else list(candidate_rows)
     parsed_keys: list[tuple[int | None, str, str]] = []
     for candidate_row in materialized_rows:
@@ -560,6 +559,9 @@ async def _stream_plan_binary_copy(
     """Stream an ordered candidate query via binary COPY into Rust OfficeKeyCopyPlanner and COPY IN."""
     if not (hasattr(connection, "copy_from_query") and hasattr(connection, "copy_to_table")):
         return None
+    from api.npi_address_site_collapse import _plan_site_group_python
+    from api.npi_address_site_collapse_native import _configured_backend_mode
+
     backend_mode = _configured_backend_mode()
     planner_cls = _resolve_native_office_copy_planner()
     if planner_cls is None:

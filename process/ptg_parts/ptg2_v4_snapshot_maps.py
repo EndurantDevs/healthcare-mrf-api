@@ -15,7 +15,6 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from sqlalchemy import text
 
-from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES
 from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_layout_candidate import (
     acquire_layout_digest_lock,
@@ -1938,6 +1937,8 @@ async def _load_provider_graph_metadata(
         schema=schema,
         snapshot_key=snapshot_key,
     )
+    from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES
+
     inferred_taxonomy_candidates = await summarize_v4_inferred_taxonomy_candidates(
         session,
         schema_name=schema_name,
@@ -3909,3 +3910,12 @@ __all__ = [
     "v4_map_pack_target_hashes",
     "touch_v4_shared_layout_build",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve taxonomy rule constants lazily without introducing an API import cycle."""
+    if name == "INFERRED_PROVIDER_TAXONOMY_RULES":
+        from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES
+
+        return INFERRED_PROVIDER_TAXONOMY_RULES
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

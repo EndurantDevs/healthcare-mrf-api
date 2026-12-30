@@ -8,19 +8,14 @@ proving the displayed office address.
 
 from __future__ import annotations
 
-from pathlib import Path
 import re
+from pathlib import Path
 from typing import Any
 
-from api.ptg2_address_policy import (
-    PTG_ADDRESS_KIND_POSTAL_BOX,
-    PTG_NO_DISPLAY_ADDRESS_FIELDS,
-    PTG_NO_DISPLAY_VERIFICATION_FIELDS,
-    PTG_POSTAL_BOX_GEO_FIELDS,
-    PTG_POSTAL_BOX_LOCATION_LABEL_FIELDS,
-    classify_ptg_address_kind,
-)
 from process.ptg_parts.provider_location_evidence import audit_tic_provider_location_evidence
+from process.registry import lazy_module_proxy
+
+_address_policy = lazy_module_proxy("api.ptg2_address_policy")
 
 
 ALLOWED_ADDRESS_BINDINGS = {
@@ -62,8 +57,14 @@ DIRECT_PAYER_LOCATION_RECORD_KEYS = {
     "raw_provider_location_key",
     "json_pointer",
 }
-NO_DISPLAY_ADDRESS_FIELDS = PTG_NO_DISPLAY_ADDRESS_FIELDS
-NO_DISPLAY_VERIFICATION_FIELDS = PTG_NO_DISPLAY_VERIFICATION_FIELDS
+
+
+def __getattr__(name: str) -> Any:
+    if name == "NO_DISPLAY_ADDRESS_FIELDS":
+        return _address_policy.PTG_NO_DISPLAY_ADDRESS_FIELDS
+    if name == "NO_DISPLAY_VERIFICATION_FIELDS":
+        return _address_policy.PTG_NO_DISPLAY_VERIFICATION_FIELDS
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _items_from_payload(payload: Any) -> list[dict[str, Any]]:
@@ -149,8 +150,7 @@ def _has_usable_address_source(source: dict[str, Any]) -> bool:
 def _has_usable_address(price_item_by_field: dict[str, Any]) -> bool:
     address_by_field = price_item_by_field.get("address")
     return (
-        isinstance(address_by_field, dict)
-        and _has_usable_address_source(address_by_field)
+        isinstance(address_by_field, dict) and _has_usable_address_source(address_by_field)
     ) or _has_usable_address_source(price_item_by_field)
 
 
@@ -160,26 +160,20 @@ def _issue(message: str, *, index: int | None, severity: str = "error") -> dict[
 
 def _nonempty_no_display_fields(item: dict[str, Any]) -> list[str]:
     return sorted(
-        key
-        for key in NO_DISPLAY_ADDRESS_FIELDS
-        if item.get(key) not in (None, "", [], {})
+        key for key in _address_policy.PTG_NO_DISPLAY_ADDRESS_FIELDS if item.get(key) not in (None, "", [], {})
     )
 
 
 def _nonempty_no_display_verification_fields(verification: dict[str, Any]) -> list[str]:
     return sorted(
         key
-        for key in NO_DISPLAY_VERIFICATION_FIELDS
+        for key in _address_policy.PTG_NO_DISPLAY_VERIFICATION_FIELDS
         if verification.get(key) not in (None, "", [], {})
     )
 
 
 def _normalized_values(*values: Any) -> set[str]:
-    return {
-        str(value or "").strip().lower().replace("-", "_")
-        for value in values
-        if str(value or "").strip()
-    }
+    return {str(value or "").strip().lower().replace("-", "_") for value in values if str(value or "").strip()}
 
 
 def _has_direct_payer_location_evidence(
@@ -332,11 +326,11 @@ def _has_postal_box_contract(
         str(verification.get("address_kind") or "").strip(),
         str(verification.get("address_network_binding") or "").strip(),
         str(verification.get("address_evidence_level") or "").strip(),
-        classify_ptg_address_kind(price_item_by_field),
-        classify_ptg_address_kind(address_by_field),
+        _address_policy.classify_ptg_address_kind(price_item_by_field),
+        _address_policy.classify_ptg_address_kind(address_by_field),
     }
     postal_markers = {
-        PTG_ADDRESS_KIND_POSTAL_BOX,
+        _address_policy.PTG_ADDRESS_KIND_POSTAL_BOX,
         "not_applicable_postal_box",
         "postal_box_provider_address",
     }
@@ -362,8 +356,7 @@ def _postal_box_expected_value_issues(
         if verification.get(field_name) != expected_value:
             issues.append(
                 _issue(
-                    f"postal-box address requires {field_name}="
-                    f"{expected_value!r}",
+                    f"postal-box address requires {field_name}={expected_value!r}",
                     index=index,
                 )
             )
@@ -387,7 +380,7 @@ def _postal_box_kind_issues(
     }
     issues: list[dict[str, Any]] = []
     for field_name, field_value in kind_value_by_field.items():
-        if field_value != PTG_ADDRESS_KIND_POSTAL_BOX:
+        if field_value != _address_policy.PTG_ADDRESS_KIND_POSTAL_BOX:
             issues.append(
                 _issue(
                     f"postal-box address requires {field_name}='postal_box'",
@@ -407,9 +400,7 @@ def _postal_box_prohibited_field_issues(
 
     address_value = price_item_by_field.get("address")
     address_by_field = address_value if isinstance(address_value, dict) else {}
-    prohibited_fields = (
-        PTG_POSTAL_BOX_GEO_FIELDS | PTG_POSTAL_BOX_LOCATION_LABEL_FIELDS
-    )
+    prohibited_fields = _address_policy.PTG_POSTAL_BOX_GEO_FIELDS | _address_policy.PTG_POSTAL_BOX_LOCATION_LABEL_FIELDS
     issues: list[dict[str, Any]] = []
     for source_name, address_evidence_by_field in (
         ("item", price_item_by_field),
@@ -419,14 +410,12 @@ def _postal_box_prohibited_field_issues(
         leaked_fields = sorted(
             field_name
             for field_name in prohibited_fields
-            if address_evidence_by_field.get(field_name)
-            not in (None, "", [], {})
+            if address_evidence_by_field.get(field_name) not in (None, "", [], {})
         )
         if leaked_fields:
             issues.append(
                 _issue(
-                    f"postal-box {source_name} includes physical-location fields: "
-                    + ", ".join(leaked_fields),
+                    f"postal-box {source_name} includes physical-location fields: " + ", ".join(leaked_fields),
                     index=index,
                 )
             )
@@ -528,11 +517,10 @@ def _address_visibility_field_issues(
                 )
             )
     address_binding = str(verification.get("address_network_binding") or "").strip()
-    is_expected_network_bound = (
-        displayed_address_present is True
-        and address_binding
-        in {"payer_confirmed_location", "payer_directory_corroborated_location"}
-    )
+    is_expected_network_bound = displayed_address_present is True and address_binding in {
+        "payer_confirmed_location",
+        "payer_directory_corroborated_location",
+    }
     network_bound_address = verification.get("network_bound_address")
     if network_bound_address is None:
         issues.append(_issue("network_bound_address is required", index=index))
@@ -557,48 +545,38 @@ def _address_network_context_issues(
     require_displayed_address: bool,
 ) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
-    plan_context = verification.get("provider_directory_plan_context_matched")
-    network_context_present = verification.get("provider_directory_network_context_present")
-    network_name_matched = verification.get("provider_directory_network_name_matched")
-    address_sources = verification.get("address_sources")
-    provider_directory_network_refs = verification.get("provider_directory_network_refs")
-    provider_directory_network_names = verification.get("provider_directory_network_names")
-    provider_directory_network_matches = verification.get("provider_directory_network_matches")
-    provider_directory_insurance_plan_refs = verification.get("provider_directory_insurance_plan_refs")
-    provider_directory_insurance_plan_matches = verification.get("provider_directory_insurance_plan_matches")
     evidence = verification.get("address_verification_evidence")
     evidence_payload = evidence if isinstance(evidence, dict) else {}
-    evidence_network_name_matches = evidence_payload.get("network_name_matches")
-    if plan_context is not None and not isinstance(plan_context, bool):
-        issues.append(_issue("provider_directory_plan_context_matched must be boolean when present", index=index))
-    if network_context_present is not None and not isinstance(network_context_present, bool):
-        issues.append(_issue("provider_directory_network_context_present must be boolean when present", index=index))
-    if network_name_matched is not None and not isinstance(network_name_matched, bool):
-        issues.append(_issue("provider_directory_network_name_matched must be boolean when present", index=index))
-    if address_sources is not None and not _is_string_list(address_sources):
-        issues.append(_issue("address_sources must be a string list when present", index=index))
-    if provider_directory_network_refs is not None and not _is_string_list(provider_directory_network_refs):
-        issues.append(_issue("provider_directory_network_refs must be a string list when present", index=index))
-    if provider_directory_network_names is not None and not _is_string_list(provider_directory_network_names):
-        issues.append(_issue("provider_directory_network_names must be a string list when present", index=index))
-    network_match_issue = _network_match_entries_issue(
-        provider_directory_network_matches,
-        field_name="provider_directory_network_matches",
-        index=index,
-    )
-    if network_match_issue:
-        issues.append(network_match_issue)
-    evidence_network_match_issue = _network_match_entries_issue(
-        evidence_network_name_matches,
-        field_name="address_verification_evidence.network_name_matches",
-        index=index,
-    )
-    if evidence_network_match_issue:
-        issues.append(evidence_network_match_issue)
-    if provider_directory_insurance_plan_refs is not None and not _is_string_list(provider_directory_insurance_plan_refs):
-        issues.append(_issue("provider_directory_insurance_plan_refs must be a string list when present", index=index))
-    if provider_directory_insurance_plan_matches is not None and not _is_string_list(provider_directory_insurance_plan_matches):
-        issues.append(_issue("provider_directory_insurance_plan_matches must be a string list when present", index=index))
+    for field_name in (
+        "provider_directory_plan_context_matched",
+        "provider_directory_network_context_present",
+        "provider_directory_network_name_matched",
+    ):
+        field_value = verification.get(field_name)
+        if field_value is not None and not isinstance(field_value, bool):
+            issues.append(_issue(f"{field_name} must be boolean when present", index=index))
+    for field_name in (
+        "address_sources",
+        "provider_directory_network_refs",
+        "provider_directory_network_names",
+    ):
+        field_value = verification.get(field_name)
+        if field_value is not None and not _is_string_list(field_value):
+            issues.append(_issue(f"{field_name} must be a string list when present", index=index))
+    for raw_matches, field_name in (
+        (verification.get("provider_directory_network_matches"), "provider_directory_network_matches"),
+        (evidence_payload.get("network_name_matches"), "address_verification_evidence.network_name_matches"),
+    ):
+        match_issue = _network_match_entries_issue(raw_matches, field_name=field_name, index=index)
+        if match_issue:
+            issues.append(match_issue)
+    for field_name in (
+        "provider_directory_insurance_plan_refs",
+        "provider_directory_insurance_plan_matches",
+    ):
+        field_value = verification.get(field_name)
+        if field_value is not None and not _is_string_list(field_value):
+            issues.append(_issue(f"{field_name} must be a string list when present", index=index))
     if not has_address and require_displayed_address:
         issues.append(_issue("address_verification is present but no usable address fields are displayed", index=index))
     return issues
@@ -618,16 +596,11 @@ def _address_requirement_issues(
     address_binding = str(verification.get("address_network_binding") or "").strip()
     evidence_level = str(verification.get("address_evidence_level") or "").strip()
     requires_confirmation = verification.get("requires_location_confirmation")
-    is_expected_network_bound = (
-        displayed_address_present is True
-        and address_binding
-        in {"payer_confirmed_location", "payer_directory_corroborated_location"}
-    )
-    if (
-        require_network_bound_address
-        and displayed_address_present is True
-        and not is_expected_network_bound
-    ):
+    is_expected_network_bound = displayed_address_present is True and address_binding in {
+        "payer_confirmed_location",
+        "payer_directory_corroborated_location",
+    }
+    if require_network_bound_address and displayed_address_present is True and not is_expected_network_bound:
         issues.append(
             _issue(
                 "displayed pricing address is not network-bound to the priced plan or network",
@@ -636,13 +609,86 @@ def _address_requirement_issues(
         )
     if not require_displayed_address and displayed_address_present is False and not has_address:
         if address_binding != "inferred_from_provider_identity":
-            issues.append(_issue("no-address pricing rows must keep address_network_binding='inferred_from_provider_identity'", index=index))
+            issues.append(
+                _issue(
+                    "no-address pricing rows must keep address_network_binding='inferred_from_provider_identity'",
+                    index=index,
+                )
+            )
         if evidence_level != "unknown":
             issues.append(_issue("no-address pricing rows must use address_evidence_level='unknown'", index=index))
         if requires_confirmation is not True:
             issues.append(_issue("no-address pricing rows must require location confirmation", index=index))
-    if normalized_address_sources & {"ptg", "tic", "tic_provider_group"} and address_binding != "payer_confirmed_location":
-        issues.append(_issue("PTG/TiC may not appear in address_sources unless the address is payer-confirmed", index=index))
+    if (
+        normalized_address_sources & {"ptg", "tic", "tic_provider_group"}
+        and address_binding != "payer_confirmed_location"
+    ):
+        issues.append(
+            _issue("PTG/TiC may not appear in address_sources unless the address is payer-confirmed", index=index)
+        )
+    return issues
+
+
+def _payer_confirmed_issues(
+    price_item_by_field: dict[str, Any],
+    verification: dict[str, Any],
+    *,
+    index: int,
+    evidence_level: str,
+    requires_confirmation: Any,
+    normalized_address_sources: set[str],
+) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    if evidence_level != "payer_confirmed_location":
+        issues.append(_issue("payer-confirmed address must use payer_confirmed_location evidence", index=index))
+    if requires_confirmation is not False:
+        issues.append(_issue("payer-confirmed address must not require location confirmation", index=index))
+    if not _has_direct_payer_location_evidence(verification, normalized_address_sources):
+        issues.append(
+            _issue("payer-confirmed address must include direct PTG/TiC payer-location evidence", index=index)
+        )
+    if not _has_materialized_payer_location_record_evidence(verification):
+        issues.append(
+            _issue("payer-confirmed address must include materialized PTG/TiC source record evidence", index=index)
+        )
+    if not _source_file_version_ids_from_item(price_item_by_field):
+        issues.append(
+            _issue(
+                "payer-confirmed address must include source_trace.source_file_version_id for raw TiC verification",
+                index=index,
+            )
+        )
+    return issues
+
+
+def _payer_directory_issues(
+    price_item_by_field: dict[str, Any],
+    verification: dict[str, Any],
+    *,
+    index: int,
+    evidence_level: str,
+    requires_confirmation: Any,
+) -> list[dict[str, Any]]:
+    issues: list[dict[str, Any]] = []
+    plan_context = verification.get("provider_directory_plan_context_matched")
+    evidence = verification.get("address_verification_evidence")
+    evidence_payload = evidence if isinstance(evidence, dict) else {}
+    if evidence_level != "payer_directory_network_location":
+        issues.append(
+            _issue("payer-directory context match must use payer_directory_network_location evidence", index=index)
+        )
+    if requires_confirmation is not False:
+        issues.append(_issue("payer-directory context match must not require location confirmation", index=index))
+    if plan_context is not True and not _has_provider_directory_network_context_evidence(verification):
+        issues.append(
+            _issue("payer-directory context match must expose plan context or network-name proof", index=index)
+        )
+    elif plan_context is not True and not _has_only_served_network_matches(
+        price_item_by_field,
+        verification.get("provider_directory_network_matches"),
+        evidence_payload.get("network_name_matches"),
+    ):
+        issues.append(_issue("payer-directory network-name proof must match served row network_names", index=index))
     return issues
 
 
@@ -657,51 +703,42 @@ def _address_binding_evidence_issues(
     address_binding = str(verification.get("address_network_binding") or "").strip()
     evidence_level = str(verification.get("address_evidence_level") or "").strip()
     requires_confirmation = verification.get("requires_location_confirmation")
-    plan_context = verification.get("provider_directory_plan_context_matched")
-    provider_directory_network_matches = verification.get("provider_directory_network_matches")
-    evidence = verification.get("address_verification_evidence")
-    evidence_payload = evidence if isinstance(evidence, dict) else {}
-    evidence_network_name_matches = evidence_payload.get("network_name_matches")
     if address_binding == "payer_confirmed_location":
-        if evidence_level != "payer_confirmed_location":
-            issues.append(_issue("payer-confirmed address must use payer_confirmed_location evidence", index=index))
-        if requires_confirmation is not False:
-            issues.append(_issue("payer-confirmed address must not require location confirmation", index=index))
-        if not _has_direct_payer_location_evidence(verification, normalized_address_sources):
-            issues.append(_issue("payer-confirmed address must include direct PTG/TiC payer-location evidence", index=index))
-        if not _has_materialized_payer_location_record_evidence(verification):
-            issues.append(_issue("payer-confirmed address must include materialized PTG/TiC source record evidence", index=index))
-        if not _source_file_version_ids_from_item(price_item_by_field):
-            issues.append(
-                _issue(
-                    "payer-confirmed address must include source_trace.source_file_version_id for raw TiC verification",
-                    index=index,
-                )
+        issues.extend(
+            _payer_confirmed_issues(
+                price_item_by_field,
+                verification,
+                index=index,
+                evidence_level=evidence_level,
+                requires_confirmation=requires_confirmation,
+                normalized_address_sources=normalized_address_sources,
             )
+        )
     if address_binding == "payer_directory_corroborated_location":
-        if evidence_level != "payer_directory_network_location":
-            issues.append(_issue("payer-directory context match must use payer_directory_network_location evidence", index=index))
-        if requires_confirmation is not False:
-            issues.append(_issue("payer-directory context match must not require location confirmation", index=index))
-        if plan_context is not True and not _has_provider_directory_network_context_evidence(verification):
-            issues.append(_issue("payer-directory context match must expose plan context or network-name proof", index=index))
-        elif plan_context is not True and not _has_only_served_network_matches(
-            price_item_by_field,
-            provider_directory_network_matches,
-            evidence_network_name_matches,
-        ):
-            issues.append(
-                _issue(
-                    "payer-directory network-name proof must match served row network_names",
-                    index=index,
-                )
+        issues.extend(
+            _payer_directory_issues(
+                price_item_by_field,
+                verification,
+                index=index,
+                evidence_level=evidence_level,
+                requires_confirmation=requires_confirmation,
             )
+        )
     if evidence_level == "provider_directory_address":
         if address_binding != "inferred_from_provider_identity":
             issues.append(_issue("provider_directory_address must stay inferred_from_provider_identity", index=index))
         if requires_confirmation is not True:
             issues.append(_issue("provider_directory_address must require location confirmation", index=index))
     return issues
+
+
+def _normalized_address_sources(verification: dict[str, Any]) -> set[str]:
+    address_sources = verification.get("address_sources")
+    if not isinstance(address_sources, list):
+        return set()
+    return {
+        str(source or "").strip().lower().replace("-", "_") for source in address_sources if str(source or "").strip()
+    }
 
 
 def validate_ptg_price_address_item(
@@ -716,12 +753,7 @@ def validate_ptg_price_address_item(
     has_address = _has_usable_address(price_item_by_field)
     if not isinstance(verification, dict) or not verification:
         return [_issue("PTG price row is missing address_verification", index=index)]
-    address_sources = verification.get("address_sources")
-    normalized_address_sources = {
-        str(address_source or "").strip().lower().replace("-", "_")
-        for address_source in address_sources
-        if str(address_source or "").strip()
-    } if isinstance(address_sources, list) else set()
+    normalized_address_sources = _normalized_address_sources(verification)
     return [
         *_address_binding_field_issues(
             verification,
@@ -729,11 +761,7 @@ def validate_ptg_price_address_item(
             require_displayed_address=require_displayed_address,
             has_address=has_address,
         ),
-        *_address_visibility_field_issues(
-            price_item_by_field,
-            verification,
-            index=index,
-        ),
+        *_address_visibility_field_issues(price_item_by_field, verification, index=index),
         *_address_network_context_issues(
             price_item_by_field,
             verification,
@@ -755,12 +783,9 @@ def validate_ptg_price_address_item(
             index=index,
             normalized_address_sources=normalized_address_sources,
         ),
-        *_postal_box_contract_issues(
-            price_item_by_field,
-            verification,
-            index=index,
-        ),
-]
+        *_postal_box_contract_issues(price_item_by_field, verification, index=index),
+    ]
+
 
 def _price_item_address_stats(
     price_item_by_field: dict[str, Any],
@@ -777,8 +802,7 @@ def _price_item_address_stats(
         "network_name_rows": int(bool(network_names)),
         "network_name_values": set(network_names),
         "source_trace_rows": int(
-            isinstance(price_item_by_field.get("source_trace"), list)
-            and bool(price_item_by_field["source_trace"])
+            isinstance(price_item_by_field.get("source_trace"), list) and bool(price_item_by_field["source_trace"])
         ),
         "source_file_version_id_rows": int(bool(source_file_version_ids)),
         "verification_rows": 0,
@@ -788,9 +812,7 @@ def _price_item_address_stats(
     }
     if isinstance(verification, dict) and verification:
         row_stats_by_field["verification_rows"] = 1
-        row_stats_by_field["network_bound_address_rows"] = int(
-            verification.get("network_bound_address") is True
-        )
+        row_stats_by_field["network_bound_address_rows"] = int(verification.get("network_bound_address") is True)
         row_stats_by_field["binding"] = str(verification.get("address_network_binding") or "missing")
         row_stats_by_field["evidence"] = str(verification.get("address_evidence_level") or "missing")
     row_stats_by_field["issues"] = validate_ptg_price_address_item(
@@ -815,9 +837,7 @@ def _payload_requirement_issues(
         issues.append(_issue("no PTG price rows include network_names", index=None))
     elif require_network_names and price_items and network_name_rows < len(price_items):
         missing_indexes = [
-            index
-            for index, price_item in enumerate(price_items)
-            if not _network_names_from_item(price_item)
+            index for index, price_item in enumerate(price_items) if not _network_names_from_item(price_item)
         ]
         issues.append(
             _issue(
@@ -828,15 +848,9 @@ def _payload_requirement_issues(
         )
     if require_source_file_version_id and price_items and source_file_version_id_rows == 0:
         issues.append(_issue("no PTG price rows include source_trace.source_file_version_id", index=None))
-    elif (
-        require_source_file_version_id
-        and price_items
-        and source_file_version_id_rows < len(price_items)
-    ):
+    elif require_source_file_version_id and price_items and source_file_version_id_rows < len(price_items):
         missing_indexes = [
-            index
-            for index, price_item in enumerate(price_items)
-            if not _source_file_version_ids_from_item(price_item)
+            index for index, price_item in enumerate(price_items) if not _source_file_version_ids_from_item(price_item)
         ]
         issues.append(
             _issue(
@@ -846,6 +860,24 @@ def _payload_requirement_issues(
             )
         )
     return issues
+
+
+def _accumulate_payload_stats(
+    totals_by_key: dict[str, int],
+    binding_count_by_name: dict[str, int],
+    evidence_count_by_level: dict[str, int],
+    network_name_values: set[str],
+    row_stats_by_field: dict[str, Any],
+) -> None:
+    for key in totals_by_key:
+        totals_by_key[key] += row_stats_by_field[key]
+    network_name_values.update(row_stats_by_field["network_name_values"])
+    if row_stats_by_field["verification_rows"]:
+        binding = row_stats_by_field["binding"]
+        evidence = row_stats_by_field["evidence"]
+        binding_count_by_name[binding] = binding_count_by_name.get(binding, 0) + 1
+        evidence_count_by_level[evidence] = evidence_count_by_level.get(evidence, 0) + 1
+
 
 def summarize_ptg_price_address_payload(
     price_payload: Any,
@@ -861,12 +893,14 @@ def summarize_ptg_price_address_payload(
     binding_count_by_name: dict[str, int] = {}
     evidence_count_by_level: dict[str, int] = {}
     network_name_values: set[str] = set()
-    displayed_address_rows = 0
-    verification_rows = 0
-    network_name_rows = 0
-    source_trace_rows = 0
-    source_file_version_id_rows = 0
-    network_bound_address_rows = 0
+    totals_by_key = {
+        "displayed_address_rows": 0,
+        "verification_rows": 0,
+        "network_name_rows": 0,
+        "source_trace_rows": 0,
+        "source_file_version_id_rows": 0,
+        "network_bound_address_rows": 0,
+    }
     for index, price_item in enumerate(price_items):
         row_stats_by_field = _price_item_address_stats(
             price_item,
@@ -874,32 +908,38 @@ def summarize_ptg_price_address_payload(
             require_displayed_address=require_displayed_address,
             require_network_bound_address=require_network_bound_address,
         )
-        displayed_address_rows += row_stats_by_field["displayed_address_rows"]
-        network_name_rows += row_stats_by_field["network_name_rows"]
-        network_name_values.update(row_stats_by_field["network_name_values"])
-        source_trace_rows += row_stats_by_field["source_trace_rows"]
-        source_file_version_id_rows += row_stats_by_field["source_file_version_id_rows"]
-        verification_rows += row_stats_by_field["verification_rows"]
-        network_bound_address_rows += row_stats_by_field["network_bound_address_rows"]
-        if row_stats_by_field["verification_rows"]:
-            binding_count_by_name[row_stats_by_field["binding"]] = binding_count_by_name.get(row_stats_by_field["binding"], 0) + 1
-            evidence_count_by_level[row_stats_by_field["evidence"]] = evidence_count_by_level.get(row_stats_by_field["evidence"], 0) + 1
+        _accumulate_payload_stats(
+            totals_by_key,
+            binding_count_by_name,
+            evidence_count_by_level,
+            network_name_values,
+            row_stats_by_field,
+        )
         issues.extend(row_stats_by_field["issues"])
-    issues.extend(_payload_requirement_issues(price_items, require_network_names=require_network_names or require_network_bound_address, require_source_file_version_id=require_source_file_version_id or require_network_bound_address, network_name_rows=network_name_rows, source_file_version_id_rows=source_file_version_id_rows))
+    issues.extend(
+        _payload_requirement_issues(
+            price_items,
+            require_network_names=require_network_names or require_network_bound_address,
+            require_source_file_version_id=require_source_file_version_id or require_network_bound_address,
+            network_name_rows=totals_by_key["network_name_rows"],
+            source_file_version_id_rows=totals_by_key["source_file_version_id_rows"],
+        )
+    )
     return {
         "ok": not any(issue["severity"] == "error" for issue in issues),
         "item_count": len(price_items),
-        "displayed_address_rows": displayed_address_rows,
-        "address_verification_rows": verification_rows,
-        "network_name_rows": network_name_rows,
-        "source_trace_rows": source_trace_rows,
-        "source_file_version_id_rows": source_file_version_id_rows,
-        "network_bound_address_rows": network_bound_address_rows,
+        "displayed_address_rows": totals_by_key["displayed_address_rows"],
+        "address_verification_rows": totals_by_key["verification_rows"],
+        "network_name_rows": totals_by_key["network_name_rows"],
+        "source_trace_rows": totals_by_key["source_trace_rows"],
+        "source_file_version_id_rows": totals_by_key["source_file_version_id_rows"],
+        "network_bound_address_rows": totals_by_key["network_bound_address_rows"],
         "network_name_values": sorted(network_name_values),
         "address_network_binding_counts": dict(sorted(binding_count_by_name.items())),
         "address_evidence_level_counts": dict(sorted(evidence_count_by_level.items())),
         "issues": issues,
     }
+
 
 def _raw_artifact_reports(
     raw_artifact_paths: list[str | Path] | None,
@@ -917,9 +957,7 @@ def _raw_artifact_reports(
             mapped_source_ids = [mapped_source_ids]
         if mapped_source_ids:
             raw_report["source_file_version_ids"] = [
-                str(source_id).strip()
-                for source_id in mapped_source_ids
-                if str(source_id or "").strip()
+                str(source_id).strip() for source_id in mapped_source_ids if str(source_id or "").strip()
             ]
         raw_reports.append(raw_report)
     return raw_reports
@@ -927,9 +965,7 @@ def _raw_artifact_reports(
 
 def _raw_displayable_source_ids(raw_reports: list[dict[str, Any]]) -> dict[str, bool]:
     return {
-        str(source_file_version_id): bool(
-            raw_report.get("direct_displayable_location_fields_present")
-        )
+        str(source_file_version_id): bool(raw_report.get("direct_displayable_location_fields_present"))
         for raw_report in raw_reports
         for source_file_version_id in raw_report.get("source_file_version_ids") or []
     }
@@ -958,11 +994,7 @@ def _payer_confirmed_raw_issues(
                 )
             )
             continue
-        missing_source_ids = [
-            source_id
-            for source_id in item_source_ids
-            if source_id not in raw_displayable_source_ids
-        ]
+        missing_source_ids = [source_id for source_id in item_source_ids if source_id not in raw_displayable_source_ids]
         if missing_source_ids:
             issues.append(
                 _issue(
@@ -972,11 +1004,7 @@ def _payer_confirmed_raw_issues(
                 )
             )
             continue
-        weak_source_ids = [
-            source_id
-            for source_id in item_source_ids
-            if not raw_displayable_source_ids.get(source_id)
-        ]
+        weak_source_ids = [source_id for source_id in item_source_ids if not raw_displayable_source_ids.get(source_id)]
         if weak_source_ids:
             issues.append(
                 _issue(
@@ -1017,9 +1045,7 @@ def build_price_address_assurance_report(
         else None
     )
     api_source_file_version_ids = (
-        source_file_version_ids_from_ptg_payload(api_payload)
-        if api_payload is not None
-        else []
+        source_file_version_ids_from_ptg_payload(api_payload) if api_payload is not None else []
     )
     raw_direct_location_present = any(report.get("direct_location_fields_present") for report in raw_reports)
     raw_direct_displayable_location_present = any(
@@ -1034,7 +1060,9 @@ def build_price_address_assurance_report(
             }
         )
     return {
-        "ok": bool((api_report is None or api_report["ok"]) and not any(issue["severity"] == "error" for issue in issues)),
+        "ok": bool(
+            (api_report is None or api_report["ok"]) and not any(issue["severity"] == "error" for issue in issues)
+        ),
         "api_payload": api_report,
         "api_source_file_version_ids": api_source_file_version_ids,
         "raw_artifacts": raw_reports,

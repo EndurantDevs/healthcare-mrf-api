@@ -16,7 +16,6 @@ from typing import Any
 
 from sqlalchemy import text
 
-from api.ptg2_geo_projection import validate_projection_dependency_bindings
 from process import entity_address_prepared_doctors as source_dependencies
 from process.cms_doctors_source_provenance import (
     doctors_source_provenance_digest,

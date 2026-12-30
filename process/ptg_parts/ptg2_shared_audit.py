@@ -11,10 +11,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
-from api.ptg2_db_serving_v3 import (
-    PTG2_SERVING_BINARY_V3_PRICE_MEMBERSHIPS_KIND,
-    _decode_price_membership_block,
-)
 from db.connection import db
 from process.ptg_parts.db_tables import _quote_ident
 from process.ptg_parts.ptg2_shared_blocks import (
@@ -32,6 +28,13 @@ from process.ptg_parts.ptg2_shared_graph import (
     PTG2_V3_GRAPH_GROUP_TO_NPI,
     PTG2_V3_GRAPH_PROVIDER_SET_TO_GROUP,
 )
+
+
+def _decode_price_membership_block(*args: Any, **kwargs: Any) -> dict[int, tuple[int, ...]]:
+    from api.ptg2_db_serving_v3 import _decode_price_membership_block as decode_block
+
+    return decode_block(*args, **kwargs)
+
 
 PTG2_V3_AUDIT_CONTRACT = "persisted_served_occurrence_sample_v2"
 PTG2_V3_AUDIT_METHOD = "publish_time_stratified_v1"
@@ -1078,6 +1081,8 @@ async def _price_memberships(
     atom_key_bits: int,
     block_span: int,
 ) -> dict[int, tuple[int, ...]]:
+    from api.ptg2_db_serving_v3 import PTG2_SERVING_BINARY_V3_PRICE_MEMBERSHIPS_KIND
+
     requested_price_keys = tuple(sorted({int(price_key) for price_key in price_keys}))
     normalized_block_span = int(block_span)
     if normalized_block_span <= 0 or normalized_block_span > 1 << 24:
