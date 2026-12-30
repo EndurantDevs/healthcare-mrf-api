@@ -1,4 +1,6 @@
-fn ensure_selector_key_capacity(key_count: usize) -> io::Result<()> {
+use super::*;
+
+pub(super) fn ensure_selector_key_capacity(key_count: usize) -> io::Result<()> {
     if key_count >= MAX_SELECTOR_KEYS {
         return Err(invalid(format!(
             "hospital MRF packed selector key count exceeds {MAX_SELECTOR_KEYS}"
@@ -8,14 +10,14 @@ fn ensure_selector_key_capacity(key_count: usize) -> io::Result<()> {
 }
 
 #[derive(Default)]
-struct SelectorPackState {
-    first_ordinal: Option<u32>,
-    raw_bytes: usize,
-    entries: Vec<crate::hospital_price_selector_block::HospitalPriceSelectorEntry>,
+pub(super) struct SelectorPackState {
+    pub(super) first_ordinal: Option<u32>,
+    pub(super) raw_bytes: usize,
+    pub(super) entries: Vec<crate::hospital_price_selector_block::HospitalPriceSelectorEntry>,
 }
 
 impl PackedOutputBuilder {
-    fn selector_key_ordinal(
+    pub(in crate::hospital_mrf) fn selector_key_ordinal(
         &mut self,
         key: crate::hospital_price_selector_block::HospitalPriceSelectorKey,
     ) -> io::Result<u32> {
@@ -38,7 +40,7 @@ impl PackedOutputBuilder {
         Ok(ordinal)
     }
 
-    fn write_selector_ref(
+    pub(super) fn write_selector_ref(
         &mut self,
         key: crate::hospital_price_selector_block::HospitalPriceSelectorKey,
         reference: u64,
@@ -71,7 +73,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn reorder_selector_spool_by_digest(&mut self) -> io::Result<()> {
+    pub(super) fn reorder_selector_spool_by_digest(&mut self) -> io::Result<()> {
         self.selector_key_ordinals.clear();
         let mut ranked_keys = std::mem::take(&mut self.selector_keys)
             .into_iter()
@@ -145,7 +147,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn finish_selector_pages(&mut self) -> io::Result<SelectorPreflight> {
+    pub(super) fn finish_selector_pages(&mut self) -> io::Result<SelectorPreflight> {
         let Some(mut spool) = self.selector_spool.take() else {
             return Err(invalid(
                 "hospital MRF packed selector spool is already closed",
@@ -181,7 +183,7 @@ impl PackedOutputBuilder {
         Ok(preflight)
     }
 
-    fn write_selector_pages(&mut self, page_counts: &[u32]) -> io::Result<()> {
+    pub(super) fn write_selector_pages(&mut self, page_counts: &[u32]) -> io::Result<()> {
         let mut reader = std::io::BufReader::new(File::open(&self.selector_sorted_path)?);
         let mut current_ordinal = None;
         let mut refs = Vec::new();
@@ -237,7 +239,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn queue_selector_ref_chunk(
+    pub(super) fn queue_selector_ref_chunk(
         &mut self,
         ordinal: u32,
         refs: &mut Vec<u64>,
@@ -298,7 +300,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn flush_selector_pack(
+    pub(super) fn flush_selector_pack(
         &mut self,
         pack: &mut SelectorPackState,
         page_indexes: &mut [u32],
@@ -322,7 +324,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn write_selector_pack(
+    pub(super) fn write_selector_pack(
         &mut self,
         first_ordinal: u32,
         page_index: u32,
@@ -394,7 +396,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn finish(mut self) -> io::Result<PackedOutputSummary> {
+    pub(in crate::hospital_mrf) fn finish(mut self) -> io::Result<PackedOutputSummary> {
         self.finish_current_charge()?;
         self.finish_current_service()?;
         self.flush_service_rows()?;

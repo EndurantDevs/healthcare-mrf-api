@@ -1,5 +1,7 @@
+use super::*;
+
 pub const HOSPITAL_MRF_SCHEMA_REVISION: &str = "5333564a710f80d7740180b9ffab8dbdcba9b502";
-const HOSPITAL_MRF_PACKED_SCHEMA_REVISION: &str = "hospital-mrf-packed-blocks-v5";
+pub(super) const HOSPITAL_MRF_PACKED_SCHEMA_REVISION: &str = "hospital-mrf-packed-blocks-v5";
 
 pub const MRF_COPY_COLUMNS: &[&str] = &[
     "version_id",
@@ -88,21 +90,21 @@ pub const MODIFIER_PAYER_COPY_COLUMNS: &[&str] = &[
     "standard_charge_algorithm",
 ];
 
-const MAX_VERSION_ID_BYTES: usize = 64;
-const DEFAULT_MAX_FANOUT_ROWS: usize = 100_000;
+pub(super) const MAX_VERSION_ID_BYTES: usize = 64;
+pub(super) const DEFAULT_MAX_FANOUT_ROWS: usize = 100_000;
 #[cfg(test)]
-const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-const MAX_INPUT_VALUE_BYTES: u64 = 64 * 1024 * 1024;
+pub(super) const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+pub(super) const MAX_INPUT_VALUE_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InputFormat {
+pub(super) enum InputFormat {
     Json,
     TallCsv,
     WideCsv,
 }
 
 impl InputFormat {
-    fn parse(value: &str) -> io::Result<Self> {
+    pub(super) fn parse(value: &str) -> io::Result<Self> {
         match value {
             "json" => Ok(Self::Json),
             "csv-tall" => Ok(Self::TallCsv),
@@ -113,7 +115,7 @@ impl InputFormat {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(super) fn as_str(self) -> &'static str {
         match self {
             Self::Json => "json",
             Self::TallCsv => "csv-tall",
@@ -124,7 +126,7 @@ impl InputFormat {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(usize)]
-enum CopyKind {
+pub(super) enum CopyKind {
     Mrf = 0,
     Location = 1,
     Npi = 2,
@@ -139,7 +141,7 @@ enum CopyKind {
 }
 
 impl CopyKind {
-    const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Mrf,
         Self::Location,
         Self::Npi,
@@ -153,7 +155,7 @@ impl CopyKind {
         Self::ModifierPayer,
     ];
 
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Mrf => "mrf",
             Self::Location => "location",
@@ -169,7 +171,7 @@ impl CopyKind {
         }
     }
 
-    fn is_packed_text(self) -> bool {
+    pub(super) fn is_packed_text(self) -> bool {
         matches!(
             self,
             Self::Mrf
@@ -183,12 +185,12 @@ impl CopyKind {
     }
 }
 
-struct DigestWriter {
-    file: File,
-    digest: Sha256,
-    bytes: u64,
-    aggregate_bytes: Arc<AtomicU64>,
-    max_output_bytes: u64,
+pub(super) struct DigestWriter {
+    pub(super) file: File,
+    pub(super) digest: Sha256,
+    pub(super) bytes: u64,
+    pub(super) aggregate_bytes: Arc<AtomicU64>,
+    pub(super) max_output_bytes: u64,
 }
 
 impl Write for DigestWriter {
@@ -227,16 +229,16 @@ impl Write for DigestWriter {
     }
 }
 
-struct CopySink {
-    kind: CopyKind,
-    partial_path: PathBuf,
-    final_path: PathBuf,
-    writer: Option<BufWriter<DigestWriter>>,
-    rows: u64,
-    final_owned: bool,
+pub(super) struct CopySink {
+    pub(super) kind: CopyKind,
+    pub(super) partial_path: PathBuf,
+    pub(super) final_path: PathBuf,
+    pub(super) writer: Option<BufWriter<DigestWriter>>,
+    pub(super) rows: u64,
+    pub(super) final_owned: bool,
 }
 
-fn path_entry_exists(path: &Path) -> io::Result<bool> {
+pub(super) fn path_entry_exists(path: &Path) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -245,7 +247,7 @@ fn path_entry_exists(path: &Path) -> io::Result<bool> {
 }
 
 impl CopySink {
-    fn create(
+    pub(super) fn create(
         output_directory: &Path,
         kind: CopyKind,
         aggregate_bytes: Arc<AtomicU64>,
@@ -282,7 +284,7 @@ impl CopySink {
         })
     }
 
-    fn write_fields(&mut self, fields: &[Option<&str>]) -> io::Result<()> {
+    pub(super) fn write_fields(&mut self, fields: &[Option<&str>]) -> io::Result<()> {
         let Some(writer) = self.writer.as_mut() else {
             return Err(invalid("hospital MRF COPY sink is already closed"));
         };
@@ -291,7 +293,7 @@ impl CopySink {
         Ok(())
     }
 
-    fn finish(&mut self) -> io::Result<CopyArtifactSummary> {
+    pub(super) fn finish(&mut self) -> io::Result<CopyArtifactSummary> {
         let Some(mut writer) = self.writer.take() else {
             return Err(invalid("hospital MRF COPY sink is already closed"));
         };
@@ -313,13 +315,13 @@ impl CopySink {
     }
 }
 
-struct CopyOutputs {
-    sinks: Vec<Option<CopySink>>,
-    packed: Option<PackedOutputBuilder>,
-    committed: bool,
+pub(super) struct CopyOutputs {
+    pub(super) sinks: Vec<Option<CopySink>>,
+    pub(super) packed: Option<PackedOutputBuilder>,
+    pub(super) committed: bool,
 }
 
-fn validate_copy_text_fields(kind: CopyKind, fields: &[Option<&str>]) -> io::Result<()> {
+pub(super) fn validate_copy_text_fields(kind: CopyKind, fields: &[Option<&str>]) -> io::Result<()> {
     if fields.iter().flatten().any(|value| value.contains('\0')) {
         return Err(invalid(format!(
             "hospital MRF {} COPY row contains NUL",
@@ -330,7 +332,7 @@ fn validate_copy_text_fields(kind: CopyKind, fields: &[Option<&str>]) -> io::Res
 }
 
 impl CopyOutputs {
-    fn create(
+    pub(super) fn create(
         output_directory: &Path,
         version_id: &str,
         max_output_bytes: u64,
@@ -372,7 +374,7 @@ impl CopyOutputs {
         Ok(outputs)
     }
 
-    fn write(&mut self, kind: CopyKind, fields: &[Option<&str>]) -> io::Result<()> {
+    pub(super) fn write(&mut self, kind: CopyKind, fields: &[Option<&str>]) -> io::Result<()> {
         validate_copy_text_fields(kind, fields)?;
         self.sinks[kind as usize]
             .as_mut()
@@ -385,7 +387,7 @@ impl CopyOutputs {
             .write_fields(fields)
     }
 
-    fn finish(mut self, schema_version: String) -> io::Result<HospitalMrfArtifacts> {
+    pub(super) fn finish(mut self, schema_version: String) -> io::Result<HospitalMrfArtifacts> {
         let mut artifacts = Vec::with_capacity(self.sinks.len());
         for sink in self.sinks.iter_mut().flatten() {
             artifacts.push(sink.finish()?);

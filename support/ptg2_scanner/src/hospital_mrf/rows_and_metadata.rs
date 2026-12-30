@@ -1,145 +1,151 @@
+use super::*;
+
 #[derive(Clone, Debug)]
-struct GeneralMetadata {
-    profile: CmsProfile,
-    hospital_name: String,
-    last_updated_on: String,
-    version: String,
-    location_names: Vec<String>,
-    hospital_addresses: Vec<String>,
-    type_2_npis: Vec<String>,
-    license: License,
-    attestation_text: String,
-    confirm_attestation: bool,
-    attester_name: Option<String>,
-    financial_aid_policy: Option<String>,
+pub(super) struct GeneralMetadata {
+    pub(super) profile: CmsProfile,
+    pub(super) hospital_name: String,
+    pub(super) last_updated_on: String,
+    pub(super) version: String,
+    pub(super) location_names: Vec<String>,
+    pub(super) hospital_addresses: Vec<String>,
+    pub(super) type_2_npis: Vec<String>,
+    pub(super) license: License,
+    pub(super) attestation_text: String,
+    pub(super) confirm_attestation: bool,
+    pub(super) attester_name: Option<String>,
+    pub(super) financial_aid_policy: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-struct License {
+pub(super) struct License {
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    license_number: Option<String>,
+    pub(super) license_number: Option<String>,
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    state: String,
+    pub(super) state: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonAttestation {
+pub(super) struct JsonAttestation {
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    attestation: String,
-    confirm_attestation: bool,
+    pub(super) attestation: String,
+    pub(super) confirm_attestation: bool,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    attester_name: Option<String>,
+    pub(super) attester_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonAffirmation {
+pub(super) struct JsonAffirmation {
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    affirmation: String,
-    confirm_affirmation: bool,
+    pub(super) affirmation: String,
+    pub(super) confirm_affirmation: bool,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    attester_name: Option<String>,
+    pub(super) attester_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ServiceRow {
-    description: String,
-    codes: Vec<CodeRow>,
-    drug_unit: Option<String>,
-    drug_type: Option<String>,
+pub(super) struct ServiceRow {
+    pub(super) description: String,
+    pub(super) codes: Vec<CodeRow>,
+    pub(super) drug_unit: Option<String>,
+    pub(super) drug_type: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct CodeRow {
-    code_type: String,
-    code: String,
+pub(super) struct CodeRow {
+    pub(super) code_type: String,
+    pub(super) code: String,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ChargeRow {
-    setting: String,
-    billing_class: Option<String>,
-    modifier_codes: Vec<String>,
-    gross_charge: Option<String>,
-    discounted_cash: Option<String>,
-    minimum: Option<String>,
-    maximum: Option<String>,
-    additional_generic_notes: Option<String>,
+pub(super) struct ChargeRow {
+    pub(super) setting: String,
+    pub(super) billing_class: Option<String>,
+    pub(super) modifier_codes: Vec<String>,
+    pub(super) gross_charge: Option<String>,
+    pub(super) discounted_cash: Option<String>,
+    pub(super) minimum: Option<String>,
+    pub(super) maximum: Option<String>,
+    pub(super) additional_generic_notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct ContractProvision {
+pub(super) struct ContractProvision {
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    payer_name: Option<String>,
+    pub(super) payer_name: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    plan_name: Option<String>,
+    pub(super) plan_name: Option<String>,
     #[serde(
         alias = "provision",
         alias = "description",
         deserialize_with = "deserialize_json_retained_string"
     )]
-    provisions: String,
+    pub(super) provisions: String,
 }
 
 #[derive(Clone, Debug)]
-struct PayerChargeRow {
-    payer_name: String,
-    plan_name: Option<String>,
-    negotiated_rate_term: Option<String>,
-    standard_charge_dollar: Option<String>,
-    standard_charge_percentage: Option<String>,
-    standard_charge_algorithm: Option<String>,
-    estimated_amount: Option<String>,
-    median_amount: Option<String>,
-    percentile_10: Option<String>,
-    percentile_90: Option<String>,
-    allowed_count: Option<String>,
-    methodology: String,
-    additional_payer_notes: Option<String>,
+pub(super) struct PayerChargeRow {
+    pub(super) payer_name: String,
+    pub(super) plan_name: Option<String>,
+    pub(super) negotiated_rate_term: Option<String>,
+    pub(super) standard_charge_dollar: Option<String>,
+    pub(super) standard_charge_percentage: Option<String>,
+    pub(super) standard_charge_algorithm: Option<String>,
+    pub(super) estimated_amount: Option<String>,
+    pub(super) median_amount: Option<String>,
+    pub(super) percentile_10: Option<String>,
+    pub(super) percentile_90: Option<String>,
+    pub(super) allowed_count: Option<String>,
+    pub(super) methodology: String,
+    pub(super) additional_payer_notes: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ModifierRow {
-    code: String,
-    description: String,
-    setting: Option<String>,
-    additional_generic_notes: Option<String>,
+pub(super) struct ModifierRow {
+    pub(super) code: String,
+    pub(super) description: String,
+    pub(super) setting: Option<String>,
+    pub(super) additional_generic_notes: Option<String>,
 }
 
 #[derive(Clone, Debug)]
-struct ModifierPayerRow {
-    payer_name: Option<String>,
-    plan_name: Option<String>,
-    negotiated_rate_term: Option<String>,
-    description: Option<String>,
-    standard_charge_dollar: Option<String>,
-    standard_charge_percentage: Option<String>,
-    standard_charge_algorithm: Option<String>,
+pub(super) struct ModifierPayerRow {
+    pub(super) payer_name: Option<String>,
+    pub(super) plan_name: Option<String>,
+    pub(super) negotiated_rate_term: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) standard_charge_dollar: Option<String>,
+    pub(super) standard_charge_percentage: Option<String>,
+    pub(super) standard_charge_algorithm: Option<String>,
 }
 
-struct ChargeAccumulator {
-    service_ordinal: u64,
-    charge_ordinal: u64,
-    charge: ChargeRow,
-    payers: Vec<PayerChargeRow>,
+pub(super) struct ChargeAccumulator {
+    pub(super) service_ordinal: u64,
+    pub(super) charge_ordinal: u64,
+    pub(super) charge: ChargeRow,
+    pub(super) payers: Vec<PayerChargeRow>,
 }
 
 impl ChargeAccumulator {
-    fn can_merge(&self, candidate: &ChargeRow, candidate_payers: &[PayerChargeRow]) -> bool {
+    pub(super) fn can_merge(
+        &self,
+        candidate: &ChargeRow,
+        candidate_payers: &[PayerChargeRow],
+    ) -> bool {
         !self.payers.is_empty()
             && !candidate_payers.is_empty()
             && self.charge.setting == candidate.setting
@@ -150,7 +156,7 @@ impl ChargeAccumulator {
             && self.charge.additional_generic_notes == candidate.additional_generic_notes
     }
 
-    fn merge(
+    pub(super) fn merge(
         &mut self,
         candidate: ChargeRow,
         mut candidate_payers: Vec<PayerChargeRow>,
@@ -172,7 +178,7 @@ impl ChargeAccumulator {
         Ok(())
     }
 
-    fn emit(mut self, outputs: &mut CopyOutputs, version_id: &str) -> io::Result<()> {
+    pub(super) fn emit(mut self, outputs: &mut CopyOutputs, version_id: &str) -> io::Result<()> {
         validate_charge_presence(&self.charge, &self.payers)?;
         self.payers.sort_by(|left, right| {
             left.payer_name
@@ -215,7 +221,7 @@ fn merge_decimal_bound(current: &mut Option<String>, candidate: Option<String>, 
     }
 }
 
-fn flush_charge(
+pub(super) fn flush_charge(
     accumulator: &mut Option<ChargeAccumulator>,
     outputs: &mut CopyOutputs,
     version_id: &str,
@@ -227,7 +233,7 @@ fn flush_charge(
 }
 
 impl GeneralMetadata {
-    fn validate(mut self, normalize_case: bool) -> io::Result<Self> {
+    pub(super) fn validate(mut self, normalize_case: bool) -> io::Result<Self> {
         self.hospital_name = required_text(&self.hospital_name, "hospital_name")?.to_owned();
         self.last_updated_on = required_text(&self.last_updated_on, "last_updated_on")?.to_owned();
         self.version = required_text(&self.version, "version")?.to_owned();
@@ -287,7 +293,7 @@ impl GeneralMetadata {
         Ok(self)
     }
 
-    fn emit(&self, version_id: &str, outputs: &mut CopyOutputs) -> io::Result<()> {
+    pub(super) fn emit(&self, version_id: &str, outputs: &mut CopyOutputs) -> io::Result<()> {
         let confirm_attestation = self.confirm_attestation.to_string();
         outputs.write(
             CopyKind::Mrf,
@@ -334,7 +340,7 @@ impl GeneralMetadata {
     }
 }
 
-fn emit_contract_provision(
+pub(super) fn emit_contract_provision(
     outputs: &mut CopyOutputs,
     version_id: &str,
     ordinal: u64,

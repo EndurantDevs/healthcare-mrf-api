@@ -1,4 +1,6 @@
-fn parse_json<R: Read>(
+use super::*;
+
+pub(super) fn parse_json<R: Read>(
     reader: R,
     version_id: &str,
     max_fanout_rows: usize,
@@ -300,16 +302,7 @@ fn emit_json_service(
     }
     let (drug_unit, drug_type) = match drug_information {
         Some(drug) => {
-            let unit = match drug.unit {
-                JsonDrugUnit::Number(unit) => {
-                    profile_evidence.invalidate_v2("CMS JSON v2 drug unit must be a string");
-                    positive_decimal(unit.as_str(), "drug unit")?
-                }
-                JsonDrugUnit::String(unit) => {
-                    profile_evidence.invalidate_v3("CMS JSON v3 drug unit must be a number");
-                    nonnegative_decimal(&unit.0, "drug unit")?
-                }
-            };
+            let unit = drug.unit.into_canonical_decimal(profile_evidence)?;
             (Some(unit), Some(drug.drug_type))
         }
         None => (None, None),

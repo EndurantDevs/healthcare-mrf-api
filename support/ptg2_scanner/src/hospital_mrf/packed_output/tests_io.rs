@@ -1,3 +1,7 @@
+use super::tests::*;
+use super::tests_middle::{selector_code, selector_code_with_type};
+use super::*;
+
 #[test]
 fn finish_rejects_every_counter_mismatch() {
     let directories = (0..6)
@@ -95,6 +99,7 @@ fn remaining_io_edges_fail_closed() {
     {
         use std::os::unix::fs::PermissionsExt;
 
+        // SAFETY: `libc::geteuid` has no preconditions and only reads the process's effective UID.
         if unsafe { libc::geteuid() } != 0 {
             let directory = tempfile::tempdir().unwrap();
             let locked = directory.path().join("locked");

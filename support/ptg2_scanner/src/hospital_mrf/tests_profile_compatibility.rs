@@ -1,6 +1,7 @@
-include!("tests_historical_csv.rs");
+use super::tests_support::*;
+use super::*;
 
-fn csv_fixture_records(payload: &[u8]) -> Vec<Vec<String>> {
+pub(super) fn csv_fixture_records(payload: &[u8]) -> Vec<Vec<String>> {
     ReaderBuilder::new()
         .has_headers(false)
         .from_reader(payload)
@@ -9,7 +10,7 @@ fn csv_fixture_records(payload: &[u8]) -> Vec<Vec<String>> {
         .collect()
 }
 
-fn csv_fixture_bytes(records: &[Vec<String>]) -> Vec<u8> {
+pub(super) fn csv_fixture_bytes(records: &[Vec<String>]) -> Vec<u8> {
     let mut writer = csv::WriterBuilder::new()
         .has_headers(false)
         .from_writer(Vec::new());
@@ -19,14 +20,14 @@ fn csv_fixture_bytes(records: &[Vec<String>]) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn csv_fixture_index(headers: &[String], name: &str) -> usize {
+pub(super) fn csv_fixture_index(headers: &[String], name: &str) -> usize {
     headers
         .iter()
         .position(|header| header == name)
         .expect("missing CSV fixture header")
 }
 
-fn fixture_v2_csv(format: InputFormat, version: &str) -> Vec<u8> {
+pub(super) fn fixture_v2_csv(format: InputFormat, version: &str) -> Vec<u8> {
     let payload = match format {
         InputFormat::TallCsv => fixture_tall_csv(),
         InputFormat::WideCsv => fixture_wide_csv(),
@@ -473,7 +474,7 @@ fn compressed_csv_v2_matches_plain_and_preserves_detected_version() {
     assert_eq!(compressed_summary.schema_version, "2.0.0");
 }
 
-fn assert_estimated_only_payer(rows: &BTreeMap<String, Vec<u8>>) {
+pub(super) fn assert_estimated_only_payer(rows: &BTreeMap<String, Vec<u8>>) {
     let payer = String::from_utf8(rows["payer_charge"].clone()).unwrap();
     let payer = payer.trim_end().split('\t').collect::<Vec<_>>();
     assert_eq!(payer.len(), PAYER_CHARGE_COPY_COLUMNS.len());

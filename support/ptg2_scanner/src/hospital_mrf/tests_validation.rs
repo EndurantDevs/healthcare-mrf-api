@@ -1,3 +1,10 @@
+use super::tests_packed::{import_packed, import_packed_json};
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records,
+};
+use super::tests_support::*;
+use super::*;
+
 fn service_description_fixture(format: InputFormat, descriptions: &[&str]) -> Vec<u8> {
     if format == InputFormat::Json {
         let mut payload: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
@@ -724,4 +731,3 @@ fn wide_payers_group_case_insensitively_and_require_payer_notes() {
     );
     run_fixture(InputFormat::WideCsv, &note_only_payer, false);
 }
-include!("tests_duplicate_wide.rs");

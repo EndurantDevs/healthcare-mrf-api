@@ -1,12 +1,14 @@
-fn csv_value(record: &StringRecord, column: usize) -> &str {
+use super::*;
+
+pub(super) fn csv_value(record: &StringRecord, column: usize) -> &str {
     record.get(column).unwrap_or("").trim()
 }
 
-fn csv_profile_value(record: &StringRecord, column: Option<usize>) -> &str {
+pub(super) fn csv_profile_value(record: &StringRecord, column: Option<usize>) -> &str {
     column.map_or("", |column| csv_value(record, column))
 }
 
-fn parse_csv_service(
+pub(super) fn parse_csv_service(
     record: &StringRecord,
     columns: &CommonCsvColumns,
     profile: CmsProfile,
@@ -59,7 +61,7 @@ fn parse_csv_service(
     Ok(service)
 }
 
-fn parse_csv_charge(
+pub(super) fn parse_csv_charge(
     record: &StringRecord,
     columns: &CommonCsvColumns,
     max_fanout_rows: usize,
@@ -88,14 +90,14 @@ fn parse_csv_charge(
     })
 }
 
-fn csv_row_has_code(record: &StringRecord, columns: &CommonCsvColumns) -> bool {
+pub(super) fn csv_row_has_code(record: &StringRecord, columns: &CommonCsvColumns) -> bool {
     columns.codes.iter().any(|columns| {
         !csv_value(record, columns.code).is_empty()
             || !csv_value(record, columns.code_type).is_empty()
     })
 }
 
-fn parse_csv_modifier(
+pub(super) fn parse_csv_modifier(
     record: &StringRecord,
     columns: &CommonCsvColumns,
 ) -> io::Result<ModifierRow> {
@@ -185,7 +187,7 @@ fn parse_tall_modifier_payer(
     }))
 }
 
-fn parse_wide_modifier_payers(
+pub(super) fn parse_wide_modifier_payers(
     record: &StringRecord,
     columns: &[WidePayerColumns],
 ) -> io::Result<Vec<ModifierPayerRow>> {
@@ -400,7 +402,7 @@ fn parse_tall_payer(
     Ok(payer_has_charge(&payer).then_some(payer))
 }
 
-fn parse_wide_payers(
+pub(super) fn parse_wide_payers(
     record: &StringRecord,
     columns: &[WidePayerColumns],
     profile: CmsProfile,
@@ -503,7 +505,7 @@ fn parse_wide_payers(
     Ok(payers)
 }
 
-fn parse_tall_records<R: Read>(
+pub(super) fn parse_tall_records<R: Read>(
     records: csv::StringRecordsIter<'_, R>,
     version_id: &str,
     columns: &TallCsvColumns,

@@ -24,20 +24,65 @@ pub const SOURCE_WITNESS_PROVIDER_QUOTA: usize = 1_000;
 pub const SOURCE_WITNESS_TOTAL_TARGET: usize =
     SOURCE_WITNESS_OCCURRENCE_TARGET + SOURCE_WITNESS_PROVIDER_QUOTA;
 
-pub fn is_capacity_failure(message: &str) -> bool {
-    message.contains("source witness")
-        && [
-            "payload budget",
-            "intermediate budget",
-            "fail-closed",
-            "spool byte limit",
-            "fragment count exceeds its bound",
-            "recipe count exceeds its bound",
-            "recipe reference work exceeds its bound",
-            "reconstructed byte work exceeds its bound",
-        ]
-        .iter()
-        .any(|limit| message.contains(limit))
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceWitnessCapacityError {
+    SpoolByteLimit(String),
+    IntermediateBudget(String),
+    DecodedTotalBudget(String),
+    DecodedEvidenceLimit(String),
+    CompressedRecordLimit(String),
+    MetadataLimit(String),
+    FragmentCountBound(String),
+    RecipeCountBound(String),
+    RecipeReferenceWorkBound(String),
+    ReconstructedByteWorkBound(String),
+}
+
+impl SourceWitnessCapacityError {
+    pub fn into_io_error(self) -> io::Error {
+        io::Error::new(io::ErrorKind::InvalidData, self)
+    }
+}
+
+impl std::fmt::Display for SourceWitnessCapacityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::SpoolByteLimit(message)
+            | Self::IntermediateBudget(message)
+            | Self::DecodedTotalBudget(message)
+            | Self::DecodedEvidenceLimit(message)
+            | Self::CompressedRecordLimit(message)
+            | Self::MetadataLimit(message)
+            | Self::FragmentCountBound(message)
+            | Self::RecipeCountBound(message)
+            | Self::RecipeReferenceWorkBound(message)
+            | Self::ReconstructedByteWorkBound(message) => message,
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for SourceWitnessCapacityError {}
+
+pub fn is_capacity_failure(error: &io::Error) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = error
+        .get_ref()
+        .map(|inner| inner as &(dyn std::error::Error + 'static));
+    while let Some(source) = current {
+        if source
+            .downcast_ref::<SourceWitnessCapacityError>()
+            .is_some()
+        {
+            return true;
+        }
+        if let Some(nested_io) = source.downcast_ref::<io::Error>()
+            && is_capacity_failure(nested_io)
+        {
+            return true;
+        }
+        current = source.source();
+    }
+    false
 }
 
 pub const SOURCE_WITNESS_UNQUERYABLE_POLICY: &str = "count_but_exclude_from_npi_api_challenges_v1";
@@ -530,12 +575,10 @@ impl SourceWitnessBundleStage {
             "source witness bundle byte count overflow",
         )?;
         if projected > SOURCE_WITNESS_MAX_INTERMEDIATE_BUNDLE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "strict V3 source witness candidate bundle would use at least {projected} bytes, exceeding the fail-closed {SOURCE_WITNESS_MAX_INTERMEDIATE_BUNDLE_BYTES}-byte intermediate budget",
-                ),
-            ));
+            return Err(SourceWitnessCapacityError::IntermediateBudget(format!(
+                "strict V3 source witness candidate bundle would use at least {projected} bytes, exceeding the fail-closed {SOURCE_WITNESS_MAX_INTERMEDIATE_BUNDLE_BYTES}-byte intermediate budget",
+            ))
+            .into_io_error());
         }
         let projected_reserved_bytes = io_option(
             self.reserved_bytes.checked_add(byte_count),
@@ -585,10 +628,10 @@ impl SourceWitnessBundleStage {
             return Ok(());
         }
         if self.decoded_evidence_byte_count_by_sha256.len() >= SOURCE_WITNESS_MAX_FRAGMENT_COUNT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source witness fragment count exceeds its bound",
-            ));
+            return Err(SourceWitnessCapacityError::FragmentCountBound(
+                "source witness fragment count exceeds its bound".to_owned(),
+            )
+            .into_io_error());
         }
         let projected_decoded_bytes = io_option(
             self.decoded_evidence_bytes
@@ -597,12 +640,10 @@ impl SourceWitnessBundleStage {
             "source witness decoded byte count overflow",
         )?;
         if projected_decoded_bytes > self.decoded_evidence_byte_limit {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "strict V3 source witness evidence would decode to {projected_decoded_bytes} bytes, exceeding the fail-closed {SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES}-byte aggregate decoded budget",
-                ),
-            ));
+            return Err(SourceWitnessCapacityError::DecodedTotalBudget(format!(
+                "strict V3 source witness evidence would decode to {projected_decoded_bytes} bytes, exceeding the fail-closed {SOURCE_WITNESS_MAX_DECODED_TOTAL_BYTES}-byte aggregate decoded budget",
+            ))
+            .into_io_error());
         }
         self.decoded_evidence_byte_count_by_sha256
             .insert(sha256, raw_byte_count);
@@ -650,30 +691,30 @@ impl SourceWitnessBundleStage {
             return Ok(());
         }
         if self.recipes_by_sha256.len() >= SOURCE_WITNESS_MAX_RECIPE_COUNT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source witness recipe count exceeds its bound",
-            ));
+            return Err(SourceWitnessCapacityError::RecipeCountBound(
+                "source witness recipe count exceeds its bound".to_owned(),
+            )
+            .into_io_error());
         }
         let projected_references = self
             .recipe_reference_count
             .checked_add(fragment_count as u64)
             .filter(|count| *count <= SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES)
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "source witness recipe reference work exceeds its bound",
+                SourceWitnessCapacityError::RecipeReferenceWorkBound(
+                    "source witness recipe reference work exceeds its bound".to_owned(),
                 )
+                .into_io_error()
             })?;
         let projected_reconstructed_bytes = self
             .evidence_reconstructed_bytes
             .checked_add(u64::from(evidence.raw_byte_count))
             .filter(|count| *count <= SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES)
             .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "source witness reconstructed byte work exceeds its bound",
+                SourceWitnessCapacityError::ReconstructedByteWorkBound(
+                    "source witness reconstructed byte work exceeds its bound".to_owned(),
                 )
+                .into_io_error()
             })?;
         if <[u8; 32]>::from(Sha256::digest(evidence.raw)) != evidence.sha256 {
             return Err(io::Error::new(
@@ -849,19 +890,19 @@ impl SourceWitnessBundleStage {
                 .checked_add(recipe.fragment_sha256.len() as u64)
                 .filter(|count| *count <= SOURCE_WITNESS_MAX_FRAGMENT_REFERENCES)
                 .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "source witness recipe reference work exceeds its bound",
+                    SourceWitnessCapacityError::RecipeReferenceWorkBound(
+                        "source witness recipe reference work exceeds its bound".to_owned(),
                     )
+                    .into_io_error()
                 })?;
             reconstructed_bytes = reconstructed_bytes
                 .checked_add(u64::from(recipe.raw_byte_count))
                 .filter(|count| *count <= SOURCE_WITNESS_MAX_RECONSTRUCTED_BYTES)
                 .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "source witness reconstructed byte work exceeds its bound",
+                    SourceWitnessCapacityError::ReconstructedByteWorkBound(
+                        "source witness reconstructed byte work exceeds its bound".to_owned(),
                     )
+                    .into_io_error()
                 })?;
         }
         if reference_count != self.recipe_reference_count
@@ -921,10 +962,10 @@ impl SourceWitnessBundleStage {
             .and_then(|count| count.checked_add(self.logical_body_bytes))
             .ok_or_else(|| io::Error::other("source witness bundle byte count overflow"))?;
         if projected_bundle_bytes > SOURCE_WITNESS_MAX_INTERMEDIATE_BUNDLE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "source witness candidate bundle exceeds its intermediate budget",
-            ));
+            return Err(SourceWitnessCapacityError::IntermediateBudget(
+                "source witness candidate bundle exceeds its intermediate budget".to_owned(),
+            )
+            .into_io_error());
         }
         let reserved_bytes = self
             .reserved_bytes
@@ -1084,14 +1125,12 @@ impl SourceWitnessCollector {
         validate_decoded_evidence_size("rate token", raw_rate.len())?;
         let procedure_bytes = serde_json::to_vec(procedure).map_err(to_io_error)?;
         if procedure_bytes.len() > SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "source witness procedure is {} bytes, exceeding the fail-closed {}-byte metadata limit",
-                    procedure_bytes.len(),
-                    SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES,
-                ),
-            ));
+            return Err(SourceWitnessCapacityError::MetadataLimit(format!(
+                "source witness procedure is {} bytes, exceeding the fail-closed {}-byte metadata limit",
+                procedure_bytes.len(),
+                SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES,
+            ))
+            .into_io_error());
         }
         let procedure_length = io_result(
             u32::try_from(procedure_bytes.len()),
@@ -1764,13 +1803,11 @@ fn validate_decoded_evidence_size(label: &str, decoded_bytes: usize) -> io::Resu
     if decoded_bytes <= SOURCE_WITNESS_MAX_DECODED_EVIDENCE_BYTES {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "source witness {label} is {decoded_bytes} bytes, exceeding the fail-closed {}-byte decoded evidence limit",
-            SOURCE_WITNESS_MAX_DECODED_EVIDENCE_BYTES,
-        ),
+    Err(SourceWitnessCapacityError::DecodedEvidenceLimit(format!(
+        "source witness {label} is {decoded_bytes} bytes, exceeding the fail-closed {}-byte decoded evidence limit",
+        SOURCE_WITNESS_MAX_DECODED_EVIDENCE_BYTES,
     ))
+    .into_io_error())
 }
 
 pub fn validate_provider_source_record_size(record_bytes: usize) -> io::Result<()> {
@@ -1789,13 +1826,11 @@ fn validate_compressed_record_size(compressed_record_bytes: usize) -> io::Result
     if compressed_record_bytes <= SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES {
         return Ok(());
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "selected source witness record is {compressed_record_bytes} bytes, exceeding the fail-closed {}-byte limit",
-            SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES,
-        ),
+    Err(SourceWitnessCapacityError::CompressedRecordLimit(format!(
+        "selected source witness record is {compressed_record_bytes} bytes, exceeding the fail-closed {}-byte limit",
+        SOURCE_WITNESS_MAX_COMPRESSED_RECORD_BYTES,
     ))
+    .into_io_error())
 }
 
 fn unique_bundle_path(directory: &Path) -> io::Result<PathBuf> {
@@ -2035,7 +2070,7 @@ mod tests {
                 stage.merge_evidence(prepared_evidence(b"[]")).unwrap_err()
             };
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert!(is_capacity_failure(&error.to_string()));
+            assert!(is_capacity_failure(&error));
             assert_eq!(stage.recipe_reference_count, 1);
             assert_eq!(stage.evidence_reconstructed_bytes, raw.len() as u64);
             assert_eq!(fs::read(stage.payload_file.path()).unwrap(), payload_bytes);

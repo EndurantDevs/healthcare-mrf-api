@@ -1,3 +1,6 @@
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn unsafe_zip_inputs_are_rejected_without_outputs() {
     assert_zip_import_error(b"PK\x03\x04not-a-zip", TEST_MAX_OUTPUT_BYTES, "ZIP");

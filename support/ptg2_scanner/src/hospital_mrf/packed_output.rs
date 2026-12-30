@@ -1,3 +1,5 @@
+use super::*;
+
 const PG_BINARY_COPY_SIGNATURE: &[u8; 11] = b"PGCOPY\n\xff\r\n\0";
 const PG_BINARY_COPY_FIELD_COUNT: i16 = 13;
 const HOSPITAL_PRICE_SERVICE_BLOCK_KIND: i16 = 1;
@@ -5,7 +7,7 @@ const HOSPITAL_PRICE_FACT_BLOCK_KIND: i16 = 2;
 const HOSPITAL_PRICE_CODE_SELECTOR_BLOCK_KIND: i16 = 3;
 const HOSPITAL_PRICE_PAYER_PLAN_SELECTOR_BLOCK_KIND: i16 = 4;
 const PACKED_FACT_TARGET_BYTES: usize = 128 * 1024;
-const SELECTOR_SPOOL_RECORD_BYTES: usize = 13;
+pub(super) const SELECTOR_SPOOL_RECORD_BYTES: usize = 13;
 const SELECTOR_SORT_RECORD_LIMIT: usize = 262_144;
 const SELECTOR_PACK_MAX_ROWS: usize = 256;
 const MAX_SELECTOR_KEYS: usize = 1_000_000;
@@ -27,37 +29,37 @@ fn map_invalid<T, E>(value: Result<T, E>, message: &'static str) -> io::Result<T
 }
 
 #[derive(Debug, Serialize)]
-struct PackedArtifactSummary {
-    kind: &'static str,
-    path: String,
-    rows: u64,
-    bytes: u64,
-    sha256: String,
+pub(super) struct PackedArtifactSummary {
+    pub(super) kind: &'static str,
+    pub(super) path: String,
+    pub(super) rows: u64,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
 }
 
 #[derive(Debug, Serialize)]
-struct PackedOutputSummary {
-    artifacts: Vec<PackedArtifactSummary>,
-    root: PackedRootSummary,
+pub(super) struct PackedOutputSummary {
+    pub(super) artifacts: Vec<PackedArtifactSummary>,
+    pub(super) root: PackedRootSummary,
 }
 
 #[derive(Debug, Serialize)]
-struct PackedRootSummary {
-    service_count: u64,
-    charge_count: u64,
-    fact_count: u64,
-    code_selector_key_count: u64,
-    payer_plan_selector_key_count: u64,
-    code_selector_ref_count: u64,
-    payer_plan_selector_ref_count: u64,
-    code_selector_page_count: u64,
-    payer_plan_selector_page_count: u64,
-    service_block_count: u64,
-    fact_block_count: u64,
-    code_selector_block_count: u64,
-    payer_plan_selector_block_count: u64,
-    selector_spool_bytes: u64,
-    peak_scratch_bytes: u64,
+pub(super) struct PackedRootSummary {
+    pub(super) service_count: u64,
+    pub(super) charge_count: u64,
+    pub(super) fact_count: u64,
+    pub(super) code_selector_key_count: u64,
+    pub(super) payer_plan_selector_key_count: u64,
+    pub(super) code_selector_ref_count: u64,
+    pub(super) payer_plan_selector_ref_count: u64,
+    pub(super) code_selector_page_count: u64,
+    pub(super) payer_plan_selector_page_count: u64,
+    pub(super) service_block_count: u64,
+    pub(super) fact_block_count: u64,
+    pub(super) code_selector_block_count: u64,
+    pub(super) payer_plan_selector_block_count: u64,
+    pub(super) selector_spool_bytes: u64,
+    pub(super) peak_scratch_bytes: u64,
 }
 
 struct SelectorPreflight {
@@ -82,19 +84,19 @@ struct PackedRecordMetadata {
     parent_sha256: Option<[u8; 32]>,
 }
 
-struct PackedSink {
-    kind: &'static str,
-    partial_path: PathBuf,
-    final_path: PathBuf,
-    writer: Option<BufWriter<DigestWriter>>,
-    version_id: String,
-    rows: u64,
-    keep: bool,
-    final_owned: bool,
+pub(super) struct PackedSink {
+    pub(super) kind: &'static str,
+    pub(super) partial_path: PathBuf,
+    pub(super) final_path: PathBuf,
+    pub(super) writer: Option<BufWriter<DigestWriter>>,
+    pub(super) version_id: String,
+    pub(super) rows: u64,
+    pub(super) keep: bool,
+    pub(super) final_owned: bool,
 }
 
 impl PackedSink {
-    fn create(
+    pub(super) fn create(
         output_directory: &Path,
         kind: &'static str,
         version_id: &str,
@@ -140,7 +142,7 @@ impl PackedSink {
         Ok(sink)
     }
 
-    fn writer_mut(&mut self) -> io::Result<&mut BufWriter<DigestWriter>> {
+    pub(super) fn writer_mut(&mut self) -> io::Result<&mut BufWriter<DigestWriter>> {
         or_invalid(
             self.writer.as_mut(),
             "hospital MRF packed sink is already closed",
@@ -215,7 +217,7 @@ impl PackedSink {
         Ok(())
     }
 
-    fn finish(&mut self) -> io::Result<PackedArtifactSummary> {
+    pub(super) fn finish(&mut self) -> io::Result<PackedArtifactSummary> {
         let Some(mut writer) = self.writer.take() else {
             return Err(invalid("hospital MRF packed sink is already closed"));
         };
@@ -352,7 +354,7 @@ struct CurrentPackedCharge {
     first_fact_ordinal: u64,
 }
 
-struct PackedOutputBuilder {
+pub(super) struct PackedOutputBuilder {
     sinks: Vec<PackedSink>,
     max_output_bytes: u64,
     current_service: Option<PendingPackedService>,
@@ -369,10 +371,10 @@ struct PackedOutputBuilder {
     selector_block_counts: [u64; 2],
     last_service_ordinal: Option<u64>,
     last_charge_ordinal: Option<u64>,
-    selector_keys: Vec<crate::hospital_price_selector_block::HospitalPriceSelectorKey>,
+    pub(super) selector_keys: Vec<crate::hospital_price_selector_block::HospitalPriceSelectorKey>,
     selector_key_ordinals:
         BTreeMap<crate::hospital_price_selector_block::HospitalPriceSelectorKey, u32>,
-    selector_key_memory_bytes: u64,
+    pub(super) selector_key_memory_bytes: u64,
     selector_spool_path: PathBuf,
     selector_sorted_path: PathBuf,
     selector_sort_directory: PathBuf,
@@ -381,8 +383,24 @@ struct PackedOutputBuilder {
     selector_sorted_owned: bool,
 }
 
-include!("packed_output/builder_ingest.rs");
-include!("packed_output/builder_selectors.rs");
-include!("packed_output/drop.rs");
-include!("packed_output/selectors.rs");
-include!("packed_output/tests.rs");
+mod builder_ingest;
+mod builder_selectors;
+mod drop;
+mod selectors;
+
+#[cfg(test)]
+use builder_selectors::{ensure_selector_key_capacity, SelectorPackState};
+use selectors::*;
+
+#[cfg(test)]
+pub(super) mod tests;
+#[cfg(test)]
+pub(super) use tests as packed_output_tests;
+#[cfg(test)]
+mod tests_io;
+#[cfg(test)]
+mod tests_middle;
+#[cfg(test)]
+mod tests_selector_limits;
+#[cfg(test)]
+mod tests_tail;

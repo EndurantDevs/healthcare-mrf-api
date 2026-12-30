@@ -1,3 +1,10 @@
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records, fixture_v2_csv,
+};
+use super::tests_support::*;
+use super::*;
+
 fn historical_csv_column(records: &[Vec<String>], field: &str) -> usize {
     records[2]
         .iter()
@@ -5,7 +12,7 @@ fn historical_csv_column(records: &[Vec<String>], field: &str) -> usize {
         .expect("missing historical fixture column")
 }
 
-fn historical_csv_metadata(records: &mut [Vec<String>], field: &str, value: &str) {
+pub(super) fn historical_csv_metadata(records: &mut [Vec<String>], field: &str, value: &str) {
     let index = csv_fixture_index(&records[0], field);
     records[1][index] = value.to_owned();
 }
@@ -35,7 +42,11 @@ fn historical_csv_records(format: InputFormat, rate_field: &str) -> Vec<Vec<Stri
     records
 }
 
-fn assert_historical_csv_error(format: InputFormat, records: &[Vec<String>], message: &str) {
+pub(super) fn assert_historical_csv_error(
+    format: InputFormat,
+    records: &[Vec<String>],
+    message: &str,
+) {
     assert_import_error(
         format,
         &csv_fixture_bytes(records),

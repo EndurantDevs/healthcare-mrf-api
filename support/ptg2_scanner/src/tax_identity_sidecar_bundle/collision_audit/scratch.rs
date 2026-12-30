@@ -338,8 +338,10 @@ fn file_identity(file: &File) -> io::Result<ScratchFileIdentity> {
     {
         use std::os::unix::fs::MetadataExt;
 
+        // SAFETY: `libc::geteuid` has no preconditions and only reads the process's effective UID.
+        let effective_uid = unsafe { libc::geteuid() };
         if metadata.mode() & 0o777 != 0o600
-            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.uid() != effective_uid
             || metadata.nlink() != 1
         {
             return Err(invalid_data(SCRATCH_UNAVAILABLE));

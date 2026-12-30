@@ -1,3 +1,10 @@
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records, fixture_v2_csv,
+};
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn csv_skips_wholly_blank_records_around_structural_rows() {
     let payload = fixture_tall_csv();

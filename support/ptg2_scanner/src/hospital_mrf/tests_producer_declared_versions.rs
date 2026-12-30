@@ -1,3 +1,10 @@
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records, fixture_v2_csv,
+};
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn producer_csv_v4_keeps_v3_validation() {
     for format in [InputFormat::TallCsv, InputFormat::WideCsv] {

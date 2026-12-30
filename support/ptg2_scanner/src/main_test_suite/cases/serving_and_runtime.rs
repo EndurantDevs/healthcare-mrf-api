@@ -3428,25 +3428,121 @@ fn benchmark_fixture_helpers_build_small_partition_complete_manifest() {
 }
 #[test]
 fn witness_failure_code_distinguishes_payload_limits() {
-    for message in [
-        "source witness payload budget exceeded",
-        "source witness intermediate budget exceeded",
-        "source witness fail-closed limit",
-        "source witness spool byte limit exceeded",
-    ] {
-        assert_eq!(
-            scanner_failure_code(&io::Error::new(io::ErrorKind::InvalidData, message)),
-            "witness_payload_limit",
-        );
+    use crate::source_witness::SourceWitnessCapacityError;
+
+    #[derive(Debug)]
+    struct WrappedError(Option<SourceWitnessCapacityError>);
+
+    impl std::fmt::Display for WrappedError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("wrapped error")
+        }
     }
-    assert_eq!(
-        scanner_failure_code(&io::Error::other("source witness parse failed")),
-        "scanner_failure",
+
+    impl std::error::Error for WrappedError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.0
+                .as_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    for error in [
+        SourceWitnessCapacityError::SpoolByteLimit(
+            "source witness spool byte limit exceeded".to_owned(),
+        ),
+        SourceWitnessCapacityError::IntermediateBudget(
+            "source witness intermediate budget exceeded".to_owned(),
+        ),
+        SourceWitnessCapacityError::DecodedTotalBudget(
+            "source witness aggregate decoded budget exceeded".to_owned(),
+        ),
+        SourceWitnessCapacityError::DecodedEvidenceLimit(
+            "source witness decoded evidence limit exceeded".to_owned(),
+        ),
+        SourceWitnessCapacityError::CompressedRecordLimit(
+            "selected source witness record limit exceeded".to_owned(),
+        ),
+        SourceWitnessCapacityError::MetadataLimit(
+            "source witness metadata limit exceeded".to_owned(),
+        ),
+    ] {
+        let message = error.to_string();
+        let io_error = error.into_io_error();
+        assert_eq!(io_error.to_string(), message);
+        assert_eq!(scanner_failure_code(&io_error), "witness_payload_limit");
+    }
+    let nested_io = io::Error::other(
+        SourceWitnessCapacityError::SpoolByteLimit("nested spool limit".to_owned()).into_io_error(),
     );
+    assert_eq!(scanner_failure_code(&nested_io), "witness_payload_limit");
+    let wrapped_capacity = io::Error::other(WrappedError(Some(
+        SourceWitnessCapacityError::IntermediateBudget("wrapped intermediate limit".to_owned()),
+    )));
     assert_eq!(
-        scanner_failure_code(&io::Error::other("unrelated")),
-        "scanner_failure",
+        scanner_failure_code(&wrapped_capacity),
+        "witness_payload_limit"
     );
+    let wrapped_non_capacity = io::Error::other(WrappedError(None));
+    assert_eq!(
+        scanner_failure_code(&wrapped_non_capacity),
+        "scanner_failure"
+    );
+    let provider_record_limit =
+        validate_provider_source_record_size(PROVIDER_SOURCE_RECORD_MAX_BYTES + 1).unwrap_err();
+    assert_eq!(
+        scanner_failure_code(&provider_record_limit),
+        "scanner_failure"
+    );
+    for non_capacity in [
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "source witness spool byte limit must be positive",
+        ),
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "source witness payload budget exceeded",
+        ),
+        io::Error::other("source witness parse failed"),
+        io::Error::other("unrelated"),
+    ] {
+        assert_eq!(scanner_failure_code(&non_capacity), "scanner_failure");
+    }
+}
+
+#[test]
+fn poisoned_manifest_sidecars_and_factor_cache_mutexes_fail_closed() {
+    let sidecars = Arc::new(Mutex::new(ManifestSidecarCollector::default()));
+    let poisoned_sidecars = Arc::clone(&sidecars);
+    let _ = std::thread::spawn(move || {
+        let _guard = poisoned_sidecars.lock().unwrap();
+        panic!("poison sidecar mutex");
+    })
+    .join();
+    let sidecar_error = lock_manifest_sidecars(&sidecars)
+        .err()
+        .expect("poisoned sidecar mutex must return an error");
+    assert!(sidecar_error.to_string().contains("poisoned"));
+    assert_eq!(scanner_failure_code(&sidecar_error), "scanner_failure");
+
+    let shared = Arc::new(V4ProviderSetFactorSharedCache::new(1024 * 1024));
+    for bucket in &shared.buckets {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = bucket.lock().unwrap();
+            panic!("poison factor cache bucket");
+        }));
+    }
+    let mut cache = V4ProviderSetFactorCache::new(true, shared);
+    let (key, entry) = provider_ref_definition(&valid_provider_reference()).unwrap();
+    let provider_map = HashMap::from([(key.clone(), entry)]);
+    let raw_rate = br#"{"provider_references":[7],"negotiated_prices":[{"negotiated_rate":1}]}"#;
+    let (rate, _) = read_rate_lite_bytes_profiled_with_policy(raw_rate, false).unwrap();
+    let rate = rate.expect("fixture rate must parse");
+    let context = test_compact_context();
+    let cache_error = cache
+        .resolve(&provider_map, &[key], None, &rate, &context)
+        .unwrap_err();
+    assert!(cache_error.to_string().contains("poisoned"));
 }
 #[test]
 fn shared_graph_manifest_admission_rejects_every_incomplete_shape() {

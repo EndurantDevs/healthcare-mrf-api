@@ -1,4 +1,8 @@
-fn import_packed(
+use super::tests_profile_compatibility::fixture_v2_csv;
+use super::tests_support::*;
+use super::*;
+
+pub(super) fn import_packed(
     format: InputFormat,
     payload: &[u8],
     max_output_bytes: u64,
@@ -24,7 +28,7 @@ fn import_packed(
     (directory, summary)
 }
 
-fn import_packed_json(
+pub(super) fn import_packed_json(
     payload: &[u8],
     max_output_bytes: u64,
 ) -> (tempfile::TempDir, HospitalMrfSummary) {
@@ -528,5 +532,3 @@ fn packed_zip_matches_plain_and_late_finish_failure_cleans_everything() {
         .is_err());
     assert_eq!(fs::read_dir(cleanup.path()).unwrap().count(), 0);
 }
-include!("tests_missing_plan.rs");
-include!("tests_tall_notes.rs");

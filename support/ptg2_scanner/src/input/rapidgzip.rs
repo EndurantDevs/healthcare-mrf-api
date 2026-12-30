@@ -350,6 +350,7 @@ fn configure_process_group(_command: &mut Command) {}
 
 #[cfg(unix)]
 fn terminate_process_group(process_group_id: u32) -> io::Result<()> {
+    // SAFETY: POSIX `killpg(pid_t, int) -> int` is provided by libc on Unix targets with the C ABI.
     unsafe extern "C" {
         #[link_name = "killpg"]
         fn kill_process_group(process_group: i32, signal: i32) -> i32;

@@ -1,93 +1,95 @@
+use super::*;
+
 #[derive(Clone, Copy, Debug)]
-struct CodeColumns {
-    code: usize,
-    code_type: usize,
+pub(super) struct CodeColumns {
+    pub(super) code: usize,
+    pub(super) code_type: usize,
 }
 
 #[derive(Clone, Debug)]
-struct CommonCsvColumns {
-    description: usize,
-    codes: Vec<CodeColumns>,
-    modifiers: usize,
-    setting: usize,
-    billing_class: Option<usize>,
-    drug_unit: Option<usize>,
-    drug_type: Option<usize>,
-    gross_charge: usize,
-    discounted_cash: usize,
-    minimum: usize,
-    maximum: usize,
-    additional_generic_notes: usize,
+pub(super) struct CommonCsvColumns {
+    pub(super) description: usize,
+    pub(super) codes: Vec<CodeColumns>,
+    pub(super) modifiers: usize,
+    pub(super) setting: usize,
+    pub(super) billing_class: Option<usize>,
+    pub(super) drug_unit: Option<usize>,
+    pub(super) drug_type: Option<usize>,
+    pub(super) gross_charge: usize,
+    pub(super) discounted_cash: usize,
+    pub(super) minimum: usize,
+    pub(super) maximum: usize,
+    pub(super) additional_generic_notes: usize,
 }
 
 #[derive(Clone, Debug)]
-struct TallCsvColumns {
-    profile: CmsProfile,
-    requires_estimated_amount: bool,
-    common: CommonCsvColumns,
-    payer_name: usize,
-    plan_name: usize,
-    standard_charge_dollar: usize,
-    standard_charge_percentage: usize,
-    standard_charge_algorithm: usize,
-    estimated_amount: Option<usize>,
-    median_amount: Option<usize>,
-    percentile_10: Option<usize>,
-    percentile_90: Option<usize>,
-    allowed_count: Option<usize>,
-    methodology: usize,
-    additional_payer_notes: Option<usize>,
+pub(super) struct TallCsvColumns {
+    pub(super) profile: CmsProfile,
+    pub(super) requires_estimated_amount: bool,
+    pub(super) common: CommonCsvColumns,
+    pub(super) payer_name: usize,
+    pub(super) plan_name: usize,
+    pub(super) standard_charge_dollar: usize,
+    pub(super) standard_charge_percentage: usize,
+    pub(super) standard_charge_algorithm: usize,
+    pub(super) estimated_amount: Option<usize>,
+    pub(super) median_amount: Option<usize>,
+    pub(super) percentile_10: Option<usize>,
+    pub(super) percentile_90: Option<usize>,
+    pub(super) allowed_count: Option<usize>,
+    pub(super) methodology: usize,
+    pub(super) additional_payer_notes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
-struct WidePayerColumns {
-    payer_name: String,
-    plan_name: String,
-    negotiated_rate_term: Option<String>,
-    standard_charge_dollar: Option<usize>,
-    standard_charge_percentage: Option<usize>,
-    standard_charge_algorithm: Option<usize>,
-    estimated_amount: Option<usize>,
-    median_amount: Option<usize>,
-    percentile_10: Option<usize>,
-    percentile_90: Option<usize>,
-    allowed_count: Option<usize>,
-    methodology: Option<usize>,
-    additional_payer_notes: Option<usize>,
+pub(super) struct WidePayerColumns {
+    pub(super) payer_name: String,
+    pub(super) plan_name: String,
+    pub(super) negotiated_rate_term: Option<String>,
+    pub(super) standard_charge_dollar: Option<usize>,
+    pub(super) standard_charge_percentage: Option<usize>,
+    pub(super) standard_charge_algorithm: Option<usize>,
+    pub(super) estimated_amount: Option<usize>,
+    pub(super) median_amount: Option<usize>,
+    pub(super) percentile_10: Option<usize>,
+    pub(super) percentile_90: Option<usize>,
+    pub(super) allowed_count: Option<usize>,
+    pub(super) methodology: Option<usize>,
+    pub(super) additional_payer_notes: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
-struct WideCsvColumns {
-    profile: CmsProfile,
-    requires_estimated_amount: bool,
-    common: CommonCsvColumns,
-    payers: Vec<WidePayerColumns>,
-    duplicate_columns: Vec<(usize, usize)>,
-    orphan_empty_columns: Vec<usize>,
+pub(super) struct WideCsvColumns {
+    pub(super) profile: CmsProfile,
+    pub(super) requires_estimated_amount: bool,
+    pub(super) common: CommonCsvColumns,
+    pub(super) payers: Vec<WidePayerColumns>,
+    pub(super) duplicate_columns: Vec<(usize, usize)>,
+    pub(super) orphan_empty_columns: Vec<usize>,
 }
 
 #[derive(Default)]
-struct WidePayerBuilder {
-    payer_name: String,
-    plan_name: String,
-    negotiated_rate_term: Option<String>,
-    standard_charge_dollar: Option<usize>,
-    standard_charge_percentage: Option<usize>,
-    standard_charge_algorithm: Option<usize>,
-    estimated_amount: Option<usize>,
-    median_amount: Option<usize>,
-    percentile_10: Option<usize>,
-    percentile_90: Option<usize>,
-    allowed_count: Option<usize>,
-    methodology: Option<usize>,
-    additional_payer_notes: Option<usize>,
+pub(super) struct WidePayerBuilder {
+    pub(super) payer_name: String,
+    pub(super) plan_name: String,
+    pub(super) negotiated_rate_term: Option<String>,
+    pub(super) standard_charge_dollar: Option<usize>,
+    pub(super) standard_charge_percentage: Option<usize>,
+    pub(super) standard_charge_algorithm: Option<usize>,
+    pub(super) estimated_amount: Option<usize>,
+    pub(super) median_amount: Option<usize>,
+    pub(super) percentile_10: Option<usize>,
+    pub(super) percentile_90: Option<usize>,
+    pub(super) allowed_count: Option<usize>,
+    pub(super) methodology: Option<usize>,
+    pub(super) additional_payer_notes: Option<usize>,
 }
 
 fn is_wide_payer_placeholder(value: &str) -> bool {
     value.eq_ignore_ascii_case("[payer_name]") || value.eq_ignore_ascii_case("[plan_name]")
 }
 
-fn reject_used_wide_payer_placeholder(
+pub(super) fn reject_used_wide_payer_placeholder(
     record: &StringRecord,
     payer: &WidePayerColumns,
 ) -> io::Result<()> {

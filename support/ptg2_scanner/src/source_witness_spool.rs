@@ -1,3 +1,4 @@
+use crate::source_witness::SourceWitnessCapacityError;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -69,13 +70,11 @@ impl SourceWitnessScratchBudget {
             })
             .map(|_| ())
             .map_err(|current| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "source witness spool byte limit exceeded: used={current}, requested={byte_count}, limit={}",
-                        self.byte_limit,
-                    ),
-                )
+                SourceWitnessCapacityError::SpoolByteLimit(format!(
+                    "source witness spool byte limit exceeded: used={current}, requested={byte_count}, limit={}",
+                    self.byte_limit,
+                ))
+                .into_io_error()
             })
     }
 
@@ -292,13 +291,11 @@ impl ProviderSourceSpools {
             return Err(io::Error::other("provider source spools are not sealed"));
         }
         if locator.length as usize > maximum_bytes {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "source witness evidence is {} bytes, exceeding the fail-closed {maximum_bytes}-byte decoded evidence limit",
-                    locator.length,
-                ),
-            ));
+            return Err(SourceWitnessCapacityError::DecodedEvidenceLimit(format!(
+                "source witness evidence is {} bytes, exceeding the fail-closed {maximum_bytes}-byte decoded evidence limit",
+                locator.length,
+            ))
+            .into_io_error());
         }
         let Some(readers) = self.readers.get() else {
             return Err(io::Error::other(

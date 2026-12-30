@@ -1,4 +1,9 @@
-fn validate_service(mut service: ServiceRow, normalize_case: bool) -> io::Result<ServiceRow> {
+use super::*;
+
+pub(super) fn validate_service(
+    mut service: ServiceRow,
+    normalize_case: bool,
+) -> io::Result<ServiceRow> {
     // Retain a present whitespace-only source label without inventing a description.
     if service.description.is_empty() || !service.description.trim().is_empty() {
         service.description = required_text(&service.description, "description")?.to_owned();
@@ -26,7 +31,7 @@ fn validate_service(mut service: ServiceRow, normalize_case: bool) -> io::Result
     Ok(service)
 }
 
-fn validate_charge(
+pub(super) fn validate_charge(
     charge: ChargeRow,
     payers: &[PayerChargeRow],
     normalize_case: bool,
@@ -36,7 +41,10 @@ fn validate_charge(
     Ok(charge)
 }
 
-fn validate_charge_presence(charge: &ChargeRow, payers: &[PayerChargeRow]) -> io::Result<()> {
+pub(super) fn validate_charge_presence(
+    charge: &ChargeRow,
+    payers: &[PayerChargeRow],
+) -> io::Result<()> {
     if charge.gross_charge.is_none() && charge.discounted_cash.is_none() && payers.is_empty() {
         return Err(invalid(
             "standard charge requires gross, discounted cash, or payer information",
@@ -45,7 +53,7 @@ fn validate_charge_presence(charge: &ChargeRow, payers: &[PayerChargeRow]) -> io
     Ok(())
 }
 
-fn validate_charge_fields(
+pub(super) fn validate_charge_fields(
     mut charge: ChargeRow,
     payers: &[PayerChargeRow],
     normalize_case: bool,
@@ -77,7 +85,7 @@ fn validate_charge_fields(
     Ok(charge)
 }
 
-fn emit_service(
+pub(super) fn emit_service(
     outputs: &mut CopyOutputs,
     version_id: &str,
     service_ordinal: u64,
@@ -136,7 +144,7 @@ fn emit_service(
     Ok(())
 }
 
-fn emit_charge(
+pub(super) fn emit_charge(
     outputs: &mut CopyOutputs,
     version_id: &str,
     service_ordinal: u64,
@@ -190,7 +198,7 @@ fn emit_charge(
     )
 }
 
-fn emit_payer(
+pub(super) fn emit_payer(
     outputs: &mut CopyOutputs,
     version_id: &str,
     service_ordinal: u64,
@@ -259,7 +267,7 @@ fn emit_payer(
     )
 }
 
-fn emit_modifier(
+pub(super) fn emit_modifier(
     outputs: &mut CopyOutputs,
     version_id: &str,
     modifier_ordinal: u64,
@@ -279,7 +287,7 @@ fn emit_modifier(
     )
 }
 
-fn emit_modifier_payer(
+pub(super) fn emit_modifier_payer(
     outputs: &mut CopyOutputs,
     version_id: &str,
     modifier_ordinal: u64,
@@ -332,7 +340,7 @@ thread_local! {
 }
 
 #[derive(Debug)]
-struct FanoutVec<T>(Vec<T>);
+pub(super) struct FanoutVec<T>(pub(super) Vec<T>);
 
 impl<'de, T> Deserialize<'de> for FanoutVec<T>
 where
@@ -395,7 +403,7 @@ where
     }
 }
 
-fn with_json_fanout_budget<T>(limit: usize, action: impl FnOnce() -> T) -> T {
+pub(super) fn with_json_fanout_budget<T>(limit: usize, action: impl FnOnce() -> T) -> T {
     struct RestoreBudget(Option<(usize, usize)>);
     impl Drop for RestoreBudget {
         fn drop(&mut self) {
@@ -409,6 +417,3 @@ fn with_json_fanout_budget<T>(limit: usize, action: impl FnOnce() -> T) -> T {
     drop(restore);
     result
 }
-
-#[cfg(test)]
-include!("validation_and_json_types_tail_tests.rs");

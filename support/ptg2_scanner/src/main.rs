@@ -4,6 +4,7 @@ mod assigned_stream;
 mod finalizer_assignment;
 mod ptg2_serving_binary_v3;
 mod runtime_env;
+mod scanner_failure;
 mod serving_v3_copy;
 mod source_witness;
 mod source_witness_spool;
@@ -112,6 +113,7 @@ use ptg2_scanner::v3_runs::{
     tagged_serving_run_record_bytes,
 };
 use rayon::prelude::*;
+use scanner_failure::{lock_mutex, scanner_failure_code};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue, Map, Value};
 use serving_v3_copy::*;
@@ -171,12 +173,12 @@ thread_local! {
 
 fn lock_manifest_sidecars(
     sidecars: &Arc<Mutex<ManifestSidecarCollector>>,
-) -> MutexGuard<'_, ManifestSidecarCollector> {
+) -> io::Result<MutexGuard<'_, ManifestSidecarCollector>> {
     let started_at = Instant::now();
-    let guard = sidecars.lock().unwrap();
+    let guard = lock_mutex(sidecars, "manifest sidecar")?;
     let waited = started_at.elapsed().as_micros();
     SIDECAR_LOCK_WAIT_MICROS.with(|total| total.set(total.get().saturating_add(waited)));
-    guard
+    Ok(guard)
 }
 
 fn take_sidecar_lock_wait_micros() -> u128 {
@@ -7929,7 +7931,10 @@ impl V4ProviderSetFactorCache {
         }
         self.metrics.cache_misses = self.metrics.cache_misses.saturating_add(1);
         let shared_index = (bucket_key as u64 as usize) % self.shared.buckets.len();
-        let mut shared_bucket = self.shared.buckets[shared_index].lock().unwrap();
+        let mut shared_bucket = lock_mutex(
+            &self.shared.buckets[shared_index],
+            "provider set factor cache",
+        )?;
         let shared_entry = if let Some(entry) = shared_bucket
             .get(&bucket_key)
             .and_then(|bucket| {
@@ -8602,7 +8607,7 @@ fn write_provider_definition_outputs(
     context: &ProviderRefBatchContext<'_>,
 ) -> io::Result<()> {
     if let Some(sidecars) = context.manifest_sidecars {
-        lock_manifest_sidecars(sidecars)
+        lock_manifest_sidecars(sidecars)?
             .record_provider_component(entry.entry_hash, &entry.provider_group_hashes)?;
     }
     dictionary_copy_sinks.write_provider_group_members_shared(
@@ -9541,7 +9546,7 @@ fn emit_provider_definition_outputs(
                     events.extend(dictionary_copy_sinks.maybe_rotate_silent()?);
                 }
                 if let Some(sidecars) = context.manifest_sidecars {
-                    lock_manifest_sidecars(sidecars).record_provider_component(
+                    lock_manifest_sidecars(sidecars)?.record_provider_component(
                         expected_entry.entry_hash,
                         &expected_entry.provider_group_hashes,
                     )?;
@@ -10248,7 +10253,7 @@ fn process_compact_rate_lites_worker_inner<W: Write>(
                             "price-forward sidecar output requires a manifest sidecar collector",
                         )
                     })?;
-                    lock_manifest_sidecars(sidecars).record_price_set(price_set.as_ref())?;
+                    lock_manifest_sidecars(sidecars)?.record_price_set(price_set.as_ref())?;
                 }
                 dictionary_copy_sinks.write_price_atoms_shared(
                     &price_set.atoms,
@@ -10274,7 +10279,7 @@ fn process_compact_rate_lites_worker_inner<W: Write>(
                     network_names,
                 )?;
                 if let Some(sidecars) = manifest_sidecars {
-                    let mut sidecars = lock_manifest_sidecars(sidecars);
+                    let mut sidecars = lock_manifest_sidecars(sidecars)?;
                     if provider_resolution.is_v4_factor() {
                         if let Some((component_hash, component_groups)) =
                             provider_resolution.inline_component()
@@ -10547,7 +10552,7 @@ fn process_compact_rate_lites_worker_inner<W: Write>(
                         "price-forward sidecar output requires a manifest sidecar collector",
                     )
                 })?;
-                lock_manifest_sidecars(sidecars).record_price_set(&group.price_set)?;
+                lock_manifest_sidecars(sidecars)?.record_price_set(&group.price_set)?;
             }
             dictionary_copy_sinks.write_price_atoms_shared(
                 &group.price_set.atoms,
@@ -10573,7 +10578,7 @@ fn process_compact_rate_lites_worker_inner<W: Write>(
                 &network_names,
             )?;
             if let Some(sidecars) = manifest_sidecars {
-                let mut sidecars = lock_manifest_sidecars(sidecars);
+                let mut sidecars = lock_manifest_sidecars(sidecars)?;
                 for (component_hash, component_groups) in &group.provider_entry_components {
                     sidecars.record_provider_component(*component_hash, component_groups)?;
                 }
@@ -13781,7 +13786,7 @@ fn scan_compact_byte_top_level_parallel(
                     if let Some(sidecars) = manifest_sidecars.as_ref() {
                         let sidecar_finalize_started_at = Instant::now();
                         let sidecar_lock_started_at = Instant::now();
-                        let mut sidecars = sidecars.lock().unwrap();
+                        let mut sidecars = lock_mutex(sidecars, "manifest sidecar")?;
                         sidecar_finalize_lock_wait_seconds +=
                             sidecar_lock_started_at.elapsed().as_secs_f64();
                         emit_configured_manifest_sidecars(
@@ -16330,15 +16335,6 @@ fn run_cli() -> io::Result<()> {
         ));
     }
     scan(Path::new(&first_arg), &arrays)
-}
-
-fn scanner_failure_code(error: &io::Error) -> &'static str {
-    let message = error.to_string();
-    if source_witness::is_capacity_failure(&message) {
-        "witness_payload_limit"
-    } else {
-        "scanner_failure"
-    }
 }
 
 fn main() {

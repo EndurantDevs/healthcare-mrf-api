@@ -668,6 +668,7 @@ fn retained_provider_definition_replay_verifies_source_identity() {
     .expect("source identity drift must fail closed");
     assert!(error.to_string().contains("differs from its source spool"));
     assert!(lock_manifest_sidecars(&drift_sidecars)
+        .unwrap()
         .provider_component_group
         .is_empty());
 }
@@ -729,6 +730,7 @@ fn retained_provider_replay_validates_every_definition_before_any_output() {
     assert!(error.to_string().contains("differs from its source spool"));
     assert!(!Path::new(&worker_path).exists());
     assert!(lock_manifest_sidecars(&sidecars)
+        .unwrap()
         .provider_component_group
         .is_empty());
     let summary = dedupe_summary_payload(&dedupe, &HashMap::new());
@@ -778,6 +780,7 @@ fn retained_split_provider_replay_records_the_aggregate_component() {
 
     assert_eq!(
         lock_manifest_sidecars(&sidecars)
+            .unwrap()
             .provider_component_group
             .get(&expected_component_id),
         Some(&expected_group_ids)
@@ -4647,6 +4650,7 @@ fn owned_unlink_failure_prevents_finalizer_publication() {
     use std::os::unix::fs::PermissionsExt;
 
     // Root can bypass directory permissions, so this check requires an unprivileged run.
+    // SAFETY: `libc::geteuid` has no preconditions and only reads the process's effective UID.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("owned unlink failure check skipped: requires an unprivileged Unix user");
         return;

@@ -1,3 +1,5 @@
+use super::*;
+
 mod validation_tail_tests {
     use super::*;
 

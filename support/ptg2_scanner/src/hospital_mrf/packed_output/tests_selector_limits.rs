@@ -1,3 +1,7 @@
+use super::tests::*;
+use super::tests_middle::write_selector_test_rows;
+use super::*;
+
 #[test]
 fn selector_packing_flushes_at_256_rows() {
     let directory = tempfile::tempdir().unwrap();

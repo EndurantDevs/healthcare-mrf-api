@@ -1,7 +1,9 @@
+use super::*;
+
 impl PackedOutputBuilder {
     /// Packed COPY sinks share the caller's retained-byte counter. Selector sort scratch
     /// is separate and conservatively admitted at three times its fixed-record spool.
-    fn create(
+    pub(in crate::hospital_mrf) fn create(
         output_directory: &Path,
         version_id: &str,
         retained_bytes: Arc<AtomicU64>,
@@ -101,7 +103,11 @@ impl PackedOutputBuilder {
         })
     }
 
-    fn service(&mut self, service_ordinal: u64, row: &ServiceRow) -> io::Result<()> {
+    pub(in crate::hospital_mrf) fn service(
+        &mut self,
+        service_ordinal: u64,
+        row: &ServiceRow,
+    ) -> io::Result<()> {
         if self.last_service_ordinal >= Some(service_ordinal) {
             return Err(invalid(
                 "hospital MRF packed service ordinals must be strictly increasing",
@@ -119,7 +125,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn charge(
+    pub(in crate::hospital_mrf) fn charge(
         &mut self,
         service_ordinal: u64,
         charge_ordinal: u64,
@@ -155,7 +161,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn payer(
+    pub(in crate::hospital_mrf) fn payer(
         &mut self,
         service_ordinal: u64,
         charge_ordinal: u64,
@@ -217,7 +223,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn finish_current_charge(&mut self) -> io::Result<()> {
+    pub(super) fn finish_current_charge(&mut self) -> io::Result<()> {
         let Some(charge) = self.current_charge.take() else {
             return Ok(());
         };
@@ -282,7 +288,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn finish_current_service_segment(&mut self) {
+    pub(super) fn finish_current_service_segment(&mut self) {
         let Some(service) = self.current_service.as_mut() else {
             return;
         };
@@ -294,7 +300,7 @@ impl PackedOutputBuilder {
         self.service_rows.push(service.row_with_charges(charges));
     }
 
-    fn finish_current_service(&mut self) -> io::Result<()> {
+    pub(super) fn finish_current_service(&mut self) -> io::Result<()> {
         let Some(service) = self.current_service.as_ref() else {
             return Ok(());
         };
@@ -308,7 +314,7 @@ impl PackedOutputBuilder {
         Ok(())
     }
 
-    fn flush_service_rows(&mut self) -> io::Result<()> {
+    pub(super) fn flush_service_rows(&mut self) -> io::Result<()> {
         if self.service_rows.is_empty() {
             return Ok(());
         }
@@ -317,7 +323,7 @@ impl PackedOutputBuilder {
         self.write_service_rows(rows)
     }
 
-    fn write_service_rows(
+    pub(super) fn write_service_rows(
         &mut self,
         rows: Vec<crate::hospital_price_service_block::HospitalPriceServiceRow>,
     ) -> io::Result<()> {
@@ -363,7 +369,7 @@ impl PackedOutputBuilder {
         }
     }
 
-    fn flush_fact_rows(&mut self) -> io::Result<()> {
+    pub(super) fn flush_fact_rows(&mut self) -> io::Result<()> {
         if self.fact_rows.is_empty() {
             return Ok(());
         }
@@ -372,7 +378,7 @@ impl PackedOutputBuilder {
         self.write_fact_rows(first, &rows)
     }
 
-    fn write_fact_rows(
+    pub(super) fn write_fact_rows(
         &mut self,
         first_fact_ordinal: u64,
         rows: &[crate::hospital_price_block::HospitalPriceFactRow],

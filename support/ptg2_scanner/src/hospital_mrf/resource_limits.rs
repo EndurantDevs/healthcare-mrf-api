@@ -1,13 +1,19 @@
+use super::*;
+
 #[derive(Clone, Copy)]
-struct HospitalMrfLimits {
-    max_fanout_rows: usize,
-    max_decompressed_bytes: u64,
-    max_output_bytes: u64,
-    max_input_value_bytes: u64,
+pub(super) struct HospitalMrfLimits {
+    pub(super) max_fanout_rows: usize,
+    pub(super) max_decompressed_bytes: u64,
+    pub(super) max_output_bytes: u64,
+    pub(super) max_input_value_bytes: u64,
 }
 
 impl HospitalMrfLimits {
-    fn new(max_fanout_rows: usize, max_decompressed_bytes: u64, max_output_bytes: u64) -> Self {
+    pub(super) fn new(
+        max_fanout_rows: usize,
+        max_decompressed_bytes: u64,
+        max_output_bytes: u64,
+    ) -> Self {
         Self {
             max_fanout_rows,
             max_decompressed_bytes,
@@ -17,13 +23,13 @@ impl HospitalMrfLimits {
     }
 }
 
-struct BoundedDecompressedReader<R> {
-    inner: R,
-    remaining: u64,
+pub(super) struct BoundedDecompressedReader<R> {
+    pub(super) inner: R,
+    pub(super) remaining: u64,
 }
 
 impl<R: Read> BoundedDecompressedReader<R> {
-    fn new(inner: R, max_bytes: u64) -> Self {
+    pub(super) fn new(inner: R, max_bytes: u64) -> Self {
         Self {
             inner,
             remaining: max_bytes,
@@ -55,21 +61,21 @@ impl<R: Read> Read for BoundedDecompressedReader<R> {
     }
 }
 
-struct HospitalMrfTextReader<'a> {
-    inner: BufReader<Box<dyn Read + 'a>>,
-    initial: [u8; 3],
-    initial_pos: usize,
-    initial_len: usize,
-    output: [u8; 4],
-    output_pos: usize,
-    output_len: usize,
-    valid_remaining: usize,
-    replay: std::collections::VecDeque<u8>,
-    initialized: bool,
+pub(super) struct HospitalMrfTextReader<'a> {
+    pub(super) inner: BufReader<Box<dyn Read + 'a>>,
+    pub(super) initial: [u8; 3],
+    pub(super) initial_pos: usize,
+    pub(super) initial_len: usize,
+    pub(super) output: [u8; 4],
+    pub(super) output_pos: usize,
+    pub(super) output_len: usize,
+    pub(super) valid_remaining: usize,
+    pub(super) replay: std::collections::VecDeque<u8>,
+    pub(super) initialized: bool,
 }
 
 impl<'a> HospitalMrfTextReader<'a> {
-    fn new(inner: impl Read + 'a) -> Self {
+    pub(super) fn new(inner: impl Read + 'a) -> Self {
         Self {
             inner: BufReader::new(Box::new(inner)),
             initial: [0; 3],
@@ -84,7 +90,7 @@ impl<'a> HospitalMrfTextReader<'a> {
         }
     }
 
-    fn initialize(&mut self) -> io::Result<()> {
+    pub(super) fn initialize(&mut self) -> io::Result<()> {
         while self.initial_len < self.initial.len() {
             let read = self.inner.read(&mut self.initial[self.initial_len..])?;
             if read == 0 {
@@ -99,14 +105,14 @@ impl<'a> HospitalMrfTextReader<'a> {
         Ok(())
     }
 
-    fn stage_bytes(&mut self, bytes: &[u8]) {
+    pub(super) fn stage_bytes(&mut self, bytes: &[u8]) {
         debug_assert!(bytes.len() <= self.output.len());
         self.output[..bytes.len()].copy_from_slice(bytes);
         self.output_pos = 0;
         self.output_len = bytes.len();
     }
 
-    fn stage_cp1252(&mut self, byte: u8) -> io::Result<()> {
+    pub(super) fn stage_cp1252(&mut self, byte: u8) -> io::Result<()> {
         let character = match byte {
             0x80 => '\u{20ac}',
             0x82 => '\u{201a}',
@@ -143,7 +149,7 @@ impl<'a> HospitalMrfTextReader<'a> {
         Ok(())
     }
 
-    fn stage_sequence(&mut self, first: u8, initial_tail: &[u8]) -> io::Result<()> {
+    pub(super) fn stage_sequence(&mut self, first: u8, initial_tail: &[u8]) -> io::Result<()> {
         let width = match first {
             0xc2..=0xdf => 2,
             0xe0..=0xef => 3,
@@ -173,7 +179,7 @@ impl<'a> HospitalMrfTextReader<'a> {
         Ok(())
     }
 
-    fn read_raw_byte(&mut self) -> io::Result<Option<u8>> {
+    pub(super) fn read_raw_byte(&mut self) -> io::Result<Option<u8>> {
         if let Some(byte) = self.replay.pop_front() {
             return Ok(Some(byte));
         }
@@ -189,7 +195,7 @@ impl<'a> HospitalMrfTextReader<'a> {
         }
     }
 
-    fn stage_replay(&mut self) -> io::Result<()> {
+    pub(super) fn stage_replay(&mut self) -> io::Result<()> {
         let first = self.replay.pop_front().expect("replay is not empty");
         match first {
             0x00..=0x7f => self.stage_bytes(&[first]),
@@ -200,7 +206,7 @@ impl<'a> HospitalMrfTextReader<'a> {
         Ok(())
     }
 
-    fn stage_initial(&mut self) -> io::Result<()> {
+    pub(super) fn stage_initial(&mut self) -> io::Result<()> {
         let first = self.initial[self.initial_pos];
         self.initial_pos += 1;
         match first {
@@ -289,16 +295,16 @@ impl Read for HospitalMrfTextReader<'_> {
     }
 }
 
-struct BoundedJsonStringReader<R> {
-    inner: R,
-    max_bytes: u64,
-    string_bytes: u64,
-    in_string: bool,
-    escaped: bool,
+pub(super) struct BoundedJsonStringReader<R> {
+    pub(super) inner: R,
+    pub(super) max_bytes: u64,
+    pub(super) string_bytes: u64,
+    pub(super) in_string: bool,
+    pub(super) escaped: bool,
 }
 
 impl<R: Read> BoundedJsonStringReader<R> {
-    fn new(inner: R, max_bytes: u64) -> Self {
+    pub(super) fn new(inner: R, max_bytes: u64) -> Self {
         Self {
             inner,
             max_bytes,
@@ -338,7 +344,7 @@ impl<R: Read> Read for BoundedJsonStringReader<R> {
     }
 }
 
-struct BoundedCsvRecordReader<R> {
+pub(super) struct BoundedCsvRecordReader<R> {
     inner: R,
     max_bytes: u64,
     record_bytes: u64,
@@ -354,7 +360,7 @@ enum CsvFieldState {
 }
 
 impl<R: Read> BoundedCsvRecordReader<R> {
-    fn new(inner: R, max_bytes: u64) -> Self {
+    pub(super) fn new(inner: R, max_bytes: u64) -> Self {
         Self {
             inner,
             max_bytes,

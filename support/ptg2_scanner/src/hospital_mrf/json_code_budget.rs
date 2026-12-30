@@ -1,14 +1,16 @@
+use super::*;
+
 thread_local! {
     static JSON_SERVICE_CODE_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
-    static JSON_RETAINED_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
+    pub(super) static JSON_RETAINED_BYTES: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-const JSON_RETAINED_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+pub(super) const JSON_RETAINED_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 
-struct JsonRetainedBudget(Option<usize>);
+pub(super) struct JsonRetainedBudget(Option<usize>);
 
 impl JsonRetainedBudget {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self(JSON_RETAINED_BYTES.with(|budget| budget.replace(Some(JSON_RETAINED_BYTE_LIMIT))))
     }
 }
@@ -19,7 +21,7 @@ impl Drop for JsonRetainedBudget {
     }
 }
 
-fn charge_json_retained_bytes(bytes: usize) -> Result<(), &'static str> {
+pub(super) fn charge_json_retained_bytes(bytes: usize) -> Result<(), &'static str> {
     JSON_RETAINED_BYTES.with(|budget| {
         let Some(remaining) = budget.get() else {
             return Ok(());
@@ -32,14 +34,14 @@ fn charge_json_retained_bytes(bytes: usize) -> Result<(), &'static str> {
     })
 }
 
-fn with_json_retained_budget<T>(action: impl FnOnce() -> T) -> T {
+pub(super) fn with_json_retained_budget<T>(action: impl FnOnce() -> T) -> T {
     let budget = JsonRetainedBudget::new();
     let result = action();
     drop(budget);
     result
 }
 
-fn with_json_service_budgets<T>(limit: usize, action: impl FnOnce() -> T) -> T {
+pub(super) fn with_json_service_budgets<T>(limit: usize, action: impl FnOnce() -> T) -> T {
     struct RestoreCodeBudget(Option<usize>);
     impl Drop for RestoreCodeBudget {
         fn drop(&mut self) {
@@ -56,7 +58,7 @@ fn with_json_service_budgets<T>(limit: usize, action: impl FnOnce() -> T) -> T {
     result
 }
 
-fn deserialize_json_code_text<'de, D>(deserializer: D) -> Result<String, D::Error>
+pub(super) fn deserialize_json_code_text<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -76,7 +78,7 @@ where
     Ok(value)
 }
 
-fn deserialize_json_retained_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+pub(super) fn deserialize_json_retained_string<'de, D>(deserializer: D) -> Result<String, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -85,7 +87,7 @@ where
     Ok(value)
 }
 
-fn deserialize_optional_json_retained_string<'de, D>(
+pub(super) fn deserialize_optional_json_retained_string<'de, D>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error>
 where
@@ -99,7 +101,9 @@ where
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonRetainedString(#[serde(deserialize_with = "deserialize_json_retained_string")] String);
+pub(super) struct JsonRetainedString(
+    #[serde(deserialize_with = "deserialize_json_retained_string")] pub(super) String,
+);
 
 #[cfg(test)]
 mod json_code_budget_tail_tests {
