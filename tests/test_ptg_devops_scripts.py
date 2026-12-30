@@ -1,9 +1,8 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-import importlib.util
 import asyncio
+import importlib.util
 from pathlib import Path
-
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts" / "devops"
 
@@ -21,6 +20,7 @@ def test_ptg_devops_scripts_import_without_database_connection():
     for module_name in (
         "ptg2_rebuild_snapshot_from_options",
         "ptg2_remove_source_snapshot",
+        "ptg2_retire_source_predecessor",
         "ptg2_strict_v3_cutover_ready",
     ):
         assert _load_script(module_name).__name__ == module_name
@@ -60,9 +60,7 @@ def test_cutover_requires_idle_valid_pointers():
                 }
             ]
 
-    readiness = asyncio.run(
-        module.collect_cutover_readiness(Executor(), schema_name="mrf")
-    )
+    readiness = asyncio.run(module.collect_cutover_readiness(Executor(), schema_name="mrf"))
 
     assert readiness["ready"] is True
     assert readiness["pointer_count"] == 7
@@ -104,9 +102,7 @@ def test_cutover_rejects_legacy_or_active():
                 }
             ]
 
-    readiness = asyncio.run(
-        module.collect_cutover_readiness(Executor(), schema_name="mrf")
-    )
+    readiness = asyncio.run(module.collect_cutover_readiness(Executor(), schema_name="mrf"))
 
     assert readiness["ready"] is False
     assert readiness["active_import_run_count"] == 1
@@ -195,7 +191,9 @@ def test_ptg_rebuild_uses_first_reachable_uhc_toc_candidate(monkeypatch):
         )
     )
 
-    assert resolved == "https://transparency-in-coverage.uhc.com/api/v1/uhc/blobs/download/2026-07-01/example_index.json"
+    assert (
+        resolved == "https://transparency-in-coverage.uhc.com/api/v1/uhc/blobs/download/2026-07-01/example_index.json"
+    )
     assert checked_urls == [
         "https://mrfstore.uhc.com/public-mrf/2026-07-01/example_index.json?sig=stale",
         "https://mrfstore.uhc.com/public-mrf/2026-07-01/example_index.json",

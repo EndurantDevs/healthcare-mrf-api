@@ -32,6 +32,15 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot-id", required=True, help="Snapshot id to inspect or remove.")
     parser.add_argument("--source-key", help="Expected source key for a safety cross-check.")
+    parser.add_argument(
+        "--expected-generation",
+        choices=("shared_blocks_v3", "shared_blocks_v4"),
+        help="Require the target snapshot to match this storage generation.",
+    )
+    parser.add_argument(
+        "--expected-active-v4-successor",
+        help="Require this published shared_blocks_v4 snapshot to be the active pointer for the source.",
+    )
     parser.add_argument("--execute", action="store_true", help="Drop tables and delete metadata. Default is dry-run.")
     return parser
 
@@ -45,6 +54,8 @@ async def _execute_removal(cli_args: argparse.Namespace) -> dict[str, Any]:
     remove_request_by_name = {
         "snapshot_id": cli_args.snapshot_id.strip(),
         "source_key": str(cli_args.source_key or "").strip() or None,
+        "expected_generation": cli_args.expected_generation,
+        "expected_active_v4_successor": str(cli_args.expected_active_v4_successor or "").strip() or None,
     }
     if cli_args.execute:
         return await remove_ptg2_source_snapshot(**remove_request_by_name)
