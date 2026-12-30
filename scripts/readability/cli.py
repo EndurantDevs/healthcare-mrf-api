@@ -211,6 +211,7 @@ def _print_issue(issue: dict[str, Any]) -> None:
         or issue.get("name")
         or issue.get("reason")
         or issue.get("pattern")
+        or issue.get("files")
         or issue.get("lines")
         or issue.get("depth")
     )

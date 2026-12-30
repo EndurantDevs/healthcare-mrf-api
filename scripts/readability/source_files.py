@@ -6,6 +6,7 @@ import ast
 import hashlib
 import re
 import subprocess
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,7 @@ from .function_names import _FunctionNameCollector, confusable_function_name_iss
 from .function_visitor import FunctionVisitor
 from .importer_guards import collect_file_importer_guard_issues
 from .model import DEFAULT_ISSUE_CATEGORIES, Issue
+from .rust_test_modules import is_rust_trivia_line, rust_external_test_module_paths
 
 
 def collect_issues(
@@ -31,12 +33,13 @@ def collect_issues(
     patterns = compile_suppression_patterns(config)
     issues_by_category: dict[str, list[Issue]] = {category: [] for category in DEFAULT_ISSUE_CATEGORIES}
     source_files = _iter_source_files(repo_root, config)
+    rust_test_only_paths = rust_external_test_module_paths(source_files, _rust_test_module_ranges)
     function_name_collector = _FunctionNameCollector()
     for path in source_files:
         split_issue = _split_module_name_issue(repo_root, path)
         if split_issue:
             issues_by_category[split_issue.category].append(split_issue)
-        for issue in _analyze_file(repo_root, path, config, function_name_collector):
+        for issue in _analyze_file(repo_root, path, config, function_name_collector, rust_test_only_paths):
             issues_by_category[issue.category].append(issue)
         issues_by_category["inline_suppressions"].extend(_find_inline_suppressions(repo_root, path, patterns))
         if path.suffix == ".py":
@@ -45,6 +48,7 @@ def collect_issues(
     issues_by_category["confusable_function_names"].extend(
         confusable_function_name_issues(function_name_collector, name_exceptions)
     )
+    issues_by_category["package_fan_out"].extend(_package_fan_out_issues(repo_root, source_files, config))
     if base_revision:
         issues_by_category["huge_file_growth"].extend(
             _huge_file_growth_issues(repo_root, source_files, config, base_revision)
@@ -91,6 +95,48 @@ def _is_file_length_path(relative: str, config: dict[str, Any]) -> bool:
     return any(relative == root or relative.startswith(f"{root.rstrip('/')}/") for root in roots)
 
 
+def _is_package_fan_out_path(relative: str, config: dict[str, Any]) -> bool:
+    roots = readability_options(config).get("package_fan_out_roots", [])
+    return any(relative == root or relative.startswith(f"{root.rstrip('/')}/") for root in roots)
+
+
+def _package_fan_out_issues(
+    repo_root: Path,
+    source_files: list[Path],
+    config: dict[str, Any],
+) -> list[Issue]:
+    max_direct_files = threshold(config, "max_direct_python_files_per_package", 25)
+    if max_direct_files <= 0:
+        return []
+    direct_counts: Counter[str] = Counter()
+    for path in source_files:
+        if path.suffix != ".py" or path.name == "__init__.py":
+            continue
+        relative = path.relative_to(repo_root).as_posix()
+        if not _is_package_fan_out_path(relative, config):
+            continue
+        parent = path.parent.relative_to(repo_root).as_posix()
+        direct_counts[parent] += 1
+    issues: list[Issue] = []
+    for directory, file_count in sorted(direct_counts.items()):
+        if file_count <= max_direct_files:
+            continue
+        issues.append(
+            Issue(
+                "package_fan_out",
+                f"package_fan_out:{directory}",
+                directory,
+                {
+                    "line": 1,
+                    "files": file_count,
+                    "limit": max_direct_files,
+                    "name": f"{file_count} direct Python files (limit {max_direct_files})",
+                },
+            )
+        )
+    return issues
+
+
 def _split_module_name_issue(repo_root: Path, path: Path) -> Issue | None:
     relative = path.relative_to(repo_root).as_posix()
     if re.search(r"_part_\d+\.(?:py|ts|tsx)$", relative):
@@ -115,7 +161,7 @@ def _split_module_name_issue(repo_root: Path, path: Path) -> Issue | None:
 
 def _suppression_fingerprint(path: str, pattern_name: str, line: str) -> str:
     normalized = " ".join(line.strip().split())
-    digest = hashlib.sha1(f"{path}:{pattern_name}:{normalized}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha1(f"{path}:{pattern_name}:{normalized}".encode()).hexdigest()[:12]
     return f"inline_suppression:{path}:{pattern_name}:{digest}"
 
 
@@ -174,7 +220,7 @@ def _comment_noise_issue(
         return None
     if not any(pattern.search(comment) for pattern in patterns):
         return None
-    digest = hashlib.sha1(f"{relative}:{line_number}:{comment}".encode("utf-8")).hexdigest()[:12]
+    digest = hashlib.sha1(f"{relative}:{line_number}:{comment}".encode()).hexdigest()[:12]
     return Issue(
         "comment_noise",
         f"comment_noise:{relative}:{digest}",
@@ -188,9 +234,15 @@ def _analyze_file(
     path: Path,
     config: dict[str, Any],
     function_name_collector: _FunctionNameCollector,
+    rust_test_only_paths: set[Path] | None = None,
 ) -> list[Issue]:
     relative = path.relative_to(repo_root).as_posix()
-    issues = _file_size_issues(relative, path, config) if _is_file_length_path(relative, config) else []
+    is_rust_test_only = bool(rust_test_only_paths and path.resolve() in rust_test_only_paths)
+    issues = (
+        _file_size_issues(relative, path, config)
+        if _is_file_length_path(relative, config) and not is_rust_test_only
+        else []
+    )
     if path.suffix != ".py":
         return issues
     try:
@@ -582,7 +634,7 @@ def _rust_test_module_ranges(lines: list[str]) -> list[tuple[int, int]]:
         declaration = cfg_match.group(1)
         if not declaration:
             declaration_index += 1
-            while declaration_index < len(lines) and _RUST_ATTRIBUTE.match(lines[declaration_index]):
+            while declaration_index < len(lines) and is_rust_trivia_line(lines[declaration_index]):
                 declaration_index += 1
             if declaration_index >= len(lines):
                 break
@@ -617,19 +669,45 @@ def _rust_non_test_line_count(path: Path) -> int:
 
 
 def _file_size_issues(relative: str, path: Path, config: dict[str, Any]) -> list[Issue]:
+    max_file_lines = threshold(config, "max_file_lines", 1500)
     if path.suffix == ".rs":
         file_lines = _rust_non_test_line_count(path)
-        max_file_lines = threshold(config, "max_rust_file_lines", 800)
-    else:
-        file_lines = _line_count(path)
-        max_file_lines = threshold(config, "max_file_lines", 1500)
+        max_rust_file_lines = threshold(config, "max_rust_file_lines", 800)
+        if file_lines > max_file_lines:
+            return [
+                Issue(
+                    "oversized_files",
+                    f"oversized_file:{relative}",
+                    relative,
+                    {
+                        "lines": file_lines,
+                        "limit": max_file_lines,
+                        "name": f"{file_lines} lines (limit {max_file_lines})",
+                    },
+                )
+            ]
+        if file_lines <= max_rust_file_lines:
+            return []
+        return [
+            Issue(
+                "long_files",
+                f"long_file:{relative}",
+                relative,
+                {"lines": file_lines, "limit": max_rust_file_lines},
+            )
+        ]
+    file_lines = _line_count(path)
     if file_lines <= max_file_lines:
         return []
     return [
         Issue(
-            "long_files",
-            f"long_file:{relative}",
+            "oversized_files",
+            f"oversized_file:{relative}",
             relative,
-            {"lines": file_lines, "limit": max_file_lines},
+            {
+                "lines": file_lines,
+                "limit": max_file_lines,
+                "name": f"{file_lines} lines (limit {max_file_lines})",
+            },
         )
     ]
