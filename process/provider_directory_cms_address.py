@@ -51,6 +51,11 @@ _MODULES = (
     "process.provider_directory_cms_archive",
     "process.provider_directory_cms_desired_fence",
     "process.entity_address_unified",
+    "process.addresses",
+    "process.addresses.sql_templates",
+    "process.addresses.inference_sql",
+    "process.addresses.facility_candidate_sql",
+    "process.addresses.source_select_sql",
     "process.address_corroboration_phase",
     "process.address_corroboration_scoring",
     "process.address_corroboration_aliases",
@@ -139,6 +144,12 @@ def _mapping_digest(*, registry_source=False) -> str:
         if source_path is None or not source_path.endswith(".py"):
             raise RuntimeError("cms_address_mapper_source_unavailable")
         hashes_by_module[name] = hashlib.sha256(Path(source_path).read_bytes()).hexdigest()
+    sql_templates = importlib.import_module("process.addresses.sql_templates")
+    sql_paths = sql_templates.entity_address_sql_template_paths()
+    if not sql_paths:
+        raise RuntimeError("cms_address_mapper_source_unavailable")
+    for sql_path in sql_paths:
+        hashes_by_module[f"sql/{sql_path.name}"] = hashlib.sha256(sql_path.read_bytes()).hexdigest()
     hashes_by_module["native_entity_address_rows"] = importlib.import_module(
         "process.entity_address_rows_native"
     ).native_preparation_identity()
