@@ -101,12 +101,92 @@ def _renew_highmark_pre_request_failure(directory, checkpoint, resource, config,
     return _renewed_partition_payload(directory, checkpoint, config, resume.plan)
 
 
+def _has_open_pre_census(directory, config, plan, census) -> bool:
+    """Confirm pre-census integrity before post-census for an incomplete first pass."""
+    if census.failure is not None or plan.pending_count_windows():
+        return False
+    leaf_total = sum(leaf.count or 0 for leaf in plan.leaf_windows())
+    if config.census_mode == directory.leaf_census.CONTRACT:
+        if (
+            census.capped is not None
+            or not census.leaf_sum
+            or census.leaf_sum.get("count_pre") is None
+            or census.leaf_sum.get("count_post") is not None
+        ):
+            return False
+        try:
+            directory.leaf_census.validate(census, plan)
+        except ValueError:
+            return False
+        return True
+    if config.versioned_search_limit is not None:
+        if census.leaf_sum is not None or census.capped is None:
+            return False
+        try:
+            directory.capped_partition.validate_census(census.capped)
+        except ValueError:
+            return False
+        return (
+            census.capped["count_pre"] == leaf_total
+            and census.capped["count_post"] is None
+            and census.capped["before_start_post"] is None
+            and census.capped["after_end_post"] is None
+        )
+    if config.census_mode is not None or census.capped is not None or census.leaf_sum is not None:
+        return False
+    root = plan.windows["root"]
+    return (
+        type(census.unfiltered_pre) is int
+        and type(census.ranged_root_pre) is int
+        and type(root.count) is int
+        and census.unfiltered_pre == census.ranged_root_pre == root.count == leaf_total
+        and census.ranged_root_post is None
+        and census.unfiltered_post is None
+    )
+
+
+def _recover_uncommitted_incomplete_window(directory, config, plan, census, rows_processed):
+    """Reopen one uncommitted first-pass incomplete window on direct failed retry."""
+    failure = plan.failure
+    if (
+        failure is None
+        or failure.code != "incomplete_window"
+        or failure.message != "window acquisition was incomplete"
+        or not isinstance(failure.window_id, str)
+        or type(rows_processed) is not int
+        or any(
+            window.passes and window.state is not directory.time_partition.WindowState.READY
+            for window in plan.windows.values()
+        )
+    ):
+        return None
+    window = plan.windows.get(failure.window_id)
+    root = plan.windows["root"]
+    if (
+        not window
+        or window.passes
+        or window.state is not directory.time_partition.WindowState.READY
+        or any(f"{window.window_id}.{index}" in plan.windows for index in (0, 1))
+        or window.count is None
+        or window.count < 1
+        or root.start != config.start
+        or (config.end is not None and root.end != config.end)
+    ):
+        return None
+    committed_rows = sum((leaf.count or 0) * len(leaf.passes) for leaf in plan.leaf_windows())
+    partial_rows = rows_processed - committed_rows
+    if not 0 <= partial_rows < window.count or partial_rows % config.page_count:
+        return None
+    if not _has_open_pre_census(directory, config, plan, census):
+        return None
+    plan.failure = None
+    return committed_rows
+
+
 def _recover_first_pass_checkpoint(directory, base, resource, config, checkpoint, resume, *, retry_incomplete):
     """Project the same repair for transition checks and verified acquisition retries."""
     if (
         resume.plan.failure is None
-        or base not in directory.highmark.CHUNKED_API_BASES
-        or _json(checkpoint["source_ids"]) != [directory.highmark.companion_source_id(directory, base)]
         or checkpoint["resource_type"] != directory._last_updated_partition_checkpoint_resource_type(resource)
         or checkpoint["state"] != "active"
         or checkpoint["completed_at"] is not None
@@ -115,15 +195,27 @@ def _recover_first_pass_checkpoint(directory, base, resource, config, checkpoint
         or _json(checkpoint["completeness_json"]) != {}
     ):
         return None
-    return directory.highmark.recover_first_pass(
+    if base in directory.highmark.CHUNKED_API_BASES and _json(checkpoint["source_ids"]) == [
+        directory.highmark.companion_source_id(directory, base)
+    ]:
+        return directory.highmark.recover_first_pass(
+            directory,
+            base,
+            resource,
+            config,
+            resume.plan,
+            resume.census,
+            checkpoint["rows_processed"],
+            retry_incomplete=retry_incomplete,
+        )
+    if not retry_incomplete:
+        return None
+    return _recover_uncommitted_incomplete_window(
         directory,
-        base,
-        resource,
         config,
         resume.plan,
         resume.census,
         checkpoint["rows_processed"],
-        retry_incomplete=retry_incomplete,
     )
 
 
