@@ -433,8 +433,9 @@ _LOCATOR_SOURCE_SPECS = (
         primary_health_partners_directory,
         "primary-health-partners",
         "Primary Health Partners",
-        "Direct primary care clinic directory of clinicians and their offices. It states no insurance network "
-        "membership. The public WordPress pages print no NPI, so clinicians are matched to NPPES by name and office.",
+        "Direct primary care clinic directory covering Primary Health Partners clinicians and offices as one "
+        "searchable clinic network. It states no insurance plans. The public WordPress pages print no NPI, so "
+        "clinicians are matched to NPPES by name and office.",
     ),
 )
 

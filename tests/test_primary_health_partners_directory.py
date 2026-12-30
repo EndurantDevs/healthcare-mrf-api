@@ -12,6 +12,7 @@ from process import primary_health_partners_directory_capture as capture_module
 from process import primary_health_partners_directory_contract as contract
 from process import primary_health_partners_directory_integration as integration
 from process.health_system_directory_normalization import Office
+from process.registry_fhir_catalog_extraction import extract_fhir_catalog_batch
 
 
 def _location_card(slug: str, heading: str, phone: str, address_text: str) -> str:
@@ -198,7 +199,7 @@ async def test_capture_retains_wp_evidence_replays_without_fetch_and_emits_m5(tm
     assert first.proof["origin_requests"] == 2
     assert first.proof["resource_counts"] == {
         "Location": 3,
-        "Organization": 4,
+        "Organization": 5,
         "OrganizationAffiliation": 3,
         "Practitioner": 3,
         "PractitionerRole": 3,
@@ -220,6 +221,65 @@ async def test_capture_retains_wp_evidence_replays_without_fetch_and_emits_m5(tm
         if resource["resourceType"] == "Practitioner"
     }
     assert practitioner_npis == {"1234567893", "1003000126", "1992999876"}
+
+
+@pytest.mark.asyncio
+async def test_capture_emits_plannet_network_and_catalog_edges(tmp_path, monkeypatch):
+    """Emit one Plan-Net ntwk Organization linked from PractitionerRole and extractable by catalog sync."""
+    _stub_capture_env(tmp_path, monkeypatch)
+    capture = await capture_module.capture_primary_health_partners_directory(
+        SimpleNamespace(), "run-php-net", progress=_ignore, cancel_check=_ignore
+    )
+
+    network_orgs = [
+        resource
+        for resource in capture.resources
+        if resource["resourceType"] == "Organization" and resource["id"] == contract.NETWORK_ORG_ID
+    ]
+    assert len(network_orgs) == 1
+    assert network_orgs[0]["name"] == contract.NETWORK_NAME
+    assert network_orgs[0]["alias"] == list(contract.NETWORK_ALIASES)
+    assert network_orgs[0]["meta"]["profile"] == [
+        "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/plannet-Network"
+    ]
+    assert network_orgs[0]["type"][0]["coding"][0]["code"] == "ntwk"
+    assert network_orgs[0]["partOf"] == {"reference": f"Organization/{contract.URN}-health-system"}
+
+    roles = [resource for resource in capture.resources if resource["resourceType"] == "PractitionerRole"]
+    assert len(roles) == 3
+    for role in roles:
+        assert role["extension"] == [
+            {
+                "url": "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/network-reference",
+                "valueReference": {"reference": f"Organization/{contract.NETWORK_ORG_ID}"},
+            }
+        ]
+    affiliations = [resource for resource in capture.resources if resource["resourceType"] == "OrganizationAffiliation"]
+    assert all("network" not in affiliation for affiliation in affiliations)
+
+    catalog_rows = [
+        {
+            "resource_type": resource["resourceType"],
+            "resource_id": resource["id"],
+            "payload_hash": "0" * 64,
+            "payload_json": resource,
+        }
+        for resource in capture.resources
+        if resource["resourceType"] in {"Organization", "OrganizationAffiliation", "PractitionerRole"}
+    ]
+    catalog_batch = extract_fhir_catalog_batch(catalog_rows, profile="raw_fhir")
+    declared_networks = [org for org in catalog_batch.organizations if org.declared_network]
+    assert len(declared_networks) == 1
+    assert declared_networks[0].resource_id == contract.NETWORK_ORG_ID
+    assert declared_networks[0].name == contract.NETWORK_NAME
+    assert declared_networks[0].aliases == contract.NETWORK_ALIASES
+    assert len(catalog_batch.edges) == 3
+    assert all(
+        edge.owner_resource_type == "PractitionerRole"
+        and edge.network_resource_id == contract.NETWORK_ORG_ID
+        and edge.resolution_reason is None
+        for edge in catalog_batch.edges
+    )
 
 
 @pytest.mark.asyncio

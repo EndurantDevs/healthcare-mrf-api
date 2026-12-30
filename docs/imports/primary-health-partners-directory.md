@@ -9,7 +9,9 @@ requests use direct verified HTTPS and stop on access denial or malformed data.
 
 Primary Health Partners is a Direct Primary Care clinic group, not an insurer.
 The directory records where each clinician practices across the clinic locations
-and emits no insurance network membership.
+and models the clinic group as one Plan-Net `Organization` (`ntwk`) so its
+clinicians can be filtered as a single searchable clinic network. It emits no
+insurance plans.
 
 ## Completeness
 
@@ -44,6 +46,9 @@ A clinician with no match or conflicting matches is excluded.
 
 - Each clinic becomes an active `Location` and a practice `Organization` linked
   to the root `Primary Health Partners` `Organization` via `OrganizationAffiliation`.
+- One Plan-Net `plannet-Network` `Organization` (`primary-health-partners-network`,
+  type `ntwk`) represents the Direct Primary Care clinic network.
 - Each matched clinician becomes a `Practitioner` keyed by NPI, with one
-  `PractitionerRole` per clinic carrying the clinic phone and publisher specialty
-  text under `urn:primary-health-partners:specialty`.
+  `PractitionerRole` per clinic carrying the clinic phone, publisher specialty
+  text under `urn:primary-health-partners:specialty`, and a Plan-Net
+  `network-reference` extension pointing to `Organization/primary-health-partners-network`.

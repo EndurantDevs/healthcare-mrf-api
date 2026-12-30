@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Join the provider pages of one health system into Plan-Net resources that name no insurance network."""
+"""Join the provider pages of one health system into Plan-Net resources, with an optional clinic network."""
 
 from __future__ import annotations
 
@@ -7,7 +7,14 @@ import re
 from collections import Counter
 from typing import NamedTuple
 
-from process.provider_roster_directory_normalization import _NPI, _id, _organization, _reference, _resource
+from process.provider_roster_directory_normalization import (
+    _NPI,
+    _PLANNET,
+    _id,
+    _organization,
+    _reference,
+    _resource,
+)
 
 # A box is where mail goes: never an office, and not the suite of the street address it is printed with.
 PO_BOX = re.compile(r"P\.?\s*O\.?\s*Box\b", re.I)
@@ -70,6 +77,9 @@ class _Directory:
     def __init__(self, contract, profiles):
         self._contract = contract
         self._health_system_id = f"{contract.URN}-health-system"
+        self._network_id = getattr(contract, "NETWORK_ORG_ID", None)
+        self._network_name = getattr(contract, "NETWORK_NAME", contract.ORG_NAME)
+        self._network_aliases = tuple(getattr(contract, "NETWORK_ALIASES", ()))
         self.sites = set()
         self.names_by_npi = {}
         self.specialties_by_npi = {}
@@ -87,6 +97,15 @@ class _Directory:
         for site in sorted(self.sites):
             yield self._location(site)
         yield _organization(self._health_system_id, self._contract.ORG_NAME, "prvgrp")
+        if self._network_id:
+            yield _organization(
+                self._network_id,
+                self._network_name,
+                "ntwk",
+                partOf=_reference("Organization", self._health_system_id),
+                identifier=[{"system": f"urn:{self._contract.URN}:network", "value": self._network_id}],
+                **({"alias": list(self._network_aliases)} if self._network_aliases else {}),
+            )
         practices = sorted({site.name for site in self.sites if site.name})
         for practice in practices:
             yield _organization(
@@ -136,6 +155,18 @@ class _Directory:
 
     def _role(self, npi, site, phones):
         practice = site.name and _id("practice", site.name)
+        network_fields = (
+            {
+                "extension": [
+                    {
+                        "url": _PLANNET + "network-reference",
+                        "valueReference": _reference("Organization", self._network_id),
+                    }
+                ]
+            }
+            if self._network_id
+            else {}
+        )
         return _resource(
             "PractitionerRole",
             _id("role", npi, *site),
@@ -144,6 +175,7 @@ class _Directory:
             organization=_reference("Organization", practice or self._health_system_id),
             location=[_reference("Location", _id("site", *site))],
             specialty=[_specialty(self._contract.URN, label) for label in sorted(self.specialties_by_npi[npi])],
+            **network_fields,
             **_telecom(phones),
         )
 
