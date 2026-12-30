@@ -7,66 +7,40 @@ Revises: 20260810000000_provider_directory_reviewed_subset_bounded_drift
 
 from __future__ import annotations
 
-from functools import lru_cache
 import importlib.util
+from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
 
 from alembic import op
 
-
-revision = (
-    "20260810010000_provider_directory_reviewed_subset_terminal_disposition"
-)
-down_revision = (
-    "20260810000000_provider_directory_reviewed_subset_bounded_drift"
-)
+revision = "20260810010000_provider_directory_reviewed_subset_terminal_disposition"
+down_revision = "20260810000000_provider_directory_reviewed_subset_bounded_drift"
 branch_labels = None
 depends_on = None
 
 
-_PREDECESSOR_FILE = (
-    "20260810000000_provider_directory_reviewed_subset_bounded_drift.py"
-)
+_PREDECESSOR_FILE = "20260810000000_provider_directory_reviewed_subset_bounded_drift.py"
 _MARKER = "provider_directory_reviewed_subset_terminal_disposition_v1"
 _LEGACY_MARKER = "provider_directory_reviewed_subset_abandonment_v1"
-_CONTRACT = (
-    "healthporta.provider-directory.reviewed-subset-terminal-disposition.v1"
-)
+_CONTRACT = "healthporta.provider-directory.reviewed-subset-terminal-disposition.v1"
 _REASON = "bounded_advertised_count_drift_with_retained_progress"
 _STATUS = "acquisition_abandoned"
 _PRIOR_STATUS = "failed"
 _VALID = "provider_directory_subset_terminal_disposition_valid"
-_DATASET_CONSTRAINT = (
-    "pd_subset_terminal_disposition_dataset_consistency_guard"
-)
-_CHECKPOINT_CONSTRAINT = (
-    "provider_directory_subset_terminal_disposition_checkpoint_guard"
-)
+_DATASET_CONSTRAINT = "pd_subset_terminal_disposition_dataset_consistency_guard"
+_CHECKPOINT_CONSTRAINT = "provider_directory_subset_terminal_disposition_checkpoint_guard"
 _STABLE_COMPLETE = "stable_complete"
 _COUNT_DRIFT = "terminal_count_drift"
 _RETRYABLE_HTTP_500 = "retryable_http_500"
 _FETCH_MODE = "server_issued_traversal_subset"
-_BLOCKED_CENSUS_DRIFT = (
-    "provider_directory_current_version_census_completeness_blocked:"
-    "census_drift"
-)
-_RETRYABLE_HTTP_500_ERROR = (
-    "provider_directory_current_version_census_completeness_retryable:"
-    "http_500"
-)
-_STRATEGY_VERSION = (
-    "provider-directory-fhir-server-issued-traversal-subset-v3"
-)
+_BLOCKED_CENSUS_DRIFT = "provider_directory_current_version_census_completeness_blocked:census_drift"
+_RETRYABLE_HTTP_500_ERROR = "provider_directory_current_version_census_completeness_retryable:http_500"
+_STRATEGY_VERSION = "provider-directory-fhir-server-issued-traversal-subset-v3"
 _SEMANTICS = "server-issued-traversal-subset"
 _TRAVERSAL_VERSION = "provider-directory-fhir-smile-logical-offset-v3"
-_CANONICALIZATION_VERSION = (
-    "provider-directory-fhir-returned-resource-json-v2"
-)
-_COMPLETION_SCOPES_JSON = (
-    '["advertised-count-stability","source-issued-continuation",'
-    '"returned-resource-content"]'
-)
+_CANONICALIZATION_VERSION = "provider-directory-fhir-returned-resource-json-v2"
+_COMPLETION_SCOPES_JSON = '["advertised-count-stability","source-issued-continuation","returned-resource-content"]'
 _SOURCE_PROFILE_RESOURCE_TYPES = (
     "InsurancePlan",
     "PractitionerRole",
@@ -210,12 +184,8 @@ _COMPLETED_PROOF_FIELDS = (
     "unique_candidate_rows",
     "unreturned_count",
 )
-_STABLE_COMPLETE_PROOF_FIELDS = tuple(
-    sorted((*_ACTIVE_PROOF_FIELDS, *_COMPLETED_PROOF_FIELDS))
-)
-_COUNT_DRIFT_PROOF_FIELDS = tuple(
-    sorted((*_STABLE_COMPLETE_PROOF_FIELDS, "failure"))
-)
+_STABLE_COMPLETE_PROOF_FIELDS = tuple(sorted((*_ACTIVE_PROOF_FIELDS, *_COMPLETED_PROOF_FIELDS)))
+_COUNT_DRIFT_PROOF_FIELDS = tuple(sorted((*_STABLE_COMPLETE_PROOF_FIELDS, "failure")))
 
 
 @lru_cache(maxsize=1)
@@ -226,9 +196,7 @@ def _predecessor() -> ModuleType:
         path,
     )
     if module_spec is None or module_spec.loader is None:
-        raise RuntimeError(
-            "provider directory bounded-drift revision is unavailable"
-        )
+        raise RuntimeError("provider directory bounded-drift revision is unavailable")
     migration = importlib.util.module_from_spec(module_spec)
     module_spec.loader.exec_module(migration)
     return migration
@@ -245,12 +213,7 @@ def _abandonment() -> ModuleType:
 def _resource_array_sql() -> str:
     subset = _subset()
     return (
-        "ARRAY["
-        + ", ".join(
-            subset._ql(resource_type)
-            for resource_type in subset._SUBSET_RESOURCE_TYPES
-        )
-        + "]::text[]"
+        "ARRAY[" + ", ".join(subset._ql(resource_type) for resource_type in subset._SUBSET_RESOURCE_TYPES) + "]::text[]"
     )
 
 
@@ -258,10 +221,7 @@ def _source_profile_resource_array_sql() -> str:
     subset = _subset()
     return (
         "ARRAY["
-        + ", ".join(
-            subset._ql(resource_type)
-            for resource_type in _SOURCE_PROFILE_RESOURCE_TYPES
-        )
+        + ", ".join(subset._ql(resource_type) for resource_type in _SOURCE_PROFILE_RESOURCE_TYPES)
         + "]::text[]"
     )
 
@@ -284,10 +244,7 @@ def _lock_relations(schema: str) -> None:
     )
     op.execute(
         "LOCK TABLE "
-        + ", ".join(
-            subset._qf(schema, relation_name)
-            for relation_name in relation_names
-        )
+        + ", ".join(subset._qf(schema, relation_name) for relation_name in relation_names)
         + " IN ACCESS EXCLUSIVE MODE;"
     )
 
@@ -487,11 +444,7 @@ def _source_contract_identity_sql(source_alias: str, proof_sql: str) -> str:
         + _text_sha256_sql(
             source_metadata
             + " #>> "
-            + subset._ql(
-                "{provider_directory_current_version_census_start_urls,"
-                + resource_type
-                + "}"
-            )
+            + subset._ql("{provider_directory_current_version_census_start_urls," + resource_type + "}")
         )
         for resource_type in _SOURCE_PROFILE_RESOURCE_TYPES
     )
@@ -560,21 +513,14 @@ def _valid_function_sql(schema: str) -> str:
     drift_proof_fields = _json_fields_sql(_COUNT_DRIFT_PROOF_FIELDS)
     resources = _resource_array_sql()
     diagnostic_integers_valid = " AND ".join(
-        "(" + _number_sql("diagnostic -> " + subset._ql(field_name)) + ")"
-        for field_name in _DIAGNOSTIC_INTEGER_FIELDS
+        "(" + _number_sql("diagnostic -> " + subset._ql(field_name)) + ")" for field_name in _DIAGNOSTIC_INTEGER_FIELDS
     )
     diagnostic_numbers_valid = " AND ".join(
-        "("
-        + _nonnegative_json_number_sql(
-            "diagnostic -> " + subset._ql(field_name)
-        )
-        + ")"
+        "(" + _nonnegative_json_number_sql("diagnostic -> " + subset._ql(field_name)) + ")"
         for field_name in _DIAGNOSTIC_NUMBER_FIELDS
     )
     diagnostic_booleans_valid = " AND ".join(
-        "pg_catalog.jsonb_typeof(diagnostic -> "
-        + subset._ql(field_name)
-        + ") = 'boolean'"
+        "pg_catalog.jsonb_typeof(diagnostic -> " + subset._ql(field_name) + ") = 'boolean'"
         for field_name in _DIAGNOSTIC_BOOLEAN_FIELDS
     )
     expected_coverage = _expected_coverage_sql(evidence_sha256_ref)
@@ -719,9 +665,7 @@ def _valid_function_sql(schema: str) -> str:
            OR candidate_metadata ->> 'acquisition_root_run_id'
                 IS DISTINCT FROM candidate_row.acquisition_root_run_id
            OR ({reviewed_policy}) IS DISTINCT FROM TRUE
-           OR ({_sha_scalar_invalid_sql(
-                "candidate_metadata -> 'verification_source_scope_hash'"
-              )})
+           OR ({_sha_scalar_invalid_sql("candidate_metadata -> 'verification_source_scope_hash'")})
            OR candidate_metadata ->> 'verification_source_scope_hash'
                 = marker ->> 'source_scope_sha256'
            OR pg_catalog.jsonb_typeof(
@@ -812,18 +756,10 @@ def _valid_function_sql(schema: str) -> str:
                OR NOT (disposition ?& ARRAY[{disposition_fields}]::text[])
                OR disposition - ARRAY[{disposition_fields}]::text[]
                     <> '{{}}'::jsonb
-               OR ({_sha_scalar_invalid_sql(
-                    "disposition -> 'diagnostic_sha256'"
-                  )})
-               OR ({_sha_scalar_invalid_sql(
-                    "disposition -> 'checkpoint_proof_sha256'"
-                  )})
-               OR ({_sha_scalar_invalid_sql(
-                    "disposition -> 'start_url_sha256'"
-                  )})
-               OR ({_sha_scalar_invalid_sql(
-                    "disposition -> 'recent_cursor_hashes_sha256'"
-                  )})
+               OR ({_sha_scalar_invalid_sql("disposition -> 'diagnostic_sha256'")})
+               OR ({_sha_scalar_invalid_sql("disposition -> 'checkpoint_proof_sha256'")})
+               OR ({_sha_scalar_invalid_sql("disposition -> 'start_url_sha256'")})
+               OR ({_sha_scalar_invalid_sql("disposition -> 'recent_cursor_hashes_sha256'")})
                OR disposition ->> 'diagnostic_sha256' IS DISTINCT FROM
                     {evidence_sha256_ref}(diagnostic)
                OR disposition ->> 'checkpoint_proof_sha256' IS DISTINCT FROM
@@ -860,9 +796,7 @@ def _valid_function_sql(schema: str) -> str:
                OR checkpoint_row.pages_processed < 0
                OR checkpoint_row.rows_processed < 0
                OR checkpoint_row.start_url_hash !~ '^[0-9a-f]{{64}}$'
-               OR ({_sha_array_invalid_sql(
-                    'checkpoint_row.recent_cursor_hashes::jsonb'
-               )})
+               OR ({_sha_array_invalid_sql("checkpoint_row.recent_cursor_hashes::jsonb")})
                OR ({recent_history_invalid})
                OR disposition -> 'checkpoint_pages' IS DISTINCT FROM
                     pg_catalog.to_jsonb(checkpoint_row.pages_processed)
@@ -931,7 +865,7 @@ def _valid_function_sql(schema: str) -> str:
                OR NULLIF(proof ->> 'cutoff', '') IS NULL
                OR proof ->> 'cutoff' !~
                     '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}T'
-                    '[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}\.[0-9]{{6}}Z$'
+                    '[0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}\\.[0-9]{{6}}Z$'
                OR ({_sha_scalar_invalid_sql("proof -> 'contract_identity'")})
                OR pg_catalog.jsonb_typeof(proof -> 'campaign_id')
                     IS DISTINCT FROM 'string'
@@ -957,7 +891,7 @@ def _valid_function_sql(schema: str) -> str:
                     SELECT 1
                       FROM pg_catalog.jsonb_each(page_geometry)
                            AS geometry(field_name, field_value)
-                     WHERE NOT ({_number_sql('geometry.field_value')})
+                     WHERE NOT ({_number_sql("geometry.field_value")})
                )
                OR page_geometry -> 'version' <> '2'::jsonb
                OR page_geometry -> 'page_count'
@@ -977,8 +911,8 @@ def _valid_function_sql(schema: str) -> str:
                OR (page_geometry ->> 'empty_pages')::numeric
                     > (page_geometry ->> 'sparse_pages')::numeric
                OR {page_entries_invalid}
-               OR {_sha_vector_invalid_sql("proof -> 'continuation_hop_sha256'", 'geometry_pages')}
-               OR {_sha_vector_invalid_sql("proof -> 'continuation_shape_sha256'", 'geometry_pages')} THEN
+               OR {_sha_vector_invalid_sql("proof -> 'continuation_hop_sha256'", "geometry_pages")}
+               OR {_sha_vector_invalid_sql("proof -> 'continuation_shape_sha256'", "geometry_pages")} THEN
                 RETURN FALSE;
             END IF;
 
@@ -1250,8 +1184,8 @@ def _valid_function_sql(schema: str) -> str:
                                       THEN 1 ELSE 0
                                   END
                         )
-                   OR {_sha_vector_invalid_sql("proof -> 'continuation_hop_sha256'", 'terminal_pages - 1')}
-                   OR {_sha_vector_invalid_sql("proof -> 'continuation_shape_sha256'", 'terminal_pages - 1')} THEN
+                   OR {_sha_vector_invalid_sql("proof -> 'continuation_hop_sha256'", "terminal_pages - 1")}
+                   OR {_sha_vector_invalid_sql("proof -> 'continuation_shape_sha256'", "terminal_pages - 1")} THEN
                     RETURN FALSE;
                 END IF;
             END IF;
@@ -1393,9 +1327,7 @@ def _valid_function_sql(schema: str) -> str:
 
 def _replace_once(source: str, needle: str, replacement: str) -> str:
     if source.count(needle) != 1:
-        raise RuntimeError(
-            "provider directory abandonment guard renderer changed"
-        )
+        raise RuntimeError("provider directory abandonment guard renderer changed")
     return source.replace(needle, replacement, 1)
 
 
@@ -1441,11 +1373,7 @@ def _dataset_guard_sql(schema: str) -> str:
     )
     source_start_urls_are_exact = " AND ".join(
         "source.metadata_json::jsonb #>> "
-        + subset._ql(
-            "{provider_directory_current_version_census_start_urls,"
-            + resource_type
-            + "}"
-        )
+        + subset._ql("{provider_directory_current_version_census_start_urls," + resource_type + "}")
         + " = source.canonical_api_base || '/' || "
         + subset._ql(resource_type)
         for resource_type in _SOURCE_PROFILE_RESOURCE_TYPES
@@ -1550,10 +1478,12 @@ def _dataset_guard_sql(schema: str) -> str:
                             'provider_directory_reviewed_subset_activation_v1',
                             'provider_directory_reviewed_subset_activation_v2'
                        ]::text[])
-                       AND ({subset._reviewed_root_policy_sql(
-                            'source.metadata_json::jsonb',
-                            1,
-                       )})
+                       AND ({
+        subset._reviewed_root_policy_sql(
+            "source.metadata_json::jsonb",
+            1,
+        )
+    })
                        AND source.metadata_json::jsonb
                               -> 'provider_directory_reviewed_root_policy_v1'
                            = NEW.publication_metadata_json::jsonb
@@ -1562,10 +1492,12 @@ def _dataset_guard_sql(schema: str) -> str:
                               ->> 'provider_directory_verification_campaign_id'
                            = NEW.publication_metadata_json::jsonb
                               ->> 'verification_campaign_id'
-                       AND ({subset._reviewed_root_policy_sql(
-                            'NEW.publication_metadata_json::jsonb',
-                            1,
-                       )})
+                       AND ({
+        subset._reviewed_root_policy_sql(
+            "NEW.publication_metadata_json::jsonb",
+            1,
+        )
+    })
                        AND source.requires_registration IS FALSE
                        AND source.requires_api_key IS FALSE
                        AND source.auth_type = 'none'
@@ -1772,7 +1704,7 @@ def _new_object_shape_fence_sql(
           JOIN pg_catalog.pg_language AS language_row
             ON language_row.oid = function_row.prolang
          WHERE function_row.oid = pg_catalog.to_regprocedure(
-                   {subset._ql(valid_ref + '(text)')}
+                   {subset._ql(valid_ref + "(text)")}
                )
            AND namespace_row.nspname = {subset._ql(schema)}
            AND function_row.pronargs = 1
@@ -1798,7 +1730,7 @@ def _new_object_shape_fence_sql(
                    {subset._ql(_DATASET_CONSTRAINT)},
                    17,
                    pg_catalog.to_regprocedure(
-                       {subset._ql(dataset_guard_ref + '()')}
+                       {subset._ql(dataset_guard_ref + "()")}
                    )
                ),
                (
@@ -1806,7 +1738,7 @@ def _new_object_shape_fence_sql(
                    {subset._ql(_CHECKPOINT_CONSTRAINT)},
                    29,
                    pg_catalog.to_regprocedure(
-                       {subset._ql(checkpoint_guard_ref + '()')}
+                       {subset._ql(checkpoint_guard_ref + "()")}
                    )
                )
           ) AS expected(
@@ -1864,14 +1796,8 @@ def _create_constraints(schema: str) -> None:
         f"DEFERRABLE INITIALLY DEFERRED FOR EACH ROW "
         f"EXECUTE FUNCTION {checkpoint_guard_ref}();"
     )
-    op.execute(
-        f"ALTER TABLE {dataset_ref} ENABLE ALWAYS TRIGGER "
-        f"{subset._q(_DATASET_CONSTRAINT)};"
-    )
-    op.execute(
-        f"ALTER TABLE {checkpoint_ref} ENABLE ALWAYS TRIGGER "
-        f"{subset._q(_CHECKPOINT_CONSTRAINT)};"
-    )
+    op.execute(f"ALTER TABLE {dataset_ref} ENABLE ALWAYS TRIGGER {subset._q(_DATASET_CONSTRAINT)};")
+    op.execute(f"ALTER TABLE {checkpoint_ref} ENABLE ALWAYS TRIGGER {subset._q(_CHECKPOINT_CONSTRAINT)};")
 
 
 def _downgrade_evidence_fence_sql(schema: str) -> str:
@@ -1913,23 +1839,14 @@ def _downgrade_evidence_fence_sql(schema: str) -> str:
 def _drop_new_objects(schema: str) -> None:
     subset = _subset()
     abandonment = _abandonment()
-    op.execute(
-        f"DROP TRIGGER {subset._q(_CHECKPOINT_CONSTRAINT)} ON "
-        f"{subset._qf(schema, abandonment._CHECKPOINT)};"
-    )
-    op.execute(
-        f"DROP TRIGGER {subset._q(_DATASET_CONSTRAINT)} ON "
-        f"{subset._qf(schema, subset._ENDPOINT_DATASET)};"
-    )
+    op.execute(f"DROP TRIGGER {subset._q(_CHECKPOINT_CONSTRAINT)} ON {subset._qf(schema, abandonment._CHECKPOINT)};")
+    op.execute(f"DROP TRIGGER {subset._q(_DATASET_CONSTRAINT)} ON {subset._qf(schema, subset._ENDPOINT_DATASET)};")
     op.execute(f"DROP FUNCTION {subset._qf(schema, _VALID)}(text);")
 
 
 def _revoke_valid_execute(schema: str) -> None:
     subset = _subset()
-    op.execute(
-        f"REVOKE ALL ON FUNCTION {subset._qf(schema, _VALID)}(text) "
-        "FROM PUBLIC;"
-    )
+    op.execute(f"REVOKE ALL ON FUNCTION {subset._qf(schema, _VALID)}(text) FROM PUBLIC;")
 
 
 def _restore_abandonment_guards(schema: str) -> None:

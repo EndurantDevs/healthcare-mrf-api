@@ -8,13 +8,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import datetime as dt
-from dataclasses import dataclass, field
 import os
-from pathlib import Path
 import signal
 import sys
+from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Sequence
-
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -43,9 +42,7 @@ SAFE_ERROR_CODES = frozenset(
 
 
 def _error_json(code: object) -> str:
-    safe_code = (
-        code if type(code) is str and code in SAFE_ERROR_CODES else "failed"
-    )
+    safe_code = code if type(code) is str and code in SAFE_ERROR_CODES else "failed"
     return f'{{"code":"{safe_code}","status":"error"}}'
 
 
@@ -67,7 +64,7 @@ def _utc_cutoff(cutoff_text: str) -> dt.datetime:
         if cutoff_at.tzinfo is None or canonical_text != cutoff_text:
             raise ValueError("non-canonical cutoff")
         return cutoff_at
-    except (OverflowError, TypeError, ValueError):
+    except OverflowError, TypeError, ValueError:
         raise argparse.ArgumentTypeError("invalid") from None
 
 
@@ -93,9 +90,7 @@ def _parser() -> argparse.ArgumentParser:
 @dataclass(slots=True)
 class _SignalRegistration:
     operation_loop: Any
-    previous_handler_by_signal: dict[signal.Signals, Any] = field(
-        default_factory=dict
-    )
+    previous_handler_by_signal: dict[signal.Signals, Any] = field(default_factory=dict)
     is_restored: bool = False
 
     def restore(self) -> None:
@@ -127,10 +122,8 @@ def _install_signal_handlers(
                 active_task.cancel,
                 signal_number,
             )
-            registration.previous_handler_by_signal[signal_number] = (
-                previous_handler
-            )
-    except (NotImplementedError, RuntimeError, ValueError):
+            registration.previous_handler_by_signal[signal_number] = previous_handler
+    except NotImplementedError, RuntimeError, ValueError:
         registration.restore()
         raise RuntimeError("reviewed operator signal setup failed") from None
     return registration
@@ -142,27 +135,12 @@ async def _drain_disconnect(
     preserve_cancellation: bool,
 ) -> None:
     """Finish database disposal despite repeated outer cancellation."""
+    from process.async_cleanup import drain_database_disconnect
 
-    disconnect_task = asyncio.create_task(database.disconnect())
-    cancellation_error: asyncio.CancelledError | None = None
-    while not disconnect_task.done():
-        try:
-            await asyncio.shield(disconnect_task)
-        except asyncio.CancelledError as error:
-            if cancellation_error is None:
-                cancellation_error = error
-        except BaseException:
-            break
-    try:
-        disconnect_task.result()
-    except BaseException:
-        if preserve_cancellation:
-            return
-        if cancellation_error is not None:
-            raise cancellation_error
-        raise
-    if cancellation_error is not None and not preserve_cancellation:
-        raise cancellation_error
+    await drain_database_disconnect(
+        database,
+        preserve_cancellation=preserve_cancellation,
+    )
 
 
 async def _execute_operation(
@@ -173,8 +151,6 @@ async def _execute_operation(
     if command == "acquire-twins":
         from process.formulary_fhir.reviewed_acquisition import (
             acquire_reviewed_twins,
-        )
-        from process.formulary_fhir.reviewed_acquisition import (
             acquisition_result_json,
         )
 
@@ -186,8 +162,6 @@ async def _execute_operation(
     if command == "publish-admitted":
         from process.formulary_fhir.reviewed_publication import (
             publication_result_json,
-        )
-        from process.formulary_fhir.reviewed_publication import (
             publish_reviewed_candidate,
         )
 

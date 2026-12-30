@@ -144,5 +144,5 @@ def init_api(api):
     api.blueprint(registration_authority_blueprint)
     api.blueprint(profile_capacity_blueprint)
     api.blueprint(metrics_blueprint)
-    api_bluenprint = Blueprint.group(list(_PUBLIC_V1_BLUEPRINTS), version_prefix="/api/v")
-    api.blueprint(api_bluenprint)
+    v1_api_group = Blueprint.group(list(_PUBLIC_V1_BLUEPRINTS), version_prefix="/api/v")
+    api.blueprint(v1_api_group)
