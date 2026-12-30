@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Counted Highmark windows retain proof when a page repeats an identifier."""
+"""Counted Highmark windows retain proof across first-pass failures."""
 
 from copy import deepcopy
 from dataclasses import replace
@@ -41,20 +41,26 @@ def _entries():
     ]
 
 
-def _checkpoint(tenant_source, *, committed=True):
+def _checkpoint(tenant_source, *, committed=True, partial=None, first_count=4):
     config, error = directory._last_updated_partition_config(tenant_source, "Practitioner")
     assert error is None
     plan = directory._new_last_updated_partition_plan(config)
     plan.observe_count("root", directory.CountObservation.split("planned"))
-    plan.observe_count("root.0", directory.CountObservation.exact(4))
+    plan.observe_count("root.0", directory.CountObservation.exact(first_count))
     plan.observe_count("root.1", directory.CountObservation.exact(2))
     if committed:
         for number in (1, 2):
             plan.record_pass("root.1", number, _entries()[4:], complete=True)
-    plan.record_pass("root.0", 1, _entries()[:2] * 2, complete=True)
+    first = _entries()[:2] * 2 if partial is None else _entries()[:partial]
+    plan.record_pass("root.0", 1, first, complete=partial is None)
     census = directory.LastUpdatedCompletenessCensus(
-        unfiltered_pre=6,
-        leaf_sum={"contract": directory.leaf_census.CONTRACT, "count_pre": 6, "count_post": None, "refinements": {}},
+        unfiltered_pre=first_count + 2,
+        leaf_sum={
+            "contract": directory.leaf_census.CONTRACT,
+            "count_pre": first_count + 2,
+            "count_post": None,
+            "refinements": {},
+        },
     )
     return config, {
         "canonical_api_base": tenant_source["api_base"],
@@ -67,7 +73,7 @@ def _checkpoint(tenant_source, *, committed=True):
         "state": "active",
         "completed_at": None,
         "pages_processed": 10,
-        "rows_processed": 8 if committed else 4,
+        "rows_processed": (4 if committed else 0) + len(first),
         "completeness_json": {},
         "start_url_hash": directory._last_updated_partition_start_hash("Practitioner", config),
         "next_url": directory._last_updated_partition_checkpoint_payload(config, plan, census),
@@ -149,8 +155,9 @@ async def test_retry_preserves_other_passes_and_recounts_both_children(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stored_pass", [1, 2])
-async def test_retry_rejects_unmarked_stored_proof(monkeypatch, tenant_source, stored_pass):
-    config, checkpoint = _checkpoint(tenant_source)
+@pytest.mark.parametrize("partial", [None, 2])
+async def test_retry_rejects_unmarked_stored_proof(monkeypatch, tenant_source, stored_pass, partial):
+    config, checkpoint = _checkpoint(tenant_source, partial=partial)
     with pytest.raises(RuntimeError, match="partition_checkpoint_invalid"):
         await _retry(monkeypatch, config, checkpoint, stored_pass=stored_pass)
     directory._save_last_updated_partition_plan.assert_not_awaited()
@@ -215,9 +222,92 @@ def test_failed_window_is_unchanged_when_recovery_is_unsafe(tenant_source, reaso
         resume.census.failure = "count_changed"
     before = plan.to_dict()
     assert (
-        directory.highmark.split_duplicate_window(
+        directory.highmark.recover_first_pass(
             directory, base, "Practitioner", config, plan, resume.census, checkpoint["rows_processed"]
         )
         is None
     )
     assert plan.to_dict() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial", [0, 2])
+async def test_direct_retry_reopens_only_the_incomplete_first_pass(monkeypatch, tenant_source, partial):
+    config, checkpoint = _checkpoint(tenant_source, partial=partial)
+    original = deepcopy(checkpoint)
+    counts_by_resource = {"Practitioner": 2, "LU:Practitioner:pass:1": 2, "LU:Practitioner:pass:2": 2}
+    identity_by_field = {"failed_run_id": "original", "dataset_id": "dataset", "acquisition_root_run_id": "original"}
+    assert await successor.partition_checkpoint_renewals(
+        [checkpoint], identity_by_field, counts_by_resource, checkpoint["source_ids"], {"status": "failed"}
+    ) == ([], [])
+    with pytest.raises(GenericCandidateError, match="transition_partition_checkpoint_changed"):
+        await successor.partition_checkpoint_renewals(
+            [checkpoint], identity_by_field, counts_by_resource, checkpoint["source_ids"], {"status": "canceled"}
+        )
+    assert checkpoint == original
+    resume, save = await _retry(monkeypatch, config, checkpoint)
+    save.assert_awaited_once()
+    assert resume.rows_processed == save.await_args.kwargs["rows_processed"] == 4
+    assert resume.pages_processed == 10
+    assert resume.plan.status is directory.PlanStatus.ACQUIRING
+    assert set(resume.plan.windows["root.1"].passes) == {1, 2}
+    assert not resume.plan.windows["root.0"].passes
+    assert resume.plan.windows["root.0"].count == 4
+    assert not resume.plan.pending_count_windows()
+    assert resume.census.leaf_sum["count_pre"] == 6
+    resume.plan.record_pass("root.0", 1, _entries()[:3], complete=True)
+    assert resume.plan.failure.code == "count_mismatch"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reason", ["same_owner", "ancestor", "partial_page", "full", "underflow"])
+async def test_incomplete_pass_requires_direct_retry_and_consistent_row_count(monkeypatch, tenant_source, reason):
+    config, checkpoint = _checkpoint(tenant_source, partial=2)
+    if reason in {"same_owner", "ancestor"}:
+        checkpoint["owner_run_id"] = "retry" if reason == "same_owner" else "ancestor"
+    else:
+        checkpoint["rows_processed"] = {"partial_page": 5, "full": 8, "underflow": 2}[reason]
+    resume, save = await _retry(monkeypatch, config, checkpoint)
+    save.assert_not_awaited()
+    assert resume.plan.failure.code == "incomplete_window"
+
+
+@pytest.mark.asyncio
+async def test_reopened_window_still_requires_two_passes_and_post_census(
+    monkeypatch, tenant_source, unit_source_factory
+):
+    config, checkpoint = _checkpoint(tenant_source, committed=False, partial=2)
+    resume, save = await _retry(monkeypatch, config, checkpoint)
+    save.assert_awaited_once()
+    assert resume.rows_processed == 0
+    proofs_by_pass = {}
+    outcome, staged, _written = await run_fetch(
+        monkeypatch,
+        tenant_source,
+        _highmark_timeout_fetcher(tenant_source["api_base"], _entries(), 0, []),
+        partition_resume=resume,
+        fingerprints_by_window_and_pass=proofs_by_pass,
+    )
+    assert outcome.complete and outcome.error is None
+    assert outcome.fetch_diagnostic["verified"] is True
+    assert outcome.fetch_diagnostic["leaf_sum_census"]["count_post"] == 6
+    assert set(staged) == {entry["id"] for entry in _entries()}
+    assert set(proofs_by_pass) == {(leaf, number) for leaf in ("root.0", "root.1") for number in (1, 2)}
+
+
+@pytest.mark.asyncio
+async def test_singleton_can_retry_an_interrupted_read_but_cannot_split_a_duplicate(monkeypatch, tenant_source):
+    config, checkpoint = _checkpoint(tenant_source, partial=0, first_count=1)
+    resume, save = await _retry(monkeypatch, config, checkpoint)
+    save.assert_awaited_once()
+    assert resume.rows_processed == 4
+    assert resume.plan.status is directory.PlanStatus.ACQUIRING
+    assert resume.plan.windows["root.0"].count == 1
+    assert not resume.plan.windows["root.0"].passes
+    assert resume.census.leaf_sum["count_pre"] == 3
+
+    config, checkpoint = _checkpoint(tenant_source, first_count=1)
+    checkpoint["rows_processed"] = 5
+    resume, save = await _retry(monkeypatch, config, checkpoint)
+    save.assert_not_awaited()
+    assert resume.plan.failure.code == "duplicate_resource_id"

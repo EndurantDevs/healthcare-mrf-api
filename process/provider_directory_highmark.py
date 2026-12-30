@@ -73,17 +73,15 @@ def _is_chunked_source(directory, source_record):
     return api_base in CHUNKED_API_BASES
 
 
-def split_duplicate_window(directory, base, resource, config, plan, census, rows_processed):
-    """Retry only a full, uncommitted first pass with a duplicate inside one counted leaf."""
+def _uncommitted_window(directory, base, resource, config, plan, census):
+    """Find the counted leaf whose first pass failed without committing evidence."""
     failure = plan.failure
     if (
         base not in CHUNKED_API_BASES
         or resource not in CHUNKED_RESOURCES
         or config.census_mode != directory.leaf_census.CONTRACT
         or failure is None
-        or failure.code != "duplicate_resource_id"
         or not isinstance(failure.message, str)
-        or not re.fullmatch(r"duplicate resource id '[A-Za-z0-9.-]{1,64}'", failure.message)
         or not isinstance(failure.window_id, str)
         or census.failure is not None
         or not census.leaf_sum
@@ -100,16 +98,44 @@ def split_duplicate_window(directory, base, resource, config, plan, census, rows
     if (
         not window
         or window.passes
+        or window.state is not directory.time_partition.WindowState.READY
         or any(f"{window.window_id}.{index}" in plan.windows for index in (0, 1))
         or window.count is None
-        or window.count < 2
+        or window.count < 1
         or root.start != config.start
         or (config.end is not None and root.end != config.end)
     ):
         return None
+    return window
+
+
+def recover_first_pass(directory, base, resource, config, plan, census, rows_processed, *, retry_incomplete=False):
+    """Preserve counted windows and committed passes when recovering a failed first pass."""
+    window = _uncommitted_window(directory, base, resource, config, plan, census)
+    if window is None or type(rows_processed) is not int:
+        return None
+    failure = plan.failure
     # Failed passes were included in the fetched row counter but never wrote proof.
     committed_rows = sum((leaf.count or 0) * len(leaf.passes) for leaf in plan.leaf_windows())
-    if type(rows_processed) is not int or rows_processed != committed_rows + window.count:
+    if retry_incomplete and failure.code == "incomplete_window":
+        partial = rows_processed - committed_rows
+        if (
+            failure.message != "window acquisition was incomplete"
+            or plan.pending_count_windows()
+            or not 0 <= partial < window.count
+            or partial % config.page_count
+        ):
+            return None
+        directory.leaf_census.validate(census, plan)
+        # Reissue the original window on a direct retry. Never accept its partial rows as proof.
+        plan.failure = None
+        return committed_rows
+    if (
+        failure.code != "duplicate_resource_id"
+        or window.count < 2
+        or not re.fullmatch(r"duplicate resource id '[A-Za-z0-9.-]{1,64}'", failure.message)
+        or rows_processed != committed_rows + window.count
+    ):
         return None
     directory.leaf_census.validate(census, plan)
     # Share the windows so the acquisition loop observes the split. Keep the
@@ -132,7 +158,7 @@ async def split_duplicate_pass(directory, request):
         or len(request.window_fetch.resources) != request.window.count
     ):
         return None
-    committed_rows = split_duplicate_window(
+    committed_rows = recover_first_pass(
         directory, base, request.resource_type, request.config, state.plan, state.census, state.rows_fetched
     )
     if committed_rows is None:
