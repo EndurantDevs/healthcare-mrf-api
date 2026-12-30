@@ -265,6 +265,8 @@
         "process/ext/utils.py",
         "db/models/__init__.py",
         "db/models/_legacy.py",
+        "db/models/addresses.py",
+        "db/models/schema_helpers.py",
         "requirements-ci.lock"
       ],
       "correctness_keys": [

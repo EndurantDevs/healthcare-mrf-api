@@ -545,7 +545,6 @@ def test_repository_huge_file_inventory_matches_current_product_tree():
         "api/endpoint/pricing.py",
         "api/ptg2_db_sidecars.py",
         "api/ptg2_serving.py",
-        "db/models/_legacy.py",
         "process/entity_address_unified.py",
         "process/florida_mqa_profile.py",
         "process/mrf_source_discovery.py",

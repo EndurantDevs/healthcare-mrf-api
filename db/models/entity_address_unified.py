@@ -22,6 +22,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.models.schema_helpers import move_address_key_column_to_end
 
 ENTITY_ADDRESS_OFFICE_PAGE_INDEX = {
     "name": "serving_office_page",
@@ -384,3 +385,6 @@ class EntityAddressUnified(Base, JSONOutputMixin):
     updated_at = Column(DateTime)
     last_seen_at = Column(DateTime)
     address_key = Column(PG_UUID(as_uuid=True))
+
+
+move_address_key_column_to_end(EntityAddressUnified)

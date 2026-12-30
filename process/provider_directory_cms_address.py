@@ -83,6 +83,7 @@ _MODULES = (
     "process.ext.address_format",
     "api.ptg2_geo_projection",
     "api.ptg2_geo_policy",
+    "db.models.schema_helpers",
 )
 _REGISTRY_SOURCE_MODULES = (
     "process.provider_directory_cms_address",
