@@ -1,5 +1,7 @@
+use super::*;
+
 #[cfg(test)]
-fn validate_payer(
+pub(super) fn validate_payer(
     payer: PayerChargeRow,
     generic_notes: Option<&str>,
     normalize_case: bool,
@@ -9,7 +11,7 @@ fn validate_payer(
     Ok(payer)
 }
 
-fn validate_csv_payer(
+pub(super) fn validate_csv_payer(
     payer: PayerChargeRow,
     generic_notes: Option<&str>,
     normalize_case: bool,
@@ -51,7 +53,7 @@ fn validate_v2_payer(payer: &PayerChargeRow, requires_estimated_amount: bool) ->
     Ok(())
 }
 
-fn validate_json_payer(
+pub(super) fn validate_json_payer(
     payer: PayerChargeRow,
     generic_notes: Option<&str>,
     evidence: &mut JsonProfileEvidence,
@@ -103,14 +105,14 @@ fn validate_json_payer(
     Ok(Some(payer))
 }
 
-fn payer_has_charge(payer: &PayerChargeRow) -> bool {
+pub(super) fn payer_has_charge(payer: &PayerChargeRow) -> bool {
     payer.standard_charge_dollar.is_some()
         || payer.standard_charge_percentage.is_some()
         || payer.standard_charge_algorithm.is_some()
         || payer.estimated_amount.is_some()
 }
 
-fn is_explicitly_uncontracted_csv_payer(payer: &PayerChargeRow) -> bool {
+pub(super) fn is_explicitly_uncontracted_csv_payer(payer: &PayerChargeRow) -> bool {
     !payer.payer_name.trim().is_empty()
         && payer
             .plan_name
@@ -131,7 +133,7 @@ fn is_explicitly_uncontracted_csv_payer(payer: &PayerChargeRow) -> bool {
             })
 }
 
-fn validate_charge_free_csv_payer(
+pub(super) fn validate_charge_free_csv_payer(
     payer: &PayerChargeRow,
     generic_notes: Option<&str>,
 ) -> io::Result<()> {

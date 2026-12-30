@@ -26,6 +26,7 @@ impl PrivateScratch {
         for _ in 0..MAX_NAME_ATTEMPTS {
             let name = secure_random_directory_name()?;
             let encoded = c_string(&name)?;
+            // SAFETY: `root_directory` is an open directory fd owned for this call and `encoded` is a valid NUL-terminated `CString`.
             let created =
                 unsafe { libc::mkdirat(root_directory.as_raw_fd(), encoded.as_ptr(), 0o700) };
             if created != 0 {
@@ -35,6 +36,7 @@ impl PrivateScratch {
                 }
                 return Err(invalid_data(SCRATCH_UNAVAILABLE));
             }
+            // SAFETY: `root_directory` is an open directory fd and `encoded` is a valid NUL-terminated `CString`; `O_CREAT` is absent so no mode arg is read.
             let descriptor = unsafe {
                 libc::openat(
                     root_directory.as_raw_fd(),
@@ -43,6 +45,7 @@ impl PrivateScratch {
                 )
             };
             if descriptor < 0 {
+                // SAFETY: `root_directory` is an open directory fd and `encoded` is a valid NUL-terminated `CString`.
                 unsafe {
                     libc::unlinkat(
                         root_directory.as_raw_fd(),
@@ -52,8 +55,10 @@ impl PrivateScratch {
                 }
                 return Err(invalid_data(SCRATCH_UNAVAILABLE));
             }
+            // SAFETY: `descriptor` is a freshly opened, non-negative file descriptor exclusively owned by this call.
             let directory = unsafe { File::from_raw_fd(descriptor) };
             let mut cleanup = PendingDirectoryCleanup::new(&root_directory, &name)?;
+            // SAFETY: `directory` is a valid open file descriptor owned by this call; `fchmod` takes only an fd and mode bits.
             if unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) } != 0
                 || !private_directory_metadata(&directory)?
             {
@@ -89,6 +94,7 @@ impl PrivateScratch {
 
         validate_run_name(name)?;
         let encoded = c_string(name)?;
+        // SAFETY: `self.directory` is an open directory fd, `encoded` is a valid NUL-terminated `CString`, and the required mode argument is supplied for `O_CREAT`.
         let descriptor = unsafe {
             libc::openat(
                 self.directory.as_raw_fd(),
@@ -100,6 +106,7 @@ impl PrivateScratch {
         if descriptor < 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `descriptor` is a freshly opened, non-negative file descriptor exclusively owned by this call.
         Ok(unsafe { File::from_raw_fd(descriptor) })
     }
 
@@ -117,6 +124,7 @@ impl PrivateScratch {
     pub(super) fn secure_created_file(&self, file: &File) -> io::Result<()> {
         use std::os::fd::AsRawFd;
 
+        // SAFETY: `file` is a valid open file descriptor borrowed for the duration of this call.
         if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
             return Err(invalid_data(SCRATCH_UNAVAILABLE));
         }
@@ -147,16 +155,19 @@ impl PrivateScratch {
         use std::os::fd::{AsRawFd, FromRawFd};
 
         validate_run_name(name)?;
+        let encoded = c_string(name)?;
+        // SAFETY: `self.directory` is an open directory fd and `encoded` is a valid NUL-terminated `CString`; `O_CREAT` is absent.
         let descriptor = unsafe {
             libc::openat(
                 self.directory.as_raw_fd(),
-                c_string(name)?.as_ptr(),
+                encoded.as_ptr(),
                 libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK,
             )
         };
         if descriptor < 0 {
             return Err(invalid_data(SCRATCH_UNAVAILABLE));
         }
+        // SAFETY: `descriptor` is a freshly opened, non-negative file descriptor exclusively owned by this call.
         Ok(unsafe { File::from_raw_fd(descriptor) })
     }
 
@@ -174,8 +185,9 @@ impl PrivateScratch {
         use std::os::fd::AsRawFd;
 
         validate_run_name(name)?;
-        let result =
-            unsafe { libc::unlinkat(self.directory.as_raw_fd(), c_string(name)?.as_ptr(), 0) };
+        let encoded = c_string(name)?;
+        // SAFETY: `self.directory` is an open directory fd and `encoded` is a valid NUL-terminated `CString`.
+        let result = unsafe { libc::unlinkat(self.directory.as_raw_fd(), encoded.as_ptr(), 0) };
         if result == 0 || io::Error::last_os_error().kind() == io::ErrorKind::NotFound {
             Ok(())
         } else {
@@ -199,9 +211,11 @@ impl PrivateScratch {
         use std::os::fd::AsRawFd;
 
         let mut statistics = MaybeUninit::<libc::statvfs>::uninit();
+        // SAFETY: `self.directory` is an open fd and `statistics.as_mut_ptr()` points to valid writable storage for `libc::statvfs`.
         if unsafe { libc::fstatvfs(self.directory.as_raw_fd(), statistics.as_mut_ptr()) } != 0 {
             return Err(invalid_data(SCRATCH_UNAVAILABLE));
         }
+        // SAFETY: `libc::fstatvfs` succeeded (returned 0) and initialized `statistics`.
         let statistics = unsafe { statistics.assume_init() };
         let available = u128::from(statistics.f_bavail)
             .checked_mul(u128::from(statistics.f_frsize))
@@ -246,6 +260,7 @@ impl Drop for PendingDirectoryCleanup<'_> {
         use std::os::fd::AsRawFd;
 
         if self.armed {
+            // SAFETY: `self.root_directory` is an open directory fd and `self.encoded_name` is a valid NUL-terminated `CString`.
             unsafe {
                 libc::unlinkat(
                     self.root_directory.as_raw_fd(),
@@ -264,12 +279,14 @@ impl Drop for PrivateScratch {
 
         for name in self.tracked_names.get_mut().drain() {
             if let Ok(encoded) = c_string(&name) {
+                // SAFETY: `self.directory` is an open directory fd and `encoded` is a valid NUL-terminated `CString`.
                 unsafe {
                     libc::unlinkat(self.directory.as_raw_fd(), encoded.as_ptr(), 0);
                 }
             }
         }
         if let Ok(encoded) = c_string(&self.directory_name) {
+            // SAFETY: `self.root_directory` is an open directory fd and `encoded` is a valid NUL-terminated `CString`.
             unsafe {
                 libc::unlinkat(
                     self.root_directory.as_raw_fd(),
@@ -318,9 +335,9 @@ fn private_directory_metadata(directory: &File) -> io::Result<bool> {
         Ok(metadata) => metadata,
         Err(_) => return Err(invalid_data(SCRATCH_UNAVAILABLE)),
     };
-    Ok(metadata.is_dir()
-        && metadata.mode() & 0o777 == 0o700
-        && metadata.uid() == unsafe { libc::geteuid() })
+    // SAFETY: `libc::geteuid` has no preconditions and only reads the process's effective UID.
+    let effective_uid = unsafe { libc::geteuid() };
+    Ok(metadata.is_dir() && metadata.mode() & 0o777 == 0o700 && metadata.uid() == effective_uid)
 }
 
 #[cfg(unix)]

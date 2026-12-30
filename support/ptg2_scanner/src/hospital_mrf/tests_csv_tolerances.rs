@@ -1,3 +1,10 @@
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records, fixture_v2_csv,
+};
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn repeated_csv_contract_provisions_preserve_nonblank_order() {
     let mut records = csv_fixture_records(&fixture_tall_csv());
@@ -121,9 +128,8 @@ fn csv_scans_a_bounded_metadata_preamble() {
         "metadata header exceeds its scan limit",
     );
 }
-include!("tests_metadata_address.rs");
 
-fn csv_redundant_address_records(payload: &[u8]) -> Vec<Vec<String>> {
+pub(super) fn csv_redundant_address_records(payload: &[u8]) -> Vec<Vec<String>> {
     let mut records = csv_fixture_records(payload);
     let spare = records[0].iter().position(String::is_empty).unwrap();
     let address = csv_fixture_index(&records[0], "hospital_address");
@@ -712,5 +718,3 @@ fn csv_name_alignment_keeps_metadata_body_and_resource_validation() {
         "CSV record exceeds configured limit",
     );
 }
-
-include!("tests_producer_tolerances.rs");

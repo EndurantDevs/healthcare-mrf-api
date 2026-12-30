@@ -1,38 +1,40 @@
+use super::*;
+
 #[derive(Debug, Serialize)]
 pub struct CopyArtifactSummary {
-    kind: &'static str,
-    path: String,
-    rows: u64,
-    bytes: u64,
-    sha256: String,
+    pub(super) kind: &'static str,
+    pub(super) path: String,
+    pub(super) rows: u64,
+    pub(super) bytes: u64,
+    pub(super) sha256: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct HospitalMrfSummary {
-    contract: &'static str,
-    version_id: String,
-    schema_version: String,
-    schema_revision: &'static str,
-    format: &'static str,
-    compressed_input_bytes: u64,
-    max_fanout_rows: usize,
-    max_decompressed_bytes: u64,
-    max_output_bytes: u64,
-    artifacts: Vec<CopyArtifactSummary>,
+    pub(super) contract: &'static str,
+    pub(super) version_id: String,
+    pub(super) schema_version: String,
+    pub(super) schema_revision: &'static str,
+    pub(super) format: &'static str,
+    pub(super) compressed_input_bytes: u64,
+    pub(super) max_fanout_rows: usize,
+    pub(super) max_decompressed_bytes: u64,
+    pub(super) max_output_bytes: u64,
+    pub(super) artifacts: Vec<CopyArtifactSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    root: Option<PackedRootSummary>,
+    pub(super) root: Option<PackedRootSummary>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HospitalMrfOutputMode {
+pub(super) enum HospitalMrfOutputMode {
     Legacy,
     Packed,
 }
 
-struct HospitalMrfArtifacts {
-    artifacts: Vec<CopyArtifactSummary>,
-    root: Option<PackedRootSummary>,
-    schema_version: String,
+pub(super) struct HospitalMrfArtifacts {
+    pub(super) artifacts: Vec<CopyArtifactSummary>,
+    pub(super) root: Option<PackedRootSummary>,
+    pub(super) schema_version: String,
 }
 
 pub fn run_hospital_mrf_cli(args: &[String]) -> io::Result<()> {
@@ -69,7 +71,7 @@ pub fn run_hospital_mrf_cli(args: &[String]) -> io::Result<()> {
 }
 
 #[cfg(test)]
-fn import_hospital_mrf(
+pub(super) fn import_hospital_mrf(
     format: InputFormat,
     version_id: &str,
     input_path: &Path,
@@ -88,7 +90,7 @@ fn import_hospital_mrf(
 }
 
 #[cfg(test)]
-fn import_hospital_mrf_with_limits(
+pub(super) fn import_hospital_mrf_with_limits(
     format: InputFormat,
     version_id: &str,
     input_path: &Path,
@@ -107,7 +109,7 @@ fn import_hospital_mrf_with_limits(
     )
 }
 
-fn import_hospital_mrf_with_output_mode(
+pub(super) fn import_hospital_mrf_with_output_mode(
     format: InputFormat,
     version_id: &str,
     input_path: &Path,
@@ -183,7 +185,7 @@ fn import_hospital_mrf_with_output_mode(
 }
 
 #[cfg(test)]
-fn parse_hospital_payload_with_limits<R: Read>(
+pub(super) fn parse_hospital_payload_with_limits<R: Read>(
     format: InputFormat,
     reader: R,
     version_id: &str,
@@ -201,7 +203,7 @@ fn parse_hospital_payload_with_limits<R: Read>(
     .artifacts)
 }
 
-fn parse_hospital_payload_with_output_mode<R: Read>(
+pub(super) fn parse_hospital_payload_with_output_mode<R: Read>(
     format: InputFormat,
     reader: R,
     version_id: &str,
@@ -244,7 +246,7 @@ fn parse_hospital_payload_with_output_mode<R: Read>(
     outputs.finish(schema_version)
 }
 
-fn parse_max_output_bytes(value: &str) -> io::Result<u64> {
+pub(super) fn parse_max_output_bytes(value: &str) -> io::Result<u64> {
     parse_positive_bytes(value, "max_output_bytes")
 }
 
@@ -258,7 +260,7 @@ fn parse_positive_bytes(value: &str, name: &str) -> io::Result<u64> {
     }
 }
 
-fn hex_digest(bytes: &[u8]) -> String {
+pub(super) fn hex_digest(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -268,15 +270,7 @@ fn hex_digest(bytes: &[u8]) -> String {
     text
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
-fn to_io_error(error: impl std::fmt::Display) -> io::Error {
-    invalid(error.to_string())
-}
-
-fn required_text<'a>(value: &'a str, field: &str) -> io::Result<&'a str> {
+pub(super) fn required_text<'a>(value: &'a str, field: &str) -> io::Result<&'a str> {
     let value = value.trim();
     if value.is_empty() {
         Err(invalid(format!("{field} must be a non-empty string")))
@@ -285,12 +279,12 @@ fn required_text<'a>(value: &'a str, field: &str) -> io::Result<&'a str> {
     }
 }
 
-fn optional_text(value: &str) -> Option<String> {
+pub(super) fn optional_text(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
 }
 
-fn positive_decimal(value: &str, field: &str) -> io::Result<String> {
+pub(super) fn positive_decimal(value: &str, field: &str) -> io::Result<String> {
     let Some(canonical) = canonical_decimal_text(value.trim()) else {
         return Err(invalid(format!("{field} must be an exact decimal number")));
     };
@@ -300,7 +294,7 @@ fn positive_decimal(value: &str, field: &str) -> io::Result<String> {
     Ok(canonical)
 }
 
-fn nonnegative_decimal(value: &str, field: &str) -> io::Result<String> {
+pub(super) fn nonnegative_decimal(value: &str, field: &str) -> io::Result<String> {
     let Some(canonical) = canonical_decimal_text(value.trim()) else {
         return Err(invalid(format!("{field} must be an exact decimal number")));
     };
@@ -310,20 +304,23 @@ fn nonnegative_decimal(value: &str, field: &str) -> io::Result<String> {
     Ok(canonical)
 }
 
-fn optional_decimal(value: &str, field: &str) -> io::Result<Option<String>> {
+pub(super) fn optional_decimal(value: &str, field: &str) -> io::Result<Option<String>> {
     match optional_text(value) {
         Some(value) => positive_decimal(&value, field).map(Some),
         None => Ok(None),
     }
 }
 
-fn optional_json_decimal(value: Option<&Number>, field: &str) -> io::Result<Option<String>> {
+pub(super) fn optional_json_decimal(
+    value: Option<&Number>,
+    field: &str,
+) -> io::Result<Option<String>> {
     value
         .map(|number| positive_decimal(number.as_str(), field))
         .transpose()
 }
 
-fn allowed_count(value: &str, normalize_case: bool) -> io::Result<String> {
+pub(super) fn allowed_count(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case {
         required_text(value, "count")?
     } else if value.is_empty() {
@@ -352,7 +349,7 @@ fn allowed_count(value: &str, normalize_case: bool) -> io::Result<String> {
     Ok(value.to_owned())
 }
 
-fn canonical_setting(value: &str, normalize_case: bool) -> io::Result<String> {
+pub(super) fn canonical_setting(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case {
         value.trim().to_ascii_lowercase()
     } else {
@@ -366,7 +363,7 @@ fn canonical_setting(value: &str, normalize_case: bool) -> io::Result<String> {
     }
 }
 
-fn canonical_methodology(value: &str, normalize_case: bool) -> io::Result<String> {
+pub(super) fn canonical_methodology(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case {
         match value.trim().to_ascii_lowercase().as_str() {
             "percent of total billed charge"
@@ -389,7 +386,7 @@ fn canonical_methodology(value: &str, normalize_case: bool) -> io::Result<String
     }
 }
 
-fn canonical_code_type(value: &str, normalize_case: bool) -> io::Result<String> {
+pub(super) fn canonical_code_type(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case {
         value.trim().to_ascii_uppercase()
     } else {
@@ -425,7 +422,7 @@ fn canonical_code_type(value: &str, normalize_case: bool) -> io::Result<String> 
     }
 }
 
-fn canonical_drug_type(value: &str, normalize_case: bool) -> io::Result<String> {
+pub(super) fn canonical_drug_type(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case {
         value.trim().to_ascii_uppercase()
     } else {
@@ -441,7 +438,7 @@ fn canonical_drug_type(value: &str, normalize_case: bool) -> io::Result<String> 
     }
 }
 
-fn canonical_billing_class(value: &str, normalize_case: bool) -> io::Result<String> {
+pub(super) fn canonical_billing_class(value: &str, normalize_case: bool) -> io::Result<String> {
     let value = if normalize_case { value.trim() } else { value };
     let value = value.to_ascii_lowercase();
     match value.as_str() {

@@ -1,6 +1,8 @@
+use super::*;
+
 const ZIP_MAGICS: [[u8; 4]; 3] = [*b"PK\x03\x04", *b"PK\x05\x06", *b"PK\x07\x08"];
 
-fn is_zip(path: &Path) -> io::Result<bool> {
+pub(super) fn is_zip(path: &Path) -> io::Result<bool> {
     if path
         .extension()
         .and_then(|value| value.to_str())
@@ -35,7 +37,7 @@ fn is_matching_appledouble_member(sidecar_name: &str, payload_name: &str) -> boo
         && sidecar_basename.strip_prefix("._") == Some(payload_basename)
 }
 
-fn import_zip_payload(
+pub(super) fn import_zip_payload(
     format: InputFormat,
     version_id: &str,
     input_path: &Path,
@@ -149,7 +151,7 @@ impl<R: Read> Read for BoundedZipReader<R> {
     }
 }
 
-struct ZipPayloadReader<R> {
+pub(super) struct ZipPayloadReader<R> {
     inner: BoundedZipReader<R>,
     prefix: [u8; 4],
     prefix_position: usize,
@@ -157,7 +159,7 @@ struct ZipPayloadReader<R> {
 }
 
 impl<R: Read> ZipPayloadReader<R> {
-    fn new(inner: R, max_bytes: u64) -> io::Result<Self> {
+    pub(super) fn new(inner: R, max_bytes: u64) -> io::Result<Self> {
         let mut inner = BoundedZipReader::new(inner, max_bytes);
         let mut prefix = [0u8; 4];
         let mut prefix_length = 0;

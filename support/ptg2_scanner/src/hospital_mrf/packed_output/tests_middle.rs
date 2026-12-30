@@ -1,3 +1,6 @@
+use super::tests::*;
+use super::*;
+
 #[test]
 fn rejects_invalid_builder_sequences_without_retaining_artifacts() {
     let directory = tempfile::tempdir().unwrap();
@@ -309,13 +312,13 @@ fn packed_helpers_cover_fallbacks_and_disabled_text_output() {
     .unwrap();
     emit_service(&mut outputs, "version-1", 0, &service()).unwrap();
 }
-fn selector_code(
+pub(super) fn selector_code(
     code: impl Into<String>,
 ) -> crate::hospital_price_selector_block::HospitalPriceSelectorKey {
     selector_code_with_type("CPT", code)
 }
 
-fn selector_code_with_type(
+pub(super) fn selector_code_with_type(
     code_type: impl Into<String>,
     code: impl Into<String>,
 ) -> crate::hospital_price_selector_block::HospitalPriceSelectorKey {
@@ -353,9 +356,9 @@ fn selector_code_identity_includes_code_type() {
     assert!(packed_service_code_indexes(&row).is_err());
 }
 
-type SelectorTestRows = ([u64; 2], Vec<Vec<Option<Vec<u8>>>>);
+pub(super) type SelectorTestRows = ([u64; 2], Vec<Vec<Option<Vec<u8>>>>);
 
-fn write_selector_test_rows(
+pub(super) fn write_selector_test_rows(
     directory: &Path,
     keys: Vec<crate::hospital_price_selector_block::HospitalPriceSelectorKey>,
     refs_by_key: Vec<Vec<u64>>,

@@ -2070,18 +2070,37 @@ mod cases {
 }
 #[test]
 fn fragment_witness_capacity_failures_are_typed_without_masking_corruption() {
-    for detail in [
-        "fragment count exceeds its bound",
-        "recipe count exceeds its bound",
-        "recipe reference work exceeds its bound",
-        "reconstructed byte work exceeds its bound",
+    use super::source_witness::SourceWitnessCapacityError;
+
+    for error in [
+        SourceWitnessCapacityError::FragmentCountBound(
+            "source witness fragment count exceeds its bound".to_owned(),
+        ),
+        SourceWitnessCapacityError::RecipeCountBound(
+            "source witness recipe count exceeds its bound".to_owned(),
+        ),
+        SourceWitnessCapacityError::RecipeReferenceWorkBound(
+            "source witness recipe reference work exceeds its bound".to_owned(),
+        ),
+        SourceWitnessCapacityError::ReconstructedByteWorkBound(
+            "source witness reconstructed byte work exceeds its bound".to_owned(),
+        ),
     ] {
-        let failure = std::io::Error::other(format!("source witness {detail}"));
+        let message = error.to_string();
+        let failure = error.into_io_error();
+        assert_eq!(failure.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(failure.to_string(), message);
         assert_eq!(
             super::scanner_failure_code(&failure),
             "witness_payload_limit"
         );
     }
+    let untyped_limit_text =
+        std::io::Error::other("source witness fragment count exceeds its bound");
+    assert_eq!(
+        super::scanner_failure_code(&untyped_limit_text),
+        "scanner_failure"
+    );
     let corruption = std::io::Error::other("source witness fragment digest is inconsistent");
     assert_eq!(super::scanner_failure_code(&corruption), "scanner_failure");
 }

@@ -58,6 +58,7 @@ fn fifo_source_replacement_is_nonblocking_and_rejected() {
     let source = &fixture.descriptors[0].path;
     fs::remove_file(source).unwrap();
     let encoded = CString::new(source.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `encoded` is a valid NUL-terminated `CString` pointing to a test tempdir path.
     assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
 
     let started = Instant::now();

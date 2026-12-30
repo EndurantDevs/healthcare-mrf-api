@@ -1,120 +1,140 @@
+use super::*;
+
 #[derive(Debug, Deserialize)]
-struct JsonCode {
+pub(super) struct JsonCode {
     #[serde(deserialize_with = "deserialize_json_code_text")]
-    code: String,
+    pub(super) code: String,
     #[serde(rename = "type", deserialize_with = "deserialize_json_code_text")]
-    code_type: String,
+    pub(super) code_type: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonDrug {
-    unit: JsonDrugUnit,
+pub(super) struct JsonDrug {
+    pub(super) unit: JsonDrugUnit,
     #[serde(rename = "type", deserialize_with = "deserialize_json_retained_string")]
-    drug_type: String,
+    pub(super) drug_type: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
-enum JsonDrugUnit {
+pub(super) enum JsonDrugUnit {
     Number(Number),
     String(JsonRetainedString),
 }
 
-#[derive(Debug, Deserialize)]
-struct JsonService {
-    #[serde(deserialize_with = "deserialize_json_retained_string")]
-    description: String,
-    code_information: FanoutVec<JsonCode>,
-    #[serde(default)]
-    drug_information: Option<JsonDrug>,
-    standard_charges: FanoutVec<JsonCharge>,
+impl JsonDrugUnit {
+    pub(super) fn into_canonical_decimal(
+        self,
+        profile_evidence: &mut JsonProfileEvidence,
+    ) -> io::Result<String> {
+        match self {
+            Self::Number(unit) => {
+                profile_evidence.invalidate_v2("CMS JSON v2 drug unit must be a string");
+                positive_decimal(unit.as_str(), "drug unit")
+            }
+            Self::String(unit) => {
+                profile_evidence.invalidate_v3("CMS JSON v3 drug unit must be a number");
+                nonnegative_decimal(&unit.0, "drug unit")
+            }
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonCharge {
+pub(super) struct JsonService {
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    setting: String,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_json_retained_string"
-    )]
-    billing_class: Option<String>,
+    pub(super) description: String,
+    pub(super) code_information: FanoutVec<JsonCode>,
     #[serde(default)]
-    modifier_code: Option<FanoutVec<JsonRetainedString>>,
-    #[serde(default)]
-    gross_charge: Option<Number>,
-    #[serde(default)]
-    discounted_cash: Option<Number>,
-    #[serde(default)]
-    minimum: Option<Number>,
-    #[serde(default)]
-    maximum: Option<Number>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_optional_json_retained_string"
-    )]
-    additional_generic_notes: Option<String>,
-    #[serde(default)]
-    payers_information: Option<FanoutVec<JsonPayer>>,
+    pub(super) drug_information: Option<JsonDrug>,
+    pub(super) standard_charges: FanoutVec<JsonCharge>,
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonPayer {
+pub(super) struct JsonCharge {
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    payer_name: String,
-    #[serde(deserialize_with = "deserialize_json_retained_string")]
-    plan_name: String,
-    #[serde(deserialize_with = "deserialize_json_retained_string")]
-    methodology: String,
-    #[serde(default)]
-    standard_charge_dollar: Option<Number>,
-    #[serde(default)]
-    standard_charge_percentage: Option<Number>,
+    pub(super) setting: String,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    standard_charge_algorithm: Option<String>,
+    pub(super) billing_class: Option<String>,
     #[serde(default)]
-    estimated_amount: Option<Number>,
+    pub(super) modifier_code: Option<FanoutVec<JsonRetainedString>>,
     #[serde(default)]
-    median_amount: Option<Number>,
+    pub(super) gross_charge: Option<Number>,
+    #[serde(default)]
+    pub(super) discounted_cash: Option<Number>,
+    #[serde(default)]
+    pub(super) minimum: Option<Number>,
+    #[serde(default)]
+    pub(super) maximum: Option<Number>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_json_retained_string"
+    )]
+    pub(super) additional_generic_notes: Option<String>,
+    #[serde(default)]
+    pub(super) payers_information: Option<FanoutVec<JsonPayer>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct JsonPayer {
+    #[serde(deserialize_with = "deserialize_json_retained_string")]
+    pub(super) payer_name: String,
+    #[serde(deserialize_with = "deserialize_json_retained_string")]
+    pub(super) plan_name: String,
+    #[serde(deserialize_with = "deserialize_json_retained_string")]
+    pub(super) methodology: String,
+    #[serde(default)]
+    pub(super) standard_charge_dollar: Option<Number>,
+    #[serde(default)]
+    pub(super) standard_charge_percentage: Option<Number>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_json_retained_string"
+    )]
+    pub(super) standard_charge_algorithm: Option<String>,
+    #[serde(default)]
+    pub(super) estimated_amount: Option<Number>,
+    #[serde(default)]
+    pub(super) median_amount: Option<Number>,
     #[serde(default, rename = "10th_percentile")]
-    percentile_10: Option<Number>,
+    pub(super) percentile_10: Option<Number>,
     #[serde(default, rename = "90th_percentile")]
-    percentile_90: Option<Number>,
+    pub(super) percentile_90: Option<Number>,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    count: Option<String>,
+    pub(super) count: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    additional_payer_notes: Option<String>,
+    pub(super) additional_payer_notes: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonModifier {
+pub(super) struct JsonModifier {
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    code: String,
+    pub(super) code: String,
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    description: String,
+    pub(super) description: String,
     #[serde(
         default,
         deserialize_with = "deserialize_optional_json_retained_string"
     )]
-    setting: Option<String>,
-    modifier_payer_information: FanoutVec<JsonModifierPayer>,
+    pub(super) setting: Option<String>,
+    pub(super) modifier_payer_information: FanoutVec<JsonModifierPayer>,
 }
 
 #[derive(Debug, Deserialize)]
-struct JsonModifierPayer {
+pub(super) struct JsonModifierPayer {
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    payer_name: String,
+    pub(super) payer_name: String,
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    plan_name: String,
+    pub(super) plan_name: String,
     #[serde(deserialize_with = "deserialize_json_retained_string")]
-    description: String,
+    pub(super) description: String,
 }

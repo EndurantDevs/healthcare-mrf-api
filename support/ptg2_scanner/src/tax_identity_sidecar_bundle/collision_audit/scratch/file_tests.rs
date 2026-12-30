@@ -81,6 +81,7 @@ fn sealed_run_rejects_regular_symlink_and_fifo_name_replacement_nonblocking() {
     assert_tamper_rejected(|path| {
         fs::remove_file(path).unwrap();
         let encoded = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `encoded` is a valid NUL-terminated `CString` pointing to a test tempdir path.
         assert_eq!(unsafe { libc::mkfifo(encoded.as_ptr(), 0o600) }, 0);
     });
     assert!(started.elapsed() < Duration::from_secs(2));

@@ -21,37 +21,98 @@ use std::sync::{
 };
 use struson::reader::{JsonReader, JsonStreamReader, ValueType};
 
-include!("hospital_mrf/profile_contract.rs");
-include!("hospital_mrf/schema_and_output.rs");
-include!("hospital_mrf/zip_input.rs");
-include!("hospital_mrf/resource_limits.rs");
-include!("hospital_mrf/import_and_values.rs");
-include!("hospital_mrf/rows_and_metadata.rs");
-include!("hospital_mrf/json_code_budget.rs");
-include!("hospital_mrf/validation_and_json_types.rs");
-include!("hospital_mrf/payer_validation.rs");
-include!("hospital_mrf/json_value_types.rs");
-include!("hospital_mrf/json_and_csv_types.rs");
-include!("hospital_mrf/json_modifier.rs");
-include!("hospital_mrf/csv_column_types.rs");
-include!("hospital_mrf/csv_headers.rs");
-include!("hospital_mrf/csv_columns.rs");
-include!("hospital_mrf/csv_rows.rs");
-include!("hospital_mrf/csv_stream.rs");
-include!("hospital_mrf/packed_output.rs");
+mod csv_column_types;
+mod csv_columns;
+mod csv_headers;
+mod csv_metadata_address;
+mod csv_rows;
+mod csv_stream;
+mod import_and_values;
+mod json_and_csv_types;
+mod json_code_budget;
+mod json_modifier;
+mod json_value_types;
+mod packed_output;
+mod payer_validation;
+mod profile_contract;
+mod resource_limits;
+mod rows_and_metadata;
+mod schema_and_output;
+mod validation_and_json_types;
+mod zip_input;
+
+pub use import_and_values::{run_hospital_mrf_cli, CopyArtifactSummary, HospitalMrfSummary};
+pub use profile_contract::HOSPITAL_MRF_SCHEMA_VERSION;
+pub use schema_and_output::{
+    CHARGE_COPY_COLUMNS, CODE_COPY_COLUMNS, CONTRACT_PROVISION_COPY_COLUMNS,
+    HOSPITAL_MRF_SCHEMA_REVISION, LICENSE_COPY_COLUMNS, LOCATION_COPY_COLUMNS,
+    MODIFIER_COPY_COLUMNS, MODIFIER_PAYER_COPY_COLUMNS, MRF_COPY_COLUMNS, NPI_COPY_COLUMNS,
+    PAYER_CHARGE_COPY_COLUMNS, SERVICE_COPY_COLUMNS,
+};
+
+use csv_column_types::*;
+use csv_columns::*;
+use csv_headers::*;
+use csv_metadata_address::*;
+use csv_rows::*;
+use csv_stream::*;
+use import_and_values::*;
+use json_and_csv_types::*;
+use json_code_budget::*;
+use json_modifier::*;
+use json_value_types::*;
+use packed_output::*;
+use payer_validation::*;
+use profile_contract::*;
+use resource_limits::*;
+use rows_and_metadata::*;
+use schema_and_output::*;
+use validation_and_json_types::*;
+use zip_input::*;
+
+fn invalid(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+fn to_io_error(error: impl std::fmt::Display) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error.to_string())
+}
 
 #[cfg(test)]
-mod tests {
-    include!("hospital_mrf/tests_support.rs");
-    include!("hospital_mrf/tests_import.rs");
-    include!("hospital_mrf/tests_csv_compatibility.rs");
-    include!("hospital_mrf/tests_validation.rs");
-    include!("hospital_mrf/tests_csv_tolerances.rs");
-    include!("hospital_mrf/tests_profile_compatibility.rs");
-    include!("hospital_mrf/tests_producer_declared_versions.rs");
-    include!("hospital_mrf/tests_charge_free_payers.rs");
-    include!("hospital_mrf/tests_limits.rs");
-    include!("hospital_mrf/tests_rate_term.rs");
-    include!("hospital_mrf/tests_packed.rs");
-    include!("hospital_mrf/tests_optional_methodology.rs");
-}
+mod tests_charge_free_payers;
+#[cfg(test)]
+mod tests_csv_compatibility;
+#[cfg(test)]
+mod tests_csv_tolerances;
+#[cfg(test)]
+mod tests_duplicate_wide;
+#[cfg(test)]
+mod tests_historical_csv;
+#[cfg(test)]
+mod tests_import;
+#[cfg(test)]
+mod tests_limits;
+#[cfg(test)]
+mod tests_metadata_address;
+#[cfg(test)]
+mod tests_missing_plan;
+#[cfg(test)]
+mod tests_optional_methodology;
+#[cfg(test)]
+mod tests_packed;
+#[cfg(test)]
+mod tests_producer_declared_versions;
+#[cfg(test)]
+mod tests_producer_tolerances;
+#[cfg(test)]
+mod tests_profile_compatibility;
+#[cfg(test)]
+mod tests_rate_term;
+#[cfg(test)]
+mod tests_support;
+#[cfg(test)]
+mod tests_tall_notes;
+#[cfg(test)]
+mod tests_validation;
+#[cfg(test)]
+mod validation_and_json_types_tail_tests;

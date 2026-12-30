@@ -34,6 +34,7 @@ fn fifo_artifact_replacement_is_nonblocking_and_rejected() {
     let fixture = PairFixture::new();
     fs::remove_file(&fixture.v2.path).unwrap();
     let fifo_path = CString::new(fixture.v2.path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `fifo_path` is a valid NUL-terminated `CString` pointing to a test tempdir path.
     let result = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) };
     assert_eq!(result, 0);
 

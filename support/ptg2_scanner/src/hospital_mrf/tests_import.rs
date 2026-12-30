@@ -1,3 +1,6 @@
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn three_formats_and_gzip_emit_identical_copy_rows() {
     let json = fixture_json();

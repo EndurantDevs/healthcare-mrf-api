@@ -1,16 +1,16 @@
 use super::*;
-use flate2::{write::GzEncoder, Compression};
-use serde_json::json;
-use std::io::Cursor;
-use zip::write::SimpleFileOptions;
-use zip::{CompressionMethod, ZipWriter};
+pub(super) use flate2::{write::GzEncoder, Compression};
+pub(super) use serde_json::json;
+pub(super) use std::io::Cursor;
+pub(super) use zip::write::SimpleFileOptions;
+pub(super) use zip::{CompressionMethod, ZipWriter};
 
-const VERSION_ID: &str = "fixture-version";
-const TEST_MAX_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024;
-const TEST_MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
+pub(super) const VERSION_ID: &str = "fixture-version";
+pub(super) const TEST_MAX_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const TEST_MAX_OUTPUT_BYTES: u64 = 1024 * 1024;
 // The zip crate supports LZMA decompression but not compression, so this is
 // a single-member ZIP_LZMA archive containing the JSON fixture below.
-const LZMA_JSON_ZIP_HEX: &str = concat!(
+pub(super) const LZMA_JSON_ZIP_HEX: &str = concat!(
         "504b03043f0002000e00ab2c1d5d9b43bbca9b030000080700000b0000007072696365732e6a736f6e090405005d0000",
         "8000003d88890734343f5c43a628b219bee05b500e05cc8fbd2e749fb10217991c781ee89d5cf71683e44129163883a1",
         "d76efe763809a032542011ff308358aab23851180d71cd7ccd6a2548aa0a7ee70ce2ddb1ed08da782bbe1deeb6b68b0a",
@@ -35,7 +35,7 @@ const LZMA_JSON_ZIP_HEX: &str = concat!(
         "00007072696365732e6a736f6e504b0506000000000100010039000000c40300000000",
     );
 
-fn fixture_json() -> Vec<u8> {
+pub(super) fn fixture_json() -> Vec<u8> {
     serde_json::to_vec(&json!({
         "hospital_name": "North, Hospital",
         "last_updated_on": "2026-04-01",
@@ -76,7 +76,7 @@ fn fixture_json() -> Vec<u8> {
     .unwrap()
 }
 
-fn fixture_v2_json(version: &str) -> Vec<u8> {
+pub(super) fn fixture_v2_json(version: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
             "hospital_name": "North, Hospital",
             "last_updated_on": "2025-04-01",
@@ -107,7 +107,7 @@ fn fixture_v2_json(version: &str) -> Vec<u8> {
         .unwrap()
 }
 
-fn general_rows(width: usize) -> (Vec<String>, Vec<String>) {
+pub(super) fn general_rows(width: usize) -> (Vec<String>, Vec<String>) {
     let mut headers = vec![
         "hospital_name".to_owned(),
         "last_updated_on".to_owned(),
@@ -139,7 +139,7 @@ fn general_rows(width: usize) -> (Vec<String>, Vec<String>) {
     (headers, values)
 }
 
-fn csv_bytes(headers: Vec<&str>, row: Vec<&str>) -> Vec<u8> {
+pub(super) fn csv_bytes(headers: Vec<&str>, row: Vec<&str>) -> Vec<u8> {
     let (general_headers, general_values) = general_rows(headers.len());
     let mut writer = csv::WriterBuilder::new()
         .has_headers(false)
@@ -151,7 +151,7 @@ fn csv_bytes(headers: Vec<&str>, row: Vec<&str>) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn fixture_tall_csv() -> Vec<u8> {
+pub(super) fn fixture_tall_csv() -> Vec<u8> {
     csv_bytes(
         vec![
             "description",
@@ -206,7 +206,7 @@ fn fixture_tall_csv() -> Vec<u8> {
     )
 }
 
-fn fixture_wide_csv() -> Vec<u8> {
+pub(super) fn fixture_wide_csv() -> Vec<u8> {
     csv_bytes(
         vec![
             "description",
@@ -259,7 +259,7 @@ fn fixture_wide_csv() -> Vec<u8> {
     )
 }
 
-fn append_csv_row(payload: &[u8], values: &[(&str, &str)]) -> Vec<u8> {
+pub(super) fn append_csv_row(payload: &[u8], values: &[(&str, &str)]) -> Vec<u8> {
     let mut reader = ReaderBuilder::new().has_headers(false).from_reader(payload);
     let records = reader.records().collect::<Result<Vec<_>, _>>().unwrap();
     let headers = &records[2];
@@ -281,11 +281,15 @@ fn append_csv_row(payload: &[u8], values: &[(&str, &str)]) -> Vec<u8> {
     writer.into_inner().unwrap()
 }
 
-fn run_fixture(format: InputFormat, payload: &[u8], gzip: bool) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn run_fixture(
+    format: InputFormat,
+    payload: &[u8],
+    gzip: bool,
+) -> BTreeMap<String, Vec<u8>> {
     run_fixture_with_summary(format, payload, gzip).0
 }
 
-fn run_fixture_with_summary(
+pub(super) fn run_fixture_with_summary(
     format: InputFormat,
     payload: &[u8],
     gzip: bool,
@@ -336,7 +340,7 @@ fn run_fixture_with_summary(
     (rows, summary)
 }
 
-fn zip_bytes(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
+pub(super) fn zip_bytes(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
     let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
     let options = SimpleFileOptions::default().compression_method(method);
     for (name, payload) in entries {
@@ -350,7 +354,7 @@ fn zip_bytes(entries: &[(&str, &[u8])], method: CompressionMethod) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
-fn zip_field(bytes: &mut [u8], signature: &[u8; 4], offset: usize, value: u32) {
+pub(super) fn zip_field(bytes: &mut [u8], signature: &[u8; 4], offset: usize, value: u32) {
     let start = bytes
         .windows(signature.len())
         .position(|window| window == signature)
@@ -359,7 +363,7 @@ fn zip_field(bytes: &mut [u8], signature: &[u8; 4], offset: usize, value: u32) {
     bytes[start..start + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-fn assert_zip_import_error(bytes: &[u8], max_decompressed_bytes: u64, expected: &str) {
+pub(super) fn assert_zip_import_error(bytes: &[u8], max_decompressed_bytes: u64, expected: &str) {
     let directory = tempfile::tempdir().unwrap();
     let input_path = directory.path().join("invalid.zip");
     fs::write(&input_path, bytes).unwrap();
@@ -382,7 +386,7 @@ fn assert_zip_import_error(bytes: &[u8], max_decompressed_bytes: u64, expected: 
     assert_eq!(fs::read_dir(output_directory).unwrap().count(), 0);
 }
 
-fn run_zip_fixture(
+pub(super) fn run_zip_fixture(
     format: InputFormat,
     payload: &[u8],
     method: CompressionMethod,
@@ -393,7 +397,7 @@ fn run_zip_fixture(
     )
 }
 
-fn run_zip_archive(format: InputFormat, archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn run_zip_archive(format: InputFormat, archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
     let directory = tempfile::tempdir().unwrap();
     let input_path = directory.path().join("input.bin");
     fs::write(&input_path, archive).unwrap();
@@ -422,7 +426,7 @@ fn run_zip_archive(format: InputFormat, archive: &[u8]) -> BTreeMap<String, Vec<
         .collect()
 }
 
-fn assert_import_error(
+pub(super) fn assert_import_error(
     format: InputFormat,
     payload: &[u8],
     max_fanout_rows: usize,
@@ -450,7 +454,7 @@ fn assert_import_error(
     assert_eq!(fs::read_dir(output_directory).unwrap().count(), 0);
 }
 
-fn assert_payload_limit_error(
+pub(super) fn assert_payload_limit_error(
     format: InputFormat,
     payload: &[u8],
     max_input_value_bytes: u64,

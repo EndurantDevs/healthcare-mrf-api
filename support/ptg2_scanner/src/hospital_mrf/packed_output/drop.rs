@@ -1,3 +1,5 @@
+use super::*;
+
 impl Drop for PackedOutputBuilder {
     fn drop(&mut self) {
         drop(self.selector_spool.take());

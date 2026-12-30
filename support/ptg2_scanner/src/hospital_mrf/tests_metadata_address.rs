@@ -1,3 +1,8 @@
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{csv_fixture_bytes, csv_fixture_records};
+use super::tests_support::*;
+use super::*;
+
 fn metadata_address_fixture(format: InputFormat, addresses: &[&str]) -> (Vec<u8>, Vec<u8>) {
     let original = match format {
         InputFormat::TallCsv => fixture_tall_csv(),

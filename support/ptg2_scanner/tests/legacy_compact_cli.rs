@@ -237,7 +237,7 @@ fn gzip_scan_indexes_and_reorders_in_network_before_provider_references() {
                     }
                 }
                 if !self.reaped {
-                    // Only this unreaped scanner owns the test-created group.
+                    // SAFETY: Only this unreaped test child owns the process group created for it; `kill` takes integer arguments with no pointer invariants.
                     unsafe { libc::kill(-(self.child.id() as libc::pid_t), libc::SIGKILL) };
                     let _ = self.child.wait();
                 }
@@ -259,12 +259,14 @@ fn gzip_scan_indexes_and_reorders_in_network_before_provider_references() {
                 };
                 let deadline = Instant::now() + Duration::from_secs(2);
                 loop {
-                    // Observe only: a recorded PID could have been reused after exit.
-                    if pid > 0
-                        && unsafe { libc::kill(-pid, 0) } == -1
-                        && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-                    {
-                        break;
+                    if pid > 0 {
+                        // SAFETY: Signal 0 only probes process-group existence without delivering a signal, and `pid` is checked positive.
+                        let probe = unsafe { libc::kill(-pid, 0) };
+                        if probe == -1
+                            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+                        {
+                            break;
+                        }
                     }
                     if Instant::now() >= deadline {
                         cleanup_errors.push(format!("helper process group {pid} is not absent"));

@@ -1,16 +1,21 @@
-fn header_parts(header: &str) -> Vec<String> {
+use super::*;
+
+pub(super) fn header_parts(header: &str) -> Vec<String> {
     header
         .split('|')
         .map(|part| part.trim().to_ascii_lowercase())
         .collect()
 }
 
-fn find_header(headers: &StringRecord, parts: &[&str]) -> io::Result<usize> {
+pub(super) fn find_header(headers: &StringRecord, parts: &[&str]) -> io::Result<usize> {
     find_optional_header(headers, parts)?
         .ok_or_else(|| invalid(format!("missing CSV header {}", parts.join("|"))))
 }
 
-fn find_optional_header(headers: &StringRecord, parts: &[&str]) -> io::Result<Option<usize>> {
+pub(super) fn find_optional_header(
+    headers: &StringRecord,
+    parts: &[&str],
+) -> io::Result<Option<usize>> {
     let mut found = None;
     for (index, header) in headers.iter().enumerate() {
         let candidate = header_parts(header);
@@ -110,7 +115,7 @@ fn parse_common_columns(
     })
 }
 
-fn parse_tall_columns(
+pub(super) fn parse_tall_columns(
     headers: &StringRecord,
     profile: CmsProfile,
     requires_estimated_amount: bool,
@@ -479,7 +484,7 @@ fn build_wide_payer_columns(
     })
 }
 
-fn parse_wide_columns(
+pub(super) fn parse_wide_columns(
     headers: &StringRecord,
     profile: CmsProfile,
     requires_estimated_amount: bool,

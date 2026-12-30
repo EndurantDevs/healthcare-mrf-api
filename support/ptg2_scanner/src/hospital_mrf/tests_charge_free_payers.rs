@@ -1,3 +1,11 @@
+use super::tests_historical_csv::{assert_historical_csv_error, historical_csv_metadata};
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records, fixture_v2_csv,
+};
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn charge_free_csv_payers_are_omitted_while_v3_json_rejects_them() {
     let mut v2_json: serde_json::Value = serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
@@ -159,7 +167,7 @@ fn v3_wide_empty_payer_columns_are_ignored() {
     );
 }
 
-fn service_only_tall_records() -> Vec<Vec<String>> {
+pub(super) fn service_only_tall_records() -> Vec<Vec<String>> {
     let mut records = csv_fixture_records(&fixture_tall_csv());
     for (header, value) in [
         ("payer_name", "All Payers / All Plans"),

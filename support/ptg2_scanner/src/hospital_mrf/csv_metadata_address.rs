@@ -1,6 +1,8 @@
-const CSV_METADATA_ADDRESS_PREFIX_BYTES: u64 = 32 * 1024;
+use super::*;
 
-fn csv_metadata_address_reader<R: Read>(
+pub(super) const CSV_METADATA_ADDRESS_PREFIX_BYTES: u64 = 32 * 1024;
+
+pub(super) fn csv_metadata_address_reader<R: Read>(
     mut reader: R,
     max_fanout_rows: usize,
 ) -> io::Result<impl Read> {
@@ -91,7 +93,7 @@ fn csv_metadata_field_end(record: &[u8], start: usize) -> Option<usize> {
     Some(cursor)
 }
 
-fn csv_metadata_address_record(
+pub(super) fn csv_metadata_address_record(
     raw: &[u8],
     field_count: usize,
     address_index: usize,

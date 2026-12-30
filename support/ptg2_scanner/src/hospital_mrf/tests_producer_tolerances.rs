@@ -1,3 +1,9 @@
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records, fixture_v2_csv,
+};
+use super::tests_support::*;
+use super::*;
+
 #[test]
 fn producer_v3_csv_version_variants_canonicalize_only_with_strict_v3_metadata() {
     for variant in [

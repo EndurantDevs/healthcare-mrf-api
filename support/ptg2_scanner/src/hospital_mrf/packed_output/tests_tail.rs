@@ -1,3 +1,7 @@
+use super::tests::*;
+use super::tests_middle::selector_code;
+use super::*;
+
 fn queue_selector_test_chunk(
     output: &mut PackedOutputBuilder,
     ordinal: u32,

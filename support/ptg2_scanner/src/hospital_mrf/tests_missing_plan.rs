@@ -1,3 +1,10 @@
+use super::tests_packed::import_packed;
+use super::tests_profile_compatibility::{
+    csv_fixture_bytes, csv_fixture_index, csv_fixture_records,
+};
+use super::tests_support::*;
+use super::*;
+
 fn missing_plan_csv(explicit_blank: bool) -> Vec<u8> {
     let mut records = csv_fixture_records(&fixture_wide_csv());
     let columns = (10..19).collect::<Vec<_>>();

@@ -1,4 +1,6 @@
-fn emit_json_modifier(
+use super::*;
+
+pub(super) fn emit_json_modifier(
     outputs: &mut CopyOutputs,
     version_id: &str,
     modifier_ordinal: u64,

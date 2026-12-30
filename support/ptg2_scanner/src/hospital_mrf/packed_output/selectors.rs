@@ -1,4 +1,6 @@
-fn split_service_rows(
+use super::*;
+
+pub(super) fn split_service_rows(
     rows: Vec<crate::hospital_price_service_block::HospitalPriceServiceRow>,
     left_charge_count: usize,
 ) -> (
@@ -25,15 +27,15 @@ fn split_service_rows(
     }
     (left, right)
 }
-fn service_block_size_error(error: &str) -> bool {
+pub(super) fn service_block_size_error(error: &str) -> bool {
     error == crate::hospital_price_service_block::HOSPITAL_PRICE_SERVICE_BLOCK_RAW_SIZE_ERROR
 }
 
-fn fact_block_size_error(error: &str) -> bool {
+pub(super) fn fact_block_size_error(error: &str) -> bool {
     error == crate::hospital_price_block::HOSPITAL_PRICE_FACT_BLOCK_RAW_SIZE_ERROR
 }
 
-fn validate_selector_kind(
+pub(super) fn validate_selector_kind(
     encoded: u8,
     key: &crate::hospital_price_selector_block::HospitalPriceSelectorKey,
 ) -> io::Result<()> {
@@ -46,7 +48,7 @@ fn validate_selector_kind(
     }
 }
 
-fn selector_text_bytes(value: &str) -> io::Result<usize> {
+pub(super) fn selector_text_bytes(value: &str) -> io::Result<usize> {
     if value.len()
         > crate::hospital_price_selector_block::HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_KEY_BYTES
     {
@@ -57,7 +59,7 @@ fn selector_text_bytes(value: &str) -> io::Result<usize> {
     Ok(4 + value.len())
 }
 
-fn selector_ref_capacity(
+pub(super) fn selector_ref_capacity(
     key: &crate::hospital_price_selector_block::HospitalPriceSelectorKey,
 ) -> io::Result<usize> {
     let key_bytes = match key {
@@ -81,7 +83,7 @@ fn selector_ref_capacity(
     Ok(capacity)
 }
 
-fn selector_key_memory_bytes(
+pub(super) fn selector_key_memory_bytes(
     key: &crate::hospital_price_selector_block::HospitalPriceSelectorKey,
 ) -> u64 {
     let text_bytes = match key {
@@ -97,7 +99,7 @@ fn selector_key_memory_bytes(
     text_bytes as u64 * 2 + SELECTOR_KEY_MEMORY_OVERHEAD_BYTES
 }
 
-fn write_selector_spool_record<W: Write>(
+pub(super) fn write_selector_spool_record<W: Write>(
     writer: &mut W,
     kind: u8,
     ordinal: u32,
@@ -108,7 +110,9 @@ fn write_selector_spool_record<W: Write>(
     writer.write_all(&reference.to_be_bytes())
 }
 
-fn read_selector_spool_record<R: Read>(reader: &mut R) -> io::Result<Option<(u8, u32, u64)>> {
+pub(super) fn read_selector_spool_record<R: Read>(
+    reader: &mut R,
+) -> io::Result<Option<(u8, u32, u64)>> {
     let mut record = [0u8; SELECTOR_SPOOL_RECORD_BYTES];
     let mut offset = 0usize;
     while offset < record.len() {
@@ -131,7 +135,7 @@ fn read_selector_spool_record<R: Read>(reader: &mut R) -> io::Result<Option<(u8,
     )))
 }
 
-fn count_selector_pages(
+pub(super) fn count_selector_pages(
     path: &Path,
     keys: &[crate::hospital_price_selector_block::HospitalPriceSelectorKey],
     charge_count: u64,
@@ -221,7 +225,7 @@ fn count_selector_pages(
     })
 }
 
-fn add_selector_page_count(
+pub(super) fn add_selector_page_count(
     counts: &mut [u32],
     ordinal: u32,
     key: &crate::hospital_price_selector_block::HospitalPriceSelectorKey,

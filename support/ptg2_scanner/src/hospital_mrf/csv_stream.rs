@@ -1,4 +1,6 @@
-fn parse_wide_records<R: Read>(
+use super::*;
+
+pub(super) fn parse_wide_records<R: Read>(
     records: csv::StringRecordsIter<'_, R>,
     version_id: &str,
     columns: &WideCsvColumns,

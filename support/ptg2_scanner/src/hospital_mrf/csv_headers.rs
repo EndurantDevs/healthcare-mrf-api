@@ -1,8 +1,8 @@
-const CSV_METADATA_HEADER_SCAN_MAX_RECORDS: usize = 16;
+use super::*;
 
-include!("csv_metadata_address.rs");
+pub(super) const CSV_METADATA_HEADER_SCAN_MAX_RECORDS: usize = 16;
 
-fn parse_csv<R: Read>(
+pub(super) fn parse_csv<R: Read>(
     reader: R,
     version_id: &str,
     wide: bool,
@@ -56,7 +56,7 @@ fn parse_csv<R: Read>(
     Ok(schema_version)
 }
 
-fn next_csv_metadata_header<R: Read>(
+pub(super) fn next_csv_metadata_header<R: Read>(
     records: &mut csv::StringRecordsIter<'_, R>,
 ) -> io::Result<StringRecord> {
     for _ in 0..CSV_METADATA_HEADER_SCAN_MAX_RECORDS {
@@ -79,7 +79,7 @@ fn next_csv_metadata_header<R: Read>(
     ))
 }
 
-fn next_csv_record<R: Read>(
+pub(super) fn next_csv_record<R: Read>(
     records: &mut csv::StringRecordsIter<'_, R>,
     name: &str,
 ) -> io::Result<StringRecord> {
@@ -92,7 +92,7 @@ fn next_csv_record<R: Read>(
     Err(invalid(format!("missing {name}")))
 }
 
-fn parse_csv_metadata(
+pub(super) fn parse_csv_metadata(
     headers: &StringRecord,
     values: &StringRecord,
     max_fanout_rows: usize,
@@ -312,7 +312,10 @@ fn parse_csv_metadata(
     ))
 }
 
-fn align_csv_hospital_name(headers: &StringRecord, values: &StringRecord) -> Option<StringRecord> {
+pub(super) fn align_csv_hospital_name(
+    headers: &StringRecord,
+    values: &StringRecord,
+) -> Option<StringRecord> {
     // Recover only one unquoted comma in the leading name. Date/version anchors
     // must identify the shift; all metadata and row validation still follows.
     if values.len() != headers.len() + 1
@@ -343,7 +346,11 @@ fn align_csv_hospital_name(headers: &StringRecord, values: &StringRecord) -> Opt
     Some(aligned)
 }
 
-fn split_pipe_bounded(value: &str, field: &str, limit: usize) -> io::Result<Vec<String>> {
+pub(super) fn split_pipe_bounded(
+    value: &str,
+    field: &str,
+    limit: usize,
+) -> io::Result<Vec<String>> {
     let mut values = Vec::new();
     for value in value.split('|').filter_map(optional_text) {
         if values.len() == limit {
@@ -356,7 +363,7 @@ fn split_pipe_bounded(value: &str, field: &str, limit: usize) -> io::Result<Vec<
     Ok(values)
 }
 
-fn canonical_csv_date(value: &str) -> io::Result<String> {
+pub(super) fn canonical_csv_date(value: &str) -> io::Result<String> {
     let value = required_text(value, "last_updated_on")?;
     let parts = value.split(['-', '/']).collect::<Vec<_>>();
     if parts.len() != 3 || (value.contains('-') && value.contains('/')) {
@@ -417,7 +424,7 @@ fn parse_date_number(value: &str, part: &str) -> io::Result<u32> {
     }
 }
 
-fn canonical_json_date(value: &str) -> io::Result<String> {
+pub(super) fn canonical_json_date(value: &str) -> io::Result<String> {
     if value.len() != 10
         || value.as_bytes().get(4) != Some(&b'-')
         || value.as_bytes().get(7) != Some(&b'-')
