@@ -235,27 +235,12 @@ async def _drain_disconnect(
     preserve_cancellation: bool,
 ) -> None:
     """Finish database disposal despite repeated outer cancellation."""
+    from process.async_cleanup import drain_database_disconnect
 
-    disconnect_task = asyncio.create_task(database.disconnect())
-    cancellation_error: asyncio.CancelledError | None = None
-    while not disconnect_task.done():
-        try:
-            await asyncio.shield(disconnect_task)
-        except asyncio.CancelledError as error:
-            if cancellation_error is None:
-                cancellation_error = error
-        except BaseException:
-            break
-    try:
-        disconnect_task.result()
-    except BaseException:
-        if preserve_cancellation:
-            return
-        if cancellation_error is not None:
-            raise cancellation_error
-        raise
-    if cancellation_error is not None and not preserve_cancellation:
-        raise cancellation_error
+    await drain_database_disconnect(
+        database,
+        preserve_cancellation=preserve_cancellation,
+    )
 
 
 async def _execute_operation(parsed_arguments: argparse.Namespace, database: Any) -> str:

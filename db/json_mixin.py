@@ -6,13 +6,16 @@ from uuid import UUID
 
 
 class JSONOutputMixin:
-
     RELATIONSHIPS_TO_DICT = False
     EXCLUDE_FIELDS = ()
     EXECUTABLE_FIELDS = {}
 
+    def to_dict(self):
+        """Return a JSON-ready dictionary representation of the model."""
+        return self.to_json_dict()
+
     def __iter__(self):
-        return self.to_dict().items()
+        return iter(self.to_dict().items())
 
     @staticmethod
     def is_iterable(x):
@@ -38,26 +41,20 @@ class JSONOutputMixin:
     def prepare_for_json(value):
         """Convert dates and UUIDs to strings, leaving other values unchanged."""
         if isinstance(value, (date, datetime)):
-            return value.isoformat().split('+')[0] + 'Z'
+            return value.isoformat().split("+")[0] + "Z"
         if isinstance(value, UUID):
             return str(value)
         return value
 
     def to_json_dict(self):
         """Return JSON-ready column and computed fields after configured exclusions."""
-        result_by_field = {
-            **dict(self._get_column_items()),
-            **self._get_executable_fields()
-        }
-        data = {
-            key: value
-            for key, value in result_by_field.items()
-            if key not in self.EXCLUDE_FIELDS
-        }
+        result_by_field = {**dict(self._get_column_items()), **self._get_executable_fields()}
+        data = {key: value for key, value in result_by_field.items() if key not in self.EXCLUDE_FIELDS}
         return self.map_anything(data, self.prepare_for_json)
 
     def to_json(self, rel=None):
         """Serialize ``to_dict()`` as JSON; accept ``rel`` for compatibility."""
+
         def extended_encoder(x):
             """Stringify values unsupported by the standard JSON encoder."""
             if isinstance(x, datetime):
@@ -65,6 +62,7 @@ class JSONOutputMixin:
             if isinstance(x, UUID):
                 return str(x)
             return str(x)
+
         return json.dumps(self.to_dict(), default=extended_encoder)
 
     def _get_column_items(self):

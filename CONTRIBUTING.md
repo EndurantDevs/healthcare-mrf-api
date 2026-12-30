@@ -83,7 +83,7 @@ import smoke tests and the existing contract tests run against locked applicatio
 dependencies; they validate actual dependency APIs and source-module imports.
 
 CI also checks eleven selected security, source, and publication contract modules
-with pinned ty 0.0.85 and its default diagnostics. uv manages the Python 3.14.7
+with pinned ty 1.5.0 and its default diagnostics. uv manages the Python 3.14.7
 tool environment separately from the verified application dependencies, which ty
 uses to resolve real dependency APIs. A dependency-member canary checks that
 inference remains active before the pass. Ruff requires return annotations in

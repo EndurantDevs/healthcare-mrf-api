@@ -132,6 +132,32 @@ def test_json_mixin_maps_defaults_iterables_and_extended_values() -> None:
     assert encoded["fallback"].startswith("<object object at")
 
 
+def test_json_mixin_default_to_dict_iter_and_to_json() -> None:
+    class _DefaultJSONFixture(json_mixin.JSONOutputMixin):
+        EXCLUDE_FIELDS = ("excluded",)
+        EXECUTABLE_FIELDS = {"computed": lambda fixture: fixture.raw_value}
+        __table__ = SimpleNamespace(
+            columns=(
+                SimpleNamespace(name="defaulted", default=SimpleNamespace(arg="fallback")),
+                SimpleNamespace(name="raw_value", default=None),
+                SimpleNamespace(name="excluded", default=None),
+            )
+        )
+        defaulted = None
+        raw_value = datetime(2026, 7, 30, tzinfo=timezone.utc)
+        excluded = "private"
+
+    fixture = _DefaultJSONFixture()
+    expected_map = {
+        "defaulted": "fallback",
+        "raw_value": "2026-07-30T00:00:00Z",
+        "computed": "2026-07-30T00:00:00Z",
+    }
+    assert fixture.to_dict() == expected_map
+    assert dict(fixture) == expected_map
+    assert json.loads(fixture.to_json()) == expected_map
+
+
 @pytest.mark.asyncio
 async def test_discovery_catalog_rejects_empty_source_and_normalizes_edges() -> None:
     with pytest.raises(ValueError, match="source_id is required"):
