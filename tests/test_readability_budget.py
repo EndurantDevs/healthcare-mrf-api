@@ -14,6 +14,7 @@ SPEC.loader.exec_module(readability_budget)
 readability_cli = sys.modules["readability.cli"]
 
 NOQA_FIXTURE = "# no" + "qa: E123"
+TY_IGNORE_FIXTURE = "# ty" + ": ignore[invalid-assignment]"
 COMMENT_NOISE_FIXTURE = "# return" + " result"
 
 
@@ -45,9 +46,11 @@ def _write_config(repo_root: Path) -> None:
             "min_docstring_function_lines": 4,
             "max_parameters": 3,
             "max_locals": 3,
+            "max_direct_python_files_per_package": 25,
         },
         "readability": {
             "file_length_roots": ["pkg"],
+            "package_fan_out_roots": ["pkg"],
             "module_attribute_injection_allowlist": [],
             "ambiguous_function_names": ["process_data"],
             "ambiguous_class_names": ["Manager"],
@@ -61,6 +64,7 @@ def _write_config(repo_root: Path) -> None:
         },
         "inline_suppression_patterns": [
             {"name": "python_noqa", "pattern": "#\\s*noqa\\b"},
+            {"name": "python_ty_ignore", "pattern": "#\\s*ty:\\s*ignore\\b"},
         ],
     }
     (repo_root / "readability-budget.json").write_text(json.dumps(config_dict), encoding="utf-8")
@@ -126,6 +130,21 @@ def test_readability_budget_rejects_new_inline_suppression(tmp_path):
                 return 2  {noqa_fixture}
             """
         ).format(noqa_fixture=NOQA_FIXTURE),
+        encoding="utf-8",
+    )
+
+    assert readability_budget.main(["--repo-root", str(repo_root)]) == 1
+
+    module.write_text(
+        textwrap.dedent(
+            """
+            def clean():
+                return 1
+
+            def new_ty_suppression():
+                return 2  {ty_ignore_fixture}
+            """
+        ).format(ty_ignore_fixture=TY_IGNORE_FIXTURE),
         encoding="utf-8",
     )
 
@@ -309,7 +328,7 @@ def test_readability_budget_reports_collection_and_global_state_debt(tmp_path):
     assert snapshot["issue_counts"]["pass_placeholders"] == 1
 
 
-def test_readability_budget_blocks_scaffolding_but_softens_file_length(tmp_path):
+def test_readability_budget_blocks_scaffolding(tmp_path):
     package = tmp_path / "pkg"
     package.mkdir()
     (package / "legacy_part_01.py").write_text(
@@ -329,28 +348,17 @@ def test_readability_budget_blocks_scaffolding_but_softens_file_length(tmp_path)
         encoding="utf-8",
     )
     _write_config(tmp_path)
+    config = json.loads((tmp_path / "readability-budget.json").read_text(encoding="utf-8"))
 
-    snapshot = readability_budget.build_snapshot(
-        tmp_path,
-        json.loads((tmp_path / "readability-budget.json").read_text(encoding="utf-8")),
-    )
+    snapshot = readability_budget.build_snapshot(tmp_path, config)
     assert snapshot["issue_counts"]["module_attribute_injection"] == 3
     assert snapshot["issue_counts"]["split_module_name"] == 1
     assert readability_budget.main(["--repo-root", str(tmp_path), "--write-baseline"]) == 0
 
-    (package / "long_but_clean.py").write_text("answer = 1\n" * 9, encoding="utf-8")
-    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 0
     (package / "new_part_02.py").write_text("answer = 1\n", encoding="utf-8")
     assert readability_budget.main(["--repo-root", str(tmp_path)]) == 1
 
-    duplicate_snapshot_by_category = {
-        "issues": {
-            "module_attribute_injection": [
-                {"id": "same"},
-                {"id": "same"},
-            ]
-        }
-    }
+    duplicate_snapshot_by_category = {"issues": {"module_attribute_injection": [{"id": "same"}, {"id": "same"}]}}
     duplicate_baseline_by_category = {"issue_ids": {"module_attribute_injection": ["same"]}}
     assert (
         len(
@@ -360,6 +368,32 @@ def test_readability_budget_blocks_scaffolding_but_softens_file_length(tmp_path)
         )
         == 1
     )
+
+
+def test_readability_budget_blocks_new_oversized_files_and_keeps_rust_soft_tier(tmp_path):
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "legacy_oversized.py").write_text("answer = 1\n" * 9, encoding="utf-8")
+    _write_config(tmp_path)
+    config_path = tmp_path / "readability-budget.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["include_suffixes"] = [".py", ".rs"]
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    assert readability_budget.main(["--repo-root", str(tmp_path), "--write-baseline"]) == 0
+
+    # Existing grandfathered oversized file stays allowed until huge_file_lines;
+    # Rust files between max_rust_file_lines (5) and max_file_lines (8) stay soft warnings.
+    (package / "legacy_oversized.py").write_text("answer = 1\n" * 10, encoding="utf-8")
+    (package / "soft_rust.rs").write_text("const VALUE: usize = 1;\n" * 6, encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 0
+
+    (package / "too_long_new.py").write_text("answer = 1\n" * 9, encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 1
+    (package / "too_long_new.py").unlink()
+
+    (package / "too_long_new.rs").write_text("const VALUE: usize = 1;\n" * 9, encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 1
 
 
 def test_readability_budget_blocks_growth_of_an_existing_huge_file(tmp_path):
@@ -452,7 +486,7 @@ def test_file_length_exclusions_keep_function_rules(tmp_path):
     expected_paths = {
         "tests/long_test.py",
         "scripts/long_script.py",
-        "alembic/versions/long_migration.py",
+        "alembic/env.py",
     }
     for relative in expected_paths:
         path = tmp_path / relative
@@ -461,6 +495,7 @@ def test_file_length_exclusions_keep_function_rules(tmp_path):
 
     snapshot = readability_budget.build_snapshot(tmp_path, config)
     assert snapshot["issue_counts"]["long_files"] == 0
+    assert snapshot["issue_counts"]["oversized_files"] == 0
     assert {issue["path"] for issue in snapshot["issues"]["long_functions"]} == expected_paths
 
 
@@ -482,6 +517,8 @@ def test_rust_file_budget_excludes_cfg_test_modules_only(tmp_path):
                 fn example() {}
             }
             #[cfg(all(test, unix))]
+            // comment and blank line between cfg(test) and mod
+
             mod unix_tests {
                 fn example() {}
             }
@@ -490,6 +527,7 @@ def test_rust_file_budget_excludes_cfg_test_modules_only(tmp_path):
         ),
         encoding="utf-8",
     )
+    (package / "module_tests.rs").write_text("const TEST_LINE: usize = 1;\n" * 20, encoding="utf-8")
     _write_config(tmp_path)
     config_path = tmp_path / "readability-budget.json"
     config = json.loads(config_path.read_text(encoding="utf-8"))
@@ -499,6 +537,7 @@ def test_rust_file_budget_excludes_cfg_test_modules_only(tmp_path):
 
     snapshot = readability_budget.build_snapshot(tmp_path, config)
     assert snapshot["issue_counts"]["long_files"] == 0
+    assert snapshot["issue_counts"]["oversized_files"] == 0
 
     module.write_text(
         module.read_text(encoding="utf-8") + "#[cfg(test)]\nfn test_only_helper() {}\n",
@@ -508,6 +547,36 @@ def test_rust_file_budget_excludes_cfg_test_modules_only(tmp_path):
     assert snapshot["issue_counts"]["long_files"] == 1
     assert snapshot["issues"]["long_files"][0]["lines"] == 5
     assert snapshot["issues"]["long_files"][0]["limit"] == 3
+
+
+def test_rust_external_cfg_test_modules_skip_size_caps(tmp_path):
+    package = tmp_path / "pkg"
+    (package / "suite" / "cases").mkdir(parents=True)
+    (package / "main.rs").write_text(
+        "const LIVE: usize = 1;\n#[cfg(test)]\n// separated\n\nmod suite;\n",
+        encoding="utf-8",
+    )
+    (package / "suite.rs").write_text(
+        "mod cases {\n    mod deep;\n}\n" + "const SUITE: usize = 1;\n" * 12,
+        encoding="utf-8",
+    )
+    (package / "suite" / "cases" / "deep.rs").write_text("const DEEP: usize = 1;\n" * 12, encoding="utf-8")
+    (package / "lib.rs").write_text(
+        'const LIB: usize = 1;\n#[cfg(test)]\nmod tests {\n    include!("included_tests.rs");\n}\n',
+        encoding="utf-8",
+    )
+    (package / "included_tests.rs").write_text("const INC: usize = 1;\n" * 12, encoding="utf-8")
+    _write_config(tmp_path)
+    config_path = tmp_path / "readability-budget.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["include_suffixes"] = [".rs"]
+    config["thresholds"]["max_file_lines"] = 8
+    config["thresholds"]["max_rust_file_lines"] = 5
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    snapshot = readability_budget.build_snapshot(tmp_path, config)
+    assert snapshot["issue_counts"]["long_files"] == 0
+    assert snapshot["issue_counts"]["oversized_files"] == 0
 
 
 def test_readability_budget_rejects_rust_split_test_halves(tmp_path):
@@ -540,7 +609,9 @@ def test_repository_huge_file_inventory_matches_current_product_tree():
         and source_files._line_count(path) > huge_file_lines
     }
 
-    assert huge_paths == {
+    # Ceiling check: shrinking an existing huge file below 5,000 lines is allowed without
+    # conflicting with concurrent refactors, while adding any new >5,000-line file fails.
+    assert huge_paths <= {
         "api/endpoint/npi.py",
         "api/endpoint/pricing.py",
         "api/ptg2_db_sidecars.py",
@@ -558,20 +629,60 @@ def test_repository_huge_file_inventory_matches_current_product_tree():
     }
 
 
-def test_repository_config_checks_migrations_but_excludes_their_file_lengths():
+def test_repository_config_excludes_immutable_historical_migrations():
     repo_root = Path(__file__).resolve().parents[1]
     config = json.loads((repo_root / "readability-budget.json").read_text(encoding="utf-8"))
     source_files = sys.modules["readability.source_files"]
     excluded_paths = set(config["exclude_globs"])
+    discovered_files = set(source_files._iter_source_files(repo_root, config))
 
     assert {"alembic", "service"} <= set(config["source_roots"])
     assert "alembic" not in config["readability"]["file_length_roots"]
-    assert "alembic/versions/**" not in excluded_paths
+    assert "alembic/versions/**" in excluded_paths
     assert "service/**" not in excluded_paths
 
     migration = next((repo_root / "alembic" / "versions").glob("*.py"))
-    assert migration in source_files._iter_source_files(repo_root, config)
+    assert migration not in discovered_files
+    assert (repo_root / "alembic" / "env.py") in discovered_files
     assert not source_files._is_file_length_path(migration.relative_to(repo_root).as_posix(), config)
+
+
+def test_readability_budget_enforces_package_fan_out_and_grandfathers_existing_dirs(tmp_path):
+    legacy_dir = tmp_path / "pkg" / "legacy"
+    legacy_dir.mkdir(parents=True)
+    (legacy_dir / "__init__.py").write_text("", encoding="utf-8")
+    for index in range(3):
+        (legacy_dir / f"mod_{index}.py").write_text("value = 1\n", encoding="utf-8")
+
+    clean_dir = tmp_path / "pkg" / "clean"
+    clean_dir.mkdir()
+    (clean_dir / "__init__.py").write_text("", encoding="utf-8")
+    for index in range(2):
+        (clean_dir / f"mod_{index}.py").write_text("value = 1\n", encoding="utf-8")
+
+    _write_config(tmp_path)
+    config_path = tmp_path / "readability-budget.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["thresholds"]["max_direct_python_files_per_package"] = 2
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+
+    snapshot = readability_budget.build_snapshot(tmp_path, config)
+    assert [issue["id"] for issue in snapshot["issues"]["package_fan_out"]] == ["package_fan_out:pkg/legacy"]
+    assert readability_budget.main(["--repo-root", str(tmp_path), "--write-baseline"]) == 0
+
+    # Adding decomposed modules into an already-grandfathered flat package causes no churn.
+    (legacy_dir / "mod_3.py").write_text("value = 1\n", encoding="utf-8")
+    # Creating a nested subpackage under a clean directory stays compliant.
+    nested_dir = clean_dir / "sub"
+    nested_dir.mkdir()
+    (nested_dir / "__init__.py").write_text("", encoding="utf-8")
+    (nested_dir / "leaf_0.py").write_text("value = 1\n", encoding="utf-8")
+    (nested_dir / "leaf_1.py").write_text("value = 1\n", encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 0
+
+    # Exceeding the cap in a previously clean or new package fails.
+    (clean_dir / "mod_2.py").write_text("value = 1\n", encoding="utf-8")
+    assert readability_budget.main(["--repo-root", str(tmp_path)]) == 1
 
 
 def _configure_importer_guard_repo(repo_root: Path) -> dict:

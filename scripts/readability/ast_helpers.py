@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import ast
 import builtins
-from typing import Iterable
+from collections.abc import Iterable
 
 from .config import DEFAULT_BOOLEAN_PREFIXES, has_boolean_prefix, is_boolean_method_name
 

@@ -35,7 +35,8 @@
     "data/**",
     "logs/**",
     "restore/**",
-    "reports/**"
+    "reports/**",
+    "alembic/versions/**"
   ],
   "thresholds": {
     "max_file_lines": 1500,
@@ -51,7 +52,8 @@
     "min_docstring_function_lines": 60,
     "min_public_docstring_lines": 15,
     "max_parameters": 8,
-    "max_locals": 25
+    "max_locals": 25,
+    "max_direct_python_files_per_package": 25
   },
   "readability": {
     "file_length_roots": [
@@ -62,6 +64,13 @@
       "public_evidence",
       "service",
       "support/ptg2_scanner/src"
+    ],
+    "package_fan_out_roots": [
+      "api",
+      "db",
+      "process",
+      "public_evidence",
+      "service"
     ],
     "importer_guard_roots": [
       "api",
@@ -194,6 +203,10 @@
     {
       "name": "python_type_ignore",
       "pattern": "#\\s*type:\\s*ignore\\b"
+    },
+    {
+      "name": "python_ty_ignore",
+      "pattern": "#\\s*ty:\\s*ignore\\b"
     },
     {
       "name": "python_pylint_disable",

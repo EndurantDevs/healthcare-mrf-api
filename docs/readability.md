@@ -6,7 +6,7 @@ block new function-level and architecture debt.
 ## Rules
 
 - Do not add inline suppression comments such as `# noqa`, `# type: ignore`,
-  `# pylint: disable`, or Rust `#[allow(...)]`.
+  `# ty: ignore`, `# pylint: disable`, or Rust `#[allow(...)]`.
 - Use names that tell the human what role a value plays. Avoid generic
   function names, vague long-scope locals, one-letter names outside tiny scopes,
   and names that shadow Python builtins.
@@ -19,10 +19,11 @@ block new function-level and architecture debt.
   finding IDs, not broad name-pattern exemptions.
 - Boolean names should read as predicates: `is_*`, `has_*`, `should_*`,
   `can_*`, `needs_*`, `supports_*`, or equivalent.
-- Collection names should reveal their shape: plural names for lists/sets and
-  `_by_*`, `_map`, `_lookup`, `_index`, or similar names for dictionaries.
-- Long or public functions should have a contract docstring, not comments that
-  merely repeat the next line.
+- Collection names should reveal their shape: plural names for lists/sets.
+  Dictionary naming markers are no longer enforced on dict literals.
+- Long (`>= 60` lines) or non-trivial public (`>= 15` lines, excluding
+  `@property` methods and nested helpers) functions should have a contract
+  docstring, not comments that merely repeat the next line.
 - Fix warnings with clearer code, narrower types, smaller functions, or better
   tests.
 - Exclude generated, cache, build, local data, or runtime artifact paths only in
@@ -40,11 +41,24 @@ block new function-level and architecture debt.
 
 ## Thresholds
 
-- Product Python files over 1,500 lines are reported as soft overruns. Rust
-  product files over 800 non-test lines are likewise reported; lines inside
-  `#[cfg(test)] mod ...` blocks do not count toward that Rust budget. Test,
-  migration, and script file lengths do not block a change, but their Python
-  functions still receive the rules below.
+- Product Python files over 1,500 lines and Rust product files over 1,500
+  non-test lines are recorded under `oversized_files`. Existing entries are
+  grandfathered in `readability-baseline.json`, while new or newly crossed
+  product files over 1,500 lines fail the check. Rust product files between
+  801 and 1,500 non-test lines remain soft warnings under `long_files`; lines
+  inside inline `#[cfg(test)] mod ...` blocks and files referenced exclusively
+  under `#[cfg(test)]` module trees (plus integration tests under
+  `support/ptg2_scanner/tests/`) do not count toward the Rust file-length
+  budget. Migration scripts under `alembic/versions/` are excluded from the
+  readability budget (while remaining governed by CI Ruff lint and formatting),
+  and `alembic/env.py`, tests, and scripts still receive Python function rules
+  (without file-length blocking).
+- Product packages under `api`, `db`, `process`, `public_evidence`, and
+  `service` are capped at 25 direct Python module files per directory
+  (excluding `__init__.py`) under `package_fan_out`. Existing flat directories
+  above 25 files are grandfathered by directory identity so ongoing
+  decomposition moves cause no churn, while clean and newly created
+  subpackages cannot grow past 25 direct Python modules.
 - A product file that was already over 5,000 raw lines at the base revision may
   not grow. The checker discovers these files from the configured product roots
   and compares each file with the exact base revision, including across renames.
@@ -73,12 +87,15 @@ block new function-level and architecture debt.
   too many locals, global/nonlocal state, missing contract docstrings, placeholder
   bodies, and noisy comments.
 
-Existing debt IDs, including soft file-length overruns, are stored in
-`readability-baseline.json`. Soft file-length overruns remain visible but do not
-fail a change. New function, naming, suppression, global-state, placeholder,
-contract-docstring, module-injection, and split-module findings do fail, as does
-growth of a file already over 5,000 lines. Debt reduction is scheduled refactor
-work, not a per-PR tax.
+Existing debt IDs, including grandfathered `oversized_files` and
+`package_fan_out` entries as well as soft Rust `long_files` overruns, are
+stored in `readability-baseline.json`. Soft Rust `long_files` overruns (801 to
+1,500 non-test lines) remain visible but do not fail a change. New function,
+naming, suppression, global-state, placeholder, contract-docstring,
+module-injection, split-module, oversized-file (> 1,500 lines), and
+package-fan-out (> 25 direct Python modules) findings do fail, as do complexity
+growth on grandfathered functions and line growth on files over 5,000 lines.
+Debt reduction is scheduled refactor work, not a per-PR tax.
 
 When the rules intentionally change, regenerate the baseline in the same
 change:

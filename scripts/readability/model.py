@@ -25,6 +25,8 @@ DEFAULT_ISSUE_CATEGORIES = (
     "long_functions",
     "module_attribute_injection",
     "missing_contract_docstrings",
+    "oversized_files",
+    "package_fan_out",
     "pass_placeholders",
     "single_letter_names",
     "split_module_name",
