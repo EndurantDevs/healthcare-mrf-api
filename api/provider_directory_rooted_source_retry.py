@@ -461,6 +461,59 @@ def _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params):
     return all(_is_valid_anthem_scan(scan) for scan in scans.values())
 
 
+def _has_valid_centene_scans(selected_resources, centene_resources, group, resource_rows):
+    """Verify sequential Centene scan snapshots and keep unstarted resources untouched."""
+    timings, scans = group.get("resource_fetch_timing"), group.get("resource_scans")
+    allowed_modes = {"initializing", "census", "checkpointed_paged", "checkpoint_complete", "not_started"}
+    if not centene_resources or type(timings) is not dict or type(scans) is not dict:
+        return False
+    if (
+        not selected_resources.issubset(timings)
+        or not scans
+        or not set(scans).issubset(centene_resources)
+        or any(
+            type(timings[name]) is not dict or timings[name].get("fetch_mode") not in allowed_modes
+            for name in centene_resources
+        )
+    ):
+        return False
+    if any(
+        not _is_unserved_partition_resource(timings, resource_rows, name) for name in selected_resources - set(scans)
+    ):
+        return False
+    return all(_is_valid_anthem_scan(scan) for scan in scans.values())
+
+
+def _is_centene_route_parent(launch, ancestor_by_field, current_params):
+    """Admit stopped proxied Centene runs while preserving proxy cooldown lineage."""
+    from api.provider_directory_source_worker import FHIRSourcePublicationLaunch
+    from process import provider_directory_centene as centene
+    from process.control_cancel import has_terminalized_active_worker_cancel_signal
+    from process.provider_directory_fhir import _selected_resources
+
+    is_publication_launch = type(launch) is FHIRSourcePublicationLaunch
+    if (
+        launch.source_id != centene.SOURCE_ID
+        or launch.endpoint_scope != centene.API_BASE
+        or (
+            bool(launch.pool_secret_name)
+            if is_publication_launch and not launch.edition_secret
+            else not launch.pool_secret_name
+        )
+        or ancestor_by_field.get("source_http_proxy_binding") is None
+        or ancestor_by_field.get("source_http_proxy_cooldowns") is None
+        or not has_terminalized_active_worker_cancel_signal(ancestor_by_field.get("cancel_signal"))
+    ):
+        return False
+    group = _partition_audit_group(launch, ancestor_by_field, current_params, allow_proxy_audit=True)
+    if group is None:
+        return False
+    selected_resources = set(_selected_resources(ancestor_by_field["params"].get("resources")))
+    centene_resources = selected_resources.intersection(centene.RESOURCES)
+    resource_rows = ancestor_by_field.get("source_audit", {}).get("resource_rows")
+    return _has_valid_centene_scans(selected_resources, centene_resources, group, resource_rows)
+
+
 def _has_valid_first_health_capture(capture_by_field):
     """Verify recorded First Health directory capture progress counters are non-negative integers."""
     if type(capture_by_field) is not dict or not capture_by_field:
@@ -556,6 +609,7 @@ async def is_stopped_source_route_parent(connection, launch, ancestor_by_field, 
         or _is_canceled_completion_intermediate(launch, ancestor_by_field, current_params, intermediates=intermediates)
         or _is_molina_route_parent(launch, ancestor_by_field, current_params)
         or _is_bcbs_mi_route_parent(launch, ancestor_by_field, current_params)
+        or _is_centene_route_parent(launch, ancestor_by_field, current_params)
         or _is_first_health_route_parent(launch, ancestor_by_field, current_params)
         or has_no_proxy_audit
         and (
