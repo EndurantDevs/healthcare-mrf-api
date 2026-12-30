@@ -1501,8 +1501,8 @@ DEFAULT_SUBSET_PAGE_PREFETCH_ENABLED = False
 SOURCE_RESOURCE_SCAN_CONCURRENCY_ENV = "HLTHPRT_PROVIDER_DIRECTORY_RESOURCE_SCAN_CONCURRENCY"
 SOURCE_HTTP_KEEPALIVE_SECONDS = 60.0
 SOURCE_TRANSIENT_RETRY_FALLBACK_SECONDS = 300
-SOURCE_TRANSIENT_HTTP_STATUSES = frozenset({423, 429, 500, 502, 503, 504})
-CURRENT_VERSION_CENSUS_RETRYABLE_HTTP_STATUSES = frozenset({423, 500, 502, 503, 504})
+SOURCE_TRANSIENT_HTTP_STATUSES = frozenset({408, 423, 429, 500, 502, 503, 504})
+CURRENT_VERSION_CENSUS_RETRYABLE_HTTP_STATUSES = frozenset({408, 423, 500, 502, 503, 504})
 CURRENT_VERSION_CENSUS_RETRY_WAIT_TARGETS_SECONDS = (1.0, 2.0)
 CURRENT_VERSION_CENSUS_RETRY_WAIT_BUDGET_SECONDS = 3.0
 CURRENT_VERSION_CENSUS_RETRY_AFTER_MAX_SECONDS = 3.0
@@ -49285,24 +49285,15 @@ def _last_updated_partition_completeness_diagnostic(
     proof_counts: LastUpdatedPartitionProofCounts | None = None,
     *,
     verified: bool = False,
+    window_fetch_error: str | None = None,
 ) -> dict[str, Any]:
-    root_window = state.plan.windows["root"]
-    return {
-        "strategy_version": LAST_UPDATED_PARTITION_STRATEGY_VERSION,
-        "cutoff": _format_last_updated_partition_instant(root_window.end),
-        "unfiltered_pre": state.census.unfiltered_pre,
-        "ranged_root_pre": state.census.ranged_root_pre,
-        "exact_leaf_count_sum": (proof_counts.leaf_count_sum if proof_counts is not None else None),
-        "pass1_unique": (proof_counts.pass1_unique if proof_counts is not None else None),
-        "pass2_unique": (proof_counts.pass2_unique if proof_counts is not None else None),
-        "staged_candidate_count": (proof_counts.staged_candidate_count if proof_counts is not None else None),
-        "ranged_root_post": state.census.ranged_root_post,
-        "unfiltered_post": state.census.unfiltered_post,
-        "verified": verified,
-        "failure": state.census.failure,
-        **({"capped_search": dict(state.census.capped)} if state.census.capped is not None else {}),
-        **({"leaf_sum_census": dict(state.census.leaf_sum)} if state.census.leaf_sum is not None else {}),
-    }
+    return time_partition.last_updated_partition_completeness_diagnostic(
+        sys.modules[__name__],
+        state,
+        proof_counts,
+        verified=verified,
+        window_fetch_error=window_fetch_error,
+    )
 
 
 def _partition_preflight_failure(
@@ -49389,6 +49380,7 @@ def _partition_failure_from_state(
     error: str,
     *,
     bounded: bool = False,
+    window_fetch_error: str | None = None,
 ) -> ResourceFetchResult:
     return _last_updated_partition_failure_result(
         model,
@@ -49398,7 +49390,10 @@ def _partition_failure_from_state(
         rows_fetched=state.rows_fetched,
         bounded=bounded,
         terminal=bool(state.census.failure),
-        fetch_diagnostic=_last_updated_partition_completeness_diagnostic(state),
+        fetch_diagnostic=_last_updated_partition_completeness_diagnostic(
+            state,
+            window_fetch_error=window_fetch_error,
+        ),
     )
 
 
@@ -49906,6 +49901,7 @@ def _partition_pass_failure(
         state,
         window_fetch.error or "window_proof_failed",
         bounded=window_fetch.bounded,
+        window_fetch_error=window_fetch.error,
     )
 
 

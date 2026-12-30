@@ -667,6 +667,7 @@ def _highmark_timeout_fetcher(
 @pytest.mark.parametrize(
     ("fail_page", "fail_status", "fail_error"),
     [
+        (1, 408, None),
         (1, 504, None),
         (2, 504, None),
         (1, 500, None),
@@ -674,7 +675,7 @@ def _highmark_timeout_fetcher(
         (1, 502, None),
         (1, None, "SocketTimeoutError"),
     ],
-    ids=["page-1-504", "deep-page-504", "page-1-500", "deep-page-500", "page-1-502", "page-1-timeout"],
+    ids=["page-1-408", "page-1-504", "deep-page-504", "page-1-500", "deep-page-500", "page-1-502", "page-1-timeout"],
 )
 async def test_highmark_504_timeout_splits_window_and_completes_both_passes(
     monkeypatch, tenant_sources, unit_source_factory, fail_page, fail_status, fail_error
@@ -735,8 +736,8 @@ async def test_highmark_504_timeout_splits_window_and_completes_both_passes(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("fail_page", "fail_status", "fail_error"),
-    [(1, 504, None), (2, 500, None), (1, None, "TimeoutError")],
-    ids=["pass2-page1-504", "pass2-deep-500", "pass2-timeout"],
+    [(1, 408, None), (1, 504, None), (2, 500, None), (1, None, "TimeoutError")],
+    ids=["pass2-page1-408", "pass2-page1-504", "pass2-deep-500", "pass2-timeout"],
 )
 async def test_highmark_pass_two_timeout_bisects_without_mutating_plan(
     monkeypatch, tenant_sources, unit_source_factory, fail_page, fail_status, fail_error
@@ -1006,3 +1007,34 @@ async def test_highmark_split_timed_out_window_guards(monkeypatch, tenant_source
             is None
         )
     save.assert_not_awaited()
+
+
+def test_incomplete_partition_window_preserves_window_fetch_error_in_diagnostic():
+    """Record underlying window_fetch.error in diagnostics without changing plan.failure semantics."""
+    begin = datetime(2024, 1, 1, tzinfo=UTC)
+    state = _make_highmark_guard_state(begin)
+    state.plan.record_pass("root", 1, (), complete=False, bounded=False)
+    assert state.plan.failure is not None
+    assert state.plan.failure.code == "incomplete_window"
+    assert state.plan.failure.message == "window acquisition was incomplete"
+
+    with_error = directory._partition_pass_failure(
+        directory.ProviderDirectoryOrganization,
+        state,
+        directory.LastUpdatedWindowFetch((), 1, False, error="non_searchset_bundle", transient=False),
+    )
+    assert with_error is not None
+    assert with_error.error == (
+        f"{directory.LAST_UPDATED_PARTITION_BLOCKED_ERROR}:incomplete_window:window acquisition was incomplete"
+    )
+    assert with_error.fetch_diagnostic["window_fetch_error"] == "non_searchset_bundle"
+    resource_diag = directory._resource_fetch_diagnostic(with_error, rows_written=0)
+    assert resource_diag["last_updated_completeness"]["window_fetch_error"] == "non_searchset_bundle"
+
+    without_error = directory._partition_pass_failure(
+        directory.ProviderDirectoryOrganization,
+        state,
+        directory.LastUpdatedWindowFetch((), 1, False, error=None, transient=False),
+    )
+    assert without_error is not None
+    assert "window_fetch_error" not in without_error.fetch_diagnostic

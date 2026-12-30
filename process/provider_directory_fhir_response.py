@@ -1481,6 +1481,8 @@ def source_fetch_response_class(
     """Classify source transport failures for the existing bounded retry policy."""
     if fetch_error:
         return "transient_transport_error"
+    if status_code == 408:
+        return "transient_request_timeout"
     if status_code == 423:
         return "transient_locked"
     if status_code == 424:

@@ -124,6 +124,7 @@ def retryable(directory, runner, source_record_by_field, fetch_result):
         and diagnostic.get("response_class")
         in {
             "transient_transport_error",
+            "transient_request_timeout",
             "transient_locked",
             "transient_rate_limited",
             "transient_server_error",

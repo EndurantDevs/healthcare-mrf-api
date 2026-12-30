@@ -45,7 +45,7 @@ PARTITIONS = {
 API_BASES = frozenset(f"{API_ROOT}/{partition}" for partition in PARTITIONS)
 
 
-SPLITTABLE_WINDOW_ERRORS = frozenset({"http_500", "http_502", "http_503", "http_504"})
+SPLITTABLE_WINDOW_ERRORS = frozenset({"http_408", "http_500", "http_502", "http_503", "http_504"})
 PASS_TWO_SPLIT_LIMIT = 64
 
 

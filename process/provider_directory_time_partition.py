@@ -1084,3 +1084,32 @@ def last_updated_partition_unfiltered_count_url(directory, start_url: str) -> st
     if _needs_zero_count(directory, start_url):
         query_items.append(("_count", "0"))
     return urllib.parse.urlunsplit(parsed._replace(query=urllib.parse.urlencode(query_items, doseq=True)))
+
+
+def last_updated_partition_completeness_diagnostic(
+    directory,
+    state,
+    proof_counts=None,
+    *,
+    verified: bool = False,
+    window_fetch_error: str | None = None,
+) -> dict[str, Any]:
+    """Build nonsecret completeness diagnostics for a partitioned resource scan."""
+    root_window = state.plan.windows["root"]
+    return {
+        "strategy_version": directory.LAST_UPDATED_PARTITION_STRATEGY_VERSION,
+        "cutoff": directory._format_last_updated_partition_instant(root_window.end),
+        "unfiltered_pre": state.census.unfiltered_pre,
+        "ranged_root_pre": state.census.ranged_root_pre,
+        "exact_leaf_count_sum": (proof_counts.leaf_count_sum if proof_counts is not None else None),
+        "pass1_unique": (proof_counts.pass1_unique if proof_counts is not None else None),
+        "pass2_unique": (proof_counts.pass2_unique if proof_counts is not None else None),
+        "staged_candidate_count": (proof_counts.staged_candidate_count if proof_counts is not None else None),
+        "ranged_root_post": state.census.ranged_root_post,
+        "unfiltered_post": state.census.unfiltered_post,
+        "verified": verified,
+        "failure": state.census.failure,
+        **({"window_fetch_error": window_fetch_error} if window_fetch_error else {}),
+        **({"capped_search": dict(state.census.capped)} if state.census.capped is not None else {}),
+        **({"leaf_sum_census": dict(state.census.leaf_sum)} if state.census.leaf_sum is not None else {}),
+    }
