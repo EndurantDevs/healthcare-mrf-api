@@ -1,4 +1,7 @@
-fn street_has_house_number(features: &AddressEvidenceFeatures, source_first_line: Option<&str>) -> bool {
+fn street_has_house_number(
+    features: &AddressEvidenceFeatures,
+    source_first_line: Option<&str>,
+) -> bool {
     let street_ok = features
         .street
         .as_deref()
@@ -195,7 +198,9 @@ fn fold_matcher_diacritics(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         let mapped = match ch {
-            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => {
+                'a'
+            }
             'Ç' | 'ç' => 'c',
             'È' | 'É' | 'Ê' | 'Ë' | 'è' | 'é' | 'ê' | 'ë' => 'e',
             'Ì' | 'Í' | 'Î' | 'Ï' | 'ì' | 'í' | 'î' | 'ï' => 'i',
@@ -425,7 +430,13 @@ fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
         || target.features.unit.is_empty()
         || address_evidence_is_pmb(&source.features.unit)
         || address_evidence_is_pmb(&target.features.unit)
-        || source.raw.second.as_deref().unwrap_or("").trim_matches(' ').is_empty()
+        || source
+            .raw
+            .second
+            .as_deref()
+            .unwrap_or("")
+            .trim_matches(' ')
+            .is_empty()
     {
         return None;
     }
@@ -545,8 +556,7 @@ fn match_pair_with_bare(
             priority: 50,
         });
     }
-    if source.features.unit == target.features.unit
-        && relation == StreetRelation::MissingDirection
+    if source.features.unit == target.features.unit && relation == StreetRelation::MissingDirection
     {
         return Some(PairMatch {
             npi: 0,

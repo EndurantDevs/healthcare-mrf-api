@@ -57,9 +57,7 @@ fn encode_naic_company_registry_observations(
             input, &edition,
         )
         .map_err(|error| {
-            PyValueError::new_err(
-                serde_json::to_string(&error).unwrap_or(error.code.to_string()),
-            )
+            PyValueError::new_err(serde_json::to_string(&error).unwrap_or(error.code.to_string()))
         })?;
         let metadata = match serde_json::to_vec(&serde_json::json!({
             "edition": &encoded.batch.edition,

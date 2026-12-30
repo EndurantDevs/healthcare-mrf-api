@@ -42,7 +42,9 @@ fn offset_and_cleanup_io_failures_are_explicit() {
     )
     .expect_err("empty range cannot claim a record");
     assert!(
-        incomplete_range_error.to_string().contains("frame is incomplete"),
+        incomplete_range_error
+            .to_string()
+            .contains("frame is incomplete"),
         "{incomplete_range_error}"
     );
 
@@ -112,20 +114,22 @@ fn worker_and_partition_error_adapters_are_deterministic() {
 fn background_worker_failures_join_every_descriptor_before_cleanup() {
     let fixture = Fixture::new(FIXTURE);
     let root = RootDirectory::open(&fixture.output).expect("open retained root");
-    let mut temporary = root.create_temporary("worker-failure").expect("temporary file");
+    let mut temporary = root
+        .create_temporary("worker-failure")
+        .expect("temporary file");
     temporary
         .file_mut()
         .write_all(FIXTURE)
         .expect("write temporary fixture");
     let temporary_path = fixture.output.join(&temporary.name);
-    let cleanup_probe =
-        probe_close_before_unlink(&mut temporary, temporary_path.clone());
+    let cleanup_probe = probe_close_before_unlink(&mut temporary, temporary_path.clone());
 
-    let failed_worker = thread::spawn(
-        || -> (io::Result<Option<UHCRawRangeManifest>>, Duration) {
-            (Err(invalid_data("first range worker failure")), Duration::ZERO)
-        },
-    );
+    let failed_worker = thread::spawn(|| -> (io::Result<Option<UHCRawRangeManifest>>, Duration) {
+        (
+            Err(invalid_data("first range worker failure")),
+            Duration::ZERO,
+        )
+    });
     let delayed_worker_file = temporary.file().try_clone().expect("clone worker file");
     let worker_joined = Arc::new(AtomicBool::new(false));
     let worker_joined_signal = Arc::clone(&worker_joined);
@@ -156,10 +160,7 @@ fn background_worker_failures_join_every_descriptor_before_cleanup() {
         sync_finished_sender
             .send(())
             .expect("signal raw-sync worker finish");
-        (
-            Err(io::Error::other("raw sync failure")),
-            Duration::ZERO,
-        )
+        (Err(io::Error::other("raw sync failure")), Duration::ZERO)
     });
 
     let (finisher_started_sender, finisher_started_receiver) = sync_channel(0);

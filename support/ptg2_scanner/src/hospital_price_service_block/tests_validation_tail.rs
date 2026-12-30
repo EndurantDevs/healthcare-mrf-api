@@ -73,10 +73,7 @@ fn reachable_validation_errors_fail_before_encoding() {
 
     let mut rows = expected.clone();
     rows[0].charges[0].discounted_cash = Some("1e2".to_owned());
-    cases.push((
-        rows,
-        "discounted cash is not an exact lexical decimal",
-    ));
+    cases.push((rows, "discounted cash is not an exact lexical decimal"));
 
     let mut rows = expected.clone();
     rows[0].charges[0].minimum = Some("1e2".to_owned());

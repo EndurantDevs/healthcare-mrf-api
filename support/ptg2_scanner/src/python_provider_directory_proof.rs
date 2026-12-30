@@ -313,28 +313,32 @@ impl PyCompactContentVerifier {
     ) -> PyResult<(Vec<ContentPageFamilyRun>, Vec<usize>)> {
         let pool = location_canon_pool()?;
         let verified = py.detach(|| {
-            let native_entries: Vec<crate::provider_directory_compact_proof::CompactV2Row> = entries
-                .into_iter()
-                .map(|entry| {
-                    let flags = entry.5;
-                    crate::provider_directory_compact_proof::CompactV2Row {
-                        resource_type: entry.0,
-                        resource_id: entry.1,
-                        payload_hash: entry.2,
-                        payload_text: entry.3,
-                        provenance_json: entry.4,
-                        has_acquired_sha256: (flags & 1) != 0,
-                        restore_resource_id: (flags & 2) != 0,
-                        url_restore_mask: ((flags >> 2) & 3) as i16,
-                        service_field_state: ((flags >> 4) & 3) as i16,
-                        network_field_state: ((flags >> 6) & 3) as i16,
-                        url_prefix_token_id: entry.6,
-                        service_set_id: entry.7,
-                        network_set_id: entry.8,
-                    }
-                })
-                .collect();
-            pool.install(|| self.inner.verify_v2_page(&native_entries, resource_hash_contract))
+            let native_entries: Vec<crate::provider_directory_compact_proof::CompactV2Row> =
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        let flags = entry.5;
+                        crate::provider_directory_compact_proof::CompactV2Row {
+                            resource_type: entry.0,
+                            resource_id: entry.1,
+                            payload_hash: entry.2,
+                            payload_text: entry.3,
+                            provenance_json: entry.4,
+                            has_acquired_sha256: (flags & 1) != 0,
+                            restore_resource_id: (flags & 2) != 0,
+                            url_restore_mask: ((flags >> 2) & 3) as i16,
+                            service_field_state: ((flags >> 4) & 3) as i16,
+                            network_field_state: ((flags >> 6) & 3) as i16,
+                            url_prefix_token_id: entry.6,
+                            service_set_id: entry.7,
+                            network_set_id: entry.8,
+                        }
+                    })
+                    .collect();
+            pool.install(|| {
+                self.inner
+                    .verify_v2_page(&native_entries, resource_hash_contract)
+            })
         });
         let runs = verified
             .family_runs
@@ -352,27 +356,31 @@ impl PyCompactContentVerifier {
     ) -> PyResult<(Vec<ContentPageFamilyRun>, Vec<usize>)> {
         let pool = location_canon_pool()?;
         let verified = py.detach(|| {
-            let native_entries: Vec<crate::provider_directory_compact_proof::CompactV1Row> = entries
-                .into_iter()
-                .map(|entry| {
-                    let flags = entry.5;
-                    crate::provider_directory_compact_proof::CompactV1Row {
-                        resource_type: entry.0,
-                        resource_id: entry.1,
-                        payload_hash: entry.2,
-                        payload_text: entry.3,
-                        provenance_json: entry.4,
-                        has_acquired_sha256: (flags & 1) != 0,
-                        restore_resource_id: (flags & 2) != 0,
-                        service_field_state: ((flags >> 4) & 3) as i16,
-                        network_field_state: ((flags >> 6) & 3) as i16,
-                        canonical_refs: entry.6,
-                        fallback_refs: entry.7,
-                        network_token_ids: entry.8,
-                    }
-                })
-                .collect();
-            pool.install(|| self.inner.verify_v1_page(&native_entries, resource_hash_contract))
+            let native_entries: Vec<crate::provider_directory_compact_proof::CompactV1Row> =
+                entries
+                    .into_iter()
+                    .map(|entry| {
+                        let flags = entry.5;
+                        crate::provider_directory_compact_proof::CompactV1Row {
+                            resource_type: entry.0,
+                            resource_id: entry.1,
+                            payload_hash: entry.2,
+                            payload_text: entry.3,
+                            provenance_json: entry.4,
+                            has_acquired_sha256: (flags & 1) != 0,
+                            restore_resource_id: (flags & 2) != 0,
+                            service_field_state: ((flags >> 4) & 3) as i16,
+                            network_field_state: ((flags >> 6) & 3) as i16,
+                            canonical_refs: entry.6,
+                            fallback_refs: entry.7,
+                            network_token_ids: entry.8,
+                        }
+                    })
+                    .collect();
+            pool.install(|| {
+                self.inner
+                    .verify_v1_page(&native_entries, resource_hash_contract)
+            })
         });
         let runs = verified
             .family_runs

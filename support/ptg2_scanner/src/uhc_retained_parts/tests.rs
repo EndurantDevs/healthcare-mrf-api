@@ -227,8 +227,7 @@ mod tests {
             1,
         );
 
-        fs::write(fixture.output.join("incumbent.json"), b"incumbent")
-            .expect("write incumbent");
+        fs::write(fixture.output.join("incumbent.json"), b"incumbent").expect("write incumbent");
         let mut collision = root.create_temporary("collision").expect("temporary file");
         collision
             .file_mut()
@@ -251,7 +250,9 @@ mod tests {
             b"incumbent",
         );
 
-        let mut link_failure = root.create_temporary("link-failure").expect("temporary file");
+        let mut link_failure = root
+            .create_temporary("link-failure")
+            .expect("temporary file");
         let link_failure_path = fixture.output.join(&link_failure.name);
         let link_failure_probe =
             probe_close_before_unlink(&mut link_failure, link_failure_path.clone());
@@ -261,12 +262,10 @@ mod tests {
 
         let mut abandoned = root.create_temporary("abandoned").expect("temporary file");
         let abandoned_path = fixture.output.join(&abandoned.name);
-        let abandoned_probe =
-            probe_close_before_unlink(&mut abandoned, abandoned_path.clone());
+        let abandoned_probe = probe_close_before_unlink(&mut abandoned, abandoned_path.clone());
         drop(abandoned);
         assert!(abandoned_probe.load(Ordering::SeqCst));
         assert!(!abandoned_path.exists());
-
     }
 
     #[test]
@@ -365,13 +364,9 @@ mod tests {
         let directory_file = File::open(&fixture.output).expect("open retained directory");
         let directory_identity =
             FileIdentity::from_file(&directory_file).expect("directory identity");
-        assert!(require_stable_regular_file(
-            &directory_file,
-            directory_identity,
-            0,
-            "source",
-        )
-        .is_err());
+        assert!(
+            require_stable_regular_file(&directory_file, directory_identity, 0, "source",).is_err()
+        );
         assert!(open_regular_nofollow(&fixture.output, "source").is_err());
         let relative_root = RootDirectory::open(Path::new(".")).expect("open relative root");
         assert!(relative_root.path.is_absolute());
@@ -496,7 +491,9 @@ mod tests {
             .contains("exceeds u64"));
         let mut offsets = tempfile::tempfile().expect("partition offsets");
         for value in [0u64, 2, 3, 5, 6, 8, 9, 11] {
-            offsets.write_all(&value.to_be_bytes()).expect("write offset");
+            offsets
+                .write_all(&value.to_be_bytes())
+                .expect("write offset");
         }
         assert!(build_range_boundaries(&offsets, 4, 5)
             .unwrap_err()
@@ -754,7 +751,10 @@ mod tests {
         let fixture = Fixture::new(FIXTURE);
         let raw_path = fixture.raw_path();
         fs::write(&raw_path, FIXTURE).expect("preseed raw artifact");
-        let alias = fixture._directory.path().join("transient-publication-link.json");
+        let alias = fixture
+            ._directory
+            .path()
+            .join("transient-publication-link.json");
         fs::hard_link(&raw_path, &alias).expect("link retained raw during publication");
         let alias_for_removal = alias.clone();
         let remover = thread::spawn(move || {
@@ -1038,9 +1038,8 @@ mod tests {
 
         let extra_fixture = Fixture::new(FIXTURE);
         let input = File::open(&extra_fixture.source).expect("open extra-byte fixture");
-        let range_input = Arc::new(
-            File::open(&extra_fixture.source).expect("open extra-byte range fixture"),
-        );
+        let range_input =
+            Arc::new(File::open(&extra_fixture.source).expect("open extra-byte range fixture"));
         let mut offsets = tempfile::tempfile().expect("extra-byte offsets");
         assert!(scan_raw_and_build_ranges(
             &input,
@@ -1076,10 +1075,9 @@ mod tests {
     fn replay_request_manifest_range_and_descriptor_proofs_fail_independently() {
         let fixture = Fixture::new(FIXTURE);
         let summary = retain_uhc_artifact(&fixture.request(4)).expect("retain replay fixture");
-        let manifest = parse_strict_manifest(
-            &fs::read(&summary.manifest_path).expect("read replay manifest"),
-        )
-        .expect("parse replay manifest");
+        let manifest =
+            parse_strict_manifest(&fs::read(&summary.manifest_path).expect("read replay manifest"))
+                .expect("parse replay manifest");
 
         let mut invalid_counts = replay_request(&summary, &manifest);
         invalid_counts.expected_record_count = 0;
@@ -1117,8 +1115,7 @@ mod tests {
         fs::set_permissions(&changed_path, permissions).expect("seal changed manifest");
         let mut wrong_range_set = replay_request(&summary, &changed_manifest);
         wrong_range_set.manifest_path = changed_path;
-        wrong_range_set.expected_manifest_sha256 =
-            sha256_hex(&Sha256::digest(&changed_bytes));
+        wrong_range_set.expected_manifest_sha256 = sha256_hex(&Sha256::digest(&changed_bytes));
         assert!(open_verified_uhc_replay(&wrong_range_set)
             .err()
             .expect("range-set mismatch")
@@ -1216,9 +1213,7 @@ mod tests {
             .contains("proof does not match"));
 
         let raw_path = PathBuf::from(&summary.raw_artifact_path);
-        let mut writable = fs::metadata(&raw_path)
-            .expect("raw metadata")
-            .permissions();
+        let mut writable = fs::metadata(&raw_path).expect("raw metadata").permissions();
         writable.set_mode(0o600);
         fs::set_permissions(&raw_path, writable).expect("make raw writable");
         fs::OpenOptions::new()
@@ -1317,8 +1312,7 @@ mod tests {
         let raw_postcheck_summary = retain_uhc_artifact(&raw_postcheck_fixture.request(4))
             .expect("retain raw postcheck fixture");
         let raw_postcheck_manifest = parse_strict_manifest(
-            &fs::read(&raw_postcheck_summary.manifest_path)
-                .expect("read raw postcheck manifest"),
+            &fs::read(&raw_postcheck_summary.manifest_path).expect("read raw postcheck manifest"),
         )
         .expect("parse raw postcheck manifest");
         let raw_postcheck_source = open_verified_uhc_replay(&replay_request(
@@ -1412,8 +1406,11 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("not a regular file"));
-        root.unlink("already-absent").expect("absent unlink is idempotent");
-        let temporary = root.create_temporary("link-failure").expect("temporary file");
+        root.unlink("already-absent")
+            .expect("absent unlink is idempotent");
+        let temporary = root
+            .create_temporary("link-failure")
+            .expect("temporary file");
         assert!(temporary.publish_noclobber("missing/child").is_err());
         let original_permissions = fs::metadata(&two_bytes.output)
             .expect("filesystem root metadata")
@@ -1462,8 +1459,7 @@ mod tests {
         .contains("ended before"));
 
         let empty_array = Fixture::new(b"[]");
-        let empty_array_input =
-            File::open(&empty_array.source).expect("open empty-array input");
+        let empty_array_input = File::open(&empty_array.source).expect("open empty-array input");
         let mut empty_offsets = tempfile::tempfile().expect("empty-array offsets");
         assert!(scan_raw_and_build_ranges(
             &empty_array_input,
@@ -1485,8 +1481,7 @@ mod tests {
         #[cfg(target_os = "linux")]
         {
             let retained = Fixture::new(FIXTURE);
-            let summary =
-                retain_uhc_artifact(&retained.request(4)).expect("retain replay fixture");
+            let summary = retain_uhc_artifact(&retained.request(4)).expect("retain replay fixture");
             let manifest = parse_strict_manifest(
                 &fs::read(&summary.manifest_path).expect("read replay manifest"),
             )
@@ -1537,8 +1532,9 @@ mod tests {
                 9 => malformed[0].raw_sha256 = "invalid".to_owned(),
                 _ => unreachable!(),
             }
-            assert!(validate_range_sequence(&malformed, summary.record_count, malformed.len())
-                .is_err());
+            assert!(
+                validate_range_sequence(&malformed, summary.record_count, malformed.len()).is_err()
+            );
         }
         let mut bad_canonical_sha = ranges.clone();
         bad_canonical_sha[0].canonical_sha256 = "invalid".to_owned();
@@ -1550,14 +1546,11 @@ mod tests {
         .is_err());
         let mut overlapping = ranges.clone();
         overlapping[1].raw_byte_start = overlapping[0].raw_byte_end;
-        overlapping[1].raw_byte_count =
-            overlapping[1].raw_byte_end - overlapping[1].raw_byte_start;
-        assert!(validate_range_sequence(
-            &overlapping,
-            summary.record_count,
-            overlapping.len(),
-        )
-        .is_err());
+        overlapping[1].raw_byte_count = overlapping[1].raw_byte_end - overlapping[1].raw_byte_start;
+        assert!(
+            validate_range_sequence(&overlapping, summary.record_count, overlapping.len(),)
+                .is_err()
+        );
         assert!(validate_range_sequence(&ranges, summary.record_count + 1, ranges.len()).is_err());
     }
 }

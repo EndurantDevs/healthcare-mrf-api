@@ -110,7 +110,9 @@ mod packed_output_tests {
         record
     }
 
-    fn packed_charge_row(charge_key: u32) -> crate::hospital_price_service_block::HospitalPriceChargeRow {
+    fn packed_charge_row(
+        charge_key: u32,
+    ) -> crate::hospital_price_service_block::HospitalPriceChargeRow {
         crate::hospital_price_service_block::HospitalPriceChargeRow {
             charge_key,
             charge_ordinal: u64::from(charge_key),
@@ -137,10 +139,12 @@ mod packed_output_tests {
             description,
             drug_unit: None,
             drug_type: None,
-            codes: vec![crate::hospital_price_service_block::HospitalPriceServiceCode {
-                code_type: "CPT".to_owned(),
-                code: "12345".to_owned(),
-            }],
+            codes: vec![
+                crate::hospital_price_service_block::HospitalPriceServiceCode {
+                    code_type: "CPT".to_owned(),
+                    code: "12345".to_owned(),
+                },
+            ],
             charges: (first_charge_key..first_charge_key + charge_count)
                 .map(packed_charge_row)
                 .collect(),
@@ -424,10 +428,9 @@ mod packed_output_tests {
             payloads(&directory.path().join("service_block.copy"))
                 .into_iter()
                 .map(|payload| {
-                    let services = crate::hospital_price_service_block::decode_service_block(
-                        &payload,
-                    )
-                    .unwrap();
+                    let services =
+                        crate::hospital_price_service_block::decode_service_block(&payload)
+                            .unwrap();
                     assert_eq!(services.len(), 1);
                     assert_eq!(services[0].service_ordinal, 0);
                     services[0].charges.len()

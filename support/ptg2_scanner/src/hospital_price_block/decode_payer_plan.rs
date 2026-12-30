@@ -15,7 +15,11 @@ fn decode_payer_plan_dictionary(
     for _ in 0..count {
         let value = (
             cursor.text()?,
-            if allow_missing_plan { cursor.optional_text()? } else { Some(cursor.text()?) },
+            if allow_missing_plan {
+                cursor.optional_text()?
+            } else {
+                Some(cursor.text()?)
+            },
             if include_rate_term {
                 cursor.optional_text()?
             } else {

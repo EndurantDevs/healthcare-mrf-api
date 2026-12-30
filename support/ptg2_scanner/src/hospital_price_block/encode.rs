@@ -14,10 +14,7 @@ fn put_text(output: &mut Vec<u8>, value: &str) -> HospitalPriceBlockResult<()> {
     Ok(())
 }
 
-fn put_optional_text(
-    output: &mut Vec<u8>,
-    value: Option<&str>,
-) -> HospitalPriceBlockResult<()> {
+fn put_optional_text(output: &mut Vec<u8>, value: Option<&str>) -> HospitalPriceBlockResult<()> {
     match value {
         Some(value) => put_text(output, value),
         None => {
@@ -149,10 +146,11 @@ fn preflight_raw_bytes(rows: &[HospitalPriceFactRow]) -> HospitalPriceBlockResul
             (&mut payer_notes, row.additional_payer_notes.as_deref()),
         ] {
             if let Some(value) = value
-                && dictionary.insert(value) {
-                    add_preflight_bytes(&mut total, 4);
-                    add_preflight_bytes(&mut total, value.len());
-                }
+                && dictionary.insert(value)
+            {
+                add_preflight_bytes(&mut total, 4);
+                add_preflight_bytes(&mut total, value.len());
+            }
         }
         for value in [
             row.negotiated_dollar.as_deref(),
@@ -249,38 +247,26 @@ pub fn encode_fact_block(rows: &[HospitalPriceFactRow]) -> HospitalPriceBlockRes
                 )
                 .expect("row cap bounds payer-plan dictionary IDs"),
         );
-        algorithm_ids.push(
-            row.negotiated_algorithm
-                .as_deref()
-                .map(|value| {
-                    algorithms
-                        .intern(value)
-                        .expect("row cap bounds algorithm dictionary IDs")
-                }),
-        );
+        algorithm_ids.push(row.negotiated_algorithm.as_deref().map(|value| {
+            algorithms
+                .intern(value)
+                .expect("row cap bounds algorithm dictionary IDs")
+        }));
         methodology_ids.push(
             methodologies
                 .intern(&row.methodology)
                 .expect("row cap bounds methodology dictionary IDs"),
         );
-        allowed_count_ids.push(
-            row.allowed_count
-                .as_deref()
-                .map(|value| {
-                    allowed_counts
-                        .intern(value)
-                        .expect("row cap bounds allowed-count dictionary IDs")
-                }),
-        );
-        payer_note_ids.push(
-            row.additional_payer_notes
-                .as_deref()
-                .map(|value| {
-                    payer_notes
-                        .intern(value)
-                        .expect("row cap bounds payer-note dictionary IDs")
-                }),
-        );
+        allowed_count_ids.push(row.allowed_count.as_deref().map(|value| {
+            allowed_counts
+                .intern(value)
+                .expect("row cap bounds allowed-count dictionary IDs")
+        }));
+        payer_note_ids.push(row.additional_payer_notes.as_deref().map(|value| {
+            payer_notes
+                .intern(value)
+                .expect("row cap bounds payer-note dictionary IDs")
+        }));
     }
     let mut charge_keys = Vec::with_capacity(rows.len() * 4);
     for row in rows {

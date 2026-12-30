@@ -141,7 +141,9 @@ fn uhc_count_drug_stream_items(
                 if let Some(err) = reader.pending_err.take() {
                     return Err(err);
                 }
-                return Err(PyValueError::new_err("uhc_invalid:UHC drug JSON structure is invalid"));
+                return Err(PyValueError::new_err(
+                    "uhc_invalid:UHC drug JSON structure is invalid",
+                ));
             }
             if drain[0] == 0 && reader.eof {
                 break;
@@ -170,8 +172,8 @@ fn uhc_count_drug_path_items(
         max_scalar_bytes,
     };
     let count = py.detach(|| -> Result<usize, &'static str> {
-        let file = std::fs::File::open(source_path)
-            .map_err(|_| "UHC drug JSON structure is invalid")?;
+        let file =
+            std::fs::File::open(source_path).map_err(|_| "UHC drug JSON structure is invalid")?;
         let reader = std::io::BufReader::with_capacity(256 * 1024, file);
         crate::uhc_drug_stream::count_uhc_drug_reader_items(reader, limits, || Ok(()))
     });
@@ -297,7 +299,10 @@ fn register_stream_validators(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(uhc_chunk_has_surrogate_escape, m)?)?;
     m.add_function(wrap_pyfunction!(uhc_count_drug_stream_items, m)?)?;
     m.add_function(wrap_pyfunction!(uhc_count_drug_path_items, m)?)?;
-    m.add_function(wrap_pyfunction!(parse_provider_directory_admission_copy, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        parse_provider_directory_admission_copy,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(csv_partition_by_npi, m)?)?;
     m.add_function(wrap_pyfunction!(csv_scan_int_column, m)?)?;
     Ok(())

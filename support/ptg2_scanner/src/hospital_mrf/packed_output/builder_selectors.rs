@@ -89,15 +89,12 @@ impl PackedOutputBuilder {
             (*kind, *digest, *old_ordinal)
         });
         for pair in ranked_keys.windows(2) {
-            if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1
-            {
+            if pair[0].0 == pair[1].0 && pair[0].1 == pair[1].1 {
                 return Err(invalid("hospital MRF packed selector key digest collides"));
             }
         }
         let mut new_by_old = vec![0u32; ranked_keys.len()];
-        for (new_ordinal, (_kind, _digest, old_ordinal, _key)) in
-            ranked_keys.iter().enumerate()
-        {
+        for (new_ordinal, (_kind, _digest, old_ordinal, _key)) in ranked_keys.iter().enumerate() {
             new_by_old[*old_ordinal] = map_invalid(
                 u32::try_from(new_ordinal),
                 "hospital MRF packed selector key ordinal exceeds u32",
@@ -106,11 +103,12 @@ impl PackedOutputBuilder {
         let remapped_path = self.selector_sort_directory.join("selector_refs.remapped");
         let mut reader = std::io::BufReader::new(File::open(&self.selector_spool_path)?);
         let mut writer = BufWriter::new(
-            OpenOptions::new().write(true).create_new(true).open(&remapped_path)?,
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&remapped_path)?,
         );
-        while let Some((kind, old_ordinal, reference)) =
-            read_selector_spool_record(&mut reader)?
-        {
+        while let Some((kind, old_ordinal, reference)) = read_selector_spool_record(&mut reader)? {
             let expected_kind = *or_invalid(
                 kind_by_old.get(old_ordinal as usize),
                 "hospital MRF packed selector key ordinal is invalid",
@@ -134,7 +132,9 @@ impl PackedOutputBuilder {
         writer.get_ref().sync_all()?;
         drop(writer);
         if fs::metadata(&remapped_path)?.len() != self.selector_spool_bytes {
-            return Err(invalid("hospital MRF packed selector remap byte count changed"));
+            return Err(invalid(
+                "hospital MRF packed selector remap byte count changed",
+            ));
         }
         fs::remove_file(&self.selector_spool_path)?;
         fs::rename(&remapped_path, &self.selector_spool_path)?;
@@ -267,8 +267,8 @@ impl PackedOutputBuilder {
             key,
             refs: std::mem::take(refs),
         };
-        let entry_raw_bytes = crate::hospital_price_selector_block::entry_raw_len(&entry)
-            .map_err(invalid)?;
+        let entry_raw_bytes =
+            crate::hospital_price_selector_block::entry_raw_len(&entry).map_err(invalid)?;
         let pack_kind = pack.entries.first().map(|packed| packed.key.kind());
         let must_flush = page_count > 1
             || pack.entries.len() == SELECTOR_PACK_MAX_ROWS
@@ -329,26 +329,26 @@ impl PackedOutputBuilder {
         page_count: u32,
         entries: &[crate::hospital_price_selector_block::HospitalPriceSelectorEntry],
     ) -> io::Result<()> {
-        let first_entry = or_invalid(entries.first(), "hospital MRF packed selector page is empty")?;
+        let first_entry = or_invalid(
+            entries.first(),
+            "hospital MRF packed selector page is empty",
+        )?;
         let last_entry = entries.last().expect("non-empty selector page");
         let kind = first_entry.key.kind();
         if entries.iter().any(|entry| entry.key.kind() != kind) {
             return Err(invalid("hospital MRF packed selector page mixes kinds"));
         }
-        let lower_digest = crate::hospital_price_selector_block::selector_key_sha256(
-            &first_entry.key,
-        );
-        let upper_digest = crate::hospital_price_selector_block::selector_key_sha256(
-            &last_entry.key,
-        );
+        let lower_digest =
+            crate::hospital_price_selector_block::selector_key_sha256(&first_entry.key);
+        let upper_digest =
+            crate::hospital_price_selector_block::selector_key_sha256(&last_entry.key);
         if lower_digest > upper_digest {
-            return Err(invalid("hospital MRF packed selector page digest range is invalid"));
+            return Err(invalid(
+                "hospital MRF packed selector page digest range is invalid",
+            ));
         }
         let payload = crate::hospital_price_selector_block::encode_selector_page(
-            kind,
-            page_index,
-            page_count,
-            entries,
+            kind, page_index, page_count, entries,
         )
         .map_err(invalid)?;
         let decoded = crate::hospital_price_selector_block::decode_selector_page(&payload)

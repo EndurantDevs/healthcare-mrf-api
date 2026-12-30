@@ -219,9 +219,10 @@ fn raw_geo_index(rows: &[ArchiveRow]) -> HashMap<String, Vec<u32>> {
     let mut groups: HashMap<String, Vec<u32>> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
         if !row.merged
-            && let Some(geo) = &row.raw_geo {
-                groups.entry(geo.clone()).or_default().push(index as u32);
-            }
+            && let Some(geo) = &row.raw_geo
+        {
+            groups.entry(geo.clone()).or_default().push(index as u32);
+        }
     }
     groups
 }
@@ -420,8 +421,7 @@ fn write_candidates(
         {
             "ambiguous"
         } else if target.strict_bits.count_ones() < 2
-            || (candidate.rule != "unit_designator_punctuation"
-                && candidate.evidence_npi_count < 2)
+            || (candidate.rule != "unit_designator_punctuation" && candidate.evidence_npi_count < 2)
         {
             "insufficient_provenance"
         } else {

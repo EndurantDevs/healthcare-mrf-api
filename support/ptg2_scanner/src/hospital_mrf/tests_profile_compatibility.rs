@@ -113,8 +113,7 @@ fn cms_json_v2_string_zero_drug_units_emit_legacy_zero() {
     for version in ["2.2.0", "2.2.1"] {
         let mut payload: serde_json::Value =
             serde_json::from_slice(&fixture_v2_json(version)).unwrap();
-        payload["standard_charge_information"][0]["code_information"][0]["type"] =
-            json!("LOCAL");
+        payload["standard_charge_information"][0]["code_information"][0]["type"] = json!("LOCAL");
         payload["standard_charge_information"][0]["drug_information"]["unit"] = json!(".0");
         let rows = run_fixture(
             InputFormat::Json,
@@ -129,8 +128,7 @@ fn cms_json_v2_string_zero_drug_units_emit_legacy_zero() {
 
 #[test]
 fn zero_drug_units_keep_v3_and_csv_profiles_strict() {
-    let mut v2: serde_json::Value =
-        serde_json::from_slice(&fixture_v2_json("2.2.0")).unwrap();
+    let mut v2: serde_json::Value = serde_json::from_slice(&fixture_v2_json("2.2.0")).unwrap();
     v2["standard_charge_information"][0]["code_information"][0]["type"] = json!("LOCAL");
     v2["standard_charge_information"][0]["drug_information"]["unit"] = json!("-0.1");
     assert_import_error(
@@ -148,19 +146,13 @@ fn zero_drug_units_keep_v3_and_csv_profiles_strict() {
     );
 
     let mut v3: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
-    v3["standard_charge_information"][0]["drug_information"] =
-        json!({"unit": 1.5, "type": "ML"});
-    let rows = run_fixture(
-        InputFormat::Json,
-        &serde_json::to_vec(&v3).unwrap(),
-        false,
-    );
+    v3["standard_charge_information"][0]["drug_information"] = json!({"unit": 1.5, "type": "ML"});
+    let rows = run_fixture(InputFormat::Json, &serde_json::to_vec(&v3).unwrap(), false);
     assert!(String::from_utf8(rows["service"].clone())
         .unwrap()
         .contains("\t1.5\tML\n"));
 
-    v3["standard_charge_information"][0]["drug_information"] =
-        json!({"unit": 0, "type": "ML"});
+    v3["standard_charge_information"][0]["drug_information"] = json!({"unit": 0, "type": "ML"});
     assert_import_error(
         InputFormat::Json,
         &serde_json::to_vec(&v3).unwrap(),
@@ -226,8 +218,8 @@ fn cms_json_profiles_reject_mixed_shapes_and_profile_specific_values() {
     );
 
     let mut estimated_v3: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
-    estimated_v3["standard_charge_information"][0]["standard_charges"][0]
-        ["payers_information"][0]["estimated_amount"] = json!(9.125);
+    estimated_v3["standard_charge_information"][0]["standard_charges"][0]["payers_information"]
+        [0]["estimated_amount"] = json!(9.125);
     assert_import_error(
         InputFormat::Json,
         &serde_json::to_vec(&estimated_v3).unwrap(),
@@ -310,19 +302,12 @@ fn cms_csv_v2_wide_zero_estimate_is_absent_only_with_a_positive_dollar() {
         &records[2],
         "standard_charge|Payer, Inc.|Plan A|negotiated_algorithm",
     );
-    let estimated = csv_fixture_index(
-        &records[2],
-        "estimated_amount|Payer, Inc.|Plan A",
-    );
+    let estimated = csv_fixture_index(&records[2], "estimated_amount|Payer, Inc.|Plan A");
     records[3][dollar] = "12.34".to_owned();
     records[3][algorithm] = "Percent of billed charges".to_owned();
     records[3][estimated] = ".0".to_owned();
 
-    let rows = run_fixture(
-        InputFormat::WideCsv,
-        &csv_fixture_bytes(&records),
-        false,
-    );
+    let rows = run_fixture(InputFormat::WideCsv, &csv_fixture_bytes(&records), false);
     let payer = String::from_utf8(rows["payer_charge"].clone()).unwrap();
     let payer = payer.trim_end().split('\t').collect::<Vec<_>>();
     for (column, expected) in [
@@ -382,11 +367,7 @@ fn cms_csv_v2_preserves_optional_forward_metadata_without_changing_profile() {
         records[0][attester_index] = "attester_name".to_owned();
         records[1][attester_index] = "Ben Levin".to_owned();
 
-        let (rows, summary) = run_fixture_with_summary(
-            format,
-            &csv_fixture_bytes(&records),
-            false,
-        );
+        let (rows, summary) = run_fixture_with_summary(format, &csv_fixture_bytes(&records), false);
         assert_eq!(summary.schema_version, "2.0.0");
         assert_eq!(
             String::from_utf8(rows["npi"].clone()).unwrap(),
@@ -470,8 +451,7 @@ fn cms_csv_profiles_reject_mixed_and_unsupported_headers() {
         "unsupported CMS CSV version",
     );
 
-    let mut missing_estimated =
-        csv_fixture_records(&fixture_v2_csv(InputFormat::TallCsv, "2.0.0"));
+    let mut missing_estimated = csv_fixture_records(&fixture_v2_csv(InputFormat::TallCsv, "2.0.0"));
     let estimated = csv_fixture_index(&missing_estimated[2], "estimated_amount");
     missing_estimated[3][estimated].clear();
     assert_import_error(
@@ -485,8 +465,7 @@ fn cms_csv_profiles_reject_mixed_and_unsupported_headers() {
 #[test]
 fn compressed_csv_v2_matches_plain_and_preserves_detected_version() {
     let payload = fixture_v2_csv(InputFormat::TallCsv, "2.0.0");
-    let (plain, plain_summary) =
-        run_fixture_with_summary(InputFormat::TallCsv, &payload, false);
+    let (plain, plain_summary) = run_fixture_with_summary(InputFormat::TallCsv, &payload, false);
     let (compressed, compressed_summary) =
         run_fixture_with_summary(InputFormat::TallCsv, &payload, true);
     assert_eq!(plain, compressed);
@@ -516,8 +495,7 @@ fn assert_estimated_only_payer(rows: &BTreeMap<String, Vec<u8>>) {
 fn v2_estimated_only_payers_are_retained_in_json_tall_and_wide() {
     let mut json_payload: serde_json::Value =
         serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
-    json_payload["standard_charge_information"][0]["standard_charges"][0]
-        ["payers_information"][0]
+    json_payload["standard_charge_information"][0]["standard_charges"][0]["payers_information"][0]
         .as_object_mut()
         .unwrap()
         .remove("standard_charge_percentage");
@@ -534,11 +512,7 @@ fn v2_estimated_only_payers_are_retained_in_json_tall_and_wide() {
             .position(|header| header.contains("negotiated_percentage"))
             .unwrap();
         records[3][percentage].clear();
-        assert_estimated_only_payer(&run_fixture(
-            format,
-            &csv_fixture_bytes(&records),
-            false,
-        ));
+        assert_estimated_only_payer(&run_fixture(format, &csv_fixture_bytes(&records), false));
     }
 
     let mut v3_payload: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
@@ -561,8 +535,7 @@ fn v3_only_code_types_are_rejected_by_declared_v2_profiles() {
     for code_type in ["CMG", "MS-LTC-DRG"] {
         let mut v2_json: serde_json::Value =
             serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
-        v2_json["standard_charge_information"][0]["code_information"][0]["type"] =
-            json!(code_type);
+        v2_json["standard_charge_information"][0]["code_information"][0]["type"] = json!(code_type);
         assert_import_error(
             InputFormat::Json,
             &serde_json::to_vec(&v2_json).unwrap(),
@@ -571,8 +544,7 @@ fn v3_only_code_types_are_rejected_by_declared_v2_profiles() {
         );
 
         let mut v3_json: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
-        v3_json["standard_charge_information"][0]["code_information"][0]["type"] =
-            json!(code_type);
+        v3_json["standard_charge_information"][0]["code_information"][0]["type"] = json!(code_type);
         run_fixture(
             InputFormat::Json,
             &serde_json::to_vec(&v3_json).unwrap(),

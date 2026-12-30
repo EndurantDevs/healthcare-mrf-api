@@ -8,9 +8,13 @@ fn provider_directory_value<'py>(
         RowValue::Bool(flag) => flag.into_pyobject(py)?.to_owned().into_any(),
         RowValue::Int(text) => match text.parse::<i64>() {
             Ok(number) => number.into_pyobject(py)?.into_any(),
-            Err(_) => py.get_type::<pyo3::types::PyInt>().call1((text.as_str(),))?,
+            Err(_) => py
+                .get_type::<pyo3::types::PyInt>()
+                .call1((text.as_str(),))?,
         },
-        RowValue::Float(_) => return Err(PyValueError::new_err("provider_directory_rows_float_value")),
+        RowValue::Float(_) => {
+            return Err(PyValueError::new_err("provider_directory_rows_float_value"))
+        }
         RowValue::Str(text) => text.into_pyobject(py)?.into_any(),
         RowValue::List(items) => {
             let list = PyList::empty(py);
@@ -60,7 +64,10 @@ struct ProviderDirectoryRowsContext {
 }
 
 impl ProviderDirectoryRowsContext {
-    fn rows_context<'a>(&'a self, resource_type: &'a str) -> crate::provider_directory_rows::Context<'a> {
+    fn rows_context<'a>(
+        &'a self,
+        resource_type: &'a str,
+    ) -> crate::provider_directory_rows::Context<'a> {
         crate::provider_directory_rows::Context {
             source_id: &self.source_id,
             resource_type,
@@ -76,7 +83,9 @@ impl ProviderDirectoryRowsContext {
     }
 }
 
-fn provider_directory_line_bytes<'py>(lines: &Bound<'py, PyList>) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+fn provider_directory_line_bytes<'py>(
+    lines: &Bound<'py, PyList>,
+) -> PyResult<Vec<Bound<'py, PyBytes>>> {
     lines
         .iter()
         .map(|line| line.cast_into::<PyBytes>().map_err(PyErr::from))
@@ -117,13 +126,19 @@ fn prepare_provider_directory_rows_v1<'py>(
         rows.append(dict)?;
         texts.append(row.payload_text.as_deref())?;
         match &row.merged_role {
-            Some((entry_hashes, composed)) => {
-                merged_roles.append((row.resource_id.as_str(), entry_hashes.clone(), composed.as_str()))?
-            }
+            Some((entry_hashes, composed)) => merged_roles.append((
+                row.resource_id.as_str(),
+                entry_hashes.clone(),
+                composed.as_str(),
+            ))?,
             None => merged_roles.append(py.None())?,
         }
     }
-    let texts = if context.payload_text { texts.into_any() } else { py.None().into_bound(py) };
+    let texts = if context.payload_text {
+        texts.into_any()
+    } else {
+        py.None().into_bound(py)
+    };
     pyo3::types::PyTuple::new(
         py,
         [
@@ -152,7 +167,11 @@ fn prepare_provider_directory_row_lines_v1<'py>(
     let owned_lines = provider_directory_line_bytes(lines)?;
     let line_bytes: Vec<&[u8]> = owned_lines.iter().map(|line| line.as_bytes()).collect();
     let prepared = match py.detach(|| {
-        crate::provider_directory_rows::prepare_lines(&line_bytes, &context.rows_context(resource_type), context.strict)
+        crate::provider_directory_rows::prepare_lines(
+            &line_bytes,
+            &context.rows_context(resource_type),
+            context.strict,
+        )
     }) {
         Ok(prepared) => prepared,
         Err(reason) => return pyo3::types::PyTuple::new(py, ["unsupported", reason.0]),

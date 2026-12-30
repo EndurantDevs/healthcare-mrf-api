@@ -39,15 +39,10 @@ fn packed_wide_rate_terms_are_distinct_and_lossless() {
     }
 
     let payload = csv_fixture_bytes(&records);
-    let (directory, summary) = import_packed(
-        InputFormat::WideCsv,
-        &payload,
-        TEST_MAX_OUTPUT_BYTES,
-    );
+    let (directory, summary) = import_packed(InputFormat::WideCsv, &payload, TEST_MAX_OUTPUT_BYTES);
     assert_eq!(summary.root.unwrap().fact_count, 2);
-    let payloads = super::packed_output_tests::payloads(
-        &directory.path().join("output/fact_block.copy"),
-    );
+    let payloads =
+        super::packed_output_tests::payloads(&directory.path().join("output/fact_block.copy"));
     let facts = crate::hospital_price_block::decode_fact_block(
         &payloads[0],
         Some("Payer, Inc."),
@@ -79,9 +74,7 @@ fn malformed_wide_rate_term_headers_fail_closed() {
             .iter()
             .map(|header| {
                 if header == "standard_charge|Payer, Inc.|Plan A|negotiated_dollar" {
-                    format!(
-                        "standard_charge|Payer, Inc.|Plan A|{rate_term}|negotiated_dollar"
-                    )
+                    format!("standard_charge|Payer, Inc.|Plan A|{rate_term}|negotiated_dollar")
                 } else {
                     header.to_owned()
                 }
@@ -164,8 +157,8 @@ fn packed_wide_modifier_rate_term_is_lossless() {
         &csv_fixture_bytes(&records),
         TEST_MAX_OUTPUT_BYTES,
     );
-    let modifier_payers = fs::read_to_string(directory.path().join("output/modifier_payer.copy"))
-        .unwrap();
+    let modifier_payers =
+        fs::read_to_string(directory.path().join("output/modifier_payer.copy")).unwrap();
     let fields = modifier_payers.trim_end().split('\t').collect::<Vec<_>>();
     assert_eq!(fields.len(), 10);
     assert_eq!(fields[5], "JAN 2026-MAY 2026");

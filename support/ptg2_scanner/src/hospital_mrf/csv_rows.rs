@@ -383,7 +383,9 @@ fn parse_tall_payer(
             validate_charge_free_csv_payer(&payer, generic_notes)?;
             return Ok(None);
         }
-        if charge_free_v3_statistics && validate_charge_free_csv_payer(&payer, generic_notes).is_ok() {
+        if charge_free_v3_statistics
+            && validate_charge_free_csv_payer(&payer, generic_notes).is_ok()
+        {
             return Ok(None);
         }
     }
@@ -449,9 +451,7 @@ fn parse_wide_payers(
             estimated_amount: match canonical_decimal_text(estimated_amount_value) {
                 None if estimated_amount_value.is_empty() => None,
                 None => {
-                    return Err(invalid(
-                        "estimated_amount must be an exact decimal number",
-                    ));
+                    return Err(invalid("estimated_amount must be an exact decimal number"));
                 }
                 Some(value)
                     if value == "0"
@@ -493,7 +493,11 @@ fn parse_wide_payers(
             continue;
         }
         payers.push(validate_csv_payer(
-            parsed, None, true, profile, requires_estimated_amount,
+            parsed,
+            None,
+            true,
+            profile,
+            requires_estimated_amount,
         )?);
     }
     Ok(payers)
@@ -577,7 +581,8 @@ fn parse_tall_records<R: Read>(
             raw_charge.additional_generic_notes = None;
         }
         let payers = payer.into_iter().collect::<Vec<_>>();
-        let historical_tall = columns.profile == CmsProfile::V2 && !columns.requires_estimated_amount;
+        let historical_tall =
+            columns.profile == CmsProfile::V2 && !columns.requires_estimated_amount;
         let charge = if historical_tall {
             // Historical tall files may leave unavailable payer rates blank inside a charge group.
             // Validate fields now and require an actual charge when that contiguous group is emitted.
@@ -595,17 +600,14 @@ fn parse_tall_records<R: Read>(
             current_service = Some(service);
             next_charge_ordinal = 0;
         }
-        if charge_accumulator
-            .as_ref()
-            .is_some_and(|current| {
-                current.can_merge(&charge, &payers)
-                    || historical_tall
-                        && current.charge == charge
-                        && charge.gross_charge.is_none()
-                        && charge.discounted_cash.is_none()
-                        && (current.payers.is_empty() || payers.is_empty())
-            })
-        {
+        if charge_accumulator.as_ref().is_some_and(|current| {
+            current.can_merge(&charge, &payers)
+                || historical_tall
+                    && current.charge == charge
+                    && charge.gross_charge.is_none()
+                    && charge.discounted_cash.is_none()
+                    && (current.payers.is_empty() || payers.is_empty())
+        }) {
             charge_accumulator
                 .as_mut()
                 .expect("charge accumulator exists")

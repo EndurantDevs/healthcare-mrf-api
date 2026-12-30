@@ -202,7 +202,9 @@ fn emit_payer(
     let charge_ordinal_text = charge_ordinal.to_string();
     let payer_ordinal_text = payer_ordinal.to_string();
     if outputs.packed.is_none() && payer.plan_name.is_none() {
-        return Err(invalid("missing plan_name requires packed hospital MRF output"));
+        return Err(invalid(
+            "missing plan_name requires packed hospital MRF output",
+        ));
     }
     if outputs.packed.is_none() && payer.negotiated_rate_term.is_some() {
         return Err(invalid(

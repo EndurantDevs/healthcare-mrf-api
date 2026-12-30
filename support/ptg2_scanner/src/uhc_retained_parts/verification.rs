@@ -276,9 +276,7 @@ fn validate_range_sequence(
             ));
         }
         if parse_sha256_hex(&range.raw_sha256).is_err() {
-            return Err(invalid_data(
-                "retained UHC range raw SHA-256 is invalid",
-            ));
+            return Err(invalid_data("retained UHC range raw SHA-256 is invalid"));
         }
         if parse_sha256_hex(&range.canonical_sha256).is_err() {
             return Err(invalid_data(

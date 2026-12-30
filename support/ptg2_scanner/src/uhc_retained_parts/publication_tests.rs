@@ -143,10 +143,9 @@ fn bounded_reader_reports_truncation_and_post_read_identity_drift() {
 fn candidate_publish_collision_and_post_link_checks_are_deterministic() {
     let retained = Fixture::new(FIXTURE);
     retain_uhc_artifact(&retained.request(4)).expect("retain manifest fixture");
-    let candidate = parse_strict_manifest(
-        &fs::read(retained.manifest_path(4)).expect("read manifest fixture"),
-    )
-    .expect("parse manifest fixture");
+    let candidate =
+        parse_strict_manifest(&fs::read(retained.manifest_path(4)).expect("read manifest fixture"))
+            .expect("parse manifest fixture");
     let expected_raw = candidate.raw_artifact.clone();
     let expected_ranges = candidate.ranges.clone();
     let expected_range_set_sha256 = candidate.range_set_sha256.clone();
@@ -309,22 +308,16 @@ fn raw_reverification_and_path_admission_fail_closed() {
         "raw artifact",
     )
     .expect("whole-file proof");
-    verify_existing_raw_file(
-        &source_file,
-        &expected_sha256,
-        source_identity.byte_count,
-    )
-    .expect("existing-file proof");
+    verify_existing_raw_file(&source_file, &expected_sha256, source_identity.byte_count)
+        .expect("existing-file proof");
 
     let wrong_sha256 = [0u8; SHA256_BYTES];
-    assert!(verify_existing_raw_file(
-        &source_file,
-        &wrong_sha256,
-        source_identity.byte_count,
-    )
-    .expect_err("wrong raw SHA rejected")
-    .to_string()
-    .contains("SHA-256 does not match"));
+    assert!(
+        verify_existing_raw_file(&source_file, &wrong_sha256, source_identity.byte_count,)
+            .expect_err("wrong raw SHA rejected")
+            .to_string()
+            .contains("SHA-256 does not match")
+    );
     assert!(c_string("unsafe\0path", "retained path")
         .expect_err("interior NUL rejected")
         .to_string()
@@ -335,15 +328,11 @@ fn raw_reverification_and_path_admission_fail_closed() {
 fn strict_value_proof_and_cli_coordinates_reject_ambiguous_inputs() {
     use serde::de::value::Error as ValueError;
 
-    let value_expectation = <ValueError as de::Error>::invalid_type(
-        de::Unexpected::Unit,
-        &StrictValueVisitor,
-    );
+    let value_expectation =
+        <ValueError as de::Error>::invalid_type(de::Unexpected::Unit, &StrictValueVisitor);
     assert!(value_expectation.to_string().contains("strict JSON value"));
-    let object_expectation = <ValueError as de::Error>::invalid_type(
-        de::Unexpected::Unit,
-        &StrictObjectVisitor,
-    );
+    let object_expectation =
+        <ValueError as de::Error>::invalid_type(de::Unexpected::Unit, &StrictObjectVisitor);
     assert!(object_expectation.to_string().contains("JSON object"));
     assert!(validate_strict_json_object(b"[]")
         .expect_err("non-object record rejected")
@@ -379,8 +368,7 @@ fn strict_value_proof_and_cli_coordinates_reject_ambiguous_inputs() {
         &fs::read(fixture.manifest_path(4)).expect("read canonical manifest"),
     )
     .expect("parse canonical manifest");
-    let raw_sha256 =
-        parse_sha256_hex(&manifest.raw_artifact.sha256).expect("raw artifact SHA-256");
+    let raw_sha256 = parse_sha256_hex(&manifest.raw_artifact.sha256).expect("raw artifact SHA-256");
     for (raw_range_sha256, canonical_range_sha256) in [
         ("x".repeat(64), manifest.ranges[0].canonical_sha256.clone()),
         (manifest.ranges[0].raw_sha256.clone(), "x".repeat(64)),
@@ -450,18 +438,16 @@ fn concurrent_range_sender_failure_is_explicit_at_flush_and_finish() {
 fn range_and_filesystem_admission_guards_reject_boundary_drift() {
     let fixture = Fixture::new(FIXTURE);
     retain_uhc_artifact(&fixture.request(4)).expect("retain manifest fixture");
-    let manifest = parse_strict_manifest(
-        &fs::read(fixture.manifest_path(4)).expect("read manifest fixture"),
-    )
-    .expect("parse manifest fixture");
+    let manifest =
+        parse_strict_manifest(&fs::read(fixture.manifest_path(4)).expect("read manifest fixture"))
+            .expect("parse manifest fixture");
     assert!(validate_range_sequence(&manifest.ranges, 8, 5)
         .expect_err("range-list length mismatch rejected")
         .to_string()
         .contains("range count"));
     let mut overlapping = manifest.ranges.clone();
     overlapping[1].raw_byte_start = overlapping[0].raw_byte_end;
-    overlapping[1].raw_byte_count =
-        overlapping[1].raw_byte_end - overlapping[1].raw_byte_start;
+    overlapping[1].raw_byte_count = overlapping[1].raw_byte_end - overlapping[1].raw_byte_start;
     assert!(validate_range_sequence(&overlapping, 8, 4)
         .expect_err("overlapping raw ranges rejected")
         .to_string()
@@ -472,10 +458,12 @@ fn range_and_filesystem_admission_guards_reject_boundary_drift() {
         .contains("cover every record"));
     let directory = File::open(&fixture.output).expect("open directory fixture");
     let directory_identity = FileIdentity::from_file(&directory).expect("directory identity");
-    assert!(require_stable_regular_file(&directory, directory_identity, 0, "fixture")
-        .expect_err("directory rejected as regular file")
-        .to_string()
-        .contains("not a regular file"));
+    assert!(
+        require_stable_regular_file(&directory, directory_identity, 0, "fixture")
+            .expect_err("directory rejected as regular file")
+            .to_string()
+            .contains("not a regular file")
+    );
     assert!(open_regular_nofollow(&fixture.output, "fixture")
         .expect_err("directory rejected by no-follow opener")
         .to_string()
@@ -492,7 +480,8 @@ fn range_and_filesystem_admission_guards_reject_boundary_drift() {
     fs::set_permissions(&writable, fs::Permissions::from_mode(0o622))
         .expect("set unsafe fixture mode");
     assert!(root.open_existing_regular("writable").is_err());
-    root.unlink("already-absent").expect("missing unlink is idempotent");
+    root.unlink("already-absent")
+        .expect("missing unlink is idempotent");
     let moved = fixture.output.with_extension("moved");
     fs::rename(&fixture.output, &moved).expect("move admitted root");
     fs::create_dir(&fixture.output).expect("replace admitted root path");

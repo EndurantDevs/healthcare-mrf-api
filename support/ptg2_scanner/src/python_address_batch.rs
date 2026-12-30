@@ -50,7 +50,10 @@ fn format_address_batch(
 }
 
 #[pyfunction]
-fn prepare_address_batch_json(py: Python<'_>, rows: Vec<AddressRow>) -> PyResult<Vec<Option<String>>> {
+fn prepare_address_batch_json(
+    py: Python<'_>,
+    rows: Vec<AddressRow>,
+) -> PyResult<Vec<Option<String>>> {
     let pool = location_canon_pool()?;
     py.detach(|| {
         pool.install(|| {

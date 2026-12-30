@@ -1,11 +1,4 @@
-type PySiteCollapseIdentityTuple = (
-    usize,
-    String,
-    String,
-    String,
-    String,
-    Vec<(String, String)>,
-);
+type PySiteCollapseIdentityTuple = (usize, String, String, String, String, Vec<(String, String)>);
 
 type PySiteCollapseMetricsTuple = (Option<i64>, bool, bool, u8, i64, i64, i64, i64, usize);
 
@@ -130,7 +123,10 @@ fn fallback_row_to_py_entry(
     dict.set_item("confidence_score", row.calibrated_score)?;
     dict.set_item("_is_inferred_npi", row.is_inferred)?;
     dict.set_item("location_status", "unknown")?;
-    dict.set_item("distinct_fhir_payer_count", row.distinct_variant_fhir_payers)?;
+    dict.set_item(
+        "distinct_fhir_payer_count",
+        row.distinct_variant_fhir_payers,
+    )?;
     dict.set_item("source_count", row.source_count)?;
     dict.set_item("distinct_payer_count", row.distinct_payer_count)?;
     if row.srid_count > 0 {
@@ -256,7 +252,10 @@ impl OfficeKeyCopyPlanner {
     }
 
     fn take_output_bytes(&mut self, py: Python<'_>) -> PyResult<Py<PyBytes>> {
-        let bytes = self.core.take_output_bytes().map_err(PyValueError::new_err)?;
+        let bytes = self
+            .core
+            .take_output_bytes()
+            .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &bytes).unbind())
     }
 
@@ -269,8 +268,16 @@ impl OfficeKeyCopyPlanner {
             .core
             .take_fallback_sites()
             .map_err(PyValueError::new_err)?;
-        plan_fallback_sites_py(&mut self.core, py, fallback_sites, Some(python_site_planner))?;
-        let bytes = self.core.take_output_bytes().map_err(PyValueError::new_err)?;
+        plan_fallback_sites_py(
+            &mut self.core,
+            py,
+            fallback_sites,
+            Some(python_site_planner),
+        )?;
+        let bytes = self
+            .core
+            .take_output_bytes()
+            .map_err(PyValueError::new_err)?;
         Ok(PyBytes::new(py, &bytes).unbind())
     }
 

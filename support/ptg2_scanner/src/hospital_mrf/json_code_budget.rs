@@ -9,9 +9,7 @@ struct JsonRetainedBudget(Option<usize>);
 
 impl JsonRetainedBudget {
     fn new() -> Self {
-        Self(JSON_RETAINED_BYTES.with(|budget| {
-            budget.replace(Some(JSON_RETAINED_BYTE_LIMIT))
-        }))
+        Self(JSON_RETAINED_BYTES.with(|budget| budget.replace(Some(JSON_RETAINED_BYTE_LIMIT))))
     }
 }
 
@@ -69,9 +67,9 @@ where
             return Ok(());
         };
         let encoded_bytes = value.len() + std::mem::size_of::<u32>();
-        let next = remaining.checked_sub(encoded_bytes).ok_or_else(|| {
-            D::Error::custom("hospital MRF service code data exceeds 4 MiB")
-        })?;
+        let next = remaining
+            .checked_sub(encoded_bytes)
+            .ok_or_else(|| D::Error::custom("hospital MRF service code data exceeds 4 MiB"))?;
         budget.set(Some(next));
         Ok(())
     })?;

@@ -29,15 +29,23 @@ fn redundant_address_and_identical_wide_columns_preserve_artifacts() {
     let duplicate = duplicate_wide_fixture_columns(&mut records, &[column])[0].1;
     let combined = csv_fixture_bytes(&records);
     let expected = run_fixture(InputFormat::WideCsv, &payload, false);
-    assert_eq!(run_fixture(InputFormat::WideCsv, &combined, false), expected);
-    let (_control, baseline) =
-        import_packed(InputFormat::WideCsv, &payload, TEST_MAX_OUTPUT_BYTES);
+    assert_eq!(
+        run_fixture(InputFormat::WideCsv, &combined, false),
+        expected
+    );
+    let (_control, baseline) = import_packed(InputFormat::WideCsv, &payload, TEST_MAX_OUTPUT_BYTES);
     let (_candidate, actual) =
         import_packed(InputFormat::WideCsv, &combined, TEST_MAX_OUTPUT_BYTES);
     assert_eq!(
-        baseline.artifacts.iter().map(|artifact| (&artifact.kind, &artifact.sha256))
+        baseline
+            .artifacts
+            .iter()
+            .map(|artifact| (&artifact.kind, &artifact.sha256))
             .collect::<Vec<_>>(),
-        actual.artifacts.iter().map(|artifact| (&artifact.kind, &artifact.sha256))
+        actual
+            .artifacts
+            .iter()
+            .map(|artifact| (&artifact.kind, &artifact.sha256))
             .collect::<Vec<_>>(),
     );
     records[3][duplicate].push(' ');

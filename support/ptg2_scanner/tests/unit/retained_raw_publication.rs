@@ -1,12 +1,7 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 // Private white-box tests included only by the retained-artifact unit-test module.
 
-fn raw_publication_fixture() -> (
-    Fixture,
-    Arc<RootDirectory>,
-    String,
-    [u8; SHA256_BYTES],
-) {
+fn raw_publication_fixture() -> (Fixture, Arc<RootDirectory>, String, [u8; SHA256_BYTES]) {
     let fixture = Fixture::new(FIXTURE);
     let root = RootDirectory::open(&fixture.output).expect("open retained root");
     let raw_name = raw_file_name(&fixture.sha256);
@@ -52,7 +47,10 @@ fn raw_candidate_publication_collision_deterministically_reuses_incumbent() {
 
     assert!(reused);
     assert_eq!(authoritative_identity, incumbent_identity);
-    assert_eq!(fs::read(fixture.raw_path()).expect("read incumbent"), FIXTURE);
+    assert_eq!(
+        fs::read(fixture.raw_path()).expect("read incumbent"),
+        FIXTURE
+    );
     assert!(!candidate_path.exists());
     assert_eq!(retained_files(&fixture.output), vec![raw_name]);
 }
