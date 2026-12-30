@@ -30,6 +30,9 @@ from process.primary_health_partners_directory_contract import (
     ENDPOINT_SCOPE,
     ENTRY_ID,
     MAX_COLLECTION_PAGES,
+    NETWORK_ALIASES,
+    NETWORK_NAME,
+    NETWORK_ORG_ID,
     ORG_NAME,
     OWNER_ID,
     PAGES_COLLECTION_URL,
@@ -323,3 +326,6 @@ class _ContractNamespace:
     URN = URN
     ORG_NAME = ORG_NAME
     RESOURCE_TYPES = RESOURCE_TYPES
+    NETWORK_ORG_ID = NETWORK_ORG_ID
+    NETWORK_NAME = NETWORK_NAME
+    NETWORK_ALIASES = NETWORK_ALIASES
