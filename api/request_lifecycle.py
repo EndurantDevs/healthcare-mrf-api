@@ -106,3 +106,10 @@ class RequestLifecycleSanic(Sanic):
         """Cover exception handling entered directly by either transport."""
         async with _request_session_cleanup(request):
             await super().handle_exception(request, exception, run_middleware)
+
+    @classmethod
+    def serve(cls, primary=None, *, app_loader=None, factory=None) -> None:
+        """Propagate any lazy worker AppLoader attached to primary during app.run()."""
+        if app_loader is None and factory is None and primary is not None:
+            app_loader = getattr(getattr(primary, "ctx", None), "_worker_app_loader", None)
+        super().serve(primary=primary, app_loader=app_loader, factory=factory)

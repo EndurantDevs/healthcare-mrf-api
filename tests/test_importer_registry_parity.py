@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import click
+import pytest
 from arq.utils import import_string
 from arq.worker import get_kwargs
 from click.testing import CliRunner
@@ -21,13 +22,30 @@ import api.control_imports_profiles as control_profiles
 import api.control_workers as control_workers
 import process
 import process.control_lifecycle as control_lifecycle
+from api.care_compare_serving import CMS_STAR_RATINGS_CONTROL_ADAPTER
+from api.control_plan_pricing_em_attribution import (
+    ADAPTER as EM_ATTRIBUTION_ADAPTER,
+)
+from api.control_plan_pricing_em_attribution import (
+    IMPORTER as EM_ATTRIBUTION_IMPORTER,
+)
+from process.cms_npd_typed_schema import CONTROL_ADAPTER as CMS_NPD_CONTROL_ADAPTER
 from process.registry import (
+    ALL_STATUS_IDEMPOTENCY_IMPORTERS,
+    CANCELABLE_IMPORTERS,
+    CONTROL_IMPORTER_DEFS,
     FINISH_CLI_COMMANDS,
+    FINISH_IMPORTERS,
+    IMPORTER_FAMILY_BY_SLUG,
     PROFILE_IMPORTERS,
+    PROFILE_JOB_RESOURCES_BY_WORKER_CLASS,
+    PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS,
     START_CLI_COMMANDS,
     STOP_COMMAND_DEFS,
     WORKER_DEFS,
+    WORKER_DEFS_BY_NAME,
     lazy_module_proxy,
+    state_profile_spec,
 )
 
 
@@ -226,3 +244,195 @@ def test_lazy_module_proxy_defers_import_and_forwards_monkeypatch(monkeypatch):
     import types
 
     assert getattr(types, "_lazy_proxy_test_marker") is marker
+
+
+def test_state_profile_spec_derives_conventions_and_overrides():
+    """The state_profile_spec factory derives slug, CLI attr, and module path cleanly."""
+    standard = state_profile_spec(
+        "rhode-island-doh", "Rhode Island DOH", "RhodeIslandDOHProfile", resource_tier="compact"
+    )
+    assert standard.slug == "rhode-island-doh-profile"
+    assert standard.cli_attr == "rhode_island_doh_profile"
+    assert standard.module == "process.rhode_island_profile"
+    assert standard.target_function == "import_profiles"
+    assert standard.payload == "control_wrapped"
+    assert standard.cancelable is True
+    assert standard.k8s_resource_tier == "compact"
+
+    custom = state_profile_spec(
+        "new-york-nypp",
+        "New York Physician Profile",
+        "NewYorkNYPPProfile",
+        resource_tier=None,
+        timeout_env=("HLTHPRT_NYPP_DEADLINE_SECONDS", 300),
+    )
+    assert custom.slug == "new-york-nypp-profile"
+    assert custom.module == "process.new_york_profile"
+    assert custom.job_timeout_env == "HLTHPRT_NYPP_DEADLINE_SECONDS"
+    assert custom.job_timeout_offset == 300
+    assert custom.k8s_resource_tier is None
+
+    with pytest.raises(ValueError, match="single-token source_key"):
+        state_profile_spec("florida", "Florida", "FloridaProfile")
+
+
+def test_control_plane_metadata_derives_from_process_registry(monkeypatch):
+    """Control-plane adapters, families, cancelable sets, and profile resources stay unified."""
+    seen_slugs: set[str] = set()
+    for importer_def in CONTROL_IMPORTER_DEFS:
+        assert importer_def.slug not in seen_slugs
+        seen_slugs.add(importer_def.slug)
+        assert importer_def.worker_class in WORKER_DEFS_BY_NAME
+        assert importer_def.slug in WORKER_DEFS_BY_NAME[importer_def.worker_class].importers
+
+    control_start_importers = {
+        importer_slug
+        for worker_def in WORKER_DEFS
+        if worker_def.include_in_control and worker_def.role == "start"
+        for importer_slug in worker_def.importers
+    }
+    assert control_start_importers == set(control_imports._SINGLE_JOB_ADAPTERS)
+    assert set(control_imports._CANCELABLE_IMPORTERS) == set(CANCELABLE_IMPORTERS)
+    assert set(control_imports._FINISH_IMPORTERS) == set(FINISH_IMPORTERS)
+    assert control_imports.ALL_STATUS_IDEMPOTENCY_IMPORTERS == ALL_STATUS_IDEMPOTENCY_IMPORTERS
+    assert control_imports._PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS == PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS
+
+    for slug, expected_family in IMPORTER_FAMILY_BY_SLUG.items():
+        assert control_imports._importer_family(slug) == expected_family
+
+    # External module adapter constants stay identical to the registry-built entries.
+    for slug, external_adapter in (
+        ("cms-npd", CMS_NPD_CONTROL_ADAPTER),
+        ("cms-star-ratings", CMS_STAR_RATINGS_CONTROL_ADAPTER),
+        (EM_ATTRIBUTION_IMPORTER, EM_ATTRIBUTION_ADAPTER),
+    ):
+        expected_adapter = {
+            **external_adapter,
+            "job_prefix": external_adapter.get("job_prefix") or f"{slug.replace('-', '_')}_start",
+        }
+        assert control_imports._SINGLE_JOB_ADAPTERS[slug] == expected_adapter
+
+    monkeypatch.setattr(control_workers, "_load_resource_profiles_by_key", lambda: {})
+    for worker_class, expected_resources in PROFILE_JOB_RESOURCES_BY_WORKER_CLASS.items():
+        spec = control_workers._BY_WORKER_CLASS[worker_class]
+        assert control_workers._worker_job_resources(spec, {}) == expected_resources
+
+
+def test_import_main_stays_lazy_without_loading_api_or_requiring_log_cfg():
+    """Importing ``main`` must not require HLTHPRT_LOG_CFG or eagerly initialize Sanic."""
+    env_by_name = _pythonpath_env_with_repo_root()
+    env_by_name.pop("HLTHPRT_LOG_CFG", None)
+    script = (
+        "import json, sys, main; "
+        "api_loaded = sorted(name for name in sys.modules if name == 'api' or name.startswith('api.')); "
+        "print(json.dumps({'api_loaded': api_loaded, 'cached_api': main._RUNTIME_STATE.sanic_instance is not None, "
+        "'api_in_dir': 'api' in dir(main)}))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        check=True,
+        env=env_by_name,
+        text=True,
+    )
+    probe = json.loads(completed.stdout)
+    assert probe["api_loaded"] == []
+    assert probe["cached_api"] is False
+    assert probe["api_in_dir"] is True
+
+
+def test_main_lazy_bootstrap_env_and_logging_contracts(monkeypatch):
+    """Exercise lazy env, logging, __getattr__, __dir__, and CLI entry wrapper."""
+    import main as app_main
+
+    assert "api" in dir(app_main)
+    with pytest.raises(AttributeError, match="no attribute"):
+        getattr(app_main, "nonexistent_lazy_symbol")
+
+    load_calls: list[Path] = []
+    monkeypatch.setattr(app_main._RUNTIME_STATE, "has_loaded_env", False)
+    monkeypatch.setattr(app_main, "load_dotenv", lambda *, dotenv_path: load_calls.append(dotenv_path))
+    app_main._ensure_runtime_env()
+    app_main._ensure_runtime_env()
+    assert load_calls == [app_main.env_path]
+
+    dict_configs: list[dict] = []
+    monkeypatch.setattr(app_main._RUNTIME_STATE, "has_configured_logging", False)
+    monkeypatch.setattr(app_main.logging.config, "dictConfig", dict_configs.append)
+    monkeypatch.delenv("HLTHPRT_LOG_CFG", raising=False)
+    app_main._configure_logging(is_required=False)
+    assert dict_configs == []
+    with pytest.raises(KeyError, match="HLTHPRT_LOG_CFG"):
+        app_main._configure_logging(is_required=True)
+
+    log_cfg = str(Path(__file__).resolve().parents[1] / "logging.yaml")
+    monkeypatch.setenv("HLTHPRT_LOG_CFG", log_cfg)
+    app_main._configure_logging(is_required=True)
+    app_main._configure_logging(is_required=True)
+    assert len(dict_configs) == 1
+
+    cli_calls: list[str] = []
+    monkeypatch.setattr(app_main, "cli", lambda: cli_calls.append("ran"))
+    app_main._run_main_cli()
+    assert cli_calls == ["ran"]
+
+
+def test_main_lazy_api_and_sanic_worker_loader_contracts(monkeypatch):
+    """Exercise lazy API caching, worker loader bootstrap, and serve loader propagation."""
+    from sanic import Sanic
+
+    import main as app_main
+    from api.request_lifecycle import RequestLifecycleSanic
+
+    log_cfg = str(Path(__file__).resolve().parents[1] / "logging.yaml")
+    monkeypatch.setenv("HLTHPRT_LOG_CFG", log_cfg)
+    monkeypatch.setattr(app_main._RUNTIME_STATE, "sanic_instance", None)
+    monkeypatch.delattr(app_main, "api", raising=False)
+    lazy_app = app_main.api
+    assert lazy_app is app_main.get_api()
+    assert getattr(lazy_app.ctx, "_worker_app_loader", None) is not None
+    assert app_main._load_worker_api() is lazy_app
+
+    monkeypatch.setitem(lazy_app.config, "LOG_CFG", "")
+    assert app_main._load_worker_api() is lazy_app
+    monkeypatch.setitem(lazy_app.config, "LOG_CFG", log_cfg)
+
+    app_main._restrict_asyncpg_server_capabilities()
+    wrapped_detector = app_main.connection._detect_server_capabilities
+    app_main._restrict_asyncpg_server_capabilities()
+    assert app_main.connection._detect_server_capabilities is wrapped_detector
+
+    serve_calls: list[tuple[object, object, object]] = []
+
+    def _fake_serve(cls, primary=None, *, app_loader=None, factory=None):
+        serve_calls.append((primary, app_loader, factory))
+
+    monkeypatch.setattr(Sanic, "serve", classmethod(_fake_serve))
+    RequestLifecycleSanic.serve(primary=lazy_app)
+    RequestLifecycleSanic.serve(primary=lazy_app, app_loader="explicit")
+    assert serve_calls == [
+        (lazy_app, lazy_app.ctx._worker_app_loader, None),
+        (lazy_app, "explicit", None),
+    ]
+
+
+def test_sanic_spawn_worker_loads_lazy_main_app_in_fresh_subprocess():
+    """Spawned Sanic worker AppLoader loads main:api cleanly in a fresh interpreter."""
+    env_by_name = _pythonpath_env_with_repo_root()
+    env_by_name["HLTHPRT_LOG_CFG"] = str(Path(__file__).resolve().parents[1] / "logging.yaml")
+    script = (
+        "from sanic.worker.loader import AppLoader; "
+        "loader = AppLoader(module_input='main:_load_worker_api', as_factory=True); "
+        "app = loader.load(); "
+        "assert app.name == 'mrf-api'; "
+        "assert app is loader.load(); "
+        "print('OK')"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        check=True,
+        env=env_by_name,
+        text=True,
+    )
+    assert completed.stdout.strip() == "OK"

@@ -66,6 +66,63 @@ class ProfileImporterDef:
     cancelable: bool = True
     job_timeout_env: str | None = None
     job_timeout_offset: int = 0
+    k8s_resource_tier: Literal["compact", "standard", "large"] | None = None
+
+
+def state_profile_spec(
+    source_key: str,
+    display_name: str,
+    worker_class: str,
+    *,
+    module: str | None = None,
+    resource_tier: Literal["compact", "standard", "large"] | None = "standard",
+    timeout_env: tuple[str, int] | None = None,
+    entrypoint: tuple[str, str] = ("import_profiles", "control_wrapped"),
+    can_cancel: bool = True,
+) -> ProfileImporterDef:
+    """Build one state medical-board ProfileImporterDef from shared conventions."""
+    slug = f"{source_key}-profile"
+    cli_attr = slug.replace("-", "_")
+    resolved_module = module
+    if resolved_module is None:
+        state_stem = "_".join(source_key.split("-")[:-1])
+        if not state_stem:
+            raise ValueError(f"Cannot infer module path from single-token source_key {source_key!r}; pass module=")
+        resolved_module = f"process.{state_stem}_profile"
+    target_function, payload_mode = entrypoint
+    job_timeout_env, job_timeout_offset = timeout_env if timeout_env is not None else (None, 0)
+    return ProfileImporterDef(
+        slug=slug,
+        source_key=source_key,
+        display_name=display_name,
+        worker_class=worker_class,
+        module=resolved_module,
+        cli_attr=cli_attr,
+        target_function=target_function,
+        payload=payload_mode,
+        cancelable=can_cancel,
+        job_timeout_env=job_timeout_env,
+        job_timeout_offset=job_timeout_offset,
+        k8s_resource_tier=resource_tier,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ControlImporterDef:
+    """Declarative control-plane adapter, family, and policy metadata for one importer."""
+
+    slug: str
+    family: Literal["mrf", "claims", "provider", "pharmacy", "geo", "reference", "other"]
+    worker_class: str
+    function: str = "control_single_job_start"
+    payload: str = "control_wrapped"
+    target_module: str | None = None
+    target_function: str | None = None
+    run_shutdown: bool = False
+    job_prefix: str | None = None
+    cancelable: bool = False
+    all_status_idempotency: bool = False
+    expose_function_in_registry: bool = False
 
 
 @dataclass(frozen=True, slots=True)

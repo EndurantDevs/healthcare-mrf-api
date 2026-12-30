@@ -7,29 +7,45 @@ import logging.config
 import os
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-
-import yaml
-from dotenv import load_dotenv
-
-env_path = Path(__file__).absolute().parent / ".env"
-load_dotenv(dotenv_path=env_path)
-
-with open(os.environ["HLTHPRT_LOG_CFG"], encoding="utf-8") as log_config_file:
-    logging.config.dictConfig(yaml.safe_load(log_config_file))
+from typing import Any
 
 import arq.cli
 import click
 import uvloop
+import yaml
 from arq.constants import in_progress_key_prefix
 from arq.logs import default_log_config
 from arq.utils import import_string, timestamp_ms
 from arq.worker import create_worker
 from asyncpg import connection
+from dotenv import load_dotenv
 from redis.exceptions import ResponseError, WatchError
 
-from api import init_api
-from api.request_lifecycle import RequestLifecycleSanic
+env_path = Path(__file__).absolute().parent / ".env"
+
+
+@dataclass
+class _MainRuntimeState:
+    sanic_instance: Any = None
+    has_loaded_env: bool = False
+    has_configured_logging: bool = False
+
+
+_RUNTIME_STATE = _MainRuntimeState()
+
+
+def _ensure_runtime_env() -> None:
+    if _RUNTIME_STATE.has_loaded_env:
+        return
+    load_dotenv(dotenv_path=env_path)
+    _RUNTIME_STATE.has_loaded_env = True
+
+
+# Load .env before importing db/process so schema-bound SQLAlchemy models see configured env vars.
+_ensure_runtime_env()
+
 from db.migrator import db_group
 from process import process_group, process_group_end
 from process.ptg_wave_receipt_process_authority import (
@@ -40,6 +56,53 @@ from process.ptg_wave_receipt_process_authority import (
 )
 
 
+def _configure_logging(*, is_required: bool = False) -> None:
+    if _RUNTIME_STATE.has_configured_logging:
+        return
+    log_cfg_path = os.environ.get("HLTHPRT_LOG_CFG")
+    if not log_cfg_path:
+        if is_required:
+            raise KeyError("HLTHPRT_LOG_CFG")
+        return
+    with open(log_cfg_path, encoding="utf-8") as log_config_file:
+        logging.config.dictConfig(yaml.safe_load(log_config_file))
+    _RUNTIME_STATE.has_configured_logging = True
+
+
+def _load_worker_api() -> Any:
+    """Bootstrap runtime env, asyncpg guards, logging, and Sanic in spawned workers."""
+    _ensure_runtime_env()
+    _restrict_asyncpg_server_capabilities()
+    app = get_api()
+    log_cfg_path = app.config.get("LOG_CFG")
+    if log_cfg_path:
+        with open(log_cfg_path, encoding="utf-8") as log_file:
+            logging.config.dictConfig(yaml.safe_load(log_file))
+        _RUNTIME_STATE.has_configured_logging = True
+    return app
+
+
+def get_api() -> Any:
+    """Lazily construct and initialize the Sanic application on first access."""
+    existing_api = globals().get("api")
+    if existing_api is not None:
+        return existing_api
+    if _RUNTIME_STATE.sanic_instance is None:
+        _ensure_runtime_env()
+        _configure_logging()
+        from sanic.worker.loader import AppLoader
+
+        from api import init_api
+        from api.request_lifecycle import RequestLifecycleSanic
+
+        app = RequestLifecycleSanic("mrf-api", env_prefix="HLTHPRT_")
+        init_api(app)
+        app.ctx._worker_app_loader = AppLoader(module_input="main:_load_worker_api", as_factory=True)
+        _RUNTIME_STATE.sanic_instance = app
+    globals()["api"] = _RUNTIME_STATE.sanic_instance
+    return _RUNTIME_STATE.sanic_instance
+
+
 def _new_event_loop():
     return uvloop.new_event_loop()
 
@@ -48,13 +111,20 @@ def _run_async(coro):
     return uvloop.run(coro)
 
 
-asyncio.set_event_loop(_new_event_loop())
+def __getattr__(name: str) -> Any:
+    """Resolve the Sanic API application lazily so CLI and worker imports stay lightweight."""
+    if name == "api":
+        return get_api()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-api = RequestLifecycleSanic("mrf-api", env_prefix="HLTHPRT_")
-init_api(api)
+
+def __dir__() -> list[str]:
+    """Include lazily resolved ``api`` in dir(main)."""
+    return sorted({*globals(), "api"})
 
 
 def _default_api_workers() -> int:
+    _ensure_runtime_env()
     try:
         return max(resolve_api_worker_count(), 1)
     except TypeError, ValueError:
@@ -65,7 +135,7 @@ def _restrict_asyncpg_server_capabilities() -> None:
     """Disable unsupported backend operations when asyncpg exposes its hook."""
 
     detect_server_capabilities = getattr(connection, "_detect_server_capabilities", None)
-    if not callable(detect_server_capabilities):
+    if not callable(detect_server_capabilities) or getattr(detect_server_capabilities, "_is_restricted", False):
         return
 
     def restricted_server_capabilities(*args, **kwargs):
@@ -83,6 +153,7 @@ def _restrict_asyncpg_server_capabilities() -> None:
             sql_close_all=False,
         )
 
+    restricted_server_capabilities._is_restricted = True
     connection._detect_server_capabilities = restricted_server_capabilities
 
 
@@ -93,20 +164,22 @@ def _restrict_asyncpg_server_capabilities() -> None:
     "--workers",
     help="Setup workers to run, default from HLTHPRT_API_WORKERS or 1",
     type=int,
-    default=_default_api_workers(),
+    default=_default_api_workers,
 )
 @click.option("--debug", help="Enable or disable debugging", is_flag=True)
 @click.option("--accesslog", help="Enable or disable access log", is_flag=True)
 def start(host, port, workers, debug, accesslog):
     """Start the API server with the requested runtime options."""
+    _ensure_runtime_env()
     if receipt_authority_role() == RECEIPT_AUTHORITY_ROLE_SIGNER:
         require_receipt_authority_worker_count(workers)
     _restrict_asyncpg_server_capabilities()
     if debug:
         os.environ["HLTHPRT_DB_ECHO"] = "True"
-    with open(api.config["LOG_CFG"], encoding="utf-8") as log_file:
+    app = get_api()
+    with open(app.config["LOG_CFG"], encoding="utf-8") as log_file:
         logging.config.dictConfig(yaml.safe_load(log_file))
-    api.run(host=host, port=port, workers=workers, debug=debug, auto_reload=debug, access_log=accesslog)
+    app.run(host=host, port=port, workers=workers, debug=debug, auto_reload=debug, access_log=accesslog)
 
 
 @click.group()
@@ -120,6 +193,8 @@ server.add_command(start)
 @click.group()
 def cli():
     """Initialize the command-line entry point and event loop."""
+    _ensure_runtime_env()
+    _configure_logging()
     # Ensure every CLI invocation has an event loop so libraries relying on
     # asyncio.get_event_loop() behave consistently (e.g. arq worker setup).
     try:
@@ -501,5 +576,11 @@ cli.add_command(click.Command("worker", callback=_worker_cli, params=arq.cli.cli
 cli.add_command(manage, name="manage")
 
 
-if __name__ == "__main__":
+def _run_main_cli() -> None:
+    _ensure_runtime_env()
+    _configure_logging(is_required=True)
     cli()
+
+
+if __name__ == "__main__":
+    _run_main_cli()
