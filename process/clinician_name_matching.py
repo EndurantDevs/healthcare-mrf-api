@@ -32,6 +32,40 @@ _STRIP_TITLES = frozenset(
 _STRIP_GIVEN_TITLES = _STRIP_TITLES - {"V"}
 _STRIP_SURNAME_TITLES = _STRIP_TITLES - {"DO"}
 _SURNAME_PARTICLES = frozenset({"AL", "DA", "DE", "DI", "DU", "EL", "LA", "LO", "MC", "SAN", "ST", "VAN", "VON"})
+# Canonical irregular English given-name equivalents used only at an already-verified office.
+_OFFICE_GIVEN_EQUIVALENT_GROUPS = (
+    frozenset({"ANTHONY", "TONY"}),
+    frozenset({"CHARLES", "CHARLIE", "CHUCK"}),
+    frozenset({"CHRISTOPHER", "CHRIS"}),
+    frozenset({"CYNTHIA", "CINDY"}),
+    frozenset({"DANIEL", "DAN", "DANNY"}),
+    frozenset({"DAVID", "DAVE"}),
+    frozenset({"EDWARD", "ED", "NED", "TED"}),
+    frozenset({"ELIZABETH", "BETH", "BETTY", "LIZ", "LIZZIE"}),
+    frozenset({"JAMES", "JIM", "JIMMY"}),
+    frozenset({"JENNIFER", "JEN", "JENNY"}),
+    frozenset({"JOHN", "JACK"}),
+    frozenset({"JOSEPH", "JOE", "JOEY"}),
+    frozenset({"KATHERINE", "KATHRYN", "KATE", "KATIE", "KATHY"}),
+    frozenset({"LOUIS", "LOUIE"}),
+    frozenset({"MARGARET", "MAGGIE", "MEG", "PEGGY"}),
+    frozenset({"MATTHEW", "MATT"}),
+    frozenset({"MICHAEL", "MIKE"}),
+    frozenset({"NICHOLAS", "NICK"}),
+    frozenset({"REBECCA", "BECKY"}),
+    frozenset({"RICHARD", "DICK", "RICK", "RICKY"}),
+    frozenset({"ROBERT", "BOB", "BOBBY", "ROB", "ROBBIE"}),
+    frozenset({"SARAH", "SALLY"}),
+    frozenset({"STEPHEN", "STEVEN", "STEVE"}),
+    frozenset({"SUSAN", "SUE"}),
+    frozenset({"THEODORE", "TED"}),
+    frozenset({"THOMAS", "TOM", "TOMMY"}),
+    frozenset({"WILLIAM", "BILL", "BILLY", "WILL"}),
+)
+_OFFICE_GIVEN_EQUIVALENTS: dict[str, frozenset[str]] = {}
+for _group in _OFFICE_GIVEN_EQUIVALENT_GROUPS:
+    for _token in _group:
+        _OFFICE_GIVEN_EQUIVALENTS[_token] = _OFFICE_GIVEN_EQUIVALENTS.get(_token, frozenset()) | _group
 
 
 @lru_cache(maxsize=32768)
@@ -152,17 +186,27 @@ def is_edit_distance_le_one(left, right):
     return True
 
 
-def is_given_sequence_compatible(query_given, npi_first_tokens, npi_mid_tokens):
-    """Require first token match (or two-token compound join) plus compatible middle initials."""
+def is_given_sequence_compatible(query_given, npi_first_tokens, npi_mid_tokens, *, allow_initial_middle=False):
+    """Require first token match (compound join or optional initial+middle) plus compatible middle initials."""
     if not query_given or not npi_first_tokens:
         return False
     npi_full = npi_first_tokens + npi_mid_tokens
-    if query_given[0] != npi_full[0]:
-        if "".join(query_given[:2]) != "".join(npi_first_tokens):
-            return False
-        query_remaining, rem_npi = query_given[2:], npi_mid_tokens
-    else:
+    if query_given[0] == npi_full[0]:
         query_remaining, rem_npi = query_given[1:], npi_full[1:]
+    elif "".join(query_given[:2]) == "".join(npi_first_tokens):
+        query_remaining, rem_npi = query_given[2:], npi_mid_tokens
+    elif (
+        allow_initial_middle
+        and len(query_given) >= 2
+        and len(query_given[0]) == 1
+        and len(query_given[1]) >= 3
+        and npi_first_tokens[0].startswith(query_given[0])
+        and npi_mid_tokens
+        and npi_mid_tokens[0] == query_given[1]
+    ):
+        query_remaining, rem_npi = query_given[2:], npi_mid_tokens[1:]
+    else:
+        return False
     for query_token, npi_tok in zip(query_remaining, rem_npi, strict=False):
         if len(query_token) == 1 or len(npi_tok) == 1:
             if query_token[0] != npi_tok[0]:
@@ -206,7 +250,7 @@ def is_exact_name_match(name, candidate_by_field):
             continue
         first_tokens = clean_name_tokens(first)
         mid_tokens = clean_name_tokens(middle)
-        if is_given_sequence_compatible(query_given, first_tokens, mid_tokens):
+        if is_given_sequence_compatible(query_given, first_tokens, mid_tokens, allow_initial_middle=True):
             return True
     return False
 
@@ -254,7 +298,7 @@ def is_compound_surname_match(name, candidate_by_field):
     for last, first, middle in _candidate_names(candidate_by_field):
         first_tokens = clean_name_tokens(first)
         mid_tokens = clean_name_tokens(middle)
-        if not is_given_sequence_compatible(query_given, first_tokens, mid_tokens):
+        if not is_given_sequence_compatible(query_given, first_tokens, mid_tokens, allow_initial_middle=True):
             continue
         cand_last_toks = meaningful_surname_tokens(clean_surname_tokens(last))
         cand_mid_toks = {tok for tok in mid_tokens if len(tok) >= 3}
@@ -263,23 +307,41 @@ def is_compound_surname_match(name, candidate_by_field):
     return False
 
 
+def _is_office_given_token_compatible(query_first, candidate_token, *, allow_initial):
+    """Compare one first-name token against an office candidate's given or middle token."""
+    if not candidate_token:
+        return False
+    is_initial = allow_initial and min(len(query_first), len(candidate_token)) == 1
+    if is_initial and query_first[0] == candidate_token[0]:
+        return True
+    if is_edit_distance_le_one(query_first, candidate_token):
+        return True
+    if min(len(query_first), len(candidate_token)) >= 4 and (
+        candidate_token.startswith(query_first) or query_first.startswith(candidate_token)
+    ):
+        return True
+    return candidate_token in _OFFICE_GIVEN_EQUIVALENTS.get(query_first, ())
+
+
 def is_relaxed_first_match(name, candidate_by_field):
-    """Exact surname + first-initial or 1-edit first name match (office-only)."""
+    """Exact surname + initial, typo, prefix, nickname, or preferred middle match (office-only)."""
     query_last, query_given = name.surname, name.given_tokens
     if not query_last or not query_given:
         return False
     query_first = query_given[0]
-    for last, first, _ in _candidate_names(candidate_by_field):
+    for last, first, middle in _candidate_names(candidate_by_field):
         if "".join(clean_surname_tokens(last)) != query_last:
             continue
         first_tokens = clean_name_tokens(first)
-        if first_tokens:
-            candidate_first = first_tokens[0]
-            is_initial = min(len(query_first), len(candidate_first)) == 1
-            if (is_initial and query_first[0] == candidate_first[0]) or is_edit_distance_le_one(
-                query_first, candidate_first
-            ):
-                return True
+        if first_tokens and _is_office_given_token_compatible(query_first, first_tokens[0], allow_initial=True):
+            return True
+        mid_tokens = clean_name_tokens(middle)
+        if (
+            len(query_first) >= 4
+            and mid_tokens
+            and _is_office_given_token_compatible(query_first, mid_tokens[0], allow_initial=False)
+        ):
+            return True
     return False
 
 

@@ -36,6 +36,7 @@ from process import ohio_health_choice_directory_capture as ohio_health_choice
 from process import ohio_ppo_connect_directory_capture as ohio_ppo_connect
 from process import parkview_signature_care_directory_capture as parkview_signature_care
 from process import phpkc_directory_capture as phpkc
+from process import primary_health_partners_directory_capture as primary_health_partners
 from process import prime_health_services_directory_capture as prime_health_services
 from process import principal_directory_capture as principal
 from process import provider_directory_generic_source_policy as policy_module
@@ -2124,6 +2125,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         trinity_health_michigan,
         henry_ford,
         valenz_health,
+        primary_health_partners,
     ],
     ids=[
         "generic",
@@ -2164,6 +2166,7 @@ async def test_unstarted_named_root_rejects_retained_data_or_unproven_failure(un
         "trinity_health_michigan",
         "henry_ford",
         "valenz_health",
+        "primary_health_partners",
     ],
 )
 async def test_named_root_adoption_requires_empty_storage(unstarted_named_root, monkeypatch, capture_contract):
