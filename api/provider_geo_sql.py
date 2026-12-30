@@ -729,6 +729,33 @@ def _native_geo_source(
     return npi_column, geo_source, filters
 
 
+_PTG2_PLAN_MEMBER_BRANCH_RE = re.compile(
+    r"^\s*SELECT\s+npi\s+FROM\s+[\w.\"]*\bptg2_v[34]_npi_scope\b\"?\s+"
+    r"WHERE\s+snapshot_key\s*=\s*(?:ANY\s*\((?:[^()]|\([^()]*\))+\)|:[\w]+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _direct_ptg2_plan_exists_sql(nearby: NearbySqlQuery) -> str | None:
+    """Probe indexed ptg2 NPI scope tables per row instead of materializing huge plans."""
+    plan_sql = (nearby.plan_member_sql or "").strip()
+    if not plan_sql or not nearby.search_table_sql or nearby.ilike_clause:
+        return None
+    branches = re.split(r"\bUNION\s+ALL\b|\bUNION\b", plan_sql, flags=re.IGNORECASE)
+    if not all(_PTG2_PLAN_MEMBER_BRANCH_RE.match(branch) for branch in branches):
+        return None
+    exists_arms = [f"EXISTS ({branch.strip()} AND npi = a.npi)" for branch in branches]
+    return exists_arms[0] if len(exists_arms) == 1 else f"({' OR '.join(exists_arms)})"
+
+
+def _plan_member_predicate_sql(nearby: NearbySqlQuery, scope_cte: str, scope_name: str) -> tuple[str, str]:
+    """Return (cte_prefix, npi_predicate), bypassing plan_members CTE for ptg2 scope lookups."""
+    direct_exists = _direct_ptg2_plan_exists_sql(nearby) if scope_name == "plan_members" else None
+    if direct_exists is not None:
+        return "", direct_exists
+    return f"{scope_cte},\n", f"(a.npi IN (SELECT npi FROM {scope_name})) IS TRUE"
+
+
 def _page_edge_scope_source(nearby: NearbySqlQuery) -> tuple[str, str, str, str]:
     """Resolve the FROM source, filters, and optional scope CTE for bounded page-edge probes."""
     scope_cte, scope_name, local_extra, deferred_exists, clears_ilike = (
@@ -750,9 +777,10 @@ def _page_edge_scope_source(nearby: NearbySqlQuery) -> tuple[str, str, str, str]
     if scope_name == "claims_members":
         geo_source += f"\n      JOIN {scope_name} AS _claims_scope ON _claims_scope.npi = a.npi"
         filters += deferred_exists.replace("a._claims_in_filter_year", "_claims_scope._claims_in_filter_year")
-    else:
-        filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
-    return f"WITH {scope_cte}\n", npi_column, geo_source, filters
+        return f"WITH {scope_cte}\n", npi_column, geo_source, filters
+    cte_prefix, membership_sql = _plan_member_predicate_sql(nearby, scope_cte, scope_name)
+    filters += f"\n       AND {membership_sql}{deferred_exists}"
+    return (f"WITH {cte_prefix[:-2]}\n" if cte_prefix else ""), npi_column, geo_source, filters
 
 
 def build_nearby_page_edge_sql(
@@ -886,14 +914,15 @@ def _projected_eligible_geo_cte(
             row_keys=row_keys,
             tiebreaker=nearby_row_tiebreaker(nearby.address_table_sql),
         )
-    filters += f"\n       AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
+    cte_prefix, membership_sql = _plan_member_predicate_sql(nearby, scope_cte, scope_name)
+    filters += f"\n       AND {membership_sql}{deferred_exists}"
     return _eligible_geo_cte_sql(
         nearby,
         npi_column=npi_column,
         geo_source=geo_source,
         filters=filters,
         radius=radius,
-        preceding_ctes=f"{scope_cte},\n",
+        preceding_ctes=cte_prefix,
         raw_only=raw_only,
     )
 
@@ -3066,11 +3095,11 @@ def _native_search_page_source(
     if scope_cte:
         scoped_nearby = replace(nearby, extra_clause=local_extra, plan_member_sql=None)
         npi_column, npi_join = _search_npi_source(scoped_nearby)
+        cte_prefix, membership_sql = _plan_member_predicate_sql(nearby, scope_cte, scope_name)
         predicates = (
-            _search_geo_predicates(scoped_nearby, taxonomy_where)
-            + f"\n   AND (a.npi IN (SELECT npi FROM {scope_name})) IS TRUE{deferred_exists}"
+            _search_geo_predicates(scoped_nearby, taxonomy_where) + f"\n   AND {membership_sql}{deferred_exists}"
         )
-        return f"{scope_cte},\n", npi_column, npi_join, predicates
+        return cte_prefix, npi_column, npi_join, predicates
     if split is not None:
         a_extra, provider_predicates = split
         predicates = (
