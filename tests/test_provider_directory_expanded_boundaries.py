@@ -321,8 +321,11 @@ def test_source_error_and_retry_classes_cover_malformed_payloads():
     )
 
     assert importer._source_fetch_response_class(None, "reset") == ("transient_transport_error")
+    assert importer._source_fetch_response_class(408, None) == "transient_request_timeout"
     assert importer._source_fetch_response_class(429, None) == ("transient_rate_limited")
     assert importer._source_fetch_response_class(404, None) is None
+    assert importer._is_transient_source_fetch_failure(408, None) is True
+    assert importer._is_current_version_census_fetch_retryable(408, None) is True
 
 
 def test_synthetic_pagination_rejects_unconfigured_and_malformed_urls():

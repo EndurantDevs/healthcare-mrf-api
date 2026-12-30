@@ -763,7 +763,7 @@ def test_nonretryable_and_specialized_failures_do_not_become_end_of_data(changes
         assert not importer._is_resource_fetch_complete_for_publish(result)
 
 
-@pytest.mark.parametrize("status", [423, 429, 500, 502, 503, 504])
+@pytest.mark.parametrize("status", [408, 423, 429, 500, 502, 503, 504])
 def test_existing_transient_http_classes_keep_their_checkpoint_retry(status):
     runner = _scan()
     result = _result(
