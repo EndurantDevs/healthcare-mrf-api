@@ -2,20 +2,14 @@
 struct JsonCode {
     #[serde(deserialize_with = "deserialize_json_code_text")]
     code: String,
-    #[serde(
-        rename = "type",
-        deserialize_with = "deserialize_json_code_text"
-    )]
+    #[serde(rename = "type", deserialize_with = "deserialize_json_code_text")]
     code_type: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct JsonDrug {
     unit: JsonDrugUnit,
-    #[serde(
-        rename = "type",
-        deserialize_with = "deserialize_json_retained_string"
-    )]
+    #[serde(rename = "type", deserialize_with = "deserialize_json_retained_string")]
     drug_type: String,
 }
 

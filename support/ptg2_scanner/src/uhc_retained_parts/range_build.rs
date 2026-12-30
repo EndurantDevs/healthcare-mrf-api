@@ -255,9 +255,8 @@ impl ConcurrentRangeWorkers {
                 }
                 Err(_) => {
                     if first_error.is_none() {
-                        first_error = Some(io::Error::other(
-                            "UHC concurrent range worker panicked",
-                        ));
+                        first_error =
+                            Some(io::Error::other("UHC concurrent range worker panicked"));
                     }
                 }
             }

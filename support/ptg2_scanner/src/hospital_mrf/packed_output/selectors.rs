@@ -68,13 +68,16 @@ fn selector_ref_capacity(
         crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
             payer_name,
             plan_name,
-        } => selector_text_bytes(payer_name)?
-            + plan_name.as_deref().map_or(Ok(4), selector_text_bytes)?,
+        } => {
+            selector_text_bytes(payer_name)?
+                + plan_name.as_deref().map_or(Ok(4), selector_text_bytes)?
+        }
     };
-    let capacity = (crate::hospital_price_selector_block::HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_RAW_BYTES
-        - key_bytes
-        - 4)
-        / 8;
+    let capacity =
+        (crate::hospital_price_selector_block::HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_RAW_BYTES
+            - key_bytes
+            - 4)
+            / 8;
     Ok(capacity)
 }
 
@@ -159,17 +162,17 @@ fn count_selector_pages(
             {
                 &mut code_ref_count
             }
-            crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan { .. }
-                if reference < fact_count =>
-            {
-                &mut payer_plan_ref_count
-            }
+            crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
+                ..
+            } if reference < fact_count => &mut payer_plan_ref_count,
             crate::hospital_price_selector_block::HospitalPriceSelectorKey::Code { .. } => {
                 return Err(invalid(
                     "hospital MRF packed code selector reference is outside dense charge keys",
                 ));
             }
-            crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan { .. } => {
+            crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
+                ..
+            } => {
                 return Err(invalid(
                     "hospital MRF packed payer-plan selector reference is outside dense facts",
                 ));

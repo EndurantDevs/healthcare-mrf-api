@@ -175,12 +175,13 @@ pub fn decode_service_block(
     let (service_count, expected_charge_count, raw) = decode_frame(block)?;
     let mut cursor = Cursor::new(&raw);
     let mut next_fact_ordinal = cursor.u64()?;
-    cursor.reserve_decoded(
-        service_count,
-        std::mem::size_of::<HospitalPriceServiceRow>(),
-        "service",
-    )
-    .expect("authenticated service count fits decoded budget");
+    cursor
+        .reserve_decoded(
+            service_count,
+            std::mem::size_of::<HospitalPriceServiceRow>(),
+            "service",
+        )
+        .expect("authenticated service count fits decoded budget");
     let mut services = Vec::with_capacity(service_count);
     let mut decoded_charge_count = 0usize;
 
@@ -193,12 +194,13 @@ pub fn decode_service_block(
         if code_count == 0 {
             return Err(invalid("service must contain at least one code"));
         }
-        cursor.reserve_decoded(
-            code_count,
-            std::mem::size_of::<HospitalPriceServiceCode>(),
-            "code",
-        )
-        .expect("raw-bounded code count fits decoded budget");
+        cursor
+            .reserve_decoded(
+                code_count,
+                std::mem::size_of::<HospitalPriceServiceCode>(),
+                "code",
+            )
+            .expect("raw-bounded code count fits decoded budget");
         let mut codes = Vec::with_capacity(code_count);
         for _ in 0..code_count {
             codes.push(HospitalPriceServiceCode {
@@ -212,12 +214,13 @@ pub fn decode_service_block(
             return Err(invalid("service charge count is invalid"));
         }
         decoded_charge_count += charge_count;
-        cursor.reserve_decoded(
-            charge_count,
-            std::mem::size_of::<HospitalPriceChargeRow>(),
-            "charge",
-        )
-        .expect("authenticated charge count fits decoded budget");
+        cursor
+            .reserve_decoded(
+                charge_count,
+                std::mem::size_of::<HospitalPriceChargeRow>(),
+                "charge",
+            )
+            .expect("authenticated charge count fits decoded budget");
         let mut charges = Vec::with_capacity(charge_count);
         for _ in 0..charge_count {
             let charge_key = cursor.u32()?;

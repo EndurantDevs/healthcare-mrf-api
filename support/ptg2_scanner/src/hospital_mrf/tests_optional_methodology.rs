@@ -18,9 +18,8 @@ fn v2_estimated_only_csv_payers_allow_blank_methodology() {
 
         let (directory, summary) = import_packed(format, &payload, TEST_MAX_OUTPUT_BYTES);
         assert_eq!(summary.schema_version, "2.0.0");
-        let payloads = super::packed_output_tests::payloads(
-            &directory.path().join("output/fact_block.copy"),
-        );
+        let payloads =
+            super::packed_output_tests::payloads(&directory.path().join("output/fact_block.copy"));
         let facts = crate::hospital_price_block::decode_fact_block(
             &payloads[0],
             None,

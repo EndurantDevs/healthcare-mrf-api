@@ -84,16 +84,14 @@ struct WidePayerBuilder {
 }
 
 fn is_wide_payer_placeholder(value: &str) -> bool {
-    value.eq_ignore_ascii_case("[payer_name]")
-        || value.eq_ignore_ascii_case("[plan_name]")
+    value.eq_ignore_ascii_case("[payer_name]") || value.eq_ignore_ascii_case("[plan_name]")
 }
 
 fn reject_used_wide_payer_placeholder(
     record: &StringRecord,
     payer: &WidePayerColumns,
 ) -> io::Result<()> {
-    if !is_wide_payer_placeholder(&payer.payer_name)
-        && !is_wide_payer_placeholder(&payer.plan_name)
+    if !is_wide_payer_placeholder(&payer.payer_name) && !is_wide_payer_placeholder(&payer.plan_name)
     {
         return Ok(());
     }

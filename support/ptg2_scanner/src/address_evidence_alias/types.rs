@@ -265,7 +265,10 @@ fn build_override_archive_row(base: &ArchiveRow, raw: &RawAddress) -> ArchiveRow
         effective_raw.second.as_deref(),
     );
     let marker_features = address_evidence_features(effective_raw.first.as_deref(), None);
-    let has_colon = effective_raw.first.as_deref().is_some_and(|v| v.contains(':'))
+    let has_colon = effective_raw
+        .first
+        .as_deref()
+        .is_some_and(|v| v.contains(':'))
         || effective_raw
             .second
             .as_deref()

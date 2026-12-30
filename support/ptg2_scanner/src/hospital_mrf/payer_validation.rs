@@ -21,12 +21,7 @@ fn validate_csv_payer(
         && payer.standard_charge_dollar.is_none()
         && payer.standard_charge_percentage.is_none()
         && payer.standard_charge_algorithm.is_none();
-    let payer = validate_payer_common(
-        payer,
-        generic_notes,
-        normalize_case,
-        methodology_optional,
-    )?;
+    let payer = validate_payer_common(payer, generic_notes, normalize_case, methodology_optional)?;
     match profile {
         CmsProfile::V2 => validate_v2_payer(&payer, requires_estimated_amount)?,
         CmsProfile::V3 => validate_v3_payer(&payer, generic_notes, normalize_case)?,
@@ -74,9 +69,7 @@ fn validate_json_payer(
     }
     let derived_charge =
         payer.standard_charge_percentage.is_some() || payer.standard_charge_algorithm.is_some();
-    if derived_charge
-        && payer.standard_charge_dollar.is_none()
-        && payer.estimated_amount.is_none()
+    if derived_charge && payer.standard_charge_dollar.is_none() && payer.estimated_amount.is_none()
     {
         evidence.invalidate_v2("percentage and algorithm charges require estimated_amount");
     }
@@ -86,9 +79,10 @@ fn validate_json_payer(
                 evidence.invalidate_v3("percentage and algorithm charges require count");
             }
             Some("0") => {}
-            Some(_) if payer.median_amount.is_none()
-                || payer.percentile_10.is_none()
-                || payer.percentile_90.is_none() =>
+            Some(_)
+                if payer.median_amount.is_none()
+                    || payer.percentile_10.is_none()
+                    || payer.percentile_90.is_none() =>
             {
                 evidence.invalidate_v3(
                     "percentage and algorithm charges require median, 10th, and 90th percentile amounts",
@@ -118,7 +112,10 @@ fn payer_has_charge(payer: &PayerChargeRow) -> bool {
 
 fn is_explicitly_uncontracted_csv_payer(payer: &PayerChargeRow) -> bool {
     !payer.payer_name.trim().is_empty()
-        && payer.plan_name.as_deref().is_none_or(|plan| plan.trim().is_empty())
+        && payer
+            .plan_name
+            .as_deref()
+            .is_none_or(|plan| plan.trim().is_empty())
         && !payer_has_charge(payer)
         && payer.median_amount.is_none()
         && payer.percentile_10.is_none()
@@ -126,9 +123,12 @@ fn is_explicitly_uncontracted_csv_payer(payer: &PayerChargeRow) -> bool {
         && payer.allowed_count.is_none()
         && (payer.methodology.trim().is_empty()
             || payer.methodology.trim().eq_ignore_ascii_case("per diem"))
-        && payer.additional_payer_notes.as_deref().is_some_and(|notes| {
-            notes.trim() == "NOT CONTRACTED, ALL SERVICES ARE BUNDLED INTO A PER DIEM RATE"
-        })
+        && payer
+            .additional_payer_notes
+            .as_deref()
+            .is_some_and(|notes| {
+                notes.trim() == "NOT CONTRACTED, ALL SERVICES ARE BUNDLED INTO A PER DIEM RATE"
+            })
 }
 
 fn validate_charge_free_csv_payer(
@@ -156,7 +156,9 @@ fn validate_payer_common(
     methodology_optional: bool,
 ) -> io::Result<PayerChargeRow> {
     payer.payer_name = required_text(&payer.payer_name, "payer_name")?.to_owned();
-    payer.plan_name = payer.plan_name.as_deref()
+    payer.plan_name = payer
+        .plan_name
+        .as_deref()
         .map(|plan| required_text(plan, "plan_name").map(str::to_owned))
         .transpose()?;
     payer.negotiated_rate_term = payer

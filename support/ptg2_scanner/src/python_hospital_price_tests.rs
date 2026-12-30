@@ -4,13 +4,25 @@ fn python_hospital_payer_plan_keys_reject_partial_dictionary_iteration() {
     Python::attach(|py| {
         let mut empty = std::iter::empty();
         assert!(hospital_price_dict_list(py, &mut empty).unwrap().is_empty());
-        let mut failing = std::iter::once(Err(PyValueError::new_err("invalid synthetic dictionary key")));
-        assert!(hospital_price_dict_list(py, &mut failing).unwrap_err().is_instance_of::<PyValueError>(py));
-        let first = hospital_price_dict(py, &[
-            ("payer_name", hospital_price_py_value(py, "Synthetic payer")),
-        ]).unwrap();
-        let mut partial = [Ok(first), Err(PyValueError::new_err("invalid synthetic dictionary key"))].into_iter();
-        assert!(hospital_price_dict_list(py, &mut partial).unwrap_err().is_instance_of::<PyValueError>(py));
+        let mut failing = std::iter::once(Err(PyValueError::new_err(
+            "invalid synthetic dictionary key",
+        )));
+        assert!(hospital_price_dict_list(py, &mut failing)
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        let first = hospital_price_dict(
+            py,
+            &[("payer_name", hospital_price_py_value(py, "Synthetic payer"))],
+        )
+        .unwrap();
+        let mut partial = [
+            Ok(first),
+            Err(PyValueError::new_err("invalid synthetic dictionary key")),
+        ]
+        .into_iter();
+        assert!(hospital_price_dict_list(py, &mut partial)
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
     });
 }
 
@@ -24,38 +36,74 @@ fn python_hospital_payer_plan_keys_validate_call_boundary_and_legacy_header() {
     Python::attach(|py| {
         let module = PyModule::new(py, "ptg2_address_canon").unwrap();
         ptg2_address_canon(&module).unwrap();
-        let decode = module.getattr("hospital_price_decode_payer_plan_keys").unwrap();
+        let decode = module
+            .getattr("hospital_price_decode_payer_plan_keys")
+            .unwrap();
         let key = HospitalPriceSelectorKey::PayerPlan {
-            payer_name: "Synthetic payer".to_owned(), plan_name: Some("Synthetic plan".to_owned()),
+            payer_name: "Synthetic payer".to_owned(),
+            plan_name: Some("Synthetic plan".to_owned()),
         };
-        let mut payload = encode_selector_page(key.kind(), 0, 3, &[
-            HospitalPriceSelectorEntry { key, refs: vec![0] },
-        ]).unwrap();
+        let mut payload = encode_selector_page(
+            key.kind(),
+            0,
+            3,
+            &[HospitalPriceSelectorEntry { key, refs: vec![0] }],
+        )
+        .unwrap();
         payload[8..12].copy_from_slice(&1_u32.to_le_bytes());
         let kwargs = PyDict::new(py);
-        kwargs.set_item("payload", PyBytes::new(py, &payload)).unwrap();
+        kwargs
+            .set_item("payload", PyBytes::new(py, &payload))
+            .unwrap();
         let page = decode.call((), Some(&kwargs)).unwrap();
-        assert_eq!(page.get_item("page_count").unwrap().extract::<u32>().unwrap(), 3);
-        assert_eq!(page.get_item("page_index").unwrap().extract::<u32>().unwrap(), 0);
+        assert_eq!(
+            page.get_item("page_count")
+                .unwrap()
+                .extract::<u32>()
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            page.get_item("page_index")
+                .unwrap()
+                .extract::<u32>()
+                .unwrap(),
+            0
+        );
         assert_eq!(page.get_item("items").unwrap().len().unwrap(), 1);
         for error in [
             decode.call0().unwrap_err(),
             decode.call1((py.None(),)).unwrap_err(),
             decode.call1(("not bytes",)).unwrap_err(),
             decode.call1((PyBytes::new(py, &payload), 1)).unwrap_err(),
-            decode.call((PyBytes::new(py, &payload),), Some(&kwargs)).unwrap_err(),
+            decode
+                .call((PyBytes::new(py, &payload),), Some(&kwargs))
+                .unwrap_err(),
         ] {
             assert!(error.is_instance_of::<PyTypeError>(py));
         }
         kwargs.set_item("unexpected", 1).unwrap();
-        assert!(decode.call((), Some(&kwargs)).unwrap_err().is_instance_of::<PyTypeError>(py));
-        for (offset, invalid) in [(16, 4097_u32), (32, 4 * 1024 * 1024 + 1), (36, 4 * 1024 * 1024 + 65537)] {
+        assert!(decode
+            .call((), Some(&kwargs))
+            .unwrap_err()
+            .is_instance_of::<PyTypeError>(py));
+        for (offset, invalid) in [
+            (16, 4097_u32),
+            (32, 4 * 1024 * 1024 + 1),
+            (36, 4 * 1024 * 1024 + 65537),
+        ] {
             let mut corrupt = payload.clone();
             corrupt[offset..offset + 4].copy_from_slice(&invalid.to_le_bytes());
-            assert!(decode.call1((PyBytes::new(py, &corrupt),)).unwrap_err().is_instance_of::<PyValueError>(py));
+            assert!(decode
+                .call1((PyBytes::new(py, &corrupt),))
+                .unwrap_err()
+                .is_instance_of::<PyValueError>(py));
         }
         payload[40] ^= 1;
-        assert!(decode.call1((PyBytes::new(py, &payload),)).unwrap_err().is_instance_of::<PyValueError>(py));
+        assert!(decode
+            .call1((PyBytes::new(py, &payload),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
     });
 }
 
@@ -63,33 +111,62 @@ fn python_hospital_payer_plan_keys_validate_call_boundary_and_legacy_header() {
 fn python_hospital_payer_plan_keys_preserve_maximum_page_in_digest_order() {
     use crate::hospital_price_selector_block::{
         encode_selector_page, selector_key_sha256, HospitalPriceSelectorEntry,
-        HospitalPriceSelectorKey, HospitalPriceSelectorKind, HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_ROWS,
+        HospitalPriceSelectorKey, HospitalPriceSelectorKind,
+        HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_ROWS,
     };
     Python::initialize();
     Python::attach(|py| {
         let module = PyModule::new(py, "ptg2_address_canon").unwrap();
         ptg2_address_canon(&module).unwrap();
-        let decode = module.getattr("hospital_price_decode_payer_plan_keys").unwrap();
-        let mut entries = (0..HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_ROWS).map(|index| {
-            HospitalPriceSelectorEntry {
+        let decode = module
+            .getattr("hospital_price_decode_payer_plan_keys")
+            .unwrap();
+        let mut entries = (0..HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_ROWS)
+            .map(|index| HospitalPriceSelectorEntry {
                 key: HospitalPriceSelectorKey::PayerPlan {
                     payer_name: format!("Synthetic payer {index:04}"),
                     plan_name: Some(format!("Synthetic plan {index:04}")),
                 },
                 refs: vec![index as u64],
-            }
-        }).collect::<Vec<_>>();
-        let payload = encode_selector_page(HospitalPriceSelectorKind::PayerPlanToFact, 0, 1, &entries).unwrap();
+            })
+            .collect::<Vec<_>>();
+        let payload =
+            encode_selector_page(HospitalPriceSelectorKind::PayerPlanToFact, 0, 1, &entries)
+                .unwrap();
         let page = decode.call1((PyBytes::new(py, &payload),)).unwrap();
         let items = page.get_item("items").unwrap();
         assert_eq!(items.len().unwrap(), HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_ROWS);
         entries.sort_unstable_by_key(|entry| selector_key_sha256(&entry.key));
         for (index, entry) in entries.iter().enumerate() {
             let item = items.get_item(index).unwrap();
-            assert_eq!(item.get_item("key_sha256").unwrap().extract::<Vec<u8>>().unwrap(), selector_key_sha256(&entry.key));
-            let HospitalPriceSelectorKey::PayerPlan { payer_name, plan_name } = &entry.key else { panic!("expected payer key"); };
-            assert_eq!(item.get_item("payer_name").unwrap().extract::<String>().unwrap(), *payer_name);
-            assert_eq!(item.get_item("plan_name").unwrap().extract::<Option<String>>().unwrap(), *plan_name);
+            assert_eq!(
+                item.get_item("key_sha256")
+                    .unwrap()
+                    .extract::<Vec<u8>>()
+                    .unwrap(),
+                selector_key_sha256(&entry.key)
+            );
+            let HospitalPriceSelectorKey::PayerPlan {
+                payer_name,
+                plan_name,
+            } = &entry.key
+            else {
+                panic!("expected payer key");
+            };
+            assert_eq!(
+                item.get_item("payer_name")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                *payer_name
+            );
+            assert_eq!(
+                item.get_item("plan_name")
+                    .unwrap()
+                    .extract::<Option<String>>()
+                    .unwrap(),
+                *plan_name
+            );
         }
     });
 }
@@ -104,39 +181,91 @@ fn python_hospital_payer_plan_keys_keep_pairs_and_missing_plans() {
     Python::attach(|py| {
         let module = PyModule::new(py, "ptg2_address_canon").unwrap();
         ptg2_address_canon(&module).unwrap();
-        let decode = module.getattr("hospital_price_decode_payer_plan_keys").unwrap();
+        let decode = module
+            .getattr("hospital_price_decode_payer_plan_keys")
+            .unwrap();
         let mut entries = vec![
             HospitalPriceSelectorEntry {
                 key: HospitalPriceSelectorKey::PayerPlan {
-                    payer_name: "Synthetic payer".to_owned(), plan_name: None,
-                }, refs: vec![0, 2],
+                    payer_name: "Synthetic payer".to_owned(),
+                    plan_name: None,
+                },
+                refs: vec![0, 2],
             },
             HospitalPriceSelectorEntry {
                 key: HospitalPriceSelectorKey::PayerPlan {
-                    payer_name: "Synthetic payer".to_owned(), plan_name: Some("Synthetic plan".to_owned()),
-                }, refs: vec![1],
+                    payer_name: "Synthetic payer".to_owned(),
+                    plan_name: Some("Synthetic plan".to_owned()),
+                },
+                refs: vec![1],
             },
         ];
-        let payload = encode_selector_page(HospitalPriceSelectorKind::PayerPlanToFact, 0, 1, &entries).unwrap();
+        let payload =
+            encode_selector_page(HospitalPriceSelectorKind::PayerPlanToFact, 0, 1, &entries)
+                .unwrap();
         let page = decode.call1((PyBytes::new(py, &payload),)).unwrap();
         let items = page.get_item("items").unwrap();
         assert_eq!(items.len().unwrap(), 2);
         entries.sort_unstable_by_key(|entry| selector_key_sha256(&entry.key));
         for (index, entry) in entries.iter().enumerate() {
             let item = items.get_item(index).unwrap();
-            assert_eq!(item.get_item("key_sha256").unwrap().extract::<Vec<u8>>().unwrap(), selector_key_sha256(&entry.key));
-            let HospitalPriceSelectorKey::PayerPlan { payer_name, plan_name } = &entry.key else { panic!("expected payer key"); };
-            assert_eq!(item.get_item("payer_name").unwrap().extract::<String>().unwrap(), *payer_name);
-            assert_eq!(item.get_item("plan_name").unwrap().extract::<Option<String>>().unwrap(), *plan_name);
+            assert_eq!(
+                item.get_item("key_sha256")
+                    .unwrap()
+                    .extract::<Vec<u8>>()
+                    .unwrap(),
+                selector_key_sha256(&entry.key)
+            );
+            let HospitalPriceSelectorKey::PayerPlan {
+                payer_name,
+                plan_name,
+            } = &entry.key
+            else {
+                panic!("expected payer key");
+            };
+            assert_eq!(
+                item.get_item("payer_name")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                *payer_name
+            );
+            assert_eq!(
+                item.get_item("plan_name")
+                    .unwrap()
+                    .extract::<Option<String>>()
+                    .unwrap(),
+                *plan_name
+            );
         }
-        assert!(decode.call1((PyBytes::new(py, b"invalid"),)).unwrap_err().is_instance_of::<PyValueError>(py));
-        let continuation = encode_selector_page(HospitalPriceSelectorKind::PayerPlanToFact, 1, 2, &entries[..1]).unwrap();
-        assert!(decode.call1((PyBytes::new(py, &continuation),)).unwrap_err().is_instance_of::<PyValueError>(py));
-        let code = HospitalPriceSelectorEntry { key: HospitalPriceSelectorKey::Code {
-            code_type: "CPT".to_owned(), code: "12345".to_owned(),
-        }, refs: vec![0] };
-        let wrong_kind = encode_selector_page(HospitalPriceSelectorKind::CodeToCharge, 0, 1, &[code]).unwrap();
-        assert!(decode.call1((PyBytes::new(py, &wrong_kind),)).unwrap_err().is_instance_of::<PyValueError>(py));
+        assert!(decode
+            .call1((PyBytes::new(py, b"invalid"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        let continuation = encode_selector_page(
+            HospitalPriceSelectorKind::PayerPlanToFact,
+            1,
+            2,
+            &entries[..1],
+        )
+        .unwrap();
+        assert!(decode
+            .call1((PyBytes::new(py, &continuation),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        let code = HospitalPriceSelectorEntry {
+            key: HospitalPriceSelectorKey::Code {
+                code_type: "CPT".to_owned(),
+                code: "12345".to_owned(),
+            },
+            refs: vec![0],
+        };
+        let wrong_kind =
+            encode_selector_page(HospitalPriceSelectorKind::CodeToCharge, 0, 1, &[code]).unwrap();
+        assert!(decode
+            .call1((PyBytes::new(py, &wrong_kind),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
     });
 }
 
@@ -150,19 +279,20 @@ fn python_hospital_price_selector_is_canonical_and_bounded() {
         let decode_selector = module
             .getattr("hospital_price_decode_selector_page")
             .unwrap();
-        let selector_key =
-            crate::hospital_price_selector_block::HospitalPriceSelectorKey::Code {
-                code_type: "CPT".to_owned(),
-                code: "12345".to_owned(),
-            };
+        let selector_key = crate::hospital_price_selector_block::HospitalPriceSelectorKey::Code {
+            code_type: "CPT".to_owned(),
+            code: "12345".to_owned(),
+        };
         let selector_payload = crate::hospital_price_selector_block::encode_selector_page(
             selector_key.kind(),
             0,
             1,
-            &[crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
-                key: selector_key.clone(),
-                refs: vec![1, 3, 5],
-            }],
+            &[
+                crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
+                    key: selector_key.clone(),
+                    refs: vec![1, 3, 5],
+                },
+            ],
         )
         .unwrap();
         assert_eq!(
@@ -173,11 +303,10 @@ fn python_hospital_price_selector_is_canonical_and_bounded() {
                 .unwrap(),
             crate::hospital_price_selector_block::selector_key_sha256(&selector_key),
         );
-        let payer_key =
-            crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
-                payer_name: "Synthetic payer".to_owned(),
-                plan_name: Some("Synthetic plan".to_owned()),
-            };
+        let payer_key = crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
+            payer_name: "Synthetic payer".to_owned(),
+            plan_name: Some("Synthetic plan".to_owned()),
+        };
         assert_eq!(
             selector_sha256
                 .call1(("payer_plan", "Synthetic payer", "Synthetic plan"))
@@ -188,22 +317,49 @@ fn python_hospital_price_selector_is_canonical_and_bounded() {
         );
         assert!(selector_sha256.call1(("invalid", "a", "b")).is_err());
         assert!(selector_sha256.call1(("code", "CPT", py.None())).is_err());
-        let missing_key = crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
-            payer_name: "Synthetic payer".to_owned(), plan_name: None,
-        };
-        assert_eq!(selector_sha256.call1(("payer_plan", "Synthetic payer", py.None()))
-            .unwrap().extract::<Vec<u8>>().unwrap(),
-            crate::hospital_price_selector_block::selector_key_sha256(&missing_key));
+        let missing_key =
+            crate::hospital_price_selector_block::HospitalPriceSelectorKey::PayerPlan {
+                payer_name: "Synthetic payer".to_owned(),
+                plan_name: None,
+            };
+        assert_eq!(
+            selector_sha256
+                .call1(("payer_plan", "Synthetic payer", py.None()))
+                .unwrap()
+                .extract::<Vec<u8>>()
+                .unwrap(),
+            crate::hospital_price_selector_block::selector_key_sha256(&missing_key)
+        );
         let missing_payload = crate::hospital_price_selector_block::encode_selector_page(
-            missing_key.kind(), 0, 1,
-            &[crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
-                key: missing_key, refs: vec![1, 3],
-            }],
-        ).unwrap();
-        let missing_refs = decode_selector.call1((PyBytes::new(py, &missing_payload),
-            "payer_plan", "Synthetic payer", py.None(), vec![(0_u64, 4_u64)], 10_usize))
+            missing_key.kind(),
+            0,
+            1,
+            &[
+                crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
+                    key: missing_key,
+                    refs: vec![1, 3],
+                },
+            ],
+        )
+        .unwrap();
+        let missing_refs = decode_selector
+            .call1((
+                PyBytes::new(py, &missing_payload),
+                "payer_plan",
+                "Synthetic payer",
+                py.None(),
+                vec![(0_u64, 4_u64)],
+                10_usize,
+            ))
             .unwrap();
-        assert_eq!(missing_refs.get_item("refs").unwrap().extract::<Vec<u64>>().unwrap(), vec![1, 3]);
+        assert_eq!(
+            missing_refs
+                .get_item("refs")
+                .unwrap()
+                .extract::<Vec<u64>>()
+                .unwrap(),
+            vec![1, 3]
+        );
 
         let selector_page = decode_selector
             .call1((
@@ -321,26 +477,25 @@ fn python_hospital_price_selector_is_canonical_and_bounded() {
                 2_usize,
             ))
             .is_err());
-        let multiple_key_payload =
-            crate::hospital_price_selector_block::encode_selector_page(
-                selector_key.kind(),
-                0,
-                1,
-                &[
-                    crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
-                        key: selector_key.clone(),
-                        refs: vec![1],
+        let multiple_key_payload = crate::hospital_price_selector_block::encode_selector_page(
+            selector_key.kind(),
+            0,
+            1,
+            &[
+                crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
+                    key: selector_key.clone(),
+                    refs: vec![1],
+                },
+                crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
+                    key: crate::hospital_price_selector_block::HospitalPriceSelectorKey::Code {
+                        code_type: "CPT".to_owned(),
+                        code: "67890".to_owned(),
                     },
-                    crate::hospital_price_selector_block::HospitalPriceSelectorEntry {
-                        key: crate::hospital_price_selector_block::HospitalPriceSelectorKey::Code {
-                            code_type: "CPT".to_owned(),
-                            code: "67890".to_owned(),
-                        },
-                        refs: vec![2],
-                    },
-                ],
-            )
-            .unwrap();
+                    refs: vec![2],
+                },
+            ],
+        )
+        .unwrap();
         let multiple_key_page = decode_selector
             .call1((
                 PyBytes::new(py, &multiple_key_payload),
@@ -430,9 +585,7 @@ fn python_hospital_price_decoders_return_normalized_rows() {
         let decode_services = module
             .getattr("hospital_price_decode_service_block")
             .unwrap();
-        let decode_facts = module
-            .getattr("hospital_price_decode_fact_block")
-            .unwrap();
+        let decode_facts = module.getattr("hospital_price_decode_fact_block").unwrap();
         let service_payload = crate::hospital_price_service_block::encode_service_block(&[
             crate::hospital_price_service_block::HospitalPriceServiceRow {
                 service_ordinal: 0,
@@ -536,15 +689,22 @@ fn python_hospital_price_decoders_return_normalized_rows() {
         assert!(decode_services
             .call1((PyBytes::new(py, b"invalid"),))
             .is_err());
-        let mut missing_rows = crate::hospital_price_block::decode_fact_block(
-            &fact_payload, None, None, 0, 10).unwrap();
+        let mut missing_rows =
+            crate::hospital_price_block::decode_fact_block(&fact_payload, None, None, 0, 10)
+                .unwrap();
         missing_rows[0].plan_name = None;
-        let missing_payload = crate::hospital_price_block::encode_fact_block(&missing_rows).unwrap();
-        let missing_facts = decode_facts.call1((PyBytes::new(py, &missing_payload),)).unwrap();
-        assert!(missing_facts.get_item(0).unwrap().get_item("plan_name").unwrap().is_none());
-        assert!(decode_facts
-            .call1((PyBytes::new(py, b"invalid"),))
-            .is_err());
+        let missing_payload =
+            crate::hospital_price_block::encode_fact_block(&missing_rows).unwrap();
+        let missing_facts = decode_facts
+            .call1((PyBytes::new(py, &missing_payload),))
+            .unwrap();
+        assert!(missing_facts
+            .get_item(0)
+            .unwrap()
+            .get_item("plan_name")
+            .unwrap()
+            .is_none());
+        assert!(decode_facts.call1((PyBytes::new(py, b"invalid"),)).is_err());
 
         let decode_selected_services = module
             .getattr("hospital_price_decode_selected_service_block")

@@ -6,12 +6,8 @@ fn header_parts(header: &str) -> Vec<String> {
 }
 
 fn find_header(headers: &StringRecord, parts: &[&str]) -> io::Result<usize> {
-    find_optional_header(headers, parts)?.ok_or_else(|| {
-        invalid(format!(
-            "missing CSV header {}",
-            parts.join("|")
-        ))
-    })
+    find_optional_header(headers, parts)?
+        .ok_or_else(|| invalid(format!("missing CSV header {}", parts.join("|"))))
 }
 
 fn find_optional_header(headers: &StringRecord, parts: &[&str]) -> io::Result<Option<usize>> {
@@ -86,10 +82,7 @@ fn parse_common_columns(
             let Some(code_type) = code_type else {
                 return Err(invalid(format!("code {ordinal} type is missing")));
             };
-            Ok(CodeColumns {
-                code,
-                code_type,
-            })
+            Ok(CodeColumns { code, code_type })
         })
         .collect::<io::Result<Vec<_>>>()?;
     let drug_unit = find_optional_header(headers, &["drug_unit_of_measurement"])?;
@@ -141,13 +134,7 @@ fn parse_tall_columns(
                 if requires_estimated_amount && estimated_amount.is_none() {
                     return Err(invalid("missing CSV header estimated_amount"));
                 }
-                (
-                    estimated_amount,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+                (estimated_amount, None, None, None, None)
             }
             CmsProfile::V3 => {
                 let all_v3_stats = median_amount.is_some()
@@ -159,15 +146,9 @@ fn parse_tall_columns(
                 }
                 (
                     estimated_amount,
-                    Some(
-                        median_amount.ok_or(invalid("missing CSV header median_amount"))?,
-                    ),
-                    Some(
-                        percentile_10.ok_or(invalid("missing CSV header 10th_percentile"))?,
-                    ),
-                    Some(
-                        percentile_90.ok_or(invalid("missing CSV header 90th_percentile"))?,
-                    ),
+                    Some(median_amount.ok_or(invalid("missing CSV header median_amount"))?),
+                    Some(percentile_10.ok_or(invalid("missing CSV header 10th_percentile"))?),
+                    Some(percentile_90.ok_or(invalid("missing CSV header 90th_percentile"))?),
                     Some(allowed_count.ok_or(invalid("missing CSV header count"))?),
                 )
             }
@@ -197,11 +178,7 @@ fn parse_tall_columns(
     })
 }
 
-fn required_wide_column(
-    value: Option<usize>,
-    payer_label: &str,
-    name: &str,
-) -> io::Result<usize> {
+fn required_wide_column(value: Option<usize>, payer_label: &str, name: &str) -> io::Result<usize> {
     match value {
         Some(value) => Ok(value),
         None => Err(invalid(format!(
@@ -278,8 +255,14 @@ fn wide_builder_is_complete(
 fn wide_builders_disjoint(left: &WidePayerBuilder, right: &WidePayerBuilder) -> bool {
     let slots = [
         (left.standard_charge_dollar, right.standard_charge_dollar),
-        (left.standard_charge_percentage, right.standard_charge_percentage),
-        (left.standard_charge_algorithm, right.standard_charge_algorithm),
+        (
+            left.standard_charge_percentage,
+            right.standard_charge_percentage,
+        ),
+        (
+            left.standard_charge_algorithm,
+            right.standard_charge_algorithm,
+        ),
         (left.estimated_amount, right.estimated_amount),
         (left.median_amount, right.median_amount),
         (left.percentile_10, right.percentile_10),
@@ -292,7 +275,9 @@ fn wide_builders_disjoint(left: &WidePayerBuilder, right: &WidePayerBuilder) -> 
 }
 
 fn merge_wide_builder(target: &mut WidePayerBuilder, source: WidePayerBuilder) {
-    target.standard_charge_dollar = target.standard_charge_dollar.or(source.standard_charge_dollar);
+    target.standard_charge_dollar = target
+        .standard_charge_dollar
+        .or(source.standard_charge_dollar);
     target.standard_charge_percentage = target
         .standard_charge_percentage
         .or(source.standard_charge_percentage);
@@ -305,7 +290,9 @@ fn merge_wide_builder(target: &mut WidePayerBuilder, source: WidePayerBuilder) {
     target.percentile_90 = target.percentile_90.or(source.percentile_90);
     target.allowed_count = target.allowed_count.or(source.allowed_count);
     target.methodology = target.methodology.or(source.methodology);
-    target.additional_payer_notes = target.additional_payer_notes.or(source.additional_payer_notes);
+    target.additional_payer_notes = target
+        .additional_payer_notes
+        .or(source.additional_payer_notes);
 }
 
 type WidePayerKey = (String, String, Option<String>);
@@ -348,8 +335,12 @@ fn coalesce_wide_payer_partners(
             } else {
                 (group[0].clone(), group[1].clone())
             };
-        let secondary = payers.remove(&secondary_key).expect("partner builder exists");
-        let primary = payers.get_mut(&primary_key).expect("primary builder exists");
+        let secondary = payers
+            .remove(&secondary_key)
+            .expect("partner builder exists");
+        let primary = payers
+            .get_mut(&primary_key)
+            .expect("primary builder exists");
         merge_wide_builder(primary, secondary);
         removed_keys.insert(secondary_key);
     }
@@ -506,15 +497,26 @@ fn parse_wide_columns(
         let (payer_name, plan_name, rate_term, field) = match normalized_parts.as_slice() {
             [prefix, _payer, field]
                 if prefix == "standard_charge"
-                    && matches!(field.as_str(), "negotiated_dollar" | "negotiated_percentage"
-                        | "negotiated_algorithm" | "methodology") =>
+                    && matches!(
+                        field.as_str(),
+                        "negotiated_dollar"
+                            | "negotiated_percentage"
+                            | "negotiated_algorithm"
+                            | "methodology"
+                    ) =>
             {
                 (raw_parts[1], "", None, field.as_str())
             }
             [field, _payer]
-                if matches!(field.as_str(), "estimated_amount" | "median_amount"
-                    | "10th_percentile" | "90th_percentile" | "count"
-                    | "additional_payer_notes") =>
+                if matches!(
+                    field.as_str(),
+                    "estimated_amount"
+                        | "median_amount"
+                        | "10th_percentile"
+                        | "90th_percentile"
+                        | "count"
+                        | "additional_payer_notes"
+                ) =>
             {
                 (raw_parts[1], "", None, field.as_str())
             }
@@ -540,7 +542,12 @@ fn parse_wide_columns(
                             | "methodology"
                     ) =>
             {
-                (raw_parts[1], raw_parts[2], Some(raw_parts[3]), field.as_str())
+                (
+                    raw_parts[1],
+                    raw_parts[2],
+                    Some(raw_parts[3]),
+                    field.as_str(),
+                )
             }
             [field, _payer, _plan]
                 if matches!(
@@ -566,7 +573,12 @@ fn parse_wide_columns(
                         | "additional_payer_notes"
                 ) =>
             {
-                (raw_parts[1], raw_parts[2], Some(raw_parts[3]), field.as_str())
+                (
+                    raw_parts[1],
+                    raw_parts[2],
+                    Some(raw_parts[3]),
+                    field.as_str(),
+                )
             }
             _ if normalized_parts.first().is_some_and(|first| {
                 first == "standard_charge"
@@ -589,23 +601,24 @@ fn parse_wide_columns(
                         | "count"
                         | "additional_payer_notes"
                 )
-            }) => {
+            }) =>
+            {
                 return Err(invalid(format!(
                     "unsupported wide CSV payer header shape {header}"
                 )));
             }
             _ => continue,
         };
-        let negotiated_rate_term = rate_term
-            .map(canonical_wide_rate_term)
-            .transpose()?;
+        let negotiated_rate_term = rate_term.map(canonical_wide_rate_term).transpose()?;
         if negotiated_rate_term.is_some() && plan_name.is_empty() {
             return Err(invalid("negotiated rate terms require plan_name"));
         }
         let key = (
             payer_name.to_lowercase(),
             plan_name.to_lowercase(),
-            negotiated_rate_term.as_ref().map(|term| term.to_lowercase()),
+            negotiated_rate_term
+                .as_ref()
+                .map(|term| term.to_lowercase()),
         );
         if !payers.contains_key(&key) {
             if payers.len() == max_fanout_rows {
@@ -644,7 +657,12 @@ fn parse_wide_columns(
             *slot = Some(column);
         }
     }
-    coalesce_wide_payer_partners(&mut payer_order, &mut payers, profile, requires_estimated_amount);
+    coalesce_wide_payer_partners(
+        &mut payer_order,
+        &mut payers,
+        profile,
+        requires_estimated_amount,
+    );
     let has_named_payer = payer_order
         .iter()
         .any(|key| !payers[key].payer_name.trim().is_empty());

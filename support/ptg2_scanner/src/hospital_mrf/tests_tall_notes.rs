@@ -52,17 +52,10 @@ fn tall_explicit_blank_notes_do_not_fall_back_to_generic_notes() {
     ] {
         for note in ["", " \t ", "Payer note"] {
             let records = tall_explicit_note_records(&fixture, "Generic note", note);
-            let rows = run_fixture(
-                InputFormat::TallCsv,
-                &csv_fixture_bytes(&records),
-                false,
-            );
+            let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
             let charge = std::str::from_utf8(&rows["charge"]).unwrap();
             let payer = std::str::from_utf8(&rows["payer_charge"]).unwrap();
-            assert_eq!(
-                charge.trim_end().split('\t').nth(9),
-                Some("Generic note")
-            );
+            assert_eq!(charge.trim_end().split('\t').nth(9), Some("Generic note"));
             assert_eq!(
                 payer.trim_end().split('\t').nth(15),
                 Some(if note.trim().is_empty() { "\\N" } else { note })
@@ -84,19 +77,21 @@ fn tall_generic_explanations_remain_valid_with_explicit_header() {
         let mut records = tall_explicit_note_records(&fixture_tall_csv(), "Generic note", "");
         let column = csv_fixture_index(&records[2], field);
         records[3][column] = value.to_owned();
-        let rows = run_fixture(
-            InputFormat::TallCsv,
-            &csv_fixture_bytes(&records),
-            false,
-        );
+        let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
         assert_eq!(
             std::str::from_utf8(&rows["charge"])
-                .unwrap().trim_end().split('\t').nth(9),
+                .unwrap()
+                .trim_end()
+                .split('\t')
+                .nth(9),
             Some("Generic note")
         );
         assert_eq!(
             std::str::from_utf8(&rows["payer_charge"])
-                .unwrap().trim_end().split('\t').nth(15),
+                .unwrap()
+                .trim_end()
+                .split('\t')
+                .nth(15),
             Some("\\N")
         );
         let generic = csv_fixture_index(&records[2], "additional_generic_notes");
@@ -129,7 +124,10 @@ fn tall_charge_free_generic_notes_satisfy_explanations_with_explicit_header() {
     ] {
         let mut records = tall_explicit_note_records(&fixture, "No remittances", "");
         for field in [
-            "plan_name", "negotiated_dollar", "negotiated_percentage", "estimated_amount",
+            "plan_name",
+            "negotiated_dollar",
+            "negotiated_percentage",
+            "estimated_amount",
         ] {
             if let Some(column) = records[2].iter().position(|header| header.contains(field)) {
                 records[3][column].clear();
@@ -143,7 +141,9 @@ fn tall_charge_free_generic_notes_satisfy_explanations_with_explicit_header() {
         }
         let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
         assert!(rows["payer_charge"].is_empty());
-        assert!(std::str::from_utf8(&rows["charge"]).unwrap().contains("No remittances"));
+        assert!(std::str::from_utf8(&rows["charge"])
+            .unwrap()
+            .contains("No remittances"));
         let generic = csv_fixture_index(&records[2], "additional_generic_notes");
         records[3][generic].clear();
         assert_historical_csv_error(InputFormat::TallCsv, &records, error);
@@ -153,11 +153,7 @@ fn tall_charge_free_generic_notes_satisfy_explanations_with_explicit_header() {
 #[test]
 fn tall_explicit_header_absence_preserves_legacy_output() {
     let records = tall_explicit_note_records(&fixture_tall_csv(), "", "Legacy note");
-    let expected = run_fixture(
-        InputFormat::TallCsv,
-        &csv_fixture_bytes(&records),
-        false,
-    );
+    let expected = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
     let mut legacy = records;
     for record in &mut legacy {
         record.pop();
@@ -165,11 +161,7 @@ fn tall_explicit_header_absence_preserves_legacy_output() {
     let generic = csv_fixture_index(&legacy[2], "additional_generic_notes");
     legacy[3][generic] = "Legacy note".to_owned();
     assert_eq!(
-        run_fixture(
-            InputFormat::TallCsv,
-            &csv_fixture_bytes(&legacy),
-            false
-        ),
+        run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&legacy), false),
         expected
     );
 }
@@ -203,22 +195,14 @@ fn tall_explicit_modifier_notes_remain_separate() {
         }
         *modifier.last_mut().unwrap() = note.to_owned();
         records.push(modifier);
-        let rows = run_fixture(
-            InputFormat::TallCsv,
-            &csv_fixture_bytes(&records),
-            false,
-        );
+        let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
         assert_eq!(
             std::str::from_utf8(&rows["modifier"])
                 .unwrap()
                 .trim_end()
                 .split('\t')
                 .nth(5),
-            Some(if generic.is_empty() {
-                "\\N"
-            } else {
-                generic
-            })
+            Some(if generic.is_empty() { "\\N" } else { generic })
         );
         let actual = std::str::from_utf8(&rows["modifier_payer"]).unwrap();
         if adjustment.is_empty() && note.is_empty() {

@@ -59,18 +59,14 @@ fn assert_packed_json_import_error(payload: &[u8], expected: &str) {
 
 #[test]
 fn packed_v2_string_zero_round_trips_and_v3_cleanup_is_atomic() {
-    let mut v2: serde_json::Value =
-        serde_json::from_slice(&fixture_v2_json("2.2.0")).unwrap();
+    let mut v2: serde_json::Value = serde_json::from_slice(&fixture_v2_json("2.2.0")).unwrap();
     v2["standard_charge_information"][0]["code_information"][0]["type"] = json!("LOCAL");
     v2["standard_charge_information"][0]["drug_information"]["unit"] = json!(".0");
-    let (directory, summary) = import_packed_json(
-        &serde_json::to_vec(&v2).unwrap(),
-        TEST_MAX_OUTPUT_BYTES,
-    );
+    let (directory, summary) =
+        import_packed_json(&serde_json::to_vec(&v2).unwrap(), TEST_MAX_OUTPUT_BYTES);
     assert_eq!(summary.schema_version, "2.2.0");
-    let payloads = super::packed_output_tests::payloads(
-        &directory.path().join("output/service_block.copy"),
-    );
+    let payloads =
+        super::packed_output_tests::payloads(&directory.path().join("output/service_block.copy"));
     let services = payloads
         .iter()
         .flat_map(|payload| {
@@ -97,8 +93,7 @@ fn packed_v2_string_zero_round_trips_and_v3_cleanup_is_atomic() {
 
 #[test]
 fn packed_v2_facts_keep_estimated_and_comparison_amounts_distinct() {
-    let mut payload: serde_json::Value =
-        serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
+    let mut payload: serde_json::Value = serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
     let charge = &mut payload["standard_charge_information"][0]["standard_charges"][0];
     charge["minimum"] = json!(8);
     charge["maximum"] = json!(10);
@@ -107,9 +102,8 @@ fn packed_v2_facts_keep_estimated_and_comparison_amounts_distinct() {
     let (directory, summary) = import_packed_json(&payload, TEST_MAX_OUTPUT_BYTES);
     assert_eq!(summary.schema_version, "2.2.1");
     assert_eq!(summary.contract, "hospital-mrf-copy-v2-v3-packed-v8");
-    let payloads = super::packed_output_tests::payloads(
-        &directory.path().join("output/fact_block.copy"),
-    );
+    let payloads =
+        super::packed_output_tests::payloads(&directory.path().join("output/fact_block.copy"));
     let facts = crate::hospital_price_block::decode_fact_block(
         &payloads[0],
         None,
@@ -183,9 +177,8 @@ fn packed_csv_v2_tall_and_wide_keep_estimated_facts_identical() {
             .map(|artifact| (&artifact.kind, &artifact.sha256))
             .collect::<Vec<_>>()
     );
-    let payloads = super::packed_output_tests::payloads(
-        &tall_directory.path().join("output/fact_block.copy"),
-    );
+    let payloads =
+        super::packed_output_tests::payloads(&tall_directory.path().join("output/fact_block.copy"));
     let facts = crate::hospital_price_block::decode_fact_block(
         &payloads[0],
         None,
@@ -199,10 +192,7 @@ fn packed_csv_v2_tall_and_wide_keep_estimated_facts_identical() {
 }
 
 fn assert_packed_nul_rejected(payload: &serde_json::Value) {
-    assert_packed_json_import_error(
-        &serde_json::to_vec(payload).unwrap(),
-        "contains NUL",
-    );
+    assert_packed_json_import_error(&serde_json::to_vec(payload).unwrap(), "contains NUL");
 }
 
 #[test]
@@ -229,11 +219,7 @@ fn legacy_summary_contract_tracks_transitional_metadata() {
 
 #[test]
 fn packed_json_tall_and_wide_are_identical() {
-    let (_, json) = import_packed(
-        InputFormat::Json,
-        &fixture_json(),
-        TEST_MAX_OUTPUT_BYTES,
-    );
+    let (_, json) = import_packed(InputFormat::Json, &fixture_json(), TEST_MAX_OUTPUT_BYTES);
     for (format, payload) in [
         (InputFormat::TallCsv, fixture_tall_csv()),
         (InputFormat::WideCsv, fixture_wide_csv()),
@@ -268,8 +254,8 @@ fn packed_mode_rejects_nul_in_each_packed_row_kind() {
         assert_packed_nul_rejected(&payload);
     }
     let mut payload: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
-    payload["standard_charge_information"][0]["standard_charges"][0]
-        ["additional_generic_notes"] = json!("invalid\0note");
+    payload["standard_charge_information"][0]["standard_charges"][0]["additional_generic_notes"] =
+        json!("invalid\0note");
     assert_packed_nul_rejected(&payload);
 }
 
@@ -379,7 +365,10 @@ fn packed_selector_spool_deduplicates_codes_per_charge() {
     assert_eq!(root.payer_plan_selector_ref_count, 1);
     assert_eq!(root.code_selector_page_count, 2);
     assert_eq!(root.code_selector_block_count, 1);
-    assert_eq!(root.selector_spool_bytes, 3 * SELECTOR_SPOOL_RECORD_BYTES as u64);
+    assert_eq!(
+        root.selector_spool_bytes,
+        3 * SELECTOR_SPOOL_RECORD_BYTES as u64
+    );
     assert_eq!(root.peak_scratch_bytes, root.selector_spool_bytes * 3);
 }
 
@@ -410,7 +399,9 @@ fn selector_key_memory_is_bounded_before_retaining_a_new_key() {
         )
         .unwrap_err();
 
-    assert!(error.to_string().contains("selector key memory exceeds 1024 bytes"));
+    assert!(error
+        .to_string()
+        .contains("selector key memory exceeds 1024 bytes"));
     assert_eq!(builder.selector_keys.len(), 2);
     assert_eq!(builder.selector_key_memory_bytes, retained_bytes);
 }

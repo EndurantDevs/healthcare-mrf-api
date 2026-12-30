@@ -33,21 +33,31 @@ mod tests {
     #[test]
     fn missing_plan_keeps_distinct_exact_references() {
         let named = payer_plan("Payer", "Plan", &[2]);
-        assert_eq!(selector_key_sha256(&named.key), [
-            140, 129, 154, 243, 197, 134, 87, 106, 66, 131, 248, 173, 34, 242, 140, 96,
-            4, 135, 239, 159, 143, 158, 194, 125, 11, 62, 132, 52, 9, 78, 0, 167,
-        ]);
+        assert_eq!(
+            selector_key_sha256(&named.key),
+            [
+                140, 129, 154, 243, 197, 134, 87, 106, 66, 131, 248, 173, 34, 242, 140, 96, 4, 135,
+                239, 159, 143, 158, 194, 125, 11, 62, 132, 52, 9, 78, 0, 167,
+            ]
+        );
         let missing = HospitalPriceSelectorEntry {
             key: HospitalPriceSelectorKey::PayerPlan {
-                payer_name: "Payer".to_owned(), plan_name: None,
+                payer_name: "Payer".to_owned(),
+                plan_name: None,
             },
             refs: vec![1, 3],
         };
-        assert_ne!(selector_key_sha256(&missing.key), selector_key_sha256(&named.key));
-        assert_ne!(selector_key_sha256(&missing.key),
-            selector_key_sha256(&payer_plan("Payer", "", &[1]).key));
-        let mut block = encode_selector_page(named.key.kind(), 0, 1,
-            &[named.clone(), missing.clone()]).unwrap();
+        assert_ne!(
+            selector_key_sha256(&missing.key),
+            selector_key_sha256(&named.key)
+        );
+        assert_ne!(
+            selector_key_sha256(&missing.key),
+            selector_key_sha256(&payer_plan("Payer", "", &[1]).key)
+        );
+        let mut block =
+            encode_selector_page(named.key.kind(), 0, 1, &[named.clone(), missing.clone()])
+                .unwrap();
         let page = decode_selector_page(&block).unwrap();
         assert_eq!(page.exact_refs(&missing.key), Some(&[1, 3][..]));
         assert_eq!(page.exact_refs(&named.key), Some(&[2][..]));
@@ -222,14 +232,11 @@ mod tests {
             Vec::new(),
             vec![code("A", &[1]); HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_ROWS + 1],
         ] {
-            assert!(encode_selector_page(
-                HospitalPriceSelectorKind::CodeToCharge,
-                0,
-                1,
-                &entries,
-            )
-            .unwrap_err()
-            .contains("row count must be between 1 and 4096"));
+            assert!(
+                encode_selector_page(HospitalPriceSelectorKind::CodeToCharge, 0, 1, &entries,)
+                    .unwrap_err()
+                    .contains("row count must be between 1 and 4096")
+            );
         }
 
         assert!(encode_selector_page(
@@ -282,16 +289,11 @@ mod tests {
             .unwrap_err()
             .contains("row count must be between 1 and 4096"));
         }
-        assert!(frame_raw(
-            HospitalPriceSelectorKind::CodeToCharge,
-            1,
-            1,
-            1,
-            1,
-            &[],
-        )
-        .unwrap_err()
-        .contains("page index or count is invalid"));
+        assert!(
+            frame_raw(HospitalPriceSelectorKind::CodeToCharge, 1, 1, 1, 1, &[],)
+                .unwrap_err()
+                .contains("page index or count is invalid")
+        );
         assert!(frame_raw(
             HospitalPriceSelectorKind::CodeToCharge,
             0,
@@ -320,7 +322,11 @@ mod tests {
         };
         let mut cases = vec![
             ("empty header", Vec::new(), "header is truncated"),
-            ("truncated header", valid[..71].to_vec(), "header is truncated"),
+            (
+                "truncated header",
+                valid[..71].to_vec(),
+                "header is truncated",
+            ),
             (
                 "version",
                 corrupt_u32(8, HOSPITAL_PRICE_SELECTOR_BLOCK_VERSION + 1),

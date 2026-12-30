@@ -57,14 +57,20 @@ mod tests {
         let rows = vec![missing.clone(), named.clone()];
         let block = encode_fact_block(&rows).unwrap();
         assert_eq!(decode_fact_block(&block, None, None, 0, 10).unwrap(), rows);
-        assert_eq!(decode_fact_block(&block, Some("Payer"), Some("Plan"), 0, 10)
-            .unwrap(), vec![named.clone()]);
+        assert_eq!(
+            decode_fact_block(&block, Some("Payer"), Some("Plan"), 0, 10).unwrap(),
+            vec![named.clone()]
+        );
         let raw = raw_from(&block);
         let old = frame_raw_version(&raw, 2, HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION).unwrap();
         assert!(decode_fact_block(&old, None, None, 0, 10).is_err());
         let named_raw = raw_from(&encode_fact_block(std::slice::from_ref(&named)).unwrap());
-        let old = frame_raw_version(&named_raw, 1, HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION).unwrap();
-        assert_eq!(decode_fact_block(&old, None, None, 0, 10).unwrap(), vec![named]);
+        let old =
+            frame_raw_version(&named_raw, 1, HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION).unwrap();
+        assert_eq!(
+            decode_fact_block(&old, None, None, 0, 10).unwrap(),
+            vec![named]
+        );
     }
 
     #[test]
@@ -190,15 +196,11 @@ mod tests {
             decode_fact_block(&block, None, None, 0, 1).unwrap().len(),
             1
         );
-        assert!(decode_fact_block(
-            &block,
-            None,
-            None,
-            0,
-            HOSPITAL_PRICE_FACT_BLOCK_MAX_ROWS,
-        )
-        .unwrap_err()
-        .contains("materialization limit"));
+        assert!(
+            decode_fact_block(&block, None, None, 0, HOSPITAL_PRICE_FACT_BLOCK_MAX_ROWS,)
+                .unwrap_err()
+                .contains("materialization limit")
+        );
     }
 
     #[test]
@@ -234,7 +236,11 @@ mod tests {
         for entry in [
             (oversized.clone(), Some("plan".to_owned()), None),
             ("payer".to_owned(), Some(oversized.clone()), None),
-            ("payer".to_owned(), Some("plan".to_owned()), Some(oversized.clone())),
+            (
+                "payer".to_owned(),
+                Some("plan".to_owned()),
+                Some(oversized.clone()),
+            ),
         ] {
             assert!(PayerPlanDictionary {
                 entries: vec![entry],
@@ -266,7 +272,9 @@ mod tests {
             ],
             ids: HashMap::new(),
         };
-        assert!(payer_plan.intern("new payer", Some("new plan"), None).is_err());
+        assert!(payer_plan
+            .intern("new payer", Some("new plan"), None)
+            .is_err());
     }
 
     #[test]
@@ -281,8 +289,7 @@ mod tests {
         bad_digest[24] ^= 1;
         assert!(decode_fact_block(&bad_digest, None, None, 0, 1).is_err());
         let mut bad_version = valid.clone();
-        bad_version[8..12]
-            .copy_from_slice(&(HOSPITAL_PRICE_FACT_BLOCK_VERSION + 1).to_le_bytes());
+        bad_version[8..12].copy_from_slice(&(HOSPITAL_PRICE_FACT_BLOCK_VERSION + 1).to_le_bytes());
         assert!(decode_fact_block(&bad_version, None, None, 0, 1).is_err());
         let mut bad_count = valid.clone();
         bad_count[12..16].copy_from_slice(&2u32.to_le_bytes());
@@ -363,14 +370,8 @@ mod tests {
             (PAYER_PLAN_IDS, 1u16.to_le_bytes().to_vec()),
             (CHARGE_KEYS, Vec::new()),
             (ALGORITHM_DICTIONARY, vec![0, 0, 0]),
-            (
-                ALGORITHM_DICTIONARY,
-                vec![1, 0, 4, 0, 0, 0, b'A'],
-            ),
-            (
-                ALGORITHM_DICTIONARY,
-                vec![1, 0, 1, 0, 0, 0, 0xff],
-            ),
+            (ALGORITHM_DICTIONARY, vec![1, 0, 4, 0, 0, 0, b'A']),
+            (ALGORITHM_DICTIONARY, vec![1, 0, 1, 0, 0, 0, 0xff]),
             (
                 ALGORITHM_DICTIONARY,
                 [vec![1, 0], u32::MAX.to_le_bytes().to_vec()].concat(),
@@ -402,8 +403,7 @@ mod tests {
         }
 
         let mut duplicate_text = base.clone();
-        duplicate_text[ALGORITHM_DICTIONARY] =
-            vec![2, 0, 1, 0, 0, 0, b'A', 1, 0, 0, 0, b'A'];
+        duplicate_text[ALGORITHM_DICTIONARY] = vec![2, 0, 1, 0, 0, 0, b'A', 1, 0, 0, 0, b'A'];
         assert_lanes_rejected(&duplicate_text, 1);
 
         let mut duplicate_payer = base;

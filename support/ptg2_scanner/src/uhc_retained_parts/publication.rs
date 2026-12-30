@@ -97,11 +97,7 @@ fn validate_existing_manifest(
     )?;
     let raw_sha = match parse_sha256_hex(&manifest.raw_artifact.sha256) {
         Ok(raw_sha) => raw_sha,
-        Err(_) => {
-            return Err(invalid_data(
-                "retained UHC manifest raw SHA-256 is invalid",
-            ))
-        }
+        Err(_) => return Err(invalid_data("retained UHC manifest raw SHA-256 is invalid")),
     };
     if range_set_sha256(
         &raw_sha,

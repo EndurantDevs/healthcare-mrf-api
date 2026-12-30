@@ -43,7 +43,9 @@ fn hospital_price_selector_key(
     match kind {
         "code" => Ok(HospitalPriceSelectorKey::Code {
             code_type: first.to_owned(),
-            code: second.ok_or_else(|| PyValueError::new_err("code is required"))?.to_owned(),
+            code: second
+                .ok_or_else(|| PyValueError::new_err("code is required"))?
+                .to_owned(),
         }),
         "payer_plan" => Ok(HospitalPriceSelectorKey::PayerPlan {
             payer_name: first.to_owned(),
@@ -85,9 +87,7 @@ fn hospital_price_decode_selector_page<'py>(
         || ranges
             .iter()
             .any(|(range_start, range_end)| range_start >= range_end)
-        || ranges
-            .windows(2)
-            .any(|pair| pair[0].1 > pair[1].0)
+        || ranges.windows(2).any(|pair| pair[0].1 > pair[1].0)
     {
         return Err(PyValueError::new_err(
             "hospital price selector ranges are invalid",
@@ -145,7 +145,10 @@ fn hospital_price_decode_selector_page<'py>(
             ("page_index", hospital_price_py_value(py, page_index)),
             ("page_count", hospital_price_py_value(py, page_count)),
             ("row_count", hospital_price_py_value(py, row_count)),
-            ("page_ref_count", hospital_price_py_value(py, page_ref_count)),
+            (
+                "page_ref_count",
+                hospital_price_py_value(py, page_ref_count),
+            ),
             ("found", hospital_price_py_value(py, found)),
             ("ref_count", hospital_price_py_value(py, ref_count)),
             ("first_ref", hospital_price_py_value(py, first_ref)),
@@ -167,25 +170,49 @@ fn hospital_price_decode_payer_plan_keys<'py>(
     if page.kind != crate::hospital_price_selector_block::HospitalPriceSelectorKind::PayerPlanToFact
         || page.page_index != 0
     {
-        return Err(PyValueError::new_err("hospital payer-plan dictionary page is invalid"));
+        return Err(PyValueError::new_err(
+            "hospital payer-plan dictionary page is invalid",
+        ));
     }
-    page.entries.sort_unstable_by_key(|entry| selector_key_sha256(&entry.key));
+    page.entries
+        .sort_unstable_by_key(|entry| selector_key_sha256(&entry.key));
     let mut payloads = page.entries.iter().map(|entry| {
-        let HospitalPriceSelectorKey::PayerPlan { payer_name, plan_name } = &entry.key else {
-            return Err(PyValueError::new_err("hospital payer-plan dictionary key is invalid"));
+        let HospitalPriceSelectorKey::PayerPlan {
+            payer_name,
+            plan_name,
+        } = &entry.key
+        else {
+            return Err(PyValueError::new_err(
+                "hospital payer-plan dictionary key is invalid",
+            ));
         };
-        hospital_price_dict(py, &[
-            ("payer_name", hospital_price_py_value(py, payer_name.as_str())),
-            ("plan_name", hospital_price_py_value(py, plan_name.as_deref())),
-            ("key_sha256", PyBytes::new(py, &selector_key_sha256(&entry.key)).into_any()),
-        ])
+        hospital_price_dict(
+            py,
+            &[
+                (
+                    "payer_name",
+                    hospital_price_py_value(py, payer_name.as_str()),
+                ),
+                (
+                    "plan_name",
+                    hospital_price_py_value(py, plan_name.as_deref()),
+                ),
+                (
+                    "key_sha256",
+                    PyBytes::new(py, &selector_key_sha256(&entry.key)).into_any(),
+                ),
+            ],
+        )
     });
     let items = hospital_price_dict_list(py, &mut payloads)?;
-    hospital_price_dict(py, &[
-        ("page_index", hospital_price_py_value(py, page.page_index)),
-        ("page_count", hospital_price_py_value(py, page.page_count)),
-        ("items", items.into_any()),
-    ])
+    hospital_price_dict(
+        py,
+        &[
+            ("page_index", hospital_price_py_value(py, page.page_index)),
+            ("page_count", hospital_price_py_value(py, page.page_count)),
+            ("items", items.into_any()),
+        ],
+    )
 }
 
 fn hospital_price_code_payload<'py>(
@@ -212,10 +239,7 @@ fn hospital_price_charge_payload<'py>(
     hospital_price_dict(
         py,
         &[
-            (
-                "charge_key",
-                hospital_price_py_value(py, charge.charge_key),
-            ),
+            ("charge_key", hospital_price_py_value(py, charge.charge_key)),
             (
                 "charge_ordinal",
                 hospital_price_py_value(py, charge.charge_ordinal),
@@ -253,10 +277,7 @@ fn hospital_price_charge_payload<'py>(
                 "first_fact_ordinal",
                 hospital_price_py_value(py, charge.first_fact_ordinal),
             ),
-            (
-                "fact_count",
-                hospital_price_py_value(py, charge.fact_count),
-            ),
+            ("fact_count", hospital_price_py_value(py, charge.fact_count)),
         ],
     )
 }
@@ -355,13 +376,14 @@ fn hospital_price_decode_selected_service_block<'py>(
             selected_charge_keys.sort_unstable();
             selected_charge_keys.dedup();
             let decoded = decode_service_block(payload_bytes)?;
-            validate_decoded_service_block_bounds(&decoded, bounds)
-                .map_err(str::to_owned)?;
+            validate_decoded_service_block_bounds(&decoded, bounds).map_err(str::to_owned)?;
             let filtered = decoded
                 .into_iter()
                 .filter_map(|mut service| {
                     service.charges.retain(|charge| {
-                        selected_charge_keys.binary_search(&charge.charge_key).is_ok()
+                        selected_charge_keys
+                            .binary_search(&charge.charge_key)
+                            .is_ok()
                     });
                     (!service.charges.is_empty()).then_some(service)
                 })
@@ -382,10 +404,7 @@ fn hospital_price_fact_payload<'py>(
     hospital_price_dict(
         py,
         &[
-            (
-                "charge_key",
-                hospital_price_py_value(py, fact.charge_key),
-            ),
+            ("charge_key", hospital_price_py_value(py, fact.charge_key)),
             (
                 "payer_name",
                 hospital_price_py_value(py, fact.payer_name.as_str()),

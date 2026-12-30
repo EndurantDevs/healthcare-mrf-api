@@ -49,7 +49,13 @@ fn ptg2_decode_dense_source_vector(
     source_bits: i64,
 ) -> PyResult<(Vec<u32>, usize)> {
     py.detach(|| {
-        decode_dense_source_vector(encoded_bytes, offset, entry_count, source_count, source_bits)
+        decode_dense_source_vector(
+            encoded_bytes,
+            offset,
+            entry_count,
+            source_count,
+            source_bits,
+        )
     })
     .map_err(PyValueError::new_err)
 }

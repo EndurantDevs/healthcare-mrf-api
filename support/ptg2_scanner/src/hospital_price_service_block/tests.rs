@@ -365,18 +365,8 @@ mod tests {
         changed[67..71].copy_from_slice(&20u32.to_le_bytes());
         assert_authenticated_raw_error(&changed, 1, 1, &invalid("raw payload is truncated"));
 
-        assert_authenticated_raw_error(
-            &raw[..94],
-            1,
-            2,
-            &invalid("raw payload is truncated"),
-        );
-        assert_authenticated_raw_error(
-            &raw[..217],
-            1,
-            2,
-            &invalid("raw payload is truncated"),
-        );
+        assert_authenticated_raw_error(&raw[..94], 1, 2, &invalid("raw payload is truncated"));
+        assert_authenticated_raw_error(&raw[..217], 1, 2, &invalid("raw payload is truncated"));
 
         let mut changed = raw.clone();
         changed[110..114].copy_from_slice(&u32::MAX.to_le_bytes());

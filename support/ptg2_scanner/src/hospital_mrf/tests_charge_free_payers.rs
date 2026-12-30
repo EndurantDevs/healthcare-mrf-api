@@ -1,7 +1,6 @@
 #[test]
 fn charge_free_csv_payers_are_omitted_while_v3_json_rejects_them() {
-    let mut v2_json: serde_json::Value =
-        serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
+    let mut v2_json: serde_json::Value = serde_json::from_slice(&fixture_v2_json("2.2.1")).unwrap();
     let charge = v2_json["standard_charge_information"][0]["standard_charges"][0]
         .as_object_mut()
         .unwrap();
@@ -17,8 +16,7 @@ fn charge_free_csv_payers_are_omitted_while_v3_json_rejects_them() {
         .is_empty());
 
     let mut v3_json: serde_json::Value = serde_json::from_slice(&fixture_json()).unwrap();
-    v3_json["standard_charge_information"][0]["standard_charges"][0]
-        ["payers_information"][0]
+    v3_json["standard_charge_information"][0]["standard_charges"][0]["payers_information"][0]
         .as_object_mut()
         .unwrap()
         .remove("standard_charge_dollar");
@@ -49,9 +47,9 @@ fn charge_free_csv_payers_are_omitted_while_v3_json_rejects_them() {
                 .unwrap();
             v2_records[3][methodology].clear();
         }
-        assert!(run_fixture(format, &csv_fixture_bytes(&v2_records), false)
-            ["payer_charge"]
-            .is_empty());
+        assert!(
+            run_fixture(format, &csv_fixture_bytes(&v2_records), false)["payer_charge"].is_empty()
+        );
     }
 
     let mut v3_tall = csv_fixture_records(&fixture_tall_csv());
@@ -72,22 +70,26 @@ fn charge_free_csv_payers_are_omitted_while_v3_json_rejects_them() {
         let index = csv_fixture_index(&v3_tall[2], header);
         v3_tall[3][index] = value.to_owned();
     }
-    let rows = run_fixture(
-        InputFormat::TallCsv,
-        &csv_fixture_bytes(&v3_tall),
-        false,
+    let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&v3_tall), false);
+    assert_eq!(
+        String::from_utf8(rows["payer_charge"].clone())
+            .unwrap()
+            .lines()
+            .count(),
+        1
     );
-    assert_eq!(String::from_utf8(rows["payer_charge"].clone()).unwrap().lines().count(), 1);
     assert!(!rows["charge"].is_empty());
 
     let payer = csv_fixture_index(&v3_tall[2], "payer_name");
     v3_tall[3][payer].clear();
-    let rows = run_fixture(
-        InputFormat::TallCsv,
-        &csv_fixture_bytes(&v3_tall),
-        false,
+    let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&v3_tall), false);
+    assert_eq!(
+        String::from_utf8(rows["payer_charge"].clone())
+            .unwrap()
+            .lines()
+            .count(),
+        1
     );
-    assert_eq!(String::from_utf8(rows["payer_charge"].clone()).unwrap().lines().count(), 1);
     assert!(!rows["charge"].is_empty());
     let (directory, summary) = import_packed(
         InputFormat::TallCsv,
@@ -95,13 +97,21 @@ fn charge_free_csv_payers_are_omitted_while_v3_json_rejects_them() {
         TEST_MAX_OUTPUT_BYTES,
     );
     let root = summary.root.as_ref().unwrap();
-    assert_eq!((root.service_count, root.charge_count, root.fact_count), (1, 2, 1));
-    assert_eq!((root.payer_plan_selector_key_count, root.payer_plan_selector_ref_count), (1, 1));
-    let blocks = super::packed_output_tests::payloads(
-        &directory.path().join("output/fact_block.copy"),
+    assert_eq!(
+        (root.service_count, root.charge_count, root.fact_count),
+        (1, 2, 1)
     );
-    let facts = crate::hospital_price_block::decode_fact_block(&blocks[0], None, None, 0, 10)
-        .unwrap();
+    assert_eq!(
+        (
+            root.payer_plan_selector_key_count,
+            root.payer_plan_selector_ref_count
+        ),
+        (1, 1)
+    );
+    let blocks =
+        super::packed_output_tests::payloads(&directory.path().join("output/fact_block.copy"));
+    let facts =
+        crate::hospital_price_block::decode_fact_block(&blocks[0], None, None, 0, 10).unwrap();
     assert_eq!(facts.len(), 1);
     assert_eq!(facts[0].plan_name.as_deref(), Some("Plan A"));
 
@@ -143,9 +153,10 @@ fn v3_wide_empty_payer_columns_are_ignored() {
     for index in payer_columns {
         records[3][index].clear();
     }
-    assert!(run_fixture(InputFormat::WideCsv, &csv_fixture_bytes(&records), false)
-        ["payer_charge"]
-        .is_empty());
+    assert!(
+        run_fixture(InputFormat::WideCsv, &csv_fixture_bytes(&records), false)["payer_charge"]
+            .is_empty()
+    );
 }
 
 fn service_only_tall_records() -> Vec<Vec<String>> {
@@ -340,7 +351,11 @@ fn v3_tall_service_only_rejects_values() {
             record.push(String::new());
         }
         *blank_estimated[2].last_mut().unwrap() = "estimated_amount".to_owned();
-        let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&blank_estimated), false);
+        let rows = run_fixture(
+            InputFormat::TallCsv,
+            &csv_fixture_bytes(&blank_estimated),
+            false,
+        );
         assert!(rows["payer_charge"].is_empty());
     }
     for value in ["0", "1"] {
@@ -425,14 +440,9 @@ fn v3_tall_explicitly_uncontracted_payer_label_is_ignored() {
         records[3][index].clear();
     }
     let notes = csv_fixture_index(&records[2], "additional_generic_notes");
-    records[3][notes] =
-        "NOT CONTRACTED, ALL SERVICES ARE BUNDLED INTO A PER DIEM RATE".to_owned();
+    records[3][notes] = "NOT CONTRACTED, ALL SERVICES ARE BUNDLED INTO A PER DIEM RATE".to_owned();
 
-    let rows = run_fixture(
-        InputFormat::TallCsv,
-        &csv_fixture_bytes(&records),
-        false,
-    );
+    let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
     assert!(rows["payer_charge"].is_empty());
     let charge = String::from_utf8(rows["charge"].clone()).unwrap();
     assert!(charge.contains("12.34\t10.5\t8.001\t9.999"));
@@ -440,11 +450,7 @@ fn v3_tall_explicitly_uncontracted_payer_label_is_ignored() {
 
     let methodology = csv_fixture_index(&records[2], "standard_charge | methodology");
     records[3][methodology] = "PER DIEM".to_owned();
-    let rows = run_fixture(
-        InputFormat::TallCsv,
-        &csv_fixture_bytes(&records),
-        false,
-    );
+    let rows = run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false);
     assert!(rows["payer_charge"].is_empty());
     let charge = String::from_utf8(rows["charge"].clone()).unwrap();
     assert!(charge.contains("12.34\t10.5\t8.001\t9.999"));
@@ -482,12 +488,10 @@ fn v2_tall_charge_free_payer_label_does_not_require_plan_name() {
         records[3][index].clear();
     }
 
-    assert!(run_fixture(
-        InputFormat::TallCsv,
-        &csv_fixture_bytes(&records),
-        false,
-    )["payer_charge"]
-        .is_empty());
+    assert!(
+        run_fixture(InputFormat::TallCsv, &csv_fixture_bytes(&records), false,)["payer_charge"]
+            .is_empty()
+    );
 
     let methodology = csv_fixture_index(&records[2], "standard_charge | methodology");
     records[3][methodology] = "unsupported".to_owned();

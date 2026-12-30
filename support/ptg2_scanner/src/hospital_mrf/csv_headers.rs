@@ -38,12 +38,18 @@ fn parse_csv<R: Read>(
 
     if wide {
         let columns = parse_wide_columns(
-            &data_headers, profile, requires_estimated_amount, max_fanout_rows,
+            &data_headers,
+            profile,
+            requires_estimated_amount,
+            max_fanout_rows,
         )?;
         parse_wide_records(records, version_id, &columns, max_fanout_rows, outputs)?;
     } else {
         let columns = parse_tall_columns(
-            &data_headers, profile, requires_estimated_amount, max_fanout_rows,
+            &data_headers,
+            profile,
+            requires_estimated_amount,
+            max_fanout_rows,
         )?;
         parse_tall_records(records, version_id, &columns, max_fanout_rows, outputs)?;
     }
@@ -68,7 +74,9 @@ fn next_csv_metadata_header<R: Read>(
             return Ok(record);
         }
     }
-    Err(invalid("hospital CSV metadata header exceeds its scan limit"))
+    Err(invalid(
+        "hospital CSV metadata header exceeds its scan limit",
+    ))
 }
 
 fn next_csv_record<R: Read>(
@@ -130,9 +138,10 @@ fn parse_csv_metadata(
             _ => None,
         };
         if let Some(key) = key
-            && fields.insert(key.clone(), index).is_some() {
-                return Err(invalid(format!("duplicate general CSV header {key}")));
-            }
+            && fields.insert(key.clone(), index).is_some()
+        {
+            return Err(invalid(format!("duplicate general CSV header {key}")));
+        }
         if header.trim().eq_ignore_ascii_case(ATTESTATION_TEXT) {
             if attestation_index.replace(index).is_some() {
                 return Err(invalid("duplicate attestation header"));
@@ -174,7 +183,10 @@ fn parse_csv_metadata(
         && affirmation_index.is_none();
     let (version, declared_profile) = match CmsProfile::parse_csv(&raw_version) {
         Ok(parsed_profile) => (raw_version, parsed_profile),
-        Err(_) if is_producer_v3_csv_version_variant(&raw_version) && has_strict_v3_metadata_headers => {
+        Err(_)
+            if is_producer_v3_csv_version_variant(&raw_version)
+                && has_strict_v3_metadata_headers =>
+        {
             (HOSPITAL_MRF_SCHEMA_VERSION.to_owned(), CmsProfile::V3)
         }
         Err(err) => return Err(err),
@@ -276,11 +288,9 @@ fn parse_csv_metadata(
                     .map(|value| split_pipe_bounded(&value, "type_2_npi", max_fanout_rows))
                     .transpose()?
                     .unwrap_or_default(),
-                CmsProfile::V3 => split_pipe_bounded(
-                    value("type_2_npi")?,
-                    "type_2_npi",
-                    max_fanout_rows,
-                )?,
+                CmsProfile::V3 => {
+                    split_pipe_bounded(value("type_2_npi")?, "type_2_npi", max_fanout_rows)?
+                }
             },
             license: License {
                 license_number: optional_text(values.get(license_index).unwrap_or("")),
@@ -355,9 +365,9 @@ fn canonical_csv_date(value: &str) -> io::Result<String> {
         ));
     }
     let short_hyphenated = !value.contains('/')
-        && parts.iter().all(|part| {
-            part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit())
-        })
+        && parts
+            .iter()
+            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit()))
         && parts[0]
             .parse::<u32>()
             .is_ok_and(|month| (1..=12).contains(&month))
@@ -375,9 +385,7 @@ fn canonical_csv_date(value: &str) -> io::Result<String> {
         return Err(invalid("last_updated_on contains an invalid month or day"));
     }
     let two_digit_year = (value.contains('/') || short_hyphenated) && year.len() == 2;
-    if !year.bytes().all(|byte| byte.is_ascii_digit())
-        || (year.len() != 4 && !two_digit_year)
-    {
+    if !year.bytes().all(|byte| byte.is_ascii_digit()) || (year.len() != 4 && !two_digit_year) {
         return Err(invalid("last_updated_on contains an invalid year"));
     }
     let year_number = parse_date_number(year, "year")? + u32::from(two_digit_year) * 2000;

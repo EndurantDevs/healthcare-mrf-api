@@ -208,17 +208,14 @@ impl<'a> HospitalMrfTextReader<'a> {
             0x80..=0xbf => self.stage_cp1252(first)?,
             0xc2..=0xf4 => {
                 let remaining = self.initial_len - self.initial_pos;
-                let retained = remaining.min(
-                    match first {
-                        0xc2..=0xdf => 1,
-                        0xe0..=0xef => 2,
-                        _ => 3,
-                    },
-                );
+                let retained = remaining.min(match first {
+                    0xc2..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    _ => 3,
+                });
                 let mut tail = [0u8; 3];
-                tail[..retained].copy_from_slice(
-                    &self.initial[self.initial_pos..self.initial_pos + retained],
-                );
+                tail[..retained]
+                    .copy_from_slice(&self.initial[self.initial_pos..self.initial_pos + retained]);
                 self.initial_pos += retained;
                 self.stage_sequence(first, &tail[..retained])?;
             }
@@ -268,12 +265,8 @@ impl Read for HospitalMrfTextReader<'_> {
                 }
                 match std::str::from_utf8(input) {
                     Ok(_) => (input.len(), None, 0),
-                    Err(error) if error.valid_up_to() > 0 => {
-                        (error.valid_up_to(), None, 0)
-                    }
-                    Err(error) if error.error_len().is_some() => {
-                        (0, Some(input[0]), 0)
-                    }
+                    Err(error) if error.valid_up_to() > 0 => (error.valid_up_to(), None, 0),
+                    Err(error) if error.error_len().is_some() => (0, Some(input[0]), 0),
                     Err(_) => (0, None, input.len()),
                 }
             };

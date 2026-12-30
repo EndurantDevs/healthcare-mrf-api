@@ -46,9 +46,7 @@ impl UHCVerifiedRetainedSource {
         F: FnMut(u64, &[u8]) -> io::Result<()>,
     {
         let Some(range) = self.manifest.ranges.get(range_ordinal) else {
-            return Err(invalid_input(
-                "UHC retained replay range is out of bounds",
-            ));
+            return Err(invalid_input("UHC retained replay range is out of bounds"));
         };
         require_replay_path_identity(
             &self.raw_path,
@@ -192,8 +190,7 @@ pub fn open_verified_uhc_replay(
         "manifest",
     )?;
 
-    let manifest_bytes =
-        read_bounded_stable_file(&manifest_file, MAX_MANIFEST_BYTES, "manifest")?;
+    let manifest_bytes = read_bounded_stable_file(&manifest_file, MAX_MANIFEST_BYTES, "manifest")?;
     let manifest_sha256 = sha256_hex(&Sha256::digest(&manifest_bytes));
     if manifest_sha256 != request.expected_manifest_sha256 {
         return Err(invalid_data(

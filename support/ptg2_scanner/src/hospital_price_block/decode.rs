@@ -133,9 +133,8 @@ fn decode_lanes(raw: &[u8], version: u32) -> HospitalPriceBlockResult<Vec<&[u8]>
     let lane_count = match version {
         HOSPITAL_PRICE_FACT_BLOCK_LEGACY_VERSION => LEGACY_LANE_COUNT,
         HOSPITAL_PRICE_FACT_BLOCK_PREVIOUS_VERSION
-        | HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION | HOSPITAL_PRICE_FACT_BLOCK_VERSION => {
-            LANE_COUNT
-        }
+        | HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION
+        | HOSPITAL_PRICE_FACT_BLOCK_VERSION => LANE_COUNT,
         _ => return Err(invalid("version is unsupported")),
     };
     let raw_header_bytes = 4 + lane_count * 8;
@@ -243,7 +242,12 @@ fn decode_selected_u32(
         return Err(invalid("u32 lane length is invalid"));
     }
     let mut values = vec![0; selected_count];
-    for (bytes, slot) in lane.as_chunks::<4>().0.iter().zip(slots.iter().take(row_count)) {
+    for (bytes, slot) in lane
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(slots.iter().take(row_count))
+    {
         let value = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if let Some(slot) = slot {
             values[*slot] = value;
@@ -470,15 +474,13 @@ pub fn decode_fact_block(
             negotiated_rate_term: rate_term.map(str::to_owned),
             negotiated_dollar: negotiated_dollars[slot].clone(),
             negotiated_percentage: negotiated_percentages[slot].clone(),
-            negotiated_algorithm: algorithm_ids[slot]
-                .map(|id| algorithms[id as usize].to_owned()),
+            negotiated_algorithm: algorithm_ids[slot].map(|id| algorithms[id as usize].to_owned()),
             estimated_amount: estimated_amounts[slot].clone(),
             methodology: methodologies[methodology_ids[slot] as usize].to_owned(),
             median_amount: median_amounts[slot].clone(),
             percentile_10: percentile_10[slot].clone(),
             percentile_90: percentile_90[slot].clone(),
-            allowed_count: allowed_count_ids[slot]
-                .map(|id| allowed_counts[id as usize].to_owned()),
+            allowed_count: allowed_count_ids[slot].map(|id| allowed_counts[id as usize].to_owned()),
             additional_payer_notes: payer_note_ids[slot]
                 .map(|id| payer_notes[id as usize].to_owned()),
             comparison_amount: comparison_amounts[slot].clone(),

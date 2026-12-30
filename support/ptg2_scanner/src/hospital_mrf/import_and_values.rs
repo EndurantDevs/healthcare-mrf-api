@@ -158,10 +158,9 @@ fn import_hospital_mrf_with_output_mode(
     };
 
     let (contract, schema_revision) = match output_mode {
-        HospitalMrfOutputMode::Legacy => (
-            "hospital-mrf-copy-v2-v3-v2",
-            HOSPITAL_MRF_SCHEMA_REVISION,
-        ),
+        HospitalMrfOutputMode::Legacy => {
+            ("hospital-mrf-copy-v2-v3-v2", HOSPITAL_MRF_SCHEMA_REVISION)
+        }
         HospitalMrfOutputMode::Packed => (
             "hospital-mrf-copy-v2-v3-packed-v8",
             HOSPITAL_MRF_PACKED_SCHEMA_REVISION,
@@ -227,24 +226,20 @@ fn parse_hospital_payload_with_output_mode<R: Read>(
             limits.max_fanout_rows,
             &mut outputs,
         )?,
-        InputFormat::TallCsv => {
-            parse_csv(
-                BoundedCsvRecordReader::new(reader, limits.max_input_value_bytes),
-                version_id,
-                false,
-                limits.max_fanout_rows,
-                &mut outputs,
-            )?
-        }
-        InputFormat::WideCsv => {
-            parse_csv(
-                BoundedCsvRecordReader::new(reader, limits.max_input_value_bytes),
-                version_id,
-                true,
-                limits.max_fanout_rows,
-                &mut outputs,
-            )?
-        }
+        InputFormat::TallCsv => parse_csv(
+            BoundedCsvRecordReader::new(reader, limits.max_input_value_bytes),
+            version_id,
+            false,
+            limits.max_fanout_rows,
+            &mut outputs,
+        )?,
+        InputFormat::WideCsv => parse_csv(
+            BoundedCsvRecordReader::new(reader, limits.max_input_value_bytes),
+            version_id,
+            true,
+            limits.max_fanout_rows,
+            &mut outputs,
+        )?,
     };
     outputs.finish(schema_version)
 }

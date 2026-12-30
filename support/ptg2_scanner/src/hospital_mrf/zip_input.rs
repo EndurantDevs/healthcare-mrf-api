@@ -28,9 +28,8 @@ fn is_matching_appledouble_member(sidecar_name: &str, payload_name: &str) -> boo
     let Some(sidecar_path) = sidecar_name.strip_prefix("__MACOSX/") else {
         return false;
     };
-    let (sidecar_parent, sidecar_basename) = sidecar_path
-        .rsplit_once('/')
-        .unwrap_or(("", sidecar_path));
+    let (sidecar_parent, sidecar_basename) =
+        sidecar_path.rsplit_once('/').unwrap_or(("", sidecar_path));
     !payload_basename.is_empty()
         && sidecar_parent == payload_parent
         && sidecar_basename.strip_prefix("._") == Some(payload_basename)
@@ -86,11 +85,7 @@ fn import_zip_payload(
         [member] if !is_appledouble_member(&member.1) => 0,
         [first, second] if is_matching_appledouble_member(&first.1, &second.1) => 1,
         [first, second] if is_matching_appledouble_member(&second.1, &first.1) => 0,
-        _ => {
-            return Err(invalid(
-                "ZIP hospital MRF must contain exactly one file",
-            ))
-        }
+        _ => return Err(invalid("ZIP hospital MRF must contain exactly one file")),
     };
     let (index, _, declared_bytes, _, _) = members.swap_remove(selected_index);
     if declared_bytes == 0 {

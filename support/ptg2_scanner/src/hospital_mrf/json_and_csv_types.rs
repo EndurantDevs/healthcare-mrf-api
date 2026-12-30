@@ -85,8 +85,7 @@ fn parse_json<R: Read>(
             "affirmation" => {
                 mark_once(&mut seen, "affirmation")?;
                 profile_evidence.v2("affirmation");
-                let value: JsonAffirmation =
-                    json_reader.deserialize_next().map_err(to_io_error)?;
+                let value: JsonAffirmation = json_reader.deserialize_next().map_err(to_io_error)?;
                 if value.attester_name.is_some() {
                     profile_evidence.v3("affirmation.attester_name");
                 }
@@ -169,11 +168,11 @@ fn parse_json<R: Read>(
                 let mut count = 0u64;
                 while json_reader.has_next().map_err(to_io_error)? {
                     with_json_retained_budget(|| -> io::Result<()> {
-                        let modifier: JsonModifier = with_json_fanout_budget(
-                            max_fanout_rows,
-                            || json_reader.deserialize_next(),
-                        )
-                        .map_err(to_io_error)?;
+                        let modifier: JsonModifier =
+                            with_json_fanout_budget(max_fanout_rows, || {
+                                json_reader.deserialize_next()
+                            })
+                            .map_err(to_io_error)?;
                         emit_json_modifier(
                             outputs,
                             version_id,
@@ -303,13 +302,11 @@ fn emit_json_service(
         Some(drug) => {
             let unit = match drug.unit {
                 JsonDrugUnit::Number(unit) => {
-                    profile_evidence
-                        .invalidate_v2("CMS JSON v2 drug unit must be a string");
+                    profile_evidence.invalidate_v2("CMS JSON v2 drug unit must be a string");
                     positive_decimal(unit.as_str(), "drug unit")?
                 }
                 JsonDrugUnit::String(unit) => {
-                    profile_evidence
-                        .invalidate_v3("CMS JSON v3 drug unit must be a number");
+                    profile_evidence.invalidate_v3("CMS JSON v3 drug unit must be a number");
                     nonnegative_decimal(&unit.0, "drug unit")?
                 }
             };
