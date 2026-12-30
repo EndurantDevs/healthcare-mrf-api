@@ -501,6 +501,50 @@ def test_projected_plan_scope_uses_full_join_count_and_hashed_page_probe():
     assert "(a.npi IN (SELECT npi FROM plan_members)) IS TRUE" in cursor_bounded
 
 
+def test_ptg2_plan_scope_uses_direct_exists():
+    from api.provider_geo_sql import nearby_extra_clauses
+
+    single_member_sql = "SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+    union_member_sql = (
+        "SELECT npi FROM mrf.ptg2_v3_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0) "
+        "UNION ALL SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_1)"
+    )
+    source_exists = "EXISTS (SELECT 1 FROM mrf.npi_source AS ns WHERE ns.npi = a.npi)"
+    expected_single = (
+        "EXISTS (SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+        " AND npi = a.npi)"
+    )
+    expected_union = (
+        "(EXISTS (SELECT npi FROM mrf.ptg2_v3_npi_scope WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_0)"
+        " AND npi = a.npi) OR EXISTS (SELECT npi FROM mrf.ptg2_v4_npi_scope"
+        " WHERE snapshot_key = ANY(:plan_scope_snapshot_keys_1) AND npi = a.npi))"
+    )
+
+    for member_sql, expected in ((single_member_sql, expected_single), (union_member_sql, expected_union)):
+        extra_clause, _ = nearby_extra_clauses([source_exists, "a.address_score >= 45"], member_sql, 1)
+        nearby = replace(_nearby(extra_clause=extra_clause), plan_member_sql=member_sql)
+
+        page_cte = build_native_nearby_sql(nearby, use_search_page=True).split("hydrated_geo AS")[0]
+        assert "plan_members AS MATERIALIZED" not in page_cte
+        assert expected in page_cte
+        assert page_cte.index(expected) < page_cte.index(source_exists)
+
+        edge_sql = build_nearby_page_edge_sql(nearby)
+        assert "plan_members AS MATERIALIZED" not in edge_sql
+        assert expected in edge_sql
+
+        cursor_bounded = build_native_nearby_sql(
+            nearby, cursor_clause="\n AND a.cursor_distance_meters > :cursor", cursor_bounded=True
+        )
+        assert "plan_members AS MATERIALIZED" not in cursor_bounded
+        assert expected in cursor_bounded
+
+        # Name search still materializes matched_npis rather than probing per address row.
+        ilike_nearby = replace(nearby, ilike_clause="\n AND LOWER(COALESCE(d.provider_last_name, '')) LIKE :q")
+        ilike_page = build_native_nearby_sql(ilike_nearby, use_search_page=True).split("hydrated_geo AS")[0]
+        assert "WITH matched_npis AS MATERIALIZED (" in ilike_page
+
+
 def test_projected_name_search_materializes_matched_npis_for_page_and_plan_count():
     from api.provider_geo_sql import nearby_extra_clauses
 
