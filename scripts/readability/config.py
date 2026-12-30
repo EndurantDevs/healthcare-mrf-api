@@ -161,4 +161,16 @@ def is_boolean_method_name(name: str) -> bool:
         "startswith",
         "endswith",
     }
-    return normalized in known_predicates or normalized.startswith(("is_", "has_"))
+    predicate_suffixes = (
+        "_exists",
+        "_matches",
+        "_allows",
+        "_requires",
+        "_contains",
+        "_succeeded",
+    )
+    return (
+        normalized in known_predicates
+        or normalized.startswith(("is_", "has_"))
+        or normalized.endswith(predicate_suffixes)
+    )

@@ -464,14 +464,23 @@ def _huge_file_growth_issues(
             issues.append(lookup_error)
             continue
         if base_lines is None:
-            continue
-        if base_lines > threshold_lines and current_lines > base_lines:
             issues.append(
                 Issue(
                     "huge_file_growth",
                     f"huge_file_growth:{relative}",
                     relative,
-                    {"line": 1, "lines": current_lines, "limit": base_lines},
+                    {"line": 1, "lines": current_lines, "limit": threshold_lines},
+                )
+            )
+            continue
+        limit = max(base_lines, threshold_lines)
+        if current_lines > limit:
+            issues.append(
+                Issue(
+                    "huge_file_growth",
+                    f"huge_file_growth:{relative}",
+                    relative,
+                    {"line": 1, "lines": current_lines, "limit": limit},
                 )
             )
     return issues

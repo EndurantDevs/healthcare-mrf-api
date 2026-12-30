@@ -6,10 +6,24 @@ import ast
 from pathlib import Path
 from typing import Any
 
-from .ast_helpers import (is_bool_expression, is_stub_body, is_test_function, iter_without_nested_scopes,
-                          max_nesting_depth, parameter_count)
-from .config import (DEFAULT_AMBIGUOUS_FUNCTION_NAMES, DEFAULT_BOOLEAN_PREFIXES, has_boolean_prefix,
-                     is_boolean_method_name, name_list, name_prefixes, split_name_tokens, threshold)
+from .ast_helpers import (
+    is_bool_expression,
+    is_stub_body,
+    is_test_function,
+    iter_without_nested_scopes,
+    max_nesting_depth,
+    parameter_count,
+)
+from .config import (
+    DEFAULT_AMBIGUOUS_FUNCTION_NAMES,
+    DEFAULT_BOOLEAN_PREFIXES,
+    has_boolean_prefix,
+    is_boolean_method_name,
+    name_list,
+    name_prefixes,
+    split_name_tokens,
+    threshold,
+)
 from .local_scope import LocalScopeChecker
 from .model import Issue
 
@@ -21,6 +35,7 @@ class FunctionVisitor(ast.NodeVisitor):
         self.config = config
         self.issues: list[Issue] = []
         self.scope: list[str] = []
+        self.function_depth = 0
         self.interface_scope_depth = 0
         self.local_scope_checker = LocalScopeChecker(config)
 
@@ -31,7 +46,9 @@ class FunctionVisitor(ast.NodeVisitor):
         if is_interface_class:
             self.interface_scope_depth += 1
         self.scope.append(node.name)
+        self.function_depth += 1
         self.generic_visit(node)
+        self.function_depth -= 1
         self.scope.pop()
         if is_interface_class:
             self.interface_scope_depth -= 1
@@ -61,7 +78,9 @@ class FunctionVisitor(ast.NodeVisitor):
             )
         )
         self.scope.append(node.name)
+        self.function_depth += 1
         self.generic_visit(node)
+        self.function_depth -= 1
         self.scope.pop()
 
     def _check_function_size(
@@ -195,7 +214,9 @@ class FunctionVisitor(ast.NodeVisitor):
         relative: str,
     ) -> None:
         tokens = split_name_tokens(node.name)
-        threshold_name = "max_test_function_name_tokens" if is_test_function(relative, node.name) else "max_function_name_tokens"
+        threshold_name = (
+            "max_test_function_name_tokens" if is_test_function(relative, node.name) else "max_function_name_tokens"
+        )
         default_limit = 12 if threshold_name == "max_test_function_name_tokens" else 6
         max_tokens = threshold(self.config, threshold_name, default_limit)
         if len(tokens) > max_tokens:
@@ -250,7 +271,15 @@ class FunctionVisitor(ast.NodeVisitor):
     ) -> None:
         relative = self.path.relative_to(self.repo_root).as_posix()
         min_docstring_lines = threshold(self.config, "min_docstring_function_lines", 60)
-        is_public_function = not node.name.startswith("_") and not relative.startswith("tests/")
+        min_public_docstring_lines = threshold(self.config, "min_public_docstring_lines", 0)
+        is_property_method = any(_decorator_name(decorator) == "property" for decorator in node.decorator_list)
+        is_public_function = (
+            not node.name.startswith("_")
+            and not relative.startswith("tests/")
+            and self.function_depth == 0
+            and not (is_property_method and min_public_docstring_lines > 0)
+            and function_lines >= min_public_docstring_lines
+        )
         if (is_public_function or function_lines >= min_docstring_lines) and ast.get_docstring(node) is None:
             self.issues.append(
                 Issue(

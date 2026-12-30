@@ -6,11 +6,30 @@ import ast
 from dataclasses import dataclass
 from typing import Any
 
-from .ast_helpers import (BUILTIN_NAMES, collection_expression_kind, is_bool_expression, is_boolean_or_none_literal,
-                          is_ellipsis_expr, is_stub_body, iter_args, iter_local_nodes, target_names)
-from .config import (DEFAULT_ALLOWED_SHORT_NAMES, DEFAULT_ALWAYS_BAD_SHORT_NAMES, DEFAULT_AMBIGUOUS_VARIABLE_NAMES,
-                     DEFAULT_BOOLEAN_PREFIXES, DEFAULT_COLLECTION_SINGULAR_EXCEPTIONS, DEFAULT_DICT_NAME_MARKERS,
-                     has_boolean_prefix, name_list, name_prefixes, threshold)
+from .ast_helpers import (
+    BUILTIN_NAMES,
+    collection_expression_kind,
+    is_bool_expression,
+    is_boolean_or_none_literal,
+    is_ellipsis_expr,
+    is_stub_body,
+    iter_args,
+    iter_local_nodes,
+    target_names,
+)
+from .config import (
+    DEFAULT_ALLOWED_SHORT_NAMES,
+    DEFAULT_ALWAYS_BAD_SHORT_NAMES,
+    DEFAULT_AMBIGUOUS_VARIABLE_NAMES,
+    DEFAULT_BOOLEAN_PREFIXES,
+    DEFAULT_COLLECTION_SINGULAR_EXCEPTIONS,
+    DEFAULT_DICT_NAME_MARKERS,
+    has_boolean_prefix,
+    name_list,
+    name_prefixes,
+    readability_options,
+    threshold,
+)
 from .model import Issue
 
 
@@ -41,6 +60,7 @@ class LocalScopeChecker:
         self.issues = []
         assigned_names: set[str] = {arg.arg for arg in iter_args(node)}
         local_name_rules = self._build_local_name_rules()
+        short_loop_names = _short_loop_only_names(node, local_name_rules.max_short_scope_lines)
         boolean_prefixes = name_prefixes(self.config, "boolean_prefixes", DEFAULT_BOOLEAN_PREFIXES)
 
         if not (allow_stub_body and is_stub_body(node.body)):
@@ -56,6 +76,7 @@ class LocalScopeChecker:
                 name,
                 function_lines,
                 local_name_rules,
+                is_short_loop_only=name in short_loop_names,
             )
         return list(self.issues)
 
@@ -136,6 +157,8 @@ class LocalScopeChecker:
         name: str,
         function_lines: int,
         local_name_rules: LocalNameRules,
+        *,
+        is_short_loop_only: bool = False,
     ) -> None:
         if name in BUILTIN_NAMES and not (name.startswith("__") and name.endswith("__")):
             self.issues.append(
@@ -165,7 +188,11 @@ class LocalScopeChecker:
                     },
                 )
             )
-        if function_lines >= local_name_rules.min_vague_scope_lines and name in local_name_rules.ambiguous_names:
+        if (
+            not is_short_loop_only
+            and function_lines >= local_name_rules.min_vague_scope_lines
+            and name in local_name_rules.ambiguous_names
+        ):
             self.issues.append(
                 Issue(
                     "ambiguous_variable_names",
@@ -239,6 +266,8 @@ class LocalScopeChecker:
         if normalized in singular_exceptions:
             return
         if collection_kind == "dict":
+            if not readability_options(self.config).get("enforce_dict_name_markers", True):
+                return
             if any(marker in normalized for marker in dict_markers):
                 return
         elif normalized.endswith(("s", "_list", "_set", "_ids", "_rows")):
@@ -313,3 +342,41 @@ class LocalScopeChecker:
                 {"function": qualified_name, "line": getattr(node, "lineno", 1), "kind": kind},
             )
         )
+
+
+def _statement_assigned_names(local_node: ast.AST) -> list[str]:
+    if isinstance(local_node, ast.Assign):
+        return [name for assignment_target in local_node.targets for name in target_names(assignment_target)]
+    if isinstance(local_node, (ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
+        return target_names(local_node.target)
+    if isinstance(local_node, (ast.With, ast.AsyncWith)):
+        return [
+            name
+            for with_item in local_node.items
+            if with_item.optional_vars is not None
+            for name in target_names(with_item.optional_vars)
+        ]
+    if isinstance(local_node, ast.ExceptHandler) and local_node.name:
+        return [local_node.name]
+    return []
+
+
+def _short_loop_only_names(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    max_short_loop_lines: int,
+) -> set[str]:
+    short_loop_targets: set[str] = set()
+    other_assigned_names: set[str] = {arg.arg for arg in iter_args(node)}
+    for local_node in iter_local_nodes(node):
+        if isinstance(local_node, (ast.For, ast.AsyncFor)):
+            loop_lines = (local_node.end_lineno or local_node.lineno) - local_node.lineno + 1
+            loop_target_names = target_names(local_node.target)
+            if loop_lines <= max_short_loop_lines:
+                short_loop_targets.update(loop_target_names)
+            else:
+                other_assigned_names.update(loop_target_names)
+        elif isinstance(local_node, ast.comprehension):
+            short_loop_targets.update(target_names(local_node.target))
+        else:
+            other_assigned_names.update(_statement_assigned_names(local_node))
+    return short_loop_targets - other_assigned_names
