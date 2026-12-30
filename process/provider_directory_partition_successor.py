@@ -101,7 +101,7 @@ def _renew_highmark_pre_request_failure(directory, checkpoint, resource, config,
     return _renewed_partition_payload(directory, checkpoint, config, resume.plan)
 
 
-def _split_duplicate_checkpoint(directory, base, resource, config, checkpoint, resume):
+def _recover_first_pass_checkpoint(directory, base, resource, config, checkpoint, resume, *, retry_incomplete):
     """Project the same repair for transition checks and verified acquisition retries."""
     if (
         resume.plan.failure is None
@@ -115,12 +115,19 @@ def _split_duplicate_checkpoint(directory, base, resource, config, checkpoint, r
         or _json(checkpoint["completeness_json"]) != {}
     ):
         return None
-    return directory.highmark.split_duplicate_window(
-        directory, base, resource, config, resume.plan, resume.census, checkpoint["rows_processed"]
+    return directory.highmark.recover_first_pass(
+        directory,
+        base,
+        resource,
+        config,
+        resume.plan,
+        resume.census,
+        checkpoint["rows_processed"],
+        retry_incomplete=retry_incomplete,
     )
 
 
-def _verify_partition(directory, checkpoint, resource, counts, retained_rows=0):
+def _verify_partition(directory, checkpoint, resource, counts, retained_rows, *, retry_incomplete):
     """Compare committed pass markers and candidate rows without declaring completion."""
     try:
         config, resume = _resume(directory, checkpoint, resource)
@@ -131,8 +138,14 @@ def _verify_partition(directory, checkpoint, resource, counts, retained_rows=0):
     renewed_payload = _renew_highmark_pre_request_failure(directory, checkpoint, resource, config, resume)
     if can_renew and plan.failure is not None and plan.failure.code == "split_count_mismatch":
         renewed_payload = _renewed_partition_payload(directory, checkpoint, config, plan)
-    committed_rows = _split_duplicate_checkpoint(
-        directory, checkpoint["canonical_api_base"], resource, config, checkpoint, resume
+    committed_rows = _recover_first_pass_checkpoint(
+        directory,
+        checkpoint["canonical_api_base"],
+        resource,
+        config,
+        checkpoint,
+        resume,
+        retry_incomplete=retry_incomplete,
     )
     expected_count = directory.capped_partition.expected_count(census)
     _require(
@@ -423,7 +436,12 @@ async def partition_checkpoint_renewals(checkpoints, identity, counts, source_id
                 else 0
             )
             config, resume, can_renew, renewed_payload = _verify_partition(
-                directory, checkpoint_record, resource, counts, retained_rows
+                directory,
+                checkpoint_record,
+                resource,
+                counts,
+                retained_rows,
+                retry_incomplete=run_evidence["status"] == "failed",
             )
             if renewed_payload is not None:
                 renewals.append((resource, checkpoint_record, renewed_payload, None))
@@ -524,8 +542,14 @@ async def resume_partition_plan(directory, context, resource_type, config, check
     rows_processed = int(checkpoint.get("rows_processed") or 0)
     if context.retry_of_run_id and context.lineage_verified and context.dataset_id and checkpoint_resume.plan.failure:
         failed_window_id = checkpoint_resume.plan.failure.window_id
-        committed_rows = _split_duplicate_checkpoint(
-            directory, context.canonical_api_base, resource_type, config, checkpoint, checkpoint_resume
+        committed_rows = _recover_first_pass_checkpoint(
+            directory,
+            context.canonical_api_base,
+            resource_type,
+            config,
+            checkpoint,
+            checkpoint_resume,
+            retry_incomplete=adopted and previous_owner == context.retry_of_run_id,
         )
         if committed_rows is not None:
             for number in (1, 2):
