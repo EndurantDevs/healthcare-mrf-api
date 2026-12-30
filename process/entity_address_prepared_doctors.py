@@ -13,7 +13,9 @@ from typing import TYPE_CHECKING
 
 from sqlalchemy import text
 
-from api import ptg2_geo_projection as projection
+from process.registry.factory import lazy_module_proxy
+
+projection = lazy_module_proxy("api.ptg2_geo_projection")
 
 if TYPE_CHECKING:
     from process.cms_doctors_preparation import PreparedCMSDoctorsGeneration

@@ -12,7 +12,6 @@ from importlib import import_module
 
 from sqlalchemy import text
 
-from api.ptg2_geo_projection import validate_projection_dependency_qnames
 from process import npi_result_generation as npi
 from process import nucc_named_publication
 from process import reference_family_result_generation as reference
@@ -325,6 +324,8 @@ def _geo_bindings(schema, relations, *, captured_tiger=None):
             "schema_name": captured_by_name.get(f"{namespace}.{name}", {}).get("schema_name", namespace),
             "table_name": name,
         }
+    from api.ptg2_geo_projection import validate_projection_dependency_qnames
+
     return validate_projection_dependency_qnames(schema, bindings_by_name)
 
 

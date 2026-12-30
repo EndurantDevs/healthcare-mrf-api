@@ -20,7 +20,6 @@ from arq import create_pool
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateColumn
 
-from api import ptg2_geo_projection as geo_projection
 from db.models import (
     EntityAddressEvidence,
     EntityAddressMedicationBridge,
@@ -77,15 +76,9 @@ from process.entity_address_cutover_contract import (
     require_caller_owned_cutover_transaction,
     run_publish_validation_operations,
 )
-from process.entity_address_cutover_contract import (
-    activate_named_geo_candidate as _activate_named_geo_candidate,
-)
-from process.entity_address_cutover_contract import (
-    apply_cutover_support_patches as _apply_cutover_support_patches,
-)
-from process.entity_address_cutover_contract import (
-    require_geo_candidate_stage as _require_geo_candidate_stage,
-)
+from process.entity_address_cutover_contract import activate_named_geo_candidate as _activate_named_geo_candidate
+from process.entity_address_cutover_contract import apply_cutover_support_patches as _apply_cutover_support_patches
+from process.entity_address_cutover_contract import require_geo_candidate_stage as _require_geo_candidate_stage
 from process.entity_address_dependency_bindings import (
     activate_geo_assurance_candidate_sql as _activate_geo_assurance_candidate_sql,
 )
@@ -138,9 +131,12 @@ from process.provider_directory_generic_source_artifacts import (
     validate_dataset_fence_scope as _validate_provider_directory_dataset_fence_scope,
 )
 from process.redis_config import build_redis_settings
+from process.registry.factory import lazy_module_proxy
 from process.serialization import deserialize_job, serialize_job
 
 logger = logging.getLogger(__name__)
+
+geo_projection = lazy_module_proxy("api.ptg2_geo_projection")
 
 ENTITY_ADDRESS_UNIFIED_QUEUE_NAME = "arq:EntityAddressUnified"
 POSTGRES_IDENTIFIER_MAX_LENGTH = 63

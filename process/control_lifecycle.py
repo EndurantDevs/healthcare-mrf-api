@@ -45,34 +45,14 @@ from process.ptg_parts.frozen_rate_privacy import (
     project_frozen_status_event,
 )
 from process.redis_config import build_redis_settings
+from process.registry.catalog import SOURCE_PROFILE_IMPORTERS_BY_MODULE
 from process.registry_network_import_progress import NetworkImportFailure
 
 _TERMINAL_STATUSES = {"succeeded", "failed", "canceled", "cancelled", "dead_letter"}
 _CONTROL_RUN_MARKED = True
 _CONTROL_RUN_NOT_MARKED = False
 CONTROL_RUN_DB_UPDATE_THROTTLE_SECONDS = 30.0
-_SOURCE_PROFILE_IMPORTERS_BY_MODULE = {
-    "process.massachusetts_profile": "massachusetts-borim-profile",
-    "process.kentucky_profile": "kentucky-kbml-profile",
-    "process.tennessee_profile": "tennessee-tdh-profile",
-    "process.rhode_island_profile": "rhode-island-doh-profile",
-    "process.new_york_profile": "new-york-nypp-profile",
-    "process.illinois_profile": "illinois-idfpr-profile",
-    "process.texas_profile": "texas-tmb-profile",
-    "process.washington_profile": "washington-doh-profile",
-    "process.connecticut_profile": "connecticut-dcp-profile",
-    "process.colorado_profile": "colorado-dora-profile",
-    "process.virginia_profile": "virginia-bom-profile",
-    "process.new_jersey_profile": "new-jersey-njhcp-profile",
-    "process.maryland_profile": "maryland-mbp-profile",
-    "process.alabama_profile": "alabama-albme-profile",
-    "process.delaware_profile": "delaware-dpr-profile",
-    "process.oregon_profile": "oregon-omb-profile",
-    "process.kansas_profile": "kansas-ksbha-profile",
-    "process.cms_order_referring": "cms-order-referring",
-    "process.cms_open_payments_trials": "cms-open-payments-trials",
-    "process.florida_mqa_profile": "florida-mqa-profile",
-}
+_SOURCE_PROFILE_IMPORTERS_BY_MODULE = SOURCE_PROFILE_IMPORTERS_BY_MODULE
 _HANDOFF_MODULES = {
     "process.places_zcta",
     "process.entity_address_unified",

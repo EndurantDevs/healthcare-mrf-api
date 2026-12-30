@@ -315,12 +315,18 @@ def test_module_cli_validates_piped_synthetic_input(tmp_path):
     assert json.loads(completed.stdout)["status"] == "valid"
 
 
-def test_module_cli_redacts_application_import_failures():
+def test_module_cli_redacts_application_import_failures(tmp_path):
     marker = "synthetic-secret-marker"
+    shadow_pkg = tmp_path / "process" / "custom_import"
+    shadow_pkg.mkdir(parents=True)
+    (tmp_path / "process" / "__init__.py").write_text("", encoding="utf-8")
+    (shadow_pkg / "__init__.py").write_text("", encoding="utf-8")
+    (shadow_pkg / "cli.py").write_text(f"raise RuntimeError({marker!r})\n", encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[1]
     completed = subprocess.run(
         [sys.executable, "-m", "custom_import_cli", "validate", "--format", "json"],
-        cwd=Path(__file__).resolve().parents[1],
-        env={"HLTHPRT_PARALLEL_DOWNLOAD_WORKERS": marker},
+        cwd=tmp_path,
+        env={"PYTHONPATH": str(repo_root)},
         input=(FIXTURES / "v1_valid.json").read_bytes(),
         capture_output=True,
         check=False,

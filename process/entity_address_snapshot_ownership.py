@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import importlib
 import re
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -12,7 +11,9 @@ from uuid import UUID
 
 from sqlalchemy import text
 
-entity_address_unified = importlib.import_module("process.entity_address_unified")
+from process.registry.factory import lazy_module_proxy
+
+entity_address_unified = lazy_module_proxy("process.entity_address_unified")
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _STAGE_SCHEMA_PREFIX = "entity_address_archive_"
 

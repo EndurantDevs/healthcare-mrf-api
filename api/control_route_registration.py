@@ -10,12 +10,12 @@ from sanic.response import HTTPResponse
 
 from api.control_auth import require_control_auth
 from api.control_imports import (
-    reconcile_terminal_queue_residue,
-    reconcile_stale_worker_failure,
     StaleWorkerReconciliationConflict,
     StaleWorkerReconciliationUnavailable,
+    reconcile_stale_worker_failure,
+    reconcile_terminal_queue_residue,
 )
-from api.control_wave_routes import register_control_wave_routes
+from api.control_wave_route_registration import register_control_wave_routes
 from api.hospital_price_status import (
     hospital_price_page_limit,
     list_hospital_price_status_page,

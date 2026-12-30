@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from process import provider_directory_profile_capacity as capacity
 from process.provider_directory_profile_capacity_trust import (
     CAPACITY_TRUST_CONTRACT_ID,
 )
+
+if TYPE_CHECKING:
+    from process import provider_directory_profile_capacity as capacity
 
 CAPACITY_LIMITS_CONTRACT_ID = "healthporta.provider-directory-profile-capacity-limits.v2"
 CAPACITY_LIMITS_ENV = "HLTHPRT_PROVIDER_DIRECTORY_PROFILE_CAPACITY_LIMITS_JSON"

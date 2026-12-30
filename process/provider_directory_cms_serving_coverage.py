@@ -1,14 +1,39 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """One-time completeness proof for an exact published CMS directory dataset."""
 
+import sys
 from contextlib import asynccontextmanager
+from typing import Any
 
 from sqlalchemy import text
 
-from api.provider_directory_cms_generation import accepted_cms_generation
-from api.provider_directory_cms_queries import KINDS, require_cms_bindings
-from api.provider_directory_entities_contract import DirectoryReadError
-from api.provider_directory_medical_groups import _schema_name
+from process.registry import lazy_module_proxy
+
+_cms_generation = lazy_module_proxy("api.provider_directory_cms_generation")
+_cms_queries = lazy_module_proxy("api.provider_directory_cms_queries")
+_entities_contract = lazy_module_proxy("api.provider_directory_entities_contract")
+_medical_groups = lazy_module_proxy("api.provider_directory_medical_groups")
+
+_LAZY_API_EXPORTS = {
+    "accepted_cms_generation": (_cms_generation, "accepted_cms_generation"),
+    "KINDS": (_cms_queries, "KINDS"),
+    "require_cms_bindings": (_cms_queries, "require_cms_bindings"),
+    "DirectoryReadError": (_entities_contract, "DirectoryReadError"),
+    "_schema_name": (_medical_groups, "_schema_name"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_API_EXPORTS.get(name)
+    if target is not None:
+        module_proxy, attr_name = target
+        return getattr(module_proxy, attr_name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _module_attr(name: str) -> Any:
+    return getattr(sys.modules[__name__], name)
+
 
 _TABLE = "provider_directory_cms_serving_coverage"
 _PROOF_VERSION = 2
@@ -38,8 +63,10 @@ async def _is_cms_covered(session, schema, generation):
 
 async def require_cms_coverage(session, schema, generation):
     """Use only a proof of this accepted dataset and release, never another generation."""
+    directory_read_error = _module_attr("DirectoryReadError")
+
     if not await _is_cms_covered(session, schema, generation):
-        raise DirectoryReadError(503)
+        raise directory_read_error(503)
 
 
 @asynccontextmanager
@@ -90,10 +117,9 @@ async def _lock_cms_proof_inputs(session, schema, dataset_id):
 
 async def validate_cms_candidate_coverage(session, dataset_id, release_id):
     """Keep checked evidence frozen through the source-local cutover."""
-
     if not session.in_transaction():
         raise ValueError("cms_serving_coverage_requires_transaction")
-    schema = _schema_name()
+    schema = _module_attr("_schema_name")()
     generation_by_field = {"dataset_id": dataset_id, "release_id": release_id}
     async with _coverage_query_scope(session):
         await _lock_cms_proof_inputs(session, schema, dataset_id)
@@ -102,9 +128,10 @@ async def validate_cms_candidate_coverage(session, dataset_id, release_id):
             {"release_id": release_id},
         )
         if not locked:
-            raise DirectoryReadError(503)
-        for kind in KINDS:
-            await require_cms_bindings(session, schema, generation_by_field, kind)
+            raise _module_attr("DirectoryReadError")(503)
+        verify_bindings = _module_attr("require_cms_bindings")
+        for kind in _module_attr("KINDS"):
+            await verify_bindings(session, schema, generation_by_field, kind)
 
 
 async def seal_cms_candidate_coverage(fhir, candidate, release_id, dataset_hash):
@@ -173,9 +200,9 @@ async def build_cms_coverage(session):
         raise RuntimeError("cms_source_candidate_coverage_preparation_required")
     if session.in_transaction():
         raise ValueError("cms_serving_coverage_requires_own_transaction")
-    schema = _schema_name()
+    schema = _module_attr("_schema_name")()
     async with session.begin(), _coverage_query_scope(session):
-        generation = await accepted_cms_generation(session, None)
+        generation = await _module_attr("accepted_cms_generation")(session, None)
         if await _is_cms_covered(session, schema, generation):
             return generation["dataset_id"]
         await _lock_cms_proof_inputs(session, schema, generation["dataset_id"])
@@ -184,9 +211,10 @@ async def build_cms_coverage(session):
             {"release_id": generation["release_id"]},
         )
         if not locked:
-            raise DirectoryReadError(503)
-        for kind in KINDS:
-            await require_cms_bindings(session, schema, generation, kind)
+            raise _module_attr("DirectoryReadError")(503)
+        verify_bindings = _module_attr("require_cms_bindings")
+        for kind in _module_attr("KINDS"):
+            await verify_bindings(session, schema, generation, kind)
         await session.execute(
             text(f"""INSERT INTO {schema}.{_TABLE}
                 (dataset_id, release_id, dataset_hash, published_at, created_at, proof_version)
@@ -266,8 +294,9 @@ async def prepare_cms_candidate_coverage_in_session(session, candidate, release_
     """
     if not session.in_transaction():
         raise ValueError("cms_serving_coverage_requires_transaction")
+
     async with _coverage_query_scope(session):
-        schema = _schema_name()
+        schema = _module_attr("_schema_name")()
         proof_by_field = {
             "dataset_id": candidate.dataset_id,
             "endpoint_id": candidate.endpoint_id,

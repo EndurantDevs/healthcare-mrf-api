@@ -67,7 +67,9 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPOSITORY_ROOT))
 
-from api import ptg2_capacity_evidence as capacity_evidence
+from process.registry.factory import lazy_module_proxy
+
+capacity_evidence = lazy_module_proxy("api.ptg2_capacity_evidence")
 
 SCRIPT_VERSION = "2.15.0"
 EXPECTED_ARCHITECTURE = "postgres_binary_v3"

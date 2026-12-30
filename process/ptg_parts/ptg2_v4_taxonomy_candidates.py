@@ -6,30 +6,30 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import stat
 import struct
 import uuid
 from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, BinaryIO, Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, AsyncIterator, BinaryIO, Iterable, Iterator, Mapping, Sequence
 
 from sqlalchemy import text
 
-from api.ptg2_code_filters import InferredProviderTaxonomyRule
 from process.ptg_parts.db_tables import _quote_ident
-from process.ptg_parts.ptg2_snapshot_candidates import snapshot_candidate_relation
 from process.ptg_parts.ptg2_manifest_artifacts import (
     PTG2ManifestArtifactError,
 )
+from process.ptg_parts.ptg2_snapshot_candidates import snapshot_candidate_relation
+
+if TYPE_CHECKING:
+    from api.ptg2_code_filters import InferredProviderTaxonomyRule
 
 
 PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_TABLE = "ptg2_v4_inferred_taxonomy_candidate"
 PTG2_V4_NPI_TABLE = "ptg2_v4_npi_scope"
-PTG2_V4_INFERRED_TAXONOMY_PROJECTION_CONTRACT = (
-    "ptg2_v4_inferred_taxonomy_candidates_v3"
-)
+PTG2_V4_INFERRED_TAXONOMY_PROJECTION_CONTRACT = "ptg2_v4_inferred_taxonomy_candidates_v3"
 PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT = "snapshot_npi_live_catalog_individual_v1"
 PTG2_V4_INFERRED_TAXONOMY_VECTOR_FORMAT = "sorted_u32le_v1"
 PTG2_V4_INFERRED_TAXONOMY_PATTERN_FORMAT = "pattern_sorted_u32le_v1"
@@ -39,9 +39,7 @@ PTG2_V4_INFERRED_TAXONOMY_OBSERVE_REPRESENTATION = "observe_v1"
 PTG2_V4_INFERRED_TAXONOMY_OBSERVE_STATUS = "observe_only"
 PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON = "candidate_cap_exceeded"
 PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON = "pattern_projection_cap_exceeded"
-PTG2_V4_INFERRED_TAXONOMY_COMPILER_INPUT_CONTRACT = (
-    "ptg2_v4_inferred_taxonomy_compiler_input_v1"
-)
+PTG2_V4_INFERRED_TAXONOMY_COMPILER_INPUT_CONTRACT = "ptg2_v4_inferred_taxonomy_compiler_input_v1"
 
 PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES = 37_000
 PTG2_V4_MAX_ONLINE_FILTERED_REVERSE_CODE_SETS = 6_600
@@ -179,7 +177,7 @@ class _PatternProjectionCapExceeded(RuntimeError):
 
 _NormalizedRule = tuple[
     bytes,
-    InferredProviderTaxonomyRule,
+    "InferredProviderTaxonomyRule",
     frozenset[str],
 ]
 _NormalizedRules = Sequence[_NormalizedRule]
@@ -208,30 +206,16 @@ def _projection_cap_values() -> dict[str, int]:
     """Return the sealed online bounds in their digest order."""
 
     return {
-        "max_online_filtered_reverse_code_sets": (
-            PTG2_V4_MAX_ONLINE_FILTERED_REVERSE_CODE_SETS
-        ),
-        "max_online_filtered_reverse_code_occurrences": (
-            PTG2_V4_MAX_ONLINE_FILTERED_REVERSE_CODE_OCCURRENCES
-        ),
-        "max_online_inferred_taxonomy_candidates": (
-            PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES
-        ),
-        "max_online_candidate_pattern_projection_members": (
-            PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS
-        ),
+        "max_online_filtered_reverse_code_sets": (PTG2_V4_MAX_ONLINE_FILTERED_REVERSE_CODE_SETS),
+        "max_online_filtered_reverse_code_occurrences": (PTG2_V4_MAX_ONLINE_FILTERED_REVERSE_CODE_OCCURRENCES),
+        "max_online_inferred_taxonomy_candidates": (PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES),
+        "max_online_candidate_pattern_projection_members": (PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS),
         "max_online_inferred_taxonomy_retained_memberships": (
             PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_RETAINED_MEMBERSHIPS
         ),
-        "max_online_inferred_taxonomy_graph_pages": (
-            PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_GRAPH_PAGES
-        ),
-        "max_online_inferred_taxonomy_graph_bytes": (
-            PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_GRAPH_BYTES
-        ),
-        "max_online_inferred_taxonomy_graph_batches": (
-            PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_GRAPH_BATCHES
-        ),
+        "max_online_inferred_taxonomy_graph_pages": (PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_GRAPH_PAGES),
+        "max_online_inferred_taxonomy_graph_bytes": (PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_GRAPH_BYTES),
+        "max_online_inferred_taxonomy_graph_batches": (PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_GRAPH_BATCHES),
     }
 
 
@@ -249,9 +233,7 @@ def inferred_provider_taxonomy_rule_digest(
     """Return the stable identity of one selection rule, not its display text."""
 
     ranges = tuple(sorted((int(start), int(end)) for start, end in rule.ranges))
-    taxonomy_codes = tuple(
-        sorted({str(code).strip().upper() for code in rule.taxonomy_codes})
-    )
+    taxonomy_codes = tuple(sorted({str(code).strip().upper() for code in rule.taxonomy_codes}))
     if (
         not ranges
         or any(start < 0 or end < start for start, end in ranges)
@@ -280,9 +262,7 @@ def pack_inferred_taxonomy_npi_keys(npi_keys: Iterable[int]) -> bytes:
     for raw_npi_key in npi_keys:
         npi_key = int(raw_npi_key)
         if npi_key <= previous_key or npi_key > 0xFFFFFFFF:
-            raise ValueError(
-                "PTG V4 inferred-taxonomy NPI keys must be strict uint32 order"
-            )
+            raise ValueError("PTG V4 inferred-taxonomy NPI keys must be strict uint32 order")
         payload.extend(struct.pack("<I", npi_key))
         previous_key = npi_key
     return bytes(payload)
@@ -298,16 +278,10 @@ def unpack_inferred_taxonomy_npi_keys(
     normalized_count = int(member_count)
     normalized_payload = bytes(payload)
     if normalized_count < 0 or len(normalized_payload) != normalized_count * 4:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate vector has an invalid size"
-        )
-    members = tuple(
-        int(member[0]) for member in struct.iter_unpack("<I", normalized_payload)
-    )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate vector has an invalid size")
+    members = tuple(int(member[0]) for member in struct.iter_unpack("<I", normalized_payload))
     if any(left >= right for left, right in zip(members, members[1:])):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate vector is not strict and ordered"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate vector is not strict and ordered")
     return members
 
 
@@ -341,14 +315,9 @@ def _normalized_pattern_npi_keys(
         try:
             npi_key = int(raw_npi_key)
         except (TypeError, ValueError) as exc:
-            raise ValueError(
-                "PTG V4 inferred-taxonomy pattern NPI key is invalid"
-            ) from exc
+            raise ValueError("PTG V4 inferred-taxonomy pattern NPI key is invalid") from exc
         if npi_key <= previous_npi_key or npi_key > 0xFFFFFFFF:
-            raise ValueError(
-                "PTG V4 inferred-taxonomy pattern NPI keys must be strict "
-                "uint32 order"
-            )
+            raise ValueError("PTG V4 inferred-taxonomy pattern NPI keys must be strict uint32 order")
         normalized_npi_keys.append(npi_key)
         previous_npi_key = npi_key
     return tuple(normalized_npi_keys)
@@ -389,9 +358,7 @@ def _pack_pattern_postings(
         )
     )
     for pattern_key, npi_keys in normalized_patterns:
-        packed_pattern_members.extend(
-            _PATTERN_PAYLOAD_RECORD.pack(pattern_key, len(npi_keys))
-        )
+        packed_pattern_members.extend(_PATTERN_PAYLOAD_RECORD.pack(pattern_key, len(npi_keys)))
         for npi_key in npi_keys:
             packed_pattern_members.extend(struct.pack("<I", npi_key))
     return bytes(packed_pattern_members)
@@ -406,9 +373,7 @@ def pack_inferred_taxonomy_pattern_npi_keys(
         raise ValueError("PTG V4 inferred-taxonomy pattern postings are invalid")
     if not npi_keys_by_pattern:
         return b""
-    normalized_patterns, total_members = _normalized_pattern_postings(
-        npi_keys_by_pattern
-    )
+    normalized_patterns, total_members = _normalized_pattern_postings(npi_keys_by_pattern)
     return _pack_pattern_postings(normalized_patterns, total_members)
 
 
@@ -422,25 +387,19 @@ def _validated_pattern_payload_header(
     normalized_pattern_count = int(pattern_count)
     normalized_member_count = int(pattern_member_count)
     if normalized_pattern_count < 0 or normalized_member_count < 0:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern counts are invalid"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern counts are invalid")
     if not normalized_payload:
         if normalized_pattern_count == 0 and normalized_member_count == 0:
             return normalized_payload, 0, 0
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload is missing"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload is missing")
     if (
         normalized_pattern_count <= 0
         or normalized_member_count < normalized_pattern_count
         or len(normalized_payload) < _PATTERN_PAYLOAD_HEADER.size
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload has an invalid size"
-        )
-    magic, version, encoded_pattern_count, encoded_member_count = (
-        _PATTERN_PAYLOAD_HEADER.unpack_from(normalized_payload)
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload has an invalid size")
+    magic, version, encoded_pattern_count, encoded_member_count = _PATTERN_PAYLOAD_HEADER.unpack_from(
+        normalized_payload
     )
     if (
         magic != _PATTERN_PAYLOAD_MAGIC
@@ -448,9 +407,7 @@ def _validated_pattern_payload_header(
         or encoded_pattern_count != normalized_pattern_count
         or encoded_member_count != normalized_member_count
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload header changed"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload header changed")
     return (
         normalized_payload,
         normalized_pattern_count,
@@ -466,22 +423,16 @@ def _unpack_pattern_record(
 ) -> tuple[int, tuple[int, ...], int]:
     record_end = offset + _PATTERN_PAYLOAD_RECORD.size
     if record_end > len(packed_payload):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload is truncated"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload is truncated")
     pattern_key, member_count = _PATTERN_PAYLOAD_RECORD.unpack_from(
         packed_payload,
         offset,
     )
     if pattern_key <= previous_pattern_key or member_count <= 0:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern postings are not strict"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern postings are not strict")
     member_end = record_end + member_count * 4
     if member_end > len(packed_payload):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload is truncated"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload is truncated")
     npi_keys = tuple(
         member[0]
         for member in struct.iter_unpack(
@@ -490,9 +441,7 @@ def _unpack_pattern_record(
         )
     )
     if any(left >= right for left, right in zip(npi_keys, npi_keys[1:])):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern NPI keys are not strict"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern NPI keys are not strict")
     return pattern_key, npi_keys, member_end
 
 
@@ -504,12 +453,10 @@ def unpack_inferred_taxonomy_pattern_npi_keys(
 ) -> dict[int, tuple[int, ...]]:
     """Decode exact pattern postings while rejecting structural drift."""
 
-    packed_payload, normalized_count, normalized_member_count = (
-        _validated_pattern_payload_header(
-            packed_pattern_payload,
-            pattern_count=pattern_count,
-            pattern_member_count=pattern_member_count,
-        )
+    packed_payload, normalized_count, normalized_member_count = _validated_pattern_payload_header(
+        packed_pattern_payload,
+        pattern_count=pattern_count,
+        pattern_member_count=pattern_member_count,
     )
     if not packed_payload:
         return {}
@@ -524,9 +471,7 @@ def unpack_inferred_taxonomy_pattern_npi_keys(
         npi_keys_by_pattern[pattern_key] = npi_keys
     observed_members = sum(map(len, npi_keys_by_pattern.values()))
     if offset != len(packed_payload) or observed_members != normalized_member_count:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload has trailing data"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload has trailing data")
     return npi_keys_by_pattern
 
 
@@ -580,11 +525,7 @@ def inferred_taxonomy_pattern_member_digest(
         PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION,
         PTG2_V4_INFERRED_TAXONOMY_OBSERVE_REPRESENTATION,
     }:
-        if (
-            normalized_pattern_count != 0
-            or normalized_member_count != 0
-            or normalized_payload
-        ):
+        if normalized_pattern_count != 0 or normalized_member_count != 0 or normalized_payload:
             raise ValueError("PTG V4 direct inferred-taxonomy projection has patterns")
     else:
         try:
@@ -594,9 +535,7 @@ def inferred_taxonomy_pattern_member_digest(
                 pattern_member_count=normalized_member_count,
             )
         except PTG2ManifestArtifactError as exc:
-            raise ValueError(
-                "PTG V4 inferred-taxonomy pattern payload is invalid"
-            ) from exc
+            raise ValueError("PTG V4 inferred-taxonomy pattern payload is invalid") from exc
     encoded_representation = normalized_representation.encode("ascii")
     digest = hashlib.sha256()
     digest.update(_PATTERN_MEMBER_DIGEST_DOMAIN)
@@ -637,9 +576,7 @@ def _catalog_digest(
 def _normalized_rules(
     rules: Iterable[InferredProviderTaxonomyRule],
 ) -> tuple[tuple[bytes, InferredProviderTaxonomyRule, frozenset[str]], ...]:
-    normalized_rules: list[
-        tuple[bytes, InferredProviderTaxonomyRule, frozenset[str]]
-    ] = []
+    normalized_rules: list[tuple[bytes, InferredProviderTaxonomyRule, frozenset[str]]] = []
     seen_digests: set[bytes] = set()
     for rule in rules:
         rule_digest = inferred_provider_taxonomy_rule_digest(rule)
@@ -664,9 +601,7 @@ def inferred_provider_taxonomy_rule_set_digest(
     """Bind publisher identity to the ordered semantic rule set."""
 
     normalized_rules = _normalized_rules(rules)
-    return _rule_set_digest_from_digests(
-        rule_digest for rule_digest, _rule, _codes in normalized_rules
-    )
+    return _rule_set_digest_from_digests(rule_digest for rule_digest, _rule, _codes in normalized_rules)
 
 
 def _rule_set_digest_from_digests(rule_digests: Iterable[bytes]) -> bytes:
@@ -743,9 +678,7 @@ def _open_private_artifact_parent(
     try:
         parent_metadata = artifact_parent.lstat()
     except OSError as exc:
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy artifact directory is unavailable"
-        ) from exc
+        raise RuntimeError("PTG V4 inferred-taxonomy artifact directory is unavailable") from exc
     if (
         artifact_parent.is_symlink()
         or not stat.S_ISDIR(parent_metadata.st_mode)
@@ -754,24 +687,14 @@ def _open_private_artifact_parent(
     ):
         raise RuntimeError("PTG V4 inferred-taxonomy artifact directory is not private")
     resolved_parent = artifact_parent.resolve(strict=True)
-    directory_flags = (
-        os.O_RDONLY
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_DIRECTORY", 0)
-        | _nofollow_flag()
-    )
+    directory_flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_DIRECTORY", 0) | _nofollow_flag()
     try:
         directory_descriptor = os.open(resolved_parent, directory_flags)
     except OSError as exc:
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy artifact directory is unsafe"
-        ) from exc
+        raise RuntimeError("PTG V4 inferred-taxonomy artifact directory is unsafe") from exc
     try:
         opened_metadata = os.fstat(directory_descriptor)
-        if (
-            not _is_same_node(opened_metadata, parent_metadata)
-            or stat.S_IMODE(opened_metadata.st_mode) & 0o077
-        ):
+        if not _is_same_node(opened_metadata, parent_metadata) or stat.S_IMODE(opened_metadata.st_mode) & 0o077:
             raise RuntimeError("PTG V4 inferred-taxonomy artifact directory changed")
         yield resolved_parent, directory_descriptor
     finally:
@@ -793,13 +716,7 @@ def _create_private_artifact(
     artifact_name: str,
     artifact_bytes: bytes,
 ) -> None:
-    flags = (
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_CLOEXEC", 0)
-        | _nofollow_flag()
-    )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0) | _nofollow_flag()
     descriptor = os.open(
         artifact_name,
         flags,
@@ -839,9 +756,7 @@ def _exclusive_fsynced_artifact(
     except FileNotFoundError:
         existing_metadata = None
     except OSError as exc:
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy member artifact is unavailable"
-        ) from exc
+        raise RuntimeError("PTG V4 inferred-taxonomy member artifact is unavailable") from exc
     if existing_metadata is not None:
         if normalized_path.is_symlink():
             raise RuntimeError("PTG V4 inferred-taxonomy member artifact is unsafe")
@@ -884,8 +799,7 @@ def _candidate_evidence_rows(
         if npi < 1_000_000_000 or npi > 9_999_999_999:
             raise RuntimeError("PTG V4 inferred-taxonomy NPI is invalid")
         matched_codes = frozenset(
-            str(code).strip().upper()
-            for code in (catalog_row.get("matched_taxonomy_codes") or ())
+            str(code).strip().upper() for code in (catalog_row.get("matched_taxonomy_codes") or ())
         )
         selected_codes = tuple(sorted(matched_codes & rule_codes))
         if not selected_codes:
@@ -946,13 +860,10 @@ async def _validate_stable_catalog_transaction(session: Any) -> None:
             """
         )
     )
-    transaction_rows = tuple(
-        _row_mapping(transaction_entry) for transaction_entry in transaction_query
-    )
+    transaction_rows = tuple(_row_mapping(transaction_entry) for transaction_entry in transaction_query)
     if (
         len(transaction_rows) != 1
-        or transaction_rows[0].get("isolation")
-        not in {"repeatable read", "serializable"}
+        or transaction_rows[0].get("isolation") not in {"repeatable read", "serializable"}
         or transaction_rows[0].get("read_only") != "on"
     ):
         raise RuntimeError("PTG V4 inferred-taxonomy catalog transaction is not stable")
@@ -1027,9 +938,7 @@ async def prepare_v4_taxonomy_input(
 
     normalized_rules = _normalized_rules(rules)
     if len(normalized_rules) != _COMPILER_INPUT_RULE_COUNT:
-        raise ValueError(
-            "PTG V4 inferred-taxonomy compiler input needs exactly 10 rules"
-        )
+        raise ValueError("PTG V4 inferred-taxonomy compiler input needs exactly 10 rules")
     stage = _quote_ident(_safe_stage_table_name(npi_scope_stage_table))
     catalog_schema = _quote_ident(schema_name)
     stage_schema = _quote_ident(npi_scope_stage_schema_name or schema_name)
@@ -1148,9 +1057,7 @@ def _shape_projection_manifest(
         raw_observe_count = raw_row.get("observe_count_lower_bound")
         if isinstance(raw_observe_count, bool):
             raise RuntimeError("PTG V4 inferred-taxonomy observe witness is invalid")
-        observe_count_lower_bound = (
-            None if raw_observe_count is None else int(raw_observe_count)
-        )
+        observe_count_lower_bound = None if raw_observe_count is None else int(raw_observe_count)
         row_pattern_count = int(raw_row["pattern_count"])
         pattern_member_count = int(raw_row["pattern_member_count"])
         pattern_member_bytes = int(raw_row["pattern_member_bytes"])
@@ -1166,9 +1073,7 @@ def _shape_projection_manifest(
             or row_pattern_count < 0
             or pattern_member_count < 0
             or pattern_member_bytes != len(pattern_payload)
-            or (
-                previous_rule_digest is not None and rule_digest <= previous_rule_digest
-            )
+            or (previous_rule_digest is not None and rule_digest <= previous_rule_digest)
         ):
             raise RuntimeError("PTG V4 inferred-taxonomy candidate manifest is invalid")
         try:
@@ -1189,89 +1094,53 @@ def _shape_projection_manifest(
                 packed_pattern_payload=pattern_payload,
             )
         except (PTG2ManifestArtifactError, ValueError) as exc:
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy candidate manifest changed"
-            ) from exc
+            raise RuntimeError("PTG V4 inferred-taxonomy candidate manifest changed") from exc
         candidate_member_set = frozenset(candidate_members)
-        posting_member_set = frozenset(
-            npi_key for npi_keys in npi_keys_by_pattern.values() for npi_key in npi_keys
-        )
-        is_pattern_projection = representation == (
-            PTG2_V4_INFERRED_TAXONOMY_PATTERN_REPRESENTATION
-        )
-        is_direct_projection = representation == (
-            PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION
-        )
-        is_observe_projection = representation == (
-            PTG2_V4_INFERRED_TAXONOMY_OBSERVE_REPRESENTATION
-        )
+        posting_member_set = frozenset(npi_key for npi_keys in npi_keys_by_pattern.values() for npi_key in npi_keys)
+        is_pattern_projection = representation == (PTG2_V4_INFERRED_TAXONOMY_PATTERN_REPRESENTATION)
+        is_direct_projection = representation == (PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION)
+        is_observe_projection = representation == (PTG2_V4_INFERRED_TAXONOMY_OBSERVE_REPRESENTATION)
         if not (is_pattern_projection or is_direct_projection or is_observe_projection):
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy projection representation is invalid"
-            )
+            raise RuntimeError("PTG V4 inferred-taxonomy projection representation is invalid")
         if is_observe_projection:
-            is_candidate_cap_observe = observe_reason == (
-                PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON
-            )
-            is_pattern_cap_observe = observe_reason == (
-                PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON
-            )
+            is_candidate_cap_observe = observe_reason == (PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON)
+            is_pattern_cap_observe = observe_reason == (PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON)
             if (
                 not (is_candidate_cap_observe or is_pattern_cap_observe)
                 or observe_count_lower_bound is None
                 or (
                     is_candidate_cap_observe
                     and (
-                        member_count
-                        != caps_by_name["max_online_inferred_taxonomy_candidates"] + 1
-                        or observe_count_lower_bound
-                        != caps_by_name["max_online_inferred_taxonomy_candidates"] + 1
+                        member_count != caps_by_name["max_online_inferred_taxonomy_candidates"] + 1
+                        or observe_count_lower_bound != caps_by_name["max_online_inferred_taxonomy_candidates"] + 1
                     )
                 )
                 or (
                     is_pattern_cap_observe
                     and (
-                        member_count
-                        > caps_by_name["max_online_inferred_taxonomy_candidates"]
+                        member_count > caps_by_name["max_online_inferred_taxonomy_candidates"]
                         or observe_count_lower_bound
-                        != caps_by_name[
-                            "max_online_candidate_pattern_projection_members"
-                        ]
-                        + 1
+                        != caps_by_name["max_online_candidate_pattern_projection_members"] + 1
                     )
                 )
                 or row_pattern_count != 0
                 or pattern_member_count != 0
                 or pattern_member_bytes != 0
             ):
-                raise RuntimeError(
-                    "PTG V4 inferred-taxonomy observe witness is invalid"
-                )
+                raise RuntimeError("PTG V4 inferred-taxonomy observe witness is invalid")
         elif (
             observe_reason is not None
             or observe_count_lower_bound is not None
             or member_count > caps_by_name["max_online_inferred_taxonomy_candidates"]
-            or pattern_member_count
-            > caps_by_name["max_online_candidate_pattern_projection_members"]
+            or pattern_member_count > caps_by_name["max_online_candidate_pattern_projection_members"]
         ):
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy projection exceeds its online cap"
-            )
+            raise RuntimeError("PTG V4 inferred-taxonomy projection exceeds its online cap")
         if any(npi_key >= normalized_npi_count for npi_key in candidate_members):
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy candidate exceeds its NPI root"
-            )
-        if any(
-            pattern_key >= normalized_pattern_count
-            for pattern_key in npi_keys_by_pattern
-        ):
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy pattern exceeds its pattern root"
-            )
+            raise RuntimeError("PTG V4 inferred-taxonomy candidate exceeds its NPI root")
+        if any(pattern_key >= normalized_pattern_count for pattern_key in npi_keys_by_pattern):
+            raise RuntimeError("PTG V4 inferred-taxonomy pattern exceeds its pattern root")
         if is_pattern_projection and posting_member_set != candidate_member_set:
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy pattern projection is incomplete"
-            )
+            raise RuntimeError("PTG V4 inferred-taxonomy pattern projection is incomplete")
         if (
             not is_pattern_projection
             and not is_observe_projection
@@ -1280,8 +1149,7 @@ def _shape_projection_manifest(
         ):
             raise RuntimeError("PTG V4 inferred-taxonomy pattern projection is missing")
         if (
-            raw_row.get("catalog_contract")
-            != PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT
+            raw_row.get("catalog_contract") != PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT
             or raw_row.get("vector_format") != PTG2_V4_INFERRED_TAXONOMY_VECTOR_FORMAT
             or inferred_taxonomy_member_digest(
                 rule_digest,
@@ -1330,9 +1198,7 @@ def _shape_projection_manifest(
         previous_rule_digest = rule_digest
     if not digest_entries:
         raise RuntimeError("PTG V4 inferred-taxonomy projection has no rule evidence")
-    rule_set_digest = _rule_set_digest_from_digests(
-        rule_digest for rule_digest, _is_observe, _entry in digest_entries
-    )
+    rule_set_digest = _rule_set_digest_from_digests(rule_digest for rule_digest, _is_observe, _entry in digest_entries)
     digest = hashlib.sha256()
     digest.update(_PROJECTION_DIGEST_DOMAIN)
     _update_projection_cap_digest(digest, caps_by_name)
@@ -1404,9 +1270,7 @@ def _validate_projection_manifest(
     """Validate and canonicalize one optional sealed projection descriptor."""
 
     if not isinstance(manifest, Mapping):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection manifest is invalid"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection manifest is invalid")
     cap_fields = tuple(_projection_cap_values())
     aggregate_fields = (
         "rule_count",
@@ -1430,19 +1294,14 @@ def _validate_projection_manifest(
         "observe_only_rules",
     }
     if set(manifest) != required_fields:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection manifest fields changed"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection manifest fields changed")
     if (
         manifest.get("contract") != PTG2_V4_INFERRED_TAXONOMY_PROJECTION_CONTRACT
-        or manifest.get("catalog_contract")
-        != PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT
+        or manifest.get("catalog_contract") != PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT
         or manifest.get("vector_format") != PTG2_V4_INFERRED_TAXONOMY_VECTOR_FORMAT
         or manifest.get("pattern_format") != PTG2_V4_INFERRED_TAXONOMY_PATTERN_FORMAT
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection contract is incompatible"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection contract is incompatible")
     integer_fields = (*cap_fields, *aggregate_fields)
     try:
         integer_by_field = {
@@ -1451,34 +1310,23 @@ def _validate_projection_manifest(
             if not isinstance(manifest[field_name], bool)
         }
     except (TypeError, ValueError) as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection counts are invalid"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection counts are invalid") from exc
     if len(integer_by_field) != len(integer_fields):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection counts are invalid"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection counts are invalid")
     if (
         any(integer_by_field[field_name] <= 0 for field_name in cap_fields)
         or any(integer_by_field[field_name] < 0 for field_name in aggregate_fields)
-        or integer_by_field["rule_count"] + integer_by_field["observe_only_rule_count"]
-        <= 0
+        or integer_by_field["rule_count"] + integer_by_field["observe_only_rule_count"] <= 0
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection bounds are invalid"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection bounds are invalid")
     raw_rules = manifest.get("rules")
     raw_observe_rules = manifest.get("observe_only_rules")
     if not isinstance(raw_rules, (list, tuple)) or not isinstance(
         raw_observe_rules,
         (list, tuple),
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection rules are invalid"
-        )
-    caps_by_name = {
-        field_name: integer_by_field[field_name] for field_name in cap_fields
-    }
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection rules are invalid")
+    caps_by_name = {field_name: integer_by_field[field_name] for field_name in cap_fields}
     canonical_rules: list[dict[str, Any]] = []
     canonical_observe_rules: list[dict[str, Any]] = []
     digest_entries: list[tuple[bytes, bool, dict[str, Any]]] = []
@@ -1502,16 +1350,12 @@ def _validate_projection_manifest(
     }
     for raw_rule in raw_rules:
         if not isinstance(raw_rule, Mapping) or set(raw_rule) != rule_fields:
-            raise PTG2ManifestArtifactError(
-                "PTG V4 inferred-taxonomy projection rule fields changed"
-            )
+            raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection rule fields changed")
         try:
             rule_digest = bytes.fromhex(str(raw_rule["rule_digest"]))
             catalog_digest = bytes.fromhex(str(raw_rule["catalog_digest"]))
             member_digest = bytes.fromhex(str(raw_rule["member_digest"]))
-            pattern_member_digest = bytes.fromhex(
-                str(raw_rule["pattern_member_digest"])
-            )
+            pattern_member_digest = bytes.fromhex(str(raw_rule["pattern_member_digest"]))
             member_count = int(raw_rule["member_count"])
             packed_byte_count = int(raw_rule["packed_byte_count"])
             pattern_count = int(raw_rule["pattern_count"])
@@ -1519,9 +1363,7 @@ def _validate_projection_manifest(
             pattern_member_bytes = int(raw_rule["pattern_member_bytes"])
             representation = str(raw_rule["representation"])
         except (TypeError, ValueError) as exc:
-            raise PTG2ManifestArtifactError(
-                "PTG V4 inferred-taxonomy projection rule is invalid"
-            ) from exc
+            raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection rule is invalid") from exc
         integer_rule_fields = (
             "member_count",
             "packed_byte_count",
@@ -1529,55 +1371,33 @@ def _validate_projection_manifest(
             "pattern_member_count",
             "pattern_member_bytes",
         )
-        is_direct_projection = representation == (
-            PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION
-        )
-        is_pattern_projection = representation == (
-            PTG2_V4_INFERRED_TAXONOMY_PATTERN_REPRESENTATION
-        )
+        is_direct_projection = representation == (PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION)
+        is_pattern_projection = representation == (PTG2_V4_INFERRED_TAXONOMY_PATTERN_REPRESENTATION)
         pattern_size = (
-            _PATTERN_PAYLOAD_HEADER.size
-            + pattern_count * _PATTERN_PAYLOAD_RECORD.size
-            + pattern_member_count * 4
+            _PATTERN_PAYLOAD_HEADER.size + pattern_count * _PATTERN_PAYLOAD_RECORD.size + pattern_member_count * 4
         )
         if (
-            any(
-                isinstance(raw_rule[field_name], bool)
-                for field_name in integer_rule_fields
-            )
+            any(isinstance(raw_rule[field_name], bool) for field_name in integer_rule_fields)
             or len(rule_digest) != 32
             or len(catalog_digest) != 32
             or len(member_digest) != 32
             or len(pattern_member_digest) != 32
             or member_count < 0
             or packed_byte_count != member_count * 4
-            or member_count
-            > integer_by_field["max_online_inferred_taxonomy_candidates"]
+            or member_count > integer_by_field["max_online_inferred_taxonomy_candidates"]
             or pattern_count < 0
             or pattern_member_count < 0
-            or pattern_member_count
-            > integer_by_field["max_online_candidate_pattern_projection_members"]
+            or pattern_member_count > integer_by_field["max_online_candidate_pattern_projection_members"]
             or pattern_member_bytes < 0
-            or (
-                is_direct_projection
-                and any((pattern_count, pattern_member_count, pattern_member_bytes))
-            )
+            or (is_direct_projection and any((pattern_count, pattern_member_count, pattern_member_bytes)))
             or (
                 is_pattern_projection
-                and (
-                    pattern_count <= 0
-                    or pattern_member_count < pattern_count
-                    or pattern_member_bytes != pattern_size
-                )
+                and (pattern_count <= 0 or pattern_member_count < pattern_count or pattern_member_bytes != pattern_size)
             )
             or not (is_direct_projection or is_pattern_projection)
-            or (
-                previous_rule_digest is not None and rule_digest <= previous_rule_digest
-            )
+            or (previous_rule_digest is not None and rule_digest <= previous_rule_digest)
         ):
-            raise PTG2ManifestArtifactError(
-                "PTG V4 inferred-taxonomy projection rule is invalid"
-            )
+            raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection rule is invalid")
         canonical_rule_by_field = {
             "rule_digest": rule_digest.hex(),
             "catalog_digest": catalog_digest.hex(),
@@ -1613,23 +1433,17 @@ def _validate_projection_manifest(
     }
     for raw_rule in raw_observe_rules:
         if not isinstance(raw_rule, Mapping) or set(raw_rule) != observe_rule_fields:
-            raise PTG2ManifestArtifactError(
-                "PTG V4 inferred-taxonomy observe rule fields changed"
-            )
+            raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy observe rule fields changed")
         try:
             rule_digest = bytes.fromhex(str(raw_rule["rule_digest"]))
             catalog_digest = bytes.fromhex(str(raw_rule["catalog_digest"]))
             member_digest = bytes.fromhex(str(raw_rule["member_digest"]))
-            pattern_member_digest = bytes.fromhex(
-                str(raw_rule["pattern_member_digest"])
-            )
+            pattern_member_digest = bytes.fromhex(str(raw_rule["pattern_member_digest"]))
             member_count = int(raw_rule["member_count"])
             observed_count_lower_bound = int(raw_rule["observed_count_lower_bound"])
             packed_byte_count = int(raw_rule["packed_byte_count"])
         except (TypeError, ValueError) as exc:
-            raise PTG2ManifestArtifactError(
-                "PTG V4 inferred-taxonomy observe rule is invalid"
-            ) from exc
+            raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy observe rule is invalid") from exc
         expected_pattern_member_digest = (
             inferred_taxonomy_pattern_member_digest(
                 rule_digest,
@@ -1654,36 +1468,22 @@ def _validate_projection_manifest(
             or raw_rule.get("status") != PTG2_V4_INFERRED_TAXONOMY_OBSERVE_STATUS
             or not (
                 (
-                    raw_rule.get("reason")
-                    == PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON
-                    and member_count
-                    == integer_by_field["max_online_inferred_taxonomy_candidates"] + 1
-                    and observed_count_lower_bound
-                    == integer_by_field["max_online_inferred_taxonomy_candidates"] + 1
+                    raw_rule.get("reason") == PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON
+                    and member_count == integer_by_field["max_online_inferred_taxonomy_candidates"] + 1
+                    and observed_count_lower_bound == integer_by_field["max_online_inferred_taxonomy_candidates"] + 1
                 )
                 or (
-                    raw_rule.get("reason")
-                    == PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON
-                    and member_count
-                    <= integer_by_field["max_online_inferred_taxonomy_candidates"]
+                    raw_rule.get("reason") == PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON
+                    and member_count <= integer_by_field["max_online_inferred_taxonomy_candidates"]
                     and observed_count_lower_bound
-                    == integer_by_field[
-                        "max_online_candidate_pattern_projection_members"
-                    ]
-                    + 1
+                    == integer_by_field["max_online_candidate_pattern_projection_members"] + 1
                 )
             )
-            or raw_rule.get("representation")
-            != PTG2_V4_INFERRED_TAXONOMY_OBSERVE_REPRESENTATION
+            or raw_rule.get("representation") != PTG2_V4_INFERRED_TAXONOMY_OBSERVE_REPRESENTATION
             or pattern_member_digest != expected_pattern_member_digest
-            or (
-                previous_observe_rule_digest is not None
-                and rule_digest <= previous_observe_rule_digest
-            )
+            or (previous_observe_rule_digest is not None and rule_digest <= previous_observe_rule_digest)
         ):
-            raise PTG2ManifestArtifactError(
-                "PTG V4 inferred-taxonomy observe rule is invalid"
-            )
+            raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy observe rule is invalid")
         canonical_rule_by_field = {
             "rule_digest": rule_digest.hex(),
             "catalog_digest": catalog_digest.hex(),
@@ -1709,15 +1509,11 @@ def _validate_projection_manifest(
             ordered_digest_entries[1:],
         )
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy rule status is duplicated"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy rule status is duplicated")
     try:
         raw_rule_set_digest = bytes.fromhex(str(manifest.get("rule_set_digest") or ""))
     except ValueError as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy rule-set digest is invalid"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy rule-set digest is invalid") from exc
     rule_set_digest = _digest_bytes(
         raw_rule_set_digest,
         label="inferred-taxonomy rule-set digest",
@@ -1727,9 +1523,7 @@ def _validate_projection_manifest(
             rule_digest for rule_digest, _is_observe, _entry in ordered_digest_entries
         )
     except ValueError as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy rule-set digest is invalid"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy rule-set digest is invalid") from exc
     digest = hashlib.sha256()
     digest.update(_PROJECTION_DIGEST_DOMAIN)
     _update_projection_cap_digest(digest, caps_by_name)
@@ -1743,13 +1537,9 @@ def _validate_projection_manifest(
         else:
             _update_projection_rule_digest(digest, canonical_rule_by_field)
     try:
-        raw_projection_digest = bytes.fromhex(
-            str(manifest.get("projection_digest") or "")
-        )
+        raw_projection_digest = bytes.fromhex(str(manifest.get("projection_digest") or ""))
     except ValueError as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection digest is invalid"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection digest is invalid") from exc
     projection_digest = _digest_bytes(
         raw_projection_digest,
         label="inferred-taxonomy projection digest",
@@ -1765,9 +1555,7 @@ def _validate_projection_manifest(
         or rule_set_digest != expected_rule_set_digest
         or digest.digest() != projection_digest
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection digest changed"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection digest changed")
     return {
         "contract": PTG2_V4_INFERRED_TAXONOMY_PROJECTION_CONTRACT,
         "catalog_contract": PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT,
@@ -1807,27 +1595,19 @@ def _projection_rule_from_manifest(
         pattern_member_count=int(raw_rule["pattern_member_count"]),
         pattern_member_bytes=int(raw_rule["pattern_member_bytes"]),
         pattern_member_digest=bytes.fromhex(raw_rule["pattern_member_digest"]),
-        max_online_filtered_reverse_code_sets=int(
-            canonical_manifest["max_online_filtered_reverse_code_sets"]
-        ),
+        max_online_filtered_reverse_code_sets=int(canonical_manifest["max_online_filtered_reverse_code_sets"]),
         max_online_filtered_reverse_code_occurrences=int(
             canonical_manifest["max_online_filtered_reverse_code_occurrences"]
         ),
-        max_online_inferred_taxonomy_candidates=int(
-            canonical_manifest["max_online_inferred_taxonomy_candidates"]
-        ),
+        max_online_inferred_taxonomy_candidates=int(canonical_manifest["max_online_inferred_taxonomy_candidates"]),
         max_online_candidate_pattern_projection_members=int(
             canonical_manifest["max_online_candidate_pattern_projection_members"]
         ),
         max_online_inferred_taxonomy_retained_memberships=int(
             canonical_manifest["max_online_inferred_taxonomy_retained_memberships"]
         ),
-        max_online_inferred_taxonomy_graph_pages=int(
-            canonical_manifest["max_online_inferred_taxonomy_graph_pages"]
-        ),
-        max_online_inferred_taxonomy_graph_bytes=int(
-            canonical_manifest["max_online_inferred_taxonomy_graph_bytes"]
-        ),
+        max_online_inferred_taxonomy_graph_pages=int(canonical_manifest["max_online_inferred_taxonomy_graph_pages"]),
+        max_online_inferred_taxonomy_graph_bytes=int(canonical_manifest["max_online_inferred_taxonomy_graph_bytes"]),
         max_online_inferred_taxonomy_graph_batches=int(
             canonical_manifest["max_online_inferred_taxonomy_graph_batches"]
         ),
@@ -1850,13 +1630,10 @@ def resolve_inferred_taxonomy_projection_rule_manifest(
                 normalized_rule_digest,
             )
     if any(
-        raw_rule["rule_digest"] == normalized_rule_digest.hex()
-        for raw_rule in canonical_manifest["observe_only_rules"]
+        raw_rule["rule_digest"] == normalized_rule_digest.hex() for raw_rule in canonical_manifest["observe_only_rules"]
     ):
         return None
-    raise PTG2ManifestArtifactError(
-        "PTG V4 inferred-taxonomy rule is not in the sealed projection"
-    )
+    raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy rule is not in the sealed projection")
 
 
 def inferred_taxonomy_projection_rule_manifest(
@@ -1882,10 +1659,7 @@ def _normalized_root_identity(
     if isinstance(pattern_count, bool):
         raise ValueError("PTG V4 inferred-taxonomy root identity is invalid")
     normalized_pattern_count = int(pattern_count)
-    if (
-        normalized_representation == PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION
-        and normalized_pattern_count == 0
-    ):
+    if normalized_representation == PTG2_V4_INFERRED_TAXONOMY_DIRECT_REPRESENTATION and normalized_pattern_count == 0:
         return normalized_representation, normalized_pattern_count
     if (
         normalized_representation == PTG2_V4_INFERRED_TAXONOMY_PATTERN_REPRESENTATION
@@ -1941,36 +1715,21 @@ def _transpose_candidate_patterns(
             if isinstance(raw_pattern_key, bool):
                 raise RuntimeError("PTG V4 inferred-taxonomy pattern key is invalid")
             pattern_key = int(raw_pattern_key)
-            if (
-                pattern_key <= previous_pattern_key
-                or pattern_key < 0
-                or pattern_key >= root_pattern_count
-            ):
-                raise RuntimeError(
-                    "PTG V4 inferred-taxonomy pattern key is outside its root"
-                )
+            if pattern_key <= previous_pattern_key or pattern_key < 0 or pattern_key >= root_pattern_count:
+                raise RuntimeError("PTG V4 inferred-taxonomy pattern key is outside its root")
             npi_keys_by_pattern.setdefault(pattern_key, []).append(npi_key)
             previous_pattern_key = pattern_key
             observed_member_count += 1
-            if (
-                observed_member_count
-                > PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS
-            ):
+            if observed_member_count > PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS:
                 raise _PatternProjectionCapExceeded(
-                    "PTG V4 inferred-taxonomy pattern projection exceeds the "
-                    "online cap"
+                    "PTG V4 inferred-taxonomy pattern projection exceeds the online cap"
                 )
     projected_npi_keys = frozenset(
-        npi_key
-        for pattern_npi_keys in npi_keys_by_pattern.values()
-        for npi_key in pattern_npi_keys
+        npi_key for pattern_npi_keys in npi_keys_by_pattern.values() for npi_key in pattern_npi_keys
     )
     if projected_npi_keys != frozenset(candidate_npi_keys):
         raise RuntimeError("PTG V4 inferred-taxonomy pattern evidence is incomplete")
-    return {
-        pattern_key: tuple(npi_keys)
-        for pattern_key, npi_keys in sorted(npi_keys_by_pattern.items())
-    }
+    return {pattern_key: tuple(npi_keys) for pattern_key, npi_keys in sorted(npi_keys_by_pattern.items())}
 
 
 async def _candidate_pattern_postings_for_rule(
@@ -2024,9 +1783,7 @@ def _normalized_persisted_projection_rows(
             )
             for field_name in _COMPILER_STAGE_COLUMNS
         }
-        for projected_row in (
-            _row_mapping(raw_projected_row) for raw_projected_row in rows
-        )
+        for projected_row in (_row_mapping(raw_projected_row) for raw_projected_row in rows)
     )
 
 
@@ -2054,11 +1811,7 @@ async def remove_v4_taxonomy_stage(
     """Drop one session-local candidate stage without cascading."""
 
     stage = _safe_stage_table_name(stage_table)
-    await session.execute(
-        text(
-            f"DROP TABLE IF EXISTS {_quote_ident('pg_temp')}." f"{_quote_ident(stage)}"
-        )
-    )
+    await session.execute(text(f"DROP TABLE IF EXISTS {_quote_ident('pg_temp')}.{_quote_ident(stage)}"))
 
 
 def _taxonomy_stage_create_sql(stage: str) -> str:
@@ -2128,9 +1881,7 @@ def _assert_copy_unchanged(
         or copied_metadata.st_mtime_ns != opened_metadata.st_mtime_ns
         or _stream_sha256(copy_stream) != expected_sha256
     ):
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy compiler COPY changed during staging"
-        )
+        raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY changed during staging")
 
 
 def _validate_named_copy(
@@ -2146,9 +1897,7 @@ def _validate_named_copy(
             follow_symlinks=False,
         )
     except OSError as exc:
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy compiler COPY is unavailable"
-        ) from exc
+        raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY is unavailable") from exc
     if (
         not stat.S_ISREG(named_metadata.st_mode)
         or named_metadata.st_nlink != 1
@@ -2168,9 +1917,7 @@ def _open_taxonomy_copy(
     try:
         path_metadata = copy_path.lstat()
     except OSError as exc:
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy compiler COPY is unavailable"
-        ) from exc
+        raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY is unavailable") from exc
     if copy_path.is_symlink() or not stat.S_ISREG(path_metadata.st_mode):
         raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY is invalid")
     with _open_private_artifact_parent(copy_path) as (
@@ -2231,9 +1978,7 @@ async def _copy_taxonomy_stage(
         )
         copy_to_table = getattr(driver_connection, "copy_to_table", None)
         if copy_to_table is None:
-            raise NotImplementedError(
-                "active database driver does not expose binary COPY"
-            )
+            raise NotImplementedError("active database driver does not expose binary COPY")
         await copy_to_table(
             stage_table,
             source=copy_stream,
@@ -2266,14 +2011,8 @@ def _validated_copy_identity(
     try:
         path_metadata = path.lstat()
     except OSError as exc:
-        raise RuntimeError(
-            "PTG V4 inferred-taxonomy compiler COPY is unavailable"
-        ) from exc
-    if (
-        path.is_symlink()
-        or not stat.S_ISREG(path_metadata.st_mode)
-        or path_metadata.st_size != normalized_byte_count
-    ):
+        raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY is unavailable") from exc
+    if path.is_symlink() or not stat.S_ISREG(path_metadata.st_mode) or path_metadata.st_size != normalized_byte_count:
         raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY is invalid")
     with _open_private_artifact_parent(path) as (
         resolved_parent,
@@ -2315,14 +2054,10 @@ async def stage_v4_taxonomy_copy(
             expected_byte_count=normalized_byte_count,
             expected_sha256=normalized_sha256,
         )
-        row_count_query = await session.execute(
-            text(f"SELECT COUNT(*)::bigint FROM " f"{_quote_ident('pg_temp')}.{stage}")
-        )
+        row_count_query = await session.execute(text(f"SELECT COUNT(*)::bigint FROM {_quote_ident('pg_temp')}.{stage}"))
         row_count = int(row_count_query.scalar() or 0)
         if row_count != _COMPILER_INPUT_RULE_COUNT:
-            raise RuntimeError(
-                "PTG V4 inferred-taxonomy compiler COPY rule count changed"
-            )
+            raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY rule count changed")
     except BaseException:
         with suppress(BaseException):
             await remove_v4_taxonomy_stage(
@@ -2456,14 +2191,9 @@ def _validate_selected_stage_rules(
     stage_rows: tuple[dict[str, Any], ...],
     normalized_rules: _NormalizedRules,
 ) -> None:
-    expected_rule_digests = tuple(
-        rule_digest for rule_digest, _rule, _codes in normalized_rules
-    )
+    expected_rule_digests = tuple(rule_digest for rule_digest, _rule, _codes in normalized_rules)
     staged_rule_digests = tuple(candidate["rule_digest"] for candidate in stage_rows)
-    if (
-        len(stage_rows) != _COMPILER_INPUT_RULE_COUNT
-        or staged_rule_digests != expected_rule_digests
-    ):
+    if len(stage_rows) != _COMPILER_INPUT_RULE_COUNT or staged_rule_digests != expected_rule_digests:
         raise RuntimeError("PTG V4 inferred-taxonomy compiler COPY rules changed")
 
 
@@ -2527,17 +2257,11 @@ async def publish_v4_taxonomy_stage(
 
     normalized_rules = _normalized_rules(rules)
     if len(normalized_rules) != _COMPILER_INPUT_RULE_COUNT:
-        raise ValueError(
-            "PTG V4 inferred-taxonomy prepared publication needs exactly " "10 rules"
-        )
-    normalized_npi_count, normalized_pattern_count = _validated_taxonomy_root_bounds(
-        npi_count, pattern_count
-    )
+        raise ValueError("PTG V4 inferred-taxonomy prepared publication needs exactly 10 rules")
+    normalized_npi_count, normalized_pattern_count = _validated_taxonomy_root_bounds(npi_count, pattern_count)
     normalized_stage_table = _safe_stage_table_name(stage_table)
     schema = _quote_ident(schema_name)
-    stage_relation = (
-        f"{_quote_ident('pg_temp')}." f"{_quote_ident(normalized_stage_table)}"
-    )
+    stage_relation = f"{_quote_ident('pg_temp')}.{_quote_ident(normalized_stage_table)}"
     table = _quote_ident(PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_TABLE)
 
     from process.ptg_parts.ptg2_v4_snapshot_maps import (
@@ -2629,14 +2353,10 @@ async def publish_v4_inferred_taxonomy_candidates(
             {
                 "snapshot_key": int(snapshot_key),
                 "taxonomy_codes": tuple(sorted(rule_codes)),
-                "candidate_limit": (
-                    PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES + 1
-                ),
+                "candidate_limit": (PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES + 1),
             },
         )
-        catalog_rows = tuple(
-            _row_mapping(catalog_result_row) for catalog_result_row in catalog_result
-        )
+        catalog_rows = tuple(_row_mapping(catalog_result_row) for catalog_result_row in catalog_result)
         for catalog_row in catalog_rows:
             npi_key = int(catalog_row["npi_key"])
             npi = int(catalog_row["npi"])
@@ -2645,32 +2365,21 @@ async def publish_v4_inferred_taxonomy_candidates(
             if npi < 1_000_000_000 or npi > 9_999_999_999:
                 raise RuntimeError("PTG V4 inferred-taxonomy NPI is invalid")
             matched_codes = frozenset(
-                str(code).strip().upper()
-                for code in (catalog_row.get("matched_taxonomy_codes") or ())
+                str(code).strip().upper() for code in (catalog_row.get("matched_taxonomy_codes") or ())
             )
             selected_codes = tuple(sorted(matched_codes & rule_codes))
             if not selected_codes:
                 raise RuntimeError("PTG V4 inferred-taxonomy catalog evidence changed")
-            evidence_by_rule_digest[rule_digest].append(
-                _CandidateEvidence(npi_key, npi, selected_codes)
-            )
+            evidence_by_rule_digest[rule_digest].append(_CandidateEvidence(npi_key, npi, selected_codes))
 
     expected_rows: list[dict[str, Any]] = []
     for rule_digest, _rule, _rule_codes in normalized_rules:
         evidence_rows = tuple(evidence_by_rule_digest[rule_digest])
         npi_keys = tuple(evidence_row.npi_key for evidence_row in evidence_rows)
-        is_candidate_cap_exceeded = (
-            len(npi_keys) > PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES
-        )
-        observe_reason = (
-            PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON
-            if is_candidate_cap_exceeded
-            else None
-        )
+        is_candidate_cap_exceeded = len(npi_keys) > PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES
+        observe_reason = PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_CAP_REASON if is_candidate_cap_exceeded else None
         observe_count_lower_bound = (
-            PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES + 1
-            if is_candidate_cap_exceeded
-            else None
+            PTG2_V4_MAX_ONLINE_INFERRED_TAXONOMY_CANDIDATES + 1 if is_candidate_cap_exceeded else None
         )
         packed_candidate_keys = pack_inferred_taxonomy_npi_keys(npi_keys)
         npi_keys_by_pattern: dict[int, tuple[int, ...]] = {}
@@ -2690,21 +2399,14 @@ async def publish_v4_inferred_taxonomy_candidates(
                 )
             except _PatternProjectionCapExceeded:
                 observe_reason = PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON
-                observe_count_lower_bound = (
-                    PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS + 1
-                )
-        observed_pattern_members = sum(
-            len(pattern_npi_keys) for pattern_npi_keys in npi_keys_by_pattern.values()
-        )
+                observe_count_lower_bound = PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS + 1
+        observed_pattern_members = sum(len(pattern_npi_keys) for pattern_npi_keys in npi_keys_by_pattern.values())
         if (
             observe_reason is None
-            and observed_pattern_members
-            > PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS
+            and observed_pattern_members > PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS
         ):
             observe_reason = PTG2_V4_INFERRED_TAXONOMY_PATTERN_CAP_REASON
-            observe_count_lower_bound = (
-                PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS + 1
-            )
+            observe_count_lower_bound = PTG2_V4_MAX_ONLINE_CANDIDATE_PATTERN_PROJECTION_MEMBERS + 1
         is_observe_only = observe_reason is not None
         if is_observe_only:
             npi_keys_by_pattern = {}
@@ -2733,10 +2435,7 @@ async def publish_v4_inferred_taxonomy_candidates(
             for pattern_npi_keys in npi_keys_by_pattern.values()
             for npi_key in pattern_npi_keys
         ):
-            raise ValueError(
-                "PTG V4 inferred-taxonomy pattern projection escaped its "
-                "candidate vector"
-            )
+            raise ValueError("PTG V4 inferred-taxonomy pattern projection escaped its candidate vector")
         pattern_member_digest = inferred_taxonomy_pattern_member_digest(
             rule_digest,
             representation=representation,
@@ -2837,9 +2536,7 @@ async def publish_v4_inferred_taxonomy_candidates(
         ),
         {"snapshot_key": int(snapshot_key)},
     )
-    stored_rows = tuple(
-        _row_mapping(stored_result_row) for stored_result_row in stored_result
-    )
+    stored_rows = tuple(_row_mapping(stored_result_row) for stored_result_row in stored_result)
     comparable_fields = (
         "rule_digest",
         "catalog_contract",
@@ -2861,8 +2558,7 @@ async def publish_v4_inferred_taxonomy_candidates(
         {
             field_name: (
                 bytes(persisted_candidate_row[field_name])
-                if field_name.endswith("digest")
-                or field_name in {"member_keys", "pattern_member_payload"}
+                if field_name.endswith("digest") or field_name in {"member_keys", "pattern_member_payload"}
                 else persisted_candidate_row[field_name]
             )
             for field_name in comparable_fields
@@ -2870,10 +2566,7 @@ async def publish_v4_inferred_taxonomy_candidates(
         for persisted_candidate_row in stored_rows
     )
     normalized_expected_rows = tuple(
-        {
-            field_name: expected_candidate_row[field_name]
-            for field_name in comparable_fields
-        }
+        {field_name: expected_candidate_row[field_name] for field_name in comparable_fields}
         for expected_candidate_row in expected_rows
     )
     if normalized_stored_rows != normalized_expected_rows:
@@ -2908,9 +2601,7 @@ async def summarize_v4_inferred_taxonomy_candidates(
     """Re-authenticate all rule vectors immediately before V4 seal."""
 
     normalized_rules = _normalized_rules(rules)
-    expected_rule_digests = tuple(
-        configured_rule_entry[0] for configured_rule_entry in normalized_rules
-    )
+    expected_rule_digests = tuple(configured_rule_entry[0] for configured_rule_entry in normalized_rules)
     schema = _quote_ident(schema_name)
     table = _quote_ident(PTG2_V4_INFERRED_TAXONOMY_CANDIDATE_TABLE)
     candidate_query_result = await session.execute(
@@ -2939,12 +2630,10 @@ async def summarize_v4_inferred_taxonomy_candidates(
         {"snapshot_key": int(snapshot_key)},
     )
     candidate_summary_rows = tuple(
-        _row_mapping(candidate_summary_row)
-        for candidate_summary_row in candidate_query_result
+        _row_mapping(candidate_summary_row) for candidate_summary_row in candidate_query_result
     )
     observed_rule_digests = tuple(
-        bytes(candidate_summary_row["rule_digest"])
-        for candidate_summary_row in candidate_summary_rows
+        bytes(candidate_summary_row["rule_digest"]) for candidate_summary_row in candidate_summary_rows
     )
     if observed_rule_digests != expected_rule_digests:
         raise RuntimeError("PTG V4 inferred-taxonomy candidate rules are incomplete")
@@ -3003,28 +2692,20 @@ async def _load_taxonomy_candidate_metadata(
             "rule_digest": rule_digest,
         },
     )
-    metadata_rows = tuple(
-        _row_mapping(candidate_metadata) for candidate_metadata in metadata_result
-    )
+    metadata_rows = tuple(_row_mapping(candidate_metadata) for candidate_metadata in metadata_result)
     if len(metadata_rows) != 1:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate vector is unavailable"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate vector is unavailable")
     return metadata_rows[0]
 
 
 def _assert_candidate_contract(metadata: Mapping[str, Any]) -> None:
     if metadata.get("root_state") != "complete":
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate snapshot is not complete"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate snapshot is not complete")
     if (
         metadata.get("catalog_contract") != PTG2_V4_INFERRED_TAXONOMY_CATALOG_CONTRACT
         or metadata.get("vector_format") != PTG2_V4_INFERRED_TAXONOMY_VECTOR_FORMAT
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate contract is incompatible"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate contract is incompatible")
 
 
 def _assert_loaded_candidate_shape(
@@ -3045,9 +2726,7 @@ def _assert_loaded_candidate_shape(
         or candidate.npi_count < candidate.member_count
         or candidate.root_pattern_count < 0
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate metadata is inconsistent"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate metadata is inconsistent")
 
 
 def _loaded_taxonomy_candidate(
@@ -3104,9 +2783,7 @@ def _assert_candidate_matches_seal(
         or candidate.pattern_member_bytes != projection_rule.pattern_member_bytes
         or candidate.pattern_member_digest != projection_rule.pattern_member_digest
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate metadata changed from its seal"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate metadata changed from its seal")
 
 
 def _candidate_member_vectors(
@@ -3120,13 +2797,9 @@ def _candidate_member_vectors(
             payload=candidate.member_keys,
         )
     except ValueError as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate payload is inconsistent"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate payload is inconsistent") from exc
     if observed_member_digest != candidate.member_digest:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate digest changed"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate digest changed")
     try:
         observed_pattern_digest = inferred_taxonomy_pattern_member_digest(
             rule_digest,
@@ -3136,13 +2809,9 @@ def _candidate_member_vectors(
             packed_pattern_payload=candidate.pattern_payload,
         )
     except ValueError as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern payload is inconsistent"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern payload is inconsistent") from exc
     if observed_pattern_digest != candidate.pattern_member_digest:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy pattern digest changed"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy pattern digest changed")
     return (
         unpack_inferred_taxonomy_npi_keys(
             candidate.member_keys,
@@ -3184,9 +2853,7 @@ def _assert_candidate_within_root(
             pattern_count=candidate.root_pattern_count,
         )
     except RuntimeError as exc:
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy candidate row violates its root"
-        ) from exc
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy candidate row violates its root") from exc
 
 
 async def load_v4_inferred_taxonomy_candidates(
@@ -3204,14 +2871,10 @@ async def load_v4_inferred_taxonomy_candidates(
         rule_digest,
     )
     if (
-        projection_rule.member_count
-        > projection_rule.max_online_inferred_taxonomy_candidates
-        or projection_rule.pattern_member_count
-        > projection_rule.max_online_candidate_pattern_projection_members
+        projection_rule.member_count > projection_rule.max_online_inferred_taxonomy_candidates
+        or projection_rule.pattern_member_count > projection_rule.max_online_candidate_pattern_projection_members
     ):
-        raise PTG2ManifestArtifactError(
-            "PTG V4 inferred-taxonomy projection exceeds the sealed online cap"
-        )
+        raise PTG2ManifestArtifactError("PTG V4 inferred-taxonomy projection exceeds the sealed online cap")
     metadata = await _load_taxonomy_candidate_metadata(
         session,
         schema_name=schema_name,

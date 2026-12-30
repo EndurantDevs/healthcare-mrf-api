@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import re
 import struct
@@ -14,7 +13,9 @@ from typing import Any, Mapping
 
 from sqlalchemy import text
 
-entity_address_unified = importlib.import_module("process.entity_address_unified")
+from process.registry.factory import lazy_module_proxy
+
+entity_address_unified = lazy_module_proxy("process.entity_address_unified")
 
 LEGACY_CONTRACT = "entity_address_unified.postgres.v1"
 CONTRACT = "entity_address_unified.postgres.v2"

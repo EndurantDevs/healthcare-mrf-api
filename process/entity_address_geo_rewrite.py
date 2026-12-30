@@ -10,23 +10,25 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-from api import ptg2_geo_projection as geo_projection
-from api.ptg2_geo_policy import (
-    provider_address_identity_coherence_sql,
-    provider_address_identity_reference_joins_sql,
-    provider_address_point_coherence_sql,
-    provider_address_point_reference_join_sql,
-)
 from db.models.entity_address_unified import EntityAddressUnified, has_supported_address_storage_columns
 from process import address_corroboration_parallel_io as parallel_io
 from process import address_corroboration_scoring as scoring
 from process import entity_address_post_stage_fast as post_stage_fast
 from process.entity_address_cutover_contract import preserve_transaction_sql_settings
+from process.registry.factory import lazy_module_proxy
 from process.uhc_flex_practitioner_async_safety import drain_operation
+
+geo_projection = lazy_module_proxy("api.ptg2_geo_projection")
 
 
 def _geo_projection_reference_sql(db_schema: str, *, dependency_bindings=None) -> tuple[str, str, str]:
     """Build the exact legacy identity predicate and point join for projection."""
+    from api.ptg2_geo_policy import (
+        provider_address_identity_coherence_sql,
+        provider_address_identity_reference_joins_sql,
+        provider_address_point_coherence_sql,
+        provider_address_point_reference_join_sql,
+    )
 
     identity_joins_sql = provider_address_identity_reference_joins_sql(
         "target",

@@ -8,18 +8,29 @@ import datetime as dt
 import hashlib
 import json
 import re
+import sys
 from collections.abc import Mapping
+from typing import Any
 from uuid import UUID
 
 from process.import_status_events import isoformat_utc
 from process.network_registry_cms_source_attempt import RegistryCMSSourceAttempt
 from process.provider_directory_cms_capacity_contract import validated_registry_source_retention_policy
-from process.provider_directory_cms_source_runtime import _assert_selected_source
 from process.provider_directory_profile_capacity_preflight_contract import validated_capacity_preflight_request
 from process.provider_directory_profile_selection_contract import (
     CMS_CAPACITY_EXECUTION_PARAM,
     validated_profile_execution,
 )
+from process.registry import lazy_module_proxy
+
+_cms_source_runtime = lazy_module_proxy("process.provider_directory_cms_source_runtime")
+
+
+def __getattr__(name: str) -> Any:
+    if name == "_assert_selected_source":
+        return _cms_source_runtime._assert_selected_source
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 CONTRACT = "cms-registry-source-stop.v1"
 IMPORTER = "provider-directory-fhir"
@@ -76,13 +87,15 @@ def retention_requested(run):
 
 def stored_policy(run):
     """Bind the original closed paired execution; cleanup does not renew a capacity lease."""
+    assert_selected_source = getattr(sys.modules[__name__], "_assert_selected_source")
+
     if not retention_requested(run):
         raise ValueError("CMS stored retention policy is unavailable")
     execution = validated_profile_execution(run["params"])
     guard = execution.cms_nonprofile_capacity_attestation["lease"]["signing_preflight_guard"]
     request = validated_capacity_preflight_request(guard["healthcare_request"])
     policy = validated_registry_source_retention_policy(request.cms_nonprofile_admission["registry_source_retention"])
-    _assert_selected_source(execution, request, policy, execution.attestation.desired_profile_as_of)
+    assert_selected_source(execution, request, policy, execution.attestation.desired_profile_as_of)
     return policy
 
 

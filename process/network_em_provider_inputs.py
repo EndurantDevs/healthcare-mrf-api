@@ -6,14 +6,13 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from uuid import UUID
 
 import asyncpg
 from sqlalchemy import ARRAY, BigInteger, Date, DateTime, Float, Integer, Numeric, String, Text
 from sqlalchemy.sql.sqltypes import UUID as SQLUUID
 
-from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
-from api.ptg2_geo_projection import _held_inheritance_sql, validate_projection_dependency_qnames
 from db.models import (
     DoctorClinicianAddress,
     GeoZipLookup,
@@ -123,6 +122,8 @@ class EMProviderInputs:
                 continue
             canonical = item.role if item.role.startswith("tiger.") else f"{schema_name}.{item.role}"
             bindings_by_name[canonical] = {key: getattr(item, key) for key in ("schema_name", "table_name")}
+        from api.ptg2_geo_projection import validate_projection_dependency_qnames
+
         return validate_projection_dependency_qnames(schema_name, bindings_by_name)
 
 
@@ -168,12 +169,24 @@ def _required_columns(role):
     )
 
 
-_INHERITANCE = dict(
-    zcta_inheritance=_held_inheritance_sql("tiger.zcta5"),
-    zip_inheritance=_held_inheritance_sql("tiger.zip_state"),
-    ordinary_inheritance=_held_inheritance_sql("npi"),
-)
-_CATALOG_SQL = """SELECT requested.role,held.relkind::text AS relkind,
+@lru_cache(maxsize=1)
+def _inheritance_by_role() -> dict[str, str]:
+    from api.ptg2_geo_projection import _held_inheritance_sql
+
+    return {
+        "zcta_inheritance": _held_inheritance_sql("tiger.zcta5"),
+        "zip_inheritance": _held_inheritance_sql("tiger.zip_state"),
+        "ordinary_inheritance": _held_inheritance_sql("npi"),
+    }
+
+
+def _projection_unavailable_error(message: str = "Managed provider inputs are unavailable") -> Exception:
+    from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
+
+    return PlanPricingProjectionUnavailable(message)
+
+
+_CATALOG_SQL_TEMPLATE = """SELECT requested.role,held.relkind::text AS relkind,
  held.relpersistence::text AS relpersistence,held.relispartition,
  CASE requested.role WHEN 'tiger.zcta5' THEN {zcta_inheritance}
  WHEN 'tiger.zip_state' THEN {zip_inheritance} ELSE {ordinary_inheritance} END AS inheritance_ok,
@@ -199,8 +212,8 @@ _CATALOG_SQL = """SELECT requested.role,held.relkind::text AS relkind,
  LEFT JOIN pg_namespace namespace ON namespace.nspname=requested.schema_name
  LEFT JOIN pg_class held ON held.relnamespace=namespace.oid AND held.relname=requested.table_name
  ORDER BY requested.role COLLATE "C"
-""".format(**_INHERITANCE)
-_API_HEAPS_SQL = """SELECT requested.role
+"""
+_API_HEAPS_SQL_TEMPLATE = """SELECT requested.role
  FROM jsonb_to_recordset($1::jsonb) requested(role text,schema_name text,table_name text,columns jsonb)
  JOIN pg_catalog.pg_namespace namespace ON namespace.nspname=requested.schema_name
  JOIN pg_catalog.pg_class held ON held.relnamespace=namespace.oid AND held.relname=requested.table_name
@@ -216,7 +229,17 @@ _API_HEAPS_SQL = """SELECT requested.role
   AND postgis_typmod_type(a.atttypmod) IN ('Polygon','MultiPolygon') ELSE true END))
  AND CASE requested.role WHEN 'tiger.zcta5' THEN {zcta_inheritance}
  WHEN 'tiger.zip_state' THEN {zip_inheritance} ELSE {ordinary_inheritance} END ORDER BY requested.role COLLATE "C"
-""".format(**_INHERITANCE)
+"""
+
+
+@lru_cache(maxsize=1)
+def _catalog_sql() -> str:
+    return _CATALOG_SQL_TEMPLATE.format(**_inheritance_by_role())
+
+
+@lru_cache(maxsize=1)
+def _api_heaps_sql() -> str:
+    return _API_HEAPS_SQL_TEMPLATE.format(**_inheritance_by_role())
 
 
 def _rotating_names():
@@ -231,7 +254,7 @@ async def _locked_plain_heaps(connection, relations):
     locked = ",".join(f"{_identifier(held['schema_name'])}.{_identifier(held['table_name'])}" for held in relations)
     # The share lock lasts until the read ends, so row level security cannot be enabled meanwhile.
     await connection.execute(f"LOCK TABLE {locked} IN ACCESS SHARE MODE")
-    held_rows = await connection.fetch(_API_HEAPS_SQL, json.dumps(relations))
+    held_rows = await connection.fetch(_api_heaps_sql(), json.dumps(relations))
     if [held["role"] for held in held_rows] != [held["role"] for held in relations]:
         _fail()
 
@@ -279,7 +302,7 @@ async def prepare_em_provider_inputs(connection, inputs, *, runtime_roles=None):
     inputs.__post_init__()
     await _require_transaction(connection)
     catalog_rows = await connection.fetch(
-        _CATALOG_SQL, json.dumps([asdict(relation_input) for relation_input in inputs.relations])
+        _catalog_sql(), json.dumps([asdict(relation_input) for relation_input in inputs.relations])
     )
     if len(catalog_rows) != len(_ROLES) or tuple(catalog_row["role"] for catalog_row in catalog_rows) != _ROLES:
         _fail()
@@ -397,7 +420,7 @@ async def _resolve_em_provider_inputs_api(connection, manifest, control_schema=N
         await _locked_plain_heaps(connection, relations)
         return inputs
     except Exception:
-        raise PlanPricingProjectionUnavailable("Managed provider inputs are unavailable") from None
+        raise _projection_unavailable_error() from None
 
 
 async def _resolve_em_provider_inputs_legacy(connection, manifest, control_schema=None):
@@ -426,13 +449,13 @@ async def _resolve_em_provider_inputs_legacy(connection, manifest, control_schem
         await prepare_em_provider_inputs(connection, inputs)
         return inputs
     except ValueError, TypeError, KeyError, asyncpg.PostgresError:
-        raise PlanPricingProjectionUnavailable("Managed provider inputs are unavailable") from None
+        raise _projection_unavailable_error() from None
 
 
 async def resolve_em_provider_inputs(connection, manifest, control_schema=None, *, api_read=False):
     """Validate an exact retained manifest and named data recipe, read-only."""
     if type(api_read) is not bool:
-        raise PlanPricingProjectionUnavailable("Managed provider inputs are unavailable")
+        raise _projection_unavailable_error()
     if api_read:
         return await _resolve_em_provider_inputs_api(connection, manifest, control_schema)
     return await _resolve_em_provider_inputs_legacy(connection, manifest, control_schema)
@@ -449,7 +472,7 @@ async def resolve_em_provider_inputs_in_session(session, manifest, control_schem
             _fail()
         return inputs
     except Exception:
-        raise PlanPricingProjectionUnavailable("Managed provider inputs are unavailable") from None
+        raise _projection_unavailable_error() from None
 
 
 async def verify_candidate_em_provider_inputs(connection, candidate, *, runtime_roles=None):
@@ -464,3 +487,17 @@ async def verify_candidate_em_provider_inputs(connection, candidate, *, runtime_
     except asyncpg.PostgresError as error:
         raise ValueError("Managed provider input data is unavailable") from error
     return receipt
+
+
+def __getattr__(name: str):
+    if name == "PlanPricingProjectionUnavailable":
+        from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable
+
+        return PlanPricingProjectionUnavailable
+    if name == "_CATALOG_SQL":
+        return _catalog_sql()
+    if name == "_API_HEAPS_SQL":
+        return _api_heaps_sql()
+    if name == "_INHERITANCE":
+        return _inheritance_by_role()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
