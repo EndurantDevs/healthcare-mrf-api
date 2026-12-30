@@ -60,7 +60,6 @@ from process.uhc_provider_file_source_identity import (
     UHC_PROVIDER_FILE_PORTAL_BASE,
     UHC_PROVIDER_FILE_SOURCE_ID,
 )
-from process.uhc_retained_registry_store_names import table_name as _retained_table
 
 DEFAULT_STALE_SECONDS = 24 * 60 * 60
 UHC_ENTRY_ID = "uhc"
@@ -282,8 +281,8 @@ async def _catalog_import_state(
         f"""
         SELECT binding.source_file_id, binding.artifact_sha256,
                raw.byte_count, raw.verified_at
-          FROM {_retained_table("provider_directory_uhc_source_binding")} AS binding
-          JOIN {_retained_table("provider_directory_uhc_raw_artifact")} AS raw
+          FROM {_table("provider_directory_uhc_source_binding")} AS binding
+          JOIN {_table("provider_directory_uhc_raw_artifact")} AS raw
             ON raw.artifact_sha256=binding.artifact_sha256
          WHERE binding.catalog_set_sha256=:catalog_set_sha256
            AND binding.released_at IS NULL

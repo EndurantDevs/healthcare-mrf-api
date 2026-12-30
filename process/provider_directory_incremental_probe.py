@@ -269,8 +269,6 @@ def _is_standard_incremental_source(directory: Any, source_by_field: Mapping[str
         return False
     if directory._uses_alohr_graphql_connector(source_by_field):
         return False
-    if directory._uses_uhc_official_file_connector(source_by_field):
-        return False
     if directory.uhc_scan.is_source(directory, source_by_field):
         return False
     if directory.current_version_census_contract(source_by_field) is not None:

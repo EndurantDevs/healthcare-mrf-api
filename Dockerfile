@@ -133,7 +133,6 @@ ENV HLTHPRT_SAVE_PER_PACK=${HLTHPRT_SAVE_PER_PACK}
 ENV PATH=/opt/venv/bin:${PATH}
 ENV HLTHPRT_PTG2_RUST_SCANNER_BIN=/opt/support/ptg2_scanner/target/release/ptg2_scanner
 ENV HLTHPRT_PTG2_PROVIDER_GRAPH_V4_BIN=/opt/support/ptg2_scanner/target/release/ptg2_provider_graph_v4
-ENV HLTHPRT_UHC_SEMANTIC_BIN=/opt/support/ptg2_scanner/target/release/uhc_semantic_facts
 ENV HLTHPRT_ADDRESS_CORROBORATION_BIN=/opt/support/ptg2_scanner/target/release/address_corroboration_score
 ENV HLTHPRT_PTG2_RUST_REQUIRE_RELEASE=true
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -174,9 +173,6 @@ COPY --from=ptg2-scanner-builder \
 COPY --from=ptg2-scanner-builder \
     /build/support/ptg2_scanner/target/release/ptg2_provider_graph_v4 \
     /opt/support/ptg2_scanner/target/release/ptg2_provider_graph_v4
-COPY --from=ptg2-scanner-builder \
-    /build/support/ptg2_scanner/target/release/uhc_semantic_facts \
-    /opt/support/ptg2_scanner/target/release/uhc_semantic_facts
 COPY --from=ptg2-scanner-builder \
     /build/support/ptg2_scanner/target/release/address_corroboration_score \
     /opt/support/ptg2_scanner/target/release/address_corroboration_score

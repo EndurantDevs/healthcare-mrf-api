@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 import copy
-from dataclasses import replace
 import json
+from collections.abc import Mapping
+from dataclasses import replace
 
 import pytest
 
@@ -18,7 +18,7 @@ from process.uhc_final_publication_contract import (
     UhcFinalPublicationError,
     validate_uhc_final_publication,
 )
-from process.uhc_retained_dataset import (
+from process.uhc_retained_summary_contract import (
     UHC_RETAINED_PUBLICATION_METADATA_KEY,
     UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
 )
@@ -64,19 +64,11 @@ def _remove_metadata_key(state, metadata_key):
         lambda state: state.update(acquisition_root_run_id="changed-root"),
         lambda state: state.update(dataset_hash="0" * 64),
         lambda state: state.update(resource_count=7),
-        lambda state: _remove_metadata_key(
-            state, UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY
-        ),
+        lambda state: _remove_metadata_key(state, UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY),
         lambda state: _remove_metadata_key(state, SOURCE_SUMMARY_METADATA_KEY),
-        lambda state: _remove_metadata_key(
-            state, UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY
-        ),
-        lambda state: _remove_metadata_key(
-            state, PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY
-        ),
-        lambda state: _remove_metadata_key(
-            state, UHC_RETAINED_PUBLICATION_METADATA_KEY
-        ),
+        lambda state: _remove_metadata_key(state, UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY),
+        lambda state: _remove_metadata_key(state, PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY),
+        lambda state: _remove_metadata_key(state, UHC_RETAINED_PUBLICATION_METADATA_KEY),
     ],
 )
 def test_exact_final_publication_contract_rejects_each_required_boundary(
@@ -97,9 +89,7 @@ def test_exact_final_publication_contract_accepts_database_json_text():
         sort_keys=True,
     )
 
-    assert validate_uhc_final_publication(state, expectation).dataset_id == (
-        state["dataset_id"]
-    )
+    assert validate_uhc_final_publication(state, expectation).dataset_id == (state["dataset_id"])
 
 
 @pytest.mark.parametrize(

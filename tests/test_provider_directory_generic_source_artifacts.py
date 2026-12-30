@@ -29,7 +29,6 @@ def case(monkeypatch):
     directory.UHC_RETAINED_SOURCE_ID = "uhc"
     directory.is_uhc_flex_profile_source = lambda _source_id: False
     directory._uses_alohr_graphql_connector = lambda _record: False
-    directory._uses_uhc_official_file_connector = lambda _record: False
     directory.PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT = "500ms"
     directory.PROVIDER_DIRECTORY_ARTIFACT_FENCE_STATEMENT_TIMEOUT = "8s"
     monkeypatch.setattr(artifacts.source, "source_producer_identity", lambda: ("a" * 40, "sha256:" + "b" * 64))

@@ -11,10 +11,8 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECKER_PATH = REPO_ROOT / "scripts" / "ci" / "public_hygiene.py"
-BENCHMARK_PROFILE_PATH = REPO_ROOT / ".agents" / "endurant-harness-benchmarks.json"
 SPEC = importlib.util.spec_from_file_location("public_hygiene", CHECKER_PATH)
 assert SPEC is not None and SPEC.loader is not None
 PUBLIC_HYGIENE = importlib.util.module_from_spec(SPEC)
@@ -33,48 +31,31 @@ def synthetic_example(parts: tuple[str, ...], separator: str) -> str:
 
 class PublicHygieneTests(unittest.TestCase):
     def setUp(self) -> None:
-        fingerprints = {
-            hashlib.sha256("".join(parts).encode()).hexdigest()
-            for parts in SYNTHETIC_FRAGMENT_GROUPS
-        }
+        fingerprints = {hashlib.sha256("".join(parts).encode()).hexdigest() for parts in SYNTHETIC_FRAGMENT_GROUPS}
         patcher = mock.patch.object(
-            PUBLIC_HYGIENE, "PRIVATE_INTEGRATION_FINGERPRINTS", fingerprints,
+            PUBLIC_HYGIENE,
+            "PRIVATE_INTEGRATION_FINGERPRINTS",
+            fingerprints,
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-
-    def test_retained_benchmark_uses_ambient_database_credentials(self) -> None:
-        profile = json.loads(BENCHMARK_PROFILE_PATH.read_text(encoding="utf-8"))
-        environment = profile["benchmarks"][
-            "provider-directory-retained-publication"
-        ]["command"]["env"]
-
-        self.assertTrue(
-            {"HLTHPRT_DB_USER", "HLTHPRT_DB_PASSWORD"}.isdisjoint(environment)
-        )
 
     def test_private_names_match_separator_variants(self) -> None:
         for parts in SYNTHETIC_FRAGMENT_GROUPS:
             for separator in ("", "-", "_", ".", "/", ":", "\\"):
                 with self.subTest(parts=parts, separator=separator):
                     value = synthetic_example(parts, separator)
-                    self.assertTrue(
-                        PUBLIC_HYGIENE.has_private_text_fingerprint(value)
-                    )
+                    self.assertTrue(PUBLIC_HYGIENE.has_private_text_fingerprint(value))
 
     def test_private_identifier_words_in_generic_prose_are_allowed(self) -> None:
         for parts in SYNTHETIC_FRAGMENT_GROUPS:
             with self.subTest(parts=parts):
                 value = synthetic_example(parts, " ")
-                self.assertFalse(
-                    PUBLIC_HYGIENE.has_private_text_fingerprint(value)
-                )
+                self.assertFalse(PUBLIC_HYGIENE.has_private_text_fingerprint(value))
 
     def test_private_names_are_detected_in_paths_and_content(self) -> None:
         value = synthetic_example(SYNTHETIC_FRAGMENT_GROUPS[0], "-")
-        path_errors = PUBLIC_HYGIENE.check_paths(
-            [Path("docs") / f"{value}-contract.md"]
-        )
+        path_errors = PUBLIC_HYGIENE.check_paths([Path("docs") / f"{value}-contract.md"])
         self.assertEqual(len(path_errors), 1)
         self.assertTrue(path_errors[0].startswith("private-path-fingerprint:"))
         self.assertNotIn(value, str(path_errors))
@@ -84,9 +65,7 @@ class PublicHygieneTests(unittest.TestCase):
             content_path.write_text(f"integration: {value}\n", encoding="utf-8")
             content_errors = PUBLIC_HYGIENE.check_content([content_path])
         self.assertEqual(len(content_errors), 1)
-        self.assertTrue(
-            content_errors[0].startswith("private-example-fingerprint:")
-        )
+        self.assertTrue(content_errors[0].startswith("private-example-fingerprint:"))
 
     def test_generic_operator_and_public_source_text_is_allowed(self) -> None:
         allowed = (
@@ -111,21 +90,19 @@ class PublicHygieneTests(unittest.TestCase):
         checker_path = Path("scripts/ci/public_hygiene.py")
         protected_text = synthetic_example(SYNTHETIC_FRAGMENT_GROUPS[0], "_")
         credential_text = (
-            "ghp_"
-            + "a" * 20
-            + "\npostgresql://user:"
-            + "credential@example.test/db\n"
-            + "pass"
-            + "word='credential'"
+            "ghp_" + "a" * 20 + "\npostgresql://user:" + "credential@example.test/db\n" + "pass" + "word='credential'"
         )
-        with mock.patch.object(
-            PUBLIC_HYGIENE,
-            "is_binary",
-            return_value=False,
-        ), mock.patch.object(
-            Path,
-            "read_text",
-            return_value="agent" + f"ic {protected_text}\n{credential_text}",
+        with (
+            mock.patch.object(
+                PUBLIC_HYGIENE,
+                "is_binary",
+                return_value=False,
+            ),
+            mock.patch.object(
+                Path,
+                "read_text",
+                return_value="agent" + f"ic {protected_text}\n{credential_text}",
+            ),
         ):
             errors = PUBLIC_HYGIENE.check_content([checker_path])
 
@@ -197,8 +174,10 @@ class PublicHygieneTests(unittest.TestCase):
 
     def test_deleted_tracked_path_names_are_still_checked(self) -> None:
         missing = Path(sorted(PUBLIC_HYGIENE.FORBIDDEN_PATH_PARTS)[0]) / "deleted.txt"
-        with mock.patch.object(PUBLIC_HYGIENE, "repository_files", return_value=[missing]), \
-                mock.patch.dict(PUBLIC_HYGIENE.os.environ, {}, clear=True):
+        with (
+            mock.patch.object(PUBLIC_HYGIENE, "repository_files", return_value=[missing]),
+            mock.patch.dict(PUBLIC_HYGIENE.os.environ, {}, clear=True),
+        ):
             self.assertEqual(PUBLIC_HYGIENE.main([]), 1)
 
     def test_tracked_test_source_passes_the_content_gate(self) -> None:
@@ -209,9 +188,11 @@ class PublicHygieneTests(unittest.TestCase):
     def test_body_only_edits_are_checked(self) -> None:
         rejected = synthetic_example(SYNTHETIC_FRAGMENT_GROUPS[0], "-")
         event_payload_map = {
-            "action": "edited", "changes": {"body": {"from": "Public behavior."}},
+            "action": "edited",
+            "changes": {"body": {"from": "Public behavior."}},
             "pull_request": {
-                "title": "docs: describe public behavior", "body": rejected,
+                "title": "docs: describe public behavior",
+                "body": rejected,
                 "head": {"ref": "fix/public-behavior"},
             },
         }
@@ -219,18 +200,30 @@ class PublicHygieneTests(unittest.TestCase):
             event_path = Path(directory) / "event.json"
             event_path.write_text(json.dumps(event_payload_map), encoding="utf-8")
             output = io.StringIO()
-            with mock.patch.object(PUBLIC_HYGIENE, "repository_files", return_value=[]), \
-                    mock.patch.dict(PUBLIC_HYGIENE.os.environ, {
-                        "GITHUB_EVENT_PATH": str(event_path), "GITHUB_EVENT_NAME": "pull_request",
-                    }), redirect_stdout(output):
+            with (
+                mock.patch.object(PUBLIC_HYGIENE, "repository_files", return_value=[]),
+                mock.patch.dict(
+                    PUBLIC_HYGIENE.os.environ,
+                    {
+                        "GITHUB_EVENT_PATH": str(event_path),
+                        "GITHUB_EVENT_NAME": "pull_request",
+                    },
+                ),
+                redirect_stdout(output),
+            ):
                 self.assertEqual(PUBLIC_HYGIENE.main([]), 1)
         self.assertIn("PR body", output.getvalue())
         self.assertNotIn(rejected, output.getvalue())
 
     def test_prepared_text_errors_are_redacted(self) -> None:
         rejected = synthetic_example(SYNTHETIC_FRAGMENT_GROUPS[0], "-")
-        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(
-            PUBLIC_HYGIENE.os.environ, {}, clear=True,
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.dict(
+                PUBLIC_HYGIENE.os.environ,
+                {},
+                clear=True,
+            ),
         ):
             path = Path(directory) / f"{rejected}.txt"
             path.write_text(rejected, encoding="utf-8")
@@ -256,9 +249,13 @@ class PublicHygieneTests(unittest.TestCase):
             event_path = Path(directory) / "event.json"
             event_path.write_text(json.dumps(event_payload_map), encoding="utf-8")
             self.assertTrue(PUBLIC_HYGIENE.check_event(event_path))
-            event_payload_map = {"pull_request": {
-                "title": "docs: explain public package", "body": None, "head": {"ref": rejected},
-            }}
+            event_payload_map = {
+                "pull_request": {
+                    "title": "docs: explain public package",
+                    "body": None,
+                    "head": {"ref": rejected},
+                }
+            }
             event_path.write_text(json.dumps(event_payload_map), encoding="utf-8")
             self.assertTrue(PUBLIC_HYGIENE.check_event(event_path))
             event_payload_map["pull_request"]["head"]["ref"] = "docs/public-package"
@@ -267,13 +264,22 @@ class PublicHygieneTests(unittest.TestCase):
 
     def test_malformed_events_fail_closed(self) -> None:
         malformed_list = [
-            "not JSON", "[]", "{}", '{"pull_request": null}',
+            "not JSON",
+            "[]",
+            "{}",
+            '{"pull_request": null}',
             json.dumps({"pull_request": {"title": "fix: retain behavior"}}),
             json.dumps({"commits": [], "ref": "refs/heads/dev"}),
             json.dumps({"commits": [{"message": 7}], "ref": "refs/heads/dev"}),
-            json.dumps({"pull_request": {
-                "title": "fix: retain behavior", "body": [], "head": {"ref": "fix/behavior"},
-            }}),
+            json.dumps(
+                {
+                    "pull_request": {
+                        "title": "fix: retain behavior",
+                        "body": [],
+                        "head": {"ref": "fix/behavior"},
+                    }
+                }
+            ),
         ]
         with tempfile.TemporaryDirectory() as directory:
             event_path = Path(directory) / "event.json"
@@ -284,16 +290,25 @@ class PublicHygieneTests(unittest.TestCase):
                         PUBLIC_HYGIENE.event_texts(event_path)
 
     def test_private_dispatch_does_not_default_metadata(self) -> None:
-        with mock.patch.dict(PUBLIC_HYGIENE.os.environ, {
-            "GITHUB_EVENT_PATH": "/missing-event.json", "GITHUB_EVENT_NAME": "workflow_dispatch",
-        }):
+        with mock.patch.dict(
+            PUBLIC_HYGIENE.os.environ,
+            {
+                "GITHUB_EVENT_PATH": "/missing-event.json",
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+            },
+        ):
             self.assertIsNone(PUBLIC_HYGIENE.parse_args([]).event)
             self.assertEqual(PUBLIC_HYGIENE.parse_args(["--event", "local.json"]).event, Path("local.json"))
 
     def test_declared_event_requires_a_path(self) -> None:
         for event_name in ("pull_request", "push"):
-            with self.subTest(event_name=event_name), mock.patch.dict(
-                PUBLIC_HYGIENE.os.environ, {"GITHUB_EVENT_NAME": event_name}, clear=True,
+            with (
+                self.subTest(event_name=event_name),
+                mock.patch.dict(
+                    PUBLIC_HYGIENE.os.environ,
+                    {"GITHUB_EVENT_NAME": event_name},
+                    clear=True,
+                ),
             ):
                 with self.assertRaisesRegex(ValueError, "missing or malformed"):
                     PUBLIC_HYGIENE.check_metadata(PUBLIC_HYGIENE.parse_args([]))
@@ -304,9 +319,13 @@ class PublicHygieneTests(unittest.TestCase):
             Path(sorted(PUBLIC_HYGIENE.FORBIDDEN_BASENAMES)[0]),
         ]
         errors = PUBLIC_HYGIENE.check_paths(paths)
-        self.assertEqual(errors, [
-            "forbidden path component: file 1", "forbidden instruction file: file 2",
-        ])
+        self.assertEqual(
+            errors,
+            [
+                "forbidden path component: file 1",
+                "forbidden instruction file: file 2",
+            ],
+        )
         for path in paths:
             self.assertNotIn(str(path), str(errors))
         self.assertEqual(PUBLIC_HYGIENE.check_paths([Path("docs/public.md")]), [])
@@ -320,7 +339,8 @@ class PublicHygieneTests(unittest.TestCase):
     def test_push_head_message_is_checked_independently(self) -> None:
         rejected = synthetic_example(SYNTHETIC_FRAGMENT_GROUPS[0], "-")
         event_payload_map = {
-            "ref": "refs/heads/dev", "commits": [{"message": "fix: preserve public behavior"}],
+            "ref": "refs/heads/dev",
+            "commits": [{"message": "fix: preserve public behavior"}],
             "head_commit": {"message": f"fix: preserve public behavior\n\n{rejected}"},
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -338,9 +358,15 @@ class PublicHygieneTests(unittest.TestCase):
 
     def test_cli_handles_prepared_and_malformed_text(self) -> None:
         rejected = synthetic_example(SYNTHETIC_FRAGMENT_GROUPS[0], "-")
-        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
-            PUBLIC_HYGIENE, "repository_files", return_value=[],
-        ), mock.patch.dict(PUBLIC_HYGIENE.os.environ, {}, clear=True):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                PUBLIC_HYGIENE,
+                "repository_files",
+                return_value=[],
+            ),
+            mock.patch.dict(PUBLIC_HYGIENE.os.environ, {}, clear=True),
+        ):
             path = Path(directory) / f"{rejected}.json"
             path.write_text("Public package behavior and validation.", encoding="utf-8")
             output = io.StringIO()

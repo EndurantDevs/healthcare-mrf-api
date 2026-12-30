@@ -16,7 +16,6 @@ import process.provider_directory_projection_db as projection_db
 import process.provider_directory_projection_native_copy as native_copy
 import process.provider_directory_projection_stage as projection_stage
 import process.provider_directory_projection_workset as projection_workset
-import process.uhc_official_file_acquisition as uhc_acquisition
 from process.provider_directory_projection_types import (
     ProjectionProofShard,
     ProjectionStage,
@@ -26,7 +25,6 @@ from process.provider_directory_projection_types import (
 from process.provider_directory_refresh_preset import (
     apply_provider_directory_refresh_preset,
 )
-from process.uhc_provider_file_admission import _requested_source_ids
 from tests.provider_directory_projection_materializer_context import (
     synthetic_projection_context,
 )
@@ -81,7 +79,6 @@ def _projection_proof(context, *, resource_count=0) -> ProjectionProofShard:
 def test_admission_normalizers_retain_blank_preset_and_scalar_source() -> None:
     refresh_options_map = {"refresh_preset": "  ", "import_resources": True}
     assert apply_provider_directory_refresh_preset(refresh_options_map) is refresh_options_map
-    assert _requested_source_ids({"source_id": 123}) == {"123"}
 
 
 @pytest.mark.asyncio
@@ -387,47 +384,3 @@ async def test_projection_wal_compression_rejects_unknown_server_algorithm() -> 
             _WalCompressionDatabase(),
             mode="on",
         )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("use_factory", (False, True))
-async def test_uhc_download_admission_uses_the_selected_connection_path(
-    monkeypatch,
-    tmp_path,
-    use_factory,
-) -> None:
-    artifact_path = tmp_path / "provider.json"
-    admit_file = AsyncMock()
-    monkeypatch.setattr(
-        uhc_acquisition,
-        "_download_file",
-        AsyncMock(return_value=(artifact_path, "a" * 64, 1)),
-    )
-    monkeypatch.setattr(
-        uhc_acquisition,
-        "_admit_downloaded_catalog_file",
-        admit_file,
-    )
-
-    @asynccontextmanager
-    async def connection_factory():
-        yield "worker-connection"
-
-    context = uhc_acquisition._CatalogAcquisitionContext(
-        pipeline_semaphore=asyncio.Semaphore(1),
-        admission_semaphore=asyncio.Semaphore(1),
-        shared_connection_lock=asyncio.Lock(),
-        connection="shared-connection",
-        connection_factory=connection_factory if use_factory else None,
-        active_session=object(),
-        catalog_set_sha256="b" * 64,
-        staged_paths=set(),
-    )
-    acquired_file = await uhc_acquisition._acquire_missing_catalog_file(
-        context,
-        {"file_id": "file-1"},
-    )
-
-    assert acquired_file[1:] == (artifact_path, "a" * 64, 1)
-    expected_connection = "worker-connection" if use_factory else "shared-connection"
-    assert admit_file.await_args.args[0] == expected_connection

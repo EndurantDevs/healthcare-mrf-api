@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import json
 import logging
@@ -28,7 +29,10 @@ from process.uhc_provider_file_identity import (
     UHCSourceFileDescriptor,
     logical_scope_for_file,
 )
-from process.uhc_retained_dataset import _provider_resource_rows
+from process.uhc_provider_file_semantic_identity import (
+    network_key_for_plan,
+    plan_key_for_scope,
+)
 from tests.provider_directory_profile_resume_completion import (
     complete_resumed_build,
     interrupt_after_completed_batches,
@@ -268,41 +272,6 @@ def _uhc_lineage_by_field(
     }
 
 
-def _uhc_facility_semantic_fact(
-    *,
-    npi: str = "1000000491",
-    name: str = "Example UHC Facility",
-) -> dict[str, Any]:
-    return {
-        "type": "FACILITY",
-        "npi": npi,
-        "name": None,
-        "facility_name": name,
-        "facility_type": ["Clinic"],
-        "gender": None,
-        "accepting": "accepting",
-        "addresses": [
-            {
-                "address": "1 Main St",
-                "city": "Chicago",
-                "state": "IL",
-                "zip": "60601",
-                "phone": "3125551212",
-            }
-        ],
-        "plans": [
-            {
-                "plan_id_type": "HIOS-PLAN-ID",
-                "plan_id": "12345IL0010001",
-                "years": [2026],
-                "network_tier": "PREFERRED",
-            }
-        ],
-        "specialty": ["Family Medicine"],
-        "last_updated_on": "2026-07-01",
-    }
-
-
 async def _insert_uhc_profile_source(
     database: Database,
     schema: str,
@@ -324,6 +293,118 @@ async def _insert_uhc_profile_source(
     )
 
 
+def _uhc_canonical_organization_payload(
+    *,
+    npi: str,
+    facility_name: str,
+    org_id: str,
+    lineage_by_field: dict[str, Any],
+    telecom_entries: list[dict[str, str]],
+) -> dict[str, Any]:
+    return {
+        "active": True,
+        "address_json": [
+            {"city": "Chicago", "country": "US", "line": ["1 Main St"], "postalCode": "60601", "state": "IL"}
+        ],
+        "identifiers": [{"system": "http://hl7.org/fhir/sid/us-npi", "value": npi}],
+        "name": facility_name,
+        "npi": int(npi),
+        "resource_id": org_id,
+        "source_lineage": dict(lineage_by_field),
+        "tax_id": None,
+        "telecom": telecom_entries,
+        "tin_status": "unavailable_from_uhc_source",
+        "type_codes": ["Clinic"],
+    }
+
+
+def _uhc_canonical_affiliation_payload(
+    *,
+    org_id: str,
+    aff_id: str,
+    loc_id: str,
+    plan_key: Any,
+    network_key: Any,
+    lineage_by_field: dict[str, Any],
+    telecom_entries: list[dict[str, str]],
+) -> dict[str, Any]:
+    return {
+        "active": True,
+        "code_codes": [
+            {
+                "code": "payer_reported_provider_plan_membership",
+                "display": "Payer-reported provider plan membership",
+                "system": "https://healthporta.com/fhir/CodeSystem/provider-directory-relationship",
+            }
+        ],
+        "insurance_plan_refs": [f"InsurancePlan/uhcplan-{plan_key.plan_key_id[:48]}"],
+        "location_refs": [f"Location/{loc_id}"],
+        "network_key_id": network_key.network_key_id,
+        "network_refs": [],
+        "network_tier": "PREFERRED",
+        "organization_ref": None,
+        "ownership_status": "not_asserted",
+        "participating_organization_ref": f"Organization/{org_id}",
+        "period_end": "2026-12-31",
+        "period_start": "2026-01-01",
+        "plan_scope": {
+            "family": plan_key.scope.family,
+            "jurisdiction": plan_key.scope.jurisdiction,
+            "logical_scope_id": plan_key.logical_scope_id,
+            "market": plan_key.scope.market,
+            "plan_id": plan_key.plan_id,
+            "plan_id_type": plan_key.plan_id_type,
+            "plan_key_id": plan_key.plan_key_id,
+            "plan_year": plan_key.plan_year,
+            "product": plan_key.scope.product,
+        },
+        "relationship_type": "payer_reported_provider_plan_membership",
+        "resource_id": aff_id,
+        "source_lineage": dict(lineage_by_field),
+        "specialty_codes": ["Family Medicine"],
+        "telecom": telecom_entries,
+    }
+
+
+def _uhc_canonical_facility_rows(
+    *,
+    npi: str,
+    facility_name: str,
+    source_file_id: str,
+    record_ordinal: int,
+    lineage_by_field: dict[str, Any],
+) -> list[tuple[str, str, dict[str, Any]]]:
+    """Build canonical Organization and OrganizationAffiliation payloads for historical UHC rows."""
+    plan_key = plan_key_for_scope(
+        _uhc_logical_scope(),
+        plan_id_type="HIOS-PLAN-ID",
+        plan_id="12345IL0010001",
+        plan_year=2026,
+    )
+    network_key = network_key_for_plan(plan_key, network_tier="PREFERRED")
+    org_id = f"uhcprv-{hashlib.sha256(f'{source_file_id}:{record_ordinal}:org:{npi}'.encode()).hexdigest()[:48]}"
+    aff_id = f"uhcaff-{hashlib.sha256(f'{source_file_id}:{record_ordinal}:aff:{npi}'.encode()).hexdigest()[:48]}"
+    loc_id = f"uhcloc-{hashlib.sha256(f'{source_file_id}:{record_ordinal}:loc:{npi}'.encode()).hexdigest()[:48]}"
+    telecom_entries = [{"system": "phone", "value": "3125551212"}]
+    org_by_field = _uhc_canonical_organization_payload(
+        npi=npi,
+        facility_name=facility_name,
+        org_id=org_id,
+        lineage_by_field=lineage_by_field,
+        telecom_entries=telecom_entries,
+    )
+    aff_by_field = _uhc_canonical_affiliation_payload(
+        org_id=org_id,
+        aff_id=aff_id,
+        loc_id=loc_id,
+        plan_key=plan_key,
+        network_key=network_key,
+        lineage_by_field=lineage_by_field,
+        telecom_entries=telecom_entries,
+    )
+    return [("Organization", org_id, org_by_field), ("OrganizationAffiliation", aff_id, aff_by_field)]
+
+
 async def _insert_canonical_uhc_resources(
     database: Database,
     schema: str,
@@ -336,28 +417,19 @@ async def _insert_canonical_uhc_resources(
 ) -> tuple[str, str]:
     """Land production canonical UHC payloads into their typed relations."""
     assert profile.is_valid_npi(npi)
-    canonical_rows, _membership_keys = _provider_resource_rows(
-        _uhc_facility_semantic_fact(npi=npi, name=facility_name),
-        source_file_id=source_file_id,
-        ordinal=record_ordinal,
-        logical_scope=_uhc_logical_scope(),
-        source_lineage=lineage_by_field,
-    )
     resource_id_by_type: dict[str, str] = {}
-    for (
-        resource_type,
-        resource_id,
-        _payload_hash,
-        payload_json,
-        _source_rank,
-    ) in canonical_rows:
-        if resource_type not in {"Organization", "OrganizationAffiliation"}:
-            continue
+    for resource_type, resource_id, payload_by_field in _uhc_canonical_facility_rows(
+        npi=npi,
+        facility_name=facility_name,
+        source_file_id=source_file_id,
+        record_ordinal=record_ordinal,
+        lineage_by_field=lineage_by_field,
+    ):
         resource_id_by_type[resource_type] = resource_id
         model = importer.RESOURCE_MODELS_BY_TYPE[resource_type]
         table_ref = profile.qualified_table(schema, model.__tablename__)
         typed_fields_by_name = {
-            **json.loads(payload_json),
+            **payload_by_field,
             "source_id": "profile-source-uhc",
             "updated_at": datetime(2026, 7, 19),
         }

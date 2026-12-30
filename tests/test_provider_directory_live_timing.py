@@ -282,7 +282,6 @@ async def test_bulk_fallback_changes_timing_coverage_to_paged(monkeypatch):
     ("mode", "selector", "connector"),
     [
         ("graphql", "_uses_alohr_graphql_connector", "_import_alohr_graphql_source_group"),
-        ("official_files", "_uses_uhc_official_file_connector", "_import_uhc_official_file_source_group"),
         ("plan_graph", "_should_use_uhc_plan_graph", "_import_uhc_plan_graph_source_group"),
     ],
 )

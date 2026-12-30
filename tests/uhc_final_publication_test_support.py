@@ -7,11 +7,11 @@ import json
 from typing import Any
 
 from process.provider_directory_source_summary import (
-    ProviderDirectorySourceSummaryBinding,
     SOURCE_SUMMARY_METADATA_KEY,
     SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS,
     SOURCE_SUMMARY_UHC_SELECTED_RESOURCES,
     SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
+    ProviderDirectorySourceSummaryBinding,
     build_source_summary,
 )
 from process.uhc_canonical_proof import (
@@ -26,18 +26,16 @@ from process.uhc_final_publication_contract import (
     PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
     UhcFinalPublicationExpectation,
 )
-from process.uhc_retained_dataset import (
+from process.uhc_retained_summary_contract import (
     UHC_RETAINED_CANONICAL_CONTRACT_ID,
     UHC_RETAINED_PUBLICATION_METADATA_KEY,
     UHC_RETAINED_SOURCE_ID,
     UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID,
     UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
-    _summary_input_hash,
-    publication_identity,
-)
-from process.uhc_semantic_build_store import (
     UHC_SEMANTIC_CONTRACT_ID,
     UHC_SEMANTIC_CONTRACT_VERSION,
+    _summary_input_hash,
+    publication_identity,
 )
 
 
@@ -59,9 +57,7 @@ def _canonical_row(resource_type: str) -> tuple[str, ...]:
 
 
 def _count_by_field() -> dict[str, int]:
-    count_by_field = {
-        field_name: 0 for field_name in SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS
-    }
+    count_by_field = {field_name: 0 for field_name in SOURCE_SUMMARY_UHC_OUTCOME_COUNT_FIELDS}
     count_by_field.update(
         raw_provider_records=2,
         raw_plan_records=1,
@@ -157,10 +153,7 @@ def _canonical_proof(
         shard_rows=2,
     )
     builder.observe_rows(
-        [
-            _canonical_row(resource_type)
-            for resource_type in SOURCE_SUMMARY_UHC_SELECTED_RESOURCES
-        ],
+        [_canonical_row(resource_type) for resource_type in SOURCE_SUMMARY_UHC_SELECTED_RESOURCES],
         input_lineage=[
             {
                 "source_file_id": source_file_id,
@@ -209,9 +202,7 @@ def _build_source_summary_by_field(
             "input_set_sha256": summary_input_by_field["input_set_sha256"],
             "layout_set_sha256": summary_input_by_field["layout_set_sha256"],
             "encoder_digest": summary_input_by_field["encoder_digest"],
-            "quarantine_proof_sha256": summary_input_by_field[
-                "quarantine_proof_sha256"
-            ],
+            "quarantine_proof_sha256": summary_input_by_field["quarantine_proof_sha256"],
         },
     )
 

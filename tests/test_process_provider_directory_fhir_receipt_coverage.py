@@ -293,7 +293,7 @@ def test_dataset_materialization_unsupported_and_invalid(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dataset_serving_and_final_uhc_publication_guards(monkeypatch):
+async def test_dataset_serving_relations_incomplete_guard(monkeypatch):
     monkeypatch.setattr(
         importer,
         "_build_provider_directory_dataset_network_plan",
@@ -311,11 +311,6 @@ async def test_dataset_serving_and_final_uhc_publication_guards(monkeypatch):
             build_run_id="run",
             expected_acquisition_root_run_id="root",
         )
-
-    monkeypatch.setattr(importer, "_endpoint_dataset_state", AsyncMock(return_value={}))
-    candidate = types.SimpleNamespace(dataset_id="dataset", source_ids=["a", "b"])
-    with pytest.raises(RuntimeError, match="current_publication_proof_invalid"):
-        await importer._assert_final_uhc_publication(candidate)
 
 
 def test_remaining_flex_boundary_branches(monkeypatch):

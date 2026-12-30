@@ -316,31 +316,6 @@ async def test_unsupported_transport_cannot_bypass_source_proxy(monkeypatch, tra
     direct_fetch.assert_not_called()
 
 
-def official_file_source(monkeypatch, *, enabled=True):
-    source_record = importer._uhc_official_file_source_row(
-        "synthetic-endpoint", observed_at=datetime.datetime(2035, 1, 1, tzinfo=datetime.UTC)
-    )
-    assert importer._uses_uhc_official_file_connector(source_record)
-    monkeypatch.setenv(
-        proxy.POLICY_ENV,
-        json.dumps(
-            {
-                "version": 1,
-                "revision": "policy-1",
-                "sources": [
-                    {
-                        "source_id": source_record["source_id"],
-                        "endpoint_scope": source_record["canonical_api_base"],
-                        "use_proxy": enabled,
-                    }
-                ],
-            }
-        ),
-    )
-    monkeypatch.setenv(proxy.POOL_ENV, "unreadable pool must not be loaded")
-    return source_record
-
-
 def graphql_source(monkeypatch):
     configure(monkeypatch)
     monkeypatch.setenv(proxy.POOL_ENV, "unreadable pool must not be loaded")
@@ -438,83 +413,6 @@ async def test_unselected_graphql_source_keeps_its_direct_connector(monkeypatch)
     with pytest.raises(RuntimeError, match="synthetic direct GraphQL acquisition"):
         await importer._import_alohr_graphql_source_group([source_by_field], ["Practitioner"], None)
     initialize.assert_called_once_with([source_by_field], ["Practitioner"], None)
-
-
-@pytest.mark.asyncio
-async def test_official_file_prepare_refuses_before_grouping_pool_credentials_or_network(monkeypatch):
-    source_record = official_file_source(monkeypatch)
-    token, run = adapter.enter_run(importer)
-    grouping = Mock(side_effect=AssertionError("credential grouping"))
-    bind = Mock(side_effect=AssertionError("secret pool"))
-    credentials = Mock(side_effect=AssertionError("source credentials"))
-    catalog = AsyncMock(side_effect=AssertionError("catalog network"))
-    acquisition = AsyncMock(side_effect=AssertionError("file network"))
-    monkeypatch.setattr(run, "_group_policies", grouping)
-    monkeypatch.setattr(run.config, "bind", bind)
-    monkeypatch.setattr(importer, "_credential_spec_for_source", credentials)
-    monkeypatch.setattr(importer, "refresh_uhc_provider_file_catalog", catalog)
-    monkeypatch.setattr(importer, "acquire_complete_uhc_catalog_set", acquisition)
-    try:
-        with pytest.raises(proxy.SourceProxyError, match="transport_unsupported"):
-            await run.prepare([source_record])
-        metrics_by_key = {}
-        run.attach_audit(metrics_by_key)
-        assert metrics_by_key == {} and run.bindings == {} and run.credentials == {}
-    finally:
-        adapter.exit_run(token)
-    for operation in (grouping, bind, credentials, catalog, acquisition):
-        operation.assert_not_called()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["probe", "import"])
-@pytest.mark.parametrize("scope_state", ["absent", "unprepared", "prepared"])
-async def test_official_file_direct_entries_cannot_bypass_proxy_policy(monkeypatch, operation, scope_state):
-    source_record = official_file_source(monkeypatch)
-    token, run = adapter.enter_run(importer) if scope_state != "absent" else (None, None)
-    if scope_state == "prepared":
-        run.bindings[source_record["source_id"]] = object()
-    catalog = AsyncMock(side_effect=AssertionError("catalog network"))
-    acquisition = AsyncMock(side_effect=AssertionError("file acquisition"))
-    credentials = Mock(side_effect=AssertionError("source credentials"))
-    monkeypatch.setattr(importer, "refresh_uhc_provider_file_catalog", catalog)
-    monkeypatch.setattr(importer, "_acquire_and_build_uhc_stage", acquisition)
-    monkeypatch.setattr(importer, "_credential_spec_for_source", credentials)
-    errors_by_state = {
-        "absent": "scope_required",
-        "unprepared": "scope_unprepared",
-        "prepared": "transport_unsupported",
-    }
-    try:
-        with pytest.raises(proxy.SourceProxyError, match=errors_by_state[scope_state]):
-            if operation == "probe":
-                await importer._probe_uhc_official_file_connector(source_record, timeout=1, run_id=None)
-            else:
-                await importer._import_uhc_official_file_source_group(
-                    [source_record], ["Practitioner"], ctx={}, task={}, run_id="synthetic-run"
-                )
-    finally:
-        if token is not None:
-            adapter.exit_run(token)
-    for request in (catalog, acquisition, credentials):
-        request.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_unselected_official_file_source_keeps_its_direct_connector(monkeypatch):
-    source_record = official_file_source(monkeypatch, enabled=False)
-    catalog = AsyncMock(return_value={"catalog_set_sha256": "a" * 64, "catalog_file_count": 1})
-    acquisition = AsyncMock(side_effect=RuntimeError("synthetic direct acquisition"))
-    monkeypatch.setattr(importer, "refresh_uhc_provider_file_catalog", catalog)
-    monkeypatch.setattr(importer, "_acquire_and_build_uhc_stage", acquisition)
-    probe, capability = await importer._probe_uhc_official_file_connector(source_record, timeout=1, run_id=None)
-    assert probe["status"] == "valid" and probe["transport"] == "official_provider_files" and capability is None
-    catalog.assert_awaited_once_with()
-    with pytest.raises(RuntimeError, match="synthetic direct acquisition"):
-        await importer._import_uhc_official_file_source_group(
-            [source_record], ["Practitioner"], ctx={}, task={}, run_id="synthetic-run"
-        )
-    acquisition.assert_awaited_once_with({}, {}, "synthetic-run")
 
 
 @pytest.mark.asyncio

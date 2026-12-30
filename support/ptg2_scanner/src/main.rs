@@ -92,7 +92,6 @@ use ptg2_scanner::tax_identity_sidecar_v2::{
     TaxIdentitySidecarV2Header, TaxIdentitySidecarV2Record, TAX_IDENTITY_SIDECAR_V2_FORMAT,
     TAX_IDENTITY_SIDECAR_V2_FORMAT_VERSION, TAX_IDENTITY_SIDECAR_V2_RECORD_BYTES,
 };
-use ptg2_scanner::uhc_retained::run_uhc_retain_cli;
 use ptg2_scanner::v3_dense::{DenseIdentityMap, DenseIdentityValue};
 use ptg2_scanner::v3_runs::{
     external_sort_provider_code_pairs, external_sort_provider_identities, parse_coverage_scope_id,
@@ -25942,9 +25941,6 @@ fn run_cli() -> io::Result<()> {
     }
     if first_arg == "--hospital-mrf-copy" {
         return run_hospital_mrf_cli(&args.collect::<Vec<_>>());
-    }
-    if first_arg == "--uhc-retain" {
-        return run_uhc_retain_cli(&args.collect::<Vec<_>>());
     }
     if let Some(run_directory_mode) = provider_directory_cli(&first_arg) {
         return run_directory_mode(&args.collect::<Vec<_>>());

@@ -85,8 +85,6 @@ pub mod tax_identity_sidecar_pair;
 pub mod tax_identity_sidecar_v1;
 pub mod tax_identity_sidecar_v2;
 pub mod uhc_drug_stream;
-pub mod uhc_retained;
-pub mod uhc_semantic;
 pub mod v3_dense;
 pub mod v3_runs;
 

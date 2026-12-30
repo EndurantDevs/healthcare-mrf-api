@@ -44,7 +44,6 @@ async def case(monkeypatch):
         UHC_RETAINED_SOURCE_ID="special-source",
         is_uhc_flex_profile_source=lambda _: False,
         _uses_alohr_graphql_connector=lambda _: False,
-        _uses_uhc_official_file_connector=lambda _: False,
     )
     candidate = SimpleNamespace(
         source_ids=("synthetic-source",),

@@ -4,15 +4,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
 import json
 import re
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from process.provider_directory_source_summary import (
-    ProviderDirectorySourceSummaryError,
     SOURCE_SUMMARY_METADATA_KEY,
+    ProviderDirectorySourceSummaryError,
     validate_semantic_source_summary,
 )
 from process.uhc_canonical_proof import (
@@ -20,14 +20,13 @@ from process.uhc_canonical_proof import (
     UhcCanonicalProofError,
     validate_uhc_canonical_content_proof,
 )
-from process.uhc_retained_dataset import (
+from process.uhc_retained_summary_contract import (
     UHC_RETAINED_PUBLICATION_METADATA_KEY,
     UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
     UhcRetainedDatasetError,
     publication_identity,
     validate_uhc_summary_input,
 )
-
 
 PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY = "outcome_resource_counts_v1"
 
@@ -118,12 +117,9 @@ def _is_publication_expectation_valid(
             for identity_text in text_fields
         )
         and expectation.selected_resources
-        and expectation.selected_resources
-        == tuple(sorted(set(expectation.selected_resources)))
+        and expectation.selected_resources == tuple(sorted(set(expectation.selected_resources)))
         and all(
-            isinstance(resource_type, str)
-            and resource_type
-            and resource_type == resource_type.strip()
+            isinstance(resource_type, str) and resource_type and resource_type == resource_type.strip()
             for resource_type in expectation.selected_resources
         )
         and (
@@ -165,9 +161,7 @@ def _validated_metadata_proofs(
     resource_count: int,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
     try:
-        summary_input = validate_uhc_summary_input(
-            metadata.get(UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY)
-        )
+        summary_input = validate_uhc_summary_input(metadata.get(UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY))
         source_summary = validate_semantic_source_summary(
             metadata.get(SOURCE_SUMMARY_METADATA_KEY),
             expected_by_field={
@@ -214,13 +208,9 @@ def _is_summary_proof_set_consistent(
             expectation.catalog_set_sha256 is None
             or summary_input["catalog_set_sha256"] == expectation.catalog_set_sha256
         )
+        and all(source_summary.get(field_name) == count for field_name, count in summary_count_by_field.items())
         and all(
-            source_summary.get(field_name) == count
-            for field_name, count in summary_count_by_field.items()
-        )
-        and all(
-            source_summary.get(field_name) == count_map
-            for field_name, count_map in summary_count_by_category.items()
+            source_summary.get(field_name) == count_map for field_name, count_map in summary_count_by_category.items()
         )
         and all(
             source_summary.get(field_name) == summary_input[field_name]
@@ -238,15 +228,11 @@ def _is_summary_proof_set_consistent(
         and canonical_proof["resource_counts"] == source_summary["resource_counts"]
         and canonical_proof["resource_hashes"] == source_summary["resource_hashes"]
         and canonical_proof["catalog_set_sha256"] == summary_input["catalog_set_sha256"]
-        and canonical_proof["semantic_contract_id"]
-        == summary_input["semantic_contract_id"]
-        and canonical_proof["semantic_contract_version"]
-        == summary_input["semantic_contract_version"]
-        and canonical_proof["semantic_set_sha256"]
-        == summary_input["semantic_set_sha256"]
+        and canonical_proof["semantic_contract_id"] == summary_input["semantic_contract_id"]
+        and canonical_proof["semantic_contract_version"] == summary_input["semantic_contract_version"]
+        and canonical_proof["semantic_set_sha256"] == summary_input["semantic_set_sha256"]
         and canonical_proof["semantic_build_ids"] == summary_input["semantic_build_ids"]
-        and canonical_proof["canonical_contract_id"]
-        == summary_input["canonical_contract_id"]
+        and canonical_proof["canonical_contract_id"] == summary_input["canonical_contract_id"]
     )
 
 
@@ -279,13 +265,11 @@ def _is_embedded_metadata_consistent(
 ) -> bool:
     return bool(
         metadata_by_field.get("source_ids") == [expectation.source_id]
-        and metadata_by_field.get("selected_resources")
-        == list(expectation.selected_resources)
+        and metadata_by_field.get("selected_resources") == list(expectation.selected_resources)
         and isinstance(outcome_by_field, dict)
         and set(outcome_by_field) == _OUTCOME_FIELDS
         and outcome_by_field == expected_outcome_by_field
-        and metadata_by_field.get(UHC_RETAINED_PUBLICATION_METADATA_KEY)
-        == publication_identity_by_field
+        and metadata_by_field.get(UHC_RETAINED_PUBLICATION_METADATA_KEY) == publication_identity_by_field
     )
 
 
@@ -302,13 +286,11 @@ def _validated_embedded_proofs(
     dict[str, Any],
 ]:
     metadata_by_field = _metadata_map(state_by_field.get("publication_metadata_json"))
-    summary_input_by_field, source_summary_by_field, canonical_proof_by_field = (
-        _validated_metadata_proofs(
-            metadata_by_field,
-            expectation,
-            dataset_hash,
-            resource_count,
-        )
+    summary_input_by_field, source_summary_by_field, canonical_proof_by_field = _validated_metadata_proofs(
+        metadata_by_field,
+        expectation,
+        dataset_hash,
+        resource_count,
     )
     publication_identity_by_field = publication_identity(
         summary_input_by_field,
@@ -321,9 +303,7 @@ def _validated_embedded_proofs(
         resource_count,
         source_summary_by_field["resource_counts"],
     )
-    outcome_by_field = metadata_by_field.get(
-        PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY
-    )
+    outcome_by_field = metadata_by_field.get(PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY)
     if not _is_summary_proof_set_consistent(
         summary_input_by_field,
         source_summary_by_field,
