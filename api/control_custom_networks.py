@@ -23,6 +23,7 @@ from sqlalchemy.exc import IntegrityError
 
 from api.control_auth import require_control_auth
 from api.control_workers import ensure_worker
+from api.custom_network_worker_recovery import maybe_ensure_worker_for_queued_jobs
 from db.connection import db
 from process.custom_network_cache import publish_client_custom_network_revision
 from process.custom_network_schema import (
@@ -1182,8 +1183,10 @@ async def control_list_custom_network_imports(request, network_id: int) -> HTTPR
             )
         ).all()
 
+    job_dicts = [_row_dict(entry) for entry in job_entries]
+    await maybe_ensure_worker_for_queued_jobs(job_dicts, ensure_worker)
     return _json_response(
-        {"items": [_format_job_response(_row_dict(entry), diag_offset=0, diag_limit=20) for entry in job_entries]},
+        {"items": [_format_job_response(entry, diag_offset=0, diag_limit=20) for entry in job_dicts]},
         status=200,
     )
 
@@ -1229,6 +1232,7 @@ async def control_get_custom_network_import(request, network_id: int, job_id: st
         if not job_meta:
             return _json_response({"error": "custom_network_import_not_found"}, status=404)
 
+    await maybe_ensure_worker_for_queued_jobs([job_meta], ensure_worker)
     return _json_response(_format_job_response(job_meta, diag_offset=diag_offset, diag_limit=diag_limit), status=200)
 
 

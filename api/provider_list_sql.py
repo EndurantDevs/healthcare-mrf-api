@@ -954,7 +954,18 @@ def _provider_plain_network_page(
             address_source=address_source,
             has_inferred_npi=has_inferred_npi,
         )
-    if getattr(scope, "has_provider_only", False) or getattr(scope, "has_custom_networks", False):
+    if getattr(scope, "has_custom_networks", False):
+        from api.custom_network_catalog_read import build_custom_mixed_list_plain_page
+
+        return build_custom_mixed_list_plain_page(
+            scope,
+            filters,
+            clauses,
+            schema,
+            taxonomy_page=taxonomy_page,
+            address_source_spec=(address_source, has_inferred_npi),
+        )
+    if getattr(scope, "has_provider_only", False):
         return None
     if scope is None or not scope.is_compact_network_selection or not scope.manifest.supports_location_lookup:
         if taxonomy_page[0] or address_source is None:

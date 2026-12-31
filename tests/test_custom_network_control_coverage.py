@@ -546,3 +546,39 @@ def test_control_routes_rollback_and_archive_edges(monkeypatch) -> None:
         )[1].status
         == 200
     )
+
+
+@pytest.mark.asyncio
+async def test_queued_job_worker_recovery(monkeypatch) -> None:
+    from api import custom_network_worker_recovery as recovery
+
+    now = dt.datetime.now(dt.UTC)
+    stale_naive = (now - dt.timedelta(seconds=10)).replace(tzinfo=None)
+    fresh = now - dt.timedelta(seconds=1)
+    assert recovery.is_stale_queued_import_job({"status": "running", "updated_at": stale_naive}, now_utc=now) is False
+    assert recovery.is_stale_queued_import_job({"status": "queued", "updated_at": "bad"}, now_utc=now) is False
+    assert recovery.is_stale_queued_import_job({"status": "queued", "updated_at": fresh}, now_utc=now) is False
+    assert recovery.is_stale_queued_import_job({"status": "queued", "created_at": stale_naive}, now_utc=now) is True
+
+    calls: list[dict[str, Any]] = []
+    clock = {"t": 100.0}
+    monkeypatch.setattr(recovery.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setitem(recovery._ensure_cooldown_state, "last_monotonic", 0.0)
+
+    await recovery.maybe_ensure_worker_for_queued_jobs([{"status": "queued", "updated_at": fresh}], calls.append)
+    assert calls == []
+
+    stale_job = {"status": "queued", "updated_at": now - dt.timedelta(seconds=12)}
+    await recovery.maybe_ensure_worker_for_queued_jobs([stale_job], calls.append)
+    assert calls == [{"importer": "custom-network-csv", "queue": "arq:CustomNetworkCSV"}]
+
+    clock["t"] = 102.0
+    await recovery.maybe_ensure_worker_for_queued_jobs([stale_job], calls.append)
+    assert len(calls) == 1
+
+    clock["t"] = 110.0
+
+    def _boom(_payload: dict[str, Any]) -> None:
+        raise RuntimeError("k8s unavailable")
+
+    await recovery.maybe_ensure_worker_for_queued_jobs([stale_job], _boom)
