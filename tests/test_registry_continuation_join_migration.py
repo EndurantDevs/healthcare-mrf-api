@@ -29,7 +29,7 @@ COMPANY_JOIN = "20261025020000_company_affiliation_join"
 CATALOG_HEAD = "20261028010000_registry_fhir_catalog"
 REFRESH_HEAD = "20261028020000_registry_membership_refresh"
 INVENTORY_HEAD = "20261029010000_registry_source_inventory"
-LIFECYCLE_HEAD = "20261230120000_ptg2_v4_shared_lifecycle_lock"
+LIFECYCLE_HEAD = "20261231010000_custom_client_networks"
 PTG_MEMBERSHIP = "20261021110000_ptg_membership_import_idempotency"
 
 

@@ -31,6 +31,7 @@ pub mod custom_import_source;
 pub mod custom_import_source_columns;
 pub mod custom_import_source_payload;
 pub mod custom_import_v2_family;
+pub mod custom_network_csv;
 pub mod dedupe;
 pub mod entity_address_rows;
 pub mod fhir_network_identity;
@@ -166,6 +167,7 @@ mod python_api {
     include!("python_address_site_collapse.rs");
     include!("python_retained_fhir_capture.rs");
     include!("python_fhir_witness_page.rs");
+    include!("python_custom_network_csv.rs");
 
     #[pyfunction]
     fn encode_network_membership_batch(
@@ -1058,6 +1060,7 @@ mod python_api {
         m.add_function(wrap_pyfunction!(canonicalize_contact_batch, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_entity_address_rows, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_payer_evidence_v1, m)?)?;
+        m.add_function(wrap_pyfunction!(parse_custom_network_csv, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_payer_evidence_v2, m)?)?;
         m.add_function(wrap_pyfunction!(prepare_payer_evidence_v3, m)?)?;
         m.add_function(wrap_pyfunction!(entity_address_rows_version, m)?)?;

@@ -211,6 +211,14 @@ class NearbySqlQuery:
     po_bbox_prefilter: PoBboxPrefilter | None = None
     po_evidence_prefilter: PoEvidencePrefilter | None = None
     count_distinct_npis: bool = False
+    extra_geo_branches: tuple[NearbySqlQuery, ...] = ()
+    skip_primary_branch: bool = False
+    address_has_geog: bool = False
+
+    @property
+    def has_multi_branches(self) -> bool:
+        """Return True when nearby execution unions extra PO/custom branches or skips the primary arm."""
+        return self.combined_po_branch is not None or bool(self.extra_geo_branches) or self.skip_primary_branch
 
     @property
     def search_extra_clause(self) -> str:
@@ -404,7 +412,7 @@ def _prepare_imported_geo_nearby(
     is_spatial_first = (
         plan_member_sql is None and import_context.require_match and not import_context.prepared.normalized_order_terms
     )
-    if nearby.combined_po_branch is not None or _has_po_retained_prefilter(nearby):
+    if nearby.has_multi_branches or _has_po_retained_prefilter(nearby):
         return nearby, is_spatial_first, None, ""
     deferred_split = (
         _deferred_import_provider_filter(nearby)
@@ -602,7 +610,7 @@ def _build_native_geo_cte(
     prefilter_plan: ImportPrefilterPlan | None,
 ) -> str:
     """Build the native_eligible_geo CTE using prefilter, combined PO, or standard spatial scan."""
-    if nearby.combined_po_branch is not None:
+    if nearby.has_multi_branches:
         return _combined_eligible_geo_cte(nearby, spatial_first=is_spatial_first)
     if _has_po_retained_prefilter(nearby) and prefilter_plan is None and not is_deferred_collapse:
         return _po_branch_eligible_geo_cte(nearby, spatial_first=is_spatial_first)
@@ -1251,11 +1259,11 @@ def _eligible_geo_cte_sql(
 
 
 def _nearby_geography(nearby: NearbySqlQuery) -> str:
-    return (
-        "a.geo"
-        if nearby.search_table_sql
-        else "Geography(ST_MakePoint((a.long)::double precision, (a.lat)::double precision))"
-    )
+    if nearby.search_table_sql:
+        return "a.geo"
+    if nearby.address_has_geog:
+        return "a.geog"
+    return "Geography(ST_MakePoint((a.long)::double precision, (a.lat)::double precision))"
 
 
 def _address_row_key_columns(address_table_sql: str) -> tuple[str, ...]:
@@ -2065,29 +2073,94 @@ def _shared_combined_name_predicates(
     return office_split[0], po_split[0], office_split[1]
 
 
-def _combined_eligible_geo_cte(
-    nearby: NearbySqlQuery,
+def _combined_office_geo_arm(
+    office_nearby: NearbySqlQuery,
+    key_cols: str,
     *,
-    spatial_first: bool = False,
-    cursor_bounded: bool = False,
-) -> str:
-    """Combine explicit-office and provider-only public geo branches before deduping and paging."""
-    po_branch = nearby.combined_po_branch
-    if po_branch is None:
-        raise ValueError("combined_po_branch is required")
-    office_nearby = replace(nearby, combined_po_branch=None, po_spatial_scope=None)
-    row_keys = _address_row_key_columns(office_nearby.address_table_sql)
-    key_cols = ", ".join(f"_geo_address_{col}" for col in row_keys)
-    key_order = ", ".join(f"_geo_address_{col} ASC" for col in row_keys)
-    shared_name = _shared_combined_name_predicates(office_nearby, po_branch)
-    probe_ctes = combined_name_probe_ctes_sql(shared_name[2]) if shared_name is not None else ""
-    use_probe = shared_name is not None
-    office_inner = _native_eligible_geo_cte(
-        office_nearby,
-        spatial_first=spatial_first,
-        cursor_bounded=cursor_bounded,
-        use_combined_name_probe=use_probe,
+    spatial_first: bool,
+    cursor_bounded: bool,
+    use_probe: bool,
+) -> tuple[str, str]:
+    office_inner = (
+        _po_branch_eligible_geo_cte(
+            office_nearby,
+            spatial_first=spatial_first,
+            cursor_bounded=cursor_bounded,
+            use_combined_name_probe=use_probe,
+        )
+        if _has_po_retained_prefilter(office_nearby)
+        else _native_eligible_geo_cte(
+            office_nearby,
+            spatial_first=spatial_first,
+            cursor_bounded=cursor_bounded,
+            use_combined_name_probe=use_probe,
+        )
     )
+    cte_sql = f"""_office_eligible_geo AS MATERIALIZED (
+    WITH {office_inner}
+    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 0 AS _geo_arm
+      FROM {_NATIVE_GEO_RELATION}
+)"""
+    return cte_sql, "SELECT * FROM _office_eligible_geo"
+
+
+def _combined_extra_geo_arms(
+    extra_branches: Sequence[NearbySqlQuery],
+    key_cols: str,
+    *,
+    spatial_first: bool,
+    cursor_bounded: bool,
+) -> tuple[list[str], list[str]]:
+    arm_ctes: list[str] = []
+    arm_selects: list[str] = []
+    for offset, extra_branch in enumerate(extra_branches):
+        arm_id = 2 + offset
+        cte_name = f"_extra_eligible_geo_{arm_id}"
+        branch_base = replace(
+            extra_branch,
+            combined_po_branch=None,
+            po_spatial_scope=None,
+            extra_geo_branches=(),
+            skip_primary_branch=False,
+        )
+        branch_inner = _po_branch_eligible_geo_cte(
+            branch_base,
+            spatial_first=spatial_first,
+            cursor_bounded=cursor_bounded,
+            use_combined_name_probe=False,
+        )
+        arm_ctes.append(
+            f"""{cte_name} AS MATERIALIZED (
+    WITH {branch_inner}
+    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, {arm_id} AS _geo_arm
+      FROM {_NATIVE_GEO_RELATION}
+)"""
+        )
+        arm_selects.append(f"SELECT * FROM {cte_name}")
+    return arm_ctes, arm_selects
+
+
+def _empty_combined_geo_cte(row_keys: tuple[str, ...]) -> str:
+    empty_keys = ", ".join(f"NULL::text AS _geo_address_{col}" for col in row_keys)
+    return f"""{_NATIVE_GEO_RELATION} AS MATERIALIZED (
+    SELECT NULL::bigint AS npi_code,
+           NULL::uuid AS address_key,
+           NULL::double precision AS cursor_distance_meters,
+           {empty_keys},
+           0::integer AS _geo_arm
+     WHERE FALSE
+)"""
+
+
+def _combined_po_geo_arm(
+    po_branch: NearbySqlQuery,
+    row_keys: tuple[str, ...],
+    key_cols: str,
+    *,
+    spatial_first: bool,
+    cursor_bounded: bool,
+    use_probe: bool,
+) -> tuple[str, str]:
     po_body = _combined_po_geo_body(
         po_branch,
         row_keys,
@@ -2096,31 +2169,88 @@ def _combined_eligible_geo_cte(
         cursor_bounded=cursor_bounded,
         use_combined_name_probe=use_probe,
     )
-    return f"""{probe_ctes}_office_eligible_geo AS MATERIALIZED (
-    WITH {office_inner}
-    SELECT npi_code, address_key, cursor_distance_meters, {key_cols}, 0 AS _geo_arm
-      FROM {_NATIVE_GEO_RELATION}
-),
-_po_eligible_geo AS MATERIALIZED (
-    {po_body}
-),
-{_NATIVE_GEO_RELATION} AS MATERIALIZED (
+    return f"_po_eligible_geo AS MATERIALIZED (\n    {po_body}\n)", "SELECT * FROM _po_eligible_geo"
+
+
+def _collect_combined_geo_arms(
+    nearby: NearbySqlQuery,
+    office_nearby: NearbySqlQuery,
+    row_keys: tuple[str, ...],
+    key_cols: str,
+    *,
+    spatial_first: bool,
+    cursor_bounded: bool,
+    use_probe: bool,
+) -> tuple[list[str], list[str]]:
+    """Collect materialized arm CTEs and UNION ALL select fragments for combined geo search."""
+    arm_ctes: list[str] = []
+    arm_selects: list[str] = []
+    if not nearby.skip_primary_branch:
+        office_cte, office_select = _combined_office_geo_arm(
+            office_nearby, key_cols, spatial_first=spatial_first, cursor_bounded=cursor_bounded, use_probe=use_probe
+        )
+        arm_ctes.append(office_cte)
+        arm_selects.append(office_select)
+    if nearby.combined_po_branch is not None:
+        po_cte, po_select = _combined_po_geo_arm(
+            nearby.combined_po_branch,
+            row_keys,
+            key_cols,
+            spatial_first=spatial_first,
+            cursor_bounded=cursor_bounded,
+            use_probe=use_probe,
+        )
+        arm_ctes.append(po_cte)
+        arm_selects.append(po_select)
+    extra_ctes, extra_selects = _combined_extra_geo_arms(
+        nearby.extra_geo_branches, key_cols, spatial_first=spatial_first, cursor_bounded=cursor_bounded
+    )
+    arm_ctes.extend(extra_ctes)
+    arm_selects.extend(extra_selects)
+    return arm_ctes, arm_selects
+
+
+def _combined_eligible_geo_cte(
+    nearby: NearbySqlQuery,
+    *,
+    spatial_first: bool = False,
+    cursor_bounded: bool = False,
+) -> str:
+    """Combine explicit-office, provider-only, and custom-network geo branches before deduping and paging."""
+    if not nearby.has_multi_branches:
+        raise ValueError("combined_po_branch or extra_geo_branches is required")
+    office_nearby = replace(
+        nearby, combined_po_branch=None, po_spatial_scope=None, extra_geo_branches=(), skip_primary_branch=False
+    )
+    row_keys = _address_row_key_columns(office_nearby.address_table_sql)
+    key_cols = ", ".join(f"_geo_address_{col}" for col in row_keys)
+    key_order = ", ".join(f"_geo_address_{col} ASC" for col in row_keys)
+    shared_name = (
+        _shared_combined_name_predicates(office_nearby, nearby.combined_po_branch)
+        if (not nearby.skip_primary_branch and nearby.combined_po_branch is not None and not nearby.extra_geo_branches)
+        else None
+    )
+    probe_ctes = combined_name_probe_ctes_sql(shared_name[2]) if shared_name is not None else ""
+    arm_ctes, arm_selects = _collect_combined_geo_arms(
+        nearby,
+        office_nearby,
+        row_keys,
+        key_cols,
+        spatial_first=spatial_first,
+        cursor_bounded=cursor_bounded,
+        use_probe=shared_name is not None,
+    )
+    if not arm_selects:
+        return _empty_combined_geo_cte(row_keys)
+    cte_prefix = probe_ctes + ",\n".join(arm_ctes) + ",\n"
+    union_arms = "\n          UNION ALL\n          ".join(arm_selects)
+    return f"""{cte_prefix}{_NATIVE_GEO_RELATION} AS MATERIALIZED (
     SELECT DISTINCT ON (npi_code, address_key)
-           npi_code,
-           address_key,
-           cursor_distance_meters,
-           {key_cols},
-           _geo_arm
+           npi_code, address_key, cursor_distance_meters, {key_cols}, _geo_arm
       FROM (
-          SELECT * FROM _office_eligible_geo
-          UNION ALL
-          SELECT * FROM _po_eligible_geo
+          {union_arms}
       ) AS _combined_geo
-     ORDER BY npi_code ASC,
-              address_key ASC,
-              _geo_arm ASC,
-              cursor_distance_meters ASC,
-              {key_order}
+     ORDER BY npi_code ASC, address_key ASC, _geo_arm ASC, cursor_distance_meters ASC, {key_order}
 )"""
 
 
@@ -2379,7 +2509,7 @@ def build_native_nearby_sql(
 
     ``cursor_bounded`` dedupes only the disc within ``:page_edge_meters`` and returns the identities inside it.
     """
-    if nearby.combined_po_branch is not None:
+    if nearby.has_multi_branches:
         return _combined_nearby_page_sql(nearby, cursor_clause, cursor_bounded=cursor_bounded)
     if _has_po_retained_prefilter(nearby):
         return _po_single_nearby_page_sql(nearby, cursor_clause, cursor_bounded=cursor_bounded)
@@ -2432,7 +2562,13 @@ async def _fetch_bounded_combined_po_batch(
     ):
         return None
     target_limit = int(batch_parameters_by_name["limit"])
-    office_nearby = replace(nearby, combined_po_branch=None, po_spatial_scope=None)
+    office_nearby = replace(
+        nearby,
+        combined_po_branch=None,
+        po_spatial_scope=None,
+        extra_geo_branches=(),
+        skip_primary_branch=False,
+    )
     edge_sql = build_nearby_page_edge_sql(
         office_nearby,
         legacy_page_clauses=page_options_by_name.get("legacy_page_clauses"),
@@ -2617,7 +2753,8 @@ async def _try_fallback_name_probe_batch(
 
 def _can_use_bounded_combined_po(nearby: NearbySqlQuery) -> bool:
     return (
-        nearby.combined_po_branch is not None
+        nearby.has_multi_branches
+        and not nearby.skip_primary_branch
         and bool(nearby.search_table_sql)
         and not nearby.include_total
         and not nearby.ilike_clause
@@ -2692,10 +2829,12 @@ async def _try_name_probe_nearby_batch(
     clean_options_by_name: Mapping[str, Any],
     probe_cache_by_key: dict[tuple[str, int], list[int] | None] | None,
 ) -> Sequence[Any] | None:
-    if nearby.combined_po_branch is not None:
-        return await _try_combined_po_name_probe_batch(
-            connection, nearby, cursor_clause, batch_parameters_by_name, clean_options_by_name, probe_cache_by_key
-        )
+    if nearby.has_multi_branches:
+        if nearby.combined_po_branch is not None and not nearby.extra_geo_branches and not nearby.skip_primary_branch:
+            return await _try_combined_po_name_probe_batch(
+                connection, nearby, cursor_clause, batch_parameters_by_name, clean_options_by_name, probe_cache_by_key
+            )
+        return None
     if clean_options_by_name.get("use_search_page") and nearby.search_table_sql:
         if not cursor_clause:
             uncounted_rows = await fetch_unscoped_name_page(
@@ -2746,7 +2885,7 @@ async def fetch_nearby_batch(
             return bounded_combined_rows
     use_bounded_continuation = (
         is_requested_continuation
-        and nearby.combined_po_branch is None
+        and not nearby.has_multi_branches
         and not _has_po_retained_prefilter(nearby)
         and not (nearby.search_provider_facts and nearby.claims_scope is not None)
         and not (bool(nearby.ilike_clause) and (nearby.search_provider_facts or nearby.name_has_trigram))
@@ -2927,7 +3066,7 @@ def build_native_nearby_count_sql(
 ) -> str:
     """Build the exact native nearby count query from normalized fragments."""
 
-    if nearby.combined_po_branch is not None:
+    if nearby.has_multi_branches:
         return (
             f"WITH {_combined_eligible_geo_cte(nearby, spatial_first=True)}\n"
             f"SELECT COUNT(*) AS total_count FROM {_NATIVE_GEO_RELATION};"
@@ -3237,20 +3376,44 @@ SELECT hydrated_geo.*, taxonomy.*, nucc.display_name AS taxonomy_display, geo_to
 
 
 def _hydrated_address_lateral_sql(nearby: NearbySqlQuery, address_key_join: str) -> str:
-    """Build the lateral address hydration join for single or combined office/PO geo pages."""
-    if nearby.combined_po_branch is not None:
-        hydrate_npi = "COALESCE(a.npi, a.inferred_npi)" if nearby.address_has_inferred_npi else "a.npi"
-        return f"""      JOIN LATERAL (
+    """Build the lateral address hydration join for single or multi-branch office/PO/custom geo pages."""
+    if nearby.has_multi_branches:
+        arms: list[tuple[int, NearbySqlQuery]] = []
+        if not nearby.skip_primary_branch:
+            arms.append((0, nearby))
+        if nearby.combined_po_branch is not None:
+            arms.append((1, nearby.combined_po_branch))
+        for offset, extra_branch in enumerate(nearby.extra_geo_branches):
+            arms.append((2 + offset, extra_branch))
+        if not arms:
+            return f"""      JOIN LATERAL (
           SELECT a.*
             FROM {nearby.address_table_sql} AS a
-           WHERE page_geo._geo_arm = 0
-             AND {hydrate_npi} = page_geo.npi_code{address_key_join}
-          UNION ALL
-          SELECT a.*
-            FROM {nearby.combined_po_branch.address_table_sql} AS a
-           WHERE page_geo._geo_arm = 1
-             AND {hydrate_npi} = page_geo.npi_code{address_key_join}
+           WHERE FALSE
           OFFSET 0
+      ) AS a ON TRUE"""
+        from db.models import EntityAddressUnified
+        from process.network_compact_layout import compact_identifier
+
+        unified_cols = ", ".join(f"a.{compact_identifier(col.name)}" for col in EntityAddressUnified.__table__.columns)
+        arm_sqls: list[str] = []
+        for arm_id, arm_query in arms:
+            arm_npi = "COALESCE(a.npi, a.inferred_npi)" if arm_query.address_has_inferred_npi else "a.npi"
+            arm_sqls.append(
+                f"""          SELECT {unified_cols}
+            FROM {arm_query.address_table_sql} AS a
+           WHERE page_geo._geo_arm = {arm_id}
+             AND {arm_npi} = page_geo.npi_code{address_key_join}"""
+            )
+        joined_arms = "\n          UNION ALL\n".join(arm_sqls)
+        return f"""      JOIN LATERAL (
+          SELECT * FROM (
+{joined_arms}
+          ) AS _hydrated_arm
+          ORDER BY _hydrated_arm."confidence_score" DESC NULLS LAST,
+                   _hydrated_arm."canonical_network_ids" ASC,
+                   _hydrated_arm."location_key" ASC
+          LIMIT 1
       ) AS a ON TRUE"""
     return f"""      JOIN LATERAL (
           SELECT a.*

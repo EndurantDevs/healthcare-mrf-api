@@ -38,7 +38,7 @@ class NetworkRegistryIdentity(Base):
 
     network_id = Column(
         Integer,
-        Identity(always=True, minvalue=1, maxvalue=2147483647, cycle=False),
+        Identity(always=True, minvalue=1, maxvalue=1500000000, cycle=False),
         primary_key=True,
     )
     allocation_key = Column(UUID(as_uuid=True), nullable=False)

@@ -83,17 +83,23 @@ async def _selected_networks(driver, selector, manifest, exclusions, control_sch
     if selector is None:
         return None
     if type(selector) is tuple:
-        networks = await effective_catalog_networks_sql(driver, manifest, control_schema)
-        count = await driver.fetchval(
-            _SELECTED_SQL.format(control=_identifier(control_schema))
-            if networks is None
-            else f"SELECT count(*) FROM {networks} policy WHERE approved_revision=$1 AND network_id=ANY($2::integer[]) AND NOT archived AND NOT network_id=ANY($3::integer[])",
-            manifest.approved_custom_revision,
-            [str(network_id) for network_id in selector] if networks is None else list(selector),
-            [str(network_id) for network_id in exclusions] if networks is None else list(exclusions),
-        )
-        if type(count) is not int or count != len(selector):
+        if exclusions and set(selector) & set(exclusions):
             raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+        from api.custom_network_read_scope import partition_network_ids
+
+        standard_ids, custom_ids = partition_network_ids(selector)
+        if standard_ids:
+            networks = await effective_catalog_networks_sql(driver, manifest, control_schema)
+            count = await driver.fetchval(
+                _SELECTED_SQL.format(control=_identifier(control_schema))
+                if networks is None
+                else f"SELECT count(*) FROM {networks} policy WHERE approved_revision=$1 AND network_id=ANY($2::integer[]) AND NOT archived AND NOT network_id=ANY($3::integer[])",
+                manifest.approved_custom_revision,
+                [str(network_id) for network_id in standard_ids] if networks is None else list(standard_ids),
+                [str(network_id) for network_id in exclusions] if networks is None else list(exclusions),
+            )
+            if type(count) is not int or count != len(standard_ids):
+                raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
         return selector
     page = await resolve_registry_network_catalog_legacy(
         driver,
@@ -206,6 +212,7 @@ async def managed_provider_network_read_scope(
     access_scope_sha256,
     organization_policy=None,
     office_only=False,
+    custom_context=None,
 ):
     """Pin and authorize one collection or detail in the existing Reader snapshot."""
     exclusions = _exclusions(excluded_network_ids)
@@ -220,11 +227,17 @@ async def managed_provider_network_read_scope(
         network_ids = await _selected_networks(
             driver, selector, manifest, exclusions, control_schema, organization_policy
         )
+        if network_ids is not None and exclusions and set(network_ids) & set(exclusions):
+            raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
         scope_options = {"excluded_network_ids": exclusions} if network_ids is None else {}
         if type(selector) is RegistryNetworkCatalogLegacyBatchSelector and selector.namespace == "checksum_network":
             scope_options["legacy_checksums"] = tuple(sorted(int(checksum) for checksum in selector.values))
         if office_only:
             scope_options["office_only"] = True
+        if custom_context is not None and custom_context.client_id is not None:
+            scope_options["custom_client_id"] = custom_context.client_id
+            scope_options["pinned_custom_versions"] = custom_context.pinned_versions
+            scope_options["client_custom_revision"] = custom_context.client_revision
         async with _bound_address_read_session_scope(
             session,
             transaction,
@@ -241,7 +254,13 @@ async def managed_provider_network_read_scope(
 
 @asynccontextmanager
 async def managed_provider_detail_read_scope(
-    session, query, *, excluded_network_ids, access_scope_sha256, organization_policy=None
+    session,
+    query,
+    *,
+    excluded_network_ids,
+    access_scope_sha256,
+    organization_policy=None,
+    custom_context=None,
 ):
     """Validate detail options before using the common policy-bound network scope."""
     _native_args(query)
@@ -253,6 +272,7 @@ async def managed_provider_detail_read_scope(
         access_scope_sha256=access_scope_sha256,
         organization_policy=organization_policy,
         office_only=query.office_only,
+        custom_context=custom_context,
     ) as manifest:
         yield manifest
 
@@ -268,18 +288,29 @@ async def compose_managed_provider_detail(request, query, session, manifest, *, 
         raise RegistryNetworkCatalogError("registry_network_catalog_request_invalid")
     data_by_kind = await _detail_data(request, query, session, manifest, native_args)
     if "plans" in query.include:
-        connection = await session.connection()
-        driver = (await connection.get_raw_connection()).driver_connection
-        data_by_kind["plans_by_npi"] = await _plans_data(
-            driver, query, manifest, exclusions, scope.network_ids, registry_schema()
-        )
+        if getattr(scope, "is_custom_only", False):
+            data_by_kind["plans_by_npi"] = {"npi_data": [], "plan_data": [], "issuer_data": []}
+        else:
+            connection = await session.connection()
+            driver = (await connection.get_raw_connection()).driver_connection
+            standard_ids = getattr(scope, "effective_standard_network_ids", scope.network_ids)
+            data_by_kind["plans_by_npi"] = await _plans_data(
+                driver, query, manifest, exclusions, standard_ids, registry_schema()
+            )
     return _bounded_result(manifest, data_by_kind)
 
 
 async def read_managed_provider_detail(
-    request, query, *, excluded_network_ids, access_scope_sha256, organization_policy=None
+    request,
+    query,
+    *,
+    excluded_network_ids,
+    access_scope_sha256,
+    organization_policy=None,
+    client_id=None,
 ):
     """Use the real request and one explicit manifest for every managed detail component."""
+    from api.custom_network_read_scope import CustomNetworkRequestContext, extract_custom_network_headers
     from api.endpoint import npi as provider
 
     try:
@@ -287,6 +318,15 @@ async def read_managed_provider_detail(
         _exclusions(excluded_network_ids)
         if organization_policy is not None and type(organization_policy) is not RegistryOrganizationVisibility:
             raise RegistryNetworkCatalogError("registry_network_catalog_request_invalid")
+        header_client_id, pinned_versions, client_rev = extract_custom_network_headers(request)
+        if header_client_id is not None and client_id is not None and header_client_id != client_id:
+            raise RegistryNetworkCatalogError("registry_network_catalog_request_invalid")
+        effective_client_id = header_client_id or client_id
+        custom_context = (
+            CustomNetworkRequestContext(effective_client_id, pinned_versions, client_rev)
+            if effective_client_id is not None
+            else None
+        )
         async with provider_profile_read_snapshot(
             provider.db, provider._runtime_db_schema(), include_detail=True
         ) as session:
@@ -296,11 +336,14 @@ async def read_managed_provider_detail(
                 excluded_network_ids=excluded_network_ids,
                 access_scope_sha256=access_scope_sha256,
                 organization_policy=organization_policy,
+                custom_context=custom_context,
             ) as manifest:
                 return await compose_managed_provider_detail(
                     request, query, session, manifest, excluded_network_ids=excluded_network_ids
                 )
     except RegistryNetworkCatalogError:
+        raise
+    except SanicException:
         raise
     except (asyncpg.PostgresError, DBAPIError, ValueError, TypeError, KeyError, UnicodeError) as error:
         raise RegistryNetworkCatalogError("registry_network_catalog_unavailable") from error

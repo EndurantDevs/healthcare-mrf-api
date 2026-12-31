@@ -72,6 +72,7 @@ _COMBINED_MIGRATION_CHAIN = (
     "20261224010000_custom_import_edition_copy",
     "20261226120000_fhir_formulary_named_edition_pointer",
     "20261230120000_ptg2_v4_shared_lifecycle_lock",
+    "20261231010000_custom_client_networks",
 )
 
 

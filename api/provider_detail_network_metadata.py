@@ -385,7 +385,11 @@ async def _read_memberships(
             "metadata_address_keys": req_aks,
             "metadata_revision": manifest.approved_custom_revision,
             "metadata_excluded": list(scope.excluded_network_ids or ()),
-            "metadata_selected": list(scope.network_ids) if scope.network_ids is not None else None,
+            "metadata_selected": (
+                list(getattr(scope, "effective_standard_network_ids", scope.network_ids) or ())
+                if scope.network_ids is not None
+                else None
+            ),
             "metadata_fact_limit": MAX_MEMBERSHIP_FACTS + 1,
             "metadata_max_facts": MAX_MEMBERSHIP_FACTS,
             "metadata_max_bytes": MAX_METADATA_BYTES,
@@ -517,11 +521,18 @@ async def _verify_selected_po_metadata(
 
         if not await has_verified_provider_only_offices(session, scope, unmatched_offices):
             raise _unavailable()
-    if zero_address_npis and getattr(scope, "has_provider_only", False):
-        from api.network_provider_only_scope import has_verified_zero_address_members
+    if zero_address_npis:
+        remaining_zero_npis = list(zero_address_npis)
+        if getattr(scope, "has_custom_networks", False):
+            from api.custom_network_read_scope import fetch_custom_member_npis
 
-        if not await has_verified_zero_address_members(session, scope, zero_address_npis):
-            raise _unavailable()
+            custom_members = await fetch_custom_member_npis(session, scope.custom_scope, remaining_zero_npis)
+            remaining_zero_npis = [npi for npi in remaining_zero_npis if npi not in custom_members]
+        if remaining_zero_npis and getattr(scope, "has_provider_only", False):
+            from api.network_provider_only_scope import has_verified_zero_address_members
+
+            if not await has_verified_zero_address_members(session, scope, remaining_zero_npis):
+                raise _unavailable()
 
 
 def _expand_non_promoted_office_keys(
@@ -581,6 +592,49 @@ def _expanded_office_keys(copies_by_office, merged_by_office, promoted_by_office
     return expanded_copies_by_office, active_merged_by_office
 
 
+async def _read_standard_projected_memberships(
+    session, manifest, query_copies_by_office, scope, *, include_evidence, allowed_location_keys_by_office
+):
+    is_custom_only = bool(getattr(scope, "is_custom_only", False))
+    has_custom = bool(getattr(scope, "has_custom_networks", False) or getattr(scope, "has_unfiltered_custom", False))
+    if is_custom_only or bool(getattr(scope, "is_standard_pure_provider_only", False) and has_custom):
+        return {}, None
+    if allowed_location_keys_by_office:
+        return await _read_memberships(
+            session,
+            manifest,
+            query_copies_by_office,
+            scope,
+            include_evidence,
+            allowed_location_keys_by_office=allowed_location_keys_by_office,
+            return_matched_locations=True,
+        )
+    return await _read_memberships(session, manifest, query_copies_by_office, scope, include_evidence), None
+
+
+async def _merge_custom_projected_memberships(
+    session, scope, query_copies_by_office, raw_memberships, *, include_evidence, location_match_state
+):
+    from api.custom_network_read_scope import fetch_custom_npi_memberships_map, merge_membership_maps
+
+    allowed_location_keys_by_office, matched_locations = location_match_state
+    custom_memberships = await fetch_custom_npi_memberships_map(
+        session,
+        scope.custom_scope,
+        query_copies_by_office,
+        include_evidence=include_evidence,
+        unfiltered=bool(getattr(scope, "has_unfiltered_custom", False)),
+    )
+    if not custom_memberships:
+        return raw_memberships
+    merged_memberships = merge_membership_maps(raw_memberships, custom_memberships)
+    if matched_locations is not None:
+        for office_key in custom_memberships:
+            for allowed_loc in (allowed_location_keys_by_office or {}).get(office_key, ()):
+                matched_locations.add((*office_key, allowed_loc))
+    return merged_memberships
+
+
 async def _read_projected_memberships(
     session, manifest, provider_rows, copies_by_office, scope, *, include_evidence, merged_address_keys_by_office
 ):
@@ -592,9 +646,11 @@ async def _read_projected_memberships(
     )
     allowed_location_keys_by_office = current_merged_office_location_keys() or None
     promoted_by_office = current_promoted_office_members() or None
+    query_copies_by_office, active_merged_by_office = _expanded_office_keys(
+        copies_by_office, merged_by_office, promoted_by_office
+    )
     if getattr(scope, "is_pure_provider_only", False):
         if scope.network_ids is not None and scope.legacy_checksums is None:
-            _, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office, promoted_by_office)
             await _verify_selected_po_metadata(
                 session,
                 scope,
@@ -604,22 +660,23 @@ async def _read_projected_memberships(
                 allowed_location_keys_by_office=allowed_location_keys_by_office,
             )
         return {}
-    query_copies_by_office, active_merged_by_office = _expanded_office_keys(
-        copies_by_office, merged_by_office, promoted_by_office
+    raw_memberships, matched_locations = await _read_standard_projected_memberships(
+        session,
+        manifest,
+        query_copies_by_office,
+        scope,
+        include_evidence=include_evidence,
+        allowed_location_keys_by_office=allowed_location_keys_by_office,
     )
-    if allowed_location_keys_by_office:
-        raw_memberships, matched_locations = await _read_memberships(
+    if getattr(scope, "has_custom_networks", False) or getattr(scope, "has_unfiltered_custom", False):
+        raw_memberships = await _merge_custom_projected_memberships(
             session,
-            manifest,
-            query_copies_by_office,
             scope,
-            include_evidence,
-            allowed_location_keys_by_office=allowed_location_keys_by_office,
-            return_matched_locations=True,
+            query_copies_by_office,
+            raw_memberships,
+            include_evidence=include_evidence,
+            location_match_state=(allowed_location_keys_by_office, matched_locations),
         )
-    else:
-        raw_memberships = await _read_memberships(session, manifest, query_copies_by_office, scope, include_evidence)
-        matched_locations = None
     if scope.network_ids is not None and scope.legacy_checksums is None:
         await _verify_selected_po_metadata(
             session,
@@ -726,6 +783,87 @@ async def project_managed_detail_metadata(
     )[0]
 
 
+def _collect_unfiltered_office_copies(provider_rows):
+    copies_by_office = {}
+    for provider_by_field in provider_rows:
+        if type(provider_by_field) is not dict or type(provider_by_field.get("npi")) is not int:
+            continue
+        for address in _addresses(provider_by_field):
+            address_key = _address_key(address, selected=False)
+            if address_key is not None:
+                office_key = (provider_by_field["npi"], address_key)
+                copies_by_office[office_key] = copies_by_office.get(office_key, 0) + 1
+    return copies_by_office
+
+
+def _attach_unfiltered_custom_memberships(provider_rows, memberships_by_office):
+    from api.custom_network_read_scope import merge_membership_maps
+
+    projected_rows = deepcopy(provider_rows)
+    for provider_by_field in projected_rows:
+        if type(provider_by_field) is not dict or type(provider_by_field.get("npi")) is not int:
+            continue
+        provider_npi = provider_by_field["npi"]
+        for address in _addresses(provider_by_field):
+            address_key = _address_key(address, selected=False)
+            if address_key is None:
+                continue
+            custom_entries = memberships_by_office.get((provider_npi, address_key))
+            if not custom_entries:
+                continue
+            existing = address.get("network_memberships")
+            if isinstance(existing, list) and existing:
+                merged = merge_membership_maps(
+                    {(provider_npi, address_key): existing},
+                    {(provider_npi, address_key): custom_entries},
+                )
+                address["network_memberships"] = deepcopy(merged.get((provider_npi, address_key), []))
+            else:
+                address["network_memberships"] = deepcopy(custom_entries)
+    return projected_rows
+
+
+async def _project_unfiltered_custom_memberships(
+    provider_rows,
+    custom_scope,
+    *,
+    session,
+    include_evidence=False,
+    merged_address_keys_by_office=None,
+):
+    """Attach owning client's active custom-network memberships to unfiltered provider responses."""
+    from api.custom_network_read_scope import fetch_custom_npi_memberships_map
+
+    if session is None or type(provider_rows) is not list:
+        return provider_rows
+    copies_by_office = _collect_unfiltered_office_copies(provider_rows)
+    if not copies_by_office:
+        return provider_rows
+    merged_by_office = (
+        merged_address_keys_by_office
+        if merged_address_keys_by_office is not None
+        else current_merged_office_address_keys()
+    )
+    query_copies_by_office, active_merged_by_office = _expanded_office_keys(copies_by_office, merged_by_office)
+    raw_memberships = await fetch_custom_npi_memberships_map(
+        session,
+        custom_scope,
+        query_copies_by_office,
+        include_evidence=include_evidence,
+        unfiltered=True,
+    )
+    if not raw_memberships:
+        return provider_rows
+    memberships_by_office = (
+        rollup_merged_office_memberships(
+            raw_memberships, copies_by_office, active_merged_by_office, include_evidence=include_evidence
+        )
+        if active_merged_by_office
+        else raw_memberships
+    )
+    return _attach_unfiltered_custom_memberships(provider_rows, memberships_by_office)
+
+
 async def project_provider_network_metadata(
     provider_rows,
     *,
@@ -737,7 +875,18 @@ async def project_provider_network_metadata(
     """Replace managed associations once for the complete returned page."""
     scope = current_network_address_scope()
     if scope is None or scope.access_scope_sha256 is None:
-        return provider_rows
+        from api.custom_network_read_scope import current_unfiltered_custom_scope
+
+        unf_custom = current_unfiltered_custom_scope()
+        if unf_custom is None:
+            return provider_rows
+        return await _project_unfiltered_custom_memberships(
+            provider_rows,
+            unf_custom,
+            session=session,
+            include_evidence=include_evidence,
+            merged_address_keys_by_office=merged_address_keys_by_office,
+        )
     try:
         return await project_managed_collection_metadata(
             session,
@@ -755,10 +904,33 @@ async def project_provider_network_metadata(
         ) from error
 
 
+async def _read_unfiltered_custom_detail(request, npi, provider):
+    from api.network_address_scope import _bind_unfiltered_custom_scope
+
+    async with provider.provider_profile_read_snapshot(
+        provider.db, provider._runtime_db_schema(), include_detail=True
+    ) as session:
+        prior = getattr(request.ctx, "sa_session", None)
+        had_session = hasattr(request.ctx, "sa_session")
+        request.ctx.sa_session = session
+        try:
+            async with _bind_unfiltered_custom_scope(request):
+                http_response = await _project_direct_detail_response(request, npi, session)
+                if hasattr(http_response, "headers"):
+                    http_response.headers["Cache-Control"] = "private, no-store"
+                return http_response
+        finally:
+            if had_session:
+                request.ctx.sa_session = prior
+            else:
+                del request.ctx.sa_session
+
+
 async def read_direct_detail_response(request, npi):
     """Keep direct detail and exact membership on the same active Reader."""
     from sanic.exceptions import SanicException
 
+    from api.custom_network_read_scope import CUSTOM_CLIENT_ID_HEADER
     from api.endpoint import npi as provider
 
     scope = current_network_address_scope()
@@ -777,7 +949,10 @@ async def read_direct_detail_response(request, npi):
         refusal.headers = {**(refusal.headers or {}), "Cache-Control": "private, no-store"}
         raise
     if selector is None:
-        return await provider.read_npi_detail(request, npi)
+        headers = getattr(request, "headers", None)
+        if headers is None or headers.get(CUSTOM_CLIENT_ID_HEADER) is None:
+            return await provider.read_npi_detail(request, npi)
+        return await _read_unfiltered_custom_detail(request, npi, provider)
     async with provider.provider_profile_read_snapshot(
         provider.db, provider._runtime_db_schema(), include_detail=True
     ) as session:
@@ -808,7 +983,12 @@ async def _project_direct_detail_response(request, npi, session):
     with bind_merged_office_address_keys(), bind_merged_office_location_keys(), bind_promoted_office_members():
         http_response = await provider.read_npi_detail(request, npi)
         scope = current_network_address_scope()
-        if scope is None or scope.access_scope_sha256 is None or http_response.status >= 400:
+        from api.custom_network_read_scope import current_unfiltered_custom_scope
+
+        has_unfiltered_custom = current_unfiltered_custom_scope() is not None
+        if (
+            (scope is None or scope.access_scope_sha256 is None) and not has_unfiltered_custom
+        ) or http_response.status >= 400:
             return http_response
         try:
             detail_by_field = _closed_json(http_response.body, MAX_METADATA_BYTES)

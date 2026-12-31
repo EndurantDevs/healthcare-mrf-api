@@ -8,7 +8,7 @@ import unicodedata
 
 import asyncpg
 from sanic import Blueprint, response
-from sanic.exceptions import Forbidden, SanicException
+from sanic.exceptions import Forbidden, InvalidUsage, NotFound, SanicException
 from sanic.response import HTTPResponse
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -384,39 +384,280 @@ def _parameters(request, kind):
     return policy_by_field, excluded_ids, selector, generation, scope
 
 
-async def _read_catalog_page(driver, kind, selector, generation, excluded, options, *, manifest=None):
-    if isinstance(selector, FHIRCatalogSelection):
-        return await read_fhir_catalog(
-            driver, selector.query, excluded_network_ids=excluded, network_id=selector.network_id, **options
-        )
-    if kind == "stats":
-        from db.registry_schema import registry_schema
-        from process.network_stats_read import (
-            NetworkStatsDenied,
-            NetworkStatsRequestInvalid,
-            NetworkStatsUnavailable,
-            read_network_stats,
-        )
+def _merge_custom_catalog_items(page, custom_items, *, offset, limit, is_fhir_plans):
+    std_total = int(page.get("total", 0))
+    std_items = list(page.get("items", []))
+    existing_ids = {int(entry["network_id"]) for entry in std_items if "network_id" in entry}
+    extra_custom_items = [entry for entry in custom_items if int(entry["network_id"]) not in existing_ids]
+    total = std_total + len(extra_custom_items)
+    if offset >= std_total:
+        rel_offset = offset - std_total
+        merged_items = extra_custom_items[rel_offset : rel_offset + limit]
+    else:
+        remaining = max(0, limit - len(std_items))
+        merged_items = std_items + extra_custom_items[:remaining]
+    merged_page = {**page, "total": total, "items": merged_items}
+    if is_fhir_plans:
+        merged_page["next_offset"] = offset + len(merged_items) if offset + len(merged_items) < total else None
+    else:
+        merged_page["offset"] = offset
+        merged_page["limit"] = limit
+    return merged_page
 
+
+def _has_fhir_only_filters(query) -> bool:
+    return bool(getattr(query, "state", ())) or any(
+        getattr(query, field, None) is not None
+        for field in ("benefit_code", "source", "company_id", "group_id", "company_search", "plan_search")
+    )
+
+
+async def _read_fhir_custom_detail(driver, selector, excluded, options, catalog_client_id):
+    from api.custom_network_read_scope import fetch_custom_catalog_items, format_custom_fhir_catalog_items
+    from db.plan_release_storage import storage_identifier
+    from db.registry_fhir_catalog import VIEW
+    from db.registry_schema import registry_schema
+    from process.registry_fhir_catalog_read import (
+        _continuation_scope,
+        _directory_manifest,
+        _metadata_pin,
+        _prepare_read_query,
+        _require_state_search_manifest,
+    )
+
+    network_id = int(selector.network_id)
+    query = _prepare_read_query(selector.query, network_id)
+    if network_id in excluded or _has_fhir_only_filters(query):
+        raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+    control_schema = registry_schema()
+    snapshot = await _metadata_pin(driver, query, storage_identifier(control_schema))
+    manifest = await _directory_manifest(driver, query, snapshot, control_schema)
+    _require_state_search_manifest(query, manifest)
+    policy = options.get("organization_policy") or RegistryOrganizationVisibility()
+    continuation_scope = _continuation_scope(
+        query, manifest, snapshot, excluded, policy, options.get("access_scope_sha256")
+    )
+    custom_items = await fetch_custom_catalog_items(
+        driver, catalog_client_id, network_ids=[network_id], archived=query.archived
+    )
+    fhir_items = await format_custom_fhir_catalog_items(
+        driver, catalog_client_id, custom_items, query, has_directory_manifest=(manifest is not None)
+    )
+    if not fhir_items:
+        raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+    return {
+        "generation": str(manifest.generation_id) if manifest is not None else None,
+        "approved_custom_revision": str(manifest.approved_custom_revision) if manifest is not None else None,
+        "view": VIEW,
+        "metadata_generation": snapshot["metadata_generation"],
+        "metadata_approved_revision": str(snapshot["metadata_approved_revision"]),
+        "continuation_scope_sha256": continuation_scope,
+        "total": 1,
+        "offset": 0,
+        "limit": 1,
+        "next_offset": None,
+        "items": [fhir_items[0]],
+    }
+
+
+async def _read_fhir_catalog_page(driver, selector, excluded, options, catalog_client_id, manifest):
+    from api.custom_network_read_scope import (
+        STANDARD_NETWORK_ID_MAX,
+        fetch_custom_catalog_items,
+        format_custom_fhir_catalog_items,
+    )
+
+    if selector.network_id is not None and int(selector.network_id) > STANDARD_NETWORK_ID_MAX:
+        return await _read_fhir_custom_detail(driver, selector, excluded, options, catalog_client_id)
+    page = await read_fhir_catalog(
+        driver, selector.query, excluded_network_ids=excluded, network_id=selector.network_id, **options
+    )
+    if selector.network_id is None and catalog_client_id and not _has_fhir_only_filters(selector.query):
+        raw_custom_items = [
+            entry
+            for entry in await fetch_custom_catalog_items(
+                driver,
+                catalog_client_id,
+                search_query=getattr(selector.query, "search", None),
+                archived=getattr(selector.query, "archived", False),
+            )
+            if entry["network_id"] not in excluded
+        ]
+        fhir_custom_items = await format_custom_fhir_catalog_items(
+            driver,
+            catalog_client_id,
+            raw_custom_items,
+            selector.query,
+            has_directory_manifest=(page.get("generation") is not None),
+        )
+        if fhir_custom_items:
+            return _merge_custom_catalog_items(
+                page,
+                fhir_custom_items,
+                offset=int(getattr(selector.query, "offset", 0)),
+                limit=int(getattr(selector.query, "limit", 25)),
+                is_fhir_plans=True,
+            )
+    return page
+
+
+async def _read_network_stats_page(driver, selector, excluded, catalog_client_id, manifest):
+    from dataclasses import replace as dc_replace
+
+    from api.custom_network_read_scope import fetch_custom_network_stats_items, partition_network_ids
+    from db.registry_schema import registry_schema
+    from process.network_stats_read import (
+        NetworkStatsDenied,
+        NetworkStatsRequestInvalid,
+        NetworkStatsUnavailable,
+        read_network_stats,
+    )
+
+    standard_ids, custom_ids = partition_network_ids(selector.network_ids)
+    stats_entries: list[dict] = []
+    if standard_ids:
         try:
-            stats_entries = await read_network_stats(
+            std_stats = await read_network_stats(
                 driver,
                 manifest,
-                selector,
+                dc_replace(selector, network_ids=standard_ids),
                 excluded_network_ids=excluded,
                 control_schema=registry_schema(),
             )
+            if isinstance(std_stats, dict):
+                stats_entries.extend(list(std_stats.get("items") or ()))
+            else:
+                stats_entries.extend(list(std_stats or ()))
         except NetworkStatsDenied:
             raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied") from None
         except NetworkStatsUnavailable:
             raise RegistryNetworkCatalogError("registry_network_catalog_stats_unavailable") from None
         except NetworkStatsRequestInvalid:
             raise RegistryNetworkCatalogError("registry_network_catalog_request_invalid") from None
+    if custom_ids:
+        if any(cid in excluded for cid in custom_ids):
+            raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+        custom_stats = await fetch_custom_network_stats_items(
+            driver,
+            catalog_client_id,
+            custom_ids,
+            include_states=bool(getattr(selector, "include_states", True)),
+            include_specialties=bool(getattr(selector, "include_specialties", False)),
+            include_state_specialties=bool(getattr(selector, "include_state_specialties", False)),
+            state_codes=tuple(getattr(selector, "state_codes", ()) or ()),
+        )
+        if len(custom_stats) != len(custom_ids):
+            raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+        stats_entries.extend(custom_stats)
+        stats_entries.sort(key=lambda entry: int(entry["network_id"]))
+    return {
+        "generation": str(manifest.generation_id),
+        "approved_custom_revision": str(manifest.approved_custom_revision),
+        "items": stats_entries,
+    }
+
+
+async def _read_provider_membership_page(driver, selector, excluded, catalog_client_id, manifest):
+    from dataclasses import replace as dc_replace
+
+    from api.custom_network_read_scope import matched_custom_network_ids_for_npi, partition_network_ids
+
+    standard_ids, custom_ids = partition_network_ids(selector.network_ids)
+    matched_ids: list[int] = []
+    if standard_ids:
+        std_page = await read_provider_network_membership(
+            driver,
+            dc_replace(selector, network_ids=standard_ids),
+            excluded_network_ids=excluded,
+            manifest=manifest,
+        )
+        matched_ids.extend(std_page["matched_network_ids"])
+    if custom_ids:
+        if any(cid in excluded for cid in custom_ids):
+            raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+        try:
+            custom_matched = await matched_custom_network_ids_for_npi(
+                driver,
+                catalog_client_id,
+                int(selector.npi),
+                custom_ids,
+                require_owned=True,
+                office_only=bool(getattr(selector, "office_only", False)),
+                manifest=manifest,
+            )
+        except (Forbidden, NotFound, InvalidUsage) as error:
+            raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied") from error
+        matched_ids.extend(custom_matched)
+    return {
+        "generation": str(manifest.generation_id),
+        "approved_custom_revision": str(manifest.approved_custom_revision),
+        "npi": selector.npi,
+        "matched_network_ids": sorted(set(matched_ids)),
+    }
+
+
+async def _read_catalog_list_page(driver, selector, excluded, options, catalog_client_id, manifest):
+    from api.custom_network_read_scope import fetch_custom_catalog_items
+
+    page = await read_registry_network_catalog(
+        driver, selector, excluded_network_ids=excluded, manifest=manifest, **options
+    )
+    source_filter = getattr(selector, "source", None)
+    benefit_filter = getattr(selector, "benefit_code", None)
+    if not (catalog_client_id and not benefit_filter and source_filter in (None, "custom", "custom_network")):
+        return page
+    custom_items = [
+        entry
+        for entry in await fetch_custom_catalog_items(
+            driver,
+            catalog_client_id,
+            search_query=getattr(selector, "search", None),
+            archived=getattr(selector, "archived", False),
+        )
+        if entry["network_id"] not in excluded
+    ]
+    if not custom_items:
+        return page
+    limit = int(getattr(selector, "limit", 25))
+    offset = int(getattr(selector, "offset", 0))
+    if source_filter in ("custom", "custom_network"):
         return {
-            "generation": str(manifest.generation_id),
-            "approved_custom_revision": str(manifest.approved_custom_revision),
-            "items": stats_entries,
+            **page,
+            "total": len(custom_items),
+            "offset": offset,
+            "limit": limit,
+            "items": custom_items[offset : offset + limit],
         }
+    return _merge_custom_catalog_items(page, custom_items, offset=offset, limit=limit, is_fhir_plans=False)
+
+
+async def _read_custom_catalog_detail(driver, network_id, excluded, catalog_client_id, manifest):
+    from api.custom_network_read_scope import fetch_custom_catalog_items
+
+    if network_id in excluded:
+        raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+    custom_items = await fetch_custom_catalog_items(driver, catalog_client_id, network_ids=[network_id], archived=None)
+    if not custom_items:
+        raise RegistryNetworkCatalogError("registry_network_catalog_detail_denied")
+    return {
+        "generation": str(manifest.generation_id),
+        "approved_custom_revision": str(manifest.approved_custom_revision),
+        "total": 1,
+        "offset": 0,
+        "limit": 1,
+        "items": [custom_items[0]],
+    }
+
+
+async def _read_catalog_page(driver, kind, selector, generation, excluded, options, *, manifest=None):
+    """Dispatch one catalog, stats, membership, or detail read inside the pinned snapshot."""
+    from api.custom_network_read_scope import STANDARD_NETWORK_ID_MAX
+
+    catalog_client_id = options.pop("_catalog_client_id", None)
+    if isinstance(selector, FHIRCatalogSelection):
+        return await _read_fhir_catalog_page(driver, selector, excluded, options, catalog_client_id, manifest)
+    if kind == "stats":
+        return await _read_network_stats_page(driver, selector, excluded, catalog_client_id, manifest)
     if kind == "autocomplete":
         return await read_registry_network_autocomplete(
             driver, selector, excluded_network_ids=excluded, manifest=manifest
@@ -428,17 +669,15 @@ async def _read_catalog_page(driver, kind, selector, generation, excluded, optio
     if kind == "provider-plans":
         return await read_registry_provider_plans(driver, selector, excluded_network_ids=excluded, manifest=manifest)
     if kind == "provider-network-membership":
-        return await read_provider_network_membership(
-            driver, selector, excluded_network_ids=excluded, manifest=manifest
-        )
+        return await _read_provider_membership_page(driver, selector, excluded, catalog_client_id, manifest)
     if kind.startswith("organization"):
         return await read_registry_serving_organizations(
             driver, RegistryOrganizationCatalogQuery(**selector, generation_id=generation), manifest=manifest, **options
         )
     if kind == "list":
-        return await read_registry_network_catalog(
-            driver, selector, excluded_network_ids=excluded, manifest=manifest, **options
-        )
+        return await _read_catalog_list_page(driver, selector, excluded, options, catalog_client_id, manifest)
+    if kind == "detail" and type(selector) is int and selector > STANDARD_NETWORK_ID_MAX:
+        return await _read_custom_catalog_detail(driver, selector, excluded, catalog_client_id, manifest)
     reader = read_registry_network_catalog_detail if kind == "detail" else resolve_registry_network_catalog_legacy
     return await reader(
         driver, selector, excluded_network_ids=excluded, generation_id=generation, manifest=manifest, **options
@@ -536,13 +775,14 @@ async def _catalog_response(request, kind):
                 request, selector, policy=policy_by_field, exclusions=excluded, access_scope_sha256=scope
             )
         if kind in _MANAGED_PROVIDER_KINDS:
-            if kind == "provider-collection" and selector.kind == "billing-search":
+            if kind in {"provider-detail", "provider-collection"}:
                 options["client_id"] = policy_by_field["client_id"]
             page = await _read_managed_provider_page(request, kind, selector, excluded, scope, options)
             if isinstance(page, HTTPResponse):
                 page.headers.update(_HEADERS | {"X-Network-Access-Scope": scope})
                 return page if len(page.body) <= MAX_RESPONSE_BYTES else _error(503, scope)
         else:
+            options["_catalog_client_id"] = policy_by_field["client_id"]
             page = await _read_catalog_snapshot(request, kind, selector, generation, excluded, options)
         if kind == "organization-detail" and (page["total"] != 1 or len(page["items"]) != 1):
             return _error(404, scope)

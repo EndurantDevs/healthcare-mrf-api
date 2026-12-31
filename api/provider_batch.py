@@ -474,24 +474,12 @@ def _native_batch_page_result(provider_items, npis, eligible_npis, missing_npis,
 
 
 async def _verified_po_batch_members(npis, details, session, *, has_locator: bool = False) -> set[int]:
-    """Return requested NPIs authorized as provider-only members with an identity record."""
+    """Return requested NPIs authorized as provider-only or custom-network members with an identity record."""
     if has_locator:
         return set()
-    scope = npi.current_network_address_scope()
-    if not getattr(scope, "has_provider_only", False):
-        return set()
-    po_session = session
-    if po_session is None:
-        from db.connection import current_session
+    from api.custom_network_read_scope import resolve_scoped_batch_member_npis
 
-        try:
-            po_session = current_session()
-        except RuntimeError:
-            return set()
-    from api.network_provider_only_scope import resolve_point_provider_only_npis
-
-    po_npis = await resolve_point_provider_only_npis(po_session, scope.provider_only, npis)
-    return {identity for identity in po_npis if details.get(identity) is not None}
+    return await resolve_scoped_batch_member_npis(session, npi.current_network_address_scope(), npis, details)
 
 
 async def _rank_batch_capturing_pre_score(
@@ -1465,8 +1453,10 @@ async def serve_native_batch(request, *, session=None):
         "max_batch_size": npi.NPI_BATCH_MAX_SIZE,
         "view": "summary",
     }
+    from api.custom_network_read_scope import custom_batch_cache_headers
+
     headers_by_name = with_score_fallback_header(
-        {"Cache-Control": "private, no-store"} if plan_scope is not None else None,
+        custom_batch_cache_headers(request, plan_scope),
         is_fallback_applied=_has_batch_score_fallback(batch_payload),
     )
     return response.json(batch_payload, default=str, headers=headers_by_name)

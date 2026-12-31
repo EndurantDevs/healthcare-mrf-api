@@ -557,6 +557,20 @@ WORKER_DEFS: tuple[WorkerDef, ...] = (
         queue_read_limit=2,
         process_arq_name="process_data",
     ),
+    WorkerDef(
+        class_name="CustomNetworkCSV",
+        queue_name="arq:CustomNetworkCSV",
+        importers=("custom-network-csv",),
+        functions=(
+            WorkerFuncRef("process.custom_network_csv_worker", "run_custom_network_csv_job"),
+            _CONTROL_SINGLE,
+        ),
+        on_startup=_DB_STARTUP,
+        max_jobs=4,
+        queue_read_limit=8,
+        job_timeout=1800,
+        burst=True,
+    ),
     # Finish workers
     WorkerDef(
         class_name="SourceProfile_finish",

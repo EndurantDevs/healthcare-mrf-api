@@ -10,6 +10,7 @@ from sanic.exceptions import BadRequest, NotFound, SanicException
 from sqlalchemy import text
 
 from api.control_auth import require_control_auth as _require_control_auth
+from api.control_custom_networks import register_custom_network_routes
 from api.control_frozen_rate_files import (
     ptg_import_file_payload as _ptg_import_file_payload,
 )
@@ -63,6 +64,7 @@ from api.provider_directory_profile_selection_attestation import (
 )
 from api.uhc_provider_file_catalog import register_uhc_provider_file_catalog_routes
 from db.models import ProviderDirectorySource, db
+from process.custom_network_schema import ensure_custom_networks_schema
 from process.provider_directory_named_edition import named_editions_for_session
 from process.ptg_parts.ptg2_candidate_attestation import record_candidate_audit_attestation
 from process.ptg_parts.source_snapshot_control import (
@@ -82,6 +84,7 @@ register_code_pricing_routes(blueprint)
 register_uhc_provider_file_catalog_routes(blueprint)
 register_profile_selection_route(blueprint)
 register_profile_capacity_preflight_route(blueprint)
+register_custom_network_routes(blueprint)
 
 
 @blueprint.listener("before_server_start")
@@ -92,6 +95,10 @@ async def control_ensure_import_run_table(_app, _loop):
     # 20260610120000_add_import_run_table; this idempotent ensure keeps fresh
     # nodes working before migrations have run, without per-request DDL.
     await ensure_import_run_table()
+    try:
+        await ensure_custom_networks_schema(db, allow_read_only_skip=True)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Custom network schema startup ensure skipped: %s", exc)
 
 
 @blueprint.exception(SanicException)

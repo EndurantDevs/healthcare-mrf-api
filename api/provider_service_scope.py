@@ -46,7 +46,14 @@ def _canonical_network_procedure_clause(
         name in args or name in raw_args for name in unsupported_fields
     ):
         raise InvalidUsage("Canonical network procedure queries support the claims lane only.")
+    if getattr(network_scope, "is_custom_only", False):
+        return literal(False)
     addresses = network_scope.address_relation
+    from api.custom_network_read_scope import CUSTOM_RESERVED_PARAM_NAMES
+
+    bind_params = {
+        key: value for key, value in scoped_address_parameters({}).items() if key not in CUSTOM_RESERVED_PARAM_NAMES
+    }
     return (
         select(literal(1))
         .select_from(addresses)
@@ -56,7 +63,7 @@ def _canonical_network_procedure_clause(
             address_source_filter(addresses, minimum_sources),
         )
         .exists()
-        .params(**scoped_address_parameters({}))
+        .params(**bind_params)
     )
 
 
@@ -171,8 +178,9 @@ def _procedure_office_document(addresses, bindings):
 
 def _procedure_office_binding_membership_exists(scope, bindings):
     """Match the pinned generation's membership predicate for selected networks."""
+    standard_ids = getattr(scope, "effective_standard_network_ids", getattr(scope, "network_ids", None))
     selected_network_ids = bindparam(
-        "_procedure_office_network_ids", value=list(scope.network_ids), type_=ARRAY(INTEGER)
+        "_procedure_office_network_ids", value=list(standard_ids or ()), type_=ARRAY(INTEGER)
     )
     if scope.manifest.is_factored_membership:
         member = table(
@@ -278,6 +286,11 @@ def _procedure_office_query(scope, locations):
         func.bool_and(locations.c.location.isnot(None)),
         func.coalesce(func.sum(func.octet_length(cast(locations.c.location, String))), 0) <= MAX_RESPONSE_BYTES - 1024,
     )
+    from api.custom_network_read_scope import CUSTOM_RESERVED_PARAM_NAMES
+
+    office_params = {
+        key: value for key, value in scoped_address_parameters({}).items() if key not in CUSTOM_RESERVED_PARAM_NAMES
+    }
     query = (
         select(
             case(
@@ -289,7 +302,7 @@ def _procedure_office_query(scope, locations):
             )
         )
         .select_from(locations)
-        .params(**scoped_address_parameters({}))
+        .params(**office_params)
     )
     return query
 

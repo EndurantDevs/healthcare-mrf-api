@@ -369,6 +369,16 @@ CONTROL_IMPORTER_DEFS: tuple[ControlImporterDef, ...] = (
     _lifecycle_importer("medicare-enrollment", "other", "MedicareEnrollment", "process.medicare_enrollment"),
     _lifecycle_importer("facility-anchors", "other", "FacilityAnchors", "process.facility_anchors"),
     _lifecycle_importer("cms-star-ratings", "other", "CMSStarRatings", "process.cms_star_ratings"),
+    ControlImporterDef(
+        slug="custom-network-csv",
+        family="provider",
+        worker_class="CustomNetworkCSV",
+        payload="control_wrapped",
+        target_module="process.custom_network_csv_worker",
+        target_function="run_custom_network_csv_job",
+        job_prefix="custom_network_csv",
+        all_status_idempotency=True,
+    ),
 )
 
 
