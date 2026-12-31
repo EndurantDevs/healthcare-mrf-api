@@ -7,6 +7,7 @@ from process.importers.provider_directory import artifacts as artifacts
 from process.importers.provider_directory import bulk_export as bulk_export
 from process.importers.provider_directory import capacity as capacity
 from process.importers.provider_directory import compat as compat
+from process.importers.provider_directory import endpoint_verification as endpoint_verification
 from process.importers.provider_directory import ingestion as ingestion
 from process.importers.provider_directory import options as options
 from process.importers.provider_directory import orchestration as orchestration
@@ -27,6 +28,7 @@ __all__ = (
     "bulk_export",
     "capacity",
     "compat",
+    "endpoint_verification",
     "ingestion",
     "options",
     "orchestration",
