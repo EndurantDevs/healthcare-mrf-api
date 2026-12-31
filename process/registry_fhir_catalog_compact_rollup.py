@@ -35,22 +35,29 @@ _COMPACT_V2_ROLLUP_SQL = (
  WHERE dataset_id=$1 AND resource_type=ANY($2::text[])
  GROUP BY resource_type,network_field_state,network_set_id
 ), with_sets AS MATERIALIZED (
- SELECT grouped.*,ns.set_id AS matched_set_id,ns.token_ids
+ SELECT grouped.*,ns.set_id AS matched_set_id,ns.token_ids,
+  CASE WHEN grouped.network_field_state=2 AND ns.set_id IS NOT NULL AND array_position(ns.token_ids,NULL) IS NULL
+   THEN ns.token_ids END AS valid_token_ids
  FROM grouped
  LEFT JOIN {reference_sets} ns
   ON grouped.network_field_state=2 AND ns.dataset_id=$1 AND ns.set_id=grouped.network_set_id
-), expanded AS (
- SELECT ws.resource_type,ws.first_id,ws.group_rows,u.token_id,(u.ordinal-1)::integer AS ref_ordinal
+), token_agg AS MATERIALIZED (
+ SELECT ws.resource_type,u.token_id,
+  sum(ws.group_rows)::bigint AS reference_rows,
+  min(ws.first_id COLLATE "C") AS resource_id
  FROM with_sets ws
- CROSS JOIN LATERAL unnest(ws.token_ids) WITH ORDINALITY AS u(token_id,ordinal)
- WHERE ws.network_field_state=2 AND ws.matched_set_id IS NOT NULL AND array_position(ws.token_ids,NULL) IS NULL
+ CROSS JOIN LATERAL unnest(ws.valid_token_ids) AS u(token_id)
+ GROUP BY ws.resource_type,u.token_id
 ), by_token AS (
- SELECT resource_type,token_id,
-  sum(group_rows)::bigint AS reference_rows,
-  (array_agg(first_id ORDER BY first_id COLLATE "C",ref_ordinal))[1] AS resource_id,
-  (array_agg(ref_ordinal ORDER BY first_id COLLATE "C",ref_ordinal))[1] AS reference_ordinal
- FROM expanded
- GROUP BY resource_type,token_id
+ SELECT ta.resource_type,ta.token_id,ta.reference_rows,ta.resource_id,
+  min(array_position(ws.valid_token_ids,ta.token_id)-1)::integer AS reference_ordinal
+ FROM token_agg ta
+ LEFT JOIN with_sets ws
+  ON ws.resource_type=ta.resource_type
+ AND ws.first_id COLLATE "C"=ta.resource_id
+ AND ws.valid_token_ids IS NOT NULL
+ AND array_position(ws.valid_token_ids,ta.token_id) IS NOT NULL
+ GROUP BY ta.resource_type,ta.token_id,ta.reference_rows,ta.resource_id
 ), resolved AS MATERIALIZED (
  SELECT bt.resource_type,bt.token_id,bt.reference_rows,bt.resource_id,bt.reference_ordinal,
   tok.token_id AS matched_token_id,tok.reference_text,oa.payload_hash
