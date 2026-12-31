@@ -19,7 +19,7 @@ V8_PECOS_FANOUT_EXP = 0.25
 V8_EXTREME_FANOUT_FREE_LOCS = 15
 V8_EXTREME_FANOUT_EXP = 0.25
 V8_EXTREME_FANOUT_TAIL_CAP_LOCS = 25
-SCORING_VERSION = 13
+SCORING_VERSION = 14
 V13_STALE_DOC_REVOKE_MIN_MILES = 150.0
 V13_STALE_DOC_REVOKE_FRESH_MONTHS = 6
 V13_STALE_DOC_REVOKE_ESTABLISHED_MONTHS = 12
@@ -101,44 +101,15 @@ def _default_source_stats_sql(consts: V8ScoreConstants) -> dict[str, str]:
         "m_cov": "NULL::varchar(2)[]",
         "f_npis": "0::bigint",
         "m_npis": "0::bigint",
+        "f_avg_other": "NULL::double precision",
+        "m_avg_other": "NULL::double precision",
     }
 
 
-def source_stats_v8_sql(
-    db_schema: str,
-    consts: V8ScoreConstants,
-    *,
-    has_source_stats_table: bool,
-    has_v8_columns: bool,
-    has_version_column: bool = False,
-    has_pq_columns: bool = True,
-    source_stats_relation: str | None = None,
-) -> dict[str, str]:
-    """Return SQL fragments joining fitted source stats and optional V8/V9/V10 metadata."""
-    if not has_source_stats_table:
-        return _default_source_stats_sql(consts)
-    stats_rel = source_stats_relation or f"{db_schema}.address_corroboration_source_stats"
-    version_f = f" AND fs.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
-    version_m = f" AND ms.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
-    f_pos_def = _real_double_sql(consts.default_f_pos)
-    f_neg_def = _real_double_sql(consts.default_f_neg)
-    f_p_def = _real_double_sql(consts.default_f_p)
-    f_q_def = _real_double_sql(consts.default_f_q)
-    m_pos_def = _real_double_sql(consts.default_m_pos)
-    m_neg_def = _real_double_sql(consts.default_m_neg)
-    m_p_def = _real_double_sql(consts.default_m_p)
-    m_q_def = _real_double_sql(consts.default_m_q)
+def _v8_optional_stat_columns_sql(*, has_v8_columns: bool, has_avg_other_column: bool) -> dict[str, str]:
+    avg_f = "fs.source_avg_other_families::real::double precision" if has_avg_other_column else "NULL::double precision"
+    avg_m = "ms.source_avg_other_families::real::double precision" if has_avg_other_column else "NULL::double precision"
     return {
-        "f_join": f"LEFT JOIN {stats_rel} AS fs ON fs.channel = 'f' AND fs.parent_key = fw.parent_key{version_f}",
-        "m_join": f"LEFT JOIN {stats_rel} AS ms ON ms.channel = 'm' AND ms.parent_key = mw.parent_key{version_m}",
-        "f_pos": f"COALESCE(fs.llr_pos::real::double precision, {f_pos_def})",
-        "f_neg": f"COALESCE(fs.llr_neg::real::double precision, {f_neg_def})",
-        "f_p": (f"COALESCE(fs.sensitivity_p::real::double precision, {f_p_def})" if has_pq_columns else f_p_def),
-        "f_q": (f"COALESCE(fs.false_positive_q::real::double precision, {f_q_def})" if has_pq_columns else f_q_def),
-        "m_pos": f"COALESCE(ms.llr_pos::real::double precision, {m_pos_def})",
-        "m_neg": f"COALESCE(ms.llr_neg::real::double precision, {m_neg_def})",
-        "m_p": (f"COALESCE(ms.sensitivity_p::real::double precision, {m_p_def})" if has_pq_columns else m_p_def),
-        "m_q": (f"COALESCE(ms.false_positive_q::real::double precision, {m_q_def})" if has_pq_columns else m_q_def),
         "f_rho_join": "",
         "m_rho_join": "",
         "f_rho_mult": "1.0::double precision",
@@ -163,6 +134,47 @@ def source_stats_v8_sql(
         "m_cov": "ms.covered_states" if has_v8_columns else "NULL::varchar(2)[]",
         "f_npis": "COALESCE(fs.n_npis, 0)::bigint" if has_v8_columns else "0::bigint",
         "m_npis": "COALESCE(ms.n_npis, 0)::bigint" if has_v8_columns else "0::bigint",
+        "f_avg_other": avg_f,
+        "m_avg_other": avg_m,
+    }
+
+
+def source_stats_v8_sql(
+    db_schema: str,
+    consts: V8ScoreConstants,
+    *,
+    has_source_stats_table: bool,
+    has_v8_columns: bool,
+    has_version_column: bool = False,
+    has_pq_columns: bool = True,
+    has_avg_other_column: bool = False,
+    source_stats_relation: str | None = None,
+) -> dict[str, str]:
+    """Return SQL fragments joining fitted source stats and optional V8/V9/V10/V14 metadata."""
+    if not has_source_stats_table:
+        return _default_source_stats_sql(consts)
+    stats_rel = source_stats_relation or f"{db_schema}.address_corroboration_source_stats"
+    version_f = f" AND fs.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
+    version_m = f" AND ms.scoring_version = {int(consts.scoring_version)}" if has_version_column else ""
+    f_pos_def, f_neg_def = _real_double_sql(consts.default_f_pos), _real_double_sql(consts.default_f_neg)
+    f_p_def, f_q_def = _real_double_sql(consts.default_f_p), _real_double_sql(consts.default_f_q)
+    m_pos_def, m_neg_def = _real_double_sql(consts.default_m_pos), _real_double_sql(consts.default_m_neg)
+    m_p_def, m_q_def = _real_double_sql(consts.default_m_p), _real_double_sql(consts.default_m_q)
+    return {
+        "f_join": f"LEFT JOIN {stats_rel} AS fs ON fs.channel = 'f' AND fs.parent_key = fw.parent_key{version_f}",
+        "m_join": f"LEFT JOIN {stats_rel} AS ms ON ms.channel = 'm' AND ms.parent_key = mw.parent_key{version_m}",
+        "f_pos": f"COALESCE(fs.llr_pos::real::double precision, {f_pos_def})",
+        "f_neg": f"COALESCE(fs.llr_neg::real::double precision, {f_neg_def})",
+        "f_p": (f"COALESCE(fs.sensitivity_p::real::double precision, {f_p_def})" if has_pq_columns else f_p_def),
+        "f_q": (f"COALESCE(fs.false_positive_q::real::double precision, {f_q_def})" if has_pq_columns else f_q_def),
+        "m_pos": f"COALESCE(ms.llr_pos::real::double precision, {m_pos_def})",
+        "m_neg": f"COALESCE(ms.llr_neg::real::double precision, {m_neg_def})",
+        "m_p": (f"COALESCE(ms.sensitivity_p::real::double precision, {m_p_def})" if has_pq_columns else m_p_def),
+        "m_q": (f"COALESCE(ms.false_positive_q::real::double precision, {m_q_def})" if has_pq_columns else m_q_def),
+        **_v8_optional_stat_columns_sql(
+            has_v8_columns=has_v8_columns,
+            has_avg_other_column=has_avg_other_column,
+        ),
     }
 
 
@@ -257,6 +269,8 @@ def stage_rows_cte_sql(
             CASE WHEN {is_mail_expr} THEN '' ELSE ({unit_norm_expr}) END AS unit_norm,
             ({is_mail_expr}) AS is_mail,
             (LOWER(COALESCE(t.address_precision, '')) NOT IN ('unknown', 'city_zip')) AS is_street_precision,
+            (LOWER(COALESCE(t.address_precision, '')) = 'unknown') AS is_prec_unknown,
+            (LOWER(COALESCE(t.address_precision, '')) = 'city_zip') AS is_prec_city_zip,
             {org_expr} AS is_org, t.type, t.address_source_mask, t.date_added,
             {state_expr}::varchar(2) AS norm_state, t.lat::double precision AS lat, t.long::double precision AS lon
           FROM stage_rows_keyed AS t
@@ -267,34 +281,45 @@ def stage_rows_cte_sql(
     ),"""
 
 
+@dataclass(frozen=True)
+class CorrobCanonicalOptions:
+    """Optional column flags and stats binding for ``corrob_canonical_raw`` CTE generation."""
+
+    has_v8_stats_columns: bool
+    has_corrob_address_key: bool
+    has_corrob_compat_sig: bool = True
+    has_corrob_first_party: bool = False
+    stats_scoring_version: int | None = None
+    source_stats_relation: str | None = None
+
+
 def corrob_canonical_raw_cte_sql(
     db_schema: str,
     corrob_table: str,
     shard_int: int,
-    *,
-    has_v8_stats_columns: bool,
-    has_corrob_address_key: bool,
-    has_corrob_compat_sig: bool = True,
-    stats_scoring_version: int | None = None,
-    source_stats_relation: str | None = None,
+    options: CorrobCanonicalOptions,
 ) -> str:
     """Build clone-remapped ``corrob_canonical_raw`` prior to site-compatibility resolution."""
-    addr_key_expr = "c.address_key" if has_corrob_address_key else "NULL::uuid"
-    compat_expr = "COALESCE(c.compat_sig, '')::varchar(128)" if has_corrob_compat_sig else "''::varchar(128)"
-    stats_rel = source_stats_relation or f"{db_schema}.address_corroboration_source_stats"
+    addr_key_expr = "c.address_key" if options.has_corrob_address_key else "NULL::uuid"
+    compat_expr = "COALESCE(c.compat_sig, '')::varchar(128)" if options.has_corrob_compat_sig else "''::varchar(128)"
+    first_party_expr = "COALESCE(c.is_first_party_operator, false)" if options.has_corrob_first_party else "false"
+    stats_rel = options.source_stats_relation or f"{db_schema}.address_corroboration_source_stats"
     version_pred = (
-        f" AND ss.scoring_version = {int(stats_scoring_version)}" if stats_scoring_version is not None else ""
+        f" AND ss.scoring_version = {int(options.stats_scoring_version)}"
+        if options.stats_scoring_version is not None
+        else ""
     )
     clone_join = (
         f"LEFT JOIN {stats_rel} AS ss ON ss.channel = c.channel AND ss.parent_key = c.parent_key{version_pred}"
-        if has_v8_stats_columns
+        if options.has_v8_stats_columns
         else ""
     )
-    parent_expr = "COALESCE(ss.canonical_parent_key, c.parent_key)" if has_v8_stats_columns else "c.parent_key"
+    parent_expr = "COALESCE(ss.canonical_parent_key, c.parent_key)" if options.has_v8_stats_columns else "c.parent_key"
     return f"""
     corrob_canonical_raw AS (
         SELECT c.npi, c.building_key AS base_building_key, {compat_expr} AS compat_sig,
-               c.channel, {parent_expr} AS parent_key, {addr_key_expr} AS address_key
+               c.channel, {parent_expr} AS parent_key, {addr_key_expr} AS address_key,
+               {first_party_expr} AS is_first_party_operator
           FROM {db_schema}.{corrob_table} AS c
           {clone_join}
          WHERE c.shard = {shard_int}
@@ -307,6 +332,7 @@ def _building_observations_cte_sql(consts: V8ScoreConstants, cutoff_expr: str) -
         SELECT
             sr.npi,
             sr.building_key,
+            MAX(sr.base_building_key COLLATE "C")::varchar(128) AS base_building_key,
             MAX(sr.norm_state COLLATE "C") FILTER (
                 WHERE sr.norm_state COLLATE "C" ~ '^[A-Z][A-Z]$'
             )::varchar(2) AS bldg_state,
@@ -351,7 +377,7 @@ def stage_buildings_raw_ctes_sql(consts: V8ScoreConstants) -> str:
            AND LOWER(type) = 'secondary'
     ),{building_obs_cte}
     stage_buildings_raw AS MATERIALIZED (
-        SELECT npi, building_key, bldg_state,
+        SELECT npi, building_key, base_building_key, bldg_state,
                geo[1]::double precision AS lat, geo[2]::double precision AS lon,
                has_nppes_primary, has_recent_nppes_primary, has_cms_doctors,
                has_pecos_ffs, has_street_row, is_org
@@ -525,21 +551,28 @@ def fhir_weighting_ctes_sql(
     ),"""
     return f"""{parent_fam_cte}
     fhir_pairs AS (
-        SELECT DISTINCT npi, building_key, parent_key FROM corrob_canonical WHERE channel = 'f'
+        SELECT npi, building_key, parent_key,
+               bool_or(is_first_party_operator) AS is_first_party_operator
+          FROM corrob_canonical
+         WHERE channel = 'f'
+         GROUP BY npi, building_key, parent_key
     ),
     npi_fhir_parents AS (
         SELECT DISTINCT npi, parent_key FROM fhir_pairs
     ),
     fhir_weighted AS (
-        SELECT fw.npi, fw.building_key, fw.parent_key, fw.n_locs,
+        SELECT fw.npi, fw.building_key, fw.parent_key, fw.n_locs, fw.is_first_party_operator,
                ({stats_by_key["f_family"]})::varchar(128) AS family_key,
                (({stats_by_key["f_pos"]}) * ({f_fanout})) AS pos_logit,
                ({stats_by_key["f_pos"]}) AS raw_llr_pos,
                ({stats_by_key["f_neg"]}) AS neg_logit,
                ({stats_by_key["f_p"]}) AS sens_p, ({stats_by_key["f_q"]}) AS fp_q,
                ({stats_by_key["f_cov"]}) AS covered_states,
-               ({stats_by_key["f_npis"]}) AS source_n_npis, {credit_expr} AS unit_credit
-          FROM (SELECT npi, building_key, parent_key, COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
+               ({stats_by_key["f_npis"]}) AS source_n_npis,
+               ({stats_by_key["f_avg_other"]}) AS source_avg_other_families,
+               {credit_expr} AS unit_credit
+          FROM (SELECT npi, building_key, parent_key, is_first_party_operator,
+                       COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
                   FROM fhir_pairs) AS fw
           LEFT JOIN npi_org_flags AS na_org ON na_org.npi = fw.npi
           {stats_by_key["f_join"]}
@@ -576,14 +609,16 @@ def mrf_weighting_ctes_sql(
          WHERE c.channel = 'm' AND nfp.npi IS NULL
     ),
     mrf_weighted AS (
-        SELECT mw.npi, mw.building_key, mw.parent_key, mw.n_locs,
+        SELECT mw.npi, mw.building_key, mw.parent_key, mw.n_locs, false AS is_first_party_operator,
                ({stats_by_key["m_family"]})::varchar(128) AS family_key,
                (({stats_by_key["m_pos"]}) * ({m_fanout})) AS pos_logit,
                ({stats_by_key["m_pos"]}) AS raw_llr_pos,
                ({stats_by_key["m_neg"]}) AS neg_logit,
                ({stats_by_key["m_p"]}) AS sens_p, ({stats_by_key["m_q"]}) AS fp_q,
                ({stats_by_key["m_cov"]}) AS covered_states,
-               ({stats_by_key["m_npis"]}) AS source_n_npis, {credit_expr} AS unit_credit
+               ({stats_by_key["m_npis"]}) AS source_n_npis,
+               ({stats_by_key["m_avg_other"]}) AS source_avg_other_families,
+               {credit_expr} AS unit_credit
           FROM (SELECT npi, building_key, parent_key, COUNT(*) OVER (PARTITION BY npi, parent_key) AS n_locs
                   FROM mrf_pairs) AS mw
           LEFT JOIN npi_org_flags AS na_org ON na_org.npi = mw.npi

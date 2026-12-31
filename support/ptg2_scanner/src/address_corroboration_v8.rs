@@ -229,16 +229,38 @@ pub fn serialize_row_payer_logits_with_flags(
     suite_pivotal_parent: Option<&str>,
     complete_debit: bool,
 ) -> Result<String, serde_json::Error> {
-    if base_credits.is_empty() && !emit_unanchored_zero {
+    serialize_row_payer_logits_v14(
+        base_credits,
+        is_anchored,
+        emit_unanchored_zero,
+        capped_raw_logit,
+        suite_pivotal_parent,
+        complete_debit,
+        None,
+    )
+}
+
+/// Serialize per-row V14 `payer_positive_logits` JSONB with optional `"_unmatched_score"`
+/// emitted even when `base_credits` is empty so indirect V14 uplifts never leak into LOO.
+pub fn serialize_row_payer_logits_v14(
+    base_credits: &BTreeMap<&str, f64>,
+    is_anchored: bool,
+    emit_unanchored_zero: bool,
+    capped_raw_logit: Option<f64>,
+    suite_pivotal_parent: Option<&str>,
+    complete_debit: bool,
+    unmatched_score: Option<i16>,
+) -> Result<String, serde_json::Error> {
+    if base_credits.is_empty() && !emit_unanchored_zero && unmatched_score.is_none() {
         return Ok("{}".to_owned());
     }
     let mut map: BTreeMap<&str, LogitJsonValue<'_>> = BTreeMap::new();
     for (&parent, &credit) in base_credits {
         map.insert(parent, LogitJsonValue::Float(credit));
     }
-    if is_anchored {
+    if is_anchored && !base_credits.is_empty() {
         map.insert("_anchored", LogitJsonValue::Int(1));
-    } else if emit_unanchored_zero {
+    } else if !is_anchored && emit_unanchored_zero {
         map.insert("_anchored", LogitJsonValue::Int(0));
     }
     if !base_credits.is_empty() {
@@ -256,6 +278,12 @@ pub fn serialize_row_payer_logits_with_flags(
         if let Some(pivotal) = suite_pivotal_parent {
             map.insert("_suite_pivotal_parent", LogitJsonValue::Str(pivotal));
         }
+    }
+    if let Some(unmatched) = unmatched_score {
+        map.insert(
+            "_unmatched_score",
+            LogitJsonValue::Int(i32::from(unmatched)),
+        );
     }
     serde_json::to_string(&map)
 }

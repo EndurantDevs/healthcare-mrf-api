@@ -230,7 +230,7 @@ def _site_rewritten_rows_ctes_sql() -> str:
         SELECT sr.location_key, sr.npi, sr.street_address_key, sr.base_building_key,
                CASE WHEN sr.is_mail OR sm.site_key IS NULL THEN sr.base_building_key ELSE sm.site_key END AS building_key,
                CASE WHEN sr.is_mail THEN '' ELSE COALESCE(sm.resolved_sig, sr.compat_sig) END AS resolved_sig,
-               sr.unit_norm, sr.is_mail, sr.is_street_precision, sr.is_org,
+               sr.unit_norm, sr.is_mail, sr.is_street_precision, sr.is_prec_unknown, sr.is_prec_city_zip, sr.is_org,
                sr.type, sr.address_source_mask, sr.date_added, sr.norm_state, sr.lat, sr.lon
           FROM stage_rows_raw AS sr
           LEFT JOIN site_sig_map AS sm
@@ -239,7 +239,7 @@ def _site_rewritten_rows_ctes_sql() -> str:
     ),
     corrob_canonical AS MATERIALIZED (
         SELECT c.npi, COALESCE(sm.site_key, c.base_building_key) AS building_key,
-               c.channel, c.parent_key, c.address_key
+               c.channel, c.parent_key, c.address_key, c.is_first_party_operator
           FROM corrob_canonical_raw AS c
           LEFT JOIN site_sig_map AS sm
             ON sm.npi = c.npi AND sm.base_building_key = c.base_building_key AND sm.compat_sig = c.compat_sig

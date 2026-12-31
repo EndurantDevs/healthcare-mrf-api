@@ -74,7 +74,8 @@ fn corroborated_offices_keep_their_score_only_for_the_same_provider_and_suite() 
     fs::write(root.join("stage"), stage).unwrap();
     fs::write(root.join("sources"), sources).unwrap();
     fs::write(root.join("fhir"), fhir).unwrap();
-    // Unsampled providers use the same fixed default payer weights. One shard
+    fs::write(root.join("empty_stats.json"), "[]").unwrap();
+    // Pinned empty stats use fixed default payer weights. One shard
     // exercises the boundary between providers that share an office.
     let output = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
         .current_dir(root)
@@ -85,14 +86,14 @@ fn corroborated_offices_keep_their_score_only_for_the_same_provider_and_suite() 
             "fhir",
             "--fhir-sources",
             "sources",
+            "--stats-in",
+            "empty_stats.json",
             "--scores-out",
             "scores",
             "--work-dir",
             "work",
             "--shards",
             "1",
-            "--sample-mod",
-            "100",
         ])
         .output()
         .unwrap();
@@ -152,12 +153,12 @@ fn v10_cli_handles_16_col_revocation_boundary_and_wide_orgs() {
         let street = format!("{} Wide Ave", 100 + b);
         writeln!(stage, "203_b{b}\t203\t{street}\t\\N\t02001\t\\N\t\\N\tpractice\t0\t\\N\tBB\t40.4\t-73.5\tstreet\torganization\t\\N").unwrap();
         if b < 68 {
-            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts1").unwrap();
-            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts2").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts6").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts7").unwrap();
         } else {
-            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts3").unwrap();
-            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts4").unwrap();
-            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts5").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts8").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts9").unwrap();
+            writeln!(fhir, "203\t{street}\t\\N\t02001\t\\N\t\\N\ts10").unwrap();
         }
     }
     let root = dir.path();
@@ -440,7 +441,7 @@ fn v13_cli_stats_emit_scoring_version_13_echo_families_and_subset_clone_collapse
     );
     let stats: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(root.join("stats.json")).unwrap()).unwrap();
-    assert_eq!(stats["scoring_version"], 13);
+    assert_eq!(stats["scoring_version"], 14);
     let merges = stats["clone_merges"].as_array().unwrap();
     assert!(
         merges.iter().any(|m| {
@@ -488,6 +489,7 @@ fn v13_cli_revokes_distant_stale_cms_doctors_and_protects_telehealth() {
         ("s2", "Plan Two", "https://two.example.org/fhir"),
         ("s3", "Plan Three", "https://three.example.org/fhir"),
         ("s4", "Plan Four", "https://four.example.org/fhir"),
+        ("s5", "Plan Noise", "https://noise.example.org/fhir"),
     ] {
         writeln!(sources, "{sid}\t{org}\t{host}\t2026-01-01\tt").unwrap();
     }
@@ -508,6 +510,7 @@ fn v13_cli_revokes_distant_stale_cms_doctors_and_protects_telehealth() {
         for sid in ["s1", "s2", "s3", "s4"] {
             writeln!(fhir, "{n}\t{pri_st}\t\\N\t78701\t\\N\t\\N\t{sid}").unwrap();
         }
+        writeln!(fhir, "{n}\t{noise_st}\t\\N\t78701\t\\N\t\\N\ts5").unwrap();
     }
     // NPI 1001: recently relocated clinician (TX primary + TX license, <=6m update, stale NY cms_doctors >1500mi away).
     // NPI 1002: identical setup EXCEPT telehealth psychiatry taxonomy (is_telehealth_spec=t) -> must NOT revoke NY cms_doctors.
@@ -608,7 +611,7 @@ fn stats_in_pinned_mode_matches_fitted_run_and_handles_trimming_and_empty_stats(
     assert!(proto.status.success());
     assert_eq!(
         String::from_utf8(proto.stdout).unwrap(),
-        "address-corroboration/9\n"
+        "address-corroboration/10\n"
     );
 
     let dir = tempfile::tempdir().unwrap();
@@ -753,10 +756,11 @@ fn stats_in_pinned_mode_matches_fitted_run_and_handles_trimming_and_empty_stats(
                 "llr_neg": s["llr_neg"],
                 "sensitivity_p": s["p"],
                 "false_positive_q": s["q"],
-                "scoring_version": 13,
+                "scoring_version": 14,
                 "canonical_parent_key": null,
                 "covered_states": cov,
                 "high_rho_peers": s["high_rho_peers"],
+                "source_avg_other_families": s["source_avg_other_families"],
             })
         })
         .collect();
@@ -766,7 +770,7 @@ fn stats_in_pinned_mode_matches_fitted_run_and_handles_trimming_and_empty_stats(
         "n_npis": 200,
         "llr_pos": 2.0,
         "llr_neg": -0.5,
-        "scoring_version": 13,
+        "scoring_version": 14,
         "canonical_parent_key": null,
         "covered_states": "{CA}",
         "high_rho_peers": {"_family": "ORG:ABSENT_FAMILY"}
@@ -992,6 +996,483 @@ fn stats_in_pinned_mode_matches_fitted_run_and_handles_trimming_and_empty_stats(
         assert_eq!(
             fs::read(root.join("stats_in.json")).unwrap(),
             original_bytes
+        );
+    }
+}
+
+#[test]
+fn v14_cli_route_a_route_b_replicated_roster_small_em_and_captive_pinning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let sources = concat!(
+        "src_capt\tCaptive System\thttps://captive-sys.example/fhir\t2026-01-01\tt\tf\n",
+        "src_dpc\tClosed Clinic\thttps://closed-clinic.example/fhir\t2026-01-01\tt\tt\n",
+        "src_open_hs\tOpen Health System\thttps://open-hs.example/fhir\t2026-01-01\tt\tt\n",
+        "src_p1\tOpen Plan One\thttps://open1.example/fhir\t2026-01-01\tt\tf\n",
+        "src_p2\tOpen Plan Two\thttps://open2.example/fhir\t2026-01-01\tt\tf\n",
+        "src_p3\tOpen Plan Three\thttps://open3.example/fhir\t2026-01-01\tt\tf\n",
+    );
+
+    // 1. Multi-clinic state CA: 30 NPIs at captive hospital building (100 Captive Blvd) + 120 other CA clinics
+    //    so n=30, n*4 <= U_fs (150), enrichment >= 3.0 -> Route B discovers 100|CAPTIVE|90001 for captive-sys.example.
+    //    Also place an unanchored HQ dump (999 HQ Dump Ave) listing 30 NPIs without anchors -> must be rejected.
+    //    Also place a replicated-roster building (888 Replica Way) anchored for 10 NPIs that ALSO list 15 other CA clinics
+    //    each with the same anchored building -> distinct-NPI U_fs keeps enrichment <= 1.0 -> must be rejected!
+    for n in 1..=30u64 {
+        let mask = if n <= 12 { 5 } else { 0 };
+        let typ = if n <= 12 { "primary" } else { "practice" };
+        writeln!(
+            stage,
+            "cap_{n}\t{n}\t100 Captive Blvd\t\\N\t90001\t\\N\t00000000-0000-0000-0100-{n:012}\t{typ}\t{mask}\t2025-06-01\tCA\t34.05\t-118.25\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        writeln!(
+            fhir,
+            "{n}\t100 Captive Blvd\t\\N\t90001\t\\N\t\\N\tsrc_capt"
+        )
+        .unwrap();
+        // HQ dump: 30 NPIs listed by src_capt with 0 anchors.
+        writeln!(
+            stage,
+            "hq_{n}\t{n}\t999 HQ Dump Ave\t\\N\t90002\t\\N\t00000000-0000-0000-0101-{n:012}\tpractice\t0\t\\N\tCA\t34.10\t-118.30\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        writeln!(fhir, "{n}\t999 HQ Dump Ave\t\\N\t90002\t\\N\t\\N\tsrc_capt").unwrap();
+        // Unanchored captive clinician n=15 also has 2 open plans at a separate stale office so V13 penalizes cap_15.
+        if n == 15 {
+            writeln!(
+                stage,
+                "cap_15_alt\t15\t500 Rival Rd\t\\N\t90003\t\\N\t00000000-0000-0000-0102-000000000015\tprimary\t5\t2020-01-01\tCA\t34.06\t-118.26\tstreet\tindividual\t2020-01-01"
+            ).unwrap();
+            for sid in ["src_p1", "src_p2", "src_p3"] {
+                writeln!(fhir, "15\t500 Rival Rd\t\\N\t90003\t\\N\t\\N\t{sid}").unwrap();
+            }
+        }
+    }
+    // 120 other CA NPIs listed by src_capt at individual clinics so U_fs(capt, CA) >= 150.
+    for n in 31..=150u64 {
+        let st_addr = format!("{n} Branch Ave");
+        writeln!(
+            stage,
+            "br_{n}\t{n}\t{st_addr}\t\\N\t90010\t\\N\t00000000-0000-0000-0103-{n:012}\tprimary\t5\t2025-06-01\tCA\t34.08\t-118.28\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        writeln!(fhir, "{n}\t{st_addr}\t\\N\t90010\t\\N\t\\N\tsrc_capt").unwrap();
+        // Add open plans on other clinics so open plans have high EM sensitivity too.
+        if n <= 90 {
+            for sid in ["src_p1", "src_p2", "src_p3"] {
+                writeln!(fhir, "{n}\t{st_addr}\t\\N\t90010\t\\N\t\\N\t{sid}").unwrap();
+            }
+        }
+    }
+    // 2. Few-clinic state HI: 15 NPIs all at 200 Island Med Way (n=15, U_fs=15 -> dominant state guard).
+    for n in 201..=215u64 {
+        let mask = if n <= 205 { 5 } else { 0 };
+        let typ = if n <= 205 { "primary" } else { "practice" };
+        writeln!(
+            stage,
+            "hi_{n}\t{n}\t200 Island Med Way\t\\N\t96813\t\\N\t00000000-0000-0000-0104-{n:012}\t{typ}\t{mask}\t2025-06-01\tHI\t21.30\t-157.85\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        writeln!(
+            fhir,
+            "{n}\t200 Island Med Way\t\\N\t96813\t\\N\t\\N\tsrc_capt"
+        )
+        .unwrap();
+    }
+    // 3. Replicated-roster attack in NY: 20 NPIs all anchored at 300 Replica St AND listed at 12 other buildings by src_p1.
+    //    Because U_fs counts distinct NPIs (20), n*4 > U_fs AND anchored/A_pool = 10/20 = 0.50 < 0.70 -> rejected!
+    for n in 301..=320u64 {
+        let is_anc = n <= 310;
+        let mask = if is_anc { 5 } else { 0 };
+        let typ = if is_anc { "primary" } else { "practice" };
+        writeln!(
+            stage,
+            "rep_{n}_main\t{n}\t300 Replica St\t\\N\t10001\t\\N\t00000000-0000-0000-0105-{n:012}\t{typ}\t{mask}\t2025-06-01\tNY\t40.75\t-73.99\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        if is_anc {
+            writeln!(fhir, "{n}\t300 Replica St\t\\N\t10001\t\\N\t\\N\tsrc_p1").unwrap();
+        }
+        // Only the 10 unanchored NPIs are ALSO listed at 300 Replica St by src_p1 while anchored NPIs n=311..320 are anchored there
+        // without src_p1 listing them — wait: give n=311..320 anchor on 300 Replica St without src_p1, and give n=301..310 anchor + src_p1
+        // so n_anchored=10, A_pool=20 -> n_anchored/A_pool = 0.50 < 0.70!
+        if !is_anc {
+            writeln!(
+                stage,
+                "rep_{n}_anc\t{n}\t300 Replica St\t\\N\t10001\t\\N\t00000000-0000-0000-0106-{n:012}\tprimary\t5\t2025-06-01\tNY\t40.75\t-73.99\tstreet\tindividual\t2025-06-01"
+            ).unwrap();
+        }
+        for k in 1..=3u64 {
+            let extra = format!("{n} Replica Aux {k} Rd");
+            writeln!(
+                stage,
+                "rep_{n}_x{k}\t{n}\t{extra}\t\\N\t10001\t\\N\t00000000-0000-0000-01{k:02}-{n:012}\tpractice\t0\t\\N\tNY\t40.76\t-73.98\tstreet\tindividual\t2025-06-01"
+            ).unwrap();
+            writeln!(fhir, "{n}\t{extra}\t\\N\t10001\t\\N\t\\N\tsrc_p1").unwrap();
+        }
+    }
+    // 4. Route A first-party DPC clinic (src_dpc, 15 NPIs with NO multiples of 10 so Pass 1B fits it with sample_mod=10!)
+    //    vs Open Health System (src_open_hs, 15 NPIs co-listed with 3 open plans -> source_avg_other_families >= 1.10).
+    for k in 0..15u64 {
+        let n_dpc = 4001 + k * 10; // npi % 10 == 1 -> never in base sample!
+        let addr_dpc = format!("{n_dpc} Direct Care Ln");
+        let mask = if k < 10 { 5 } else { 0 };
+        let typ = if k < 10 { "primary" } else { "practice" };
+        writeln!(
+            stage,
+            "dpc_{n_dpc}\t{n_dpc}\t{addr_dpc}\t\\N\t73102\t\\N\t00000000-0000-0000-0200-{n_dpc:012}\t{typ}\t{mask}\t2025-06-01\tOK\t35.46\t-97.51\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        writeln!(fhir, "{n_dpc}\t{addr_dpc}\t\\N\t73102\t\\N\t\\N\tsrc_dpc").unwrap();
+
+        let n_ohs = 5001 + k * 10;
+        let addr_ohs = format!("{n_ohs} Open System Way");
+        writeln!(
+            stage,
+            "ohs_{n_ohs}\t{n_ohs}\t{addr_ohs}\t\\N\t48202\t\\N\t00000000-0000-0000-0201-{n_ohs:012}\t{typ}\t{mask}\t2025-06-01\tMI\t42.36\t-83.07\tstreet\tindividual\t2025-06-01"
+        ).unwrap();
+        for sid in ["src_open_hs", "src_p1", "src_p2", "src_p3"] {
+            writeln!(fhir, "{n_ohs}\t{addr_ohs}\t\\N\t48202\t\\N\t\\N\t{sid}").unwrap();
+        }
+    }
+
+    fs::write(root.join("stage"), &stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), &fhir).unwrap();
+
+    // Run fitted full scoring with sample_mod=10 to exercise Pass 1B small-source calibration + Pass 1C Route B.
+    let full = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--scores-out",
+            "scores_full",
+            "--stats-out",
+            "stats_full.json",
+            "--work-dir",
+            "work_full",
+            "--shards",
+            "2",
+            "--sample-mod",
+            "10",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "{}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stats_full.json")).unwrap()).unwrap();
+    assert_eq!(report["scoring_version"], 14);
+    let sources_arr = report["sources"].as_array().unwrap();
+    let dpc_stat = sources_arr
+        .iter()
+        .find(|s| s["parent_key"] == "HOST:closed-clinic.example")
+        .expect("small-source Pass 1B must fit unsampled DPC source");
+    assert_eq!(dpc_stat["n_npis"], 15);
+    assert!(
+        dpc_stat["source_avg_other_families"].as_f64().unwrap() < 0.05,
+        "DPC source must have near-zero avg other families: {dpc_stat}"
+    );
+    let ohs_stat = sources_arr
+        .iter()
+        .find(|s| s["parent_key"] == "HOST:open-hs.example")
+        .expect("open health system source");
+    assert!(
+        ohs_stat["source_avg_other_families"].as_f64().unwrap() >= 2.5,
+        "open health system must have high avg other families: {ohs_stat}"
+    );
+
+    let captive_arr = report["captive_buildings"].as_array().unwrap();
+    assert!(
+        captive_arr.iter().any(|c| {
+            c["building_key"] == "100|CAPTIVE|90001"
+                && c["family_key"] == "HOST:captive-sys.example"
+                && c["kappa_bldg"].as_f64().unwrap() > 0.99
+        }),
+        "expected CA captive hospital discovered: {captive_arr:?}"
+    );
+    assert!(
+        captive_arr.iter().any(|c| {
+            c["building_key"] == "200|IS|96813" && c["family_key"] == "HOST:captive-sys.example"
+        }),
+        "expected HI few-clinic captive building discovered: {captive_arr:?}"
+    );
+    assert!(
+        !captive_arr
+            .iter()
+            .any(|c| c["building_key"] == "999|HQ|90002"),
+        "unanchored HQ dump must be rejected: {captive_arr:?}"
+    );
+    assert!(
+        !captive_arr
+            .iter()
+            .any(|c| c["building_key"] == "300|REPLICA|10001"),
+        "replicated-roster building must be rejected: {captive_arr:?}"
+    );
+
+    // Check scores: unanchored cap_15 and unanchored dpc_4141 must be uplifted with _unmatched_score!
+    let scores_txt = fs::read_to_string(root.join("scores_full")).unwrap();
+    let by_lk: HashMap<String, Vec<String>> = scores_txt
+        .lines()
+        .map(|line| {
+            let cols: Vec<String> = line.split('\t').map(str::to_owned).collect();
+            (cols[0].clone(), cols)
+        })
+        .collect();
+    let cap15_score: i16 = by_lk["cap_15"][10].parse().unwrap();
+    let cap15_json: serde_json::Value = serde_json::from_str(&by_lk["cap_15"][12]).unwrap();
+    assert!(
+        (45..=59).contains(&cap15_score),
+        "captive unanchored hospital row should uplift to 45..=59, got {cap15_score}"
+    );
+    assert!(
+        cap15_json
+            .get("_unmatched_score")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|u| u < i64::from(cap15_score)),
+        "captive uplift must emit lower _unmatched_score: {cap15_json}"
+    );
+    let dpc_unanc_score: i16 = by_lk["dpc_4141"][10].parse().unwrap();
+    let dpc_unanc_json: serde_json::Value = serde_json::from_str(&by_lk["dpc_4141"][12]).unwrap();
+    assert!(
+        (45..=59).contains(&dpc_unanc_score),
+        "first-party DPC unanchored clinic should uplift to 45..=59, got {dpc_unanc_score}"
+    );
+    assert!(
+        dpc_unanc_json.get("_unmatched_score").is_some(),
+        "DPC uplift must emit _unmatched_score: {dpc_unanc_json}"
+    );
+
+    // Pin stats + captive_buildings and verify exact bit-for-bit parity on a partial subset!
+    let stats_in_entries: Vec<serde_json::Value> = sources_arr
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "channel": s["channel"],
+                "parent_key": s["parent_key"],
+                "n_npis": s["n_npis"],
+                "llr_pos": s["llr_pos"],
+                "llr_neg": s["llr_neg"],
+                "sensitivity_p": s["p"],
+                "false_positive_q": s["q"],
+                "scoring_version": 14,
+                "canonical_parent_key": null,
+                "covered_states": s["covered_states"],
+                "high_rho_peers": s["high_rho_peers"],
+                "source_avg_other_families": s["source_avg_other_families"],
+            })
+        })
+        .collect();
+    fs::write(
+        root.join("stats_in.json"),
+        serde_json::to_string(&stats_in_entries).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("captive_in.json"),
+        serde_json::to_string(captive_arr).unwrap(),
+    )
+    .unwrap();
+    let pinned = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--scores-out",
+            "scores_pinned",
+            "--stats-out",
+            "stats_pinned.json",
+            "--stats-in",
+            "stats_in.json",
+            "--captive-buildings-in",
+            "captive_in.json",
+            "--work-dir",
+            "work_pinned",
+            "--shards",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pinned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+    let pinned_txt = fs::read_to_string(root.join("scores_pinned")).unwrap();
+    let pinned_by_lk: HashMap<String, String> = pinned_txt
+        .lines()
+        .map(|line| (line.split('\t').next().unwrap().to_owned(), line.to_owned()))
+        .collect();
+    let full_by_lk: HashMap<String, String> = scores_txt
+        .lines()
+        .map(|line| (line.split('\t').next().unwrap().to_owned(), line.to_owned()))
+        .collect();
+    assert_eq!(
+        pinned_by_lk, full_by_lk,
+        "pinned V14 run must match full V14 run bit-for-bit"
+    );
+}
+
+#[test]
+fn v14_cli_small_source_census_low_prec_guard_and_med_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut stage = String::new();
+    let mut fhir = String::new();
+    let sources = concat!(
+        "src_fp\tFirst Party Clinic\thttps://fp-clinic.example.org/fhir\t2026-01-01\tt\tt\n",
+        "src_lowp\tLow Prec Feed\thttps://lowp-feed.example.org/fhir\t2026-01-01\tt\tf\n",
+        "src_off\tOff Stage Source\thttps://off-stage.example.org/fhir\t2026-01-01\tt\tf\n",
+    );
+    // All NPIs avoid % 100 == 0 so base EM sample is EMPTY -> Pass 1B must still fit every small source!
+    for i in 1..=12 {
+        let npi = 5001 + i;
+        writeln!(stage, "lp_st_{i}\t{npi}\t700 Fake Street\t\\N\t94105\t\\N\t\\N\tpractice\t0\t\\N\tCA\t37.79\t-122.40\tstreet\tindividual\t2025-01-01").unwrap();
+        if i <= 4 {
+            // city_zip primary at the exact same building must NOT fabricate a street Route B anchor!
+            writeln!(stage, "lp_cz_{i}\t{npi}\t700 Fake Street\t\\N\t94105\t\\N\t\\N\tprimary\t1\t2025-01-01\tCA\t37.79\t-122.40\tcity_zip\tindividual\t2025-01-01").unwrap();
+        }
+        writeln!(
+            fhir,
+            "{npi}\t700 Fake Street\t\\N\t94105\t\\N\t\\N\tsrc_lowp"
+        )
+        .unwrap();
+    }
+    // Off-stage-only small source + payer-free NPIs in NY to test exact census & global_by_state.
+    for i in 1..=5 {
+        let npi = 5201 + i;
+        writeln!(stage, "off_{i}\t{npi}\t{i} Stage Rd\t\\N\t78701\t\\N\t\\N\tprimary\t1\t2025-01-01\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01").unwrap();
+        writeln!(
+            fhir,
+            "{npi}\t{i} Missing Blvd\t\\N\t78701\t\\N\t\\N\tsrc_off"
+        )
+        .unwrap();
+        writeln!(fhir, "{npi}\t{i} Extra Blvd\t\\N\t78701\t\\N\t\\N\tsrc_off").unwrap();
+    }
+    for i in 1..=10 {
+        let npi = 5301 + i;
+        writeln!(stage, "pf_{i}\t{npi}\t{i} PayerFree Ave\t\\N\t10110\t\\N\t\\N\tprimary\t1\t2025-01-01\tNY\t40.75\t-73.98\tstreet\tindividual\t2025-01-01").unwrap();
+    }
+    // 1-payer first-party cms_doctors building 1500 miles from primary -> V14 distance anchor (no -1.05 GEO_FAR_PENALTY)!
+    for i in 1..=12 {
+        let npi = 5401 + i;
+        writeln!(stage, "fp_cal_{i}\t{npi}\t{i} Direct Med Rd\t\\N\t78701\t\\N\t\\N\tprimary\t5\t2025-01-01\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01").unwrap();
+        writeln!(
+            fhir,
+            "{npi}\t{i} Direct Med Rd\t\\N\t78701\t\\N\t\\N\tsrc_fp"
+        )
+        .unwrap();
+    }
+    writeln!(stage, "med_far_pri\t5501\t10 Old East Ave\t\\N\t10110\t\\N\t\\N\tprimary\t1\t2025-01-01\tNY\t40.75\t-73.98\tstreet\tindividual\t2025-01-01").unwrap();
+    writeln!(stage, "med_far_doc\t5501\t20 Direct West Blvd\t\\N\t78701\t\\N\t\\N\tpractice\t4\t\\N\tTX\t30.26\t-97.74\tstreet\tindividual\t2025-01-01").unwrap();
+    writeln!(
+        fhir,
+        "5501\t20 Direct West Blvd\t\\N\t78701\t\\N\t\\N\tsrc_fp"
+    )
+    .unwrap();
+
+    fs::write(root.join("stage"), stage).unwrap();
+    fs::write(root.join("sources"), sources).unwrap();
+    fs::write(root.join("fhir"), fhir).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+        .current_dir(root)
+        .args([
+            "--stage",
+            "stage",
+            "--fhir",
+            "fhir",
+            "--fhir-sources",
+            "sources",
+            "--recent-cutoff",
+            "2024-10-01",
+            "--scores-out",
+            "scores",
+            "--stats-out",
+            "stats.json",
+            "--work-dir",
+            "work",
+            "--shards",
+            "2",
+            "--sample-mod",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stats: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(root.join("stats.json")).unwrap()).unwrap();
+    // Low-precision city_zip primaries must NOT qualify 700 Fake Street for Route B!
+    assert_eq!(stats["captive_buildings"].as_array().unwrap().len(), 0);
+    // Off-stage small source still gets exact n_npis=5 and avg_locs_per_npi=2.0!
+    let off_stat = stats["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["parent_key"] == "HOST:off-stage.example.org")
+        .expect("off-stage small source fitted in Pass 1B");
+    assert_eq!(off_stat["n_npis"], 5);
+    assert_eq!(off_stat["avg_locs_per_npi"], 2.0);
+    // 1-payer first-party cms_doctors building becomes V14 distance anchor (uplifted with _unmatched_score).
+    let scores_txt = fs::read_to_string(root.join("scores")).unwrap();
+    let doc_cols: Vec<&str> = scores_txt
+        .lines()
+        .find(|l| l.starts_with("med_far_doc\t"))
+        .unwrap()
+        .split('\t')
+        .collect();
+    let doc_score: i16 = doc_cols[10].parse().unwrap();
+    let doc_json: serde_json::Value = serde_json::from_str(doc_cols[12]).unwrap();
+    assert!(doc_score >= 70, "1-payer captive cms_doctors V14 distance anchor should avoid -1.05 penalty, got {doc_score}");
+    assert!(
+        doc_json.get("_unmatched_score").is_some(),
+        "expected _unmatched_score on V14 distance anchor uplift: {doc_json}"
+    );
+
+    // --captive-buildings-in must reject kappa_bldg <= 0 and uuid: keys.
+    fs::write(root.join("empty_stats.json"), "[]").unwrap();
+    for bad_cap in [
+        r#"[{"scoring_version":14,"building_key":"10|MAIN|78701","family_key":"HOST:a.example","kappa_bldg":0.0}]"#,
+        r#"[{"scoring_version":14,"building_key":"uuid:00000000-0000-0000-0000-000000000001","family_key":"HOST:a.example","kappa_bldg":1.0}]"#,
+    ] {
+        fs::write(root.join("bad_cap.json"), bad_cap).unwrap();
+        let bad_out = Command::new(env!("CARGO_BIN_EXE_address_corroboration_score"))
+            .current_dir(root)
+            .args([
+                "--stage",
+                "stage",
+                "--stats-in",
+                "empty_stats.json",
+                "--captive-buildings-in",
+                "bad_cap.json",
+                "--scores-out",
+                "bad_scores",
+                "--work-dir",
+                "work_bad",
+                "--shards",
+                "1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !bad_out.status.success(),
+            "expected rejection for {bad_cap}"
         );
     }
 }

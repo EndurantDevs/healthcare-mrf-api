@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
-pub const LOO_SCORER_CONTRACT_VERSION: u32 = 1;
+pub const LOO_SCORER_CONTRACT_VERSION: u32 = 2;
 const MAX_DENSE_NETWORK_ID: i32 = 1_048_576;
 const EXP_BOUNDARY_GUARD: f64 = 1e-9;
 
@@ -174,6 +174,7 @@ struct JsonScanResult<'de> {
     anchored: Option<&'de str>,
     raw_logit: Option<&'de str>,
     suite_pivotal_parent: Option<&'de str>,
+    unmatched_score: Option<&'de str>,
     invalid_credit_value: bool,
 }
 
@@ -206,11 +207,12 @@ impl<'a, 'de> Visitor<'de> for JsonObjectScanner<'a> {
     where
         M: MapAccess<'de>,
     {
-        let mut result = JsonScanResult {
+        let mut scan_meta = JsonScanResult {
             complete_debit: None,
             anchored: None,
             raw_logit: None,
             suite_pivotal_parent: None,
+            unmatched_score: None,
             invalid_credit_value: false,
         };
         while let Some(key) = access.next_key::<Cow<'de, str>>()? {
@@ -218,10 +220,11 @@ impl<'a, 'de> Visitor<'de> for JsonObjectScanner<'a> {
             let key_str = key.as_ref();
             if key_str.starts_with('_') {
                 match key_str {
-                    "_complete_debit" => result.complete_debit = Some(raw_val.get()),
-                    "_anchored" => result.anchored = Some(raw_val.get()),
-                    "_raw_logit" => result.raw_logit = Some(raw_val.get()),
-                    "_suite_pivotal_parent" => result.suite_pivotal_parent = Some(raw_val.get()),
+                    "_complete_debit" => scan_meta.complete_debit = Some(raw_val.get()),
+                    "_anchored" => scan_meta.anchored = Some(raw_val.get()),
+                    "_raw_logit" => scan_meta.raw_logit = Some(raw_val.get()),
+                    "_suite_pivotal_parent" => scan_meta.suite_pivotal_parent = Some(raw_val.get()),
+                    "_unmatched_score" => scan_meta.unmatched_score = Some(raw_val.get()),
                     _ => {}
                 }
             } else if let Some(&pid) = self.lookup.parent_id_by_key.get(key_str)
@@ -233,11 +236,11 @@ impl<'a, 'de> Visitor<'de> for JsonObjectScanner<'a> {
                 } else if let Some(val) = parse_json_finite_f64(trimmed_val) {
                     self.parsed_credits.push((pid, Some(val)));
                 } else {
-                    result.invalid_credit_value = true;
+                    scan_meta.invalid_credit_value = true;
                 }
             }
         }
-        Ok(result)
+        Ok(scan_meta)
     }
 }
 
@@ -249,6 +252,27 @@ fn checked_sub_two(base: f64, pos: f64, penalty: f64) -> Option<f64> {
     }
     let diff = step1 - penalty;
     diff.is_finite().then_some(diff)
+}
+
+#[inline]
+fn parse_unmatched_score(raw_opt: Option<&str>, precision_code: i16) -> Result<Option<i16>, ()> {
+    let Some(raw) = raw_opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(());
+    }
+    let parsed = trimmed.parse::<i32>().map_err(|_| ())?;
+    if !(0..=100).contains(&parsed) {
+        return Err(());
+    }
+    let clamped = match precision_code {
+        0 => 0,
+        1 => parsed.min(10),
+        _ => parsed,
+    };
+    Ok(Some(clamped as i16))
 }
 
 #[inline]
@@ -454,10 +478,9 @@ impl LooShardCore {
     fn emit_scored_row(
         &mut self,
         location_key: &[u8],
-        confidence_score: Option<i32>,
+        fallback_score: i16,
         epoch: u64,
     ) -> Result<(), &'static str> {
-        let fallback_score = confidence_score.unwrap_or(0).clamp(0, 100) as i16;
         let mut max_score = i16::MIN;
         self.scores_out.clear();
         for nid_opt in &self.net_ids {
@@ -556,7 +579,9 @@ impl LooShardCore {
                 }
             }
         }
-        if !has_mapped_network {
+        let trimmed = trim_ascii_slice(&jsonb_bytes[1..]);
+        let has_unmatched_hint = memchr::memmem::find(trimmed, b"\"_unmatched_score\"").is_some();
+        if !has_mapped_network && !has_unmatched_hint {
             return Ok(());
         }
 
@@ -566,7 +591,6 @@ impl LooShardCore {
             return Ok(());
         }
 
-        let trimmed = trim_ascii_slice(&jsonb_bytes[1..]);
         if trimmed.first() != Some(&b'{') {
             self.trigger_fallback();
             return Ok(());
@@ -591,20 +615,31 @@ impl LooShardCore {
             self.trigger_fallback();
             return Ok(());
         }
-        if self.parsed_credits.is_empty() {
-            return Ok(());
-        }
-
-        let cap_conf = row.confidence_score.unwrap_or(100);
-        if cap_conf < i32::from(i16::MIN) {
+        let Ok(unmatched_clamped) = parse_unmatched_score(meta.unmatched_score, row.precision_code)
+        else {
             self.trigger_fallback();
             return Ok(());
-        }
-        if !self.score_matched_parents(&row, &meta, global_logit, cap_conf, epoch) {
-            self.trigger_fallback();
+        };
+        let base_fallback = row.confidence_score.unwrap_or(0).clamp(0, 100) as i16;
+        let has_unmatched_reduction =
+            unmatched_clamped.is_some_and(|unmatched| unmatched < base_fallback);
+        if self.parsed_credits.is_empty() && !has_unmatched_reduction {
             return Ok(());
         }
-        self.emit_scored_row(location_key, row.confidence_score, epoch)
+        let effective_fallback =
+            unmatched_clamped.map_or(base_fallback, |unmatched| base_fallback.min(unmatched));
+        if !self.parsed_credits.is_empty() {
+            let cap_conf = row.confidence_score.unwrap_or(100);
+            if cap_conf < i32::from(i16::MIN) {
+                self.trigger_fallback();
+                return Ok(());
+            }
+            if !self.score_matched_parents(&row, &meta, global_logit, cap_conf, epoch) {
+                self.trigger_fallback();
+                return Ok(());
+            }
+        }
+        self.emit_scored_row(location_key, effective_fallback, epoch)
     }
 
     pub fn finish(&mut self) -> Result<LooShardFinishResult, &'static str> {

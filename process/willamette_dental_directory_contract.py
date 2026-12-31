@@ -19,6 +19,7 @@ URN = "willamette-dental"
 ADAPTER_ID = "willamette-dental-directory-html-v1"
 TRANSPORT = "willamette_dental_directory_html"
 COVERAGE_MODE = "first_party_dental_group_directory"
+IS_FIRST_PARTY_OPERATOR = True
 
 PUBLISHER_HOST = "locations.willamettedental.com"
 ENDPOINT_SCOPE = f"https://{PUBLISHER_HOST}"

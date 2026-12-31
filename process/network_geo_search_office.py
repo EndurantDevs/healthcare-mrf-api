@@ -364,6 +364,7 @@ def _inline_loo_visible_serving_cte_sql(
         _loo_address_join_sql,
         _loo_lateral_subquery_sql,
         _parent_nets_cte_and_all_ids,
+        _parent_nets_cte_sql,
         score_address_rows,
     )
 
@@ -372,16 +373,19 @@ def _inline_loo_visible_serving_cte_sql(
         loo_plan.direct_networks_by_parent,
         fallback_networks_by_parent=loo_plan.fallback_networks_by_parent if has_priority else None,
     )
-    parent_cte_hdr = (
-        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
-    )
+    parent_cte_sql = _parent_nets_cte_sql(parent_values_sql, has_priority=has_priority)
     lateral_sql = _loo_lateral_subquery_sql(
         loo_plan.credit_table, has_inline_logits=loo_plan.has_inline_logits, has_priority_column=has_priority
     )
-    address_join_sql = _loo_address_join_sql(score_address_rows(layout), all_ids_sql, uses_carried_loo=has_carried_loo)
+    address_join_sql = _loo_address_join_sql(
+        score_address_rows(layout),
+        all_ids_sql,
+        uses_carried_loo=has_carried_loo,
+        has_inline_logits=loo_plan.has_inline_logits,
+    )
     distinct_payer_expr = "g._loo_distinct_payer_count" if has_carried_loo else "NULL::integer"
     return (
-        f"{parent_cte_hdr} AS (\n    VALUES {parent_values_sql}\n),\n",
+        f"{parent_cte_sql},\n",
         f"""visible_serving AS MATERIALIZED (
     SELECT g.location_key, g.npi, g.{OFFICE_STAGED_PREMISE_COLUMN} AS premise_key, g.address_key,
            COALESCE(loo.max_score, g.max_network_score)::smallint AS effective_score,

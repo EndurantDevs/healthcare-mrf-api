@@ -61,6 +61,7 @@ from process import address_corroboration_v8_sql as v8_sql
 from process import address_corroboration_v9 as v9
 from process import address_corroboration_v10 as v10
 from process import address_corroboration_v11 as v11
+from process import address_corroboration_v14 as v14
 from process.address_corroboration_aliases import AliasSqlConfig
 from process.address_corroboration_building_key import (
     BUILDING_IDENTITY_VERSION,
@@ -347,6 +348,10 @@ _CORPORATE_PARENT_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("PHP_MI", ("physicians health plan", "u of m health plan")),
 )
 
+_CORPORATE_PARENT_EXCLUSIONS: dict[str, tuple[str, ...]] = {
+    "HEALTHPARTNERS": ("primary health partners", "primary-healthpartners", "primaryhealthpartners"),
+}
+
 _PLACEHOLDER_HOURS = {"", "00:00", "00:00:00", "00:00:00.000"}
 _NON_ALNUM_RE = re.compile(r"[^A-Z0-9]+")
 _SCHEME_RE = re.compile(r"^https?://", re.IGNORECASE)
@@ -490,6 +495,7 @@ class FhirOverlayExportConfig:
     named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
     ctid_predicate: str | None = None
     precomputed_superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
+    has_first_party_operator_column: bool = False
 
 
 @dataclass(frozen=True)
@@ -510,6 +516,7 @@ class FhirCorroborationSqlConfig:
     named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
     ctid_predicate: str | None = None
     precomputed_superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
+    has_first_party_operator_column: bool = False
 
 
 @dataclass(frozen=True)
@@ -536,11 +543,14 @@ class ShardCorroborationSqlConfig:
     has_source_stats_v8_columns: bool = False
     has_source_stats_version_column: bool = False
     has_source_stats_pq_columns: bool = True
+    has_source_stats_avg_other_column: bool = False
+    has_captive_buildings_table: bool = False
     has_global_logit_column: bool = True
     has_building_key_column: bool = True
     has_entity_subtype_column: bool = False
     has_corrob_address_key_column: bool = True
     has_corrob_compat_sig_column: bool = True
+    has_corrob_first_party_column: bool = True
     affected_group_table: str | None = None
     alias_table: str | None = None
     has_payer_logits_column: bool = False
@@ -552,6 +562,7 @@ class ShardCorroborationSqlConfig:
     recent_12m_cutoff_iso: str | None = None
     recent_6m_cutoff_iso: str | None = None
     source_stats_snapshot_json: str | None = None
+    captive_buildings_snapshot_json: str | None = None
 
 
 @dataclass(frozen=True)
@@ -887,7 +898,8 @@ def normalize_payer_parent_key(
     if org_text.upper() == "HAP":
         return "HAP"
     for parent_key, tokens in _CORPORATE_PARENT_RULES:
-        if any(token in combined for token in tokens):
+        exclusions = _CORPORATE_PARENT_EXCLUSIONS.get(parent_key, ())
+        if any(token in combined for token in tokens) and not any(excl in combined for excl in exclusions):
             return parent_key
     if group_text:
         group_token = _clean_token(group_text, max_len=64)
@@ -919,7 +931,12 @@ def payer_parent_key_sql(
     clauses = [f"WHEN UPPER({org_trim}) = 'HAP' THEN 'HAP'"]
     for parent_key, tokens in _CORPORATE_PARENT_RULES:
         predicates = " OR ".join(f"strpos({combined}, {_sql_literal(token)}) > 0" for token in tokens)
-        clauses.append(f"WHEN ({predicates}) THEN {_sql_literal(parent_key)}")
+        exclusions = _CORPORATE_PARENT_EXCLUSIONS.get(parent_key, ())
+        if exclusions:
+            excl_guard = " AND ".join(f"strpos({combined}, {_sql_literal(excl)}) = 0" for excl in exclusions)
+            clauses.append(f"WHEN ({predicates}) AND ({excl_guard}) THEN {_sql_literal(parent_key)}")
+        else:
+            clauses.append(f"WHEN ({predicates}) THEN {_sql_literal(parent_key)}")
 
     group_clean = f"LEFT(BTRIM(regexp_replace(UPPER({group_trim}), '[^A-Z0-9]+', '_', 'g'), '_'), 64)"
     clauses.append(f"WHEN {group_trim} <> '' AND {group_clean} <> '' THEN 'GROUP:' || {group_clean}")
@@ -1370,10 +1387,12 @@ def _active_fhir_sources_cte_sql(
     *,
     has_dataset_table: bool,
     has_eligible_column: bool,
+    has_first_party_operator_column: bool = False,
     dataset_relation: str | None = None,
 ) -> str:
     """Select active FHIR sources deduplicated to latest published_at per API base."""
     eligible_expr = "COALESCE(src.corroboration_eligible, true)" if has_eligible_column else "true"
+    first_party_expr = "COALESCE(src.is_first_party_operator, false)" if has_first_party_operator_column else "false"
     has_effective_datasets = has_dataset_table or dataset_relation is not None
     if has_effective_datasets:
         ds_ref = dataset_relation or f"{db_schema}.provider_directory_endpoint_dataset"
@@ -1397,6 +1416,7 @@ def _active_fhir_sources_cte_sql(
             COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, '') AS api_base,
             {pub_expr} AS published_at,
             {eligible_expr} AS corroboration_eligible,
+            {first_party_expr} AS is_first_party_operator,
             LOWER(RTRIM(BTRIM(COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, ''), {_UNICODE_WS_SQL}), '/')) AS norm_api
           FROM {db_schema}.provider_directory_source AS src{pub_join}
     ),
@@ -1499,12 +1519,16 @@ def copy_fhir_sources_export_sql(
     *,
     has_dataset_table: bool,
     has_eligible_column: bool,
+    has_first_party_operator_column: bool = False,
     named_dataset_headers: Sequence[EndpointDatasetHeader] = (),
 ) -> str:
-    """SELECT for ``--fhir-sources`` metadata input to the Rust V5 binary."""
+    """SELECT for ``--fhir-sources`` metadata input to the Rust V14 binary."""
     _validate_identifier(db_schema, "db_schema")
     eligible_expr = "COALESCE(src.corroboration_eligible, true)" if has_eligible_column else "true"
-    group_by_eligible = f", {eligible_expr}" if has_eligible_column else ""
+    first_party_expr = "COALESCE(src.is_first_party_operator, false)" if has_first_party_operator_column else "false"
+    group_by_flags = (f", {eligible_expr}" if has_eligible_column else "") + (
+        f", {first_party_expr}" if has_first_party_operator_column else ""
+    )
     headers = tuple(named_dataset_headers)
     if has_dataset_table or headers:
         cte_sql, ds_rel = _current_datasets_cte_sql(
@@ -1523,13 +1547,14 @@ def copy_fhir_sources_export_sql(
             COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), ''),
             COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, ''),
             COALESCE(to_char(MAX(ds.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US'), ''),
-            {eligible_expr}
+            {eligible_expr},
+            {first_party_expr}
           FROM {db_schema}.provider_directory_source AS src
           LEFT JOIN {ds_rel} AS ds
             ON ds.endpoint_id = src.endpoint_id
            AND COALESCE(ds.is_current, false) = true
            AND ds.published_at IS NOT NULL
-         GROUP BY src.source_id, src.org_name, src.canonical_api_base, src.api_base{group_by_eligible}
+         GROUP BY src.source_id, src.org_name, src.canonical_api_base, src.api_base{group_by_flags}
         """
     return f"""
     SELECT
@@ -1537,7 +1562,8 @@ def copy_fhir_sources_export_sql(
         COALESCE(NULLIF(BTRIM(src.org_name, {_UNICODE_WS_SQL}), ''), ''),
         COALESCE(NULLIF(BTRIM(src.canonical_api_base, {_UNICODE_WS_SQL}), ''), src.api_base, ''),
         '',
-        {eligible_expr}
+        {eligible_expr},
+        {first_party_expr}
       FROM {db_schema}.provider_directory_source AS src
     """
 
@@ -2003,7 +2029,8 @@ def prepare_payer_corroboration_table_sql(
         compat_sig varchar(128) NOT NULL DEFAULT '',
         channel char(1) NOT NULL CHECK (channel IN ('f', 'm')),
         parent_key varchar(128) NOT NULL,
-        address_key uuid
+        address_key uuid,
+        is_first_party_operator boolean NOT NULL DEFAULT false
     );
     """
 
@@ -2021,6 +2048,7 @@ class PayerObservations:
     parent_fields: tuple[str, str, str]
     address_key_expr: str = "NULL::uuid"
     second_line_expr: str | None = None
+    first_party_expr: str = "false"
 
 
 def _fhir_source_clauses_sql(
@@ -2029,6 +2057,7 @@ def _fhir_source_clauses_sql(
     has_source_table: bool,
     has_dataset_table: bool,
     has_eligible_column: bool,
+    has_first_party_operator_column: bool = False,
     dataset_cte_sql: str = "",
     dataset_relation: str | None = None,
 ) -> tuple[str, str, str, tuple[str, str, str]]:
@@ -2038,6 +2067,7 @@ def _fhir_source_clauses_sql(
         db_schema,
         has_dataset_table=has_dataset_table,
         has_eligible_column=has_eligible_column,
+        has_first_party_operator_column=has_first_party_operator_column,
         dataset_relation=dataset_relation,
     )
     src_cte = f"WITH {dataset_cte_sql},\n{active_cte}" if dataset_cte_sql else f"WITH {active_cte}"
@@ -2058,22 +2088,22 @@ def _fhir_source_clauses_sql(
     return src_cte, source_join, stale_endpoint_filter, parent_fields
 
 
+def _fhir_dataset_spec(config: FhirCorroborationSqlConfig) -> _DatasetRelationSpec:
+    """Build dataset relation spec for FHIR corroboration observations."""
+    return _DatasetRelationSpec(
+        has_dataset_table=config.has_dataset_table,
+        has_dataset_acquisition_root=config.has_dataset_acquisition_root,
+        named_dataset_headers=config.named_dataset_headers,
+        include_run_ids=True,
+    )
+
+
 def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> PayerObservations:
     """Keep endpoint, run and provider selection in the source database."""
     _validate_identifier(db_schema, "db_schema")
     _validate_identifier(config.overlay_table, "overlay_table")
     dataset_cte_sql, dataset_rel = (
-        _current_datasets_cte_sql(
-            db_schema,
-            _DatasetRelationSpec(
-                has_dataset_table=config.has_dataset_table,
-                has_dataset_acquisition_root=config.has_dataset_acquisition_root,
-                named_dataset_headers=config.named_dataset_headers,
-                include_run_ids=True,
-            ),
-        )
-        if config.has_source_table
-        else ("", "")
+        _current_datasets_cte_sql(db_schema, _fhir_dataset_spec(config)) if config.has_source_table else ("", "")
     )
     resolved_ds_rel = dataset_rel if dataset_cte_sql else None
     src_cte, source_join, stale_endpoint_filter, parent_fields = _fhir_source_clauses_sql(
@@ -2081,6 +2111,7 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
         has_source_table=config.has_source_table,
         has_dataset_table=config.has_dataset_table,
         has_eligible_column=config.has_eligible_column,
+        has_first_party_operator_column=config.has_first_party_operator_column,
         dataset_cte_sql=dataset_cte_sql,
         dataset_relation=resolved_ds_rel,
     )
@@ -2102,6 +2133,7 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
         if config.has_overlay_premise_key
         else "overlay.address_key"
     )
+    has_fp_col = config.has_source_table and config.has_first_party_operator_column
     return PayerObservations(
         "f",
         "overlay",
@@ -2112,6 +2144,7 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
         parent_fields,
         address_key_expr="overlay.address_key",
         second_line_expr="overlay.second_line" if config.has_second_line_column else None,
+        first_party_expr="COALESCE(src.is_first_party_operator, false)" if has_fp_col else "false",
     )
 
 
@@ -2203,6 +2236,36 @@ def mrf_observations(db_schema: str, config: MrfCorroborationSqlConfig) -> Payer
     )
 
 
+def _live_observation_parts(db_schema: str, observation_source) -> tuple[str, str, str, str, str, str, str, str]:
+    second_line_expr = getattr(observation_source, "second_line_expr", None)
+    bldg_joins: list[str] = []
+    building, compat = building_key_and_compat_sql(
+        f"{observation_source.alias}.first_line",
+        f"{observation_source.alias}.postal_code",
+        observation_source.fallback,
+        second_line_expr=second_line_expr,
+        lateral_joins=bldg_joins,
+        alias_prefix="paybk",
+    )
+    mailbox_guard = v9.payer_not_mailbox_sql(
+        db_schema, f"{observation_source.alias}.first_line", second_line_expr or "NULL::text"
+    )
+    relations = (
+        f"{observation_source.relations} {' '.join(bldg_joins)} "
+        f"CROSS JOIN LATERAL (SELECT {building} AS building_key, {compat} AS compat_sig) AS computed"
+    )
+    return (
+        observation_source.ctes,
+        f"{observation_source.filters} AND {mailbox_guard}",
+        relations,
+        f"{observation_source.alias}.npi",
+        payer_parent_key_sql(*observation_source.parent_fields),
+        f"({observation_source.address_key_expr})::uuid",
+        "computed.compat_sig",
+        f"COALESCE(({getattr(observation_source, 'first_party_expr', 'false')})::boolean, false)",
+    )
+
+
 def insert_payer_observations_sql(
     db_schema,
     corrob_table,
@@ -2212,6 +2275,7 @@ def insert_payer_observations_sql(
     prepared=None,
     has_prepared_address_key: bool = False,
     has_prepared_compat_sig: bool = False,
+    has_prepared_first_party: bool = False,
 ):
     """Apply the same clinician-scoped aliases and global deduplication to both paths."""
     _validate_identifier(db_schema, "db_schema")
@@ -2222,39 +2286,21 @@ def insert_payer_observations_sql(
         npi, parent = "computed.npi", "computed.parent_key"
         addr_key = "computed.address_key" if has_prepared_address_key else "NULL::uuid"
         raw_compat = "computed.compat_sig" if has_prepared_compat_sig else "''::varchar(128)"
+        first_party = "COALESCE(computed.is_first_party_operator, false)" if has_prepared_first_party else "false"
     else:
-        ctes, filters, npi = observation_source.ctes, observation_source.filters, f"{observation_source.alias}.npi"
-        second_line_expr = getattr(observation_source, "second_line_expr", None)
-        bldg_joins: list[str] = []
-        building, compat = building_key_and_compat_sql(
-            f"{observation_source.alias}.first_line",
-            f"{observation_source.alias}.postal_code",
-            observation_source.fallback,
-            second_line_expr=second_line_expr,
-            lateral_joins=bldg_joins,
-            alias_prefix="paybk",
+        ctes, filters, relations, npi, parent, addr_key, raw_compat, first_party = _live_observation_parts(
+            db_schema, observation_source
         )
-        parent = payer_parent_key_sql(*observation_source.parent_fields)
-        addr_key = f"({observation_source.address_key_expr})::uuid"
-        mailbox_guard = v9.payer_not_mailbox_sql(
-            db_schema,
-            f"{observation_source.alias}.first_line",
-            second_line_expr or "NULL::text",
-        )
-        filters = f"{filters} AND {mailbox_guard}"
-        relations = (
-            f"{observation_source.relations} {' '.join(bldg_joins)} "
-            f"CROSS JOIN LATERAL (SELECT {building} AS building_key, {compat} AS compat_sig) AS computed"
-        )
-        raw_compat = "computed.compat_sig"
     alias_join, resolved_building_key = _alias_lookup_sql(db_schema, config.alias_table, npi)
     resolved_compat = alias_compat_sig_sql(raw_compat, "computed.building_key", resolved_building_key)
     return f"""{ctes}
-    INSERT INTO {db_schema}.{corrob_table} (shard, npi, building_key, compat_sig, channel, parent_key, address_key)
+    INSERT INTO {db_schema}.{corrob_table} (
+        shard, npi, building_key, compat_sig, channel, parent_key, address_key, is_first_party_operator
+    )
     SELECT DISTINCT {_shard_expr(npi, config.shards)} AS shard, {npi}::bigint AS npi,
            {resolved_building_key} AS building_key, {resolved_compat} AS compat_sig,
            '{observation_source.channel}'::char(1) AS channel,
-           {parent} AS parent_key, {addr_key} AS address_key
+           {parent} AS parent_key, {addr_key} AS address_key, {first_party} AS is_first_party_operator
       FROM {relations}
       {alias_join}
      WHERE {npi} IS NOT NULL AND computed.building_key IS NOT NULL{filters};
@@ -2512,14 +2558,30 @@ def _pinned_source_stats_cte_sql(snapshot_json: str | None) -> str:
                s.llr_pos, s.llr_neg, s.sensitivity_p, s.false_positive_q,
                s.scoring_version, s.canonical_parent_key,
                s.covered_states::varchar(2)[] AS covered_states,
-               s.high_rho_peers
+               s.high_rho_peers,
+               s.source_avg_other_families
           FROM jsonb_to_recordset({literal}::jsonb) AS s(
               channel char(1), parent_key varchar(128), n_npis bigint,
               llr_pos real, llr_neg real, sensitivity_p real, false_positive_q real,
               scoring_version smallint, canonical_parent_key varchar(128),
-              covered_states text, high_rho_peers jsonb
+              covered_states text, high_rho_peers jsonb, source_avg_other_families real
           )
     ),"""
+
+
+def _v14_captive_anchor_ctes_sql(
+    db_schema: str, config: ShardCorroborationSqlConfig, consts: v8_sql.V8ScoreConstants, haversine_sql: str
+) -> tuple[str, ...]:
+    return (
+        v14.v14_captivity_ctes_sql(),
+        v14.v14_anchor_ctes_sql(
+            db_schema,
+            consts,
+            haversine_sql,
+            has_npi_registry_dates=config.has_npi_registry_dates,
+            has_npi_taxonomy_table=config.has_npi_taxonomy_table,
+        ),
+    )
 
 
 def _shard_scoring_ctes_sql(
@@ -2529,24 +2591,29 @@ def _shard_scoring_ctes_sql(
     consts: v8_sql.V8ScoreConstants,
     stats_by_key: Mapping[str, str],
 ) -> tuple[str, ...]:
-    """Build the V11 corroboration, site-splitting, weighting, revocation, and conflict CTE chain."""
+    """Build the V14 corroboration, site-splitting, weighting, revocation, captivity, and conflict CTE chain."""
     has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
     has_version_col = bool(config.has_source_stats_table and config.has_source_stats_version_column)
     stats_rel = "pinned_source_stats" if config.source_stats_snapshot_json is not None else None
     credit_expr = per_npi_payer_credit_sql("n_locs")
     haversine_sql, _ = _shard_geo_logit_sql()
+    canon_opts = v8_sql.CorrobCanonicalOptions(
+        has_v8_stats_columns=has_v8_cols,
+        has_corrob_address_key=config.has_corrob_address_key_column,
+        has_corrob_compat_sig=config.has_corrob_compat_sig_column,
+        has_corrob_first_party=config.has_corrob_first_party_column,
+        stats_scoring_version=consts.scoring_version if has_version_col else None,
+        source_stats_relation=stats_rel,
+    )
     return (
         _pinned_source_stats_cte_sql(config.source_stats_snapshot_json),
-        v8_sql.corrob_canonical_raw_cte_sql(
+        v14.pinned_captive_buildings_cte_sql(
             db_schema,
-            corrob_table,
-            int(config.shard),
-            has_v8_stats_columns=has_v8_cols,
-            has_corrob_address_key=config.has_corrob_address_key_column,
-            has_corrob_compat_sig=config.has_corrob_compat_sig_column,
-            stats_scoring_version=consts.scoring_version if has_version_col else None,
-            source_stats_relation=stats_rel,
+            has_captive_table=config.has_captive_buildings_table,
+            captive_snapshot_json=config.captive_buildings_snapshot_json,
+            scoring_version=consts.scoring_version,
         ),
+        v8_sql.corrob_canonical_raw_cte_sql(db_schema, corrob_table, int(config.shard), canon_opts),
         v9.site_resolution_ctes_sql(),
         v8_sql.stage_buildings_raw_ctes_sql(consts),
         v8_sql.fhir_weighting_ctes_sql(
@@ -2569,6 +2636,7 @@ def _shard_scoring_ctes_sql(
             stale_cutoff_iso=consts.stale_primary_cutoff_iso,
         ),
         v9.suite_conflict_ctes_sql(),
+        *_v14_captive_anchor_ctes_sql(db_schema, config, consts, haversine_sql),
     )
 
 
@@ -2581,6 +2649,7 @@ def _build_shard_stats_by_key(
     has_v8_cols = bool(config.has_source_stats_table and config.has_source_stats_v8_columns)
     has_version_col = bool(config.has_source_stats_table and config.has_source_stats_version_column)
     stats_rel = "pinned_source_stats" if config.source_stats_snapshot_json is not None else None
+    has_avg_other = (config.source_stats_snapshot_json is not None) or config.has_source_stats_avg_other_column
     return v8_sql.source_stats_v8_sql(
         db_schema,
         consts,
@@ -2588,6 +2657,7 @@ def _build_shard_stats_by_key(
         has_v8_columns=has_v8_cols,
         has_version_column=has_version_col,
         has_pq_columns=config.has_source_stats_pq_columns,
+        has_avg_other_column=has_avg_other,
         source_stats_relation=stats_rel,
     )
 
@@ -2632,7 +2702,8 @@ def apply_payer_corroboration_shard_sql(
         ),
         *_shard_scoring_ctes_sql(db_schema, corrob_table, config, consts, stats_by_key),
         v11.gls_scoring_and_loo_ctes_sql(geo_logit_sql, consts),
-        v11.office_v11_scored_ctes_sql(
+        v14.v14_gls_loo_sql(consts),
+        v14.office_v14_merged_ctes_sql(
             consts,
             hospital_exists_expr=hospital_expr_sql,
             hospital_cte_sql=hospital_cte_sql,

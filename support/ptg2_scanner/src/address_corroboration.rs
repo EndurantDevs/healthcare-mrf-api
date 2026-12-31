@@ -17,7 +17,7 @@ pub use crate::address_corroboration_sites::{
     site_key_for_resolved_sig, subpremise_conflicts, subtract_calendar_months, SubpremiseParts,
 };
 
-pub const SCORING_VERSION: u32 = 13;
+pub const SCORING_VERSION: u32 = 14;
 
 pub const DEFAULT_MIN_ADDRESS_SCORE: i16 = 45;
 pub const DEFAULT_HYBRID_FALLBACK_SCORE: i16 = 20;
@@ -357,6 +357,13 @@ pub fn extract_host(api_base: &str) -> String {
     host_port.split(':').next().unwrap_or("").trim().to_owned()
 }
 
+fn is_excluded_corporate_parent(parent_key: &str, combined: &str) -> bool {
+    parent_key == "HEALTHPARTNERS"
+        && (combined.contains("primary health partners")
+            || combined.contains("primary-healthpartners")
+            || combined.contains("primaryhealthpartners"))
+}
+
 /// Resolve one payer source or marketplace issuer into a canonical corporate-parent key.
 pub fn normalize_payer_parent_key(
     org_name: Option<&str>,
@@ -386,7 +393,9 @@ pub fn normalize_payer_parent_key(
     }
 
     for &(parent_key, tokens) in CORPORATE_PARENT_RULES {
-        if tokens.iter().any(|tok| combined.contains(tok)) {
+        if !is_excluded_corporate_parent(parent_key, &combined)
+            && tokens.iter().any(|tok| combined.contains(tok))
+        {
             return parent_key.to_owned();
         }
     }
@@ -630,7 +639,7 @@ struct EmNpiCovSchedule {
 }
 
 #[inline]
-fn em_eb_false_positive_q(nh: f64, nt: f64, avg_locs: f64, slope: f64, max_prior: f64) -> f64 {
+pub fn em_eb_false_positive_q(nh: f64, nt: f64, avg_locs: f64, slope: f64, max_prior: f64) -> f64 {
     let q0 = if avg_locs.is_finite() {
         (slope * (avg_locs - 0.5)).clamp(EM_Q_PRIOR_MIN, max_prior)
     } else {
@@ -2172,6 +2181,27 @@ mod tests {
         assert_eq!(
             normalize_payer_parent_key(Some("\u{00a0}\u{2003}\u{3000}"), None, None),
             "ORG:UNKNOWN"
+        );
+        // Primary Health Partners direct clinic must not collapse into HEALTHPARTNERS.
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("Primary Health Partners"),
+                Some("https://primary-healthpartners.com"),
+                None,
+            ),
+            "HOST:primary-healthpartners.com"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(Some("Primary Health Partners"), None, None),
+            "ORG:PRIMARY_HEALTH_PARTNERS"
+        );
+        assert_eq!(
+            normalize_payer_parent_key(
+                Some("HealthPartners"),
+                Some("https://api.healthpartners.example/fhir"),
+                None,
+            ),
+            "HEALTHPARTNERS"
         );
     }
 }

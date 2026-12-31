@@ -304,6 +304,7 @@ async def _assert_v11_publish_gates(base_by_field: dict) -> None:
             "canonical_parent_key",
             "covered_states",
             "high_rho_peers",
+            "source_avg_other_families",
         )
     ]
     for cols, ver_val, peers_val, err_match in (
@@ -346,6 +347,8 @@ async def test_v11_snapshot_and_publish_fail_closed_gates():
         has_source_stats_v8_cols=True,
         has_source_stats_version_col=True,
         has_source_stats_pq_cols=True,
+        has_source_stats_avg_other_col=True,
+        has_captive_buildings_table=True,
     )
     for bad_peers in ({"ORG:OTHER": 0.91}, None, {"_family": "  "}):
         bad_json = json.dumps([{**base_by_field, "high_rho_peers": bad_peers}])
@@ -367,47 +370,57 @@ async def test_v11_snapshot_and_publish_fail_closed_gates():
     await _assert_v11_publish_gates(base_by_field)
 
 
+_V11_PARITY_DDL = """
+    CREATE SCHEMA {schema};
+    CREATE TABLE {schema}.npi (
+        npi bigint PRIMARY KEY, last_update_date date, certification_date date
+    );
+    CREATE TABLE {schema}.offices (
+        location_key text, npi bigint, inferred_npi bigint, entity_type text, entity_subtype text,
+        first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
+        address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
+        address_precision text, building_key text, distinct_payer_count int, distinct_fhir_payer_count int,
+        distinct_mrf_only_payer_count int, fhir_payer_credit numeric, mrf_only_payer_credit numeric,
+        is_hospital_facility boolean, min_payer_npi_location_count int, global_logit real,
+        confidence_score smallint, confidence_tier smallint, payer_positive_logits jsonb
+    );
+    CREATE TABLE {schema}.offices_sql (LIKE {schema}.offices INCLUDING ALL);
+    CREATE TABLE {schema}.offices_partial (LIKE {schema}.offices INCLUDING ALL);
+    CREATE TABLE {schema}.offices_partial_rust (LIKE {schema}.offices INCLUDING ALL);
+    CREATE TABLE {schema}.affected_npis (entity_npi bigint);
+    CREATE TABLE {schema}.address_corroboration_source_stats (
+        channel char(1) NOT NULL, parent_key varchar(128) NOT NULL, n_npis bigint NOT NULL DEFAULT 0,
+        avg_locs_per_npi real NOT NULL DEFAULT 2.0, sensitivity_p real NOT NULL, false_positive_q real NOT NULL,
+        llr_pos real NOT NULL, llr_neg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
+        scoring_version smallint, canonical_parent_key varchar(128),
+        covered_states varchar(2)[], high_rho_peers jsonb, source_avg_other_families real,
+        PRIMARY KEY (channel, parent_key)
+    );
+    CREATE TABLE {schema}.address_corroboration_captive_buildings (
+        scoring_version smallint NOT NULL, building_key varchar(128) NOT NULL, family_key varchar(128) NOT NULL,
+        state_code varchar(2) NOT NULL DEFAULT '', n_family_npis int NOT NULL, n_solo_npis int NOT NULL,
+        avg_other_families real NOT NULL, n_anchored int NOT NULL, enrichment_ratio real NOT NULL,
+        kappa_bldg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (scoring_version, building_key, family_key)
+    );
+    CREATE TABLE {schema}.provider_directory_source (
+        source_id text PRIMARY KEY, org_name text, api_base text,
+        canonical_api_base text, corroboration_eligible boolean DEFAULT true
+    );
+    CREATE TABLE {schema}.provider_directory_address_overlay (
+        npi bigint, first_line text, postal_code text, source_id text,
+        last_seen_run_id text, premise_key uuid, address_key uuid
+    );
+    CREATE TABLE {schema}.mrf_address_evidence (
+        npi bigint, first_line text, postal_code text, issuer_id text, issuer_name text,
+        source_url text, type text DEFAULT 'practice', address_key uuid, year int DEFAULT 2026
+    );
+"""
+
+
 async def _create_v11_parity_tables(pg_conn, schema: str) -> None:
     """Create schema tables and synthetic FHIR sources for V11 PG18 tri-engine parity."""
-    await pg_conn.execute(f"""
-        CREATE SCHEMA {schema};
-        CREATE TABLE {schema}.npi (
-            npi bigint PRIMARY KEY, last_update_date date, certification_date date
-        );
-        CREATE TABLE {schema}.offices (
-            location_key text, npi bigint, inferred_npi bigint, entity_type text, entity_subtype text,
-            first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
-            address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
-            address_precision text, building_key text, distinct_payer_count int, distinct_fhir_payer_count int,
-            distinct_mrf_only_payer_count int, fhir_payer_credit numeric, mrf_only_payer_credit numeric,
-            is_hospital_facility boolean, min_payer_npi_location_count int, global_logit real,
-            confidence_score smallint, confidence_tier smallint, payer_positive_logits jsonb
-        );
-        CREATE TABLE {schema}.offices_sql (LIKE {schema}.offices INCLUDING ALL);
-        CREATE TABLE {schema}.offices_partial (LIKE {schema}.offices INCLUDING ALL);
-        CREATE TABLE {schema}.offices_partial_rust (LIKE {schema}.offices INCLUDING ALL);
-        CREATE TABLE {schema}.affected_npis (entity_npi bigint);
-        CREATE TABLE {schema}.address_corroboration_source_stats (
-            channel char(1) NOT NULL, parent_key varchar(128) NOT NULL, n_npis bigint NOT NULL DEFAULT 0,
-            avg_locs_per_npi real NOT NULL DEFAULT 2.0, sensitivity_p real NOT NULL, false_positive_q real NOT NULL,
-            llr_pos real NOT NULL, llr_neg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
-            scoring_version smallint, canonical_parent_key varchar(128),
-            covered_states varchar(2)[], high_rho_peers jsonb,
-            PRIMARY KEY (channel, parent_key)
-        );
-        CREATE TABLE {schema}.provider_directory_source (
-            source_id text PRIMARY KEY, org_name text, api_base text,
-            canonical_api_base text, corroboration_eligible boolean DEFAULT true
-        );
-        CREATE TABLE {schema}.provider_directory_address_overlay (
-            npi bigint, first_line text, postal_code text, source_id text,
-            last_seen_run_id text, premise_key uuid, address_key uuid
-        );
-        CREATE TABLE {schema}.mrf_address_evidence (
-            npi bigint, first_line text, postal_code text, issuer_id text, issuer_name text,
-            source_url text, type text DEFAULT 'practice', address_key uuid, year int DEFAULT 2026
-        );
-    """)
+    await pg_conn.execute(_V11_PARITY_DDL.format(schema=schema))
     feed_specs = [
         ("s_big", "Big Plan", "https://big.example.org/fhir"),
         ("s_sub", "Sub Plan", "https://sub.example.org/fhir"),
@@ -1017,7 +1030,12 @@ async def test_v11_sample_mod_cross_channel_echo_family_parity_postgres(monkeypa
         await _seed_cross_channel_extra_rows(pg_conn, schema)
         stats_entries = await _run_v11_tri_engine_builds(monkeypatch, native, writer, schema)
         stat_by_key = {(entry["channel"], entry["parent_key"]): entry for entry in stats_entries}
-        assert ("m", "HOST:echob.example.org") not in stat_by_key
+        assert ("m", "HOST:echob.example.org") in stat_by_key
+        assert stat_by_key[("m", "HOST:echob.example.org")]["n_npis"] == 1
+        assert (
+            stat_by_key[("m", "HOST:echob.example.org")]["high_rho_peers"]["_family"]
+            == stat_by_key[("f", "HOST:echoa.example.org")]["high_rho_peers"]["_family"]
+        )
         assert stat_by_key[("f", "HOST:echoa.example.org")]["canonical_parent_key"] is None
         assert stat_by_key[("f", "HOST:echob.example.org")]["canonical_parent_key"] is None
         assert (

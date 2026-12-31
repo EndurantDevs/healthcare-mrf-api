@@ -161,6 +161,7 @@ _SEALED_APPEND_UPGRADE_TAIL = (
     "20261226120000_fhir_formulary_named_edition_pointer",
     "20261230120000_ptg2_v4_shared_lifecycle_lock",
     "20261231010000_custom_client_networks",
+    "20261231020000_address_corroboration_v14_captive",
 )
 
 MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260917130000_custom_import_generation_finality.py"

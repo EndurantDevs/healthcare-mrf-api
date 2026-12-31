@@ -685,46 +685,56 @@ def _append_spotlight_fixtures(
     npi_dates.extend(_REVOCATION_NPI_DATES)
 
 
+_V10_SCHEMA_DDL = """
+    CREATE SCHEMA {schema};
+    CREATE TABLE {schema}.npi (
+        npi bigint PRIMARY KEY, last_update_date date, certification_date date
+    );
+    CREATE TABLE {schema}.offices (
+        location_key text, npi bigint, inferred_npi bigint, entity_type text, entity_subtype text,
+        first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
+        address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
+        address_precision text, building_key text, distinct_payer_count int, distinct_fhir_payer_count int,
+        distinct_mrf_only_payer_count int, fhir_payer_credit numeric, mrf_only_payer_credit numeric,
+        is_hospital_facility boolean, min_payer_npi_location_count int, global_logit real,
+        confidence_score smallint, confidence_tier smallint, payer_positive_logits jsonb
+    );
+    CREATE TABLE {schema}.offices_sql (LIKE {schema}.offices INCLUDING ALL);
+    CREATE TABLE {schema}.offices_partial (LIKE {schema}.offices INCLUDING ALL);
+    CREATE TABLE {schema}.affected_npis (entity_npi bigint);
+    CREATE TABLE {schema}.address_corroboration_source_stats (
+        channel char(1) NOT NULL, parent_key varchar(128) NOT NULL, n_npis bigint NOT NULL DEFAULT 0,
+        avg_locs_per_npi real NOT NULL DEFAULT 2.0, sensitivity_p real NOT NULL, false_positive_q real NOT NULL,
+        llr_pos real NOT NULL, llr_neg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
+        scoring_version smallint, canonical_parent_key varchar(128),
+        covered_states varchar(2)[], high_rho_peers jsonb, source_avg_other_families real,
+        PRIMARY KEY (channel, parent_key)
+    );
+    CREATE TABLE {schema}.address_corroboration_captive_buildings (
+        scoring_version smallint NOT NULL, building_key varchar(128) NOT NULL, family_key varchar(128) NOT NULL,
+        state_code varchar(2) NOT NULL DEFAULT '', n_family_npis int NOT NULL, n_solo_npis int NOT NULL,
+        avg_other_families real NOT NULL, n_anchored int NOT NULL, enrichment_ratio real NOT NULL,
+        kappa_bldg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
+        PRIMARY KEY (scoring_version, building_key, family_key)
+    );
+    CREATE TABLE {schema}.provider_directory_source (
+        source_id text PRIMARY KEY, org_name text, api_base text,
+        canonical_api_base text, corroboration_eligible boolean DEFAULT true
+    );
+    CREATE TABLE {schema}.provider_directory_address_overlay (
+        npi bigint, first_line text, postal_code text, source_id text,
+        last_seen_run_id text, premise_key uuid, address_key uuid
+    );
+    CREATE TABLE {schema}.mrf_address_evidence (
+        npi bigint, first_line text, postal_code text, issuer_id text, issuer_name text,
+        source_url text, type text DEFAULT 'practice', address_key uuid, year int DEFAULT 2026
+    );
+"""
+
+
 async def _create_v10_schema_tables(pg_conn, schema: str) -> None:
     """Create minimal schema tables for V10 corroboration parity and SQL tests."""
-    await pg_conn.execute(f"""
-        CREATE SCHEMA {schema};
-        CREATE TABLE {schema}.npi (
-            npi bigint PRIMARY KEY, last_update_date date, certification_date date
-        );
-        CREATE TABLE {schema}.offices (
-            location_key text, npi bigint, inferred_npi bigint, entity_type text, entity_subtype text,
-            first_line text, zip5 text, postal_code text, premise_key uuid, address_key uuid, type text,
-            address_source_mask int, date_added date, state_name text, state_code text, lat float8, long float8,
-            address_precision text, building_key text, distinct_payer_count int, distinct_fhir_payer_count int,
-            distinct_mrf_only_payer_count int, fhir_payer_credit numeric, mrf_only_payer_credit numeric,
-            is_hospital_facility boolean, min_payer_npi_location_count int, global_logit real,
-            confidence_score smallint, confidence_tier smallint, payer_positive_logits jsonb
-        );
-        CREATE TABLE {schema}.offices_sql (LIKE {schema}.offices INCLUDING ALL);
-        CREATE TABLE {schema}.offices_partial (LIKE {schema}.offices INCLUDING ALL);
-        CREATE TABLE {schema}.affected_npis (entity_npi bigint);
-        CREATE TABLE {schema}.address_corroboration_source_stats (
-            channel char(1) NOT NULL, parent_key varchar(128) NOT NULL, n_npis bigint NOT NULL DEFAULT 0,
-            avg_locs_per_npi real NOT NULL DEFAULT 2.0, sensitivity_p real NOT NULL, false_positive_q real NOT NULL,
-            llr_pos real NOT NULL, llr_neg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
-            scoring_version smallint, canonical_parent_key varchar(128),
-            covered_states varchar(2)[], high_rho_peers jsonb,
-            PRIMARY KEY (channel, parent_key)
-        );
-        CREATE TABLE {schema}.provider_directory_source (
-            source_id text PRIMARY KEY, org_name text, api_base text,
-            canonical_api_base text, corroboration_eligible boolean DEFAULT true
-        );
-        CREATE TABLE {schema}.provider_directory_address_overlay (
-            npi bigint, first_line text, postal_code text, source_id text,
-            last_seen_run_id text, premise_key uuid, address_key uuid
-        );
-        CREATE TABLE {schema}.mrf_address_evidence (
-            npi bigint, first_line text, postal_code text, issuer_id text, issuer_name text,
-            source_url text, type text DEFAULT 'practice', address_key uuid, year int DEFAULT 2026
-        );
-    """)
+    await pg_conn.execute(_V10_SCHEMA_DDL.format(schema=schema))
     source_rows = [
         ("src_p1", "Payer One"),
         ("src_p2", "Payer Two"),
@@ -1430,6 +1440,8 @@ async def test_v10_pinned_snapshot_ignores_live_mutation_postgres():
             has_source_stats_v8_cols=True,
             has_source_stats_version_col=True,
             has_source_stats_pq_cols=True,
+            has_source_stats_avg_other_col=True,
+            has_captive_buildings_table=True,
         )
         pinned_json = await corr_phase._load_and_validate_source_stats_snapshot(schema, avail_flags, callbacks)
         await pg_conn.execute(
@@ -1480,11 +1492,38 @@ async def _assert_handoff_compat_case(
     }
     monkeypatch.setattr(native_pub, "_locked_run", AsyncMock(return_value=run_by_field))
     monkeypatch.setattr(native_pub, "_source_contract", lambda *_args: "a" * 64)
-    source_stats, is_fitted = await native_pub._require_native_attempt(SimpleNamespace(), handoff_by_field)
-    context_by_key = {"payer_source_stats": source_stats, "payer_source_stats_fitted": is_fitted}
+    source_stats, is_fitted, captive_rows, is_captive_fitted = await native_pub._require_native_attempt(
+        SimpleNamespace(), handoff_by_field
+    )
+    context_by_key = {
+        "payer_source_stats": source_stats,
+        "payer_source_stats_fitted": is_fitted,
+        "payer_captive_buildings": captive_rows,
+        "payer_captive_buildings_fitted": is_captive_fitted,
+    }
     async with writer.transaction():
         await rust_runner.publish_context_source_stats(writer, schema, context_by_key)
     assert await pg_conn.fetchval(f"SELECT count(*) FROM {schema}.address_corroboration_source_stats") == expected_rows
+
+
+async def _assert_v10_handoff_compat_cases(monkeypatch, writer, pg_conn, schema: str) -> None:
+    """Exercise legacy empty, unfitted, fitted, and cleared stats handoff transitions."""
+    fitted_captive_by_key = {"payer_captive_buildings": [], "payer_captive_buildings_fitted": True}
+    cases = [
+        ({"payer_source_stats": []}, 1),
+        ({"payer_source_stats": None, "payer_source_stats_fitted": False}, 1),
+        (
+            {
+                "payer_source_stats": _synthetic_v10_calibrated_entries()[:2],
+                "payer_source_stats_fitted": True,
+                **fitted_captive_by_key,
+            },
+            2,
+        ),
+        ({"payer_source_stats": [], "payer_source_stats_fitted": True, **fitted_captive_by_key}, 0),
+    ]
+    for context_by_key, expected_rows in cases:
+        await _assert_handoff_compat_case(monkeypatch, writer, pg_conn, schema, context_by_key, expected_rows)
 
 
 @pytest.mark.asyncio
@@ -1525,21 +1564,7 @@ async def test_v10_rust_unreadable_stats_and_handoff_compat_postgres(monkeypatch
         await _create_v10_schema_tables(pg_conn, schema)
         async with writer.transaction():
             await rust_runner.publish_source_stats(writer, schema, _synthetic_v10_calibrated_entries()[:1])
-        await _assert_handoff_compat_case(monkeypatch, writer, pg_conn, schema, {"payer_source_stats": []}, 1)
-        await _assert_handoff_compat_case(
-            monkeypatch, writer, pg_conn, schema, {"payer_source_stats": None, "payer_source_stats_fitted": False}, 1
-        )
-        await _assert_handoff_compat_case(
-            monkeypatch,
-            writer,
-            pg_conn,
-            schema,
-            {"payer_source_stats": _synthetic_v10_calibrated_entries()[:2]},
-            2,
-        )
-        await _assert_handoff_compat_case(
-            monkeypatch, writer, pg_conn, schema, {"payer_source_stats": [], "payer_source_stats_fitted": True}, 0
-        )
+        await _assert_v10_handoff_compat_cases(monkeypatch, writer, pg_conn, schema)
     finally:
         await pg_conn.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await pg_conn.close()

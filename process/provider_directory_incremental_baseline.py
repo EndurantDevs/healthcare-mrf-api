@@ -602,19 +602,21 @@ async def record_source_update_check_timestamp(
         return
 
 
-async def sync_source_corroboration_eligibility(
+async def _sync_optional_source_boolean_flag(
     database: Any,
     schema_name: str,
     source_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    *,
+    column_name: str,
 ) -> None:
-    """Persist optional corroboration_eligible flags when the column exists on provider_directory_source."""
+    """Persist an optional boolean column on provider_directory_source when the column exists."""
     ids_by_flag: dict[bool, list[str]] = {False: [], True: []}
     for source_by_field in source_rows or ():
-        if "corroboration_eligible" not in source_by_field:
+        if column_name not in source_by_field:
             continue
         source_id = str(source_by_field.get("source_id") or "").strip()
         if source_id:
-            ids_by_flag[bool(source_by_field["corroboration_eligible"])].append(source_id)
+            ids_by_flag[bool(source_by_field[column_name])].append(source_id)
     if not (ids_by_flag[False] or ids_by_flag[True]) or not is_safe_identifier(schema_name):
         return
     if not (hasattr(database, "all") and hasattr(database, "status") and hasattr(database, "transaction")):
@@ -622,24 +624,52 @@ async def sync_source_corroboration_eligibility(
     column_records = await database.all(
         "SELECT column_name FROM information_schema.columns "
         "WHERE table_schema = :schema_name AND table_name = 'provider_directory_source' "
-        "AND column_name = 'corroboration_eligible'",
+        f"AND column_name = '{column_name}'",
         schema_name=schema_name,
     )
     if not column_records:
         return
     async with database.transaction():
         await database.status("SET LOCAL lock_timeout = '500ms'")
-        for is_eligible, source_ids in ids_by_flag.items():
+        for flag_value, source_ids in ids_by_flag.items():
             if not source_ids:
                 continue
+            param_name = "eligible" if column_name == "corroboration_eligible" else "flag_value"
             await database.status(
                 f'UPDATE "{schema_name}"."provider_directory_source" '
-                "SET corroboration_eligible = :eligible "
+                f"SET {column_name} = :{param_name} "
                 "WHERE source_id = ANY(CAST(:source_ids AS varchar[])) "
-                "AND corroboration_eligible IS DISTINCT FROM :eligible",
-                eligible=is_eligible,
-                source_ids=sorted(set(source_ids)),
+                f"AND {column_name} IS DISTINCT FROM :{param_name}",
+                **{param_name: flag_value, "source_ids": sorted(set(source_ids))},
             )
+
+
+async def sync_source_corroboration_eligibility(
+    database: Any,
+    schema_name: str,
+    source_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> None:
+    """Persist optional corroboration_eligible flags when the column exists on provider_directory_source."""
+    await _sync_optional_source_boolean_flag(database, schema_name, source_rows, column_name="corroboration_eligible")
+
+
+async def sync_source_first_party_operator(
+    database: Any,
+    schema_name: str,
+    source_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> None:
+    """Persist optional is_first_party_operator flags when the column exists on provider_directory_source."""
+    await _sync_optional_source_boolean_flag(database, schema_name, source_rows, column_name="is_first_party_operator")
+
+
+async def sync_provider_directory_source_flags(
+    database: Any,
+    schema_name: str,
+    source_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> None:
+    """Persist all optional boolean flags on provider_directory_source when their columns exist."""
+    await sync_source_corroboration_eligibility(database, schema_name, source_rows)
+    await sync_source_first_party_operator(database, schema_name, source_rows)
 
 
 def is_safe_identifier(name: str) -> bool:

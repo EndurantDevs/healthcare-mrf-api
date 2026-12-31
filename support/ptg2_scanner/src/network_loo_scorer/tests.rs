@@ -377,3 +377,149 @@ fn triggers_fallback_on_mapped_non_object_underflow_overflow_and_boundary() {
     let (_, scanned, _, fallback, forbidden) = c3.finish().unwrap();
     assert!(fallback && forbidden && scanned == 2);
 }
+
+#[test]
+fn unmatched_score_handles_all_five_v14_regression_cases() {
+    let lookup = Arc::new(
+        LooParentLookupInner::build(vec![("PARENT_CAPT".into(), vec![10])], vec![]).unwrap(),
+    );
+    let mut stream = Vec::new();
+    push_copy_header(&mut stream);
+    // 1. No mapped networks on row, _unmatched_score reduces fallback from 72 to 30.
+    append_staged_row(
+        &mut stream,
+        &TestStagedRow {
+            location_key: Some("lk_unmapped_net"),
+            networks: Some(&[Some(99)]),
+            confidence_score: Some(72),
+            precision_code: 2,
+            row_anchor_fallback: false,
+            low_payer_count: false,
+            global_logit: Some(0.95),
+            has_building_key: true,
+            logits_json: Some(r#"{"_unmatched_score": 30}"#),
+        },
+    );
+    // 2. Mapped network present, zero matching credits in JSON, _unmatched_score reduces fallback.
+    append_staged_row(
+        &mut stream,
+        &TestStagedRow {
+            location_key: Some("lk_zero_credits"),
+            networks: Some(&[Some(10)]),
+            confidence_score: Some(68),
+            precision_code: 2,
+            row_anchor_fallback: false,
+            low_payer_count: false,
+            global_logit: Some(0.75),
+            has_building_key: true,
+            logits_json: Some(r#"{"OTHER_PARENT": 0.5, "_unmatched_score": 25}"#),
+        },
+    );
+    // 3. Matched parent + unmatched network mix: matched keeps cap_conf (80), unmatched gets 30.
+    append_staged_row(
+        &mut stream,
+        &TestStagedRow {
+            location_key: Some("lk_mix"),
+            networks: Some(&[Some(10), Some(99)]),
+            confidence_score: Some(80),
+            precision_code: 2,
+            row_anchor_fallback: true,
+            low_payer_count: false,
+            global_logit: Some(1.4),
+            has_building_key: true,
+            logits_json: Some(
+                r#"{"PARENT_CAPT": 0.1, "_complete_debit": 1, "_unmatched_score": 30}"#,
+            ),
+        },
+    );
+    // 4a. Precision clamp city_zip (1 -> min 10) reduces unmatched from 40 to 10; conf=10 so no-op (not emitted).
+    append_staged_row(
+        &mut stream,
+        &TestStagedRow {
+            location_key: Some("lk_city_noop"),
+            networks: Some(&[Some(99)]),
+            confidence_score: Some(10),
+            precision_code: 1,
+            row_anchor_fallback: false,
+            low_payer_count: false,
+            global_logit: Some(0.5),
+            has_building_key: true,
+            logits_json: Some(r#"{"_unmatched_score": 40}"#),
+        },
+    );
+    // 4b. Precision clamp city_zip (1) with _unmatched_score=6 < conf=10 emits 6.
+    append_staged_row(
+        &mut stream,
+        &TestStagedRow {
+            location_key: Some("lk_city_emit"),
+            networks: Some(&[Some(99)]),
+            confidence_score: Some(10),
+            precision_code: 1,
+            row_anchor_fallback: false,
+            low_payer_count: false,
+            global_logit: Some(0.5),
+            has_building_key: true,
+            logits_json: Some(r#"{"_unmatched_score": 6}"#),
+        },
+    );
+    // 4c. Precision unknown (0 -> 0) with conf=5 emits 0.
+    append_staged_row(
+        &mut stream,
+        &TestStagedRow {
+            location_key: Some("lk_unknown_emit"),
+            networks: Some(&[Some(99)]),
+            confidence_score: Some(5),
+            precision_code: 0,
+            row_anchor_fallback: false,
+            low_payer_count: false,
+            global_logit: Some(0.5),
+            has_building_key: true,
+            logits_json: Some(r#"{"_unmatched_score": 40}"#),
+        },
+    );
+    push_copy_trailer(&mut stream);
+
+    let mut core = LooShardCore::new(Arc::clone(&lookup), true, 16 * 1024, 1024 * 1024);
+    assert!(!core.feed_bytes(&stream).unwrap());
+    let (chunks, scanned, emitted, fallback, forbidden) = core.finish().unwrap();
+    assert!(!fallback && !forbidden && scanned == 6 && emitted == 5);
+    let rows = decode_emitted_rows(&chunks);
+    assert_eq!(rows[0], ("lk_unmapped_net".into(), vec![30], 30));
+    assert_eq!(rows[1], ("lk_zero_credits".into(), vec![25], 25));
+    assert_eq!(rows[2], ("lk_mix".into(), vec![79, 30], 79));
+    assert_eq!(rows[3], ("lk_city_emit".into(), vec![6], 6));
+    assert_eq!(rows[4], ("lk_unknown_emit".into(), vec![0], 0));
+
+    // 5. Malformed, null, float, negative, or >100 _unmatched_score forces SQL fallback.
+    for bad_json in [
+        r#"{"_unmatched_score": null}"#,
+        r#"{"_unmatched_score": "30"}"#,
+        r#"{"_unmatched_score": 30.5}"#,
+        r#"{"_unmatched_score": -1}"#,
+        r#"{"_unmatched_score": 101}"#,
+        r#"{"_unmatched_score": true}"#,
+    ] {
+        let mut bad_stream = Vec::new();
+        push_copy_header(&mut bad_stream);
+        append_staged_row(
+            &mut bad_stream,
+            &TestStagedRow {
+                location_key: Some("lk_bad_unmatched"),
+                networks: Some(&[Some(99)]),
+                confidence_score: Some(70),
+                precision_code: 2,
+                row_anchor_fallback: false,
+                low_payer_count: false,
+                global_logit: Some(1.0),
+                has_building_key: true,
+                logits_json: Some(bad_json),
+            },
+        );
+        push_copy_trailer(&mut bad_stream);
+        let mut bad_core = LooShardCore::new(Arc::clone(&lookup), true, 8192, 1024 * 1024);
+        assert!(
+            bad_core.feed_bytes(&bad_stream).unwrap(),
+            "expected SQL fallback for {bad_json}"
+        );
+    }
+}

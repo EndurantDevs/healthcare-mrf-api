@@ -281,7 +281,7 @@ def serialize_loo_plan_summary(loo_plan: Any, *, has_legacy_null_logits: bool = 
     if has_legacy_null_logits:
         return None
     if loo_plan is None:
-        return {"v": 1, "has_plan": False, "has_inline_logits": False, "direct": [], "fallback": []}
+        return {"v": 2, "has_plan": False, "has_inline_logits": False, "direct": [], "fallback": []}
     if not getattr(loo_plan, "has_inline_logits", False):
         return None
     direct_entries = [
@@ -293,7 +293,7 @@ def serialize_loo_plan_summary(loo_plan: Any, *, has_legacy_null_logits: bool = 
         for parent_key, net_ids in sorted(loo_plan.fallback_networks_by_parent.items())
     ]
     summary_by_field: dict[str, object] = {
-        "v": 1,
+        "v": 2,
         "has_plan": True,
         "has_inline_logits": True,
         "direct": direct_entries,
@@ -325,7 +325,7 @@ def validate_loo_plan_summary(document: object) -> dict[str, Any] | None:
         return None
     if (
         type(document["v"]) is not int
-        or document["v"] != 1
+        or document["v"] != 2
         or type(document["has_plan"]) is not bool
         or type(document["has_inline_logits"]) is not bool
         or not _is_valid_parent_entries(document["direct"])

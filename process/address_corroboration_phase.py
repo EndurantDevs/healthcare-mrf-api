@@ -105,6 +105,10 @@ class _CorroborationAvailability:
     has_npi_registry_dates: bool
     has_addr_canon_function: bool
     has_npi_taxonomy_table: bool = False
+    has_first_party_operator_col: bool = False
+    has_source_stats_avg_other_col: bool = False
+    captive_buildings_exists: bool = False
+    has_captive_buildings_table: bool = False
     named_dataset_headers: tuple[payer_corroboration.EndpointDatasetHeader, ...] = ()
 
 
@@ -322,11 +326,11 @@ async def _has_stale_source_stats_version(db_schema: str, callbacks: PayerCorrob
     return bool(await callbacks.database.scalar(stale_sql, **params_by_name))
 
 
-def _source_stats_snapshot_sql(db_schema: str, availability: _CorroborationAvailability) -> str:
-    """Build one MVCC snapshot query exporting ``address_corroboration_source_stats`` as JSON text."""
+def _source_stats_snapshot_agg_expr(db_schema: str, availability: _CorroborationAvailability) -> str:
     has_v8 = getattr(availability, "has_source_stats_v8_cols", False)
     has_ver = getattr(availability, "has_source_stats_version_col", False)
     has_pq = getattr(availability, "has_source_stats_pq_cols", False)
+    has_avg_other = getattr(availability, "has_source_stats_avg_other_col", False)
     n_npis_expr = "n_npis" if has_v8 else "NULL::bigint"
     p_expr = "sensitivity_p" if has_pq else "NULL::real"
     q_expr = "false_positive_q" if has_pq else "NULL::real"
@@ -334,16 +338,53 @@ def _source_stats_snapshot_sql(db_schema: str, availability: _CorroborationAvail
     canon_expr = "canonical_parent_key" if has_v8 else "NULL::varchar(128)"
     cov_expr = "covered_states::text" if has_v8 else "NULL::text"
     rho_expr = "high_rho_peers" if has_v8 else "NULL::jsonb"
+    avg_other_expr = "source_avg_other_families" if has_avg_other else "NULL::real"
     return (
         "SELECT COALESCE(jsonb_agg(jsonb_build_object("
         "'channel', channel, 'parent_key', parent_key, "
         f"'n_npis', {n_npis_expr}, 'llr_pos', llr_pos, 'llr_neg', llr_neg, "
         f"'sensitivity_p', {p_expr}, 'false_positive_q', {q_expr}, "
         f"'scoring_version', {ver_expr}, 'canonical_parent_key', {canon_expr}, "
-        f"'covered_states', {cov_expr}, 'high_rho_peers', {rho_expr}"
-        ") ORDER BY channel, parent_key), '[]'::jsonb)::text "
-        f'FROM "{db_schema}".address_corroboration_source_stats;'
+        f"'covered_states', {cov_expr}, 'high_rho_peers', {rho_expr}, "
+        f"'source_avg_other_families', {avg_other_expr}"
+        ") ORDER BY channel, parent_key), '[]'::jsonb) "
+        f'FROM "{db_schema}".address_corroboration_source_stats'
     )
+
+
+def _captive_buildings_snapshot_agg_expr(db_schema: str) -> str:
+    version = int(payer_corroboration.SCORING_VERSION)
+    return (
+        "SELECT COALESCE(jsonb_agg(jsonb_build_object("
+        "'scoring_version', scoring_version, 'building_key', building_key, "
+        "'family_key', family_key, 'state_code', state_code, "
+        "'n_family_npis', n_family_npis, 'n_solo_npis', n_solo_npis, "
+        "'avg_other_families', avg_other_families, 'n_anchored', n_anchored, "
+        "'enrichment_ratio', enrichment_ratio, 'kappa_bldg', kappa_bldg"
+        ") ORDER BY building_key, family_key), '[]'::jsonb) "
+        f'FROM "{db_schema}".address_corroboration_captive_buildings '
+        f"WHERE scoring_version = {version}"
+    )
+
+
+def _source_stats_snapshot_sql(db_schema: str, availability: _CorroborationAvailability) -> str:
+    """Build one MVCC snapshot query exporting ``address_corroboration_source_stats`` as JSON text."""
+    return f"SELECT ({_source_stats_snapshot_agg_expr(db_schema, availability)})::text;"
+
+
+def _combined_calibration_snapshot_sql(db_schema: str, availability: _CorroborationAvailability) -> str:
+    """Export source_stats and captive_buildings under one single MVCC snapshot query."""
+    stats_expr = (
+        f"({_source_stats_snapshot_agg_expr(db_schema, availability)})"
+        if availability.has_source_stats_table
+        else "NULL::jsonb"
+    )
+    captive_expr = (
+        f"({_captive_buildings_snapshot_agg_expr(db_schema)})"
+        if getattr(availability, "has_captive_buildings_table", False)
+        else "NULL::jsonb"
+    )
+    return f"SELECT jsonb_build_object('stats', {stats_expr}, 'captive', {captive_expr})::text;"
 
 
 _STATE_CODE_RE = re.compile(r"^[A-Z]{2}$")
@@ -394,6 +435,17 @@ def _validate_numeric_stat_fields(entry: dict[str, Any], parent_key: str, *, is_
         prob_val = entry.get(prob_field)
         if prob_val is not None and not (0.0 <= float(prob_val) <= 1.0):
             raise RuntimeError(f"Out-of-range {prob_field} {prob_val!r} for {parent_key!r} in calibration snapshot.")
+    avg_other = entry.get("source_avg_other_families")
+    if avg_other is not None:
+        if (
+            isinstance(avg_other, bool)
+            or not isinstance(avg_other, (int, float))
+            or not math.isfinite(float(avg_other))
+            or float(avg_other) < 0.0
+        ):
+            raise RuntimeError(
+                f"Invalid source_avg_other_families {avg_other!r} for {parent_key!r} in calibration snapshot."
+            )
 
 
 def _validate_stat_entry_and_collect_roots(
@@ -463,6 +515,16 @@ def _validate_source_stats_entries(
             f"SQL corroboration requires V11 echo-family metadata columns ('high_rho_peers') on "
             f'"{db_schema}".address_corroboration_source_stats.'
         )
+    if stat_entries and version >= 14:
+        if not getattr(availability, "has_source_stats_avg_other_col", False):
+            raise RuntimeError(
+                f"SQL/partial V14 corroboration requires source_avg_other_families on "
+                f'"{db_schema}".address_corroboration_source_stats.'
+            )
+        if not getattr(availability, "has_captive_buildings_table", False):
+            raise RuntimeError(
+                f'SQL/partial V14 corroboration requires "{db_schema}".address_corroboration_captive_buildings.'
+            )
     root_keys, _ = _validate_stat_entry_and_collect_roots(db_schema, stat_entries)
     for entry in stat_entries:
         canon = entry.get("canonical_parent_key")
@@ -471,6 +533,82 @@ def _validate_source_stats_entries(
                 f"Calibration clone target ({entry['channel']!r}, {canon!r}) for {entry['parent_key']!r} "
                 f"is missing or not a root row in {db_schema}."
             )
+
+
+def _validate_captive_buildings_entries(db_schema: str, captive_entries: list[dict[str, Any]]) -> None:
+    """Validate pinned V14 Route B captive-building entries before passing to Rust or SQL."""
+    version = payer_corroboration.SCORING_VERSION
+    seen_pairs: set[tuple[str, str]] = set()
+    for entry in captive_entries:
+        if entry.get("scoring_version") != version:
+            raise RuntimeError(
+                f"Captive building row in {db_schema} has scoring_version {entry.get('scoring_version')!r}, "
+                f"expected {version}."
+            )
+        bldg_key = entry.get("building_key")
+        fam_key = entry.get("family_key")
+        if (
+            not isinstance(bldg_key, str)
+            or not bldg_key.strip()
+            or len(bldg_key) > 128
+            or bldg_key.strip().startswith("uuid:")
+        ):
+            raise RuntimeError(f"Invalid captive building_key {bldg_key!r} in {db_schema}.")
+        if not isinstance(fam_key, str) or not fam_key.strip() or len(fam_key) > 128:
+            raise RuntimeError(f"Invalid captive family_key {fam_key!r} in {db_schema}.")
+        pair = (bldg_key, fam_key)
+        if pair in seen_pairs:
+            raise RuntimeError(f"Duplicate captive building entry {pair!r} in {db_schema}.")
+        seen_pairs.add(pair)
+        kappa = entry.get("kappa_bldg")
+        if (
+            isinstance(kappa, bool)
+            or not isinstance(kappa, (int, float))
+            or not math.isfinite(float(kappa))
+            or not (0.0 < float(kappa) <= 1.0)
+        ):
+            raise RuntimeError(f"Invalid captive kappa_bldg {kappa!r} for {pair!r} in {db_schema}.")
+
+
+async def _load_and_validate_calibration_snapshots(
+    db_schema: str,
+    availability: _CorroborationAvailability,
+    callbacks: PayerCorroborationCallbacks,
+) -> tuple[str | None, str | None]:
+    """Atomically read and validate source_stats and captive_buildings in ONE MVCC snapshot."""
+    if getattr(availability, "source_stats_exists", False) and not availability.has_source_stats_table:
+        raise RuntimeError(
+            f'SQL corroboration cannot read "{db_schema}".address_corroboration_source_stats; '
+            "grant SELECT privilege before running SQL or partial corroboration."
+        )
+    if getattr(availability, "captive_buildings_exists", False) and not getattr(
+        availability, "has_captive_buildings_table", False
+    ):
+        raise RuntimeError(
+            f'SQL corroboration cannot read "{db_schema}".address_corroboration_captive_buildings; '
+            "grant SELECT privilege before running SQL or partial corroboration."
+        )
+    has_stats = availability.has_source_stats_table
+    has_captive = getattr(availability, "has_captive_buildings_table", False)
+    if not has_stats and not has_captive:
+        return None, None
+    combined_sql = _combined_calibration_snapshot_sql(db_schema, availability)
+    raw_combined = await _read_corrob_scalar(callbacks, combined_sql)
+    if isinstance(raw_combined, str):
+        parsed_bundle = json.loads(raw_combined)
+        stats_entries = parsed_bundle.get("stats")
+        captive_entries = parsed_bundle.get("captive")
+        stats_json: str | None = None
+        captive_json: str | None = None
+        if isinstance(stats_entries, list):
+            _validate_source_stats_entries(db_schema, stats_entries, availability)
+            stats_json = json.dumps(stats_entries, allow_nan=False)
+        if isinstance(captive_entries, list):
+            _validate_captive_buildings_entries(db_schema, captive_entries)
+            captive_json = json.dumps(captive_entries, allow_nan=False)
+        return stats_json, captive_json
+    stats_fallback = await _load_and_validate_source_stats_snapshot(db_schema, availability, callbacks)
+    return stats_fallback, None
 
 
 async def _load_and_validate_source_stats_snapshot(
@@ -622,16 +760,17 @@ async def _source_stats_column_flags(
     has_source_stats_table: bool,
     db_schema: str,
     callbacks: PayerCorroborationCallbacks,
-) -> tuple[bool, bool, bool]:
-    """Return ``(has_v8_cols, has_version_col, has_pq_cols)`` for ``address_corroboration_source_stats``."""
+) -> tuple[bool, bool, bool, bool]:
+    """Return ``(has_v8_cols, has_version_col, has_pq_cols, has_avg_other_col)`` for source_stats."""
     if not has_source_stats_table:
-        return False, False, False
+        return False, False, False, False
     has_col = callbacks.has_table_column
     return (
         await _has_v8_stats_columns(True, db_schema, callbacks),
         await has_col(db_schema, "address_corroboration_source_stats", "scoring_version"),
         await has_col(db_schema, "address_corroboration_source_stats", "sensitivity_p")
         and await has_col(db_schema, "address_corroboration_source_stats", "false_positive_q"),
+        await has_col(db_schema, "address_corroboration_source_stats", "source_avg_other_families"),
     )
 
 
@@ -949,7 +1088,12 @@ async def _resolve_corroboration_availability(
     archive_physical = candidate_preparation.table_name("address_archive_v2")
     flags = await _table_readability_flags(request, overlay_physical, archive_physical, callbacks)
     has_overlay, has_source, has_dataset, has_archive, has_hospital, has_mrf, stats_exists, has_stats = flags
-    has_v8_cols, has_version_col, has_pq_cols = await _source_stats_column_flags(has_stats, db_schema, callbacks)
+    has_v8_cols, has_version_col, has_pq_cols, has_avg_other_col = await _source_stats_column_flags(
+        has_stats, db_schema, callbacks
+    )
+    captive_exists, has_captive = await _relation_exists_and_readable(
+        db_schema, "address_corroboration_captive_buildings", callbacks
+    )
     stage_l2, overlay_l2, mrf_l2, hospital_l2 = await _second_line_column_flags(
         db_schema, request.stage_table, has_overlay, has_mrf, has_hospital, callbacks
     )
@@ -972,11 +1116,16 @@ async def _resolve_corroboration_availability(
         has_dataset_acquisition_root=has_dataset
         and await has_col(db_schema, "provider_directory_endpoint_dataset", "acquisition_root_run_id"),
         has_eligible_col=has_source and await has_col(db_schema, "provider_directory_source", "corroboration_eligible"),
+        has_first_party_operator_col=has_source
+        and await has_col(db_schema, "provider_directory_source", "is_first_party_operator"),
         source_stats_exists=stats_exists,
         has_source_stats_table=has_stats,
         has_source_stats_v8_cols=has_v8_cols,
         has_source_stats_version_col=has_version_col,
         has_source_stats_pq_cols=has_pq_cols,
+        has_source_stats_avg_other_col=has_avg_other_col,
+        captive_buildings_exists=captive_exists,
+        has_captive_buildings_table=has_captive,
         has_global_logit_col=await has_col(db_schema, request.stage_table, "global_logit"),
         has_building_key_col=await has_col(db_schema, request.stage_table, "building_key"),
         has_entity_subtype_col=await has_col(db_schema, request.stage_table, "entity_subtype"),
@@ -1103,6 +1252,7 @@ def _build_source_stats_entries(report_by_field: dict[str, Any]) -> list[dict[st
                 "canonical_parent_key": merged_into,
                 "covered_states": canonical.get("covered_states"),
                 "high_rho_peers": canonical.get("high_rho_peers"),
+                "source_avg_other_families": canonical.get("source_avg_other_families"),
             }
         )
     return entries
@@ -1114,6 +1264,7 @@ def _build_rust_corroboration_config(
     runtime: _CorroborationRuntime,
     *,
     source_stats_snapshot_json: str | None,
+    captive_buildings_snapshot_json: str | None = None,
 ) -> payer_corroboration_rust.RustCorroborationConfig:
     """Build the Rust corroboration runner configuration from detected schema capabilities."""
     return payer_corroboration_rust.RustCorroborationConfig(
@@ -1121,6 +1272,7 @@ def _build_rust_corroboration_config(
         has_source=availability.has_source,
         has_dataset=availability.has_dataset,
         has_eligible_column=availability.has_eligible_col,
+        has_first_party_operator_column=getattr(availability, "has_first_party_operator_col", False),
         has_overlay_premise=availability.has_overlay_premise,
         has_overlay_published_at=availability.has_overlay_published_at,
         has_dataset_acquisition_root=availability.has_dataset_acquisition_root,
@@ -1143,7 +1295,34 @@ def _build_rust_corroboration_config(
         shards=runtime.shards,
         is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
         source_stats_snapshot_json=source_stats_snapshot_json,
+        captive_buildings_snapshot_json=captive_buildings_snapshot_json,
     )
+
+
+def _record_rust_corroboration_stats(
+    request: PayerCorroborationRequest,
+    availability: _CorroborationAvailability,
+    report_by_field: dict[str, Any],
+    source_stats_snapshot_json: str | None,
+) -> None:
+    if (
+        not availability.has_source_stats_table
+        or request.affected_group_table is not None
+        or source_stats_snapshot_json is not None
+    ):
+        return
+    # A separate publisher may finish the handoff after the scorer has changed.
+    request.context_by_key["payer_source_stats"] = _build_source_stats_entries(report_by_field)
+    request.context_by_key["payer_source_stats_fitted"] = True
+    raw_captive = report_by_field.get("captive_buildings")
+    if not isinstance(raw_captive, list):
+        raise RuntimeError(
+            f"Rust corroboration report missing required 'captive_buildings' list (got {type(raw_captive).__name__})."
+        )
+    request.context_by_key["payer_captive_buildings"] = payer_corroboration_rust._validate_captive_publish_entries(
+        raw_captive
+    )
+    request.context_by_key["payer_captive_buildings_fitted"] = True
 
 
 async def _run_rust_corroboration(
@@ -1154,6 +1333,7 @@ async def _run_rust_corroboration(
     runtime: _CorroborationRuntime,
     *,
     source_stats_snapshot_json: str | None = None,
+    captive_buildings_snapshot_json: str | None = None,
 ) -> None:
     """Analyze the stage table, invoke the Rust corroboration scorer, and record timings/stats."""
     started = time.monotonic()
@@ -1174,6 +1354,7 @@ async def _run_rust_corroboration(
         availability,
         runtime,
         source_stats_snapshot_json=source_stats_snapshot_json,
+        captive_buildings_snapshot_json=captive_buildings_snapshot_json,
     )
     report_by_field = await payer_corroboration_rust.run_rust_payer_corroboration(
         rust_binary,
@@ -1182,14 +1363,7 @@ async def _run_rust_corroboration(
         rust_config,
         database=callbacks.database,
     )
-    if (
-        availability.has_source_stats_table
-        and request.affected_group_table is None
-        and source_stats_snapshot_json is None
-    ):
-        # A separate publisher may finish the handoff after the scorer has changed.
-        request.context_by_key["payer_source_stats"] = _build_source_stats_entries(report_by_field)
-        request.context_by_key["payer_source_stats_fitted"] = True
+    _record_rust_corroboration_stats(request, availability, report_by_field, source_stats_snapshot_json)
     callbacks.record_phase_timing(
         request.context_by_key,
         "entity-address-unified rust v5 payer corroboration",
@@ -1210,6 +1384,7 @@ async def _load_corroboration_pairs(
             has_source_table=availability.has_source,
             has_dataset_table=availability.has_dataset,
             has_eligible_column=availability.has_eligible_col,
+            has_first_party_operator_column=getattr(availability, "has_first_party_operator_col", False),
             has_overlay_premise_key=availability.has_overlay_premise,
             has_overlay_published_at=availability.has_overlay_published_at,
             has_dataset_acquisition_root=availability.has_dataset_acquisition_root,
@@ -1351,6 +1526,7 @@ def _build_shard_sql_config(
     *,
     date_cutoffs: _CorroborationDateCutoffs,
     source_stats_snapshot_json: str | None = None,
+    captive_buildings_snapshot_json: str | None = None,
 ) -> payer_corroboration.ShardCorroborationSqlConfig:
     """Assemble the SQL shard configuration for one corroboration remainder."""
     return payer_corroboration.ShardCorroborationSqlConfig(
@@ -1361,6 +1537,8 @@ def _build_shard_sql_config(
         has_source_stats_v8_columns=getattr(availability, "has_source_stats_v8_cols", False),
         has_source_stats_version_column=getattr(availability, "has_source_stats_version_col", False),
         has_source_stats_pq_columns=getattr(availability, "has_source_stats_pq_cols", True),
+        has_source_stats_avg_other_column=getattr(availability, "has_source_stats_avg_other_col", False),
+        has_captive_buildings_table=getattr(availability, "has_captive_buildings_table", False),
         has_global_logit_column=availability.has_global_logit_col,
         has_building_key_column=availability.has_building_key_col,
         has_entity_subtype_column=getattr(availability, "has_entity_subtype_col", False),
@@ -1375,6 +1553,7 @@ def _build_shard_sql_config(
         recent_12m_cutoff_iso=date_cutoffs.recent_12m_cutoff_iso,
         recent_6m_cutoff_iso=date_cutoffs.recent_6m_cutoff_iso,
         source_stats_snapshot_json=source_stats_snapshot_json,
+        captive_buildings_snapshot_json=captive_buildings_snapshot_json,
     )
 
 
@@ -1410,6 +1589,7 @@ async def _apply_corroboration_shards(
     hospital_table: str | None,
     *,
     source_stats_snapshot_json: str | None = None,
+    captive_buildings_snapshot_json: str | None = None,
 ) -> None:
     """Analyze the staged address table and apply SQL corroboration across all shards."""
     ref_date = payer_corroboration_rust._semantic_reference_date()
@@ -1429,6 +1609,7 @@ async def _apply_corroboration_shards(
             remainder,
             date_cutoffs=date_cutoffs,
             source_stats_snapshot_json=source_stats_snapshot_json,
+            captive_buildings_snapshot_json=captive_buildings_snapshot_json,
         )
         await callbacks.run_sql_phase(
             payer_corroboration.apply_payer_corroboration_shard_sql(
@@ -1488,13 +1669,81 @@ def _build_corroboration_runtime(
     )
 
 
+def _validate_phase_read_privileges(db_schema: str, availability: _CorroborationAvailability) -> None:
+    if not availability.has_addr_canon_function:
+        raise RuntimeError(
+            f'V11 payer corroboration requires canonical V9 SQL functions "{db_schema}".addr_street_norm_v1 '
+            f'and "{db_schema}".addr_unit_norm_v1 '
+            "(apply migration 20261217120000_replay_address_canon_v9_and_evidence_match_v2)."
+        )
+    if getattr(availability, "source_stats_exists", False) and not availability.has_source_stats_table:
+        raise RuntimeError(
+            f'V11 payer corroboration cannot read "{db_schema}".address_corroboration_source_stats; '
+            "grant SELECT privilege before running payer corroboration."
+        )
+    if getattr(availability, "captive_buildings_exists", False) and not getattr(
+        availability, "has_captive_buildings_table", False
+    ):
+        raise RuntimeError(
+            f'V14 payer corroboration cannot read "{db_schema}".address_corroboration_captive_buildings; '
+            "grant SELECT privilege before running payer corroboration."
+        )
+
+
+async def _load_phase_snapshots(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability,
+    rust_binary,
+) -> tuple[str | None, str | None]:
+    is_partial = request.affected_group_table is not None
+    if rust_binary is not None and not is_partial:
+        if not getattr(availability, "source_stats_exists", False):
+            if getattr(availability, "captive_buildings_exists", False):
+                raise RuntimeError(
+                    f'V14 payer corroboration found "{request.db_schema}".address_corroboration_captive_buildings '
+                    f'without "{request.db_schema}".address_corroboration_source_stats.'
+                )
+            return None, None
+        if payer_corroboration.SCORING_VERSION >= 14:
+            if not getattr(availability, "has_source_stats_avg_other_col", False):
+                raise RuntimeError(
+                    f"Full V14 Rust corroboration requires source_avg_other_families on "
+                    f'"{request.db_schema}".address_corroboration_source_stats.'
+                )
+            if not getattr(availability, "captive_buildings_exists", False):
+                raise RuntimeError(
+                    f'Full V14 Rust corroboration requires "{request.db_schema}".'
+                    "address_corroboration_captive_buildings (apply migration 20261231020000)."
+                )
+        return None, None
+    stats_snapshot_json, captive_snapshot_json = await _load_and_validate_calibration_snapshots(
+        request.db_schema, availability, callbacks
+    )
+    if rust_binary is not None and is_partial and stats_snapshot_json is None:
+        if availability.has_source_stats_table:
+            raise RuntimeError(
+                f'Partial Rust corroboration failed to snapshot "{request.db_schema}".'
+                "address_corroboration_source_stats."
+            )
+        stats_snapshot_json = "[]"
+        if captive_snapshot_json is None:
+            captive_snapshot_json = "[]"
+    return stats_snapshot_json, captive_snapshot_json
+
+
 async def run_payer_corroboration_phase(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
 ) -> None:
     """Compute building-level cross-payer corroboration and inverse-fanout confidence scores."""
-    request.context_by_key.pop("payer_source_stats", None)
-    request.context_by_key.pop("payer_source_stats_fitted", None)
+    for ctx_key in (
+        "payer_source_stats",
+        "payer_source_stats_fitted",
+        "payer_captive_buildings",
+        "payer_captive_buildings_fitted",
+    ):
+        request.context_by_key.pop(ctx_key, None)
     if not DEFAULT_PAYER_CORROBORATION_ENABLED:
         return
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "distinct_payer_count"):
@@ -1502,29 +1751,11 @@ async def run_payer_corroboration_phase(
 
     runtime = _build_corroboration_runtime(request.stage_table, callbacks)
     availability = await _resolve_corroboration_availability(request, callbacks)
-    if not availability.has_addr_canon_function:
-        raise RuntimeError(
-            f'V11 payer corroboration requires canonical V9 SQL functions "{request.db_schema}".addr_street_norm_v1 '
-            f'and "{request.db_schema}".addr_unit_norm_v1 '
-            "(apply migration 20261217120000_replay_address_canon_v9_and_evidence_match_v2)."
-        )
-    if getattr(availability, "source_stats_exists", False) and not availability.has_source_stats_table:
-        raise RuntimeError(
-            f'V11 payer corroboration cannot read "{request.db_schema}".address_corroboration_source_stats; '
-            "grant SELECT privilege before running payer corroboration."
-        )
+    _validate_phase_read_privileges(request.db_schema, availability)
     rust_binary = _resolve_rust_binary(callbacks, availability, request.affected_group_table)
-    is_partial = request.affected_group_table is not None
-    stats_snapshot_json: str | None = None
-    if rust_binary is None or is_partial:
-        stats_snapshot_json = await _load_and_validate_source_stats_snapshot(request.db_schema, availability, callbacks)
-        if rust_binary is not None and is_partial and stats_snapshot_json is None:
-            if availability.has_source_stats_table:
-                raise RuntimeError(
-                    f'Partial Rust corroboration failed to snapshot "{request.db_schema}".'
-                    "address_corroboration_source_stats."
-                )
-            stats_snapshot_json = "[]"
+    stats_snapshot_json, captive_snapshot_json = await _load_phase_snapshots(
+        request, callbacks, availability, rust_binary
+    )
     # The weights belong to this address snapshot, including after a partial refresh or rollback.
     if not await callbacks.has_table_column(request.db_schema, request.stage_table, "payer_positive_logits"):
         await preparation_admission.stage_status(
@@ -1538,12 +1769,18 @@ async def run_payer_corroboration_phase(
             availability,
             runtime,
             source_stats_snapshot_json=stats_snapshot_json,
+            captive_buildings_snapshot_json=captive_snapshot_json,
         )
         return
 
     async with _office_alias_table(request, availability, runtime):
         await _run_sql_corroboration(
-            request, callbacks, availability, runtime, source_stats_snapshot_json=stats_snapshot_json
+            request,
+            callbacks,
+            availability,
+            runtime,
+            source_stats_snapshot_json=stats_snapshot_json,
+            captive_buildings_snapshot_json=captive_snapshot_json,
         )
 
 
@@ -1554,6 +1791,7 @@ async def _run_sql_corroboration(
     runtime,
     *,
     source_stats_snapshot_json: str | None = None,
+    captive_buildings_snapshot_json: str | None = None,
 ) -> None:
     hospital_table: str | None = None
     await preparation_admission.create_stage_sql(
@@ -1585,6 +1823,7 @@ async def _run_sql_corroboration(
             runtime,
             hospital_table,
             source_stats_snapshot_json=source_stats_snapshot_json,
+            captive_buildings_snapshot_json=captive_buildings_snapshot_json,
         )
     finally:
         if hospital_table is not None:

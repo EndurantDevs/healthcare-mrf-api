@@ -21,7 +21,7 @@ from process import network_geo_search_parallel as geo_parallel
 from process import network_phase_transactions as phases
 
 _EXPECTED_INLINE_LOO_EXPR_SHA256 = "bee1fa9a5470e4a7f96399dbc3b1626547a174bc83716c369ba772f14f25cdfa"
-_EXPECTED_INLINE_SHARD_SQL_SHA256 = "fa3e1725e736b3f8dbc527b43795057b9320ca1aa9a7f98662696aecc46a28a0"
+_EXPECTED_INLINE_SHARD_SQL_SHA256 = "be7755592248a1d416c78433a55e44c77c81c8ad09604e816d0ecc7d8961ab4c"
 
 _EXHAUSTIVE_NATIVE_PARITY_ROWS: tuple[tuple, ...] = (
     # _complete_debit exact numeric containment variants vs non-matches
