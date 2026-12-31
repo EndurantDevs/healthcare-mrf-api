@@ -21,7 +21,6 @@ import math
 import os
 import re
 import shutil
-import socket
 import sqlite3
 import ssl
 import string
@@ -31,11 +30,12 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, NamedTuple, Sequence, cast
+from typing import Any
 
 import aiohttp
 import asyncpg
@@ -158,6 +158,409 @@ from process.ext.address_format import (
 )
 from process.ext.contact_canon import canonicalize_batch as canonicalize_contact_batch
 from process.ext.utils import ensure_database, is_matching_host
+from process.importers.provider_directory.options import (
+    _PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS as _PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS,
+)
+from process.importers.provider_directory.options import AlohrAppendCallback as AlohrAppendCallback
+from process.importers.provider_directory.options import AlohrGraphQLImportOptions as AlohrGraphQLImportOptions
+from process.importers.provider_directory.options import AlohrGraphQLImportState as AlohrGraphQLImportState
+from process.importers.provider_directory.options import AlohrGraphQLStreamSpec as AlohrGraphQLStreamSpec
+from process.importers.provider_directory.options import AlohrGraphQLStreamState as AlohrGraphQLStreamState
+from process.importers.provider_directory.options import LinkedResourceRuntimeOptions as LinkedResourceRuntimeOptions
+from process.importers.provider_directory.options import (
+    ProviderDirectoryFhirCommandOptions as ProviderDirectoryFhirCommandOptions,
+)
+from process.importers.provider_directory.options import (
+    ProviderDirectoryResourceWriteOptions as ProviderDirectoryResourceWriteOptions,
+)
+from process.importers.provider_directory.options import ResourceGroupScanOptions as ResourceGroupScanOptions
+from process.importers.provider_directory.options import (
+    ResourceImportControlPlaneFailure as ResourceImportControlPlaneFailure,
+)
+from process.importers.provider_directory.options import ResourceImportGroupFailure as ResourceImportGroupFailure
+from process.importers.provider_directory.options import ResourceImportProgressFailure as ResourceImportProgressFailure
+from process.importers.provider_directory.options import ResourceImportSourceDecision as ResourceImportSourceDecision
+from process.importers.provider_directory.options import _clean_source_id_list as _clean_source_id_list
+from process.importers.provider_directory.options import (
+    _provider_directory_artifact_publication_source_scope as _provider_directory_artifact_publication_source_scope,
+)
+from process.importers.provider_directory.options import (
+    _ProviderDirectoryFhirCommandOptions as _ProviderDirectoryFhirCommandOptions,
+)
+from process.importers.provider_directory.options import bind_command_signature as bind_command_signature
+from process.importers.provider_directory.pagination import (
+    _SERVER_ISSUED_SUBSET_INTERNAL_REPLAY_KEY as _SERVER_ISSUED_SUBSET_INTERNAL_REPLAY_KEY,
+)
+from process.importers.provider_directory.pagination import (
+    BULK_EXPORT_DEFAULT_LEASE_SECONDS as BULK_EXPORT_DEFAULT_LEASE_SECONDS,
+)
+from process.importers.provider_directory.pagination import (
+    BULK_EXPORT_DEFAULT_OUTPUT_CONCURRENCY as BULK_EXPORT_DEFAULT_OUTPUT_CONCURRENCY,
+)
+from process.importers.provider_directory.pagination import (
+    BULK_EXPORT_MAX_LEASE_SECONDS as BULK_EXPORT_MAX_LEASE_SECONDS,
+)
+from process.importers.provider_directory.pagination import (
+    BULK_EXPORT_MIN_LEASE_SECONDS as BULK_EXPORT_MIN_LEASE_SECONDS,
+)
+from process.importers.provider_directory.pagination import (
+    DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS as DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS,
+)
+from process.importers.provider_directory.pagination import DEFAULT_RESOURCES as DEFAULT_RESOURCES
+from process.importers.provider_directory.pagination import DEFAULT_STREAM_BATCH_SIZE as DEFAULT_STREAM_BATCH_SIZE
+from process.importers.provider_directory.pagination import (
+    IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE as IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.pagination import (
+    IDAHO_MEDICAID_PAGINATION_HOST as IDAHO_MEDICAID_PAGINATION_HOST,
+)
+from process.importers.provider_directory.pagination import (
+    IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE as IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.pagination import (
+    IDAHO_MEDICAID_RESOURCE_PROFILES as IDAHO_MEDICAID_RESOURCE_PROFILES,
+)
+from process.importers.provider_directory.pagination import (
+    LAST_UPDATED_PARTITION_STRATEGY_VERSION as LAST_UPDATED_PARTITION_STRATEGY_VERSION,
+)
+from process.importers.provider_directory.pagination import (
+    NEBRASKA_DHHS_PAGINATION_HOST as NEBRASKA_DHHS_PAGINATION_HOST,
+)
+from process.importers.provider_directory.pagination import (
+    NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE as NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.pagination import (
+    SYNTHETIC_POSITION_PAGE_GUARD_KEY as SYNTHETIC_POSITION_PAGE_GUARD_KEY,
+)
+from process.importers.provider_directory.pagination import (
+    SYNTHETIC_POSITION_PAGE_GUARD_VERSION as SYNTHETIC_POSITION_PAGE_GUARD_VERSION,
+)
+from process.importers.provider_directory.pagination import BulkExportCheckpointIdentity as BulkExportCheckpointIdentity
+from process.importers.provider_directory.pagination import BulkExportFetchOptions as BulkExportFetchOptions
+from process.importers.provider_directory.pagination import BulkExportManifest as BulkExportManifest
+from process.importers.provider_directory.pagination import BulkExportManifestOutput as BulkExportManifestOutput
+from process.importers.provider_directory.pagination import BulkExportOutputValidator as BulkExportOutputValidator
+from process.importers.provider_directory.pagination import BulkExportPollContext as BulkExportPollContext
+from process.importers.provider_directory.pagination import BulkExportPollOptions as BulkExportPollOptions
+from process.importers.provider_directory.pagination import BulkExportRuntimeOptions as BulkExportRuntimeOptions
+from process.importers.provider_directory.pagination import BulkExportStreamOptions as BulkExportStreamOptions
+from process.importers.provider_directory.pagination import BulkExportStreamState as BulkExportStreamState
+from process.importers.provider_directory.pagination import BulkOutputRequest as BulkOutputRequest
+from process.importers.provider_directory.pagination import BulkOutputResumeOptions as BulkOutputResumeOptions
+from process.importers.provider_directory.pagination import CareSourceCensusFetch as CareSourceCensusFetch
+from process.importers.provider_directory.pagination import (
+    CareSourceOpaqueCursorOutcome as CareSourceOpaqueCursorOutcome,
+)
+from process.importers.provider_directory.pagination import CurrentVersionCensusFetch as CurrentVersionCensusFetch
+from process.importers.provider_directory.pagination import CurrentVersionCensusOutcome as CurrentVersionCensusOutcome
+from process.importers.provider_directory.pagination import (
+    CurrentVersionCensusTerminalState as CurrentVersionCensusTerminalState,
+)
+from process.importers.provider_directory.pagination import EndpointDatasetCandidate as EndpointDatasetCandidate
+from process.importers.provider_directory.pagination import (
+    EndpointDatasetCandidateSelection as EndpointDatasetCandidateSelection,
+)
+from process.importers.provider_directory.pagination import EndpointDatasetContentProof as EndpointDatasetContentProof
+from process.importers.provider_directory.pagination import (
+    EndpointDatasetVerificationProfile as EndpointDatasetVerificationProfile,
+)
+from process.importers.provider_directory.pagination import EndpointDatasetWriteScope as EndpointDatasetWriteScope
+from process.importers.provider_directory.pagination import LastUpdatedCensusRequest as LastUpdatedCensusRequest
+from process.importers.provider_directory.pagination import (
+    LastUpdatedCompletenessCensus as LastUpdatedCompletenessCensus,
+)
+from process.importers.provider_directory.pagination import LastUpdatedCountFetch as LastUpdatedCountFetch
+from process.importers.provider_directory.pagination import LastUpdatedPartitionConfig as LastUpdatedPartitionConfig
+from process.importers.provider_directory.pagination import (
+    LastUpdatedPartitionInitialization as LastUpdatedPartitionInitialization,
+)
+from process.importers.provider_directory.pagination import (
+    LastUpdatedPartitionPassProof as LastUpdatedPartitionPassProof,
+)
+from process.importers.provider_directory.pagination import (
+    LastUpdatedPartitionProofCounts as LastUpdatedPartitionProofCounts,
+)
+from process.importers.provider_directory.pagination import LastUpdatedPartitionResume as LastUpdatedPartitionResume
+from process.importers.provider_directory.pagination import LastUpdatedPartitionStage as LastUpdatedPartitionStage
+from process.importers.provider_directory.pagination import (
+    LastUpdatedPartitionStageOptions as LastUpdatedPartitionStageOptions,
+)
+from process.importers.provider_directory.pagination import LastUpdatedPartitionState as LastUpdatedPartitionState
+from process.importers.provider_directory.pagination import LastUpdatedWindowFetch as LastUpdatedWindowFetch
+from process.importers.provider_directory.pagination import (
+    PartitionCandidateStageRequest as PartitionCandidateStageRequest,
+)
+from process.importers.provider_directory.pagination import (
+    ProviderDirectoryPaginationTerminalFailure as ProviderDirectoryPaginationTerminalFailure,
+)
+from process.importers.provider_directory.pagination import (
+    ScanPractitionerRoleFetchOptions as ScanPractitionerRoleFetchOptions,
+)
+from process.importers.provider_directory.pagination import UHCPlanGraphAcquisition as UHCPlanGraphAcquisition
+from process.importers.provider_directory.pagination import UHCPlanGraphCollectionState as UHCPlanGraphCollectionState
+from process.importers.provider_directory.pagination import UHCPlanGraphSnapshot as UHCPlanGraphSnapshot
+from process.importers.provider_directory.pagination import (
+    _bulk_checkpoint_lease_seconds as _bulk_checkpoint_lease_seconds,
+)
+from process.importers.provider_directory.pagination import (
+    _BulkCapabilityRefreshProgress as _BulkCapabilityRefreshProgress,
+)
+from process.importers.provider_directory.pagination import (
+    _current_version_census_page_count as _current_version_census_page_count,
+)
+from process.importers.provider_directory.pagination import (
+    _CurrentVersionCensusTerminalProofRejected as _CurrentVersionCensusTerminalProofRejected,
+)
+from process.importers.provider_directory.pagination import (
+    _is_idaho_medicaid_query_valid as _is_idaho_medicaid_query_valid,
+)
+from process.importers.provider_directory.pagination import (
+    _pagination_checkpoint_guard_key as _pagination_checkpoint_guard_key,
+)
+from process.importers.provider_directory.pagination import (
+    _PaginationCheckpointGuardDatabase as _PaginationCheckpointGuardDatabase,
+)
+from process.importers.provider_directory.pagination import (
+    _PaginationCheckpointGuardLease as _PaginationCheckpointGuardLease,
+)
+from process.importers.provider_directory.pagination import (
+    _PractitionerRoleReverseLookupRequest as _PractitionerRoleReverseLookupRequest,
+)
+from process.importers.provider_directory.pagination import _PublicBulkResolver as _PublicBulkResolver
+from process.importers.provider_directory.pagination import (
+    _resolved_current_version_census_continuation as _resolved_current_version_census_continuation,
+)
+from process.importers.provider_directory.pagination import (
+    _resolved_current_version_census_page_url as _resolved_current_version_census_page_url,
+)
+from process.importers.provider_directory.pagination import (
+    _resolved_idaho_medicaid_next_url as _resolved_idaho_medicaid_next_url,
+)
+from process.importers.provider_directory.pagination import _resolved_molina_next_url as _resolved_molina_next_url
+from process.importers.provider_directory.pagination import (
+    _sanitized_resource_diagnostics as _sanitized_resource_diagnostics,
+)
+from process.importers.provider_directory.pagination import _StreamedResourceRowBuffer as _StreamedResourceRowBuffer
+from process.importers.provider_directory.pagination import (
+    _synthetic_position_page_guard_completeness as _synthetic_position_page_guard_completeness,
+)
+from process.importers.provider_directory.pagination import (
+    _synthetic_position_page_guard_error as _synthetic_position_page_guard_error,
+)
+from process.importers.provider_directory.pagination import (
+    _synthetic_position_resume_guard as _synthetic_position_resume_guard,
+)
+from process.importers.provider_directory.pagination import _url_https_port as _url_https_port
+from process.importers.provider_directory.pagination import (
+    _validated_offset_pagination_parts as _validated_offset_pagination_parts,
+)
+from process.importers.provider_directory.pagination import (
+    _validated_semantic_projection_as_of as _validated_semantic_projection_as_of,
+)
+from process.importers.provider_directory.publication import _PUBLISH_SCOPE_UNSET as _PUBLISH_SCOPE_UNSET
+from process.importers.provider_directory.publication import ENDPOINT_DATASET_PUBLISHED as ENDPOINT_DATASET_PUBLISHED
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES,
+)
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH,
+)
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_LEGACY_IDENTIFIER_HEX_LENGTH as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_LEGACY_IDENTIFIER_HEX_LENGTH,
+)
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH,
+)
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH,
+)
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX,
+)
+from process.importers.provider_directory.publication import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactBuildFence as ProviderDirectoryArtifactBuildFence,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactBuildStale as ProviderDirectoryArtifactBuildStale,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactCutoverConflict as ProviderDirectoryArtifactCutoverConflict,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactDataset as ProviderDirectoryArtifactDataset,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactDatasetFence as ProviderDirectoryArtifactDatasetFence,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactPromotionIdentity as ProviderDirectoryArtifactPromotionIdentity,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryArtifactPublishRequest as ProviderDirectoryArtifactPublishRequest,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryPreparedArtifactStage as ProviderDirectoryPreparedArtifactStage,
+)
+from process.importers.provider_directory.publication import (
+    ProviderDirectoryPreparedProfileDelta as ProviderDirectoryPreparedProfileDelta,
+)
+from process.importers.provider_directory.publication import (
+    _address_overlay_stage_owner_token as _address_overlay_stage_owner_token,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactBaselineProofFragments as _ArtifactBaselineProofFragments,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactBaselineProofOptions as _ArtifactBaselineProofOptions,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactContentProofIdentity as _ArtifactContentProofIdentity,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactDatasetProjectionOptions as _ArtifactDatasetProjectionOptions,
+)
+from process.importers.provider_directory.publication import _ArtifactPromotionEvidence as _ArtifactPromotionEvidence
+from process.importers.provider_directory.publication import (
+    _ArtifactResourceMaterializationContext as _ArtifactResourceMaterializationContext,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactResourceMaterializationState as _ArtifactResourceMaterializationState,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactScopeConsumptionOwner as _ArtifactScopeConsumptionOwner,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactScopeMaterializationPlan as _ArtifactScopeMaterializationPlan,
+)
+from process.importers.provider_directory.publication import (
+    _ArtifactScopeRecoveryCoordinate as _ArtifactScopeRecoveryCoordinate,
+)
+from process.importers.provider_directory.publication import _coerce_rowcount as _coerce_rowcount
+from process.importers.provider_directory.publication import _coordinate_country_key_sql as _coordinate_country_key_sql
+from process.importers.provider_directory.publication import (
+    _coordinate_from_location_sql as _coordinate_from_location_sql,
+)
+from process.importers.provider_directory.publication import (
+    _coordinate_pair_plausible_sql as _coordinate_pair_plausible_sql,
+)
+from process.importers.provider_directory.publication import _coordinate_text_sql as _coordinate_text_sql
+from process.importers.provider_directory.publication import _identity_hash as _identity_hash
+from process.importers.provider_directory.publication import (
+    _is_address_overlay_stage_table_name as _is_address_overlay_stage_table_name,
+)
+from process.importers.provider_directory.publication import _json_default as _json_default
+from process.importers.provider_directory.publication import _ProfileAdmissionGeometry as _ProfileAdmissionGeometry
+from process.importers.provider_directory.publication import _ProfileAdmissionWorkload as _ProfileAdmissionWorkload
+from process.importers.provider_directory.publication import _ProfileAdoptionCandidate as _ProfileAdoptionCandidate
+from process.importers.provider_directory.publication import _ProfileAdoptionTargets as _ProfileAdoptionTargets
+from process.importers.provider_directory.publication import (
+    _ProfileCapacityPreflightServing as _ProfileCapacityPreflightServing,
+)
+from process.importers.provider_directory.publication import (
+    _ProfileCapacityReceiptContext as _ProfileCapacityReceiptContext,
+)
+from process.importers.provider_directory.publication import _ProfileCompactStageContext as _ProfileCompactStageContext
+from process.importers.provider_directory.publication import _ProfileCompactStageRefs as _ProfileCompactStageRefs
+from process.importers.provider_directory.publication import _ProfileCutoverObservation as _ProfileCutoverObservation
+from process.importers.provider_directory.publication import _ProfileCutoverRefs as _ProfileCutoverRefs
+from process.importers.provider_directory.publication import (
+    _ProfileMetadataCutoverInput as _ProfileMetadataCutoverInput,
+)
+from process.importers.provider_directory.publication import _ProfileTargetCutoverInput as _ProfileTargetCutoverInput
+from process.importers.provider_directory.publication import (
+    _ProfileTargetCutoverProjection as _ProfileTargetCutoverProjection,
+)
+from process.importers.provider_directory.publication import (
+    _provider_directory_address_overlay_columns as _provider_directory_address_overlay_columns,
+)
+from process.importers.provider_directory.publication import (
+    _provider_directory_address_overlay_source_columns as _provider_directory_address_overlay_source_columns,
+)
+from process.importers.provider_directory.publication import (
+    _provider_directory_network_catalog_columns as _provider_directory_network_catalog_columns,
+)
+from process.importers.provider_directory.publication import (
+    _provider_directory_network_catalog_scope_filter as _provider_directory_network_catalog_scope_filter,
+)
+from process.importers.provider_directory.publication import (
+    _provider_directory_overlay_scope_filter as _provider_directory_overlay_scope_filter,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryArtifactScopeBatchProjection as _ProviderDirectoryArtifactScopeBatchProjection,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryArtifactScopeExactProjection as _ProviderDirectoryArtifactScopeExactProjection,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryArtifactScopeTableProjection as _ProviderDirectoryArtifactScopeTableProjection,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileBatchExecution as _ProviderDirectoryProfileBatchExecution,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileBatchPlan as _ProviderDirectoryProfileBatchPlan,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileBatchPlanOptions as _ProviderDirectoryProfileBatchPlanOptions,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileBuild as _ProviderDirectoryProfileBuild,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileBuildCheckpointState as _ProviderDirectoryProfileBuildCheckpointState,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileBuildCoordinates as _ProviderDirectoryProfileBuildCoordinates,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileCapacityAdmission as _ProviderDirectoryProfileCapacityAdmission,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileCapacityLayout as _ProviderDirectoryProfileCapacityLayout,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileCompactBatch as _ProviderDirectoryProfileCompactBatch,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileCutoverCapacityForecast as _ProviderDirectoryProfileCutoverCapacityForecast,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileDatabaseCapacityIdentity as _ProviderDirectoryProfileDatabaseCapacityIdentity,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileDesiredIdentity as _ProviderDirectoryProfileDesiredIdentity,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileEvidenceBatch as _ProviderDirectoryProfileEvidenceBatch,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileEvidenceProjection as _ProviderDirectoryProfileEvidenceProjection,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileIdentityInputs as _ProviderDirectoryProfileIdentityInputs,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileMaterializationIdentity as _ProviderDirectoryProfileMaterializationIdentity,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileRelationStorageLayout as _ProviderDirectoryProfileRelationStorageLayout,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileServingState as _ProviderDirectoryProfileServingState,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileSourceContext as _ProviderDirectoryProfileSourceContext,
+)
+from process.importers.provider_directory.publication import (
+    _ProviderDirectoryProfileWalTracker as _ProviderDirectoryProfileWalTracker,
+)
+from process.importers.provider_directory.publication import (
+    _PublishedSourceReplacementFence as _PublishedSourceReplacementFence,
+)
+from process.importers.provider_directory.publication import _stable_identity_json as _stable_identity_json
 from process.provider_directory_address_overlay_components import (
     ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES,
     ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES,
@@ -253,8 +656,10 @@ from process.provider_directory_fhir_census_contract import (
     validate_current_version_census_runtime,
 )
 from process.provider_directory_fhir_census_cursor import (
-    CurrentVersionCensusContinuation,
-    resolved_current_version_census_next_url,
+    CurrentVersionCensusContinuation as CurrentVersionCensusContinuation,
+)
+from process.provider_directory_fhir_census_cursor import (
+    resolved_current_version_census_next_url as resolved_current_version_census_next_url,
 )
 from process.provider_directory_fhir_census_execution import (
     CURRENT_VERSION_CENSUS_BLOCKED_ERROR,
@@ -599,16 +1004,6 @@ DEFAULT_MAX_PAGE_COUNT = 1000
 INDEPENDENCE_TIMESTAMP_RECOVERY_RESOURCES = frozenset({"HealthcareService", "Organization", "PractitionerRole"})
 MIN_CREDIBLE_PROVIDER_AGE_YEARS = 18
 MAX_CREDIBLE_PROVIDER_AGE_YEARS = 100
-DEFAULT_RESOURCES = (
-    "InsurancePlan",
-    "PractitionerRole",
-    "Practitioner",
-    "Organization",
-    "Location",
-    "HealthcareService",
-    "OrganizationAffiliation",
-    "Endpoint",
-)
 PLAN_NET_NETWORK_REFERENCE_EXTENSION_URLS = frozenset(
     {
         ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/network-reference"),
@@ -653,7 +1048,6 @@ REVIEWED_ACCEPTING_MEDICAID_EXTENSION_URLS = frozenset(
 FHIR_FETCH_MODES = (
     frozenset({"rest_bundle", "rest_read", "bulk_ndjson", "graphql"}) | source_selection.DIRECTORY_FETCH_MODES
 )
-_PUBLISH_SCOPE_UNSET = object()
 _DATASET_SERVING_RELATION_ROOT_UNSET = object()
 FHIR_RESOURCE_PATH_SEGMENTS = frozenset(resource_type.lower() for resource_type in DEFAULT_RESOURCES)
 FHIR_RESOURCE_TEMPLATE_PATH_SEGMENTS = frozenset(("{resource}", "%7bresource%7d", "[parameters]", "%5bparameters%5d"))
@@ -1081,11 +1475,9 @@ _PROVIDER_DIRECTORY_IMPORT_PROGRESS_PCT: contextvars.ContextVar[Callable[[], flo
 )
 SECRET_ENV_PREFIX = "env:"
 DEFAULT_FULL_REFRESH_MAX_PAGES = 10000
-DEFAULT_STREAM_BATCH_SIZE = 5000
 ENDPOINT_DATASET_HASH_BATCH_SIZE = 10000
 DEFAULT_BULK_EXPORT_MAX_POLLS = 120
 DEFAULT_BULK_EXPORT_POLL_SECONDS = 5
-DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS = 7 * 24 * 60 * 60
 DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE = 50000
 DEFAULT_LOCATION_ADDRESS_KEY_NATIVE_BATCH_SIZE = 250000
 DEFAULT_LOCATION_COORDINATE_BATCH_SIZE = 50000
@@ -1303,9 +1695,7 @@ MOLINA_PROVIDER_DIRECTORY_METADATA_URL = f"{MOLINA_PROVIDER_DIRECTORY_BASE}/meta
 MOLINA_PAGINATION_HOST = molina.PAGINATION_HOST
 TMHP_PROVIDER_DIRECTORY_BASE = "https://cmsinterop.tmhp.com/tmhp/fhir/pd/R4"
 TMHP_PROVIDER_DIRECTORY_METADATA_URL = f"{TMHP_PROVIDER_DIRECTORY_BASE}/metadata"
-NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE = "https://dhhs-api.ne.gov/dhhs/trading-partner/api/cmsi/provider/1.0.0"
 NEBRASKA_DHHS_PROVIDER_DIRECTORY_METADATA_URL = f"{NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE}/metadata"
-NEBRASKA_DHHS_PAGINATION_HOST = "dhhs-uat-api.ne.gov"
 ARKANSAS_PROVIDER_DIRECTORY_BASE = "https://fite.ar-prd.gw02.abacusinsights.ai/provider-directory"
 IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://fite.ia-prd.gw03.abacusinsights.ai/provider-directory"
 PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://fite.pa-prd.gw03.abacusinsights.ai/provider-directory"
@@ -1357,25 +1747,6 @@ CAPITAL_BLUE_CROSS_PROVIDER_DIRECTORY_BASE = "https://providerdirectory-api.capb
 FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE = "https://apigw.bcbsfl.com/interop/interop-developer-portal/emr/api/v1/fhir"
 INDEPENDENCE_PROVIDER_DIRECTORY_BASE = "https://eapics.ibx.com/provider/v1/fhir"
 REVIEWED_PROVIDER_DIRECTORY_CANDIDATE_SOURCE = "healthporta-reviewed-provider-directory-candidate"
-IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE = "https://api-idmedicaid.safhir.io/v1/api/provider-directory"
-IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://api-ida-prd.safhir.io/v1/api/provider-directory"
-IDAHO_MEDICAID_PAGINATION_HOST = "api-ida-prd.safhir.io"
-IDAHO_MEDICAID_RESOURCE_PROFILES = {
-    resource_type: frozenset(
-        f"http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/{profile_name}"
-        for profile_name in profile_names
-    )
-    for resource_type, profile_names in {
-        "Endpoint": ("plannet-Endpoint",),
-        "HealthcareService": ("plannet-HealthcareService",),
-        "InsurancePlan": ("plannet-InsurancePlan",),
-        "Location": ("plannet-Location",),
-        "Organization": ("plannet-Network", "plannet-Organization"),
-        "OrganizationAffiliation": ("plannet-OrganizationAffiliation",),
-        "Practitioner": ("plannet-Practitioner",),
-        "PractitionerRole": ("plannet-PractitionerRole",),
-    }.items()
-}
 FHIR_OFFSET_PAGINATION_BASES = frozenset(
     {TMHP_PROVIDER_DIRECTORY_BASE, NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE, kaiser.API_BASE}
 )
@@ -1554,8 +1925,6 @@ PAGINATION_CHECKPOINT_COMPLETE = "complete"
 PAGINATION_CHECKPOINT_ACQUISITION_ABANDONED = "acquisition_abandoned"
 PAGINATION_CHECKPOINT_RECENT_URL_LIMIT = 64
 PAGINATION_CHECKPOINT_STRATEGY_VERSION = "provider-directory-fhir-search-v2"
-SYNTHETIC_POSITION_PAGE_GUARD_VERSION = "synthetic-position-page-v1"
-SYNTHETIC_POSITION_PAGE_GUARD_KEY = "synthetic_position_page_guard"
 SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION = (
     f"{PAGINATION_CHECKPOINT_STRATEGY_VERSION}+{SYNTHETIC_POSITION_PAGE_GUARD_VERSION}"
 )
@@ -1563,7 +1932,6 @@ NETSMART_PAGE_INDEX_PAGINATION_STRATEGY_VERSION = (
     f"{SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION}+netsmart-page-index-v1"
 )
 SYNTHETIC_ROW_OFFSET_PAGINATION_STRATEGY_VERSION = f"{SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION}+row-offset-v1"
-LAST_UPDATED_PARTITION_STRATEGY_VERSION = "provider-directory-fhir-last-updated-v4"
 V4_ORGANIZATION_PARTITION_VOLATILE_PATHS = ("/meta/lastUpdated",)
 LAST_UPDATED_PARTITION_METADATA_KEY = "provider_directory_last_updated_partition_acquisition"
 LAST_UPDATED_PARTITION_CHECKPOINT_SUFFIX = "LastUpdatedPartition"
@@ -1590,9 +1958,6 @@ BULK_EXPORT_FENCING_ERRORS = frozenset(
     }
 )
 BULK_EXPORT_CAPABILITY_CIPHER_PREFIX = "fernet:v1:"
-BULK_EXPORT_DEFAULT_LEASE_SECONDS = 900
-BULK_EXPORT_MIN_LEASE_SECONDS = 60
-BULK_EXPORT_MAX_LEASE_SECONDS = 3600
 BULK_EXPORT_DEFAULT_MAX_AGE_SECONDS = 45 * 24 * 60 * 60
 BULK_EXPORT_DEFAULT_FUTURE_SKEW_SECONDS = 15 * 60
 BULK_EXPORT_OUTPUT_PENDING = "pending"
@@ -1600,7 +1965,6 @@ BULK_EXPORT_OUTPUT_STREAMING = "streaming"
 BULK_EXPORT_OUTPUT_COMPLETE = "complete"
 BULK_EXPORT_OUTPUT_FAILED = "failed"
 BULK_EXPORT_MAX_OUTPUT_CONCURRENCY = 8
-BULK_EXPORT_DEFAULT_OUTPUT_CONCURRENCY = 1
 BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS = 64
 BULK_EXPORT_MAX_CAPABILITY_REFRESH_ATTEMPTS = 256
 BULK_EXPORT_CAPABILITY_REFRESH_ERRORS = frozenset(
@@ -1618,7 +1982,6 @@ ENDPOINT_DATASET_FAILED = "failed"
 ENDPOINT_DATASET_ACQUISITION_ABANDONED = "acquisition_abandoned"
 ENDPOINT_DATASET_ACQUISITION_RETIRED = "acquisition_retired"
 ENDPOINT_DATASET_VALIDATED = "validated"
-ENDPOINT_DATASET_PUBLISHED = "published"
 ENDPOINT_DATASET_SUPERSEDED = "superseded"
 ENDPOINT_DATASET_VERIFICATION_BASELINE = "verification_baseline"
 ENDPOINT_DATASET_VERIFICATION_MISMATCH = "verification_mismatch"
@@ -1642,7 +2005,6 @@ SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_SHA256_KEY = "server_issued_subset_replay_e
 SERVER_ISSUED_SUBSET_COVERAGE_KEY = "server_issued_subset_coverage"
 PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY = "provider_directory_subset_admission_summary_v1"
 PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_CONTRACT = "healthporta.provider-directory.subset-admission-summary.v1"
-_SERVER_ISSUED_SUBSET_INTERNAL_REPLAY_KEY = "_server_issued_subset_replay_evidence"
 PROVIDER_DIRECTORY_FHIR_SOURCE_SUMMARY_SEMANTIC_CONTRACT_ID = SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID
 PROVIDER_DIRECTORY_ARTIFACT_SELECTION_RECEIPT_CONTRACT_ID = (
     "healthporta.provider-directory.artifact-selection-receipt.v1"
@@ -1772,561 +2134,6 @@ class FHIRAcquisitionContext:
             raise ValueError("provider_directory_semantic_projection_as_of_invalid")
 
 
-class ProviderDirectoryPaginationTerminalFailure(RuntimeError):
-    """Carry only sanitized diagnostics for one non-resumable traversal."""
-
-    def __init__(
-        self,
-        details: str,
-        diagnostics_by_resource: Mapping[str, Any],
-    ) -> None:
-        super().__init__(details)
-        self.diagnostics_by_resource = _sanitized_resource_diagnostics(diagnostics_by_resource)
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionConfig:
-    """Strict source metadata for one resource's fail-closed acquisition."""
-
-    start: datetime.datetime
-    end: datetime.datetime | None
-    end_mode: str
-    ceiling: int
-    minimum_width: datetime.timedelta
-    boundary_precision: datetime.timedelta
-    page_count: int
-    volatile_metadata_paths: tuple[str, ...]
-    maximum_pages_per_window: int | None = None
-    versioned_search_limit: int | None = None
-    census_mode: str | None = None
-
-    def identity(self) -> dict[str, Any]:
-        """Return stable metadata identity without a moving resolved cutoff."""
-        identity_by_field = {
-            "start": self.start.isoformat(timespec="microseconds"),
-            "end": (self.end.isoformat(timespec="microseconds") if self.end is not None else self.end_mode),
-            "ceiling": self.ceiling,
-            "minimum_width_microseconds": int(self.minimum_width.total_seconds() * 1_000_000),
-            "boundary_precision_microseconds": int(self.boundary_precision.total_seconds() * 1_000_000),
-            "page_count": self.page_count,
-            "volatile_metadata_paths": list(self.volatile_metadata_paths),
-            "strategy_version": LAST_UPDATED_PARTITION_STRATEGY_VERSION,
-        }
-        if self.maximum_pages_per_window is not None:
-            identity_by_field["maximum_pages_per_window"] = self.maximum_pages_per_window
-        if self.versioned_search_limit is not None:
-            identity_by_field["versioned_search_limit"] = self.versioned_search_limit
-        if self.census_mode is not None:
-            identity_by_field["census_mode"] = self.census_mode
-        return identity_by_field
-
-    def root_end(self) -> datetime.datetime:
-        """Resolve a fixed UTC root cutoff for a newly created acquisition."""
-        if self.end is not None:
-            return self.end
-        return datetime.datetime.now(datetime.UTC)
-
-
-@dataclass(frozen=True)
-class LastUpdatedWindowFetch:
-    resources: tuple[dict[str, Any], ...]
-    pages_fetched: int
-    complete: bool
-    bounded: bool = False
-    error: str | None = None
-    transient: bool = False
-    deadline_reached: bool = False
-    retry_not_before: str | None = None
-    first_page_gateway_timeout: bool = False
-
-
-@dataclass(frozen=True)
-class LastUpdatedCountFetch:
-    observation: CountObservation | None
-    pages_fetched: int = 1
-    error: str | None = None
-    transient: bool = False
-    retry_not_before: str | None = None
-
-
-@dataclass
-class LastUpdatedCompletenessCensus:
-    """Durable exact-count observations around one partition acquisition."""
-
-    unfiltered_pre: int | None = None
-    ranged_root_pre: int | None = None
-    ranged_root_post: int | None = None
-    unfiltered_post: int | None = None
-    failure: str | None = None
-    capped: dict[str, Any] | None = None
-    leaf_sum: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionResume:
-    plan: PartitionPlan
-    census: LastUpdatedCompletenessCensus = field(default_factory=LastUpdatedCompletenessCensus)
-    pages_processed: int = 0
-    rows_processed: int = 0
-
-
-@dataclass(frozen=True)
-class LastUpdatedCensusRequest:
-    field_name: str
-    request_url: str
-    expected_count: int | None
-
-
-@dataclass
-class LastUpdatedPartitionState:
-    context: PaginationCheckpointContext
-    plan: PartitionPlan
-    census: LastUpdatedCompletenessCensus
-    start_url: str
-    pages_fetched: int
-    rows_fetched: int
-    deadline_at: float | None
-    organization_recovery: bcbs_minnesota.OrganizationReferenceRecovery | None = None
-
-
-@dataclass(frozen=True)
-class UHCPlanGraphSnapshot:
-    rows_by_resource: dict[str, list[dict[str, Any]]]
-    pages_by_resource: dict[str, int]
-    network_count: int
-    error: str | None = None
-    deadline_reached: bool = False
-
-
-@dataclass(frozen=True)
-class UHCPlanGraphAcquisition:
-    snapshot: UHCPlanGraphSnapshot
-    plan_graph_complete: bool
-    collection_complete: bool = False
-    stability_verified: bool = False
-
-
-@dataclass
-class UHCPlanGraphCollectionState:
-    rows_by_id: dict[str, dict[str, Any]] = field(default_factory=dict)
-    fingerprints_by_id: dict[str, str] = field(default_factory=dict)
-    seen_urls: set[str] = field(default_factory=set)
-    pages_fetched: int = 0
-    expected_total: int | None = None
-
-
-@dataclass
-class _PaginationCheckpointGuardLease:
-    context: PaginationCheckpointContext
-    database: Any
-    is_held: bool = True
-    transaction: Any = None
-
-    @property
-    def lock_key(self) -> str:
-        """Return the endpoint-scoped advisory-lock identity."""
-
-        return _pagination_checkpoint_guard_key(self.context)
-
-
-class _PaginationCheckpointGuardDatabase(ConnectionProxy):
-    @contextlib.asynccontextmanager
-    async def transaction(self) -> AsyncIterator[ConnectionProxy]:
-        """Commit one store transaction while retaining the session lock."""
-
-        async with self._connection.begin():
-            yield self
-
-
-@dataclass(frozen=True)
-class BulkExportCheckpointIdentity:
-    checkpoint_id: str
-    canonical_api_base: str
-    resource_type: str
-    source_scope_hash: str
-    strategy_version: str
-    acquisition_root_run_id: str
-    owner_run_id: str
-    retry_of_run_id: str | None
-    endpoint_id: str
-    dataset_id: str
-    start_url: str
-    start_url_hash: str
-    lineage_verified: bool = False
-
-
-@dataclass(frozen=True)
-class BulkExportManifestOutput:
-    output_index: int
-    resource_type: str
-    url: str
-    url_hash: str
-    identity_hash: str
-
-
-@dataclass(frozen=True)
-class BulkExportManifest:
-    identity_hash: str
-    payload: dict[str, Any]
-    requires_access_token: bool
-    outputs: tuple[BulkExportManifestOutput, ...]
-    status_url: str | None = field(default=None, repr=False, compare=False)
-
-
-@dataclass(frozen=True)
-class BulkExportOutputValidator:
-    content_length_bytes: int
-    etag: str
-    etag_hash: str
-    output_expires_at: datetime.datetime | None
-
-
-@dataclass(frozen=True)
-class BulkExportStreamOptions:
-    model: type
-    timeout: int
-    run_id: str | None
-    row_batch_handler: Callable[[type, list[dict[str, Any]]], Awaitable[int]]
-    row_batch_size: int
-    retain_rows: bool
-    polls: int
-    ownership_probe: Callable[[], Awaitable[None]]
-    range_resume_enabled: bool = False
-    output_concurrency: int = BULK_EXPORT_DEFAULT_OUTPUT_CONCURRENCY
-
-
-@dataclass(frozen=True)
-class BulkOutputResumeOptions:
-    row_progress_handler: Callable[[int, int], Awaitable[None]] | None
-    resume_offset: int
-    expected_etag: str | None
-    expected_content_length: int | None
-    cancel_probe: Callable[[], Awaitable[None]] | None = None
-
-
-@dataclass(frozen=True)
-class BulkOutputRequest:
-    fetch_url: str
-    headers_by_name: dict[str, str]
-
-
-@dataclass(frozen=True)
-class BulkExportFetchOptions:
-    timeout: int
-    run_id: str | None
-    row_batch_handler: Callable[[type, list[dict[str, Any]]], Awaitable[int]]
-    row_batch_size: int
-    retain_rows: bool
-    bulk_export_max_pending_seconds: int = DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS
-    cancel_ctx: dict[str, Any] | None = None
-    cancel_task: dict[str, Any] | None = None
-    deadline_seconds: int = 0
-
-
-@dataclass(frozen=True)
-class BulkExportRuntimeOptions:
-    cancel_ctx: dict[str, Any] | None = None
-    cancel_task: dict[str, Any] | None = None
-    deadline_seconds: int = 0
-    row_batch_size: int = DEFAULT_STREAM_BATCH_SIZE
-    retain_rows: bool = True
-
-
-@dataclass(frozen=True)
-class BulkExportPollOptions:
-    lease_handler: Callable[[], Awaitable[None]] | None = None
-    accepted_at: Any | None = None
-    next_poll_at: Any | None = None
-    max_pending_seconds: int = DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS
-    next_poll_handler: Callable[[datetime.datetime], Awaitable[None]] | None = None
-    cancel_probe: Callable[[], Awaitable[None]] | None = None
-
-
-@dataclass(frozen=True)
-class BulkExportPollContext:
-    source_record: dict[str, Any]
-    resource_type: str
-    status_url: str
-    poll_limit: int
-    poll_seconds: int
-    pending_deadline: datetime.datetime | None
-    options: BulkExportPollOptions
-
-
-@dataclass
-class BulkExportStreamState:
-    retained_resource_rows: list[dict[str, Any]] = field(default_factory=list)
-    rows_written_this_run: int = 0
-    outputs_processed: int = 0
-    rows_fetched_this_run: int = 0
-    row_limit_reached: bool = False
-    error: str | None = None
-
-
-@dataclass
-class _BulkCapabilityRefreshProgress:
-    retained_resource_rows: list[dict[str, Any]] = field(default_factory=list)
-    rows_written_this_run: int = 0
-    pages_fetched_this_run: int = 0
-
-    def absorb(self, result: ResourceFetchResult) -> None:
-        """Accumulate one retryable stream attempt."""
-        self.retained_resource_rows.extend(result.rows)
-        self.rows_written_this_run += result.rows_written
-        self.pages_fetched_this_run += result.pages_fetched
-
-    def merged_result(self, result: ResourceFetchResult) -> ResourceFetchResult:
-        """Return a result including prior attempts from this worker run."""
-        if not self.retained_resource_rows and not (self.rows_written_this_run or self.pages_fetched_this_run):
-            return result
-        return replace(
-            result,
-            rows=self.retained_resource_rows + result.rows,
-            rows_written=self.rows_written_this_run + result.rows_written,
-            pages_fetched=self.pages_fetched_this_run + result.pages_fetched,
-        )
-
-
-@dataclass(frozen=True)
-class EndpointDatasetCandidate:
-    endpoint_id: str
-    dataset_id: str
-    acquisition_root_run_id: str | None
-    source_ids: tuple[str, ...]
-    selected_resources: tuple[str, ...]
-    import_run_id: str | None
-    previous_dataset_id: str | None
-    expected_resources: tuple[str, ...] = ()
-    checkpoint_context: PaginationCheckpointContext | None = None
-    reused_from_checkpoint: bool = False
-    repair_empty_orphan: bool = False
-    requires_twin_root_verification: bool = False
-    reviewed_root_policy: ReviewedRootPolicy | None = None
-    verification_campaign_id: str | None = None
-    verification_source_scope_hash: str | None = None
-    verification_role: str | None = None
-    verification_baseline_dataset_id: str | None = None
-    verification_terminal_status: str | None = None
-    verification_terminal_metadata: dict[str, Any] | None = None
-    already_validated: bool = False
-    validated_metadata: dict[str, Any] | None = None
-    already_published: bool = False
-    published_metadata: dict[str, Any] | None = None
-    completion_proof_required_version: int | None = None
-    subset_contract: CurrentVersionCensusContract | None = None
-    resource_hash_contract: str = DEFAULT_RESOURCE_HASH_CONTRACT
-    semantic_projection_as_of: str | None = None
-    proof_resource_scope: tuple[str, ...] | None = None
-    source_release: dict[str, Any] | None = None
-    registry_network_binding_metadata: dict[str, Any] | None = None
-    import_completion: dict[str, Any] | None = None
-    delta_observation: dict[str, Any] | None = None
-
-
-@dataclass(frozen=True)
-class EndpointDatasetCandidateSelection:
-    dataset_id: str
-    acquisition_root_run_id: str | None
-    previous_dataset_id: str | None
-    reused_from_checkpoint: bool
-    repair_empty_orphan: bool = False
-    requires_twin_root_verification: bool | None = None
-    reviewed_root_policy: ReviewedRootPolicy | None = None
-    verification_campaign_id: str | None = None
-    verification_source_scope_hash: str | None = None
-    verification_role: str | None = None
-    verification_baseline_dataset_id: str | None = None
-    verification_terminal_status: str | None = None
-    verification_terminal_metadata: dict[str, Any] | None = None
-    already_validated: bool = False
-    validated_metadata: dict[str, Any] | None = None
-    already_published: bool = False
-    published_metadata: dict[str, Any] | None = None
-    resource_hash_contract: str = DEFAULT_RESOURCE_HASH_CONTRACT
-    semantic_projection_as_of: str | None = None
-    proof_resource_scope: tuple[str, ...] | None = None
-    require_retained_vsp_capture: bool = False
-    allow_initial_nomi_capture: bool = False
-
-
-@dataclass(frozen=True)
-class EndpointDatasetWriteScope:
-    dataset_id: str
-    resource_hash_contract: str
-    semantic_projection_as_of: str | None = None
-
-    def __post_init__(self) -> None:
-        """Reject incomplete or unknown dataset-write contracts."""
-
-        if not self.dataset_id or self.resource_hash_contract not in RESOURCE_HASH_CONTRACTS:
-            raise ValueError("provider_directory_resource_hash_contract_required")
-        if is_semantic_resource_hash_contract(self.resource_hash_contract):
-            _validated_semantic_projection_as_of(self.semantic_projection_as_of)
-
-
-@dataclass(frozen=True)
-class ProviderDirectoryResourceWriteOptions:
-    """Bind one resource write to its run, provenance, and hash identity."""
-
-    run_id: str | None
-    track_seen: bool
-    seen_table: str | None = None
-    canonical_api_base: str | None = None
-    source_ids: list[str] | None = None
-    dataset_scope: EndpointDatasetWriteScope | None = None
-    resource_hash_contract: str | None = None
-    semantic_projection_as_of: str | None = None
-    derive_location_contacts: bool = True
-
-
-@dataclass(frozen=True)
-class EndpointDatasetVerificationProfile:
-    is_twin_root_required: bool
-    campaign_id: str | None = None
-    source_scope_hash: str | None = None
-    reviewed_root_policy: ReviewedRootPolicy | None = None
-    is_deprecated_multi_root_profile: bool = False
-
-
-@dataclass(frozen=True)
-class EndpointDatasetContentProof:
-    dataset_hash: str
-    resource_count: int
-    resource_hashes: dict[str, str]
-    resource_counts: dict[str, int]
-    source_metrics: dict[str, int] | None = None
-    proof_metadata: dict[str, Any] | None = None
-    acquired_resource_hashes: dict[str, str] | None = None
-    completion_proof: dict[str, Any] | None = None
-    completion_proof_sha256: str | None = None
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionInitialization:
-    resource_type: str
-    checkpoint_resource_type: str
-    start_url_hash: str
-    checkpoint_payload: str
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionStage:
-    rows: tuple[dict[str, Any], ...]
-    candidate_hashes_by_id: dict[str, str]
-    resource_hash_contract: str
-    semantic_projection_as_of: str | None
-    candidate_proof_records_by_id: dict[str, list[Any]] = field(default_factory=dict)
-    occurrence_source_fingerprints_by_id: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionStageOptions:
-    """Bind one staged window to its fetch and occurrence identities."""
-
-    run_id: str | None
-    fetch_url: str
-    occurrence_ids: tuple[str, ...] = ()
-    source_fingerprints_by_id: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionPassProof:
-    """Carry one immutable pass proof between storage and replay checks."""
-
-    resource_type: str
-    window_id: str
-    pass_number: int
-    fingerprints_by_id: dict[str, str]
-    candidate_hashes_by_id: dict[str, str] = field(default_factory=dict)
-    candidate_records_by_id: dict[str, list[Any]] = field(default_factory=dict)
-    source_fingerprints_by_id: dict[str, str] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class PartitionCandidateStageRequest:
-    """Carry one pass-two candidate staging request without loose identity."""
-
-    source_record: dict[str, Any]
-    resource_type: str
-    model: type
-    state: LastUpdatedPartitionState
-    fetch_options: LastUpdatedPartitionFetchOptions
-    config: LastUpdatedPartitionConfig
-    window: TimeWindow
-    window_fetch: LastUpdatedWindowFetch
-    pass_number: int
-    request_url: str
-    staged_resources: tuple[dict[str, Any], ...]
-    proof_resources: tuple[dict[str, Any], ...]
-    occurrence_ids: tuple[str, ...]
-    source_fingerprints_by_id: dict[str, str]
-
-
-@dataclass(frozen=True)
-class LastUpdatedPartitionProofCounts:
-    leaf_count_sum: int
-    pass1_unique: int
-    pass2_unique: int
-    staged_candidate_count: int
-    invalid_candidate_count: int
-    orphan_proof_count: int
-    candidate_hashes_by_id: dict[str, str] | None = None
-
-
-@dataclass(frozen=True)
-class CareSourceCensusFetch:
-    count: int | None
-    error: str | None = None
-    transient: bool = False
-    retry_not_before: str | None = None
-
-
-@dataclass(frozen=True)
-class CareSourceOpaqueCursorOutcome:
-    proof: dict[str, Any]
-    error: str | None = None
-    retryable: bool = False
-    retry_not_before: str | None = None
-
-
-@dataclass(frozen=True)
-class CurrentVersionCensusFetch:
-    count: int | None
-    error: str | None = None
-    transient: bool = False
-    retry_not_before: str | None = None
-
-
-@dataclass(frozen=True)
-class CurrentVersionCensusOutcome:
-    proof: dict[str, Any]
-    error: str | None = None
-    retryable: bool = False
-    retry_not_before: str | None = None
-
-
-@dataclass(frozen=True)
-class CurrentVersionCensusTerminalState:
-    """Terminal page coordinates and proof awaiting a post-count."""
-
-    start_url: str
-    proof_by_field: dict[str, Any]
-    timeout_seconds: int
-    rows_processed: int
-    pages_processed: int
-    expected_page_count: int
-    terminal_page_entry_count: int
-    recent_url_hashes: tuple[str, ...]
-
-
-class _CurrentVersionCensusTerminalProofRejected(Exception):
-    """Roll back terminal-page writes while retaining the rejected proof."""
-
-    def __init__(self, proof_by_field: dict[str, Any]) -> None:
-        super().__init__("provider_directory_current_version_census_terminal_proof_rejected")
-        self.proof_by_field = proof_by_field
-
-
 @dataclass(frozen=True)
 class _ResourceImportCancellation:
     context: dict[str, Any] | None
@@ -2335,81 +2142,6 @@ class _ResourceImportCancellation:
     async def check(self) -> None:
         """Raise before an irreversible acquisition lifecycle transition."""
         await _raise_if_resource_import_cancelled(self.context, self.task)
-
-
-@dataclass(frozen=True)
-class ScanPractitionerRoleFetchOptions:
-    """Runtime controls for SCAN PractitionerRole reverse lookups."""
-
-    per_resource_limit: int
-    page_limit: int
-    page_count: int
-    timeout: int
-    run_id: str | None
-    row_batch_handler: Callable[[type, list[dict[str, Any]]], Awaitable[int]] | None = None
-    row_batch_size: int = DEFAULT_STREAM_BATCH_SIZE
-    retain_rows: bool = True
-    cancel_ctx: dict[str, Any] | None = None
-    cancel_task: dict[str, Any] | None = None
-    deadline_seconds: int = 0
-    source: dict[str, Any] | None = None
-    seed_stage_table: str | None = None
-    seed_source_ids: tuple[str, ...] = ()
-    existing_seed_source_ids: tuple[str, ...] = ()
-    seed_page_size: int = 5000
-    resume_completed_seeds: bool = False
-    seen_table: str | None = None
-
-
-@dataclass(frozen=True)
-class LinkedResourceRuntimeOptions:
-    """Optional persistence, progress, and deadline controls for linked rows."""
-
-    source_ids: tuple[str, ...] = ()
-    track_seen: bool = False
-    seen_table: str | None = None
-    progress_callback: Callable[[str, int], Awaitable[None]] | None = None
-    deadline_seconds: int = 0
-    flush_rows: int | None = None
-    dataset_id: str | None = None
-
-
-@dataclass
-class _StreamedResourceRowBuffer:
-    """Buffer resource rows before sending them to the streaming writer."""
-
-    model: type
-    row_batch_handler: Callable[[type, list[dict[str, Any]]], Awaitable[int]] | None
-    row_batch_size: int
-    pending_row_items: list[dict[str, Any]]
-    rows_written: int = 0
-
-    async def add(self, row: dict[str, Any]) -> None:
-        """Add one row and flush when the configured batch size is reached."""
-        if not self.row_batch_handler:
-            return
-        self.pending_row_items.append(row)
-        if len(self.pending_row_items) >= max(1, self.row_batch_size):
-            await self.flush()
-
-    async def flush(self) -> None:
-        """Flush buffered rows to the streaming writer."""
-        if not self.row_batch_handler or not self.pending_row_items:
-            return
-        row_items = list(self.pending_row_items)
-        self.pending_row_items.clear()
-        self.rows_written += await self.row_batch_handler(self.model, row_items)
-
-
-@dataclass(frozen=True)
-class _PractitionerRoleReverseLookupRequest:
-    """Immutable controls for a concurrent PractitionerRole reverse lookup."""
-
-    source: dict[str, Any]
-    rows_by_resource: dict[str, list[dict[str, Any]]]
-    options: ScanPractitionerRoleFetchOptions
-    resource_timeout: int
-    deadline_at: float | None
 
 
 @dataclass
@@ -3353,7 +3085,7 @@ def _candidate_base_urls(source_record: dict[str, Any]) -> list[str]:
             _append_unique(candidates, _parent_base_url(api_base))
 
     add(source_record.get("api_base"))
-    for field in (
+    for field_name in (
         "endpoint_insurance_plan",
         "endpoint_practitioner",
         "endpoint_practitioner_role",
@@ -3364,7 +3096,7 @@ def _candidate_base_urls(source_record: dict[str, Any]) -> list[str]:
         "endpoint_network",
         "endpoint_endpoint",
     ):
-        add(source_record.get(field))
+        add(source_record.get(field_name))
     return candidates
 
 
@@ -3885,8 +3617,8 @@ def _normalized_network_reference(reference: str) -> str | None:
 def _insurance_plan_network_references(resource: dict[str, Any]) -> list[str]:
     """Collect direct and nested InsurancePlan network references."""
     references = list(_references(resource.get("network")))
-    for field in ("plan", "coverage"):
-        for entry in resource.get(field) or []:
+    for field_name in ("plan", "coverage"):
+        for entry in resource.get(field_name) or []:
             if isinstance(entry, dict):
                 references.extend(_references(entry.get("network")))
     return list(dict.fromkeys(references))
@@ -4417,14 +4149,14 @@ def _compact_linked_reference_rows(resource_type: str, rows: list[dict[str, Any]
         if not resource_id:
             continue
         compact_row_dict: dict[str, Any] = {"resource_id": resource_id}
-        for field in reference_fields:
-            value = row.get(field)
+        for field_name in reference_fields:
+            value = row.get(field_name)
             if isinstance(value, list):
                 compact_values = [_clean_text(item) for item in value if _clean_text(item)]
                 if compact_values:
-                    compact_row_dict[field] = compact_values
+                    compact_row_dict[field_name] = compact_values
             elif cleaned := _clean_text(value):
-                compact_row_dict[field] = cleaned
+                compact_row_dict[field_name] = cleaned
         compact_rows.append(compact_row_dict)
     return compact_rows
 
@@ -4820,10 +4552,10 @@ def _oauth2_token_request(
     if not token_url or not client_id or not client_secret:
         return None
     form_by_name: dict[str, str] = {"grant_type": "client_credentials"}
-    for field in ("scope", "audience", "resource"):
-        resolved = _resolve_secret_text(oauth2.get(field))
+    for field_name in ("scope", "audience", "resource"):
+        resolved = _resolve_secret_text(oauth2.get(field_name))
         if resolved:
-            form_by_name[field] = resolved
+            form_by_name[field_name] = resolved
     for key, token_value in _mapping(oauth2.get("extra_params") or oauth2.get("extraParams")).items():
         resolved = _resolve_secret_text(token_value)
         if resolved:
@@ -4978,15 +4710,6 @@ def _validate_current_version_census_source_transport(
         return
     if _has_source_declared_credentialed_access(source_record) or _credential_spec_for_source(source_record):
         raise ValueError("provider_directory_current_version_census_credentials_forbidden")
-
-
-@dataclass(frozen=True)
-class ResourceImportSourceDecision:
-    skip_metric: str | None
-    blocked_reason: str | None
-    validation: str
-    is_live_probe_valid: bool
-    is_checkpoint_retry: bool
 
 
 def _initial_resource_import_source_decision(
@@ -5737,6 +5460,30 @@ def _hap_provider_directory_override(
     }
 
 
+def _has_exact_url_host(
+    raw_text: str,
+    expected_host: str,
+    *,
+    required_path_prefix: str = "",
+) -> bool:
+    """Return True when raw_text contains a URL or host token matching expected_host."""
+    for raw_token in re.split(r"[\s(),;<>\"']+", raw_text):
+        token = raw_token.rstrip(".,;:")
+        if not token:
+            continue
+        candidate = token if "://" in token else f"https://{token}"
+        try:
+            parsed = urllib.parse.urlsplit(candidate)
+        except ValueError:
+            continue
+        if (parsed.hostname or "").lower() != expected_host:
+            continue
+        if required_path_prefix and not parsed.path.lower().startswith(required_path_prefix):
+            continue
+        return True
+    return False
+
+
 def _humana_provider_directory_override(
     seed_row_by_field: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -5748,8 +5495,10 @@ def _humana_provider_directory_override(
         api_base == HUMANA_PROVIDER_DIRECTORY_BASE
         or api_base == humana.LEGACY_BASE
         or bool(api_base and api_base.startswith(f"{humana.LEGACY_BASE}/"))
-        or any("fhir.humana.com/api" in url for url in (portal_url, source_url))
-        or ("humana" in source_detail and "fhir.humana.com" in source_detail)
+        or any(
+            _has_exact_url_host(url, "fhir.humana.com", required_path_prefix="/api") for url in (portal_url, source_url)
+        )
+        or ("humana" in source_detail and _has_exact_url_host(source_detail, "fhir.humana.com"))
     )
     if not should_override:
         return None
@@ -7732,94 +7481,6 @@ async def _rename_address_corroboration_stage_indexes(schema: str, stage_table: 
         await db.status(f"ALTER INDEX IF EXISTS {_qt(schema, stage_index_name)} RENAME TO {_q(target_index_name)};")
 
 
-class ProviderDirectoryArtifactCutoverConflict(RuntimeError):
-    """Raised when a Provider Directory artifact cutover cannot acquire its lock."""
-
-
-class ProviderDirectoryArtifactBuildStale(RuntimeError):
-    """Raised when the live artifact changed after a stage copied from it."""
-
-
-@dataclass(frozen=True)
-class ProviderDirectoryArtifactBuildFence:
-    """Qualified target and logical publication from which a stage was built."""
-
-    target_name: tuple[str, str] | None = None
-    target_publication: tuple = (False, None)
-    alias_generation: int | None = None
-    dependency_relation: str | None = None
-    dependency_publication: tuple | None = None
-    rollback_relation: str | None = None
-
-
-@dataclass(frozen=True)
-class ProviderDirectoryPreparedArtifactStage:
-    """One logged stage ready for an atomic serving-relation cutover."""
-
-    schema: str
-    stage_table: str
-    target_relation: str
-    rename_stage_indexes: Callable[[str, str], Awaitable[None]]
-    build_fence: ProviderDirectoryArtifactBuildFence | None = None
-    retain_on_failed_bundle: bool = False
-    resume_checkpoint: tuple[str, str] | None = None
-    profile_initial_build: Any = None
-    partition_swap_plan: Any = None
-    retired_overlay_relation: str | None = None
-
-
-@dataclass(frozen=True)
-class ProviderDirectoryPreparedProfileDelta:
-    """One bounded, replay-safe in-place global Profile generation delta."""
-
-    schema: str
-    build_id: str
-    resume_lineage_hash: str
-    owner_run_id: str | None
-    evidence_stage: str
-    profile_stage: str
-    affected_npi_stage: str
-    targets: dict[str, dict[str, str]]
-    from_generation_id: str
-    generation_id: str
-    operation: str
-    selection_proof_id: str
-    control_generation: int
-    authority_revision: int
-    profile_schema_version: int
-    profile_strategy_version: str
-    executable_plan_hash: str
-    from_source_vector_hash: str
-    to_source_vector_hash: str
-    to_source_vector: tuple[tuple[str, str], ...]
-    from_source_context_vector_hash: str
-    to_source_context_vector_hash: str
-    to_source_context_vector: tuple[tuple[str, str], ...]
-    refresh_source_ids: tuple[str, ...]
-    removed_source_ids: tuple[str, ...]
-    expected_evidence_rows: int
-    expected_profile_rows: int
-    profile_as_of: str
-    from_capacity_geometry_status: str
-    from_capacity_geometry_hash: str | None
-    from_capacity_geometry_json: str | None
-    capacity_geometry_status: str
-    capacity_geometry_hash: str
-    capacity_geometry_json: str
-    retain_on_failed_bundle: bool = True
-    resume_checkpoint: tuple[str, str] | None = None
-    from_profile_as_of: str | None = None
-
-
-@dataclass
-class ProviderDirectoryArtifactPromotionIdentity:
-    """Attempt-local revisions observed before swaps and before COMMIT acknowledgement."""
-
-    stage: ProviderDirectoryPreparedArtifactStage
-    publication_before: tuple[Any, ...] | None = None
-    publication_revision: tuple[str, str] | None = None
-
-
 @dataclass
 class ProviderDirectoryArtifactBundle:
     """Collect serving stages and promote or clean them as one unit."""
@@ -9693,44 +9354,6 @@ def _provider_directory_profile_cutover_layout_payload(
     return payload
 
 
-@dataclass(frozen=True)
-class _ProfileCutoverRefs:
-    evidence_target: str
-    profile_target: str
-    evidence_stage: str
-    profile_stage: str
-    affected_npi: str
-    changed_source_ids: list[str]
-
-
-@dataclass(frozen=True)
-class _ProfileTargetCutoverInput:
-    target_layout: _ProviderDirectoryProfileRelationStorageLayout
-    stage_layout: _ProviderDirectoryProfileRelationStorageLayout
-    inserted_toast_chunks: int
-    deleted_toast_chunks: int
-    delta_input: profile_capacity.ProviderDirectoryProfileTargetDeltaInput
-
-
-@dataclass(frozen=True)
-class _ProfileMetadataCutoverInput:
-    projection: profile_capacity.ProviderDirectoryProfileMetadataProjection
-    layouts_by_name: dict[
-        str,
-        _ProviderDirectoryProfileRelationStorageLayout,
-    ]
-    deleted_toast_chunks_by_name: dict[str, int]
-    payload_bytes_by_name: dict[str, int]
-
-
-@dataclass(frozen=True)
-class _ProfileCutoverObservation:
-    wal_start_lsn: str
-    wal_bytes: int
-    evidence_target_bytes: int
-    profile_target_bytes: int
-
-
 async def _validate_profile_cutover_database(
     profile_delta: ProviderDirectoryPreparedProfileDelta,
     serving_state: _ProviderDirectoryProfileServingState,
@@ -10192,15 +9815,6 @@ def _profile_cutover_forecast(
         evidence_target_bytes_before=observation.evidence_target_bytes,
         profile_target_bytes_before=observation.profile_target_bytes,
     )
-
-
-@dataclass(frozen=True, slots=True)
-class _ProfileTargetCutoverProjection:
-    """Retain target inputs and their projected cutover capacity."""
-
-    projection: profile_capacity.ProviderDirectoryProfileDeltaProjection
-    evidence_input: _ProfileTargetCutoverInput
-    profile_input: _ProfileTargetCutoverInput
 
 
 async def _profile_target_cutover_projection(
@@ -12738,277 +12352,6 @@ async def _is_table_present(db_schema: str, table_name: str) -> bool:
     )
 
 
-@dataclass(frozen=True)
-class ProviderDirectoryArtifactDataset:
-    source_id: str
-    endpoint_id: str
-    dataset_id: str
-    evidence_run_id: str
-    serving_endpoint_id: str | None = None
-    selected_resources: tuple[str, ...] = ()
-    retained_resources: tuple[str, ...] = ()
-    expected_resources: tuple[str, ...] = ()
-    recorded_expected_resources: tuple[str, ...] | None = None
-    status: str = ENDPOINT_DATASET_PUBLISHED
-    is_current: bool = True
-    previous_dataset_id: str | None = None
-    expected_incumbent_dataset_id: str | None = None
-    promote_on_cutover: bool = False
-    reconcile_source_alias_on_cutover: bool = False
-    dataset_hash: str | None = None
-    resource_count: int | None = None
-    validated_at: str | None = None
-    publication_metadata_hash: str | None = None
-    content_proof_admission_sha256: str | None = None
-    normalized_receipt_present: bool = False
-    generic_admission_sealed: bool = False
-    artifact_selection_receipt_present: bool = False
-    completion_proof_required_version: int | None = None
-    completion_proof_sha256: str | None = None
-    completion_proof_cutoff: str | None = None
-    verification_source_status: str | None = None
-    verification_campaign_id: str | None = None
-    verification_source_scope_hash: str | None = None
-    verification_source_ids: tuple[str, ...] = ()
-    reviewed_root_policy: ReviewedRootPolicy | None = None
-    source_verification_contract: tuple[Any, ...] = ()
-    source_verification_contract_hash: str | None = None
-    dataset_scoped_ready: bool = False
-    dataset_scoped_variant: str | None = None
-    dataset_scoped_cohort_complete: bool | None = None
-    dataset_scoped_retry_exhausted_count: int | None = None
-    semantic_projection_as_of: str | None = None
-    source_authority_id: str | None = None
-    admission_id: str | None = None
-    operation_key: str | None = None
-    published_at: str | None = None
-
-    storage_schema: str | None = None
-
-    @property
-    def artifact_resources(self) -> tuple[str, ...]:
-        """Return every proven family available to serving artifacts."""
-
-        return self.retained_resources or self.selected_resources
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryArtifactScopeBatchProjection:
-    """One ordered source or immutable-dataset projection coordinate."""
-
-    batch_number: int
-    source_id: str
-    dataset_id: str | None
-    evidence_run_id: str | None
-    resource_type: str
-    after_resource_id: str | None
-    last_resource_id: str | None
-    projected_rows: int
-    projected_logical_bytes: int
-    storage_schema: str | None = None
-
-    def canonical_payload(self) -> dict[str, Any]:
-        """Return this batch coordinate in deterministic hash form."""
-        return {
-            "batch_number": self.batch_number,
-            "source_id": self.source_id,
-            "dataset_id": self.dataset_id,
-            "evidence_run_id": self.evidence_run_id,
-            "resource_type": self.resource_type,
-            "after_resource_id": self.after_resource_id,
-            "last_resource_id": self.last_resource_id,
-            "projected_rows": self.projected_rows,
-            "projected_logical_bytes": self.projected_logical_bytes,
-            **({"storage_schema": self.storage_schema} if self.storage_schema is not None else {}),
-        }
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryArtifactScopeTableProjection:
-    """Exact projected rows and logical tuple bytes for one scope table."""
-
-    table_name: str
-    resource_type: str
-    projected_rows: int
-    projected_logical_bytes: int
-    batches: tuple[_ProviderDirectoryArtifactScopeBatchProjection, ...] = ()
-
-    def canonical_payload(self) -> dict[str, Any]:
-        """Return this table projection in deterministic hash form."""
-        return {
-            "table_name": self.table_name,
-            "resource_type": self.resource_type,
-            "projected_rows": self.projected_rows,
-            "projected_logical_bytes": self.projected_logical_bytes,
-            "batches": [batch.canonical_payload() for batch in self.batches],
-        }
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryArtifactScopeExactProjection:
-    """Canonical exact projection for every materialized artifact table."""
-
-    tables: tuple[_ProviderDirectoryArtifactScopeTableProjection, ...]
-
-    @property
-    def projected_rows(self) -> int:
-        """Return total source and resource rows across all scope tables."""
-        return sum(table.projected_rows for table in self.tables)
-
-    @property
-    def projected_logical_bytes(self) -> int:
-        """Return total projected tuple bytes across all scope tables."""
-        return sum(table.projected_logical_bytes for table in self.tables)
-
-    def canonical_payload(self) -> dict[str, Any]:
-        """Return the ordered exact projection payload used for hashing."""
-        return {
-            "projection_schema": ("provider-directory-artifact-scope-exact-v2"),
-            "projected_rows": self.projected_rows,
-            "projected_logical_bytes": self.projected_logical_bytes,
-            "tables": [table.canonical_payload() for table in self.tables],
-        }
-
-    @property
-    def projection_hash(self) -> str:
-        """Return the deterministic identity of the exact projection."""
-        return _identity_hash(self.canonical_payload())
-
-
-@dataclass(frozen=True)
-class ProviderDirectoryArtifactDatasetFence:
-    datasets: tuple[ProviderDirectoryArtifactDataset, ...]
-    should_select_validated_candidates: bool = False
-    promotion_aliases: tuple[ProviderDirectoryArtifactDataset, ...] = ()
-    validated_publication_candidate: ValidatedPublicationCandidate | None = None
-
-    @property
-    def dataset_id_by_endpoint_id(self) -> dict[str, str]:
-        """Return the immutable dataset selected for each endpoint."""
-        return {dataset.endpoint_id: dataset.dataset_id for dataset in self.datasets}
-
-    @property
-    def incumbent_dataset_ids(
-        self,
-    ) -> dict[str, str | None]:
-        """Return the current pointer expected before each cutover."""
-        return {
-            dataset.endpoint_id: (
-                dataset.expected_incumbent_dataset_id if dataset.promote_on_cutover else dataset.dataset_id
-            )
-            for dataset in self.datasets
-        }
-
-    @property
-    def promotion_datasets(self) -> list[ProviderDirectoryArtifactDataset]:
-        """Return one promotion candidate per endpoint in lock order."""
-        candidates_by_endpoint_id = {
-            dataset.endpoint_id: dataset for dataset in self.datasets if dataset.promote_on_cutover
-        }
-        return [candidates_by_endpoint_id[endpoint_id] for endpoint_id in sorted(candidates_by_endpoint_id)]
-
-    @property
-    def source_alias_cutover_datasets(
-        self,
-    ) -> list[ProviderDirectoryArtifactDataset]:
-        """Return datasets whose proven source aliases must move at cutover."""
-
-        return [
-            dataset
-            for dataset in self.datasets
-            if (dataset.promote_on_cutover or dataset.reconcile_source_alias_on_cutover)
-        ]
-
-    @property
-    def locked_alias_datasets(self) -> tuple[ProviderDirectoryArtifactDataset, ...]:
-        """Return output aliases plus the full reviewed promotion alias set."""
-        dataset_by_source_id = {dataset.source_id: dataset for dataset in self.datasets}
-        for promotion_alias in self.promotion_aliases:
-            incumbent = dataset_by_source_id.setdefault(
-                promotion_alias.source_id,
-                promotion_alias,
-            )
-            if (
-                incumbent.dataset_id != promotion_alias.dataset_id
-                or incumbent.endpoint_id != promotion_alias.endpoint_id
-            ):
-                raise RuntimeError("provider_directory_artifact_promotion_alias_ambiguous:" + promotion_alias.source_id)
-        return tuple(dataset_by_source_id[source_id] for source_id in sorted(dataset_by_source_id))
-
-    @property
-    def source_endpoint_dataset_tuples(self) -> tuple[tuple[str, str, str], ...]:
-        """Return the source alias mapping that must still hold at cutover."""
-        return tuple(
-            sorted(
-                (
-                    dataset.source_id,
-                    dataset.endpoint_id,
-                    dataset.dataset_id,
-                )
-                for dataset in self.locked_alias_datasets
-            )
-        )
-
-    @property
-    def source_endpoint_tuples(self) -> tuple[tuple[str, str], ...]:
-        """Return the serving alias mapping that must hold before cutover."""
-        return tuple(
-            sorted(
-                (
-                    dataset.source_id,
-                    dataset.serving_endpoint_id or dataset.endpoint_id,
-                )
-                for dataset in self.locked_alias_datasets
-            )
-        )
-
-    @property
-    def published_source_endpoint_tuples(self) -> tuple[tuple[str, str], ...]:
-        """Return the alias mapping expected after atomic publication."""
-        return tuple(
-            sorted(
-                (
-                    dataset.source_id,
-                    (
-                        dataset.endpoint_id
-                        if (dataset.promote_on_cutover or dataset.reconcile_source_alias_on_cutover)
-                        else dataset.serving_endpoint_id or dataset.endpoint_id
-                    ),
-                )
-                for dataset in self.locked_alias_datasets
-            )
-        )
-
-    @property
-    def endpoint_ids(self) -> list[str]:
-        """Return the endpoint rows that serialize artifact cutover."""
-        return sorted(
-            {
-                endpoint_id
-                for dataset in self.locked_alias_datasets
-                for endpoint_id in (
-                    dataset.endpoint_id,
-                    dataset.serving_endpoint_id,
-                )
-                if endpoint_id
-            }
-        )
-
-    @property
-    def source_ids(self) -> list[str]:
-        """Return only aliases included in materialized artifact output."""
-        return sorted({dataset.source_id for dataset in self.datasets})
-
-    @property
-    def locked_source_ids(self) -> list[str]:
-        """Return output and full reviewed promotion aliases to lock."""
-        return sorted({dataset.source_id for dataset in self.locked_alias_datasets})
-
-
-class _PublishedSourceReplacementFence(ProviderDirectoryArtifactDatasetFence):
-    """Keep explicit replacement fences scope-required through dataclass copies."""
-
-
 def _provider_directory_artifact_dataset_selection_sql(
     source_ids: list[str] | tuple[str, ...] | None,
     *,
@@ -14219,35 +13562,6 @@ def _artifact_baseline_policy_sql(
     if require_policy_absent:
         return f"NOT ({baseline_metadata} ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')"
     return "true"
-
-
-@dataclass(frozen=True, slots=True)
-class _ArtifactBaselineProofFragments:
-    dataset_ref: str
-    metadata: str
-    verification: str
-    candidate_alias: str
-    baseline_alias: str
-    baseline_metadata: str
-    baseline_metadata_join: str
-    completion_marker_sql: str
-    baseline_policy_sql: str
-    baseline_contract_sql: str
-    hash_identity_sql: str
-    exact_proof_sql: str
-
-
-@dataclass(frozen=True, slots=True)
-class _ArtifactBaselineProofOptions:
-    dataset_ref: str
-    metadata: str
-    verification: str
-    candidate_alias: str = "dataset"
-    baseline_alias: str = "verification_baseline"
-    completion_proof_required_version: int | None = None
-    reviewed_root_count: int | None = None
-    require_reviewed_root_policy_absent: bool = False
-    use_admission_seals: bool = False
 
 
 def _artifact_baseline_exists_sql(
@@ -15502,18 +14816,6 @@ def _artifact_content_proof_admitted_marker_sql(
     """
 
 
-@dataclass(frozen=True, slots=True)
-class _ArtifactDatasetProjectionOptions:
-    metadata_sealed: str = "false"
-    content_proof_sealed: str = "false"
-    legacy_bounded: str = "false"
-    seal_consistent: str = "true"
-    normalized_receipt_state: str | None = None
-    content_proof_present_sql: str | None = None
-    content_proof_contract_id_sql: str | None = None
-    content_proof_sha256_sql: str | None = None
-
-
 def _artifact_dataset_proof_projection_sql(
     metadata: str,
     options: _ArtifactDatasetProjectionOptions,
@@ -16326,13 +15628,6 @@ def _artifact_dataset_row_identity(
         return None
     serving_endpoint_id = _clean_text(dataset_row_map.get("serving_endpoint_id")) or value_by_name["endpoint_id"] or ""
     return value_by_name, serving_endpoint_id
-
-
-@dataclass(frozen=True)
-class _ArtifactContentProofIdentity:
-    resource_hash_contract: str
-    semantic_projection_as_of: str | None
-    proof_resource_scope: tuple[str, ...] | None
 
 
 def _artifact_content_proof_identity(
@@ -17178,16 +16473,6 @@ def _artifact_scope_source(
     ):
         raise RuntimeError("provider_directory_artifact_candidate_resource_profile_changed:" + dataset_id)
     return scope_source
-
-
-@dataclass(frozen=True, slots=True)
-class _ArtifactPromotionEvidence:
-    dataset_id: str
-    verification_campaign_id: str | None
-    verification_source_scope_hash: str | None
-    completion_proof_required_version: int | None = None
-    completion_proof_cutoff: str | None = None
-    reviewed_root_policy: ReviewedRootPolicy | None = None
 
 
 def _artifact_promotion_source_contract(
@@ -18437,16 +17722,6 @@ def _owned_artifact_scope_name(
     return _provider_directory_artifact_scope_table_prefix(table_name) + "_" + owner_match.group(1)
 
 
-@dataclass(frozen=True)
-class _ArtifactScopeConsumptionOwner:
-    run_id: str
-    build_id: str
-    capacity_geometry_hash: str
-    status: str
-    finished_at: Any
-    consumption: dict[str, Any]
-
-
 def _artifact_scope_owner_from_row(
     owner_row: Any,
 ) -> _ArtifactScopeConsumptionOwner:
@@ -19332,26 +18607,6 @@ async def _materialize_provider_directory_artifact_source_scope(
     if not profile_scope_copy.is_enabled(sys.modules[__name__]):
         await _analyze_artifact_scope_table(schema, table_name)
     return total_rows
-
-
-@dataclass
-class _ArtifactResourceMaterializationState:
-    after_resource_id: str | None = None
-    total_rows: int = 0
-    batch_number: int = 0
-    expected_batch_number: int = 0
-    is_terminal_projection_observed: bool = False
-
-
-@dataclass(frozen=True)
-class _ArtifactResourceMaterializationContext:
-    schema: str
-    table_name: str
-    model: Any
-    dataset: ProviderDirectoryArtifactDataset
-    resource_type: str
-    insert_sql: str
-    batch_size: int
 
 
 _ArtifactScopeBatchProjectionPlan = tuple[
@@ -21183,15 +20438,6 @@ async def _assert_artifact_scope_usage_in_transaction(
     await _assert_provider_directory_profile_wal_budget(admission)
 
 
-@dataclass(frozen=True)
-class _ArtifactScopeMaterializationPlan:
-    source_table: str
-    created_tables: list[str]
-    relation_by_table: dict[str, str]
-    resource_scope_jobs: tuple[tuple[Any, str], ...]
-    model_by_table_name: dict[str, Any]
-
-
 def _artifact_scope_materialization_plan(
     run_id: str | None,
 ) -> _ArtifactScopeMaterializationPlan:
@@ -21245,13 +20491,6 @@ async def _reserve_artifact_scope_layout_wal(*, statement_count: int | None = No
     return await profile_artifact_layout._reserve_artifact_scope_layout_wal(
         sys.modules[__name__], statement_count=statement_count
     )
-
-
-@dataclass(frozen=True)
-class _ArtifactScopeRecoveryCoordinate:
-    base_table_name: str
-    prior_table_name: str
-    current_table_name: str
 
 
 def _artifact_scope_prior_owner(
@@ -23505,37 +22744,6 @@ async def _refresh_bundle_profile_delta_metrics(
     )
 
 
-@dataclass(frozen=True)
-class ProviderDirectoryArtifactPublishRequest:
-    """Typed inputs shared by Provider Directory artifact publication paths."""
-
-    run_id: str | None
-    metrics: dict[str, Any]
-    source_ids: list[str] | tuple[str, ...] | None
-    publish_corroboration: bool
-    publish_artifacts_targets: set[str] | None
-    seen_table: str | None = None
-    address_key_run_id: str | None = None
-    publish_scope_run_id: str | None | object = _PUBLISH_SCOPE_UNSET
-    full_address_artifact_rebuild: bool = False
-
-    @property
-    def effective_publish_scope_run_id(self) -> str | None:
-        """Return the explicit artifact scope or inherit the control run."""
-        if self.publish_scope_run_id is _PUBLISH_SCOPE_UNSET:
-            return self.run_id
-        return cast(str | None, self.publish_scope_run_id)
-
-    @property
-    def address_artifact_source_ids(
-        self,
-    ) -> list[str] | tuple[str, ...] | None:
-        """Return unscoped sources only for a reviewed full address rebuild."""
-        if self.full_address_artifact_rebuild:
-            return None
-        return self.source_ids
-
-
 @contextlib.asynccontextmanager
 async def _prepare_artifact_bundle_from_fence(
     fence: ProviderDirectoryArtifactDatasetFence,
@@ -23941,318 +23149,9 @@ async def _remove_provider_directory_profile_stage_table(
         )
 
 
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileSourceContext:
-    source_id: str
-    endpoint_id: str
-    canonical_api_base: str | None
-    org_name: str | None
-    plan_name: str | None
-    authority_id: str | None = None
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileServingState:
-    status: str
-    operation: str
-    control_generation: int
-    generation_id: str
-    selection_proof_id: str
-    authority_revision: int
-    profile_schema_version: int
-    profile_strategy_version: str
-    source_vector: tuple[tuple[str, str], ...]
-    source_vector_hash: str
-    source_context_vector: tuple[tuple[str, str], ...]
-    source_context_vector_hash: str
-    executable_plan_hash: str
-    targets: dict[str, dict[str, str]]
-    evidence_rows: int
-    profile_rows: int
-    profile_as_of: str
-    published_at: str
-    capacity_geometry_status: str = "legacy_unavailable"
-    capacity_geometry_hash: str | None = None
-    capacity_geometry_json: str | None = None
-    cutover_forecast_hash: str | None = None
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileBuild:
-    schema: str
-    generation_id: str
-    source_ids: tuple[str, ...]
-    retained_source_ids: tuple[str, ...]
-    dataset_ids: tuple[str, ...]
-    profile_as_of: str
-    evidence_stage: str
-    profile_stage: str
-    resume_lineage_hash: str = "0" * 64
-    build_id: str | None = None
-    owner_run_id: str | None = None
-    batch_plan: _ProviderDirectoryProfileBatchPlan | None = None
-    materialization_mode: str = "full_swap"
-    current_source_vector: tuple[tuple[str, str], ...] = ()
-    desired_source_vector: tuple[tuple[str, str], ...] = ()
-    current_source_vector_hash: str | None = None
-    desired_source_vector_hash: str | None = None
-    current_source_context_vector: tuple[tuple[str, str], ...] = ()
-    desired_source_context_vector: tuple[tuple[str, str], ...] = ()
-    current_source_context_vector_hash: str | None = None
-    desired_source_context_vector_hash: str | None = None
-    removed_source_ids: tuple[str, ...] = ()
-    affected_npi_stage: str | None = None
-    selection_proof_id: str | None = None
-    authority_revision: int | None = None
-    serving_state: _ProviderDirectoryProfileServingState | None = None
-    capacity_geometry_status: str = "legacy_unavailable"
-    capacity_geometry_hash: str | None = None
-    capacity_geometry_json: str | None = None
-    named_datasets: tuple[ProviderDirectoryArtifactDataset, ...] = ()
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileEvidenceBatch:
-    kind: str
-    source_id: str | None = None
-    dataset_id: str | None = None
-    fact_type: str | None = None
-    role_bucket_count: int = 1
-    role_bucket: int = 0
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileEvidenceProjection:
-    """Exact read-only cardinality and logical bytes for one fact batch."""
-
-    projected_rows: int
-    projected_logical_bytes: int
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileCompactBatch:
-    kind: str
-    npi_start: int | None = None
-    npi_end: int | None = None
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileBatchPlan:
-    has_existing_artifacts: bool
-    include_copy_batch: bool
-    evidence_batches: tuple[_ProviderDirectoryProfileEvidenceBatch, ...]
-    compact_batches: tuple[_ProviderDirectoryProfileCompactBatch, ...]
-    fingerprint: str
-    evidence_window_size: int = 1
-    compact_window_size: int = 1
-    evidence_waves: tuple[tuple[int, int], ...] = ()
-    compact_waves: tuple[tuple[int, int], ...] = ()
-    materialization_mode: str = "full_swap"
-    current_source_vector_hash: str | None = None
-    desired_source_vector_hash: str | None = None
-    current_source_context_vector_hash: str | None = None
-    desired_source_context_vector_hash: str | None = None
-    removed_source_ids: tuple[str, ...] = ()
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileBatchPlanOptions:
-    npi_batch_size: int = profile_artifact.PROFILE_NPI_BATCH_SIZE
-    compact_ranges: tuple[tuple[int, int], ...] | None = None
-    evidence_window_size: int | None = None
-    compact_window_size: int | None = None
-    materialization_mode: str = "full_swap"
-    current_source_vector_hash: str | None = None
-    desired_source_vector_hash: str | None = None
-    current_source_context_vector_hash: str | None = None
-    desired_source_context_vector_hash: str | None = None
-    removed_source_ids: Iterable[str] = ()
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileBatchExecution:
-    include_copy_batch: bool
-    evidence_batches: tuple[_ProviderDirectoryProfileEvidenceBatch, ...]
-    compact_batches: tuple[_ProviderDirectoryProfileCompactBatch, ...]
-    evidence_window_size: int
-    compact_window_size: int
-    evidence_waves: tuple[tuple[int, int], ...]
-    compact_waves: tuple[tuple[int, int], ...]
-    removed_source_ids: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileBuildCheckpointState:
-    evidence_next_batch: int
-    evidence_total_batches: int
-    profile_next_batch: int
-    profile_total_batches: int
-    state: str
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileIdentityInputs:
-    source_ids: list[str]
-    retained_source_ids: list[str]
-    dataset_ids: list[str]
-    resume_lineage_hash: str
-    batch_plan: _ProviderDirectoryProfileBatchPlan
-    materialization_mode: str
-    current_source_vector: tuple[tuple[str, str], ...]
-    desired_source_vector: tuple[tuple[str, str], ...]
-    current_source_vector_hash: str | None
-    desired_source_vector_hash: str | None
-    current_source_context_vector: tuple[tuple[str, str], ...]
-    desired_source_context_vector: tuple[tuple[str, str], ...]
-    current_source_context_vector_hash: str | None
-    desired_source_context_vector_hash: str | None
-    removed_source_ids: tuple[str, ...]
-    serving_state: _ProviderDirectoryProfileServingState | None
-    initial_targets: profile_initial_contract.InitialTargets | None = None
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileDesiredIdentity:
-    source_ids: list[str]
-    dataset_ids: list[str]
-    source_vector: tuple[tuple[str, str], ...]
-    source_vector_hash: str
-    source_context_vector: tuple[tuple[str, str], ...]
-    source_context_vector_hash: str
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileMaterializationIdentity:
-    materialization_mode: str
-    serving_state: _ProviderDirectoryProfileServingState | None
-    current_source_vector: tuple[tuple[str, str], ...]
-    current_source_vector_hash: str | None
-    current_source_context_vector: tuple[tuple[str, str], ...]
-    current_source_context_vector_hash: str | None
-    removed_source_ids: tuple[str, ...]
-    source_ids: list[str]
-    dataset_ids: list[str]
-    retained_source_ids: list[str]
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileDatabaseCapacityIdentity:
-    """Numeric PostgreSQL assumptions and configured logical relations."""
-
-    wal_lsn: str
-    relations: dict[str, dict[str, Any]]
-    postgres_server_version_num: int
-    postgres_block_size_bytes: int
-    postgres_wal_block_size_bytes: int
-    postgres_wal_segment_size_bytes: int
-    postgres_full_page_writes: bool
-    postgres_wal_compression: str
-    postgres_wal_level: str
-    postgres_wal_log_hints: bool
-    postgres_data_checksums: bool
-    postgres_default_toast_compression: str
-    postgres_checkpoint_timeout_seconds: int
-    postgres_max_wal_size_bytes: int
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileRelationStorageLayout:
-    """Exact relation identity plus name/OID-free cutover structure."""
-
-    exact_fingerprint: str
-    structural_fingerprint: str
-    relation_oid: int
-    toast_oid: int | None
-    main_index_oids: tuple[int, ...]
-    main_index_pages: tuple[int, ...]
-    toast_index_oids: tuple[int, ...]
-    toast_index_pages: tuple[int, ...]
-    toastable_columns: tuple[str, ...]
-    effective_tablespace_oids: tuple[int, ...]
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileCapacityLayout:
-    """Logical names and transient numeric layout measurements."""
-
-    schema_name: str
-    relation_name: str
-    relation_oid: int
-    toast_oid: int | None
-    main_index_oids: tuple[int, ...]
-    main_index_pages: tuple[int, ...]
-    toast_index_oids: tuple[int, ...]
-    toast_index_pages: tuple[int, ...]
-    toastable_columns: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileCapacityAdmission:
-    """Verified one-time lease and its exact executable delta geometry."""
-
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry
-    control_wal_projection: profile_capacity.ProviderDirectoryProfileControlWalProjection
-    lease: VerifiedDatabaseCapacityLease
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity
-    build_id: str
-    run_id: str
-    initial_wal_lsn: str
-    wal_tracker: _ProviderDirectoryProfileWalTracker
-    admitted_identity: _ProviderDirectoryProfileIdentityInputs | None = None
-    initial_wal_offset_bytes: int = 0
-
-
-@dataclass
-class _ProviderDirectoryProfileWalTracker:
-    """Race-safe consumption and outstanding windows under one signed lease."""
-
-    accounted_control_operation_counts: dict[str, int] = field(default_factory=dict)
-    accounted_relation_wal_bytes: dict[str, int] = field(default_factory=dict)
-    completed_relation_classes: set[str] = field(default_factory=set)
-    accounted_metadata_wal_bytes: int = 0
-    pending_relation_wal_bytes: dict[str, int] = field(default_factory=dict)
-    pending_control_wal_bytes: dict[object, int] = field(default_factory=dict)
-    pending_metadata_wal_bytes: int = 0
-    pending_growth_bytes: dict[str, int] = field(default_factory=dict)
-    relation_refs_by_class: dict[str, set[str]] = field(default_factory=dict)
-    target_bytes_before: dict[str, int] = field(default_factory=dict)
-    target_window_totals: dict[str, dict[str, Any]] = field(default_factory=dict)
-    owned_evidence_worker_outcomes: dict[asyncio.Task[Any], dict[str, Any]] = field(default_factory=dict)
-    owned_evidence_wave_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_evidence_wave_native_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_evidence_preflight_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_evidence_preflight_native_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_compact_worker_outcomes: dict[asyncio.Task[Any], dict[str, Any]] = field(default_factory=dict)
-    owned_control_maintenance_outcome: profile_owned_wal.OwnedWalTransaction | None = None
-    owned_control_maintenance_custody: dict[str, Any] | None = None
-    owned_control_transaction_groups: list[dict[str, Any]] = field(default_factory=list)
-    owned_control_admission_group: dict[str, Any] | None = None
-    owned_compact_wave_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_compact_wave_native_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_compact_preflight_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    owned_compact_preflight_native_outcomes: list[dict[str, Any]] = field(default_factory=list)
-    unresolved_window: bool = False
-    mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-
 _PROFILE_CAPACITY_MUTATION_WINDOW = contextvars.ContextVar(
     "provider_directory_profile_capacity_mutation_window", default=None
 )
-
-
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileCutoverCapacityForecast:
-    """Canonical versioned projection frozen before the first target DML."""
-
-    target_projection: profile_capacity.ProviderDirectoryProfileDeltaProjection
-    metadata_projection: profile_capacity.ProviderDirectoryProfileMetadataProjection
-    forecast_hash: str
-    forecast_json: str
-    wal_start_lsn: str
-    wal_bytes_before: int
-    evidence_target_bytes_before: int
-    profile_target_bytes_before: int
 
 
 def _provider_directory_profile_capacity_geometry_identity(
@@ -25588,29 +24487,6 @@ async def _provider_directory_profile_capacity_acceptance_time(
     return accepted_at.astimezone(datetime.timezone.utc)
 
 
-class _ProfileAdmissionWorkload(NamedTuple):
-    """Read-only capacity inputs resolved before lease verification."""
-
-    limits: profile_capacity_runtime.ProviderDirectoryProfileCapacityLimits
-    limits_payload: dict[str, Any]
-    limits_sha256: str
-    artifact_projection: _ProviderDirectoryArtifactScopeExactProjection
-    database_pool_size: int
-    artifact_worker_count: int
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity
-    batch_plan: _ProviderDirectoryProfileBatchPlan
-    control_wal_plan_input: profile_capacity.ProfileControlWalPlanInput
-    initial_receipt_layout: Any = None
-
-
-@dataclass(frozen=True)
-class _ProfileAdmissionGeometry:
-    """Capacity geometry and its revalidated control-WAL projection."""
-
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry
-    control_wal_projection: profile_capacity.ProviderDirectoryProfileControlWalProjection
-
-
 def _validated_admission_run_id(
     run_id: str | None,
     control_run_id: str | None,
@@ -26492,24 +25368,6 @@ _PROFILE_ACTIVE_RUN_STATUSES = (
     "finalizing",
     "canceling",
 )
-
-
-class _ProfileCapacityPreflightServing(NamedTuple):
-    state: _ProviderDirectoryProfileServingState
-    payload: dict[str, Any]
-    payload_sha256: str
-
-
-class _ProfileCapacityReceiptContext(NamedTuple):
-    workload: _ProfileAdmissionWorkload
-    geometry_state: _ProfileAdmissionGeometry
-    runtime_observation: Mapping[str, Any]
-    serving: _ProfileCapacityPreflightServing
-    quiescence: Mapping[str, Any]
-    quiescence_sha256: str
-    receipt_storage: Mapping[str, Any]
-    issued_at: datetime.datetime
-    observed_at: datetime.datetime
 
 
 def _profile_capacity_preflight_serving_payload(
@@ -30123,18 +28981,6 @@ def _validate_profile_build_admission(
         raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_serving_target_changed")
 
 
-@dataclass(frozen=True)
-class _ProviderDirectoryProfileBuildCoordinates:
-    build_id: str
-    evidence_stage: str
-    profile_stage: str
-    affected_npi_stage: str | None
-    profile_as_of: str
-    capacity_geometry_status: str
-    capacity_geometry_hash: str | None
-    capacity_geometry_json: str | None
-
-
 def _profile_build_coordinates(
     identity: _ProviderDirectoryProfileIdentityInputs,
 ) -> _ProviderDirectoryProfileBuildCoordinates:
@@ -30720,28 +29566,6 @@ def _provider_directory_profile_adoption_result(
     ):
         raise RuntimeError("provider_directory_profile_serving_adoption_invalid")
     return adoption_result_by_name
-
-
-@dataclass(frozen=True)
-class _ProfileAdoptionTargets:
-    profile_ref: str
-    evidence_ref: str
-    targets: dict[str, dict[str, str]]
-    generation_id: str
-
-
-@dataclass(frozen=True)
-class _ProfileAdoptionCandidate:
-    generation_id: str
-    selection_result: Mapping[str, Any]
-    source_vector: tuple[tuple[str, str], ...]
-    source_context_vector: tuple[tuple[str, str], ...]
-    profile_as_of: str
-    targets: dict[str, dict[str, str]]
-    profile_rows: int
-    evidence_rows: int
-    published_at: Any
-    executable_plan_hash: str
 
 
 async def _locked_profile_adoption_target_oids(
@@ -34383,30 +33207,6 @@ async def _execute_compact_insert(statement, **params):
     return await profile_payload_custody.execute(sys.modules[__name__], custody)
 
 
-@dataclass(frozen=True)
-class _ProfileCompactStageContext:
-    evidence_stage_ref: str
-    profile_stage_ref: str
-    evidence_target_ref: str
-    affected_npi_ref: str | None
-    is_source_delta: bool
-    should_copy_unaffected_profiles: bool
-    copy_profiles_sql: str
-    profile_sql_args_by_name: dict[str, Any]
-    profile_insert_sql: Any
-    profile_count_sql: Any
-    profile_params_by_name: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class _ProfileCompactStageRefs:
-    evidence_stage_ref: str
-    profile_stage_ref: str
-    evidence_target_ref: str
-    affected_npi_ref: str | None
-    is_source_delta: bool
-
-
 def _profile_compact_stage_refs(
     build: _ProviderDirectoryProfileBuild,
 ) -> _ProfileCompactStageRefs:
@@ -35855,29 +34655,6 @@ def _network_catalog_stage_table_name(run_id: str | None = None) -> str:
     return f"{PROVIDER_DIRECTORY_NETWORK_CATALOG_STAGE_PREFIX}_{digest}"
 
 
-def _provider_directory_network_catalog_columns() -> tuple[str, ...]:
-    return (
-        "source_id",
-        "network_resource_id",
-        "provider_directory_network_name",
-        "provider_directory_network_key",
-        "provider_directory_issuer_key",
-        "provider_directory_issuer_network_match_key",
-        "aliases",
-        "refs",
-        "source_resource_counts",
-        "insurance_plan_ref_count",
-        "practitioner_role_ref_count",
-        "organization_affiliation_ref_count",
-        "distinct_ref_count",
-        "source_org_name",
-        "source_plan_name",
-        "canonical_api_base",
-        "observed_at",
-        "published_at",
-    )
-
-
 def provider_directory_network_catalog_table_sql(
     db_schema: str | None = None,
     table_name: str | None = None,
@@ -36043,20 +34820,6 @@ async def _network_catalog_scope_sources(
         run_id=run_id,
     )
     return _clean_source_id_list([source_row[0] for source_row in source_rows])
-
-
-def _provider_directory_network_catalog_scope_filter(
-    alias: str,
-    *,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-) -> str:
-    clauses: list[str] = []
-    if run_id:
-        clauses.append(f"{alias}.last_seen_run_id = CAST(:run_id AS varchar)")
-    if source_ids:
-        clauses.append(f"{alias}.source_id = ANY(CAST(:source_ids AS varchar[]))")
-    return "".join(f"\n             AND {clause}" for clause in clauses)
 
 
 def provider_directory_network_catalog_insert_sql(
@@ -36629,12 +35392,6 @@ def _json_columns(table) -> set[str]:
         if "JSON" in type_name:
             json_column_names.add(column.name)
     return json_column_names
-
-
-def _json_default(value: Any) -> Any:
-    if isinstance(value, (datetime.date, datetime.datetime)):
-        return value.isoformat()
-    return str(value)
 
 
 def _strip_postgres_nuls(value: Any) -> Any:
@@ -40862,27 +39619,6 @@ def _synthetic_position_page_identity(
     return ordered_identities, page_fingerprint
 
 
-def _synthetic_position_resume_guard(
-    resume_state: PaginationResumeState | None,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if resume_state is None:
-        return (), ()
-    guard = resume_state.completeness.get(SYNTHETIC_POSITION_PAGE_GUARD_KEY)
-    if not isinstance(guard, dict) or guard.get("strategy_version") != (SYNTHETIC_POSITION_PAGE_GUARD_VERSION):
-        return (), ()
-    resource_identities = guard.get("resource_identities")
-    recent_page_fingerprints = guard.get("recent_page_fingerprints")
-    if not isinstance(resource_identities, list) or not all(
-        isinstance(resource_identity, str) for resource_identity in resource_identities
-    ):
-        return (), ()
-    if not isinstance(recent_page_fingerprints, list) or not all(
-        isinstance(page_fingerprint, str) and page_fingerprint for page_fingerprint in recent_page_fingerprints
-    ):
-        return (), ()
-    return tuple(resource_identities), tuple(recent_page_fingerprints)
-
-
 def _synthetic_position_resume_guard_error(
     source_record: dict[str, Any],
     resume_state: PaginationResumeState | None,
@@ -40902,45 +39638,6 @@ def _synthetic_position_resume_guard_error(
     if not recent_page_fingerprints:
         return "pagination_page_guard_missing"
     return None
-
-
-def _synthetic_position_page_guard_error(
-    page_identity: tuple[tuple[str, ...], str] | None,
-    previous_resource_identities: tuple[str, ...],
-    recent_page_fingerprints: tuple[str, ...],
-) -> str | None:
-    if page_identity is None:
-        return None
-    resource_identities, page_fingerprint = page_identity
-    identity_set = set(resource_identities)
-    if len(identity_set) != len(resource_identities):
-        return "pagination_page_repeated"
-    if page_fingerprint in recent_page_fingerprints:
-        return "pagination_page_repeated"
-    if identity_set.intersection(previous_resource_identities):
-        return "pagination_page_repeated"
-    return None
-
-
-def _synthetic_position_page_guard_completeness(
-    page_identity: tuple[tuple[str, ...], str] | None,
-    recent_page_fingerprints: tuple[str, ...],
-    *,
-    cached_total: int | None = None,
-) -> dict[str, Any] | None:
-    if page_identity is None:
-        return None
-    resource_identities, page_fingerprint = page_identity
-    completeness_by_field = {bcbs_minnesota.CACHE_TOTAL_KEY: cached_total} if cached_total is not None else {}
-    return {
-        **completeness_by_field,
-        SYNTHETIC_POSITION_PAGE_GUARD_KEY: {
-            "strategy_version": SYNTHETIC_POSITION_PAGE_GUARD_VERSION,
-            "resource_identities": list(resource_identities),
-            "page_fingerprint": page_fingerprint,
-            "recent_page_fingerprints": list(recent_page_fingerprints),
-        },
-    }
 
 
 def _pagination_host_key(url_or_host: str | None) -> str | None:
@@ -40963,144 +39660,6 @@ def _is_trusted_fhir_pagination_url(
 ) -> bool:
     """Apply the shared source continuation policy."""
     return source_selection.is_trusted_fhir_pagination_url(sys.modules[__name__], source_record, current_url, next_url)
-
-
-def _is_idaho_medicaid_query_valid(
-    parsed_next: urllib.parse.SplitResult,
-    resource_type: str,
-) -> bool:
-    """Validate Idaho's opaque cursor and optional bounded query context."""
-
-    query_items = urllib.parse.parse_qsl(
-        parsed_next.query,
-        keep_blank_values=True,
-    )
-    allowed_names = {"ct", "_count", "_profile"}
-    if any(query_name.lower() not in allowed_names for query_name, _value in query_items):
-        return False
-    cursor_values = [query_value for query_name, query_value in query_items if query_name.lower() == "ct"]
-    count_values = [query_value for query_name, query_value in query_items if query_name.lower() == "_count"]
-    profile_values = [query_value for query_name, query_value in query_items if query_name.lower() == "_profile"]
-    if len(cursor_values) != 1 or not cursor_values[0]:
-        return False
-    if count_values and (len(count_values) != 1 or not count_values[0].isdigit() or int(count_values[0]) <= 0):
-        return False
-    expected_profiles = IDAHO_MEDICAID_RESOURCE_PROFILES.get(resource_type)
-    return not profile_values or (
-        len(profile_values) == 1 and frozenset(profile_values[0].split(",")) == expected_profiles
-    )
-
-
-def _url_https_port(parsed_url: urllib.parse.SplitResult) -> int:
-    """Return the effective HTTPS port, or zero for an invalid port."""
-
-    try:
-        return parsed_url.port or 443
-    except ValueError:
-        return 0
-
-
-def _resolved_idaho_medicaid_next_url(
-    current_url: str,
-    next_url: str,
-) -> str:
-    """Accept Idaho Medicaid's exact alternate-host continuation URLs."""
-
-    parsed_base = urllib.parse.urlsplit(IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE)
-    parsed_current = urllib.parse.urlsplit(current_url)
-    parsed_next = urllib.parse.urlsplit(next_url)
-    base_path = parsed_base.path.rstrip("/")
-    current_path = parsed_current.path.rstrip("/")
-    resource_type = current_path[len(base_path) :].strip("/")
-    allowed_current_hosts = {
-        (parsed_base.hostname or "").lower(),
-        (urllib.parse.urlsplit(IDAHO_MEDICAID_LEGACY_PROVIDER_DIRECTORY_BASE).hostname or "").lower(),
-        IDAHO_MEDICAID_PAGINATION_HOST,
-    }
-    is_allowlisted = (
-        parsed_current.scheme.lower() == "https"
-        and (parsed_current.hostname or "").lower() in allowed_current_hosts
-        and _url_https_port(parsed_current) == 443
-        and parsed_current.username is None
-        and parsed_current.password is None
-        and current_path == f"{base_path}/{resource_type}"
-        and resource_type in DEFAULT_RESOURCES
-        and parsed_next.scheme.lower() == "https"
-        and (parsed_next.hostname or "").lower() == IDAHO_MEDICAID_PAGINATION_HOST
-        and _url_https_port(parsed_next) == 443
-        and parsed_next.username is None
-        and parsed_next.password is None
-        and not parsed_next.fragment
-        and parsed_next.path.rstrip("/") == current_path
-        and _is_idaho_medicaid_query_valid(parsed_next, resource_type)
-    )
-    if not is_allowlisted:
-        raise ValueError("untrusted_idaho_medicaid_pagination_link")
-    return next_url
-
-
-def _current_version_census_page_count(request_url: str) -> int:
-    """Return the one positive page count from a reviewed traversal URL."""
-
-    page_count_values = [
-        query_value
-        for query_name, query_value in urllib.parse.parse_qsl(
-            urllib.parse.urlsplit(request_url).query,
-            keep_blank_values=True,
-        )
-        if query_name.lower() == "_count"
-    ]
-    if len(page_count_values) != 1 or not page_count_values[0].isdigit() or int(page_count_values[0]) <= 0:
-        raise ValueError("provider_directory_current_version_census_page_count_invalid")
-    return int(page_count_values[0])
-
-
-def _resolved_current_version_census_continuation(
-    source_record: dict[str, Any],
-    current_url: str,
-    next_link: str,
-    resource_type: str | None,
-    page_entry_count: int | None,
-    pre_total: int | None,
-) -> CurrentVersionCensusContinuation | None:
-    """Resolve one bound continuation and retain its neutral hop identity."""
-
-    census_contract = current_version_census_contract(source_record)
-    if census_contract is None:
-        return None
-    if resource_type is None or page_entry_count is None or pre_total is None:
-        raise ValueError("provider_directory_current_version_census_page_state_required")
-    page_count = _current_version_census_page_count(current_url)
-    return resolved_current_version_census_next_url(
-        census_contract,
-        resource_type,
-        current_url,
-        next_link,
-        page_entry_count=page_entry_count,
-        expected_page_count=page_count,
-        pre_total=pre_total,
-    )
-
-
-def _resolved_current_version_census_page_url(
-    source_record: dict[str, Any],
-    current_url: str,
-    next_link: str,
-    resource_type: str | None,
-    page_entry_count: int | None,
-    pre_total: int | None,
-) -> str | None:
-    """Resolve one reviewed continuation or report no bound contract."""
-
-    continuation = _resolved_current_version_census_continuation(
-        source_record,
-        current_url,
-        next_link,
-        resource_type,
-        page_entry_count,
-        pre_total,
-    )
-    return continuation.url if continuation is not None else None
 
 
 def _resolved_fhir_next_url(
@@ -41211,43 +39770,6 @@ def _resolved_aetna_commercial_next_url(
     return next_url
 
 
-def _validated_offset_pagination_parts(
-    api_base: str,
-    current_url: str,
-    next_url: str,
-) -> tuple[urllib.parse.SplitResult, urllib.parse.SplitResult, str]:
-    canonical_base = urllib.parse.urlsplit(api_base)
-    parsed_current = urllib.parse.urlsplit(current_url)
-    parsed_next = urllib.parse.urlsplit(next_url)
-    allowed_hosts = {canonical_base.netloc.lower()}
-    if api_base == NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE:
-        allowed_hosts.add(NEBRASKA_DHHS_PAGINATION_HOST)
-    current_resource_prefix = f"{canonical_base.path.rstrip('/')}/"
-    resource_type = (
-        parsed_current.path[len(current_resource_prefix) :]
-        if parsed_current.path.startswith(current_resource_prefix)
-        else ""
-    )
-    next_query_items = urllib.parse.parse_qsl(
-        parsed_next.query,
-        keep_blank_values=True,
-    )
-    next_offsets = [offset_value for key, offset_value in next_query_items if key in {"_getpagesoffset", "_offset"}]
-    allowed_paths = {canonical_base.path, parsed_current.path}
-    is_allowlisted = (
-        parsed_next.scheme.lower() == canonical_base.scheme
-        and parsed_next.netloc.lower() in allowed_hosts
-        and parsed_next.path in allowed_paths
-        and not parsed_next.fragment
-        and resource_type in DEFAULT_RESOURCES
-        and len(next_offsets) == 1
-        and next_offsets[0].isdigit()
-    )
-    if not is_allowlisted:
-        raise ValueError("untrusted_offset_pagination_link")
-    return canonical_base, parsed_current, next_offsets[0]
-
-
 def _resolved_offset_next_url(
     api_base: str,
     current_url: str,
@@ -41285,52 +39807,12 @@ def _resolved_offset_next_url(
     )
 
 
-def _resolved_molina_next_url(current_url: str, next_url: str) -> str:
-    """Retain the shared facade for existing continuation callers."""
-    return molina.resolved_next_url(current_url, next_url, DEFAULT_RESOURCES)
-
-
-class _PublicBulkResolver(aiohttp.abc.AbstractResolver):
-    """Resolve Bulk Data hosts once and reject every non-public address."""
-
-    def __init__(self) -> None:
-        self._resolver = aiohttp.DefaultResolver()
-
-    async def resolve(
-        self,
-        host: str,
-        port: int = 0,
-        family: socket.AddressFamily = socket.AF_INET,
-    ) -> list[dict[str, Any]]:
-        """Return resolver answers only when every address is globally routable."""
-        resolved_hosts = await self._resolver.resolve(host, port, family)
-        for resolved_host in resolved_hosts:
-            try:
-                address = ipaddress.ip_address(str(resolved_host.get("host") or ""))
-            except ValueError as exc:
-                raise OSError("bulk_export_non_public_dns_address") from exc
-            if not address.is_global:
-                raise OSError("bulk_export_non_public_dns_address")
-        return resolved_hosts
-
-    async def close(self) -> None:
-        """Close the delegated aiohttp resolver."""
-        await self._resolver.close()
-
-
 def _bulk_client_session() -> aiohttp.ClientSession:
     connector = aiohttp.TCPConnector(
         resolver=_PublicBulkResolver(),
         ttl_dns_cache=300,
     )
     return aiohttp.ClientSession(connector=connector)
-
-
-def _bulk_checkpoint_lease_seconds() -> int:
-    return max(
-        BULK_EXPORT_MIN_LEASE_SECONDS,
-        min(BULK_EXPORT_DEFAULT_LEASE_SECONDS, BULK_EXPORT_MAX_LEASE_SECONDS),
-    )
 
 
 def _bulk_capability_refresh_attempt_limit() -> int:
@@ -52977,8 +51459,8 @@ def _linked_resource_candidate_urls(
 
 def _row_reference_values(row: dict[str, Any], fields: tuple[str, ...]) -> list[str]:
     values: list[str] = []
-    for field in fields:
-        value = row.get(field)
+    for field_name in fields:
+        value = row.get(field_name)
         if isinstance(value, str):
             cleaned = _clean_text(value)
             if cleaned:
@@ -52993,9 +51475,9 @@ def _row_linked_reference_candidates(
     fields_by_target: dict[str, tuple[str, ...]],
 ) -> Iterable[tuple[str, str, str]]:
     for target_resource_type, fields in fields_by_target.items():
-        for field in fields:
-            for reference in _row_reference_values(row, (field,)):
-                yield target_resource_type, reference, field
+        for field_name in fields:
+            for reference in _row_reference_values(row, (field_name,)):
+                yield target_resource_type, reference, field_name
 
 
 def _linked_reference_candidates(
@@ -53011,12 +51493,12 @@ def _linked_resource_refs(
 ) -> list[tuple[str, str, str, str]]:
     refs: list[tuple[str, str, str, str]] = []
     seen_resource_keys: set[tuple[str, str]] = set()
-    for target_resource_type, reference, field in _linked_reference_candidates(rows_by_resource):
+    for target_resource_type, reference, field_name in _linked_reference_candidates(rows_by_resource):
         key = _reference_resource_key(reference, target_resource_type)
         if not key or key in seen_resource_keys:
             continue
         seen_resource_keys.add(key)
-        refs.append((target_resource_type, key[1], reference, field))
+        refs.append((target_resource_type, key[1], reference, field_name))
     return refs
 
 
@@ -55596,15 +54078,6 @@ def _can_limit_accept_more(current: int, limit: int) -> bool:
     return limit <= 0 or current < limit
 
 
-def _stable_identity_json(value: Any) -> str:
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        default=_json_default,
-    )
-
-
 def _alohr_graphql_acquisition_contract(
     source: dict[str, Any],
 ) -> dict[str, Any] | None:
@@ -55658,10 +54131,6 @@ def _resource_import_group_key(source: dict[str, Any]) -> tuple[str, str, tuple[
         json.dumps(credential_descriptor_by_field or {}, sort_keys=True, default=str),
         _resource_endpoint_signature(source),
     )
-
-
-def _identity_hash(value: Any) -> str:
-    return hashlib.sha256(_stable_identity_json(value).encode("utf-8")).hexdigest()
 
 
 def _provider_directory_endpoint_metadata(
@@ -56159,12 +54628,6 @@ def _pagination_checkpoint_context(
     )
 
 
-def _pagination_checkpoint_guard_key(
-    context: PaginationCheckpointContext,
-) -> str:
-    return f"provider-directory-pagination:{context.canonical_api_base}"
-
-
 async def _open_pagination_checkpoint_guard_connection() -> Any:
     if db.engine is None:
         await db.connect()
@@ -56406,23 +54869,6 @@ def _dataset_resource_hash_contract(
         return persisted_resource_hash_contract(metadata)
     except ValueError as exc:
         raise RuntimeError("provider_directory_resource_hash_contract_invalid") from exc
-
-
-def _validated_semantic_projection_as_of(value: Any) -> str:
-    """Validate one canonical root-scoped projection date."""
-
-    if value is None:
-        raise RuntimeError("provider_directory_semantic_projection_as_of_missing")
-    if type(value) is not str or len(value) != 10 or value != value.strip():
-        raise RuntimeError("provider_directory_semantic_projection_as_of_invalid")
-    projection_as_of = value
-    try:
-        projection_date = datetime.date.fromisoformat(projection_as_of)
-    except ValueError as error:
-        raise RuntimeError("provider_directory_semantic_projection_as_of_invalid") from error
-    if projection_date.isoformat() != projection_as_of:
-        raise RuntimeError("provider_directory_semantic_projection_as_of_invalid")
-    return projection_as_of
 
 
 def _dataset_semantic_projection_as_of(
@@ -60057,65 +58503,6 @@ def _merge_alohr_resource_diagnostic(
     }
 
 
-AlohrAppendCallback = Callable[
-    [dict[type, list[dict[str, Any]]], str, dict[str, Any]],
-    None,
-]
-
-
-@dataclass(frozen=True)
-class AlohrGraphQLImportOptions:
-    per_resource_limit: int
-    page_limit: int
-    timeout: int
-    run_id: str | None
-    stale_cleanup: bool
-    seen_table: str | None
-    checkpoint_context: PaginationCheckpointContext | None
-    resume_required_entries: set[str] | None
-    dataset_id: str | None = None
-    resource_hash_contract: str | None = None
-    semantic_projection_as_of: str | None = None
-
-
-@dataclass
-class AlohrGraphQLImportState:
-    source_ids: list[str]
-    compatibility_source_id: str
-    selected_resource_types: set[str]
-    canonical_api_base: str
-    options: AlohrGraphQLImportOptions
-    source_counts_by_resource: dict[str, int]
-    diagnostics_by_resource: dict[str, dict[str, Any]] = field(default_factory=dict)
-    checkpoint_diagnostics_by_resource: dict[str, dict[str, Any]] = field(default_factory=dict)
-    stats_by_resource: dict[str, dict[str, Any]] = field(default_factory=dict)
-    stale_counts_by_resource: dict[str, int] = field(default_factory=dict)
-    stale_ready_source_ids_by_resource: dict[str, list[str]] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class AlohrGraphQLStreamSpec:
-    query: str
-    root_key: str
-    item_key: str
-    append_item: AlohrAppendCallback
-    resource_types: tuple[str, ...]
-    checkpoint_resource_type: str
-
-
-@dataclass
-class AlohrGraphQLStreamState:
-    current_locator: str | None
-    pages_fetched: int
-    rows_fetched: int
-    recent_locator_hashes: list[str]
-    visited_locator_hashes: set[str]
-    written_counts_by_resource: dict[str, int] = field(default_factory=dict)
-    error: str | None = None
-    is_row_limit_reached: bool = False
-    is_page_limit_reached: bool = False
-
-
 def _initialize_alohr_graphql_import_state(
     source_group: list[dict[str, Any]],
     resource_types: list[str],
@@ -61485,22 +59872,6 @@ def _endpoint_dataset_publication_metadata(
         ),
     }
     return metadata
-
-
-def _sanitized_resource_diagnostics(
-    diagnostics: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Remove internal replay evidence from operational/status payloads."""
-
-    return {
-        resource_type: {
-            field_name: field_value
-            for field_name, field_value in diagnostic.items()
-            if field_name != _SERVER_ISSUED_SUBSET_INTERNAL_REPLAY_KEY
-        }
-        for resource_type, diagnostic in diagnostics.items()
-        if isinstance(diagnostic, Mapping)
-    }
 
 
 def _is_endpoint_dataset_publishable(
@@ -64005,22 +62376,6 @@ ResourceImportGroupResult = tuple[
 ]
 
 
-@dataclass(frozen=True)
-class ResourceImportGroupFailure:
-    """Describe one settled source-group failure without retaining its payload."""
-
-    source_ids: tuple[str, ...]
-    error_type: str
-
-
-class ResourceImportProgressFailure(RuntimeError):
-    """Keep shared progress failures batch-fatal across source isolation."""
-
-
-class ResourceImportControlPlaneFailure(RuntimeError):
-    """Keep cancellation-authority failures batch-fatal across source isolation."""
-
-
 async def _raise_if_resource_import_cancelled(
     cancel_ctx: dict[str, Any] | None,
     cancel_task: dict[str, Any] | None,
@@ -64449,29 +62804,6 @@ def _provider_directory_progress_counts_snapshot(
             high_water_by_resource.get(resource_type, 0),
         )
     return dict(high_water_by_resource)
-
-
-@dataclass(frozen=True)
-class ResourceGroupScanOptions:
-    per_resource_limit: int
-    page_limit: int
-    page_count: int
-    timeout: int
-    run_id: str | None
-    stream_batch_size: int
-    cancel_ctx: dict[str, Any] | None
-    cancel_task: dict[str, Any] | None
-    bulk_export: bool
-    bulk_export_max_pending_seconds: int
-    resource_deadline_seconds: int
-    linked_resource_limit: int
-    stale_cleanup: bool
-    seen_stage_table: str | None
-    scan_role_reverse_lookup_planned: bool
-    source_concurrency: int
-    requested_resource_concurrency: int
-    checkpointing_enabled: bool
-    deferred_materialization: bool
 
 
 @dataclass
@@ -66917,75 +65249,6 @@ async def shutdown(ctx: dict[str, Any]) -> None:
     ctx.setdefault("context", {})["finished_at"] = _now().isoformat()
 
 
-@dataclass(frozen=True, kw_only=True)
-class _ProviderDirectoryFhirCommandOptions:
-    test_mode: bool = False
-    seed_db_path: str | None = None
-    seed_db_url: str | None = None
-    retest_results_path: str | None = None
-    retest_results_url: str | None = None
-    run_id: str | None = None
-    retry_of_run_id: str | None = None
-    provider_directory_pagination_root_run_id: str | None = None
-    restart_expired_current_census_slice: bool = True
-    allow_retained_pagination_reset: bool = True
-    provider_directory_acquisition_strategy: str | None = None
-    provider_directory_census_cutoff: str | None = None
-    source_ids: list[str] | tuple[str, ...] | str | None = None
-    limit: int | None = None
-    source_query: str | None = None
-    refresh_preset: str | None = None
-    include_supplemental_catalogs: bool | None = None
-    cms_sma_endpoint_directory_path: str | None = None
-    cms_sma_endpoint_directory_url: str | None = None
-    seed_only: bool = False
-    probe: bool = True
-    import_resources: bool = False
-    uhc_catalog_set_sha256: str | None = None
-    cms_npd_rollback_vector_sha256: str | None = None
-    cms_npd_rollback_root_run_id: str | None = None
-    cms_npd_retained_operation: str | None = None
-    cms_npd_retained_vector_sha256: str | None = None
-    cms_npd_retained_receipt_sha256: str | None = None
-    dataset_rehydrate_only: bool = False
-    rehydrate_dataset_id: str | None = None
-    rehydrate_acquisition_root_run_id: str | None = None
-    rehydrate_resources: list[str] | tuple[str, ...] | str | None = None
-    rehydrate_batch_size: int | None = None
-    canonical_backfill_only: bool = False
-    contact_backfill_only: bool = False
-    dataset_followup_only: bool = False
-    publish_artifacts_only: bool = False
-    full_address_artifact_rebuild: bool = False
-    publish_artifacts_targets: list[str] | tuple[str, ...] | str | None = None
-    publish_corroboration: bool | None = None
-    full_refresh: bool = False
-    force_reimport: bool = False
-    stale_cleanup: bool | None = None
-    publish_artifacts: bool | None = None
-    publish_after_acquisition: bool = False
-    defer_typed_materialization: bool = False
-    publish_source_dataset_only: bool = False
-    rest_page_prefetch: bool | None = None
-    open_only: bool = True
-    include_auth_required: bool = False
-    credential_config_file: str | None = None
-    resources: str | None = None
-    resource_limit: int | None = None
-    resource_deadline_seconds: int | None = None
-    linked_resource_limit: int | None = None
-    linked_resource_deadline_seconds: int | None = None
-    page_limit: int | None = None
-    page_count: int | None = None
-    stream_batch_size: int | None = None
-    bulk_export: bool | None = None
-    bulk_export_max_pending_seconds: int | None = None
-    source_concurrency: int | None = None
-    resource_scan_concurrency: int | None = None
-    concurrency: int | None = None
-    timeout: int | None = None
-
-
 async def run_provider_directory_fhir_command(
     **command_fields: Any,
 ) -> dict[str, Any]:
@@ -67012,79 +65275,11 @@ async def run_provider_directory_fhir_command(
         await shutdown(runtime_context_by_key)
 
 
-run_provider_directory_fhir_command.__annotations__ = {
-    **_ProviderDirectoryFhirCommandOptions.__annotations__,
-    "return": "dict[str, Any]",
-}
-run_provider_directory_fhir_command.__signature__ = inspect.signature(_ProviderDirectoryFhirCommandOptions).replace(
-    return_annotation="dict[str, Any]"
-)
+bind_command_signature(run_provider_directory_fhir_command, ProviderDirectoryFhirCommandOptions)
 
 
 main = run_provider_directory_fhir_command
 main.__name__ = "main"
-
-
-def _clean_source_id_list(raw_source_ids: Any) -> list[str]:
-    if raw_source_ids in (None, ""):
-        return []
-    if isinstance(raw_source_ids, str):
-        source_id_values = raw_source_ids.split(",")
-    elif isinstance(raw_source_ids, (bytes, bytearray, dict)) or not hasattr(raw_source_ids, "__iter__"):
-        source_id_values = (raw_source_ids,)
-    else:
-        source_id_values = raw_source_ids
-    cleaned_source_ids: list[str] = []
-    seen_source_ids: set[str] = set()
-    for source_id_candidate in source_id_values:
-        source_id_text = _clean_text(source_id_candidate)
-        if not source_id_text or source_id_text in seen_source_ids:
-            continue
-        seen_source_ids.add(source_id_text)
-        cleaned_source_ids.append(source_id_text)
-    return cleaned_source_ids
-
-
-_PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS = (
-    "source_ids",
-    "source_id",
-    "provider_directory_source_ids",
-    "provider_directory_source_id",
-)
-
-
-def _provider_directory_artifact_publication_source_scope(
-    task: dict[str, Any],
-    census_request: Any,
-) -> tuple[list[str], bool]:
-    """Resolve artifact source scope and reject empty explicit selectors."""
-
-    requested_source_ids = (
-        [census_request.source_id]
-        if census_request is not None
-        else _clean_source_id_list(
-            task.get("source_ids")
-            or task.get("source_id")
-            or task.get("provider_directory_source_ids")
-            or task.get("provider_directory_source_id")
-        )
-    )
-    has_explicit_source_scope = census_request is not None or any(
-        task.get(field_name) is not None for field_name in _PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS
-    )
-    is_exact_global_profile_scope = (
-        task.get("require_complete_global_profile_fence") is True
-        and task.get("source_ids") == []
-        and all(task.get(field_name) is None for field_name in _PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS[1:])
-    )
-    if (
-        task.get("publish_artifacts_only") is True
-        and has_explicit_source_scope
-        and not requested_source_ids
-        and not is_exact_global_profile_scope
-    ):
-        raise RuntimeError("provider_directory_artifact_source_ids_empty")
-    return requested_source_ids, has_explicit_source_scope
 
 
 def _scope_source_rows(
@@ -67107,28 +65302,10 @@ def _scope_source_rows(
     return [rows_by_source_id[source_id] for source_id in requested_source_ids]
 
 
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE = "provider_directory_address_overlay"
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX = "provider_directory_address_overlay_stage"
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT = 16
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CATALOG_SCAN_LIMIT = 512
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT = 16384
 PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS = 6 * 60 * 60
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH = 12
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_LEGACY_IDENTIFIER_HEX_LENGTH = 16
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH = 10
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH = (
-    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH
-    + PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH
-)
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES = (
-    "source_record_idx",
-    "npi_idx",
-    "npi_premise_key_idx",
-    "address_key_idx",
-    "source_idx",
-    "phone_idx",
-    "source_run_resource_idx",
-)
 
 
 async def _address_alias_generation(schema: str) -> int:
@@ -67198,147 +65375,6 @@ def _address_overlay_stage_table_name(run_id: str | None = None) -> str:
             :PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH
         ]
     return f"{PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX}_{digest}"
-
-
-def _address_overlay_stage_owner_token(run_id: str) -> str:
-    return hashlib.sha1(f"run:{run_id}".encode("utf-8", errors="ignore")).hexdigest()[
-        :PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH
-    ]
-
-
-def _is_address_overlay_stage_table_name(table_name: str) -> bool:
-    """Accept only identifiers emitted by the overlay stage-name helper."""
-
-    return bool(
-        re.fullmatch(
-            rf"{re.escape(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX)}_"
-            rf"(?:"
-            rf"[0-9a-f]{{{PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_LEGACY_IDENTIFIER_HEX_LENGTH}}}"
-            rf"|[0-9a-f]{{{PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH}}}"
-            rf")",
-            table_name,
-        )
-    )
-
-
-def _coerce_rowcount(value: Any) -> int:
-    if value is None:
-        return 0
-    text_value = str(value)
-    matches = re.findall(r"(\d+)", text_value)
-    return int(matches[-1]) if matches else 0
-
-
-def _coordinate_country_key_sql(country_expr: str) -> str:
-    return f"regexp_replace(upper(COALESCE(({country_expr})::varchar, '')), '[^A-Z0-9]', '', 'g')"
-
-
-def _coordinate_pair_plausible_sql(latitude_expr: str, longitude_expr: str, country_expr: str) -> str:
-    country_key = _coordinate_country_key_sql(country_expr)
-    default_us = f"{country_key} IN ('', 'US', 'USA', 'UNITEDSTATES', 'UNITEDSTATESOFAMERICA', '840', '001')"
-    return f"""
-        ({latitude_expr}) BETWEEN -90 AND 90
-        AND ({longitude_expr}) BETWEEN -180 AND 180
-        AND NOT (ABS({latitude_expr}) < 0.0000001 AND ABS({longitude_expr}) < 0.0000001)
-        AND (
-            NOT ({default_us})
-            OR (({latitude_expr}) BETWEEN 24 AND 50 AND ({longitude_expr}) BETWEEN -125 AND -66)
-            OR (({latitude_expr}) BETWEEN 51 AND 72 AND ({longitude_expr}) BETWEEN -180 AND -129)
-            OR (({latitude_expr}) BETWEEN 18 AND 23 AND ({longitude_expr}) BETWEEN -161 AND -154)
-            OR (({latitude_expr}) BETWEEN 17 AND 19 AND ({longitude_expr}) BETWEEN -68 AND -64)
-            OR (({latitude_expr}) BETWEEN 13 AND 16 AND ({longitude_expr}) BETWEEN 144 AND 146)
-            OR (({latitude_expr}) BETWEEN -15 AND -10 AND ({longitude_expr}) BETWEEN -171 AND -168)
-        )
-    """
-
-
-def _coordinate_from_location_sql(
-    latitude_expr: str,
-    longitude_expr: str,
-    country_expr: str,
-    *,
-    axis: str,
-) -> str:
-    if axis not in {"lat", "long"}:
-        raise ValueError(f"unsupported coordinate axis: {axis}")
-    numeric_re = r"^-?[0-9]+(\.[0-9]+)?$"
-    raw_lat = f"({latitude_expr})::numeric"
-    raw_long = f"({longitude_expr})::numeric"
-    scaled_1m_lat = f"(({latitude_expr})::numeric / 1000000)"
-    scaled_1m_long = f"(({longitude_expr})::numeric / 1000000)"
-    scaled_10m_lat = f"(({latitude_expr})::numeric / 10000000)"
-    scaled_10m_long = f"(({longitude_expr})::numeric / 10000000)"
-    raw_value = raw_lat if axis == "lat" else raw_long
-    scaled_1m_value = scaled_1m_lat if axis == "lat" else scaled_1m_long
-    scaled_10m_value = scaled_10m_lat if axis == "lat" else scaled_10m_long
-    numeric_guard = f"({latitude_expr}) ~ '{numeric_re}' AND ({longitude_expr}) ~ '{numeric_re}'"
-    return f"""
-        CASE
-            WHEN {numeric_guard}
-             AND {_coordinate_pair_plausible_sql(raw_lat, raw_long, country_expr)}
-                THEN {raw_value}
-            WHEN {numeric_guard}
-             AND {_coordinate_pair_plausible_sql(scaled_1m_lat, scaled_1m_long, country_expr)}
-                THEN {scaled_1m_value}
-            WHEN {numeric_guard}
-             AND {_coordinate_pair_plausible_sql(scaled_10m_lat, scaled_10m_long, country_expr)}
-                THEN {scaled_10m_value}
-            ELSE NULL::numeric
-        END
-    """
-
-
-def _coordinate_text_sql(numeric_expr: str) -> str:
-    return (
-        "NULLIF(TRIM(TRAILING '.' FROM "
-        f"TRIM(TRAILING '0' FROM ROUND(({numeric_expr})::numeric, 8)::varchar)"
-        "), '')::varchar"
-    )
-
-
-def _provider_directory_address_overlay_columns() -> tuple[str, ...]:
-    return (
-        "source_record_id",
-        "source_id",
-        "last_seen_run_id",
-        "resource_type",
-        "resource_id",
-        "npi",
-        "address_key",
-        "premise_key",
-        "first_line",
-        "second_line",
-        "city_name",
-        "state_name",
-        "state_code",
-        "postal_code",
-        "country_code",
-        "telephone_number",
-        "fax_number",
-        "phone_number",
-        "fax_number_digits",
-        "lat",
-        "long",
-        "formatted_address",
-        "formatted_address_version",
-        "formatted_address_source",
-        "address_precision",
-        "source_updated_at",
-        "published_at",
-        "member_record_ids",
-    )
-
-
-def _provider_directory_address_overlay_source_columns() -> tuple[str, ...]:
-    """Return columns emitted directly by Provider Directory source queries."""
-    excluded_columns = {
-        "premise_key",
-        "formatted_address",
-        "formatted_address_version",
-        "formatted_address_source",
-        "member_record_ids",
-    }
-    return tuple(column for column in _provider_directory_address_overlay_columns() if column not in excluded_columns)
 
 
 def provider_directory_address_overlay_table_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
@@ -67479,20 +65515,6 @@ async def _address_overlay_scope_sources(
         run_id=run_id,
     )
     return _clean_source_id_list([row[0] for row in rows])
-
-
-def _provider_directory_overlay_scope_filter(
-    alias: str,
-    *,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-) -> str:
-    clauses: list[str] = []
-    if run_id:
-        clauses.append(f"{alias}.last_seen_run_id = CAST(:run_id AS varchar)")
-    if source_ids:
-        clauses.append(f"{alias}.source_id = ANY(CAST(:source_ids AS varchar[]))")
-    return "".join(f"\n                   AND {clause}" for clause in clauses)
 
 
 ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
