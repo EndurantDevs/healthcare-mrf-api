@@ -903,7 +903,7 @@ async def read_custom_network_providers(
     return await _read_office_level_custom_members(driver, custom_scope, npi_filter, loc_uuid_filter, effective_query)
 
 
-_MIXED_LIST_TOP_LIMIT_SQL = "(:limit + :start)"
+_MIXED_LIST_TOP_LIMIT_SQL = "(CAST(:limit AS bigint) + CAST(:start AS bigint))"
 _MIXED_LIST_BLOCKED_FILTERS = (
     "address_key",
     "address_site_key",

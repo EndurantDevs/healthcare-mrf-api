@@ -1335,7 +1335,7 @@ def test_mixed_custom_list_plain_page():
         assert "network_geo_search" in sql
         assert "custom_network_member" in sql
         assert "custom_network_location" in sql
-        assert "LIMIT (:limit + :start)" in sql
+        assert "LIMIT (CAST(:limit AS bigint) + CAST(:start AS bigint))" in sql
         assert "ORDER BY npi LIMIT :limit OFFSET :start" in sql
         hyd_rel = hydration_source.split(" as c", 1)[0].strip()
         assert is_scoped_address_relation(hyd_rel) is True
