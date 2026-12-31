@@ -5,6 +5,7 @@ from process.importers.provider_directory import acquisition as acquisition
 from process.importers.provider_directory import compat as compat
 from process.importers.provider_directory import ingestion as ingestion
 from process.importers.provider_directory import options as options
+from process.importers.provider_directory import orchestration as orchestration
 from process.importers.provider_directory import pagination as pagination
 from process.importers.provider_directory import projection as projection
 from process.importers.provider_directory import publication as publication
@@ -20,6 +21,7 @@ __all__ = (
     "compat",
     "ingestion",
     "options",
+    "orchestration",
     "pagination",
     "projection",
     "publication",
