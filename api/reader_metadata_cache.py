@@ -165,6 +165,9 @@ def bind_metadata_cap_expiry(session: Any, namespace: str, cache_key: str, max_t
 def clear_reader_metadata_cache() -> None:
     """Clear bind-scoped reader metadata cache entries."""
     _BIND_METADATA_CACHE.clear()
+    from api.plan_release_readiness import clear_release_binding_tables_cache
+
+    clear_release_binding_tables_cache()
 
 
 async def is_table_available_cached(

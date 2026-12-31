@@ -229,6 +229,19 @@ def _eligible_units(mappings, reviews, reviewed, exclusions, *, organization_pol
     return eligible
 
 
+def _session_admission_cache_key(bindings, scope, reg_schema):
+    return (
+        PTG2_SCHEMA,
+        reg_schema,
+        bindings,
+        scope.manifest.generation_id,
+        scope.manifest.approved_custom_revision,
+        tuple(scope.excluded_network_ids or ()),
+        None if scope.network_ids is None else tuple(scope.network_ids),
+        scope.organization_policy,
+    )
+
+
 async def admitted_plan_release_bindings(session, selection) -> tuple[PlanReleaseSnapshotBinding, ...]:
     """Keep frozen binding ordinals and release completeness; filter only contributors."""
     bindings = selection.in_network_bindings
@@ -237,11 +250,26 @@ async def admitted_plan_release_bindings(session, selection) -> tuple[PlanReleas
         return bindings
     try:
         bindings = _original_role_bindings(selection, "in_network", scope)
+        reg_schema = _identifier(registry_schema())
+        info = getattr(session, "info", None)
+        cache = None
+        cache_key = None
+        if isinstance(info, dict) and info.get("api_reader_verified") is True:
+            tx_cache = info.setdefault("_reader_metadata_cache", {})
+            if isinstance(tx_cache, dict):
+                cache = tx_cache
+                cache_key = (
+                    "admitted_plan_release_bindings",
+                    _session_admission_cache_key(bindings, scope, reg_schema),
+                )
+                cached_admitted = cache.get(cache_key)
+                if cached_admitted is not None:
+                    return restrict_service_bindings(selection, cached_admitted)
         connection = await session.connection()
         driver = (await connection.get_raw_connection()).driver_connection
         snapshots = await _snapshot_manifests(driver, bindings)
         reviews, mappings = await _source_evidence(
-            driver, bindings, scope.manifest.approved_custom_revision, _identifier(registry_schema())
+            driver, bindings, scope.manifest.approved_custom_revision, reg_schema
         )
         reviewed = _reviewed_units(reviews, snapshots)
         eligible = _eligible_units(
@@ -252,14 +280,14 @@ async def admitted_plan_release_bindings(session, selection) -> tuple[PlanReleas
             organization_policy=scope.organization_policy,
             network_ids=scope.network_ids,
         )
-        return restrict_service_bindings(
-            selection,
-            tuple(
-                binding
-                for binding in bindings
-                if _unit(binding) in eligible or (scope.network_ids is None and _unit(binding) not in reviewed)
-            ),
+        admitted_bindings = tuple(
+            binding
+            for binding in bindings
+            if _unit(binding) in eligible or (scope.network_ids is None and _unit(binding) not in reviewed)
         )
+        if cache is not None and cache_key is not None:
+            cache[cache_key] = admitted_bindings
+        return restrict_service_bindings(selection, admitted_bindings)
     except (
         ValueError,
         KeyError,

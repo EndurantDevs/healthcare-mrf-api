@@ -69,6 +69,8 @@ class _MembershipLocationQuery:
     knn_prefilter_sql: str = "TRUE"
     provider_filter_sql: str = "TRUE"
     zcta_relation_sql: str | None = None
+    address_only_filter_sql: str | None = None
+    has_spatial_identity_coherence: bool = False
 
 
 _MEMBERSHIP_NPI_SQL = """
@@ -99,6 +101,141 @@ FROM matched
 WHERE address_rank = 1
 ORDER BY distance_miles ASC NULLS LAST, npi
 LIMIT :limit OFFSET :offset
+"""
+
+
+_MEMBERSHIP_CANDIDATE_NPI_SQL = """
+WITH scoped AS MATERIALIZED (
+    SELECT sc.npi
+    FROM (
+        SELECT DISTINCT candidate_npi AS npi
+        FROM unnest(CAST(:candidate_npis AS bigint[])) AS candidate_list(candidate_npi)
+    ) c
+    JOIN {npi_scope_table} sc
+      ON sc.snapshot_key = :shared_snapshot_key
+     AND sc.npi = c.npi
+    WHERE ({sc_provider_filter_sql})
+)
+SELECT sc.npi
+FROM scoped sc
+CROSS JOIN LATERAL (
+    SELECT 1
+    FROM {address_table} addr
+    WHERE addr.npi = sc.npi
+      AND {fenced_address_filter_sql}
+      AND {address_assurance_sql}
+    LIMIT 1
+) hit
+LIMIT :limit
+"""
+
+
+_MEMBERSHIP_ZCTA_NPI_SQL = """
+WITH eligible_zips AS MATERIALIZED (
+    SELECT zip5, MIN(zip_dist_sq) AS zip_dist_sq
+    FROM (
+        SELECT
+            z.zcta5ce::varchar AS zip5,
+            (
+                POWER(((public.ST_XMin(z.the_geom) + public.ST_XMax(z.the_geom)) * 0.5) - CAST(:geo_long AS double precision), 2)
+                + POWER(((public.ST_YMin(z.the_geom) + public.ST_YMax(z.the_geom)) * 0.5) - CAST(:geo_lat AS double precision), 2)
+            ) AS zip_dist_sq
+        FROM {zcta_relation_sql} z
+        WHERE z.the_geom && public.ST_MakeEnvelope(
+            CAST(:geo_min_long AS double precision),
+            CAST(:geo_min_lat AS double precision),
+            CAST(:geo_max_long AS double precision),
+            CAST(:geo_max_lat AS double precision),
+            4269
+        )
+        {exact_zip_union_sql}
+    ) raw_zips
+    GROUP BY zip5
+), ordered_zips AS MATERIALIZED (
+    SELECT zip5, ROW_NUMBER() OVER (ORDER BY zip_dist_sq ASC, zip5 ASC) AS zip_rank
+    FROM eligible_zips
+), ring1_candidates AS MATERIALIZED (
+    SELECT zin.npi, ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips
+    FROM (
+        SELECT addr.npi, addr.zip5
+        FROM ordered_zips ez
+        JOIN {address_table} addr ON addr.zip5 = ez.zip5
+        WHERE ez.zip_rank <= 12
+          AND addr.npi IS NOT NULL
+          AND addr.type IN ('primary', 'secondary', 'practice', 'site')
+        OFFSET 0
+    ) zin
+    JOIN {npi_scope_table} sc
+      ON sc.snapshot_key = :shared_snapshot_key
+     AND sc.npi = zin.npi
+    WHERE ({sc_provider_filter_sql})
+    GROUP BY zin.npi
+), ring1_assured AS MATERIALIZED (
+    SELECT c.npi
+    FROM ring1_candidates c
+    CROSS JOIN LATERAL (
+        SELECT 1
+        FROM {address_table} addr
+        WHERE addr.zip5 = ANY(c.matched_zips)
+          AND addr.npi = c.npi
+          AND {fenced_address_filter_sql}
+          AND {address_assurance_sql}
+        LIMIT 1
+    ) hit
+    LIMIT :probe_limit_plus_one
+), ring1_stats AS MATERIALIZED (
+    SELECT COUNT(*)::bigint AS hit_count FROM ring1_assured
+), ring2_candidates AS MATERIALIZED (
+    SELECT zin.npi, ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips
+    FROM (
+        SELECT addr.npi, addr.zip5
+        FROM ordered_zips ez
+        JOIN {address_table} addr ON addr.zip5 = ez.zip5
+        WHERE (SELECT hit_count < :probe_limit_plus_one FROM ring1_stats)
+          AND ez.zip_rank > 12
+          AND addr.npi IS NOT NULL
+          AND addr.type IN ('primary', 'secondary', 'practice', 'site')
+        OFFSET 0
+    ) zin
+    JOIN {npi_scope_table} sc
+      ON sc.snapshot_key = :shared_snapshot_key
+     AND sc.npi = zin.npi
+    WHERE ({sc_provider_filter_sql})
+      AND NOT EXISTS (SELECT 1 FROM ring1_assured r1 WHERE r1.npi = zin.npi)
+    GROUP BY zin.npi
+), ring2_assured AS MATERIALIZED (
+    SELECT c.npi
+    FROM ring2_candidates c
+    CROSS JOIN LATERAL (
+        SELECT 1
+        FROM {address_table} addr
+        WHERE addr.zip5 = ANY(c.matched_zips)
+          AND addr.npi = c.npi
+          AND {fenced_address_filter_sql}
+          AND {address_assurance_sql}
+        LIMIT 1
+    ) hit
+    WHERE (SELECT hit_count < :probe_limit_plus_one FROM ring1_stats)
+    LIMIT GREATEST(:probe_limit_plus_one - (SELECT hit_count FROM ring1_stats), 0)
+), combined AS MATERIALIZED (
+    SELECT npi FROM ring1_assured
+    UNION ALL
+    SELECT npi FROM ring2_assured
+), combined_stats AS MATERIALIZED (
+    SELECT COUNT(*)::bigint AS total_count FROM combined
+)
+SELECT
+    selected.npi,
+    (combined_stats.total_count <= :limit) AS _ptg_source_exhausted,
+    (selected.npi IS NULL) AS _ptg_probe_empty
+FROM combined_stats
+LEFT JOIN LATERAL (
+    SELECT npi
+    FROM combined
+    ORDER BY npi
+    LIMIT :limit
+) selected ON TRUE
+ORDER BY selected.npi
 """
 
 

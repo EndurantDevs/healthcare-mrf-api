@@ -8,10 +8,11 @@ import inspect
 import json
 import re
 import zlib
+from collections.abc import AsyncIterator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Iterable, Iterator, Mapping, Protocol
+from typing import Any, Protocol
 
 from sqlalchemy import text
 
@@ -1150,11 +1151,114 @@ async def stream_shared_blocks(
         yield direct_fragment
 
 
+async def _load_cached_and_missing_physical_blocks(
+    session: Any,
+    request: _SharedBlockReadRequest,
+    cache_scope: tuple[str, str],
+    physical_hashes: frozenset[bytes],
+) -> tuple[dict[bytes, _SharedPhysicalBlock], dict[bytes, dict[str, Any]]]:
+    """Partition requested physical hashes into warm CAS cache hits and raw DB fetches."""
+    physical_blocks_by_hash: dict[bytes, _SharedPhysicalBlock] = {}
+    missing_hashes: list[bytes] = []
+    for physical_hash in sorted(physical_hashes):
+        cached_block = get_cached_physical_block(cache_scope, request.schema_name, physical_hash)
+        if cached_block is not None and cached_block.object_kind == request.object_kind:
+            physical_blocks_by_hash[physical_hash] = cached_block
+        else:
+            missing_hashes.append(physical_hash)
+    raw_missing_by_hash: dict[bytes, dict[str, Any]] = {}
+    if missing_hashes:
+        async for physical_record in _stream_shared_physical_records(
+            session,
+            request.schema_name,
+            tuple(missing_hashes),
+        ):
+            returned_hash = bytes(physical_record.get("block_hash") or b"")
+            if (
+                returned_hash not in physical_hashes
+                or returned_hash in physical_blocks_by_hash
+                or returned_hash in raw_missing_by_hash
+            ):
+                raise PTG2SharedBlockError("shared PTG physical block query returned an unexpected row")
+            raw_missing_by_hash[returned_hash] = dict(physical_record)
+    if (set(physical_blocks_by_hash) | set(raw_missing_by_hash)) != set(physical_hashes):
+        raise PTG2SharedBlockError("shared PTG layout references a missing physical block")
+    return physical_blocks_by_hash, raw_missing_by_hash
+
+
+async def _stream_packed_direct_payloads(
+    session: Any,
+    request: _SharedBlockReadRequest,
+    cache_scope: tuple[str, str],
+    packed_records: Sequence[Mapping[str, Any]],
+) -> AsyncIterator[SharedBlockPayload]:
+    """Stream packed direct fragments lazily through the verified CAS physical block cache."""
+    physical_hashes = frozenset(bytes(mapping_record["block_hash"]) for mapping_record in packed_records)
+    physical_blocks_by_hash, raw_missing_by_hash = await _load_cached_and_missing_physical_blocks(
+        session, request, cache_scope, physical_hashes
+    )
+    observed_keys: set[int] = set()
+    observed_fragments_by_key: dict[int, set[int]] = {}
+    previous_mapping_key: tuple[int, int] | None = None
+    for mapping_record in packed_records:
+        mapping_object_kind = mapping_record.get("object_kind")
+        if mapping_object_kind is not None and str(mapping_object_kind) != request.object_kind:
+            raise PTG2SharedBlockError("shared PTG packed fragment object_kind validation failed")
+        physical_hash = bytes(mapping_record["block_hash"])
+        physical_block = physical_blocks_by_hash.get(physical_hash)
+        if physical_block is None:
+            physical_block = _validated_physical_block(
+                raw_missing_by_hash.pop(physical_hash),
+                expected_kind=request.object_kind,
+            )
+            physical_blocks_by_hash[physical_block.block_hash] = physical_block
+            put_cached_physical_block(cache_scope, request.schema_name, physical_block)
+        mapping_entry_count = int(mapping_record.get("mapping_entry_count") or 0)
+        if mapping_entry_count < 0 or (
+            physical_block.entry_count is not None and mapping_entry_count != physical_block.entry_count
+        ):
+            raise PTG2SharedBlockError("shared PTG block entry count validation failed")
+        block_key = int(mapping_record.get("block_key") or 0)
+        fragment_no = int(mapping_record.get("fragment_no") or 0)
+        mapping_key = (block_key, fragment_no)
+        if (
+            block_key not in request.block_key_set
+            or fragment_no < 0
+            or (request.has_fragment_filter and fragment_no not in request.fragment_no_set)
+            or (previous_mapping_key is not None and mapping_key <= previous_mapping_key)
+        ):
+            raise PTG2SharedBlockError("shared PTG query returned an unexpected or unordered fragment")
+        previous_mapping_key = mapping_key
+        observed_keys.add(block_key)
+        observed_fragments_by_key.setdefault(block_key, set()).add(fragment_no)
+        yield SharedBlockPayload(
+            block_key=block_key,
+            fragment_no=fragment_no,
+            entry_count=mapping_entry_count,
+            payload=physical_block.payload,
+            block_hash=physical_hash,
+        )
+    _require_complete_direct_stream(request, observed_keys, observed_fragments_by_key)
+
+
 async def _stream_shared_blocks_direct(
     session: Any,
     request: _SharedBlockReadRequest,
 ) -> AsyncIterator[SharedBlockPayload]:
-    query_result = await _shared_direct_query_result(session, request)
+    cache_scope = active_candidate_audit_cache_scope()
+    has_checked_packed = False
+    if cache_scope is not None:
+        has_checked_packed = True
+        packed_records = await _packed_finalizer_mapping_records(
+            session,
+            request,
+            row_limit=(_SHARED_MAPPING_DEFAULT_MAX_RETAINED_BYTES // _SHARED_MAPPING_RECORD_RETAINED_BYTES),
+        )
+        if packed_records is not None:
+            async for delivery in _stream_packed_direct_payloads(session, request, cache_scope, packed_records):
+                yield delivery
+            return
+    query_result = await _shared_direct_query_result(session, request, skip_packed=has_checked_packed)
     observed_keys: set[int] = set()
     observed_fragments_by_key: dict[int, set[int]] = {}
     previous_mapping_key: tuple[int, int] | None = None
@@ -1236,10 +1340,13 @@ async def _packed_direct_query_result(
 async def _shared_direct_query_result(
     session: Any,
     request: _SharedBlockReadRequest,
+    *,
+    skip_packed: bool = False,
 ) -> Any:
-    packed_query = await _packed_direct_query_result(session, request)
-    if packed_query is not None:
-        return packed_query
+    if not skip_packed:
+        packed_query = await _packed_direct_query_result(session, request)
+        if packed_query is not None:
+            return packed_query
     fragment_filter = (
         "AND mapping.fragment_no = ANY(CAST(:fragment_nos AS integer[]))" if request.has_fragment_filter else ""
     )

@@ -13,7 +13,6 @@ from api.address_source_filter import (
     address_source_filter_sql,
     parse_min_address_sources,
 )
-from api.network_address_scope import current_network_address_scope
 from api.provider_demographic_filters import provider_sex_exists_sql
 from api.provider_specialty_filters import (
     provider_specialty_taxonomy_semijoin_sql,
@@ -290,6 +289,17 @@ def _assemble_membership_location_query(
         *serving_override("_membership_taxonomy_filters", _membership_taxonomy_filters)(dict(args), parameter_map),
         *(["addr.npi = :provider_npi"] if "provider_npi" in parameter_map else []),
     ]
+    address_only_filter_sql = address_filter_sql
+    for clause in provider_clauses:
+        if clause and clause in address_only_filter_sql:
+            address_only_filter_sql = address_only_filter_sql.replace(f" AND {clause}", "")
+            address_only_filter_sql = address_only_filter_sql.replace(f"{clause} AND ", "")
+    has_spatial_identity_coherence = bool(
+        uses_unified
+        and ("geo_min_lat" in parameter_map or "zip5" in parameter_map)
+        and address_filter_sql is not None
+        and "addr.type IN ('primary', 'secondary', 'practice', 'site')" in address_filter_sql
+    )
     return _MembershipLocationQuery(
         address_table=address_table,
         npi_scope_table=serving_override("_ptg2_npi_scope_table", _ptg2_npi_scope_table)(serving_tables),
@@ -303,6 +313,8 @@ def _assemble_membership_location_query(
         knn_prefilter_sql=knn_prefilter_sql,
         provider_filter_sql=" AND ".join(provider_clauses) or "TRUE",
         zcta_relation_sql=resolve_zcta_relation_sql(schema, uses_unified=uses_unified, parameter_map=parameter_map),
+        address_only_filter_sql=address_only_filter_sql,
+        has_spatial_identity_coherence=has_spatial_identity_coherence,
     )
 
 
@@ -320,7 +332,7 @@ async def _membership_location_query(
     schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
     geo_ctx = (
         provider_address_geo_references(session, schema_name=schema, request_args=args)
-        if serving_override("current_network_address_scope", current_network_address_scope)() is None
+        if callable(getattr(session, "scalar", None))
         else nullcontext()
     )
     async with geo_ctx:

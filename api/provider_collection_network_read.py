@@ -2,7 +2,7 @@
 """Compose native collections under one approved, policy-bound Reader snapshot."""
 
 import json
-from contextlib import AsyncExitStack, contextmanager
+from contextlib import contextmanager
 
 import asyncpg
 from sanic import response
@@ -230,17 +230,7 @@ async def read_managed_provider_collection(
     try:
         if query.kind == "billing-search":
             _authorize_billing_collection(request, native_args, client_id)
-        async with AsyncExitStack() as stack:
-            if query.kind == "by-service" and any(
-                native_args.get(name)
-                for name in ("plan_release_id", "plan_id", "plan_external_id", "source_key", "snapshot_id")
-            ):
-                from api.custom_import_plan_sql import prepare_plan_query_tables
-
-                await stack.enter_async_context(provider.db.reader_session(temporary_setup=prepare_plan_query_tables))
-            session = await stack.enter_async_context(
-                _collection_read_snapshot(provider.db, provider._runtime_db_schema(), query.kind)
-            )
+        async with _collection_read_snapshot(provider.db, provider._runtime_db_schema(), query.kind) as session:
             custom_context = _resolve_collection_custom_context(request, query, client_id)
             async with managed_provider_network_read_scope(
                 session,

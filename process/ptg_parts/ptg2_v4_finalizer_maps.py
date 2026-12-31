@@ -3,7 +3,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from typing import Any
 
 from sqlalchemy import Result, text
 
@@ -223,7 +224,7 @@ async def read_v4_finalizer_map_set(
             return {key: cached_by_key[key] for key in normalized_snapshot_keys}
         missing_keys = tuple(missing_snapshot_keys)
     if not await _has_finalizer_map_tables(session, schema_name=schema_name):
-        if cache_scope is not None:
+        if cache_scope is not None and not cache_scope[0].startswith("published:"):
             for key in missing_keys:
                 put_cached_finalizer_root(cache_scope, schema_name, key, False)
         return {key: cached_by_key.get(key, False) for key in normalized_snapshot_keys}
@@ -241,8 +242,10 @@ async def read_v4_finalizer_map_set(
     )
     fetched_by_key = _finalizer_readiness_by_snapshot(root_query, missing_keys)
     if cache_scope is not None:
+        is_published_scope = cache_scope[0].startswith("published:")
         for key, is_ready in fetched_by_key.items():
-            put_cached_finalizer_root(cache_scope, schema_name, key, is_ready)
+            if is_ready or not is_published_scope:
+                put_cached_finalizer_root(cache_scope, schema_name, key, is_ready)
     return {
         key: (cached_by_key[key] if key in cached_by_key else fetched_by_key[key]) for key in normalized_snapshot_keys
     }

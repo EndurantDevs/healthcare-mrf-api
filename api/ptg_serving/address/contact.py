@@ -623,16 +623,34 @@ async def _ptg2_table_columns(session, table_name: str) -> frozenset[str]:
     safe_table_name = _safe_table_name(table_name)
     if not safe_table_name:
         return frozenset()
+    from api.ptg2_geo_policy import geo_scope_cache_get, geo_scope_cache_set
+    from api.reader_metadata_cache import reader_metadata_get, reader_metadata_set
+
+    cache_key = ("table_columns", id(session), safe_table_name)
+    found, cached = geo_scope_cache_get(cache_key)
+    if found:
+        return cached
+    session_info = getattr(session, "info", None)
+    is_verified_reader = isinstance(session_info, dict) and session_info.get("api_reader_verified") is True
+    if is_verified_reader:
+        found_meta, cached_meta = reader_metadata_get(session, "ptg2_table_columns", safe_table_name)
+        if found_meta and isinstance(cached_meta, frozenset):
+            geo_scope_cache_set(cache_key, cached_meta)
+            return cached_meta
     schema_name, bare_table_name = safe_table_name.split(".", 1)
     try:
         column_result = await serving_override("_optional_ptg2_query", _optional_ptg2_query)(
             session,
             text(
                 """
-                SELECT column_name
-                  FROM information_schema.columns
-                 WHERE table_schema = :schema_name
-                   AND table_name = :table_name
+                SELECT a.attname AS column_name
+                  FROM pg_catalog.pg_attribute AS a
+                  JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+                  JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+                 WHERE n.nspname = :schema_name
+                   AND c.relname = :table_name
+                   AND a.attnum > 0
+                   AND NOT a.attisdropped
                 """
             ),
             {"schema_name": schema_name, "table_name": bare_table_name},
@@ -646,7 +664,12 @@ async def _ptg2_table_columns(session, table_name: str) -> frozenset[str]:
                 column_name = column_row[0] if column_row else None
             if column_name:
                 column_names.add(str(column_name))
-        return frozenset(column_names)
+        columns = frozenset(column_names)
+        if columns:
+            geo_scope_cache_set(cache_key, columns)
+            if is_verified_reader:
+                reader_metadata_set(session, "ptg2_table_columns", safe_table_name, columns, ttl_seconds=60.0)
+        return columns
     except ServiceUnavailable:
         raise
     except Exception as exc:
