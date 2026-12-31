@@ -261,6 +261,10 @@ async def test_compact_v2_rollup_parallel_plan_and_cap_fallback(monkeypatch):
             )
         plan_text = "\n".join(line["QUERY PLAN"] for line in plan_lines)
         assert "Gather" in plan_text and "Parallel Seq Scan" in plan_text
+        assert "array_agg(" not in compact_rollup._COMPACT_V2_ROLLUP_SQL.lower()
+        assert "CTE token_agg" in plan_text
+        token_agg_plan = plan_text.split("CTE token_agg", 1)[1].split("CTE resolved", 1)[0]
+        assert "HashAggregate" in token_agg_plan and "Sort" not in token_agg_plan
 
         monkeypatch.setattr(rollup, "MAX_MEMORY_DISTINCT_REFERENCES", 2)
         monkeypatch.setattr(rollup, "_fill_stage", record_fallback)
