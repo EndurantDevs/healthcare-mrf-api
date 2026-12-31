@@ -30,9 +30,58 @@ def _combine_paths(prefix: str, route_path: str) -> str:
 
 
 class _QueryParamCollector(ast.NodeVisitor):
-    def __init__(self) -> None:
+    def __init__(self, *, decorator_aliases: set[str] | None = None) -> None:
         self.aliases = {"request.args"}
         self.params: set[str] = set()
+        self._decorator_aliases = {"openapi_query_params"} | (decorator_aliases or set())
+        self._root_node: ast.AST | None = None
+
+    def visit(self, node: ast.AST) -> object:
+        if self._root_node is None:
+            self._root_node = node
+        return super().visit(node)
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        if node is self._root_node:
+            self._collect_decorator_query_params(node.decorator_list)
+        self.generic_visit(node)
+
+    def _is_query_param_decorator_ref(self, node: ast.expr) -> bool:
+        return (isinstance(node, ast.Name) and node.id in self._decorator_aliases) or (
+            isinstance(node, ast.Attribute) and node.attr == "openapi_query_params"
+        )
+
+    def _collect_decorator_query_params(self, decorators: list[ast.expr]) -> None:
+        for decorator in decorators:
+            if self._is_query_param_decorator_ref(decorator):
+                raise AssertionError("@openapi_query_params must be called with query parameter names")
+            if not isinstance(decorator, ast.Call):
+                continue
+            if not self._is_query_param_decorator_ref(decorator.func):
+                continue
+            if decorator.keywords or not decorator.args:
+                raise AssertionError("@openapi_query_params must declare positional string literal names")
+            seen_param_names: set[str] = set()
+            for arg in decorator.args:
+                if (
+                    not isinstance(arg, ast.Constant)
+                    or not isinstance(arg.value, str)
+                    or not arg.value.strip()
+                    or arg.value != arg.value.strip()
+                ):
+                    raise AssertionError(
+                        f"@openapi_query_params argument must be a non-empty trimmed string literal: {ast.unparse(arg)}"
+                    )
+                if arg.value in seen_param_names:
+                    raise AssertionError(f"Duplicate @openapi_query_params declaration: {arg.value!r}")
+                seen_param_names.add(arg.value)
+                self.params.add(arg.value)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         if self._is_request_args_resolution(node.value):
@@ -100,12 +149,23 @@ class _QueryParamCollector(ast.NodeVisitor):
         return False
 
 
+def _extract_query_param_decorator_aliases(tree: ast.AST) -> set[str]:
+    aliases: set[str] = {"openapi_query_params"}
+    for node in getattr(tree, "body", []):
+        if isinstance(node, ast.ImportFrom) and node.module in {"api.http", "api.http.openapi_contract"}:
+            for imported in node.names:
+                if imported.name == "openapi_query_params":
+                    aliases.add(imported.asname or imported.name)
+    return aliases
+
+
 def _collect_code_routes() -> dict[tuple[str, str], dict[str, set[str]]]:
     routes_by_key: dict[tuple[str, str], dict[str, set[str]]] = {}
     for path in ENDPOINT_DIR.glob("*.py"):
         tree = ast.parse(path.read_text())
         prefix = _extract_blueprint_prefix(tree)
-        collector = _EndpointCollector(prefix)
+        decorator_aliases = _extract_query_param_decorator_aliases(tree)
+        collector = _EndpointCollector(prefix, decorator_aliases=decorator_aliases)
         collector.visit(tree)
         for route in collector.routes:
             key = (route["method"], route["spec_path"])
@@ -135,8 +195,9 @@ def _extract_blueprint_prefix(tree: ast.AST) -> str:
 
 
 class _EndpointCollector(ast.NodeVisitor):
-    def __init__(self, prefix: str) -> None:
+    def __init__(self, prefix: str, *, decorator_aliases: set[str] | None = None) -> None:
         self.prefix = prefix or ""
+        self.decorator_aliases = decorator_aliases
         self.routes: list[dict[str, object]] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -150,7 +211,7 @@ class _EndpointCollector(ast.NodeVisitor):
     def _collect_route(self, node: ast.AST) -> None:
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             return
-        query_params = _collect_query_params(node)
+        query_params = _collect_query_params(node, decorator_aliases=self.decorator_aliases)
         for decorator in node.decorator_list:
             if not isinstance(decorator, ast.Call):
                 continue
@@ -183,8 +244,8 @@ class _EndpointCollector(ast.NodeVisitor):
             )
 
 
-def _collect_query_params(node: ast.AST) -> set[str]:
-    visitor = _QueryParamCollector()
+def _collect_query_params(node: ast.AST, *, decorator_aliases: set[str] | None = None) -> set[str]:
+    visitor = _QueryParamCollector(decorator_aliases=decorator_aliases)
     visitor.visit(node)
     return visitor.params
 

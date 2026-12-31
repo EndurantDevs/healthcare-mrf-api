@@ -18,6 +18,7 @@ from sqlalchemy.exc import ProgrammingError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.endpoint.pagination import parse_pagination
+from api.http.openapi_contract import openapi_query_params
 from api.serving_epochs import get_domain_serving_epoch
 from db.models import (
     EntityAddressUnified,
@@ -472,11 +473,10 @@ async def _lookup_zip_from_tiger(session, zip_code):
 
 
 @blueprint.get("/get")
+@openapi_query_params("zip_code", "lat")
 async def get_geo_status(request):
     """Return timestamp, release, and environment metadata for the geo service."""
 
-    request.args.get("zip_code")
-    request.args.get("lat")
     data = {
         "date": datetime.utcnow().isoformat(),
         "release": request.app.config.get("RELEASE"),
@@ -895,8 +895,6 @@ async def list_geo_states(request):
     order = (args.get("order") or "desc").lower()
     if order not in {"asc", "desc"}:
         raise InvalidUsage("order must be 'asc' or 'desc'")
-    # Explicit access keeps route/query introspection in sync with OpenAPI.
-    args.get("limit")
     pagination = parse_pagination(
         args,
         default_limit=50,
@@ -969,8 +967,6 @@ async def get_top_cities_by_state(request, state):
     state = state.strip().upper()
     if len(state) != 2:
         raise InvalidUsage("state must be 2-letter abbreviation")
-    # Explicit access keeps route/query introspection in sync with OpenAPI.
-    request.args.get("limit")
     pagination = parse_pagination(
         request.args,
         default_limit=20,
