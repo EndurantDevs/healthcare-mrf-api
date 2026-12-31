@@ -440,6 +440,48 @@ async def test_private_checkpoint_read_entrypoints_borrow_short_source_scope(
         assert events == ["enter", "exit"]
 
 
+def _bulk_writer_source_paths(source_name: str) -> list[Path]:
+    process_dir = Path(control.__file__).parent
+    if source_name == "provider_directory_fhir.py":
+        bulk_dir = process_dir / "importers" / "provider_directory" / "bulk_export"
+        return [process_dir / source_name, *sorted(bulk_dir.glob("*.py"))]
+    return [process_dir / source_name]
+
+
+def _bulk_writer_functions(source_name: str) -> list[ast.AsyncFunctionDef]:
+    functions: list[ast.AsyncFunctionDef] = []
+    for source_path in _bulk_writer_source_paths(source_name):
+        tree = ast.parse(source_path.read_text())
+        for function in ast.walk(tree):
+            if not isinstance(function, ast.AsyncFunctionDef):
+                continue
+            if source_name == "provider_directory_fhir.py" and "bulk" not in function.name:
+                continue
+            if any(argument.arg == "identity" for argument in function.args.args):
+                functions.append(function)
+    return functions
+
+
+def _checkpoint_helper_call_name(call: ast.Call) -> str | None:
+    helper_name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+    if helper_name is not None:
+        return helper_name
+    if not isinstance(call.func, ast.Call):
+        return None
+    wrapper_name = getattr(call.func.func, "id", None) or getattr(call.func.func, "attr", None)
+    if wrapper_name != "monolith_override" or len(call.func.args) < 2:
+        return None
+    attr_arg, default_arg = call.func.args[0], call.func.args[1]
+    if (
+        isinstance(attr_arg, ast.Constant)
+        and isinstance(attr_arg.value, str)
+        and isinstance(default_arg, ast.Name)
+        and default_arg.id == attr_arg.value
+    ):
+        return attr_arg.value
+    return None
+
+
 @pytest.mark.parametrize(
     ("source_name", "expected_count_by_helper"),
     [
@@ -448,20 +490,12 @@ async def test_private_checkpoint_read_entrypoints_borrow_short_source_scope(
     ],
 )
 def test_all_bulk_writer_scopes_and_connection_children_pass_full_identity(source_name, expected_count_by_helper):
-    source = Path(control.__file__).with_name(source_name)
-    tree = ast.parse(source.read_text())
     count_by_helper = {name: 0 for name in expected_count_by_helper}
-    for function in ast.walk(tree):
-        if not isinstance(function, ast.AsyncFunctionDef):
-            continue
-        if source_name == "provider_directory_fhir.py" and "bulk" not in function.name:
-            continue
-        if not any(argument.arg == "identity" for argument in function.args.args):
-            continue
+    for function in _bulk_writer_functions(source_name):
         for call in ast.walk(function):
             if not isinstance(call, ast.Call):
                 continue
-            helper_name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+            helper_name = _checkpoint_helper_call_name(call)
             if helper_name not in count_by_helper:
                 continue
             keyword_by_name = {keyword.arg: keyword.value for keyword in call.keywords}
