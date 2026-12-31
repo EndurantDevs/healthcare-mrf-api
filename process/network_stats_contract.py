@@ -15,7 +15,6 @@ import json
 import re
 from dataclasses import asdict
 
-from api.provider_specialty_static import PRIMARY_CARE_TAXONOMY_CODES
 from process.network_compact_layout import (
     CompactAddressRelation,
     CompactEdgeArtifact,
@@ -51,7 +50,16 @@ ROLLUP_SPECS = (
     (20007, "urgent_care", "Urgent Care"),
     (20008, "clinical_lab", "Clinical Laboratory"),
 )
-PRIMARY_CARE_CODES = PRIMARY_CARE_TAXONOMY_CODES
+PRIMARY_CARE_CODES: tuple[str, ...] = (
+    "207Q00000X",  # Family Medicine
+    "207R00000X",  # Internal Medicine
+    "208000000X",  # Pediatrics
+    "208D00000X",  # General Practice
+    "363LA2200X",  # Adult Health Nurse Practitioner
+    "363LF0000X",  # Family Nurse Practitioner
+    "363LP0200X",  # Pediatrics Nurse Practitioner
+    "363LP2300X",  # Primary Care Nurse Practitioner
+)
 
 STATS_INDEX_PATHS = (
     (DIM_TABLE, ["specialty_id"], True, True),

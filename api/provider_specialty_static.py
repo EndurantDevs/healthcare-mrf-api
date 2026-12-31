@@ -4,17 +4,9 @@
 
 from __future__ import annotations
 
+from process.network_stats_contract import PRIMARY_CARE_CODES
 
-PRIMARY_CARE_TAXONOMY_CODES: tuple[str, ...] = (
-    "207Q00000X",  # Family Medicine
-    "207R00000X",  # Internal Medicine
-    "208000000X",  # Pediatrics
-    "208D00000X",  # General Practice
-    "363LA2200X",  # Adult Health Nurse Practitioner
-    "363LF0000X",  # Family Nurse Practitioner
-    "363LP0200X",  # Pediatrics Nurse Practitioner
-    "363LP2300X",  # Primary Care Nurse Practitioner
-)
+PRIMARY_CARE_TAXONOMY_CODES: tuple[str, ...] = PRIMARY_CARE_CODES
 
 FAMILY_MEDICINE_TAXONOMY_CODES: tuple[str, ...] = (
     "207Q00000X",  # Family Medicine

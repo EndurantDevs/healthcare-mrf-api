@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -11,7 +13,8 @@ import pytest
 
 from api.provider_directory_source_catalog_projection import current_outcome_summary
 from api.provider_directory_source_outcomes import _CurrentPublishedDataset
-from process.network_stats_contract import validate_network_stats_summary_document
+from api.provider_specialty_static import PRIMARY_CARE_TAXONOMY_CODES
+from process.network_stats_contract import PRIMARY_CARE_CODES, validate_network_stats_summary_document
 from process.network_stats_freshness import (
     NETWORK_STATS_FRESHNESS_HEADER,
     FreshnessReadScope,
@@ -200,3 +203,25 @@ async def test_source_probe_column_upgrade_is_idempotent() -> None:
     )
     assert not [stmt for stmt in executed_statements if "ALTER TABLE" in stmt]
     assert len([stmt for stmt in executed_statements if "UPDATE " in stmt]) == 1
+
+
+def test_network_stats_contract_imports_without_api_cycle() -> None:
+    """Verify worker-first cold import of network_stats_contract does not trigger an api import cycle."""
+    assert PRIMARY_CARE_CODES == PRIMARY_CARE_TAXONOMY_CODES
+
+    worker_probe = (
+        "import sys; "
+        "from process.network_stats_contract import PRIMARY_CARE_CODES, SUMMARY_TABLE; "
+        "assert SUMMARY_TABLE == 'network_stats_summary'; "
+        "assert PRIMARY_CARE_CODES; "
+        "assert 'api' not in sys.modules; "
+        "assert 'sanic' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", worker_probe], check=True)
+
+    api_probe = (
+        "from api.provider_specialty_static import PRIMARY_CARE_TAXONOMY_CODES; "
+        "from process.network_stats_contract import PRIMARY_CARE_CODES; "
+        "assert PRIMARY_CARE_TAXONOMY_CODES == PRIMARY_CARE_CODES"
+    )
+    subprocess.run([sys.executable, "-c", api_probe], check=True)
