@@ -884,6 +884,479 @@ from process.importers.provider_directory.acquisition.probing import (
     _is_access_denied_outcome as _is_access_denied_outcome,
 )
 from process.importers.provider_directory.acquisition.resource_fetch_setup import cigna_partition as cigna_partition
+from process.importers.provider_directory.artifact_sql import (
+    _PUBLISH_VALIDATED_ARTIFACT_DATASET_SQL as _PUBLISH_VALIDATED_ARTIFACT_DATASET_SQL,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _address_corroboration_index_name as _address_corroboration_index_name,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_admission_seal_absent_sql as _artifact_admission_seal_absent_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_admission_seal_shape_valid_sql as _artifact_admission_seal_shape_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_admission_seal_valid_sql as _artifact_admission_seal_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_anchor_baseline_proof_sql as _artifact_anchor_baseline_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import _artifact_anchor_metadata as _artifact_anchor_metadata
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_contract_sql as _artifact_baseline_contract_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_exists_sql as _artifact_baseline_exists_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_hash_identity_sql as _artifact_baseline_hash_identity_sql,
+)
+from process.importers.provider_directory.artifact_sql import _artifact_baseline_metadata as _artifact_baseline_metadata
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_policy_guard_sql as _artifact_baseline_policy_guard_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_policy_sql as _artifact_baseline_policy_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_proof_fragments as _artifact_baseline_proof_fragments,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_baseline_proof_sql as _artifact_baseline_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_bounded_publication_metadata_sql as _artifact_bounded_publication_metadata_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_campaign_is_active_sql as _artifact_campaign_is_active_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_eligibility_ctes as _artifact_candidate_eligibility_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_eligibility_metadata_columns as _artifact_candidate_eligibility_metadata_columns,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_fallback_scope_sql as _artifact_candidate_fallback_scope_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_metadata_admitted_sql as _artifact_candidate_metadata_admitted_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_metadata_gate_sql as _artifact_candidate_metadata_gate_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_option_sql as _artifact_candidate_option_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_proof_sqls as _artifact_candidate_proof_sqls,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_candidate_universe_ctes as _artifact_candidate_universe_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_compact_subset_proof_sql as _artifact_compact_subset_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_completion_marker_sql as _artifact_completion_marker_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_content_proof_admitted_marker_sql as _artifact_content_proof_admitted_marker_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_content_proof_identity as _artifact_content_proof_identity,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_content_proof_resources as _artifact_content_proof_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_content_proof_resources_sql as _artifact_content_proof_resources_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_content_proof_source_ids as _artifact_content_proof_source_ids,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_content_proof_valid_sql as _artifact_content_proof_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_current_selection_metadata_sql as _artifact_current_selection_metadata_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_all_source_selection_sql as _artifact_dataset_all_source_selection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_endpoint_scope_sql as _artifact_dataset_endpoint_scope_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_explicit_selection_sql as _artifact_dataset_explicit_selection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_id_ranking_cte as _artifact_dataset_id_ranking_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_option_projection_parts as _artifact_dataset_option_projection_parts,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_option_projection_sql as _artifact_dataset_option_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_options_cte as _artifact_dataset_options_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_projection_sql as _artifact_dataset_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_proof_projection_sql as _artifact_dataset_proof_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_publication_statement as _artifact_dataset_publication_statement,
+)
+from process.importers.provider_directory.artifact_sql import _artifact_dataset_relation as _artifact_dataset_relation
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_resource_profile as _artifact_dataset_resource_profile,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_retained_resources as _artifact_dataset_retained_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_row_identity as _artifact_dataset_row_identity,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_dataset_selection_scope_ctes as _artifact_dataset_selection_scope_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_explicit_candidate_ids_ctes as _artifact_explicit_candidate_ids_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_dataset_base_cte as _artifact_fence_dataset_base_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_dataset_detail_ctes as _artifact_fence_dataset_detail_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_dataset_projection_sql as _artifact_fence_dataset_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_dataset_rows_cte as _artifact_fence_dataset_rows_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_dataset_rows_sql as _artifact_fence_dataset_rows_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_dataset_sql_parts as _artifact_fence_dataset_sql_parts,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_fence_source_endpoints_sql as _artifact_fence_source_endpoints_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_flex_retained_resources as _artifact_flex_retained_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_legacy_content_proof_valid_sql as _artifact_legacy_content_proof_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_legacy_dataset_projection_sql as _artifact_legacy_dataset_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_legacy_metadata_is_bounded_sql as _artifact_legacy_metadata_is_bounded_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_legacy_subset_proof_sql as _artifact_legacy_subset_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_matched_anchor_sql as _artifact_matched_anchor_sql,
+)
+from process.importers.provider_directory.artifact_sql import _artifact_matched_proof_sql as _artifact_matched_proof_sql
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_normalized_receipt_proof_identity as _artifact_normalized_receipt_proof_identity,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_normalized_receipt_resources as _artifact_normalized_receipt_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_normalized_receipt_state_sql as _artifact_normalized_receipt_state_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_normalized_receipt_summary as _artifact_normalized_receipt_summary,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_normalized_resource_hash_contract_sql as _artifact_normalized_resource_hash_contract_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_normalized_text_scope_sql as _artifact_normalized_text_scope_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_optional_content_proof_sql as _artifact_optional_content_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_optional_metadata_fields_sql as _artifact_optional_metadata_fields_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_optional_metadata_sql as _artifact_optional_metadata_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_ordinary_proof_sql as _artifact_ordinary_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_preferred_candidate_ids_cte as _artifact_preferred_candidate_ids_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_profile_absence_sql as _artifact_profile_absence_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_projected_content_proof_resources as _artifact_projected_content_proof_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_projected_retained_resources as _artifact_projected_retained_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_proof_hash_identity_sql as _artifact_proof_hash_identity_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_publication_identity_sql as _artifact_publication_identity_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_publication_metadata_hash_sql as _artifact_publication_metadata_hash_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_publication_parameters as _artifact_publication_parameters,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_publish_eligibility_metadata_columns as _artifact_publish_eligibility_metadata_columns,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_published_alias_reconciliation_join_sql as _artifact_published_alias_reconciliation_join_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_published_alias_scope_ctes as _artifact_published_alias_scope_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_raw_completion_proof_sql as _artifact_raw_completion_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_requested_candidate_endpoint_ids_cte as _artifact_requested_candidate_endpoint_ids_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_requested_endpoint_ids_cte as _artifact_requested_endpoint_ids_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_resource_batch_insert_sql as _artifact_resource_batch_insert_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_resource_batch_projection_sql as _artifact_resource_batch_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_resource_batch_select_sql as _artifact_resource_batch_select_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_resource_count_keys_sql as _artifact_resource_count_keys_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_resource_header_relation as _artifact_resource_header_relation,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_resource_input_relation as _artifact_resource_input_relation,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_reviewed_candidate_eligibility_sql as _artifact_reviewed_candidate_eligibility_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_reviewed_root_policy_sql as _artifact_reviewed_root_policy_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_safe_publication_metadata_sql as _artifact_safe_publication_metadata_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_seal_receipt_consistent_sql as _artifact_seal_receipt_consistent_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_selected_dataset_metadata_cte as _artifact_selected_dataset_metadata_cte,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_selected_dataset_projection_ctes as _artifact_selected_dataset_projection_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_selected_dataset_receipt_ctes as _artifact_selected_dataset_receipt_ctes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_selected_endpoint_bindings_cte as _artifact_selected_endpoint_bindings_cte,
+)
+from process.importers.provider_directory.artifact_sql import _artifact_selection_receipt as _artifact_selection_receipt
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_selection_receipt_update_sql as _artifact_selection_receipt_update_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_semantic_content_proof_valid_sql as _artifact_semantic_content_proof_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_semantic_legacy_proof_sql as _artifact_semantic_legacy_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_semantic_scope_valid_sql as _artifact_semantic_scope_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_semantic_union_valid_sql as _artifact_semantic_union_valid_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_serving_alias_exclusion_sql as _artifact_serving_alias_exclusion_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_single_root_coverage_sql as _artifact_single_root_coverage_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_source_contract_body_sql as _artifact_source_contract_body_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_source_contract_sql as _artifact_source_contract_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_source_id_list_sql as _artifact_source_id_list_sql,
+)
+from process.importers.provider_directory.artifact_sql import _artifact_source_policy_sql as _artifact_source_policy_sql
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_source_summary_candidate_sql as _artifact_source_summary_candidate_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_standard_retained_resources as _artifact_standard_retained_resources,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_stored_content_proof_sql as _artifact_stored_content_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_admission_summary_sql as _artifact_subset_admission_summary_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_candidate_eligibility_sql as _artifact_subset_candidate_eligibility_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_completion_proof_authority_sql as _artifact_subset_completion_proof_authority_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_parent_coverage_sql as _artifact_subset_parent_coverage_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_parent_diagnostics_sql as _artifact_subset_parent_diagnostics_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_parent_pair_sql as _artifact_subset_parent_pair_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_parent_proof_sql as _artifact_subset_parent_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_parent_replay_sql as _artifact_subset_parent_replay_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_single_branch_sql as _artifact_subset_single_branch_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_single_root_proof_sql as _artifact_subset_single_root_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_source_fixed_sql as _artifact_subset_source_fixed_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_source_identity_sql as _artifact_subset_source_identity_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_source_resources_sql as _artifact_subset_source_resources_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_source_urls_sql as _artifact_subset_source_urls_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_subset_twin_branch_sql as _artifact_subset_twin_branch_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_twin_proof_equality_sql as _artifact_twin_proof_equality_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _artifact_validated_candidate_alias_join_sql as _artifact_validated_candidate_alias_join_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _drop_address_corroboration_sql as _drop_address_corroboration_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _legacy_publication_proof_sql as _legacy_publication_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import _location_candidates_cte as _location_candidates_cte
+from process.importers.provider_directory.artifact_sql import _location_key_batch_ctes as _location_key_batch_ctes
+from process.importers.provider_directory.artifact_sql import (
+    _location_key_batch_update_sql as _location_key_batch_update_sql,
+)
+from process.importers.provider_directory.artifact_sql import _location_resolved_ctes as _location_resolved_ctes
+from process.importers.provider_directory.artifact_sql import (
+    _location_resolved_fields_sql as _location_resolved_fields_sql,
+)
+from process.importers.provider_directory.artifact_sql import _location_scope_clauses as _location_scope_clauses
+from process.importers.provider_directory.artifact_sql import _location_seen_clause as _location_seen_clause
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_dataset_selection_sql as _provider_directory_artifact_dataset_selection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_payload_column_sql as _provider_directory_artifact_payload_column_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_projection_count_sql as _provider_directory_artifact_projection_count_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_projection_values as _provider_directory_artifact_projection_values,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_resource_insert_sql as _provider_directory_artifact_resource_insert_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_resource_select_sql as _provider_directory_artifact_resource_select_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_source_insert_sql as _provider_directory_artifact_source_insert_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_source_projection_sql as _provider_directory_artifact_source_projection_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_artifact_source_select_sql as _provider_directory_artifact_source_select_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_location_address_scope_sql as _provider_directory_location_address_scope_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_location_coordinate_batch_body as _provider_directory_location_coordinate_batch_body,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_location_coordinate_scopes as _provider_directory_location_coordinate_scopes,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_location_coordinate_sql_map as _provider_directory_location_coordinate_sql_map,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _provider_directory_location_coordinate_where_sql as _provider_directory_location_coordinate_where_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _sealed_artifact_selection_receipt_proof as _sealed_artifact_selection_receipt_proof,
+)
+from process.importers.provider_directory.artifact_sql import (
+    _sealed_publication_proof_sql as _sealed_publication_proof_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    provider_directory_address_corroboration_select_sql as provider_directory_address_corroboration_select_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    provider_directory_address_corroboration_sql as provider_directory_address_corroboration_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    provider_directory_address_key_batch_sql as provider_directory_address_key_batch_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    provider_directory_location_address_key_batch_sql as provider_directory_location_address_key_batch_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    provider_directory_location_address_key_sql as provider_directory_location_address_key_sql,
+)
+from process.importers.provider_directory.artifact_sql import (
+    provider_directory_location_coordinate_batch_sql as provider_directory_location_coordinate_batch_sql,
+)
 from process.importers.provider_directory.ingestion import (
     _DATASET_SERVING_RELATION_ROOT_UNSET as _DATASET_SERVING_RELATION_ROOT_UNSET,
 )
@@ -2547,21 +3020,29 @@ from process.provider_directory_address_overlay_components import (
     address_overlay_formatted_columns as address_overlay_formatted_columns,
 )
 from process.provider_directory_admission_seal import (
-    ADMISSION_GENERIC_PROOF_SUMMARY_KEY,
+    ADMISSION_GENERIC_PROOF_SUMMARY_KEY as ADMISSION_GENERIC_PROOF_SUMMARY_KEY,
+)
+from process.provider_directory_admission_seal import (
     ADMISSION_KIND_GENERIC,
-    ADMISSION_KIND_UHC_CANONICAL,
     ADMISSION_LEGACY_METADATA_MAX_BYTES,
     ADMISSION_LEGACY_SHARD_MAX_COUNT,
-    ADMISSION_SEAL_VERSION,
+)
+from process.provider_directory_admission_seal import (
+    ADMISSION_KIND_UHC_CANONICAL as ADMISSION_KIND_UHC_CANONICAL,
+)
+from process.provider_directory_admission_seal import (
+    ADMISSION_SEAL_VERSION as ADMISSION_SEAL_VERSION,
 )
 from process.provider_directory_admission_seal import AdmissionSealError as AdmissionSealError
 from process.provider_directory_admission_seal import ProviderDirectoryAdmissionSeal as ProviderDirectoryAdmissionSeal
 from process.provider_directory_admission_seal import (
     admission_seal_from_validated_metadata as admission_seal_from_validated_metadata,
 )
-from process.provider_directory_artifact_scope_projection import PARSED_PAYLOAD_JOIN, PARSED_PAYLOAD_SQL
 from process.provider_directory_artifact_scope_projection import (
-    payload_column_sql as _provider_directory_artifact_payload_column_sql,
+    PARSED_PAYLOAD_JOIN as PARSED_PAYLOAD_JOIN,
+)
+from process.provider_directory_artifact_scope_projection import (
+    PARSED_PAYLOAD_SQL as PARSED_PAYLOAD_SQL,
 )
 from process.provider_directory_backend_wal_diagnostic import BackendWalDiagnosticResult as BackendWalDiagnosticResult
 from process.provider_directory_cms_npd_recovery import candidate_available_sql
@@ -2810,17 +3291,21 @@ from process.provider_directory_profile_uhc_flex import (
     annotate_uhc_flex_profile_dataset_readiness,
     is_uhc_flex_fence_dataset_ready,
     is_uhc_flex_profile_source,
-    is_uhc_flex_publication_metadata_valid,
     load_uhc_flex_profile_dataset_readiness,
     lock_uhc_flex_profile_publication,
-    uhc_flex_profile_expected_resources,
+)
+from process.provider_directory_profile_uhc_flex import (
+    is_uhc_flex_publication_metadata_valid as is_uhc_flex_publication_metadata_valid,
+)
+from process.provider_directory_profile_uhc_flex import (
+    uhc_flex_profile_expected_resources as uhc_flex_profile_expected_resources,
 )
 from process.provider_directory_proof_store import (
-    PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
+    PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID as PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
+)
+from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
     PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
-    PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID,
-    PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID,
     ProviderDirectoryProofStoreError,
     ProviderDirectoryStoredProofOptions,
     delete_dataset_proof_shards,
@@ -2828,6 +3313,12 @@ from process.provider_directory_proof_store import (
 )
 from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_PROOF_SHARD_TABLE as PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
+)
+from process.provider_directory_proof_store import (
+    PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID as PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID,
+)
+from process.provider_directory_proof_store import (
+    PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID as PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID,
 )
 from process.provider_directory_proof_store import build_dataset_proof_record as build_dataset_proof_record
 from process.provider_directory_proof_store import build_stored_dataset_proof as build_stored_dataset_proof
@@ -2853,7 +3344,6 @@ from process.provider_directory_registry_network_metadata import (
 )
 from process.provider_directory_resource_hash import (
     DEFAULT_RESOURCE_HASH_CONTRACT,
-    LEGACY_RESOURCE_HASH_CONTRACT,
     RESOURCE_HASH_CONTRACT_METADATA_KEY,
     RESOURCE_HASH_CONTRACTS,
     SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT,
@@ -2865,6 +3355,9 @@ from process.provider_directory_resource_hash import (
     persisted_resource_hash_contract,
     resource_content_hash_payload,
     resource_payload_sha256_for_contract,
+)
+from process.provider_directory_resource_hash import (
+    LEGACY_RESOURCE_HASH_CONTRACT as LEGACY_RESOURCE_HASH_CONTRACT,
 )
 from process.provider_directory_resource_hash import is_resource_payload_hash_match as is_resource_payload_hash_match
 from process.provider_directory_role_merge import merge_semantic_resource_payloads, merged_role_rows
@@ -2888,13 +3381,16 @@ from process.provider_directory_source_selection import (
     resource_import_selection_metrics as _resource_import_selection_metrics,
 )
 from process.provider_directory_source_summary import (
-    SOURCE_SUMMARY_CONTRACT_ID,
-    SOURCE_SUMMARY_CONTRACT_VERSION,
+    SOURCE_SUMMARY_CONTRACT_ID as SOURCE_SUMMARY_CONTRACT_ID,
+)
+from process.provider_directory_source_summary import (
+    SOURCE_SUMMARY_CONTRACT_VERSION as SOURCE_SUMMARY_CONTRACT_VERSION,
+)
+from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID,
     SOURCE_SUMMARY_METADATA_KEY,
     SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
     ProviderDirectorySourceSummaryError,
-    validate_fhir_source_summary,
     validate_semantic_source_summary,
 )
 from process.provider_directory_source_summary import (
@@ -2904,6 +3400,9 @@ from process.provider_directory_source_summary import (
     ProviderDirectorySourceSummaryBinding as ProviderDirectorySourceSummaryBinding,
 )
 from process.provider_directory_source_summary import build_source_summary as build_source_summary
+from process.provider_directory_source_summary import (
+    validate_fhir_source_summary as validate_fhir_source_summary,
+)
 from process.provider_directory_source_summary_sql import (
     source_summary_metrics_sql as source_summary_metrics_sql,
 )
@@ -2958,11 +3457,19 @@ from process.uhc_provider_quarantine_contract import (
     provider_quarantine_rejected_totals as provider_quarantine_rejected_totals,
 )
 from process.uhc_retained_summary_contract import (
-    UHC_RETAINED_PUBLICATION_CONTRACT_ID,
-    UHC_RETAINED_PUBLICATION_METADATA_KEY,
+    UHC_RETAINED_PUBLICATION_CONTRACT_ID as UHC_RETAINED_PUBLICATION_CONTRACT_ID,
+)
+from process.uhc_retained_summary_contract import (
+    UHC_RETAINED_PUBLICATION_METADATA_KEY as UHC_RETAINED_PUBLICATION_METADATA_KEY,
+)
+from process.uhc_retained_summary_contract import (
     UHC_RETAINED_SOURCE_ID,
-    UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID,
-    UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
+)
+from process.uhc_retained_summary_contract import (
+    UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID as UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID,
+)
+from process.uhc_retained_summary_contract import (
+    UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY as UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
 )
 from process.uhc_retained_summary_contract import UhcRetainedDatasetError as UhcRetainedDatasetError
 from process.uhc_retained_summary_contract import validate_uhc_summary_input as validate_uhc_summary_input
@@ -9339,89 +9846,11 @@ def _append_alohr_organization_rows(
         )
 
 
-def provider_directory_address_corroboration_sql(
-    db_schema: str | None = None,
-    *,
-    view_name: str = PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
-    has_member_record_ids: bool = True,
-    scoped_sources: bool = False,
-) -> str:
-    """Build a view that corroborates role-bound Provider Directory addresses.
-
-    The compact address overlay is the driving relation, scoped to role and
-    affiliation rows that can carry network context. Direct Organization
-    address evidence stays in provider_directory_address_overlay for provider
-    APIs, but is intentionally excluded from this PTG corroboration artifact.
-    """
-
-    schema = db_schema or _schema()
-    view_ref = _qt(schema, view_name)
-    plan_ref_resource_id_expr = _sql_reference_resource_id("plan_ref.value", "InsurancePlan")
-    network_ref_resource_id_expr = _sql_reference_resource_id("network_ref.value", "Organization")
-    source_filter_sql = " AND overlay.source_id = ANY(CAST(:source_ids AS varchar[]))" if scoped_sources else ""
-    return _render_provider_directory_sql(
-        "provider_directory_address_corroboration.sql",
-        {
-            "VIEW_REF": view_ref,
-            "ADDRESS_OVERLAY_REF": _qt(schema, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
-            "OVERLAY_MEMBER_ARRAY_SQL": overlay_schema.corroboration_member_array_sql(has_member_record_ids),
-            "OVERLAY_SOURCE_FILTER_SQL": source_filter_sql,
-            "PRACTITIONER_ROLE_REF": _qt(schema, "provider_directory_practitioner_role"),
-            "PRACTITIONER_REF": _qt(schema, "provider_directory_practitioner"),
-            "LOCATION_REF": _qt(schema, "provider_directory_location"),
-            "INSURANCE_PLAN_REF": _qt(schema, "provider_directory_insurance_plan"),
-            "PLAN_REF_RESOURCE_ID_SQL": plan_ref_resource_id_expr,
-            "NETWORK_CATALOG_REF": _qt(schema, PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE),
-            "NETWORK_REF_RESOURCE_ID_SQL": network_ref_resource_id_expr,
-            "SOURCE_REF": _qt(schema, "provider_directory_source"),
-            "ORGANIZATION_AFFILIATION_REF": _qt(schema, "provider_directory_organization_affiliation"),
-            "ORGANIZATION_REF": _qt(schema, "provider_directory_organization"),
-        },
-    )
-
-
 async def publish_provider_directory_address_corroboration_view(db_schema: str | None = None) -> None:
     """Publish provider directory address corroboration view for provider-directory serving."""
     schema = db_schema or _schema()
     has_member_ids = await overlay_schema.has_overlay_member_column(sys.modules[__name__], schema)
     await db.status(provider_directory_address_corroboration_sql(schema, has_member_record_ids=has_member_ids))
-
-
-def provider_directory_address_corroboration_select_sql(
-    db_schema: str | None = None,
-    *,
-    has_member_record_ids: bool = True,
-    scoped_sources: bool = False,
-) -> str:
-    """Build SQL for provider directory address corroboration select."""
-    options_by_name: dict[str, bool] = {"has_member_record_ids": has_member_record_ids}
-    if scoped_sources:
-        options_by_name["scoped_sources"] = True
-    return overlay_schema.corroboration_select_sql(sys.modules[__name__], db_schema, **options_by_name)
-
-
-def _drop_address_corroboration_sql(schema: str, relation: str) -> str:
-    relation_ref = _qt(schema, relation)
-    return f"""
-    DO $$
-    DECLARE relkind_value "char";
-    BEGIN
-        SELECT cls.relkind
-          INTO relkind_value
-          FROM pg_class cls
-          JOIN pg_namespace ns ON ns.oid = cls.relnamespace
-         WHERE ns.nspname = {_sql_string_literal(schema)}
-           AND cls.relname = {_sql_string_literal(relation)};
-
-        IF relkind_value = 'v' THEN
-            EXECUTE 'DROP VIEW {relation_ref}';
-        ELSIF relkind_value = 'm' THEN
-            EXECUTE 'DROP MATERIALIZED VIEW {relation_ref}';
-        ELSIF relkind_value IN ('r', 'p') THEN
-            EXECUTE 'DROP TABLE {relation_ref}';
-        END IF;
-    END $$;
-    """
 
 
 async def _create_provider_directory_address_corroboration_indexes(
@@ -9459,12 +9888,6 @@ async def _create_provider_directory_address_corroboration_indexes(
     )
     for statement in statements:
         await db.status(statement)
-
-
-def _address_corroboration_index_name(table_name: str, target_index_name: str) -> str:
-    if table_name == PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW:
-        return target_index_name
-    return _bounded_identifier(f"{table_name}_{target_index_name}")
 
 
 async def _rename_address_corroboration_stage_indexes(schema: str, stage_table: str) -> None:
@@ -10132,259 +10555,6 @@ async def _supersede_artifact_dataset_incumbent(
     )
     if _coerce_rowcount(superseded_count) != 1:
         raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_current_changed")
-
-
-def _artifact_publish_eligibility_metadata_columns() -> str:
-    """Return only metadata fields used by the final publication gate."""
-    return f"""
-        {UHC_RETAINED_PUBLICATION_METADATA_KEY} jsonb,
-        source_ids jsonb,
-        selected_resources jsonb,
-        {UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY} jsonb,
-        {PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY} jsonb,
-        {SOURCE_SUMMARY_METADATA_KEY} jsonb
-    """
-
-
-_PUBLISH_VALIDATED_ARTIFACT_DATASET_SQL = """
-            WITH artifact_publish_candidate_json AS MATERIALIZED (
-            SELECT candidate.dataset_id,
-                   candidate.endpoint_id,
-                   __SAFE_PUBLICATION_METADATA__
-                       AS full_metadata_jsonb
-              FROM __ENDPOINT_DATASET_TABLE__ AS candidate
-             WHERE candidate.dataset_id = :dataset_id
-               AND candidate.endpoint_id = :endpoint_id
-            ), artifact_publish_candidate_metadata AS MATERIALIZED (
-            SELECT candidate.dataset_id AS candidate_dataset_id,
-                   candidate.endpoint_id AS candidate_endpoint_id,
-                   COALESCE(
-                       candidate.full_metadata_jsonb
-                           ? :uhc_publication_key,
-                       false
-                   ) AS uhc_publication_present,
-                   to_jsonb(metadata_fields)
-                       AS eligibility_metadata_jsonb
-              FROM artifact_publish_candidate_json AS candidate
-              CROSS JOIN LATERAL jsonb_to_record(
-                   CASE
-                       WHEN jsonb_typeof(candidate.full_metadata_jsonb)
-                           = 'object'
-                       THEN candidate.full_metadata_jsonb
-                       ELSE '{}'::jsonb
-                   END
-              ) AS metadata_fields(
-                   __ARTIFACT_PUBLISH_ELIGIBILITY_METADATA_COLUMNS__
-              )
-            )
-            UPDATE __ENDPOINT_DATASET_TABLE__
-               SET status = :published_status,
-                   is_current = true,
-                   published_at = now(),
-                   superseded_at = NULL
-              FROM artifact_publish_candidate_metadata AS candidate
-             WHERE dataset_id = :dataset_id
-               AND endpoint_id = :endpoint_id
-               AND candidate.candidate_dataset_id = dataset_id
-               AND candidate.candidate_endpoint_id = endpoint_id
-               AND COALESCE(acquisition_root_run_id, import_run_id)
-                   IS NOT DISTINCT FROM :evidence_run_id
-               AND previous_dataset_id IS NOT DISTINCT FROM :incumbent_dataset_id
-               AND dataset_hash IS NOT DISTINCT FROM :dataset_hash
-               AND status = :validated_status
-               AND is_current = false
-               AND validated_at IS NOT NULL
-               AND superseded_at IS NULL
-               AND (
-                    NOT (
-                        candidate.uhc_publication_present
-                        OR COALESCE(
-                            candidate.eligibility_metadata_jsonb -> 'source_ids',
-                            '[]'::jsonb
-                        ) @> jsonb_build_array(CAST(:uhc_source_id AS text))
-                    )
-                    OR (
-                        candidate.eligibility_metadata_jsonb
-                            -> :uhc_publication_key ->> 'contract_id'
-                            = :uhc_publication_contract_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_publication_key -> 'complete'
-                            = 'true'::jsonb
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_publication_key ->> 'source_id'
-                            = :uhc_source_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_publication_key ->> 'dataset_id'
-                            = dataset_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_publication_key
-                            ->> 'acquisition_root_run_id'
-                            = acquisition_root_run_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_publication_key
-                            ->> 'semantic_contract_id'
-                            = :uhc_semantic_contract_id
-                        AND candidate.eligibility_metadata_jsonb -> 'source_ids'
-                            = jsonb_build_array(CAST(:uhc_source_id AS text))
-                        AND candidate.eligibility_metadata_jsonb
-                            -> 'selected_resources'
-                            = CAST(:uhc_selected_resources AS jsonb)
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_summary_input_key -> 'complete'
-                            = 'true'::jsonb
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_summary_input_key ->> 'contract_id'
-                            = :uhc_summary_input_contract_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_summary_input_key ->> 'source_id'
-                            = :uhc_source_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_summary_input_key
-                            ->> 'semantic_contract_id'
-                            = :uhc_semantic_contract_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :uhc_summary_input_key ->> 'input_sha256'
-                            = candidate.eligibility_metadata_jsonb
-                                -> :uhc_publication_key
-                                ->> 'summary_input_sha256'
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :outcome_key -> 'complete'
-                            = 'true'::jsonb
-                        AND CAST(
-                            candidate.eligibility_metadata_jsonb
-                                -> :outcome_key ->> 'version'
-                            AS integer
-                        ) = 1
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :outcome_key ->> 'dataset_id'
-                            = dataset_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :outcome_key ->> 'endpoint_id'
-                            = endpoint_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :outcome_key
-                            ->> 'acquisition_root_run_id'
-                            = acquisition_root_run_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :outcome_key ->> 'dataset_hash'
-                            = dataset_hash
-                        AND CAST(
-                            candidate.eligibility_metadata_jsonb
-                                -> :outcome_key ->> 'resource_count'
-                            AS bigint
-                        ) = resource_count
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key ->> 'dataset_id'
-                            = dataset_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key ->> 'endpoint_id'
-                            = endpoint_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key -> 'complete'
-                            = 'true'::jsonb
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key ->> 'contract_id'
-                            = :source_summary_contract_id
-                        AND CAST(
-                            candidate.eligibility_metadata_jsonb
-                                -> :source_summary_key ->> 'contract_version'
-                            AS integer
-                        ) = :source_summary_contract_version
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key
-                            ->> 'acquisition_root_run_id'
-                            = acquisition_root_run_id
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key ->> 'dataset_hash'
-                            = dataset_hash
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key
-                            ->> 'semantic_contract_id'
-                            = :uhc_semantic_contract_id
-                        AND CAST(
-                            candidate.eligibility_metadata_jsonb
-                                -> :source_summary_key ->> 'total_resources'
-                            AS bigint
-                        ) = resource_count
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key -> 'resource_counts'
-                            = candidate.eligibility_metadata_jsonb
-                                -> :outcome_key -> 'resource_counts'
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key -> 'source_ids'
-                            = candidate.eligibility_metadata_jsonb
-                                -> :outcome_key -> 'source_ids'
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key -> 'source_ids'
-                            = candidate.eligibility_metadata_jsonb -> 'source_ids'
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key -> 'selected_resources'
-                            = candidate.eligibility_metadata_jsonb
-                                -> :outcome_key -> 'selected_resources'
-                        AND candidate.eligibility_metadata_jsonb
-                            -> :source_summary_key -> 'selected_resources'
-                            = candidate.eligibility_metadata_jsonb
-                                -> 'selected_resources'
-                    )
-               );
-"""
-
-
-def _artifact_dataset_publication_statement(
-    dataset: ProviderDirectoryArtifactDataset,
-) -> tuple[str, dict[str, Any]]:
-    """Share the exact final eligibility predicate across original native transactions."""
-    publish_sql = (
-        _PUBLISH_VALIDATED_ARTIFACT_DATASET_SQL.replace(
-            "__ENDPOINT_DATASET_TABLE__",
-            _qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__),
-        )
-        .replace(
-            "__SAFE_PUBLICATION_METADATA__",
-            _artifact_safe_publication_metadata_sql("candidate"),
-        )
-        .replace(
-            "__ARTIFACT_PUBLISH_ELIGIBILITY_METADATA_COLUMNS__",
-            _artifact_publish_eligibility_metadata_columns(),
-        )
-    )
-    parameters_by_name = dict(
-        dataset_id=dataset.dataset_id,
-        endpoint_id=dataset.endpoint_id,
-        evidence_run_id=dataset.evidence_run_id,
-        incumbent_dataset_id=dataset.expected_incumbent_dataset_id,
-        dataset_hash=dataset.dataset_hash,
-        validated_status=ENDPOINT_DATASET_VALIDATED,
-        published_status=ENDPOINT_DATASET_PUBLISHED,
-        uhc_publication_key=UHC_RETAINED_PUBLICATION_METADATA_KEY,
-        uhc_publication_contract_id=UHC_RETAINED_PUBLICATION_CONTRACT_ID,
-        uhc_summary_input_key=UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
-        uhc_summary_input_contract_id=(UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID),
-        uhc_source_id=UHC_RETAINED_SOURCE_ID,
-        uhc_selected_resources=json.dumps(sorted(UHC_SUPPORTED_RESOURCES)),
-        uhc_semantic_contract_id=SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
-        outcome_key=PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
-        source_summary_key=SOURCE_SUMMARY_METADATA_KEY,
-        source_summary_contract_id=SOURCE_SUMMARY_CONTRACT_ID,
-        source_summary_contract_version=SOURCE_SUMMARY_CONTRACT_VERSION,
-    )
-    if dataset.source_id == "cms-npd" and dataset.status == ENDPOINT_DATASET_PUBLISHED and dataset.is_current is False:
-        if not dataset.published_at:
-            raise ProviderDirectoryArtifactBuildStale("cms_serving_candidate_seal_required")
-        assignment = "SET status = :published_status,\n                   is_current = true,\n                   published_at = now(),"
-        predicate = "AND status = :validated_status"
-        if publish_sql.count(assignment) != 1 or publish_sql.count(predicate) != 1:
-            raise RuntimeError("cms_serving_publication_template_changed")
-        publish_sql = publish_sql.replace(assignment, "SET is_current = true,", 1).replace(
-            predicate,
-            "AND status = :published_status "
-            "AND published_at=CAST(CAST(:cms_sealed_at AS text) AS timestamp) "
-            "AND candidate.eligibility_metadata_jsonb->'source_ids'='[\"cms-npd\"]'::jsonb",
-            1,
-        )
-        parameters_by_name.pop("validated_status")
-        parameters_by_name["cms_sealed_at"] = dataset.published_at
-    return publish_sql, parameters_by_name
 
 
 async def _publish_validated_artifact_dataset(
@@ -13738,174 +13908,6 @@ async def publish_provider_directory_address_corroboration_table(
             raise
 
 
-def _provider_directory_location_coordinate_sql_map(source_alias: str) -> dict[str, str]:
-    location_country_expr = _country_restore_default_us_sql(f"{source_alias}.country_code")
-    raw_lat = f"({source_alias}.latitude)::numeric"
-    raw_long = f"({source_alias}.longitude)::numeric"
-    numeric_re = r"^-?[0-9]+(\.[0-9]+)?$"
-    numeric_guard = f"{source_alias}.latitude ~ '{numeric_re}' AND {source_alias}.longitude ~ '{numeric_re}'"
-    normalized_lat_expr = _coordinate_from_location_sql(
-        f"{source_alias}.latitude",
-        f"{source_alias}.longitude",
-        location_country_expr,
-        axis="lat",
-    )
-    normalized_long_expr = _coordinate_from_location_sql(
-        f"{source_alias}.latitude",
-        f"{source_alias}.longitude",
-        location_country_expr,
-        axis="long",
-    )
-    return {
-        "location_country_expr": location_country_expr,
-        "raw_lat": raw_lat,
-        "raw_long": raw_long,
-        "numeric_guard": numeric_guard,
-        "normalized_lat_expr": normalized_lat_expr,
-        "normalized_long_expr": normalized_long_expr,
-    }
-
-
-def _provider_directory_location_coordinate_scopes(
-    source_alias: str,
-    *,
-    db_schema: str,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-    seen_table: str | None,
-) -> list[str]:
-    scope_clause_list: list[str] = []
-    if run_id is not None and not seen_table:
-        scope_clause_list.append(f"{source_alias}.last_seen_run_id = CAST(:run_id AS varchar)")
-    if source_ids:
-        scope_clause_list.append(f"{source_alias}.source_id = ANY(CAST(:source_ids AS varchar[]))")
-    if seen_table:
-        seen_ref = _qt(db_schema, seen_table)
-        seen_run_filter = "AND seen.run_id = CAST(:run_id AS varchar)" if run_id is not None else ""
-        scope_clause_list.append(
-            f"""EXISTS (
-                SELECT 1
-                  FROM {seen_ref} AS seen
-                 WHERE seen.resource_type = 'Location'
-                   {seen_run_filter}
-                   AND seen.source_id = {source_alias}.source_id
-                   AND seen.resource_id = {source_alias}.resource_id
-            )"""
-        )
-    scope_clause_list.append(
-        f"""(
-            CAST(:after_source_id AS varchar) IS NULL
-            OR ({source_alias}.source_id, {source_alias}.resource_id)
-                > (CAST(:after_source_id AS varchar), CAST(:after_resource_id AS varchar))
-        )"""
-    )
-    return scope_clause_list
-
-
-def _provider_directory_location_coordinate_where_sql(
-    source_alias: str,
-    coordinate_expr_map: dict[str, str],
-    scope_clause_list: list[str],
-) -> str:
-    where_clause_list = [
-        f"NULLIF(BTRIM(COALESCE({source_alias}.latitude, '')), '') IS NOT NULL",
-        f"NULLIF(BTRIM(COALESCE({source_alias}.longitude, '')), '') IS NOT NULL",
-        coordinate_expr_map["numeric_guard"],
-        "NOT ("
-        + _coordinate_pair_plausible_sql(
-            coordinate_expr_map["raw_lat"],
-            coordinate_expr_map["raw_long"],
-            coordinate_expr_map["location_country_expr"],
-        )
-        + ")",
-        f"({coordinate_expr_map['normalized_lat_expr']}) IS NOT NULL",
-        f"({coordinate_expr_map['normalized_long_expr']}) IS NOT NULL",
-        *scope_clause_list,
-    ]
-    return " AND ".join(f"({clause})" for clause in where_clause_list)
-
-
-def _provider_directory_location_coordinate_batch_body(
-    source_alias: str,
-    location_ref: str,
-    coordinate_expr_map: dict[str, str],
-    where_sql: str,
-) -> str:
-    normalized_latitude_sql = _coordinate_text_sql(coordinate_expr_map["normalized_lat_expr"])
-    normalized_longitude_sql = _coordinate_text_sql(coordinate_expr_map["normalized_long_expr"])
-    return f"""
-    WITH candidates AS MATERIALIZED (
-        SELECT
-            {source_alias}.source_id,
-            {source_alias}.resource_id,
-            {normalized_latitude_sql} AS normalized_latitude,
-            {normalized_longitude_sql} AS normalized_longitude
-          FROM {location_ref} AS {source_alias}
-         WHERE {where_sql}
-         ORDER BY {source_alias}.source_id,
-                  {source_alias}.resource_id
-         LIMIT CAST(:batch_size AS integer)
-    ),
-    updated AS (
-        UPDATE {location_ref} AS loc
-           SET latitude = candidates.normalized_latitude,
-               longitude = candidates.normalized_longitude,
-               updated_at = now()
-          FROM candidates
-         WHERE loc.source_id = candidates.source_id
-           AND loc.resource_id = candidates.resource_id
-           AND candidates.normalized_latitude IS NOT NULL
-           AND candidates.normalized_longitude IS NOT NULL
-           AND (
-                loc.latitude IS DISTINCT FROM candidates.normalized_latitude
-             OR loc.longitude IS DISTINCT FROM candidates.normalized_longitude
-           )
-         RETURNING loc.source_id,
-                   loc.resource_id
-    )
-    SELECT
-        (SELECT COUNT(*) FROM candidates)::bigint AS candidate_rows,
-        (SELECT COUNT(*) FROM updated)::bigint AS updated_rows,
-        (SELECT source_id FROM candidates ORDER BY source_id DESC, resource_id DESC LIMIT 1)::varchar
-            AS last_source_id,
-        (SELECT resource_id FROM candidates ORDER BY source_id DESC, resource_id DESC LIMIT 1)::varchar
-            AS last_resource_id;
-    """
-
-
-def provider_directory_location_coordinate_batch_sql(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-) -> str:
-    """Normalize stored FHIR Location coordinates in bounded keyset batches."""
-
-    schema = db_schema or _schema()
-    source_alias = "loc_src"
-    location_ref = _qt(schema, "provider_directory_location")
-    coordinate_expr_map = _provider_directory_location_coordinate_sql_map(source_alias)
-    scope_clause_list = _provider_directory_location_coordinate_scopes(
-        source_alias,
-        db_schema=schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-    )
-    where_sql = _provider_directory_location_coordinate_where_sql(
-        source_alias,
-        coordinate_expr_map,
-        scope_clause_list,
-    )
-    return _provider_directory_location_coordinate_batch_body(
-        source_alias,
-        location_ref,
-        coordinate_expr_map,
-        where_sql,
-    )
-
-
 async def backfill_provider_directory_location_coordinates(
     db_schema: str | None = None,
     *,
@@ -13990,345 +13992,6 @@ async def _backfill_staged_location_coordinates(db_schema, *, run_id, source_ids
     return total_updated
 
 
-def _provider_directory_location_address_scope_sql(
-    schema: str,
-    *,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-    seen_table: str | None,
-) -> tuple[str, str]:
-    """Build the legacy unbounded Location source and scope clauses."""
-
-    source_alias = "loc_src"
-    location_ref = _qt(schema, "provider_directory_location")
-    raw_state_expr = f"COALESCE(NULLIF({source_alias}.state_name, ''), {source_alias}.state_code)"
-    normalized_country_expr = _country_restore_sql(f"{source_alias}.country_code")
-    needs_work_clauses = [
-        f"{source_alias}.address_key IS NULL",
-        f"{source_alias}.zip5 IS NULL",
-        f"{source_alias}.city_name IS NULL",
-        f"{source_alias}.state_code IS NULL",
-        f"{source_alias}.city_norm IS NULL",
-        f"{raw_state_expr} ~ '^[0-9]{{1,2}}$'",
-        f"(NULLIF({normalized_country_expr}, '') IS NOT NULL AND "
-        f"{source_alias}.country_code IS DISTINCT FROM {normalized_country_expr})",
-    ]
-    scope_clauses: list[str] = []
-    from_sql = f"FROM {location_ref} AS {source_alias}"
-    if run_id is not None and not seen_table:
-        scope_clauses.append(f"{source_alias}.last_seen_run_id = CAST(:run_id AS varchar)")
-    if source_ids:
-        scope_clauses.append(f"{source_alias}.source_id = ANY(CAST(:source_ids AS varchar[]))")
-    if seen_table:
-        seen_ref = _qt(schema, seen_table)
-        seen_run_filter = "AND seen.run_id = CAST(:run_id AS varchar)" if run_id is not None else ""
-        from_sql = f"""
-          FROM (
-                SELECT DISTINCT seen.source_id,
-                       seen.resource_id
-                  FROM {seen_ref} AS seen
-                 WHERE seen.resource_type = 'Location'
-                   {seen_run_filter}
-               ) AS seen_scope
-          JOIN {location_ref} AS {source_alias}
-            ON {source_alias}.source_id = seen_scope.source_id
-           AND {source_alias}.resource_id = seen_scope.resource_id
-        """
-    where_clauses = [f"({' OR '.join(needs_work_clauses)})", *scope_clauses]
-    return from_sql, " AND ".join(where_clauses)
-
-
-def provider_directory_location_address_key_sql(
-    db_schema: str | None = None,
-    *,
-    restore_state_from_zip: bool = True,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-) -> str:
-    """Stamp imported FHIR Location rows with the shared canonical address key."""
-
-    schema = db_schema or _schema()
-    qschema = _q(schema)
-    location_ref = _qt(schema, "provider_directory_location")
-    source_alias = "loc_src"
-    raw_state_expr = f"COALESCE(NULLIF({source_alias}.state_name, ''), {source_alias}.state_code)"
-    normalized_state_expr = _state_fips_restore_sql(raw_state_expr)
-    normalized_country_expr = _country_restore_sql(f"{source_alias}.country_code")
-    zip_state_select = "geo.state::varchar" if restore_state_from_zip else "NULL::varchar"
-    zip_city_select = "geo.city::varchar" if restore_state_from_zip else "NULL::varchar"
-    zip_state_join = (
-        f"""
-          LEFT JOIN {_qt(schema, "geo_zip_lookup")} AS geo
-            ON geo.zip_code = normalized.source_zip5
-        """
-        if restore_state_from_zip
-        else ""
-    )
-    from_sql, where_sql = _provider_directory_location_address_scope_sql(
-        schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-    )
-    return _render_provider_directory_sql(
-        "provider_directory_location_address_key.sql",
-        {
-            "SOURCE_ALIAS": source_alias,
-            "SCHEMA_REF": qschema,
-            "NORMALIZED_COUNTRY_SQL": normalized_country_expr,
-            "RAW_STATE_SQL": raw_state_expr,
-            "NORMALIZED_STATE_SQL": normalized_state_expr,
-            "FROM_SQL": from_sql,
-            "WHERE_SQL": where_sql,
-            "ZIP_STATE_SQL": zip_state_select,
-            "ZIP_CITY_SQL": zip_city_select,
-            "ZIP_STATE_JOIN_SQL": zip_state_join,
-            "LOCATION_REF": location_ref,
-        },
-    )
-
-
-def _location_seen_clause(
-    schema: str,
-    seen_table: str,
-    run_id: str | None,
-    source_alias: str,
-) -> str:
-    """Return the optional run-owned seen-table predicate."""
-
-    seen_run_filter = "AND seen.run_id = CAST(:run_id AS varchar)" if run_id is not None else ""
-    return f"""EXISTS (
-        SELECT 1
-          FROM {_qt(schema, seen_table)} AS seen
-         WHERE seen.resource_type = 'Location'
-           {seen_run_filter}
-           AND seen.source_id = {source_alias}.source_id
-           AND seen.resource_id = {source_alias}.resource_id
-    )"""
-
-
-def _location_scope_clauses(
-    schema: str,
-    source_alias: str,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-    seen_table: str | None,
-) -> list[str]:
-    """Return run, source, and keyset predicates."""
-
-    clauses: list[str] = []
-    if run_id is not None and not seen_table:
-        clauses.append(f"{source_alias}.last_seen_run_id = CAST(:run_id AS varchar)")
-    if source_ids:
-        clauses.append(f"{source_alias}.source_id = ANY(CAST(:source_ids AS varchar[]))")
-    if seen_table:
-        clauses.append(_location_seen_clause(schema, seen_table, run_id, source_alias))
-    clauses.append(
-        f"""(
-            CAST(:after_source_id AS varchar) IS NULL
-            OR ({source_alias}.source_id, {source_alias}.resource_id)
-                > (CAST(:after_source_id AS varchar), CAST(:after_resource_id AS varchar))
-        )"""
-    )
-    return clauses
-
-
-def _location_candidates_cte(
-    schema: str,
-    where_sql: str,
-    raw_state_sql: str,
-    normalized_state_sql: str,
-    normalized_country_sql: str,
-) -> str:
-    """Return the bounded Location candidate CTE."""
-
-    qschema = _q(schema)
-    return f"""
-    WITH candidates AS MATERIALIZED (
-        SELECT loc_src.source_id, loc_src.resource_id,
-               loc_src.first_line, loc_src.second_line,
-               loc_src.city_name, loc_src.state_name, loc_src.state_code,
-               loc_src.postal_code, loc_src.zip5, loc_src.city_norm,
-               loc_src.country_code, loc_src.address_key,
-               {qschema}.addr_zip5_norm_v1(loc_src.postal_code)::varchar AS source_zip5,
-               {normalized_country_sql} AS normalized_country,
-               {raw_state_sql} AS raw_state,
-               {normalized_state_sql} AS normalized_state
-          FROM {_qt(schema, "provider_directory_location")} AS loc_src
-         WHERE {where_sql}
-         ORDER BY loc_src.source_id, loc_src.resource_id
-         LIMIT CAST(:batch_size AS integer)
-    )
-    """
-
-
-def _location_resolved_ctes(schema: str, restore_state_from_zip: bool) -> str:
-    """Return ZIP-enriched Location resolution CTEs."""
-
-    zip_state_sql = "geo.state::varchar" if restore_state_from_zip else "NULL::varchar"
-    zip_city_sql = "geo.city::varchar" if restore_state_from_zip else "NULL::varchar"
-    zip_join_sql = (
-        f"LEFT JOIN {_qt(schema, 'geo_zip_lookup')} AS geo ON geo.zip_code = normalized.source_zip5"
-        if restore_state_from_zip
-        else ""
-    )
-    return f""",
-    normalized AS (SELECT * FROM candidates),
-    resolved AS (
-        SELECT normalized.*,
-               CASE WHEN NULLIF(BTRIM(COALESCE(normalized.normalized_state::varchar, '')), '') IS NULL
-                    THEN {zip_state_sql} ELSE NULL::varchar END AS zip_restored_state,
-               CASE WHEN NULLIF(BTRIM(COALESCE(normalized.city_name::varchar, '')), '') IS NULL
-                    THEN {zip_city_sql} ELSE NULL::varchar END AS zip_restored_city,
-               COALESCE(NULLIF(BTRIM(normalized.normalized_state::varchar), ''), {zip_state_sql}) AS resolved_state,
-               COALESCE(NULLIF(BTRIM(normalized.city_name::varchar), ''), {zip_city_sql}) AS resolved_city
-          FROM normalized {zip_join_sql}
-    )
-    """
-
-
-def _location_key_batch_ctes(
-    schema: str,
-    *,
-    restore_state_from_zip: bool,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-    seen_table: str | None,
-) -> str:
-    """Build the shared resolved keyset CTEs for SQL and native stamping."""
-
-    raw_state_sql = "COALESCE(NULLIF(loc_src.state_name, ''), loc_src.state_code)"
-    normalized_state_sql = _state_fips_restore_sql(raw_state_sql)
-    normalized_country_sql = _country_restore_sql("loc_src.country_code")
-    needs_work_clauses = [
-        f"loc_src.{field} IS NULL" for field in ("address_key", "zip5", "city_name", "state_code", "city_norm")
-    ]
-    needs_work_clauses.extend(
-        (
-            f"{raw_state_sql} ~ '^[0-9]{{1,2}}$'",
-            f"(NULLIF({normalized_country_sql}, '') IS NOT NULL AND "
-            f"loc_src.country_code IS DISTINCT FROM {normalized_country_sql})",
-        )
-    )
-    scope = _location_scope_clauses(schema, "loc_src", run_id, source_ids, seen_table)
-    where_sql = " AND ".join([f"({' OR '.join(needs_work_clauses)})", *scope])
-    return _location_candidates_cte(
-        schema,
-        where_sql,
-        raw_state_sql,
-        normalized_state_sql,
-        normalized_country_sql,
-    ) + _location_resolved_ctes(schema, restore_state_from_zip)
-
-
-def _location_resolved_fields_sql(schema: str) -> str:
-    """Return fields whose SQL values must match the native canonicalizer."""
-
-    qschema = _q(schema)
-    return f"""
-            source_zip5 AS computed_zip5,
-            {qschema}.addr_state_code_v1(resolved_state)::varchar AS computed_state_code,
-            {qschema}.addr_city_norm_v1(resolved_city)::varchar AS computed_city_norm,
-            CASE
-                WHEN NULLIF(BTRIM(COALESCE(city_name::varchar, '')), '') IS NULL
-                 AND zip_restored_city IS NOT NULL
-                    THEN zip_restored_city::varchar
-                ELSE NULL::varchar
-            END AS restored_city_name,
-            CASE
-                WHEN raw_state ~ '^[0-9]{{1,2}}$'
-                    THEN {qschema}.addr_state_code_v1(resolved_state)::varchar
-                WHEN NULLIF(BTRIM(COALESCE(raw_state::varchar, '')), '') IS NULL
-                 AND zip_restored_state IS NOT NULL
-                    THEN {qschema}.addr_state_code_v1(zip_restored_state)::varchar
-                ELSE NULL::varchar
-            END AS restored_state_name,
-            normalized_country
-    """
-
-
-def _location_key_batch_update_sql(location_ref: str) -> str:
-    return f"""updated AS (
-        UPDATE {location_ref} AS loc
-           SET address_key = keyed.computed_address_key::text,
-               zip5 = COALESCE(keyed.computed_zip5, loc.zip5),
-               city_name = COALESCE(keyed.restored_city_name, loc.city_name),
-               state_name = COALESCE(keyed.restored_state_name, loc.state_name),
-               state_code = COALESCE(keyed.computed_state_code, loc.state_code),
-               city_norm = COALESCE(keyed.computed_city_norm, loc.city_norm),
-               country_code = COALESCE(keyed.normalized_country, loc.country_code),
-               updated_at = now()
-          FROM keyed
-         WHERE loc.source_id = keyed.source_id
-           AND loc.resource_id = keyed.resource_id
-           AND keyed.computed_address_key IS NOT NULL
-           AND (
-                loc.address_key IS DISTINCT FROM keyed.computed_address_key::text
-             OR loc.zip5 IS DISTINCT FROM COALESCE(keyed.computed_zip5, loc.zip5)
-             OR loc.city_name IS DISTINCT FROM COALESCE(keyed.restored_city_name, loc.city_name)
-             OR loc.state_name IS DISTINCT FROM COALESCE(keyed.restored_state_name, loc.state_name)
-             OR loc.state_code IS DISTINCT FROM COALESCE(keyed.computed_state_code, loc.state_code)
-             OR loc.city_norm IS DISTINCT FROM COALESCE(keyed.computed_city_norm, loc.city_norm)
-             OR loc.country_code IS DISTINCT FROM COALESCE(keyed.normalized_country, loc.country_code)
-           )
-         RETURNING loc.source_id,
-                   loc.resource_id
-    )
-    SELECT
-        (SELECT COUNT(*) FROM candidates)::bigint AS candidate_rows,
-        (SELECT COUNT(*) FROM updated)::bigint AS updated_rows,
-        (SELECT source_id FROM candidates ORDER BY source_id DESC, resource_id DESC LIMIT 1)::varchar
-            AS last_source_id,
-        (SELECT resource_id FROM candidates ORDER BY source_id DESC, resource_id DESC LIMIT 1)::varchar
-            AS last_resource_id;"""
-
-
-def provider_directory_address_key_batch_sql(
-    db_schema: str | None = None,
-    *,
-    restore_state_from_zip: bool = True,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-) -> str:
-    """Stamp a bounded keyset batch of FHIR Location rows with address keys."""
-
-    schema = db_schema or _schema()
-    qschema = _q(schema)
-    location_ref = _qt(schema, "provider_directory_location")
-    resolved_ctes = _location_key_batch_ctes(
-        schema,
-        restore_state_from_zip=restore_state_from_zip,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-    )
-    resolved_fields = _location_resolved_fields_sql(schema)
-    return f"""
-    {resolved_ctes},
-    keyed AS (
-        SELECT
-            source_id,
-            resource_id,
-            {qschema}.addr_key_v1(
-                first_line,
-                second_line,
-                resolved_city,
-                resolved_state,
-                postal_code,
-                COALESCE(NULLIF(normalized_country, ''), 'US')
-            ) AS computed_address_key,
-            {resolved_fields}
-          FROM resolved
-    ),
-    {_location_key_batch_update_sql(location_ref)}
-    """
-
-
-provider_directory_location_address_key_batch_sql = provider_directory_address_key_batch_sql
-
-
 async def _has_address_canon_functions(db_schema: str) -> bool:
     value = await db.scalar(
         "SELECT to_regprocedure(:signature);",
@@ -14343,3669 +14006,6 @@ async def _is_table_present(db_schema: str, table_name: str) -> bool:
             "SELECT to_regclass(:qualified_name) IS NOT NULL;",
             qualified_name=f"{db_schema}.{table_name}",
         )
-    )
-
-
-def _provider_directory_artifact_dataset_selection_sql(
-    source_ids: list[str] | tuple[str, ...] | None,
-    *,
-    should_select_validated_candidates: bool = False,
-    allow_published_replacement: bool = False,
-    named_editions: tuple[Any, ...] = (),
-) -> str:
-    """Select one immutable dataset per endpoint with explicit fallback rules."""
-    if allow_published_replacement and (not source_ids or len(source_ids) != 1 or should_select_validated_candidates):
-        raise ValueError("provider_directory_published_replacement_scope_invalid")
-    source_ref = _qt(_schema(), ProviderDirectorySource.__tablename__)
-    dataset_ref = _artifact_dataset_relation(_schema(), named_editions)
-    is_explicit_selection = source_ids is not None
-    preselect_candidates = is_explicit_selection and should_select_validated_candidates
-    options_sql = _artifact_dataset_options_cte(
-        dataset_ref,
-        source_ref,
-        scope_requested_endpoint_ids=is_explicit_selection,
-        include_validated_candidates=should_select_validated_candidates,
-        use_eligible_candidate_ids=preselect_candidates,
-    )
-    ranking_sql = _artifact_dataset_id_ranking_cte()
-    scope_sql = _artifact_dataset_selection_scope_ctes(
-        dataset_ref,
-        source_ref,
-        is_explicit_selection=is_explicit_selection,
-        allow_published_replacement=allow_published_replacement,
-    )
-    selection_sql = (
-        _artifact_dataset_explicit_selection_sql(dataset_ref, allow_published_replacement=allow_published_replacement)
-        if is_explicit_selection
-        else _artifact_dataset_all_source_selection_sql(dataset_ref)
-    )
-    selected_dataset_sql = _artifact_selected_dataset_projection_ctes(dataset_ref)
-    projection_sql = _artifact_dataset_projection_sql()
-    requested_endpoint_ids_sql = (
-        f"{_artifact_requested_endpoint_ids_cte(source_ref, preselect_candidates)}, " if is_explicit_selection else ""
-    )
-    candidate_ids_sql = (
-        f"{_artifact_explicit_candidate_ids_ctes(dataset_ref, source_ref)}, " if preselect_candidates else ""
-    )
-    return f"""
-        WITH {candidate_ids_sql}{requested_endpoint_ids_sql}{options_sql}, {ranking_sql},
-             {scope_sql}, {selection_sql}, {selected_dataset_sql}
-        {projection_sql}
-    """
-
-
-def _artifact_requested_endpoint_ids_cte(
-    source_ref: str,
-    include_candidate_endpoints: bool = False,
-) -> str:
-    """Select serving and configured endpoints for requested sources."""
-
-    configured_endpoint = (
-        f"NULLIF(source.metadata_json::jsonb ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}', '')"
-    )
-    candidate_endpoints = (
-        "\n            UNION\n            SELECT endpoint_id FROM eligible_candidate_ids"
-        if include_candidate_endpoints
-        else ""
-    )
-    return f"""
-        requested_endpoint_ids AS MATERIALIZED (
-            SELECT source.endpoint_id
-              FROM {source_ref} AS source
-             WHERE source.source_id = ANY(CAST(:source_ids AS varchar[]))
-               AND source.endpoint_id IS NOT NULL
-            UNION
-            SELECT {configured_endpoint}
-              FROM {source_ref} AS source
-             WHERE source.source_id = ANY(CAST(:source_ids AS varchar[]))
-               AND {configured_endpoint} IS NOT NULL
-            {candidate_endpoints}
-        )
-    """
-
-
-def _artifact_explicit_candidate_ids_ctes(
-    dataset_ref: str,
-    source_ref: str,
-) -> str:
-    """Admit source-bound cross-endpoint candidates before endpoint scoping."""
-
-    metadata = "candidate_publication.full_metadata_jsonb"
-    source_ids = f"COALESCE({metadata} -> 'source_ids', 'null'::jsonb)"
-    safe_source_ids = f"CASE WHEN jsonb_typeof({source_ids}) = 'array' THEN {source_ids} ELSE '[]'::jsonb END"
-    admitted = _artifact_content_proof_admitted_marker_sql(metadata)
-    eligibility = _artifact_reviewed_candidate_eligibility_sql(
-        dataset_ref,
-        source_ref,
-        metadata=metadata,
-        content_proof_admitted=admitted,
-        use_admission_seals=False,
-    )
-    return f"""
-        {_artifact_requested_candidate_endpoint_ids_cte(source_ref)},
-        {
-        _artifact_candidate_universe_ctes(
-            dataset_ref,
-            source_ref,
-            metadata=metadata,
-            source_ids=source_ids,
-            safe_source_ids=safe_source_ids,
-            eligibility=eligibility,
-        )
-    }
-    """
-
-
-def _artifact_candidate_universe_ctes(
-    dataset_ref: str, source_ref: str, *, metadata: str, source_ids: str, safe_source_ids: str, eligibility: str
-) -> str:
-    """Build the bounded candidates before applying generic preference."""
-    return f"""
-        candidate_source_ids AS MATERIALIZED (
-            SELECT dataset.dataset_id, dataset.endpoint_id
-              FROM {dataset_ref} AS dataset
-             WHERE dataset.is_current = false
-               AND dataset.status = :validated_status
-               AND dataset.superseded_at IS NULL
-               AND ({_artifact_admission_seal_shape_valid_sql()})
-               AND (dataset.publication_metadata_summary_json -> 'source_ids')
-                   ?| CAST(:source_ids AS text[])
-            UNION
-            SELECT dataset.dataset_id, dataset.endpoint_id
-              FROM requested_candidate_endpoint_ids AS requested_endpoint
-              JOIN {dataset_ref} AS dataset
-                ON dataset.endpoint_id = requested_endpoint.endpoint_id
-             WHERE dataset.is_current = false
-               AND dataset.status = :validated_status
-               AND dataset.superseded_at IS NULL
-               AND NOT ({_artifact_admission_seal_shape_valid_sql()})
-        ), eligible_candidates AS MATERIALIZED (
-            SELECT dataset.dataset_id,
-                   dataset.endpoint_id,
-                   ({safe_source_ids}) AS publication_source_ids,
-                   ({_artifact_profile_absence_sql(source_ref, metadata)}) AS generic_profile_absent,
-                   ({_artifact_admission_seal_absent_sql()}) AS legacy_candidate,
-                   (
-                       ({_artifact_admission_seal_valid_sql()})
-                       AND ({_artifact_seal_receipt_consistent_sql()})
-                       AND dataset.artifact_selection_receipt_json IS NOT NULL
-                   ) AS sealed_generic_authority
-              FROM candidate_source_ids AS candidate
-              JOIN {dataset_ref} AS dataset
-                ON dataset.dataset_id = candidate.dataset_id
-              CROSS JOIN LATERAL (
-                   SELECT {_artifact_safe_publication_metadata_sql()}
-                              AS full_metadata_jsonb
-              ) AS candidate_publication
-             WHERE {metadata} IS NOT NULL
-               AND {candidate_available_sql("dataset", _schema(), dataset_relation=dataset_ref)}
-               AND jsonb_typeof({source_ids}) = 'array'
-               AND jsonb_array_length({safe_source_ids}) > 0
-               AND ({safe_source_ids}) ?| CAST(:source_ids AS text[])
-               AND ({eligibility})
-        ), {_artifact_preferred_candidate_ids_cte()}
-    """
-
-
-def _artifact_preferred_candidate_ids_cte() -> str:
-    """Let exact sealed generic authority replace its legacy predecessor."""
-
-    return """
-        eligible_candidate_ids AS MATERIALIZED (
-            SELECT candidate.dataset_id, candidate.endpoint_id
-              FROM eligible_candidates AS candidate
-             WHERE candidate.generic_profile_absent IS NOT TRUE
-                OR candidate.sealed_generic_authority IS TRUE
-                OR candidate.legacy_candidate IS NOT TRUE
-                OR NOT EXISTS (
-                    SELECT 1
-                      FROM eligible_candidates AS sealed
-                     WHERE sealed.endpoint_id = candidate.endpoint_id
-                       AND sealed.generic_profile_absent IS TRUE
-                       AND sealed.sealed_generic_authority IS TRUE
-                       AND jsonb_array_length(
-                               sealed.publication_source_ids
-                           ) = jsonb_array_length(
-                               candidate.publication_source_ids
-                           )
-                       AND sealed.publication_source_ids
-                               @> candidate.publication_source_ids
-                       AND candidate.publication_source_ids
-                               @> sealed.publication_source_ids
-                )
-        )
-    """
-
-
-def _artifact_requested_candidate_endpoint_ids_cte(source_ref: str) -> str:
-    """Return serving and configured endpoint IDs for bounded legacy lookup."""
-
-    configured_endpoint = (
-        f"NULLIF(requested_source.metadata_json::jsonb ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}', '')"
-    )
-    return f"""
-        requested_candidate_endpoint_ids AS MATERIALIZED (
-            SELECT requested_source.endpoint_id
-              FROM {source_ref} AS requested_source
-             WHERE requested_source.source_id = ANY(
-                       CAST(:source_ids AS varchar[])
-                   )
-               AND requested_source.endpoint_id IS NOT NULL
-            UNION
-            SELECT {configured_endpoint}
-              FROM {source_ref} AS requested_source
-             WHERE requested_source.source_id = ANY(
-                       CAST(:source_ids AS varchar[])
-                   )
-               AND {configured_endpoint} IS NOT NULL
-        )
-    """
-
-
-def _artifact_profile_absence_sql(source_ref: str, metadata: str) -> str:
-    source_ids = f"COALESCE({metadata} -> 'source_ids', 'null'::jsonb)"
-    return f"""
-        COALESCE(
-            {metadata} ->> 'requires_twin_root_verification', 'false'
-        ) = 'false'
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}', ''
-        ) IS NULL
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}', ''
-        ) IS NULL
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}', ''
-        ) IS NULL
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}', ''
-        ) IS NULL
-        AND NOT ({metadata} ? '{TWIN_ROOT_VERIFICATION_METADATA_KEY}')
-        AND NOT ({metadata} ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')
-        AND NOT EXISTS (
-            SELECT 1
-              FROM {source_ref} AS profile_source
-             WHERE (
-                    {source_ids} @> jsonb_build_array(profile_source.source_id)
-                    OR profile_source.endpoint_id = dataset.endpoint_id
-                    OR profile_source.metadata_json::jsonb
-                         ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}'
-                         = dataset.endpoint_id
-               )
-               AND (
-                    profile_source.metadata_json::jsonb
-                        ? 'provider_directory_candidate_status'
-                    OR profile_source.metadata_json::jsonb
-                        ? '{PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY}'
-               )
-        )
-    """
-
-
-def _artifact_normalized_resource_hash_contract_sql(metadata: str) -> str:
-    """Decode markerless legacy rows without accepting an explicit null."""
-
-    return f"""
-        CASE
-            WHEN {metadata} ? '{RESOURCE_HASH_CONTRACT_METADATA_KEY}'
-            THEN {metadata} ->> '{RESOURCE_HASH_CONTRACT_METADATA_KEY}'
-            ELSE '{LEGACY_RESOURCE_HASH_CONTRACT}'
-        END
-    """.strip()
-
-
-def _artifact_proof_hash_identity_sql(metadata: str, proof: str) -> str:
-    """Bind one twin proof to its immutable parent hash identity."""
-
-    resource_hash_contract = _artifact_normalized_resource_hash_contract_sql(metadata)
-    proof_scope_key = PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY
-    projection_date_key = SEMANTIC_PROJECTION_AS_OF_METADATA_KEY
-    return f"""
-        ({resource_hash_contract}) IN (
-            '{LEGACY_RESOURCE_HASH_CONTRACT}',
-            '{TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT}',
-            '{SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT}',
-            '{SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT}'
-        )
-        AND ({proof} -> '{proof_scope_key}') IS NOT DISTINCT FROM
-            ({metadata} -> '{proof_scope_key}')
-        AND ({proof} -> '{projection_date_key}') IS NOT DISTINCT FROM
-            ({metadata} -> '{projection_date_key}')
-        AND (
-            (
-                ({resource_hash_contract}) =
-                    '{SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT}'
-                AND {proof} ->> '{RESOURCE_HASH_CONTRACT_METADATA_KEY}' =
-                    '{SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT}'
-            )
-            OR (
-                ({resource_hash_contract}) IN (
-                    '{LEGACY_RESOURCE_HASH_CONTRACT}',
-                    '{TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT}',
-                    '{SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT}'
-                )
-                AND NOT ({proof} ? '{RESOURCE_HASH_CONTRACT_METADATA_KEY}')
-            )
-        )
-        AND (
-            (
-                ({resource_hash_contract}) IN (
-                    '{SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT}',
-                    '{SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT}'
-                )
-                AND jsonb_typeof({metadata} -> '{proof_scope_key}') = 'array'
-                AND jsonb_typeof({metadata} -> '{projection_date_key}') =
-                    'string'
-            )
-            OR (
-                ({resource_hash_contract}) IN (
-                    '{LEGACY_RESOURCE_HASH_CONTRACT}',
-                    '{TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT}'
-                )
-                AND NOT ({metadata} ? '{proof_scope_key}')
-                AND NOT ({metadata} ? '{projection_date_key}')
-            )
-        )
-    """
-
-
-def _artifact_matched_proof_sql(
-    metadata: str,
-    verification: str,
-    proof: str,
-    dataset_alias: str = "dataset",
-) -> str:
-    return f"""
-        COALESCE(
-            {metadata} ->> 'requires_twin_root_verification', 'false'
-        ) = 'true'
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}', ''
-        ) IS NOT NULL
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}', ''
-        ) IS NOT NULL
-        AND {metadata} ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}'
-            = '{TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE}'
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}', ''
-        ) IS NOT NULL
-        AND {verification} ->> 'role'
-            = '{TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE}'
-        AND {verification} ->> 'admission_role'
-            = '{TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE}'
-        AND {verification} ->> 'result' = 'matched'
-        AND COALESCE(
-            {verification} -> 'mismatch_fields', 'null'::jsonb
-        ) = '[]'::jsonb
-        AND {verification} ->> 'baseline_dataset_id'
-            = {metadata} ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}'
-        AND {proof} ->> 'endpoint_id' = {dataset_alias}.endpoint_id
-        AND {proof} ->> 'acquisition_root_run_id'
-            = {dataset_alias}.acquisition_root_run_id
-        AND {proof} -> 'source_ids' = {metadata} -> 'source_ids'
-        AND {proof} -> 'selected_resources'
-            = {metadata} -> 'selected_resources'
-        AND {proof} -> 'expected_resources'
-            = {metadata} -> 'expected_resources'
-        AND jsonb_typeof({proof} -> 'resource_hashes') = 'object'
-        AND jsonb_typeof({proof} -> 'resource_counts') = 'object'
-        AND {proof} ->> 'dataset_hash' = {dataset_alias}.dataset_hash
-        AND {proof} ->> 'resource_count'
-            = {dataset_alias}.resource_count::text
-        AND {proof} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-            = {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-        AND {proof} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-            = {metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-        AND {_artifact_proof_hash_identity_sql(metadata, proof)}
-    """
-
-
-def _artifact_twin_proof_equality_sql(
-    candidate_proof: str,
-    baseline_proof: str,
-    *,
-    include_subset_completion: bool = False,
-) -> str:
-    fields = [
-        "endpoint_id",
-        "source_ids",
-        "selected_resources",
-        "expected_resources",
-        TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY,
-        TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY,
-        "dataset_hash",
-        "resource_count",
-        "resource_hashes",
-        "resource_counts",
-    ]
-    if include_subset_completion:
-        fields.extend(("completion_proof", "completion_proof_sha256"))
-    required_field_sql = "\n               AND ".join(
-        f"{candidate_proof} -> '{field}' = {baseline_proof} -> '{field}'" for field in fields
-    )
-    optional_field_sql = "\n               AND ".join(
-        f"({candidate_proof} -> '{field}') IS NOT DISTINCT FROM ({baseline_proof} -> '{field}')"
-        for field in (
-            RESOURCE_HASH_CONTRACT_METADATA_KEY,
-            PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
-            SEMANTIC_PROJECTION_AS_OF_METADATA_KEY,
-        )
-    )
-    return f"{required_field_sql}\n               AND {optional_field_sql}"
-
-
-def _artifact_subset_admission_summary_sql(metadata: str) -> str:
-    return f"{metadata} -> '{PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY}'"
-
-
-def _artifact_subset_completion_proof_authority_sql(
-    dataset_alias: str,
-    metadata: str,
-) -> str:
-    """Use the sealed compact proof without detoasting the raw pair."""
-
-    summary = _artifact_subset_admission_summary_sql(metadata)
-    return (
-        f"CASE WHEN {metadata} ? "
-        f"'{PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY}' "
-        f"THEN {summary} -> 'completion_proof' "
-        f"ELSE {dataset_alias}.completion_proof_json END"
-    )
-
-
-def _artifact_raw_completion_proof_sql(
-    dataset_alias: str,
-    metadata: str,
-) -> str:
-    """Hide raw completion vectors once a compact authority is present."""
-
-    return (
-        f"CASE WHEN {metadata} ? "
-        f"'{PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY}' "
-        f"THEN NULL::jsonb ELSE {dataset_alias}.completion_proof_json END"
-    )
-
-
-def _artifact_subset_parent_pair_sql(sql_by_field: Mapping[str, str]) -> str:
-    """Return atomic parent proof, replay, and fixed coverage predicates."""
-
-    dataset = sql_by_field["dataset"]
-    proof = sql_by_field["completion_proof"]
-    proof_sha = sql_by_field["completion_sha256"]
-    canonical_sha = sql_by_field["canonical_sha256_function"]
-    replay = sql_by_field["replay_evidence"]
-    replay_sha = sql_by_field["replay_sha256"]
-    coverage = sql_by_field["coverage"]
-    return f"""
-        {dataset}.completion_proof_required_version =
-            {SERVER_ISSUED_SUBSET_REQUIRED_VERSION}
-        AND jsonb_typeof({proof}) = 'object'
-        AND {proof_sha} ~ '^[0-9a-f]{{64}}$'
-        AND {canonical_sha}({proof}) = {proof_sha}
-        AND jsonb_typeof({replay}) = 'object'
-        AND {replay_sha} ~ '^[0-9a-f]{{64}}$'
-        AND {canonical_sha}({replay}) = {replay_sha}
-        AND {replay} ->> 'completion_proof_sha256' = {proof_sha}
-        AND jsonb_typeof({coverage}) = 'object'
-        AND {coverage} ->> 'scope' = 'server_issued_traversal_subset'
-        AND {coverage} ->> 'cutoff' = {proof} ->> 'cutoff'
-        AND {coverage} ->> 'proof_sha256' = {proof_sha}
-        AND {coverage} -> 'traversal_complete' = 'true'::jsonb
-        AND {coverage} ->> 'absence_semantics' = 'unknown_under_subset'
-        AND {coverage} ->> 'missing_target_semantics' =
-            'preserved_not_synthesized'
-        AND {coverage} ->> 'publication_state_at_completion' =
-            'not_published'
-    """
-
-
-def _artifact_subset_parent_coverage_sql(
-    sql_by_field: Mapping[str, str],
-    *,
-    bind_embedded_completion: bool = True,
-) -> str:
-    """Bind safe aggregate coverage and canonical dataset proof fields."""
-
-    dataset = sql_by_field["dataset"]
-    proof = sql_by_field["completion_proof"]
-    proof_sha = sql_by_field["completion_sha256"]
-    embedded = sql_by_field["embedded_proof"]
-    metadata = sql_by_field["metadata"]
-    coverage = sql_by_field["coverage"]
-    embedded_completion_sql = (
-        f"""
-        AND {embedded} -> 'completion_proof' = {proof}
-        AND {embedded} ->> 'completion_proof_sha256' = {proof_sha}
-        """
-        if bind_embedded_completion
-        else ""
-    )
-    return f"""
-        {coverage} -> 'resources' = (
-            SELECT jsonb_object_agg(
-                       resource_type,
-                       {coverage} -> 'resources' -> resource_type
-                   )
-              FROM jsonb_each({proof} -> 'resources')
-                   AS completion_resource(resource_type, resource_proof)
-        )
-        AND NOT EXISTS (
-            SELECT 1
-              FROM (VALUES ('advertised_pre'), ('advertised_post'),
-                           ('returned_unique'), ('deficit'))
-                   AS count_field(field_name)
-             WHERE {coverage} -> count_field.field_name IS DISTINCT FROM (
-                    SELECT to_jsonb(
-                               sum((resource_proof
-                                   ->> count_field.field_name)::bigint)
-                           )
-                      FROM jsonb_each({proof} -> 'resources')
-                           AS resource(resource_type, resource_proof)
-             )
-        )
-        {embedded_completion_sql}
-        AND {proof} ->> 'campaign_id' =
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-        AND {proof} -> 'dataset' ->> 'hash' = {dataset}.dataset_hash
-        AND {proof} -> 'dataset' -> 'count' =
-            to_jsonb({dataset}.resource_count)
-        AND {proof} -> 'dataset' -> 'resource_hashes' =
-            {embedded} -> 'resource_hashes'
-        AND {proof} -> 'dataset' -> 'resource_counts' =
-            {embedded} -> 'resource_counts'
-    """
-
-
-def _artifact_stored_content_proof_sql(
-    dataset_alias: str,
-    metadata: str,
-    stored_proof: str,
-    admitted_marker: str | None = None,
-) -> str:
-    """Bind a canonical stored content proof to one finalized subset row."""
-
-    content_proof_valid = storage_relation(_schema(), "provider_directory_subset_content_proof_valid")
-    completion_proof = f"{dataset_alias}.completion_proof_json"
-    legacy_validation = f"""
-        {content_proof_valid}(
-            {stored_proof},
-            {dataset_alias}.dataset_id::text,
-            {dataset_alias}.endpoint_id::text,
-            {dataset_alias}.acquisition_root_run_id::text,
-            {metadata} -> 'source_ids',
-            {metadata} -> 'selected_resources',
-            {dataset_alias}.dataset_hash::text,
-            {dataset_alias}.resource_count,
-            {completion_proof} -> 'dataset' -> 'resource_hashes',
-            {completion_proof} -> 'dataset' -> 'resource_counts'
-        ) IS TRUE
-    """
-    if admitted_marker is None:
-        return legacy_validation
-    return f"""
-        CASE
-            WHEN {admitted_marker} IS NOT NULL
-            THEN {admitted_marker} IS TRUE
-            ELSE ({legacy_validation})
-        END
-    """
-
-
-def _artifact_compact_subset_proof_sql(
-    dataset_alias: str,
-    metadata: str,
-    stored_proof: str,
-) -> str:
-    """Bind one sealed compact proof without reading raw completion JSON."""
-
-    summary = _artifact_subset_admission_summary_sql(metadata)
-    proof = f"{summary} -> 'completion_proof'"
-    replay = f"{summary} -> 'replay_evidence'"
-    return " AND ".join(
-        (
-            f"{dataset_alias}.completion_proof_required_version = {SERVER_ISSUED_SUBSET_REQUIRED_VERSION}",
-            f"jsonb_typeof({proof}) = 'object'",
-            f"jsonb_typeof({proof} -> 'dataset') = 'object'",
-            f"jsonb_typeof({replay}) = 'object'",
-            f"{summary} ->> 'raw_metadata_sha256' ~ '^[0-9a-f]{{64}}$'",
-            f"{proof} ->> 'proof_sha256' ~ '^[0-9a-f]{{64}}$'",
-            f"{replay} ->> 'proof_sha256' ~ '^[0-9a-f]{{64}}$'",
-            f"{proof} ->> 'proof_sha256' = {dataset_alias}.completion_proof_sha256",
-            f"{proof} ->> 'cutoff' = {metadata} -> '{SERVER_ISSUED_SUBSET_COVERAGE_KEY}' ->> 'cutoff'",
-            f"{proof} -> 'dataset' @> jsonb_build_object("
-            f"'hash', {dataset_alias}.dataset_hash, "
-            f"'count', {dataset_alias}.resource_count, "
-            f"'resource_hashes', {stored_proof} -> 'resource_hashes', "
-            f"'resource_counts', {stored_proof} -> 'resource_counts')",
-            f"{replay} ->> 'proof_sha256' = {metadata} ->> '{SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_SHA256_KEY}'",
-        )
-    )
-
-
-def _artifact_legacy_subset_proof_sql(
-    dataset_alias: str,
-    metadata: str,
-    stored_proof: str,
-    admitted_marker: str | None = None,
-) -> str:
-    """Bind the original direct completion/replay/content proof set."""
-
-    sql_by_field = {
-        "dataset": dataset_alias,
-        "metadata": metadata,
-        "embedded_proof": stored_proof,
-        "completion_proof": f"{dataset_alias}.completion_proof_json",
-        "completion_sha256": f"{dataset_alias}.completion_proof_sha256",
-        "canonical_sha256_function": storage_relation(_schema(), "provider_directory_subset_canonical_sha256"),
-        "replay_evidence": (f"{metadata} -> '{SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_KEY}'"),
-        "replay_sha256": (f"{metadata} ->> '{SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_SHA256_KEY}'"),
-        "coverage": f"{metadata} -> '{SERVER_ISSUED_SUBSET_COVERAGE_KEY}'",
-    }
-    fragments = (
-        _artifact_subset_parent_pair_sql(sql_by_field),
-        _artifact_subset_parent_coverage_sql(
-            sql_by_field,
-            bind_embedded_completion=False,
-        ),
-        _artifact_subset_parent_diagnostics_sql(sql_by_field),
-        _artifact_subset_parent_replay_sql(sql_by_field),
-        _artifact_stored_content_proof_sql(
-            dataset_alias,
-            metadata,
-            stored_proof,
-            admitted_marker,
-        ),
-    )
-    return "\n        AND ".join(fragment.strip() for fragment in fragments)
-
-
-def _artifact_subset_single_root_proof_sql(
-    dataset_alias: str,
-    metadata: str,
-    stored_proof: str,
-    admitted_marker: str | None = None,
-) -> str:
-    """Choose the compact or original single-root proof authority."""
-
-    legacy_sql = _artifact_legacy_subset_proof_sql(
-        dataset_alias,
-        metadata,
-        stored_proof,
-        admitted_marker,
-    )
-    summary = _artifact_subset_admission_summary_sql(metadata)
-    compact_sql = _artifact_compact_subset_proof_sql(
-        dataset_alias,
-        metadata,
-        f"{metadata} -> '{ADMISSION_GENERIC_PROOF_SUMMARY_KEY}'",
-    )
-    compact_admitted = f"{admitted_marker} IS TRUE" if admitted_marker is not None else "false"
-    return f"""CASE
-        WHEN {compact_admitted}
-         AND jsonb_typeof({summary}) = 'object'
-        THEN ({compact_sql})
-        WHEN {metadata} ? '{PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY}'
-        THEN false
-        ELSE ({legacy_sql})
-    END"""
-
-
-def _artifact_subset_parent_diagnostics_sql(
-    sql_by_field: Mapping[str, str],
-) -> str:
-    """Bind safe per-resource diagnostics to canonical resource counts."""
-
-    metadata = sql_by_field["metadata"]
-    proof = sql_by_field["completion_proof"]
-    replay = sql_by_field["replay_evidence"]
-    diagnostic = f"{metadata} -> 'resource_diagnostics'"
-    return f"""
-        jsonb_typeof({diagnostic}) = 'object'
-        AND CASE WHEN jsonb_typeof({diagnostic}) = 'object'
-                 THEN (SELECT count(*) FROM jsonb_object_keys({diagnostic}))
-                 ELSE 0 END = 7
-        AND jsonb_typeof({replay} -> 'resources') = 'object'
-        AND CASE WHEN jsonb_typeof({replay} -> 'resources') = 'object'
-                 THEN (SELECT count(*)
-                         FROM jsonb_object_keys({replay} -> 'resources'))
-                 ELSE 0 END = 7
-        AND NOT EXISTS (
-            SELECT 1
-              FROM jsonb_each({proof} -> 'resources')
-                   AS completion_resource(resource_type, resource_proof)
-             WHERE {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' ->> 'cutoff'
-                       IS DISTINCT FROM {proof} ->> 'cutoff'
-                OR {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' -> 'page_count'
-                       IS DISTINCT FROM {proof} -> 'page_count'
-                OR {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' ->> 'campaign_id'
-                       IS DISTINCT FROM {proof} ->> 'campaign_id'
-                OR {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' -> 'advertised_pre'
-                       IS DISTINCT FROM resource_proof -> 'advertised_pre'
-                OR {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' -> 'advertised_post'
-                       IS DISTINCT FROM resource_proof -> 'advertised_post'
-                OR {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' -> 'returned_unique'
-                       IS DISTINCT FROM resource_proof -> 'returned_unique'
-                OR {diagnostic} -> resource_type
-                       -> 'server_issued_subset_completeness' -> 'deficit'
-                       IS DISTINCT FROM resource_proof -> 'deficit'
-        )
-    """
-
-
-def _artifact_subset_parent_replay_sql(
-    sql_by_field: Mapping[str, str],
-) -> str:
-    """Bind sealed per-root replay evidence to neutral page geometry."""
-
-    proof = sql_by_field["completion_proof"]
-    replay = sql_by_field["replay_evidence"]
-    canonical_sha = sql_by_field["canonical_sha256_function"]
-    return f"""
-        NOT EXISTS (
-            SELECT 1
-              FROM jsonb_each({proof} -> 'resources')
-                   AS completion_resource(resource_type, resource_proof)
-             WHERE {replay} -> 'resources' -> resource_type -> 'pages'
-                       IS DISTINCT FROM resource_proof -> 'pages'
-                OR {replay} -> 'resources' -> resource_type
-                       -> 'continuation_shape_sha256'
-                       IS DISTINCT FROM resource_proof
-                           -> 'continuation_shape_sha256'
-                OR jsonb_typeof(
-                       {replay} -> 'resources' -> resource_type
-                           -> 'continuation_hop_sha256'
-                   ) IS DISTINCT FROM 'array'
-                OR CASE
-                       WHEN jsonb_typeof(
-                           {replay} -> 'resources' -> resource_type
-                               -> 'continuation_hop_sha256'
-                       ) = 'array'
-                       THEN jsonb_array_length(
-                           {replay} -> 'resources' -> resource_type
-                               -> 'continuation_hop_sha256'
-                       )
-                       ELSE -1
-                   END IS DISTINCT FROM
-                       (resource_proof ->> 'pages')::integer - 1
-                OR {canonical_sha}(
-                       {replay} -> 'resources' -> resource_type
-                           -> 'continuation_hop_sha256'
-                   ) IS DISTINCT FROM
-                       {replay} -> 'resources' -> resource_type
-                           ->> 'continuation_hop_chain_sha256'
-        )
-    """
-
-
-def _artifact_subset_parent_proof_sql(
-    dataset_alias: str,
-    metadata: str,
-    embedded_proof: str,
-) -> str:
-    """Bind one direct marker/proof pair to its row and embedded twin proof."""
-
-    sql_by_field = {
-        "dataset": dataset_alias,
-        "metadata": metadata,
-        "embedded_proof": embedded_proof,
-        "completion_proof": f"{dataset_alias}.completion_proof_json",
-        "completion_sha256": f"{dataset_alias}.completion_proof_sha256",
-        "canonical_sha256_function": storage_relation(_schema(), "provider_directory_subset_canonical_sha256"),
-        "replay_evidence": (f"{metadata} -> '{SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_KEY}'"),
-        "replay_sha256": (f"{metadata} ->> '{SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_SHA256_KEY}'"),
-        "coverage": f"{metadata} -> '{SERVER_ISSUED_SUBSET_COVERAGE_KEY}'",
-    }
-    fragments = (
-        _artifact_subset_parent_pair_sql(sql_by_field),
-        _artifact_subset_parent_coverage_sql(sql_by_field),
-        _artifact_subset_parent_diagnostics_sql(sql_by_field),
-        _artifact_subset_parent_replay_sql(sql_by_field),
-    )
-    return "\n        AND ".join(fragment.strip() for fragment in fragments)
-
-
-def _artifact_subset_source_fixed_sql(
-    source_metadata: str,
-    completion_proof: str,
-) -> str:
-    """Bind one allowlisted reviewed-subset profile to its durable proof."""
-
-    return f"""
-        {source_metadata} -> 'provider_directory_manual_only'
-            = 'true'::jsonb
-        AND {source_metadata} -> '{CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD}'
-            = '{SERVER_ISSUED_SUBSET_REQUIRED_VERSION}'::jsonb
-        AND {source_metadata} ->> '{CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD}'
-            = '{SERVER_ISSUED_SUBSET_SEMANTICS}'
-        AND {source_metadata} ->> '{CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD}'
-            = {completion_proof} ->> 'strategy_version'
-        AND {source_metadata} ->> '{CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD}'
-            = '{SERVER_ISSUED_SUBSET_TRAVERSAL_VERSION}'
-        AND {source_metadata} ->> '{CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD}'
-            = '{SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION}'
-        AND {source_metadata} -> '{CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD}'
-            = {completion_proof} -> 'completion_scopes'
-        AND {source_metadata} ->> '{CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD}'
-            = '{SERVER_ISSUED_SUBSET_SMILE_CONTINUATION_STRATEGY}'
-        AND {source_metadata} -> '{CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD}'
-            = {completion_proof} -> 'page_count'
-        AND {source_metadata} ->> '{PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY}'
-            = {completion_proof} ->> 'campaign_id'
-    """
-
-
-def _artifact_subset_source_resources_sql(
-    source_metadata: str,
-    allowed_resources_sql: str,
-) -> str:
-    """Return exact reviewed resource-set predicates."""
-
-    return f"""
-        AND jsonb_typeof(
-                {source_metadata}
-                    -> 'provider_directory_server_issued_subset_resources'
-            ) = 'array'
-        AND jsonb_array_length(
-                {source_metadata}
-                    -> 'provider_directory_server_issued_subset_resources'
-            ) = 7
-        AND NOT EXISTS (
-            SELECT 1
-              FROM jsonb_array_elements_text(
-                       {source_metadata}
-                         -> 'provider_directory_server_issued_subset_resources'
-                   ) AS subset_resource(resource_type)
-             WHERE subset_resource.resource_type
-                   <> ALL(ARRAY[{allowed_resources_sql}]::text[])
-        )
-        AND (
-            SELECT count(DISTINCT subset_resource.resource_type)
-              FROM jsonb_array_elements_text(
-                       {source_metadata}
-                         -> 'provider_directory_server_issued_subset_resources'
-                   ) AS subset_resource(resource_type)
-        ) = 7
-    """
-
-
-def _artifact_subset_source_urls_sql(
-    source_metadata: str,
-    allowed_resources_sql: str,
-) -> str:
-    """Return exact reviewed start-URL key predicates."""
-
-    return f"""
-        AND jsonb_typeof(
-                {source_metadata} -> '{CURRENT_VERSION_CENSUS_START_URLS_FIELD}'
-            ) = 'object'
-        AND CASE
-                WHEN jsonb_typeof(
-                    {source_metadata}
-                        -> '{CURRENT_VERSION_CENSUS_START_URLS_FIELD}'
-                ) = 'object'
-                THEN (
-                    SELECT count(*)
-                      FROM jsonb_object_keys(
-                          {source_metadata}
-                              -> '{CURRENT_VERSION_CENSUS_START_URLS_FIELD}'
-                      )
-                )
-                ELSE 0
-            END = 7
-        AND {source_metadata} -> '{CURRENT_VERSION_CENSUS_START_URLS_FIELD}'
-            ?& ARRAY[{allowed_resources_sql}]::text[]
-    """
-
-
-def _artifact_subset_source_identity_sql(
-    source_metadata: str,
-    dataset_alias: str = "dataset",
-    completion_proof: str | None = None,
-) -> str:
-    """Bind the reviewed source's fixed v3 identity to its parent proof."""
-
-    allowed_resources_sql = ", ".join(f"'{resource_type}'" for resource_type in SERVER_ISSUED_SUBSET_RESOURCE_TYPES)
-    fragments = (
-        _artifact_subset_source_fixed_sql(
-            source_metadata,
-            completion_proof or f"{dataset_alias}.completion_proof_json",
-        ),
-        _artifact_subset_source_resources_sql(source_metadata, allowed_resources_sql),
-        _artifact_subset_source_urls_sql(source_metadata, allowed_resources_sql),
-    )
-    return "\n".join(fragment.rstrip() for fragment in fragments)
-
-
-def _artifact_source_id_list_sql(
-    source_ids: str,
-    safe_source_ids: str,
-) -> str:
-    """Require a nonempty, duplicate-free source-id array."""
-
-    return f"""
-        jsonb_typeof({source_ids}) = 'array'
-        AND jsonb_array_length({safe_source_ids}) > 0
-        AND jsonb_array_length({safe_source_ids}) = (
-            SELECT count(DISTINCT attached_source.source_id)
-              FROM jsonb_array_elements_text({safe_source_ids})
-                   AS attached_source(source_id)
-        )
-    """
-
-
-def _artifact_source_policy_sql(
-    source_metadata: str,
-    metadata: str,
-    reviewed_root_count: int | None,
-    require_policy_absent: bool,
-) -> str:
-    if reviewed_root_count is not None and require_policy_absent:
-        raise ValueError("provider_directory_artifact_root_policy_ambiguous")
-    if reviewed_root_count is not None:
-        return f"""
-                   AND {source_metadata} -> '{REVIEWED_ROOT_POLICY_METADATA_KEY}'
-                         = {metadata} -> '{REVIEWED_ROOT_POLICY_METADATA_KEY}'
-        """
-    if require_policy_absent:
-        return f"""
-                   AND NOT ({source_metadata}
-                         ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')
-        """
-    return ""
-
-
-def _artifact_source_contract_body_sql(
-    source_ref: str,
-    metadata: str,
-    required_status: str,
-    safe_source_ids: str,
-    source_id_list_sql: str,
-    reviewed_root_policy_sql: str,
-    subset_source_identity_sql: str,
-) -> str:
-    return f"""
-        {source_id_list_sql}
-        AND NOT EXISTS (
-            SELECT 1
-              FROM jsonb_array_elements_text({safe_source_ids})
-                   AS attached_source(source_id)
-             WHERE NOT EXISTS (
-                SELECT 1
-                  FROM {source_ref} AS current_source
-                 WHERE current_source.source_id = attached_source.source_id
-                   AND current_source.metadata_json::jsonb
-                         ->> 'provider_directory_candidate_status'
-                         = '{required_status}'
-                   AND current_source.metadata_json::jsonb
-                         ->> '{PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY}'
-                         = {metadata}
-                             ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-                   AND current_source.metadata_json::jsonb
-                         ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}'
-                         = dataset.endpoint_id
-                   {reviewed_root_policy_sql}
-                   AND {subset_source_identity_sql}
-             )
-        )
-        AND NOT EXISTS (
-            SELECT 1
-             FROM {source_ref} AS current_source
-             WHERE (
-                    current_source.endpoint_id = dataset.endpoint_id
-                    OR current_source.metadata_json::jsonb
-                         ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}'
-                         = dataset.endpoint_id
-               )
-               AND NOT {safe_source_ids}
-                       @> jsonb_build_array(current_source.source_id)
-        )
-    """
-
-
-def _artifact_source_contract_sql(
-    source_ref: str,
-    metadata: str,
-    required_status: str,
-    *,
-    require_subset_identity: bool = False,
-    reviewed_root_count: int | None = None,
-    require_reviewed_root_policy_absent: bool = False,
-    subset_completion_proof: str | None = None,
-) -> str:
-    """Require every attached source to retain its reviewed status and scope."""
-
-    source_ids = f"COALESCE({metadata} -> 'source_ids', 'null'::jsonb)"
-    safe_source_ids = f"CASE WHEN jsonb_typeof({source_ids}) = 'array' THEN {source_ids} ELSE '[]'::jsonb END"
-    subset_source_identity_sql = (
-        _artifact_subset_source_identity_sql(
-            "current_source.metadata_json::jsonb",
-            completion_proof=subset_completion_proof,
-        )
-        if require_subset_identity
-        else "true"
-    )
-    source_metadata = "current_source.metadata_json::jsonb"
-    reviewed_root_policy_sql = _artifact_source_policy_sql(
-        source_metadata,
-        metadata,
-        reviewed_root_count,
-        require_reviewed_root_policy_absent,
-    )
-    source_id_list_sql = _artifact_source_id_list_sql(source_ids, safe_source_ids)
-    return _artifact_source_contract_body_sql(
-        source_ref,
-        metadata,
-        required_status,
-        safe_source_ids,
-        source_id_list_sql,
-        reviewed_root_policy_sql,
-        subset_source_identity_sql,
-    )
-
-
-def _artifact_reviewed_root_policy_sql(
-    metadata: str,
-    required_root_count: int,
-) -> str:
-    """Bind a dataset to one exact closed reviewed-root policy."""
-
-    policy = ReviewedRootPolicy(required_root_count)
-    policy_version = str(policy.document()["policy_version"]).replace("'", "''")
-    return (
-        f"{metadata} -> '{REVIEWED_ROOT_POLICY_METADATA_KEY}' "
-        "= pg_catalog.jsonb_build_object("
-        f"'policy_version', '{policy_version}', "
-        f"'required_root_count', {policy.required_root_count})"
-    )
-
-
-def _artifact_ordinary_proof_sql(metadata: str) -> str:
-    completion_proof = f"{metadata} -> 'completion_proof_v1'"
-    return f"""
-        COALESCE(
-            {metadata} ->> 'requires_twin_root_verification', 'false'
-        ) = 'false'
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}', ''
-        ) IS NOT NULL
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}', ''
-        ) IS NOT NULL
-        AND {metadata} ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}' IS NULL
-        AND {metadata} ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}'
-            IS NULL
-        AND {metadata} ->> 'dataset_hash' = dataset.dataset_hash
-        AND {metadata} ->> 'resource_count' = dataset.resource_count::text
-        AND {completion_proof} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-            = {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-        AND {completion_proof} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-            = {metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-    """
-
-
-def _artifact_anchor_metadata(
-    use_admission_seals: bool,
-) -> tuple[str, str, str]:
-    """Return the matching metadata expression and admission-seal guard."""
-
-    anchor_metadata_join = ""
-    anchor_metadata = "matched_anchor.publication_metadata_summary_json"
-    if not use_admission_seals:
-        anchor_metadata_join = f"""
-              CROSS JOIN LATERAL (
-                   SELECT {_artifact_safe_publication_metadata_sql("matched_anchor")}
-                              AS full_metadata_jsonb
-              ) AS matched_anchor_publication
-        """
-        anchor_metadata = "matched_anchor_publication.full_metadata_jsonb"
-    anchor_seal = (
-        f"AND ({_artifact_admission_seal_valid_sql('matched_anchor')})"
-        if use_admission_seals
-        else (
-            "AND ("
-            + _artifact_candidate_metadata_admitted_sql(
-                anchor_metadata,
-                "matched_anchor",
-            )
-            + ")"
-        )
-    )
-    return anchor_metadata_join, anchor_metadata, anchor_seal
-
-
-def _artifact_anchor_baseline_proof_sql(
-    dataset_ref: str,
-    anchor_metadata: str,
-    anchor_verification: str,
-    use_admission_seals: bool,
-) -> str:
-    """Build the exact baseline predicate for one matching anchor."""
-
-    return _artifact_baseline_proof_sql(
-        dataset_ref,
-        anchor_metadata,
-        anchor_verification,
-        options=_ArtifactBaselineProofOptions(
-            dataset_ref=dataset_ref,
-            metadata=anchor_metadata,
-            verification=anchor_verification,
-            candidate_alias="matched_anchor",
-            baseline_alias="anchor_baseline",
-            use_admission_seals=use_admission_seals,
-        ),
-    )
-
-
-def _artifact_matched_anchor_sql(
-    dataset_ref: str,
-    metadata: str,
-    *,
-    use_admission_seals: bool = False,
-) -> str:
-    """Require one matching admitted candidate and its exact baseline."""
-
-    anchor_metadata_join, anchor_metadata, anchor_seal = _artifact_anchor_metadata(use_admission_seals)
-    anchor_verification = f"{anchor_metadata} -> '{TWIN_ROOT_VERIFICATION_METADATA_KEY}'"
-    anchor_proof = f"{anchor_verification} -> 'proof'"
-    matched_proof_sql = _artifact_matched_proof_sql(
-        anchor_metadata,
-        anchor_verification,
-        anchor_proof,
-        "matched_anchor",
-    )
-    baseline_proof_sql = _artifact_anchor_baseline_proof_sql(
-        dataset_ref,
-        anchor_metadata,
-        anchor_verification,
-        use_admission_seals,
-    )
-    return f"""
-        EXISTS (
-            SELECT 1
-              FROM {dataset_ref} AS matched_anchor
-              {anchor_metadata_join}
-             WHERE matched_anchor.dataset_id <> dataset.dataset_id
-               AND matched_anchor.endpoint_id = dataset.endpoint_id
-               AND matched_anchor.status IN (
-                    '{ENDPOINT_DATASET_VALIDATED}',
-                    '{ENDPOINT_DATASET_PUBLISHED}',
-                    '{ENDPOINT_DATASET_SUPERSEDED}'
-               )
-               {anchor_seal}
-               AND COALESCE(
-                    {anchor_metadata} ->> 'requires_twin_root_verification',
-                    'false'
-               ) = 'true'
-               AND {anchor_metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-                    = {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-               AND {anchor_metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-                    = {metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-               AND {anchor_metadata} ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}'
-                    = '{TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE}'
-               AND {anchor_metadata} -> 'source_ids'
-                    = {metadata} -> 'source_ids'
-               AND {matched_proof_sql}
-               AND {baseline_proof_sql}
-        )
-    """
-
-
-def _artifact_completion_marker_sql(
-    candidate_alias: str,
-    baseline_alias: str,
-    completion_proof_required_version: int | None,
-) -> str:
-    """Return legacy-null or v3-required completion marker predicates."""
-
-    if completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION:
-        return f"""
-               AND {candidate_alias}.completion_proof_required_version =
-                   {SERVER_ISSUED_SUBSET_REQUIRED_VERSION}
-               AND {baseline_alias}.completion_proof_required_version =
-                   {SERVER_ISSUED_SUBSET_REQUIRED_VERSION}
-        """
-    return f"""
-               AND {candidate_alias}.completion_proof_required_version IS NULL
-               AND {candidate_alias}.completion_proof_json IS NULL
-               AND {candidate_alias}.completion_proof_sha256 IS NULL
-               AND {baseline_alias}.completion_proof_required_version IS NULL
-               AND {baseline_alias}.completion_proof_json IS NULL
-               AND {baseline_alias}.completion_proof_sha256 IS NULL
-    """
-
-
-def _artifact_baseline_policy_sql(
-    baseline_metadata: str,
-    reviewed_root_count: int | None,
-    require_policy_absent: bool,
-) -> str:
-    if reviewed_root_count is not None and require_policy_absent:
-        raise ValueError("provider_directory_artifact_root_policy_ambiguous")
-    if reviewed_root_count is not None:
-        return _artifact_reviewed_root_policy_sql(
-            baseline_metadata,
-            reviewed_root_count,
-        )
-    if require_policy_absent:
-        return f"NOT ({baseline_metadata} ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')"
-    return "true"
-
-
-def _artifact_baseline_exists_sql(
-    fragments: _ArtifactBaselineProofFragments,
-) -> str:
-    return f"""
-        EXISTS (
-            SELECT 1
-              FROM {fragments.dataset_ref} AS {fragments.baseline_alias}
-              {fragments.baseline_metadata_join}
-             WHERE {fragments.baseline_alias}.dataset_id =
-                   {fragments.metadata}
-                     ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}'
-               AND {fragments.baseline_alias}.endpoint_id =
-                   {fragments.candidate_alias}.endpoint_id
-               AND {fragments.baseline_alias}.is_current = false
-               AND {fragments.baseline_alias}.status =
-                   '{ENDPOINT_DATASET_VERIFICATION_BASELINE}'
-               {fragments.completion_marker_sql}
-               AND {fragments.baseline_policy_sql}
-               AND {fragments.baseline_contract_sql}
-               AND {fragments.hash_identity_sql}
-               AND {fragments.baseline_metadata}
-                     ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-                     = {fragments.metadata}
-                         ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-               AND {fragments.baseline_metadata}
-                     ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-                     = {fragments.metadata}
-                         ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-               AND {fragments.verification}
-                     ->> 'baseline_acquisition_root_run_id'
-                     = {fragments.baseline_alias}.acquisition_root_run_id
-               AND {fragments.exact_proof_sql}
-        )
-    """
-
-
-def _artifact_baseline_hash_identity_sql(
-    metadata: str,
-    baseline_metadata: str,
-) -> str:
-    """Require the baseline and candidate to share one hash identity."""
-
-    candidate_hash_contract = _artifact_normalized_resource_hash_contract_sql(metadata)
-    baseline_hash_contract = _artifact_normalized_resource_hash_contract_sql(baseline_metadata)
-    return f"""
-        ({baseline_hash_contract}) = ({candidate_hash_contract})
-        AND ({baseline_metadata}
-             -> '{PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY}')
-            IS NOT DISTINCT FROM
-            ({metadata}
-             -> '{PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY}')
-        AND ({baseline_metadata}
-             -> '{SEMANTIC_PROJECTION_AS_OF_METADATA_KEY}')
-            IS NOT DISTINCT FROM
-            ({metadata} -> '{SEMANTIC_PROJECTION_AS_OF_METADATA_KEY}')
-    """
-
-
-def _artifact_baseline_metadata(
-    options: _ArtifactBaselineProofOptions,
-) -> tuple[str, str, str]:
-    """Return baseline metadata, its optional join, and the seal guard."""
-
-    baseline_metadata_join = ""
-    baseline_metadata = f"{options.baseline_alias}.publication_metadata_summary_json"
-    if not options.use_admission_seals:
-        baseline_metadata_join = f"""
-              CROSS JOIN LATERAL (
-                   SELECT {_artifact_safe_publication_metadata_sql(options.baseline_alias)}
-                              AS full_metadata_jsonb
-              ) AS {options.baseline_alias}_publication
-        """
-        baseline_metadata = f"{options.baseline_alias}_publication.full_metadata_jsonb"
-    baseline_seal = (
-        f"({_artifact_admission_seal_valid_sql(options.baseline_alias)})"
-        if options.use_admission_seals
-        else _artifact_candidate_metadata_admitted_sql(
-            baseline_metadata,
-            options.baseline_alias,
-        )
-    )
-    return baseline_metadata, baseline_metadata_join, baseline_seal
-
-
-def _artifact_baseline_policy_guard_sql(
-    options: _ArtifactBaselineProofOptions,
-    baseline_metadata: str,
-    baseline_seal: str,
-) -> str:
-    """Combine baseline policy with the admission seal when required."""
-
-    baseline_policy = _artifact_baseline_policy_sql(
-        baseline_metadata,
-        options.reviewed_root_count,
-        options.require_reviewed_root_policy_absent,
-    )
-    return f"({baseline_seal}) AND ({baseline_policy})"
-
-
-def _artifact_baseline_proof_fragments(
-    options: _ArtifactBaselineProofOptions,
-) -> _ArtifactBaselineProofFragments:
-    """Build the independently testable baseline-proof SQL fragments."""
-
-    baseline_metadata, baseline_metadata_join, baseline_seal = _artifact_baseline_metadata(options)
-    baseline_verification = f"{baseline_metadata} -> '{TWIN_ROOT_VERIFICATION_METADATA_KEY}'"
-    candidate_proof = f"{options.verification} -> 'proof'"
-    baseline_proof = f"{baseline_verification} -> 'proof'"
-    return _ArtifactBaselineProofFragments(
-        dataset_ref=options.dataset_ref,
-        metadata=options.metadata,
-        verification=options.verification,
-        candidate_alias=options.candidate_alias,
-        baseline_alias=options.baseline_alias,
-        baseline_metadata=baseline_metadata,
-        baseline_metadata_join=baseline_metadata_join,
-        completion_marker_sql=_artifact_completion_marker_sql(
-            options.candidate_alias,
-            options.baseline_alias,
-            options.completion_proof_required_version,
-        ),
-        baseline_policy_sql=_artifact_baseline_policy_guard_sql(
-            options,
-            baseline_metadata,
-            baseline_seal,
-        ),
-        baseline_contract_sql=_artifact_baseline_contract_sql(
-            options.baseline_alias,
-            baseline_metadata,
-            baseline_verification,
-            baseline_proof,
-            completion_proof_required_version=(options.completion_proof_required_version),
-        ),
-        hash_identity_sql=_artifact_baseline_hash_identity_sql(
-            options.metadata,
-            baseline_metadata,
-        ),
-        exact_proof_sql=_artifact_twin_proof_equality_sql(
-            candidate_proof,
-            baseline_proof,
-            include_subset_completion=(
-                options.completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-            ),
-        ),
-    )
-
-
-def _artifact_baseline_proof_sql(
-    dataset_ref: str,
-    metadata: str,
-    verification: str,
-    *,
-    options: _ArtifactBaselineProofOptions | None = None,
-) -> str:
-    """Require an immutable baseline whose full proof matches the candidate."""
-    proof_options = options or _ArtifactBaselineProofOptions(
-        dataset_ref=dataset_ref,
-        metadata=metadata,
-        verification=verification,
-    )
-    return _artifact_baseline_exists_sql(_artifact_baseline_proof_fragments(proof_options))
-
-
-def _artifact_baseline_contract_sql(
-    baseline_alias: str,
-    baseline_metadata: str,
-    baseline_verification: str,
-    baseline_proof: str,
-    *,
-    completion_proof_required_version: int | None = None,
-) -> str:
-    """Bind baseline proof fields to the immutable baseline dataset row."""
-    subset_parent_proof_sql = (
-        _artifact_subset_parent_proof_sql(
-            baseline_alias,
-            baseline_metadata,
-            baseline_proof,
-        )
-        if completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-        else "true"
-    )
-    return f"""
-        {baseline_metadata} ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}'
-            = '{TWIN_ROOT_BASELINE_CANDIDATE_ROLE}'
-        AND {baseline_verification} ->> 'role' = 'baseline'
-        AND {baseline_verification} ->> 'admission_role'
-            = '{TWIN_ROOT_BASELINE_CANDIDATE_ROLE}'
-        AND {baseline_verification} ->> 'result' = 'baseline_recorded'
-        AND {baseline_proof} ->> 'endpoint_id' = {baseline_alias}.endpoint_id
-        AND {baseline_proof} ->> 'acquisition_root_run_id'
-            = {baseline_alias}.acquisition_root_run_id
-        AND {baseline_proof} -> 'source_ids'
-            = {baseline_metadata} -> 'source_ids'
-        AND {baseline_proof} -> 'selected_resources'
-            = {baseline_metadata} -> 'selected_resources'
-        AND {baseline_proof} -> 'expected_resources'
-            = {baseline_metadata} -> 'expected_resources'
-        AND {baseline_proof} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-            = {baseline_metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-        AND {baseline_proof} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-            = {baseline_metadata} ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-        AND {baseline_proof} ->> 'dataset_hash' = {baseline_alias}.dataset_hash
-        AND {baseline_proof} ->> 'resource_count'
-            = {baseline_alias}.resource_count::text
-        AND {
-        _artifact_proof_hash_identity_sql(
-            baseline_metadata,
-            baseline_proof,
-        )
-    }
-        AND {subset_parent_proof_sql}
-    """
-
-
-def _artifact_subset_twin_branch_sql(
-    dataset_ref: str,
-    source_ref: str,
-    metadata: str,
-    verification: str,
-    proof: str,
-    reviewed_root_count: int | None,
-    use_admission_seals: bool,
-) -> str:
-    is_legacy = reviewed_root_count is None
-    baseline_proof_sql = _artifact_baseline_proof_sql(
-        dataset_ref,
-        metadata,
-        verification,
-        options=_ArtifactBaselineProofOptions(
-            dataset_ref=dataset_ref,
-            metadata=metadata,
-            verification=verification,
-            completion_proof_required_version=(SERVER_ISSUED_SUBSET_REQUIRED_VERSION),
-            reviewed_root_count=reviewed_root_count,
-            require_reviewed_root_policy_absent=is_legacy,
-            use_admission_seals=use_admission_seals,
-        ),
-    )
-    matched_proof_sql = f"""
-        {_artifact_matched_proof_sql(metadata, verification, proof)}
-        AND {_artifact_subset_parent_proof_sql("dataset", metadata, proof)}
-    """
-    policy_sql = (
-        f"NOT ({metadata} ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')"
-        if is_legacy
-        else _artifact_reviewed_root_policy_sql(metadata, reviewed_root_count)
-    )
-    required_status = (
-        PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED if is_legacy else PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED
-    )
-    return f"""
-        {policy_sql}
-        AND {
-        _artifact_source_contract_sql(
-            source_ref,
-            metadata,
-            required_status,
-            require_subset_identity=True,
-            reviewed_root_count=reviewed_root_count,
-            require_reviewed_root_policy_absent=is_legacy,
-        )
-    }
-        AND {matched_proof_sql}
-        AND {baseline_proof_sql}
-    """
-
-
-def _artifact_single_root_coverage_sql(metadata: str) -> str:
-    """Require the exact reviewed resource map and no twin state."""
-
-    coverage = f"{metadata} -> '{SERVER_ISSUED_SUBSET_COVERAGE_KEY}'"
-    allowed_resources_sql = ", ".join(f"'{resource_type}'" for resource_type in SERVER_ISSUED_SUBSET_RESOURCE_TYPES)
-    return f"""
-        {coverage} ->> 'twin_state' = 'not_required'
-        AND CASE
-                WHEN jsonb_typeof({coverage} -> 'resources') = 'object'
-                THEN {coverage} -> 'resources'
-                         ?& ARRAY[{allowed_resources_sql}]::text[]
-                 AND (
-                    SELECT count(*)
-                      FROM jsonb_object_keys({coverage} -> 'resources')
-                 ) = 7
-                 AND NOT EXISTS (
-                    SELECT 1
-                      FROM jsonb_each({coverage} -> 'resources')
-                           AS covered_resource(
-                               resource_type,
-                               resource_coverage
-                           )
-                     WHERE resource_coverage ->> 'twin_state'
-                               <> 'not_required'
-                        OR resource_coverage ->> 'twin_state' IS NULL
-                )
-                ELSE false
-            END
-    """
-
-
-def _artifact_subset_single_branch_sql(
-    source_ref: str,
-    metadata: str,
-    content_proof_admitted: str | None = None,
-) -> str:
-    raw_content_proof = f"{metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'"
-    content_proof = (
-        f"CASE WHEN {content_proof_admitted} IS TRUE THEN "
-        f"{metadata} -> '{ADMISSION_GENERIC_PROOF_SUMMARY_KEY}' "
-        f"ELSE {raw_content_proof} END"
-        if content_proof_admitted is not None
-        else raw_content_proof
-    )
-    return f"""
-        {_artifact_reviewed_root_policy_sql(metadata, 1)}
-        AND {metadata} -> 'requires_twin_root_verification' = 'false'::jsonb
-        AND NOT ({metadata} ? '{TWIN_ROOT_VERIFICATION_ROLE_KEY}')
-        AND NOT ({metadata} ? '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}')
-        AND NOT ({metadata} ? '{TWIN_ROOT_VERIFICATION_METADATA_KEY}')
-        AND {
-        _artifact_source_contract_sql(
-            source_ref,
-            metadata,
-            PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED,
-            require_subset_identity=True,
-            reviewed_root_count=1,
-            subset_completion_proof=(
-                _artifact_subset_completion_proof_authority_sql(
-                    "dataset",
-                    metadata,
-                )
-            ),
-        )
-    }
-        AND {_artifact_subset_single_root_proof_sql("dataset", metadata, content_proof, content_proof_admitted)}
-        AND {_artifact_single_root_coverage_sql(metadata)}
-    """
-
-
-def _artifact_subset_candidate_eligibility_sql(
-    dataset_ref: str,
-    source_ref: str,
-    metadata: str,
-    verification: str,
-    proof: str,
-    content_proof_admitted: str | None = None,
-    use_admission_seals: bool | None = None,
-) -> str:
-    """Return exact legacy-twin and policy-bound v3 eligibility branches."""
-
-    if use_admission_seals is None:
-        use_admission_seals = content_proof_admitted is not None
-    legacy_twin_sql = _artifact_subset_twin_branch_sql(
-        dataset_ref,
-        source_ref,
-        metadata,
-        verification,
-        proof,
-        None,
-        use_admission_seals,
-    )
-    policy_twin_sql = _artifact_subset_twin_branch_sql(
-        dataset_ref,
-        source_ref,
-        metadata,
-        verification,
-        proof,
-        2,
-        use_admission_seals,
-    )
-    policy_single_sql = _artifact_subset_single_branch_sql(
-        source_ref,
-        metadata,
-        content_proof_admitted,
-    )
-    return f"""
-        ({policy_single_sql}) OR CASE
-            WHEN {metadata} ?
-                 '{PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY}'
-            THEN false
-            ELSE (({legacy_twin_sql}) OR ({policy_twin_sql}))
-        END
-    """
-
-
-def _artifact_candidate_proof_sqls(
-    dataset_ref: str,
-    source_ref: str,
-    metadata: str,
-    content_proof_admitted: str | None,
-    use_admission_seals: bool,
-) -> tuple[str, str, str]:
-    """Return matched, baseline, and subset candidate proof predicates."""
-
-    verification = f"{metadata} -> '{TWIN_ROOT_VERIFICATION_METADATA_KEY}'"
-    proof = f"{verification} -> 'proof'"
-    return (
-        _artifact_matched_proof_sql(metadata, verification, proof),
-        _artifact_baseline_proof_sql(
-            dataset_ref,
-            metadata,
-            verification,
-            options=_ArtifactBaselineProofOptions(
-                dataset_ref=dataset_ref,
-                metadata=metadata,
-                verification=verification,
-                use_admission_seals=use_admission_seals,
-            ),
-        ),
-        _artifact_subset_candidate_eligibility_sql(
-            dataset_ref,
-            source_ref,
-            metadata,
-            verification,
-            proof,
-            content_proof_admitted,
-            use_admission_seals,
-        ),
-    )
-
-
-def _artifact_campaign_is_active_sql(metadata: str) -> str:
-    """Permanently exclude the retired reviewed partition generation."""
-
-    return (
-        f"{metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}' "
-        f"IS DISTINCT FROM '{LEGACY_REVIEWED_PARTITION_CAMPAIGN_ID}'"
-    )
-
-
-def _artifact_reviewed_candidate_eligibility_sql(
-    dataset_ref: str,
-    source_ref: str,
-    *,
-    metadata: str = "dataset.publication_metadata_json::jsonb",
-    content_proof_admitted: str | None = None,
-    use_admission_seals: bool | None = None,
-) -> str:
-    """Return legacy and v3 twin-proof eligibility alternatives."""
-
-    if use_admission_seals is None:
-        use_admission_seals = content_proof_admitted is not None
-    matched_proof_sql, baseline_proof_sql, subset_eligibility_sql = _artifact_candidate_proof_sqls(
-        dataset_ref,
-        source_ref,
-        metadata,
-        content_proof_admitted,
-        use_admission_seals,
-    )
-    return f"""
-        {_artifact_campaign_is_active_sql(metadata)}
-        AND {_artifact_candidate_metadata_gate_sql(metadata, content_proof_admitted)}(
-            (
-                dataset.completion_proof_required_version IS NULL
-                AND dataset.completion_proof_json IS NULL
-                AND dataset.completion_proof_sha256 IS NULL
-                AND {_artifact_profile_absence_sql(source_ref, metadata)}
-            )
-            OR (
-                dataset.completion_proof_required_version IS NULL
-                AND dataset.completion_proof_json IS NULL
-                AND dataset.completion_proof_sha256 IS NULL
-                AND NOT ({metadata} ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')
-                AND {
-        _artifact_source_contract_sql(
-            source_ref,
-            metadata,
-            PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
-            require_reviewed_root_policy_absent=True,
-        )
-    }
-                AND (
-                    ({matched_proof_sql} AND {baseline_proof_sql})
-                    OR (
-                        {_artifact_ordinary_proof_sql(metadata)}
-                        AND {
-        _artifact_matched_anchor_sql(
-            dataset_ref,
-            metadata,
-            use_admission_seals=use_admission_seals,
-        )
-    }
-                    )
-                )
-            )
-            OR (
-                {subset_eligibility_sql}
-            )
-        )
-    """
-
-
-def _artifact_candidate_eligibility_metadata_columns() -> str:
-    """Return the compact JSON record fields used by candidate admission."""
-    metadata_key = TWIN_ROOT_VERIFICATION_METADATA_KEY
-    return f"""
-        requires_twin_root_verification jsonb,
-        {TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY} text,
-        {TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY} text,
-        {TWIN_ROOT_VERIFICATION_ROLE_KEY} text,
-        {TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY} text,
-        {metadata_key} jsonb,
-        {REVIEWED_ROOT_POLICY_METADATA_KEY} jsonb,
-        {ADMISSION_GENERIC_PROOF_SUMMARY_KEY} jsonb,
-        source_ids jsonb,
-        dataset_hash text,
-        resource_count text,
-        completion_proof_v1 jsonb,
-        resource_diagnostics jsonb,
-        {SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_KEY} jsonb,
-        {SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_SHA256_KEY} text,
-        {SERVER_ISSUED_SUBSET_COVERAGE_KEY} jsonb,
-        {PROVIDER_DIRECTORY_SUBSET_ADMISSION_SUMMARY_KEY} jsonb,
-        selected_resources jsonb,
-        expected_resources jsonb
-    """
-
-
-def _artifact_optional_metadata_sql(
-    metadata_key: str,
-    *,
-    materialize_null_record: bool = False,
-) -> str:
-    null_record_sql = (
-        f"WHEN candidate.full_metadata_jsonb IS NULL THEN jsonb_build_object('{metadata_key}', NULL::jsonb)"
-        if materialize_null_record
-        else ""
-    )
-    return f"""
-        CASE
-            {null_record_sql}
-            WHEN candidate.full_metadata_jsonb ? '{metadata_key}' THEN
-                jsonb_build_object(
-                    '{metadata_key}',
-                    candidate.full_metadata_jsonb -> '{metadata_key}'
-                )
-            ELSE '{{}}'::jsonb
-        END
-    """
-
-
-def _artifact_optional_metadata_fields_sql() -> str:
-    return " || ".join(
-        (
-            _artifact_optional_metadata_sql(TWIN_ROOT_VERIFICATION_ROLE_KEY),
-            _artifact_optional_metadata_sql(TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY),
-            _artifact_optional_metadata_sql(
-                TWIN_ROOT_VERIFICATION_METADATA_KEY,
-                materialize_null_record=True,
-            ),
-            _artifact_optional_metadata_sql(REVIEWED_ROOT_POLICY_METADATA_KEY),
-            _artifact_optional_metadata_sql(RESOURCE_HASH_CONTRACT_METADATA_KEY),
-            _artifact_optional_metadata_sql(PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY),
-            _artifact_optional_metadata_sql(SEMANTIC_PROJECTION_AS_OF_METADATA_KEY),
-        )
-    )
-
-
-def _artifact_optional_content_proof_sql() -> str:
-    """Restore legacy subset proof only when no receipt admitted it."""
-
-    proof_key = PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY
-    return f"""
-        CASE
-            WHEN candidate.metadata_admitted IS TRUE
-             AND candidate.content_proof_admitted IS NOT TRUE
-             AND candidate.completion_proof_required_version IS NOT NULL
-             AND candidate.full_metadata_jsonb ? '{proof_key}'
-            THEN jsonb_build_object(
-                     '{proof_key}', candidate.full_metadata_jsonb -> '{proof_key}'
-                 )
-            ELSE '{{}}'::jsonb
-        END
-    """
-
-
-def _artifact_candidate_eligibility_ctes(dataset_ref: str) -> str:
-    """Parse large candidate proofs once and retain only eligibility fields."""
-    metadata_key = TWIN_ROOT_VERIFICATION_METADATA_KEY
-    metadata_columns = _artifact_candidate_eligibility_metadata_columns()
-    optional_metadata_sql = _artifact_optional_metadata_fields_sql()
-    optional_content_proof_sql = _artifact_optional_content_proof_sql()
-    safe_metadata = _artifact_safe_publication_metadata_sql()
-    content_proof_admitted = _artifact_content_proof_admitted_marker_sql(safe_metadata)
-    metadata_admitted = _artifact_candidate_metadata_admitted_sql(safe_metadata)
-    return f"""
-        artifact_candidate_json AS MATERIALIZED (
-        SELECT dataset.dataset_id,
-               dataset.endpoint_id,
-               dataset.acquisition_root_run_id,
-               dataset.dataset_hash,
-               dataset.resource_count,
-               dataset.completion_proof_required_version,
-               {_artifact_raw_completion_proof_sql("dataset", "dataset.publication_metadata_summary_json")} AS completion_proof_json,
-               dataset.completion_proof_sha256,
-               {safe_metadata} AS full_metadata_jsonb,
-               {content_proof_admitted} AS content_proof_admitted,
-               {metadata_admitted} AS metadata_admitted
-          FROM {dataset_ref} AS dataset
-         WHERE dataset.endpoint_id = ANY(CAST(:endpoint_ids AS varchar[]))
-           AND dataset.is_current = false
-           AND dataset.status = :validated_status
-           AND dataset.superseded_at IS NULL
-        ), artifact_candidate_metadata AS MATERIALIZED (
-        SELECT candidate.dataset_id,
-               candidate.endpoint_id,
-               candidate.acquisition_root_run_id,
-               candidate.dataset_hash,
-               candidate.resource_count,
-               candidate.completion_proof_required_version,
-               candidate.completion_proof_json,
-               candidate.completion_proof_sha256,
-               candidate.content_proof_admitted,
-               (
-                   to_jsonb(metadata_fields)
-                       - '{TWIN_ROOT_VERIFICATION_ROLE_KEY}'
-                       - '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}'
-                       - '{metadata_key}'
-                       - '{REVIEWED_ROOT_POLICY_METADATA_KEY}'
-                       - '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-               ) || {optional_metadata_sql}
-                 || {optional_content_proof_sql} AS eligibility_metadata_jsonb
-          FROM artifact_candidate_json AS candidate
-          CROSS JOIN LATERAL jsonb_to_record(
-               CASE
-                   WHEN jsonb_typeof(candidate.full_metadata_jsonb) = 'object'
-                   THEN candidate.full_metadata_jsonb
-                   ELSE '{{}}'::jsonb
-               END
-          ) AS metadata_fields({metadata_columns})
-        )
-    """
-
-
-def _artifact_bounded_publication_metadata_sql(metadata: str) -> str:
-    """Project only top-level fields consumed after database admission."""
-
-    return "\n               || ".join(
-        f"""CASE
-                   WHEN {metadata} ? '{metadata_key}' THEN
-                       jsonb_build_object(
-                           '{metadata_key}',
-                           {metadata} -> '{metadata_key}'
-                       )
-                   ELSE '{{}}'::jsonb
-               END"""
-        for metadata_key in _ARTIFACT_SELECTION_RECEIPT_METADATA_KEYS
-    )
-
-
-def _sealed_artifact_selection_receipt_proof(
-    publication_metadata: Mapping[str, Any],
-    proof_sha256: str,
-) -> dict[str, Any]:
-    """Rebuild the proof stub from one digest-bound generic admission summary."""
-
-    proof_summary = publication_metadata.get(ADMISSION_GENERIC_PROOF_SUMMARY_KEY)
-    source_summary = publication_metadata.get(SOURCE_SUMMARY_METADATA_KEY)
-    outcome = publication_metadata.get(PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY)
-    if (
-        not isinstance(proof_summary, Mapping)
-        or not isinstance(source_summary, Mapping)
-        or not isinstance(outcome, Mapping)
-        or re.fullmatch(r"[0-9a-f]{64}", proof_sha256) is None
-        or source_summary.get("dataset_hash") != proof_summary.get("dataset_hash")
-        or source_summary.get("total_resources") != proof_summary.get("resource_count")
-        or source_summary.get("resource_hashes") != proof_summary.get("resource_hashes")
-        or source_summary.get("resource_counts") != proof_summary.get("resource_counts")
-        or outcome.get("resource_count") != proof_summary.get("resource_count")
-        or outcome.get("resource_counts") != proof_summary.get("resource_counts")
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_selection_receipt_invalid")
-    contract_id = {
-        SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT: (PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID),
-        SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT: (PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID),
-    }.get(
-        publication_metadata.get(RESOURCE_HASH_CONTRACT_METADATA_KEY),
-        PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
-    )
-    return {
-        "complete": True,
-        "contract_id": contract_id,
-        "proof_sha256": proof_sha256,
-    }
-
-
-def _artifact_selection_receipt(
-    publication_metadata: Mapping[str, Any],
-    *,
-    sealed_proof_sha256: str | None = None,
-) -> dict[str, Any] | None:
-    """Return the compact write-validated FHIR selection receipt."""
-
-    source_summary = publication_metadata.get(SOURCE_SUMMARY_METADATA_KEY)
-    if (
-        not isinstance(source_summary, Mapping)
-        or source_summary.get("semantic_contract_id") != SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID
-    ):
-        return None
-    outcome = publication_metadata.get(PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY)
-    content_proof = publication_metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY)
-    if not isinstance(outcome, Mapping):
-        return None
-    if content_proof is None and sealed_proof_sha256 is not None:
-        content_proof = _sealed_artifact_selection_receipt_proof(
-            publication_metadata,
-            sealed_proof_sha256,
-        )
-    if not isinstance(content_proof, Mapping):
-        return None
-    contract_id = content_proof.get("contract_id")
-    proof_sha256 = content_proof.get("proof_sha256")
-    if (
-        content_proof.get("complete") is not True
-        or type(contract_id) is not str
-        or contract_id != contract_id.strip()
-        or not contract_id
-        or type(proof_sha256) is not str
-        or re.fullmatch(r"[0-9a-f]{64}", proof_sha256) is None
-    ):
-        raise RuntimeError("provider_directory_artifact_selection_receipt_invalid")
-    receipt_by_field = {
-        key: publication_metadata[key]
-        for key in _ARTIFACT_SELECTION_RECEIPT_METADATA_KEYS
-        if key in publication_metadata
-    }
-    receipt_by_field[PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY] = {
-        "complete": True,
-        "contract_id": contract_id,
-        "proof_sha256": proof_sha256,
-    }
-    if (
-        len(json.dumps(receipt_by_field, sort_keys=True, default=_json_default).encode())
-        > PROVIDER_DIRECTORY_ARTIFACT_SELECTION_RECEIPT_MAX_BYTES
-    ):
-        raise RuntimeError("provider_directory_artifact_selection_receipt_too_large")
-    return receipt_by_field
-
-
-def _artifact_content_proof_resources_sql(metadata: str) -> str:
-    """Return only the bounded resource keyset from an admitted proof."""
-
-    content_proof = f"{metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'"
-    return _artifact_resource_count_keys_sql(f"{content_proof} -> 'resource_counts'")
-
-
-def _artifact_resource_count_keys_sql(resource_counts: str) -> str:
-    """Return the sorted keys of one bounded resource-count object."""
-
-    return f"""
-        CASE
-            WHEN jsonb_typeof({resource_counts}) = 'object'
-            THEN (
-                SELECT COALESCE(
-                           jsonb_agg(resource_type ORDER BY resource_type),
-                           '[]'::jsonb
-                       )
-                  FROM jsonb_object_keys(
-                           {resource_counts}
-                       ) AS proof_resource(resource_type)
-            )
-            ELSE NULL
-        END
-    """
-
-
-def _artifact_normalized_receipt_state_sql(metadata: str) -> str:
-    """Use a write-validated, fence-bound FHIR artifact-selection receipt.
-
-    The self-hashed source summary and exact outcome are selection authority;
-    proof shards remain audit/replay evidence and are not reopened here.
-    """
-
-    return f"""
-        jsonb_typeof({metadata} -> '{SOURCE_SUMMARY_METADATA_KEY}') = 'object'
-        AND {metadata} -> '{SOURCE_SUMMARY_METADATA_KEY}'
-                ->> 'semantic_contract_id' =
-            '{SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID}'
-        AND jsonb_typeof(
-                {metadata}
-                    -> '{PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY}'
-            ) = 'object'
-        AND jsonb_typeof(
-                {metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-            ) = 'object'
-        AND {metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                -> 'complete' = 'true'::jsonb
-        AND jsonb_typeof(
-                {metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                    -> 'contract_id'
-            ) = 'string'
-        AND jsonb_typeof(
-                {metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                    -> 'proof_sha256'
-            ) = 'string'
-    """
-
-
-def _artifact_publication_metadata_hash_sql(metadata: str) -> str:
-    """Hash one legacy publication-metadata object in PostgreSQL."""
-
-    if is_source_storage_required():
-        return "NULL::text"
-    metadata_hash = storage_relation(_schema(), "provider_directory_subset_payload_sha256")
-    return f"{metadata_hash}({metadata})"
-
-
-def _artifact_legacy_content_proof_valid_sql(
-    metadata: str,
-    proof: str,
-    evidence_run_id: str,
-    *,
-    selected_resources: str | None = None,
-    resource_hashes: str | None = None,
-    resource_counts: str | None = None,
-) -> str:
-    """Validate one legacy proof entirely inside PostgreSQL."""
-
-    legacy_validator = storage_relation(_schema(), "provider_directory_subset_content_proof_valid")
-    expected_source_ids = _artifact_normalized_text_scope_sql(f"{metadata} -> 'source_ids'")
-    expected_selected_resources = _artifact_normalized_text_scope_sql(
-        selected_resources or f"{metadata} -> 'selected_resources'"
-    )
-    expected_resource_hashes = resource_hashes or f"{proof} -> 'resource_hashes'"
-    expected_resource_counts = resource_counts or f"{proof} -> 'resource_counts'"
-    return f"""
-        {legacy_validator}(
-            {proof},
-            dataset.dataset_id::text,
-            dataset.endpoint_id::text,
-            ({evidence_run_id})::text,
-            {expected_source_ids},
-            {expected_selected_resources},
-            dataset.dataset_hash::text,
-            dataset.resource_count,
-            {expected_resource_hashes},
-            {expected_resource_counts}
-        ) IS TRUE
-    """
-
-
-def _artifact_normalized_text_scope_sql(raw_scope: str) -> str:
-    """Normalize one JSON string array like proof finalization does."""
-
-    return f"""
-        CASE
-            WHEN jsonb_typeof({raw_scope}) <> 'array' THEN '[]'::jsonb
-            WHEN EXISTS (
-                SELECT 1
-                  FROM jsonb_array_elements({raw_scope}) AS raw_scope_item(value)
-                 WHERE jsonb_typeof(raw_scope_item.value) <> 'string'
-            ) THEN '[]'::jsonb
-            ELSE (
-                SELECT COALESCE(
-                           jsonb_agg(scope_value ORDER BY scope_value),
-                           '[]'::jsonb
-                       )
-                  FROM (
-                      SELECT DISTINCT btrim(raw_scope_item.value) AS scope_value
-                        FROM jsonb_array_elements_text({raw_scope})
-                             AS raw_scope_item(value)
-                       WHERE btrim(raw_scope_item.value) <> ''
-                  ) AS normalized_scope
-            )
-        END
-    """
-
-
-def _artifact_semantic_legacy_proof_sql(proof: str) -> str:
-    """Project semantic proof bytes into the deployed shard validator shape."""
-
-    canonical_sha256 = storage_relation(_schema(), "provider_directory_subset_canonical_sha256")
-    legacy_unsigned = f"""
-        (
-            {proof} - ARRAY[
-                'proof_resource_scope',
-                'resource_hash_contract',
-                'semantic_projection_as_of',
-                'semantic_union',
-                'proof_sha256'
-            ]::text[]
-            || jsonb_build_object(
-                   'contract_id',
-                   '{PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID}',
-                   'selected_resources',
-                   {proof} -> 'proof_resource_scope'
-               )
-        )
-    """
-    return f"""(
-        WITH legacy_unsigned AS MATERIALIZED (
-            SELECT {legacy_unsigned} AS proof
-        )
-        SELECT legacy_unsigned.proof
-               || jsonb_build_object(
-                      'proof_sha256',
-                      {canonical_sha256}(legacy_unsigned.proof)
-                  )
-          FROM legacy_unsigned
-    )"""
-
-
-def _artifact_semantic_union_valid_sql(proof: str) -> str:
-    """Validate the bounded semantic-only aggregate fields."""
-
-    semantic_union = f"({proof} -> 'semantic_union')"
-    semantic_fields = "'added_name_count', 'collision_identities', 'observation_variants', 'union_name_count'"
-    return f"""
-        CASE
-            WHEN jsonb_typeof({semantic_union}) = 'object' THEN
-                {semantic_union} ?& ARRAY[{semantic_fields}]::text[]
-                AND {semantic_union} - ARRAY[{semantic_fields}]::text[] =
-                    '{{}}'::jsonb
-                AND NOT EXISTS (
-                    SELECT 1
-                      FROM jsonb_each({semantic_union})
-                           AS semantic_metric(field_name, field_value)
-                     WHERE jsonb_typeof(field_value) <> 'number'
-                        OR field_value #>> '{{}}' !~ '^(0|[1-9][0-9]*)$'
-                )
-            ELSE false
-        END
-    """
-
-
-def _artifact_semantic_scope_valid_sql(metadata: str, proof: str) -> str:
-    """Validate the canonical date and selected-resource subset."""
-
-    projection_date = f"{proof} ->> 'semantic_projection_as_of'"
-    selected_resources = _artifact_normalized_text_scope_sql(f"{metadata} -> 'selected_resources'")
-    proof_resource_scope = _artifact_normalized_text_scope_sql(f"{proof} -> 'proof_resource_scope'")
-    return f"""
-        CASE
-            WHEN {projection_date} ~
-                 '^[0-9]{{4}}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'
-            THEN pg_catalog.pg_input_is_valid({projection_date}, 'date')
-            ELSE false
-        END
-        AND ({proof_resource_scope}) @> ({selected_resources})
-    """
-
-
-def _artifact_semantic_content_proof_valid_sql(
-    metadata: str,
-    proof: str,
-    evidence_run_id: str,
-    hash_contract: str,
-) -> str:
-    """Validate one semantic proof entirely inside PostgreSQL."""
-
-    canonical_sha256 = storage_relation(_schema(), "provider_directory_subset_canonical_sha256")
-    legacy_proof = _artifact_semantic_legacy_proof_sql(proof)
-    full_shards_valid = _artifact_legacy_content_proof_valid_sql(
-        metadata,
-        legacy_proof,
-        evidence_run_id,
-        selected_resources=f"{proof} -> 'proof_resource_scope'",
-        resource_hashes=f"{proof} -> 'resource_hashes'",
-        resource_counts=f"{proof} -> 'resource_counts'",
-    )
-    semantic_union_valid = _artifact_semantic_union_valid_sql(proof)
-    semantic_scope_valid = _artifact_semantic_scope_valid_sql(metadata, proof)
-    selected_resources = _artifact_normalized_text_scope_sql(f"{metadata} -> 'selected_resources'")
-    return f"""
-        jsonb_typeof({proof}) = 'object'
-        AND {proof} -> 'complete' = 'true'::jsonb
-        AND {proof} ->> 'dataset_id' = dataset.dataset_id
-        AND {proof} ->> 'endpoint_id' = dataset.endpoint_id
-        AND {proof} ->> 'acquisition_root_run_id' = {evidence_run_id}
-        AND {proof} -> 'selected_resources' = ({selected_resources})
-        AND {proof} ->> 'dataset_hash' = dataset.dataset_hash
-        AND {proof} -> 'resource_count' = to_jsonb(dataset.resource_count)
-        AND jsonb_typeof({proof} -> 'resource_hashes') = 'object'
-        AND jsonb_typeof({proof} -> 'resource_counts') = 'object'
-        AND {proof} ->> 'resource_hash_contract' = ({hash_contract})
-        AND {proof} -> 'semantic_projection_as_of' =
-            {metadata} -> 'semantic_projection_as_of'
-        AND {proof} -> 'proof_resource_scope' =
-            {metadata} -> 'proof_resource_scope'
-        AND ({semantic_scope_valid})
-        AND ({semantic_union_valid})
-        AND {proof} ->> 'proof_sha256' ~ '^[0-9a-f]{{64}}$'
-        AND {canonical_sha256}({proof} - 'proof_sha256') =
-            {proof} ->> 'proof_sha256'
-        AND ({full_shards_valid})
-    """
-
-
-def _artifact_content_proof_valid_sql(
-    metadata: str,
-    evidence_run_id: str,
-) -> str:
-    """Validate one full stored proof without returning its shard array."""
-
-    proof = f"({metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}')"
-    hash_contract = _artifact_normalized_resource_hash_contract_sql(metadata)
-    legacy_valid = _artifact_legacy_content_proof_valid_sql(
-        metadata,
-        proof,
-        evidence_run_id,
-    )
-    semantic_valid = _artifact_semantic_content_proof_valid_sql(
-        metadata,
-        proof,
-        evidence_run_id,
-        hash_contract,
-    )
-    return f"""
-        CASE
-            WHEN NOT ({metadata} ? '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}')
-            THEN true
-            WHEN NOT (({proof} ->> 'dataset_hash' ~ '^[0-9a-f]{{64}}$') IS TRUE)
-            THEN false
-            WHEN {proof} ->> 'contract_id' =
-                 '{PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID}'
-                 AND ({hash_contract}) IN (
-                     '{LEGACY_RESOURCE_HASH_CONTRACT}',
-                     '{TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT}'
-                 )
-            THEN ({legacy_valid})
-            WHEN (
-                    ({hash_contract}) =
-                        '{SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT}'
-                AND {proof} ->> 'contract_id' =
-                    '{PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID}'
-            ) OR (
-                    ({hash_contract}) =
-                        '{SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT}'
-                AND {proof} ->> 'contract_id' =
-                    '{PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID}'
-            )
-            THEN ({semantic_valid})
-            ELSE false
-        END
-    """
-
-
-def _artifact_admission_seal_shape_valid_sql(
-    dataset_alias: str = "dataset",
-) -> str:
-    """Return the complete fixed-size receipt predicate for either kind."""
-
-    digest_function = storage_relation(
-        _schema(),
-        "provider_directory_endpoint_dataset_admission_metadata_sha256",
-    )
-    return f"""
-        {dataset_alias}.content_proof_admission_version = {ADMISSION_SEAL_VERSION}
-        AND {dataset_alias}.content_proof_admission_kind IN (
-                '{ADMISSION_KIND_GENERIC}', '{ADMISSION_KIND_UHC_CANONICAL}'
-            )
-        AND {dataset_alias}.content_proof_admission_sha256 ~ '^[0-9a-f]{{64}}$'
-        AND jsonb_typeof({dataset_alias}.publication_metadata_summary_json) = 'object'
-        AND {dataset_alias}.publication_metadata_sha256 ~ '^[0-9a-f]{{64}}$'
-        AND {dataset_alias}.content_proof_resource_types IS NOT NULL
-        AND {dataset_alias}.publication_metadata_sha256 = {digest_function}(
-                {dataset_alias}.publication_metadata_summary_json,
-                {dataset_alias}.content_proof_admission_version,
-                {dataset_alias}.content_proof_admission_kind::text,
-                {dataset_alias}.content_proof_admission_sha256::text,
-                {dataset_alias}.content_proof_resource_types
-            )
-    """
-
-
-def _artifact_admission_seal_valid_sql(dataset_alias: str = "dataset") -> str:
-    """Return the complete fixed-size generic proof receipt predicate."""
-
-    return f"""
-        ({_artifact_admission_seal_shape_valid_sql(dataset_alias)})
-        AND {dataset_alias}.content_proof_admission_kind =
-            '{ADMISSION_KIND_GENERIC}'
-    """
-
-
-def _artifact_admission_seal_absent_sql(
-    dataset_alias: str = "dataset",
-) -> str:
-    """Require every seal field to be absent before legacy fallback."""
-
-    return (
-        "num_nonnulls("
-        + ", ".join(
-            f"{dataset_alias}.{field_name}"
-            for field_name in (
-                "publication_metadata_summary_json",
-                "publication_metadata_sha256",
-                "content_proof_admission_version",
-                "content_proof_admission_kind",
-                "content_proof_admission_sha256",
-                "content_proof_resource_types",
-            )
-        )
-        + ") = 0"
-    )
-
-
-def _artifact_seal_receipt_consistent_sql(
-    dataset_alias: str = "dataset",
-) -> str:
-    """Fail closed when a compact receipt diverges from a sealed summary."""
-
-    receipt = f"{dataset_alias}.artifact_selection_receipt_json"
-    summary = f"{dataset_alias}.publication_metadata_summary_json"
-    proof = f"{receipt} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'"
-    hash_contract = f"{summary} ->> '{RESOURCE_HASH_CONTRACT_METADATA_KEY}'"
-    expected_contract = f"""CASE
-        WHEN {hash_contract} = '{SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT}'
-        THEN '{PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID}'
-        WHEN {hash_contract} = '{SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT}'
-        THEN '{PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID}'
-        ELSE '{PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID}'
-    END"""
-    return f"""
-        {receipt} IS NULL OR (
-            {dataset_alias}.content_proof_admission_kind =
-                '{ADMISSION_KIND_GENERIC}'
-            AND jsonb_typeof({receipt}) = 'object'
-            AND {receipt} ?& ARRAY[
-                    '{SOURCE_SUMMARY_METADATA_KEY}',
-                    '{PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY}',
-                    '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                ]::text[]
-            AND {proof} -> 'complete' = 'true'::jsonb
-            AND {summary} @> (
-                    {receipt}
-                    - '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                )
-            AND {proof} ->> 'contract_id' = ({expected_contract})
-            AND {proof} ->> 'proof_sha256' =
-                {dataset_alias}.content_proof_admission_sha256
-            AND {receipt} -> '{SOURCE_SUMMARY_METADATA_KEY}'
-                    -> 'resource_hashes' =
-                {summary} -> '{ADMISSION_GENERIC_PROOF_SUMMARY_KEY}'
-                    -> 'resource_hashes'
-            AND {receipt} -> '{SOURCE_SUMMARY_METADATA_KEY}'
-                    -> 'resource_counts' =
-                {summary} -> '{ADMISSION_GENERIC_PROOF_SUMMARY_KEY}'
-                    -> 'resource_counts'
-            AND {receipt}
-                    -> '{PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY}'
-                    -> 'resource_counts' =
-                {summary} -> '{ADMISSION_GENERIC_PROOF_SUMMARY_KEY}'
-                    -> 'resource_counts'
-        )
-    """
-
-
-def _artifact_legacy_metadata_is_bounded_sql(
-    metadata: str,
-    dataset_alias: str = "dataset",
-) -> str:
-    """Permit old raw-proof reads only below explicit byte/shard ceilings."""
-
-    proof = f"({metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}')"
-    return f"""
-        CASE
-            WHEN NOT ({_artifact_admission_seal_absent_sql(dataset_alias)})
-              OR {dataset_alias}.artifact_selection_receipt_json IS NOT NULL
-            THEN false
-            ELSE CASE
-                WHEN {metadata} IS NULL
-                THEN false
-                ELSE CASE
-                    WHEN NOT ({metadata} ?
-                              '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}')
-                    THEN true
-                    WHEN jsonb_typeof({proof} -> 'shards') = 'array'
-                    THEN jsonb_array_length({proof} -> 'shards')
-                             <= {ADMISSION_LEGACY_SHARD_MAX_COUNT}
-                    ELSE true
-                END
-            END
-        END
-    """
-
-
-def _artifact_candidate_metadata_admitted_sql(
-    metadata: str,
-    dataset_alias: str = "dataset",
-) -> str:
-    """Admit a fixed receipt or bounded legacy metadata."""
-
-    return f"""
-        ({_artifact_admission_seal_shape_valid_sql(dataset_alias)})
-        OR ({
-        _artifact_legacy_metadata_is_bounded_sql(
-            metadata,
-            dataset_alias,
-        )
-    })
-    """
-
-
-def _artifact_candidate_metadata_gate_sql(
-    metadata: str,
-    content_proof_admitted: str | None,
-) -> str:
-    """Return the candidate metadata guard when a receipt marker is present."""
-
-    if content_proof_admitted is None:
-        return ""
-    return f"({_artifact_candidate_metadata_admitted_sql(metadata)}) AND "
-
-
-def _artifact_safe_publication_metadata_sql(
-    dataset_alias: str = "dataset",
-) -> str:
-    """Return sealed summary, bounded legacy JSON, or SQL NULL."""
-
-    return f"""
-        CASE
-            WHEN {_artifact_admission_seal_shape_valid_sql(dataset_alias)}
-            THEN {dataset_alias}.publication_metadata_summary_json
-            WHEN {_artifact_admission_seal_absent_sql(dataset_alias)}
-             AND {dataset_alias}.artifact_selection_receipt_json IS NULL
-            THEN CASE
-                WHEN octet_length(
-                         {dataset_alias}.publication_metadata_json::text
-                     ) > {ADMISSION_LEGACY_METADATA_MAX_BYTES}
-                THEN NULL::jsonb
-                ELSE CASE
-                    WHEN jsonb_typeof(
-                             {dataset_alias}.publication_metadata_json::jsonb
-                         ) = 'object'
-                    THEN {dataset_alias}.publication_metadata_json::jsonb
-                    ELSE NULL::jsonb
-                END
-            END
-            ELSE NULL::jsonb
-        END
-    """
-
-
-def _artifact_content_proof_admitted_marker_sql(
-    metadata: str,
-    dataset_alias: str = "dataset",
-) -> str:
-    """Return true for a valid seal, NULL for safe legacy, false otherwise."""
-
-    return f"""
-        CASE
-            WHEN {_artifact_admission_seal_valid_sql(dataset_alias)} THEN true
-            WHEN {
-        _artifact_legacy_metadata_is_bounded_sql(
-            metadata,
-            dataset_alias,
-        )
-    } THEN NULL::boolean
-            ELSE false
-        END
-    """
-
-
-def _artifact_dataset_proof_projection_sql(
-    metadata: str,
-    options: _ArtifactDatasetProjectionOptions,
-    evidence_run_id: str,
-) -> str:
-    """Project proof authority from a seal, receipt, or bounded legacy JSON."""
-
-    content_proof_resources = _artifact_content_proof_resources_sql(metadata)
-    content_proof_valid = _artifact_content_proof_valid_sql(metadata, evidence_run_id)
-    receipt_state = options.normalized_receipt_state or "false"
-    receipt_present = options.content_proof_present_sql or "false"
-    receipt_contract = options.content_proof_contract_id_sql or "NULL::text"
-    receipt_sha256 = options.content_proof_sha256_sql or "NULL::text"
-    receipt_resources = _artifact_resource_count_keys_sql(
-        f"{metadata} -> '{SOURCE_SUMMARY_METADATA_KEY}' -> 'resource_counts'"
-    )
-    return f"""        CASE
-            WHEN {options.metadata_sealed} THEN false
-            ELSE ({receipt_state})
-        END AS normalized_receipt_present,
-        CASE
-            WHEN {options.metadata_sealed} THEN NULL::text
-            WHEN ({receipt_state}) THEN ({receipt_contract})
-            ELSE NULL::text
-        END AS content_proof_contract_id,
-        CASE
-            WHEN {options.metadata_sealed} THEN NULL::text
-            WHEN ({receipt_state}) THEN ({receipt_sha256})
-            ELSE NULL::text
-        END AS content_proof_sha256,
-        CASE
-            WHEN {options.content_proof_sealed} THEN true
-            WHEN {options.metadata_sealed} THEN false
-            WHEN ({receipt_state}) THEN ({receipt_present})
-            WHEN {options.legacy_bounded} THEN
-                {metadata} ? '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-            ELSE false
-        END AS content_proof_present,
-        CASE
-            WHEN {options.metadata_sealed} THEN ({options.seal_consistent})
-            WHEN ({receipt_state}) THEN true
-            WHEN {options.legacy_bounded} THEN ({content_proof_valid})
-            ELSE false
-        END AS content_proof_valid,
-        CASE
-            WHEN {options.content_proof_sealed}
-            THEN to_jsonb(dataset.content_proof_resource_types)
-            WHEN {options.metadata_sealed} THEN NULL
-            WHEN ({receipt_state}) THEN ({receipt_resources})
-            WHEN {options.legacy_bounded} THEN ({content_proof_resources})
-            ELSE NULL
-        END AS content_proof_resources"""
-
-
-def _artifact_dataset_option_projection_sql(
-    metadata: str,
-    *,
-    options: _ArtifactDatasetProjectionOptions = (_ArtifactDatasetProjectionOptions()),
-) -> str:
-    """Return the explicit bounded dataset-option projection."""
-
-    if is_source_storage_required():
-        options = replace(
-            options,
-            metadata_sealed=f"({options.metadata_sealed}) AND ({options.seal_consistent})",
-            legacy_bounded="false",
-            normalized_receipt_state=None,
-        )
-    bounded_metadata = _artifact_bounded_publication_metadata_sql(metadata)
-    evidence_run_id = "COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)"
-    metadata_hash = _artifact_publication_metadata_hash_sql(metadata)
-    proof_projection = _artifact_dataset_proof_projection_sql(
-        metadata,
-        options,
-        evidence_run_id,
-    )
-    return f"""
-        dataset.dataset_id,
-        dataset.endpoint_id,
-        {evidence_run_id} AS evidence_run_id,
-        dataset.previous_dataset_id,
-        dataset.dataset_hash,
-        dataset.status,
-        dataset.is_current,
-        dataset.resource_count,
-        dataset.superseded_at,
-        dataset.validated_at,
-        dataset.completion_proof_required_version,
-        dataset.completion_proof_sha256,
-        {metadata} -> 'source_ids' AS publication_source_ids,
-        COALESCE(
-            {metadata} -> 'selected_resources',
-            '[]'::jsonb
-        ) AS selected_resources,
-        {metadata} -> 'expected_resources' AS recorded_expected_resources,
-        ({bounded_metadata}) AS publication_metadata_fields,
-        CASE
-            WHEN {options.metadata_sealed} THEN dataset.publication_metadata_sha256
-            WHEN {options.legacy_bounded} THEN {metadata_hash}
-            ELSE NULL
-        END AS publication_metadata_hash,
-        dataset.content_proof_admission_sha256,
-        (({options.content_proof_sealed}) AND ({options.seal_consistent}))
-            AS generic_admission_sealed,
-        dataset.artifact_selection_receipt_json IS NOT NULL
-            AS artifact_selection_receipt_present,
-        ({
-        _artifact_subset_completion_proof_authority_sql("dataset", metadata)
-    }) ->> 'cutoff' AS completion_proof_cutoff,
-{proof_projection}
-    """
-
-
-def _artifact_dataset_option_projection_parts(
-    project_artifact_fields: bool,
-) -> tuple[str, str]:
-    """Return the projection and join needed by one resolver mode."""
-
-    if not project_artifact_fields:
-        return (
-            """
-        dataset.dataset_id,
-        dataset.endpoint_id,
-        dataset.acquisition_root_run_id AS evidence_run_id,
-        dataset.status,
-        dataset.is_current,
-        dataset.superseded_at
-        """,
-            "",
-        )
-    metadata = "publication.full_metadata_jsonb"
-    metadata_sealed = _artifact_admission_seal_shape_valid_sql()
-    content_proof_sealed = _artifact_admission_seal_valid_sql()
-    legacy_bounded = _artifact_legacy_metadata_is_bounded_sql(metadata)
-    return (
-        _artifact_dataset_option_projection_sql(
-            metadata,
-            options=_ArtifactDatasetProjectionOptions(
-                metadata_sealed=metadata_sealed,
-                content_proof_sealed=content_proof_sealed,
-                legacy_bounded=legacy_bounded,
-                seal_consistent=_artifact_seal_receipt_consistent_sql(),
-            ),
-        ),
-        f"""
-          CROSS JOIN LATERAL (
-               SELECT {_artifact_safe_publication_metadata_sql()}
-                          AS full_metadata_jsonb
-          ) AS publication
-        """,
-    )
-
-
-def _artifact_candidate_option_sql(
-    dataset_ref: str,
-    source_ref: str | None,
-    include_validated_candidates: bool,
-    use_eligible_candidate_ids: bool,
-) -> tuple[str, str]:
-    """Return candidate-only joins and eligibility without raw proof output."""
-
-    if not include_validated_candidates:
-        return "", ""
-    if use_eligible_candidate_ids:
-        return (
-            "",
-            " OR dataset.dataset_id IN (SELECT dataset_id FROM eligible_candidate_ids)",
-        )
-    candidate_metadata = "candidate_publication.full_metadata_jsonb"
-    candidate_admission = _artifact_content_proof_admitted_marker_sql(candidate_metadata)
-    eligibility = (
-        _artifact_reviewed_candidate_eligibility_sql(
-            dataset_ref,
-            source_ref,
-            metadata=candidate_metadata,
-            content_proof_admitted=candidate_admission,
-            use_admission_seals=False,
-        )
-        if source_ref
-        else "true"
-    )
-    fallback_scope = _artifact_candidate_fallback_scope_sql(source_ref)
-    candidate_lateral = f"""
-          CROSS JOIN LATERAL (
-               SELECT CASE
-                    WHEN dataset.is_current = false
-                    AND dataset.status = :validated_status
-                    AND dataset.superseded_at IS NULL
-                    AND ({fallback_scope})
-                   THEN {_artifact_safe_publication_metadata_sql()}
-                   ELSE NULL::jsonb
-               END AS full_metadata_jsonb
-          ) AS candidate_publication
-    """
-    candidate_clause = f""" OR CASE
-                WHEN dataset.is_current = false
-                 AND dataset.status = :validated_status
-                 AND dataset.superseded_at IS NULL
-                THEN {candidate_metadata} IS NOT NULL
-                 AND ({eligibility})
-                ELSE false
-            END"""
-    return candidate_lateral, candidate_clause
-
-
-def _artifact_candidate_fallback_scope_sql(source_ref: str | None) -> str:
-    """Keep unsealed legacy candidates on serving or configured endpoints."""
-
-    if source_ref is None:
-        return "true"
-    configured_endpoint = (
-        f"NULLIF(requested_source.metadata_json::jsonb ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}', '')"
-    )
-    return f"""
-        ({_artifact_admission_seal_shape_valid_sql()})
-        OR (
-            NOT ({_artifact_admission_seal_shape_valid_sql()})
-            AND EXISTS (
-                SELECT 1
-                  FROM {source_ref} AS requested_source
-                 WHERE dataset.endpoint_id IN (
-                           requested_source.endpoint_id,
-                           {configured_endpoint}
-                       )
-            )
-        )
-    """
-
-
-def _artifact_dataset_options_cte(
-    dataset_ref: str,
-    source_ref: str | None = None,
-    *,
-    scope_endpoint_ids: bool = False,
-    scope_requested_endpoint_ids: bool = False,
-    include_validated_candidates: bool = True,
-    use_eligible_candidate_ids: bool = False,
-) -> str:
-    """Select current rows and, when requested, admitted candidates."""
-    candidate_lateral, validated_candidate_clause = _artifact_candidate_option_sql(
-        dataset_ref,
-        source_ref,
-        include_validated_candidates,
-        use_eligible_candidate_ids,
-    )
-    endpoint_scope = _artifact_dataset_endpoint_scope_sql(
-        scope_endpoint_ids=scope_endpoint_ids,
-        scope_requested_endpoint_ids=scope_requested_endpoint_ids,
-    )
-    option_projection, publication_lateral = _artifact_dataset_option_projection_parts(False)
-    return f"""
-        dataset_options AS MATERIALIZED (
-        SELECT {option_projection},
-               count(*) FILTER (
-                   WHERE dataset.is_current = true
-                     AND dataset.status = :published_status
-                     AND dataset.superseded_at IS NULL
-               ) OVER (PARTITION BY dataset.endpoint_id)
-                   AS current_dataset_count,
-               max(dataset.dataset_id) FILTER (
-                   WHERE dataset.is_current = true
-                     AND dataset.status = :published_status
-                     AND dataset.superseded_at IS NULL
-               ) OVER (PARTITION BY dataset.endpoint_id)
-                   AS current_dataset_id,
-               count(*) FILTER (
-                   WHERE dataset.is_current = false
-                     AND dataset.status = :validated_status
-                     AND dataset.superseded_at IS NULL
-               ) OVER (PARTITION BY dataset.endpoint_id)
-                   AS validated_candidate_count
-         FROM {dataset_ref} AS dataset
-          {publication_lateral}
-          {candidate_lateral}
-         WHERE {endpoint_scope}{candidate_available_sql("dataset", _schema(), dataset_relation=dataset_ref)} AND (
-            (
-                    dataset.is_current = true
-                AND dataset.status = :published_status
-                AND dataset.superseded_at IS NULL
-            ){validated_candidate_clause}
-        )
-        )
-    """
-
-
-def _artifact_dataset_endpoint_scope_sql(
-    *,
-    scope_endpoint_ids: bool,
-    scope_requested_endpoint_ids: bool,
-) -> str:
-    """Return the selected endpoint predicate for dataset options."""
-
-    if scope_endpoint_ids:
-        return "dataset.endpoint_id = ANY(CAST(:endpoint_ids AS varchar[]))\n           AND "
-    if scope_requested_endpoint_ids:
-        return "dataset.endpoint_id IN (SELECT endpoint_id FROM requested_endpoint_ids)\n           AND "
-    return ""
-
-
-def _artifact_dataset_id_ranking_cte() -> str:
-    """Rank eligible rows before projecting their stored proof payloads."""
-
-    return """
-        ranked_dataset_ids AS MATERIALIZED (
-        SELECT dataset_options.dataset_id,
-               dataset_options.endpoint_id,
-               dataset_options.status,
-               dataset_options.is_current,
-               dataset_options.superseded_at,
-               dataset_options.current_dataset_count,
-               dataset_options.current_dataset_id,
-               dataset_options.validated_candidate_count,
-               row_number() OVER (
-                   PARTITION BY dataset_options.endpoint_id
-                   ORDER BY
-                       CASE
-                           WHEN CAST(:select_validated_candidates AS boolean)
-                            AND dataset_options.is_current = false
-                            AND dataset_options.status = :validated_status
-                           THEN 0
-                           ELSE 1
-                       END,
-                       dataset_options.dataset_id
-               ) AS selection_rank
-          FROM dataset_options
-         WHERE (
-                dataset_options.is_current = true
-            AND dataset_options.status = :published_status
-            AND dataset_options.superseded_at IS NULL
-         ) OR (
-                CAST(:select_validated_candidates AS boolean)
-            AND dataset_options.is_current = false
-            AND dataset_options.status = :validated_status
-            AND dataset_options.superseded_at IS NULL
-         )
-        )
-    """
-
-
-def _artifact_dataset_selection_scope_ctes(
-    dataset_ref: str,
-    source_ref: str,
-    *,
-    is_explicit_selection: bool,
-    allow_published_replacement: bool = False,
-) -> str:
-    """Build source and alias choices without hydrating generic proofs."""
-
-    source_filter = "WHERE source.source_id = ANY(CAST(:source_ids AS varchar[]))" if is_explicit_selection else ""
-    configured_endpoint = (
-        f"NULLIF(source.metadata_json::jsonb ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}', '')"
-    )
-    published_alias_scope = _artifact_published_alias_scope_ctes(
-        dataset_ref, source_ref, allow_published_replacement=allow_published_replacement
-    )
-    candidate_metadata = "candidate_publication.full_metadata_jsonb"
-    return f"""
-        resolver_sources AS MATERIALIZED (
-            SELECT source.source_id,
-                   source.endpoint_id AS serving_endpoint_id,
-                   {configured_endpoint} AS configured_endpoint_id,
-                   to_jsonb(source) AS source_record_json
-              FROM {source_ref} AS source
-              {source_filter}
-        ), validated_candidate_aliases AS MATERIALIZED (
-            SELECT candidate.dataset_id,
-                   candidate.endpoint_id,
-                   COALESCE(
-                       ({candidate_metadata}) -> 'source_ids',
-                       '[]'::jsonb
-                   ) AS publication_source_ids
-              FROM dataset_options AS candidate
-              JOIN {dataset_ref} AS dataset
-                ON dataset.dataset_id = candidate.dataset_id
-              CROSS JOIN LATERAL (
-                   SELECT {_artifact_safe_publication_metadata_sql()}
-                              AS full_metadata_jsonb
-              ) AS candidate_publication
-             WHERE candidate.is_current = false
-               AND candidate.status = :validated_status
-               AND candidate.superseded_at IS NULL
-               AND {candidate_metadata} IS NOT NULL
-        ), {published_alias_scope}
-    """
-
-
-def _artifact_current_selection_metadata_sql(
-    dataset_alias: str = "dataset",
-) -> str:
-    """Choose sealed, receipt, or capped legacy current-row authority."""
-
-    seal_shape = _artifact_admission_seal_shape_valid_sql(dataset_alias)
-    seal_consistent = _artifact_seal_receipt_consistent_sql(dataset_alias)
-    seal_absent = _artifact_admission_seal_absent_sql(dataset_alias)
-    receipt = f"{dataset_alias}.artifact_selection_receipt_json"
-    return f"""CASE
-        WHEN ({seal_shape}) AND ({seal_consistent})
-        THEN {dataset_alias}.publication_metadata_summary_json
-        WHEN NOT ({seal_absent}) THEN NULL::jsonb
-        WHEN {dataset_alias}.is_current = true
-         AND {dataset_alias}.status = :published_status
-         AND {receipt} IS NOT NULL
-        THEN CASE
-                 WHEN jsonb_typeof({receipt}) = 'object' THEN {receipt}
-                 ELSE '{{}}'::jsonb
-             END
-        ELSE {_artifact_safe_publication_metadata_sql(dataset_alias)}
-    END"""
-
-
-def _artifact_published_alias_scope_ctes(
-    dataset_ref: str,
-    source_ref: str,
-    *,
-    allow_published_replacement: bool = False,
-) -> str:
-    """Admit configured published aliases only inside their ID scope."""
-
-    reviewed_metadata = "reviewed_publication.full_metadata_jsonb"
-    reviewed_admitted = _artifact_content_proof_admitted_marker_sql(reviewed_metadata)
-    reviewed_dataset_gate = _artifact_reviewed_candidate_eligibility_sql(
-        dataset_ref,
-        source_ref,
-        metadata=reviewed_metadata,
-        content_proof_admitted=reviewed_admitted,
-        use_admission_seals=False,
-    )
-    return f"""
-        published_alias_dataset_ids AS MATERIALIZED (
-            SELECT DISTINCT dataset.dataset_id
-              FROM resolver_sources AS source
-              JOIN {dataset_ref} AS dataset
-                ON dataset.endpoint_id = source.configured_endpoint_id
-             WHERE source.configured_endpoint_id IS DISTINCT FROM
-                       source.serving_endpoint_id
-               AND dataset.is_current = true
-               AND dataset.status = :published_status
-               AND dataset.published_at IS NOT NULL
-               AND dataset.superseded_at IS NULL
-               {_artifact_serving_alias_exclusion_sql(dataset_ref, allow_published_replacement)}
-        ), reviewed_published_aliases AS MATERIALIZED (
-            SELECT dataset.dataset_id,
-                   dataset.endpoint_id
-              FROM {dataset_ref} AS dataset
-              CROSS JOIN LATERAL (
-                   SELECT {_artifact_current_selection_metadata_sql()}
-                              AS full_metadata_jsonb
-              ) AS reviewed_publication
-             WHERE dataset.dataset_id = ANY(
-                       ARRAY(
-                           SELECT dataset_id
-                             FROM published_alias_dataset_ids
-                       )
-                   )
-               AND {reviewed_metadata} IS NOT NULL
-               AND {reviewed_dataset_gate}
-        )
-    """
-
-
-def _artifact_selected_dataset_receipt_ctes(dataset_ref: str) -> str:
-    """Load compact receipts only after exact selected IDs are known."""
-
-    return f"""
-        selected_dataset_ids AS MATERIALIZED (
-            SELECT DISTINCT ranked.dataset_id
-              FROM selected_sources AS selected
-              JOIN ranked_dataset_ids AS ranked
-                ON ranked.endpoint_id = selected.endpoint_id
-               AND ranked.selection_rank = 1
-             WHERE ranked.dataset_id IS NOT NULL
-        ), selected_dataset_receipts AS MATERIALIZED (
-            SELECT selected.dataset_id,
-                   CASE
-                       WHEN jsonb_typeof(
-                                dataset.artifact_selection_receipt_json
-                            ) = 'object'
-                       THEN dataset.artifact_selection_receipt_json
-                       ELSE '{{}}'::jsonb
-                   END AS receipt_jsonb,
-                   dataset.artifact_selection_receipt_json IS NOT NULL
-                       AS receipt_stored
-              FROM selected_dataset_ids AS selected
-              JOIN {dataset_ref} AS dataset
-                ON dataset.dataset_id = selected.dataset_id
-        )
-    """
-
-
-def _artifact_selected_dataset_metadata_cte(dataset_ref: str) -> str:
-    """Choose seal, current-row receipt, or capped legacy authority."""
-
-    seal_valid = _artifact_admission_seal_shape_valid_sql()
-    seal_absent = _artifact_admission_seal_absent_sql()
-    safe_legacy = _artifact_safe_publication_metadata_sql()
-    return f"""
-        selected_dataset_metadata AS MATERIALIZED (
-            SELECT selected.dataset_id,
-                   CASE
-                       WHEN {seal_valid}
-                       THEN dataset.publication_metadata_summary_json
-                       WHEN ({seal_absent})
-                        AND dataset.is_current = true
-                        AND dataset.status = :published_status
-                        AND selected.receipt_stored
-                       THEN selected.receipt_jsonb
-                       ELSE {safe_legacy}
-                   END AS authority_metadata_jsonb,
-                   ({seal_valid}) AS metadata_sealed,
-                   ({_artifact_admission_seal_valid_sql()})
-                       AS content_proof_sealed,
-                   ({_artifact_seal_receipt_consistent_sql()})
-                       AS seal_consistent,
-                   (
-                       ({seal_absent})
-                       AND dataset.is_current = true
-                       AND dataset.status = :published_status
-                       AND selected.receipt_stored
-                   ) AS receipt_stored
-              FROM selected_dataset_receipts AS selected
-              JOIN {dataset_ref} AS dataset
-                ON dataset.dataset_id = selected.dataset_id
-        )
-    """
-
-
-def _artifact_selected_dataset_projection_ctes(dataset_ref: str) -> str:
-    """Project only the selected row under its authoritative proof form."""
-
-    metadata = "selected.authority_metadata_jsonb"
-    receipt_state = "selected.receipt_stored AND (" + _artifact_normalized_receipt_state_sql(metadata) + ")"
-    option_projection = _artifact_dataset_option_projection_sql(
-        metadata,
-        options=_ArtifactDatasetProjectionOptions(
-            metadata_sealed="selected.metadata_sealed",
-            content_proof_sealed="selected.content_proof_sealed",
-            legacy_bounded=_artifact_legacy_metadata_is_bounded_sql(metadata),
-            seal_consistent="selected.seal_consistent",
-            normalized_receipt_state=receipt_state,
-            content_proof_present_sql=(f"{metadata} ? '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'"),
-            content_proof_contract_id_sql=(
-                f"{metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}' ->> 'contract_id'"
-            ),
-            content_proof_sha256_sql=(
-                f"{metadata} -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}' ->> 'proof_sha256'"
-            ),
-        ),
-    )
-    return f"""
-        {_artifact_selected_dataset_receipt_ctes(dataset_ref)},
-        {_artifact_selected_dataset_metadata_cte(dataset_ref)},
-        ranked_datasets AS MATERIALIZED (
-            SELECT {option_projection},
-                   ranked.current_dataset_count,
-                   ranked.current_dataset_id,
-                   ranked.validated_candidate_count,
-                   ranked.selection_rank
-              FROM selected_dataset_metadata AS selected
-              JOIN {dataset_ref} AS dataset
-                ON dataset.dataset_id = selected.dataset_id
-              JOIN ranked_dataset_ids AS ranked
-                ON ranked.dataset_id = dataset.dataset_id
-        )
-    """
-
-
-def _artifact_dataset_projection_sql() -> str:
-    return """
-        SELECT selected.source_id,
-               selected.endpoint_id,
-               selected.serving_endpoint_id,
-               selected.reconcile_source_alias_on_cutover,
-               selected.source_record_json,
-               dataset.dataset_id,
-               dataset.evidence_run_id,
-               dataset.selected_resources,
-               dataset.recorded_expected_resources,
-               dataset.status,
-               dataset.is_current,
-               dataset.previous_dataset_id,
-               dataset.dataset_hash,
-               dataset.resource_count,
-               dataset.validated_at,
-               dataset.completion_proof_required_version,
-               dataset.completion_proof_sha256,
-               dataset.completion_proof_cutoff,
-               dataset.publication_metadata_fields
-                   AS publication_metadata_json,
-               dataset.publication_metadata_hash,
-               dataset.content_proof_admission_sha256,
-               dataset.generic_admission_sealed,
-               dataset.artifact_selection_receipt_present,
-               dataset.content_proof_present,
-               dataset.normalized_receipt_present,
-               dataset.content_proof_contract_id,
-               dataset.content_proof_sha256,
-               dataset.content_proof_valid,
-               dataset.content_proof_resources,
-               dataset.current_dataset_count,
-               dataset.current_dataset_id,
-               dataset.validated_candidate_count,
-               (
-                   CAST(:select_validated_candidates AS boolean)
-                   AND dataset.is_current = false
-                   AND dataset.status = :validated_status
-               ) AS promote_on_cutover
-          FROM selected_sources AS selected
-          LEFT JOIN ranked_datasets AS dataset
-            ON dataset.endpoint_id = selected.endpoint_id
-           AND dataset.selection_rank = 1
-         ORDER BY selected.source_id, dataset.dataset_id;
-    """
-
-
-def _artifact_dataset_explicit_selection_sql(
-    dataset_ref: str,
-    *,
-    allow_published_replacement: bool = False,
-) -> str:
-    """Select only caller-requested aliases while retaining endpoint datasets."""
-    return f"""
-        selected_sources AS MATERIALIZED (
-            SELECT source.source_id,
-                   COALESCE(
-                       candidate.endpoint_id,
-                       published_alias.endpoint_id,
-                       source.serving_endpoint_id
-                   )
-                       AS endpoint_id,
-                   source.serving_endpoint_id,
-                   (
-                       candidate.endpoint_id IS NULL
-                       AND published_alias.endpoint_id IS NOT NULL
-                   ) AS reconcile_source_alias_on_cutover,
-                   source.source_record_json
-              FROM resolver_sources AS source
-              {_artifact_validated_candidate_alias_join_sql()}
-              {_artifact_published_alias_reconciliation_join_sql(dataset_ref, allow_published_replacement=allow_published_replacement)}
-        )
-    """
-
-
-def _artifact_dataset_all_source_selection_sql(
-    dataset_ref: str,
-) -> str:
-    """Select every proof-bound alias without amplifying endpoint datasets."""
-
-    selected_endpoint_bindings = _artifact_selected_endpoint_bindings_cte(dataset_ref)
-    return f"""
-        eligible_source_options AS MATERIALIZED (
-            SELECT source.source_id,
-                   COALESCE(
-                       candidate.endpoint_id,
-                       published_alias.endpoint_id,
-                       source.serving_endpoint_id
-                   )
-                       AS endpoint_id,
-                   source.serving_endpoint_id,
-                   (
-                       candidate.endpoint_id IS NULL
-                       AND published_alias.endpoint_id IS NOT NULL
-                   ) AS reconcile_source_alias_on_cutover,
-                   source.source_record_json
-              FROM resolver_sources AS source
-              {_artifact_validated_candidate_alias_join_sql()}
-              {_artifact_published_alias_reconciliation_join_sql(dataset_ref)}
-        ), {selected_endpoint_bindings}, eligible_sources AS MATERIALIZED (
-            SELECT eligible.*
-              FROM eligible_source_options AS eligible
-              JOIN selected_endpoints AS selected_endpoint
-                ON selected_endpoint.endpoint_id = eligible.endpoint_id
-        ), proof_bound_sources AS MATERIALIZED (
-            SELECT eligible.*
-              FROM eligible_sources AS eligible
-              JOIN selected_endpoints AS selected_endpoint
-                ON selected_endpoint.endpoint_id = eligible.endpoint_id
-             WHERE selected_endpoint.content_proof_present = false
-                OR selected_endpoint.publication_source_ids
-                       @> jsonb_build_array(eligible.source_id)
-        ), selected_sources AS MATERIALIZED (
-            SELECT proof_bound.*
-              FROM proof_bound_sources AS proof_bound
-             WHERE (
-                       SELECT count(DISTINCT endpoint_id)
-                         FROM eligible_sources
-                   ) = (
-                       SELECT count(DISTINCT endpoint_id)
-                         FROM proof_bound_sources
-                   )
-        )
-    """
-
-
-def _artifact_selected_endpoint_bindings_cte(dataset_ref: str) -> str:
-    """Read proof-binding fields only for rank-one source endpoints."""
-
-    seal_shape = _artifact_admission_seal_shape_valid_sql("dataset")
-    selected_metadata = _artifact_current_selection_metadata_sql("dataset")
-    return f"""
-        selected_endpoints AS MATERIALIZED (
-            SELECT ranked.endpoint_id,
-                   ranked.dataset_id,
-                   publication.selection_metadata_jsonb -> 'source_ids'
-                       AS publication_source_ids,
-                   CASE
-                       WHEN {_artifact_admission_seal_valid_sql("dataset")}
-                       THEN true
-                       WHEN {seal_shape} THEN false
-                       ELSE publication.selection_metadata_jsonb
-                           ? '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                   END AS content_proof_present
-              FROM ranked_dataset_ids AS ranked
-              JOIN {dataset_ref} AS dataset
-                ON dataset.dataset_id = ranked.dataset_id
-              CROSS JOIN LATERAL (
-                   SELECT {selected_metadata} AS selection_metadata_jsonb
-              ) AS publication
-             WHERE ranked.selection_rank = 1
-               AND ranked.endpoint_id IN (
-                    SELECT DISTINCT endpoint_id
-                      FROM eligible_source_options
-                     WHERE endpoint_id IS NOT NULL
-               )
-        )
-    """
-
-
-def _artifact_validated_candidate_alias_join_sql() -> str:
-    """Match a validated replacement without moving the serving alias."""
-    return """
-        LEFT JOIN validated_candidate_aliases AS candidate
-          ON CAST(:select_validated_candidates AS boolean)
-         AND COALESCE(
-                 candidate.publication_source_ids,
-                 '[]'::jsonb
-             ) @> jsonb_build_array(source.source_id)
-    """
-
-
-def _artifact_published_alias_reconciliation_join_sql(
-    dataset_ref: str,
-    *,
-    allow_published_replacement: bool = False,
-) -> str:
-    """Match a proven publication only when its serving alias is orphaned."""
-    published_metadata = _artifact_current_selection_metadata_sql("published_dataset")
-    return f"""
-        LEFT JOIN reviewed_published_aliases AS published_alias
-          ON published_alias.endpoint_id = source.configured_endpoint_id
-         AND published_alias.endpoint_id IS DISTINCT FROM
-                 source.serving_endpoint_id
-         {_artifact_serving_alias_exclusion_sql(dataset_ref, allow_published_replacement)}
-         AND EXISTS (
-                SELECT 1
-                  FROM {dataset_ref} AS published_dataset
-                 WHERE published_dataset.endpoint_id = published_alias.endpoint_id
-                   AND published_dataset.is_current = true
-                   AND published_dataset.status = :published_status
-                   AND published_dataset.published_at IS NOT NULL
-                   AND published_dataset.superseded_at IS NULL
-                   AND jsonb_typeof(
-                           ({published_metadata}) -> 'source_ids'
-                       ) = 'array'
-                   AND ({published_metadata}) -> 'source_ids'
-                       @> jsonb_build_array(source.source_id)
-             )
-    """
-
-
-def _artifact_serving_alias_exclusion_sql(dataset_ref: str, allow_published_replacement: bool) -> str:
-    from process.provider_directory_published_source_replacement import serving_alias_exclusion_sql
-
-    return serving_alias_exclusion_sql(dataset_ref, allow_published_replacement)
-
-
-def _artifact_dataset_resource_profile(
-    raw_profile: Any,
-    *,
-    dataset_id: str,
-    field_name: str,
-) -> tuple[str, ...]:
-    decoded_profile = raw_profile
-    if isinstance(decoded_profile, str):
-        try:
-            decoded_profile = json.loads(decoded_profile)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError(
-                f"provider_directory_artifact_dataset_profile_invalid:{dataset_id}:{field_name}"
-            ) from exc
-    if not isinstance(decoded_profile, list):
-        raise RuntimeError(f"provider_directory_artifact_dataset_profile_invalid:{dataset_id}:{field_name}")
-    resource_types = [_clean_text(entry) for entry in decoded_profile]
-    if any(resource_type not in DEFAULT_RESOURCES for resource_type in resource_types) or len(
-        set(resource_types)
-    ) != len(resource_types):
-        raise RuntimeError(f"provider_directory_artifact_dataset_profile_invalid:{dataset_id}:{field_name}")
-    return tuple(sorted(resource_types))
-
-
-def _artifact_dataset_row_identity(
-    dataset_row_map: Mapping[str, Any],
-) -> tuple[dict[str, str | None], str] | None:
-    """Return required artifact identifiers and its serving endpoint."""
-
-    value_by_name = {
-        key: _clean_text(dataset_row_map.get(key))
-        for key in ("source_id", "endpoint_id", "dataset_id", "evidence_run_id")
-    }
-    if not all(value_by_name.values()):
-        return None
-    serving_endpoint_id = _clean_text(dataset_row_map.get("serving_endpoint_id")) or value_by_name["endpoint_id"] or ""
-    return value_by_name, serving_endpoint_id
-
-
-def _artifact_content_proof_identity(
-    publication_metadata: dict[str, Any],
-    selected_resources: tuple[str, ...],
-    dataset_id: str,
-) -> _ArtifactContentProofIdentity:
-    """Recover one artifact's persisted hash, date, and resource scope."""
-
-    try:
-        resource_hash_contract = _dataset_resource_hash_contract({"publication_metadata_json": publication_metadata})
-        semantic_projection_as_of = _dataset_semantic_projection_as_of(
-            {"publication_metadata_json": publication_metadata},
-            resource_hash_contract,
-        )
-        proof_resource_scope = _dataset_proof_resource_scope(
-            {"publication_metadata_json": publication_metadata},
-            selected_resources,
-            resource_hash_contract,
-        )
-    except RuntimeError as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_content_proof_invalid:" + dataset_id
-        ) from error
-    return _ArtifactContentProofIdentity(
-        resource_hash_contract=resource_hash_contract,
-        semantic_projection_as_of=semantic_projection_as_of,
-        proof_resource_scope=proof_resource_scope,
-    )
-
-
-def _artifact_content_proof_source_ids(
-    publication_metadata: dict[str, Any],
-    source_id: str,
-    dataset_id: str,
-) -> tuple[str, ...]:
-    """Return the canonical nonempty source scope committed by a proof."""
-
-    raw_source_ids = publication_metadata.get("source_ids")
-    source_ids = (
-        tuple(sorted(raw_source_ids))
-        if isinstance(raw_source_ids, list)
-        and all(
-            isinstance(source_id_value, str) and bool(source_id_value) and source_id_value == source_id_value.strip()
-            for source_id_value in raw_source_ids
-        )
-        else ()
-    )
-    if not source_ids or len(source_ids) != len(set(source_ids)) or source_id not in source_ids:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_content_proof_invalid:" + dataset_id)
-    return source_ids
-
-
-def _artifact_content_proof_resources(
-    raw_content_proof: Any,
-    *,
-    dataset_id: str,
-    endpoint_id: str,
-    evidence_run_id: str,
-    source_ids: tuple[str, ...],
-    selected_resources: tuple[str, ...],
-    proof_identity: _ArtifactContentProofIdentity,
-) -> tuple[str, ...]:
-    """Validate a sealed content proof and return every proven family."""
-
-    try:
-        stored_proof = validate_stored_dataset_proof_metadata(
-            raw_content_proof,
-            dataset_id=dataset_id,
-            endpoint_id=endpoint_id,
-            acquisition_root_run_id=evidence_run_id,
-            source_ids=source_ids,
-            selected_resources=selected_resources,
-            options=ProviderDirectoryStoredProofOptions(
-                proof_resource_scope=proof_identity.proof_resource_scope,
-                expected_resource_hash_contract=(proof_identity.resource_hash_contract),
-                expected_semantic_projection_as_of=(proof_identity.semantic_projection_as_of),
-            ),
-        )
-    except ProviderDirectoryProofStoreError as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_content_proof_invalid:" + dataset_id
-        ) from error
-    return tuple(sorted(stored_proof["resource_counts"]))
-
-
-def _artifact_flex_retained_resources(
-    *,
-    endpoint_id: str,
-    dataset_id: str,
-    evidence_run_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: Mapping[str, Any],
-    dataset_scoped_ready: bool,
-) -> tuple[str, ...]:
-    """Return exact variant resources only under dedicated readiness metadata."""
-
-    expected_resources = uhc_flex_profile_expected_resources(dataset_id)
-    if not (
-        dataset_scoped_ready
-        and expected_resources is not None
-        and selected_resources == tuple(sorted(expected_resources))
-        and is_uhc_flex_publication_metadata_valid(
-            publication_metadata,
-            dataset_id=dataset_id,
-            endpoint_id=endpoint_id,
-            evidence_run_id=evidence_run_id,
-        )
-    ):
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_dataset_scoped_proof_invalid:" + dataset_id
-        )
-    return selected_resources
-
-
-def _artifact_dataset_retained_resources(
-    *,
-    source_id: str,
-    endpoint_id: str,
-    dataset_id: str,
-    evidence_run_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: dict[str, Any],
-    dataset_scoped_ready: bool = False,
-) -> tuple[str, ...]:
-    """Return the exact proof-bearing families available to artifacts."""
-
-    if is_uhc_flex_profile_source(source_id):
-        return _artifact_flex_retained_resources(
-            endpoint_id=endpoint_id,
-            dataset_id=dataset_id,
-            evidence_run_id=evidence_run_id,
-            selected_resources=selected_resources,
-            publication_metadata=publication_metadata,
-            dataset_scoped_ready=dataset_scoped_ready,
-        )
-    return _artifact_standard_retained_resources(
-        source_id=source_id,
-        endpoint_id=endpoint_id,
-        dataset_id=dataset_id,
-        evidence_run_id=evidence_run_id,
-        selected_resources=selected_resources,
-        publication_metadata=publication_metadata,
-    )
-
-
-def _artifact_standard_retained_resources(
-    *,
-    source_id: str,
-    endpoint_id: str,
-    dataset_id: str,
-    evidence_run_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: dict[str, Any],
-) -> tuple[str, ...]:
-    """Return proof-bearing resources for ordinary or retained-file datasets."""
-
-    proof_identity = _artifact_content_proof_identity(
-        publication_metadata,
-        selected_resources,
-        dataset_id,
-    )
-    if source_id == UHC_RETAINED_SOURCE_ID:
-        if (
-            is_semantic_resource_hash_contract(proof_identity.resource_hash_contract)
-            or proof_identity.proof_resource_scope is not None
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_content_proof_invalid:" + dataset_id)
-        return selected_resources
-    raw_content_proof = publication_metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY)
-    if raw_content_proof is None:
-        if is_semantic_resource_hash_contract(proof_identity.resource_hash_contract):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_content_proof_invalid:" + dataset_id)
-        return selected_resources
-    source_ids = _artifact_content_proof_source_ids(
-        publication_metadata,
-        source_id,
-        dataset_id,
-    )
-    return _artifact_content_proof_resources(
-        raw_content_proof,
-        dataset_id=dataset_id,
-        endpoint_id=endpoint_id,
-        evidence_run_id=evidence_run_id,
-        source_ids=source_ids,
-        selected_resources=selected_resources,
-        proof_identity=proof_identity,
-    )
-
-
-def _artifact_projected_retained_resources(
-    dataset_row_map: Mapping[str, Any],
-    *,
-    source_id: str,
-    endpoint_id: str,
-    dataset_id: str,
-    evidence_run_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: dict[str, Any],
-    dataset_scoped_ready: bool,
-) -> tuple[str, ...]:
-    """Validate the bounded resource summary of a DB-admitted proof."""
-
-    content_proof_present = dataset_row_map.get("content_proof_present")
-    if content_proof_present is False or is_uhc_flex_profile_source(source_id) or source_id == UHC_RETAINED_SOURCE_ID:
-        return _artifact_dataset_retained_resources(
-            source_id=source_id,
-            endpoint_id=endpoint_id,
-            dataset_id=dataset_id,
-            evidence_run_id=evidence_run_id,
-            selected_resources=selected_resources,
-            publication_metadata=publication_metadata,
-            dataset_scoped_ready=dataset_scoped_ready,
-        )
-    if content_proof_present is not True:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_content_proof_invalid:" + dataset_id)
-    proof_identity = _artifact_content_proof_identity(
-        publication_metadata,
-        selected_resources,
-        dataset_id,
-    )
-    _artifact_content_proof_source_ids(
-        publication_metadata,
-        source_id,
-        dataset_id,
-    )
-    return _artifact_projected_content_proof_resources(
-        dataset_row_map,
-        dataset_id=dataset_id,
-        selected_resources=selected_resources,
-        proof_resource_scope=proof_identity.proof_resource_scope,
-    )
-
-
-def _artifact_projected_content_proof_resources(
-    dataset_row_map: Mapping[str, Any],
-    *,
-    dataset_id: str,
-    selected_resources: tuple[str, ...],
-    proof_resource_scope: tuple[str, ...] | None,
-) -> tuple[str, ...]:
-    """Validate the bounded resource keyset projected by PostgreSQL."""
-
-    try:
-        retained_resources = _artifact_dataset_resource_profile(
-            dataset_row_map.get("content_proof_resources"),
-            dataset_id=dataset_id,
-            field_name="content_proof_resources",
-        )
-    except RuntimeError as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_content_proof_invalid:" + dataset_id
-        ) from error
-    if not set(selected_resources).issubset(retained_resources) or (
-        proof_resource_scope is not None and not set(retained_resources).issubset(proof_resource_scope)
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_content_proof_invalid:" + dataset_id)
-    return retained_resources
-
-
-def _artifact_normalized_receipt_summary(
-    dataset_row_map: Mapping[str, Any],
-    *,
-    source_id: str,
-    endpoint_id: str,
-    dataset_id: str,
-    evidence_run_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Validate the source summary and rebuild its exact outcome receipt."""
-
-    source_ids = _artifact_content_proof_source_ids(
-        publication_metadata,
-        source_id,
-        dataset_id,
-    )
-    source_summary = validate_fhir_source_summary(
-        publication_metadata.get(SOURCE_SUMMARY_METADATA_KEY),
-        expected_by_field={
-            "dataset_id": dataset_id,
-            "endpoint_id": endpoint_id,
-            "acquisition_root_run_id": evidence_run_id,
-            "dataset_hash": dataset_row_map.get("dataset_hash"),
-            "source_ids": list(source_ids),
-            "selected_resources": list(selected_resources),
-            "total_resources": dataset_row_map.get("resource_count"),
-        },
-    )
-    content_proof = EndpointDatasetContentProof(
-        dataset_hash=source_summary["dataset_hash"],
-        resource_count=source_summary["total_resources"],
-        resource_hashes=dict(source_summary["resource_hashes"]),
-        resource_counts=dict(source_summary["resource_counts"]),
-    )
-    candidate = EndpointDatasetCandidate(
-        endpoint_id=endpoint_id,
-        dataset_id=dataset_id,
-        acquisition_root_run_id=evidence_run_id,
-        source_ids=source_ids,
-        selected_resources=selected_resources,
-        import_run_id=None,
-        previous_dataset_id=None,
-    )
-    return source_summary, _outcome_resource_count_proof(
-        candidate,
-        content_proof,
-    )
-
-
-def _artifact_normalized_receipt_proof_identity(
-    dataset_row_map: Mapping[str, Any],
-    publication_metadata: dict[str, Any],
-    selected_resources: tuple[str, ...],
-    dataset_id: str,
-    expected_outcome: dict[str, Any],
-) -> _ArtifactContentProofIdentity:
-    """Bind one exact outcome receipt to its stored proof seal."""
-
-    proof_identity = _artifact_content_proof_identity(
-        publication_metadata,
-        selected_resources,
-        dataset_id,
-    )
-    expected_contract_id = {
-        SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT: (PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID),
-        SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT: (PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID),
-    }.get(
-        proof_identity.resource_hash_contract,
-        PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
-    )
-    raw_contract_id = dataset_row_map.get("content_proof_contract_id")
-    raw_proof_sha256 = dataset_row_map.get("content_proof_sha256")
-    if (
-        publication_metadata.get(PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY) != expected_outcome
-        or type(raw_contract_id) is not str
-        or raw_contract_id != expected_contract_id
-        or type(raw_proof_sha256) is not str
-        or re.fullmatch(r"[0-9a-f]{64}", raw_proof_sha256) is None
-    ):
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_normalized_receipt_invalid:" + dataset_id
-        )
-    return proof_identity
-
-
-def _artifact_normalized_receipt_resources(
-    dataset_row_map: Mapping[str, Any],
-    *,
-    source_id: str,
-    endpoint_id: str,
-    dataset_id: str,
-    evidence_run_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: dict[str, Any],
-) -> tuple[str, ...]:
-    """Validate one small, self-hashed FHIR receipt without its shard array."""
-
-    try:
-        source_summary, expected_outcome = _artifact_normalized_receipt_summary(
-            dataset_row_map,
-            source_id=source_id,
-            endpoint_id=endpoint_id,
-            dataset_id=dataset_id,
-            evidence_run_id=evidence_run_id,
-            selected_resources=selected_resources,
-            publication_metadata=publication_metadata,
-        )
-    except (ProviderDirectorySourceSummaryError, RuntimeError) as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_normalized_receipt_invalid:" + dataset_id
-        ) from error
-    proof_identity = _artifact_normalized_receipt_proof_identity(
-        dataset_row_map,
-        publication_metadata,
-        selected_resources,
-        dataset_id,
-        expected_outcome,
-    )
-    return _artifact_projected_content_proof_resources(
-        {"content_proof_resources": list(source_summary["resource_counts"])},
-        dataset_id=dataset_id,
-        selected_resources=selected_resources,
-        proof_resource_scope=proof_identity.proof_resource_scope,
     )
 
 
@@ -19027,31 +15027,12 @@ def _artifact_endpoint_selection_identity(
     )
 
 
-def _artifact_legacy_dataset_projection_sql() -> str:
-    """Hydrate full proof fields only for exact legacy dataset IDs."""
-
-    dataset_ref = _unscoped_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)
-    option_projection, publication_lateral = _artifact_dataset_option_projection_parts(True)
-    return f"""
-        SELECT {option_projection}
-          FROM {dataset_ref} AS dataset
-          {publication_lateral}
-         WHERE dataset.dataset_id = ANY(CAST(:dataset_ids AS varchar[]))
-         ORDER BY dataset.dataset_id;
-    """
-
-
 async def _hydrate_legacy_artifact_dataset_rows(
     dataset_rows: list[Any],
 ) -> list[dict[str, Any]]:
     """Normalize selected rows already validated by the bounded SQL projection."""
 
     return [dict(_pagination_checkpoint_row_mapping(dataset_row)) for dataset_row in dataset_rows]
-
-
-def _artifact_dataset_relation(schema: str, named_editions: tuple[Any, ...] = ()) -> str:
-    """Select current immutable headers with explicit historical column shape."""
-    return named_source_editions.artifact_dataset_relation(sys.modules[__name__], schema, named_editions)
 
 
 def _artifact_payload_relation(schema: str, model: Any, datasets=()) -> str:
@@ -19921,231 +15902,6 @@ async def _create_provider_directory_artifact_scope_layout(
     """Create only the unlogged heap; completed payload precedes its indexes."""
     return await profile_artifact_layout._create_provider_directory_artifact_scope_layout(
         sys.modules[__name__], model, schema, table_name, status_executor=status_executor
-    )
-
-
-def _provider_directory_artifact_source_select_sql(
-    model: Any,
-    schema: str,
-) -> str:
-    """Select the exact typed source rows used by count and insert."""
-
-    columns = ", ".join(f"source.{_q(column.name)}" for column in model.__table__.columns)
-    return f"""
-        SELECT {columns}
-          FROM {_qt(schema, model.__tablename__)} AS source
-         WHERE source.source_id = ANY(CAST(:source_ids AS varchar[]))
-         ORDER BY source.source_id
-    """.strip()
-
-
-def _provider_directory_artifact_source_insert_sql(
-    model: Any,
-    schema: str,
-    table_name: str,
-) -> str:
-    """Insert the exact typed source-row SELECT used by projection."""
-
-    columns = ", ".join(_q(column.name) for column in model.__table__.columns)
-    select_sql = _provider_directory_artifact_source_select_sql(
-        model,
-        schema,
-    )
-    return f"""
-        INSERT INTO {_qt(schema, table_name)} ({columns})
-        {select_sql};
-    """
-
-
-def _provider_directory_artifact_projection_count_sql(
-    select_sql: str,
-    *,
-    cursor_column: str | None = None,
-) -> str:
-    """Measure one exact projected SELECT without materializing its payload."""
-
-    cursor_projection = (
-        f",\n               MAX({_q(cursor_column)})::varchar AS last_cursor" if cursor_column is not None else ""
-    )
-    return f"""
-        WITH projected_rows AS MATERIALIZED (
-            {select_sql}
-        )
-        SELECT COUNT(*)::bigint AS projected_rows,
-               COALESCE(
-                   SUM(pg_column_size(projected_rows)),
-                   0
-               )::bigint AS projected_logical_bytes{cursor_projection}
-          FROM projected_rows;
-    """
-
-
-def _provider_directory_artifact_source_projection_sql(
-    model: Any,
-    schema: str,
-) -> str:
-    """Measure the same typed source-row SELECT used by materialization."""
-
-    return _provider_directory_artifact_projection_count_sql(
-        _provider_directory_artifact_source_select_sql(model, schema)
-    )
-
-
-def _provider_directory_artifact_resource_select_sql(
-    model: Any,
-    schema: str,
-    dataset: Any = None,
-) -> str:
-    """Select the exact typed resource rows used by the unbounded insert."""
-
-    columns = list(model.__table__.columns)
-    selected_columns = ",\n            ".join(
-        _provider_directory_artifact_payload_column_sql(column, PARSED_PAYLOAD_SQL) + " AS " + _q(str(column.name))
-        for column in columns
-    )
-    return f"""
-        WITH selected(source_id, dataset_id, evidence_run_id) AS (
-            SELECT *
-              FROM unnest(
-                    CAST(:source_ids AS varchar[]),
-                    CAST(:dataset_ids AS varchar[]),
-                    CAST(:evidence_run_ids AS varchar[])
-              )
-        )
-        SELECT {selected_columns}
-          FROM selected
-          JOIN {_artifact_resource_header_relation(schema, dataset)} AS dataset
-            ON dataset.dataset_id = selected.dataset_id
-          JOIN {_artifact_resource_input_relation(schema, dataset)} AS resource
-            ON resource.dataset_id = selected.dataset_id
-           AND resource.resource_type = :resource_type
-          {PARSED_PAYLOAD_JOIN}
-    """.strip()
-
-
-def _provider_directory_artifact_resource_insert_sql(
-    model: Any,
-    schema: str,
-    table_name: str,
-) -> str:
-    columns = list(model.__table__.columns)
-    column_names = ", ".join(_q(column.name) for column in columns)
-    select_sql = _provider_directory_artifact_resource_select_sql(
-        model,
-        schema,
-    )
-    return f"""
-        INSERT INTO {_qt(schema, table_name)} ({column_names})
-        {select_sql};
-    """
-
-
-def _artifact_resource_input_relation(schema: str, dataset: Any) -> str:
-    """Use the explicit immutable edition or the existing retained SOURCE input."""
-    return named_source_editions.artifact_resource_input_relation(sys.modules[__name__], schema, dataset)
-
-
-def _artifact_resource_header_relation(schema: str, dataset: Any) -> str:
-    """Read the same explicit edition as the selected immutable resource rows."""
-    return named_source_editions.artifact_resource_header_relation(sys.modules[__name__], schema, dataset)
-
-
-def _artifact_resource_batch_select_sql(
-    model: Any,
-    schema: str,
-    dataset: Any = None,
-) -> str:
-    """Select the exact typed keyset batch used by count and insert."""
-
-    columns = list(model.__table__.columns)
-    selected_columns = ",\n            ".join(
-        _provider_directory_artifact_payload_column_sql(column, PARSED_PAYLOAD_SQL) for column in columns
-    )
-    return f"""
-        WITH selected(source_id, dataset_id, evidence_run_id) AS (
-            VALUES (
-                CAST(:source_id AS varchar),
-                CAST(:dataset_id AS varchar),
-                CAST(:evidence_run_id AS varchar)
-            )
-        ), resource_batch AS MATERIALIZED (
-            SELECT resource.*
-              FROM {_artifact_resource_input_relation(schema, dataset)}
-                   AS resource
-             WHERE resource.dataset_id = CAST(:dataset_id AS varchar)
-               AND resource.resource_type = CAST(:resource_type AS varchar)
-               AND (
-                    CAST(:after_resource_id AS varchar) IS NULL
-                    OR resource.resource_id
-                       > CAST(:after_resource_id AS varchar)
-               )
-             ORDER BY resource.resource_id
-             LIMIT CAST(:scope_batch_size AS integer)
-        )
-        SELECT {selected_columns}
-          FROM selected
-          JOIN {_artifact_resource_header_relation(schema, dataset)}
-               AS dataset
-            ON dataset.dataset_id = selected.dataset_id
-          JOIN resource_batch AS resource
-            ON resource.dataset_id = selected.dataset_id
-          {PARSED_PAYLOAD_JOIN}
-         ORDER BY resource.resource_id
-    """.strip()
-
-
-def _artifact_resource_batch_insert_sql(
-    model: Any,
-    schema: str,
-    table_name: str,
-    dataset: Any = None,
-) -> str:
-    """Build one keyset-bounded immutable dataset projection insert."""
-
-    columns = list(model.__table__.columns)
-    column_names = ", ".join(_q(column.name) for column in columns)
-    select_sql = _artifact_resource_batch_select_sql(
-        model,
-        schema,
-        dataset,
-    )
-    return f"""
-        INSERT INTO {_qt(schema, table_name)} ({column_names})
-        {select_sql};
-    """
-
-
-def _artifact_resource_batch_projection_sql(
-    model: Any,
-    schema: str,
-    dataset: Any = None,
-) -> str:
-    """Measure the same typed resource batch used by materialization."""
-
-    return _provider_directory_artifact_projection_count_sql(
-        _artifact_resource_batch_select_sql(
-            model,
-            schema,
-            dataset,
-        ),
-        cursor_column="resource_id",
-    )
-
-
-def _provider_directory_artifact_projection_values(
-    row: Any,
-) -> tuple[int, int, str | None]:
-    """Normalize one exact projection result and reject invalid counters."""
-
-    row_map = _pagination_checkpoint_row_mapping(row)
-    projected_rows = int(row_map.get("projected_rows") or 0)
-    projected_logical_bytes = int(row_map.get("projected_logical_bytes") or 0)
-    if projected_rows < 0 or projected_logical_bytes < 0:
-        raise RuntimeError("provider_directory_artifact_scope_projection_invalid")
-    return (
-        projected_rows,
-        projected_logical_bytes,
-        _clean_text(row_map.get("last_cursor")),
     )
 
 
@@ -21254,313 +17010,6 @@ def _assert_locked_artifact_source_contract(
     )
     if current_contract != expected_contract or _identity_hash(current_contract) != expected_hash:
         raise ProviderDirectoryArtifactBuildStale("provider_directory_source_verification_contract_changed")
-
-
-def _artifact_fence_dataset_sql_parts(
-    dataset_ref: str,
-    *,
-    for_update: bool,
-) -> tuple[str, str, str]:
-    """Return scope, incumbent identity, and lock clauses for one fence."""
-
-    if for_update:
-        scope_sql = "dataset.dataset_id = ANY(CAST(:dataset_ids AS varchar[]))"
-        current_ids_sql = f"""
-               ARRAY(
-                   SELECT current_dataset.dataset_id
-                     FROM {dataset_ref} AS current_dataset
-                    WHERE current_dataset.endpoint_id = dataset.endpoint_id
-                      AND current_dataset.is_current = true
-                      AND current_dataset.status = :published_status
-                      AND current_dataset.superseded_at IS NULL
-                    ORDER BY current_dataset.dataset_id
-               )::varchar[] AS locked_current_dataset_ids,
-        """
-        lock_sql = "FOR UPDATE OF dataset"
-    else:
-        scope_sql = "dataset.endpoint_id = ANY(CAST(:endpoint_ids AS varchar[]))"
-        current_ids_sql = ""
-        lock_sql = ""
-    return scope_sql, current_ids_sql, lock_sql
-
-
-def _artifact_fence_dataset_rows_cte(
-    dataset_ref: str,
-    *,
-    scope_sql: str,
-    current_ids_sql: str,
-    lock_sql: str,
-) -> str:
-    """Materialize the exact dataset tuple version used by both fences."""
-
-    return f"""fence_datasets AS MATERIALIZED (
-        SELECT dataset.dataset_id,
-               dataset.endpoint_id,
-               dataset.import_run_id,
-               dataset.acquisition_root_run_id,
-               dataset.previous_dataset_id,
-               dataset.dataset_hash,
-               dataset.status,
-               dataset.is_current,
-               dataset.resource_count,
-               dataset.validated_at,
-               dataset.published_at,
-               dataset.superseded_at,
-               dataset.completion_proof_required_version,
-               dataset.completion_proof_sha256,
-               {current_ids_sql}
-               dataset.publication_metadata_json,
-               dataset.artifact_selection_receipt_json,
-               dataset.publication_metadata_summary_json,
-               dataset.publication_metadata_sha256,
-               dataset.content_proof_admission_version,
-               dataset.content_proof_admission_kind,
-               dataset.content_proof_admission_sha256,
-               dataset.content_proof_resource_types
-          FROM {dataset_ref} AS dataset
-         WHERE {scope_sql}
-         ORDER BY dataset.dataset_id
-         {lock_sql}
-        )"""
-
-
-def _artifact_fence_dataset_projection_sql(
-    fragments_by_name: dict[str, str],
-) -> str:
-    """Project bounded authority fields from the materialized fence rows."""
-
-    seal_shape = fragments_by_name["seal_shape"]
-    seal_consistent = fragments_by_name["seal_consistent"]
-    legacy_bounded = fragments_by_name["legacy_bounded"]
-    metadata_hash = fragments_by_name["metadata_hash"]
-    source_endpoint_sql = fragments_by_name["source_endpoint_sql"]
-    return f"""        SELECT dataset.dataset_id,
-               dataset.endpoint_id,
-               dataset.import_run_id,
-               dataset.acquisition_root_run_id,
-               dataset.previous_dataset_id,
-               dataset.dataset_hash,
-               dataset.status,
-               dataset.is_current,
-               dataset.resource_count,
-               dataset.validated_at,
-               dataset.published_at,
-               dataset.superseded_at,
-               dataset.completion_proof_required_version,
-               dataset.completion_proof_sha256,
-               {fragments_by_name["projected_current_ids"]}
-               CASE WHEN ({fragments_by_name["receipt_mode"]})
-                    THEN ({fragments_by_name["bounded_receipt"]}) ELSE NULL::jsonb END
-                   AS publication_metadata_json,
-               CASE WHEN ({fragments_by_name["receipt_mode"]})
-                    THEN ({fragments_by_name["receipt_state"]}) ELSE false END
-                   AS normalized_receipt_present,
-               CASE WHEN ({fragments_by_name["receipt_mode"]}) THEN
-                    ({fragments_by_name["receipt_json"]})
-                        -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                        ->> 'contract_id'
-                    ELSE NULL::text END AS content_proof_contract_id,
-               CASE WHEN ({fragments_by_name["receipt_mode"]}) THEN
-                    ({fragments_by_name["receipt_json"]})
-                        -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                        ->> 'proof_sha256'
-                    ELSE NULL::text END AS content_proof_sha256,
-               CASE
-                   WHEN ({seal_shape}) AND ({seal_consistent})
-                   THEN dataset.publication_metadata_sha256
-                   WHEN ({fragments_by_name["receipt_mode"]}) THEN NULL::text
-                   WHEN ({legacy_bounded}) THEN ({metadata_hash})
-                   ELSE NULL::text
-               END AS publication_metadata_hash,
-               dataset.content_proof_admission_sha256,
-               (({fragments_by_name["generic_seal"]})
-                    AND ({seal_consistent})) AS generic_admission_sealed,
-               dataset.artifact_selection_receipt_json IS NOT NULL
-                   AS artifact_selection_receipt_present,
-               ({source_endpoint_sql}) AS fence_source_endpoint_tuples,
-               dataset.dataset_id AS fence_dataset_id
-          FROM fence_datasets AS dataset
-         ORDER BY dataset.dataset_id;"""
-
-
-def _artifact_fence_dataset_rows_sql(
-    *, for_update: bool, dataset_schema: str | None = None, lock_rows: bool = True
-) -> str:
-    """Return the exact dataset identity projection used by both fences."""
-
-    dataset_ref = _unscoped_qt(
-        dataset_schema or _schema(),
-        ProviderDirectoryEndpointDataset.__tablename__,
-    )
-    source_ref = _unscoped_qt(
-        _schema(),
-        ProviderDirectorySource.__tablename__,
-    )
-    scope_sql, current_ids_sql, lock_sql = _artifact_fence_dataset_sql_parts(
-        dataset_ref,
-        for_update=for_update,
-    )
-    if not lock_rows:
-        lock_sql = ""
-    safe_metadata = _artifact_safe_publication_metadata_sql()
-    receipt = "dataset.artifact_selection_receipt_json"
-    receipt_mode = f"""
-        dataset.dataset_id = ANY(CAST(:normalized_dataset_ids AS varchar[]))
-        AND ({_artifact_admission_seal_absent_sql()})
-        AND dataset.is_current = true
-        AND dataset.status = :published_status
-        AND {receipt} IS NOT NULL
-    """
-    receipt_json = f"""CASE
-        WHEN jsonb_typeof({receipt}) = 'object' THEN {receipt}
-        ELSE '{{}}'::jsonb
-    END"""
-    fragments_by_name = {
-        "projected_current_ids": ("dataset.locked_current_dataset_ids," if for_update else ""),
-        "receipt_mode": receipt_mode,
-        "bounded_receipt": _artifact_bounded_publication_metadata_sql(receipt_json),
-        "receipt_state": _artifact_normalized_receipt_state_sql(receipt_json),
-        "receipt_json": receipt_json,
-        "seal_shape": _artifact_admission_seal_shape_valid_sql(),
-        "generic_seal": _artifact_admission_seal_valid_sql(),
-        "seal_consistent": _artifact_seal_receipt_consistent_sql(),
-        "legacy_bounded": _artifact_legacy_metadata_is_bounded_sql(safe_metadata),
-        "metadata_hash": _artifact_publication_metadata_hash_sql(safe_metadata),
-        "source_endpoint_sql": _artifact_fence_source_endpoints_sql(source_ref),
-    }
-    if is_source_storage_required():
-        fragments_by_name.update(receipt_mode="false", legacy_bounded="false")
-    return f"""
-        WITH {
-        _artifact_fence_dataset_rows_cte(
-            dataset_ref,
-            scope_sql=scope_sql,
-            current_ids_sql=current_ids_sql,
-            lock_sql=lock_sql,
-        )
-    }
-{_artifact_fence_dataset_projection_sql(fragments_by_name)}
-    """
-
-
-def _artifact_fence_dataset_base_cte(
-    dataset_ref: str,
-    *,
-    scope_sql: str,
-    current_ids_sql: str,
-    lock_sql: str,
-) -> str:
-    """Lock and materialize one exact tuple version for all fence details."""
-
-    return f"""
-        fence_datasets AS MATERIALIZED (
-            SELECT dataset.dataset_id,
-                   dataset.endpoint_id,
-                   dataset.import_run_id,
-                   dataset.acquisition_root_run_id,
-                   dataset.previous_dataset_id,
-                   dataset.dataset_hash,
-                   dataset.status,
-                   dataset.is_current,
-                   dataset.resource_count,
-                   dataset.validated_at,
-                   dataset.published_at,
-                   dataset.superseded_at,
-                   dataset.completion_proof_required_version,
-                   dataset.completion_proof_sha256,
-                   {current_ids_sql}
-                   CASE
-                       WHEN dataset.dataset_id = ANY(
-                                CAST(:normalized_dataset_ids AS varchar[])
-                            )
-                       THEN CASE
-                                WHEN jsonb_typeof(
-                                    dataset.artifact_selection_receipt_json
-                                ) = 'object'
-                                THEN dataset.artifact_selection_receipt_json
-                                ELSE '{{}}'::jsonb
-                            END
-                       ELSE NULL::jsonb
-                   END AS selected_receipt_jsonb,
-                   CASE
-                       WHEN dataset.dataset_id = ANY(
-                                CAST(:legacy_dataset_ids AS varchar[])
-                            )
-                       THEN CASE
-                                WHEN jsonb_typeof(
-                                    dataset.publication_metadata_json::jsonb
-                                ) = 'object'
-                                THEN dataset.publication_metadata_json::jsonb
-                                ELSE '{{}}'::jsonb
-                            END
-                       ELSE NULL::jsonb
-                   END AS selected_metadata_jsonb
-              FROM {dataset_ref} AS dataset
-             WHERE {scope_sql}
-             ORDER BY dataset.dataset_id
-             {lock_sql}
-        )
-    """
-
-
-def _artifact_fence_source_endpoints_sql(source_ref: str) -> str:
-    """Aggregate the exact source aliases inside the fence snapshot."""
-
-    return f"""
-        SELECT COALESCE(
-                   jsonb_agg(
-                       jsonb_build_array(source.source_id, source.endpoint_id)
-                       ORDER BY source.source_id
-                   ),
-                   '[]'::jsonb
-               )
-          FROM {source_ref} AS source
-         WHERE source.source_id = ANY(CAST(:source_ids AS varchar[]))
-    """
-
-
-def _artifact_fence_dataset_detail_ctes() -> str:
-    """Build exact receipt and legacy details inside the fence snapshot."""
-
-    receipt_metadata = "selected.selected_receipt_jsonb"
-    compact_metadata = "receipt.bounded_source_metadata_jsonb"
-    bounded_metadata = _artifact_bounded_publication_metadata_sql(compact_metadata)
-    receipt_state = _artifact_normalized_receipt_state_sql(receipt_metadata)
-    metadata_hash = _artifact_publication_metadata_hash_sql("selected.selected_metadata_jsonb")
-    return f"""
-        receipt_dataset_metadata AS MATERIALIZED (
-            SELECT selected.dataset_id,
-                   ({receipt_metadata}
-                       - '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}')
-                       AS bounded_source_metadata_jsonb,
-                   ({receipt_state}) AS normalized_receipt_present,
-                   {receipt_metadata}
-                       -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                       ->> 'contract_id' AS content_proof_contract_id,
-                   {receipt_metadata}
-                       -> '{PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY}'
-                       ->> 'proof_sha256' AS content_proof_sha256
-              FROM fence_datasets AS selected
-             WHERE selected.dataset_id = ANY(
-                       CAST(:normalized_dataset_ids AS varchar[])
-                   )
-        ), normalized_receipts AS MATERIALIZED (
-            SELECT receipt.dataset_id,
-               ({bounded_metadata}) AS publication_metadata_json,
-               receipt.normalized_receipt_present,
-               receipt.content_proof_contract_id,
-               receipt.content_proof_sha256,
-               NULL::text AS publication_metadata_hash
-              FROM receipt_dataset_metadata AS receipt
-        ), legacy_hashes AS MATERIALIZED (
-            SELECT selected.dataset_id,
-                   ({metadata_hash}) AS publication_metadata_hash
-              FROM fence_datasets AS selected
-             WHERE selected.dataset_id = ANY(
-                       CAST(:legacy_dataset_ids AS varchar[])
-                   )
-        )
-    """
 
 
 def _locked_artifact_dataset_ids(
@@ -23167,100 +18616,6 @@ async def _record_current_dataset_serving_relation_proof(
     )
 
 
-def _artifact_publication_identity_sql() -> str:
-    """Return the immutable dataset identity used by additive proof writes."""
-
-    return """
-           dataset.dataset_id = :dataset_id
-           AND dataset.endpoint_id = :endpoint_id
-           AND COALESCE(
-                   dataset.acquisition_root_run_id,
-                   dataset.import_run_id
-               ) IS NOT DISTINCT FROM :evidence_run_id
-           AND dataset.previous_dataset_id IS NOT DISTINCT FROM
-               :previous_dataset_id
-           AND dataset.dataset_hash IS NOT DISTINCT FROM :dataset_hash
-           AND dataset.is_current = :is_current
-           AND dataset.status = :expected_status
-           AND dataset.superseded_at IS NULL
-    """
-
-
-def _artifact_publication_parameters(
-    dataset: ProviderDirectoryArtifactDataset,
-    proof: dict[str, Any],
-) -> dict[str, Any]:
-    """Return the exact identity and proof bind parameters."""
-
-    return {
-        "proof_json": json.dumps(proof, sort_keys=True, default=_json_default),
-        "dataset_id": dataset.dataset_id,
-        "endpoint_id": dataset.endpoint_id,
-        "evidence_run_id": dataset.evidence_run_id,
-        "previous_dataset_id": dataset.previous_dataset_id,
-        "dataset_hash": dataset.dataset_hash,
-        "is_current": dataset.is_current,
-        "expected_status": dataset.status,
-    }
-
-
-def _sealed_publication_proof_sql(
-    dataset_ref: str,
-    metadata_digest: str,
-    metadata_key: str,
-    identity: str,
-) -> str:
-    """Return the bounded sealed-summary proof update."""
-
-    seal_valid = _artifact_admission_seal_shape_valid_sql("dataset")
-    return f"""
-        UPDATE {dataset_ref} AS dataset
-           SET publication_metadata_summary_json = jsonb_set(
-                   dataset.publication_metadata_summary_json,
-                   '{{{metadata_key}}}', CAST(:proof_json AS jsonb), true
-               ),
-               publication_metadata_sha256 = {metadata_digest}(
-                   jsonb_set(
-                       dataset.publication_metadata_summary_json,
-                       '{{{metadata_key}}}', CAST(:proof_json AS jsonb), true
-                   ),
-                   dataset.content_proof_admission_version,
-                   dataset.content_proof_admission_kind::text,
-                   dataset.content_proof_admission_sha256::text,
-                   dataset.content_proof_resource_types
-               ),
-               artifact_selection_receipt_json = NULL
-         WHERE {identity}
-           AND ({seal_valid});
-    """
-
-
-def _legacy_publication_proof_sql(
-    dataset_ref: str,
-    metadata_key: str,
-    identity: str,
-) -> str:
-    """Return the capped legacy raw-metadata proof update."""
-
-    safe_metadata = _artifact_safe_publication_metadata_sql("dataset")
-    legacy_bounded = _artifact_legacy_metadata_is_bounded_sql(safe_metadata, "dataset")
-    return f"""
-        UPDATE {dataset_ref} AS dataset
-           SET publication_metadata_json = jsonb_set(
-                   {safe_metadata},
-                   '{{{metadata_key}}}', CAST(:proof_json AS jsonb), true
-               )
-         WHERE {identity}
-           AND dataset.publication_metadata_summary_json IS NULL
-           AND dataset.publication_metadata_sha256 IS NULL
-           AND dataset.content_proof_admission_version IS NULL
-           AND dataset.content_proof_admission_kind IS NULL
-           AND dataset.content_proof_admission_sha256 IS NULL
-           AND dataset.content_proof_resource_types IS NULL
-           AND ({legacy_bounded});
-    """
-
-
 async def _record_current_dataset_publication_proof(
     dataset: ProviderDirectoryArtifactDataset,
     metadata_key: str,
@@ -23291,30 +18646,6 @@ async def _record_current_dataset_publication_proof(
     )
     if _coerce_rowcount(updated) != 1:
         raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_metadata_changed")
-
-
-def _artifact_selection_receipt_update_sql(dataset_ref: str) -> str:
-    return f"""
-        UPDATE {dataset_ref}
-           SET artifact_selection_receipt_json = CAST(:receipt_json AS jsonb)
-         WHERE dataset_id = :dataset_id
-           AND endpoint_id = :endpoint_id
-           AND COALESCE(acquisition_root_run_id, import_run_id)
-               IS NOT DISTINCT FROM :evidence_run_id
-           AND previous_dataset_id IS NOT DISTINCT FROM :previous_dataset_id
-           AND dataset_hash IS NOT DISTINCT FROM :dataset_hash
-           AND is_current = :is_current
-           AND status = :expected_status
-           AND superseded_at IS NULL
-           AND (
-               CAST(:sealed_proof_sha256 AS varchar) IS NULL
-               OR (
-                   content_proof_admission_kind = :generic_admission_kind
-                   AND content_proof_admission_sha256
-                       = CAST(:sealed_proof_sha256 AS varchar)
-               )
-           );
-    """
 
 
 async def _record_current_dataset_selection_receipt(
@@ -23382,10 +18713,6 @@ def _artifact_dataset_source_summary_source_ids(
             "provider_directory_source_summary_source_ids_invalid:" + dataset.dataset_id
         )
     return normalized_source_ids
-
-
-def _artifact_source_summary_candidate_sql(dataset: ProviderDirectoryArtifactDataset | None = None) -> str:
-    return named_source_editions.artifact_source_summary_candidate_sql(sys.modules[__name__], dataset)
 
 
 async def _current_artifact_dataset_source_summary_candidate(
