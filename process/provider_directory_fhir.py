@@ -84,7 +84,6 @@ from db.models import (
     db,
 )
 from db.plan_release_storage import storage_relation
-from process import provider_directory_address_batch as overlay_batch
 from process import provider_directory_address_overlay_keys as overlay_keys
 from process import provider_directory_address_overlay_schema as overlay_schema
 from process import provider_directory_anthem as anthem
@@ -131,7 +130,6 @@ from process import provider_directory_selecthealth as selecthealth
 from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
-from process import provider_directory_stage2_progress as stage2_progress
 from process import provider_directory_timestamp_recovery as timestamp_recovery
 from process import provider_directory_uhc_scan as uhc_scan
 from process.control_cancel import ImportCancelledError
@@ -141,14 +139,13 @@ from process.control_lifecycle import (
     suppress_control_run_heartbeat_persistence,
 )
 from process.ext import address_alias_sql, address_fast
-from process.ext.address_canon import resolve_into_archive
-from process.ext.address_format import (
-    ADDRESS_FORMAT_FUNCTION,
-    ADDRESS_FORMAT_SOURCE,
-    ADDRESS_FORMAT_VERSION,
-)
+from process.ext.address_canon import resolve_into_archive as resolve_into_archive
+from process.ext.address_format import ADDRESS_FORMAT_FUNCTION as ADDRESS_FORMAT_FUNCTION
+from process.ext.address_format import ADDRESS_FORMAT_SOURCE as ADDRESS_FORMAT_SOURCE
+from process.ext.address_format import ADDRESS_FORMAT_VERSION as ADDRESS_FORMAT_VERSION
 from process.ext.contact_canon import canonicalize_batch as canonicalize_contact_batch
-from process.ext.utils import ensure_database, is_matching_host
+from process.ext.utils import ensure_database as ensure_database
+from process.ext.utils import is_matching_host
 from process.importers.provider_directory.acquisition import RESOURCE_ACCESS_PROBE_ORDER as RESOURCE_ACCESS_PROBE_ORDER
 from process.importers.provider_directory.acquisition import ResourceFetchRequest as ResourceFetchRequest
 from process.importers.provider_directory.acquisition import (
@@ -1565,6 +1562,324 @@ from process.importers.provider_directory.options import (
     _ProviderDirectoryFhirCommandOptions as _ProviderDirectoryFhirCommandOptions,
 )
 from process.importers.provider_directory.options import bind_command_signature as bind_command_signature
+from process.importers.provider_directory.orchestration import (
+    _ADDRESS_OVERLAY_ALIAS_VIOLATION_SQL as _ADDRESS_OVERLAY_ALIAS_VIOLATION_SQL,
+)
+from process.importers.provider_directory.orchestration import (
+    ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES as ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES,
+)
+from process.importers.provider_directory.orchestration import (
+    ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE as ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE,
+)
+from process.importers.provider_directory.orchestration import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_REQUIRED_TABLES as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_REQUIRED_TABLES,
+)
+from process.importers.provider_directory.orchestration import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CATALOG_SCAN_LIMIT as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CATALOG_SCAN_LIMIT,
+)
+from process.importers.provider_directory.orchestration import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT,
+)
+from process.importers.provider_directory.orchestration import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS,
+)
+from process.importers.provider_directory.orchestration import (
+    PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT as PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT,
+)
+from process.importers.provider_directory.orchestration import (
+    PROVIDER_DIRECTORY_NETWORK_CATALOG_REQUIRED_TABLES as PROVIDER_DIRECTORY_NETWORK_CATALOG_REQUIRED_TABLES,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_alias_artifact_generation as _address_alias_artifact_generation,
+)
+from process.importers.provider_directory.orchestration import _address_alias_generation as _address_alias_generation
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_alias_violation as _address_overlay_alias_violation,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_component_insert_sql as _address_overlay_component_insert_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_contact_sql_context as _address_overlay_contact_sql_context,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_index_name as _address_overlay_index_name,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_missing_requirement as _address_overlay_missing_requirement,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_publish_result as _address_overlay_publish_result,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_query_params as _address_overlay_query_params,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_scope_sources as _address_overlay_scope_sources,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_sql_context as _address_overlay_sql_context,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_stage_catalog_rows as _address_overlay_stage_catalog_rows,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_stage_cleanup_counts as _address_overlay_stage_cleanup_counts,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_stage_owners as _address_overlay_stage_owners,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_stage_retention_status as _address_overlay_stage_retention_status,
+)
+from process.importers.provider_directory.orchestration import (
+    _address_overlay_stage_table_name as _address_overlay_stage_table_name,
+)
+from process.importers.provider_directory.orchestration import (
+    _backfill_address_overlay_stage_coordinates as _backfill_address_overlay_stage_coordinates,
+)
+from process.importers.provider_directory.orchestration import (
+    _backfill_address_overlay_stage_formatted_addresses as _backfill_address_overlay_stage_formatted_addresses,
+)
+from process.importers.provider_directory.orchestration import (
+    _backfill_address_overlay_stage_premise_keys as _backfill_address_overlay_stage_premise_keys,
+)
+from process.importers.provider_directory.orchestration import (
+    _backfill_archive_openaddresses_coordinates as _backfill_archive_openaddresses_coordinates,
+)
+from process.importers.provider_directory.orchestration import (
+    _build_provider_directory_address_overlay_stage as _build_provider_directory_address_overlay_stage,
+)
+from process.importers.provider_directory.orchestration import (
+    _cleanup_orphan_address_overlay_stages as _cleanup_orphan_address_overlay_stages,
+)
+from process.importers.provider_directory.orchestration import (
+    _copy_existing_address_overlay as _copy_existing_address_overlay,
+)
+from process.importers.provider_directory.orchestration import (
+    _copy_existing_network_catalog as _copy_existing_network_catalog,
+)
+from process.importers.provider_directory.orchestration import (
+    _create_address_overlay_stage_indexes as _create_address_overlay_stage_indexes,
+)
+from process.importers.provider_directory.orchestration import (
+    _create_provider_directory_address_overlay_indexes as _create_provider_directory_address_overlay_indexes,
+)
+from process.importers.provider_directory.orchestration import (
+    _create_provider_directory_network_catalog_indexes as _create_provider_directory_network_catalog_indexes,
+)
+from process.importers.provider_directory.orchestration import (
+    _dataset_rehydrate_resource_types as _dataset_rehydrate_resource_types,
+)
+from process.importers.provider_directory.orchestration import (
+    _dataset_rehydration_request as _dataset_rehydration_request,
+)
+from process.importers.provider_directory.orchestration import (
+    _dataset_rehydration_runtime as _dataset_rehydration_runtime,
+)
+from process.importers.provider_directory.orchestration import (
+    _dedupe_address_overlay_stage as _dedupe_address_overlay_stage,
+)
+from process.importers.provider_directory.orchestration import (
+    _drop_address_overlay_stage_best_effort as _drop_address_overlay_stage_best_effort,
+)
+from process.importers.provider_directory.orchestration import (
+    _drop_import_seen_stage_table as _drop_import_seen_stage_table,
+)
+from process.importers.provider_directory.orchestration import (
+    _empty_network_catalog_scope as _empty_network_catalog_scope,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_import_seen_stage_table as _ensure_import_seen_stage_table,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_address_overlay_table as _ensure_provider_directory_address_overlay_table,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_import_seen_table as _ensure_provider_directory_import_seen_table,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_model_columns as _ensure_provider_directory_model_columns,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_network_catalog_populated as _ensure_provider_directory_network_catalog_populated,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_network_catalog_table as _ensure_provider_directory_network_catalog_table,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_source_column_types as _ensure_provider_directory_source_column_types,
+)
+from process.importers.provider_directory.orchestration import (
+    _ensure_provider_directory_tables as _ensure_provider_directory_tables,
+)
+from process.importers.provider_directory.orchestration import (
+    _expected_uhc_publication_identity as _expected_uhc_publication_identity,
+)
+from process.importers.provider_directory.orchestration import (
+    _has_provider_directory_network_catalog_rows as _has_provider_directory_network_catalog_rows,
+)
+from process.importers.provider_directory.orchestration import (
+    _hydrate_address_overlay_stage_from_archive as _hydrate_address_overlay_stage_from_archive,
+)
+from process.importers.provider_directory.orchestration import (
+    _import_resources_with_source_http_session as _import_resources_with_source_http_session,
+)
+from process.importers.provider_directory.orchestration import (
+    _is_address_corroboration_published as _is_address_corroboration_published,
+)
+from process.importers.provider_directory.orchestration import (
+    _is_rehydration_output_replay_valid as _is_rehydration_output_replay_valid,
+)
+from process.importers.provider_directory.orchestration import (
+    _location_archive_stage_table_name as _location_archive_stage_table_name,
+)
+from process.importers.provider_directory.orchestration import (
+    _materialize_address_overlay_aliases as _materialize_address_overlay_aliases,
+)
+from process.importers.provider_directory.orchestration import (
+    _network_catalog_index_name as _network_catalog_index_name,
+)
+from process.importers.provider_directory.orchestration import (
+    _network_catalog_missing_requirement as _network_catalog_missing_requirement,
+)
+from process.importers.provider_directory.orchestration import (
+    _network_catalog_scope_sources as _network_catalog_scope_sources,
+)
+from process.importers.provider_directory.orchestration import (
+    _network_catalog_stage_table_name as _network_catalog_stage_table_name,
+)
+from process.importers.provider_directory.orchestration import (
+    _no_scoped_address_overlay_sources_result as _no_scoped_address_overlay_sources_result,
+)
+from process.importers.provider_directory.orchestration import (
+    _normalize_address_overlay_stage_countries as _normalize_address_overlay_stage_countries,
+)
+from process.importers.provider_directory.orchestration import (
+    _populate_address_overlay_stage as _populate_address_overlay_stage,
+)
+from process.importers.provider_directory.orchestration import (
+    _populate_network_catalog_stage as _populate_network_catalog_stage,
+)
+from process.importers.provider_directory.orchestration import (
+    _prepare_import_seen_stage_lookup as _prepare_import_seen_stage_lookup,
+)
+from process.importers.provider_directory.orchestration import (
+    _prepare_provider_directory_job_tables as _prepare_provider_directory_job_tables,
+)
+from process.importers.provider_directory.orchestration import (
+    _prepared_address_overlay_result as _prepared_address_overlay_result,
+)
+from process.importers.provider_directory.orchestration import (
+    _provider_directory_existing_index_names as _provider_directory_existing_index_names,
+)
+from process.importers.provider_directory.orchestration import (
+    _provider_directory_location_archive_scope_sql as _provider_directory_location_archive_scope_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    _provider_directory_openaddresses_archive_backfill_sql as _provider_directory_openaddresses_archive_backfill_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    _publish_provider_directory_artifacts as _publish_provider_directory_artifacts,
+)
+from process.importers.provider_directory.orchestration import (
+    _record_address_alias_artifact_generation as _record_address_alias_artifact_generation,
+)
+from process.importers.provider_directory.orchestration import (
+    _rehydrate_prepared_dataset as _rehydrate_prepared_dataset,
+)
+from process.importers.provider_directory.orchestration import (
+    _rehydration_completed_generation as _rehydration_completed_generation,
+)
+from process.importers.provider_directory.orchestration import (
+    _rehydration_output_summaries as _rehydration_output_summaries,
+)
+from process.importers.provider_directory.orchestration import _reject_rehydration_upsert as _reject_rehydration_upsert
+from process.importers.provider_directory.orchestration import (
+    _rename_address_overlay_stage_indexes as _rename_address_overlay_stage_indexes,
+)
+from process.importers.provider_directory.orchestration import (
+    _rename_network_catalog_stage_indexes as _rename_network_catalog_stage_indexes,
+)
+from process.importers.provider_directory.orchestration import (
+    _rewrite_address_overlay_alias_rows as _rewrite_address_overlay_alias_rows,
+)
+from process.importers.provider_directory.orchestration import (
+    _run_provider_directory_dataset_rehydrate as _run_provider_directory_dataset_rehydrate,
+)
+from process.importers.provider_directory.orchestration import _scope_source_rows as _scope_source_rows
+from process.importers.provider_directory.orchestration import (
+    _swap_address_overlay_stage as _swap_address_overlay_stage,
+)
+from process.importers.provider_directory.orchestration import (
+    _swap_network_catalog_stage as _swap_network_catalog_stage,
+)
+from process.importers.provider_directory.orchestration import (
+    _validate_rehydration_input as _validate_rehydration_input,
+)
+from process.importers.provider_directory.orchestration import (
+    _verify_pinned_rehydration_digest as _verify_pinned_rehydration_digest,
+)
+from process.importers.provider_directory.orchestration import (
+    address_overlay_coordinate_columns_sql as address_overlay_coordinate_columns_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    address_overlay_formatted_address_columns_sql as address_overlay_formatted_address_columns_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    address_overlay_member_column_sql as address_overlay_member_column_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    address_overlay_premise_key_column_sql as address_overlay_premise_key_column_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    provider_directory_address_overlay_insert_sql as provider_directory_address_overlay_insert_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    provider_directory_address_overlay_table_sql as provider_directory_address_overlay_table_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    provider_directory_location_archive_stage_sql as provider_directory_location_archive_stage_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    provider_directory_network_catalog_insert_sql as provider_directory_network_catalog_insert_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    provider_directory_network_catalog_table_sql as provider_directory_network_catalog_table_sql,
+)
+from process.importers.provider_directory.orchestration import (
+    publish_provider_directory_address_overlay as publish_provider_directory_address_overlay,
+)
+from process.importers.provider_directory.orchestration import (
+    publish_provider_directory_location_archive as publish_provider_directory_location_archive,
+)
+from process.importers.provider_directory.orchestration import (
+    publish_provider_directory_network_catalog as publish_provider_directory_network_catalog,
+)
+from process.importers.provider_directory.orchestration import (
+    run_provider_directory_fhir_command as run_provider_directory_fhir_command,
+)
+from process.importers.provider_directory.orchestration import (
+    run_provider_directory_fhir_data as _run_provider_directory_fhir_data_impl,
+)
+from process.importers.provider_directory.orchestration import shutdown as shutdown
+from process.importers.provider_directory.orchestration import startup as startup
+from process.importers.provider_directory.orchestration.address_overlay_publish import (
+    _clean_address_overlay_components as _clean_address_overlay_components,
+)
+from process.importers.provider_directory.orchestration.address_overlay_publish import (
+    overlay_batch as overlay_batch,
+)
+from process.importers.provider_directory.orchestration.dataset_rehydrate import (
+    DEFAULT_DATASET_REHYDRATE_BATCH_SIZE as DEFAULT_DATASET_REHYDRATE_BATCH_SIZE,
+)
+from process.importers.provider_directory.orchestration.dataset_rehydrate import (
+    uhc_publication_identity as uhc_publication_identity,
+)
+from process.importers.provider_directory.orchestration.run_import_stage import stage2_progress as stage2_progress
+from process.importers.provider_directory.orchestration.worker_lifecycle import (
+    _apply_provider_directory_refresh_preset as _apply_provider_directory_refresh_preset,
+)
 from process.importers.provider_directory.pagination import (
     _SERVER_ISSUED_SUBSET_INTERNAL_REPLAY_KEY as _SERVER_ISSUED_SUBSET_INTERNAL_REPLAY_KEY,
 )
@@ -2205,18 +2520,31 @@ from process.importers.provider_directory.publication import (
 )
 from process.importers.provider_directory.publication import _stable_identity_json as _stable_identity_json
 from process.provider_directory_address_overlay_components import (
-    ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES,
-    ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES,
-    ADDRESS_OVERLAY_COMPONENTS,
-    ADDRESS_OVERLAY_DUPLICATE_ORDER,
-    address_overlay_alias_columns,
-    address_overlay_archive_coordinate_predicate,
-    address_overlay_component_select_sql,
-    address_overlay_existing_select_sql,
-    address_overlay_formatted_columns,
+    ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES as ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES,
 )
 from process.provider_directory_address_overlay_components import (
-    clean_address_overlay_components as _clean_address_overlay_components,
+    ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES as ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES,
+)
+from process.provider_directory_address_overlay_components import (
+    ADDRESS_OVERLAY_COMPONENTS as ADDRESS_OVERLAY_COMPONENTS,
+)
+from process.provider_directory_address_overlay_components import (
+    ADDRESS_OVERLAY_DUPLICATE_ORDER as ADDRESS_OVERLAY_DUPLICATE_ORDER,
+)
+from process.provider_directory_address_overlay_components import (
+    address_overlay_alias_columns as address_overlay_alias_columns,
+)
+from process.provider_directory_address_overlay_components import (
+    address_overlay_archive_coordinate_predicate as address_overlay_archive_coordinate_predicate,
+)
+from process.provider_directory_address_overlay_components import (
+    address_overlay_component_select_sql as address_overlay_component_select_sql,
+)
+from process.provider_directory_address_overlay_components import (
+    address_overlay_existing_select_sql as address_overlay_existing_select_sql,
+)
+from process.provider_directory_address_overlay_components import (
+    address_overlay_formatted_columns as address_overlay_formatted_columns,
 )
 from process.provider_directory_admission_seal import (
     ADMISSION_GENERIC_PROOF_SUMMARY_KEY,
@@ -2241,14 +2569,9 @@ from process.provider_directory_compact_source_migration import (
     initialize_source_candidate as initialize_source_candidate,
 )
 from process.provider_directory_compact_source_migration import prepare_retained_prefix as prepare_retained_prefix
-from process.provider_directory_dataset_rehydrate import (
-    DEFAULT_BATCH_SIZE as DEFAULT_DATASET_REHYDRATE_BATCH_SIZE,
-)
-from process.provider_directory_dataset_rehydrate import (
-    DatasetScope,
-    RehydrationRequest,
-    RehydrationRuntime,
-)
+from process.provider_directory_dataset_rehydrate import DatasetScope as DatasetScope
+from process.provider_directory_dataset_rehydrate import RehydrationRequest as RehydrationRequest
+from process.provider_directory_dataset_rehydrate import RehydrationRuntime as RehydrationRuntime
 from process.provider_directory_endpoint_admission import (
     ProviderDirectoryEndpointIdentityError,
     _admit_provider_directory_endpoint_components,
@@ -2272,10 +2595,9 @@ from process.provider_directory_fetch_types import RestPaginationCooldownResult 
 from process.provider_directory_fetch_types import (
     validated_resource_scan_concurrency as _validated_resource_scan_concurrency,
 )
+from process.provider_directory_fhir_census_binding import CurrentVersionCensusContract, current_version_census_contract
 from process.provider_directory_fhir_census_binding import (
-    CurrentVersionCensusContract,
-    bind_current_version_census_contract,
-    current_version_census_contract,
+    bind_current_version_census_contract as bind_current_version_census_contract,
 )
 from process.provider_directory_fhir_census_binding import (
     current_version_census_count_url as current_version_census_count_url,
@@ -2299,9 +2621,13 @@ from process.provider_directory_fhir_census_contract import (
     SERVER_ISSUED_SUBSET_SEMANTICS,
     SERVER_ISSUED_SUBSET_SMILE_CONTINUATION_STRATEGY,
     SERVER_ISSUED_SUBSET_TRAVERSAL_VERSION,
-    CurrentVersionCensusRuntime,
-    current_version_census_request,
-    validate_current_version_census_runtime,
+)
+from process.provider_directory_fhir_census_contract import CurrentVersionCensusRuntime as CurrentVersionCensusRuntime
+from process.provider_directory_fhir_census_contract import (
+    current_version_census_request as current_version_census_request,
+)
+from process.provider_directory_fhir_census_contract import (
+    validate_current_version_census_runtime as validate_current_version_census_runtime,
 )
 from process.provider_directory_fhir_census_cursor import (
     CurrentVersionCensusContinuation as CurrentVersionCensusContinuation,
@@ -2347,7 +2673,7 @@ from process.provider_directory_fhir_census_execution import (
     validated_current_version_census_total as validated_current_version_census_total,
 )
 from process.provider_directory_fhir_manual_catalog import (
-    reviewed_manual_census_seed_rows,
+    reviewed_manual_census_seed_rows as reviewed_manual_census_seed_rows,
 )
 from process.provider_directory_fhir_response import SOURCE_HTTP_REQUEST_SLOTS
 from process.provider_directory_fhir_response import (
@@ -2402,11 +2728,8 @@ from process.provider_directory_fhir_subset_identity import (
     server_issued_subset_source_scope_payload as server_issued_subset_source_scope_payload,
 )
 from process.provider_directory_generic_source_adapters import resource_scan_types as resource_scan_types
-from process.provider_directory_generic_source_policy import (
-    is_source_storage_required,
-    require_source_selection,
-    source_copy_executor,
-)
+from process.provider_directory_generic_source_policy import is_source_storage_required, source_copy_executor
+from process.provider_directory_generic_source_policy import require_source_selection as require_source_selection
 from process.provider_directory_generic_source_policy import (
     source_native_executor as _require_source_native_connection,
 )
@@ -2429,7 +2752,7 @@ from process.provider_directory_identifier_policy import (
 from process.provider_directory_identifier_policy import (
     tax_id as _tin,
 )
-from process.provider_directory_location_fallback import overlay_location_ref_context
+from process.provider_directory_location_fallback import overlay_location_ref_context as overlay_location_ref_context
 from process.provider_directory_organization_hash import (
     canonical_organization_payload,
     merge_organization_semantic_payloads,
@@ -2477,9 +2800,9 @@ from process.provider_directory_profile_selection import (
     assert_profile_selection_current_in_transaction,
     assert_registered_profile_selection_current,
     profile_selection_result,
-    validated_profile_execution,
     validated_profile_selection_attestation,
 )
+from process.provider_directory_profile_selection import validated_profile_execution as validated_profile_execution
 from process.provider_directory_profile_selection_snapshot import (
     _source_context_digest,
 )
@@ -2496,14 +2819,15 @@ from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
     PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
     PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
-    PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
     PROVIDER_DIRECTORY_SEMANTIC_CONTENT_PROOF_CONTRACT_ID,
     PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID,
     ProviderDirectoryProofStoreError,
     ProviderDirectoryStoredProofOptions,
     delete_dataset_proof_shards,
-    ensure_dataset_proof_shard_table,
     validate_stored_dataset_proof_metadata,
+)
+from process.provider_directory_proof_store import (
+    PROVIDER_DIRECTORY_PROOF_SHARD_TABLE as PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
 )
 from process.provider_directory_proof_store import build_dataset_proof_record as build_dataset_proof_record
 from process.provider_directory_proof_store import build_stored_dataset_proof as build_stored_dataset_proof
@@ -2511,6 +2835,7 @@ from process.provider_directory_proof_store import decode_dataset_proof_record a
 from process.provider_directory_proof_store import (
     delete_dataset_resource_proof_shards as delete_dataset_resource_proof_shards,
 )
+from process.provider_directory_proof_store import ensure_dataset_proof_shard_table as ensure_dataset_proof_shard_table
 from process.provider_directory_proof_store import persist_dataset_proof_shard as persist_dataset_proof_shard
 from process.provider_directory_proof_store import reduce_dataset_proof_records as reduce_dataset_proof_records
 from process.provider_directory_publication_catalog_authority import (
@@ -2518,9 +2843,6 @@ from process.provider_directory_publication_catalog_authority import (
 )
 from process.provider_directory_refresh_preset import (
     PROVIDER_DIRECTORY_REFRESH_PRESETS,
-)
-from process.provider_directory_refresh_preset import (
-    apply_provider_directory_refresh_preset as _apply_provider_directory_refresh_preset,
 )
 from process.provider_directory_registry_network_metadata import (
     candidate_hash_metadata,
@@ -2608,8 +2930,10 @@ from process.provider_directory_validated_publication_contract import (
     AUTOMATIC_VALIDATED_PUBLICATION_POLICY,
     ValidatedPublicationCandidate,
     canonical_utc_timestamp,
-    validated_publication_candidate_from_params,
     validated_publication_source_status,
+)
+from process.provider_directory_validated_publication_contract import (
+    validated_publication_candidate_from_params as validated_publication_candidate_from_params,
 )
 from process.provider_directory_validated_publication_policies import (
     REVIEWED_PUBLICATION_POLICIES,
@@ -2641,9 +2965,6 @@ from process.uhc_retained_summary_contract import (
     UHC_RETAINED_SUMMARY_INPUT_METADATA_KEY,
 )
 from process.uhc_retained_summary_contract import UhcRetainedDatasetError as UhcRetainedDatasetError
-from process.uhc_retained_summary_contract import (
-    publication_identity as uhc_publication_identity,
-)
 from process.uhc_retained_summary_contract import validate_uhc_summary_input as validate_uhc_summary_input
 from scripts.provider_directory_support_contract import (
     SupportDocumentationError,
@@ -32466,1105 +32787,6 @@ _PROFILE_BUCKET_INDEX_IDENTITY_SQL = """
         """
 
 
-async def _publish_provider_directory_artifacts(
-    request: ProviderDirectoryArtifactPublishRequest,
-) -> dict[str, Any]:
-    """Publish provider directory artifacts for provider-directory serving."""
-    artifact_bundle = _PROVIDER_DIRECTORY_ARTIFACT_BUNDLE.get()
-    request.metrics["publish_artifacts_targets"] = (
-        sorted(request.publish_artifacts_targets) if request.publish_artifacts_targets is not None else "all"
-    )
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=0,
-        total=7,
-        message="publishing Provider Directory address artifacts",
-        metrics=request.metrics,
-    )
-    if is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "location_contacts",
-    ):
-        request.metrics["location_contacts_backfilled"] = await backfill_provider_directory_location_contacts()
-        location_contacts_message = (
-            "backfilled Provider Directory location contacts; "
-            f"rows={request.metrics['location_contacts_backfilled'].get('location_contact_rows_updated', 0)}"
-        )
-    else:
-        request.metrics["location_contacts_backfilled"] = _provider_directory_publish_target_skipped()
-        location_contacts_message = "skipped Provider Directory location contact backfill"
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=1,
-        total=7,
-        message=location_contacts_message,
-        metrics=request.metrics,
-    )
-    if is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "location_coordinates",
-    ):
-        request.metrics["location_coordinates_backfilled"] = await backfill_provider_directory_location_coordinates(
-            run_id=request.address_key_run_id,
-            source_ids=request.source_ids,
-            seen_table=request.seen_table,
-        )
-        location_coordinates_message = (
-            "backfilled Provider Directory location coordinates; "
-            f"rows={request.metrics['location_coordinates_backfilled']}"
-        )
-    else:
-        request.metrics["location_coordinates_backfilled"] = _provider_directory_publish_target_skipped()
-        location_coordinates_message = "skipped Provider Directory location coordinate backfill"
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=2,
-        total=7,
-        message=location_coordinates_message,
-        metrics=request.metrics,
-    )
-    if request.seen_table:
-        await _prepare_import_seen_stage_lookup(request.seen_table)
-    should_backfill_resource_id_npis = any(
-        is_provider_directory_publish_target_enabled(
-            request.publish_artifacts_targets,
-            artifact_target_name,
-        )
-        for artifact_target_name in (
-            "resource_id_npis",
-            "location_archive",
-            "address_overlay",
-            "profile",
-            "corroboration",
-        )
-    )
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    if should_backfill_resource_id_npis and capacity_admission is not None:
-        await _assert_no_provider_directory_resource_id_npi_backfill_candidates(
-            _schema(),
-            request.source_ids,
-        )
-        request.metrics["resource_id_npis_backfilled"] = {
-            "skipped": True,
-            "reason": "capacity_admitted_preflight_zero",
-        }
-    elif should_backfill_resource_id_npis:
-        request.metrics["resource_id_npis_backfilled"] = await backfill_provider_directory_resource_id_npis(
-            run_id=request.address_key_run_id,
-            source_ids=request.source_ids,
-            seen_table=request.seen_table,
-        )
-    else:
-        request.metrics["resource_id_npis_backfilled"] = _provider_directory_publish_target_skipped()
-    if is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "location_address_keys",
-    ):
-        request.metrics["location_address_keys_stamped"] = await publish_provider_directory_location_address_keys(
-            run_id=request.address_key_run_id,
-            source_ids=request.source_ids,
-            seen_table=request.seen_table,
-        )
-        location_address_keys_message = (
-            f"stamped Provider Directory location address keys; rows={request.metrics['location_address_keys_stamped']}"
-        )
-    else:
-        request.metrics["location_address_keys_stamped"] = _provider_directory_publish_target_skipped()
-        location_address_keys_message = "skipped Provider Directory location address key stamping"
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=3,
-        total=7,
-        message=location_address_keys_message,
-        metrics=request.metrics,
-    )
-    if is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "location_archive",
-    ):
-        from process.provider_directory_cms_preparation import _ACTIVE as nonprofile_admission
-
-        if artifact_bundle is not None and (
-            nonprofile_admission.get() is not None or "cms-npd" in (request.source_ids or ())
-        ):
-            from process.provider_directory_cms_archive import prepare_archive_delta
-
-            if artifact_bundle.archive_delta is not None:
-                raise RuntimeError("provider_directory_candidate_archive_preparation_duplicate")
-            artifact_bundle.archive_delta, request.metrics["location_archive"] = await prepare_archive_delta(
-                sys.modules[__name__],
-                _schema(),
-                run_id=request.effective_publish_scope_run_id,
-                source_ids=request.source_ids,
-                seen_table=request.seen_table,
-            )
-        else:
-            request.metrics["location_archive"] = await publish_provider_directory_location_archive(
-                run_id=request.effective_publish_scope_run_id,
-                source_ids=request.source_ids,
-                seen_table=request.seen_table,
-            )
-    else:
-        request.metrics["location_archive"] = _provider_directory_publish_target_skipped()
-    if is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "address_overlay",
-    ):
-        address_overlay_options_by_name: dict[str, Any] = {
-            "run_id": request.effective_publish_scope_run_id,
-            "source_ids": request.address_artifact_source_ids,
-        }
-        if artifact_bundle is not None:
-            address_overlay_options_by_name["defer_cutover"] = True
-        archive_overrides = (
-            artifact_bundle.archive_delta.relation_overrides
-            if artifact_bundle is not None and artifact_bundle.archive_delta is not None
-            else {}
-        )
-        report_overlay_step = partial(
-            _mark_provider_directory_progress,
-            request.run_id,
-            phase="provider-directory publishing artifacts",
-            details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-            done=3,
-            total=7,
-            metrics=request.metrics,
-        )
-        with (
-            _provider_directory_artifact_relation_scope(archive_overrides),
-            overlay_keys.build_scope(request.run_id, report_overlay_step),
-        ):
-            address_overlay_result = await publish_provider_directory_address_overlay(
-                **address_overlay_options_by_name,
-            )
-        request.metrics["address_overlay"] = _collect_provider_directory_artifact_stage(
-            address_overlay_result,
-            artifact_bundle,
-        )
-    else:
-        request.metrics["address_overlay"] = _provider_directory_publish_target_skipped()
-    address_artifact_message = (
-        "published Provider Directory locations to address archive; "
-        f"inserted={request.metrics['location_archive'].get('inserted', 0)} "
-        f"updated={request.metrics['location_archive'].get('provenance_updates', 0)}"
-    )
-    if not is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "location_archive",
-    ) and not is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "address_overlay",
-    ):
-        address_artifact_message = "skipped Provider Directory location archive and address overlay publish"
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=4,
-        total=7,
-        message=address_artifact_message,
-        metrics=request.metrics,
-    )
-    request.metrics["profile"], profile_message = await _publish_provider_directory_profile_target(
-        run_id=request.run_id,
-        publish_artifacts_targets=request.publish_artifacts_targets,
-        artifact_bundle=artifact_bundle,
-    )
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=5,
-        total=7,
-        message=profile_message,
-        metrics=request.metrics,
-    )
-    if is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "network_catalog",
-    ):
-        network_catalog_options_by_name: dict[str, Any] = {
-            "run_id": request.effective_publish_scope_run_id,
-            "source_ids": request.source_ids,
-        }
-        if artifact_bundle is not None:
-            network_catalog_options_by_name["defer_cutover"] = True
-        network_catalog_result = await publish_provider_directory_network_catalog(
-            **network_catalog_options_by_name,
-        )
-        request.metrics["network_catalog"] = _collect_provider_directory_artifact_stage(
-            network_catalog_result,
-            artifact_bundle,
-        )
-        network_catalog_message = (
-            f"published Provider Directory network catalog; rows={request.metrics['network_catalog'].get('rows', 0)}"
-        )
-    else:
-        request.metrics["network_catalog"] = _provider_directory_publish_target_skipped()
-        network_catalog_message = "skipped Provider Directory network catalog publish"
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=6,
-        total=7,
-        message=network_catalog_message,
-        metrics=request.metrics,
-    )
-    request.metrics["publish_corroboration"] = request.publish_corroboration
-    if request.publish_corroboration and is_provider_directory_publish_target_enabled(
-        request.publish_artifacts_targets,
-        "corroboration",
-    ):
-        request.metrics[
-            "ptg_corroboration_view_published"
-        ] = await _is_provider_directory_corroboration_artifact_published(
-            source_ids=request.address_artifact_source_ids,
-            network_catalog_metrics=request.metrics["network_catalog"],
-            artifact_bundle=artifact_bundle,
-        )
-        message = "published Provider Directory PTG corroboration artifacts"
-    elif request.publish_corroboration:
-        request.metrics["ptg_corroboration_view_published"] = False
-        request.metrics["ptg_corroboration_view_skipped"] = _provider_directory_publish_target_skipped()
-        message = "skipped Provider Directory PTG corroboration artifacts"
-    else:
-        request.metrics["ptg_corroboration_view_published"] = False
-        request.metrics["ptg_corroboration_view_skipped"] = {
-            "reason": "publish_corroboration_disabled",
-        }
-        message = "skipped Provider Directory PTG corroboration artifacts"
-    await _mark_provider_directory_progress(
-        request.run_id,
-        phase="provider-directory publishing artifacts",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH),
-        done=7,
-        total=7,
-        message=message,
-        metrics=request.metrics,
-    )
-    return request.metrics
-
-
-def _location_archive_stage_table_name(run_id: str | None = None) -> str:
-    raw = run_id or f"{os.getpid()}_{time.time_ns()}"
-    digest = hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    return f"{PROVIDER_DIRECTORY_ADDRESS_ARCHIVE_STAGE_PREFIX}_{digest}"
-
-
-def _provider_directory_location_archive_scope_sql(
-    schema: str,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-) -> tuple[str, str]:
-    """Build the optional Location and Organization archive scopes."""
-
-    location_scope_clauses: list[str] = []
-    organization_scope_clauses: list[str] = []
-    if seen_table:
-        seen_ref = _qt(schema, seen_table)
-        seen_run_filter = "AND seen.run_id = CAST(:run_id AS varchar)" if run_id is not None else ""
-        location_scope_clauses.append(f"""EXISTS (
-                SELECT 1
-                  FROM {seen_ref} AS seen
-                 WHERE seen.resource_type = 'Location'
-                   {seen_run_filter}
-                   AND seen.source_id = loc.source_id
-                   AND seen.resource_id = loc.resource_id
-            )""")
-        organization_scope_clauses.append(f"""EXISTS (
-                SELECT 1
-                  FROM {seen_ref} AS seen
-                 WHERE seen.resource_type = 'Organization'
-                   {seen_run_filter}
-                   AND seen.source_id = organization.source_id
-                   AND seen.resource_id = organization.resource_id
-            )""")
-    elif run_id is not None:
-        location_scope_clauses.append("loc.last_seen_run_id = CAST(:run_id AS varchar)")
-        organization_scope_clauses.append("organization.last_seen_run_id = CAST(:run_id AS varchar)")
-    if source_ids:
-        location_scope_clauses.append("loc.source_id = ANY(CAST(:source_ids AS varchar[]))")
-        organization_scope_clauses.append("organization.source_id = ANY(CAST(:source_ids AS varchar[]))")
-    return (
-        "".join(f"\n           AND {clause}" for clause in location_scope_clauses),
-        "".join(f"\n           AND {clause}" for clause in organization_scope_clauses),
-    )
-
-
-def provider_directory_location_archive_stage_sql(
-    db_schema: str | None = None,
-    stage_table: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-) -> str:
-    """Build SQL for provider directory location archive stage."""
-
-    schema = db_schema or _schema()
-    stage = stage_table or _location_archive_stage_table_name()
-    location_scope_sql, organization_scope_sql = _provider_directory_location_archive_scope_sql(
-        schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-    )
-    return _render_provider_directory_sql(
-        "provider_directory_location_archive_stage.sql",
-        {
-            "STAGE_REF": _qt(schema, stage),
-            "LOCATION_REF": _qt(schema, "provider_directory_location"),
-            "UUID_RE": r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-            "LOCATION_SCOPE_SQL": location_scope_sql,
-            "SCHEMA_REF": _q(schema),
-            "ORGANIZATION_REF": _qt(schema, "provider_directory_organization"),
-            "ORGANIZATION_SCOPE_SQL": organization_scope_sql,
-        },
-    )
-
-
-def _provider_directory_openaddresses_archive_backfill_sql(
-    schema: str,
-    stage_table: str,
-    *,
-    archive_table: str | None = None,
-) -> str:
-    """Build an exact-key, ambiguity-guarded OpenAddresses archive update."""
-    archive_ref = _qt(schema, archive_table or "address_archive_v2")
-    openaddresses_ref = _qt(schema, PROVIDER_DIRECTORY_OPENADDRESSES_TABLE)
-    stage_ref = _qt(schema, stage_table)
-    geo_source_type = _qt(schema, "address_archive_geo_source")
-    return f"""
-        WITH target_keys AS MATERIALIZED (
-            SELECT archive.address_key
-              FROM {stage_ref} AS stage_row
-              JOIN {archive_ref} AS archive
-                ON archive.address_key = stage_row.address_key
-             WHERE archive.merged_into IS NULL
-               AND archive.lat IS NULL
-               AND archive.long IS NULL
-        ),
-        winners AS (
-            SELECT target.address_key, candidate.*
-              FROM target_keys AS target
-              JOIN LATERAL (
-                    SELECT avg(oa.lat)::numeric(11,8) AS lat,
-                           avg(oa.long)::numeric(11,8) AS long,
-                           min(oa.feature_id) AS place_id,
-                           NULLIF(max(NULLIF(oa.accuracy, '')), '') AS accuracy
-                      FROM {openaddresses_ref} AS oa
-                     WHERE oa.address_key = target.address_key
-                       AND ((oa.lat BETWEEN 24 AND 50 AND oa.long BETWEEN -125 AND -66)
-                         OR (oa.lat BETWEEN 51 AND 72 AND oa.long BETWEEN -180 AND -129)
-                         OR (oa.lat BETWEEN 18 AND 23 AND oa.long BETWEEN -161 AND -154)
-                         OR (oa.lat BETWEEN 17 AND 19 AND oa.long BETWEEN -68 AND -64)
-                         OR (oa.lat BETWEEN 13 AND 16 AND oa.long BETWEEN 144 AND 146)
-                         OR (oa.lat BETWEEN -15 AND -10 AND oa.long BETWEEN -171 AND -168))
-                    HAVING count(*) > 0
-                       AND (count(*) = 1 OR (
-                            max(oa.lat) - min(oa.lat) <= :coord_tolerance
-                        AND max(oa.long) - min(oa.long) <= :coord_tolerance
-                       ))
-              ) AS candidate ON TRUE
-        )
-        UPDATE {archive_ref} AS archive
-           SET lat = winners.lat,
-               long = winners.long,
-               place_id = COALESCE(archive.place_id, winners.place_id),
-               geo_source = 'openaddresses'::{geo_source_type},
-               geocode_source = 'openaddresses_address_key',
-               geocode_quality = COALESCE(winners.accuracy, 'address_key_exact'),
-               geocoded_at = now()
-          FROM winners
-         WHERE archive.address_key = winners.address_key
-           AND archive.merged_into IS NULL
-           AND archive.lat IS NULL
-           AND archive.long IS NULL;
-    """
-
-
-async def _backfill_archive_openaddresses_coordinates(
-    schema: str,
-    stage_table: str,
-    *,
-    archive_table: str | None = None,
-) -> int:
-    """Fill null archive coordinates for staged FHIR keys from safe OA matches."""
-    if not await _is_table_present(schema, PROVIDER_DIRECTORY_OPENADDRESSES_TABLE):
-        return 0
-    parsed_tolerance = _parse_coordinate_number(os.getenv("HLTHPRT_OPENADDRESSES_DUPLICATE_COORD_TOLERANCE"))
-    coordinate_tolerance = (
-        parsed_tolerance
-        if parsed_tolerance is not None and parsed_tolerance >= 0
-        else DEFAULT_PROVIDER_DIRECTORY_OPENADDRESSES_COORD_TOLERANCE
-    )
-    return _coerce_rowcount(
-        await db.status(
-            _provider_directory_openaddresses_archive_backfill_sql(schema, stage_table, archive_table=archive_table),
-            coord_tolerance=coordinate_tolerance,
-        )
-    )
-
-
-async def publish_provider_directory_location_archive(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    stage_table: str | None = None,
-    seen_table: str | None = None,
-) -> dict[str, Any]:
-    """Publish provider directory location archive for provider-directory serving."""
-    schema = db_schema or _schema()
-    if not await _has_address_canon_functions(schema):
-        return {"skipped": True, "reason": "canonical_functions_unavailable"}
-    if not await _is_table_present(schema, "address_archive_v2"):
-        return {"skipped": True, "reason": "address_archive_v2_unavailable"}
-    if not await _is_table_present(schema, "provider_directory_location"):
-        return {"skipped": True, "reason": "provider_directory_location_unavailable"}
-    stage = stage_table or _location_archive_stage_table_name(run_id)
-    await db.status(f"DROP TABLE IF EXISTS {_qt(schema, stage)};")
-    try:
-        await db.status(
-            provider_directory_location_archive_stage_sql(
-                schema, stage, run_id=run_id, source_ids=source_ids, seen_table=seen_table
-            ),
-            **(
-                ({"run_id": run_id} if run_id is not None else {})
-                | ({"source_ids": list(source_ids)} if source_ids else {})
-            ),
-        )
-        await db.status(f"ANALYZE {_qt(schema, stage)};")
-        async with _provider_directory_active_artifact_dataset_transaction():
-            stats = await resolve_into_archive(
-                stage,
-                {
-                    "first_line": "first_line",
-                    "second_line": "second_line",
-                    "city": "city_name",
-                    "state": "state_name",
-                    "zip": "postal_code",
-                    "country": "COALESCE(NULLIF(country_code, ''), 'US')",
-                },
-                source_bit=PROVIDER_DIRECTORY_ADDRESS_ARCHIVE_SOURCE_BIT,
-                priority=PROVIDER_DIRECTORY_ADDRESS_ARCHIVE_PRIORITY,
-                schema=schema,
-                # The stage SQL requires a source-observed postal code for
-                # every admitted row, so this path can attest strict lineage.
-                strict_source_predicate="TRUE",
-            )
-            archive_metric_dict = dict(stats.__dict__)
-            archive_metric_dict[
-                "openaddresses_coordinate_backfill_rows"
-            ] = await _backfill_archive_openaddresses_coordinates(schema, stage)
-        return archive_metric_dict
-    finally:
-        await db.status(f"DROP TABLE IF EXISTS {_qt(schema, stage)};")
-
-
-def _network_catalog_stage_table_name(run_id: str | None = None) -> str:
-    raw_identifier = f"{run_id or 'full'}:{os.getpid()}:{time.time_ns()}:{os.urandom(8).hex()}"
-    digest = hashlib.sha1(raw_identifier.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    return f"{PROVIDER_DIRECTORY_NETWORK_CATALOG_STAGE_PREFIX}_{digest}"
-
-
-def provider_directory_network_catalog_table_sql(
-    db_schema: str | None = None,
-    table_name: str | None = None,
-) -> str:
-    """Create the compact Provider Directory network catalog relation."""
-    schema = db_schema if db_schema is not None else _schema()
-    table_ref = _qt(schema, table_name or PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE)
-    return f"""
-    CREATE TABLE IF NOT EXISTS {table_ref} (
-        source_id varchar(64) NOT NULL,
-        network_resource_id varchar(256) NOT NULL,
-        provider_directory_network_name varchar(512) NOT NULL,
-        provider_directory_network_key varchar NOT NULL,
-        provider_directory_issuer_key varchar,
-        provider_directory_issuer_network_match_key varchar,
-        aliases jsonb NOT NULL DEFAULT '[]'::jsonb,
-        refs jsonb NOT NULL DEFAULT '[]'::jsonb,
-        source_resource_counts jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-        insurance_plan_ref_count bigint NOT NULL DEFAULT 0,
-        practitioner_role_ref_count bigint NOT NULL DEFAULT 0,
-        organization_affiliation_ref_count bigint NOT NULL DEFAULT 0,
-        distinct_ref_count bigint NOT NULL DEFAULT 0,
-        source_org_name varchar(256),
-        source_plan_name varchar(512),
-        canonical_api_base text,
-        observed_at timestamp,
-        published_at timestamp NOT NULL DEFAULT now(),
-        PRIMARY KEY (source_id, network_resource_id)
-    );
-    """
-
-
-async def _ensure_provider_directory_network_catalog_table(schema: str) -> None:
-    await db.status(provider_directory_network_catalog_table_sql(schema))
-    await _create_provider_directory_network_catalog_indexes(
-        schema,
-        PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE,
-    )
-
-
-async def _has_provider_directory_network_catalog_rows(schema: str) -> bool:
-    return bool(
-        await db.scalar(
-            f"""
-            SELECT EXISTS (
-                SELECT 1
-                  FROM {_qt(schema, PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE)}
-                 LIMIT 1
-            );
-            """
-        )
-    )
-
-
-async def _ensure_provider_directory_network_catalog_populated(schema: str) -> dict[str, Any]:
-    await _ensure_provider_directory_network_catalog_table(schema)
-    missing_reason = await _network_catalog_missing_requirement(schema)
-    relation = _qt(schema, PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE)
-    if missing_reason:
-        return {
-            "skipped": True,
-            "reason": missing_reason,
-            "relation": relation,
-        }
-    if await _has_provider_directory_network_catalog_rows(schema):
-        return {
-            "published": False,
-            "reason": "already_populated",
-            "relation": relation,
-        }
-    return await publish_provider_directory_network_catalog(schema)
-
-
-def _network_catalog_index_name(table_name: str, suffix: str) -> str:
-    return _bounded_identifier(f"{table_name}_{suffix}")
-
-
-async def _create_provider_directory_network_catalog_indexes(schema: str, table_name: str) -> None:
-    table_ref = _qt(schema, table_name)
-    statements = (
-        f"""
-        CREATE UNIQUE INDEX IF NOT EXISTS {_q(_network_catalog_index_name(table_name, "source_network_idx"))}
-            ON {table_ref} (source_id, network_resource_id);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(_network_catalog_index_name(table_name, "source_idx"))}
-            ON {table_ref} (source_id);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(_network_catalog_index_name(table_name, "network_key_idx"))}
-            ON {table_ref} (provider_directory_network_key);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(_network_catalog_index_name(table_name, "issuer_network_key_idx"))}
-            ON {table_ref} (provider_directory_issuer_network_match_key)
-         WHERE provider_directory_issuer_network_match_key IS NOT NULL;
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(_network_catalog_index_name(table_name, "name_idx"))}
-            ON {table_ref} (provider_directory_network_name);
-        """,
-    )
-    for statement in statements:
-        await db.status(statement)
-
-
-async def _rename_network_catalog_stage_indexes(schema: str, stage_table: str) -> None:
-    for suffix in PROVIDER_DIRECTORY_NETWORK_CATALOG_INDEX_SUFFIXES:
-        stage_index_name = _network_catalog_index_name(stage_table, suffix)
-        target_index_name = _network_catalog_index_name(PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE, suffix)
-        if stage_index_name == target_index_name:
-            continue
-        await db.status(f"ALTER INDEX IF EXISTS {_qt(schema, stage_index_name)} RENAME TO {_q(target_index_name)};")
-
-
-PROVIDER_DIRECTORY_NETWORK_CATALOG_REQUIRED_TABLES = (
-    "provider_directory_source",
-    "provider_directory_insurance_plan",
-    "provider_directory_practitioner_role",
-    "provider_directory_organization_affiliation",
-    "provider_directory_organization",
-)
-
-
-async def _network_catalog_missing_requirement(schema: str) -> str | None:
-    for table_name in PROVIDER_DIRECTORY_NETWORK_CATALOG_REQUIRED_TABLES:
-        if not await _is_table_present(schema, table_name):
-            return f"{table_name}_unavailable"
-    return None
-
-
-async def _network_catalog_scope_sources(
-    schema: str,
-    *,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-) -> list[str]:
-    cleaned = _clean_source_id_list(source_ids)
-    if cleaned or not run_id:
-        return cleaned
-    source_rows = await db.all(
-        f"""
-        SELECT DISTINCT source_id
-          FROM (
-                SELECT source_id
-                  FROM {_qt(schema, "provider_directory_insurance_plan")}
-                 WHERE last_seen_run_id = :run_id
-                   AND jsonb_array_length(COALESCE(network_refs::jsonb, '[]'::jsonb)) > 0
-                UNION
-                SELECT source_id
-                  FROM {_qt(schema, "provider_directory_practitioner_role")}
-                 WHERE last_seen_run_id = :run_id
-                   AND jsonb_array_length(COALESCE(network_refs::jsonb, '[]'::jsonb)) > 0
-                UNION
-                SELECT source_id
-                  FROM {_qt(schema, "provider_directory_organization_affiliation")}
-                 WHERE last_seen_run_id = :run_id
-                   AND jsonb_array_length(COALESCE(network_refs::jsonb, '[]'::jsonb)) > 0
-          ) AS scoped
-         WHERE source_id IS NOT NULL
-         ORDER BY source_id;
-        """,
-        run_id=run_id,
-    )
-    return _clean_source_id_list([source_row[0] for source_row in source_rows])
-
-
-def provider_directory_network_catalog_insert_sql(
-    db_schema: str | None = None,
-    stage_table: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-) -> str:
-    """Build the scoped insert for resolved Provider Directory network Organizations."""
-    schema = db_schema if db_schema is not None else _schema()
-    stage_ref = _qt(schema, stage_table or _network_catalog_stage_table_name(run_id))
-    ref_resource_id_expr = _sql_reference_resource_id("refs_raw.network_ref", "Organization")
-    insurance_plan_scope = _provider_directory_network_catalog_scope_filter(
-        "insurance_plan",
-        run_id=run_id,
-        source_ids=source_ids,
-    )
-    practitioner_role_scope = _provider_directory_network_catalog_scope_filter(
-        "role",
-        run_id=run_id,
-        source_ids=source_ids,
-    )
-    affiliation_scope = _provider_directory_network_catalog_scope_filter(
-        "affiliation",
-        run_id=run_id,
-        source_ids=source_ids,
-    )
-    return _render_provider_directory_sql(
-        "provider_directory_network_catalog_insert.sql",
-        {
-            "STAGE_REF": stage_ref,
-            "COLUMNS_SQL": ", ".join(_provider_directory_network_catalog_columns()),
-            "INSURANCE_PLAN_REF": _qt(schema, "provider_directory_insurance_plan"),
-            "INSURANCE_PLAN_SCOPE_SQL": insurance_plan_scope,
-            "PRACTITIONER_ROLE_REF": _qt(schema, "provider_directory_practitioner_role"),
-            "PRACTITIONER_ROLE_SCOPE_SQL": practitioner_role_scope,
-            "ORGANIZATION_AFFILIATION_REF": _qt(schema, "provider_directory_organization_affiliation"),
-            "AFFILIATION_SCOPE_SQL": affiliation_scope,
-            "NETWORK_RESOURCE_ID_SQL": ref_resource_id_expr,
-            "ORGANIZATION_REF": _qt(schema, "provider_directory_organization"),
-            "SOURCE_REF": _qt(schema, "provider_directory_source"),
-        },
-    )
-
-
-async def _copy_existing_network_catalog(
-    stage_ref: str,
-    target_ref: str,
-    columns: str,
-    source_ids: list[str],
-) -> int:
-    if not source_ids:
-        return 0
-    return _coerce_rowcount(
-        await db.status(
-            f"""
-            INSERT INTO {stage_ref} ({columns})
-            SELECT {columns}
-              FROM {target_ref}
-             WHERE NOT (source_id = ANY(CAST(:source_ids AS varchar[])));
-            """,
-            source_ids=source_ids,
-        )
-    )
-
-
-async def _swap_network_catalog_stage(
-    schema: str,
-    stage_table: str,
-    stage_ref: str,
-    target_ref: str,
-    build_fence: ProviderDirectoryArtifactBuildFence | None = None,
-) -> None:
-    del stage_ref, target_ref
-    await _cutover_provider_directory_artifact_stage(
-        schema=schema,
-        stage_table=stage_table,
-        target_relation=PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE,
-        rename_stage_indexes=_rename_network_catalog_stage_indexes,
-        build_fence=build_fence,
-    )
-
-
-def _empty_network_catalog_scope(target_ref: str) -> dict[str, Any]:
-    return {
-        "skipped": True,
-        "reason": "no_scoped_sources",
-        "source_ids": [],
-        "relation": target_ref,
-    }
-
-
-async def _populate_network_catalog_stage(
-    schema: str,
-    stage_table: str,
-    stage_ref: str,
-    target_ref: str,
-    run_id: str | None,
-    effective_source_ids: list[str],
-) -> dict[str, Any]:
-    columns = ", ".join(_provider_directory_network_catalog_columns())
-    query_param_dict: dict[str, Any] = {}
-    if run_id is not None:
-        query_param_dict["run_id"] = run_id
-    if effective_source_ids:
-        query_param_dict["source_ids"] = effective_source_ids
-    from process.provider_directory_cms_preparation import active_nonprofile_sql_transaction, capture_nonprofile_stage
-
-    async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-        await db.status(f"CREATE UNLOGGED TABLE {stage_ref} (LIKE {target_ref} INCLUDING DEFAULTS);")
-        await capture_nonprofile_stage(sys.modules[__name__], schema, stage_table)
-    copied_existing = await _copy_existing_network_catalog(stage_ref, target_ref, columns, effective_source_ids)
-    inserted = _coerce_rowcount(
-        await db.status(
-            provider_directory_network_catalog_insert_sql(
-                schema,
-                stage_table,
-                run_id=run_id,
-                source_ids=effective_source_ids,
-            ),
-            **query_param_dict,
-        )
-    )
-    stage_rows = int(await db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
-    await _create_provider_directory_network_catalog_indexes(schema, stage_table)
-    await db.status(f"ANALYZE {stage_ref};")
-    return {
-        "published": True,
-        "rows": stage_rows,
-        "inserted": inserted,
-        "copied_existing": copied_existing,
-        "source_ids": effective_source_ids,
-        "relation": target_ref,
-    }
-
-
-async def publish_provider_directory_network_catalog(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    defer_cutover: bool = False,
-) -> Any:
-    """Publish resolved Provider Directory networks without locking source tables."""
-    schema = db_schema if db_schema is not None else _schema()
-    missing_reason = await _network_catalog_missing_requirement(schema)
-    if missing_reason:
-        return {"skipped": True, "reason": missing_reason}
-    await _ensure_provider_directory_network_catalog_table(schema)
-    effective_source_ids = await _network_catalog_scope_sources(
-        schema,
-        run_id=run_id,
-        source_ids=source_ids,
-    )
-    target_ref = _qt(schema, PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE)
-    if run_id is not None and not effective_source_ids:
-        return _empty_network_catalog_scope(target_ref)
-    async with _provider_directory_artifact_build_guard(
-        schema,
-        PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE,
-    ) as build_fence:
-        stage_table = _network_catalog_stage_table_name(run_id)
-        stage_ref = _qt(schema, stage_table)
-        await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
-        try:
-            publish_metrics_by_field = await _populate_network_catalog_stage(
-                schema,
-                stage_table,
-                stage_ref,
-                target_ref,
-                run_id,
-                effective_source_ids,
-            )
-            if defer_cutover:
-                await _prepare_provider_directory_artifact_stage(
-                    schema,
-                    stage_table,
-                )
-                return (
-                    publish_metrics_by_field,
-                    ProviderDirectoryPreparedArtifactStage(
-                        schema=schema,
-                        stage_table=stage_table,
-                        target_relation=PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE,
-                        rename_stage_indexes=_rename_network_catalog_stage_indexes,
-                        build_fence=build_fence,
-                    ),
-                )
-            await _swap_network_catalog_stage(schema, stage_table, stage_ref, target_ref, build_fence)
-            return publish_metrics_by_field
-        except Exception:
-            try:
-                await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
-            except Exception:  # pragma: no cover - cleanup best effort
-                LOGGER.warning("Failed to clean Provider Directory network catalog stage %s", stage_ref, exc_info=True)
-            raise
-
-
-async def _is_address_corroboration_published(
-    db_schema: str | None = None,
-    *,
-    refresh_network_catalog: bool = True,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-) -> bool:
-    """Publish provider directory address corroboration if available for provider-directory serving."""
-    schema = db_schema or _schema()
-    if not await _is_table_present(schema, "entity_address_unified"):
-        return False
-    cleaned_source_ids = _clean_source_id_list(source_ids)
-    await publish_provider_directory_address_corroboration_table(
-        schema,
-        refresh_network_catalog=refresh_network_catalog,
-        **({"source_ids": cleaned_source_ids} if cleaned_source_ids else {}),
-    )
-    return True
-
-
-async def _prepare_provider_directory_job_tables(ctx, profile_execution, *, overlay_followup=None) -> None:
-    """Keep acquisition setup separate from reads of an already published dataset."""
-    from process.provider_directory_generic_source_artifacts import prepare_job_tables
-
-    await prepare_job_tables(sys.modules[__name__], ctx, profile_execution, overlay_followup=overlay_followup)
-
-
-async def _ensure_provider_directory_tables() -> None:
-    from process.provider_directory_generic_source_adapters import require_generic_source_layout
-
-    if await require_generic_source_layout(sys.modules[__name__]) is not None:
-        return
-    schema = _schema()
-    if not await _is_table_present(schema, ProviderDirectoryAPIEndpoint.__tablename__):
-        raise RuntimeError("provider_directory_cms_control_administrator_cut_required")
-    for model in (*SOURCE_MODELS, *CANONICAL_RESOURCE_MODELS):
-        if model.__table__.info.get("managed_immutable_storage"):
-            if not await _is_table_present(schema, model.__tablename__):
-                raise RuntimeError("provider_directory_generic_source_administrator_cut_required")
-            continue
-        if not getattr(model, "__runtime_schema_sync__", True):
-            await _ensure_provider_directory_model_columns(model, schema)
-            continue
-        if not await _is_table_present(schema, model.__tablename__):
-            await db.create_table(model.__table__, checkfirst=True)
-        await _ensure_provider_directory_model_columns(model, schema)
-    await _ensure_provider_directory_source_column_types(schema)
-    existing_index_names = await _provider_directory_existing_index_names(schema)
-    for model in (*SOURCE_MODELS, *CANONICAL_RESOURCE_MODELS):
-        if model.__table__.info.get("managed_immutable_storage") or not getattr(model, "__runtime_schema_sync__", True):
-            continue
-        for index in getattr(model, "__my_additional_indexes__", []) or []:
-            name = index.get("name") or "_".join(index.get("index_elements", ()))
-            if name in existing_index_names:
-                continue
-            using = f"USING {index.get('using')} " if index.get("using") else ""
-            where = f" WHERE {index.get('where')}" if index.get("where") else ""
-            elements = _provider_directory_index_elements_sql(model, index)
-            included_columns = ", ".join(_q(column_name) for column_name in index.get("include", ()))
-            include = f" INCLUDE ({included_columns})" if included_columns else ""
-            unique = "UNIQUE " if index.get("unique") else ""
-            await db.status(
-                f"CREATE {unique}INDEX IF NOT EXISTS {name} "
-                f"ON {_qt(schema, model.__tablename__)} "
-                f"{using}({elements}){include}{where};"
-            )
-            existing_index_names.add(name)
-    await _ensure_provider_directory_import_seen_table(schema)
-    if not await _is_table_present(
-        schema,
-        PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
-    ):
-        await ensure_dataset_proof_shard_table(db, schema)
-
-
-async def _provider_directory_existing_index_names(schema: str) -> set[str]:
-    """Read existing index names without taking relation-level DDL locks."""
-    rows = await db.all(
-        """
-        SELECT indexname
-          FROM pg_indexes
-         WHERE schemaname = :schema_name;
-        """,
-        schema_name=schema,
-    )
-    names: set[str] = set()
-    for row in rows:
-        mapping = row._mapping if hasattr(row, "_mapping") else row
-        if not hasattr(mapping, "get"):
-            continue
-        name = _clean_text(mapping.get("indexname"))
-        if name:
-            names.add(name)
-    return names
-
-
-async def _ensure_provider_directory_source_column_types(schema: str) -> None:
-    current_data_type = _clean_text(
-        await db.scalar(
-            """
-            SELECT data_type
-              FROM information_schema.columns
-             WHERE table_schema = :schema_name
-               AND table_name = 'provider_directory_source'
-               AND column_name = 'data_quality_checked';
-            """,
-            schema_name=schema,
-        )
-    ).lower()
-    if current_data_type != "text":
-        raise RuntimeError("provider_directory_cms_control_administrator_cut_required")
-
-
-async def _ensure_provider_directory_model_columns(model: Any, schema: str) -> None:
-    if not getattr(model, "__runtime_schema_sync__", True) and not model.__table__.info.get(
-        "managed_immutable_storage"
-    ):
-        from process.provider_directory_cms_control_custody import require_cms_control_model_layout
-
-        try:
-            await require_cms_control_model_layout(db, model, schema)
-        except ValueError as error:
-            raise RuntimeError("provider_directory_cms_control_administrator_cut_required") from error
-        return
-    column_records = await db.all(
-        """
-        SELECT column_name
-          FROM information_schema.columns
-         WHERE table_schema = :schema
-           AND table_name = :table_name
-        """,
-        schema=schema,
-        table_name=model.__tablename__,
-    )
-    existing_column_names = {
-        _clean_text(
-            (column_record._mapping if hasattr(column_record, "_mapping") else column_record).get("column_name")
-        )
-        for column_record in column_records
-    }
-    table_ref = _qt(schema, model.__tablename__)
-    dialect = postgresql.dialect()
-    for column in model.__table__.columns:
-        if column.name in existing_column_names:
-            continue
-        column_ddl = str(CreateColumn(column).compile(dialect=dialect)).strip()
-        if not column_ddl:
-            continue
-        await db.status(f"ALTER TABLE {table_ref} ADD COLUMN IF NOT EXISTS {column_ddl};")
-
-
-async def _ensure_provider_directory_import_seen_table(schema: str | None = None) -> None:
-    schema = schema or _schema()
-    if await _is_table_present(schema, PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE):
-        return
-    seen_ref = _qt(schema, PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE)
-    await db.status(
-        f"""
-        CREATE UNLOGGED TABLE IF NOT EXISTS {seen_ref} (
-            run_id varchar(64) NOT NULL,
-            resource_type varchar(64) NOT NULL,
-            source_id varchar(64) NOT NULL,
-            resource_id varchar(256) NOT NULL,
-            seen_at timestamp NOT NULL DEFAULT now(),
-            PRIMARY KEY (run_id, resource_type, source_id, resource_id)
-        );
-        """
-    )
-
-
-async def _ensure_import_seen_stage_table(
-    run_id: str | None,
-    *,
-    schema: str | None = None,
-) -> str | None:
-    if not run_id:
-        return None
-    schema = schema or _schema()
-    stage_table = _import_seen_stage_table_name(run_id)
-    stage_ref = _qt(schema, stage_table)
-    await db.status(
-        f"""
-        CREATE UNLOGGED TABLE IF NOT EXISTS {stage_ref} (
-            run_id varchar(64) NOT NULL,
-            resource_type varchar(64) NOT NULL,
-            source_id varchar(64) NOT NULL,
-            resource_id varchar(256) NOT NULL,
-            seen_at timestamp NOT NULL DEFAULT now()
-        );
-        """
-    )
-    await db.status(f"TRUNCATE TABLE {stage_ref};")
-    return stage_table
-
-
-async def _drop_import_seen_stage_table(
-    stage_table: str | None,
-    *,
-    schema: str | None = None,
-) -> None:
-    if not stage_table:
-        return
-    schema = schema or _schema()
-    await db.status(f"DROP TABLE IF EXISTS {_qt(schema, stage_table)};")
-
-
-async def _prepare_import_seen_stage_lookup(
-    stage_table: str,
-    *,
-    schema: str | None = None,
-) -> None:
-    schema = schema or _schema()
-    stage_ref = _qt(schema, stage_table)
-    index_name = f"{stage_table}_lookup_idx"
-    await db.status(
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name)}
-            ON {stage_ref} (resource_type, source_id, resource_id);
-        """
-    )
-    await db.status(f"ANALYZE {stage_ref};")
-
-
 def _dedupe_rows_by_primary_key(primary_keys: list[str], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows_by_primary_key: dict[tuple[Any, ...], dict[str, Any]] = {}
     for row in rows:
@@ -45690,186 +44912,6 @@ async def _import_resources(
     )
 
 
-async def _import_resources_with_source_http_session(
-    source_records: list[dict[str, Any]],
-    *,
-    rest_page_prefetch: bool | None = None,
-    publish_source_dataset_only: bool = False,
-    **import_options: Any,
-) -> dict[str, int]:
-    """Run one resource import inside its optional bounded HTTP session."""
-    from process.provider_directory_generic_source_artifacts import import_resources_with_source_session
-
-    return await import_resources_with_source_session(
-        sys.modules[__name__], source_records, rest_page_prefetch, publish_source_dataset_only, import_options
-    )
-
-
-def _dataset_rehydrate_resource_types(raw: Any) -> tuple[str, ...]:
-    if raw in (None, "", (), []):
-        return ()
-    values = raw.split(",") if isinstance(raw, str) else raw
-    if isinstance(values, (bytes, bytearray, dict)) or not hasattr(values, "__iter__"):
-        raise ValueError("provider_directory_dataset_rehydrate_resources_invalid")
-    resource_types = tuple(_clean_text(value) for value in values)
-    if not all(resource_types) or len(resource_types) != len(set(resource_types)):
-        raise ValueError("provider_directory_dataset_rehydrate_resources_invalid")
-    return resource_types
-
-
-async def _run_provider_directory_dataset_rehydrate(
-    ctx: dict[str, Any], task: dict[str, Any], run_id: str | None, source_ids: list[str]
-) -> dict[str, Any]:
-    """Run the retained-dataset path without source discovery or network access."""
-    request = _dataset_rehydration_request(task, run_id, source_ids)
-    runtime = _dataset_rehydration_runtime(ctx, task, request)
-    metrics = await _rehydrate_prepared_dataset(runtime, request)
-    ctx["context"]["audit"] = metrics
-    ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
-    print("PROVIDER_DIRECTORY_DATASET_REHYDRATE_DONE\t" + json.dumps(metrics, sort_keys=True, default=str))
-    return metrics
-
-
-def _dataset_rehydration_request(
-    task: dict[str, Any],
-    run_id: str | None,
-    source_ids: list[str],
-) -> RehydrationRequest:
-    """Validate task exclusivity and build an exact dataset request."""
-    if len(source_ids) != 1:
-        raise ValueError("provider_directory_dataset_rehydrate_requires_exactly_one_source_id")
-    if not run_id:
-        raise ValueError("provider_directory_dataset_rehydrate_run_id_required")
-    dataset_id = _clean_text(task.get("rehydrate_dataset_id"))
-    root_run_id = _clean_text(task.get("rehydrate_acquisition_root_run_id"))
-    if not dataset_id or not root_run_id:
-        raise ValueError("provider_directory_dataset_rehydrate_dataset_and_root_required")
-    incompatible_fields = (
-        "canonical_backfill_only",
-        "contact_backfill_only",
-        "publish_artifacts_only",
-        "publish_artifacts",
-        "publish_after_acquisition",
-        "import_resources",
-        "full_refresh",
-        "stale_cleanup",
-        "bulk_export",
-        "seed_only",
-        "refresh_preset",
-        "resources",
-        "resource_limit",
-        "page_limit",
-        "stream_batch_size",
-    )
-    if any(task.get(field_name) for field_name in incompatible_fields):
-        raise ValueError("provider_directory_dataset_rehydrate_incompatible_parameters")
-    return RehydrationRequest(
-        source_id=source_ids[0],
-        dataset_id=dataset_id,
-        acquisition_root_run_id=root_run_id,
-        owner_run_id=run_id,
-        retry_of_run_id=_clean_text(task.get("retry_of_run_id")) or None,
-        resource_types=_dataset_rehydrate_resource_types(
-            task.get("rehydrate_resources") or task.get("rehydrate_resource")
-        ),
-        batch_size=_int_or_default(task.get("rehydrate_batch_size"), DEFAULT_DATASET_REHYDRATE_BATCH_SIZE),
-    )
-
-
-async def _reject_rehydration_upsert(model, rows, scope):
-    """Retained published SOURCE is input, never a loading destination."""
-    raise RuntimeError("provider_directory_dataset_rehydrate_prepared_outputs_required")
-
-
-async def _verify_pinned_rehydration_digest(runtime, pinned):
-    from process.provider_directory_dataset_rehydrate import _verify_pinned_rehydration_digest
-
-    return await _verify_pinned_rehydration_digest(sys.modules[__name__], runtime, pinned)
-
-
-async def _validate_rehydration_input(runtime, request, pinned, resources):
-    from process.provider_directory_dataset_rehydrate import _validate_rehydration_input
-
-    return await _validate_rehydration_input(sys.modules[__name__], runtime, request, pinned, resources)
-
-
-async def _rehydration_completed_generation(journal, pinned):
-    from process.provider_directory_dataset_rehydrate import _rehydration_completed_generation
-
-    return await _rehydration_completed_generation(sys.modules[__name__], journal, pinned)
-
-
-async def _is_rehydration_output_replay_valid(journal, pinned, operation):
-    from process.provider_directory_dataset_rehydrate import _is_rehydration_output_replay_valid
-
-    return await _is_rehydration_output_replay_valid(sys.modules[__name__], journal, pinned, operation)
-
-
-async def _rehydrate_prepared_dataset(runtime, request):
-    from process.provider_directory_dataset_rehydrate import _rehydrate_prepared_dataset
-
-    return await _rehydrate_prepared_dataset(sys.modules[__name__], runtime, request)
-
-
-async def _rehydration_output_summaries(journal, pinned, reused):
-    from process.provider_directory_dataset_rehydrate import _rehydration_output_summaries
-
-    return await _rehydration_output_summaries(sys.modules[__name__], journal, pinned, reused)
-
-
-def _dataset_rehydration_runtime(
-    ctx: dict[str, Any],
-    task: dict[str, Any],
-    request: RehydrationRequest,
-) -> RehydrationRuntime:
-    """Bind cancellation/progress callbacks without admitting direct retained writes."""
-
-    async def cancelled() -> None:
-        """Raise when the owning control run is cancelled."""
-        await _raise_if_resource_import_cancelled(ctx, task)
-
-    async def report(progress: dict[str, Any]) -> None:
-        """Publish bounded row progress without failing the import."""
-        try:
-            await mark_control_run(
-                request.owner_run_id,
-                status="running",
-                phase_detail=str(progress["phase"]),
-                progress=progress,
-                metrics={
-                    "dataset_rehydrate": {
-                        "source_id": request.source_id,
-                        "dataset_id": request.dataset_id,
-                    }
-                },
-            )
-        except Exception as error:
-            LOGGER.warning("Provider Directory rehydration progress update failed: %s", error)
-
-    return RehydrationRuntime(
-        database=db,
-        schema=_schema(),
-        models_by_type=RESOURCE_MODELS_BY_TYPE,
-        upsert_batch=_reject_rehydration_upsert,
-        cancel_check=cancelled,
-        progress_callback=report,
-        directory=sys.modules[__name__],
-    )
-
-
-def _expected_uhc_publication_identity(
-    summary_input: dict[str, Any],
-    *,
-    dataset_id: str,
-    acquisition_root_run_id: str,
-) -> dict[str, Any]:
-    return uhc_publication_identity(
-        summary_input,
-        dataset_id=dataset_id,
-        acquisition_root_run_id=acquisition_root_run_id,
-    )
-
-
 async def process_provider_directory_fhir_data(
     ctx: dict[str, Any],
     task: dict[str, Any] | None = None,
@@ -45879,2721 +44921,13 @@ async def process_provider_directory_fhir_data(
 
     if (specialized := specialized_source_task(sys.modules[__name__], ctx, task)) is not None:
         return await specialized
-    from process.provider_directory_cms_source_runtime import CMSRegistrySourceInvocation
-
-    registry_source_invocation = CMSRegistrySourceInvocation.from_context(ctx, task or {})
-    task = _apply_provider_directory_refresh_preset(task or {})
-    validated_publication_candidate = validated_publication_candidate_from_params(task)
-    census_request = current_version_census_request(
-        task,
-        allowed_resources=DEFAULT_RESOURCES,
-    )
-    reviewed_census_seed_rows: list[dict[str, Any]] = []
-    ctx.setdefault("context", {})
-    test_mode = bool(task.get("test") or task.get("test_mode") or ctx["context"].get("test_mode"))
-    ctx["context"]["test_mode"] = test_mode
-
-    task_run_id = _clean_text(task.get("run_id"))
-    control_run_id = _clean_text(ctx.get("control_run_id"))
-    if task_run_id is not None and control_run_id is not None and task_run_id != control_run_id:
-        raise ValueError("provider_directory_task_control_run_id_mismatch")
-    run_id = control_run_id or task_run_id
-    if (recovered := await serving_recovery.maybe_recover(sys.modules[__name__], ctx, task)) is not None:
-        return recovered
-    retry_of_run_id = _clean_text(task.get("retry_of_run_id"))
-    pagination_root_run_id = _clean_text(task.get("provider_directory_pagination_root_run_id"))
-    restart_expired_current_census_slice = task.get(
-        "restart_expired_current_census_slice",
-        True,
-    )
-    allow_retained_pagination_reset = task.get("allow_retained_pagination_reset", True)
-    endpoint_scope_input = _clean_text(task.get("provider_directory_endpoint_scope"))
-    provider_directory_endpoint_scope = endpoint_scope_input.rstrip("/") if endpoint_scope_input else None
-    requested_source_ids, has_explicit_source_scope = _provider_directory_artifact_publication_source_scope(
-        task,
-        census_request,
-    )
-    from process.provider_directory_generic_source_artifacts import ordinary_overlay_followup, validate_source_only_task
-
-    validate_source_only_task(sys.modules[__name__], task, requested_source_ids, census_request)
-    overlay_followup = ordinary_overlay_followup(sys.modules[__name__], task)
-    from process.provider_directory_cms_npd import validate_source_scope as validate_cms_source_scope
-
-    validate_cms_source_scope(task, run_id, requested_source_ids, test_mode)
-    dataset_followup_only = bool(task.get("dataset_followup_only", False))
-    dataset_rehydrate_only = bool(task.get("dataset_rehydrate_only"))
-    if dataset_followup_only and bool(task.get("dataset_rehydrate_only")):
-        raise ValueError("provider_directory_dataset_followup_replay_scope_invalid")
-    limit = int(task.get("limit") or 0) or None
-    source_query = _clean_text(task.get("source_query"))
-    timeout = int(task.get("timeout") or DEFAULT_PROVIDER_DIRECTORY_TIMEOUT_SECONDS)
-    concurrency = int(task.get("concurrency") or DEFAULT_PROVIDER_DIRECTORY_CONCURRENCY)
-    seed_only = bool(task.get("seed_only", False))
-    probe = bool(task.get("probe", True))
-    import_resources = bool(task.get("import_resources", False))
-    canonical_backfill_only = bool(task.get("canonical_backfill_only", False))
-    contact_backfill_only = bool(task.get("contact_backfill_only", False))
-    publish_artifacts_only = bool(task.get("publish_artifacts_only", False))
-    full_address_artifact_rebuild = bool(task.get("full_address_artifact_rebuild", False))
-    should_publish_corroboration = _is_publish_corroboration_enabled(task.get("publish_corroboration"))
-    publish_artifacts_targets = _provider_directory_publish_artifact_targets(
-        task.get("publish_artifacts_targets") or task.get("publish_artifact_targets") or task.get("publish_targets")
-    )
-    profile_execution_fields = (
-        "provider_directory_profile_contract_id",
-        "provider_directory_profile_generation",
-        "provider_directory_profile_selection_attestation",
-    )
-    has_profile_execution_fields = any(field_name in task for field_name in profile_execution_fields)
-    if full_address_artifact_rebuild:
-        required_address_targets = set(PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGET_ALIASES["addresses"])
-        if not publish_artifacts_only:
-            raise ValueError("provider_directory_full_address_rebuild_requires_publish_artifacts_only")
-        if requested_source_ids:
-            raise ValueError("provider_directory_full_address_rebuild_requires_global_scope")
-        if publish_artifacts_targets is not None and not required_address_targets.issubset(publish_artifacts_targets):
-            raise ValueError("provider_directory_full_address_rebuild_targets_incomplete")
-        if task.get("publish_corroboration") is False:
-            raise ValueError("provider_directory_full_address_rebuild_requires_corroboration")
-        if any(
-            (
-                dataset_rehydrate_only,
-                dataset_followup_only,
-                canonical_backfill_only,
-                contact_backfill_only,
-                has_profile_execution_fields,
-            )
-        ):
-            raise ValueError("provider_directory_full_address_rebuild_incompatible_mode")
-        should_publish_corroboration = True
-    profile_execution = validated_profile_execution(task) if has_profile_execution_fields else None
-    open_only = bool(task.get("open_only", True))
-    include_auth_required = bool(task.get("include_auth_required", False))
-    include_supplemental_catalogs = _is_bool_or_default(task.get("include_supplemental_catalogs"), False)
-    seed_db_path = _clean_text(task.get("seed_db_path"))
-    retest_results_path = _clean_text(task.get("retest_results_path"))
-    remote_catalog_input_fields = tuple(
-        field_name
-        for field_name in (
-            "seed_db_url",
-            "retest_results_url",
-            "amerihealth_caritas_catalog_url",
-            "contra_costa_catalog_url",
-            "cms_sma_endpoint_directory_url",
-        )
-        if _clean_text(task.get(field_name))
-    )
-    local_alternate_catalog_input_fields = tuple(
-        field_name
-        for field_name in (
-            "seed_db_path",
-            "amerihealth_caritas_catalog_path",
-            "contra_costa_catalog_path",
-            "cms_sma_endpoint_directory_path",
-        )
-        if _clean_text(task.get(field_name))
-    )
-    if retest_results_path is None and os.getenv("HLTHPRT_PROVIDER_DIRECTORY_RETEST_RESULTS_URL"):
-        remote_catalog_input_fields += ("retest_results_environment_url",)
-    credential_config_file = _clean_text(task.get("credential_config_file"))
-    _PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.set(credential_config_file)
-    has_credential_configuration = bool(
-        credential_config_file
-        or _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV))
-        or _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV))
-    )
-    if "force_reimport" in task and type(task["force_reimport"]) is not bool:
-        raise ValueError("provider_directory_force_reimport_invalid")
-    is_force_reimport = bool(task.get("force_reimport", False))
-    full_refresh = bool(task.get("full_refresh", False))
-    default_resource_limit = 1 if test_mode else (0 if full_refresh else 25)
-    default_page_limit = 1 if test_mode else (0 if full_refresh else 3)
-    default_page_count = 25 if test_mode else (100 if full_refresh else 25)
-    resource_limit = _int_or_default(task.get("resource_limit"), default_resource_limit)
-    page_limit = _int_or_default(task.get("page_limit"), default_page_limit)
-    page_count = _int_or_default(task.get("page_count"), default_page_count)
-    linked_resource_limit = _int_or_default(
-        task.get("linked_resource_limit"),
-        resource_limit,
-    )
-    linked_resource_deadline_seconds = _int_or_default(
-        task.get("linked_resource_deadline_seconds"),
-        DEFAULT_LINKED_RESOURCE_DEADLINE_SECONDS,
-    )
-    resource_deadline_seconds = _int_or_default(
-        task.get("resource_deadline_seconds"),
-        DEFAULT_RESOURCE_DEADLINE_SECONDS,
-    )
-    stream_batch_size = _int_or_default(
-        task.get("stream_batch_size"),
-        0 if test_mode else DEFAULT_STREAM_BATCH_SIZE,
-    )
-    use_bulk_export = _is_bulk_export_enabled(task.get("bulk_export"))
-    bulk_export_max_pending_seconds = max(
-        1,
-        _int_or_default(
-            task.get("bulk_export_max_pending_seconds"),
-            DEFAULT_BULK_EXPORT_MAX_PENDING_SECONDS,
-        ),
-    )
-    source_concurrency = _int_or_default(
-        task.get("source_concurrency"),
-        1 if test_mode else DEFAULT_SOURCE_CONCURRENCY,
-    )
-    resource_scan_concurrency = _validated_resource_scan_concurrency(
-        task.get("resource_scan_concurrency")
-        if task.get("resource_scan_concurrency") not in (None, "")
-        else _env_int(SOURCE_RESOURCE_SCAN_CONCURRENCY_ENV, 1)
-    )
-    stale_cleanup_raw = task.get("stale_cleanup")
-    should_cleanup_stale_rows = _is_bool_or_default(
-        stale_cleanup_raw,
-        False,
-    )
-    resources = (
-        list(census_request.resources) if census_request is not None else _selected_resources(task.get("resources"))
-    )
-    should_publish_artifacts = _is_bool_or_default(
-        task.get("publish_artifacts"),
-        import_resources and set(resources) == set(DEFAULT_RESOURCES),
-    )
-    publish_after_acquisition = bool(task.get("publish_after_acquisition", False))
-    is_pagination_checkpointing_enabled = _is_pagination_checkpoint_mode_enabled(
-        run_id=run_id,
-        full_refresh=full_refresh,
-        resource_limit=resource_limit,
-        page_limit=page_limit,
-        stream_batch_size=stream_batch_size,
-        stale_cleanup=should_cleanup_stale_rows,
-        publish_artifacts=should_publish_artifacts,
-    )
-    should_defer_typed_materialization = _is_bool_or_default(
-        task.get("defer_typed_materialization"),
-        False,
-    )
-    rest_page_prefetch = task.get("rest_page_prefetch")
-    if rest_page_prefetch is not None and not isinstance(rest_page_prefetch, bool):
-        raise ValueError("provider_directory_rest_page_prefetch_invalid")
-    if should_defer_typed_materialization and not import_resources:
-        raise ValueError("provider_directory_deferred_typed_materialization_import_required")
-    if should_defer_typed_materialization and publish_after_acquisition:
-        raise ValueError("provider_directory_deferred_typed_materialization_incompatible_mode")
-    if census_request is not None:
-        validate_current_version_census_runtime(
-            census_request,
-            CurrentVersionCensusRuntime(
-                checkpointing_enabled=is_pagination_checkpointing_enabled,
-                full_refresh=full_refresh,
-                resource_limit=resource_limit,
-                page_limit=page_limit,
-                stream_batch_size=stream_batch_size,
-                source_concurrency=source_concurrency,
-                resource_scan_concurrency=resource_scan_concurrency,
-                linked_resource_limit=linked_resource_limit,
-                linked_resource_deadline_seconds=(linked_resource_deadline_seconds),
-                resource_deadline_seconds=resource_deadline_seconds,
-                probe=probe,
-                seed_only=seed_only,
-                test_mode=test_mode,
-                dataset_rehydrate_only=dataset_rehydrate_only,
-                dataset_followup_only=dataset_followup_only,
-                canonical_backfill_only=canonical_backfill_only,
-                contact_backfill_only=contact_backfill_only,
-                publish_artifacts_only=publish_artifacts_only,
-                local_seed_catalog=True,
-                local_retest_catalog=retest_results_path is not None,
-                supplemental_catalogs=include_supplemental_catalogs,
-                local_supplemental_catalog_inputs=(local_alternate_catalog_input_fields),
-                remote_catalog_inputs=remote_catalog_input_fields,
-                bulk_export=use_bulk_export,
-                stale_cleanup=should_cleanup_stale_rows,
-                publication_requested=bool(
-                    should_publish_artifacts or publish_after_acquisition or should_publish_corroboration
-                ),
-                defer_typed_materialization=(should_defer_typed_materialization),
-                bounded_source_selection=bool(limit or source_query),
-                endpoint_scope_configured=(provider_directory_endpoint_scope is not None),
-                credential_configured=has_credential_configuration,
-                open_only=open_only,
-                include_auth_required=include_auth_required,
-            ),
-        )
-        _validate_current_version_census_lineage(
-            run_id,
-            retry_of_run_id,
-            pagination_root_run_id,
-        )
-        root_policy_document = task.get("provider_directory_reviewed_root_policy")
-        reviewed_root_policy = (
-            reviewed_root_policy_from_document(root_policy_document)
-            if root_policy_document is not None
-            else ReviewedRootPolicy(1)
-        )
-        if reviewed_root_policy.is_twin_root_required:
-            raise ValueError("provider_directory_reviewed_root_policy_single_root_required")
-        reviewed_census_seed_rows = reviewed_manual_census_seed_rows(
-            census_request.source_id,
-        )
-    elif task.get("provider_directory_reviewed_root_policy") is not None:
-        raise ValueError("provider_directory_reviewed_root_policy_scope_invalid")
-    await _raise_if_resource_import_cancelled(ctx, task)
-    await ensure_database(test_mode)
-    await _prepare_provider_directory_job_tables(ctx, profile_execution, overlay_followup=overlay_followup)
-    if (
-        "cms-npd" in requested_source_ids
-        and not dataset_rehydrate_only
-        and not dataset_followup_only
-        and not publish_artifacts_only
-    ):
-        if requested_source_ids != ["cms-npd"]:
-            raise ValueError("cms_npd_requires_exclusive_source_scope")
-        from process.provider_directory_cms_npd import run as run_cms_npd
-
-        return await run_cms_npd(ctx, task, run_id)
-    if dataset_rehydrate_only:
-        return await _run_provider_directory_dataset_rehydrate(ctx, task, run_id, requested_source_ids)
-    seen_stage_table_for_publish = (
-        _import_seen_stage_table_name(run_id)
-        if should_publish_artifacts and should_cleanup_stale_rows and run_id and _is_seen_stage_enabled()
-        else None
-    )
-    if dataset_followup_only:
-        incompatible_followup_mode_by_name = {
-            "canonical_backfill_only": canonical_backfill_only,
-            "contact_backfill_only": contact_backfill_only,
-            "dataset_rehydrate_only": bool(task.get("dataset_rehydrate_only")),
-            "import_resources": import_resources,
-            "publish_after_acquisition": publish_after_acquisition,
-            "publish_artifacts": should_publish_artifacts,
-            "publish_artifacts_only": publish_artifacts_only,
-            "seed_only": seed_only,
-        }
-        if len(requested_source_ids) != 1 or any(incompatible_followup_mode_by_name.values()):
-            raise ValueError("provider_directory_dataset_followup_replay_scope_invalid")
-        dataset_followup = await _source_local_dataset_followup_if_current(
-            source_ids=requested_source_ids,
-            expected_acquisition_root_run_id=None,
-        )
-        if dataset_followup is None:
-            raise RuntimeError("provider_directory_dataset_followup_current_dataset_missing")
-        metrics_by_key = {
-            "dataset_followup_only": True,
-            "source_ids": requested_source_ids,
-            "dataset_followup": dataset_followup,
-        }
-        ctx["context"]["audit"] = metrics_by_key
-        ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
-        return metrics_by_key
-    if canonical_backfill_only:
-        metrics_by_key = await backfill_provider_directory_canonical_resources(
-            resources=task.get("resources"),
-        )
-        ctx["context"]["audit"] = metrics_by_key
-        ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
-        return metrics_by_key
-    if contact_backfill_only:
-        metrics_by_key = await backfill_provider_directory_location_contacts(run_id=run_id)
-        ctx["context"]["audit"] = metrics_by_key
-        ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
-        return metrics_by_key
-    if publish_artifacts_only:
-        publication_source_ids = requested_source_ids if has_explicit_source_scope else None
-        publish_metric_by_name = {
-            "publish_artifacts": True,
-            "publish_artifacts_only": True,
-            "source_ids": requested_source_ids,
-            **(overlay_followup or {}),
-            **(
-                {serving_recovery.GENERATION_PARAM: task[serving_recovery.GENERATION_PARAM]}
-                if task.get(serving_recovery.GENERATION_PARAM) is not None
-                else {}
-            ),
-        }
-        if profile_execution is None:
-            publish_metric_by_name = await _publish_provider_directory_dataset_artifacts(
-                run_id=run_id,
-                metrics=publish_metric_by_name,
-                source_ids=publication_source_ids,
-                publish_corroboration=should_publish_corroboration,
-                publish_artifacts_targets=publish_artifacts_targets,
-                full_address_artifact_rebuild=full_address_artifact_rebuild,
-                require_complete_global_profile_fence=bool(task.get("require_complete_global_profile_fence")),
-                validated_publication_candidate=(validated_publication_candidate),
-            )
-        else:
-            publish_metric_by_name = await _publish_attested_provider_directory_profile(
-                run_id=run_id,
-                control_run_id=control_run_id,
-                metrics=publish_metric_by_name,
-                execution=profile_execution,
-                **({"registry_source_invocation": registry_source_invocation} if registry_source_invocation else {}),
-            )
-        if (
-            profile_execution is None
-            and _should_select_validated_artifacts(publish_artifacts_targets)
-            and len(requested_source_ids) == 1
-        ):
-            dataset_followup = await _source_local_dataset_followup_if_current(
-                source_ids=requested_source_ids,
-                expected_acquisition_root_run_id=None,
-            )
-            if dataset_followup is None:
-                raise RuntimeError("provider_directory_dataset_followup_current_dataset_missing")
-            publish_metric_by_name["dataset_followup"] = dataset_followup
-        ctx["context"]["audit"] = publish_metric_by_name
-        ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
-        print(
-            "PROVIDER_DIRECTORY_ARTIFACT_PUBLISH_DONE\t"
-            + json.dumps(publish_metric_by_name, sort_keys=True, default=str)
-        )
-        return publish_metric_by_name
-    await _clear_resource_rows_seen(run_id)
-
-    seed_rows: list[dict[str, Any]]
-    tmpdir = None
-    retest_tmpdir = None
-    retest_path = None
-    supplemental_retest_seed_rows: list[dict[str, Any]] = []
-    supplemental_catalog_seed_rows: list[dict[str, Any]] = []
-    supplemental_catalog_metric_by_name: dict[str, Any] = {
-        "enabled": include_supplemental_catalogs,
-        "rows": 0,
-        "catalogs": {},
-    }
-    await _mark_provider_directory_progress(
-        run_id,
-        phase="provider-directory resolving source catalog",
-        details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_CATALOG),
-        done=0,
-        total=1,
-        message="resolving Provider Directory source catalog",
-    )
-    directory_adapter = source_selection.requested_directory_adapter(requested_source_ids, source_query, census_request)
-    if directory_adapter is not None:
-        source_selection.require_directory_task(directory_adapter, task, test_mode=test_mode)
-        seed_rows = []
-    elif census_request is not None:
-        seed_rows = reviewed_census_seed_rows
-    elif test_mode and not task.get("seed_db_path") and not task.get("seed_db_url"):
-        seed_rows = [
-            {
-                "id": "test-cigna",
-                "org_name": "Cigna",
-                "plan_name": "test open fhir",
-                "api_base": "https://fhir.cigna.com/ProviderDirectory/v1",
-                "auth_type": "open",
-                "last_validated_status": "valid",
-                "data_quality_flag": "VERIFIED_REAL",
-                "source": "test_fixture",
-            }
-        ][: limit or 1]
-    else:
-        seed_path, tmpdir = _resolve_seed_db(
-            seed_db_path,
-            _clean_text(task.get("seed_db_url")),
-        )
-        if seed_path is None:
-            raise RuntimeError("Provider Directory seed database could not be resolved.")
-        seed_rows = _seed_rows_from_sqlite(
-            seed_path,
-            limit=None if (task.get("retest_results_path") or task.get("retest_results_url")) else limit,
-            source_query=source_query,
-        )
-    if census_request is None and directory_adapter is None:
-        retest_path, retest_tmpdir = _resolve_retest_results(
-            retest_results_path,
-            _clean_text(task.get("retest_results_url")),
-        )
-        if retest_path is not None:
-            supplemental_retest_seed_rows = _seed_rows_from_retest_results(
-                retest_path,
-                source_query=source_query,
-            )
-            seed_rows.extend(supplemental_retest_seed_rows)
-        if include_supplemental_catalogs:
-            (
-                supplemental_catalog_seed_rows,
-                supplemental_catalog_metric_by_name,
-            ) = _seed_rows_from_supplemental_catalogs(
-                source_query=source_query,
-                timeout=timeout,
-                amerihealth_caritas_catalog_path=_clean_text(task.get("amerihealth_caritas_catalog_path")),
-                amerihealth_caritas_catalog_url=_clean_text(task.get("amerihealth_caritas_catalog_url")),
-                contra_costa_catalog_path=_clean_text(task.get("contra_costa_catalog_path")),
-                contra_costa_catalog_url=_clean_text(task.get("contra_costa_catalog_url")),
-                cms_sma_endpoint_directory_path=_clean_text(task.get("cms_sma_endpoint_directory_path")),
-                cms_sma_endpoint_directory_url=_clean_text(task.get("cms_sma_endpoint_directory_url")),
-            )
-            supplemental_catalog_metric_by_name["enabled"] = True
-            seed_rows.extend(supplemental_catalog_seed_rows)
-
-    proxy_token, proxy_run = source_proxy.enter_run(sys.modules[__name__])
-    try:
-        source_rows = _dedupe_source_rows([_source_row_from_seed(seed_record) for seed_record in seed_rows])
-        if directory_adapter is not None:
-            source_rows = [directory_adapter.source_row(_now())]
-        elif census_request is None:
-            source_rows = [
-                source_record
-                for source_record in source_rows
-                if source_record.get("source_id") not in source_selection.DIRECTORY_SOURCE_IDS
-            ]
-        catalog_source_rows = source_rows
-        source_rows = _scope_source_rows(source_rows, requested_source_ids)
-        if limit and (task.get("retest_results_path") or task.get("retest_results_url")):
-            source_rows = source_rows[:limit]
-        require_source_selection(source_rows)
-        census_contract = (
-            bind_current_version_census_contract(census_request, source_rows) if census_request is not None else None
-        )
-        for source_record in source_rows:
-            _validate_current_version_census_source_transport(source_record)
-        await proxy_run.prepare(source_rows, endpoint_scope=provider_directory_endpoint_scope)
-        if proxy_run.bindings:
-            proxy_run.attach_audit(ctx["context"].setdefault("audit", {}))
-        async with _source_http_session_scope(force=True) if proxy_run.bindings else contextlib.nullcontext():
-            source_rows = await source_selection.qualify_stale_isolated_source(
-                sys.modules[__name__], source_rows, task, timeout=timeout, run_id=run_id
-            )
-        require_source_selection(source_rows)
-        endpoint_rows_seeded = await _upsert_provider_directory_source_rows(
-            source_rows,
-            require_reviewed_subset_generation=bool(
-                census_contract is not None and census_contract.is_server_issued_subset_v3
-            ),
-        )
-        await _assert_persisted_reviewed_partition_generations(source_rows)
-        stale_source_deletion_by_type = {}
-        protected_source_ids: list[str] = []
-        missing_protected_source_ids: list[str] = []
-        if _is_source_catalog_stale_cleanup_enabled(
-            stale_cleanup=should_cleanup_stale_rows,
-            full_refresh=full_refresh,
-            source_query=source_query,
-            limit=limit,
-            requested_source_ids=requested_source_ids,
-            retest_results_configured=retest_path is not None,
-        ):
-            protected_source_ids = _configured_catalog_protected_source_ids(task, catalog_source_rows)
-            catalog_cleanup_result = await _delete_stale_provider_directory_source_catalog(
-                [source_record["source_id"] for source_record in source_rows],
-                protected_source_ids=protected_source_ids,
-            )
-            stale_source_deletion_by_type = catalog_cleanup_result["deleted"]
-            missing_protected_source_ids = catalog_cleanup_result["protected_source_ids_missing"]
-        metrics_by_key: dict[str, Any] = {
-            "sources_seeded": len(source_rows),
-            "api_endpoints_seeded": endpoint_rows_seeded,
-            "source_ids": requested_source_ids,
-            "supplemental_retest_sources_considered": len(supplemental_retest_seed_rows),
-            "supplemental_catalog_sources_considered": len(supplemental_catalog_seed_rows),
-            "supplemental_catalogs": supplemental_catalog_metric_by_name,
-            "stale_source_rows_deleted": stale_source_deletion_by_type,
-            "protected_source_ids": protected_source_ids,
-            "protected_source_ids_missing": missing_protected_source_ids,
-            "sources_probed": 0,
-            "valid_capability_sources": 0,
-            "resource_rows": {},
-            "full_refresh": full_refresh,
-            "resource_limit": resource_limit,
-            "linked_resource_limit": linked_resource_limit,
-            "linked_resource_deadline_seconds": linked_resource_deadline_seconds,
-            "resource_deadline_seconds": resource_deadline_seconds,
-            "page_limit": page_limit,
-            "page_count": page_count,
-            "stream_batch_size": stream_batch_size,
-            "bulk_export": use_bulk_export,
-            "bulk_export_max_pending_seconds": (bulk_export_max_pending_seconds),
-            "bulk_export_mode": _bulk_export_mode_metrics(use_bulk_export, {}),
-            "source_concurrency": source_concurrency,
-            "resource_scan_concurrency": resource_scan_concurrency,
-            "rest_http_keepalive": _is_source_http_keepalive_enabled(),
-            "rest_page_prefetch_requested": rest_page_prefetch,
-            "stale_cleanup": should_cleanup_stale_rows,
-            "publish_artifacts": should_publish_artifacts,
-            "publish_after_acquisition": publish_after_acquisition,
-            "publish_corroboration": should_publish_corroboration,
-            "pagination_checkpoints_enabled": is_pagination_checkpointing_enabled,
-            "publish_source_dataset_only": task.get("publish_source_dataset_only", False),
-            "defer_typed_materialization": should_defer_typed_materialization,
-            "retry_of_run_id": retry_of_run_id,
-            "provider_directory_pagination_root_run_id": pagination_root_run_id,
-            "restart_expired_current_census_slice": (restart_expired_current_census_slice),
-            "allow_retained_pagination_reset": allow_retained_pagination_reset,
-            "provider_directory_endpoint_scope": provider_directory_endpoint_scope,
-            "credential_config_file_configured": bool(credential_config_file),
-            "current_version_census_identity": (census_contract.identity() if census_contract is not None else None),
-        }
-        proxy_run.attach_audit(metrics_by_key)
-        ctx["context"]["audit"] = metrics_by_key
-        await _mark_provider_directory_progress(
-            run_id,
-            phase="provider-directory sources seeded",
-            details=_provider_directory_progress_details(stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_SOURCES),
-            done=1,
-            total=1,
-            message=f"seeded {len(source_rows)} Provider Directory source(s)",
-            metrics=metrics_by_key,
-        )
-        valid_source_ids: set[str] | None = None
-        probe_source_rows = _source_rows_allowed_for_probe(source_rows)
-        metrics_by_key["manual_only_sources_skipped_before_probe"] = len(source_rows) - len(probe_source_rows)
-        if not seed_only and probe and probe_source_rows:
-            probed, valid, valid_source_ids = await source_selection.probe_sources_with_session(
-                sys.modules[__name__],
-                probe_source_rows,
-                census_contract=census_contract,
-                proxy_run=proxy_run,
-                timeout=timeout,
-                concurrency=concurrency,
-                run_id=run_id,
-            )
-            metrics_by_key["sources_probed"] = probed
-            metrics_by_key["valid_capability_sources"] = valid
-        if not seed_only and import_resources and source_rows:
-            checkpoint_retry_source_ids = (
-                set(requested_source_ids)
-                if is_pagination_checkpointing_enabled and retry_of_run_id and pagination_root_run_id
-                else set()
-            )
-            importable, selection_metrics = _select_resource_import_sources(
-                source_rows,
-                valid_source_ids=valid_source_ids,
-                open_only=open_only,
-                include_auth_required=include_auth_required,
-                checkpoint_retry_source_ids=checkpoint_retry_source_ids,
-                requested_resource_types=resources,
-            )
-            metrics_by_key.update(selection_metrics)
-            if requested_source_ids and not importable:
-                selection_error = _requested_source_import_empty_error(
-                    requested_source_ids,
-                    selection_metrics,
-                )
-                metrics_by_key["requested_source_import_error"] = selection_error
-                ctx["context"]["audit"] = metrics_by_key
-                raise RuntimeError(selection_error)
-            try:
-                resolved_endpoint_scope = _validate_provider_directory_endpoint_scope(
-                    importable,
-                    provider_directory_endpoint_scope,
-                )
-            except RuntimeError as endpoint_scope_error:
-                metrics_by_key["provider_directory_endpoint_scope_error"] = str(endpoint_scope_error)
-                ctx["context"]["audit"] = metrics_by_key
-                raise
-            metrics_by_key["provider_directory_endpoint_scope_resolved"] = resolved_endpoint_scope
-            source_import_groups = _group_resource_import_sources(
-                importable,
-                linked_resource_limit=linked_resource_limit,
-            )
-            metrics_by_key["source_import_groups_attempted"] = len(source_import_groups)
-            metrics_by_key["source_import_duplicate_sources_collapsed"] = len(importable) - len(source_import_groups)
-
-            async def resource_progress(
-                done: int,
-                total: int,
-                counts: dict[str, int],
-                details: dict[str, Any] | None = None,
-            ) -> None:
-                """Publish progress for the active provider-directory resource."""
-                metrics_by_key["resource_rows"] = counts
-                metrics_by_key["resource_fetch_completed_source_ids"] = {
-                    resource_type: sorted(source_ids)
-                    for resource_type, source_ids in sorted(completed_source_ids_by_resource.items())
-                }
-                active_source_groups = details.get("active_source_groups", []) if isinstance(details, dict) else []
-                metrics_by_key["active_source_groups"] = active_source_groups
-                active_preview = ", ".join(
-                    (
-                        f"{group.get('sample_org_name') or group.get('sample_source_id')}:"
-                        f"{group.get('current_resource') or 'starting'}"
-                    )
-                    for group in active_source_groups[:3]
-                )
-                active_suffix = f"; active={active_preview}" if active_preview else ""
-                await _mark_provider_directory_progress(
-                    run_id,
-                    phase="provider-directory importing resources",
-                    done=done,
-                    total=total,
-                    message=(
-                        f"imported resources for {done}/{total} source group(s); "
-                        f"rows_written={sum(counts.values())}"
-                        f"{active_suffix}"
-                    ),
-                    details=_provider_directory_progress_details(
-                        {"active_source_groups": active_source_groups},
-                        stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT,
-                        counters=stage2_progress.merged_progress_counters(counts, done, total, details),
-                    ),
-                    metrics=metrics_by_key,
-                )
-
-            await _mark_provider_directory_progress(
-                run_id,
-                phase="provider-directory importing resources",
-                done=0,
-                total=max(len(source_import_groups), 1),
-                message=f"importing resources from {len(source_import_groups)} source group(s)",
-                details=_provider_directory_progress_details(
-                    stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT,
-                    counters={
-                        "resource_rows_written": 0,
-                        "source_groups_completed": 0,
-                        "source_groups_total": len(source_import_groups),
-                    },
-                ),
-                metrics=metrics_by_key,
-            )
-            completed_source_ids_by_resource: dict[str, set[str]] = {}
-            retry_not_before_by_resource: dict[str, str] = {}
-            pagination_resume_required_entries: set[str] = set()
-            metrics_by_key["resource_rows"] = {}
-            if importable:
-                metrics_by_key["resource_rows"] = await _import_resources_with_source_http_session(
-                    importable,
-                    rest_page_prefetch=rest_page_prefetch,
-                    publish_source_dataset_only=task.get("publish_source_dataset_only", False),
-                    resources=resources,
-                    per_resource_limit=resource_limit,
-                    page_limit=page_limit,
-                    page_count=page_count,
-                    timeout=timeout,
-                    run_id=run_id,
-                    linked_resource_limit=linked_resource_limit,
-                    linked_resource_concurrency=concurrency,
-                    linked_resource_deadline_seconds=linked_resource_deadline_seconds,
-                    resource_deadline_seconds=resource_deadline_seconds,
-                    linked_counts=metrics_by_key.setdefault("linked_resource_rows", {}),
-                    resource_fetch_stats=metrics_by_key.setdefault("resource_fetch_stats", {}),
-                    source_candidate_handoffs=metrics_by_key.setdefault("source_candidate_handoffs", {}),
-                    resource_completion=completed_source_ids_by_resource,
-                    resource_retry_not_before=retry_not_before_by_resource,
-                    stale_counts=metrics_by_key.setdefault("stale_resource_rows_deleted", {}),
-                    stale_cleanup=should_cleanup_stale_rows,
-                    stream_batch_size=stream_batch_size,
-                    source_concurrency=source_concurrency,
-                    resource_scan_concurrency=resource_scan_concurrency,
-                    bulk_export=use_bulk_export,
-                    bulk_export_max_pending_seconds=(bulk_export_max_pending_seconds),
-                    cancel_ctx=ctx,
-                    cancel_task={**task, "run_id": run_id},
-                    progress_callback=resource_progress,
-                    preserve_seen_stage=bool(seen_stage_table_for_publish),
-                    is_pagination_checkpointing_enabled=is_pagination_checkpointing_enabled,
-                    defer_typed_materialization=should_defer_typed_materialization,
-                    retry_of_run_id=retry_of_run_id,
-                    pagination_root_run_id=pagination_root_run_id,
-                    pagination_resume_required=pagination_resume_required_entries,
-                    provider_directory_endpoint_scope=provider_directory_endpoint_scope,
-                    require_complete_resources=(full_refresh and resource_limit <= 0 and page_limit <= 0),
-                    restart_expired_current_census_slice=(restart_expired_current_census_slice),
-                    allow_retained_pagination_reset=allow_retained_pagination_reset,
-                    import_completion=task.get("import_completion"),
-                )
-            if retry_not_before_by_resource:
-                metrics_by_key["provider_directory_retry_not_before_by_resource"] = dict(
-                    sorted(retry_not_before_by_resource.items())
-                )
-                metrics_by_key[SOURCE_RETRY_NOT_BEFORE_METRIC] = max(retry_not_before_by_resource.values())
-            metrics_by_key["bulk_export_mode"] = _bulk_export_mode_metrics(
-                use_bulk_export,
-                metrics_by_key.get("resource_fetch_stats") or {},
-            )
-            metrics_by_key["plan_graph_complete_resource_fetches"] = _resource_fetch_metric_total(
-                metrics_by_key.get("resource_fetch_stats") or {},
-                "plan_graph_complete_sources",
-            )
-            metrics_by_key["collection_complete_resource_fetches"] = _resource_fetch_metric_total(
-                metrics_by_key.get("resource_fetch_stats") or {},
-                "collection_complete_sources",
-            )
-            metrics_by_key["resource_fetch_completed_source_ids"] = {
-                resource_type: sorted(source_ids)
-                for resource_type, source_ids in sorted(completed_source_ids_by_resource.items())
-            }
-            if pagination_resume_required_entries:
-                required_entries = sorted(pagination_resume_required_entries)
-                metrics_by_key["pagination_resume_required"] = required_entries
-                ctx["context"]["audit"] = metrics_by_key
-                raise RuntimeError(f"{PAGINATION_RESUME_REQUIRED_ERROR}:" + ",".join(required_entries))
-            metrics_by_key["sources_import_attempted"] = len(importable)
-            if should_publish_artifacts or publish_after_acquisition:
-                artifact_source_ids = requested_source_ids
-                if not artifact_source_ids:
-                    artifact_source_ids = [
-                        importable_source["source_id"]
-                        for importable_source in importable
-                        if _clean_text(importable_source.get("source_id")) is not None
-                    ]
-                required_publish_resources = [
-                    resource_type
-                    for resource_type in ("PractitionerRole", "Practitioner", "Location")
-                    if resource_type in resources
-                ]
-                resource_fetch_stats_by_resource = metrics_by_key.get("resource_fetch_stats") or {}
-                completion_tracking_available = bool(completed_source_ids_by_resource) or bool(
-                    resource_fetch_stats_by_resource
-                )
-                if required_publish_resources and completion_tracking_available:
-                    publishable_artifact_source_ids = [
-                        source_id
-                        for source_id in artifact_source_ids
-                        if all(
-                            source_id in completed_source_ids_by_resource.get(resource_type, set())
-                            for resource_type in required_publish_resources
-                        )
-                    ]
-                else:
-                    publishable_artifact_source_ids = list(artifact_source_ids)
-                metrics_by_key["publishable_artifact_source_ids"] = publishable_artifact_source_ids
-                skipped_artifact_source_ids = sorted(set(artifact_source_ids) - set(publishable_artifact_source_ids))
-                if skipped_artifact_source_ids:
-                    metrics_by_key["artifact_publish_skipped_source_ids"] = skipped_artifact_source_ids
-                    metrics_by_key["artifact_publish_required_resources"] = required_publish_resources
-                if required_publish_resources and not publishable_artifact_source_ids:
-                    skip_payload_by_metric = {
-                        "skipped": True,
-                        "reason": "critical_resource_fetch_incomplete",
-                        "required_resources": required_publish_resources,
-                        "source_ids": artifact_source_ids,
-                    }
-                    metrics_by_key["location_contacts_backfilled"] = skip_payload_by_metric
-                    metrics_by_key["location_coordinates_backfilled"] = skip_payload_by_metric
-                    metrics_by_key["location_address_keys_stamped"] = skip_payload_by_metric
-                    metrics_by_key["location_archive"] = skip_payload_by_metric
-                    metrics_by_key["address_overlay"] = skip_payload_by_metric
-                    metrics_by_key["network_catalog"] = skip_payload_by_metric
-                    metrics_by_key["ptg_corroboration_view_published"] = False
-                    metrics_by_key["ptg_corroboration_view_skipped"] = skip_payload_by_metric
-                else:
-                    metrics_by_key = await _publish_selected_provider_directory_artifacts(
-                        run_id=run_id,
-                        metrics=metrics_by_key,
-                        source_ids=publishable_artifact_source_ids,
-                        seen_table=seen_stage_table_for_publish,
-                        publish_after_acquisition=publish_after_acquisition,
-                        publish_corroboration=should_publish_corroboration,
-                        publish_artifacts_targets=publish_artifacts_targets,
-                    )
-            else:
-                metrics_by_key["location_contacts_backfilled"] = {
-                    "skipped": True,
-                    "reason": "publish_artifacts_disabled",
-                }
-                metrics_by_key["location_coordinates_backfilled"] = {
-                    "skipped": True,
-                    "reason": "publish_artifacts_disabled",
-                }
-                metrics_by_key["location_address_keys_stamped"] = 0
-                metrics_by_key["location_archive"] = {"skipped": True, "reason": "publish_artifacts_disabled"}
-                metrics_by_key["ptg_corroboration_view_published"] = False
-            source_local_ids = list(requested_source_ids)
-            if not source_local_ids and len(importable) == 1:
-                source_id = _clean_text(importable[0].get("source_id"))
-                source_local_ids = [source_id] if source_id is not None else []
-            importable_ids = sorted(
-                {
-                    _clean_text(src_rec.get("source_id"))
-                    for src_rec in importable
-                    if _clean_text(src_rec.get("source_id"))
-                }
-            )
-            incremental_baseline.apply_run_update_check_metrics(
-                metrics_by_key, ctx, source_ids=importable_ids or source_local_ids, force_reimport=is_force_reimport
-            )
-            checked_id_set = set((ctx.get("context") or {}).get("audit", {}).get("unchanged_checked_source_ids") or ())
-            unstamped_ids = [sid for sid in importable_ids if sid not in checked_id_set]
-            if unstamped_ids:
-                await incremental_baseline.record_source_update_check_timestamp(
-                    db, _schema(), unstamped_ids, run_id=run_id
-                )
-            # Detached candidates resolve followups only after protected publication.
-            if not metrics_by_key.get("source_candidate_handoffs"):
-                profile_followup = await _source_local_profile_followup_if_current(
-                    source_ids=source_local_ids,
-                    expected_acquisition_root_run_id=(pagination_root_run_id or run_id),
-                )
-                if profile_followup is not None:
-                    metrics_by_key["profile_followup"] = profile_followup
-            if _has_dataset_publication_followup_trigger(
-                metrics_by_key,
-                source_local_ids,
-                importable,
-            ):
-                dataset_followup = await _source_local_dataset_followup_if_current(
-                    source_ids=source_local_ids,
-                    expected_acquisition_root_run_id=(pagination_root_run_id or run_id),
-                )
-                from process.provider_directory_generic_source_artifacts import record_dataset_followup
-
-                record_dataset_followup(task, metrics_by_key, dataset_followup)
-        ctx["context"]["audit"] = metrics_by_key
-        ctx["context"]["run"] = ctx["context"].get("run", 0) + 1
-        print(
-            "Provider Directory FHIR import done: "
-            f"sources_seeded={metrics_by_key['sources_seeded']} "
-            f"sources_probed={metrics_by_key['sources_probed']} "
-            f"valid_capability_sources={metrics_by_key['valid_capability_sources']} "
-            f"resource_rows={metrics_by_key['resource_rows']}"
-        )
-        print("PROVIDER_DIRECTORY_FHIR_IMPORT_DONE\t" + json.dumps(metrics_by_key, sort_keys=True, default=str))
-        return metrics_by_key
-    finally:
-        if proxy_run.bindings:
-            proxy_run.attach_audit(ctx["context"].setdefault("audit", {}))
-        source_proxy.exit_run(proxy_token)
-        if seen_stage_table_for_publish:
-            await _drop_import_seen_stage_table(seen_stage_table_for_publish)
-        await _clear_resource_rows_seen(run_id)
-        if tmpdir is not None:
-            tmpdir.cleanup()
-        if retest_tmpdir is not None:
-            retest_tmpdir.cleanup()
+    return await _run_provider_directory_fhir_data_impl(ctx, task)
 
 
 process_data = process_provider_directory_fhir_data
 process_data.__name__ = "process_data"
-
-
-async def startup(ctx: dict[str, Any]) -> None:
-    """Initialize provider-directory process dependencies."""
-    ctx.setdefault("context", {})
-    ctx["context"].setdefault("run", 0)
-    ctx["context"].setdefault("start", _now())
-    ctx["import_date"] = _normalize_import_id(ctx.get("import_date"))
-    await ensure_database(bool(ctx["context"].get("test_mode", False)))
-    # Admitted job execution performs the capability-dependent layout preflight.
-
-
-async def shutdown(ctx: dict[str, Any]) -> None:
-    """Release provider-directory process dependencies."""
-    ctx.setdefault("context", {})["finished_at"] = _now().isoformat()
-
-
-async def run_provider_directory_fhir_command(
-    **command_fields: Any,
-) -> dict[str, Any]:
-    """Run the provider-directory import command."""
-    options = _ProviderDirectoryFhirCommandOptions(**command_fields)
-    runtime_context_by_key: dict[str, Any] = {"context": {"test_mode": options.test_mode}}
-    command_options = asdict(options)
-    task_by_field = _apply_provider_directory_refresh_preset(command_options)
-    if options.provider_directory_acquisition_strategy == "server-issued-traversal-subset":
-        task_by_field["provider_directory_reviewed_root_policy"] = ReviewedRootPolicy(1).document()
-    census_request = current_version_census_request(
-        task_by_field,
-        allowed_resources=DEFAULT_RESOURCES,
-    )
-    _provider_directory_artifact_publication_source_scope(
-        task_by_field,
-        census_request,
-    )
-    if census_request is None:
-        await startup(runtime_context_by_key)
-    try:
-        return await process_data(runtime_context_by_key, task_by_field)
-    finally:
-        await shutdown(runtime_context_by_key)
-
-
-bind_command_signature(run_provider_directory_fhir_command, ProviderDirectoryFhirCommandOptions)
-
-
 main = run_provider_directory_fhir_command
 main.__name__ = "main"
-
-
-def _scope_source_rows(
-    source_rows: list[dict[str, Any]],
-    requested_source_ids: list[str],
-) -> list[dict[str, Any]]:
-    if not requested_source_ids:
-        # This registered endpoint is human-start only until a scheduled import is explicitly enabled.
-        return [
-            row
-            for row in source_rows
-            if _canonical_base(row.get("canonical_api_base") or row.get("api_base")) != anthem.API_BASE
-        ]
-    rows_by_source_id = {source_id: row for row in source_rows if (source_id := _clean_text(row.get("source_id")))}
-    missing_source_ids = [source_id for source_id in requested_source_ids if source_id not in rows_by_source_id]
-    if missing_source_ids:
-        raise ValueError(
-            "Provider Directory source_id not found in resolved source catalog: " + ", ".join(missing_source_ids)
-        )
-    return [rows_by_source_id[source_id] for source_id in requested_source_ids]
-
-
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_LIMIT = 16
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CATALOG_SCAN_LIMIT = 512
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_HISTORY_LIMIT = 16384
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_CLEANUP_MIN_AGE_SECONDS = 6 * 60 * 60
-
-
-async def _address_alias_generation(schema: str) -> int:
-    """Return the validated generation used by offline serving artifacts."""
-    row = await db.first(address_alias_sql.active_alias_generation_sql(schema=schema))
-    if row is None:
-        raise RuntimeError("address alias singleton state is missing")
-    if int(row.schema_version) != address_alias_sql.ADDRESS_ALIAS_SCHEMA_VERSION:
-        raise RuntimeError(f"unsupported address alias schema version: {row.schema_version}")
-    if int(row.active_ruleset_version) != address_alias_sql.ADDRESS_ALIAS_RULESET_VERSION:
-        raise RuntimeError(f"unsupported address alias ruleset: {row.active_ruleset_version}")
-    return int(row.generation)
-
-
-async def _address_alias_artifact_generation(
-    schema: str,
-    artifact_name: str,
-) -> int:
-    """Return the alias generation last materialized into one serving artifact."""
-    value = await db.scalar(
-        f"""
-        SELECT generation
-        FROM {_qt(schema, address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE)}
-        WHERE artifact_name = :artifact_name;
-        """,
-        artifact_name=artifact_name,
-    )
-    if value is None:
-        raise RuntimeError(f"address alias artifact receipt is missing: {artifact_name}")
-    return int(value)
-
-
-async def _record_address_alias_artifact_generation(
-    stage: ProviderDirectoryPreparedArtifactStage,
-) -> None:
-    """Advance ordinary publication revision inside its existing atomic cutover."""
-    if stage.target_relation in {profile_artifact.PROFILE_TABLE, profile_artifact.PROFILE_EVIDENCE_TABLE}:
-        return
-    await db.status(
-        f"""
-        INSERT INTO {_qt(stage.schema, address_alias_sql.ADDRESS_ALIAS_ARTIFACT_STATE_TABLE)} AS prior (
-            artifact_name,
-            generation,
-            updated_at
-        )
-        VALUES (:artifact_name, :generation, clock_timestamp())
-        ON CONFLICT (artifact_name) DO UPDATE
-        SET generation = EXCLUDED.generation,
-            updated_at = GREATEST(EXCLUDED.updated_at, prior.updated_at + interval '1 microsecond');
-        """,
-        artifact_name=stage.target_relation,
-        generation=(stage.build_fence.alias_generation or 0) if stage.build_fence is not None else 0,
-    )
-
-
-def _address_overlay_stage_table_name(run_id: str | None = None) -> str:
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    owner_run_id = overlay_stage_ops.resolve_overlay_stage_owner_run_id(sys.modules[__name__], run_id)
-    if owner_run_id:
-        owner_token = _address_overlay_stage_owner_token(owner_run_id)
-        nonce = os.urandom(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_NONCE_HEX_LENGTH // 2).hex()
-        digest = f"{owner_token}{nonce}"
-    else:
-        raw_identifier = f"full:{os.getpid()}:{time.time_ns()}:{os.urandom(8).hex()}"
-        digest = hashlib.sha1(raw_identifier.encode("utf-8", errors="ignore")).hexdigest()[
-            :PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_IDENTIFIER_HEX_LENGTH
-        ]
-    return f"{PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_PREFIX}_{digest}"
-
-
-def provider_directory_address_overlay_table_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
-    """Create the compact Provider Directory address overlay relation."""
-    schema = db_schema if db_schema is not None else _schema()
-    table_ref = _qt(schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    return f"""
-    CREATE TABLE IF NOT EXISTS {table_ref} (
-        source_record_id varchar PRIMARY KEY,
-        source_id varchar(64) NOT NULL,
-        last_seen_run_id varchar(64),
-        resource_type varchar(64) NOT NULL,
-        resource_id varchar(256) NOT NULL,
-        npi bigint NOT NULL,
-        address_key uuid NOT NULL,
-        premise_key uuid,
-        first_line varchar,
-        second_line varchar,
-        city_name varchar,
-        state_name varchar,
-        state_code varchar(2),
-        postal_code varchar,
-        country_code varchar,
-        telephone_number varchar,
-        fax_number varchar,
-        phone_number varchar(15),
-        fax_number_digits varchar(15),
-        lat numeric,
-        long numeric,
-        formatted_address varchar,
-        formatted_address_version smallint,
-        formatted_address_source varchar(32),
-        address_precision varchar(32) NOT NULL DEFAULT 'street',
-        source_updated_at timestamp,
-        published_at timestamp NOT NULL DEFAULT now(),
-        member_record_ids varchar[]
-    );
-    """
-
-
-def address_overlay_coordinate_columns_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
-    """Add optional coordinate columns to older Provider Directory overlay tables."""
-    return overlay_schema.coordinate_columns_sql(
-        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
-    )
-
-
-def address_overlay_formatted_address_columns_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
-    """Add archive-backed formatted-address columns to older overlay tables."""
-    return overlay_schema.formatted_address_columns_sql(
-        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
-    )
-
-
-def address_overlay_premise_key_column_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
-    """Add the archive-backed premise key to older overlay tables."""
-    return overlay_schema.premise_key_column_sql(
-        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
-    )
-
-
-def address_overlay_member_column_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
-    """Add nullable member_record_ids to older Provider Directory overlay tables."""
-    return overlay_schema.member_record_ids_column_sql(
-        _schema() if db_schema is None else db_schema, table_name or PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
-    )
-
-
-async def _ensure_provider_directory_address_overlay_table(schema: str) -> None:
-    await overlay_schema.ensure_address_overlay_table(sys.modules[__name__], schema)
-
-
-def _address_overlay_index_name(table_name: str, suffix: str) -> str:
-    return _bounded_identifier(f"{table_name}_{suffix}")
-
-
-async def _create_provider_directory_address_overlay_indexes(
-    schema: str,
-    table_name: str,
-    *,
-    include_premise_index: bool = False,
-    include_scope_index: bool = False,
-    parallel: bool = False,
-) -> None:
-    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
-
-    await overlay_alias_fast.create_overlay_indexes(
-        sys.modules[__name__],
-        schema,
-        table_name,
-        include_premise_index=include_premise_index,
-        include_scope_index=include_scope_index,
-        parallel=parallel,
-    )
-
-
-async def _create_address_overlay_stage_indexes(schema: str, stage_table: str) -> None:
-    await overlay_keys.report_step("building indexes")
-    await _create_provider_directory_address_overlay_indexes(
-        schema,
-        stage_table,
-        include_premise_index=True,
-        include_scope_index=True,
-        parallel=True,
-    )
-
-
-async def _rename_address_overlay_stage_indexes(schema: str, stage_table: str) -> None:
-    from process.provider_directory_address_overlay_verify import rename_overlay_indexes
-
-    await rename_overlay_indexes(sys.modules[__name__], schema, stage_table, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-
-
-async def _address_overlay_scope_sources(
-    schema: str,
-    *,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-) -> list[str]:
-    cleaned = _clean_source_id_list(source_ids)
-    if cleaned or not run_id:
-        return cleaned
-    rows = await db.all(
-        f"""
-        SELECT DISTINCT source_id
-          FROM (
-                SELECT source_id FROM {_qt(schema, "provider_directory_organization")} WHERE last_seen_run_id = :run_id
-                UNION
-                SELECT source_id FROM {_qt(schema, "provider_directory_practitioner")} WHERE last_seen_run_id = :run_id
-                UNION
-                SELECT source_id FROM {_qt(schema, "provider_directory_practitioner_role")} WHERE last_seen_run_id = :run_id
-                UNION
-                SELECT source_id FROM {_qt(schema, "provider_directory_organization_affiliation")} WHERE last_seen_run_id = :run_id
-          ) AS scoped
-         WHERE source_id IS NOT NULL
-         ORDER BY source_id;
-        """,
-        run_id=run_id,
-    )
-    return _clean_source_id_list([row[0] for row in rows])
-
-
-ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
-    INSERT INTO {stage_ref} ({columns})
-    WITH organization_address_rows AS (
-        SELECT
-            ('provider_directory_fhir:organization_address:' || organization.source_id || ':' ||
-                organization.resource_id || ':' || addr.ordinal::varchar)::varchar AS source_record_id,
-            organization.source_id::varchar AS source_id,
-            organization.last_seen_run_id::varchar AS last_seen_run_id,
-            'Organization'::varchar AS resource_type,
-            organization.resource_id::varchar AS resource_id,
-            organization.npi::bigint AS npi,
-            {qschema}.addr_key_v1(
-                NULLIF(TRIM(addr.value->'line'->>0), ''),
-                NULLIF(TRIM(addr.value->'line'->>1), ''),
-                NULLIF(TRIM(addr.value->>'city'), ''),
-                NULLIF(TRIM(addr.value->>'state'), ''),
-                NULLIF(TRIM(addr.value->>'postalCode'), ''),
-                {org_address_country_expr}
-            ) AS address_key,
-            NULLIF(TRIM(addr.value->'line'->>0), '')::varchar AS first_line,
-            NULLIF(TRIM(addr.value->'line'->>1), '')::varchar AS second_line,
-            NULLIF(TRIM(addr.value->>'city'), '')::varchar AS city_name,
-            NULLIF(TRIM(addr.value->>'state'), '')::varchar AS state_name,
-            {qschema}.addr_state_code_v1(NULLIF(TRIM(addr.value->>'state'), ''))::varchar AS state_code,
-            NULLIF(TRIM(addr.value->>'postalCode'), '')::varchar AS postal_code,
-            {org_address_country_expr}::varchar AS country_code,
-            org_phone.telephone_number::varchar AS telephone_number,
-            org_fax.fax_number::varchar AS fax_number,
-            {org_phone_number_expr}::varchar AS phone_number,
-            {org_fax_number_expr}::varchar AS fax_number_digits,
-            NULL::numeric AS lat,
-            NULL::numeric AS long,
-            'street'::varchar AS address_precision,
-            organization.updated_at AS source_updated_at,
-            now() AS published_at
-          FROM {organization_table} AS organization
-          JOIN LATERAL jsonb_array_elements(
-                COALESCE(organization.address_json::jsonb, '[]'::jsonb)
-          ) WITH ORDINALITY AS addr(value, ordinal) ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS telephone_number
-                FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'phone'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS org_phone ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS fax_number
-                FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'fax'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS org_fax ON TRUE
-         WHERE organization.npi BETWEEN 1000000000 AND 9999999999
-           AND organization.active IS DISTINCT FROM false
-           AND NULLIF(TRIM(addr.value->'line'->>0), '') IS NOT NULL
-           AND NULLIF(TRIM(addr.value->>'city'), '') IS NOT NULL
-           AND NULLIF(TRIM(addr.value->>'postalCode'), '') IS NOT NULL
-           {org_scope}
-    ), practitioner_location_rows AS (
-        SELECT
-            ('provider_directory_fhir:practitioner_role:' || role.source_id || ':' ||
-                role.resource_id || ':' || loc.resource_id)::varchar AS source_record_id,
-            role.source_id::varchar AS source_id,
-            role.last_seen_run_id::varchar AS last_seen_run_id,
-            'PractitionerRole'::varchar AS resource_type,
-            role.resource_id::varchar AS resource_id,
-            COALESCE(practitioner.npi, role.npi)::bigint AS npi,
-            CASE
-                WHEN loc.address_key ~* '{uuid_re}' THEN loc.address_key::uuid
-                ELSE {qschema}.addr_key_v1(
-                    loc.first_line,
-                    loc.second_line,
-                    loc.city_name,
-                    COALESCE(NULLIF(loc.state_name, ''), loc.state_code),
-                    loc.postal_code,
-                    {location_country_expr}
-                )
-            END AS address_key,
-            loc.first_line::varchar AS first_line,
-            loc.second_line::varchar AS second_line,
-            loc.city_name::varchar AS city_name,
-            COALESCE(NULLIF(loc.state_name, ''), loc.state_code)::varchar AS state_name,
-            loc.state_code::varchar AS state_code,
-            loc.postal_code::varchar AS postal_code,
-            {location_country_expr}::varchar AS country_code,
-            COALESCE(
-                CASE
-                    WHEN loc.phone_number IS NOT NULL THEN loc.telephone_number
-                END,
-                role_phone.telephone_number,
-                practitioner_phone.telephone_number
-            )::varchar AS telephone_number,
-            COALESCE(
-                role_fax.fax_number,
-                loc.fax_number,
-                practitioner_fax.fax_number
-            )::varchar AS fax_number,
-            COALESCE(
-                loc.phone_number,
-                {role_phone_number_expr},
-                {practitioner_phone_number_expr}
-            )::varchar AS phone_number,
-            COALESCE(
-                {role_fax_number_expr},
-                loc.fax_number_digits,
-                {practitioner_fax_number_expr}
-            )::varchar AS fax_number_digits,
-            {location_lat_expr} AS lat,
-            {location_long_expr} AS long,
-            'street'::varchar AS address_precision,
-            COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at,
-            now() AS published_at
-          FROM {practitioner_role_table} AS role
-          JOIN {practitioner_table} AS practitioner
-            ON practitioner.source_id = role.source_id
-           AND practitioner.resource_id = NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '')
-          JOIN LATERAL (
-              {role_location_refs_sql}
-          ) AS location_ref ON TRUE
-          JOIN {location_table} AS loc
-            ON loc.source_id = role.source_id
-           AND loc.resource_id = NULLIF(regexp_replace(location_ref.value, '^.*/', ''), '')
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS telephone_number
-                FROM jsonb_array_elements(COALESCE(role.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'phone'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS role_phone ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS fax_number
-                FROM jsonb_array_elements(COALESCE(role.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'fax'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS role_fax ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS telephone_number
-                FROM jsonb_array_elements(COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'phone'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS practitioner_phone ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS fax_number
-                FROM jsonb_array_elements(COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'fax'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS practitioner_fax ON TRUE
-         WHERE COALESCE(practitioner.npi, role.npi) BETWEEN 1000000000 AND 9999999999
-           AND practitioner.active IS DISTINCT FROM false
-           AND role.active IS DISTINCT FROM false
-           AND (loc.status IS NULL OR lower(loc.status) <> 'inactive')
-           AND NULLIF(TRIM(loc.first_line), '') IS NOT NULL
-           AND NULLIF(TRIM(loc.city_name), '') IS NOT NULL
-           AND NULLIF(TRIM(loc.postal_code), '') IS NOT NULL
-           {role_scope}
-    ), affiliation_location_rows AS (
-        SELECT
-            ('provider_directory_fhir:organization_affiliation:' || affiliation.source_id || ':' ||
-                affiliation.resource_id || ':' || loc.resource_id)::varchar AS source_record_id,
-            affiliation.source_id::varchar AS source_id,
-            affiliation.last_seen_run_id::varchar AS last_seen_run_id,
-            'OrganizationAffiliation'::varchar AS resource_type,
-            affiliation.resource_id::varchar AS resource_id,
-            organization.npi::bigint AS npi,
-            CASE
-                WHEN loc.address_key ~* '{uuid_re}' THEN loc.address_key::uuid
-                ELSE {qschema}.addr_key_v1(
-                    loc.first_line,
-                    loc.second_line,
-                    loc.city_name,
-                    COALESCE(NULLIF(loc.state_name, ''), loc.state_code),
-                    loc.postal_code,
-                    {location_country_expr}
-                )
-            END AS address_key,
-            loc.first_line::varchar AS first_line,
-            loc.second_line::varchar AS second_line,
-            loc.city_name::varchar AS city_name,
-            COALESCE(NULLIF(loc.state_name, ''), loc.state_code)::varchar AS state_name,
-            loc.state_code::varchar AS state_code,
-            loc.postal_code::varchar AS postal_code,
-            {location_country_expr}::varchar AS country_code,
-            COALESCE(
-                CASE WHEN loc.phone_number IS NOT NULL THEN loc.telephone_number END,
-                organization_phone.telephone_number,
-                affiliation_phone.telephone_number
-            )::varchar AS telephone_number,
-            COALESCE(
-                loc.fax_number,
-                organization_fax.fax_number,
-                affiliation_fax.fax_number
-            )::varchar AS fax_number,
-            COALESCE(
-                loc.phone_number,
-                {organization_phone_number_expr},
-                {affiliation_phone_number_expr}
-            )::varchar AS phone_number,
-            COALESCE(
-                loc.fax_number_digits,
-                {organization_fax_number_expr},
-                {affiliation_fax_number_expr}
-            )::varchar AS fax_number_digits,
-            {location_lat_expr} AS lat,
-            {location_long_expr} AS long,
-            'street'::varchar AS address_precision,
-            COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at,
-            now() AS published_at
-          FROM {affiliation_table} AS affiliation
-          JOIN LATERAL (
-              SELECT DISTINCT normalized_ref AS resource_id
-                FROM (
-                    VALUES
-                        (NULLIF(regexp_replace(COALESCE(affiliation.organization_ref, ''), '^.*/', ''), '')),
-                        (NULLIF(regexp_replace(COALESCE(affiliation.participating_organization_ref, ''), '^.*/', ''), ''))
-                ) AS refs(normalized_ref)
-               WHERE normalized_ref IS NOT NULL
-          ) AS organization_ref ON TRUE
-          JOIN {organization_table} AS organization
-            ON organization.source_id = affiliation.source_id
-           AND organization.resource_id = organization_ref.resource_id
-          JOIN LATERAL (
-              {affiliation_location_refs_sql}
-          ) AS location_ref ON TRUE
-          JOIN {location_table} AS loc
-            ON loc.source_id = affiliation.source_id
-           AND loc.resource_id = NULLIF(regexp_replace(location_ref.value, '^.*/', ''), '')
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS telephone_number
-                FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'phone'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS organization_phone ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS fax_number
-                FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'fax'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS organization_fax ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS telephone_number
-                FROM jsonb_array_elements(COALESCE(affiliation.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'phone'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS affiliation_phone ON TRUE
-          LEFT JOIN LATERAL (
-              SELECT telecom.value->>'value' AS fax_number
-                FROM jsonb_array_elements(COALESCE(affiliation.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-               WHERE telecom.value->>'system' = 'fax'
-                 AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-               LIMIT 1
-          ) AS affiliation_fax ON TRUE
-         WHERE organization.npi BETWEEN 1000000000 AND 9999999999
-           AND organization.active IS DISTINCT FROM false
-           AND affiliation.active IS DISTINCT FROM false
-           AND (loc.status IS NULL OR lower(loc.status) <> 'inactive')
-           AND NULLIF(TRIM(loc.first_line), '') IS NOT NULL
-           AND NULLIF(TRIM(loc.city_name), '') IS NOT NULL
-           AND NULLIF(TRIM(loc.postal_code), '') IS NOT NULL
-           {affiliation_scope}
-    )
-    SELECT DISTINCT ON (source_record_id)
-        source_record_id,
-        source_id,
-        last_seen_run_id,
-        resource_type,
-        resource_id,
-        npi,
-        address_key,
-        first_line,
-        second_line,
-        city_name,
-        state_name,
-        state_code,
-        postal_code,
-        country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        fax_number_digits,
-        lat,
-        long,
-        address_precision,
-        source_updated_at,
-        published_at
-      FROM (
-            SELECT * FROM organization_address_rows
-            UNION ALL
-            SELECT * FROM practitioner_location_rows
-            UNION ALL
-            SELECT * FROM affiliation_location_rows
-      ) AS overlay_rows
-     WHERE address_key IS NOT NULL
-     ORDER BY source_record_id, source_updated_at DESC NULLS LAST;
-    """
-
-
-def _address_overlay_contact_sql_context(
-    organization_prefix: str,
-    organization_phone_expr: str,
-    organization_fax_expr: str,
-    organization_country_expr: str,
-    location_country_expr: str,
-) -> dict[str, str]:
-    """Return all normalized contact expressions used by overlay SQL."""
-    contact_sources = (
-        (organization_prefix, organization_phone_expr, organization_fax_expr, organization_country_expr),
-        ("role", "role_phone.telephone_number", "role_fax.fax_number", location_country_expr),
-        (
-            "practitioner",
-            "practitioner_phone.telephone_number",
-            "practitioner_fax.fax_number",
-            location_country_expr,
-        ),
-        (
-            "organization",
-            "organization_phone.telephone_number",
-            "organization_fax.fax_number",
-            location_country_expr,
-        ),
-        (
-            "affiliation",
-            "affiliation_phone.telephone_number",
-            "affiliation_fax.fax_number",
-            location_country_expr,
-        ),
-    )
-    contact_sql_by_name: dict[str, str] = {}
-    for context_prefix, telephone_expr, fax_expr, country_expr in contact_sources:
-        contact_sql_by_name.update(_contact_pair_sql_context(context_prefix, telephone_expr, fax_expr, country_expr))
-    return contact_sql_by_name
-
-
-def provider_directory_address_overlay_insert_sql(
-    db_schema: str | None = None,
-    stage_table: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-) -> str:
-    """Build the scoped insert for the compact Provider Directory address overlay."""
-    schema = db_schema if db_schema is not None else _schema()
-    stage_ref = _qt(schema, stage_table or _address_overlay_stage_table_name(run_id))
-    location_country_expr = _country_restore_default_us_sql("loc.country_code")
-    org_address_country_expr = _country_restore_default_us_sql("addr.value->>'country'")
-    contact_sql_by_name = _address_overlay_contact_sql_context(
-        "org",
-        "org_phone.telephone_number",
-        "org_fax.fax_number",
-        org_address_country_expr,
-        location_country_expr,
-    )
-    return ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE.format(
-        stage_ref=stage_ref,
-        columns=", ".join(_provider_directory_address_overlay_source_columns()),
-        qschema=_q(schema),
-        org_address_country_expr=org_address_country_expr,
-        location_country_expr=location_country_expr,
-        **contact_sql_by_name,
-        location_lat_expr=_coordinate_from_location_sql(
-            "loc.latitude",
-            "loc.longitude",
-            location_country_expr,
-            axis="lat",
-        ),
-        location_long_expr=_coordinate_from_location_sql(
-            "loc.latitude",
-            "loc.longitude",
-            location_country_expr,
-            axis="long",
-        ),
-        uuid_re=r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-        org_scope=_provider_directory_overlay_scope_filter("organization", run_id=run_id, source_ids=source_ids),
-        role_scope=_provider_directory_overlay_scope_filter("role", run_id=run_id, source_ids=source_ids),
-        affiliation_scope=_provider_directory_overlay_scope_filter(
-            "affiliation",
-            run_id=run_id,
-            source_ids=source_ids,
-        ),
-        organization_table=_qt(schema, "provider_directory_organization"),
-        practitioner_table=_qt(schema, "provider_directory_practitioner"),
-        location_table=_qt(schema, "provider_directory_location"),
-        healthcare_service_table=_qt(schema, "provider_directory_healthcare_service"),
-        practitioner_role_table=_qt(schema, "provider_directory_practitioner_role"),
-        affiliation_table=_qt(schema, "provider_directory_organization_affiliation"),
-        **overlay_location_ref_context(_qt(schema, "provider_directory_healthcare_service")),
-    )
-
-
-ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
-    "organization_address": """
-        INSERT INTO {stage_ref} ({columns})
-        WITH organization_rows AS MATERIALIZED (
-            SELECT
-                organization.source_id::varchar AS source_id,
-                organization.last_seen_run_id::varchar AS last_seen_run_id,
-                organization.resource_id::varchar AS resource_id,
-                organization.npi::bigint AS npi,
-                organization.address_json::jsonb AS address_json,
-                organization.updated_at AS updated_at,
-                (
-                    SELECT telecom.value->>'value'
-                      FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                     WHERE telecom.value->>'system' = 'phone'
-                       AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                     LIMIT 1
-                )::varchar AS telephone_number,
-                (
-                    SELECT telecom.value->>'value'
-                      FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                     WHERE telecom.value->>'system' = 'fax'
-                       AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                     LIMIT 1
-                )::varchar AS fax_number
-              FROM {organization_table} AS organization
-             WHERE organization.npi BETWEEN 1000000000 AND 9999999999
-               AND organization.active IS DISTINCT FROM false
-               {component_scope}
-        ), raw_org_addresses AS MATERIALIZED (
-            SELECT
-                ('provider_directory_fhir:organization_address:' || organization_rows.source_id || ':' ||
-                    organization_rows.resource_id || ':' || addr.ordinal::varchar)::varchar AS source_record_id,
-                organization_rows.source_id,
-                organization_rows.last_seen_run_id,
-                'Organization'::varchar AS resource_type,
-                organization_rows.resource_id,
-                organization_rows.npi,
-                jsonb_build_array(
-                    NULLIF(TRIM(addr.value->'line'->>0), ''),
-                    NULLIF(TRIM(addr.value->'line'->>1), ''),
-                    NULLIF(TRIM(addr.value->>'city'), ''),
-                    NULLIF(TRIM(addr.value->>'state'), ''),
-                    NULLIF(TRIM(addr.value->>'postalCode'), ''),
-                    {org_address_country_expr}
-                )::text::varchar AS address_lookup_key,
-                NULLIF(TRIM(addr.value->'line'->>0), '')::varchar AS first_line,
-                NULLIF(TRIM(addr.value->'line'->>1), '')::varchar AS second_line,
-                NULLIF(TRIM(addr.value->>'city'), '')::varchar AS city_name,
-                NULLIF(TRIM(addr.value->>'state'), '')::varchar AS state_name,
-                NULLIF(TRIM(addr.value->>'postalCode'), '')::varchar AS postal_code,
-                {org_address_country_expr}::varchar AS country_code,
-                organization_rows.telephone_number,
-                organization_rows.fax_number,
-                organization_rows.updated_at AS source_updated_at
-              FROM organization_rows
-              JOIN LATERAL jsonb_array_elements(
-                    COALESCE(organization_rows.address_json, '[]'::jsonb)
-              ) WITH ORDINALITY AS addr(value, ordinal) ON TRUE
-             WHERE NULLIF(TRIM(addr.value->'line'->>0), '') IS NOT NULL
-               AND NULLIF(TRIM(addr.value->>'city'), '') IS NOT NULL
-               AND NULLIF(TRIM(addr.value->>'postalCode'), '') IS NOT NULL
-               AND ((organization_rows.source_id = 'cms-npd' AND lower(addr.value->>'use') = 'work'
-                    AND lower(addr.value->>'type') IN ('physical', 'both'))
-                    OR (organization_rows.source_id <> 'cms-npd' AND COALESCE(lower(addr.value->>'use'), '') NOT IN ('billing', 'home', 'old')
-                        AND COALESCE(lower(addr.value->>'type'), '') <> 'postal'))
-        ), org_address_keys AS MATERIALIZED (
-            SELECT
-                key_parts.address_lookup_key,
-                key_parts.first_line,
-                key_parts.second_line,
-                key_parts.city_name,
-                key_parts.state_name,
-                key_parts.postal_code,
-                key_parts.country_code,
-                {batch_address_key} AS address_key,
-                {batch_state_code} AS state_code
-              FROM (
-                    SELECT DISTINCT
-                        address_lookup_key,
-                        first_line,
-                        second_line,
-                        city_name,
-                        state_name,
-                        postal_code,
-                        country_code
-                      FROM raw_org_addresses
-              ) AS key_parts
-              LEFT JOIN {address_fields_table} AS batch_fields
-                ON batch_fields.lookup_key=key_parts.address_lookup_key
-        )
-        SELECT
-            raw.source_record_id,
-            raw.source_id,
-            raw.last_seen_run_id,
-            raw.resource_type,
-            raw.resource_id,
-            raw.npi,
-            keys.address_key,
-            raw.first_line,
-            raw.second_line,
-            raw.city_name,
-            raw.state_name,
-            keys.state_code,
-            raw.postal_code,
-            raw.country_code,
-            raw.telephone_number,
-            raw.fax_number,
-            {raw_org_phone_number_expr}::varchar AS phone_number,
-            {raw_org_fax_number_expr}::varchar AS fax_number_digits,
-            NULL::numeric AS lat,
-            NULL::numeric AS long,
-            'street'::varchar AS address_precision,
-            raw.source_updated_at,
-            now() AS published_at
-          FROM raw_org_addresses AS raw
-          JOIN org_address_keys AS keys
-            ON keys.address_lookup_key = raw.address_lookup_key
-         WHERE keys.address_key IS NOT NULL;
-    """,
-    "practitioner_address": """
-        INSERT INTO {stage_ref} ({columns})
-        WITH practitioner_rows AS MATERIALIZED (
-            SELECT
-                practitioner.source_id::varchar AS source_id,
-                practitioner.last_seen_run_id::varchar AS last_seen_run_id,
-                practitioner.resource_id::varchar AS resource_id,
-                practitioner.npi::bigint AS npi,
-                practitioner.addresses::jsonb AS addresses,
-                practitioner.updated_at AS updated_at,
-                (
-                    SELECT telecom.value->>'value'
-                      FROM jsonb_array_elements(COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                     WHERE telecom.value->>'system' = 'phone'
-                       AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                     LIMIT 1
-                )::varchar AS telephone_number,
-                (
-                    SELECT telecom.value->>'value'
-                      FROM jsonb_array_elements(COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                     WHERE telecom.value->>'system' = 'fax'
-                       AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                     LIMIT 1
-                )::varchar AS fax_number
-              FROM {practitioner_table} AS practitioner
-             WHERE practitioner.npi BETWEEN 1000000000 AND 9999999999
-               AND practitioner.active IS DISTINCT FROM false
-               {component_scope}
-        ), raw_practitioner_addresses AS MATERIALIZED (
-            SELECT
-                ('provider_directory_fhir:practitioner_address:' || practitioner_rows.source_id || ':' ||
-                    practitioner_rows.resource_id || ':' || addr.ordinal::varchar)::varchar AS source_record_id,
-                practitioner_rows.source_id,
-                practitioner_rows.last_seen_run_id,
-                'Practitioner'::varchar AS resource_type,
-                practitioner_rows.resource_id,
-                practitioner_rows.npi,
-                jsonb_build_array(
-                    NULLIF(TRIM(addr.value->'line'->>0), ''),
-                    NULLIF(TRIM(addr.value->'line'->>1), ''),
-                    NULLIF(TRIM(addr.value->>'city'), ''),
-                    NULLIF(TRIM(addr.value->>'state'), ''),
-                    {practitioner_address_postal_code_expr},
-                    {practitioner_address_country_expr}
-                )::text::varchar AS address_lookup_key,
-                NULLIF(TRIM(addr.value->'line'->>0), '')::varchar AS first_line,
-                NULLIF(TRIM(addr.value->'line'->>1), '')::varchar AS second_line,
-                NULLIF(TRIM(addr.value->>'city'), '')::varchar AS city_name,
-                NULLIF(TRIM(addr.value->>'state'), '')::varchar AS state_name,
-                {practitioner_address_postal_code_expr}::varchar AS postal_code,
-                {practitioner_address_country_expr}::varchar AS country_code,
-                practitioner_rows.telephone_number,
-                practitioner_rows.fax_number,
-                practitioner_rows.updated_at AS source_updated_at
-              FROM practitioner_rows
-              JOIN LATERAL jsonb_array_elements(
-                    COALESCE(practitioner_rows.addresses, '[]'::jsonb)
-              ) WITH ORDINALITY AS addr(value, ordinal) ON TRUE
-             WHERE NULLIF(TRIM(addr.value->'line'->>0), '') IS NOT NULL
-               AND NULLIF(TRIM(addr.value->>'city'), '') IS NOT NULL
-               AND {practitioner_address_postal_code_expr} IS NOT NULL
-               AND ((practitioner_rows.source_id = 'cms-npd' AND lower(addr.value->>'use') = 'work'
-                    AND lower(addr.value->>'type') IN ('physical', 'both'))
-                    OR (practitioner_rows.source_id <> 'cms-npd' AND COALESCE(lower(addr.value->>'use'), '') NOT IN ('billing', 'home', 'old')
-                        AND COALESCE(lower(addr.value->>'type'), '') <> 'postal'))
-        ), practitioner_address_keys AS MATERIALIZED (
-            SELECT
-                key_parts.address_lookup_key,
-                {batch_address_key} AS address_key,
-                {batch_state_code} AS state_code
-              FROM (
-                    SELECT DISTINCT
-                        address_lookup_key,
-                        first_line,
-                        second_line,
-                        city_name,
-                        state_name,
-                        postal_code,
-                        country_code
-                      FROM raw_practitioner_addresses
-              ) AS key_parts
-              LEFT JOIN {address_fields_table} AS batch_fields
-                ON batch_fields.lookup_key=key_parts.address_lookup_key
-        )
-        SELECT
-            raw.source_record_id,
-            raw.source_id,
-            raw.last_seen_run_id,
-            raw.resource_type,
-            raw.resource_id,
-            raw.npi,
-            keys.address_key,
-            raw.first_line,
-            raw.second_line,
-            raw.city_name,
-            raw.state_name,
-            keys.state_code,
-            raw.postal_code,
-            raw.country_code,
-            raw.telephone_number,
-            raw.fax_number,
-            {raw_practitioner_phone_number_expr}::varchar AS phone_number,
-            {raw_practitioner_fax_number_expr}::varchar AS fax_number_digits,
-            NULL::numeric AS lat,
-            NULL::numeric AS long,
-            'street'::varchar AS address_precision,
-            raw.source_updated_at,
-            now() AS published_at
-          FROM raw_practitioner_addresses AS raw
-          JOIN practitioner_address_keys AS keys
-            ON keys.address_lookup_key = raw.address_lookup_key
-         WHERE keys.address_key IS NOT NULL;
-    """,
-    "practitioner_role": """
-        INSERT INTO {stage_ref} ({columns})
-        SELECT {columns}
-          FROM (
-            SELECT
-                ('provider_directory_fhir:practitioner_role:' || role.source_id || ':' ||
-                    role.resource_id || ':' || loc.resource_id)::varchar AS source_record_id,
-                role.source_id::varchar AS source_id,
-                role.last_seen_run_id::varchar AS last_seen_run_id,
-                'PractitionerRole'::varchar AS resource_type,
-                role.resource_id::varchar AS resource_id,
-                COALESCE(practitioner.npi, role.npi)::bigint AS npi,
-                CASE
-                    WHEN loc.address_key ~* '{uuid_re}' THEN loc.address_key::uuid
-                    WHEN keyed.address_key IS NOT NULL THEN keyed.address_key::uuid
-                    ELSE {qschema}.addr_key_v1(
-                        loc.first_line,
-                        loc.second_line,
-                        loc.city_name,
-                        COALESCE(NULLIF(loc.state_name, ''), loc.state_code),
-                        loc.postal_code,
-                        {location_country_expr}
-                    )
-                END AS address_key,
-                loc.first_line::varchar AS first_line,
-                loc.second_line::varchar AS second_line,
-                loc.city_name::varchar AS city_name,
-                COALESCE(NULLIF(loc.state_name, ''), loc.state_code)::varchar AS state_name,
-                loc.state_code::varchar AS state_code,
-                loc.postal_code::varchar AS postal_code,
-                {location_country_expr}::varchar AS country_code,
-                COALESCE(
-                    CASE
-                        WHEN loc.phone_number IS NOT NULL THEN loc.telephone_number
-                    END,
-                    role_phone.telephone_number,
-                    practitioner_phone.telephone_number
-                )::varchar AS telephone_number,
-                COALESCE(
-                    role_fax.fax_number,
-                    loc.fax_number,
-                    practitioner_fax.fax_number
-                )::varchar AS fax_number,
-                COALESCE(
-                    loc.phone_number,
-                    {role_phone_number_expr},
-                    {practitioner_phone_number_expr}
-                )::varchar AS phone_number,
-                COALESCE(
-                    {role_fax_number_expr},
-                    loc.fax_number_digits,
-                    {practitioner_fax_number_expr}
-                )::varchar AS fax_number_digits,
-                {location_lat_expr} AS lat,
-                {location_long_expr} AS long,
-                'street'::varchar AS address_precision,
-                COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at,
-                now() AS published_at
-              FROM {practitioner_role_table} AS role
-              JOIN {practitioner_table} AS practitioner
-                ON practitioner.source_id = role.source_id
-               AND practitioner.resource_id = NULLIF(regexp_replace(COALESCE(role.practitioner_ref, ''), '^.*/', ''), '')
-               AND (role.source_id <> 'cms-npd' OR role.practitioner_ref ~ '^Practitioner/[A-Za-z0-9.-]{{1,64}}$')
-              JOIN LATERAL (
-                  {component_role_location_refs_sql}
-              ) AS location_ref ON TRUE
-              JOIN {location_table} AS loc
-                ON loc.source_id = role.source_id
-               AND (role.source_id <> 'cms-npd' OR location_ref.value ~ '^Location/[A-Za-z0-9.-]{{1,64}}$')
-               AND loc.resource_id = NULLIF(regexp_replace(location_ref.value, '^.*/', ''), '')
-              LEFT JOIN {location_key_table} AS keyed
-                ON keyed.source_id = loc.source_id AND keyed.resource_id = loc.resource_id
-               {loc_key_row_version}
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS telephone_number
-                    FROM jsonb_array_elements(COALESCE(role.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'phone'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS role_phone ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS fax_number
-                    FROM jsonb_array_elements(COALESCE(role.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'fax'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS role_fax ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS telephone_number
-                    FROM jsonb_array_elements(COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'phone'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS practitioner_phone ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS fax_number
-                    FROM jsonb_array_elements(COALESCE(practitioner.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'fax'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS practitioner_fax ON TRUE
-             WHERE COALESCE(practitioner.npi, role.npi) BETWEEN 1000000000 AND 9999999999
-               AND practitioner.active IS DISTINCT FROM false
-               AND role.active IS DISTINCT FROM false
-               AND (loc.status IS NULL OR lower(loc.status) <> 'inactive')
-               AND NULLIF(TRIM(loc.first_line), '') IS NOT NULL
-               AND NULLIF(TRIM(loc.city_name), '') IS NOT NULL
-               AND NULLIF(TRIM(loc.postal_code), '') IS NOT NULL
-               AND (role.source_id <> 'cms-npd' OR (
-                    lower(COALESCE(loc.mode, '')) <> 'kind' AND EXISTS (
-                    SELECT 1 FROM jsonb_array_elements(COALESCE(loc.addresses::jsonb, '[]'::jsonb)) AS physical_address(value)
-                     WHERE lower(physical_address.value->>'use') = 'work'
-                       AND lower(physical_address.value->>'type') IN ('physical', 'both')
-                    )
-               ))
-               {component_scope}
-          ) AS overlay_rows
-         WHERE address_key IS NOT NULL;
-    """,
-    "organization_affiliation": """
-        INSERT INTO {stage_ref} ({columns})
-        WITH overlay_rows AS MATERIALIZED (
-            SELECT
-                ('provider_directory_fhir:organization_affiliation:' || affiliation.source_id || ':' ||
-                    affiliation.resource_id || ':' || loc.resource_id)::varchar AS source_record_id,
-                affiliation.source_id::varchar AS source_id,
-                affiliation.last_seen_run_id::varchar AS last_seen_run_id,
-                'OrganizationAffiliation'::varchar AS resource_type,
-                affiliation.resource_id::varchar AS resource_id,
-                organization.npi::bigint AS npi,
-                CASE
-                    WHEN loc.address_key ~* '{uuid_re}' THEN loc.address_key::uuid
-                    ELSE {qschema}.addr_key_v1(
-                        loc.first_line,
-                        loc.second_line,
-                        loc.city_name,
-                        COALESCE(NULLIF(loc.state_name, ''), loc.state_code),
-                        loc.postal_code,
-                        {location_country_expr}
-                    )
-                END AS address_key,
-                loc.first_line::varchar AS first_line,
-                loc.second_line::varchar AS second_line,
-                loc.city_name::varchar AS city_name,
-                COALESCE(NULLIF(loc.state_name, ''), loc.state_code)::varchar AS state_name,
-                loc.state_code::varchar AS state_code,
-                loc.postal_code::varchar AS postal_code,
-                {location_country_expr}::varchar AS country_code,
-                COALESCE(
-                    CASE WHEN loc.phone_number IS NOT NULL THEN loc.telephone_number END,
-                    organization_phone.telephone_number,
-                    affiliation_phone.telephone_number
-                )::varchar AS telephone_number,
-                COALESCE(
-                    loc.fax_number,
-                    organization_fax.fax_number,
-                    affiliation_fax.fax_number
-                )::varchar AS fax_number,
-                COALESCE(
-                    loc.phone_number,
-                    {organization_phone_number_expr},
-                    {affiliation_phone_number_expr}
-                )::varchar AS phone_number,
-                COALESCE(
-                    loc.fax_number_digits,
-                    {organization_fax_number_expr},
-                    {affiliation_fax_number_expr}
-                )::varchar AS fax_number_digits,
-                {location_lat_expr} AS lat,
-                {location_long_expr} AS long,
-                'street'::varchar AS address_precision,
-                COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at,
-                now() AS published_at
-              FROM {affiliation_table} AS affiliation
-              JOIN LATERAL (
-                  SELECT DISTINCT NULLIF(regexp_replace(COALESCE(refs.raw_ref, ''), '^.*/', ''), '') AS resource_id
-                    FROM (VALUES (affiliation.organization_ref),
-                                 (affiliation.participating_organization_ref)) AS refs(raw_ref)
-                   WHERE NULLIF(regexp_replace(COALESCE(refs.raw_ref, ''), '^.*/', ''), '') IS NOT NULL
-                     AND (affiliation.source_id <> 'cms-npd' OR refs.raw_ref ~ '^Organization/[A-Za-z0-9.-]{{1,64}}$')
-              ) AS organization_ref ON TRUE
-              JOIN {organization_table} AS organization
-                ON organization.source_id = affiliation.source_id
-               AND organization.resource_id = organization_ref.resource_id
-              JOIN LATERAL (
-                  WITH direct_locations AS MATERIALIZED (
-                      SELECT
-                          location.resource_id::varchar AS resource_id,
-                          -- Scalar subquery keeps PG on an index probe instead of a repeated hash join.
-                          CASE WHEN location.address_key ~* '{uuid_re}' THEN location.address_key
-                               ELSE (SELECT keyed.address_key FROM {location_key_table} AS keyed
-                                      WHERE keyed.source_id = location.source_id AND keyed.resource_id = location.resource_id
-                                        {location_key_row_version} AND keyed.address_key ~* '{uuid_re}' ORDER BY keyed.address_key::uuid LIMIT 1) END::varchar AS address_key,
-                          location.first_line::varchar AS first_line,
-                          location.second_line::varchar AS second_line,
-                          location.city_name::varchar AS city_name,
-                          location.state_name::varchar AS state_name,
-                          location.state_code::varchar AS state_code,
-                          location.postal_code::varchar AS postal_code,
-                          location.country_code::varchar AS country_code,
-                          location.telephone_number::varchar AS telephone_number,
-                          location.fax_number::varchar AS fax_number,
-                          location.phone_number::varchar AS phone_number,
-                          location.fax_number_digits::varchar AS fax_number_digits,
-                          location.latitude::varchar AS latitude,
-                          location.longitude::varchar AS longitude,
-                          location.updated_at AS updated_at
-                        FROM (
-                            {component_affiliation_location_refs_sql}
-                        ) AS location_ref
-                        JOIN {location_table} AS location
-                          ON location.source_id = affiliation.source_id
-                         AND (affiliation.source_id <> 'cms-npd' OR location_ref.value ~ '^Location/[A-Za-z0-9.-]{{1,64}}$')
-                         AND location.resource_id = NULLIF(
-                                regexp_replace(location_ref.value, '^.*/', ''),
-                                ''
-                             )
-                       WHERE (location.status IS NULL OR lower(location.status) <> 'inactive')
-                         AND NULLIF(TRIM(location.first_line), '') IS NOT NULL
-                         AND NULLIF(TRIM(location.city_name), '') IS NOT NULL
-                         AND NULLIF(TRIM(location.postal_code), '') IS NOT NULL
-                         AND (affiliation.source_id <> 'cms-npd' OR (
-                              lower(COALESCE(location.mode, '')) <> 'kind' AND EXISTS (
-                              SELECT 1 FROM jsonb_array_elements(COALESCE(location.addresses::jsonb, '[]'::jsonb)) AS physical_address(value)
-                               WHERE lower(physical_address.value->>'use') = 'work'
-                                 AND lower(physical_address.value->>'type') IN ('physical', 'both')
-                              )
-                         ))
-                  ), organization_addresses AS (
-                      SELECT
-                          ('organization-' || organization.resource_id || '-address-' ||
-                              addr.ordinal::varchar)::varchar AS resource_id,
-                          NULL::varchar AS address_key,
-                          NULLIF(TRIM(addr.value->'line'->>0), '')::varchar AS first_line,
-                          NULLIF(TRIM(addr.value->'line'->>1), '')::varchar AS second_line,
-                          NULLIF(TRIM(addr.value->>'city'), '')::varchar AS city_name,
-                          NULLIF(TRIM(addr.value->>'state'), '')::varchar AS state_name,
-                          {qschema}.addr_state_code_v1(
-                              NULLIF(TRIM(addr.value->>'state'), '')
-                          )::varchar AS state_code,
-                          NULLIF(TRIM(addr.value->>'postalCode'), '')::varchar AS postal_code,
-                          {org_address_country_expr}::varchar AS country_code,
-                          NULL::varchar AS telephone_number,
-                          NULL::varchar AS fax_number,
-                          NULL::varchar AS phone_number,
-                          NULL::varchar AS fax_number_digits,
-                          NULL::varchar AS latitude,
-                          NULL::varchar AS longitude,
-                          organization.updated_at AS updated_at
-                        FROM jsonb_array_elements(
-                            COALESCE(organization.address_json::jsonb, '[]'::jsonb)
-                        ) WITH ORDINALITY AS addr(value, ordinal)
-                       WHERE NULLIF(TRIM(addr.value->'line'->>0), '') IS NOT NULL
-                         AND NULLIF(TRIM(addr.value->>'city'), '') IS NOT NULL
-                         AND NULLIF(TRIM(addr.value->>'postalCode'), '') IS NOT NULL
-                         AND (affiliation.source_id <> 'cms-npd' OR (
-                              lower(addr.value->>'use') = 'work'
-                              AND lower(addr.value->>'type') IN ('physical', 'both')
-                         ))
-                  )
-                  SELECT * FROM direct_locations
-                  UNION ALL
-                  SELECT * FROM organization_addresses
-                   WHERE NOT EXISTS (SELECT 1 FROM direct_locations)
-                  -- Keep the lookup correlated so PostgreSQL uses the location primary key.
-                  OFFSET 0
-              ) AS loc ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS telephone_number
-                    FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'phone'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS organization_phone ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS fax_number
-                    FROM jsonb_array_elements(COALESCE(organization.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'fax'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS organization_fax ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS telephone_number
-                    FROM jsonb_array_elements(COALESCE(affiliation.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'phone'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS affiliation_phone ON TRUE
-              LEFT JOIN LATERAL (
-                  SELECT telecom.value->>'value' AS fax_number
-                    FROM jsonb_array_elements(COALESCE(affiliation.telecom::jsonb, '[]'::jsonb)) AS telecom(value)
-                   WHERE telecom.value->>'system' = 'fax'
-                     AND NULLIF(TRIM(telecom.value->>'value'), '') IS NOT NULL
-                   LIMIT 1
-              ) AS affiliation_fax ON TRUE
-             WHERE organization.npi BETWEEN 1000000000 AND 9999999999
-               AND organization.active IS DISTINCT FROM false
-               AND affiliation.active IS DISTINCT FROM false
-               {component_scope}
-        )
-        SELECT {columns}
-          FROM overlay_rows
-         WHERE address_key IS NOT NULL;
-    """,
-}
-
-
-def _address_overlay_sql_context(schema: str, stage_table: str | None, run_id: str | None) -> dict[str, str]:
-    """Return shared SQL template parameters for Provider Directory overlay inserts."""
-    location_country_expr = _country_restore_default_us_sql("loc.country_code")
-    raw_org_country_expr = _country_restore_default_us_sql("raw.country_code")
-    contact_sql_by_name = _address_overlay_contact_sql_context(
-        "raw_org",
-        "raw.telephone_number",
-        "raw.fax_number",
-        raw_org_country_expr,
-        location_country_expr,
-    )
-    contact_sql_by_name.update(
-        _contact_pair_sql_context(
-            "raw_practitioner",
-            "raw.telephone_number",
-            "raw.fax_number",
-            _country_restore_default_us_sql("raw.country_code"),
-        )
-    )
-    return {
-        "stage_ref": _qt(schema, stage_table or _address_overlay_stage_table_name(run_id)),
-        "columns": ", ".join(_provider_directory_address_overlay_source_columns()),
-        "qschema": _q(schema),
-        "org_address_country_expr": _country_restore_default_us_sql("addr.value->>'country'"),
-        "practitioner_address_country_expr": _country_restore_default_us_sql("addr.value->>'country'"),
-        "practitioner_address_postal_code_expr": (
-            "COALESCE(CASE WHEN practitioner_rows.source_id='cms-npd' "
-            "THEN NULLIF(TRIM(addr.value->>'postal_code'), '') END, "
-            "NULLIF(TRIM(addr.value->>'postalCode'), ''))"
-        ),
-        "location_country_expr": location_country_expr,
-        **contact_sql_by_name,
-        "location_lat_expr": _coordinate_from_location_sql(
-            "loc.latitude",
-            "loc.longitude",
-            location_country_expr,
-            axis="lat",
-        ),
-        "location_long_expr": _coordinate_from_location_sql(
-            "loc.latitude",
-            "loc.longitude",
-            location_country_expr,
-            axis="long",
-        ),
-        "uuid_re": r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
-        "organization_table": _qt(schema, "provider_directory_organization"),
-        "practitioner_table": _qt(schema, "provider_directory_practitioner"),
-        "location_table": _qt(schema, "provider_directory_location"),
-        "location_key_table": overlay_keys.EMPTY_LOCATION_KEYS_SQL,
-        **overlay_batch.key_fields_context(_q(schema)),
-        **overlay_keys.NO_ROW_VERSION_MATCH_SQL_BY_NAME,
-        "healthcare_service_table": _qt(schema, "provider_directory_healthcare_service"),
-        "practitioner_role_table": _qt(schema, "provider_directory_practitioner_role"),
-        "affiliation_table": _qt(schema, "provider_directory_organization_affiliation"),
-        **overlay_location_ref_context(_qt(schema, "provider_directory_healthcare_service")),
-    }
-
-
-def _address_overlay_component_insert_sql(
-    db_schema: str | None = None,
-    stage_table: str | None = None,
-    *,
-    component: str,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    location_key_table: str | None = None,
-) -> str:
-    """Build one bounded insert for a Provider Directory overlay component."""
-    template = ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES.get(component)
-    scope_type = ADDRESS_OVERLAY_COMPONENT_SCOPE_TYPES.get(component)
-    if template is None or scope_type is None:
-        raise ValueError(f"unknown Provider Directory address overlay component: {component}")
-    schema = db_schema if db_schema is not None else _schema()
-    context = _address_overlay_sql_context(schema, stage_table, run_id)
-    if location_key_table:
-        context["location_key_table"] = _unscoped_qt(schema, location_key_table)
-        context.update(overlay_keys.ROW_VERSION_MATCH_SQL_BY_NAME)
-    context["component_scope"] = _provider_directory_overlay_scope_filter(
-        scope_type,
-        run_id=run_id,
-        source_ids=source_ids,
-    )
-    select_sql = address_overlay_component_select_sql(template, context)
-    return overlay_batch.component_insert_sql(sys.modules[__name__], context, select_sql)
-
-
-PROVIDER_DIRECTORY_ADDRESS_OVERLAY_REQUIRED_TABLES = (
-    "provider_directory_organization",
-    "provider_directory_practitioner",
-    "provider_directory_location",
-    "provider_directory_practitioner_role",
-    "provider_directory_organization_affiliation",
-)
-
-
-async def _address_overlay_missing_requirement(schema: str) -> str | None:
-    if not await _has_address_canon_functions(schema):
-        return "canonical_functions_unavailable"
-    for table_name in PROVIDER_DIRECTORY_ADDRESS_OVERLAY_REQUIRED_TABLES:
-        if not await _is_table_present(schema, table_name):
-            return f"{table_name}_unavailable"
-    return None
-
-
-async def _copy_existing_address_overlay(
-    stage_ref: str,
-    target_ref: str,
-    columns: str,
-    source_ids: list[str],
-    *,
-    refresh_resource_types: list[str] | tuple[str, ...] | None = None,
-) -> int:
-    if not source_ids:
-        return 0
-    query_param_dict: dict[str, Any] = {"source_ids": source_ids}
-    if refresh_resource_types:
-        query_param_dict["refresh_resource_types"] = list(refresh_resource_types)
-        refresh_filter = (
-            "source_id = ANY(CAST(:source_ids AS varchar[])) "
-            "AND resource_type = ANY(CAST(:refresh_resource_types AS varchar[]))"
-        )
-    else:
-        refresh_filter = "source_id = ANY(CAST(:source_ids AS varchar[]))"
-    select_sql = address_overlay_existing_select_sql(target_ref, columns, refresh_filter)
-    return _coerce_rowcount(
-        await db.status(
-            f"INSERT INTO {stage_ref} ({columns}) {select_sql};",
-            **query_param_dict,
-        )
-    )
-
-
-async def _swap_address_overlay_stage(
-    schema: str,
-    stage_table: str,
-    stage_ref: str,
-    target_ref: str,
-    build_fence: ProviderDirectoryArtifactBuildFence | None = None,
-    *,
-    partition_swap_plan: Any = None,
-) -> None:
-    del stage_ref, target_ref
-    try:
-        await overlay_keys.report_step("promoting stage")
-    except BaseException:
-        from process import provider_directory_address_overlay_cutover as overlay_cutover
-        from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-        if partition_swap_plan is not None:
-            await overlay_cutover.cleanup_stage_candidates(sys.modules[__name__], schema, partition_swap_plan)
-        else:
-            await overlay_stage_ops.drain_overlay_stage_drop_on_cancel(sys.modules[__name__], _qt(schema, stage_table))
-        raise
-    cutover_options_by_name: dict[str, Any] = {}
-    if partition_swap_plan is not None:
-        cutover_options_by_name["partition_swap_plan"] = partition_swap_plan
-    await _cutover_provider_directory_artifact_stage(
-        schema=schema,
-        stage_table=stage_table,
-        target_relation=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-        rename_stage_indexes=_rename_address_overlay_stage_indexes,
-        build_fence=build_fence,
-        **cutover_options_by_name,
-    )
-
-
-async def _populate_address_overlay_stage(
-    schema: str,
-    stage_table: str,
-    stage_ref: str,
-    run_id: str | None,
-    source_ids: list[str],
-    query_param_dict: dict[str, Any],
-    components: tuple[str, ...] | list[str] | None = None,
-) -> dict[str, Any]:
-    """Build a complete replacement overlay stage and return publication metrics."""
-    return await overlay_batch.populate(
-        sys.modules[__name__], schema, stage_table, stage_ref, run_id, source_ids, query_param_dict, components
-    )
-
-
-async def _normalize_address_overlay_stage_countries(stage_ref: str) -> int:
-    normalized_country_expr = _country_restore_sql("stage_row.country_code")
-    return _coerce_rowcount(
-        await db.status(
-            f"""
-            UPDATE {stage_ref} AS stage_row
-               SET country_code = {normalized_country_expr}
-             WHERE NULLIF({normalized_country_expr}, '') IS NOT NULL
-               AND stage_row.country_code IS DISTINCT FROM {normalized_country_expr};
-            """
-        )
-    )
-
-
-_ADDRESS_OVERLAY_ALIAS_VIOLATION_SQL = address_alias_sql.OVERLAY_ALIAS_VIOLATION_SQL
-
-
-async def _address_overlay_alias_violation(
-    schema: str,
-    stage_ref: str,
-    aliases: str,
-    archive: str,
-) -> Any:
-    """Return the first active-alias integrity violation in an overlay stage."""
-    return await db.first(
-        _ADDRESS_OVERLAY_ALIAS_VIOLATION_SQL.format(
-            quoted_schema=_q(schema),
-            stage_ref=stage_ref,
-            aliases=aliases,
-            archive=archive,
-        )
-    )
-
-
-async def _rewrite_address_overlay_alias_rows(
-    stage_ref: str, aliases: str, archive: str, *, schema: str | None = None
-) -> tuple[int, int]:
-    """Rewrite active source keys and return materialized and residual counts."""
-    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
-
-    return await overlay_alias_fast.rewrite_address_overlay_alias_rows(
-        sys.modules[__name__],
-        stage_ref,
-        aliases,
-        archive,
-        schema=schema,
-    )
-
-
-async def _materialize_address_overlay_aliases(
-    schema: str,
-    stage_ref: str,
-) -> dict[str, int]:
-    """Rewrite active alias keys across the complete stage before deduplication."""
-    aliases = _qt(schema, address_alias_sql.ADDRESS_ALIAS_TABLE)
-    archive = _qt(schema, "address_archive_v2")
-    generation = await _address_alias_generation(schema)
-    alias_candidates = int(
-        await db.scalar(
-            f"""
-            SELECT count(*)
-            FROM {stage_ref} AS stage_row
-            JOIN {aliases} AS active
-              ON active.source_address_key = stage_row.address_key
-             AND active.revoked_at IS NULL;
-            """
-        )
-        or 0
-    )
-    violation = await _address_overlay_alias_violation(
-        schema,
-        stage_ref,
-        aliases,
-        archive,
-    )
-    if violation:
-        raise RuntimeError(
-            "provider-directory address alias integrity violation: "
-            f"kind={violation.violation_kind} "
-            f"source={violation.source_address_key} "
-            f"target={violation.target_address_key}"
-        )
-    aliases_materialized, residual_source_keys = await _rewrite_address_overlay_alias_rows(
-        stage_ref, aliases, archive, schema=schema
-    )
-    if residual_source_keys:
-        raise RuntimeError("provider-directory address alias materialization left active source keys")
-    return {
-        "address_alias_generation": generation,
-        "alias_candidates": alias_candidates,
-        "aliases_materialized": aliases_materialized,
-        "alias_residual_source_keys": residual_source_keys,
-    }
-
-
-async def _backfill_address_overlay_stage_coordinates(schema: str, stage_ref: str) -> int:
-    if not await _is_table_present(schema, "address_archive_v2"):
-        return 0
-    return _coerce_rowcount(
-        await db.status(
-            f"""
-            UPDATE {stage_ref} AS stage_row
-               SET lat = COALESCE(stage_row.lat, archive.lat),
-                   long = COALESCE(stage_row.long, archive.long)
-              FROM {_qt(schema, "address_archive_v2")} AS archive
-             WHERE {address_overlay_archive_coordinate_predicate()};
-            """
-        )
-    )
-
-
-async def _backfill_address_overlay_stage_premise_keys(
-    schema: str,
-    stage_ref: str,
-) -> int:
-    """Replace staged premise keys with the current unmerged archive value."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    return await overlay_stage_ops.backfill_stage_premise_keys(sys.modules[__name__], schema, stage_ref)
-
-
-async def _backfill_address_overlay_stage_formatted_addresses(
-    schema: str,
-    stage_ref: str,
-    *,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-) -> int:
-    """Render scoped staged labels from each row's structured components."""
-    renderer = f"{_q(schema)}.{ADDRESS_FORMAT_FUNCTION}"
-    cleaned_source_ids = _clean_source_id_list(source_ids)
-    native_updated = await overlay_batch.backfill_formatted(
-        sys.modules[__name__], schema, stage_ref, cleaned_source_ids
-    )
-    if native_updated is not None:
-        return native_updated
-    source_scope = (
-        "AND stage_row.source_id = ANY(CAST(:formatted_source_ids AS varchar[]))" if cleaned_source_ids else ""
-    )
-    columns_by_name = address_overlay_formatted_columns(renderer, ADDRESS_FORMAT_VERSION, ADDRESS_FORMAT_SOURCE)
-    assignments = ", ".join(f"{column} = {expression}" for column, expression in columns_by_name.items())
-    label_sql = columns_by_name.pop("formatted_address")
-    existing_columns = ", ".join(f"stage_row.{column}" for column in columns_by_name)
-    desired_columns = ", ".join(columns_by_name.values())
-    return _coerce_rowcount(
-        await db.status(
-            f"""
-            UPDATE {stage_ref} AS stage_row
-               SET {assignments}
-             WHERE stage_row.address_key IS NOT NULL
-               {source_scope}
-               -- Metadata first: OR stops at the first difference, so a fresh row renders once, in SET.
-               AND (ROW({existing_columns}) IS DISTINCT FROM ROW({desired_columns})
-                    OR stage_row.formatted_address IS DISTINCT FROM {label_sql});
-            """,
-            **({"formatted_source_ids": cleaned_source_ids} if cleaned_source_ids else {}),
-        )
-    )
-
-
-async def _hydrate_address_overlay_stage_from_archive(
-    schema: str,
-    stage_ref: str,
-    *,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-) -> dict[str, int]:
-    """Hydrate archive-backed premise, label, and coordinate fields."""
-    await overlay_keys.report_step("hydrating premise keys, labels and coordinates")
-    premise_rows = await _backfill_address_overlay_stage_premise_keys(
-        schema,
-        stage_ref,
-    )
-    formatted_rows = await _backfill_address_overlay_stage_formatted_addresses(
-        schema,
-        stage_ref,
-        source_ids=source_ids,
-    )
-    coordinate_rows = await _backfill_address_overlay_stage_coordinates(
-        schema,
-        stage_ref,
-    )
-    return {
-        "archive_premise_key_backfill_rows": premise_rows,
-        "archive_formatted_address_backfill_rows": formatted_rows,
-        "archive_coordinate_backfill_rows": coordinate_rows,
-    }
-
-
-async def _dedupe_address_overlay_stage(
-    stage_ref: str,
-    *,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    resource_types: list[str] | tuple[str, ...] | None = None,
-) -> int:
-    """Remove lower-ranked duplicate source_record_id rows from an overlay stage."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    return await overlay_stage_ops.dedupe_stage_rows(
-        sys.modules[__name__], stage_ref, source_ids=source_ids, resource_types=resource_types
-    )
-
-
-def _no_scoped_address_overlay_sources_result(schema: str) -> dict[str, Any]:
-    return {
-        "skipped": True,
-        "reason": "no_scoped_sources",
-        "source_ids": [],
-        "relation": _qt(schema, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
-    }
-
-
-def _address_overlay_publish_result(
-    stage_metric_dict: dict[str, Any],
-    *,
-    source_ids: list[str],
-    target_ref: str,
-) -> dict[str, Any]:
-    return {
-        "published": True,
-        "rows": stage_metric_dict["stage_rows"],
-        "inserted": stage_metric_dict["inserted"],
-        "inserted_by_component": stage_metric_dict["inserted_by_component"],
-        "component_seconds": stage_metric_dict.get("component_seconds", {}),
-        "components": list(stage_metric_dict.get("components") or ADDRESS_OVERLAY_COMPONENTS),
-        "countries_normalized": stage_metric_dict.get("countries_normalized", 0),
-        "address_alias_generation": stage_metric_dict.get("address_alias_generation", 0),
-        "alias_candidates": stage_metric_dict.get("alias_candidates", 0),
-        "aliases_materialized": stage_metric_dict.get("aliases_materialized", 0),
-        "alias_residual_source_keys": stage_metric_dict.get("alias_residual_source_keys", 0),
-        "archive_missing_addresses": stage_metric_dict.get("archive_missing_addresses", {}),
-        "archive_premise_key_backfill_rows": stage_metric_dict.get("archive_premise_key_backfill_rows", 0),
-        "archive_coordinate_backfill_rows": stage_metric_dict.get("archive_coordinate_backfill_rows", 0),
-        "duplicates_removed": stage_metric_dict["duplicates_removed"],
-        "copied_existing": stage_metric_dict["copied_existing"],
-        "orphan_stage_cleanup": stage_metric_dict.get("orphan_stage_cleanup", _address_overlay_stage_cleanup_counts()),
-        "source_ids": source_ids,
-        "relation": target_ref,
-        **(
-            {
-                "swap_stage_rows": stage_metric_dict["swap_stage_rows"],
-                "estimated_untouched_rows": stage_metric_dict.get("estimated_untouched_rows", 0),
-                "delta_source_indexed": stage_metric_dict.get("delta_source_indexed", False),
-            }
-            if "swap_stage_rows" in stage_metric_dict
-            else {}
-        ),
-    }
-
-
-async def _drop_address_overlay_stage_best_effort(stage_ref: str) -> None:
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    await overlay_stage_ops.drop_address_overlay_stage_best_effort(sys.modules[__name__], stage_ref)
-
-
-def _address_overlay_stage_cleanup_counts() -> dict[str, int]:
-    return {
-        "scanned": 0,
-        "removed": 0,
-        "current_stage_retained": 0,
-        "active_stage_retained": 0,
-        "recent_stage_retained": 0,
-        "unowned_stage_retained": 0,
-        "ambiguous_owner_retained": 0,
-        "ownership_unavailable": 0,
-        "rejected": 0,
-    }
-
-
-async def _address_overlay_stage_owners(
-    schema: str,
-) -> dict[str, list[tuple[str, bool]]] | None:
-    """Map stage owner tokens to run status and age-qualified terminal state."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    return await overlay_stage_ops.fetch_address_overlay_stage_owners(sys.modules[__name__], schema)
-
-
-async def _address_overlay_stage_catalog_rows(schema: str) -> list[Any]:
-    """List a bounded set of syntactically eligible overlay stage relations."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    return await overlay_stage_ops.fetch_address_overlay_stage_catalog_rows(sys.modules[__name__], schema)
-
-
-def _address_overlay_stage_retention_status(
-    table_name: str | None,
-    current_stage_table: str,
-    owners_by_stage_token: dict[str, list[tuple[str, bool]]],
-) -> str | None:
-    """Return a retention metric or None when a validated orphan may be dropped."""
-    if not table_name or not _is_address_overlay_stage_table_name(table_name):
-        return "rejected"
-    if table_name == current_stage_table:
-        return "current_stage_retained"
-    stage_suffix = table_name.rsplit("_", 1)[-1]
-    owner_token_length = PROVIDER_DIRECTORY_ADDRESS_OVERLAY_STAGE_OWNER_TOKEN_LENGTH
-    stage_owners = owners_by_stage_token.get(stage_suffix[:owner_token_length], [])
-    if not stage_owners:
-        return "unowned_stage_retained"
-    if len(stage_owners) != 1:
-        return "ambiguous_owner_retained"
-    owner_status, cleanup_eligible = stage_owners[0]
-    if owner_status not in {"succeeded", "failed", "canceled"}:
-        return "active_stage_retained"
-    return None if cleanup_eligible else "recent_stage_retained"
-
-
-async def _cleanup_orphan_address_overlay_stages(
-    schema: str,
-    *,
-    current_stage_table: str,
-) -> dict[str, int]:
-    """Drop only old stages owned by terminal Provider Directory runs."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    return await overlay_stage_ops.cleanup_orphan_address_overlay_stages(
-        sys.modules[__name__], schema, current_stage_table=current_stage_table
-    )
-
-
-async def _prepared_address_overlay_result(
-    schema: str,
-    stage_table: str,
-    publish_metrics: dict[str, Any],
-    build_fence: ProviderDirectoryArtifactBuildFence,
-) -> tuple[dict[str, Any], ProviderDirectoryPreparedArtifactStage]:
-    """Mark an overlay stage logged and package it for bundle cutover."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    await _prepare_provider_directory_artifact_stage(schema, stage_table)
-    retired_relation = (
-        None
-        if getattr(build_fence, "rollback_relation", None) is not None
-        else overlay_stage_ops.sibling_overlay_stage_table_name(sys.modules[__name__], stage_table)
-    )
-    return (
-        publish_metrics,
-        ProviderDirectoryPreparedArtifactStage(
-            schema=schema,
-            stage_table=stage_table,
-            target_relation=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-            rename_stage_indexes=_rename_address_overlay_stage_indexes,
-            build_fence=build_fence,
-            retired_overlay_relation=retired_relation,
-        ),
-    )
-
-
-def _address_overlay_query_params(
-    run_id: str | None,
-    source_ids: list[str],
-) -> dict[str, Any]:
-    """Build query parameters for one scoped overlay stage."""
-    query_params_by_name: dict[str, Any] = {}
-    if run_id is not None:
-        query_params_by_name["run_id"] = run_id
-    if source_ids:
-        query_params_by_name["source_ids"] = source_ids
-    return query_params_by_name
-
-
-async def _build_provider_directory_address_overlay_stage(
-    schema: str,
-    run_id: str | None,
-    source_ids: list[str],
-    components: list[str] | tuple[str, ...] | str | None,
-    target_ref: str,
-    build_fence: ProviderDirectoryArtifactBuildFence,
-    defer_cutover: bool,
-    *,
-    artifact_generation: int | None = None,
-) -> Any:
-    """Build and either defer or immediately promote one overlay stage."""
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    build_request = overlay_cutover.OverlayStageBuildRequest(
-        schema=schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        components=components,
-        target_ref=target_ref,
-        build_fence=build_fence,
-        defer_cutover=defer_cutover,
-        artifact_generation=artifact_generation,
-    )
-    return await overlay_cutover.build_address_overlay_stage(sys.modules[__name__], build_request)
-
-
-async def publish_provider_directory_address_overlay(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    components: list[str] | tuple[str, ...] | str | None = None,
-    defer_cutover: bool = False,
-) -> Any:
-    """Publish Provider Directory address evidence without rebuilding unified addresses."""
-    schema = db_schema if db_schema is not None else _schema()
-    missing_reason = await _address_overlay_missing_requirement(schema)
-    if missing_reason:
-        return {"skipped": True, "reason": missing_reason}
-    await _ensure_provider_directory_address_overlay_table(schema)
-    effective_source_ids = await _address_overlay_scope_sources(
-        schema,
-        run_id=run_id,
-        source_ids=source_ids,
-    )
-    if run_id is not None and not effective_source_ids:
-        return _no_scoped_address_overlay_sources_result(schema)
-    target_ref = _qt(schema, PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    async with _provider_directory_artifact_build_guard(
-        schema,
-        PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-    ) as build_fence:
-        alias_generation = await _address_alias_generation(schema)
-        artifact_generation = await _address_alias_artifact_generation(
-            schema,
-            PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-        )
-        selected_components = _clean_address_overlay_components(components)
-        is_full_rebuild = (
-            run_id is None and not effective_source_ids and set(selected_components) == set(ADDRESS_OVERLAY_COMPONENTS)
-        )
-        if artifact_generation != alias_generation and not is_full_rebuild:
-            raise RuntimeError(
-                "address alias generation changed; a full Provider Directory address overlay rebuild is required"
-            )
-        build_fence = replace(build_fence, alias_generation=alias_generation)
-        return await _build_provider_directory_address_overlay_stage(
-            schema,
-            run_id,
-            effective_source_ids,
-            selected_components,
-            target_ref,
-            build_fence,
-            defer_cutover,
-            artifact_generation=artifact_generation,
-        )
 
 
 # Stable private names retained for callers and monkeypatched contract tests.
