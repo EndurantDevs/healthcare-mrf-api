@@ -746,8 +746,16 @@ def _conflict(table, columns, mode):
         return "ON CONFLICT (" + ",".join(keys) + ") DO NOTHING"
     if mode != "replace":
         _invalid("mode_invalid")
-    assignments = ",".join(name + "=EXCLUDED." + name for name in columns if name not in keys)
-    return "ON CONFLICT (" + ",".join(keys) + ") DO UPDATE SET " + assignments
+    update_columns = tuple(name for name in columns if name not in keys)
+    assignments = ",".join(name + "=EXCLUDED." + name for name in update_columns)
+    if len(update_columns) == 1:
+        column = update_columns[0]
+        distinct_guard = f" WHERE {table}.{column} IS DISTINCT FROM EXCLUDED.{column}"
+    else:
+        existing = ",".join(f"{table}.{name}" for name in update_columns)
+        incoming = ",".join(f"EXCLUDED.{name}" for name in update_columns)
+        distinct_guard = f" WHERE ({existing}) IS DISTINCT FROM ({incoming})"
+    return "ON CONFLICT (" + ",".join(keys) + ") DO UPDATE SET " + assignments + distinct_guard
 
 
 def _write_options(options):

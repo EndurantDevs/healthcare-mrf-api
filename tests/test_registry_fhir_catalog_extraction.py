@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from process.registry_fhir_catalog_extraction import (
+    FHIRCatalogEncodedBatch,
     FHIRCatalogExtractionError,
     extract_fhir_catalog_batch,
     fhir_catalog_text,
@@ -16,7 +17,10 @@ from process.registry_fhir_catalog_extraction import (
     is_non_fhir_insurance_plan_row,
     is_non_fhir_organization_row,
     is_source_resource_id_for_kind,
+    iter_fhir_catalog_batches,
+    iter_fhir_catalog_encoded_batches,
     iter_fhir_catalog_pages,
+    validated_fhir_catalog_subset,
 )
 
 
@@ -824,3 +828,473 @@ def test_humana_gateway_source_uri_resolves_paired_legacy_references_only():
 
     rendered_sql = reference_sql("raw.ref")
     assert API_BASE in rendered_sql and f"{LEGACY_BASE}/" in rendered_sql
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout_kind", ["v1", "shared_body", "v2"])
+async def test_explicit_canonical_resource_relation_engages_compact_catalog_page(monkeypatch, layout_kind):
+    from process import provider_directory_compact_edition as compact_edition
+    from process import provider_directory_compact_payload as compact_payload
+
+    tables = compact_payload.CompactPayloadTables(
+        "source_schema",
+        compact_edition.OUTPUT_ALIASES,
+        compact_edition.REFERENCE_SETS,
+        compact_edition.BODY_BLOCKS,
+        compact_edition.SHARED_BODIES if layout_kind != "v1" else None,
+        compact_edition.REFERENCE_TOKENS if layout_kind == "v2" else None,
+        is_v2=layout_kind == "v2",
+    )
+    probe_tables = AsyncMock(return_value=tables)
+    read_compact_page = AsyncMock(side_effect=[[page_record("one")], []])
+    monkeypatch.setattr(compact_edition, "compact_edition_tables", probe_tables)
+    monkeypatch.setattr(compact_edition, "compact_catalog_page", read_compact_page)
+
+    connection = Mock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(return_value="repeatable read"),
+        fetch=AsyncMock(),
+    )
+    pages = [
+        page
+        async for page in iter_fhir_catalog_pages(
+            connection,
+            schema_name="source_schema",
+            dataset_id="dataset",
+            resource_relation={"schema": "source_schema", "name": "provider_directory_dataset_resource"},
+            page_rows=2,
+            page_bytes=1024,
+        )
+    ]
+    assert [page[0]["resource_id"] for page in pages] == ["one"]
+    probe_tables.assert_awaited_once_with(connection, "source_schema")
+    assert read_compact_page.await_count == 2
+    assert read_compact_page.await_args_list[0].args == (connection, tables, "dataset")
+    assert read_compact_page.await_args_list[0].kwargs["after"] == ("", "")
+    assert read_compact_page.await_args_list[1].kwargs["after"] == ("Organization", "one")
+    connection.fetch.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_custom_resource_relation_skips_compact_probe_and_stays_on_page_sql(monkeypatch):
+    from process import provider_directory_compact_edition as compact_edition
+
+    probe_tables = AsyncMock()
+    read_compact_page = AsyncMock()
+    monkeypatch.setattr(compact_edition, "compact_edition_tables", probe_tables)
+    monkeypatch.setattr(compact_edition, "compact_catalog_page", read_compact_page)
+
+    connection = Mock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(return_value="repeatable read"),
+        fetch=AsyncMock(side_effect=[[page_record("one")], []]),
+    )
+    pages = [
+        page
+        async for page in iter_fhir_catalog_pages(
+            connection,
+            schema_name="source_schema",
+            dataset_id="dataset",
+            resource_relation={"schema": "source_schema", "name": "custom_table"},
+            page_rows=2,
+            page_bytes=1024,
+        )
+    ]
+    assert [page[0]["resource_id"] for page in pages] == ["one"]
+    probe_tables.assert_not_awaited()
+    read_compact_page.assert_not_awaited()
+    assert 'FROM "source_schema"."custom_table"' in connection.fetch.await_args_list[0].args[0]
+
+
+@pytest.mark.asyncio
+async def test_canonical_resource_relation_validates_relation_first_and_propagates_compact_errors(monkeypatch):
+    from process import provider_directory_compact_edition as compact_edition
+    from process.provider_directory_generic_candidate import GenericCandidateError
+
+    probe_tables = AsyncMock(side_effect=GenericCandidateError("provider_directory_compact_edition_format_changed"))
+    monkeypatch.setattr(compact_edition, "compact_edition_tables", probe_tables)
+    connection = Mock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(return_value="repeatable read"),
+        fetch=AsyncMock(),
+    )
+
+    with pytest.raises(FHIRCatalogExtractionError, match="resource_relation_invalid"):
+        await anext(
+            iter_fhir_catalog_pages(
+                connection,
+                schema_name="source_schema",
+                dataset_id="dataset",
+                resource_relation={"schema": "other_schema", "name": "provider_directory_dataset_resource"},
+            )
+        )
+    probe_tables.assert_not_awaited()
+
+    with pytest.raises(GenericCandidateError, match="format_changed"):
+        await anext(
+            iter_fhir_catalog_pages(
+                connection,
+                schema_name="source_schema",
+                dataset_id="dataset",
+                resource_relation={"schema": "source_schema", "name": "provider_directory_dataset_resource"},
+            )
+        )
+    probe_tables.assert_awaited_once_with(connection, "source_schema")
+    connection.fetch.assert_not_awaited()
+
+
+def _encoded_parity_rows(is_raw):
+    return [
+        row(
+            "Organization",
+            "net-1",
+            {
+                "name": "Réseau Santé",
+                "alias" if is_raw else "aliases": ["Primary", "Second"],
+                "type" if is_raw else "type_codes": [{"text": "ntwk"}],
+                "active": True,
+                "identifier" if is_raw else "identifiers": [{"system": "urn:test", "value": "id-1"}],
+                "partOf" if is_raw else "part_of_ref": {"reference": "Organization/parent"}
+                if is_raw
+                else "Organization/parent",
+            },
+            raw=is_raw,
+        ),
+        row(
+            "InsurancePlan",
+            "plan-1",
+            {
+                "name": "Choice Plan",
+                "alias" if is_raw else "aliases": ["Choice"],
+                "status": "active",
+                "identifier" if is_raw else "product_identifiers": [{"value": "prod-1"}],
+                "ownedBy" if is_raw else "owned_by_ref": {"reference": "Organization/owner"}
+                if is_raw
+                else "Organization/owner",
+                "administeredBy" if is_raw else "administered_by_ref": {"reference": "Organization/admin"}
+                if is_raw
+                else "Organization/admin",
+                "network" if is_raw else "network_refs": (
+                    [{"reference": "Organization/net-1"}, {"reference": "https://foreign.test/Organization/x"}]
+                    if is_raw
+                    else ["Organization/net-1", "https://foreign.test/Organization/x"]
+                ),
+                "coverage": [
+                    {
+                        "network" if is_raw else "network_refs": (
+                            [{"reference": "Organization/net-1"}] if is_raw else ["Organization/net-1"]
+                        ),
+                        "benefit" if is_raw else "benefits": [{"requirement": "Prior Auth"}],
+                    }
+                ],
+            },
+            raw=is_raw,
+        ),
+        row("PractitionerRole", "role-empty", {}, raw=is_raw),
+        row("Organization", "org-2", {"name": "Second Org", "active": False}, raw=is_raw),
+    ]
+
+
+@pytest.mark.parametrize("profile", ["raw_fhir", "published_normalized", "retained_normalized"])
+def test_encoded_batches_match_canonical_json_parity_and_bounds(profile):
+    from process.registry_fhir_catalog_validation import canonical_json
+
+    sample_rows = _encoded_parity_rows(profile == "raw_fhir")
+    plain_batches = list(
+        iter_fhir_catalog_batches(sample_rows, profile=profile, source_uri="https://example.test/fhir")
+    )
+    encoded_batches = list(
+        iter_fhir_catalog_encoded_batches(sample_rows, profile=profile, source_uri="https://example.test/fhir")
+    )
+    assert len(encoded_batches) == len(plain_batches) == 1
+    assert isinstance(encoded_batches[0], FHIRCatalogEncodedBatch)
+    assert tuple(org for org, _ in encoded_batches[0].organizations) == plain_batches[0].organizations
+    assert tuple(edge for edge, _ in encoded_batches[0].edges) == plain_batches[0].edges
+    assert encoded_batches[0].source_rows == plain_batches[0].source_rows
+    assert encoded_batches[0].output_bytes == plain_batches[0].output_bytes
+    assert [org_json for _, org_json in encoded_batches[0].organizations] == [
+        canonical_json(asdict(org)) for org in plain_batches[0].organizations
+    ]
+    assert [edge_json for _, edge_json in encoded_batches[0].edges] == [
+        canonical_json(asdict(edge)) for edge in plain_batches[0].edges
+    ]
+
+    # Split across multiple batches by output_bytes and verify exact split parity.
+    tight_limit = max(
+        extract_fhir_catalog_batch([item], profile=profile, source_uri="https://example.test/fhir").output_bytes
+        for item in sample_rows
+    )
+    split_plain_batches = list(
+        iter_fhir_catalog_batches(
+            sample_rows, profile=profile, source_uri="https://example.test/fhir", max_output_bytes=tight_limit
+        )
+    )
+    split_encoded_batches = list(
+        iter_fhir_catalog_encoded_batches(
+            sample_rows, profile=profile, source_uri="https://example.test/fhir", max_output_bytes=tight_limit
+        )
+    )
+    assert len(split_encoded_batches) == len(split_plain_batches) > 1
+    for plain_batch, enc_batch in zip(split_plain_batches, split_encoded_batches, strict=True):
+        assert (enc_batch.source_rows, enc_batch.output_bytes) == (plain_batch.source_rows, plain_batch.output_bytes)
+        assert [org_json for _, org_json in enc_batch.organizations] == [
+            canonical_json(asdict(org)) for org in plain_batch.organizations
+        ]
+        assert [edge_json for _, edge_json in enc_batch.edges] == [
+            canonical_json(asdict(edge)) for edge in plain_batch.edges
+        ]
+
+
+@pytest.mark.parametrize("profile", ["raw_fhir", "published_normalized", "retained_normalized"])
+def test_encoded_batches_match_bounds_and_duplicate_rejections(profile):
+    sample_rows = _encoded_parity_rows(profile == "raw_fhir")
+    for kwargs, expected_code in (
+        ({"max_output_bytes": 100}, "output_bounds"),
+        ({"max_input_bytes": 10}, "input_bounds"),
+    ):
+        with pytest.raises(FHIRCatalogExtractionError, match=expected_code) as plain_exc:
+            list(iter_fhir_catalog_batches(sample_rows, profile=profile, **kwargs))
+        with pytest.raises(FHIRCatalogExtractionError, match=expected_code) as encoded_exc:
+            list(iter_fhir_catalog_encoded_batches(sample_rows, profile=profile, **kwargs))
+        assert encoded_exc.value.args == plain_exc.value.args
+        assert getattr(encoded_exc.value, "bounds", None) == getattr(plain_exc.value, "bounds", None)
+
+    with pytest.raises(FHIRCatalogExtractionError, match="duplicate_resource"):
+        list(iter_fhir_catalog_encoded_batches([sample_rows[0], sample_rows[0]], profile=profile))
+
+
+def _compact_v2_tables():
+    from process import provider_directory_compact_edition as compact_edition
+    from process import provider_directory_compact_payload as compact_payload
+
+    return compact_payload.CompactPayloadTables(
+        "source_schema",
+        compact_edition.OUTPUT_ALIASES,
+        compact_edition.REFERENCE_SETS,
+        compact_edition.BODY_BLOCKS,
+        compact_edition.SHARED_BODIES,
+        compact_edition.REFERENCE_TOKENS,
+        is_v2=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_canonical_relation_falls_back_on_oversized_compact_row(monkeypatch):
+    from process import provider_directory_compact_edition as compact_edition
+    from process.provider_directory_generic_candidate import GenericCandidateError
+
+    canonical_relation = {"schema": "source_schema", "name": "provider_directory_dataset_resource"}
+    monkeypatch.setattr(compact_edition, "compact_edition_tables", AsyncMock(return_value=_compact_v2_tables()))
+    read_compact_page = AsyncMock(
+        side_effect=[
+            [page_record("one")],
+            GenericCandidateError("provider_directory_compact_edition_row_too_large"),
+            [page_record("three")],
+            [],
+        ]
+    )
+    monkeypatch.setattr(compact_edition, "compact_catalog_page", read_compact_page)
+
+    connection = Mock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(return_value="repeatable read"),
+        fetch=AsyncMock(return_value=[page_record("two")]),
+    )
+    pages = [
+        page
+        async for page in iter_fhir_catalog_pages(
+            connection,
+            schema_name="source_schema",
+            dataset_id="dataset",
+            resource_relation=canonical_relation,
+            page_rows=2,
+            page_bytes=1024,
+        )
+    ]
+    assert [page[0]["resource_id"] for page in pages] == ["one", "two", "three"]
+    # Compact failed on cursor ("Organization", "one"), retried exact same cursor via _PAGE_SQL, then resumed compact.
+    assert read_compact_page.await_args_list[0].kwargs["after"] == ("", "")
+    assert read_compact_page.await_args_list[1].kwargs["after"] == ("Organization", "one")
+    assert read_compact_page.await_args_list[2].kwargs["after"] == ("Organization", "two")
+    assert read_compact_page.await_args_list[3].kwargs["after"] == ("Organization", "three")
+    connection.fetch.assert_awaited_once()
+    assert connection.fetch.await_args_list[0].args[3:5] == ("Organization", "one")
+
+
+def _repeatable_read_connection(fetch_return=None):
+    return Mock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(return_value="repeatable read"),
+        fetch=AsyncMock(return_value=fetch_return) if fetch_return is not None else AsyncMock(),
+    )
+
+
+@pytest.mark.asyncio
+async def test_canonical_relation_compact_fallback_preserves_bounds_and_errors(monkeypatch):
+    from process import provider_directory_compact_edition as compact_edition
+    from process.provider_directory_generic_candidate import GenericCandidateError
+
+    canonical_relation = {"schema": "source_schema", "name": "provider_directory_dataset_resource"}
+    monkeypatch.setattr(compact_edition, "compact_edition_tables", AsyncMock(return_value=_compact_v2_tables()))
+    monkeypatch.setattr(
+        compact_edition,
+        "compact_catalog_page",
+        AsyncMock(side_effect=GenericCandidateError("provider_directory_compact_edition_row_too_large")),
+    )
+    oversized_connection = _repeatable_read_connection([page_record("huge", size=2048)])
+    with pytest.raises(FHIRCatalogExtractionError, match="page_bounds"):
+        await anext(
+            iter_fhir_catalog_pages(
+                oversized_connection,
+                schema_name="source_schema",
+                dataset_id="dataset",
+                resource_relation=canonical_relation,
+                page_bytes=1024,
+            )
+        )
+    oversized_connection.fetch.assert_awaited_once()
+
+    default_connection = _repeatable_read_connection()
+    with pytest.raises(GenericCandidateError, match="provider_directory_compact_edition_row_too_large"):
+        await anext(
+            iter_fhir_catalog_pages(
+                default_connection, schema_name="source_schema", dataset_id="dataset", page_bytes=1024
+            )
+        )
+    default_connection.fetch.assert_not_awaited()
+
+    monkeypatch.setattr(
+        compact_edition,
+        "compact_catalog_page",
+        AsyncMock(side_effect=GenericCandidateError("provider_directory_compact_edition_read_rows_missing")),
+    )
+    with pytest.raises(GenericCandidateError, match="read_rows_missing"):
+        await anext(
+            iter_fhir_catalog_pages(
+                default_connection,
+                schema_name="source_schema",
+                dataset_id="dataset",
+                resource_relation=canonical_relation,
+                page_bytes=1024,
+            )
+        )
+    default_connection.fetch.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_resource_type", [["Organization"], {"a": 1}])
+def test_unhashable_resource_type_raises_extraction_error_instead_of_type_error(bad_resource_type):
+    malformed = {
+        "resource_type": bad_resource_type,
+        "resource_id": "org-1",
+        "payload_hash": "a" * 64,
+        "payload_json": {"name": "Example"},
+    }
+    assert is_non_fhir_insurance_plan_row(malformed, "published_normalized") is False
+    assert is_non_fhir_organization_row(malformed, "published_normalized") is False
+    with pytest.raises(FHIRCatalogExtractionError):
+        extract_fhir_catalog_batch([malformed], profile="published_normalized")
+    with pytest.raises(FHIRCatalogExtractionError):
+        list(iter_fhir_catalog_batches([malformed], profile="published_normalized"))
+    with pytest.raises(FHIRCatalogExtractionError):
+        list(iter_fhir_catalog_encoded_batches([malformed], profile="published_normalized"))
+
+
+def _assert_rejects_mutated_page_and_subset(page, subset, exact_page_bytes):
+    # Post-decode in-place mutation introducing NaN must still be rejected.
+    page[0]["payload_json"]["extra"] = float("nan")
+    for runner in (
+        lambda rows: extract_fhir_catalog_batch(rows, profile="published_normalized"),
+        lambda rows: list(iter_fhir_catalog_batches(rows, profile="published_normalized")),
+        lambda rows: list(iter_fhir_catalog_encoded_batches(rows, profile="published_normalized")),
+    ):
+        with pytest.raises(FHIRCatalogExtractionError, match="registry_fhir_catalog_invalid"):
+            runner(page)
+        with pytest.raises(FHIRCatalogExtractionError, match="registry_fhir_catalog_invalid"):
+            runner(subset)
+
+    # Post-decode in-place mutation exceeding max_input_bytes must still be rejected.
+    page[0]["payload_json"]["extra"] = "x" * 2048
+    for runner in (
+        lambda rows: extract_fhir_catalog_batch(rows, profile="published_normalized", max_input_bytes=exact_page_bytes),
+        lambda rows: list(
+            iter_fhir_catalog_batches(rows, profile="published_normalized", max_input_bytes=exact_page_bytes)
+        ),
+        lambda rows: list(
+            iter_fhir_catalog_encoded_batches(rows, profile="published_normalized", max_input_bytes=exact_page_bytes)
+        ),
+    ):
+        with pytest.raises(FHIRCatalogExtractionError, match="input_bounds"):
+            runner(page)
+        with pytest.raises(FHIRCatalogExtractionError, match="input_bounds"):
+            runner(subset)
+
+
+@pytest.mark.asyncio
+async def test_decoded_page_and_subset_reject_post_decode_payload_mutations():
+    from process import registry_fhir_catalog_extraction as extraction
+
+    connection = Mock(
+        is_in_transaction=Mock(return_value=True),
+        fetchval=AsyncMock(return_value="repeatable read"),
+        fetch=AsyncMock(side_effect=[[page_record("one"), page_record("two")], []]),
+    )
+    pages = [
+        page
+        async for page in iter_fhir_catalog_pages(
+            connection, schema_name="source_schema", dataset_id="dataset", page_rows=10, page_bytes=4096
+        )
+    ]
+    assert len(pages) == 1
+    page = pages[0]
+    exact_page_bytes = len(extraction.fhir_catalog_json_bytes(page))
+    single_row_bytes = len(extraction.fhir_catalog_json_bytes([page[0]]))
+    assert single_row_bytes < exact_page_bytes
+
+    encoded_batches = list(
+        iter_fhir_catalog_encoded_batches(page, profile="published_normalized", max_input_bytes=exact_page_bytes)
+    )
+    assert len(encoded_batches) == 1 and encoded_batches[0].source_rows == 2
+
+    with pytest.raises(FHIRCatalogExtractionError, match="input_bounds"):
+        list(
+            iter_fhir_catalog_encoded_batches(
+                page, profile="published_normalized", max_input_bytes=exact_page_bytes - 1
+            )
+        )
+
+    subset = validated_fhir_catalog_subset(page, [page[0]])
+    subset_batches = list(
+        iter_fhir_catalog_encoded_batches(subset, profile="published_normalized", max_input_bytes=single_row_bytes)
+    )
+    assert len(subset_batches) == 1 and subset_batches[0].source_rows == 1
+    with pytest.raises(FHIRCatalogExtractionError, match="input_bounds"):
+        list(
+            iter_fhir_catalog_encoded_batches(
+                subset, profile="published_normalized", max_input_bytes=single_row_bytes - 1
+            )
+        )
+
+    duplicated = validated_fhir_catalog_subset(page, [page[0], page[0]])
+    assert type(duplicated) is list
+    copied = validated_fhir_catalog_subset(page, [dict(page[0])])
+    assert type(copied) is list
+    _assert_rejects_mutated_page_and_subset(page, subset, exact_page_bytes)
+
+
+def test_fhir_catalog_text_control_char_semantics_match_ascii_bounds():
+    for code in range(128):
+        char = chr(code)
+        is_control = code < 32 or code == 127
+        if is_control:
+            with pytest.raises(FHIRCatalogExtractionError):
+                fhir_catalog_text(f"a{char}b", 64, strip=False)
+            with pytest.raises(FHIRCatalogExtractionError):
+                fhir_catalog_text(f"a{char}b", 64, strip=True)
+        else:
+            assert fhir_catalog_text(f"a{char}b", 64, strip=False) == f"a{char}b"
+            assert fhir_catalog_text(f"a{char}b", 64, strip=True) == f"a{char}b"
+    assert fhir_catalog_text("  é🏥  ", len("é🏥".encode()), strip=True) == "é🏥"
+    with pytest.raises(FHIRCatalogExtractionError):
+        fhir_catalog_text("é🏥", len("é🏥".encode()) - 1, strip=True)
+    with pytest.raises(FHIRCatalogExtractionError):
+        fhir_catalog_text("\ud800", 64, strip=False)

@@ -164,7 +164,9 @@ async def test_nonmapping_export_refuses_and_exits_the_source(export):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["missing", "extra", "inventory", "replay", "legacy_bindings", "source_companies"])
+@pytest.mark.parametrize(
+    "damage", ["missing", "extra", "inventory", "replay", "legacy_bindings", "source_companies", "replay_parallel"]
+)
 async def test_invalid_export_refuses_before_inventory_and_closes_source(damage):
     factory, export, connection, events = _boundary()
     inventory = export["inventory"]
@@ -186,11 +188,34 @@ async def test_invalid_export_refuses_before_inventory_and_closes_source(damage)
 async def test_export_accepts_only_the_optional_source_company_callback_without_invoking_it():
     factory, export, connection, events = _boundary()
     export["source_companies"] = AsyncMock(return_value=())
+    export["replay_parallel"] = AsyncMock(return_value=0)
     async with open_source_owned_catalog_export(factory, read_profile(), connection) as selected:
         assert selected is export
     export["source_companies"].assert_not_awaited()
+    export["replay_parallel"].assert_not_awaited()
     export["inventory"].assert_not_called()
     assert [event[0] for event in events] == ["enter", "exit"]
+
+
+@pytest.mark.asyncio
+async def test_export_opts_in_to_parallel_replay_only_when_factory_declares_parameter():
+    received_calls = []
+    export = {
+        "inventory": lambda: None,
+        "replay": AsyncMock(return_value=0),
+        "legacy_bindings": AsyncMock(return_value=()),
+        "replay_parallel": AsyncMock(return_value=0),
+    }
+
+    @asynccontextmanager
+    async def opt_in_factory(*, source_profile, allow_parallel_replay=False):
+        received_calls.append((source_profile, allow_parallel_replay))
+        yield export
+
+    profile = read_profile()
+    async with open_source_owned_catalog_export(opt_in_factory, profile, AsyncMock()) as selected:
+        assert selected is export
+    assert received_calls == [(profile, True)]
 
 
 @pytest.mark.asyncio

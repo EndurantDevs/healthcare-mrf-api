@@ -635,7 +635,7 @@ async def test_fused_parallel_validation_and_parallel_indexes_parity(metadata_cu
     await _assert_corrupted_validation_and_indexes(fixture, grant, first)
 
 
-def _synthetic_edge_doc(plan_id: str, org_id: str) -> dict:
+def _synthetic_edge_doc(plan_id: str, org_id: str, *, plan_name: str | None = None) -> dict:
     """Build a canonical InsurancePlan-to-Organization edge observation document."""
     return {
         "owner_resource_type": "InsurancePlan",
@@ -645,7 +645,7 @@ def _synthetic_edge_doc(plan_id: str, org_id: str) -> dict:
         "network_resource_id": org_id,
         "resolution_reason": None,
         "plan_resource_id": plan_id,
-        "plan_name": f"Plan {plan_id}",
+        "plan_name": plan_name or f"Plan {plan_id}",
         "plan_aliases": [],
         "plan_identifiers": [],
         "owner_ref": None,
@@ -781,6 +781,97 @@ async def test_parallel_source_export_extraction_and_rollback(metadata_custody):
         )
         == 0
     )
+    assert (
+        await fixture.connection.fetchval(
+            f'SELECT count(*) FROM "{target_fail.schema_name}".registry_fhir_catalog_source WHERE source_generation=$1',
+            fail_gen,
+        )
+        == 0
+    )
+
+
+def _make_failing_parallel_entry(accepted_at):
+    fail_desc = _edition_descriptor("edition-parallel-fail")
+    fail_gen = fhir_catalog_source_generation(fail_desc)
+    fail_disp = FHIRCatalogSourceDisposition(
+        fail_desc["endpoint_id"],
+        "edition-parallel-fail",
+        tuple(fail_desc["source_aliases"]),
+        len(fail_desc["source_aliases"]),
+        "accepted",
+        None,
+        fail_desc,
+        accepted_at,
+    )
+
+    async def _failing_replay_parallel(_descriptor, emit):
+        chunk_pad = "x" * (1024 * 1024)
+        for row_idx in range(10):
+            doc_by_field = {
+                "resource_id": f"org-big-{row_idx}",
+                "name": f"Big {row_idx}",
+                "aliases": [],
+                "pad": chunk_pad,
+                "declared_network": True,
+                "source_hash": "a" * 64,
+            }
+            await emit([(fail_gen, "Organization", f"org-big-{row_idx}", "organization", 0, json.dumps(doc_by_field))])
+        raise RuntimeError("parallel_stream_boom")
+
+    fail_entry = (
+        1,
+        fail_gen,
+        fail_disp,
+        {"replay": _failing_replay_parallel, "replay_parallel": _failing_replay_parallel},
+    )
+    return fail_gen, fail_entry
+
+
+@pytest.mark.asyncio
+async def test_replay_parallel_rollback_after_flushed_copy_postgres(metadata_custody, monkeypatch):
+    """A replay_parallel failure after a real flushed COPY rolls back all observations and source receipt in PostgreSQL."""
+    fixture = metadata_custody
+    grant = await _registry(fixture)
+    target_fail = await _new_catalog_target(fixture)
+    accepted_at = datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    ok_entry = _synthetic_export_entries(1, accepted_at)[0]
+    ok_parallel = (ok_entry[0], ok_entry[1], ok_entry[2], {**ok_entry[3], "replay_parallel": ok_entry[3]["replay"]})
+    fail_gen, fail_entry = _make_failing_parallel_entry(accepted_at)
+
+    flushed_fail_batches: list[int] = []
+    real_write = cat_parallel.write_fhir_catalog_rows
+
+    async def traced_write(connection, copy_target, table, rows, **kwargs):
+        if table == "registry_fhir_catalog_observation" and any(row[0] == fail_gen for row in rows):
+            flushed_fail_batches.append(len(rows))
+        return await real_write(connection, copy_target, table, rows, **kwargs)
+
+    monkeypatch.setattr(cat_parallel, "write_fhir_catalog_rows", traced_write)
+    with pytest.raises(RuntimeError, match="parallel_stream_boom"):
+        await cat_parallel.extract_catalog_sources_parallel(
+            None,
+            None,
+            _pool_factory(_test_dsn()),
+            target_fail,
+            [ok_parallel, fail_entry],
+            loader_role=fixture.roles["loader"],
+            control_schema=grant.control_schema,
+        )
+    assert len(flushed_fail_batches) >= 1
+    assert (
+        await fixture.connection.fetchval(
+            f'SELECT count(*) FROM "{target_fail.schema_name}".registry_fhir_catalog_observation WHERE source_generation=$1',
+            fail_gen,
+        )
+        == 0
+    )
+    assert (
+        await fixture.connection.fetchval(
+            f'SELECT count(*) FROM "{target_fail.schema_name}".registry_fhir_catalog_source WHERE source_generation=$1',
+            fail_gen,
+        )
+        == 0
+    )
 
 
 def _build_3stage_parity_inputs(entries):
@@ -812,9 +903,10 @@ async def _assert_five_table_logical_parity(connection, left_schema: str, right_
         assert diff == 0, f"Logical row mismatch in {table}"
 
 
-def _make_shared_source_entry(base_entry, shared_from_entry):
-    """Create a second edition sharing source_id with shared_from_entry to test Stage 3C chain serialization."""
+def _make_shared_source_entry(base_entry, shared_from_entry, *, colliding_plan_name: str = "Plan edition-1-colliding"):
+    """Create a second edition sharing source_id with shared_from_entry and colliding on the exact same relationship_id."""
     shared_desc = json.loads(json.dumps(base_entry[2].descriptor))
+    shared_desc["endpoint_id"] = "endpoint-shared-two"
     shared_desc["coordinates"]["source_id"] = shared_from_entry[2].descriptor["coordinates"]["source_id"]
     shared_desc["source_aliases"] = list(shared_from_entry[2].descriptor["source_aliases"])
     shared_gen = fhir_catalog_source_generation(shared_desc)
@@ -831,24 +923,80 @@ def _make_shared_source_entry(base_entry, shared_from_entry):
 
     async def _shared_replay(descriptor, emit):
         org_doc_by_field = {
-            "resource_id": "org-shared",
-            "name": "Net Shared",
+            "resource_id": "org-0",
+            "name": "Net 0 Shared",
             "aliases": [],
             "declared_network": True,
             "status": "active",
             "identifiers": [],
             "source_hash": "a" * 64,
         }
-        edge_doc_by_field = _synthetic_edge_doc("plan-shared", "org-shared")
+        colliding_edge = _synthetic_edge_doc("plan-0", "org-0", plan_name=colliding_plan_name)
+        extra_edge = _synthetic_edge_doc("plan-shared-extra", "org-0")
         await emit(
             [
-                (shared_gen, "Organization", "org-shared", "organization", 0, json.dumps(org_doc_by_field)),
-                (shared_gen, "InsurancePlan", "plan-shared", "edge", 0, json.dumps(edge_doc_by_field)),
+                (shared_gen, "Organization", "org-0", "organization", 0, json.dumps(org_doc_by_field)),
+                (shared_gen, "InsurancePlan", "plan-0", "edge", 0, json.dumps(colliding_edge)),
+                (shared_gen, "InsurancePlan", "plan-shared-extra", "edge", 0, json.dumps(extra_edge)),
+            ]
+        )
+        return 3
+
+    return (1, shared_gen, shared_disp, {"replay": _shared_replay, "legacy_bindings": _empty_legacy_bindings})
+
+
+def _make_distinct_source_entry(base_entry, *, source_id: str, endpoint_id: str, min_generation: str = ""):
+    """Assign an independent source_id/endpoint_id so parallel carried refresh exercises multiple source_id chains."""
+    attempt = 0
+    while True:
+        edition_id = f"{base_entry[2].dataset_id}-{attempt}" if attempt else base_entry[2].dataset_id
+        distinct_desc = json.loads(json.dumps(base_entry[2].descriptor))
+        distinct_desc["endpoint_id"] = endpoint_id
+        distinct_desc["coordinates"]["source_id"] = source_id
+        distinct_desc["coordinates"]["dataset_id"] = edition_id
+        distinct_desc["coordinates"]["edition_id"] = edition_id
+        distinct_desc["accepted_receipt_id"] = distinct_desc["accepted_receipt_id"].rsplit(":", 1)[0] + ":" + edition_id
+        distinct_desc["source_aliases"] = [source_id]
+        distinct_gen = fhir_catalog_source_generation(distinct_desc)
+        if not min_generation or distinct_gen > min_generation:
+            break
+        attempt += 1
+    distinct_disp = FHIRCatalogSourceDisposition(
+        distinct_desc["endpoint_id"],
+        edition_id,
+        tuple(distinct_desc["source_aliases"]),
+        len(distinct_desc["source_aliases"]),
+        "accepted",
+        None,
+        distinct_desc,
+        base_entry[2].accepted_at,
+    )
+
+    async def _distinct_replay(descriptor, emit):
+        org_doc_by_field = {
+            "resource_id": "org-2",
+            "name": "Net 2 Distinct",
+            "aliases": [],
+            "declared_network": True,
+            "status": "active",
+            "identifiers": [],
+            "source_hash": "a" * 64,
+        }
+        edge_doc_by_field = _synthetic_edge_doc("plan-2", "org-2")
+        await emit(
+            [
+                (distinct_gen, "Organization", "org-2", "organization", 0, json.dumps(org_doc_by_field)),
+                (distinct_gen, "InsurancePlan", "plan-2", "edge", 0, json.dumps(edge_doc_by_field)),
             ]
         )
         return 2
 
-    return (1, shared_gen, shared_disp, {"replay": _shared_replay, "legacy_bindings": _empty_legacy_bindings})
+    return (
+        base_entry[0],
+        distinct_gen,
+        distinct_disp,
+        {"replay": _distinct_replay, "legacy_bindings": _empty_legacy_bindings},
+    )
 
 
 @pytest.mark.asyncio
@@ -983,3 +1131,134 @@ async def test_observation_copy_bounds_equal_shards_and_prefetch_overflow_fallba
     overflow_rows = [{"source_generation": "gen-0", "resource_id": f"org-{idx}", "document": "{}"} for idx in range(3)]
     overflow_conn = SimpleNamespace(fetch=AsyncMock(return_value=overflow_rows))
     assert await cat_parallel.prefetch_standard_network_organizations(overflow_conn, '"cand"', ["gen-0"]) == {}
+
+
+def _build_carried_collision_entries(accepted_at):
+    entries = _synthetic_export_entries(3, accepted_at)
+    entries[1] = _make_shared_source_entry(entries[1], entries[0], colliding_plan_name="Plan edition-1-colliding")
+    gen0, gen1 = entries[0][1], entries[1][1]
+    assert gen0 != gen1
+    entries[2] = _make_distinct_source_entry(
+        entries[2], source_id="alias-other", endpoint_id="endpoint-other", min_generation=max(gen0, gen1)
+    )
+    plan_name_by_gen = {gen0: "Plan plan-0", gen1: "Plan edition-1-colliding"}
+    winning_gen = max(gen0, gen1)
+    losing_gen = min(gen0, gen1)
+    # Put the C-collated winner FIRST in initial current_by_gen so the initial build leaves losing_gen on disk,
+    # proving carried refresh overwrites the colliding relationship_id in strict source_generation COLLATE "C" order.
+    ordered_initial_entries = [
+        entries[0] if gen0 == winning_gen else entries[1],
+        entries[1] if gen0 == winning_gen else entries[0],
+        entries[2],
+    ]
+    parallel_entries = [
+        (idx, gen, disp, {**exp, "replay_parallel": exp["replay"]}) for idx, gen, disp, exp in ordered_initial_entries
+    ]
+    return parallel_entries, winning_gen, losing_gen, plan_name_by_gen
+
+
+async def _run_seq_and_par_catalog_builds(fixture, config, source_reads, vector, current_by_gen, options_by_name):
+    seq_target, par_target = await _new_catalog_target(fixture), await _new_catalog_target(fixture)
+    seq_snap = await _snapshot(fixture, seq_target, config.grant, vector)
+    par_snap = {**seq_snap, "schema_name": par_target.schema_name}
+    async with fixture.connection.transaction(isolation="repeatable_read"):
+        seq_spec = sync._CatalogCandidateWriteSpec(
+            config, fixture.connection, source_reads, seq_target, seq_snap, None, current_by_gen, options_by_name, False
+        )
+        await sync._run_sequential_catalog_writes(seq_spec, set(), {}, needs_rel_staging_idx=False)
+    async with phases.phased_transaction(fixture.connection, isolation="repeatable_read"):
+        par_spec = sync._CatalogCandidateWriteSpec(
+            config, fixture.connection, source_reads, par_target, par_snap, None, current_by_gen, options_by_name, False
+        )
+        assert await cat_parallel.has_run_parallel_catalog_writes(
+            par_spec,
+            set(),
+            {},
+            loader_pool_factory=_pool_factory(_test_dsn()),
+            source_pool=None,
+            needs_rel_staging_idx=False,
+        )
+    return seq_target, par_target, seq_snap, par_snap
+
+
+async def _assert_colliding_plan_owner(
+    connection, schema_name: str, expected_gen: str, expected_plan_name: str, *, relationship_id: str | None = None
+):
+    if relationship_id is None:
+        query_rows = await connection.fetch(
+            f"SELECT relationship_id,source_generation,document_json->'plan'->>'display_name' AS plan_name "
+            f'FROM "{schema_name}".registry_fhir_catalog_relationship '
+            "WHERE document_json->'plan'->>'resource_id'='plan-0'"
+        )
+    else:
+        query_rows = await connection.fetch(
+            f"SELECT relationship_id,source_generation,document_json->'plan'->>'display_name' AS plan_name "
+            f'FROM "{schema_name}".registry_fhir_catalog_relationship WHERE relationship_id=$1',
+            relationship_id,
+        )
+    assert len(query_rows) == 1
+    assert query_rows[0]["source_generation"] == expected_gen
+    assert query_rows[0]["plan_name"] == expected_plan_name
+    return query_rows[0]["relationship_id"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_carried_relationships_and_replay_parallel_postgres_parity(metadata_custody, monkeypatch):
+    """Parallel carried refresh (including identical relationship_id collision chains) and replay_parallel match sequential 0/0."""
+    fixture = metadata_custody
+    grant = await _registry(fixture)
+    parallel_entries, winning_gen, losing_gen, plan_name_by_gen = _build_carried_collision_entries(
+        datetime(2026, 2, 1, 12, 0, tzinfo=UTC)
+    )
+    current_by_gen, vector, source_reads = _build_3stage_parity_inputs(parallel_entries)
+    monkeypatch.setattr(
+        sync,
+        "_source_catalog_export",
+        lambda desc, exports: exports.get(desc["coordinates"]["dataset_id"]) if exports else None,
+    )
+    config = SimpleNamespace(loader_role=fixture.roles["loader"], grant=grant)
+    options_by_name = {"loader_role": fixture.roles["loader"], "control_schema": grant.control_schema}
+    seq_target, par_target, seq_snap, par_snap = await _run_seq_and_par_catalog_builds(
+        fixture, config, source_reads, vector, current_by_gen, options_by_name
+    )
+    await _assert_five_table_logical_parity(fixture.connection, seq_target.schema_name, par_target.schema_name)
+    colliding_relationship_id = await _assert_colliding_plan_owner(
+        fixture.connection, par_target.schema_name, losing_gen, plan_name_by_gen[losing_gen]
+    )
+
+    parallel_carried_calls: list[int] = []
+    real_project_parallel = cat_parallel.project_relationships_parallel
+
+    async def traced_project_parallel(*args, **kwargs):
+        parallel_carried_calls.append(1)
+        return await real_project_parallel(*args, **kwargs)
+
+    monkeypatch.setattr(cat_parallel, "project_relationships_parallel", traced_project_parallel)
+    seq_carried_acc: dict = {}
+    par_carried_acc: dict = {}
+    async with fixture.connection.transaction(isolation="repeatable_read"):
+        seq_carried_acc["carried_relationships"] = await sync.refresh_carried_fhir_catalog_relationships(
+            fixture.connection,
+            seq_target,
+            seq_snap,
+            current_generations=(),
+            grant=grant,
+            loader_role=fixture.roles["loader"],
+        )
+    async with phases.phased_transaction(fixture.connection, isolation="repeatable_read"):
+        tail_spec = sync._CatalogCandidateWriteSpec(
+            config, fixture.connection, source_reads, par_target, par_snap, None, {}, options_by_name, False
+        )
+        await cat_parallel._run_parallel_tail_writes(
+            tail_spec, set(), par_carried_acc, loader_pool_factory=_pool_factory(_test_dsn())
+        )
+    assert len(parallel_carried_calls) == 1
+    assert par_carried_acc["carried_relationships"] == seq_carried_acc["carried_relationships"] >= 4
+    await _assert_five_table_logical_parity(fixture.connection, seq_target.schema_name, par_target.schema_name)
+    await _assert_colliding_plan_owner(
+        fixture.connection,
+        par_target.schema_name,
+        winning_gen,
+        plan_name_by_gen[winning_gen],
+        relationship_id=colliding_relationship_id,
+    )

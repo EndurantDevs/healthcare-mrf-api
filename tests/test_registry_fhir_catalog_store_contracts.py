@@ -81,6 +81,7 @@ async def _write(connection, *, target=None, table="registry_fhir_catalog_networ
     [
         ({"max_rows": True}, "bounds_invalid"),
         ({"max_rows": 0}, "bounds_invalid"),
+        ({"max_rows": 10001}, "bounds_invalid"),
         ({"max_bytes": store.MAX_BYTES + 1}, "bounds_invalid"),
         ({"unexpected_option": 1}, "options_invalid"),
         ({"columns": ("network_id",)}, "columns_invalid"),
@@ -285,3 +286,32 @@ async def test_carry_forward_uses_set_based_inserts_and_rolls_back(monkeypatch):
             control_schema="catalog_control",
         )
     assert failing_connection.events == ["begin", "rollback"]
+
+
+@pytest.mark.asyncio
+async def test_replace_mode_uses_distinct_guard_and_max_rows_cap():
+    connection = _connection()
+    rows = [_network_row(index) for index in range(1, 3)]
+    result = await _write(connection, rows=rows, max_rows=10000, mode="replace")
+    assert result["batches"] == 1 and result["input_rows"] == 2
+    network_inserts = [
+        call.args[0] for call in connection.execute.await_args_list if call.args[0].startswith("INSERT INTO")
+    ]
+    assert len(network_inserts) == 1
+    assert (
+        "DO UPDATE SET display_name=EXCLUDED.display_name," in network_inserts[0]
+        and " WHERE (registry_fhir_catalog_network.display_name," in network_inserts[0]
+        and ") IS DISTINCT FROM (EXCLUDED.display_name," in network_inserts[0]
+    )
+
+    obs_connection = _connection()
+    obs_rows = [("a" * 64, "Organization", "org-1", "organization", 0, "{}")]
+    await _write(obs_connection, table="registry_fhir_catalog_observation", rows=obs_rows, mode="replace")
+    obs_inserts = [
+        call.args[0] for call in obs_connection.execute.await_args_list if call.args[0].startswith("INSERT INTO")
+    ]
+    assert len(obs_inserts) == 1
+    assert obs_inserts[0].endswith(
+        "DO UPDATE SET document_json=EXCLUDED.document_json "
+        "WHERE registry_fhir_catalog_observation.document_json IS DISTINCT FROM EXCLUDED.document_json"
+    )

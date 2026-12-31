@@ -412,3 +412,156 @@ async def test_accumulator_keeps_repeated_keys_in_memory_at_limit(monkeypatch):
     insert_sql, *columns = connection.fetchval.await_args.args
     assert "unnest(" in insert_sql and "_pages" not in insert_sql
     assert columns[-1] == [2, 4]
+
+
+def _compact_v2_summary_row(**overrides):
+    resolved_refs = json.dumps(
+        [
+            ["PractitionerRole", '"Organization/net-1"', "Organization/net-1", "role-01", "a" * 64, 0, 3],
+        ]
+    )
+    row = {
+        "source_rows": 4,
+        "source_bytes": 1024,
+        "state_zero_rows": 0,
+        "without_refs": 1,
+        "reference_rows": 3,
+        "invalid_rows": 0,
+        "needs_fallback": False,
+        "distinct_references": 1,
+        "est_json_bytes": 512,
+        "missing_join": 0,
+        "invalid_refs": 0,
+        "resource_counts": json.dumps({"PractitionerRole": 4}),
+        "resolved_refs": resolved_refs,
+    }
+    row.update(overrides)
+    return row
+
+
+def _asyncpg_connection_double(*, fetch_result, fetchval_result=1):
+    import asyncpg
+
+    class _AsyncpgConnectionDouble(asyncpg.Connection):
+        def __init__(self):
+            self.fetch = AsyncMock(return_value=fetch_result)
+            self.fetchrow = AsyncMock(side_effect=AssertionError("fetchrow must not be called on asyncpg connection"))
+            self.fetchval = AsyncMock(return_value=fetchval_result)
+
+        def __del__(self):
+            return None
+
+    return _AsyncpgConnectionDouble()
+
+
+@pytest.mark.asyncio
+async def test_compact_v2_stage_uses_fetch_parallel_row(monkeypatch):
+    from process import provider_directory_compact_edition as compact_edition
+    from process import provider_directory_compact_payload as compact_payload
+    from process import registry_fhir_catalog_compact_rollup as compact_rollup
+
+    tables = compact_payload.CompactPayloadTables(
+        "compact_v2_schema",
+        compact_edition.OUTPUT_ALIASES,
+        compact_edition.REFERENCE_SETS,
+        compact_edition.BODY_BLOCKS,
+        compact_edition.SHARED_BODIES,
+        compact_edition.REFERENCE_TOKENS,
+        is_v2=True,
+    )
+    monkeypatch.setattr(compact_rollup, "compact_edition_tables", AsyncMock(return_value=tables))
+    summary = _compact_v2_summary_row()
+
+    # Live asyncpg connection must use fetch() (max_rows=0) instead of fetchrow() to preserve parallel query.
+    live_conn = _asyncpg_connection_double(fetch_result=[summary], fetchval_result=1)
+
+    live_accounting = await compact_rollup.try_fill_compact_v2_stage(
+        live_conn,
+        "compact_v2_schema",
+        'pg_temp."stage_test"',
+        "dataset",
+        page_bytes=rollup.DEFAULT_BYTES,
+    )
+    assert live_conn.fetch.await_count == 1
+    assert "WITH grouped AS MATERIALIZED" in live_conn.fetch.await_args.args[0]
+    live_conn.fetchrow.assert_not_awaited()
+    assert live_accounting.source_rows == 4
+    assert live_accounting.reference_rows == 3
+    assert live_accounting.distinct_references == 1
+    assert live_accounting.source_without_references == 1
+    assert live_accounting.source_bytes == 1024
+    assert live_accounting.resource_counts == {"OrganizationAffiliation": 0, "PractitionerRole": 4}
+
+    # Lightweight test double (not an asyncpg.Connection) stays compatible via fetchrow().
+    double_conn = Mock(
+        fetchrow=AsyncMock(return_value=summary),
+        fetch=AsyncMock(side_effect=AssertionError("double should use fetchrow via fetch_parallel_row")),
+        fetchval=AsyncMock(return_value=1),
+    )
+    double_accounting = await compact_rollup.try_fill_compact_v2_stage(
+        double_conn,
+        "compact_v2_schema",
+        'pg_temp."stage_test"',
+        "dataset",
+        page_bytes=rollup.DEFAULT_BYTES,
+    )
+    assert double_conn.fetchrow.await_count == 1
+    double_conn.fetch.assert_not_awaited()
+    assert double_accounting == live_accounting
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides,state_zero_fallback,expected_error",
+    [
+        ({"state_zero_rows": 2}, True, None),
+        ({"needs_fallback": True}, False, None),
+        ({"missing_join": 1}, False, None),
+        ({"distinct_references": rollup.MAX_MEMORY_DISTINCT_REFERENCES + 1}, False, None),
+        ({"est_json_bytes": 128 * 1024 * 1024 + 1}, False, None),
+        ({"invalid_rows": 1}, False, "source_page_invalid"),
+        ({"invalid_refs": 1}, False, "source_page_invalid"),
+    ],
+)
+async def test_try_fill_compact_v2_stage_preserves_all_fallbacks_and_rejections(
+    monkeypatch, overrides, state_zero_fallback, expected_error
+):
+    from process import provider_directory_compact_edition as compact_edition
+    from process import provider_directory_compact_payload as compact_payload
+    from process import registry_fhir_catalog_compact_rollup as compact_rollup
+
+    tables = compact_payload.CompactPayloadTables(
+        "compact_v2_schema",
+        compact_edition.OUTPUT_ALIASES,
+        compact_edition.REFERENCE_SETS,
+        compact_edition.BODY_BLOCKS,
+        compact_edition.SHARED_BODIES,
+        compact_edition.REFERENCE_TOKENS,
+        is_v2=True,
+    )
+    monkeypatch.setattr(compact_rollup, "compact_edition_tables", AsyncMock(return_value=tables))
+    live_conn = _asyncpg_connection_double(
+        fetch_result=[_compact_v2_summary_row(**overrides)],
+        fetchval_result=state_zero_fallback,
+    )
+
+    if expected_error is not None:
+        with pytest.raises(rollup.FHIRCatalogReferenceRollupError, match=expected_error):
+            await compact_rollup.try_fill_compact_v2_stage(
+                live_conn,
+                "compact_v2_schema",
+                'pg_temp."stage_test"',
+                "dataset",
+                page_bytes=rollup.DEFAULT_BYTES,
+            )
+    else:
+        accounting = await compact_rollup.try_fill_compact_v2_stage(
+            live_conn,
+            "compact_v2_schema",
+            'pg_temp."stage_test"',
+            "dataset",
+            page_bytes=rollup.DEFAULT_BYTES,
+        )
+        assert accounting is None
+    assert live_conn.fetch.await_count == 1
+    live_conn.fetchrow.assert_not_awaited()
