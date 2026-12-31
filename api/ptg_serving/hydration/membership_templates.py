@@ -148,10 +148,18 @@ WITH eligible_zips AS MATERIALIZED (
             CAST(:geo_max_lat AS double precision),
             4269
         )
+        AND (
+            public.Geography(public.ST_MakePoint(
+                LEAST(GREATEST(CAST(:geo_long AS double precision), public.ST_XMin(z.the_geom)), public.ST_XMax(z.the_geom)),
+                LEAST(GREATEST(CAST(:geo_lat AS double precision), public.ST_YMin(z.the_geom)), public.ST_YMax(z.the_geom))
+            )) <-> public.Geography(public.ST_MakePoint(
+                CAST(:geo_long AS double precision), CAST(:geo_lat AS double precision)
+            ))
+        ) <= (CAST(:geo_radius_miles AS double precision) * 1609.344 + 50.0)
         {exact_zip_union_sql}
     ) raw_zips
     GROUP BY zip5
-), ordered_zips AS MATERIALIZED (
+), {eligible_zip_state_map_cte_sql}ordered_zips AS MATERIALIZED (
     SELECT zip5, ROW_NUMBER() OVER (ORDER BY zip_dist_sq ASC, zip5 ASC) AS zip_rank
     FROM eligible_zips
 ), ring1_candidates AS MATERIALIZED (

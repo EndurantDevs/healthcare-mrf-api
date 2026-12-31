@@ -478,10 +478,13 @@ def independent_issuer_sql(issuer_array_sql: str) -> str:
     """Require two distinct normalized issuer identities."""
 
     return f"""(
-        SELECT COUNT(DISTINCT LOWER(BTRIM(issuer_name)))
-          FROM UNNEST(COALESCE({issuer_array_sql}, ARRAY[]::varchar[])) AS issuer_names(issuer_name)
-         WHERE NULLIF(BTRIM(issuer_name), '') IS NOT NULL
-    ) >= 2"""
+        COALESCE(cardinality({issuer_array_sql}), 0) >= 2
+        AND (
+            SELECT COUNT(DISTINCT LOWER(BTRIM(issuer_name)))
+              FROM UNNEST(COALESCE({issuer_array_sql}, ARRAY[]::varchar[])) AS issuer_names(issuer_name)
+             WHERE NULLIF(BTRIM(issuer_name), '') IS NOT NULL
+        ) >= 2
+    )"""
 
 
 def mrf_lineage_complete_sql(alias: str) -> str:
@@ -568,13 +571,16 @@ def _legacy_mrf_evidence_sql(alias: str, schema_name: str, *, dependency_binding
     relation = projection_dependency_relation_sql(
         schema_name, f"{schema_name}.mrf_address", dependency_bindings=dependency_bindings
     )
-    return f"""EXISTS (
-        SELECT 1
-          FROM {relation} AS geo_mrf
-         WHERE geo_mrf.npi = {alias}.npi
-           AND geo_mrf.address_key = {alias}.address_key
-           AND {independent_issuer_sql("geo_mrf.source_issuer_names")}
-           AND {mrf_lineage_complete_sql("geo_mrf")}
+    return f"""(
+        {alias}.address_key IS NOT NULL
+        AND EXISTS (
+            SELECT 1
+              FROM {relation} AS geo_mrf
+             WHERE geo_mrf.npi = {alias}.npi
+               AND geo_mrf.address_key = {alias}.address_key
+               AND {independent_issuer_sql("geo_mrf.source_issuer_names")}
+               AND {mrf_lineage_complete_sql("geo_mrf")}
+        )
     )"""
 
 

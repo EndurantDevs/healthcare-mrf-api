@@ -255,11 +255,23 @@ async def provider_address_geo_references(session, *, schema_name, request_args=
     if active_session == (id(session), schema_name) and active_read is not None and active_read[0] == schema_name:
         yield active_read[1]
         return
-    try:
-        bindings, state_snapshot = await _read_reference_bindings(session, schema_name)
-    except ValueError as error:
-        raise ServiceUnavailable("Provider data is temporarily unavailable.") from error
-    validity = await _probe_geo_projection_validity(session, schema_name, bindings, state_snapshot)
+    session_info = getattr(session, "info", None)
+    tx_cache = (
+        session_info.setdefault("_geo_reference_state_by_schema", {})
+        if isinstance(session_info, dict) and session_info.get("api_reader_verified") is True
+        else None
+    )
+    cached_state = tx_cache.get(schema_name) if isinstance(tx_cache, dict) else None
+    if cached_state is not None:
+        bindings, validity = cached_state
+    else:
+        try:
+            bindings, state_snapshot = await _read_reference_bindings(session, schema_name)
+        except ValueError as error:
+            raise ServiceUnavailable("Provider data is temporarily unavailable.") from error
+        validity = await _probe_geo_projection_validity(session, schema_name, bindings, state_snapshot)
+        if isinstance(tx_cache, dict):
+            tx_cache[schema_name] = (bindings, validity)
     token = _REFERENCE_READ.set((schema_name, bindings))
     session_token = _REFERENCE_SESSION.set((id(session), schema_name))
     validity_token = set_geo_projection_validity(validity)
@@ -492,13 +504,13 @@ def provider_address_identity_coherence_sql(
     )
     row_local_legacy_sql = f"""(
         {alias}.address_key IS NOT NULL
-        AND NOT {postal_box_address_sql(alias)}
         AND NULLIF(BTRIM(COALESCE({alias}.zip5, '')), '') IS NOT NULL
         AND NULLIF(BTRIM(COALESCE({alias}.state_code, '')), '') IS NOT NULL
-        AND {_display_zip5_sql(alias)} = BTRIM({alias}.zip5)
         AND {normalized_country} IN (
             'US', 'USA', 'UNITED STATES', 'UNITED STATES OF AMERICA', '840'
         )
+        AND {_display_zip5_sql(alias)} = BTRIM({alias}.zip5)
+        AND NOT {postal_box_address_sql(alias)}
     )"""
     legacy_sql = f"""(
         {alias}.address_key IS NOT NULL

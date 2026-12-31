@@ -64,43 +64,69 @@ from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 logger = logging.getLogger(__name__)
 
 
-async def _procedure_details_for_rows(
+def _cached_procedure_details(
+    session: Any,
+    schema: str,
+    lookup_keys: list[tuple[str, str]],
+) -> tuple[dict[tuple[str, str], dict[str, Any]], list[tuple[str, str]]]:
+    """Read cached procedure catalog descriptions for verified reader sessions."""
+    from api.reader_metadata_cache import reader_metadata_get
+
+    resolved: dict[tuple[str, str], dict[str, Any]] = {}
+    missing_keys: list[tuple[str, str]] = []
+    for code_system, code in lookup_keys:
+        hit, cached_detail = reader_metadata_get(session, "code_catalog", f"{schema}:{code_system}:{code}")
+        if hit:
+            if cached_detail is not None:
+                resolved[(code_system, code)] = dict(cached_detail)
+        else:
+            missing_keys.append((code_system, code))
+    return resolved, missing_keys
+
+
+def _store_procedure_details_cache(
+    session: Any,
+    schema: str,
+    missing_keys: Sequence[tuple[str, str]],
+    fetched: Mapping[tuple[str, str], dict[str, Any]],
+) -> None:
+    """Persist fetched procedure catalog descriptions in the bind metadata cache."""
+    from api.reader_metadata_cache import reader_metadata_set
+
+    for code_system, code in missing_keys:
+        detail = fetched.get((code_system, code))
+        reader_metadata_set(
+            session,
+            "code_catalog",
+            f"{schema}:{code_system}:{code}",
+            dict(detail) if detail is not None else None,
+            ttl_seconds=300.0 if detail is not None else 30.0,
+        )
+
+
+async def _fetch_catalog_details(
     session,
-    serving_rows: Sequence[Mapping[str, Any]],
-) -> dict[tuple[str, str], dict[str, Any]]:
-    lookup_keys = sorted(
-        key
-        for key in {
-            _catalog_key(
-                serving_row.get("reported_code_system"),
-                serving_row.get("reported_code"),
-            )
-            for serving_row in serving_rows
-            if serving_row.get("reported_code_system") and serving_row.get("reported_code")
-        }
-        if key is not None
+    schema: str,
+    missing_keys: Sequence[tuple[str, str]],
+    optional_query_fn,
+) -> dict[tuple[str, str], dict[str, Any]] | None:
+    """Query uncached procedure display names from code_catalog."""
+    clauses = [f"(code_system = :code_system_{idx} AND code = :code_{idx})" for idx in range(len(missing_keys))]
+    query_parameters_by_name = {
+        key: value
+        for idx, (code_system, code) in enumerate(missing_keys)
+        for key, value in ((f"code_system_{idx}", code_system), (f"code_{idx}", code))
+    }
+    catalog_relation = (
+        qualified_relation_sql(schema, "code_catalog")
+        if getattr(session, "info", {}).get("api_reader_verified") is True
+        else f"{schema}.code_catalog"
     )
-    if not lookup_keys:
-        return {}
-    clauses: list[str] = []
-    query_parameters_by_name: dict[str, Any] = {}
-    for idx, (code_system, code) in enumerate(lookup_keys):
-        clauses.append(f"(code_system = :code_system_{idx} AND code = :code_{idx})")
-        query_parameters_by_name[f"code_system_{idx}"] = code_system
-        query_parameters_by_name[f"code_{idx}"] = code
-    schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
-    catalog_relation = f"{schema}.code_catalog"
-    if getattr(session, "info", {}).get("api_reader_verified") is True:
-        catalog_relation = qualified_relation_sql(schema, "code_catalog")
     try:
-        procedure_catalog_query = await serving_override("_optional_ptg2_query", _optional_ptg2_query)(
+        catalog_rows = await optional_query_fn(
             session,
             text(
-                f"""
-                SELECT code_system, code, display_name, short_description
-                FROM {catalog_relation}
-                WHERE {" OR ".join(clauses)}
-                """
+                f"SELECT code_system, code, display_name, short_description FROM {catalog_relation} WHERE {' OR '.join(clauses)}"
             ),
             query_parameters_by_name,
         )
@@ -111,18 +137,47 @@ async def _procedure_details_for_rows(
             "ptg2 optional read failed: operation=procedure_details_for_rows error_type=%s",
             type(exc).__name__,
         )
-        return {}
+        return None
     return {
-        (
-            str(procedure_metadata.get("code_system") or ""),
-            str(procedure_metadata.get("code") or ""),
-        ): {
-            "procedure_name": procedure_metadata.get("display_name"),
-            "procedure_description": procedure_metadata.get("short_description")
-            or procedure_metadata.get("display_name"),
+        (str(meta.get("code_system") or ""), str(meta.get("code") or "")): {
+            "procedure_name": meta.get("display_name"),
+            "procedure_description": meta.get("short_description") or meta.get("display_name"),
         }
-        for procedure_metadata in (_row_mapping(procedure_record) for procedure_record in procedure_catalog_query)
+        for meta in (_row_mapping(record) for record in catalog_rows)
     }
+
+
+async def _procedure_details_for_rows(
+    session,
+    serving_rows: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    """Load display names and short descriptions for distinct reported procedure codes."""
+    lookup_keys = sorted(
+        key
+        for key in {
+            _catalog_key(serving_row.get("reported_code_system"), serving_row.get("reported_code"))
+            for serving_row in serving_rows
+            if serving_row.get("reported_code_system") and serving_row.get("reported_code")
+        }
+        if key is not None
+    )
+    if not lookup_keys:
+        return {}
+    schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
+    optional_query_fn = serving_override("_optional_ptg2_query", _optional_ptg2_query)
+    use_cache = (
+        getattr(session, "info", {}).get("api_reader_verified") is True and optional_query_fn is _optional_ptg2_query
+    )
+    resolved, missing_keys = _cached_procedure_details(session, schema, lookup_keys) if use_cache else ({}, lookup_keys)
+    if not missing_keys:
+        return resolved
+    fetched = await _fetch_catalog_details(session, schema, missing_keys, optional_query_fn)
+    if fetched is None:
+        return resolved
+    if use_cache:
+        _store_procedure_details_cache(session, schema, missing_keys, fetched)
+    resolved.update(fetched)
+    return resolved
 
 
 async def _ptg2_source_provenance_for_rows(

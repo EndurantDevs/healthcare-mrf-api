@@ -19,6 +19,7 @@ from typing import Any
 
 from sqlalchemy import text
 
+from api import ptg2_geo_policy as geo_policy
 from api import ptg2_geo_projection as geo_projection
 from api.plan_pricing_projection_contract import address_provenance_sql
 from api.ptg2_address_assurance_sql import (
@@ -933,6 +934,39 @@ def _can_use_zcta_reverse_npi_scan(query_context: _MembershipLocationQuery) -> b
     )
 
 
+def _zcta_zip_state_map_sql(fenced_filter_sql: str) -> tuple[str, str]:
+    """Pre-materialize live postal-state pairs for eligible ZCTAs to replace per-row lookups."""
+    schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
+    canonical_zip_sql = geo_policy._canonical_zip_state_sql("addr", schema)
+    if canonical_zip_sql not in fenced_filter_sql:
+        return "", fenced_filter_sql
+    bindings = geo_policy._reference_bindings(schema)
+    geo_zip_relation = geo_projection.projection_dependency_relation_sql(
+        schema, f"{schema}.geo_zip_lookup", dependency_bindings=bindings
+    )
+    zip_state_relation = geo_policy._reference_relation(schema, "zip_state")
+    cte_sql = f"""eligible_zip_state_map AS MATERIALIZED (
+    SELECT COALESCE(jsonb_object_agg(valid_key, true), '{{}}'::jsonb) AS keys
+    FROM (
+        SELECT BTRIM(az.zip_code) || '|' || UPPER(BTRIM(COALESCE(az.state, ''))) || '|' || UPPER(BTRIM(COALESCE(az.state, ''))) AS valid_key
+        FROM eligible_zips ez JOIN {geo_zip_relation} az ON az.zip_code = ez.zip5
+        UNION
+        SELECT BTRIM(az.zip_code) || '|' || UPPER(BTRIM(COALESCE(az.state, ''))) || '|' || UPPER(BTRIM(COALESCE(az.state_name, ''))) AS valid_key
+        FROM eligible_zips ez JOIN {geo_zip_relation} az ON az.zip_code = ez.zip5
+        UNION
+        SELECT BTRIM(azs.zip) || '|' || UPPER(BTRIM(COALESCE(azs.stusps, ''))) || '|' || UPPER(BTRIM(COALESCE(azs.stusps, ''))) AS valid_key
+        FROM eligible_zips ez JOIN {zip_state_relation} azs ON azs.zip = ez.zip5
+    ) pairs
+), """
+    lookup_sql = (
+        "((SELECT keys FROM eligible_zip_state_map) ? ("
+        "BTRIM(COALESCE(addr.zip5, '')) || '|' || "
+        "UPPER(BTRIM(COALESCE(addr.state_code, ''))) || '|' || "
+        "UPPER(BTRIM(COALESCE(addr.state_name, '')))))"
+    )
+    return cte_sql, fenced_filter_sql.replace(canonical_zip_sql, lookup_sql)
+
+
 def _membership_zcta_npi_sql(query_context: _MembershipLocationQuery) -> str:
     """Render a 2-ring ZCTA-driven distinct-NPI reverse-geo scan without KNN or JSONB."""
     exact_zip_union_sql = (
@@ -940,13 +974,16 @@ def _membership_zcta_npi_sql(query_context: _MembershipLocationQuery) -> str:
         if "zip5" in query_context.parameter_map
         else ""
     )
+    fenced_filter_sql = _fenced_bbox_address_filter_sql(query_context)
+    eligible_zip_state_map_cte_sql, fenced_filter_sql = _zcta_zip_state_map_sql(fenced_filter_sql)
     return _MEMBERSHIP_ZCTA_NPI_SQL.format(
         zcta_relation_sql=query_context.zcta_relation_sql,
         exact_zip_union_sql=exact_zip_union_sql,
+        eligible_zip_state_map_cte_sql=eligible_zip_state_map_cte_sql,
         address_table=query_context.address_table,
         npi_scope_table=query_context.npi_scope_table,
         sc_provider_filter_sql=_sc_provider_filter_sql(query_context),
-        fenced_address_filter_sql=_fenced_bbox_address_filter_sql(query_context),
+        fenced_address_filter_sql=fenced_filter_sql,
         address_assurance_sql=query_context.address_assurance_sql,
     )
 

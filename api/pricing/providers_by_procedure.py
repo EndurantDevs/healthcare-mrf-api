@@ -461,6 +461,14 @@ async def _resolve_office_visit_guard(
     release_selection = None
     guard_release_selection = None
     release_args_by_name: dict[str, Any] = {}
+    include_providers_requested = is_boolean_arg_enabled(
+        search_input.raw_query_by_name["include_providers"], "include_providers", default=True
+    )
+    has_taxonomy_scope = bool(
+        getattr(ptg_specialty_filter, "is_active", False)
+        or search_input.raw_query_by_name["taxonomy_code"]
+        or search_input.raw_query_by_name["taxonomy_classification"]
+    )
     if parsed.plan_release_id and parsed.npi is None and is_broad_office_visit_cpt(parsed.ptg_code_system, parsed.code):
         if (
             em_distance_request_code_index(args) is not None
@@ -476,16 +484,15 @@ async def _resolve_office_visit_guard(
             or search_input.import_context is not None
             or parsed.view != "full"
             or parsed.projected_result_type is not None
-            or not _is_bounded_provider_expansion(
-                args,
-                zip5=parsed.zip5,
-                latitude=parsed.latitude,
-                longitude=parsed.longitude,
-                has_taxonomy_scope=bool(
-                    getattr(ptg_specialty_filter, "is_active", False)
-                    or search_input.raw_query_by_name["taxonomy_code"]
-                    or search_input.raw_query_by_name["taxonomy_classification"]
-                ),
+            or (
+                (include_providers_requested or has_taxonomy_scope)
+                and not _is_bounded_provider_expansion(
+                    args,
+                    zip5=parsed.zip5,
+                    latitude=parsed.latitude,
+                    longitude=parsed.longitude,
+                    has_taxonomy_scope=has_taxonomy_scope,
+                )
             )
         ):
             guard_release_selection = await deps.resolve_plan_release_guard_selection(
