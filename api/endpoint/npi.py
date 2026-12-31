@@ -6,7 +6,6 @@ import hashlib
 import ipaddress
 import json
 import logging
-import math
 import os
 import random
 import re
@@ -14,16 +13,24 @@ import time
 import urllib.parse
 import uuid
 from collections import OrderedDict, defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from textwrap import dedent
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Mapping, Optional, Sequence
+from typing import Any, Optional
 
 import sanic.exceptions
 from sanic import Blueprint, response
-from sqlalchemy import JSON as SQLAlchemyJSON
-from sqlalchemy import BigInteger, Integer, String, any_, bindparam, false, func, or_, select
+from sqlalchemy import (
+    BigInteger,
+    Integer,
+    String,
+    any_,
+    bindparam,
+    func,
+    select,
+)
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,53 +43,57 @@ import api.provider_search_sql as provider_search_sql
 from api import network_canonical_office_promotion as office_promotion
 from api import network_provider_only_npi as po_npi
 from api import provider_detail_network_metadata
-from api import provider_geo_claims_sql as claims_geo
+from api import provider_geo_claims_sql as _provider_geo_claims_sql_compat
 from api import provider_geo_office as geo_office
+from api.address_score_filter import address_score_filter as address_score_filter
+from api.address_score_filter import address_score_filter_sql as address_score_filter_sql
 from api.address_score_filter import (
-    address_score_filter,
-    address_score_filter_sql,
     apply_detail_score_filter,
     apply_score_fallback_meta,
     is_strict_address_score,
     parse_min_address_score_with_flag,
 )
+from api.address_source_filter import address_source_filter as address_source_filter
 from api.address_source_filter import (
-    address_source_filter,
     address_source_filter_sql,
-    filter_address_source_rows,
     parse_min_address_sources,
 )
+from api.address_source_filter import filter_address_source_rows as filter_address_source_rows
 from api.code_systems import EXTERNAL_PROCEDURE_CODE_SYSTEMS, INTERNAL_PROCEDURE_CODE_SYSTEM, INTERNAL_RX_CODE_SYSTEM
 from api.custom_import_provider_sql import ProviderImportQuery
+from api.endpoint.npi_match_candidates_sql import _match_geo_distance_expr as _match_geo_distance_expr
 from api.endpoint.npi_match_candidates_sql import (
-    _match_geo_distance_expr,
-    build_match_candidate_locations_sql,
-    build_match_candidate_taxonomy_arms,
-    build_match_candidate_taxonomy_filter_sql,
-    build_matched_npis_address_from_sql,
+    build_match_candidate_locations_sql as build_match_candidate_locations_sql,
+)
+from api.endpoint.npi_match_candidates_sql import (
+    build_match_candidate_taxonomy_arms as build_match_candidate_taxonomy_arms,
+)
+from api.endpoint.npi_match_candidates_sql import (
+    build_match_candidate_taxonomy_filter_sql as build_match_candidate_taxonomy_filter_sql,
+)
+from api.endpoint.npi_match_candidates_sql import (
+    build_matched_npis_address_from_sql as build_matched_npis_address_from_sql,
 )
 from api.endpoint.pagination import parse_pagination
 from api.http.openapi_contract import openapi_query_params
-from api.match_candidate_deadline import cap_statement_at_deadline, match_candidate_deadline
-from api.match_candidate_names import clinician_name_page_query, matching_clinician_npis, name_rule_priority
+from api.match_candidate_deadline import cap_statement_at_deadline
+from api.match_candidate_deadline import match_candidate_deadline as match_candidate_deadline
+from api.match_candidate_names import clinician_name_page_query as clinician_name_page_query
+from api.match_candidate_names import matching_clinician_npis as matching_clinician_npis
+from api.match_candidate_names import name_rule_priority as name_rule_priority
+from api.match_candidate_parameters import _MATCH_CANDIDATES_MAX_LIMIT
+from api.match_candidate_parameters import _entity_kind_from_code as _entity_kind_from_code
 from api.match_candidate_parameters import (
-    _MATCH_CANDIDATES_MAX_LIMIT,
-    _entity_kind_from_code,
-    _normalize_match_candidate_entity_type,
-    _normalize_match_candidate_float,
-    _normalize_match_candidate_limit,
-    clinician_name_filter,
+    _normalize_match_candidate_entity_type as _normalize_match_candidate_entity_type,
 )
+from api.match_candidate_parameters import _normalize_match_candidate_float as _normalize_match_candidate_float
+from api.match_candidate_parameters import _normalize_match_candidate_limit as _normalize_match_candidate_limit
+from api.match_candidate_parameters import clinician_name_filter as clinician_name_filter
 from api.network_address_scope import (
     _model_table_columns,
-    _npi_batch_address_filters,
     _provider_detail_address_type_clause,
-    _request_selector,
     canonical_network_read,
     current_network_address_scope,
-    has_scoped_geo_search_address_scores,
-    has_scoped_geo_search_source_count,
-    is_scoped_address_relation,
     scoped_address_cache_key,
     scoped_address_insurance_predicate,
     scoped_address_parameters,
@@ -91,63 +102,41 @@ from api.network_address_scope import (
     scoped_geo_search_capabilities,
     scoped_geo_search_relation_sql,
 )
+from api.network_address_scope import _npi_batch_address_filters as _npi_batch_address_filters
+from api.network_address_scope import _request_selector as _request_selector
+from api.network_address_scope import (
+    has_scoped_geo_search_address_scores as has_scoped_geo_search_address_scores,
+)
+from api.network_address_scope import has_scoped_geo_search_source_count as has_scoped_geo_search_source_count
+from api.network_address_scope import is_scoped_address_relation as is_scoped_address_relation
 from api.network_provider_only_location_policy import PO_FALLBACK_ROW_FLAG
 from api.network_read_execution import qualified_relation_sql
 from api.npi_address_alias_hydration import group_provider_locations_by_premise as _group_provider_locations_by_premise
-from api.npi_address_alias_hydration import premise_group_identity as _premise_group_identity
+from api.npi_address_alias_hydration import premise_group_identity as _premise_group_identity_compat
 from api.npi_address_alias_hydration import premise_group_pagination as _address_group_pagination
 from api.npi_address_alias_hydration import premise_member_pagination as _member_pagination
 from api.npi_address_score_helpers import (
     ALIAS_IDENTITY_TARGETS_FIELD,
     ALIAS_ROW_IDENTITIES_FIELD,
-    HYDRATED_IDENTITY_SCALAR_FIELDS,
-    PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY,
-    PUBLIC_ADDRESS_SCORE_KEY,
-    PUBLIC_ADDRESS_SCORE_TIER_KEY,
     PUBLIC_ADDRESS_SITE_KEY,
     UHC_PROVIDER_FILE_ADDRESS_STATUS,
-    UNIFIED_HYDRATION_EXTRA_COLUMNS,
     CollapsedAliasHydrationError,
-    _address_freshness_timestamp,
-    _address_key_and_site_key,
-    _address_number,
-    _address_site_keys,
-    _address_type_rank,
-    _append_nearby_score_and_ownership_filters,
     _attach_public_address_score,
     _attach_unified_score_internals,
-    _base_address_row_identity,
     _build_search_location_from_mapping,
     _dedupe_keyed_addresses,
-    _fill_address_scalars,
-    _fill_hydrated_identity_scalars,
-    _group_npi_location_candidates,
     _has_contact_value,
     _is_address_site_key_match,
     _is_public_street_level_address,
-    _json_merge_identity_marker,
     _list_address_score_filter_sql,
-    _match_candidate_column_sql_for_unified,
-    _merge_address_key_group,
-    _merge_address_lists,
-    _merge_duplicate_address,
     _merge_hydrated_location_candidates,
     _merge_unique_list_values,
-    _near_provider_column_sets,
-    _NearbyScoreFilterContext,
-    _non_overlapping_facility_ownership_sql,
-    _normalized_address_identity,
     _overlay_unified_watermark_filter_sql,
-    _parse_address_datetime,
-    _populate_near_provider_fields,
     _project_sitemap_provider_rows,
     _provider_directory_profile_json,
-    _provider_location_sort_key,
-    _provider_profile_query_args,
     _rank_provider_locations,
     _selected_base_identity_list,
     _strip_public_address_debug_fields,
-    _sync_root_winner_address_fields,
     _unified_list_candidate_projection,
     _unified_npi_column_flags,
     has_list_implicit_v5_scores,
@@ -157,9 +146,44 @@ from api.npi_address_score_helpers import (
     resolve_scoped_unified_columns_async,
     resolve_scoped_unified_columns_sync,
 )
+from api.npi_address_score_helpers import HYDRATED_IDENTITY_SCALAR_FIELDS as HYDRATED_IDENTITY_SCALAR_FIELDS
+from api.npi_address_score_helpers import PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY as PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY
+from api.npi_address_score_helpers import PUBLIC_ADDRESS_SCORE_KEY as PUBLIC_ADDRESS_SCORE_KEY
+from api.npi_address_score_helpers import PUBLIC_ADDRESS_SCORE_TIER_KEY as PUBLIC_ADDRESS_SCORE_TIER_KEY
+from api.npi_address_score_helpers import UNIFIED_HYDRATION_EXTRA_COLUMNS as UNIFIED_HYDRATION_EXTRA_COLUMNS
+from api.npi_address_score_helpers import _address_freshness_timestamp as _address_freshness_timestamp
+from api.npi_address_score_helpers import _address_key_and_site_key as _address_key_and_site_key
+from api.npi_address_score_helpers import _address_number as _address_number
+from api.npi_address_score_helpers import _address_site_keys as _address_site_keys
+from api.npi_address_score_helpers import _address_type_rank as _address_type_rank
+from api.npi_address_score_helpers import (
+    _append_nearby_score_and_ownership_filters as _append_nearby_score_and_ownership_filters,
+)
+from api.npi_address_score_helpers import _base_address_row_identity as _base_address_row_identity
+from api.npi_address_score_helpers import _fill_address_scalars as _fill_address_scalars
+from api.npi_address_score_helpers import _fill_hydrated_identity_scalars as _fill_hydrated_identity_scalars
+from api.npi_address_score_helpers import _group_npi_location_candidates as _group_npi_location_candidates
 from api.npi_address_score_helpers import (
     _hydrate_address_query_rows_map as _hydrate_address_query_rows_map_helper,
 )
+from api.npi_address_score_helpers import _json_merge_identity_marker as _json_merge_identity_marker
+from api.npi_address_score_helpers import (
+    _match_candidate_column_sql_for_unified as _match_candidate_column_sql_for_unified,
+)
+from api.npi_address_score_helpers import _merge_address_key_group as _merge_address_key_group
+from api.npi_address_score_helpers import _merge_address_lists as _merge_address_lists
+from api.npi_address_score_helpers import _merge_duplicate_address as _merge_duplicate_address
+from api.npi_address_score_helpers import _near_provider_column_sets as _near_provider_column_sets
+from api.npi_address_score_helpers import _NearbyScoreFilterContext as _NearbyScoreFilterContext
+from api.npi_address_score_helpers import (
+    _non_overlapping_facility_ownership_sql as _non_overlapping_facility_ownership_sql,
+)
+from api.npi_address_score_helpers import _normalized_address_identity as _normalized_address_identity
+from api.npi_address_score_helpers import _parse_address_datetime as _parse_address_datetime
+from api.npi_address_score_helpers import _populate_near_provider_fields as _populate_near_provider_fields
+from api.npi_address_score_helpers import _provider_location_sort_key as _provider_location_sort_key
+from api.npi_address_score_helpers import _provider_profile_query_args as _provider_profile_query_args
+from api.npi_address_score_helpers import _sync_root_winner_address_fields as _sync_root_winner_address_fields
 from api.npi_address_site_collapse import (
     MERGED_ADDRESS_KEYS_FIELD,
     apply_collapsed_mrf_source_details,
@@ -172,9 +196,9 @@ from api.npi_address_site_collapse import (
     mrf_source_address_pairs,
     mrf_source_pair,
     record_merged_office_address_keys,
-    restore_merged_office_address_keys,
-    sync_detail_cache_merged_entry,
 )
+from api.npi_address_site_collapse import restore_merged_office_address_keys as restore_merged_office_address_keys
+from api.npi_address_site_collapse import sync_detail_cache_merged_entry as sync_detail_cache_merged_entry
 from api.npi_detail_cache_identity import NpiDetailCacheIdentity as _NpiDetailCacheIdentity
 from api.npi_detail_cache_identity import directory_overlay_cache_identity
 from api.npi_detail_cache_identity import npi_detail_cache_key as _format_npi_detail_cache_key
@@ -182,114 +206,118 @@ from api.npi_native_cache_identity import npi_canonical_publication_identity
 from api.provider_autocomplete_sql import (
     _append_unique_search_taxonomy,
     _provider_card_from_mapping,
-    _provider_card_primary_specialty,
-    _provider_card_primary_taxonomy_display,
-    _provider_card_taxonomy_code,
-    _provider_card_taxonomy_display,
-    _provider_card_zip5,
-    _provider_display_name_from_mapping,
 )
+from api.provider_autocomplete_sql import _provider_card_primary_specialty as _provider_card_primary_specialty
+from api.provider_autocomplete_sql import (
+    _provider_card_primary_taxonomy_display as _provider_card_primary_taxonomy_display,
+)
+from api.provider_autocomplete_sql import _provider_card_taxonomy_code as _provider_card_taxonomy_code
+from api.provider_autocomplete_sql import _provider_card_taxonomy_display as _provider_card_taxonomy_display
+from api.provider_autocomplete_sql import _provider_card_zip5 as _provider_card_zip5
+from api.provider_autocomplete_sql import _provider_display_name_from_mapping as _provider_display_name_from_mapping
 from api.provider_demographic_filters import normalize_provider_sex_code
 from api.provider_detail_sql import (
     _npi_detail_address_filters,
     _npi_detail_taxonomy_aggregate,
     _npi_taxonomy_batch_aggregate,
-    _provider_directory_source_detail_statement,
     any_bigint_filter,
     any_string_filter,
 )
+from api.provider_detail_sql import (
+    _provider_directory_source_detail_statement as _provider_directory_source_detail_statement,
+)
 from api.provider_directory_dataset_sql import (
-    PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE,
-    PROVIDER_DIRECTORY_EVIDENCE_CAPABILITY_SQL,
-    _provider_directory_current_resource_ctes_sql,
-    current_geo_evidence_sql,
-    current_resource_lookup_sql,
-    directory_current_dataset_ctes_sql,
+    PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE as PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE,
+)
+from api.provider_directory_dataset_sql import (
+    PROVIDER_DIRECTORY_EVIDENCE_CAPABILITY_SQL as PROVIDER_DIRECTORY_EVIDENCE_CAPABILITY_SQL,
+)
+from api.provider_directory_dataset_sql import (
+    _provider_directory_current_resource_ctes_sql as _provider_directory_current_resource_ctes_sql,
+)
+from api.provider_directory_dataset_sql import current_geo_evidence_sql as current_geo_evidence_sql
+from api.provider_directory_dataset_sql import current_resource_lookup_sql as current_resource_lookup_sql
+from api.provider_directory_dataset_sql import directory_current_dataset_ctes_sql as directory_current_dataset_ctes_sql
+from api.provider_directory_dataset_sql import (
     directory_location_status_sql,
     extract_overlay_rows_by_npi,
-    geo_evidence_by_candidate,
     location_status_query,
-    named_source_data_sql,
     prune_editions_for_fhir_ids,
     prune_editions_for_overlay_npis,
     prune_editions_for_record_ids,
 )
+from api.provider_directory_dataset_sql import geo_evidence_by_candidate as geo_evidence_by_candidate
 from api.provider_directory_dataset_sql import (
-    legacy_affiliation_candidates_sql as _legacy_affiliation_candidates_sql,
+    legacy_affiliation_candidates_sql as _legacy_affiliation_candidates_sql_compat,
+)
+from api.provider_directory_dataset_sql import named_source_data_sql as named_source_data_sql
+from api.provider_directory_dataset_sql import (
+    provider_directory_current_resource_join_sql as _provider_directory_current_resource_join_sql_compat,
 )
 from api.provider_directory_dataset_sql import (
-    provider_directory_current_resource_join_sql as _provider_directory_current_resource_join_sql,
+    provider_directory_network_resolution_sql as _provider_directory_network_resolution_sql_compat,
 )
-from api.provider_directory_dataset_sql import (
-    provider_directory_network_resolution_sql as _provider_directory_network_resolution_sql,
-)
+from api.provider_directory_overlay_members import MatchCandidateRunner as MatchCandidateRunner
 from api.provider_directory_overlay_members import (
-    MatchCandidateRunner,
     OverlayQuerySpec,
     StatusQueryRunner,
     build_provider_directory_overlay_query_sql,
-    execute_geo_evidence_with_fallback,
-    execute_match_candidates_with_overlay_fallback,
     execute_overlay_query_with_fallback,
     expand_overlay_members_for_request,
     expand_record_id_list,
     fetch_location_statuses_with_fallback,
     make_list_phone_filter,
 )
-from api.provider_geo_cursor import carried_cursor_total
-from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_cursor
-from api.provider_geo_cursor import encode_nearby_cursor as _encode_nearby_cursor
+from api.provider_directory_overlay_members import (
+    execute_geo_evidence_with_fallback as execute_geo_evidence_with_fallback,
+)
+from api.provider_directory_overlay_members import (
+    execute_match_candidates_with_overlay_fallback as execute_match_candidates_with_overlay_fallback,
+)
+from api.provider_geo_cursor import carried_cursor_total as carried_cursor_total
+from api.provider_geo_cursor import decode_nearby_cursor, encode_nearby_cursor
 from api.provider_geo_search import (
     ProviderGeoSearch,
-    collect_nearby_page_rows,
     nearby_search_fields,
-    nearest_first_pages,
-    prepare_nearby_projection_filters,
-    request_geo_search,
-    resolve_nearby_taxonomy_arrays,
 )
+from api.provider_geo_search import collect_nearby_page_rows as collect_nearby_page_rows
+from api.provider_geo_search import nearest_first_pages as nearest_first_pages
+from api.provider_geo_search import prepare_nearby_projection_filters as prepare_nearby_projection_filters
+from api.provider_geo_search import request_geo_search as request_geo_search
+from api.provider_geo_search import resolve_nearby_taxonomy_arrays as resolve_nearby_taxonomy_arrays
 from api.provider_geo_sql import (
     EXACT_GEO_PRECISION_CLAUSE,
-    ImportedGeoQuery,
-    ImportedGeoStatements,
     NearbySqlQuery,
-    _fetch_imported_geo_page,
-    build_imported_geo_statements,
     build_native_nearby_count_sql,
     build_native_nearby_sql,
-    canonical_zip_anchor_statement,
-    fetch_nearby_batch,
-    native_geo_entity_scope,
-    nearby_batch_identities,
-    nearby_extra_clauses,
-    resolved_page_total,
+    normalize_state_filter,
 )
-from api.provider_geo_sql import normalize_state_filter as _normalize_state_filter
+from api.provider_geo_sql import ImportedGeoQuery as ImportedGeoQuery
+from api.provider_geo_sql import ImportedGeoStatements as ImportedGeoStatements
+from api.provider_geo_sql import _fetch_imported_geo_page as _fetch_imported_geo_page
+from api.provider_geo_sql import build_imported_geo_statements as build_imported_geo_statements
+from api.provider_geo_sql import canonical_zip_anchor_statement as canonical_zip_anchor_statement
+from api.provider_geo_sql import fetch_nearby_batch as fetch_nearby_batch
+from api.provider_geo_sql import native_geo_entity_scope as native_geo_entity_scope
+from api.provider_geo_sql import nearby_batch_identities as nearby_batch_identities
+from api.provider_geo_sql import nearby_extra_clauses as nearby_extra_clauses
+from api.provider_geo_sql import resolved_page_total as resolved_page_total
+from api.provider_list_sql import _CUSTOM_IMPORT_PROVIDER_RELATION as _CUSTOM_IMPORT_PROVIDER_RELATION
 from api.provider_list_sql import (
-    _CUSTOM_IMPORT_PROVIDER_RELATION,
     _NATIVE_PROVIDER_RELATION,
     _NPI_COUNT_READ_SCOPE,
-    MAX_PROVIDER_LIST_PHONE_CANDIDATES,
-    MIN_PROVIDER_LIST_PHONE_CANDIDATES,
     _address_npi_filter,
-    _address_phone_candidates_cte,
-    _address_phone_candidates_join,
-    _address_phone_candidates_lateral_from,
-    _address_phone_digits_filter,
     _address_site_key_filter,
     _address_zip5_filter,
     _append_array_filters,
     _bounded_provider_list_count,
-    _build_address_phone_candidates_cte,
     _extract_name_filters,
     _is_unified_address_table,
     _npi_count_read,
-    _PhoneCandidatesOptions,
     _primary_address_order_clause,
     _provider_import_count_page,
     _provider_import_match_clause,
     _provider_import_membership_clause,
-    _provider_import_order_clause,
     _provider_import_relation_cte,
     _provider_indexed_location_address,
     _provider_list_address_type_clause,
@@ -308,41 +336,50 @@ from api.provider_list_sql import (
     _sql_with_prefix_ctes,
     resolve_phone_candidates_filter,
 )
+from api.provider_list_sql import MAX_PROVIDER_LIST_PHONE_CANDIDATES as MAX_PROVIDER_LIST_PHONE_CANDIDATES
+from api.provider_list_sql import MIN_PROVIDER_LIST_PHONE_CANDIDATES as MIN_PROVIDER_LIST_PHONE_CANDIDATES
+from api.provider_list_sql import _address_phone_candidates_cte as _address_phone_candidates_cte
+from api.provider_list_sql import _address_phone_candidates_join as _address_phone_candidates_join
+from api.provider_list_sql import _address_phone_candidates_lateral_from as _address_phone_candidates_lateral_from
+from api.provider_list_sql import _address_phone_digits_filter as _address_phone_digits_filter
+from api.provider_list_sql import _build_address_phone_candidates_cte as _build_address_phone_candidates_cte
+from api.provider_list_sql import _PhoneCandidatesOptions as _PhoneCandidatesOptions
+from api.provider_list_sql import _provider_import_order_clause as _provider_import_order_clause
 from api.provider_name_search_sql import (
     NAME_LIKE_TEMPLATE,
     ORGANIZATION_LIKE_TEMPLATE,
+    name_like_clause,
+    nearby_name_filter_clause,
 )
-from api.provider_name_search_sql import name_like_clause as _name_like_clause
-from api.provider_name_search_sql import name_search_tokens as _name_search_tokens
+from api.provider_name_search_sql import name_search_tokens as _name_search_tokens_compat
 from api.provider_name_search_sql import names_like_filter_clause as _build_names_like_filter_clause
-from api.provider_name_search_sql import nearby_name_filter_clause as _nearby_name_filter_clause
 from api.provider_name_search_sql import parse_provider_query as _parse_provider_query
 from api.provider_name_search_sql import parsed_query_filter_clause as _parsed_query_filter_clause
 from api.provider_name_search_sql import validate_name_query_tokens as _validate_name_query_tokens
-from api.provider_office_status import MIN_BATCH_ROLES, collect_status_members, read_office_statuses
-from api.provider_profile import (
-    _without_uncounted_postal_addresses,
-    compose_provider_profile,
-    compose_provider_profile_evidence,
-    compose_source_filtered_profile,
-    fetch_provider_profile_projection,
+from api.provider_office_status import (
+    MIN_BATCH_ROLES,
+    collect_status_members,
 )
-from api.provider_profile_composer_parts import (
-    profile_query_flags,
-    project_lean_provider_profile,
-    warm_profile_specialty_cache,
-)
+from api.provider_office_status import read_office_statuses as read_office_statuses
+from api.provider_profile import _without_uncounted_postal_addresses
+from api.provider_profile import compose_provider_profile as compose_provider_profile
+from api.provider_profile import compose_provider_profile_evidence as compose_provider_profile_evidence
+from api.provider_profile import compose_source_filtered_profile as compose_source_filtered_profile
+from api.provider_profile import fetch_provider_profile_projection as fetch_provider_profile_projection
+from api.provider_profile_composer_parts import profile_query_flags as profile_query_flags
+from api.provider_profile_composer_parts import project_lean_provider_profile as project_lean_provider_profile
+from api.provider_profile_composer_parts import warm_profile_specialty_cache as warm_profile_specialty_cache
 from api.provider_profile_snapshot import (
     PROFILE_CANONICAL_TARGETS_SQL,
     profile_serving_targets_sql,
     provider_directory_read_snapshot,
     provider_directory_snapshot_read,
-    provider_geo_read_snapshot,
     provider_optional_read,
     provider_profile_read_snapshot,
     provider_read_savepoint,
     snapshot_relation_available,
 )
+from api.provider_profile_snapshot import provider_geo_read_snapshot as provider_geo_read_snapshot
 from api.provider_search_sql import (
     plan_release_npi_scope as _plan_release_npi_scope,
 )
@@ -352,30 +389,19 @@ from api.provider_search_sql import (
 from api.provider_search_sql import (
     taxonomy_classification_subquery as _taxonomy_classification_subquery,
 )
-from api.provider_specialty_filters import (
-    ensure_specialty_resolution_cache,
-    resolve_provider_specialty_filter,
-)
+from api.provider_specialty_filters import ensure_specialty_resolution_cache as ensure_specialty_resolution_cache
+from api.provider_specialty_filters import resolve_provider_specialty_filter as resolve_provider_specialty_filter
 from api.reader_metadata_cache import pg_attribute_columns_query, reader_metadata_get, reader_metadata_set
 from db.connection import gather_reader_calls, has_reader_session, run_as_writer
 from db.models import (
     AddressArchive,
     EntityAddressUnified,
-    Issuer,
     NPIAddress,
     NPIData,
     NPIDataOtherIdentifier,
     NPIDataTaxonomy,
     NPIDataTaxonomyGroup,
     NUCCTaxonomy,
-    PlanNPIRaw,
-    ProviderDirectoryEndpoint,
-    ProviderDirectoryHealthcareService,
-    ProviderDirectoryInsurancePlan,
-    ProviderDirectoryOrganization,
-    ProviderDirectoryOrganizationAffiliation,
-    ProviderDirectoryPractitionerRole,
-    ProviderDirectorySource,
     ProviderEnrichmentSummary,
     ProviderEnrollmentFFS,
     ProviderEnrollmentFFSAdditionalNPI,
@@ -390,7 +416,16 @@ from db.models import (
     ProviderEnrollmentSNF,
     db,
 )
-from db.provider_directory_readiness import READINESS_INDEXES
+from db.models import Issuer as Issuer
+from db.models import PlanNPIRaw as PlanNPIRaw
+from db.models import ProviderDirectoryEndpoint as ProviderDirectoryEndpoint
+from db.models import ProviderDirectoryHealthcareService as ProviderDirectoryHealthcareService
+from db.models import ProviderDirectoryInsurancePlan as ProviderDirectoryInsurancePlan
+from db.models import ProviderDirectoryOrganization as ProviderDirectoryOrganization
+from db.models import ProviderDirectoryOrganizationAffiliation as ProviderDirectoryOrganizationAffiliation
+from db.models import ProviderDirectoryPractitionerRole as ProviderDirectoryPractitionerRole
+from db.models import ProviderDirectorySource as ProviderDirectorySource
+from db.provider_directory_readiness import READINESS_INDEXES as READINESS_INDEXES
 from process import provider_directory_profile as profile_artifact
 from process.custom_import.read_core import _is_statement_timeout
 from process.ext.address_format import (
@@ -401,7 +436,20 @@ from process.ext.address_format import (
 )
 from process.ext.contact_canon import canonicalize_one as canonicalize_contact_one
 from process.ext.utils import download_it
-from process.florida_mqa_profile import STANDARD_CATEGORIES
+from process.florida_mqa_profile import STANDARD_CATEGORIES as STANDARD_CATEGORIES
+
+claims_geo = _provider_geo_claims_sql_compat
+_premise_group_identity = _premise_group_identity_compat
+_legacy_affiliation_candidates_sql = _legacy_affiliation_candidates_sql_compat
+_provider_directory_current_resource_join_sql = _provider_directory_current_resource_join_sql_compat
+_provider_directory_network_resolution_sql = _provider_directory_network_resolution_sql_compat
+_name_search_tokens = _name_search_tokens_compat
+
+_decode_nearby_cursor = decode_nearby_cursor
+_encode_nearby_cursor = encode_nearby_cursor
+_normalize_state_filter = normalize_state_filter
+_name_like_clause = name_like_clause
+_nearby_name_filter_clause = nearby_name_filter_clause
 from process.openaddresses import exact_lookup_sql, fuzzy_lookup_sql, lookup_params_from_address, relaxed_lookup_sql
 from process.provider_directory_named_edition import named_editions_for_session
 from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_ID
@@ -1104,15 +1152,6 @@ def _primary_total_cache_set(publication_identity: str, value: int) -> int:
     return int(value)
 
 
-MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS = 256
-MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE = 100
-MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS = 8192
-MAX_PROVIDER_DIRECTORY_ROLE_REFERENCE_DETAILS = 32
-MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_VALUES = 32
-MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_TEXT_LENGTH = 2048
-_PROVIDER_DIRECTORY_ROLE_JIT_DISABLED_ATTR = "_healthporta_provider_directory_role_jit_disabled"
-
-
 def _has_insurance_total_cache_key(
     publication_identity: str,
     city: Optional[str],
@@ -1157,16 +1196,6 @@ PROVIDER_DIRECTORY_VISIBILITY_TABLES = (
     "provider_directory_endpoint_dataset",
     "provider_directory_dataset_resource",
 )
-PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE = "provider_directory_dataset_network_plan"
-PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_COLUMNS = (
-    "plan_active",
-    "plan_identifier",
-)
-PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_REQUIREMENTS = tuple(
-    (PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE, column_name)
-    for column_name in PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_COLUMNS
-)
-PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE = "provider_directory_dataset_affiliation_organization"
 
 
 # Provider address lists are paged by default; all or 0 returns the full ranked list.
@@ -1320,2506 +1349,217 @@ def _finalize_public_provider_address(
     return address
 
 
-def _directory_source_ids(record_ids: Any) -> list[str]:
-    if not record_ids:
-        return []
-    candidates = record_ids if isinstance(record_ids, (list, tuple, set)) else [record_ids]
-    source_ids: list[str] = []
-    seen_source_ids: set[str] = set()
-    for raw in candidates:
-        value = str(raw or "").strip()
-        parts = value.split(":")
-        if len(parts) < 3 or parts[0] != "provider_directory_fhir":
-            continue
-        source_id = parts[2].strip()
-        if not source_id or source_id in seen_source_ids:
-            continue
-        seen_source_ids.add(source_id)
-        source_ids.append(source_id)
-    return source_ids
-
-
-def _provider_directory_record_ids_from_address(address: Mapping[str, Any]) -> list[Any]:
-    return _merge_unique_list_values(
-        address.get("source_record_ids"),
-        address.get("phone_source_record_ids"),
-    )
-
-
-def _provider_directory_source_ids_from_addresses(addresses: Sequence[Any]) -> list[str]:
-    source_ids: list[str] = []
-    seen_source_ids: set[str] = set()
-    for address in addresses or []:
-        if not isinstance(address, Mapping):
-            continue
-        for source_id in _directory_source_ids(_provider_directory_record_ids_from_address(address)):
-            if source_id in seen_source_ids:
-                continue
-            seen_source_ids.add(source_id)
-            source_ids.append(source_id)
-    return source_ids
-
-
-def _directory_role_keys_from_records(record_ids: Any) -> list[tuple[str, str]]:
-    candidates = record_ids if isinstance(record_ids, (list, tuple, set)) else [record_ids]
-    role_key_list: list[tuple[str, str]] = []
-    seen_set: set[tuple[str, str]] = set()
-    for raw_record_id in candidates:
-        parts = str(raw_record_id or "").split(":")
-        if len(parts) < 5 or parts[:2] != ["provider_directory_fhir", "practitioner_role"]:
-            continue
-        role_key = (parts[2].strip(), parts[3].strip())
-        if not all(role_key) or role_key in seen_set:
-            continue
-        seen_set.add(role_key)
-        role_key_list.append(role_key)
-    return role_key_list
-
-
-def _provider_directory_role_keys_from_addresses(
-    addresses: Sequence[Any],
-) -> list[tuple[str, str]]:
-    role_key_list: list[tuple[str, str]] = []
-    seen_set: set[tuple[str, str]] = set()
-    for address in addresses or []:
-        if not isinstance(address, Mapping):
-            continue
-        for role_key in _directory_role_keys_from_records(_provider_directory_record_ids_from_address(address)):
-            if role_key in seen_set:
-                continue
-            seen_set.add(role_key)
-            role_key_list.append(role_key)
-            if len(role_key_list) >= MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS:
-                return role_key_list
-    return role_key_list
-
-
-def _directory_affiliation_keys_from_records(record_ids: Any) -> list[tuple[str, str]]:
-    candidates = record_ids if isinstance(record_ids, (list, tuple, set)) else [record_ids]
-    affiliation_key_list: list[tuple[str, str]] = []
-    seen_set: set[tuple[str, str]] = set()
-    for raw_record_id in candidates:
-        parts = str(raw_record_id or "").split(":")
-        if len(parts) < 5 or parts[:2] != [
-            "provider_directory_fhir",
-            "organization_affiliation",
-        ]:
-            continue
-        affiliation_key = (parts[2].strip(), parts[3].strip())
-        if not all(affiliation_key) or affiliation_key in seen_set:
-            continue
-        seen_set.add(affiliation_key)
-        affiliation_key_list.append(affiliation_key)
-    return affiliation_key_list
-
-
-def _provider_directory_affiliation_keys_from_addresses(
-    addresses: Sequence[Any],
-) -> list[tuple[str, str]]:
-    affiliation_key_list: list[tuple[str, str]] = []
-    seen_set: set[tuple[str, str]] = set()
-    for address in addresses or []:
-        if not isinstance(address, Mapping):
-            continue
-        for affiliation_key in _directory_affiliation_keys_from_records(
-            _provider_directory_record_ids_from_address(address)
-        ):
-            if affiliation_key in seen_set:
-                continue
-            seen_set.add(affiliation_key)
-            affiliation_key_list.append(affiliation_key)
-            if len(affiliation_key_list) >= MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS:
-                return affiliation_key_list
-    return affiliation_key_list
-
-
-def _provider_directory_reference_resource_id_sql(reference: str, resource_type: str) -> str:
-    resource_id = profile_artifact.fhir_reference_resource_id_sql(reference, resource_type)
-    # Nearly every reference is a plain "Type/id"; the shared capturing form costs about ten times more.
-    return (
-        f"CASE WHEN BTRIM({reference}) ~ '^{resource_type}/[A-Za-z0-9.-]+$' "
-        f"AND LENGTH(BTRIM({reference})) <= {len(resource_type) + 65} "
-        f"THEN SUBSTR(BTRIM({reference}), {len(resource_type) + 2}) ELSE {resource_id} END"
-    )
-
-
-def _provider_directory_plan_network_match_sql(
-    plan_network_reference: str,
-    network_resource_id: str,
-    network_reference: str,
-) -> str:
-    """Match a small InsurancePlan network list to a normalized network row."""
-    normalized_plan_network_id = _provider_directory_reference_resource_id_sql(
-        plan_network_reference,
-        "Organization",
-    )
-    return f"({plan_network_reference} = {network_reference} OR {normalized_plan_network_id} = {network_resource_id})"
-
-
-def _insurance_plan_active_sql(alias: str) -> str:
-    return f"COALESCE(NULLIF(LOWER(BTRIM({alias}.status)), ''), 'active') = 'active'"
-
-
-_CURRENT_PROVIDER_DIRECTORY_TYPED_RESOURCE_MODELS = (
-    (
-        "current_insurance_plans",
-        "InsurancePlan",
-        ProviderDirectoryInsurancePlan,
-    ),
-    (
-        "current_organizations",
-        "Organization",
-        ProviderDirectoryOrganization,
-    ),
-    (
-        "current_healthcare_services",
-        "HealthcareService",
-        ProviderDirectoryHealthcareService,
-    ),
-    (
-        "current_endpoints",
-        "Endpoint",
-        ProviderDirectoryEndpoint,
-    ),
-    (
-        "current_roles",
-        "PractitionerRole",
-        ProviderDirectoryPractitionerRole,
-    ),
-    (
-        "current_affiliations",
-        "OrganizationAffiliation",
-        ProviderDirectoryOrganizationAffiliation,
-    ),
+from api.npi.directory_affiliation_sql import _EMPTY_AFFILIATION_NETWORK_CTE_SQL as _EMPTY_AFFILIATION_NETWORK_CTE_SQL
+from api.npi.directory_affiliation_sql import _affiliation_plan_cap_ctes_sql as _affiliation_plan_cap_ctes_sql
+from api.npi.directory_affiliation_sql import (
+    _affiliation_plan_resolution_cte_sql as _affiliation_plan_resolution_cte_sql,
 )
-
-
-def _provider_directory_current_payload_column_sql(column: Any) -> str:
-    """Project one normalized typed column from immutable dataset payload."""
-    column_name = column.name
-    if column_name in {"source_id", "resource_id"}:
-        return f"resource.{column_name} AS {column_name}"
-    if column_name == "last_seen_run_id":
-        return "resource.run_id AS last_seen_run_id"
-    if column_name in {"observed_at", "updated_at"}:
-        return f"resource.dataset_published_at AS {column_name}"
-    payload_expr = f"resource.payload_json -> '{column_name}'"
-    if isinstance(column.type, SQLAlchemyJSON):
-        return f"{payload_expr} AS {column_name}"
-    column_type = column.type.compile(dialect=postgresql.dialect())
-    return f"CAST(resource.payload_json ->> '{column_name}' AS {column_type}) AS {column_name}"
-
-
-def _current_typed_resource_ctes_sql() -> str:
-    """Expose current immutable dataset payloads with typed-table column names."""
-    cte_sql_list = []
-    for cte_name, resource_type, model in _CURRENT_PROVIDER_DIRECTORY_TYPED_RESOURCE_MODELS:
-        selected_columns = ",\n               ".join(
-            (
-                "resource.dataset_id AS dataset_id",
-                ("resource.dataset_network_plan_complete AS dataset_network_plan_complete"),
-                ("resource.dataset_affiliation_organization_complete AS dataset_affiliation_organization_complete"),
-                *(_provider_directory_current_payload_column_sql(column) for column in model.__table__.columns),
-            )
-        )
-        cte_sql_list.append(
-            f"""
-    {cte_name} AS NOT MATERIALIZED (
-        SELECT {selected_columns}
-          FROM {"current_plan_resources" if resource_type == "InsurancePlan" else "current_resources"} AS resource
-         WHERE resource.resource_type = '{resource_type}'
-    )
-            """.strip()
-        )
-    return ", ".join(cte_sql_list)
-
-
-_EMPTY_AFFILIATION_NETWORK_CTE_SQL = """
-    affiliation_networks AS MATERIALIZED (
-        SELECT role.dataset_id, role.source_id, role.role_id,
-               role.dataset_network_plan_complete,
-               NULL::varchar AS reference,
-               NULL::varchar AS resource_id,
-               'organization-affiliation-network-derived'::varchar AS plan_provenance,
-               'provider_directory_organization_affiliation'::varchar AS evidence_provenance
-          FROM roles AS role
-         WHERE false
-    )
-"""
-
-
-def _dataset_affiliation_network_sql(
-    schema: str,
-    has_dataset_affiliation_organization: bool,
-) -> str:
-    affiliation_network_id = _provider_directory_reference_resource_id_sql(
-        "affiliation_network_ref.value",
-        "Organization",
-    )
-    if not has_dataset_affiliation_organization:
-        return """
-    dataset_affiliation_networks AS MATERIALIZED (
-        SELECT role_organization.dataset_id, role_organization.source_id,
-               role_organization.role_id,
-               role_organization.dataset_network_plan_complete,
-               NULL::varchar AS reference,
-               NULL::varchar AS resource_id,
-               'organization-affiliation-network-derived'::varchar AS plan_provenance,
-               'provider_directory_organization_affiliation'::varchar AS evidence_provenance
-          FROM role_organizations AS role_organization
-         WHERE false
-    )
-        """
-    affiliation_lookup = current_resource_lookup_sql(
-        "current_affiliations", "affiliation", "role_organization", "affiliation_locator.affiliation_resource_id"
-    )
-    return f"""
-    dataset_affiliation_networks AS MATERIALIZED (
-        SELECT DISTINCT role_organization.dataset_id,
-               role_organization.source_id, role_organization.role_id,
-               role_organization.dataset_network_plan_complete,
-               affiliation_network_ref.value::varchar AS reference,
-               {affiliation_network_id}::varchar AS resource_id,
-               'organization-affiliation-network-derived'::varchar AS plan_provenance,
-               'provider_directory_organization_affiliation'::varchar AS evidence_provenance
-          FROM role_organizations AS role_organization
-         CROSS JOIN LATERAL (
-               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE} AS affiliation_locator
-                WHERE affiliation_locator.dataset_id = role_organization.dataset_id
-                  AND affiliation_locator.participating_organization_resource_id =
-                      role_organization.organization_resource_id
-               OFFSET 0) AS affiliation_locator
-          JOIN {affiliation_lookup} ON affiliation.active IS DISTINCT FROM false
-         CROSS JOIN LATERAL jsonb_array_elements_text(
-               COALESCE(affiliation.network_refs::jsonb, '[]'::jsonb)
-         ) AS affiliation_network_ref(value)
-         WHERE role_organization.dataset_affiliation_organization_complete
-    )
-    """
-
-
-def _legacy_affiliation_network_sql(schema: str, has_affiliations: bool) -> str:
-    if not has_affiliations:
-        return """
-    legacy_affiliation_networks AS MATERIALIZED (
-        SELECT role_organization.dataset_id, role_organization.source_id,
-               role_organization.role_id,
-               role_organization.dataset_network_plan_complete,
-               NULL::varchar AS reference,
-               NULL::varchar AS resource_id,
-               'organization-affiliation-network-derived'::varchar AS plan_provenance,
-               'provider_directory_organization_affiliation'::varchar AS evidence_provenance
-          FROM role_organizations AS role_organization
-         WHERE false
-    )
-        """
-    affiliation_network_id = _provider_directory_reference_resource_id_sql(
-        "affiliation_network_ref.value",
-        "Organization",
-    )
-    affiliation_lookup = current_resource_lookup_sql(
-        "current_affiliations", "affiliation", "organization_candidate", "affiliation_locator.resource_id"
-    )
-    return f"""
-    legacy_affiliation_networks AS MATERIALIZED (
-        SELECT DISTINCT organization_candidate.dataset_id,
-               organization_candidate.source_id, organization_candidate.role_id,
-               organization_candidate.dataset_network_plan_complete,
-               affiliation_network_ref.value::varchar AS reference,
-               {affiliation_network_id}::varchar AS resource_id,
-               'organization-affiliation-network-derived'::varchar AS plan_provenance,
-               'provider_directory_organization_affiliation'::varchar AS evidence_provenance
-          FROM affiliation_organization_candidates AS organization_candidate
-          JOIN {schema}.provider_directory_organization_affiliation AS affiliation_locator
-            ON affiliation_locator.source_id = organization_candidate.source_id
-           AND affiliation_locator.participating_organization_ref = organization_candidate.reference
-          JOIN {affiliation_lookup}
-            ON affiliation.participating_organization_ref = organization_candidate.reference
-           AND affiliation.active IS DISTINCT FROM false
-         CROSS JOIN LATERAL jsonb_array_elements_text(
-               COALESCE(affiliation.network_refs::jsonb, '[]'::jsonb)
-         ) AS affiliation_network_ref(value)
-    )
-    """
-
-
-def _provider_directory_affiliation_network_ctes_sql(
-    schema: str,
-    has_affiliations: bool,
-    has_dataset_affiliation_organization: bool,
-) -> str:
-    """Build active affiliation networks from dataset relations or legacy locators."""
-    if not has_affiliations and not has_dataset_affiliation_organization:
-        return _EMPTY_AFFILIATION_NETWORK_CTE_SQL
-    role_organization_id = _provider_directory_reference_resource_id_sql(
-        "role.organization_ref",
-        "Organization",
-    )
-    dataset_cte_sql = _dataset_affiliation_network_sql(
-        schema,
-        has_dataset_affiliation_organization,
-    )
-    legacy_candidates_sql = _legacy_affiliation_candidates_sql(
-        has_affiliations,
-        has_dataset_affiliation_organization,
-    )
-    legacy_network_sql = _legacy_affiliation_network_sql(
-        schema,
-        has_affiliations,
-    )
-    return f"""
-    role_organizations AS MATERIALIZED (
-        SELECT role.dataset_id, role.source_id, role.role_id,
-               role.organization_ref,
-               role.dataset_network_plan_complete,
-               role.dataset_affiliation_organization_complete,
-               role_organization.resource_id AS organization_resource_id
-          FROM roles AS role
-          JOIN {current_resource_lookup_sql("current_organizations", "role_organization", "role", role_organization_id)}
-            ON role_organization.active IS DISTINCT FROM false
-    ), {dataset_cte_sql}, {legacy_candidates_sql}, {legacy_network_sql},
-    affiliation_networks AS MATERIALIZED (
-        SELECT dataset_id, source_id, role_id, dataset_network_plan_complete,
-               reference, resource_id,
-               plan_provenance, evidence_provenance
-          FROM dataset_affiliation_networks
-        UNION
-        SELECT dataset_id, source_id, role_id, dataset_network_plan_complete,
-               reference, resource_id,
-               plan_provenance, evidence_provenance
-          FROM legacy_affiliation_networks
-    )
-    """
-
-
-def _missing_catalog_plan_ctes_sql() -> str:
-    return """
-    role_catalog_status AS MATERIALIZED (
-        SELECT role.dataset_id, role.source_id, role.role_id,
-               NOT EXISTS (
-                   SELECT 1 FROM role_networks AS role_network
-                    WHERE role_network.dataset_id = role.dataset_id
-                      AND role_network.source_id = role.source_id
-                      AND role_network.role_id = role.role_id
-               ) AS catalog_complete
-          FROM roles AS role
-    ), network_derived_plans AS MATERIALIZED (
-        SELECT role.source_id, role.role_id, NULL::varchar AS resource_id,
-               NULL::varchar AS identifier, NULL::varchar AS provenance
-          FROM roles AS role
-         WHERE false
-    ), network_derived_plan_keys AS MATERIALIZED (
-        SELECT role.source_id, role.role_id, NULL::varchar AS resource_id
-          FROM roles AS role
-         WHERE false
-    )
-    """
-
-
-def _role_catalog_status_cte_sql(schema: str) -> str:
-    """Require a catalog row for every role network before deriving plans."""
-    return f"""
-    role_catalog_status AS MATERIALIZED (
-        SELECT role.dataset_id, role.source_id, role.role_id,
-               BOOL_AND(
-                   role_network.source_id IS NULL OR network_catalog.source_id IS NOT NULL
-               ) AS catalog_complete
-          FROM roles AS role
-          LEFT JOIN role_networks AS role_network
-            ON role_network.dataset_id = role.dataset_id
-           AND role_network.source_id = role.source_id
-           AND role_network.role_id = role.role_id
-          LEFT JOIN {schema}.provider_directory_network_catalog AS network_catalog
-            ON network_catalog.source_id = role_network.source_id
-           AND network_catalog.network_resource_id = role_network.resource_id
-      GROUP BY role.dataset_id, role.source_id, role.role_id
-    )
-    """
-
-
-def _scoped_current_insurance_plan_ctes_sql(
-    source_cte_name: str,
-    scope_name: str,
-    source_filter_sql: str = "",
-) -> str:
-    """Fence current InsurancePlan rows to the requested evidence sources first."""
-    return f"""
-    {scope_name}_sources AS MATERIALIZED (
-        SELECT DISTINCT dataset_id, source_id
-          FROM {source_cte_name}
-          {source_filter_sql}
-    ), {scope_name} AS MATERIALIZED (
-        SELECT current_plan.*
-          FROM {scope_name}_sources AS requested_source
-          JOIN current_insurance_plans AS current_plan
-            ON current_plan.dataset_id = requested_source.dataset_id
-           AND current_plan.source_id = requested_source.source_id
-    )
-    """
-
-
-def _dataset_role_plan_candidates_sql(schema: str) -> str:
-    """Resolve role/network edges into distinct immutable plan candidates."""
-    return f"""
-    dataset_network_plan_candidates AS MATERIALIZED (
-        SELECT role_network.dataset_id, role_network.source_id,
-               role_network.role_id,
-               network_plan.insurance_plan_resource_id AS resource_id,
-               CASE WHEN BOOL_OR(role_network.plan_provenance = 'network-derived')
-                    THEN 'network-derived'::varchar
-                    ELSE 'organization-affiliation-network-derived'::varchar
-                END AS provenance
-          FROM valid_role_networks AS role_network
-          JOIN role_catalog_status AS catalog_status
-            ON catalog_status.dataset_id = role_network.dataset_id
-           AND catalog_status.source_id = role_network.source_id
-           AND catalog_status.role_id = role_network.role_id
-           AND catalog_status.catalog_complete
-         CROSS JOIN LATERAL (
-               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
-                WHERE network_plan.dataset_id = role_network.dataset_id
-                  AND network_plan.network_resource_id = role_network.resource_id OFFSET 0) AS network_plan
-         WHERE role_network.dataset_network_plan_complete
-           AND NOT EXISTS (
-               SELECT 1
-                 FROM direct_plans AS direct_plan
-                WHERE direct_plan.dataset_id = role_network.dataset_id
-                  AND direct_plan.source_id = role_network.source_id
-                  AND direct_plan.role_id = role_network.role_id
-                  AND direct_plan.resource_id =
-                      network_plan.insurance_plan_resource_id
-           )
-      GROUP BY role_network.dataset_id, role_network.source_id,
-               role_network.role_id,
-               network_plan.insurance_plan_resource_id
-    )
-    """
-
-
-def _dataset_plan_scalar_sql(
-    identifier_sql: str,
-    active_sql: str,
-    has_scalar_columns: bool,
-) -> tuple[str, str]:
-    """Choose generated plan scalars only when both columns are available."""
-    if has_scalar_columns:
-        return "insurance_plan.plan_identifier", "insurance_plan.plan_active"
-    return identifier_sql, active_sql
-
-
-def _dataset_role_plan_resources_sql(
-    schema: str,
-    insurance_plan_identifier: str,
-    insurance_plan_active: str,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Load only active immutable plan payloads referenced by candidates."""
-    resource_table = (
-        PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE
-        if has_dataset_insurance_plan
-        else "provider_directory_dataset_resource"
-    )
-    resource_type_filter = "" if has_dataset_insurance_plan else "AND insurance_plan.resource_type = 'InsurancePlan'"
-    selected_identifier, active_filter = _dataset_plan_scalar_sql(
-        insurance_plan_identifier,
-        insurance_plan_active,
-        has_dataset_insurance_plan_scalars,
-    )
-    return f"""
-    dataset_network_plan_resource_keys AS MATERIALIZED (
-        SELECT dataset_id, source_id, role_id, provenance, array_agg(resource_id) AS resource_ids
-          FROM dataset_network_plan_candidates GROUP BY dataset_id, source_id, role_id, provenance
-    ), dataset_network_eligible_plan_candidates AS MATERIALIZED (
-        SELECT owner.source_id, owner.role_id, insurance_plan.resource_id,
-               NULLIF(BTRIM(insurance_plan.identifier), '')::varchar AS identifier, owner.provenance
-          FROM dataset_network_plan_resource_keys AS owner
-         CROSS JOIN LATERAL (
-               SELECT insurance_plan.resource_id, {selected_identifier} AS identifier
-                 FROM {schema}.{resource_table} AS insurance_plan
-                WHERE insurance_plan.dataset_id = owner.dataset_id
-                  AND insurance_plan.resource_id = ANY(owner.resource_ids) {resource_type_filter}
-                  AND {active_filter} OFFSET 0) AS insurance_plan
-    ), dataset_network_derived_plan_keys AS MATERIALIZED (
-        SELECT source_id, role_id, resource_id
-          FROM dataset_network_eligible_plan_candidates
-    ), dataset_network_ranked_plan_candidates AS MATERIALIZED (
-        SELECT candidate.*,
-               ROW_NUMBER() OVER (
-                   PARTITION BY candidate.source_id, candidate.role_id
-                   ORDER BY candidate.resource_id,
-                            candidate.identifier NULLS LAST,
-                            candidate.provenance
-               ) AS plan_rank
-          FROM dataset_network_eligible_plan_candidates AS candidate
-    ), dataset_network_derived_plans AS MATERIALIZED (
-        SELECT source_id, role_id, resource_id, identifier, provenance
-          FROM dataset_network_ranked_plan_candidates
-         WHERE plan_rank <= {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}
-    )
-    """
-
-
-def _dataset_role_plan_sql(
-    schema: str,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Build indexed immutable role-to-plan resolution CTEs."""
-    insurance_plan_status = "insurance_plan.payload_json::jsonb ->> 'status'"
-    insurance_plan_identifier = "insurance_plan.payload_json::jsonb ->> 'plan_identifier'"
-    insurance_plan_active = f"COALESCE(NULLIF(LOWER(BTRIM({insurance_plan_status})), ''), 'active') = 'active'"
-    candidate_sql = _dataset_role_plan_candidates_sql(schema)
-    resource_sql = _dataset_role_plan_resources_sql(
-        schema,
-        insurance_plan_identifier,
-        insurance_plan_active,
-        has_dataset_insurance_plan,
-        has_dataset_insurance_plan_scalars,
-    )
-    return f"""
-    {candidate_sql}, {resource_sql}
-    """
-
-
-def _legacy_role_plan_sql(has_dataset_network_plan: bool) -> str:
-    insurance_plan_active = _insurance_plan_active_sql("insurance_plan")
-    network_match = _provider_directory_plan_network_match_sql(
-        "plan_network_ref.value",
-        "role_network.resource_id",
-        "role_network.reference",
-    )
-    legacy_filter = "AND NOT role_network.dataset_network_plan_complete" if has_dataset_network_plan else ""
-    return f"""
-    legacy_network_derived_plans AS MATERIALIZED (
-        SELECT role_network.source_id, role_network.role_id,
-               insurance_plan.resource_id,
-               NULLIF(BTRIM(insurance_plan.plan_identifier), '')::varchar AS identifier,
-               CASE WHEN BOOL_OR(role_network.plan_provenance = 'network-derived')
-                    THEN 'network-derived'::varchar
-                    ELSE 'organization-affiliation-network-derived'::varchar
-                END AS provenance
-          FROM valid_role_networks AS role_network
-          JOIN role_catalog_status AS catalog_status
-            ON catalog_status.dataset_id = role_network.dataset_id
-           AND catalog_status.source_id = role_network.source_id
-           AND catalog_status.role_id = role_network.role_id
-           AND catalog_status.catalog_complete
-          JOIN legacy_role_insurance_plans AS insurance_plan
-            ON insurance_plan.dataset_id = role_network.dataset_id
-           AND insurance_plan.source_id = role_network.source_id
-           AND {insurance_plan_active}
-         WHERE 1 = 1
-           {legacy_filter}
-           AND EXISTS (
-               SELECT 1
-                 FROM jsonb_array_elements_text(
-                      COALESCE(insurance_plan.network_refs::jsonb, '[]'::jsonb)
-                 ) AS plan_network_ref(value)
-                WHERE {network_match}
-         )
-           AND NOT EXISTS (
-               SELECT 1
-                 FROM direct_plans AS direct_plan
-                WHERE direct_plan.source_id = role_network.source_id
-                  AND direct_plan.dataset_id = role_network.dataset_id
-                  AND direct_plan.role_id = role_network.role_id
-                  AND direct_plan.resource_id = insurance_plan.resource_id
-           )
-      GROUP BY role_network.source_id, role_network.role_id,
-               insurance_plan.resource_id, insurance_plan.plan_identifier
-    )
-    """
-
-
-def _network_derived_role_plans_cte_sql(
-    schema: str,
-    has_dataset_network_plan: bool,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Derive role plans from dataset edges with a legacy JSON fallback."""
-    scoped_plan_ctes_sql = _scoped_current_insurance_plan_ctes_sql(
-        "roles",
-        "legacy_role_insurance_plans",
-        ("WHERE NOT dataset_network_plan_complete" if has_dataset_network_plan else ""),
-    )
-    dataset_plan_cte_sql = (
-        _dataset_role_plan_sql(
-            schema,
-            has_dataset_insurance_plan,
-            has_dataset_insurance_plan_scalars,
-        )
-        if has_dataset_network_plan
-        else """
-    dataset_network_derived_plans AS MATERIALIZED (
-        SELECT role_network.source_id, role_network.role_id,
-               NULL::varchar AS resource_id, NULL::varchar AS identifier,
-               NULL::varchar AS provenance
-          FROM valid_role_networks AS role_network
-         WHERE false
-    ), dataset_network_derived_plan_keys AS MATERIALIZED (
-        SELECT role_network.source_id, role_network.role_id,
-               NULL::varchar AS resource_id
-          FROM valid_role_networks AS role_network
-         WHERE false
-    )
-        """
-    )
-    legacy_plan_cte_sql = _legacy_role_plan_sql(has_dataset_network_plan)
-    return f"""
-    {scoped_plan_ctes_sql}, {dataset_plan_cte_sql}, {legacy_plan_cte_sql},
-    network_derived_plan_keys AS MATERIALIZED (
-        SELECT source_id, role_id, resource_id
-          FROM dataset_network_derived_plan_keys
-        UNION ALL
-        SELECT source_id, role_id, resource_id
-          FROM legacy_network_derived_plans
-    ), network_derived_plans AS MATERIALIZED (
-        SELECT source_id, role_id, resource_id, identifier, provenance
-          FROM dataset_network_derived_plans
-        UNION ALL
-        SELECT source_id, role_id, resource_id, identifier, provenance
-          FROM legacy_network_derived_plans
-    )
-    """
-
-
-def _provider_directory_catalog_plan_ctes_sql(
-    schema: str,
-    has_catalog: bool,
-    has_dataset_network_plan: bool,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Build catalog-gated role plan CTEs without expanding catalog payloads."""
-    if not has_catalog:
-        return _missing_catalog_plan_ctes_sql()
-    return f"""
-    {_role_catalog_status_cte_sql(schema)},
-    {
-        _network_derived_role_plans_cte_sql(
-            schema,
-            has_dataset_network_plan,
-            has_dataset_insurance_plan,
-            has_dataset_insurance_plan_scalars,
-        )
-    }
-    """
-
-
-def _provider_directory_network_plan_ctes_sql(
-    schema: str,
-    has_affiliations: bool,
-    has_catalog: bool,
-    has_dataset_network_plan: bool,
-    has_dataset_affiliation_organization: bool,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Build same-source network intersection CTEs for role plan evidence."""
-    role_network_id = _provider_directory_reference_resource_id_sql("role_network_ref.value", "Organization")
-    affiliation_ctes_sql = _provider_directory_affiliation_network_ctes_sql(
-        schema, has_affiliations, has_dataset_affiliation_organization
-    )
-    plan_ctes_sql = _provider_directory_catalog_plan_ctes_sql(
-        schema,
-        has_catalog,
-        has_dataset_network_plan,
-        has_dataset_insurance_plan,
-        has_dataset_insurance_plan_scalars,
-    )
-    return f"""
-    direct_role_networks AS MATERIALIZED (
-        SELECT DISTINCT role.dataset_id, role.source_id, role.role_id,
-               role.dataset_network_plan_complete,
-               role_network_ref.value::varchar AS reference,
-               {role_network_id}::varchar AS resource_id,
-               'network-derived'::varchar AS plan_provenance,
-               NULL::varchar AS evidence_provenance
-          FROM roles AS role
-         CROSS JOIN LATERAL jsonb_array_elements_text(
-               COALESCE(role.network_refs, '[]'::jsonb)
-         ) AS role_network_ref(value)
-    ), {affiliation_ctes_sql}, role_networks AS MATERIALIZED (
-        SELECT dataset_id, source_id, role_id, dataset_network_plan_complete,
-               reference, resource_id,
-               plan_provenance, evidence_provenance
-          FROM direct_role_networks
-        UNION
-        SELECT dataset_id, source_id, role_id, dataset_network_plan_complete,
-               reference, resource_id,
-               plan_provenance, evidence_provenance
-          FROM affiliation_networks
-    ), valid_role_networks AS MATERIALIZED (
-        SELECT role_network.dataset_id, role_network.source_id,
-               role_network.role_id, role_network.dataset_network_plan_complete,
-               role_network.reference, role_network.resource_id,
-               role_network.plan_provenance, role_network.evidence_provenance
-          FROM role_networks AS role_network
-          JOIN {current_resource_lookup_sql("current_organizations", "role_network_organization", "role_network")}
-            ON role_network_organization.active IS DISTINCT FROM false
-         WHERE role_network.resource_id IS NOT NULL
-    ), {plan_ctes_sql}
-    """
-
-
-# OFFSET 0 keeps one keyed lookup per endpoint/service reference: under the LIMIT the planner
-# otherwise merge-joins every resource of that type in the dataset to find a few references.
-_PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE = """
-    requested_roles AS (
-        SELECT source_id, role_id
-          FROM unnest(CAST(:source_ids AS varchar[]), CAST(:role_ids AS varchar[]))
-               AS requested(source_id, role_id)
-    ), roles AS MATERIALIZED (
-        SELECT role.dataset_id, role.source_id, role.resource_id AS role_id,
-               role.dataset_network_plan_complete,
-               role.dataset_affiliation_organization_complete,
-               role.organization_ref,
-               role.insurance_plan_refs::jsonb, role.network_refs::jsonb,
-               role.active AS role_active,
-               role.identifiers::jsonb AS role_identifiers,
-               role.location_refs::jsonb AS role_location_refs,
-               role.healthcare_service_refs::jsonb AS role_healthcare_service_refs,
-               role.endpoint_refs::jsonb AS role_endpoint_refs,
-               role.specialty_codes::jsonb AS role_specialty_codes,
-               role.code_codes::jsonb AS role_code_codes,
-               role.telecom::jsonb AS role_telecom,
-               role.period_start AS role_period_start,
-               role.period_end AS role_period_end,
-               role.available_time::jsonb AS role_available_time,
-               role.not_available::jsonb AS role_not_available,
-               role.availability_exceptions AS role_availability_exceptions,
-               COALESCE(
-                   role.new_patient_acceptance::jsonb,
-                   role.accepting_patients::jsonb
-               ) AS role_new_patient_acceptance,
-               role.accepting_patients::jsonb AS role_accepting_patients,
-               role.telehealth AS role_telehealth,
-               role.accepting_medicaid AS role_accepting_medicaid,
-               role.fhir_meta::jsonb AS role_fhir_meta,
-               role.fhir_self_url AS role_fhir_self_url,
-               role.fhir_fetch_url AS role_fhir_fetch_url,
-               role.fhir_fetch_mode AS role_fhir_fetch_mode,
-               COALESCE((
-                   SELECT jsonb_agg(endpoint_detail ORDER BY endpoint_detail ->> 'resource_id')
-                     FROM (
-                         SELECT jsonb_strip_nulls(
-                                    jsonb_build_object(
-                                        'source_id', endpoint.source_id,
-                                        'resource_id', endpoint.resource_id,
-                                        'status', endpoint.status,
-                                        'connection_type_system', endpoint.connection_type_system,
-                                        'connection_type_code', endpoint.connection_type_code,
-                                        'connection_type_display', endpoint.connection_type_display,
-                                        'name', endpoint.name,
-                                        'managing_organization_ref', endpoint.managing_organization_ref,
-                                        'contact', endpoint.contact::jsonb,
-                                        'period_start', endpoint.period_start,
-                                        'period_end', endpoint.period_end,
-                                        'payload_type_codes', endpoint.payload_type_codes::jsonb,
-                                        'payload_mime_types', endpoint.payload_mime_types::jsonb,
-                                        'address', endpoint.address,
-                                        'fhir_meta', endpoint.fhir_meta::jsonb,
-                                        'fhir_self_url', endpoint.fhir_self_url,
-                                        'fhir_fetch_url', endpoint.fhir_fetch_url,
-                                        'fhir_fetch_mode', endpoint.fhir_fetch_mode
-                                    )
-                                ) AS endpoint_detail
-                           FROM (SELECT {endpoint_id} AS resource_id FROM jsonb_array_elements_text(
-                                    COALESCE(role.endpoint_refs::jsonb, '[]'::jsonb)
-                                ) AS endpoint_ref(value) ORDER BY 1 OFFSET 0) AS endpoint_key
-                          CROSS JOIN LATERAL (SELECT * FROM current_endpoints AS endpoint
-                               WHERE endpoint.dataset_id = role.dataset_id AND endpoint.source_id = role.source_id
-                                 AND endpoint.resource_id = endpoint_key.resource_id OFFSET 0) AS endpoint
-                          ORDER BY endpoint_key.resource_id
-                          LIMIT {role_reference_limit}
-                     ) AS resolved_endpoint
-               ), '[]'::jsonb) AS role_endpoints,
-               COALESCE((
-                   SELECT jsonb_agg(service_detail ORDER BY service_detail ->> 'resource_id')
-                     FROM (
-                         SELECT jsonb_strip_nulls(
-                                    jsonb_build_object(
-                                        'source_id', service.source_id,
-                                        'resource_id', service.resource_id,
-                                        'active', service.active,
-                                        'identifiers', service.identifiers::jsonb,
-                                        'name', service.name,
-                                        'type_codes', service.type_codes::jsonb,
-                                        'category_codes', service.category_codes::jsonb,
-                                        'specialty_codes', service.specialty_codes::jsonb,
-                                        'program_codes', service.program_codes::jsonb,
-                                        'communication_codes', service.communication_codes::jsonb,
-                                        'appointment_required', service.appointment_required,
-                                        'location_refs', service.location_refs::jsonb,
-                                        'endpoint_refs', service.endpoint_refs::jsonb,
-                                        'telecom', service.telecom::jsonb,
-                                        'available_time', service.available_time::jsonb,
-                                        'not_available', service.not_available::jsonb,
-                                        'availability_exceptions', service.availability_exceptions,
-                                        'accepting_patients', service.accepting_patients::jsonb,
-                                        'fhir_meta', service.fhir_meta::jsonb,
-                                        'fhir_self_url', service.fhir_self_url,
-                                        'fhir_fetch_url', service.fhir_fetch_url,
-                                        'fhir_fetch_mode', service.fhir_fetch_mode
-                                    )
-                                ) AS service_detail
-                           FROM (SELECT {service_id} AS resource_id FROM jsonb_array_elements_text(
-                                    COALESCE(role.healthcare_service_refs::jsonb, '[]'::jsonb)
-                                ) AS service_ref(value) ORDER BY 1 OFFSET 0) AS service_key
-                          CROSS JOIN LATERAL (SELECT * FROM current_healthcare_services AS service
-                               WHERE service.dataset_id = role.dataset_id AND service.source_id = role.source_id
-                                 AND service.resource_id = service_key.resource_id OFFSET 0) AS service
-                          ORDER BY service_key.resource_id
-                          LIMIT {role_reference_limit}
-                     ) AS resolved_service
-               ), '[]'::jsonb) AS role_healthcare_services
-          FROM requested_roles AS requested
-         CROSS JOIN LATERAL (SELECT * FROM current_roles AS role
-               WHERE role.source_id = requested.source_id AND role.resource_id = requested.role_id OFFSET 0) AS role
-         WHERE role.active IS DISTINCT FROM false
-    ), direct_plans AS MATERIALIZED (
-        SELECT role.dataset_id, role.source_id, role.role_id,
-               role.dataset_network_plan_complete,
-               insurance_plan.resource_id,
-               NULLIF(BTRIM(insurance_plan.plan_identifier), '')::varchar AS identifier,
-               COALESCE(insurance_plan.network_refs::jsonb, '[]'::jsonb) AS network_refs
-          FROM roles AS role
-         CROSS JOIN LATERAL jsonb_array_elements_text(
-               COALESCE(role.insurance_plan_refs, '[]'::jsonb)
-         ) AS plan_ref(value)
-         CROSS JOIN LATERAL (SELECT * FROM current_insurance_plans AS insurance_plan
-               WHERE insurance_plan.dataset_id = role.dataset_id AND insurance_plan.source_id = role.source_id
-                 AND insurance_plan.resource_id = {plan_id} OFFSET 0) AS insurance_plan
-         WHERE {insurance_plan_active}
-    )
-"""
-
-
-def _provider_directory_requested_role_ctes_sql(_schema: str) -> str:
-    """Build CTEs that constrain provider-directory roles requested by callers."""
-    return _PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE.format(
-        plan_id=_provider_directory_reference_resource_id_sql("plan_ref.value", "InsurancePlan"),
-        service_id=_provider_directory_reference_resource_id_sql("service_ref.value", "HealthcareService"),
-        endpoint_id=_provider_directory_reference_resource_id_sql("endpoint_ref.value", "Endpoint"),
-        insurance_plan_active=_insurance_plan_active_sql("insurance_plan"),
-        role_reference_limit=MAX_PROVIDER_DIRECTORY_ROLE_REFERENCE_DETAILS,
-    )
-
-
-def _provider_directory_plan_cap_ctes_sql() -> str:
-    """Cap returned payload keys while retaining exact active-plan totals."""
-    return f"""
-    all_plan_keys AS MATERIALIZED (
-        SELECT direct_plan.source_id, direct_plan.role_id, direct_plan.resource_id
-          FROM direct_plans AS direct_plan
-        UNION ALL
-        SELECT derived_plan.source_id, derived_plan.role_id, derived_plan.resource_id
-          FROM network_derived_plan_keys AS derived_plan
-    ), unique_plan_keys AS MATERIALIZED (
-        SELECT DISTINCT source_id, role_id, resource_id FROM all_plan_keys
-    ), plan_counts_by_role AS MATERIALIZED (
-        SELECT source_id, role_id, COUNT(resource_id)::bigint AS plan_total FROM unique_plan_keys GROUP BY source_id, role_id
-    ), plan_candidates AS MATERIALIZED (
-        SELECT direct_plan.source_id, direct_plan.role_id, direct_plan.resource_id,
-               direct_plan.identifier,
-               'provider_directory_insurance_plan'::varchar AS provenance
-          FROM direct_plans AS direct_plan
-        UNION ALL
-        SELECT derived_plan.source_id, derived_plan.role_id, derived_plan.resource_id,
-               derived_plan.identifier, derived_plan.provenance
-          FROM network_derived_plans AS derived_plan
-    ), unique_plans AS MATERIALIZED (
-        SELECT DISTINCT ON (source_id, role_id, resource_id)
-               source_id, role_id, resource_id, identifier, provenance
-          FROM plan_candidates
-      ORDER BY source_id, role_id, resource_id,
-               CASE WHEN provenance = 'provider_directory_insurance_plan' THEN 0 ELSE 1 END,
-               identifier, provenance
-    ), ranked_plans AS MATERIALIZED (
-        SELECT unique_plan.*,
-               ROW_NUMBER() OVER (
-                   PARTITION BY source_id, role_id
-                   ORDER BY
-                       CASE WHEN provenance = 'provider_directory_insurance_plan' THEN 0 ELSE 1 END,
-                       resource_id, identifier NULLS LAST, provenance
-               ) AS plan_rank
-          FROM unique_plans AS unique_plan
-    ), returned_plans AS MATERIALIZED (
-        SELECT source_id, role_id, resource_id, identifier, provenance
-          FROM ranked_plans
-         WHERE plan_rank <= {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}
-    ), role_plan_metadata AS MATERIALIZED (
-        SELECT role.source_id, role.role_id,
-               LEAST(COALESCE(plan_count.plan_total, 0), {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE})::bigint
-                   AS plan_returned,
-               CASE WHEN catalog_status.catalog_complete
-                    THEN COALESCE(plan_count.plan_total, 0) END AS plan_total,
-               CASE WHEN catalog_status.catalog_complete
-                    THEN COALESCE(plan_count.plan_total, 0) > {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}
-                END AS plan_truncated,
-               catalog_status.catalog_complete
-          FROM roles AS role
-          JOIN role_catalog_status AS catalog_status
-            ON catalog_status.source_id = role.source_id
-           AND catalog_status.role_id = role.role_id
-          LEFT JOIN plan_counts_by_role AS plan_count ON plan_count.source_id = role.source_id
-           AND plan_count.role_id = role.role_id
-    )
-    """
-
-
-def _direct_plan_network_sql(
-    schema: str,
-    has_dataset_network_plan: bool,
-) -> str:
-    legacy_filter = ""
-    dataset_sql = ""
-    if has_dataset_network_plan:
-        dataset_sql = f"""
-        SELECT direct_plan.dataset_id, direct_plan.source_id,
-               direct_plan.role_id,
-               ('Organization/' || network_plan.network_resource_id)::varchar
-                   AS reference,
-               NULL::varchar AS evidence_provenance
-          FROM direct_plans AS direct_plan
-         CROSS JOIN LATERAL (
-               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
-                WHERE network_plan.dataset_id = direct_plan.dataset_id
-                  AND network_plan.insurance_plan_resource_id = direct_plan.resource_id OFFSET 0) AS network_plan
-         WHERE direct_plan.dataset_network_plan_complete
-        UNION
-        """
-        legacy_filter = "WHERE NOT direct_plan.dataset_network_plan_complete"
-    return f"""
-        {dataset_sql}
-        SELECT direct_plan.dataset_id, direct_plan.source_id,
-               direct_plan.role_id, network_ref.value::varchar AS reference,
-               NULL::varchar AS evidence_provenance
-          FROM direct_plans AS direct_plan
-         CROSS JOIN LATERAL jsonb_array_elements_text(
-               direct_plan.network_refs
-         ) AS network_ref(value)
-         {legacy_filter}
-    """
-
-
-def _provider_directory_role_ctes_sql(
-    schema: str,
-    has_affiliations: bool,
-    has_catalog: bool,
-    has_dataset_network_plan: bool,
-    has_dataset_affiliation_organization: bool,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Compose keyed role, network, capped-plan, and network-evidence CTEs."""
-    requested_role_ctes_sql = _provider_directory_requested_role_ctes_sql(schema)
-    network_plan_ctes_sql = _provider_directory_network_plan_ctes_sql(
-        schema,
-        has_affiliations,
-        has_catalog,
-        has_dataset_network_plan,
-        has_dataset_affiliation_organization,
-        has_dataset_insurance_plan,
-        has_dataset_insurance_plan_scalars,
-    )
-    plan_cap_ctes_sql = _provider_directory_plan_cap_ctes_sql()
-    evidence_network_id = _provider_directory_reference_resource_id_sql(
-        "network_ref.reference",
-        "Organization",
-    )
-    direct_plan_network_sql = _direct_plan_network_sql(
-        schema,
-        has_dataset_network_plan,
-    )
-    return f"""
-    {requested_role_ctes_sql},
-    {network_plan_ctes_sql},
-    {plan_cap_ctes_sql},
-    network_references AS (
-        SELECT role_network.dataset_id, role_network.source_id,
-               role_network.role_id, role_network.reference,
-               role_network.evidence_provenance
-          FROM valid_role_networks AS role_network
-        UNION
-        {direct_plan_network_sql}
-    ), networks AS (
-        SELECT network_ref.dataset_id, network_ref.source_id,
-               network_ref.role_id, network_ref.reference,
-               network_ref.evidence_provenance,
-               {evidence_network_id}::varchar AS resource_id
-          FROM network_references AS network_ref
-    )
-    """
-
-
-def _provider_directory_evidence_union_sql(schema: str, has_catalog: bool) -> str:
-    network_joins, network_name, network_provenance = _provider_directory_network_resolution_sql(
-        schema,
-        has_catalog,
-    )
-    return f"""
-        SELECT role.source_id, role.role_id, 'role'::varchar AS evidence_type,
-               role.role_id::varchar AS resource_id, NULL::varchar AS identifier,
-               NULL::varchar AS name, NULL::varchar AS reference,
-               'provider_directory_practitioner_role'::varchar AS provenance,
-               plan_metadata.plan_returned, plan_metadata.plan_total,
-               plan_metadata.plan_truncated, plan_metadata.catalog_complete
-          FROM roles AS role
-          JOIN role_plan_metadata AS plan_metadata
-            ON plan_metadata.source_id = role.source_id
-           AND plan_metadata.role_id = role.role_id
-        UNION ALL
-        SELECT returned_plan.source_id, returned_plan.role_id,
-               'insurance_plan'::varchar AS evidence_type,
-               returned_plan.resource_id, returned_plan.identifier, NULL::varchar AS name,
-               NULL::varchar AS reference, returned_plan.provenance,
-               NULL::bigint, NULL::bigint, NULL::boolean, NULL::boolean
-          FROM returned_plans AS returned_plan
-        UNION ALL
-        SELECT network.source_id, network.role_id, 'network'::varchar AS evidence_type,
-               network.resource_id, NULL::varchar AS identifier,
-               NULLIF(BTRIM({network_name}), '')::varchar AS name,
-               network.reference,
-               COALESCE(network.evidence_provenance, {network_provenance}) AS provenance,
-               NULL::bigint, NULL::bigint, NULL::boolean, NULL::boolean
-          FROM networks AS network
-          {network_joins}
-         WHERE network.resource_id IS NOT NULL AND NULLIF(BTRIM({network_name}), '') IS NOT NULL
-    """
-
-
-def _provider_directory_plan_evidence_payload_sql(alias: str) -> str:
-    """Project response fields once without carrying large network locators."""
-    return f"""
-        ({alias}.payload_json::jsonb - ARRAY[
-            'network_refs', 'coverage_area_refs', 'plan_json',
-            'resource_id', 'resource_url', 'plan_identifier'
-        ]::text[])
-    """.strip()
-
-
-_PROVIDER_DIRECTORY_ROLE_EVIDENCE_SQL_TEMPLATE = """
-    WITH {current_resource_ctes_sql}, {current_typed_resource_ctes_sql},
-         {role_ctes_sql}, evidence AS (
-        {evidence_union_sql}
-    ), evidence_count AS MATERIALIZED (
-        SELECT COUNT(*)::bigint AS evidence_row_total
-          FROM evidence
-    )
-    SELECT evidence.source_id, evidence.role_id, evidence.evidence_type,
-           evidence.resource_id, evidence.identifier, evidence.name, evidence.reference,
-           evidence.provenance, evidence.plan_returned, evidence.plan_total,
-           evidence.plan_truncated, evidence.catalog_complete,
-           role.role_active, role.organization_ref AS role_organization_ref,
-           role.role_location_refs, role.role_healthcare_service_refs,
-           role.role_endpoint_refs, role.role_endpoints,
-           role.role_healthcare_services,
-           role.role_specialty_codes, role.role_code_codes, role.role_telecom,
-           role.role_identifiers,
-           role.role_period_start, role.role_period_end, role.role_available_time,
-           role.role_not_available, role.role_availability_exceptions,
-           role.role_new_patient_acceptance, role.role_accepting_patients,
-           role.role_telehealth,
-           role.role_accepting_medicaid, role.role_fhir_meta,
-           role.role_fhir_self_url, role.role_fhir_fetch_url, role.role_fhir_fetch_mode,
-           {plan_payload_sql} AS plan_payload_json,
-           evidence_count.evidence_row_total
-      FROM evidence
- CROSS JOIN evidence_count
- LEFT JOIN roles AS role
-        ON evidence.evidence_type = 'role'
-       AND role.source_id = evidence.source_id
-       AND role.role_id = evidence.role_id
- LEFT JOIN (SELECT DISTINCT source_id, dataset_id FROM roles) AS plan_dataset
-        ON evidence.evidence_type = 'insurance_plan' AND plan_dataset.source_id = evidence.source_id
- LEFT JOIN {plan_lookup_sql} ON true
-  ORDER BY CASE WHEN evidence_type = 'role' THEN 0 ELSE 1 END,
-           evidence.source_id, evidence.role_id, evidence.evidence_type, evidence.resource_id
-     LIMIT {max_evidence_rows};
-"""
-
-
-def _provider_directory_role_evidence_sql(
-    schema: str,
-    has_catalog: bool,
-    has_affiliations: bool = True,
-    has_dataset_network_plan: bool = False,
-    has_dataset_affiliation_organization: bool = False,
-    has_dataset_insurance_plan: bool = False,
-    has_dataset_insurance_plan_scalars: bool = False,
-    has_dataset_readiness_indexes: bool = False,
-) -> str:
-    """Build exact-key role evidence SQL with dataset-gated relation fallbacks."""
-    return _PROVIDER_DIRECTORY_ROLE_EVIDENCE_SQL_TEMPLATE.format(
-        current_resource_ctes_sql=_provider_directory_current_resource_ctes_sql(
-            schema,
-            has_dataset_insurance_plan,
-            has_dataset_readiness_indexes,
-        ),
-        current_typed_resource_ctes_sql=_current_typed_resource_ctes_sql(),
-        role_ctes_sql=_provider_directory_role_ctes_sql(
-            schema,
-            has_affiliations,
-            has_catalog,
-            has_dataset_network_plan,
-            has_dataset_affiliation_organization,
-            has_dataset_insurance_plan,
-            has_dataset_insurance_plan_scalars,
-        ),
-        evidence_union_sql=_provider_directory_evidence_union_sql(
-            schema,
-            has_catalog,
-        ),
-        plan_payload_sql=_provider_directory_plan_evidence_payload_sql("plan"),
-        plan_lookup_sql=current_resource_lookup_sql(
-            "current_plan_resources", "plan", "plan_dataset", "evidence.resource_id"
-        ),
-        max_evidence_rows=MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS,
-    )
-
-
-def _named_role_evidence_sql(schema, table_flags, editions=()):
-    """Bind role evidence to the selected logical editions and capabilities."""
-    has_plan_scalars = _has_provider_directory_plan_scalars(table_flags)
-    query = _provider_directory_role_evidence_sql(
-        schema,
-        table_flags.get("provider_directory_network_catalog", False),
-        table_flags.get("provider_directory_organization_affiliation", False),
-        table_flags.get(PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE, False),
-        table_flags.get(PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE, False),
-        table_flags.get(PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE, False),
-        has_plan_scalars,
-        all(table_flags.get(index_name, False) for _key, index_name in READINESS_INDEXES),
-    )
-    return named_source_data_sql(query, schema, editions, plan_scalars=has_plan_scalars, parse_payload=True)
-
-
-def _provider_directory_plan_metadata(mapping: Mapping[str, Any]) -> dict[str, Any] | None:
-    has_plan_metadata = mapping.get("plan_returned") is not None or mapping.get("catalog_complete") is not None
-    if not has_plan_metadata:
-        return None
-    return {
-        "returned": int(mapping["plan_returned"] or 0),
-        "total": int(mapping["plan_total"]) if mapping.get("plan_total") is not None else None,
-        "truncated": (bool(mapping["plan_truncated"]) if mapping.get("plan_truncated") is not None else None),
-        "catalog_complete": bool(mapping["catalog_complete"]),
-    }
-
-
-def _provider_directory_evidence_payload(
-    mapping: Mapping[str, Any],
-    field_name: str,
-) -> Mapping[str, Any]:
-    value = mapping.get(field_name)
-    if isinstance(value, str):
-        with contextlib.suppress(ValueError):
-            value = json.loads(value)
-    return value if isinstance(value, Mapping) else {}
-
-
-def _provider_directory_evidence_field(
-    mapping: Mapping[str, Any],
-    prefix: str,
-    payload_map: Mapping[str, Any],
-    field_name: str,
-) -> Any:
-    if field_name in payload_map:
-        return payload_map[field_name]
-    return mapping.get(f"{prefix}_{field_name}" if prefix else field_name)
-
-
-def _provider_directory_period(
-    mapping: Mapping[str, Any],
-    prefix: str,
-    payload_map: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    payload_map = payload_map or {}
-    period_map = {}
-    for key in ("start", "end"):
-        value = _provider_directory_evidence_field(
-            mapping,
-            prefix,
-            payload_map,
-            f"period_{key}",
-        )
-        if value is not None:
-            period_map[key] = value
-    return period_map or None
-
-
-def _bounded_provider_directory_fhir_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    return str(value)[:MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_TEXT_LENGTH]
-
-
-def _provider_directory_fhir_url_identity(value: Any) -> str | None:
-    text_value = _bounded_provider_directory_fhir_text(value)
-    if not text_value:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(text_value)
-        port = parsed.port
-    except ValueError:
-        return None
-    if not parsed.scheme or not parsed.hostname:
-        return urllib.parse.urlunsplit((parsed.scheme, "", parsed.path, "", ""))
-    hostname = parsed.hostname.lower()
-    if ":" in hostname and not hostname.startswith("["):
-        hostname = f"[{hostname}]"
-    netloc = f"{hostname}:{port}" if port is not None else hostname
-    return urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, parsed.path, "", ""))
-
-
-def _bounded_provider_directory_fhir_codings(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    codings: list[dict[str, Any]] = []
-    for raw_coding in value[:MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_VALUES]:
-        if not isinstance(raw_coding, Mapping):
-            continue
-        coding_map: dict[str, Any] = {}
-        for key in ("system", "version", "code", "display"):
-            text_value = _bounded_provider_directory_fhir_text(raw_coding.get(key))
-            if text_value is not None:
-                coding_map[key] = text_value
-        if isinstance(raw_coding.get("userSelected"), bool):
-            coding_map["user_selected"] = raw_coding["userSelected"]
-        if coding_map:
-            codings.append(coding_map)
-    return codings
-
-
-def _bounded_provider_directory_fhir_strings(value: Any) -> list[str]:
-    if not isinstance(value, list):
-        return []
-    return [
-        bounded_value
-        for raw_value in value[:MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_VALUES]
-        if (bounded_value := _bounded_provider_directory_fhir_text(raw_value))
-    ]
-
-
-def _provider_directory_fhir_meta(value: Any) -> dict[str, Any] | None:
-    if isinstance(value, str):
-        with contextlib.suppress(ValueError):
-            value = json.loads(value)
-    if not isinstance(value, Mapping):
-        return None
-    meta_map: dict[str, Any] = {}
-    for key, normalized_key in (
-        ("versionId", "version_id"),
-        ("lastUpdated", "last_updated"),
-    ):
-        text_value = _bounded_provider_directory_fhir_text(value.get(key))
-        if text_value is not None:
-            meta_map[normalized_key] = text_value
-    source = _provider_directory_fhir_url_identity(value.get("source"))
-    if source is not None:
-        meta_map["source"] = source
-    profiles = _bounded_provider_directory_fhir_strings(value.get("profile"))
-    if profiles:
-        meta_map["profiles"] = profiles
-    for key, normalized_key in (("security", "security"), ("tag", "tags")):
-        codings = _bounded_provider_directory_fhir_codings(value.get(key))
-        if codings:
-            meta_map[normalized_key] = codings
-    return meta_map or None
-
-
-def _provider_directory_fhir_provenance(
-    mapping: Mapping[str, Any],
-    prefix: str,
-    payload_map: Mapping[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    payload_map = payload_map or {}
-    provenance_map: dict[str, Any] = {}
-    meta = _provider_directory_fhir_meta(
-        _provider_directory_evidence_field(
-            mapping,
-            prefix,
-            payload_map,
-            "fhir_meta",
-        )
-    )
-    if meta is not None:
-        provenance_map["meta"] = meta
-    for field_name in ("self_url", "fetch_url", "fetch_mode"):
-        field_value = _provider_directory_evidence_field(
-            mapping,
-            prefix,
-            payload_map,
-            f"fhir_{field_name}",
-        )
-        if field_value is not None:
-            normalized_value = (
-                _provider_directory_fhir_url_identity(field_value)
-                if field_name.endswith("_url")
-                else _bounded_provider_directory_fhir_text(field_value)
-            )
-            if normalized_value is not None:
-                provenance_map[field_name] = normalized_value
-    return provenance_map or None
-
-
-def _provider_directory_role_detail(mapping: Mapping[str, Any]) -> dict[str, Any]:
-    role_detail_map = {
-        "resource_type": "PractitionerRole",
-        "source_id": mapping["source_id"],
-        "resource_id": mapping["resource_id"],
-    }
-    for field_name in (
-        "active",
-        "identifiers",
-        "organization_ref",
-        "location_refs",
-        "healthcare_service_refs",
-        "endpoint_refs",
-        "specialty_codes",
-        "code_codes",
-        "telecom",
-        "available_time",
-        "not_available",
-        "availability_exceptions",
-        "new_patient_acceptance",
-        "accepting_patients",
-        "telehealth",
-        "accepting_medicaid",
-    ):
-        field_value = mapping.get(f"role_{field_name}")
-        if field_value is not None:
-            role_detail_map[field_name] = field_value
-    if "new_patient_acceptance" not in role_detail_map and "accepting_patients" in role_detail_map:
-        role_detail_map["new_patient_acceptance"] = role_detail_map["accepting_patients"]
-    if "accepting_patients" not in role_detail_map and "new_patient_acceptance" in role_detail_map:
-        role_detail_map["accepting_patients"] = role_detail_map["new_patient_acceptance"]
-    period = _provider_directory_period(mapping, "role")
-    if period is not None:
-        role_detail_map["period"] = period
-    provenance = _provider_directory_fhir_provenance(mapping, "role")
-    if provenance is not None:
-        role_detail_map["fhir_provenance"] = provenance
-    endpoints = _provider_directory_endpoint_details(mapping.get("role_endpoints"))
-    if endpoints:
-        role_detail_map["endpoints"] = endpoints
-    healthcare_services = _provider_directory_healthcare_service_details(mapping.get("role_healthcare_services"))
-    if healthcare_services:
-        role_detail_map["healthcare_services"] = healthcare_services
-    return role_detail_map
-
-
-def _provider_directory_evidence_list(value: Any) -> list[Mapping[str, Any]]:
-    if isinstance(value, str):
-        with contextlib.suppress(ValueError):
-            value = json.loads(value)
-    return [item for item in value if isinstance(item, Mapping)] if isinstance(value, list) else []
-
-
-def _provider_directory_endpoint_details(raw_value: Any) -> list[dict[str, Any]]:
-    """Return bounded resolved Endpoint details scoped to one PractitionerRole."""
-    details: list[dict[str, Any]] = []
-    for raw_detail in _provider_directory_evidence_list(raw_value):
-        endpoint_detail_map = {
-            "resource_type": "Endpoint",
-            "source_id": raw_detail.get("source_id"),
-            "resource_id": raw_detail.get("resource_id"),
-        }
-        for field_name in (
-            "status",
-            "name",
-            "managing_organization_ref",
-            "contact",
-            "payload_type_codes",
-            "payload_mime_types",
-        ):
-            if raw_detail.get(field_name) is not None:
-                endpoint_detail_map[field_name] = raw_detail[field_name]
-        connection_type_map = {
-            key: raw_detail[f"connection_type_{key}"]
-            for key in ("system", "code", "display")
-            if raw_detail.get(f"connection_type_{key}") is not None
-        }
-        if connection_type_map:
-            endpoint_detail_map["connection_type"] = connection_type_map
-        period = _provider_directory_period(raw_detail, "")
-        if period is not None:
-            endpoint_detail_map["period"] = period
-        address = _provider_directory_fhir_url_identity(raw_detail.get("address"))
-        if address is not None:
-            endpoint_detail_map["address"] = address
-        provenance = _provider_directory_fhir_provenance(raw_detail, "")
-        if provenance is not None:
-            endpoint_detail_map["fhir_provenance"] = provenance
-        details.append(endpoint_detail_map)
-    return details
-
-
-def _provider_directory_healthcare_service_details(
-    raw_value: Any,
-) -> list[dict[str, Any]]:
-    """Return source-backed HealthcareService details without inferring acceptance."""
-    details: list[dict[str, Any]] = []
-    for raw_detail in _provider_directory_evidence_list(raw_value):
-        service_detail_map = {
-            "resource_type": "HealthcareService",
-            "source_id": raw_detail.get("source_id"),
-            "resource_id": raw_detail.get("resource_id"),
-        }
-        for field_name in (
-            "active",
-            "identifiers",
-            "name",
-            "type_codes",
-            "category_codes",
-            "specialty_codes",
-            "program_codes",
-            "communication_codes",
-            "appointment_required",
-            "location_refs",
-            "endpoint_refs",
-            "telecom",
-            "available_time",
-            "not_available",
-            "availability_exceptions",
-            "accepting_patients",
-        ):
-            if raw_detail.get(field_name) is not None:
-                service_detail_map[field_name] = raw_detail[field_name]
-        provenance = _provider_directory_fhir_provenance(raw_detail, "")
-        if provenance is not None:
-            service_detail_map["fhir_provenance"] = provenance
-        details.append(service_detail_map)
-    return details
-
-
-def _append_provider_directory_plan_evidence(
-    mapping: Mapping[str, Any],
-    role_evidence: dict[str, Any],
-    plan_keys: set[tuple[Any, ...]],
-) -> None:
-    plan_payload = _provider_directory_evidence_payload(
-        mapping,
-        "plan_payload_json",
-    )
-    plan_detail_map = {
-        "resource_type": "InsurancePlan",
-        "resource_id": mapping["resource_id"],
-        "identifier": mapping["identifier"],
-    }
-    if mapping.get("provenance") in {
-        "network-derived",
-        "organization-affiliation-network-derived",
-    }:
-        plan_detail_map["provenance"] = mapping["provenance"]
-    for field_name in (
-        "status",
-        "name",
-        "aliases",
-        "type_codes",
-        "owned_by_ref",
-        "administered_by_ref",
-        "product_identifiers",
-        "backbones",
-        "coverage",
-    ):
-        output_field = "plan_backbones" if field_name == "backbones" else field_name
-        field_value = _provider_directory_evidence_field(
-            mapping,
-            "plan",
-            plan_payload,
-            output_field,
-        )
-        if field_value is not None:
-            plan_detail_map[output_field] = field_value
-    period = _provider_directory_period(mapping, "plan", plan_payload)
-    if period is not None:
-        plan_detail_map["period"] = period
-    provenance = _provider_directory_fhir_provenance(
-        mapping,
-        "plan",
-        plan_payload,
-    )
-    if provenance is not None:
-        plan_detail_map["fhir_provenance"] = provenance
-    plan_fields = tuple(
-        plan_detail_map.get(key) for key in ("resource_type", "resource_id", "identifier", "provenance")
-    )
-    if plan_fields not in plan_keys:
-        plan_keys.add(plan_fields)
-        role_evidence["insurance_plans"].append(plan_detail_map)
-
-
-def _append_provider_directory_network_evidence(
-    mapping: Mapping[str, Any],
-    role_evidence: dict[str, Any],
-    network_keys: set[tuple[Any, ...]],
-) -> None:
-    network_detail_map = {
-        "resource_type": "Organization",
-        "resource_id": mapping["resource_id"],
-        "name": mapping["name"],
-        "reference": mapping["reference"],
-        "provenance": mapping["provenance"],
-    }
-    network_fields = tuple(
-        network_detail_map.get(key) for key in ("resource_type", "resource_id", "name", "reference", "provenance")
-    )
-    if network_fields not in network_keys:
-        network_keys.add(network_fields)
-        role_evidence["networks"].append(network_detail_map)
-
-
-def _map_provider_directory_role_evidence(
-    evidence_rows: Sequence[Any],
-) -> dict[tuple[str, str], dict[str, Any]]:
-    """Map bounded SQL evidence with stable set-backed per-role deduplication."""
-    role_evidence_map: dict[tuple[str, str], dict[str, Any]] = {}
-    plan_keys_by_role: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
-    network_keys_by_role: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
-    evidence_row_total: int | None = None
-    for evidence_row in evidence_rows:
-        mapping = getattr(evidence_row, "_mapping", evidence_row)
-        if mapping.get("evidence_row_total") is not None:
-            evidence_row_total = int(mapping["evidence_row_total"])
-        role_key = (str(mapping["source_id"]), str(mapping["role_id"]))
-        role_evidence = role_evidence_map.setdefault(
-            role_key,
-            {"insurance_plans": [], "networks": []},
-        )
-        evidence_type = mapping["evidence_type"]
-        if evidence_type == "role":
-            plan_metadata = _provider_directory_plan_metadata(mapping)
-            if plan_metadata is not None:
-                role_evidence["insurance_plan_metadata"] = plan_metadata
-            role_evidence["practitioner_role"] = _provider_directory_role_detail(mapping)
-        elif evidence_type == "insurance_plan":
-            plan_keys = plan_keys_by_role.setdefault(role_key, set())
-            _append_provider_directory_plan_evidence(mapping, role_evidence, plan_keys)
-        elif evidence_type == "network":
-            network_keys = network_keys_by_role.setdefault(role_key, set())
-            _append_provider_directory_network_evidence(mapping, role_evidence, network_keys)
-    for role_evidence in role_evidence_map.values():
-        plan_metadata = role_evidence.get("insurance_plan_metadata")
-        if isinstance(plan_metadata, dict) and evidence_row_total is not None:
-            plan_metadata["returned"] = len(role_evidence["insurance_plans"])
-        if evidence_row_total is not None:
-            role_evidence["evidence_metadata"] = {
-                "returned": len(evidence_rows),
-                "total": evidence_row_total,
-                "truncated": evidence_row_total > len(evidence_rows),
-            }
-    return role_evidence_map
-
-
-async def _fetch_provider_directory_role_evidence_map(
-    role_key_list: Sequence[tuple[str, str]],
-    *,
-    session: Any = None,
-) -> dict[tuple[str, str], dict[str, Any]]:
-    """Fetch bounded role evidence without scanning immutable resource payloads."""
-    bounded_keys = list(dict.fromkeys(role_key_list))[:MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS]
-    if not bounded_keys:
-        return {}
-    if session is None:
-        async with db.session() as evidence_session:
-            return await _fetch_provider_directory_role_evidence_map(
-                bounded_keys,
-                session=evidence_session,
-            )
-    table_flags = await _provider_directory_evidence_tables(
-        session,
-        required_names=(
-            *PROVIDER_DIRECTORY_VISIBILITY_TABLES,
-            "provider_directory_practitioner_role",
-            "provider_directory_insurance_plan",
-            "provider_directory_organization",
-        ),
-        optional_names=(
-            "provider_directory_organization_affiliation",
-            "provider_directory_network_catalog",
-            PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE,
-            PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE,
-            PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE,
-        ),
-        optional_columns=(PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_REQUIREMENTS),
-    )
-    if table_flags is None:
-        return {}
-    schema = _runtime_db_schema()
-    editions = await _named_directory_editions(session, schema, [source_id for source_id, _key in bounded_keys])
-    await _disable_provider_directory_evidence_jit(session)
-    evidence_result = await _execute_stmt(
-        text(_named_role_evidence_sql(schema, table_flags, editions=editions)),
-        session=session,
-        params={
-            "source_ids": [source_id for source_id, _role_id in bounded_keys],
-            "role_ids": [role_id for _source_id, role_id in bounded_keys],
-        },
-    )
-    return _map_provider_directory_role_evidence(evidence_result.all())
-
-
-async def _provider_directory_evidence_tables(
-    session: Any,
-    *,
-    required_names: Sequence[str],
-    optional_names: Sequence[str],
-    optional_columns: Sequence[tuple[str, str]] = (),
-) -> dict[str, bool] | None:
-    """Resolve required tables and optional table-column capabilities in one query."""
-    table_names = list(dict.fromkeys((*required_names, *optional_names)))
-    try:
-        availability_result = await _execute_stmt(
-            text(PROVIDER_DIRECTORY_EVIDENCE_CAPABILITY_SQL),
-            session=session,
-            params={
-                "schema": _runtime_db_schema(),
-                "table_names": table_names,
-                "column_table_names": [table_name for table_name, _column_name in optional_columns],
-                "column_names": [column_name for _table_name, column_name in optional_columns],
-                "readiness_index_names": [index_name for _key, index_name in READINESS_INDEXES],
-            },
-        )
-    except sanic.exceptions.ServiceUnavailable:
-        raise
-    except Exception:
-        return None
-    availability_by_name = {
-        str(getattr(table_row, "_mapping", table_row)["table_name"]): bool(
-            getattr(table_row, "_mapping", table_row)["is_available"]
-        )
-        for table_row in availability_result.all()
-    }
-    if not all(availability_by_name.get(table_name, False) for table_name in required_names):
-        return None
-    optional_capability_names = [
-        *optional_names,
-        *(f"{table_name}.{column_name}" for table_name, column_name in optional_columns),
-        *(index_name for _key, index_name in READINESS_INDEXES),
-    ]
-    return {
-        capability_name: availability_by_name.get(capability_name, False)
-        for capability_name in optional_capability_names
-    }
-
-
-def _has_provider_directory_plan_scalars(
-    capability_flags: Mapping[str, bool],
-) -> bool:
-    """Require both generated plan fields before selecting the scalar path."""
-    return all(
-        capability_flags.get(
-            f"{PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE}.{column_name}",
-            False,
-        )
-        for column_name in PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_COLUMNS
-    )
-
-
-async def _disable_provider_directory_evidence_jit(session: Any) -> None:
-    if getattr(session, _PROVIDER_DIRECTORY_ROLE_JIT_DISABLED_ATTR, False):
-        return
-    await session.execute(text("SET LOCAL jit = off"))
-    setattr(session, _PROVIDER_DIRECTORY_ROLE_JIT_DISABLED_ATTR, True)
-
-
-def _provider_directory_requested_affiliation_ctes_sql(schema: str) -> str:
-    """Fence requested affiliations and their networks to current resources."""
-    network_id = _provider_directory_reference_resource_id_sql(
-        "network_ref.value",
-        "Organization",
-    )
-    return f"""
-    requested_affiliations AS (
-        SELECT source_id, affiliation_id
-          FROM unnest(
-               CAST(:source_ids AS varchar[]),
-               CAST(:affiliation_ids AS varchar[])
-          ) AS requested(source_id, affiliation_id)
-    ), affiliations AS MATERIALIZED (
-        SELECT affiliation.dataset_id, affiliation.source_id,
-               affiliation.resource_id AS affiliation_id,
-               affiliation.dataset_network_plan_complete,
-               affiliation.network_refs::jsonb
-          FROM requested_affiliations AS requested
-         CROSS JOIN LATERAL (SELECT * FROM current_affiliations AS affiliation
-               WHERE affiliation.source_id = requested.source_id
-                 AND affiliation.resource_id = requested.affiliation_id OFFSET 0) AS affiliation
-         WHERE affiliation.active IS DISTINCT FROM false
-    ), affiliation_networks AS MATERIALIZED (
-        SELECT DISTINCT affiliation.dataset_id, affiliation.source_id,
-               affiliation.affiliation_id,
-               affiliation.dataset_network_plan_complete,
-               network_ref.value::varchar AS reference,
-               {network_id}::varchar AS resource_id
-          FROM affiliations AS affiliation
-         CROSS JOIN LATERAL jsonb_array_elements_text(
-               COALESCE(affiliation.network_refs, '[]'::jsonb)
-         ) AS network_ref(value)
-    ), valid_affiliation_networks AS MATERIALIZED (
-        SELECT affiliation_network.*
-          FROM affiliation_networks AS affiliation_network
-          JOIN {current_resource_lookup_sql("current_organizations", "network_organization", "affiliation_network")}
-            ON network_organization.active IS DISTINCT FROM false
-         WHERE affiliation_network.resource_id IS NOT NULL
-    )
-    """
-
-
-def _dataset_affiliation_plan_sql(
-    schema: str,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Resolve affiliation plan edges through active immutable plan scalars."""
-    insurance_plan_status = "insurance_plan.payload_json::jsonb ->> 'status'"
-    insurance_plan_identifier = "insurance_plan.payload_json::jsonb ->> 'plan_identifier'"
-    insurance_plan_active = f"COALESCE(NULLIF(LOWER(BTRIM({insurance_plan_status})), ''), 'active') = 'active'"
-    resource_table = (
-        PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE
-        if has_dataset_insurance_plan
-        else "provider_directory_dataset_resource"
-    )
-    resource_type_filter = "" if has_dataset_insurance_plan else "AND insurance_plan.resource_type = 'InsurancePlan'"
-    selected_identifier, active_filter = _dataset_plan_scalar_sql(
-        insurance_plan_identifier,
-        insurance_plan_active,
-        has_dataset_insurance_plan_scalars,
-    )
-    return f"""
-    dataset_affiliation_plan_candidates AS MATERIALIZED (
-        SELECT DISTINCT affiliation_network.dataset_id,
-               affiliation_network.source_id,
-               affiliation_network.affiliation_id,
-               network_plan.insurance_plan_resource_id AS resource_id
-          FROM valid_affiliation_networks AS affiliation_network
-         CROSS JOIN LATERAL (
-               SELECT * FROM {schema}.{PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE} AS network_plan
-                WHERE network_plan.dataset_id = affiliation_network.dataset_id
-                  AND network_plan.network_resource_id = affiliation_network.resource_id OFFSET 0) AS network_plan
-         WHERE affiliation_network.dataset_network_plan_complete
-    ), dataset_affiliation_plan_resource_keys AS MATERIALIZED (
-        SELECT dataset_id, source_id, affiliation_id, array_agg(resource_id) AS resource_ids
-          FROM dataset_affiliation_plan_candidates GROUP BY dataset_id, source_id, affiliation_id
-    ), dataset_affiliation_plans AS MATERIALIZED (
-        SELECT owner.source_id, owner.affiliation_id, insurance_plan.resource_id,
-               NULLIF(BTRIM(insurance_plan.identifier), '')::varchar AS identifier,
-               'organization-affiliation-network-derived'::varchar AS provenance
-          FROM dataset_affiliation_plan_resource_keys AS owner
-         CROSS JOIN LATERAL (
-               SELECT insurance_plan.resource_id, {selected_identifier} AS identifier
-                 FROM {schema}.{resource_table} AS insurance_plan
-                WHERE insurance_plan.dataset_id = owner.dataset_id
-                  AND insurance_plan.resource_id = ANY(owner.resource_ids) {resource_type_filter}
-                  AND {active_filter} OFFSET 0) AS insurance_plan
-    )
-    """
-
-
-def _legacy_affiliation_plan_sql(has_dataset_network_plan: bool) -> str:
-    insurance_plan_active = _insurance_plan_active_sql("insurance_plan")
-    network_match = _provider_directory_plan_network_match_sql(
-        "plan_network_ref.value",
-        "affiliation_network.resource_id",
-        "affiliation_network.reference",
-    )
-    legacy_filter = "AND NOT affiliation_network.dataset_network_plan_complete" if has_dataset_network_plan else ""
-    return f"""
-    legacy_affiliation_plans AS MATERIALIZED (
-        SELECT DISTINCT affiliation_network.source_id,
-               affiliation_network.affiliation_id,
-               insurance_plan.resource_id,
-               NULLIF(BTRIM(insurance_plan.plan_identifier), '')::varchar AS identifier,
-               'organization-affiliation-network-derived'::varchar AS provenance
-          FROM valid_affiliation_networks AS affiliation_network
-          JOIN legacy_affiliation_insurance_plans AS insurance_plan
-            ON insurance_plan.dataset_id = affiliation_network.dataset_id
-           AND insurance_plan.source_id = affiliation_network.source_id
-           AND {insurance_plan_active}
-         WHERE 1 = 1
-           {legacy_filter}
-           AND EXISTS (
-               SELECT 1
-                 FROM jsonb_array_elements_text(
-                      COALESCE(insurance_plan.network_refs::jsonb, '[]'::jsonb)
-                 ) AS plan_network_ref(value)
-                WHERE {network_match}
-         )
-    )
-    """
-
-
-def _affiliation_plan_resolution_cte_sql(
-    schema: str,
-    has_dataset_network_plan: bool,
-    has_dataset_insurance_plan: bool,
-    has_dataset_insurance_plan_scalars: bool,
-) -> str:
-    """Resolve affiliation plans from dataset edges with a legacy fallback."""
-    scoped_plan_ctes_sql = _scoped_current_insurance_plan_ctes_sql(
-        "affiliations",
-        "legacy_affiliation_insurance_plans",
-        ("WHERE NOT dataset_network_plan_complete" if has_dataset_network_plan else ""),
-    )
-    dataset_plan_cte_sql = (
-        _dataset_affiliation_plan_sql(
-            schema,
-            has_dataset_insurance_plan,
-            has_dataset_insurance_plan_scalars,
-        )
-        if has_dataset_network_plan
-        else """
-    dataset_affiliation_plans AS MATERIALIZED (
-        SELECT affiliation_network.source_id,
-               affiliation_network.affiliation_id,
-               NULL::varchar AS resource_id, NULL::varchar AS identifier,
-               NULL::varchar AS provenance
-          FROM valid_affiliation_networks AS affiliation_network
-         WHERE false
-    )
-        """
-    )
-    legacy_plan_cte_sql = _legacy_affiliation_plan_sql(has_dataset_network_plan)
-    return f"""
-    {scoped_plan_ctes_sql}, {dataset_plan_cte_sql}, {legacy_plan_cte_sql},
-    affiliation_plans AS MATERIALIZED (
-        SELECT source_id, affiliation_id, resource_id, identifier, provenance
-          FROM dataset_affiliation_plans
-        UNION ALL
-        SELECT source_id, affiliation_id, resource_id, identifier, provenance
-          FROM legacy_affiliation_plans
-    )
-    """
-
-
-def _affiliation_plan_cap_ctes_sql() -> str:
-    """Cap affiliation plans and retain completeness metadata."""
-    return f"""
-    ranked_plans AS MATERIALIZED (
-        SELECT affiliation_plan.*,
-               ROW_NUMBER() OVER (
-                   PARTITION BY source_id, affiliation_id
-                   ORDER BY resource_id, identifier NULLS LAST
-               ) AS plan_rank
-          FROM affiliation_plans AS affiliation_plan
-    ), returned_plans AS MATERIALIZED (
-        SELECT source_id, affiliation_id, resource_id, identifier, provenance
-          FROM ranked_plans
-         WHERE plan_rank <= {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}
-    ), affiliation_plan_metadata AS MATERIALIZED (
-        SELECT affiliation.source_id, affiliation.affiliation_id,
-               LEAST(COUNT(affiliation_plan.resource_id), {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE})::bigint
-                   AS plan_returned,
-               COUNT(affiliation_plan.resource_id)::bigint AS plan_total,
-               COUNT(affiliation_plan.resource_id) > {MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE}
-                   AS plan_truncated,
-               TRUE::boolean AS catalog_complete
-          FROM affiliations AS affiliation
-          LEFT JOIN affiliation_plans AS affiliation_plan
-            ON affiliation_plan.source_id = affiliation.source_id
-           AND affiliation_plan.affiliation_id = affiliation.affiliation_id
-      GROUP BY affiliation.source_id, affiliation.affiliation_id
-    )
-    """
-
-
-def _provider_directory_affiliation_evidence_union_sql(
-    schema: str,
-    has_catalog: bool,
-) -> str:
-    """Project affiliation, plan, and current network evidence rows."""
-    network_joins, network_name, _network_provenance = _provider_directory_network_resolution_sql(schema, has_catalog)
-    return f"""
-        SELECT affiliation.source_id, affiliation.affiliation_id,
-               'affiliation'::varchar AS evidence_type,
-               affiliation.affiliation_id::varchar AS resource_id,
-               NULL::varchar AS identifier, NULL::varchar AS name,
-               NULL::varchar AS reference,
-               'provider_directory_organization_affiliation'::varchar AS provenance,
-               plan_metadata.plan_returned, plan_metadata.plan_total,
-               plan_metadata.plan_truncated, plan_metadata.catalog_complete
-          FROM affiliations AS affiliation
-          JOIN affiliation_plan_metadata AS plan_metadata
-            ON plan_metadata.source_id = affiliation.source_id
-           AND plan_metadata.affiliation_id = affiliation.affiliation_id
-        UNION ALL
-        SELECT returned_plan.source_id, returned_plan.affiliation_id,
-               'insurance_plan'::varchar AS evidence_type,
-               returned_plan.resource_id, returned_plan.identifier,
-               NULL::varchar AS name, NULL::varchar AS reference,
-               returned_plan.provenance,
-               NULL::bigint, NULL::bigint, NULL::boolean, NULL::boolean
-          FROM returned_plans AS returned_plan
-        UNION ALL
-        SELECT network.source_id, network.affiliation_id,
-               'network'::varchar AS evidence_type,
-               network.resource_id, NULL::varchar AS identifier,
-               NULLIF(BTRIM({network_name}), '')::varchar AS name,
-               network.reference,
-               'provider_directory_organization_affiliation'::varchar AS provenance,
-               NULL::bigint, NULL::bigint, NULL::boolean, NULL::boolean
-          FROM valid_affiliation_networks AS network
-          {network_joins}
-         WHERE network.resource_id IS NOT NULL
-           AND NULLIF(BTRIM({network_name}), '') IS NOT NULL
-    """
-
-
-def _provider_directory_affiliation_evidence_sql(
-    schema: str,
-    has_catalog: bool,
-    has_dataset_network_plan: bool = False,
-    has_dataset_insurance_plan: bool = False,
-    has_dataset_insurance_plan_scalars: bool = False,
-    has_dataset_readiness_indexes: bool = False,
-    editions=(),
-) -> str:
-    """Resolve exact affiliation network and plan evidence from current resources."""
-    current_resource_ctes_sql = _provider_directory_current_resource_ctes_sql(
-        schema,
-        has_dataset_insurance_plan,
-        has_dataset_readiness_indexes,
-    )
-    affiliation_ctes_sql = _provider_directory_requested_affiliation_ctes_sql(schema)
-    plan_resolution_cte_sql = _affiliation_plan_resolution_cte_sql(
-        schema,
-        has_dataset_network_plan,
-        has_dataset_insurance_plan,
-        has_dataset_insurance_plan_scalars,
-    )
-    plan_cap_ctes_sql = _affiliation_plan_cap_ctes_sql()
-    evidence_union_sql = _provider_directory_affiliation_evidence_union_sql(
-        schema,
-        has_catalog,
-    )
-    current_typed_resource_ctes_sql = _current_typed_resource_ctes_sql()
-    return named_source_data_sql(
-        f"""
-    WITH {current_resource_ctes_sql}, {current_typed_resource_ctes_sql},
-         {affiliation_ctes_sql},
-         {plan_resolution_cte_sql}, {plan_cap_ctes_sql}, evidence AS (
-        {evidence_union_sql}
-    ), evidence_count AS MATERIALIZED (
-        SELECT COUNT(*)::bigint AS evidence_row_total
-          FROM evidence
-    )
-    SELECT evidence.source_id, evidence.affiliation_id, evidence.evidence_type,
-           evidence.resource_id, evidence.identifier, evidence.name, evidence.reference,
-           evidence.provenance, evidence.plan_returned, evidence.plan_total,
-           evidence.plan_truncated, evidence.catalog_complete,
-           {_provider_directory_plan_evidence_payload_sql("plan")} AS plan_payload_json,
-           evidence_count.evidence_row_total
-      FROM evidence
- CROSS JOIN evidence_count
- LEFT JOIN (SELECT DISTINCT source_id, dataset_id FROM affiliations) AS plan_dataset
-        ON evidence.evidence_type = 'insurance_plan' AND plan_dataset.source_id = evidence.source_id
- LEFT JOIN {current_resource_lookup_sql("current_plan_resources", "plan", "plan_dataset", "evidence.resource_id")}
-        ON true
-  ORDER BY CASE WHEN evidence.evidence_type = 'affiliation' THEN 0 ELSE 1 END,
-           evidence.source_id, evidence.affiliation_id, evidence.evidence_type, evidence.resource_id
-     LIMIT {MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS};
-    """,
-        schema,
-        editions,
-        plan_scalars=has_dataset_insurance_plan_scalars,
-        parse_payload=True,
-    )
-
-
-def _map_provider_directory_affiliation_evidence(
-    evidence_rows: Sequence[Any],
-) -> dict[tuple[str, str], dict[str, Any]]:
-    affiliation_evidence_map: dict[tuple[str, str], dict[str, Any]] = {}
-    plan_keys_by_affiliation: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
-    network_keys_by_affiliation: dict[tuple[str, str], set[tuple[Any, ...]]] = {}
-    evidence_row_total: int | None = None
-    for evidence_row in evidence_rows:
-        mapping = getattr(evidence_row, "_mapping", evidence_row)
-        if mapping.get("evidence_row_total") is not None:
-            evidence_row_total = int(mapping["evidence_row_total"])
-        affiliation_key = (
-            str(mapping["source_id"]),
-            str(mapping["affiliation_id"]),
-        )
-        affiliation_evidence = affiliation_evidence_map.setdefault(
-            affiliation_key,
-            {"insurance_plans": [], "networks": []},
-        )
-        evidence_type = mapping["evidence_type"]
-        if evidence_type == "affiliation":
-            plan_metadata = _provider_directory_plan_metadata(mapping)
-            if plan_metadata is not None:
-                affiliation_evidence["insurance_plan_metadata"] = plan_metadata
-        elif evidence_type == "insurance_plan":
-            plan_keys = plan_keys_by_affiliation.setdefault(affiliation_key, set())
-            _append_provider_directory_plan_evidence(
-                mapping,
-                affiliation_evidence,
-                plan_keys,
-            )
-        elif evidence_type == "network":
-            network_keys = network_keys_by_affiliation.setdefault(affiliation_key, set())
-            _append_provider_directory_network_evidence(
-                mapping,
-                affiliation_evidence,
-                network_keys,
-            )
-    for affiliation_evidence in affiliation_evidence_map.values():
-        plan_metadata = affiliation_evidence.get("insurance_plan_metadata")
-        if isinstance(plan_metadata, dict) and evidence_row_total is not None:
-            plan_metadata["returned"] = len(affiliation_evidence["insurance_plans"])
-        if evidence_row_total is not None:
-            affiliation_evidence["evidence_metadata"] = {
-                "returned": len(evidence_rows),
-                "total": evidence_row_total,
-                "truncated": evidence_row_total > len(evidence_rows),
-            }
-    return affiliation_evidence_map
-
-
-async def _fetch_provider_directory_affiliation_evidence_map(
-    affiliation_key_list: Sequence[tuple[str, str]],
-    *,
-    session: Any = None,
-) -> dict[tuple[str, str], dict[str, Any]]:
-    """Fetch bounded affiliation evidence through compact serving relations."""
-    bounded_keys = list(dict.fromkeys(affiliation_key_list))[:MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS]
-    if not bounded_keys:
-        return {}
-    if session is None:
-        async with db.session() as evidence_session:
-            return await _fetch_provider_directory_affiliation_evidence_map(
-                bounded_keys,
-                session=evidence_session,
-            )
-    table_flags = await _provider_directory_evidence_tables(
-        session,
-        required_names=(
-            *PROVIDER_DIRECTORY_VISIBILITY_TABLES,
-            "provider_directory_insurance_plan",
-            "provider_directory_organization",
-        ),
-        optional_names=(
-            "provider_directory_network_catalog",
-            PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE,
-            PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE,
-        ),
-        optional_columns=(PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_REQUIREMENTS),
-    )
-    if table_flags is None:
-        return {}
-    schema = _runtime_db_schema()
-    editions = await _named_directory_editions(session, schema, [source_id for source_id, _key in bounded_keys])
-    await _disable_provider_directory_evidence_jit(session)
-    evidence_result = await _execute_stmt(
-        text(
-            _provider_directory_affiliation_evidence_sql(
-                schema,
-                table_flags["provider_directory_network_catalog"],
-                table_flags[PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE],
-                table_flags[PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE],
-                _has_provider_directory_plan_scalars(table_flags),
-                all(table_flags.get(index_name, False) for _key, index_name in READINESS_INDEXES),
-                editions=editions,
-            )
-        ),
-        session=session,
-        params={
-            "source_ids": [source_id for source_id, _affiliation_id in bounded_keys],
-            "affiliation_ids": [affiliation_id for _source_id, affiliation_id in bounded_keys],
-        },
-    )
-    return _map_provider_directory_affiliation_evidence(evidence_result.all())
-
-
-def _map_source_details(
-    rows: Sequence[Any],
-) -> dict[str, dict[str, Any]]:
-    details_by_id: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        mapping = getattr(row, "_mapping", row)
-        source_id = str(mapping["source_id"] or "").strip()
-        if not source_id:
-            continue
-        details_by_id[source_id] = {
-            "source": "provider_directory_fhir",
-            "source_id": source_id,
-            "endpoint_id": mapping["endpoint_id"],
-            "canonical_api_base": _normalized_provider_directory_api_base(mapping["canonical_api_base"]),
-            "org_name": mapping["org_name"],
-            "plan_name": mapping["plan_name"],
-        }
-    return details_by_id
-
-
-async def _fetch_provider_directory_source_detail_map(
-    source_ids: Sequence[str],
-    *,
-    session: Any = None,
-) -> dict[str, dict[str, Any]]:
-    """Fetch requested sources plus aliases that share their endpoint identity."""
-    unique_ids = [source_id for source_id in dict.fromkeys(str(item or "").strip() for item in source_ids) if source_id]
-    if not unique_ids:
-        return {}
-    if not await _is_table_available(ProviderDirectorySource.__tablename__, session=session):
-        return {}
-    stmt = _provider_directory_source_detail_statement(unique_ids)
-    result = await _execute_stmt(stmt, session=session)
-    return _map_source_details(result.all())
-
-
-def _normalized_provider_directory_api_base(raw_api_base: Any) -> str:
-    api_base = str(raw_api_base or "").strip()
-    if not api_base:
-        return ""
-    sanitized_api_base = _provider_directory_fhir_url_identity(api_base)
-    if sanitized_api_base is None:
-        return ""
-    return sanitized_api_base.rstrip("/")
-
-
-def _provider_directory_endpoint_group_key(
-    source_detail: Mapping[str, Any],
-) -> tuple[str, str]:
-    endpoint_id = str(source_detail.get("endpoint_id") or "").strip()
-    canonical_api_base = _normalized_provider_directory_api_base(source_detail.get("canonical_api_base"))
-    if endpoint_id:
-        return "endpoint_id", endpoint_id
-    if canonical_api_base:
-        return "canonical_api_base", canonical_api_base
-    return "source_id", str(source_detail.get("source_id") or "").strip()
-
-
-def _provider_directory_catalog_alias(source_detail: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        key: source_detail[key]
-        for key in PROVIDER_DIRECTORY_CATALOG_ALIAS_COLUMNS
-        if key in source_detail and source_detail[key] is not None
-    }
-
-
-def _merge_provider_directory_role_evidence(
-    matching_role_evidence_list: Sequence[tuple[tuple[str, str], Mapping[str, Any]]],
-    *,
-    evidence_id_field: str = "practitioner_role_id",
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[Mapping[str, Any]]]:
-    insurance_plan_list: list[dict[str, Any]] = []
-    network_list: list[dict[str, Any]] = []
-    plan_indexes_by_key: dict[tuple[Any, ...], int] = {}
-    network_keys: set[tuple[Any, ...]] = set()
-    role_plan_metadata_list: list[dict[str, Any]] = []
-    evidence_metadata_list: list[Mapping[str, Any]] = []
-    for role_key, role_evidence in matching_role_evidence_list:
-        for plan_detail in role_evidence.get("insurance_plans") or []:
-            plan_key_parts = tuple(plan_detail.get(key) for key in ("resource_type", "resource_id"))
-            existing_plan_index = plan_indexes_by_key.get(plan_key_parts)
-            if existing_plan_index is None:
-                plan_indexes_by_key[plan_key_parts] = len(insurance_plan_list)
-                insurance_plan_list.append(dict(plan_detail))
-            elif insurance_plan_list[existing_plan_index].get("provenance") and not plan_detail.get("provenance"):
-                insurance_plan_list[existing_plan_index] = dict(plan_detail)
-        for network_detail in role_evidence.get("networks") or []:
-            network_fields = tuple(
-                network_detail.get(key) for key in ("resource_type", "resource_id", "name", "reference", "provenance")
-            )
-            if network_fields not in network_keys:
-                network_keys.add(network_fields)
-                network_list.append(dict(network_detail))
-        plan_metadata = role_evidence.get("insurance_plan_metadata")
-        if isinstance(plan_metadata, Mapping):
-            role_plan_metadata_list.append(
-                {
-                    "source_id": role_key[0],
-                    evidence_id_field: role_key[1],
-                    **dict(plan_metadata),
-                }
-            )
-        evidence_metadata = role_evidence.get("evidence_metadata")
-        if isinstance(evidence_metadata, Mapping):
-            evidence_metadata_list.append(evidence_metadata)
-    return (
-        insurance_plan_list,
-        network_list,
-        role_plan_metadata_list,
-        evidence_metadata_list,
-    )
-
-
-def _provider_directory_practitioner_role_details(
-    matching_role_evidence_list: Sequence[tuple[tuple[str, str], Mapping[str, Any]]],
-) -> list[dict[str, Any]]:
-    return sorted(
-        (
-            dict(role_detail)
-            for _role_key, role_evidence in matching_role_evidence_list
-            if isinstance(
-                role_detail := role_evidence.get("practitioner_role"),
-                Mapping,
-            )
-        ),
-        key=lambda detail: (str(detail["source_id"]), str(detail["resource_id"])),
-    )
-
-
-def _provider_directory_role_evidence_fields(
-    source_ids: Sequence[str],
-    role_keys: Sequence[tuple[str, str]],
-    detail_by_id: Mapping[str, Mapping[str, Any]],
-    endpoint_key: tuple[str, str],
-    role_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Return evidence limited to exact role keys for one endpoint group."""
-    endpoint_source_ids = {
-        source_id
-        for source_id in source_ids
-        if (source_detail := detail_by_id.get(source_id))
-        and _provider_directory_endpoint_group_key(source_detail) == endpoint_key
-    }
-    matching_role_evidence_list = []
-    seen_role_keys: set[tuple[str, str]] = set()
-    for role_key in role_keys:
-        if role_key in seen_role_keys or role_key[0] not in endpoint_source_ids:
-            continue
-        seen_role_keys.add(role_key)
-        role_evidence = role_evidence_map.get(role_key)
-        if role_evidence is not None:
-            matching_role_evidence_list.append((role_key, role_evidence))
-    if not matching_role_evidence_list:
-        return {}
-    field_map: dict[str, Any] = {
-        "source_ids": sorted(endpoint_source_ids),
-        "practitioner_role_ids": sorted({role_key[1] for role_key, _role_evidence in matching_role_evidence_list}),
-    }
-    practitioner_roles = _provider_directory_practitioner_role_details(matching_role_evidence_list)
-    if practitioner_roles:
-        field_map["practitioner_roles"] = practitioner_roles
-    plan_list, network_list, role_plan_metadata_list, evidence_metadata_list = _merge_provider_directory_role_evidence(
-        matching_role_evidence_list
-    )
-    if plan_list:
-        field_map["insurance_plans"] = plan_list
-    if network_list:
-        field_map["networks"] = network_list
-    if len(role_plan_metadata_list) == 1:
-        field_map["insurance_plan_metadata"] = {
-            key: role_plan_metadata_list[0][key] for key in ("returned", "total", "truncated", "catalog_complete")
-        }
-    elif role_plan_metadata_list:
-        field_map["insurance_plan_metadata_by_role"] = role_plan_metadata_list
-    if evidence_metadata_list:
-        field_map["evidence_metadata"] = dict(evidence_metadata_list[0])
-    return field_map
-
-
-def _provider_directory_affiliation_evidence_fields(
-    source_ids: Sequence[str],
-    affiliation_keys: Sequence[tuple[str, str]],
-    detail_by_id: Mapping[str, Mapping[str, Any]],
-    endpoint_key: tuple[str, str],
-    affiliation_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Return evidence limited to exact affiliation keys for one endpoint group."""
-    endpoint_source_ids = {
-        source_id
-        for source_id in source_ids
-        if (source_detail := detail_by_id.get(source_id))
-        and _provider_directory_endpoint_group_key(source_detail) == endpoint_key
-    }
-    matching_affiliation_evidence_list = []
-    seen_affiliation_keys: set[tuple[str, str]] = set()
-    for affiliation_key in affiliation_keys:
-        if affiliation_key in seen_affiliation_keys or affiliation_key[0] not in endpoint_source_ids:
-            continue
-        seen_affiliation_keys.add(affiliation_key)
-        affiliation_evidence = affiliation_evidence_map.get(affiliation_key)
-        if affiliation_evidence is not None:
-            matching_affiliation_evidence_list.append((affiliation_key, affiliation_evidence))
-    if not matching_affiliation_evidence_list:
-        return {}
-    field_map: dict[str, Any] = {
-        "organization_affiliation_ids": sorted(
-            {affiliation_key[1] for affiliation_key, _affiliation_evidence in matching_affiliation_evidence_list}
-        ),
-    }
-    plan_list, network_list, plan_metadata_list, evidence_metadata_list = _merge_provider_directory_role_evidence(
-        matching_affiliation_evidence_list,
-        evidence_id_field="organization_affiliation_id",
-    )
-    if plan_list:
-        field_map["insurance_plans"] = plan_list
-    if network_list:
-        field_map["networks"] = network_list
-    if len(plan_metadata_list) == 1:
-        field_map["insurance_plan_metadata"] = {
-            key: plan_metadata_list[0][key] for key in ("returned", "total", "truncated", "catalog_complete")
-        }
-    elif plan_metadata_list:
-        field_map["insurance_plan_metadata_by_affiliation"] = plan_metadata_list
-    if evidence_metadata_list:
-        field_map["evidence_metadata"] = dict(evidence_metadata_list[0])
-    return field_map
-
-
-def _merge_provider_directory_affiliation_fields(
-    endpoint_provenance_map: dict[str, Any],
-    affiliation_field_map: Mapping[str, Any],
-) -> None:
-    for key in ("insurance_plans", "networks"):
-        merged_values = _merge_unique_list_values(
-            endpoint_provenance_map.get(key),
-            affiliation_field_map.get(key),
-        )
-        if merged_values:
-            endpoint_provenance_map[key] = merged_values
-    affiliation_ids = affiliation_field_map.get("organization_affiliation_ids")
-    if affiliation_ids:
-        endpoint_provenance_map["organization_affiliation_ids"] = list(affiliation_ids)
-    for key in (
-        "insurance_plan_metadata",
-        "insurance_plan_metadata_by_affiliation",
-        "evidence_metadata",
-    ):
-        if key in affiliation_field_map and key not in endpoint_provenance_map:
-            endpoint_provenance_map[key] = affiliation_field_map[key]
-
-
-def _provider_directory_selected_endpoint_keys(
-    source_ids: Sequence[str],
-    detail_by_id: Mapping[str, Mapping[str, Any]],
-) -> list[tuple[str, str]]:
-    endpoint_keys: list[tuple[str, str]] = []
-    seen_endpoint_keys: set[tuple[str, str]] = set()
-    for source_id in source_ids:
-        source_detail = detail_by_id.get(source_id)
-        if not source_detail:
-            continue
-        endpoint_key = _provider_directory_endpoint_group_key(source_detail)
-        if endpoint_key in seen_endpoint_keys:
-            continue
-        seen_endpoint_keys.add(endpoint_key)
-        endpoint_keys.append(endpoint_key)
-    return endpoint_keys
-
-
-def _provider_directory_endpoint_provenance_item(
-    endpoint_key: tuple[str, str],
-    source_ids: Sequence[str],
-    detail_by_id: Mapping[str, Mapping[str, Any]],
-    role_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]],
-    role_keys: Sequence[tuple[str, str]],
-    affiliation_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]],
-    affiliation_keys: Sequence[tuple[str, str]],
-) -> dict[str, Any]:
-    """Build one endpoint item from exact role and affiliation evidence keys."""
-    endpoint_aliases = sorted(
-        (
-            source_detail
-            for source_detail in detail_by_id.values()
-            if _provider_directory_endpoint_group_key(source_detail) == endpoint_key
-        ),
-        key=lambda source_detail: str(source_detail.get("source_id") or ""),
-    )
-    endpoint_provenance_map: dict[str, Any] = {
-        "source": "provider_directory_fhir",
-        "source_ids": sorted(
-            source_id
-            for source_id in source_ids
-            if (source_detail := detail_by_id.get(source_id))
-            and _provider_directory_endpoint_group_key(source_detail) == endpoint_key
-        ),
-        "catalog_aliases_verified": False,
-        "catalog_aliases": [_provider_directory_catalog_alias(source_detail) for source_detail in endpoint_aliases],
-    }
-    if endpoint_key[0] == "endpoint_id":
-        endpoint_provenance_map["endpoint_id"] = endpoint_key[1]
-    endpoint_provenance_map.update(
-        _provider_directory_role_evidence_fields(source_ids, role_keys, detail_by_id, endpoint_key, role_evidence_map)
-    )
-    _merge_provider_directory_affiliation_fields(
-        endpoint_provenance_map,
-        _provider_directory_affiliation_evidence_fields(
-            source_ids,
-            affiliation_keys,
-            detail_by_id,
-            endpoint_key,
-            affiliation_evidence_map,
-        ),
-    )
-    return endpoint_provenance_map
-
-
-def _provider_directory_endpoint_provenance(
-    source_ids: Sequence[str],
-    detail_by_id: Mapping[str, Mapping[str, Any]],
-    role_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
-    role_keys: Sequence[tuple[str, str]] = (),
-    affiliation_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]] | None = None,
-    affiliation_keys: Sequence[tuple[str, str]] = (),
-) -> list[dict[str, Any]]:
-    """Group requested sources and exact evidence keys by endpoint identity."""
-    return [
-        _provider_directory_endpoint_provenance_item(
-            endpoint_key,
-            source_ids,
-            detail_by_id,
-            role_evidence_map or {},
-            role_keys,
-            affiliation_evidence_map or {},
-            affiliation_keys,
-        )
-        for endpoint_key in _provider_directory_selected_endpoint_keys(
-            source_ids,
-            detail_by_id,
-        )
-    ]
-
-
-async def _attach_provider_directory_source_details(
-    addresses: Sequence[Any],
-    *,
-    include_role_evidence: bool = False,
-    session: Any = None,
-) -> None:
-    source_ids = _provider_directory_source_ids_from_addresses(addresses)
-    if not source_ids:
-        return
-    detail_by_id = await _fetch_provider_directory_source_detail_map(source_ids, session=session)
-    if not detail_by_id:
-        return
-    role_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]] = {}
-    affiliation_evidence_map: Mapping[tuple[str, str], Mapping[str, Any]] = {}
-    if include_role_evidence:
-        await _expand_overlay_member_record_ids(addresses, session=session)
-        role_key_list = _provider_directory_role_keys_from_addresses(addresses)
-        role_evidence_map = await _fetch_provider_directory_role_evidence_map(
-            role_key_list,
-            session=session,
-        )
-        affiliation_key_list = _provider_directory_affiliation_keys_from_addresses(addresses)
-        affiliation_evidence_map = await _fetch_provider_directory_affiliation_evidence_map(
-            affiliation_key_list,
-            session=session,
-        )
-    for address in addresses:
-        if not isinstance(address, dict):
-            continue
-        provider_directory_record_ids = _provider_directory_record_ids_from_address(address)
-        address_source_ids = _directory_source_ids(provider_directory_record_ids)
-        address_role_keys = _directory_role_keys_from_records(provider_directory_record_ids)
-        address_affiliation_keys = _directory_affiliation_keys_from_records(provider_directory_record_ids)
-        endpoint_provenance = _provider_directory_endpoint_provenance(
-            address_source_ids,
-            detail_by_id,
-            role_evidence_map,
-            address_role_keys,
-            affiliation_evidence_map,
-            address_affiliation_keys,
-        )
-        if endpoint_provenance:
-            address[PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY] = endpoint_provenance
+from api.npi.directory_affiliation_sql import _dataset_affiliation_network_sql as _dataset_affiliation_network_sql
+from api.npi.directory_affiliation_sql import _dataset_affiliation_plan_sql as _dataset_affiliation_plan_sql
+from api.npi.directory_affiliation_sql import _legacy_affiliation_network_sql as _legacy_affiliation_network_sql
+from api.npi.directory_affiliation_sql import _legacy_affiliation_plan_sql as _legacy_affiliation_plan_sql
+from api.npi.directory_affiliation_sql import (
+    _provider_directory_affiliation_evidence_sql as _provider_directory_affiliation_evidence_sql,
+)
+from api.npi.directory_affiliation_sql import (
+    _provider_directory_affiliation_evidence_union_sql as _provider_directory_affiliation_evidence_union_sql,
+)
+from api.npi.directory_affiliation_sql import (
+    _provider_directory_affiliation_network_ctes_sql as _provider_directory_affiliation_network_ctes_sql,
+)
+from api.npi.directory_affiliation_sql import (
+    _provider_directory_requested_affiliation_ctes_sql as _provider_directory_requested_affiliation_ctes_sql,
+)
+from api.npi.directory_evidence_fetch import (
+    _attach_provider_directory_source_details as _attach_provider_directory_source_details,
+)
+from api.npi.directory_evidence_fetch import (
+    _disable_provider_directory_evidence_jit as _disable_provider_directory_evidence_jit,
+)
+from api.npi.directory_evidence_fetch import (
+    _fetch_provider_directory_affiliation_evidence_map as _fetch_provider_directory_affiliation_evidence_map,
+)
+from api.npi.directory_evidence_fetch import (
+    _fetch_provider_directory_role_evidence_map as _fetch_provider_directory_role_evidence_map,
+)
+from api.npi.directory_evidence_fetch import (
+    _fetch_provider_directory_source_detail_map as _fetch_provider_directory_source_detail_map,
+)
+from api.npi.directory_evidence_fetch import (
+    _has_provider_directory_plan_scalars as _has_provider_directory_plan_scalars,
+)
+from api.npi.directory_evidence_fetch import _map_source_details as _map_source_details
+from api.npi.directory_evidence_fetch import _provider_directory_evidence_tables as _provider_directory_evidence_tables
+from api.npi.directory_evidence_mapping import (
+    _append_provider_directory_network_evidence as _append_provider_directory_network_evidence,
+)
+from api.npi.directory_evidence_mapping import (
+    _append_provider_directory_plan_evidence as _append_provider_directory_plan_evidence,
+)
+from api.npi.directory_evidence_mapping import (
+    _bounded_provider_directory_fhir_codings as _bounded_provider_directory_fhir_codings,
+)
+from api.npi.directory_evidence_mapping import (
+    _bounded_provider_directory_fhir_strings as _bounded_provider_directory_fhir_strings,
+)
+from api.npi.directory_evidence_mapping import (
+    _bounded_provider_directory_fhir_text as _bounded_provider_directory_fhir_text,
+)
+from api.npi.directory_evidence_mapping import (
+    _directory_affiliation_keys_from_records as _directory_affiliation_keys_from_records,
+)
+from api.npi.directory_evidence_mapping import _directory_role_keys_from_records as _directory_role_keys_from_records
+from api.npi.directory_evidence_mapping import _directory_source_ids as _directory_source_ids
+from api.npi.directory_evidence_mapping import (
+    _map_provider_directory_affiliation_evidence as _map_provider_directory_affiliation_evidence,
+)
+from api.npi.directory_evidence_mapping import (
+    _map_provider_directory_role_evidence as _map_provider_directory_role_evidence,
+)
+from api.npi.directory_evidence_mapping import (
+    _merge_provider_directory_affiliation_fields as _merge_provider_directory_affiliation_fields,
+)
+from api.npi.directory_evidence_mapping import (
+    _merge_provider_directory_role_evidence as _merge_provider_directory_role_evidence,
+)
+from api.npi.directory_evidence_mapping import (
+    _normalized_provider_directory_api_base as _normalized_provider_directory_api_base,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_affiliation_evidence_fields as _provider_directory_affiliation_evidence_fields,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_affiliation_keys_from_addresses as _provider_directory_affiliation_keys_from_addresses,
+)
+from api.npi.directory_evidence_mapping import _provider_directory_catalog_alias as _provider_directory_catalog_alias
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_endpoint_details as _provider_directory_endpoint_details,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_endpoint_group_key as _provider_directory_endpoint_group_key,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_endpoint_provenance as _provider_directory_endpoint_provenance,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_endpoint_provenance_item as _provider_directory_endpoint_provenance_item,
+)
+from api.npi.directory_evidence_mapping import _provider_directory_evidence_field as _provider_directory_evidence_field
+from api.npi.directory_evidence_mapping import _provider_directory_evidence_list as _provider_directory_evidence_list
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_evidence_payload as _provider_directory_evidence_payload,
+)
+from api.npi.directory_evidence_mapping import _provider_directory_fhir_meta as _provider_directory_fhir_meta
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_fhir_provenance as _provider_directory_fhir_provenance,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_fhir_url_identity as _provider_directory_fhir_url_identity,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_healthcare_service_details as _provider_directory_healthcare_service_details,
+)
+from api.npi.directory_evidence_mapping import _provider_directory_period as _provider_directory_period
+from api.npi.directory_evidence_mapping import _provider_directory_plan_metadata as _provider_directory_plan_metadata
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_practitioner_role_details as _provider_directory_practitioner_role_details,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_record_ids_from_address as _provider_directory_record_ids_from_address,
+)
+from api.npi.directory_evidence_mapping import _provider_directory_role_detail as _provider_directory_role_detail
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_role_evidence_fields as _provider_directory_role_evidence_fields,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_role_keys_from_addresses as _provider_directory_role_keys_from_addresses,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_selected_endpoint_keys as _provider_directory_selected_endpoint_keys,
+)
+from api.npi.directory_evidence_mapping import (
+    _provider_directory_source_ids_from_addresses as _provider_directory_source_ids_from_addresses,
+)
+from api.npi.directory_role_sql import (
+    _CURRENT_PROVIDER_DIRECTORY_TYPED_RESOURCE_MODELS as _CURRENT_PROVIDER_DIRECTORY_TYPED_RESOURCE_MODELS,
+)
+from api.npi.directory_role_sql import (
+    _PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE as _PROVIDER_DIRECTORY_REQUESTED_ROLE_CTES_TEMPLATE,
+)
+from api.npi.directory_role_sql import (
+    _PROVIDER_DIRECTORY_ROLE_EVIDENCE_SQL_TEMPLATE as _PROVIDER_DIRECTORY_ROLE_EVIDENCE_SQL_TEMPLATE,
+)
+from api.npi.directory_role_sql import (
+    _PROVIDER_DIRECTORY_ROLE_JIT_DISABLED_ATTR as _PROVIDER_DIRECTORY_ROLE_JIT_DISABLED_ATTR,
+)
+from api.npi.directory_role_sql import (
+    MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_TEXT_LENGTH as MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_TEXT_LENGTH,
+)
+from api.npi.directory_role_sql import (
+    MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_VALUES as MAX_PROVIDER_DIRECTORY_FHIR_PROVENANCE_VALUES,
+)
+from api.npi.directory_role_sql import MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE as MAX_PROVIDER_DIRECTORY_PLANS_PER_ROLE
+from api.npi.directory_role_sql import (
+    MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS as MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_KEYS,
+)
+from api.npi.directory_role_sql import (
+    MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS as MAX_PROVIDER_DIRECTORY_ROLE_EVIDENCE_ROWS,
+)
+from api.npi.directory_role_sql import (
+    MAX_PROVIDER_DIRECTORY_ROLE_REFERENCE_DETAILS as MAX_PROVIDER_DIRECTORY_ROLE_REFERENCE_DETAILS,
+)
+from api.npi.directory_role_sql import (
+    PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE as PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE,
+)
+from api.npi.directory_role_sql import (
+    PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_COLUMNS as PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_COLUMNS,
+)
+from api.npi.directory_role_sql import (
+    PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_REQUIREMENTS as PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_SCALAR_REQUIREMENTS,
+)
+from api.npi.directory_role_sql import (
+    PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE as PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE,
+)
+from api.npi.directory_role_sql import _current_typed_resource_ctes_sql as _current_typed_resource_ctes_sql
+from api.npi.directory_role_sql import _dataset_plan_scalar_sql as _dataset_plan_scalar_sql
+from api.npi.directory_role_sql import _dataset_role_plan_candidates_sql as _dataset_role_plan_candidates_sql
+from api.npi.directory_role_sql import _dataset_role_plan_resources_sql as _dataset_role_plan_resources_sql
+from api.npi.directory_role_sql import _dataset_role_plan_sql as _dataset_role_plan_sql
+from api.npi.directory_role_sql import _direct_plan_network_sql as _direct_plan_network_sql
+from api.npi.directory_role_sql import _insurance_plan_active_sql as _insurance_plan_active_sql
+from api.npi.directory_role_sql import _legacy_role_plan_sql as _legacy_role_plan_sql
+from api.npi.directory_role_sql import _missing_catalog_plan_ctes_sql as _missing_catalog_plan_ctes_sql
+from api.npi.directory_role_sql import _named_role_evidence_sql as _named_role_evidence_sql
+from api.npi.directory_role_sql import _network_derived_role_plans_cte_sql as _network_derived_role_plans_cte_sql
+from api.npi.directory_role_sql import (
+    _provider_directory_catalog_plan_ctes_sql as _provider_directory_catalog_plan_ctes_sql,
+)
+from api.npi.directory_role_sql import (
+    _provider_directory_current_payload_column_sql as _provider_directory_current_payload_column_sql,
+)
+from api.npi.directory_role_sql import _provider_directory_evidence_union_sql as _provider_directory_evidence_union_sql
+from api.npi.directory_role_sql import (
+    _provider_directory_network_plan_ctes_sql as _provider_directory_network_plan_ctes_sql,
+)
+from api.npi.directory_role_sql import _provider_directory_plan_cap_ctes_sql as _provider_directory_plan_cap_ctes_sql
+from api.npi.directory_role_sql import (
+    _provider_directory_plan_evidence_payload_sql as _provider_directory_plan_evidence_payload_sql,
+)
+from api.npi.directory_role_sql import (
+    _provider_directory_plan_network_match_sql as _provider_directory_plan_network_match_sql,
+)
+from api.npi.directory_role_sql import (
+    _provider_directory_reference_resource_id_sql as _provider_directory_reference_resource_id_sql,
+)
+from api.npi.directory_role_sql import (
+    _provider_directory_requested_role_ctes_sql as _provider_directory_requested_role_ctes_sql,
+)
+from api.npi.directory_role_sql import _provider_directory_role_ctes_sql as _provider_directory_role_ctes_sql
+from api.npi.directory_role_sql import _provider_directory_role_evidence_sql as _provider_directory_role_evidence_sql
+from api.npi.directory_role_sql import _role_catalog_status_cte_sql as _role_catalog_status_cte_sql
+from api.npi.directory_role_sql import (
+    _scoped_current_insurance_plan_ctes_sql as _scoped_current_insurance_plan_ctes_sql,
+)
 
 
 def _public_mrf_source_url(value: Any) -> str | None:
@@ -5732,1506 +3472,97 @@ def _validate_section_filters(
         raise sanic.exceptions.InvalidUsage("section requires classification or codes")
 
 
+from api.npi.facility_and_pharmacy import (
+    run_active_pharmacists,
+    run_facility_connected_providers,
+    run_npi_index_status,
+    run_pharmacists_in_pharmacies,
+    run_pharmacists_per_pharmacy,
+)
+from api.npi.match_candidates_query import (
+    _current_provider_directory_geo_evidence_sql as _current_provider_directory_geo_evidence_sql,
+)
+from api.npi.match_candidates_query import _execute_match_candidate_query as _execute_match_candidate_query
+from api.npi.match_candidates_query import _fetch_match_candidate_rows as _fetch_match_candidate_rows
+from api.npi.match_candidates_query import _match_candidate_column_sql as _match_candidate_column_sql
+from api.npi.match_candidates_query import _match_candidate_query as _match_candidate_query
+from api.npi.match_candidates_query import _match_candidate_taxonomy_filter_sql as _match_candidate_taxonomy_filter_sql
+from api.npi.match_candidates_query import _normalize_match_candidate_params as _normalize_match_candidate_params
+from api.npi.match_candidates_query import _normalize_match_candidate_term as _normalize_match_candidate_term
+from api.npi.match_candidates_query import _rollback_match_candidate_session as _rollback_match_candidate_session
+from api.npi.match_candidates_query import _taxonomy_scope_tokens as _taxonomy_scope_tokens
+from api.npi.match_candidates_ranking import _attach_candidate_sources_bounded as _attach_candidate_sources_bounded
+from api.npi.match_candidates_ranking import _attach_geo_candidate_record_ids as _attach_geo_candidate_record_ids
+from api.npi.match_candidates_ranking import (
+    _attach_match_candidate_source_details as _attach_match_candidate_source_details,
+)
+from api.npi.match_candidates_ranking import _boost_general_acute_care_score as _boost_general_acute_care_score
+from api.npi.match_candidates_ranking import _confidence_band as _confidence_band
+from api.npi.match_candidates_ranking import _facility_payload as _facility_payload
+from api.npi.match_candidates_ranking import (
+    _fetch_enriched_match_candidate_rows_bounded as _fetch_enriched_match_candidate_rows_bounded,
+)
+from api.npi.match_candidates_ranking import _geo_candidate_address_pairs as _geo_candidate_address_pairs
+from api.npi.match_candidates_ranking import (
+    _has_match_candidate_taxonomy_context as _has_match_candidate_taxonomy_context,
+)
+from api.npi.match_candidates_ranking import (
+    _include_match_candidate_source_details as _include_match_candidate_source_details,
+)
+from api.npi.match_candidates_ranking import (
+    _is_match_candidate_provider_type_matched as _is_match_candidate_provider_type_matched,
+)
+from api.npi.match_candidates_ranking import _is_provider_type_filter_matched as _is_provider_type_filter_matched
+from api.npi.match_candidates_ranking import _is_provider_type_taxonomy_matched as _is_provider_type_taxonomy_matched
+from api.npi.match_candidates_ranking import _json_array_value as _json_array_value
+from api.npi.match_candidates_ranking import _match_candidate_address_map as _match_candidate_address_map
+from api.npi.match_candidates_ranking import _match_candidate_evidence_map as _match_candidate_evidence_map
+from api.npi.match_candidates_ranking import _match_candidate_name as _match_candidate_name
+from api.npi.match_candidates_ranking import _match_candidate_output as _match_candidate_output
+from api.npi.match_candidates_ranking import _match_candidate_response_map as _match_candidate_response_map
+from api.npi.match_candidates_ranking import _match_candidate_sort_key as _match_candidate_sort_key
+from api.npi.match_candidates_ranking import _match_candidate_source_count as _match_candidate_source_count
+from api.npi.match_candidates_ranking import _match_candidate_source_flags as _match_candidate_source_flags
+from api.npi.match_candidates_ranking import _match_candidate_source_map as _match_candidate_source_map
+from api.npi.match_candidates_ranking import _match_signal_payload as _match_signal_payload
+from api.npi.match_candidates_ranking import _primary_taxonomy as _primary_taxonomy
+from api.npi.match_candidates_ranking import _rank_match_candidate_outputs as _rank_match_candidate_outputs
+from api.npi.match_candidates_ranking import (
+    _replace_stale_geo_provider_directory_evidence as _replace_stale_geo_provider_directory_evidence,
+)
+from api.npi.match_candidates_ranking import _run_match_candidate_stage_bounded as _run_match_candidate_stage_bounded
+from api.npi.match_candidates_ranking import (
+    _should_boost_general_acute_care_candidate as _should_boost_general_acute_care_candidate,
+)
+from api.npi.match_candidates_ranking import _sync_match_candidate_source_counts as _sync_match_candidate_source_counts
+from api.npi.match_candidates_ranking import run_match_candidates
+
+
 @blueprint.get("/")
 async def npi_index_status(request):
     """Return NPI dataset counts and service release metadata."""
-    npi_count, npi_address_count = await _compute_npi_counts()
-    data = {
-        "date": datetime.utcnow().isoformat(),
-        "release": request.app.config.get("RELEASE"),
-        "environment": request.app.config.get("ENVIRONMENT"),
-        "product_count": npi_count,
-        "import_log_errors": npi_address_count,
-    }
-
-    return response.json(data)
+    return await run_npi_index_status(request)
 
 
 @blueprint.get("/active_pharmacists")
+@openapi_query_params("specialization", "state")
 async def active_pharmacists(request):
     """Count active pharmacists linked to pharmacies by contact data."""
-    request_session = _request_session(request)
-    state = request.args.get("state", None)
-    specialization = request.args.get("specialization", None)
-    if state and len(state) == 2:
-        state = state.upper()
-    else:
-        state = None
-
-    address_table_sql = await _address_serving_table_sql(
-        {"npi", "type", "state_name", "telephone_number", "taxonomy_array"},
-        session=request_session,
-    )
-    sql = text(
-        """
-        WITH pharmacy_taxonomy AS (
-            SELECT ARRAY_AGG(int_code) AS codes
-            FROM mrf.nucc_taxonomy
-            WHERE classification = 'Pharmacy'
-        ),
-        pharmacist_taxonomy AS (
-            SELECT ARRAY_AGG(int_code) AS codes
-            FROM mrf.nucc_taxonomy
-            WHERE
-               """
-        + ("specialization= :specialization" if specialization else "classification = 'Pharmacist'")
-        + f"""
-        )
-        SELECT COUNT(DISTINCT phm.npi) AS active_pharmacist_count
-        FROM {address_table_sql} ph
-        JOIN {address_table_sql} phm
-          ON ph.telephone_number = phm.telephone_number
-         AND phm.type = 'primary'
-         AND ph.type = 'primary'
-         AND ph.state_name = phm.state_name
-        WHERE ph.taxonomy_array && (SELECT codes FROM pharmacy_taxonomy)
-          AND phm.taxonomy_array && (SELECT codes FROM pharmacist_taxonomy)
-        """
-        + ("\n          AND ph.state_name = :state" if state else "")
-    )
-
-    async with db.acquire() as conn:
-        pharmacist_count_row = await conn.first(sql, state=state, specialization=specialization)
-    return response.json({"count": pharmacist_count_row[0] if pharmacist_count_row else 0})
+    return await run_active_pharmacists(request)
 
 
 @blueprint.get("/pharmacists_in_pharmacies")
 @openapi_query_params("name_like")
 async def pharmacists_in_pharmacies(request):
-    """Count pharmacists linked to pharmacies matching requested names."""
-    request_session = _request_session(request)
-    names = _extract_name_filters(request)
-    if not names:
-        return response.json({"count": 0})
-
-    name_clause, name_params = _names_like_filter_clause("d", names)
-    address_table_sql = await _address_serving_table_sql(
-        {"npi", "type", "state_name", "telephone_number", "taxonomy_array"},
-        session=request_session,
-    )
-    sql = text(
-        f"""
-        WITH pharmacy_taxonomy AS (
-            SELECT ARRAY_AGG(int_code) AS codes
-            FROM mrf.nucc_taxonomy
-            WHERE classification = 'Pharmacy'
-        ),
-        pharmacist_taxonomy AS (
-            SELECT ARRAY_AGG(int_code) AS codes
-            FROM mrf.nucc_taxonomy
-            WHERE classification = 'Pharmacist'
-        )
-        SELECT COUNT(DISTINCT phm.npi) AS pharmacist_count
-        FROM {address_table_sql} ph
-        JOIN {address_table_sql} phm
-          ON ph.telephone_number = phm.telephone_number
-         AND phm.type = 'primary'
-         AND ph.type = 'primary'
-         AND ph.state_name = phm.state_name
-        JOIN mrf.npi d ON ph.npi = d.npi
-        WHERE ph.taxonomy_array && (SELECT codes FROM pharmacy_taxonomy)
-          AND phm.taxonomy_array && (SELECT codes FROM pharmacist_taxonomy)
-          AND ({name_clause})
-    """
-    )
-
-    async with db.acquire() as conn:
-        pharmacist_count_row = await conn.first(sql, **name_params)
-    return response.json({"count": pharmacist_count_row[0] if pharmacist_count_row else 0})
+    """List active pharmacists linked to pharmacies by address or phone."""
+    return await run_pharmacists_in_pharmacies(request)
 
 
 @blueprint.get("/pharmacists_per_pharmacy")
-@openapi_query_params("name_like")
+@openapi_query_params("detailed", "name_like", "state")
 async def pharmacists_per_pharmacy(request):
-    """Return pharmacist staffing counts grouped by pharmacy."""
-    request_session = _request_session(request)
-    state = request.args.get("state", None)
-    if state and len(state) == 2:
-        state = state.upper()
-    else:
-        state = None
-
-    names = _extract_name_filters(request)
-    is_detailed = str(request.args.get("detailed", "")).lower() in ("1", "true", "yes")
-    query_param_map = {}
-
-    if state:
-        query_param_map["state"] = state
-
-    # Allow unscoped queries; callers may aggregate nationally. Name/state filters are applied when present.
-    name_clause = ""
-    name_query_param_map: dict = {}
-    if names:
-        name_clause, name_query_param_map = _names_like_filter_clause("d", names)
-        query_param_map.update(name_query_param_map)
-
-    state_filter_addr = "AND a.state_name = :state" if state else ""
-    state_filter_join = "AND ph.state_name = pc.state_name"
-    if state:
-        state_filter_join += " AND ph.state_name = :state"
-    address_table_sql = await _address_serving_table_sql(
-        {"npi", "type", "state_name", "telephone_number", "taxonomy_array"},
-        session=request_session,
-    )
-    base_cte = f"""
-        WITH target_npi AS (
-            SELECT npi
-              FROM mrf.npi AS d
-             WHERE {"1=1" if not name_clause else name_clause}
-        ),
-        pharmacy_taxonomy AS (
-            SELECT ARRAY_AGG(int_code) AS codes
-            FROM mrf.nucc_taxonomy
-            WHERE classification = 'Pharmacy'
-        ),
-        pharmacist_taxonomy AS (
-            SELECT ARRAY_AGG(int_code) AS codes
-            FROM mrf.nucc_taxonomy
-            WHERE classification = 'Pharmacist'
-        ),
-        pharmacy_subset AS (
-            SELECT a.npi, a.telephone_number, a.state_name
-              FROM {address_table_sql} AS a, pharmacy_taxonomy AS pc
-             WHERE a.npi IN (SELECT npi FROM target_npi)
-               AND a.type = 'primary'
-               AND a.taxonomy_array && pc.codes
-               AND a.telephone_number IS NOT NULL
-               {state_filter_addr}
-        ),
-        pharmacist_subset AS (
-            SELECT a.npi, a.telephone_number, a.state_name
-              FROM {address_table_sql} AS a, pharmacist_taxonomy AS pc
-             WHERE a.type = 'primary'
-               AND a.taxonomy_array && pc.codes
-               {("AND a.state_name = :state" if state else "")}
-        ),
-        pharmacist_counts AS (
-            SELECT phm.telephone_number,
-                   phm.state_name,
-                   COUNT(DISTINCT phm.npi) AS pharmacist_count
-              FROM pharmacist_subset AS phm
-             WHERE phm.telephone_number IN (SELECT telephone_number FROM pharmacy_subset)
-          GROUP BY phm.telephone_number, phm.state_name
-        ),
-        pharmacy_counts AS (
-            SELECT ph.npi AS pharmacy_npi,
-                   COALESCE(d.provider_organization_name, d.provider_last_name) AS pharmacy_name,
-                   COALESCE(pc.pharmacist_count, 0) AS pharmacist_count
-              FROM pharmacy_subset AS ph
-              JOIN mrf.npi AS d ON ph.npi = d.npi
-         LEFT JOIN pharmacist_counts AS pc
-                ON pc.telephone_number = ph.telephone_number
-               {state_filter_join}
-        )
-    """
-
-    histogram_sql = text(
-        base_cte
-        + """
-        SELECT CASE
-            WHEN pharmacist_count = 0 THEN '0'
-            WHEN pharmacist_count = 1 THEN '1'
-            WHEN pharmacist_count = 2 THEN '2'
-            WHEN pharmacist_count = 3 THEN '3'
-            WHEN pharmacist_count = 4 THEN '4'
-            WHEN pharmacist_count = 5 THEN '5'
-            WHEN pharmacist_count = 6 THEN '6'
-            WHEN pharmacist_count = 7 THEN '7'
-            WHEN pharmacist_count = 8 THEN '8'
-            WHEN pharmacist_count = 9 THEN '9'
-            WHEN pharmacist_count = 10 THEN '10'
-            WHEN pharmacist_count = 11 THEN '11'
-            WHEN pharmacist_count = 12 THEN '12'
-            WHEN pharmacist_count = 13 THEN '13'
-            WHEN pharmacist_count = 14 THEN '14'
-            WHEN pharmacist_count = 15 THEN '15'
-            WHEN pharmacist_count = 16 THEN '16'
-            WHEN pharmacist_count = 17 THEN '17'
-            WHEN pharmacist_count = 18 THEN '18'
-            WHEN pharmacist_count = 19 THEN '19'
-            WHEN pharmacist_count = 20 THEN '20'
-            WHEN pharmacist_count = 21 THEN '21'
-            WHEN pharmacist_count = 22 THEN '22'
-            WHEN pharmacist_count = 23 THEN '23'
-            WHEN pharmacist_count = 24 THEN '24'
-            WHEN pharmacist_count = 25 THEN '25'
-            ELSE '25+'
-        END AS pharmacist_group,
-        COUNT(*) AS pharmacy_count
-        FROM pharmacy_counts
-        GROUP BY pharmacist_group
-        ORDER BY pharmacist_group DESC
-    """
-    )
-
-    detail_sql = text(
-        base_cte
-        + """
-        SELECT pharmacy_npi, pharmacy_name, pharmacist_count
-          FROM pharmacy_counts
-         ORDER BY pharmacist_count DESC, pharmacy_npi
-        """
-    )
-
-    async with db.acquire() as conn:
-        histogram_rows = await conn.all(histogram_sql, **query_param_map)
-        detail_rows = await conn.all(detail_sql, **query_param_map) if is_detailed else []
-    histogram_entries = [
-        {"pharmacist_group": histogram_row[0], "pharmacy_count": histogram_row[1]} for histogram_row in histogram_rows
-    ]
-    detail_entries = [
-        {
-            "pharmacy_npi": detail_row[0],
-            "pharmacy_name": detail_row[1],
-            "pharmacist_count": detail_row[2],
-        }
-        for detail_row in detail_rows
-    ]
-    response_payload_map = {"histogram": histogram_entries}
-    if is_detailed:
-        response_payload_map["rows"] = detail_entries
-    return response.json(response_payload_map)
-
-
-def _normalize_match_candidate_term(raw_value: Any, *, param_name: str) -> Optional[str]:
-    return _normalize_text_filter(raw_value, param_name=param_name, max_length=128)
-
-
-def _taxonomy_scope_tokens(raw_value: Any) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    if raw_value in (None, "", "null"):
-        return (), ()
-    exact_codes: list[str] = []
-    prefixes: list[str] = []
-    seen_tokens: set[str] = set()
-    for raw_item in re.split(r"[,;]", str(raw_value)):
-        item = raw_item.strip().upper()
-        if not item:
-            continue
-        is_prefix = item.endswith("*")
-        token = item[:-1] if is_prefix else item
-        if not re.fullmatch(r"[A-Z0-9]{2,16}", token):
-            raise sanic.exceptions.InvalidUsage("taxonomy_scope must contain NUCC codes or prefixes like 261Q*")
-        dedupe_key = f"{token}*" if is_prefix else token
-        if dedupe_key in seen_tokens:
-            continue
-        seen_tokens.add(dedupe_key)
-        if is_prefix:
-            prefixes.append(token)
-        else:
-            exact_codes.append(token)
-    return tuple(exact_codes), tuple(prefixes)
-
-
-async def _normalize_match_candidate_params(request, *, request_session=None) -> dict[str, Any]:
-    """Validate and normalize provider candidate-match query parameters."""
-    args = request.args
-    unknown_params = sorted(set(args.keys()) - MATCH_CANDIDATE_QUERY_PARAMS)
-    if unknown_params:
-        raise sanic.exceptions.InvalidUsage(f"unknown query parameter(s): {', '.join(unknown_params)}")
-
-    address_site_key = _normalize_uuid_key(args.get("address_site_key"), "address_site_key")
-    address_key = _normalize_address_key(args.get("address_key"))
-    latitude = _normalize_match_candidate_float(
-        args.get("lat"),
-        param_name="lat",
-        minimum=-90.0,
-        maximum=90.0,
-    )
-    longitude = _normalize_match_candidate_float(
-        args.get("long"),
-        param_name="long",
-        minimum=-180.0,
-        maximum=180.0,
-    )
-    if (latitude is None) != (longitude is None):
-        raise sanic.exceptions.InvalidUsage("lat and long must be provided together")
-    radius_miles = _normalize_match_candidate_float(
-        args.get("radius_miles"),
-        param_name="radius_miles",
-        minimum=0.01,
-        maximum=_MATCH_CANDIDATES_MAX_RADIUS_MILES,
-    )
-    if latitude is not None and radius_miles is None:
-        radius_miles = _MATCH_CANDIDATES_DEFAULT_RADIUS_MILES
-
-    phone_digits = _normalize_phone_digits(args.get("phone"))
-
-    entity_type_code = _normalize_match_candidate_entity_type(
-        args.get("entity_type_code"),
-        args.get("entity_kind"),
-    )
-    clinician_name = clinician_name_filter(args, entity_type_code)
-    if clinician_name is not None:
-        entity_type_code = 1
-    taxonomy_exact, taxonomy_prefixes = _taxonomy_scope_tokens(args.get("taxonomy_scope"))
-    provider_type = _normalize_match_candidate_term(args.get("provider_type"), param_name="provider_type")
-    specialty = _normalize_match_candidate_term(args.get("specialty"), param_name="specialty")
-    if provider_type and specialty and provider_type.strip().lower() != specialty.strip().lower():
-        raise sanic.exceptions.InvalidUsage("provider_type and specialty must match when both are provided")
-    provider_type = provider_type or specialty
-    include_subspecialties = _is_truthy_arg(args.get("include_subspecialties"), default=True)
-    include_sources = _is_truthy_arg(args.get("include_sources"), default=False)
-    include_evidence = _is_truthy_arg(args.get("include_evidence"), default=False)
-    is_debug_requested = _is_truthy_arg(args.get("debug"), default=False)
-    if is_debug_requested:
-        include_sources = True
-        include_evidence = True
-    limit = _normalize_match_candidate_limit(args.get("limit"))
-
-    if not (address_site_key or address_key or latitude is not None or phone_digits):
-        raise sanic.exceptions.InvalidUsage(
-            "provide at least one locator: address_site_key, address_key, lat+long, or phone"
-        )
-
-    request_session = request_session if request_session is not None else _request_session(request)
-    specialty_filter = None
-    if provider_type:
-        if request_session is not None:
-            await ensure_specialty_resolution_cache(request_session)
-        else:
-            async with db.acquire() as conn:
-                await ensure_specialty_resolution_cache(conn)
-        specialty_filter = resolve_provider_specialty_filter(
-            {
-                "specialty": provider_type,
-                "include_subspecialties": include_subspecialties,
-            }
-        )
-        if specialty_filter.unresolved_specialty:
-            suggestion_note = ""
-            if specialty_filter.suggested_specialties:
-                suggestion_note = f" Suggestions: {', '.join(specialty_filter.suggested_specialties)}."
-            raise sanic.exceptions.InvalidUsage(f"Unrecognized provider_type: {provider_type}.{suggestion_note}")
-
-    return {
-        "clinician_name": clinician_name,
-        "address_site_key": address_site_key,
-        "address_key": address_key,
-        "lat": latitude,
-        "long": longitude,
-        "radius_miles": radius_miles,
-        "phone_digits": phone_digits,
-        "entity_type_code": entity_type_code,
-        "entity_kind": _entity_kind_from_code(entity_type_code),
-        "taxonomy_exact": taxonomy_exact,
-        "taxonomy_prefixes": taxonomy_prefixes,
-        "provider_type": provider_type,
-        "specialty_filter": specialty_filter,
-        "include_subspecialties": include_subspecialties,
-        "include_sources": include_sources,
-        "include_evidence": include_evidence,
-        "debug": is_debug_requested,
-        "limit": limit,
-        "min_address_sources": parse_min_address_sources(args),
-        "min_address_score": parse_min_address_score_with_flag(args)[0],
-        "min_address_score_explicit": parse_min_address_score_with_flag(args)[1],
-        "strict_address_score": is_strict_address_score(args),
-    }
-
-
-def _match_candidate_column_sql(address_table_sql: str, *, has_inferred_npi: bool = True) -> dict[str, str]:
-    return _match_candidate_column_sql_for_unified(
-        _is_unified_address_table(address_table_sql), has_inferred_npi=has_inferred_npi
-    )
-
-
-def _current_provider_directory_geo_evidence_sql(*, has_member_record_ids: bool = True) -> str:
-    """Return exact current-overlay provenance for bounded geo candidates."""
-    return current_geo_evidence_sql(
-        _schema_cache_key("provider_directory_source"),
-        _schema_cache_key("provider_directory_endpoint_dataset"),
-        _schema_cache_key("provider_directory_dataset_resource"),
-        _schema_cache_key("provider_directory_address_overlay"),
-        has_member_record_ids=has_member_record_ids,
-    )
-
-
-def _match_candidate_taxonomy_filter_sql(
-    params: dict[str, Any],
-    query_params: dict[str, Any],
-    *,
-    npi_sql: str = "cl.npi",
-    use_taxonomy_array: bool = False,
-    has_entity_type: bool = True,
-) -> str:
-    """Build taxonomy filter SQL using taxonomy_array on unified rows when enabled."""
-    return build_match_candidate_taxonomy_filter_sql(
-        params,
-        query_params,
-        taxonomy_table_sql=_schema_cache_key(NPIDataTaxonomy.__tablename__),
-        nucc_table_sql=_schema_cache_key(NUCCTaxonomy.__tablename__),
-        npi_sql=npi_sql,
-        use_taxonomy_array=use_taxonomy_array,
-        has_entity_type=has_entity_type,
-    )
-
-
-def _match_candidate_query(
-    params: dict[str, Any], address_table_sql: str, editions=(), *, name_page=False, matched_npis=None
-):
-    """Build the bounded provider candidate query and its bound parameters."""
-    match_has_inferred = bool(params.get("_has_inferred_npi", True))
-    columns = _match_candidate_column_sql(address_table_sql, has_inferred_npi=match_has_inferred)
-    bound_parameter_map: dict[str, Any] = {
-        "limit": int(params["limit"]),
-        "candidate_limit": min(
-            max(int(params["limit"]) * 8, 100),
-            _MATCH_CANDIDATES_MAX_INTERNAL_ROWS,
-        ),
-    }
-    address_predicates = [
-        _provider_list_address_type_clause(
-            "a",
-            address_table_sql,
-            include_service_locations=True,
-        ),
-        f"{columns['provider_npi']} IS NOT NULL",
-    ]
-    minimum = params.get("min_address_sources", 0)
-    if minimum:
-        address_predicates.append(
-            address_source_filter_sql("a", minimum, has_source_count=_is_unified_address_table(address_table_sql))
-        )
-        bound_parameter_map["min_address_sources"] = minimum
-    is_unified_match = _is_unified_address_table(address_table_sql)
-    match_has_entity_type = bool(params.get("_has_entity_type", True))
-    min_score = int(params.get("min_address_score") or 0)
-    score_explicit = bool(params.get("min_address_score_explicit", False))
-    has_v5_scores = bool(params.get("_has_v5_address_scores", False))
-    active_min_score = min_score if (min_score and (score_explicit or has_v5_scores)) else 0
-    if active_min_score:
-        address_predicates.append(
-            _list_address_score_filter_sql(
-                "a",
-                active_min_score,
-                {},
-                has_score_column=is_unified_match,
-                explicit=score_explicit,
-                address_table_sql=address_table_sql if is_unified_match else None,
-                has_entity_type=match_has_entity_type,
-                has_inferred_npi=match_has_inferred,
-            )
-        )
-    elif is_unified_match and match_has_entity_type:
-        address_predicates.append(
-            _non_overlapping_facility_ownership_sql("a", address_table_sql, has_inferred_npi=match_has_inferred)
-        )
-    address_site_locator = None
-    if params.get("address_site_key"):
-        bound_parameter_map["address_site_key"] = params["address_site_key"]
-        address_site_locator = _address_site_key_filter("a", address_table_sql)
-    address_key_locator = None
-    if params.get("address_key"):
-        bound_parameter_map["address_key"] = params["address_key"]
-        address_key_locator = "a.address_key = CAST(:address_key AS uuid)"
-    phone_locator = None
-    if params.get("phone_digits"):
-        bound_parameter_map["phone_digits"] = params["phone_digits"]
-        phone_locator = _address_phone_digits_filter("a", address_table_sql)
-    locator_candidates = [
-        ("address_site_key", address_site_locator),
-        ("address_key", address_key_locator),
-        ("phone", phone_locator),
-    ]
-    selected_locator = None
-    selected_locator_name = None
-    for locator_name, locator_sql in locator_candidates:
-        if locator_sql:
-            selected_locator = locator_sql
-            selected_locator_name = locator_name
-            break
-    phone_candidates_cte = None
-    address_from_sql = f"FROM {address_table_sql} AS a"
-    phone_provider_directory_match = "false"
-    phone_source_record_ids = "ARRAY[]::varchar[]"
-    if (
-        selected_locator_name == "phone"
-        and _is_unified_address_table(address_table_sql)
-        and not is_scoped_address_relation(address_table_sql)
-    ):
-        phone_candidates_cte = _build_address_phone_candidates_cte(
-            address_table_sql,
-            _PhoneCandidatesOptions(
-                editions=editions,
-                min_address_sources=minimum,
-                min_address_score=active_min_score,
-                min_address_score_explicit=score_explicit,
-                is_bounded=not params.get("clinician_name"),
-                has_member_record_ids=bool(params.get("_has_overlay_member_record_ids", True)),
-                schema=_runtime_db_schema(),
-                has_entity_type=match_has_entity_type,
-                has_inferred_npi=match_has_inferred,
-            ),
-        )
-        bound_parameter_map["candidate_limit"] = min(
-            max(int(params["limit"]) * 8, 20),
-            _MATCH_CANDIDATES_MAX_INTERNAL_ROWS,
-        )
-        address_from_sql = _address_phone_candidates_lateral_from(
-            address_table_sql,
-            "a",
-            minimum,
-            active_min_score,
-            score_explicit,
-            has_entity_type=match_has_entity_type,
-            has_inferred_npi=match_has_inferred,
-        )
-        phone_provider_directory_match = "phone_match.provider_directory_matched"
-        phone_source_record_ids = "COALESCE(phone_evidence.source_record_ids, ARRAY[]::varchar[])"
-        selected_locator = "true"
-    is_unified_table = _is_unified_address_table(address_table_sql)
-    geo_distance_expr = _match_geo_distance_expr(params, use_postgis=is_unified_table)
-    geo_locator_predicates: list[str] = []
-    if params.get("lat") is not None and params.get("long") is not None:
-        latitude = float(params["lat"])
-        longitude = float(params["long"])
-        radius = float(params["radius_miles"])
-        lat_delta = radius / 69.0
-        lon_delta = radius / max(1.0, 69.0 * abs(math.cos(math.radians(latitude))))
-        bound_parameter_map.update(
-            {
-                "lat": latitude,
-                "long": longitude,
-                "radius_miles": radius,
-                "radius_meters": radius * 1609.34,
-                "lat_min": latitude - lat_delta,
-                "lat_max": latitude + lat_delta,
-                "long_min": longitude - lon_delta,
-                "long_max": longitude + lon_delta,
-            }
-        )
-        if is_unified_table:
-            geo_locator_predicates.append(
-                "a.lat IS NOT NULL AND a.long IS NOT NULL "
-                "AND COALESCE(a.address_precision, '') <> 'city_zip' "
-                "AND ST_DWithin("
-                "Geography(ST_MakePoint((a.long)::double precision, (a.lat)::double precision)), "
-                "Geography(ST_MakePoint(CAST(:long AS double precision), CAST(:lat AS double precision))), "
-                "CAST(:radius_meters AS double precision))"
-            )
-        else:
-            geo_locator_predicates.append(
-                "a.lat IS NOT NULL AND a.long IS NOT NULL "
-                "AND a.lat BETWEEN CAST(:lat_min AS numeric) AND CAST(:lat_max AS numeric) "
-                "AND a.long BETWEEN CAST(:long_min AS numeric) AND CAST(:long_max AS numeric) "
-                f"AND ({geo_distance_expr}) <= :radius_miles"
-            )
-    # Use the most precise locator supplied. Keeping less selective locators as
-    # scoring signals avoids OR plans that combine indexed keys with broad geo
-    # predicates over the serving table.
-    locator_where = ([selected_locator] if selected_locator else []) or geo_locator_predicates
-    address_predicates.append(f"({' OR '.join(locator_where)})")
-
-    npi_table_sql = _schema_cache_key(NPIData.__tablename__)
-    taxonomy_table_sql = _schema_cache_key(NPIDataTaxonomy.__tablename__)
-    nucc_table_sql = _schema_cache_key(NUCCTaxonomy.__tablename__)
-    if params.get("entity_type_code") is not None:
-        bound_parameter_map["entity_type_code"] = params["entity_type_code"]
-        if name_page:
-            address_predicates.append(
-                f"""
-                EXISTS (
-                    SELECT 1
-                      FROM {npi_table_sql} AS nf
-                     WHERE nf.npi = {columns["provider_npi"]}
-                       AND nf.entity_type_code = :entity_type_code
-                )
-                """
-            )
-    if name_page:
-        taxonomy_filter = _match_candidate_taxonomy_filter_sql(
-            params,
-            bound_parameter_map,
-            npi_sql=columns["provider_npi"],
-            use_taxonomy_array=is_unified_table,
-            has_entity_type=match_has_entity_type,
-        )
-        if taxonomy_filter != "1=1":
-            address_predicates.append(taxonomy_filter)
-        return clinician_name_page_query(
-            _sql_with_prefix_ctes(phone_candidates_cte),
-            address_from_sql,
-            columns["provider_npi"],
-            address_predicates,
-            npi_table_sql,
-        ), bound_parameter_map
-    if selected_locator is not None:
-        taxonomy_filter = _match_candidate_taxonomy_filter_sql(
-            params,
-            bound_parameter_map,
-            npi_sql=columns["provider_npi"],
-            use_taxonomy_array=is_unified_table,
-            has_entity_type=match_has_entity_type,
-        )
-        taxonomy_arms = [] if taxonomy_filter == "1=1" else [taxonomy_filter]
-    else:
-        taxonomy_arms = build_match_candidate_taxonomy_arms(
-            params,
-            bound_parameter_map,
-            taxonomy_table_sql=taxonomy_table_sql,
-            nucc_table_sql=nucc_table_sql,
-            npi_sql=columns["provider_npi"],
-            use_taxonomy_array=is_unified_table,
-        )
-    if matched_npis is not None:
-        address_predicates.append(f"{columns['provider_npi']} = ANY(CAST(:matched_npis AS bigint[]))")
-        bound_parameter_map["matched_npis"] = list(matched_npis)
-        if is_unified_table and not is_scoped_address_relation(address_table_sql) and phone_candidates_cte is None:
-            address_from_sql = build_matched_npis_address_from_sql(
-                address_table_sql, address_predicates[0], has_inferred_npi=match_has_inferred
-            )
-    if params.get("entity_type_code") is not None:
-        address_predicates.append("n.entity_type_code = :entity_type_code")
-
-    address_site_match = (
-        "a.premise_key = CAST(:address_site_key AS uuid)"
-        if is_unified_table and params.get("address_site_key")
-        else "false"
-    )
-    address_key_match = "a.address_key = CAST(:address_key AS uuid)" if params.get("address_key") else "false"
-    phone_match = (
-        "true"
-        if phone_candidates_cte
-        else _address_phone_digits_filter("a", address_table_sql)
-        if params.get("phone_digits")
-        else "false"
-    )
-    geo_source_count_order = (
-        "" if params.get("lat") is not None and params.get("long") is not None else "source_count DESC NULLS LAST,"
-    )
-    filtered_geo_source_count_order = (
-        "" if params.get("lat") is not None and params.get("long") is not None else "f.source_count DESC NULLS LAST,"
-    )
-    select_columns_sql = f"""{columns["provider_npi"]}::bigint AS npi,
-                   a.type AS address_type, a.first_line, a.second_line, a.city_name, a.state_name,
-                   a.postal_code, a.country_code, a.telephone_number, a.phone_number,
-                   a.lat::double precision AS lat, a.long::double precision AS long,
-                   a.address_key::text AS address_key,
-                   {columns["premise_key"]} AS address_site_key, {columns["address_precision"]} AS address_precision,
-                   {columns["address_sources"]} AS address_sources, {columns["source_record_ids"]} AS source_record_ids,
-                   {phone_source_record_ids} AS phone_source_record_ids,
-                   {columns["source_count"]}::integer AS source_count,
-                   {columns["independent_source_count"]}::integer AS independent_source_count,
-                   {columns["multi_source_confirmed"]}::boolean AS multi_source_confirmed,
-                   {columns["entity_name"]} AS entity_name, {columns["location_key"]} AS location_key,
-                   {columns["updated_at"]} AS address_updated_at,
-                   ({address_site_match})::boolean AS address_site_key_matched,
-                   ({address_key_match})::boolean AS address_key_matched,
-                   ({phone_match})::boolean AS phone_matched,
-                   ({phone_provider_directory_match})::boolean AS phone_provider_directory_matched,
-                   ({geo_distance_expr}) AS geo_distance_miles,
-                   n.entity_type_code, n.provider_organization_name, n.provider_other_organization_name,
-                   n.provider_first_name, n.provider_last_name, n.provider_credential_text, n.do_business_as"""
-    order_tail_sql = f"""address_site_key_matched DESC, address_key_matched DESC, phone_matched DESC,
-                   phone_provider_directory_matched DESC, geo_distance_miles ASC NULLS LAST,
-                   {geo_source_count_order} location_key"""
-    candidate_locations_body = build_match_candidate_locations_sql(
-        select_columns_sql,
-        f"{address_from_sql}\n              JOIN {npi_table_sql} AS n ON n.npi = {columns['provider_npi']}",
-        address_predicates,
-        taxonomy_arms,
-        (columns["provider_npi"], order_tail_sql),
-    )
-    query = text(
-        f"""
-        {_sql_with_prefix_ctes(phone_candidates_cte)}candidate_locations AS (
-            {candidate_locations_body}
-        )
-        SELECT f.*,
-               COALESCE(
-                   (
-                       SELECT json_agg(
-                                  json_build_object(
-                                      'taxonomy_code', t.healthcare_provider_taxonomy_code,
-                                      'primary', UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y',
-                                      'classification', nu.classification,
-                                      'specialization', nu.specialization,
-                                      'section', nu.section,
-                                      'display_name', nu.display_name
-                                  )
-                                  ORDER BY (UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y') DESC,
-                                           t.healthcare_provider_taxonomy_code
-                              )
-                         FROM {taxonomy_table_sql} AS t
-                    LEFT JOIN {nucc_table_sql} AS nu
-                           ON nu.code = t.healthcare_provider_taxonomy_code
-                        WHERE t.npi = f.npi
-                   ),
-                   '[]'::json
-               ) AS taxonomy_list
-          FROM candidate_locations AS f
-      ORDER BY f.address_site_key_matched DESC,
-               f.address_key_matched DESC,
-               f.phone_matched DESC,
-               f.phone_provider_directory_matched DESC,
-               f.geo_distance_miles ASC NULLS LAST,
-               {filtered_geo_source_count_order}
-               f.npi
-         LIMIT :candidate_limit
-        """
-    )
-    return query, bound_parameter_map
-
-
-async def _fetch_match_candidate_rows(params: dict[str, Any], *, session: Any = None) -> list[dict[str, Any]]:
-    required_columns = {
-        "npi",
-        "type",
-        "first_line",
-        "postal_code",
-        "telephone_number",
-        "phone_number",
-        "lat",
-        "long",
-        "address_key",
-        "premise_key",
-        "taxonomy_array",
-    }
-    address_table_sql = await _address_serving_table_sql(required_columns, session=session)
-    params_by_name = params
-    if _is_unified_address_table(address_table_sql):
-        unified_columns = await _warm_unified_table_columns(True, session)
-        params_by_name = {
-            **params_by_name,
-            "_has_v5_address_scores": params_by_name.get("_has_v5_address_scores", "global_logit" in unified_columns),
-            "_has_entity_type": not unified_columns or "entity_type" in unified_columns,
-            "_has_inferred_npi": not unified_columns or "inferred_npi" in unified_columns,
-        }
-    editions = (
-        await _named_directory_editions(session, _runtime_db_schema())
-        if params_by_name.get("phone_digits") and session is not None
-        else ()
-    )
-    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    match_runner = MatchCandidateRunner(
-        overlay_cache_key=overlay_cache_key,
-        fallback_columns=_cache_get(_TABLE_COLUMNS_CACHE, overlay_cache_key),
-        resolve_columns=resolve_cached_table_columns,
-        build_query=lambda query_params, **kw: _match_candidate_query(query_params, address_table_sql, editions, **kw),
-        match_clinicians=matching_clinician_npis,
-        execute_query=_execute_match_candidate_query,
-    )
-    try:
-        async with asyncio.timeout(max(0.1, _MATCH_CANDIDATES_TIMEOUT_SECONDS)):
-            candidate_query_result, rules_by_npi = await execute_match_candidates_with_overlay_fallback(
-                params_by_name, match_runner, session=session
-            )
-            if candidate_query_result is None:
-                return []
-    except asyncio.TimeoutError:
-        await _rollback_match_candidate_session(session)
-        raise
-    except asyncio.CancelledError:
-        await _rollback_match_candidate_session(session)
-        raise
-    candidate_rows: list[dict[str, Any]] = []
-    for candidate_row in candidate_query_result.all():
-        mapping = getattr(candidate_row, "_mapping", candidate_row)
-        candidate_rows.append(dict(mapping))
-    if rules_by_npi is not None:
-        for named_candidate in candidate_rows:
-            named_candidate["clinician_name_match"] = rules_by_npi[named_candidate["npi"]]
-    return candidate_rows
-
-
-async def _execute_match_candidate_query(query: Any, query_params: dict[str, Any], session: Any) -> Any:
-    if session is not None:
-        await _execute_stmt(text("SET LOCAL jit = off"), session=session)
-    return await _execute_stmt(query, session=session, params=query_params)
-
-
-async def _rollback_match_candidate_session(session: Any) -> None:
-    if session is None:
-        return
-    for method_name in ("rollback", "close"):
-        method = getattr(session, method_name, None)
-        if method is None:
-            continue
-        with contextlib.suppress(Exception, asyncio.CancelledError):
-            result = method()
-            if asyncio.iscoroutine(result):
-                await asyncio.shield(result)
-
-
-def _json_array_value(value: Any) -> list[Any]:
-    if value in (None, ""):
-        return []
-    if isinstance(value, list):
-        return value
-    if isinstance(value, tuple):
-        return list(value)
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except ValueError:
-            return []
-        return parsed if isinstance(parsed, list) else []
-    return []
-
-
-def _match_candidate_name(row: Mapping[str, Any]) -> str:
-    organization_name = row.get("provider_organization_name") or row.get("provider_other_organization_name")
-    if organization_name:
-        return str(organization_name)
-    parts = [
-        row.get("provider_first_name"),
-        row.get("provider_last_name"),
-        row.get("provider_credential_text"),
-    ]
-    display = " ".join(str(part).strip() for part in parts if str(part or "").strip())
-    return display or str(row.get("entity_name") or row.get("npi") or "Unknown")
-
-
-def _primary_taxonomy(taxonomy_list: Sequence[Any]) -> dict[str, Any]:
-    first_taxonomy_map: dict[str, Any] = {}
-    for raw in taxonomy_list:
-        if not isinstance(raw, Mapping):
-            continue
-        taxonomy_map = dict(raw)
-        if not first_taxonomy_map:
-            first_taxonomy_map = taxonomy_map
-        if taxonomy_map.get("primary") is True:
-            return taxonomy_map
-    return first_taxonomy_map
-
-
-def _facility_payload(
-    provider_row: Mapping[str, Any],
-    taxonomy_list: Sequence[Any],
-    enrichment: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
-    primary = _primary_taxonomy(taxonomy_list)
-    taxonomy_code = str(primary.get("taxonomy_code") or "")
-    facility_type = primary.get("display_name") or primary.get("classification")
-    evidence_labels: list[str] = []
-    confidence = "medium" if taxonomy_code else "low"
-    if taxonomy_code:
-        evidence_labels.append(f"primary_taxonomy_{taxonomy_code}")
-    if taxonomy_code.startswith("282N"):
-        facility_type = facility_type or "General Acute Care Hospital"
-        confidence = "high"
-    if enrichment:
-        flag_map = {
-            "has_hospital_enrollment": "hospital_enrollment",
-            "has_fqhc_enrollment": "fqhc_enrollment",
-            "has_rhc_enrollment": "rhc_enrollment",
-            "has_snf_enrollment": "snf_enrollment",
-            "has_hha_enrollment": "hha_enrollment",
-            "has_hospice_enrollment": "hospice_enrollment",
-        }
-        for key, label in flag_map.items():
-            if enrichment.get(key):
-                evidence_labels.append(label)
-                confidence = "high"
-        provider_type = enrichment.get("primary_provider_type_text") or enrichment.get("primary_provider_type_code")
-        if provider_type:
-            evidence_labels.append(f"ffs_provider_type:{provider_type}")
-    if not facility_type and not evidence_labels:
-        return None
-    return {
-        "type": facility_type,
-        "taxonomy": taxonomy_code or None,
-        "classification_confidence": confidence,
-        "evidence": evidence_labels,
-    }
-
-
-def _has_match_candidate_taxonomy_context(params: Mapping[str, Any]) -> bool:
-    return bool(
-        params.get("taxonomy_exact")
-        or params.get("taxonomy_prefixes")
-        or params.get("provider_type")
-        or params.get("specialty_filter")
-    )
-
-
-def _should_boost_general_acute_care_candidate(
-    row: Mapping[str, Any],
-    params: Mapping[str, Any],
-    taxonomy_list: Sequence[Any],
-    enrichment: Mapping[str, Any] | None,
-) -> bool:
-    if _has_match_candidate_taxonomy_context(params):
-        return False
-    if _entity_kind_from_code(row.get("entity_type_code")) != "organization":
-        return False
-    requested_kind = str(params.get("entity_kind") or "").strip().lower()
-    if requested_kind and requested_kind != "organization":
-        return False
-    primary = _primary_taxonomy(taxonomy_list)
-    taxonomy_code = str(primary.get("taxonomy_code") or "").upper()
-    return taxonomy_code.startswith("282N") and bool(enrichment and enrichment.get("has_hospital_enrollment"))
-
-
-def _match_signal_payload(
-    provider_row: Mapping[str, Any],
-    params: Mapping[str, Any],
-    taxonomy_matched: bool,
-    is_provider_type_matched: bool,
-    fhir_matched: bool,
-    ffs_matched: bool,
-) -> tuple[dict[str, Any], float]:
-    signal_map: dict[str, Any] = {
-        "address_site_key": {"matched": bool(provider_row.get("address_site_key_matched"))},
-        "address_key": {"matched": bool(provider_row.get("address_key_matched"))},
-        "phone": {"matched": bool(provider_row.get("phone_matched"))},
-        "taxonomy": {"matched": taxonomy_matched},
-        "fhir": {"matched": fhir_matched},
-        "ffs": {"matched": ffs_matched},
-    }
-    score = 0.0
-    if provider_row.get("address_site_key_matched"):
-        score += 0.55
-        signal_map["address_site_key"]["contribution"] = 0.55
-    if provider_row.get("address_key_matched"):
-        score += 0.50
-        signal_map["address_key"]["contribution"] = 0.50
-    if provider_row.get("phone_matched"):
-        score += 0.25
-        signal_map["phone"]["contribution"] = 0.25
-    distance = provider_row.get("geo_distance_miles")
-    if distance is not None:
-        distance_float = float(distance)
-        radius = float(params.get("radius_miles") or _MATCH_CANDIDATES_DEFAULT_RADIUS_MILES)
-        contribution = max(0.0, 0.55 * (1.0 - min(distance_float / max(radius, 0.01), 1.0)))
-        contribution = round(contribution, 4)
-        score += contribution
-        signal_map["geo_distance"] = {
-            "miles": round(distance_float, 4),
-            "contribution": contribution,
-        }
-    else:
-        signal_map["geo_distance"] = {"matched": False}
-    if taxonomy_matched:
-        taxonomy_contribution = 0.10
-        if is_provider_type_matched:
-            taxonomy_contribution += 0.04
-            signal_map["taxonomy"]["provider_type_matched"] = True
-        score += taxonomy_contribution
-        signal_map["taxonomy"]["contribution"] = round(taxonomy_contribution, 4)
-    if fhir_matched:
-        score += 0.05
-        signal_map["fhir"]["contribution"] = 0.05
-    if ffs_matched:
-        score += 0.05
-        signal_map["ffs"]["contribution"] = 0.05
-    return signal_map, round(min(score, 1.0), 4)
-
-
-def _boost_general_acute_care_score(signals: dict[str, Any], match_score: float) -> float:
-    signals["facility"] = {"matched": True, "canonical_hospital": True, "contribution": 0.06}
-    return round(min(match_score + 0.06, 1.0), 4)
-
-
-def _confidence_band(score: float) -> str:
-    if score >= 0.75:
-        return "high"
-    if score >= 0.45:
-        return "medium"
-    return "low"
-
-
-def _match_candidate_source_count(item: Mapping[str, Any]) -> int:
-    """Return the corroborating address source count for ranking ties."""
-
-    sources = item.get("sources")
-    if not isinstance(sources, Mapping):
-        return 0
-    fhir_sources = sources.get("fhir")
-    if not isinstance(fhir_sources, Mapping):
-        return 0
-    return int(fhir_sources.get("source_count") or 0)
-
-
-def _is_match_candidate_provider_type_matched(item: Mapping[str, Any]) -> bool:
-    match_signals = item.get("match_signals")
-    if not isinstance(match_signals, Mapping):
-        return False
-    taxonomy_signal = match_signals.get("taxonomy")
-    if not isinstance(taxonomy_signal, Mapping):
-        return False
-    return bool(taxonomy_signal.get("provider_type_matched"))
-
-
-def _match_candidate_sort_key(
-    item: Mapping[str, Any],
-    *,
-    phone_provider_directory_matched: bool = False,
-) -> tuple[int, float, int, int, int]:
-    """Keep exact directory phone witnesses ahead of score tie-breakers."""
-
-    return (
-        -int(phone_provider_directory_matched),
-        -float(item.get("match_score") or 0),
-        -int(_is_match_candidate_provider_type_matched(item)),
-        -_match_candidate_source_count(item),
-        int(item.get("npi") or 0),
-    )
-
-
-def _rank_match_candidate_outputs(
-    candidate_rows: Sequence[Mapping[str, Any]],
-    candidate_params: Mapping[str, Any],
-    enrichment_map: Mapping[int, Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Rank directory phone witnesses before applying the public result limit."""
-    ranked_candidates = [
-        (
-            _match_candidate_output(
-                candidate_row,
-                candidate_params,
-                enrichment_map.get(int(candidate_row["npi"])),
-            ),
-            bool(candidate_row.get("phone_provider_directory_matched")),
-        )
-        for candidate_row in candidate_rows
-        if candidate_row.get("npi") is not None
-    ]
-    ranked_candidates.sort(
-        key=lambda ranked: _match_candidate_sort_key(
-            ranked[0],
-            phone_provider_directory_matched=ranked[1],
-        )
-    )
-    if candidate_params.get("clinician_name") is not None:
-        ranked_candidates.sort(key=lambda ranked: name_rule_priority(ranked[0]["clinician_name_match"]))
-    return [
-        candidate
-        for candidate, _phone_provider_directory_matched in ranked_candidates[: int(candidate_params["limit"])]
-    ]
-
-
-def _is_provider_type_filter_matched(row: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
-    if not (params.get("taxonomy_exact") or params.get("taxonomy_prefixes") or params.get("provider_type")):
-        return False
-    taxonomy_list = _json_array_value(row.get("taxonomy_list"))
-    exact_codes = set(params.get("taxonomy_exact") or [])
-    specialty_filter = params.get("specialty_filter")
-    if specialty_filter is not None:
-        exact_codes.update(str(code).upper() for code in specialty_filter.taxonomy_codes)
-    prefixes = tuple(params.get("taxonomy_prefixes") or ())
-    for item in taxonomy_list:
-        if not isinstance(item, Mapping):
-            continue
-        code = str(item.get("taxonomy_code") or "").upper()
-        if code in exact_codes or any(code.startswith(prefix) for prefix in prefixes):
-            return True
-        if specialty_filter is not None and specialty_filter.classification:
-            if item.get("classification") == specialty_filter.classification:
-                return True
-    return False
-
-
-def _is_provider_type_taxonomy_matched(row: Mapping[str, Any], params: Mapping[str, Any]) -> bool:
-    specialty_filter = params.get("specialty_filter")
-    if specialty_filter is None:
-        return False
-    taxonomy_list = _json_array_value(row.get("taxonomy_list"))
-    specialty_codes = {str(code).upper() for code in specialty_filter.taxonomy_codes}
-    for item in taxonomy_list:
-        if not isinstance(item, Mapping):
-            continue
-        code = str(item.get("taxonomy_code") or "").upper()
-        if code in specialty_codes:
-            return True
-        if specialty_filter.classification and item.get("classification") == specialty_filter.classification:
-            return True
-    return False
-
-
-def _match_candidate_source_flags(
-    provider_row: Mapping[str, Any],
-    public_provider_map: Mapping[str, Any],
-    enrichment: Mapping[str, Any] | None,
-) -> tuple[list[Any], list[Any], bool, Any, bool]:
-    fhir_sources = _json_array_value(public_provider_map.get(PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY))
-    address_sources = _json_array_value(provider_row.get("address_sources"))
-    fhir_matched = bool(fhir_sources) or "provider_directory_fhir" in address_sources
-    fhir_source_count = provider_row.get("provider_directory_source_count")
-    if fhir_source_count is None:
-        fhir_source_count = provider_row.get("source_count") or len(fhir_sources)
-    ffs_matched = bool(
-        enrichment
-        and (
-            enrichment.get("has_any_enrollment")
-            or enrichment.get("has_ffs_enrollment")
-            or enrichment.get("has_medicare_claims")
-        )
-    )
-    return (
-        fhir_sources,
-        address_sources,
-        fhir_matched,
-        fhir_source_count,
-        ffs_matched,
-    )
-
-
-def _match_candidate_address_map(provider_row: Mapping[str, Any]) -> dict[str, Any]:
-    address_map = {
-        "type": provider_row.get("address_type"),
-        "first_line": provider_row.get("first_line"),
-        "second_line": provider_row.get("second_line"),
-        "city_name": provider_row.get("city_name"),
-        "state_name": provider_row.get("state_name"),
-        "postal_code": provider_row.get("postal_code"),
-        "country_code": provider_row.get("country_code"),
-        "telephone_number": provider_row.get("telephone_number"),
-        "phone_number": provider_row.get("phone_number"),
-        "lat": provider_row.get("lat"),
-        "long": provider_row.get("long"),
-        "address_key": provider_row.get("address_key"),
-        "address_site_key": provider_row.get("address_site_key"),
-    }
-    return {key: field_value for key, field_value in address_map.items() if field_value not in (None, "", [])}
-
-
-def _match_candidate_source_map(
-    enrichment: Mapping[str, Any] | None,
-    *,
-    fhir_matched: bool,
-    fhir_source_count: Any,
-    ffs_matched: bool,
-) -> dict[str, Any]:
-    return {
-        "nppes": {"matched": True},
-        "fhir": {
-            "matched": fhir_matched,
-            "source_count": fhir_source_count,
-        },
-        "ffs": {
-            "matched": ffs_matched,
-            "has_ffs_enrollment": bool(enrichment and enrichment.get("has_ffs_enrollment")),
-            "has_medicare_claims": bool(enrichment and enrichment.get("has_medicare_claims")),
-        },
-    }
-
-
-def _match_candidate_evidence_map(
-    provider_row: Mapping[str, Any],
-    enrichment: Mapping[str, Any] | None,
-    address_sources: Sequence[Any],
-) -> dict[str, Any]:
-    evidence_map = {
-        "provider_enrichment_summary": dict(enrichment or {}),
-        "source_record_ids": _json_array_value(provider_row.get("source_record_ids")),
-        "address_sources": list(address_sources),
-    }
-    phone_source_record_ids = _json_array_value(provider_row.get("phone_source_record_ids"))
-    if phone_source_record_ids:
-        evidence_map["phone_source_record_ids"] = phone_source_record_ids
-    return evidence_map
-
-
-def _match_candidate_response_map(
-    provider_row: Mapping[str, Any],
-    taxonomy_list: Sequence[Any],
-    enrichment: Mapping[str, Any] | None,
-    match_score: int,
-    match_signals: Mapping[str, Any],
-    address_map: Mapping[str, Any],
-    source_map: Mapping[str, Any],
-) -> dict[str, Any]:
-    return {
-        "npi": provider_row.get("npi"),
-        "display_name": _match_candidate_name(provider_row),
-        "organization_name": provider_row.get("provider_organization_name"),
-        "entity_type_code": provider_row.get("entity_type_code"),
-        "entity_kind": _entity_kind_from_code(provider_row.get("entity_type_code")),
-        "address_key": provider_row.get("address_key"),
-        "address_site_key": provider_row.get("address_site_key"),
-        "match_score": match_score,
-        "confidence_band": _confidence_band(match_score),
-        "match_signals": dict(match_signals),
-        "facility": _facility_payload(provider_row, taxonomy_list, enrichment),
-        "address": dict(address_map),
-        "sources": dict(source_map),
-    }
-
-
-def _include_match_candidate_source_details(
-    candidate_map: dict[str, Any],
-    public_provider_map: Mapping[str, Any],
-    fhir_sources: Sequence[Any],
-) -> None:
-    """Attach opt-in FHIR and MRF source details to one candidate."""
-    if fhir_sources:
-        candidate_map[PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY] = fhir_sources
-    mrf_sources = _json_array_value(public_provider_map.get(MRF_SOURCE_DETAIL_KEY))
-    if not mrf_sources:
-        return
-    mrf_source_count = int(public_provider_map.get(MRF_SOURCE_COUNT_KEY) or len(mrf_sources))
-    candidate_map[MRF_SOURCE_DETAIL_KEY] = mrf_sources
-    candidate_map[MRF_SOURCE_COUNT_KEY] = mrf_source_count
-    candidate_map["sources"]["mrf"] = {
-        "matched": True,
-        "source_count": mrf_source_count,
-    }
-
-
-def _match_candidate_output(
-    provider_row: Mapping[str, Any],
-    params: Mapping[str, Any],
-    enrichment: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    """Build one redacted, scored provider candidate response object."""
-    if params.get("min_address_sources"):
-        enrichment = _without_uncounted_postal_addresses(enrichment)
-    public_provider_map = dict(provider_row)
-    _redact_internal_address_fields(public_provider_map)
-    taxonomy_list = _json_array_value(provider_row.get("taxonomy_list"))
-    fhir_sources, address_sources, fhir_matched, fhir_source_count, ffs_matched = _match_candidate_source_flags(
-        provider_row, public_provider_map, enrichment
-    )
-    is_taxonomy_matched = _is_provider_type_filter_matched(provider_row, params)
-    is_provider_type_matched = _is_provider_type_taxonomy_matched(provider_row, params)
-    is_general_acute_care_matched = _should_boost_general_acute_care_candidate(
-        provider_row,
-        params,
-        taxonomy_list,
-        enrichment,
-    )
-    match_signals, match_score = _match_signal_payload(
-        provider_row,
-        params,
-        is_taxonomy_matched,
-        is_provider_type_matched,
-        fhir_matched,
-        ffs_matched,
-    )
-    if is_general_acute_care_matched:
-        match_score = _boost_general_acute_care_score(match_signals, match_score)
-    candidate_map = _match_candidate_response_map(
-        provider_row,
-        taxonomy_list,
-        enrichment,
-        match_score,
-        match_signals,
-        _match_candidate_address_map(provider_row),
-        _match_candidate_source_map(
-            enrichment,
-            fhir_matched=fhir_matched,
-            fhir_source_count=fhir_source_count,
-            ffs_matched=ffs_matched,
-        ),
-    )
-    if provider_row.get("clinician_name_match"):
-        candidate_map["clinician_name_match"] = provider_row["clinician_name_match"]
-    if taxonomy_list:
-        candidate_map["taxonomy"] = taxonomy_list
-    if params.get("include_sources"):
-        _include_match_candidate_source_details(candidate_map, public_provider_map, fhir_sources)
-    if params.get("include_evidence"):
-        candidate_map["evidence"] = _match_candidate_evidence_map(
-            provider_row,
-            enrichment,
-            address_sources,
-        )
-    return {key: field_value for key, field_value in candidate_map.items() if field_value is not None}
-
-
-async def _attach_match_candidate_source_details(
-    rows: list[dict[str, Any]],
-    params: dict[str, Any],
-    *,
-    session: Any = None,
-) -> None:
-    """Attach compact address-local provenance without role expansion."""
-    await _attach_geo_candidate_record_ids(
-        rows,
-        params,
-        database_session=session,
-    )
-    if not (params.get("include_sources") or params.get("include_evidence")):
-        return
-    if params.get("include_evidence") and (params.get("lat") is None or params.get("long") is None):
-        await _expand_overlay_member_record_ids(rows, session=session)
-    await _attach_selected_address_source_details(
-        rows,
-        include_sources=bool(params.get("include_sources")),
-        include_role_evidence=False,
-        session=session,
-    )
-
-
-def _geo_candidate_address_pairs(
-    rows: Sequence[Mapping[str, Any]],
-) -> list[tuple[int, str]]:
-    candidate_pairs: list[tuple[int, str]] = []
-    for row in rows:
-        npi_value = row.get("npi")
-        address_key = str(row.get("address_key") or "").strip()
-        if npi_value is None or not address_key:
-            continue
-        candidate_pair = (int(npi_value), address_key)
-        if candidate_pair not in candidate_pairs:
-            candidate_pairs.append(candidate_pair)
-        if len(candidate_pairs) >= _MATCH_CANDIDATES_MAX_INTERNAL_ROWS:
-            break
-    return candidate_pairs
-
-
-def _replace_stale_geo_provider_directory_evidence(
-    candidate_row_list: Sequence[dict[str, Any]],
-) -> None:
-    """Remove serving-row FHIR evidence before exact current corroboration."""
-    for candidate_row in candidate_row_list:
-        candidate_row.pop(PROVIDER_DIRECTORY_SOURCE_DETAIL_KEY, None)
-        candidate_row["source_record_ids"] = [
-            record_id
-            for record_id in _merge_unique_list_values(None, candidate_row.get("source_record_ids"))
-            if not str(record_id).startswith("provider_directory_fhir:")
-        ]
-        candidate_row["address_sources"] = [
-            address_source
-            for address_source in _merge_unique_list_values(None, candidate_row.get("address_sources"))
-            if str(address_source).strip().lower() != "provider_directory_fhir"
-        ]
-        _sync_match_candidate_source_counts(candidate_row)
-        candidate_row["provider_directory_source_count"] = 0
-
-
-def _sync_match_candidate_source_counts(candidate_row: dict[str, Any]) -> None:
-    """Keep candidate corroboration counts aligned with filtered sources."""
-    source_count = len(_json_array_value(candidate_row.get("address_sources")))
-    candidate_row["source_count"] = source_count
-    candidate_row["independent_source_count"] = source_count
-    candidate_row["multi_source_confirmed"] = source_count > 1
-
-
-async def _attach_geo_candidate_record_ids(
-    candidate_row_list: list[dict[str, Any]],
-    candidate_params: Mapping[str, Any],
-    *,
-    database_session: Any = None,
-) -> None:
-    """Corroborate bounded geo rows with exact current overlay evidence."""
-    if candidate_params.get("lat") is None or candidate_params.get("long") is None:
-        return
-    _replace_stale_geo_provider_directory_evidence(candidate_row_list)
-    candidate_pairs = _geo_candidate_address_pairs(candidate_row_list)
-    if not candidate_pairs:
-        return
-    schema = _runtime_db_schema()
-    candidate_npis = [npi for npi, _address_key in candidate_pairs]
-    candidate_keys = [address_key for _npi, address_key in candidate_pairs]
-    editions = await _named_directory_editions(database_session, schema) if database_session is not None else ()
-    editions = await prune_editions_for_overlay_npis(
-        _execute_stmt,
-        _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
-        editions,
-        candidate_npis,
-        session=database_session,
-        address_keys=candidate_keys,
-    )
-    if editions is None:
-        return
-    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    evidence_result = await execute_geo_evidence_with_fallback(
-        execute_stmt=_execute_stmt,
-        build_geo_sql=_current_provider_directory_geo_evidence_sql,
-        schema=schema,
-        overlay_cache_key=overlay_cache_key,
-        editions=editions,
-        params_by_name={"candidate_npis": candidate_npis, "candidate_address_keys": candidate_keys},
-        session=database_session,
-    )
-    evidence_by_candidate = geo_evidence_by_candidate(evidence_result)
-    for candidate_row in candidate_row_list:
-        evidence = evidence_by_candidate.get((int(candidate_row["npi"]), str(candidate_row.get("address_key") or "")))
-        if evidence:
-            record_ids, provider_directory_source_count = evidence
-            candidate_row["source_record_ids"] = _merge_unique_list_values(
-                candidate_row.get("source_record_ids"), record_ids
-            )
-            candidate_row["address_sources"] = _merge_unique_list_values(
-                candidate_row.get("address_sources"),
-                "provider_directory_fhir",
-            )
-            _sync_match_candidate_source_counts(candidate_row)
-            candidate_row["provider_directory_source_count"] = provider_directory_source_count
-
-
-async def _run_match_candidate_stage_bounded(
-    operation: Callable[[], Awaitable[Any]],
-    *,
-    started_at: float,
-    stage_name: str,
-    database_session: Any = None,
-) -> Any:
-    """Run one endpoint stage within the shared remaining query budget."""
-    try:
-        async with match_candidate_deadline(started_at + _MATCH_CANDIDATES_TIMEOUT_SECONDS, database_session):
-            return await operation()
-    except asyncio.CancelledError:
-        raise
-    except asyncio.TimeoutError as exc:
-        await _rollback_match_candidate_session(database_session)
-        raise sanic.exceptions.ServiceUnavailable(
-            f"match candidate {stage_name} exceeded the {_MATCH_CANDIDATES_TIMEOUT_SECONDS:g} second endpoint budget"
-        ) from exc
-    except Exception as exc:
-        await _rollback_match_candidate_session(database_session)
-        logger.warning(
-            "match candidate %s failed: %s",
-            stage_name,
-            type(exc).__name__,
-        )
-        raise sanic.exceptions.ServiceUnavailable(f"match candidate {stage_name} is temporarily unavailable") from exc
-
-
-async def _attach_candidate_sources_bounded(
-    candidate_row_list: list[dict[str, Any]],
-    candidate_params: dict[str, Any],
-    *,
-    started_at: float,
-    database_session: Any = None,
-) -> None:
-    """Attach source details within the endpoint's remaining query budget."""
-    await _run_match_candidate_stage_bounded(
-        lambda: _attach_match_candidate_source_details(
-            candidate_row_list,
-            candidate_params,
-            session=database_session,
-        ),
-        started_at=started_at,
-        stage_name="source lookup",
-        database_session=database_session,
-    )
-
-
-async def _fetch_enriched_match_candidate_rows_bounded(
-    candidate_params: dict[str, Any],
-    *,
-    started_at: float,
-    database_session: Any = None,
-) -> tuple[list[dict[str, Any]], Mapping[int, Mapping[str, Any]]]:
-    """Run candidate lookup, corroboration, and enrichment on one deadline."""
-    candidate_rows = await _run_match_candidate_stage_bounded(
-        lambda: _fetch_match_candidate_rows(
-            candidate_params,
-            session=database_session,
-        ),
-        started_at=started_at,
-        stage_name="lookup",
-        database_session=database_session,
-    )
-    await _attach_candidate_sources_bounded(
-        candidate_rows,
-        candidate_params,
-        started_at=started_at,
-        database_session=database_session,
-    )
-    enrichment_map = await _run_match_candidate_stage_bounded(
-        lambda: _fetch_provider_enrichment_summary_map(
-            [candidate_row.get("npi") for candidate_row in candidate_rows],
-            session=database_session,
-        ),
-        started_at=started_at,
-        stage_name="enrichment lookup",
-        database_session=database_session,
-    )
-    return candidate_rows, enrichment_map
+    """Summarize or list pharmacist counts linked to pharmacies."""
+    return await run_pharmacists_per_pharmacy(request)
 
 
 @blueprint.get("/match-candidates")
@@ -7257,35 +3588,7 @@ async def _fetch_enriched_match_candidate_rows_bounded(
 @provider_directory_snapshot_read
 async def match_candidates(request, *, session=None):
     """Return bounded provider candidates for an address or identity query."""
-    started = time.monotonic()
-    params = await _normalize_match_candidate_params(request, request_session=session)
-    request_session = session if session is not None else _request_session(request)
-    candidate_rows, enrichment_map = await _fetch_enriched_match_candidate_rows_bounded(
-        params,
-        started_at=started,
-        database_session=request_session,
-    )
-    candidates = _rank_match_candidate_outputs(candidate_rows, params, enrichment_map)
-    return response.json(
-        {
-            "candidates": candidates,
-            "total": len(candidates),
-            "query": {
-                "entity_type_code": params.get("entity_type_code"),
-                "entity_kind": params.get("entity_kind"),
-                "taxonomy_scope": list(params.get("taxonomy_exact") or [])
-                + [f"{prefix}*" for prefix in (params.get("taxonomy_prefixes") or [])],
-                "provider_type": params.get("provider_type"),
-                "include_subspecialties": params.get("include_subspecialties"),
-                "limit": params.get("limit"),
-            },
-            "meta": {
-                "elapsed_ms": round((time.monotonic() - started) * 1000.0, 2),
-                "timeout_ms": int(_MATCH_CANDIDATES_TIMEOUT_SECONDS * 1000),
-            },
-        },
-        default=str,
-    )
+    return await run_match_candidates(request, session=session)
 
 
 def _new_provider_from_search_mapping(
@@ -9455,1497 +5758,144 @@ get_all = list_providers
 get_all.__name__ = "get_all"
 
 
+from api.npi.near_providers import _populate_near_provider_mapping as _populate_near_provider_mapping
+from api.npi.near_providers import run_near_npi
+from api.npi.profile_and_batch import _assert_provider_profile_query_scope as _assert_provider_profile_query_scope
+from api.npi.profile_and_batch import _bounded_npi_batch_integer as _bounded_npi_batch_integer
+from api.npi.profile_and_batch import _build_npi_batch_payload as _build_npi_batch_payload
+from api.npi.profile_and_batch import _compose_requested_provider_profile as _compose_requested_provider_profile
+from api.npi.profile_and_batch import _hydrate_npi_batch_addresses as _hydrate_npi_batch_addresses
+from api.npi.profile_and_batch import _normalize_npi_batch_npis as _normalize_npi_batch_npis
+from api.npi.profile_and_batch import _normalize_npi_batch_request as _normalize_npi_batch_request
+from api.npi.profile_and_batch import _npi_batch_boolean_map as _npi_batch_boolean_map
+from api.npi.profile_and_batch import _npi_batch_dba_names as _npi_batch_dba_names
+from api.npi.profile_and_batch import _npi_batch_provider_result as _npi_batch_provider_result
+from api.npi.profile_and_batch import _provider_profile_error_response as _provider_profile_error_response
+from api.npi.profile_and_batch import _provider_profile_generation_error as _provider_profile_generation_error
+from api.npi.profile_and_batch import _provider_profile_generation_id as _provider_profile_generation_id
+from api.npi.profile_and_batch import _provider_profile_query_from_args as _provider_profile_query_from_args
+from api.npi.profile_and_batch import _provider_profile_requested_categories as _provider_profile_requested_categories
+from api.npi.profile_and_batch import _provider_profile_response_by_key as _provider_profile_response_by_key
+from api.npi.profile_and_batch import _ProviderProfileQuery as _ProviderProfileQuery
+from api.npi.profile_and_batch import _ProviderProfileQueryError as _ProviderProfileQueryError
+from api.npi.profile_and_batch import _rank_npi_batch_addresses as _rank_npi_batch_addresses
+from api.npi.profile_and_batch import (
+    run_full_taxonomy_list,
+    run_plans_by_npi,
+    run_provider_directory_observations,
+    run_provider_profile,
+)
+
+
+def _should_bypass_provider_geo_search(
+    provider_search: Any,
+    is_unified_geo: bool,
+    unified_cols: set[str],
+    min_score: int,
+) -> bool:
+    return (
+        provider_search is not None
+        and not provider_search.has_facility_ownership
+        and is_unified_geo
+        and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)
+    )
+
+
 @blueprint.get("/facilities/providers")
+@openapi_query_params(
+    "ccn",
+    "city",
+    "facility_type",
+    "include_specialty_stats",
+    "limit",
+    "offset",
+    "organization_name",
+    "reporting_year",
+    "state",
+    "stats_limit",
+)
 async def get_facility_connected_providers(request):
     """Return providers connected to a requested enrolled facility."""
-    if _request_selector(request, None) is not None:
-        raise sanic.exceptions.InvalidUsage("Canonical network selectors are not supported for facility relationships.")
-    request_session = _request_session(request)
-    facility_type_raw = _normalize_text_filter(
-        request.args.get("facility_type"), param_name="facility_type", max_length=32
-    )
-    facility_type = (facility_type_raw or "hospital").lower()
-    enrollment_model = FACILITY_ENROLLMENT_MODELS.get(facility_type)
-    if enrollment_model is None:
-        allowed = ", ".join(sorted(FACILITY_ENROLLMENT_MODELS.keys()))
-        raise sanic.exceptions.InvalidUsage(f"Parameter 'facility_type' must be one of: {allowed}")
-
-    ccn = _normalize_ccn_filter(request.args.get("ccn"))
-    organization_name = _normalize_text_filter(
-        request.args.get("organization_name"),
-        param_name="organization_name",
-        max_length=256,
-    )
-    city = _normalize_text_filter(request.args.get("city"), param_name="city", max_length=128)
-    state = _normalize_state_filter(request.args.get("state"))
-    reporting_year = _parse_optional_bounded_int(
-        request.args.get("reporting_year"),
-        param_name="reporting_year",
-        minimum=1990,
-        maximum=3000,
-    )
-    limit = _parse_bounded_int(request.args.get("limit"), param_name="limit", default=50, minimum=1, maximum=200)
-    offset = _parse_bounded_int(
-        request.args.get("offset"), param_name="offset", default=0, minimum=0, maximum=1_000_000
-    )
-    stats_limit = _parse_bounded_int(
-        request.args.get("stats_limit"),
-        param_name="stats_limit",
-        default=100,
-        minimum=1,
-        maximum=500,
-    )
-    include_specialty_stats = _is_truthy_arg(request.args.get("include_specialty_stats"), default=True)
-
-    if ccn is None and organization_name is None:
-        raise sanic.exceptions.InvalidUsage("At least one facility locator is required: ccn or organization_name")
-
-    table_name = enrollment_model.__tablename__
-    if not await _is_table_available(table_name, session=request_session):
-        response_map: dict[str, Any] = {
-            "query": {
-                "facility_type": facility_type,
-                "ccn": ccn,
-                "organization_name": organization_name,
-                "city": city,
-                "state": state,
-                "reporting_year": reporting_year,
-                "limit": limit,
-                "offset": offset,
-            },
-            "total_providers": 0,
-            "matched_facilities": [],
-            "providers": [],
-        }
-        if include_specialty_stats:
-            response_map["specialty_stats"] = []
-        return response.json(response_map, default=str)
-
-    model_columns = _model_table_columns(enrollment_model)
-    has_cah_ccn = "cah_or_hospital_ccn" in model_columns
-    has_practice_location_type = "practice_location_type" in model_columns
-    facility_ccn_expr = (
-        "COALESCE(NULLIF(BTRIM(h.cah_or_hospital_ccn), ''), NULLIF(BTRIM(h.ccn), ''))"
-        if has_cah_ccn
-        else "NULLIF(BTRIM(h.ccn), '')"
-    )
-    practice_location_expr = (
-        "h.practice_location_type AS practice_location_type"
-        if has_practice_location_type
-        else "NULL::varchar AS practice_location_type"
-    )
-
-    where_clauses = ["1=1"]
-    query_parameter_map: dict[str, Any] = {}
-    if ccn:
-        where_clauses.append(f"UPPER(REPLACE({facility_ccn_expr}, ' ', '')) = :ccn")
-        query_parameter_map["ccn"] = ccn
-    if organization_name:
-        where_clauses.append(
-            "LOWER(COALESCE(h.organization_name, '') || ' ' || COALESCE(h.doing_business_as_name, '')) "
-            "LIKE :organization_name"
-        )
-        query_parameter_map["organization_name"] = f"%{organization_name.lower()}%"
-    if city:
-        where_clauses.append("UPPER(COALESCE(h.city, '')) = :city")
-        query_parameter_map["city"] = city.upper()
-    if state:
-        where_clauses.append("UPPER(COALESCE(h.state, '')) = :state")
-        query_parameter_map["state"] = state
-    if reporting_year is not None:
-        where_clauses.append("h.reporting_year = :reporting_year")
-        query_parameter_map["reporting_year"] = reporting_year
-    where_sql = " AND ".join(where_clauses)
-
-    total_sql = text(
-        f"""
-        SELECT COUNT(DISTINCT h.npi) AS total_providers
-          FROM mrf.{table_name} h
-         WHERE {where_sql}
-        """
-    )
-
-    facilities_sql = text(
-        f"""
-        SELECT
-            x.facility_ccn,
-            x.organization_name,
-            x.doing_business_as_name,
-            x.city,
-            x.state,
-            COUNT(DISTINCT x.npi) AS provider_count
-          FROM (
-                SELECT
-                    h.npi,
-                    {facility_ccn_expr} AS facility_ccn,
-                    h.organization_name,
-                    h.doing_business_as_name,
-                    h.city,
-                    h.state
-                  FROM mrf.{table_name} h
-                 WHERE {where_sql}
-          ) AS x
-         GROUP BY x.facility_ccn, x.organization_name, x.doing_business_as_name, x.city, x.state
-         ORDER BY provider_count DESC, x.organization_name ASC NULLS LAST, x.facility_ccn ASC NULLS LAST
-         LIMIT 25
-        """
-    )
-
-    providers_sql = text(
-        f"""
-        WITH filtered AS (
-            SELECT h.*
-              FROM mrf.{table_name} h
-             WHERE {where_sql}
-        ),
-        latest AS (
-            SELECT DISTINCT ON (h.npi)
-                h.npi,
-                h.reporting_year,
-                {facility_ccn_expr} AS facility_ccn,
-                h.organization_name,
-                h.doing_business_as_name,
-                h.city AS facility_city,
-                h.state AS facility_state,
-                h.zip_code AS facility_zip_code,
-                h.provider_type_code AS enrollment_provider_type_code,
-                h.provider_type_text AS enrollment_provider_type_text,
-                {practice_location_expr}
-              FROM filtered h
-             ORDER BY h.npi, h.reporting_year DESC NULLS LAST, h.imported_at DESC NULLS LAST
-        ),
-        taxonomy_choice AS (
-            SELECT DISTINCT ON (t.npi)
-                t.npi,
-                t.healthcare_provider_taxonomy_code AS taxonomy_code
-              FROM mrf.{NPIDataTaxonomy.__tablename__} t
-             WHERE t.npi IN (SELECT npi FROM latest)
-             ORDER BY
-                t.npi,
-                CASE WHEN UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y' THEN 0 ELSE 1 END,
-                t.checksum
-        )
-        SELECT
-            l.npi,
-            l.reporting_year,
-            l.facility_ccn,
-            l.organization_name,
-            l.doing_business_as_name,
-            l.facility_city,
-            l.facility_state,
-            l.facility_zip_code,
-            l.enrollment_provider_type_code,
-            l.enrollment_provider_type_text,
-            l.practice_location_type,
-            d.entity_type_code,
-            d.provider_first_name,
-            d.provider_last_name,
-            d.provider_organization_name,
-            d.city_name AS provider_city,
-            d.state_name AS provider_state,
-            tc.taxonomy_code,
-            nt.display_name AS specialty_display_name,
-            nt.classification AS specialty_classification,
-            nt.section AS specialty_section
-          FROM latest l
-          LEFT JOIN mrf.{NPIData.__tablename__} d
-            ON d.npi = l.npi
-          LEFT JOIN taxonomy_choice tc
-            ON tc.npi = l.npi
-          LEFT JOIN mrf.{NUCCTaxonomy.__tablename__} nt
-            ON nt.code = tc.taxonomy_code
-         ORDER BY l.reporting_year DESC NULLS LAST, l.npi
-         LIMIT :limit OFFSET :offset
-        """
-    )
-
-    specialty_sql = text(
-        f"""
-        WITH filtered AS (
-            SELECT h.npi
-              FROM mrf.{table_name} h
-             WHERE {where_sql}
-             GROUP BY h.npi
-        ),
-        taxonomy_choice AS (
-            SELECT DISTINCT ON (t.npi)
-                t.npi,
-                t.healthcare_provider_taxonomy_code AS taxonomy_code
-              FROM mrf.{NPIDataTaxonomy.__tablename__} t
-             WHERE t.npi IN (SELECT npi FROM filtered)
-             ORDER BY
-                t.npi,
-                CASE WHEN UPPER(COALESCE(t.healthcare_provider_primary_taxonomy_switch, '')) = 'Y' THEN 0 ELSE 1 END,
-                t.checksum
-        )
-        SELECT
-            COALESCE(nt.display_name, 'Unknown') AS specialty,
-            COALESCE(nt.classification, 'Unknown') AS classification,
-            COUNT(*) AS provider_count
-          FROM filtered f
-          LEFT JOIN taxonomy_choice tc
-            ON tc.npi = f.npi
-          LEFT JOIN mrf.{NUCCTaxonomy.__tablename__} nt
-            ON nt.code = tc.taxonomy_code
-         GROUP BY specialty, classification
-         ORDER BY provider_count DESC, specialty ASC
-         LIMIT :stats_limit
-        """
-    )
-
-    execute_parameter_map = dict(query_parameter_map)
-    execute_parameter_map["limit"] = limit
-    execute_parameter_map["offset"] = offset
-    execute_parameter_map["stats_limit"] = stats_limit
-
-    if request_session is not None:
-        session = request_session
-        total_result = await session.execute(total_sql, query_parameter_map)
-        facility_result = await session.execute(facilities_sql, query_parameter_map)
-        providers_result = await session.execute(providers_sql, execute_parameter_map)
-        specialty_result = (
-            await session.execute(specialty_sql, execute_parameter_map) if include_specialty_stats else None
-        )
-    else:
-        async with db.session() as session:
-            total_result = await session.execute(total_sql, query_parameter_map)
-            facility_result = await session.execute(facilities_sql, query_parameter_map)
-            providers_result = await session.execute(providers_sql, execute_parameter_map)
-            specialty_result = (
-                await session.execute(specialty_sql, execute_parameter_map) if include_specialty_stats else None
-            )
-
-    total_row = total_result.first()
-    total_providers = int((total_row._mapping.get("total_providers") if total_row else 0) or 0)
-
-    matched_facilities = [
-        {
-            "ccn": facility_record._mapping.get("facility_ccn"),
-            "organization_name": facility_record._mapping.get("organization_name"),
-            "doing_business_as_name": facility_record._mapping.get("doing_business_as_name"),
-            "city": facility_record._mapping.get("city"),
-            "state": facility_record._mapping.get("state"),
-            "provider_count": int(facility_record._mapping.get("provider_count") or 0),
-        }
-        for facility_record in facility_result.all()
-    ]
-
-    providers = []
-    for provider_record in providers_result.all():
-        mapping = provider_record._mapping
-        providers.append(
-            {
-                "npi": int(mapping.get("npi")) if mapping.get("npi") is not None else None,
-                "provider_name": _provider_display_name_from_mapping(mapping),
-                "entity_type_code": mapping.get("entity_type_code"),
-                "provider_city": mapping.get("provider_city"),
-                "provider_state": mapping.get("provider_state"),
-                "taxonomy_code": mapping.get("taxonomy_code"),
-                "specialty": mapping.get("specialty_display_name") or "Unknown",
-                "specialty_classification": mapping.get("specialty_classification"),
-                "specialty_section": mapping.get("specialty_section"),
-                "facility": {
-                    "facility_type": facility_type,
-                    "ccn": mapping.get("facility_ccn"),
-                    "organization_name": mapping.get("organization_name"),
-                    "doing_business_as_name": mapping.get("doing_business_as_name"),
-                    "city": mapping.get("facility_city"),
-                    "state": mapping.get("facility_state"),
-                    "zip_code": mapping.get("facility_zip_code"),
-                    "reporting_year": mapping.get("reporting_year"),
-                    "practice_location_type": mapping.get("practice_location_type"),
-                    "provider_type_code": mapping.get("enrollment_provider_type_code"),
-                    "provider_type_text": mapping.get("enrollment_provider_type_text"),
-                },
-            }
-        )
-
-    response_map: dict[str, Any] = {
-        "query": {
-            "facility_type": facility_type,
-            "ccn": ccn,
-            "organization_name": organization_name,
-            "city": city,
-            "state": state,
-            "reporting_year": reporting_year,
-            "limit": limit,
-            "offset": offset,
-            "include_specialty_stats": include_specialty_stats,
-            "stats_limit": stats_limit,
-        },
-        "total_providers": total_providers,
-        "matched_facilities": matched_facilities,
-        "providers": providers,
-    }
-
-    if include_specialty_stats and specialty_result is not None:
-        response_map["specialty_stats"] = [
-            {
-                "specialty": specialty_record._mapping.get("specialty"),
-                "classification": specialty_record._mapping.get("classification"),
-                "provider_count": int(specialty_record._mapping.get("provider_count") or 0),
-            }
-            for specialty_record in specialty_result.all()
-        ]
-
-    return response.json(response_map, default=str)
-
-
-def _populate_near_provider_mapping(
-    provider_by_field: dict[str, Any],
-    row_dict: Mapping[str, Any],
-    npi_value: int,
-    address_key_value: Any,
-    address_table_sql: str,
-) -> None:
-    """Populate one newly seen keyed geo provider row."""
-    cols = _near_provider_column_sets(
-        NPIAddress,
-        NPIData,
-        PUBLIC_ADDRESS_EXCLUDED_COLUMNS,
-        PUBLIC_NPI_EXCLUDED_COLUMNS,
-        PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS,
-    )
-    _populate_near_provider_fields(
-        provider_by_field, row_dict, npi_value, address_key_value, cols, _is_unified_address_table(address_table_sql)
-    )
-    if "row_origin" in row_dict:
-        provider_by_field["row_origin"] = row_dict["row_origin"]
-    _attach_public_address_site_key(provider_by_field, row_dict)
+    return await run_facility_connected_providers(request)
 
 
 @blueprint.get("/near/")
 @openapi_query_params(
+    "classification",
+    "codes",
+    "count_only",
+    "cursor",
+    "display_name",
+    "entity_type_code",
+    "exclude_npi",
     "healthporta_plan_id",
     "healthporta_plan_ids",
+    "include_total",
+    "lat",
+    "limit",
+    "long",
+    "medication_code_system",
+    "medication_codes",
     "min_address_score",
+    "min_address_sources",
+    "paginate",
+    "plan_network",
     "plan_release_id",
     "plan_release_ids",
+    "primary_only",
+    "procedure_code_system",
+    "procedure_codes",
+    "provider_sex_code",
+    "q",
+    "radius",
+    "section",
+    "specialization",
+    "state",
+    "view",
+    "year",
+    "zip_codes",
 )
 @canonical_network_read
 async def get_near_npi(
-    request, *, native_args=None, import_context=None, prepare_cursor=None, native_scope_preparer=None
+    request,
+    *,
+    native_args=None,
+    import_context=None,
+    prepare_cursor=None,
+    native_scope_preparer=None,
 ):
     """Return providers near coordinates under optional taxonomy filters."""
-    if (native_args is None) != (import_context is None) and (
-        native_args is None or current_network_address_scope() is None
-    ):
-        raise sanic.exceptions.InvalidUsage("custom-import geo arguments are invalid")
-    if import_context is not None and type(import_context) is not ProviderImportQuery:
-        raise sanic.exceptions.InvalidUsage("custom-import geo context is invalid")
-    if (prepare_cursor is None) != (import_context is None):
-        raise sanic.exceptions.InvalidUsage("custom-import geo cursor is invalid")
-    if native_scope_preparer is not None and import_context is None:
-        raise sanic.exceptions.InvalidUsage("custom-import geo scope is invalid")
-    args = request.args if native_args is None else native_args
-    minimum = parse_min_address_sources(args)
-    min_score, score_explicit = parse_min_address_score_with_flag(args)
-    request_session = _request_session(request)
-    if import_context is not None and request_session is None:
-        raise RuntimeError("custom-import geo query requires a request session")
-    view_mode = str(args.get("view") or "").strip().lower()
-    if view_mode not in {"", "card"}:
-        raise sanic.exceptions.InvalidUsage("view must be: card")
-    in_long, in_lat = None, None
-    try:
-        if args.get("long"):
-            in_long = float(args.get("long"))
-        if args.get("lat"):
-            in_lat = float(args.get("lat"))
-    except (TypeError, ValueError) as exc:
-        raise sanic.exceptions.InvalidUsage("lat and long must be numbers") from exc
-
-    state_filter = _normalize_state_filter(args.get("state"))
-    codes = args.get("codes")
-    if codes:
-        codes = [x.strip() for x in codes.split(",")]
-
-    plan_network_ids = args.get("plan_network")
-    if plan_network_ids:
-        try:
-            plan_network_ids = [int(x) for x in plan_network_ids.split(",")]
-        except AttributeError, TypeError, ValueError:
-            raise sanic.exceptions.InvalidUsage("plan_network must contain integers") from None
-    classification = args.get("classification")
-    specialization = args.get("specialization")
-    section = args.get("section")
-    display_name = args.get("display_name")
-    procedure_codes_raw = args.get("procedure_codes")
-    procedure_code_system_raw = args.get("procedure_code_system")
-    medication_codes_raw = args.get("medication_codes")
-    medication_code_system_raw = args.get("medication_code_system")
-    year_raw = args.get("year")
-    plan_release_id_raw = plan_scope_selection.canonical_plan_scope_arg(args)
-    is_primary_only = _is_boolean_query_arg(args.get("primary_only"), "primary_only", default=True)
-    entity_type_code = _normalize_match_candidate_entity_type(args.get("entity_type_code"), None)
-    provider_sex_code = normalize_provider_sex_code(args.get("provider_sex_code"))
-    if entity_type_code == 2 and provider_sex_code is not None:
-        raise sanic.exceptions.InvalidUsage("provider_sex_code cannot be combined with entity_type_code=2")
-    if _extract_name_filters(request, args=args):
-        raise sanic.exceptions.InvalidUsage("name_like is no longer supported on /npi/near/; use q")
-    name_query = str(args.get("q") or "").strip()
-    parsed_near_q = _parse_provider_query(name_query) if name_query else None
-    near_exact_npi = parsed_near_q.exact_npi if parsed_near_q is not None else None
-    if name_query and near_exact_npi is None:
-        ilike_clause, name_parameters, name_has_trigram = _nearby_name_filter_clause("d", name_query, "q")
-    elif near_exact_npi is not None:
-        ilike_clause, name_parameters, name_has_trigram = "", {"q_npi": near_exact_npi}, True
-    else:
-        ilike_clause, name_parameters, name_has_trigram = "", {}, True
-    try:
-        exclude_npi = int(args.get("exclude_npi", 0))
-        limit = int(args.get("limit", 5))
-    except (TypeError, ValueError) as exc:
-        raise sanic.exceptions.InvalidUsage("exclude_npi and limit must be integers") from exc
-    if limit < 1:
-        raise sanic.exceptions.InvalidUsage("limit must be at least 1")
-    if import_context is not None and limit > 50:
-        raise sanic.exceptions.InvalidUsage("custom-import geo limit must not exceed 50")
-    include_total = _is_truthy_arg(args.get("include_total"), default=False)
-    is_paginate_requested = _is_truthy_arg(args.get("paginate"), default=False)
-    is_count_only = _is_truthy_arg(args.get("count_only"), default=False)
-    cursor_raw = str(args.get("cursor") or "").strip()
-    if import_context is not None:
-        is_pagination_requested = True
-        cursor_scope = None
-        initial_cursor = None
-    else:
-        is_pagination_requested = include_total or is_paginate_requested or bool(cursor_raw)
-        cursor_scope, initial_cursor = (
-            (None, None)
-            if geo_office.should_defer_office_cursor(min_score)
-            else po_npi.initial_nearby_po_cursor(args, cursor_raw, _nearby_cursor_scope, _decode_nearby_cursor)
-        )
-    zip_codes = []
-    for zip_c in args.get("zip_codes", "").split(","):
-        if not zip_c:
-            continue
-        zip_codes.append(_normalize_zip_code(zip_c.strip().rjust(5, "0"), "zip_codes"))
-    has_coordinates = in_long is not None and in_lat is not None
-    radius = _normalize_match_candidate_float(
-        args.get("radius"),
-        param_name="radius",
-        minimum=0.0,
-        maximum=_MATCH_CANDIDATES_MAX_RADIUS_MILES,
+    return await run_near_npi(
+        request,
+        native_args=native_args,
+        import_context=import_context,
+        prepare_cursor=prepare_cursor,
+        native_scope_preparer=native_scope_preparer,
     )
-    if radius is None:
-        radius = 25.0 if zip_codes and not has_coordinates else 10.0
-
-    requested_procedure_codes = _parse_code_tokens(procedure_codes_raw, "procedure_codes")
-    requested_medication_codes = _parse_code_tokens(medication_codes_raw, "medication_codes")
-    requested_year = _parse_optional_year(year_raw, "year")
-
-    procedure_code_system = None
-    medication_code_system = None
-    if requested_procedure_codes:
-        procedure_code_system = _normalize_code_system(
-            procedure_code_system_raw or INTERNAL_PROCEDURE_CODE_SYSTEM,
-            "procedure_code_system",
-            PROCEDURE_ALLOWED_CODE_SYSTEMS,
-        )
-    elif procedure_code_system_raw:
-        _normalize_code_system(
-            procedure_code_system_raw,
-            "procedure_code_system",
-            PROCEDURE_ALLOWED_CODE_SYSTEMS,
-        )
-    if requested_medication_codes:
-        medication_code_system = _normalize_code_system(
-            medication_code_system_raw or INTERNAL_MEDICATION_CODE_SYSTEM,
-            "medication_code_system",
-            MEDICATION_ALLOWED_CODE_SYSTEMS,
-        )
-    elif medication_code_system_raw:
-        _normalize_code_system(
-            medication_code_system_raw,
-            "medication_code_system",
-            MEDICATION_ALLOWED_CODE_SYSTEMS,
-        )
-
-    _validate_section_filters(section, classification, codes)
-    async with (
-        provider_geo_read_snapshot(db, _runtime_db_schema())
-        if import_context is None and current_network_address_scope() is None
-        else contextlib.nullcontext(request_session)
-    ) as request_session:
-        if requested_procedure_codes or requested_medication_codes or requested_year is not None:
-            filter_year, _filter_year_source = await _resolve_filter_year(
-                requested_year,
-                include_procedures=bool(requested_procedure_codes),
-                include_medications=bool(requested_medication_codes),
-                session=request_session,
-            )
-        else:
-            filter_year = None
-
-        procedure_internal_codes: list[int] = []
-        medication_internal_codes: list[int] = []
-        if requested_procedure_codes:
-            procedure_internal_codes, _ = await _resolve_internal_filter_codes(
-                requested_procedure_codes,
-                procedure_code_system or INTERNAL_PROCEDURE_CODE_SYSTEM,
-                INTERNAL_PROCEDURE_CODE_SYSTEM,
-                "procedure_codes",
-                session=request_session,
-            )
-        if requested_medication_codes:
-            medication_internal_codes, _ = await _resolve_internal_filter_codes(
-                requested_medication_codes,
-                medication_code_system or INTERNAL_MEDICATION_CODE_SYSTEM,
-                INTERNAL_MEDICATION_CODE_SYSTEM,
-                "medication_codes",
-                session=request_session,
-            )
-
-        unresolved_code_filter = bool(
-            (requested_procedure_codes and not procedure_internal_codes)
-            or (requested_medication_codes and not medication_internal_codes)
-        )
-        if unresolved_code_filter and import_context is None:
-            if cursor_raw and cursor_scope is None:
-                raise sanic.exceptions.InvalidUsage("cursor is invalid or does not match the current geo filters")
-            if is_count_only:
-                return response.json({"rows": 0}, default=str)
-            if is_pagination_requested:
-                return response.json(
-                    {
-                        "items": [],
-                        "total_count": 0 if include_total else None,
-                        "next_cursor": None,
-                        "has_more": False,
-                        "result_identity": ["npi", "address_key"],
-                    },
-                    default=str,
-                )
-            return response.json([], default=str)
-
-        capability_by_name = await claims_geo.resolve_claims_capabilities(
-            request_session,
-            has_codes=bool(requested_procedure_codes or requested_medication_codes),
-            resolve_fn=_resolve_npi_filter_capabilities,
-        )
-
-        if not has_coordinates and zip_codes and zip_codes[0]:
-            async with _provider_list_connection(db, import_context, request_session) as conn_zip:
-                zip_rows = await conn_zip.all(canonical_zip_anchor_statement(), zip_code=zip_codes[0])
-            for coordinate_record in zip_rows:
-                try:
-                    in_long = float(coordinate_record["intptlon"])
-                    in_lat = float(coordinate_record["intptlat"])
-                except Exception:
-                    in_lat = float(coordinate_record[0])
-                    in_long = float(coordinate_record[1])
-
-        active_network_scope = current_network_address_scope()
-        po_scope, is_pure_po_geo, is_combined_po_geo, address_table_sql = await po_npi.resolve_nearby_po_sources(
-            active_network_scope,
-            in_lat=in_lat,
-            in_long=in_long,
-            schema_name=_runtime_db_schema(),
-            default_address_sql=lambda: _address_serving_table_sql(
-                _public_address_serving_column_keys(), session=request_session
-            ),
-        )
-        plan_member_sql, plan_scope_parameters = await _plan_release_npi_scope(
-            request_session,
-            plan_release_id_raw,
-        )
-        plan_member_sql = po_npi.resolve_po_plan_member(active_network_scope, plan_member_sql)
-        provider_search = await request_geo_search(
-            _provider_list_connection(db, import_context, request_session),
-            address_table_sql,
-            schema=_runtime_db_schema(),
-            include_service_locations=_should_include_geo_service_locations(),
-        )
-
-        providers_by_identity: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
-        extra_filters = [
-            clause
-            for is_active, clause in (
-                (state_filter is not None, "a.state_name = :state"),
-                (unresolved_code_filter, "1=0"),
-                (bool(exclude_npi), "a.npi <> :exclude_npi"),
-                (near_exact_npi is not None, "a.npi = :q_npi"),
-                (bool(plan_network_ids), "a.plans_network_array && (:plan_network_array)"),
-                (entity_type_code is not None, "d.entity_type_code = :entity_type_code"),
-            )
-            if is_active
-        ]
-        plan_filter_position = len(extra_filters)
-        if provider_sex_code is not None:
-            extra_filters.append(
-                "EXISTS (SELECT 1 FROM mrf.npi AS sex_provider "
-                "WHERE sex_provider.npi = a.npi AND sex_provider.provider_sex_code = :provider_sex_code)"
-            )
-        is_unified_geo = _is_unified_address_table(address_table_sql)
-        claims_code_clauses, dynamic_code_parameters_by_name, claims_scope = claims_geo.resolve_nearby_claims_filters(
-            procedure_codes=procedure_internal_codes,
-            medication_codes=medication_internal_codes,
-            filter_year=filter_year,
-            capabilities_by_name=capability_by_name,
-            is_verified_reader=getattr(request_session, "info", {}).get("api_reader_verified") is True,
-            address_table_sql=address_table_sql,
-            is_unified_geo=is_unified_geo,
-        )
-        extra_filters.extend(claims_code_clauses)
-
-        if zip_codes and (args.get("lat") or args.get("long") or len(zip_codes) > 1 or in_lat is None):
-            extra_filters.append(_address_zip5_filter("a", address_table_sql, any_array=True))
-        taxonomy_clauses = [
-            clause
-            for is_active, clause in (
-                (bool(classification), "classification = :classification"),
-                (bool(specialization), "specialization = :specialization"),
-                (bool(section), "section = :section"),
-                (bool(display_name), "display_name = :display_name"),
-                (bool(codes), "code = ANY(:codes)"),
-            )
-            if is_active
-        ]
-        taxonomy_conditions = " AND ".join(taxonomy_clauses) if taxonomy_clauses else "1=1"
-        unified_cols = await _warm_unified_table_columns(is_unified_geo, request_session)
-        if (
-            provider_search is not None
-            and not provider_search.has_facility_ownership
-            and is_unified_geo
-            and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)
-        ):
-            provider_search = None
-        po_base_extra_filters = po_npi.capture_geo_base_filters(extra_filters, active_network_scope)
-        po_base_plan_pos = plan_filter_position
-        po_geo_filter = (min_score, score_explicit, in_lat, in_long, radius, state_filter)
-        plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
-            po_scope, extra_filters, plan_member_sql, provider_search, score_filter=po_geo_filter
-        )
-        has_network_projection, has_provider_projection, source_shift = prepare_nearby_projection_filters(
-            extra_filters,
-            address_table_sql,
-            office_provider_search,
-            {
-                "minimum": minimum,
-                "min_score": min_score,
-                "pre_extra_clause": nearby_extra_clauses(extra_filters, plan_member_sql, plan_filter_position)[0],
-                "ilike_clause": ilike_clause,
-                "is_unified_geo": is_unified_geo,
-                "claims_scope": claims_scope,
-            },
-            {
-                "scoped_relation": scoped_geo_search_relation_sql,
-                "has_network_source_count": has_scoped_geo_search_source_count,
-            },
-        )
-        plan_filter_position += source_shift
-        await _append_nearby_score_and_ownership_filters(
-            extra_filters,
-            _NearbyScoreFilterContext(
-                min_score=min_score,
-                is_score_explicit=score_explicit,
-                address_table_sql=address_table_sql,
-                is_unified_geo=is_unified_geo,
-                has_network_projection=has_network_projection,
-                has_scoped_scores=has_scoped_geo_search_address_scores() if has_network_projection else False,
-                active_network_scope=active_network_scope if has_network_projection else None,
-                has_provider_projection=has_provider_projection,
-                has_provider_scores=bool(
-                    office_provider_search is not None and office_provider_search.has_address_score
-                ),
-                has_facility_ownership=bool(
-                    office_provider_search is not None and office_provider_search.has_facility_ownership
-                ),
-            ),
-            unified_cols,
-        )
-        extra_clause, legacy_page_clauses = nearby_extra_clauses(extra_filters, plan_member_sql, plan_filter_position)
-
-        query_parameters_by_name: dict[str, Any] = {
-            **({"min_address_sources": minimum} if minimum else {}),
-            "in_long": in_long,
-            "in_lat": in_lat,
-            "classification": classification,
-            "specialization": specialization,
-            "radius": radius,
-            "exclude_npi": exclude_npi,
-            "section": section,
-            "display_name": display_name,
-            "q": name_parameters.get("q"),
-            "codes": codes,
-            "zip_codes": zip_codes,
-            "plan_network_array": plan_network_ids,
-            "provider_sex_code": provider_sex_code,
-            "entity_type_code": entity_type_code,
-            **name_parameters,
-            **plan_scope_parameters,
-            **dynamic_code_parameters_by_name,
-        }
-        if state_filter is not None:
-            query_parameters_by_name["state"] = state_filter
-        query_parameters_by_name = scoped_address_parameters(query_parameters_by_name)
-        resolved_taxonomy = (
-            await resolve_nearby_taxonomy_arrays(request_session, taxonomy_conditions, query_parameters_by_name)
-            if taxonomy_clauses
-            else None
-        )
-        if resolved_taxonomy is not None:
-            query_parameters_by_name.update(
-                _resolved_taxonomy_int_codes=resolved_taxonomy[0], _resolved_taxonomy_codes=resolved_taxonomy[1]
-            )
-        geo_precision_clause = _exact_geo_precision_clause(address_table_sql)
-        nearby_query = geo_office.apply_geo_office_identity(
-            await po_npi.apply_nearby_po_queries(
-                replace(
-                    claims_geo.attach_claims_scope_to_nearby(
-                        _nearby_sql_query(
-                            taxonomy_conditions,
-                            extra_clause,
-                            ilike_clause,
-                            use_taxonomy_filter=bool(taxonomy_clauses),
-                            primary_only=is_primary_only,
-                            address_table_sql=address_table_sql,
-                            geo_precision_clause=geo_precision_clause,
-                            provider_search=office_provider_search,
-                        ),
-                        office_provider_search,
-                        claims_scope,
-                    ),
-                    plan_member_sql=plan_member_sql,
-                    use_resolved_taxonomy_arrays=resolved_taxonomy is not None,
-                    name_has_trigram=name_has_trigram,
-                    include_total=include_total and is_pagination_requested,
-                ),
-                (
-                    po_npi.CombinedPoGeoContext(
-                        po_scope,
-                        po_base_extra_filters,
-                        po_base_plan_pos,
-                        provider_search,
-                        minimum,
-                        po_geo_filter,
-                        ilike_clause,
-                        taxonomy_conditions,
-                        (bool(taxonomy_clauses), is_primary_only, resolved_taxonomy is not None, name_has_trigram),
-                        unified_cols,
-                        claims_scope,
-                    )
-                    if po_base_extra_filters is not None
-                    else None
-                ),
-                is_combined_po_geo=is_combined_po_geo,
-                score_ctx_cls=_NearbyScoreFilterContext,
-                append_scores=_append_nearby_score_and_ownership_filters,
-                build_nearby_query=_nearby_sql_query,
-                exact_geo_precision=_exact_geo_precision_clause,
-            ),
-            min_score=min_score,
-        )
-        if import_context is None and (po_scope is not None or geo_office.should_defer_office_cursor(min_score)):
-            cursor_scope, initial_cursor = geo_office.resolve_deferred_nearby_cursor(
-                args,
-                cursor_raw,
-                po_scope=po_scope,
-                provider_search=provider_search,
-                nearby_query=nearby_query,
-                build_scope=_nearby_cursor_scope,
-                decode_cursor=_decode_nearby_cursor,
-            )
-        use_search_page = is_pagination_requested or bool(taxonomy_clauses) or bool(nearby_query.search_table_sql)
-        imported_statements = None
-        if import_context is not None:
-            geo_type_clause = nearby_query.geo_type_clause
-            if native_scope_preparer is not None:
-                import_context = await native_scope_preparer(native_geo_entity_scope())
-            cursor_anchor = await prepare_cursor(
-                session=request_session,
-                address_table_sql=address_table_sql,
-                query_parameters=dict(query_parameters_by_name),
-                taxonomy_conditions=taxonomy_conditions,
-                extra_clause=extra_clause,
-                ilike_clause=ilike_clause,
-                primary_only=is_primary_only,
-                use_taxonomy_filter=bool(taxonomy_clauses),
-                limit=limit,
-                geo_precision_clause=geo_precision_clause,
-                geo_type_clause=geo_type_clause,
-                **geo_office.imported_office_cursor_args(nearby_query),
-            )
-            imported_statements = build_imported_geo_statements(
-                import_context,
-                ImportedGeoQuery(nearby_query, query_parameters_by_name, limit, cursor_anchor),
-                plan_member_sql=plan_member_sql,
-                extra_filters=extra_filters,
-                legacy_page_clauses=legacy_page_clauses,
-                include_total=include_total,
-            )
-        po_npi.apply_po_bbox_parameters(query_parameters_by_name, nearby_query, in_lat, in_long, radius)
-
-        async def fetch_nearby_rows() -> list[Any]:
-            """Fetch an exact imported page or enough native KNN rows for one page."""
-            if imported_statements is not None:
-                return await _fetch_imported_geo_page(db, import_context, request_session, imported_statements)
-            target_identities = limit + 1 if is_pagination_requested else limit
-
-            async def _fetch_page(conn, active_query, active_params):
-                first_page_search = (
-                    initial_cursor is None
-                    and bool(active_query.search_table_sql)
-                    and not active_query.has_multi_branches
-                    and active_query.claims_scope is None
-                    and not active_query.ilike_clause
-                )
-                cursor_filter_cb = (
-                    (lambda cur: _nearby_cursor_filter(cur, key_column=geo_office.nearby_cursor_key_column(True)))
-                    if active_query.use_office_identity
-                    else _nearby_cursor_filter
-                )
-                async with nearest_first_pages(conn, first_page_search):
-                    return await collect_nearby_page_rows(
-                        conn,
-                        active_query,
-                        active_params,
-                        initial_cursor,
-                        target_identities,
-                        {"use_search_page": use_search_page, "legacy_page_clauses": legacy_page_clauses},
-                        cursor_filter_cb,
-                        fetch_nearby_batch,
-                    )
-
-            return await provider_autocomplete_sql.fetch_nearby_rows_with_fallbacks(
-                provider_autocomplete_sql.NearbyFallbackContext(
-                    database=db,
-                    request_session=request_session,
-                    nearby_query=nearby_query,
-                    query_params_by_name=query_parameters_by_name,
-                    parsed_query=parsed_near_q,
-                    limit=limit,
-                    fetch_page_fn=_fetch_page,
-                    can_run_fallbacks=bool(
-                        parsed_near_q is not None
-                        and near_exact_npi is None
-                        and not cursor_raw
-                        and not is_count_only
-                        and not nearby_query.has_multi_branches
-                    ),
-                    list_connection_fn=_provider_list_connection,
-                )
-            )
-
-        async def fetch_exact_total() -> int:
-            """Count exact provider-address matches without the page limit."""
-            if imported_statements is not None:
-                statement, parameters_by_name = imported_statements.count, imported_statements.parameters
-            else:
-                legacy_plan = (
-                    (plan_member_sql, extra_filters)
-                    if plan_member_sql and (plan_scope_parameters or is_pure_po_geo)
-                    else None
-                )
-                statement = text(build_native_nearby_count_sql(nearby_query, legacy_plan=legacy_plan))
-                parameters_by_name = query_parameters_by_name
-            async with _provider_list_connection(db, import_context, request_session) as conn:
-                count_records = await conn.all(statement, **parameters_by_name)
-            if not count_records:
-                return 0
-            count_mapping = getattr(count_records[0], "_mapping", None)
-            total_count_value = count_mapping.get("total_count") if count_mapping is not None else count_records[0][0]
-            return int(total_count_value or 0)
-
-        if is_count_only:
-            return response.json({"rows": await fetch_exact_total()}, default=str)
-        # A total holds only for the plan snapshots, filter year and code mappings it was counted with.
-        counted_with = (
-            *po_npi.append_po_counted_with(
-                (plan_scope_parameters, dynamic_code_parameters_by_name), po_scope, provider_search
-            ),
-            *geo_office.office_counted_with_suffix(nearby_query.use_office_identity, nearby_query.search_table_sql),
-        )
-        carried_total = carried_cursor_total(cursor_raw, counted_with) if initial_cursor is not None else None
-
-        async def fetch_page_total(page_rows: Sequence[Any] | None = None) -> int:
-            """Reuse cursor/page total and skip empty page-1 recount."""
-            known_total = resolved_page_total(carried_total, page_rows, has_cursor=initial_cursor is not None)
-            return known_total if known_total is not None else await fetch_exact_total()
-
-        if imported_statements is not None:
-            res_q = await fetch_nearby_rows()
-            total_count = resolved_page_total(None, res_q, has_cursor=True) if include_total else None
-            if include_total and total_count is None:
-                raise RuntimeError("custom-import geo count is required")
-        elif not include_total or not is_pagination_requested:
-            res_q, total_count = await fetch_nearby_rows(), None
-        elif nearby_query.ilike_clause or nearby_query.claims_scope or current_network_address_scope() is not None:
-            res_q = await fetch_nearby_rows()
-            total_count = await fetch_page_total(res_q)
-        else:
-            res_q, total_count = await gather_reader_calls(db, fetch_nearby_rows(), fetch_page_total())
-
-        for provider_record in res_q:
-            row_mapping = getattr(provider_record, "_mapping", None)
-            if row_mapping is not None:
-                geo_office.accumulate_near_mapping_row(
-                    providers_by_identity,
-                    dict(row_mapping),
-                    nearby_query=nearby_query,
-                    populate_row=_populate_near_provider_mapping,
-                    taxonomy_columns=NPIDataTaxonomy.__table__.columns,
-                )
-                continue
-
-            # Fallback for positional row types. Keep this defensive to avoid crashes
-            # when result shape differs from model column expectations.
-            row_len = len(provider_record)
-            if row_len <= 1:
-                continue
-
-            provider_by_field = {"taxonomy_list": []}
-            count = 1
-            provider_by_field["distance"] = provider_record[count]
-
-            for column in NPIAddress.__table__.columns:
-                count += 1
-                if count >= row_len:
-                    break
-                if column.key in PUBLIC_ADDRESS_EXCLUDED_COLUMNS:
-                    continue
-                provider_by_field[column.key] = provider_record[count]
-            for column in NPIData.__table__.columns:
-                count += 1
-                if count >= row_len:
-                    break
-                if column.key in {
-                    "npi",
-                    "checksum",
-                    "do_business_as_text",
-                    *PUBLIC_NPI_EXCLUDED_COLUMNS,
-                }:
-                    continue
-                provider_by_field[column.key] = provider_record[count]
-
-            npi_value = provider_by_field.get("npi")
-            if npi_value is None:
-                continue
-            address_key_value = provider_by_field.get("address_key")
-            identity = (int(npi_value), str(address_key_value or "").lower())
-            if identity in providers_by_identity:
-                provider_by_field = providers_by_identity[identity]
-            taxonomy_by_field = {}
-            for column in NPIDataTaxonomy.__table__.columns:
-                count += 1
-                if count >= row_len:
-                    break
-                if column.key in ("npi", "checksum"):
-                    continue
-                taxonomy_by_field[column.key] = provider_record[count]
-            if taxonomy_by_field and taxonomy_by_field not in provider_by_field["taxonomy_list"]:
-                provider_by_field["taxonomy_list"].append(taxonomy_by_field)
-
-            providers_by_identity[identity] = provider_by_field
-
-        all_provider_results = list(providers_by_identity.values())
-        total_count = provider_autocomplete_sql.adjusted_nearby_total(total_count, len(all_provider_results))
-        has_more = is_pagination_requested and len(all_provider_results) > limit
-        provider_results = all_provider_results[:limit]
-        office_hydration = await geo_office.prepare_near_office_page_hydration(
-            provider_results,
-            nearby=nearby_query,
-            query_parameters_by_name=query_parameters_by_name,
-            connection_factory=lambda: _provider_list_connection(db, import_context, request_session),
-            populate_row=_populate_near_provider_mapping,
-            view_mode=view_mode,
-            min_score=min_score,
-            apply_statuses=lambda rows: _apply_location_statuses(
-                rows, session=request_session, use_request_session=True
-            ),
-        )
-        next_cursor, next_import_anchor_parts = geo_office.build_near_next_cursor(
-            provider_results,
-            has_more=has_more,
-            use_office_identity=nearby_query.use_office_identity,
-            is_imported=imported_statements is not None,
-            cursor_state=(cursor_scope, include_total, total_count, counted_with),
-            encode_cursor=_encode_nearby_cursor,
-        )
-        geo_office.strip_near_cursor_and_office_fields(provider_results, _add_canonical_contact_fields_to_address)
-        if view_mode != "card":
-            provider_results = await geo_office.project_near_provider_network_metadata(
-                provider_results,
-                hydration_plan=office_hydration,
-                project_metadata=_project_provider_network_metadata,
-                session=request_session,
-            )
-        else:
-            geo_office.strip_internal_geo_office_fields(provider_results)
-        _redact_internal_address_fields(provider_results)
-        if view_mode == "card":
-            provider_results = [_provider_card_from_mapping(provider_result) for provider_result in provider_results]
-        if is_pagination_requested:
-            response_by_key = {
-                "items": provider_results,
-                "total_count": int(total_count) if total_count is not None else None,
-                "next_cursor": next_cursor,
-                "has_more": bool(has_more),
-                "result_identity": ["npi", "address_key"],
-            }
-            if imported_statements is not None:
-                response_by_key["_custom_import_next_anchor"] = next_import_anchor_parts
-            return response.json(response_by_key, default=str)
-        return response.json(provider_results, default=str)
 
 
 @blueprint.get("/id/<npi>/full_taxonomy")
 async def get_full_taxonomy_list(_request, npi):
-    """Return all NUCC taxonomy details attached to one NPI."""
-    taxonomy_rows = []
-    npi = int(npi)
-    # plan_data = await db.select(
-    #     [Plan.marketing_name, Plan.plan_id, PlanAttributes.full_plan_id, Plan.year]).select_from(
-    #     Plan.join(PlanAttributes, ((Plan.plan_id == func.substr(PlanAttributes.full_plan_id, 1, 14)) & (
-    #                 Plan.year == PlanAttributes.year)))). \
-    #     group_by(PlanAttributes.full_plan_id, Plan.plan_id, Plan.marketing_name, Plan.year).all()
-    stmt = (
-        select(NPIDataTaxonomy, NUCCTaxonomy)
-        .where(NPIDataTaxonomy.npi == npi)
-        .where(NUCCTaxonomy.code == NPIDataTaxonomy.healthcare_provider_taxonomy_code)
-    )
-    result = await db.execute(stmt)
-    for taxonomy, nucc in result.all():
-        payload = taxonomy.to_json_dict()
-        payload["nucc_taxonomy"] = nucc.to_json_dict()
-        taxonomy_rows.append(payload)
-    return response.json(taxonomy_rows)
-
-
-@dataclass(frozen=True)
-class _ProviderProfileQuery:
-    include_evidence: bool
-    include_sensitive: bool
-    page_category: str | None
-    requested_generation_id: str | None
-    page_limit: int
-    page_offset: int
-    requested_categories: tuple[str, ...]
-    min_address_sources: int = 0
-    min_address_score: int = 0
-    strict_address_score: bool = False
-    include_sources: bool = False
-    debug: bool = False
-    has_explicit_category_filter: bool = False
-
-
-class _ProviderProfileQueryError(ValueError):
-    def __init__(
-        self,
-        error_code: str,
-        message: str,
-        *,
-        status: int = 400,
-        **details_by_key: Any,
-    ) -> None:
-        super().__init__(message)
-        self.status = status
-        self.response_by_key = {
-            "error": error_code,
-            "message": message,
-            **details_by_key,
-        }
-
-
-def _provider_profile_error_response(
-    error_code: str,
-    message: str,
-    *,
-    status: int = 400,
-    **details_by_key: Any,
-) -> Any:
-    return response.json(
-        {"error": error_code, "message": message, **details_by_key},
-        status=status,
-    )
-
-
-def _provider_profile_generation_id(
-    request_args: Any,
-) -> str | None:
-    generation_id = _normalize_text_filter(
-        request_args.get("generation_id"),
-        param_name="generation_id",
-        max_length=64,
-    )
-    if generation_id is None:
-        return None
-    generation_id = generation_id.lower()
-    if re.fullmatch(r"[0-9a-f]{64}", generation_id) is None:
-        raise _ProviderProfileQueryError(
-            "invalid_profile_generation_id",
-            "generation_id must be a 64-character hexadecimal value",
-        )
-    return generation_id
-
-
-def _assert_provider_profile_query_scope(
-    request_args: Any,
-    page_category: str | None,
-    requested_generation_id: str | None,
-    raw_categories: Any,
-) -> None:
-    if page_category and raw_categories:
-        raise _ProviderProfileQueryError(
-            "conflicting_profile_parameters",
-            "category and categories cannot be used together",
-        )
-    has_page_window = any(
-        request_args.get(parameter_name) not in (None, "", "null") for parameter_name in ("limit", "offset")
-    )
-    if has_page_window and page_category is None:
-        raise _ProviderProfileQueryError(
-            "profile_category_required",
-            "limit and offset require the category parameter",
-        )
-    if requested_generation_id and page_category is None:
-        raise _ProviderProfileQueryError(
-            "profile_category_required",
-            "generation_id requires the category parameter",
-        )
-
-
-def _provider_profile_requested_categories(
-    raw_categories: Any,
-    page_category: str | None,
-) -> tuple[str, ...]:
-    requested_categories = (
-        (page_category,)
-        if page_category
-        else tuple(field_value.strip() for field_value in str(raw_categories).split(",") if field_value.strip())
-        if raw_categories
-        else tuple(STANDARD_CATEGORIES)
-    )
-    unknown_categories = sorted(set(requested_categories) - set(STANDARD_CATEGORIES))
-    if unknown_categories:
-        raise _ProviderProfileQueryError(
-            "invalid_profile_categories",
-            "unknown provider profile categories",
-            unknown_categories=unknown_categories,
-            allowed_categories=list(STANDARD_CATEGORIES),
-        )
-    return requested_categories
-
-
-def _provider_profile_query_from_args(request_args: Any) -> _ProviderProfileQuery:
-    page_category = _normalize_text_filter(request_args.get("category"), param_name="category", max_length=64)
-    requested_generation_id = _provider_profile_generation_id(request_args)
-    raw_categories = request_args.get("categories")
-    _assert_provider_profile_query_scope(request_args, page_category, requested_generation_id, raw_categories)
-    include_evidence, include_sources, is_debug, has_explicit_category_filter = profile_query_flags(
-        request_args, page_category, raw_categories, _is_truthy_arg
-    )
-    return _ProviderProfileQuery(
-        min_address_sources=parse_min_address_sources(request_args),
-        min_address_score=parse_min_address_score_with_flag(request_args)[0],
-        strict_address_score=is_strict_address_score(request_args),
-        include_evidence=include_evidence,
-        include_sources=include_sources,
-        debug=is_debug,
-        has_explicit_category_filter=has_explicit_category_filter,
-        include_sensitive=_is_truthy_arg(request_args.get("include_sensitive"), default=False),
-        page_category=page_category,
-        requested_generation_id=requested_generation_id,
-        page_limit=_parse_bounded_int(request_args.get("limit"), param_name="limit", default=25, minimum=1, maximum=50),
-        page_offset=_parse_bounded_int(
-            request_args.get("offset"), param_name="offset", default=0, minimum=0, maximum=1_000_000
-        ),
-        requested_categories=_provider_profile_requested_categories(raw_categories, page_category),
-    )
-
-
-def _compose_requested_provider_profile(
-    normalized_npi: int,
-    state_projection: Mapping[str, Any] | None,
-    fhir_record_by_key: Mapping[str, Any] | None,
-    query: _ProviderProfileQuery,
-) -> dict[str, Any] | None:
-    profile_composer = compose_source_filtered_profile if query.min_address_sources else compose_provider_profile
-    profile_by_key = profile_composer(
-        normalized_npi,
-        state_projection=state_projection,
-        fhir_profile=(fhir_record_by_key.get("profile") if fhir_record_by_key else None),
-        requested_categories=list(query.requested_categories),
-        include_sensitive=query.include_sensitive,
-        page_category=query.page_category,
-        page_limit=query.page_limit,
-        page_offset=query.page_offset,
-        **({"min_address_sources": query.min_address_sources} if query.min_address_sources else {}),
-    )
-    if profile_by_key is None:
-        return None
-    fhir_profile_by_key = (
-        fhir_record_by_key.get("profile")
-        if fhir_record_by_key and isinstance(fhir_record_by_key.get("profile"), Mapping)
-        else None
-    )
-    if isinstance(fhir_profile_by_key, Mapping) and "profile_as_of" in fhir_profile_by_key:
-        profile_by_key = dict(profile_by_key)
-        profile_by_key["profile_as_of"] = _serialize_provider_directory_profile_as_of(
-            fhir_profile_by_key.get("profile_as_of")
-        )
-    return profile_by_key
-
-
-def _provider_profile_generation_error(
-    profile_by_key: Mapping[str, Any],
-    requested_generation_id: str | None,
-) -> Any | None:
-    if requested_generation_id is None or profile_by_key["generation_id"] == requested_generation_id:
-        return None
-    return _provider_profile_error_response(
-        "provider_profile_generation_changed",
-        "The provider profile changed; restart category pagination.",
-        status=409,
-        requested_generation_id=requested_generation_id,
-        current_generation_id=profile_by_key["generation_id"],
-    )
-
-
-def _provider_profile_response_by_key(
-    normalized_npi: int,
-    state_projection: Mapping[str, Any] | None,
-    fhir_record_by_key: Mapping[str, Any] | None,
-    profile_by_key: dict[str, Any],
-    query: _ProviderProfileQuery,
-) -> dict[str, Any]:
-    returned_profile_by_key = (
-        profile_by_key
-        if query.include_sources
-        else project_lean_provider_profile(profile_by_key, preserve_empty_categories=query.has_explicit_category_filter)
-    )
-    response_by_key: dict[str, Any] = {"npi": normalized_npi, "provider_profile": returned_profile_by_key}
-    if not query.include_evidence:
-        return response_by_key
-    evidence_by_key = compose_provider_profile_evidence(
-        state_projection=state_projection,
-        fhir_evidence=(fhir_record_by_key.get("evidence") if fhir_record_by_key else None),
-        provider_profile=profile_by_key,
-        page_category=query.page_category,
-    )
-    if evidence_by_key is None:
-        return response_by_key
-    if query.min_address_sources:
-        evidence_by_key = _without_uncounted_postal_addresses(evidence_by_key)
-    if "profile_as_of" in profile_by_key:
-        evidence_by_key = dict(evidence_by_key)
-        evidence_by_key["profile_as_of"] = profile_by_key["profile_as_of"]
-    response_by_key["provider_profile_evidence"] = evidence_by_key
-    return response_by_key
+    """Return all NUCC taxonomy records linked to one NPI."""
+    return await run_full_taxonomy_list(_request, npi)
 
 
 @blueprint.get("/id/<npi>/profile")
 async def get_provider_profile(request, npi):
     """Return one categorized profile composed across reviewed public sources."""
-    if not profile_artifact.is_valid_npi(npi):
-        return _provider_profile_error_response(
-            "invalid_npi",
-            "npi must be a valid 10-digit National Provider Identifier",
-        )
-    query_args_by_name = _provider_profile_query_args(request.args)
-    try:
-        query = _provider_profile_query_from_args(query_args_by_name)
-    except _ProviderProfileQueryError as exc:
-        return response.json(exc.response_by_key, status=exc.status)
-    normalized_npi = int(npi)
-    async with provider_profile_read_snapshot(db, _runtime_db_schema()) as session:
-        await warm_profile_specialty_cache(session)
-        state_projection = await fetch_provider_profile_projection(normalized_npi)
-        fhir_profile_map = await _fetch_provider_directory_profile_map(
-            [normalized_npi],
-            include_evidence=query.include_evidence,
-        )
-    fhir_record_by_key = fhir_profile_map.get(normalized_npi)
-    profile_by_key = _compose_requested_provider_profile(
-        normalized_npi,
-        state_projection,
-        fhir_record_by_key,
-        query,
-    )
-    if profile_by_key is None:
-        return _provider_profile_error_response(
-            "provider_profile_not_found",
-            "No reviewed provider profile facts are available for this NPI.",
-            status=404,
-            npi=normalized_npi,
-        )
-    generation_error = _provider_profile_generation_error(
-        profile_by_key,
-        query.requested_generation_id,
-    )
-    if generation_error is not None:
-        return generation_error
-    return response.json(
-        _provider_profile_response_by_key(
-            normalized_npi,
-            state_projection,
-            fhir_record_by_key,
-            profile_by_key,
-            query,
-        )
-    )
+    return await run_provider_profile(request, npi)
 
 
 @blueprint.get("/id/<npi>/provider-directory-observations")
 async def get_provider_directory_observations(request, npi):
     """Return retained, non-certified Provider Directory observations for one NPI."""
-    if not profile_artifact.is_valid_npi(npi):
-        return response.json(
-            {
-                "error": "invalid_npi",
-                "message": "npi must be a valid 10-digit National Provider Identifier",
-            },
-            status=400,
-        )
-    normalized_npi = int(npi)
-    return response.json(
-        {
-            "npi": normalized_npi,
-            "completeness": "best_effort",
-            "certified": False,
-            "observations": await _fetch_provider_directory_observations(
-                normalized_npi,
-                session=_request_session(request),
-            ),
-        },
-        default=str,
-    )
+    return await run_provider_directory_observations(request, npi)
 
 
 @blueprint.get("/plans_by_npi/<npi>")
 async def get_plans_by_npi(request, npi):
     """Return issuer plan links or scoped canonical plan releases recorded for one NPI."""
-    if plan_scope_selection.has_plan_scope_args(getattr(request, "args", None)):
-        return await plan_scope_selection.serve_scoped_plans_by_npi(request, npi)
-    npi_plan_rows = []
-    plan_rows = []
-    issuer_rows = []
-    npi = int(npi)
-
-    query = (
-        db.select(PlanNPIRaw, Issuer)
-        .where(Issuer.issuer_id == PlanNPIRaw.issuer_id)
-        .where(PlanNPIRaw.npi == npi)
-        .order_by(PlanNPIRaw.issuer_id.desc())
-    )
-
-    for plan_raw, issuer in await query.all():
-        npi_plan_rows.append({"npi_info": plan_raw.to_json_dict(), "issuer_info": issuer.to_json_dict()})
-
-    return response.json({"npi_data": npi_plan_rows, "plan_data": plan_rows, "issuer_data": issuer_rows})
-
-
-def _normalize_npi_batch_npis(raw_npis: Any) -> list[int]:
-    """Validate the shared native batch identity list."""
-    from api.provider_batch import normalize_batch_npis
-
-    return normalize_batch_npis(raw_npis)
-
-
-def _bounded_npi_batch_integer(
-    raw_body: Mapping[str, Any],
-    field_name: str,
-    *,
-    default: int,
-    minimum: int,
-    maximum: int,
-) -> int:
-    """Read one bounded integer option without accepting booleans."""
-    field_value = raw_body.get(field_name, default)
-    if isinstance(field_value, bool) or not isinstance(field_value, int) or not minimum <= field_value <= maximum:
-        raise sanic.exceptions.InvalidUsage(f"{field_name} must be an integer between {minimum} and {maximum}")
-    return field_value
-
-
-def _npi_batch_boolean_map(raw_body: Mapping[str, Any]) -> dict[str, bool]:
-    boolean_option_map: dict[str, bool] = {}
-    for option_name in ("include_sources", "include_evidence"):
-        option_value = raw_body.get(option_name, False)
-        if not isinstance(option_value, bool):
-            raise sanic.exceptions.InvalidUsage(f"{option_name} must be a boolean")
-        boolean_option_map[option_name] = option_value
-    return boolean_option_map
-
-
-def _normalize_npi_batch_request(raw_body: Any) -> dict[str, Any]:
-    """Validate the shared finite native batch request."""
-    from api.provider_batch import normalize_native_batch_request
-
-    return normalize_native_batch_request(raw_body)
-
-
-async def _rank_npi_batch_addresses(
-    npis: Sequence[int],
-    *,
-    session: Any,
-    **options: Any,
-) -> dict[int, list[dict[str, Any]]]:
-    """Use shared batch logic while retaining the endpoint compatibility boundary."""
-    from api.provider_batch import rank_batch_addresses
-
-    return await rank_batch_addresses(npis, session, **options)
-
-
-async def _hydrate_npi_batch_addresses(
-    npis: Sequence[int],
-    ranked_addresses_by_npi: Mapping[int, Sequence[Mapping[str, Any]]],
-    *,
-    address_limit: int,
-    address_offset: int,
-    include_sources: bool,
-    include_evidence: bool,
-    session: Any,
-) -> dict[int, list[dict[str, Any]]]:
-    """Use shared batch logic while retaining the endpoint compatibility boundary."""
-    from api.provider_batch import hydrate_batch_addresses
-
-    return await hydrate_batch_addresses(
-        npis, ranked_addresses_by_npi, address_limit, address_offset, include_sources, include_evidence, session
-    )
-
-
-def _npi_batch_dba_names(
-    provider_detail_map: Mapping[str, Any],
-    other_names: Sequence[Mapping[str, Any]],
-) -> list[str]:
-    """Use the shared native batch name projection."""
-    from api.provider_batch import native_batch_dba_names
-
-    return native_batch_dba_names(provider_detail_map, other_names)
-
-
-def _npi_batch_provider_result(
-    npi: int,
-    provider_detail_map: Mapping[str, Any] | None,
-    ranked_addresses: Sequence[Mapping[str, Any]],
-    selected_addresses: Sequence[Mapping[str, Any]],
-    other_names: Sequence[Mapping[str, Any]],
-    enrichment: Mapping[str, Any] | None,
-    batch_params: Mapping[str, Any],
-    *,
-    authorized_without_addresses: bool = False,
-) -> tuple[dict[str, Any], bool]:
-    """Use shared batch logic while retaining the endpoint compatibility boundary."""
-    from api.provider_batch import batch_provider_result
-
-    return batch_provider_result(
-        npi,
-        provider_detail_map,
-        ranked_addresses,
-        selected_addresses,
-        other_names,
-        enrichment,
-        batch_params,
-        authorized_without_addresses,
-    )
-
-
-async def _build_npi_batch_payload(batch_params: Mapping[str, Any], *, session: Any = None) -> dict[str, Any]:
-    """Assemble summaries through the existing set-based native pipeline."""
-    from api.provider_batch import build_native_batch_payload
-
-    return await build_native_batch_payload(batch_params, session=session)
+    return await run_plans_by_npi(request, npi)
 
 
 @blueprint.post("/id/batch")
