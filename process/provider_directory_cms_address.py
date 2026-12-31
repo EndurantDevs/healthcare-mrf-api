@@ -41,6 +41,15 @@ _DOMAIN = b"provider-directory-cms-native-address-input-v1\0"
 _RECIPE = {"refresh_mode": "full", "serving_only_refresh": False, "test_mode": False, "publish": True}
 _MODULES = (
     "process.provider_directory_fhir",
+    "process.importers.provider_directory",
+    "process.importers.provider_directory.compat",
+    "process.importers.provider_directory.options",
+    "process.importers.provider_directory.pagination",
+    "process.importers.provider_directory.pagination.models",
+    "process.importers.provider_directory.pagination.urls",
+    "process.importers.provider_directory.publication",
+    "process.importers.provider_directory.publication.models",
+    "process.importers.provider_directory.publication.sql_builders",
     "process.provider_directory_address_overlay_collapse",
     "process.provider_directory_address_overlay_components",
     "process.provider_directory_cms_overlay_projection",
