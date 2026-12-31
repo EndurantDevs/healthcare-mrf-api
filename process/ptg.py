@@ -5604,62 +5604,9 @@ class _ReusedSharedV3AllowedContext:
 
 def _shared_v3_publisher_sources(source_root: Path, *, include_provider_graph_v4: bool) -> tuple[Path, ...]:
     """Return sources whose bytes define the shared publisher identity."""
-    publisher_sources = (
-        source_root / "ptg.py",
-        source_root / "ptg_parts" / "copy_load.py",
-        source_root / "ptg_parts" / "rust_scanner.py",
-        source_root / "ptg_parts" / "ptg2_manifest_publish.py",
-        source_root / "ptg_parts" / "ptg2_provider_quarantine.py",
-        source_root / "ptg_parts" / "ptg2_serving_binary_v3.py",
-        source_root / "ptg_parts" / "ptg2_serving_binary_v3_code_sets.py",
-        source_root / "ptg_parts" / "ptg2_serving_binary_v3_primitives.py",
-        source_root / "ptg_parts" / "ptg2_serving_binary_v3_types.py",
-        source_root / "ptg_parts" / "ptg2_shared_audit.py",
-        source_root / "ptg_parts" / "ptg2_shared_block_copy.py",
-        source_root / "ptg_parts" / "ptg2_shared_blocks.py",
-        source_root / "ptg_parts" / "ptg2_shared_finalize.py",
-        source_root / "ptg_parts" / "ptg2_shared_graph.py",
-        source_root / "ptg_parts" / "ptg2_shared_price.py",
-        source_root / "ptg_parts" / "ptg2_shared_publish.py",
-        source_root / "ptg_parts" / "ptg2_shared_reuse.py",
-        source_root / "ptg_parts" / "ptg2_shared_snapshot_publish.py",
-        source_root / "ptg_parts" / "ptg2_source_witness.py",
-        source_root / "ptg_parts" / "ptg2_source_witness_codec.py",
-        source_root / "ptg_parts" / "ptg2_source_witness_contract.py",
-    )
-    if not include_provider_graph_v4:
-        return publisher_sources
-    return publisher_sources + (
-        source_root.parent / "api" / "ptg2_code_filters.py",
-        source_root / "ptg_parts" / "ptg2_v4_audit.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_map_digest.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_map_sidecars.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_map_sql.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_mapping_receipt.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_mapping_summary.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_maps.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_native.py",
-        source_root / "ptg_parts" / "ptg2_v4_finalizer_publish.py",
-        source_root / "ptg_parts" / "ptg2_v4_graph_compiler.py",
-        source_root / "ptg_parts" / "ptg2_v4_preflight.py",
-        source_root / "ptg_parts" / "ptg2_v4_snapshot_maps.py",
-        source_root / "ptg_parts" / "ptg2_v4_taxonomy_candidates.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_binding.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_aggregate_reuse.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_artifact.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_binding_vector.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_copy.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_files.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_observations.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_persisted.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_preflight.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_projection.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_publish.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_seal_validation.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_stage.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_target_preflight.py",
-        source_root / "ptg_parts" / "ptg2_tax_identity_source_validation.py",
-    )
+    from process.ptg_pipeline.publish import shared_v3_publisher_sources
+
+    return shared_v3_publisher_sources(source_root, include_provider_graph_v4=include_provider_graph_v4)
 
 
 def _shared_v3_publisher_digest(
