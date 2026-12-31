@@ -3,6 +3,7 @@
 
 import json
 
+from process.network_phase_transactions import fetch_parallel_row
 from process.provider_directory_compact_edition import compact_edition_tables
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
@@ -164,7 +165,8 @@ async def try_fill_compact_v2_stage(connection, compact_schema, staging_relation
         reference_tokens=tables.relation("reference_tokens"),
     )
     summary = await drain_operation(
-        connection.fetchrow(
+        fetch_parallel_row(
+            connection,
             query,
             dataset_id,
             RESOURCE_TYPES,

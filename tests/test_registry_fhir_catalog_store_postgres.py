@@ -936,5 +936,66 @@ async def test_prepare_skips_deferred_indexing_for_resumed_checkpointed_candidat
     assert index_calls == []
 
 
+@pytest.mark.asyncio
+async def test_replace_mode_skips_identical_updates_without_dead_tuples(storage_database):
+    """Idempotent replace writes skip unchanged rows across multi-column and single-column tables."""
+    fixture = storage_database
+    candidate = await target(fixture)
+    network_relation = f'"{candidate.schema_name}".registry_fhir_catalog_network'
+    initial_rows = [
+        (NEW, 1, "Network One", '["One"]', False, 1, None, "network one\none"),
+        (NEW, 2, "Network Two", '["Two"]', False, 1, ["medical"], "network two\ntwo"),
+    ]
+    first_receipt = await load(fixture, candidate, "registry_fhir_catalog_network", initial_rows)
+    assert first_receipt["affected_rows"] == 2
+    initial_ctids = {
+        row["network_id"]: str(row["ctid"])
+        for row in await fixture.connection.fetch(f"SELECT network_id, ctid::text AS ctid FROM {network_relation}")
+    }
+
+    noop_receipt = await load(fixture, candidate, "registry_fhir_catalog_network", initial_rows)
+    assert noop_receipt["input_rows"] == 2 and noop_receipt["affected_rows"] == 0
+    assert (
+        await fixture.connection.fetchval(
+            "SELECT pg_stat_get_dead_tuples($1::regclass)",
+            f'"{candidate.schema_name}".registry_fhir_catalog_network',
+        )
+        == 0
+    )
+    after_noop_ctids = {
+        row["network_id"]: str(row["ctid"])
+        for row in await fixture.connection.fetch(f"SELECT network_id, ctid::text AS ctid FROM {network_relation}")
+    }
+    assert after_noop_ctids == initial_ctids
+
+    mixed_rows = [
+        initial_rows[0],
+        (NEW, 2, "Network Two", '["Two"]', False, 1, None, "network two\ntwo"),
+        (NEW, 3, "Network Three", "[]", False, 1, ["dental"], "network three"),
+    ]
+    mixed_receipt = await load(fixture, candidate, "registry_fhir_catalog_network", mixed_rows)
+    assert mixed_receipt["input_rows"] == 3 and mixed_receipt["affected_rows"] == 2
+    after_mixed_ctids = {
+        row["network_id"]: str(row["ctid"])
+        for row in await fixture.connection.fetch(f"SELECT network_id, ctid::text AS ctid FROM {network_relation}")
+    }
+    assert after_mixed_ctids[1] == initial_ctids[1]
+    assert after_mixed_ctids[2] != initial_ctids[2]
+    assert await fixture.connection.fetchval(f"SELECT benefit_codes FROM {network_relation} WHERE network_id=2") is None
+
+    obs_relation = f'"{candidate.schema_name}".registry_fhir_catalog_observation'
+    obs_row = (SOURCE, "Organization", "org-1", "organization", 0, '{"a":1,"b":2}')
+    assert (await load(fixture, candidate, "registry_fhir_catalog_observation", [obs_row]))["affected_rows"] == 1
+    obs_ctid = await fixture.connection.fetchval(f"SELECT ctid::text FROM {obs_relation}")
+    reordered_json_obs = (SOURCE, "Organization", "org-1", "organization", 0, '{"b": 2, "a": 1}')
+    assert (await load(fixture, candidate, "registry_fhir_catalog_observation", [reordered_json_obs]))[
+        "affected_rows"
+    ] == 0
+    assert await fixture.connection.fetchval(f"SELECT ctid::text FROM {obs_relation}") == obs_ctid
+    updated_obs = (SOURCE, "Organization", "org-1", "organization", 0, '{"a":1,"b":3}')
+    assert (await load(fixture, candidate, "registry_fhir_catalog_observation", [updated_obs]))["affected_rows"] == 1
+    assert await fixture.connection.fetchval(f"SELECT document_json->>'b' FROM {obs_relation}") == "3"
+
+
 async def _empty_cm():
     yield

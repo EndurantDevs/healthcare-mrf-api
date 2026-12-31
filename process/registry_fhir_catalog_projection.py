@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
@@ -15,7 +15,9 @@ from process.registry_fhir_catalog_extraction import (
     DEFAULT_BYTES,
     MAX_BYTES,
     FHIRCatalogOrganization,
+    fhir_catalog_json_byte_len,
     fhir_catalog_json_bytes,
+    fhir_catalog_json_text,
     fhir_catalog_text,
 )
 from process.registry_network_catalog_read import catalog_binding_document
@@ -75,12 +77,16 @@ class FHIRCatalogProjectionBatch:
     unresolved_relationships: int
 
 
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_RESOURCE_ID_RE = re.compile(r"[A-Za-z0-9.-]{1,64}")
+
+
 def _fail():
     raise FHIRCatalogProjectionError("registry_fhir_catalog_projection_invalid")
 
 
 def _digest(value):
-    if type(value) is not str or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+    if type(value) is not str or _DIGEST_RE.fullmatch(value) is None:
         _fail()
     return value
 
@@ -92,7 +98,7 @@ def _network_id(value):
 
 
 def _resource_id(value):
-    if type(value) is not str or re.fullmatch(r"[A-Za-z0-9.-]{1,64}", value) is None:
+    if type(value) is not str or _RESOURCE_ID_RE.fullmatch(value) is None:
         _fail()
     return value
 
@@ -201,12 +207,61 @@ def _legacy_alias_map(context):
     return aliases_by_organization
 
 
-def _binding_id(context, resource_id):
-    key_by_field = {**asdict(context.coordinates), "organization_id": resource_id}
-    return uuid5(NAMESPACE_URL, "registry-fhir-catalog/source-binding/v1:" + _json(key_by_field))
+def _json_string_encoded_bytes(encoded_str, utf8_byte_len):
+    """Exact UTF-8 byte length of json.dumps(encoded_str, ensure_ascii=False) for an encoded JSON string."""
+    return utf8_byte_len + 2 + encoded_str.count('"') + encoded_str.count("\\")
 
 
-def _binding_document(context, organization, aliases_by_organization, metadata_sha256):
+def _binding_row_output_bytes(network_id, source_id_json_bytes, encoded_document, document_utf8_bytes):
+    return (
+        111
+        + source_id_json_bytes
+        + len(str(network_id))
+        + _json_string_encoded_bytes(encoded_document, document_utf8_bytes)
+    )
+
+
+def _relationship_row_output_bytes(
+    network_id,
+    source_id_json_bytes,
+    company_id,
+    group_id,
+    search_pair_json_bytes,
+    encoded_document,
+    document_utf8_bytes,
+):
+    return (
+        246
+        + source_id_json_bytes
+        + len(str(network_id))
+        + (38 if company_id is not None else 4)
+        + (38 if group_id is not None else 4)
+        + search_pair_json_bytes
+        + _json_string_encoded_bytes(encoded_document, document_utf8_bytes)
+    )
+
+
+def _binding_id(context, resource_id, *, coordinates_by_field=None, binding_ids_by_resource=None):
+    if binding_ids_by_resource is not None and resource_id in binding_ids_by_resource:
+        return binding_ids_by_resource[resource_id]
+    coordinates = asdict(context.coordinates) if coordinates_by_field is None else coordinates_by_field
+    key_by_field = {**coordinates, "organization_id": resource_id}
+    identifier = uuid5(NAMESPACE_URL, "registry-fhir-catalog/source-binding/v1:" + _json(key_by_field))
+    if binding_ids_by_resource is not None:
+        binding_ids_by_resource[resource_id] = identifier
+    return identifier
+
+
+def _binding_document(
+    context,
+    organization,
+    aliases_by_organization,
+    metadata_sha256,
+    *,
+    binding_id=None,
+    coordinates_by_field=None,
+    accepted_at=None,
+):
     resource_id = organization.resource_id
     scope_by_field = {"organization_id": resource_id}
     if context.profile == "retained_normalized":
@@ -218,12 +273,17 @@ def _binding_document(context, organization, aliases_by_organization, metadata_s
         if alias is None:
             _fail()
         scope_by_field.update(legacy_uuid=alias[0], alias_scope=alias[1])
-    accepted_at = context.accepted_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    if accepted_at is None:
+        accepted_at = context.accepted_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    coordinates = asdict(context.coordinates) if coordinates_by_field is None else coordinates_by_field
+    resolved_binding_id = (
+        _binding_id(context, resource_id, coordinates_by_field=coordinates) if binding_id is None else binding_id
+    )
     return {
         "namespace": "source_binding",
-        "binding_id": str(_binding_id(context, resource_id)),
+        "binding_id": str(resolved_binding_id),
         "revision": 1,
-        **asdict(context.coordinates),
+        **coordinates,
         "source_key": resource_id,
         "source_scope": scope_by_field,
         "evidence_id": f"{context.source_generation}:Organization/{resource_id}",
@@ -234,9 +294,11 @@ def _binding_document(context, organization, aliases_by_organization, metadata_s
     }
 
 
-def _network_row(context, network_id, observations, canonical_by_field):
+def _network_row_with_size(context, network_id, observations, canonical_by_field):
     if canonical_by_field is None:
         observation = next((item for item in observations if item.name is not None), observations[0])
+        if observation.name is not None and type(observation.name) is not str:
+            _fail()
         canonical_by_field = {
             "display_name": observation.name or "Organization/" + observation.resource_id,
             "aliases": observation.aliases,
@@ -252,21 +314,142 @@ def _network_row(context, network_id, observations, canonical_by_field):
         or list(codes) != [code for code in ("medical", "dental", "vision") if code in codes]
     ):
         _fail()
-    return (
+    aliases_json, aliases_byte_len = fhir_catalog_json_text(aliases)
+    archived = canonical_by_field["archived"]
+    revision = canonical_by_field["revision"]
+    search_name = "\n".join((name, *aliases)).lower()
+    network_row = (
         context.metadata_generation,
         network_id,
         name,
-        _json(aliases),
-        canonical_by_field["archived"],
-        canonical_by_field["revision"],
+        aliases_json,
+        archived,
+        revision,
         codes,
-        "\n".join((name, *aliases)).lower(),
+        search_name,
     )
+    row_bytes = (
+        72
+        + len(str(network_id))
+        + _json_string_encoded_bytes(aliases_json, aliases_byte_len)
+        + (4 if archived else 5)
+        + len(str(revision))
+        + len(fhir_catalog_json_bytes((name, codes, search_name)))
+    )
+    return network_row, row_bytes
 
 
-def _relationship_rows(context, relationships, ids_by_organization, *, reviewed_binding_id=None):
-    relationship_rows, seen_by_id, unresolved = [], {}, 0
-    for relationship in relationships:
+def _network_row(context, network_id, observations, canonical_by_field):
+    return _network_row_with_size(context, network_id, observations, canonical_by_field)[0]
+
+
+@dataclass(slots=True)
+class _RelationshipRowState:
+    context: SourceCatalogContext
+    coordinates_by_field: dict | None
+    binding_ids_by_resource: dict | None
+    source_id_json_bytes: int
+    reviewed_binding_id: UUID | None = None
+    uuids_by_text: dict = field(default_factory=dict)
+
+
+def _cached_uuid(uuids_by_text, value):
+    if type(value) is str:
+        cached = uuids_by_text.get(value)
+        if cached is not None:
+            return cached
+        parsed = _uuid(value)
+        uuids_by_text[value] = parsed
+        return parsed
+    return _uuid(value)
+
+
+def _format_relationship_row(state, relationship, relationship_id, network_id, encoded_entry):
+    document = relationship.document
+    company, group = document.get("company"), document.get("group")
+    company_id = _cached_uuid(state.uuids_by_text, company["company_id"]) if company is not None else None
+    group_id = (
+        _cached_uuid(state.uuids_by_text, group["group_id"])
+        if group is not None and group.get("group_id") is not None
+        else None
+    )
+    if encoded_entry is not None:
+        encoded, doc_byte_len, search_pair_json_bytes = encoded_entry
+    else:
+        encoded, doc_byte_len = fhir_catalog_json_text(document)
+        search_pair_json_bytes = fhir_catalog_json_byte_len((relationship.company_search, relationship.plan_search))
+    if (
+        doc_byte_len > 32768
+        or type(relationship.company_search) is not str
+        or type(relationship.plan_search) is not str
+    ):
+        _fail()
+    context = state.context
+    binding_id = (
+        state.reviewed_binding_id
+        if state.reviewed_binding_id is not None
+        else _binding_id(
+            context,
+            relationship.network_resource_id,
+            coordinates_by_field=state.coordinates_by_field,
+            binding_ids_by_resource=state.binding_ids_by_resource,
+        )
+    )
+    row_bytes = _relationship_row_output_bytes(
+        network_id,
+        state.source_id_json_bytes,
+        company_id,
+        group_id,
+        search_pair_json_bytes,
+        encoded,
+        doc_byte_len,
+    )
+    relationship_row = (
+        context.metadata_generation,
+        relationship_id,
+        network_id,
+        context.coordinates.source_id,
+        context.source_generation,
+        binding_id,
+        company_id,
+        group_id,
+        relationship.company_search,
+        relationship.plan_search,
+        encoded,
+    )
+    return relationship_row, row_bytes
+
+
+def _relationship_rows_with_size(
+    context,
+    relationships,
+    ids_by_organization,
+    *,
+    reviewed_binding_id=None,
+    encoded_relationships=None,
+    coordinates_by_field=None,
+    binding_ids_by_resource=None,
+    source_id_json_bytes=None,
+):
+    state = _RelationshipRowState(
+        context=context,
+        coordinates_by_field=(
+            asdict(context.coordinates)
+            if coordinates_by_field is None and reviewed_binding_id is None
+            else coordinates_by_field
+        ),
+        binding_ids_by_resource=(
+            {} if binding_ids_by_resource is None and reviewed_binding_id is None else binding_ids_by_resource
+        ),
+        source_id_json_bytes=(
+            fhir_catalog_json_byte_len(context.coordinates.source_id)
+            if source_id_json_bytes is None
+            else source_id_json_bytes
+        ),
+        reviewed_binding_id=reviewed_binding_id,
+    )
+    relationship_rows, seen_by_id, unresolved, output_bytes = [], {}, 0, 0
+    for index, relationship in enumerate(relationships):
         if type(relationship) is not FHIRCatalogEnrichedRelationship:
             _fail()
         document = relationship.document
@@ -283,39 +466,24 @@ def _relationship_rows(context, relationships, ids_by_organization, *, reviewed_
             unresolved += 1
         if network_id is None:
             continue
-        company, group = document.get("company"), document.get("group")
-        company_id = _uuid(company["company_id"]) if company is not None else None
-        group_id = _uuid(group["group_id"]) if group is not None and group.get("group_id") is not None else None
-        encoded = _json(document)
-        if (
-            len(encoded.encode()) > 32768
-            or type(relationship.company_search) is not str
-            or type(relationship.plan_search) is not str
-        ):
-            _fail()
-        relationship_rows.append(
-            (
-                context.metadata_generation,
-                relationship_id,
-                network_id,
-                context.coordinates.source_id,
-                context.source_generation,
-                reviewed_binding_id
-                if reviewed_binding_id is not None
-                else _binding_id(context, relationship.network_resource_id),
-                company_id,
-                group_id,
-                relationship.company_search,
-                relationship.plan_search,
-                encoded,
-            )
+        encoded_entry = encoded_relationships[index] if encoded_relationships is not None else None
+        relationship_row, row_bytes = _format_relationship_row(
+            state, relationship, relationship_id, network_id, encoded_entry
         )
-    return tuple(sorted(relationship_rows, key=lambda row: row[1])), unresolved
+        output_bytes += row_bytes
+        relationship_rows.append(relationship_row)
+    return tuple(sorted(relationship_rows, key=lambda entry: entry[1])), unresolved, output_bytes
+
+
+def _relationship_rows(context, relationships, ids_by_organization, *, reviewed_binding_id=None):
+    rows, unresolved, _ = _relationship_rows_with_size(
+        context, relationships, ids_by_organization, reviewed_binding_id=reviewed_binding_id
+    )
+    return rows, unresolved
 
 
 def _metadata_hash(context, organization, network_id):
-    observation = asdict(organization)
-    observation.pop("source_hash")
+    observation = {key: value for key, value in organization.__dict__.items() if key != "source_hash"}
     # The admitted generation binds every plan edge, independently of COPY page boundaries.
     return hashlib.sha256(
         fhir_catalog_json_bytes((context.source_generation, context.profile, network_id, observation))
@@ -332,7 +500,7 @@ def _output_size(row_groups):
     return total
 
 
-def _projection_organizations(organizations, relationships, input_metadata, max_output_bytes):
+def _projection_inputs(organizations, relationships, input_metadata, max_output_bytes):
     if (
         type(organizations) is not tuple
         or type(relationships) is not tuple
@@ -345,17 +513,106 @@ def _projection_organizations(organizations, relationships, input_metadata, max_
         _fail()
     if any(type(relationship) is not FHIRCatalogEnrichedRelationship for relationship in relationships):
         _fail()
-    input_documents = (
-        [asdict(organization) for organization in organizations],
-        [asdict(relationship) for relationship in relationships],
-        input_metadata,
-    )
-    if len(fhir_catalog_json_bytes(input_documents)) > MAX_BYTES:
+    orgs_bytes = fhir_catalog_json_byte_len([organization.__dict__ for organization in organizations])
+    meta_bytes = fhir_catalog_json_byte_len(input_metadata)
+    encoded_relationships = []
+    str_bytes_cache = {}
+    rels_bytes = 2 + max(len(relationships) - 1, 0)
+    for relationship in relationships:
+        doc_text, doc_byte_len = fhir_catalog_json_text(relationship.document)
+        company_search = relationship.company_search
+        if type(company_search) is str:
+            cs_bytes = str_bytes_cache.get(company_search)
+            if cs_bytes is None:
+                cs_bytes = fhir_catalog_json_byte_len(company_search)
+                str_bytes_cache[company_search] = cs_bytes
+        else:
+            cs_bytes = fhir_catalog_json_byte_len(company_search)
+        plan_search = relationship.plan_search
+        if type(plan_search) is str:
+            ps_bytes = str_bytes_cache.get(plan_search)
+            if ps_bytes is None:
+                ps_bytes = fhir_catalog_json_byte_len(plan_search)
+                str_bytes_cache[plan_search] = ps_bytes
+        else:
+            ps_bytes = fhir_catalog_json_byte_len(plan_search)
+        search_pair_json_bytes = 3 + cs_bytes + ps_bytes
+        nrid = relationship.network_resource_id
+        if nrid is None:
+            nrid_json_bytes = 4
+        elif type(nrid) is str:
+            nrid_json_bytes = str_bytes_cache.get(nrid)
+            if nrid_json_bytes is None:
+                nrid_json_bytes = fhir_catalog_json_byte_len(nrid)
+                str_bytes_cache[nrid] = nrid_json_bytes
+        else:
+            nrid_json_bytes = fhir_catalog_json_byte_len(nrid)
+        rels_bytes += 66 + search_pair_json_bytes + nrid_json_bytes + doc_byte_len
+        encoded_relationships.append((doc_text, doc_byte_len, search_pair_json_bytes))
+    if 4 + orgs_bytes + rels_bytes + meta_bytes > MAX_BYTES:
         _fail()
     organizations_by_id = {organization.resource_id: organization for organization in organizations}
     if len(organizations_by_id) != len(organizations):
         _fail()
-    return organizations_by_id
+    return organizations_by_id, encoded_relationships
+
+
+def _projection_organizations(organizations, relationships, input_metadata, max_output_bytes):
+    return _projection_inputs(organizations, relationships, input_metadata, max_output_bytes)[0]
+
+
+def _binding_rows_with_size(
+    context,
+    organizations_by_id,
+    ids_by_organization,
+    aliases_by_organization,
+    coordinates_by_field,
+    binding_ids_by_resource,
+    source_id_json_bytes,
+):
+    accepted_at = context.accepted_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
+    observations_by_network, binding_rows, binding_output_bytes = {}, [], 0
+    for resource_id, network_id in sorted(ids_by_organization.items()):
+        organization = organizations_by_id[resource_id]
+        observations_by_network.setdefault(network_id, []).append(organization)
+        binding_id = _binding_id(
+            context,
+            resource_id,
+            coordinates_by_field=coordinates_by_field,
+            binding_ids_by_resource=binding_ids_by_resource,
+        )
+        document = _binding_document(
+            context,
+            organization,
+            aliases_by_organization,
+            _metadata_hash(context, organization, network_id),
+            binding_id=binding_id,
+            coordinates_by_field=coordinates_by_field,
+            accepted_at=accepted_at,
+        )
+        encoded, doc_byte_len = fhir_catalog_json_text(document)
+        binding_output_bytes += _binding_row_output_bytes(network_id, source_id_json_bytes, encoded, doc_byte_len)
+        binding_rows.append(
+            (
+                context.metadata_generation,
+                network_id,
+                binding_id,
+                context.coordinates.source_id,
+                encoded,
+            )
+        )
+    return observations_by_network, tuple(binding_rows), binding_output_bytes
+
+
+def _format_network_rows(context, observations_by_network, canonical_by_id):
+    network_rows, network_output_bytes = [], 0
+    for network_id, observations in sorted(observations_by_network.items()):
+        network_row, row_bytes = _network_row_with_size(
+            context, network_id, observations, canonical_by_id.get(network_id)
+        )
+        network_rows.append(network_row)
+        network_output_bytes += row_bytes
+    return tuple(network_rows), network_output_bytes
 
 
 def format_fhir_catalog_projection(
@@ -363,34 +620,69 @@ def format_fhir_catalog_projection(
 ):
     """Format COPY data only; never allocate IDs, publish, archive or rewrite manual heads."""
     _validate_context(context)
-    organizations_by_id = _projection_organizations(organizations, relationships, canonical_networks, max_output_bytes)
+    organizations_by_id, encoded_relationships = _projection_inputs(
+        organizations, relationships, canonical_networks, max_output_bytes
+    )
     ids_by_organization = _network_map(network_ids, organizations_by_id)
     canonical_by_id = _canonical_networks(canonical_networks)
     aliases_by_organization = _legacy_alias_map(context)
-    relationship_rows, unresolved = _relationship_rows(context, relationships, ids_by_organization)
-    observations_by_network, binding_rows = {}, []
-    for resource_id, network_id in sorted(ids_by_organization.items()):
-        organization = organizations_by_id[resource_id]
-        observations_by_network.setdefault(network_id, []).append(organization)
-        document = _binding_document(
-            context, organization, aliases_by_organization, _metadata_hash(context, organization, network_id)
-        )
-        binding_rows.append(
-            (
-                context.metadata_generation,
-                network_id,
-                _binding_id(context, resource_id),
-                context.coordinates.source_id,
-                _json(document),
-            )
-        )
-    network_rows = tuple(
-        _network_row(context, network_id, observations, canonical_by_id.get(network_id))
-        for network_id, observations in sorted(observations_by_network.items())
+    coordinates_by_field = asdict(context.coordinates)
+    source_id_json_bytes = fhir_catalog_json_byte_len(context.coordinates.source_id)
+    binding_ids_by_resource = {}
+    relationship_rows, unresolved, relationship_output_bytes = _relationship_rows_with_size(
+        context,
+        relationships,
+        ids_by_organization,
+        encoded_relationships=encoded_relationships,
+        coordinates_by_field=coordinates_by_field,
+        binding_ids_by_resource=binding_ids_by_resource,
+        source_id_json_bytes=source_id_json_bytes,
     )
-    if _output_size((network_rows, relationship_rows, binding_rows)) > max_output_bytes:
+    observations_by_network, binding_rows, binding_output_bytes = _binding_rows_with_size(
+        context,
+        organizations_by_id,
+        ids_by_organization,
+        aliases_by_organization,
+        coordinates_by_field,
+        binding_ids_by_resource,
+        source_id_json_bytes,
+    )
+    network_rows, network_output_bytes = _format_network_rows(context, observations_by_network, canonical_by_id)
+    if 2 + network_output_bytes + relationship_output_bytes + binding_output_bytes > max_output_bytes:
         _fail()
-    return FHIRCatalogProjectionBatch(network_rows, relationship_rows, tuple(binding_rows), unresolved)
+    return FHIRCatalogProjectionBatch(network_rows, relationship_rows, binding_rows, unresolved)
+
+
+def format_fhir_catalog_relationship_projection(
+    organizations, relationships, network_ids, context, *, max_output_bytes=DEFAULT_BYTES
+):
+    """Format only relationship COPY rows while preserving full context, linkage and bound validation."""
+    _validate_context(context)
+    organizations_by_id, encoded_relationships = _projection_inputs(organizations, relationships, (), max_output_bytes)
+    ids_by_organization = _network_map(network_ids, organizations_by_id)
+    aliases_by_organization = _legacy_alias_map(context)
+    for resource_id in ids_by_organization:
+        organization = organizations_by_id[resource_id]
+        _digest(organization.source_hash)
+        if organization.name is not None and type(organization.name) is not str:
+            _fail()
+        _aliases(organization.aliases)
+        if context.profile == "raw_fhir" and resource_id not in aliases_by_organization:
+            _fail()
+    coordinates_by_field = asdict(context.coordinates)
+    source_id_json_bytes = fhir_catalog_json_byte_len(context.coordinates.source_id)
+    relationship_rows, unresolved, relationship_output_bytes = _relationship_rows_with_size(
+        context,
+        relationships,
+        ids_by_organization,
+        encoded_relationships=encoded_relationships,
+        coordinates_by_field=coordinates_by_field,
+        binding_ids_by_resource={},
+        source_id_json_bytes=source_id_json_bytes,
+    )
+    if 2 + relationship_output_bytes > max_output_bytes:
+        _fail()
+    return FHIRCatalogProjectionBatch((), relationship_rows, (), unresolved)
 
 
 def reviewed_fhir_catalog_product_relationship_id(network_id, binding_id, source_generation, relationship_id):
@@ -475,8 +767,13 @@ def format_reviewed_fhir_product_projection(
         relationships, organizations_by_id, binding, network_id, context.source_generation
     )
     binding_id = _uuid(binding["binding_id"])
-    relationship_rows, unresolved = _relationship_rows(
-        context, reviewed, ids_by_organization, reviewed_binding_id=binding_id
+    source_id_json_bytes = fhir_catalog_json_byte_len(context.coordinates.source_id)
+    relationship_rows, unresolved, relationship_output_bytes = _relationship_rows_with_size(
+        context,
+        reviewed,
+        ids_by_organization,
+        reviewed_binding_id=binding_id,
+        source_id_json_bytes=source_id_json_bytes,
     )
     fingerprint = (
         "registry-fhir-catalog/reviewed-product-metadata/v1",
@@ -488,12 +785,14 @@ def format_reviewed_fhir_product_projection(
     document_by_key = {
         **binding,
         "metadata_sha256": hashlib.sha256(fhir_catalog_json_bytes(fingerprint)).hexdigest(),
-        "accepted_at": context.accepted_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "accepted_at": context.accepted_at.astimezone(UTC).isoformat().replace("+00:00", "Z"),
         "status": context.status,
     }
+    encoded_binding, doc_byte_len = fhir_catalog_json_text(document_by_key)
+    binding_output_bytes = _binding_row_output_bytes(network_id, source_id_json_bytes, encoded_binding, doc_byte_len)
     binding_rows = (
-        (context.metadata_generation, network_id, binding_id, context.coordinates.source_id, _json(document_by_key)),
+        (context.metadata_generation, network_id, binding_id, context.coordinates.source_id, encoded_binding),
     )
-    if _output_size((relationship_rows, binding_rows)) > max_output_bytes:
+    if 2 + relationship_output_bytes + binding_output_bytes > max_output_bytes:
         _fail()
     return FHIRCatalogProjectionBatch((), relationship_rows, binding_rows, unresolved)

@@ -4,21 +4,24 @@
 import json
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from uuid import UUID
 
 import pytest
 
+import process.registry_fhir_catalog_projection as projection_module
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
 from process.registry_fhir_catalog_enrichment import FHIRCatalogEnrichmentContext, enrich_fhir_catalog_edges
-from process.registry_fhir_catalog_extraction import extract_fhir_catalog_batch
+from process.registry_fhir_catalog_extraction import extract_fhir_catalog_batch, fhir_catalog_json_bytes
 from process.registry_fhir_catalog_projection import (
     BINDING_COLUMNS,
     NETWORK_COLUMNS,
     RELATIONSHIP_COLUMNS,
     FHIRCatalogProjectionError,
     SourceCatalogContext,
+    _output_size,
     format_fhir_catalog_projection,
+    format_fhir_catalog_relationship_projection,
     format_reviewed_fhir_product_projection,
 )
 from process.registry_fhir_catalog_read import _fhir_binding_document, _relationship_document
@@ -77,7 +80,7 @@ def source_context():
         ),
         source_generation="b" * 64,
         metadata_generation="c" * 64,
-        accepted_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+        accepted_at=datetime(2026, 1, 1, tzinfo=UTC),
         profile="retained_normalized",
         capture_sha256="d" * 64,
     )
@@ -472,3 +475,363 @@ def test_projection_refuses_ambiguous_or_absent_source_organization_allocations(
     organizations, relationships = source_batch()
     with pytest.raises(FHIRCatalogProjectionError):
         format_fhir_catalog_projection(organizations, relationships, bindings, source_context())
+
+
+def _rich_projection_resources():
+    return [
+        (
+            "Organization",
+            "network",
+            {
+                "name": 'Source "Network" \\ Café',
+                "aliases": ['Alias "1"', "Alias \\ 2"],
+                "active": False,
+                "type_codes": [{"code": "ntwk"}],
+            },
+        ),
+        (
+            "Organization",
+            "network-two",
+            {"name": "Second Network", "type_codes": [{"code": "ntwk"}]},
+        ),
+        ("Organization", "insurer", {"name": 'Source "Insurer" \\ One'}),
+        (
+            "InsurancePlan",
+            "plan",
+            {
+                "name": 'Gold "Plan" \\ Café',
+                "aliases": ["Premium Choice"],
+                "network_refs": ["Organization/network", "Organization/network-two"],
+                "owned_by_ref": "Organization/insurer",
+            },
+        ),
+    ]
+
+
+def _rich_projection_enrichment_context():
+    group_id = "33333333-3333-4333-8333-333333333333"
+    assertion_id = "55555555-5555-4555-8555-555555555555"
+    return FHIRCatalogEnrichmentContext(
+        "example-fhir",
+        datetime(2026, 1, 1).date(),
+        (
+            {
+                "company_id": COMPANY,
+                "display_name": 'Reviewed "Insurer" \\ Café',
+                "aliases": ['Carrier "Alias"'],
+                "group_assertions": [
+                    {
+                        "assertion_id": assertion_id,
+                        "company_id": COMPANY,
+                        "group_id": group_id,
+                        "group_kind": "corporate_parent",
+                        "relationship_kind": "verified_ownership",
+                        "valid_from": "2025-01-01",
+                        "valid_to": None,
+                        "provenance": {"kind": "manual_reference", "evidence_ref": "reviewed"},
+                    }
+                ],
+            },
+        ),
+        ({"group_id": group_id, "display_name": 'Parent "Group" \\ One', "group_kind": "corporate_parent"},),
+        "sample-endpoint",
+        (("insurer", COMPANY),),
+    )
+
+
+def _rich_projection_batch():
+    batch = extract_fhir_catalog_batch(
+        tuple(
+            {
+                "resource_type": resource_type,
+                "resource_id": resource_id,
+                "payload_hash": "a" * 64,
+                "payload_json": resource_payload,
+            }
+            for resource_type, resource_id, resource_payload in _rich_projection_resources()
+        ),
+        profile="retained_normalized",
+    )
+    relationships = enrich_fhir_catalog_edges(batch.organizations, batch.edges, _rich_projection_enrichment_context())
+    unassigned = replace(
+        relationships[0],
+        network_resource_id=None,
+        document={**relationships[0].document, "relationship_id": "9" * 64},
+    )
+    all_relationships = relationships + (relationships[0], unassigned)
+    return batch.organizations, all_relationships
+
+
+@pytest.mark.parametrize("profile", ["retained_normalized", "published_normalized", "raw_fhir"])
+@pytest.mark.parametrize("status", ["current", "last_good"])
+def test_relationship_only_projection_matches_full_projection_across_profiles_and_statuses(profile, status):
+    organizations, relationships = _rich_projection_batch()
+    context = replace(source_context(), status=status)
+    if profile == "published_normalized":
+        context = replace(
+            context,
+            profile="published_normalized",
+            capture_sha256=None,
+            coordinates=replace(context.coordinates, producer_id="registry-fhir-catalog-v1"),
+        )
+    elif profile == "raw_fhir":
+        context = replace(
+            context,
+            profile="raw_fhir",
+            capture_sha256=None,
+            coordinates=replace(context.coordinates, producer_id="legacy-fhir-v1"),
+            legacy_aliases=(
+                ("network", LEGACY_ALIAS, "reviewed-source"),
+                ("network-two", "66666666-6666-4666-8666-666666666666", "reviewed-source"),
+            ),
+        )
+    network_ids = (("network", 7), ("network-two", 8))
+
+    full = format_fhir_catalog_projection(organizations, relationships, network_ids, context)
+    rel_only = format_fhir_catalog_relationship_projection(organizations, relationships, network_ids, context)
+
+    assert rel_only.network_rows == ()
+    assert rel_only.binding_rows == ()
+    assert rel_only.relationship_rows == full.relationship_rows
+    assert rel_only.unresolved_relationships == full.unresolved_relationships
+
+
+def _oversized_relationship_document(relationship):
+    doc = deepcopy(relationship.document)
+    doc["plan"]["display_name"] = "x" * 32768
+    return (replace(relationship, document=doc),)
+
+
+def _mutated_projection_context(mutation, context):
+    context_mutators = {
+        "producer": lambda: replace(
+            context, coordinates=replace(context.coordinates, producer_id="unadmitted-profile")
+        ),
+        "capture": lambda: replace(context, capture_sha256="A" * 64),
+        "naive-time": lambda: replace(context, accepted_at=datetime(2026, 1, 1)),
+        "status": lambda: replace(context, status="archived"),
+        "missing-legacy-alias": lambda: replace(
+            context,
+            profile="raw_fhir",
+            capture_sha256=None,
+            coordinates=replace(context.coordinates, producer_id="legacy-fhir-v1"),
+            legacy_aliases=(),
+        ),
+    }
+    return context_mutators[mutation]() if mutation in context_mutators else context
+
+
+def _mutated_projection_inputs(mutation, organizations, relationships, network_ids):
+    if mutation == "network-id":
+        return organizations, relationships, (("network", True),)
+    if mutation == "missing-org":
+        return organizations, relationships, (("absent", 7),)
+    if mutation == "duplicate-binding":
+        return organizations, relationships, (("network", 7), ("network", 8))
+    if mutation == "duplicate-org":
+        return (*organizations, organizations[0]), relationships, network_ids
+    if mutation == "bad-source-hash":
+        return (replace(organizations[0], source_hash="not-a-digest"), *organizations[1:]), relationships, network_ids
+    if mutation == "conflicting-duplicate-rel":
+        return organizations, (*relationships, replace(relationships[0], plan_search="different")), network_ids
+    if mutation == "wrong-doc-source":
+        wrong = replace(relationships[0], document={**relationships[0].document, "source_id": "other-source"})
+        return organizations, (wrong,), network_ids
+    if mutation == "oversized-doc":
+        return organizations, _oversized_relationship_document(relationships[0]), network_ids
+    if mutation == "bad-search-type":
+        return organizations, (replace(relationships[0], company_search=123),), network_ids
+    if mutation == "row-limit":
+        return organizations, (relationships[0],) * 1001, network_ids
+    return organizations, relationships, network_ids
+
+
+def _mutated_projection_case(mutation):
+    organizations, relationships = source_batch()
+    context = _mutated_projection_context(mutation, source_context())
+    organizations, relationships, network_ids = _mutated_projection_inputs(
+        mutation, organizations, relationships, (("network", 7),)
+    )
+    options_by_name = {"max_output_bytes": 1} if mutation == "output-size" else {}
+    return organizations, relationships, network_ids, context, options_by_name
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "producer",
+        "capture",
+        "naive-time",
+        "status",
+        "network-id",
+        "missing-org",
+        "duplicate-binding",
+        "duplicate-org",
+        "bad-source-hash",
+        "missing-legacy-alias",
+        "conflicting-duplicate-rel",
+        "wrong-doc-source",
+        "oversized-doc",
+        "bad-search-type",
+        "row-limit",
+        "output-size",
+    ],
+)
+def test_relationship_only_projection_matches_full_projection_validation_failures(mutation):
+    organizations, relationships, network_ids, context, options_by_name = _mutated_projection_case(mutation)
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_fhir_catalog_projection(organizations, relationships, network_ids, context, **options_by_name)
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_fhir_catalog_relationship_projection(
+            organizations, relationships, network_ids, context, **options_by_name
+        )
+
+
+def test_projection_output_size_matches_canonical_at_exact_byte_boundaries():
+    organizations, relationships = _rich_projection_batch()
+    context = source_context()
+    canonical_networks = (
+        {
+            "network_id": 7,
+            "display_name": 'Reviewed "Network" \\ Café',
+            "aliases": ['Reviewed "Alias"', "Second \\ Alias"],
+            "archived": True,
+            "revision": 42,
+            "benefit_codes": ["medical", "vision"],
+        },
+    )
+    network_ids = (("network", 7), ("network-two", 8))
+
+    full = format_fhir_catalog_projection(
+        organizations, relationships, network_ids, context, canonical_networks=canonical_networks
+    )
+    exact_full_bytes = _output_size((full.network_rows, full.relationship_rows, full.binding_rows))
+    assert (
+        format_fhir_catalog_projection(
+            organizations,
+            relationships,
+            network_ids,
+            context,
+            canonical_networks=canonical_networks,
+            max_output_bytes=exact_full_bytes,
+        )
+        == full
+    )
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_fhir_catalog_projection(
+            organizations,
+            relationships,
+            network_ids,
+            context,
+            canonical_networks=canonical_networks,
+            max_output_bytes=exact_full_bytes - 1,
+        )
+
+    rel_only = format_fhir_catalog_relationship_projection(organizations, relationships, network_ids, context)
+    exact_rel_bytes = _output_size((rel_only.relationship_rows,))
+    assert (
+        format_fhir_catalog_relationship_projection(
+            organizations, relationships, network_ids, context, max_output_bytes=exact_rel_bytes
+        )
+        == rel_only
+    )
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_fhir_catalog_relationship_projection(
+            organizations, relationships, network_ids, context, max_output_bytes=exact_rel_bytes - 1
+        )
+
+    reviewed_inputs = product_projection_inputs()
+    reviewed = format_reviewed_fhir_product_projection(**reviewed_inputs)
+    exact_reviewed_bytes = _output_size((reviewed.relationship_rows, reviewed.binding_rows))
+    assert format_reviewed_fhir_product_projection(**reviewed_inputs, max_output_bytes=exact_reviewed_bytes) == reviewed
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_reviewed_fhir_product_projection(**reviewed_inputs, max_output_bytes=exact_reviewed_bytes - 1)
+
+
+def test_projection_input_byte_limit_matches_canonical_input_tuple_at_exact_boundary(monkeypatch):
+    organizations, relationships = _rich_projection_batch()
+    # Include an unmapped organization with large aliases so input_bytes >= full output_bytes.
+    extra_org = replace(organizations[0], resource_id="unused-org", aliases=("x" * 200,) * 20)
+    organizations = (*organizations, extra_org)
+    context = source_context()
+    network_ids = (("network", 7), ("network-two", 8))
+    expected_full = format_fhir_catalog_projection(organizations, relationships, network_ids, context)
+    expected_rel = format_fhir_catalog_relationship_projection(organizations, relationships, network_ids, context)
+
+    exact_input_bytes = len(
+        fhir_catalog_json_bytes(
+            ([asdict(organization) for organization in organizations], [asdict(rel) for rel in relationships], ())
+        )
+    )
+    assert exact_input_bytes >= _output_size(
+        (expected_full.network_rows, expected_full.relationship_rows, expected_full.binding_rows)
+    )
+    monkeypatch.setattr(projection_module, "MAX_BYTES", exact_input_bytes)
+    assert (
+        format_fhir_catalog_projection(
+            organizations, relationships, network_ids, context, max_output_bytes=exact_input_bytes
+        )
+        == expected_full
+    )
+    assert (
+        format_fhir_catalog_relationship_projection(
+            organizations, relationships, network_ids, context, max_output_bytes=exact_input_bytes
+        )
+        == expected_rel
+    )
+
+    monkeypatch.setattr(projection_module, "MAX_BYTES", exact_input_bytes - 1)
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_fhir_catalog_projection(
+            organizations, relationships, network_ids, context, max_output_bytes=exact_input_bytes - 1
+        )
+    with pytest.raises(FHIRCatalogProjectionError):
+        format_fhir_catalog_relationship_projection(
+            organizations, relationships, network_ids, context, max_output_bytes=exact_input_bytes - 1
+        )
+
+
+def test_relationship_only_projection_skips_network_and_binding_document_construction(monkeypatch):
+    organizations, relationships = _rich_projection_batch()
+    context = source_context()
+    network_ids = (("network", 7), ("network-two", 8))
+    expected = format_fhir_catalog_projection(organizations, relationships, network_ids, context)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("relationship-only projection constructed network or binding rows")
+
+    monkeypatch.setattr(projection_module, "_binding_document", fail_if_called)
+    monkeypatch.setattr(projection_module, "_network_row_with_size", fail_if_called)
+    monkeypatch.setattr(projection_module, "_metadata_hash", fail_if_called)
+
+    actual = format_fhir_catalog_relationship_projection(organizations, relationships, network_ids, context)
+    assert actual.network_rows == ()
+    assert actual.binding_rows == ()
+    assert actual.relationship_rows == expected.relationship_rows
+    assert actual.unresolved_relationships == expected.unresolved_relationships
+
+
+@pytest.mark.parametrize(
+    "changes,expected_error",
+    [
+        ({"aliases": ("Same", "Same")}, FHIRCatalogProjectionError),
+        ({"aliases": (" ",)}, FHIRCatalogProjectionError),
+        ({"aliases": (None,)}, FHIRCatalogProjectionError),
+        ({"aliases": ("a",) * 101}, FHIRCatalogProjectionError),
+        ({"aliases": "not-a-sequence"}, FHIRCatalogProjectionError),
+        ({"aliases": ("bad\nalias",)}, ValueError),
+        ({"aliases": (123,)}, ValueError),
+        ({"name": 123}, FHIRCatalogProjectionError),
+    ],
+)
+def test_relationship_only_projection_rejects_invalid_bound_organization_aliases_and_name(changes, expected_error):
+    organizations, relationships = source_batch()
+    mutated_organizations = (replace(organizations[0], **changes), *organizations[1:])
+    context = source_context()
+    network_ids = (("network", 7),)
+
+    with pytest.raises(expected_error) as full_exc:
+        format_fhir_catalog_projection(mutated_organizations, relationships, network_ids, context)
+    with pytest.raises(expected_error) as rel_exc:
+        format_fhir_catalog_relationship_projection(mutated_organizations, relationships, network_ids, context)
+    assert type(rel_exc.value) is type(full_exc.value)

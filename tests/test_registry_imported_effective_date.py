@@ -307,3 +307,219 @@ async def test_undated_capture_requires_retained_role_period_evidence(period_dat
     await period_database.execute("ALTER TABLE source_cells DROP COLUMN period_end")
     assert not await can_reuse()
     assert await period_database.fetchval("SELECT true")
+
+
+@pytest.fixture
+async def per_generation_period_database():
+    from uuid import uuid4
+
+    dsn = os.getenv("NETWORK_REGISTRY_TEST_DSN")
+    if not dsn:
+        pytest.skip("NETWORK_REGISTRY_TEST_DSN must select an isolated database")
+    connection = await asyncpg.connect(dsn.replace("postgresql+asyncpg://", "postgresql://"))
+    schema = "fhir_period_gen_" + uuid4().hex
+    try:
+        await connection.execute(f'CREATE SCHEMA "{schema}"')
+        await connection.execute(
+            f'CREATE TABLE "{schema}".registry_approved_record '
+            "(approved_revision integer, record_kind text, record_json jsonb);"
+            f'CREATE TABLE "{schema}".registry_fhir_catalog_observation ('
+            'source_generation text COLLATE "C" NOT NULL,'
+            'resource_type varchar(64) COLLATE "C" NOT NULL,'
+            'resource_id varchar(256) COLLATE "C" NOT NULL,'
+            'observation_kind text COLLATE "C" NOT NULL,'
+            "ordinal integer NOT NULL,"
+            "document_json jsonb NOT NULL,"
+            "PRIMARY KEY(source_generation,resource_type,resource_id,observation_kind,ordinal))"
+        )
+        yield SimpleNamespace(connection=connection, schema=schema)
+    finally:
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await connection.close()
+
+
+async def _insert_period_observation(
+    connection, schema, generation, resource_id, identifiers, *, resource_type="Organization", kind="organization"
+):
+    await connection.execute(
+        f'INSERT INTO "{schema}".registry_fhir_catalog_observation VALUES($1,$2,$3,$4,0,$5::jsonb)',
+        generation,
+        resource_type,
+        resource_id,
+        kind,
+        json.dumps({"identifiers": identifiers}),
+    )
+
+
+async def _seed_period_generation_cases(connection, schema):
+    gen_stable = "1" * 64
+    gen_crossing_start = "2" * 64
+    gen_crossing_end = "3" * 64
+    gen_crossing_tz = "4" * 64
+    gen_malformed_naive = "5" * 64
+    gen_malformed_calendar = "6" * 64
+    gen_oversized = "7" * 64
+    gen_unbounded = "8" * 64
+    gen_outside_candidates = "9" * 64
+
+    await _insert_period_observation(
+        connection,
+        schema,
+        gen_stable,
+        "org-dates",
+        [
+            {"period_start": "2026-11-17", "period_end": "2026-11-18"},
+            {"period": {"start": "2027-01-01", "end": "2027-12-31"}},
+            {"period_start": "2020-02-29", "period_end": "2026-11-16"},
+            {"period": {"start": "2026-11-17T00:00:00Z", "end": "2026-11-18T00:00:00Z"}},
+            {"period_start": "2020-01-01T12:34:56Z", "period_end": "2099-12-31T23:59:59Z"},
+        ],
+    )
+    # Non-organization edge row with crossing bound must not disqualify Organization identifier stability.
+    await _insert_period_observation(
+        connection,
+        schema,
+        gen_stable,
+        "plan-edge",
+        [{"period_start": "2026-11-18"}],
+        resource_type="InsurancePlan",
+        kind="edge",
+    )
+    for generation, identifiers in (
+        (gen_crossing_start, [{"period_start": "2026-11-18"}]),
+        (gen_crossing_end, [{"period_end": "2026-11-17"}]),
+        (gen_crossing_tz, [{"period": {"start": "2026-11-18T01:00:00+02:00"}}]),
+        (gen_malformed_naive, [{"period_start": "2020-01-01T12:00:00"}]),
+        (gen_malformed_calendar, [{"period_start": "2021-02-29"}]),
+        (gen_oversized, [{"period_start": "2026-11-17T23:00:00." + "0" * 100 + "Z"}]),
+        (gen_unbounded, [{"system": "urn:example", "value": "123456789"}]),
+        (gen_outside_candidates, [{"period_start": "2026-11-18"}]),
+    ):
+        await _insert_period_observation(connection, schema, generation, "org-1", identifiers)
+
+    candidates = {
+        gen_stable,
+        gen_crossing_start,
+        gen_crossing_end,
+        gen_crossing_tz,
+        gen_malformed_naive,
+        gen_malformed_calendar,
+        gen_oversized,
+        gen_unbounded,
+    }
+    return candidates, {gen_stable, gen_unbounded}, gen_stable, gen_crossing_start
+
+
+@pytest.mark.asyncio
+async def test_resolve_stable_catalog_period_generations_scopes_per_source_and_bounds(per_generation_period_database):
+    """Only generations with crossing, malformed, or oversized organization bounds are excluded."""
+    connection = per_generation_period_database.connection
+    schema = per_generation_period_database.schema
+    previous = {
+        "as_of": date(2026, 11, 17),
+        "schema_name": schema,
+        "metadata_approved_revision": 6,
+    }
+    target_as_of = date(2026, 11, 18)
+    candidates, expected_stable, gen_stable, _ = await _seed_period_generation_cases(connection, schema)
+
+    stable = await periods.resolve_stable_catalog_period_generations(
+        connection, schema, previous, target_as_of, candidates
+    )
+    assert stable == expected_stable
+
+    # Verify UTC end-timestamp crossing and exact midnight start/end semantics individually.
+    gen_utc_end = "a" * 64
+    gen_midnight_start = "b" * 64
+    gen_midnight_end = "c" * 64
+    gen_garbage = "d" * 64
+    for generation, identifiers in (
+        (gen_utc_end, [{"period_end": "2026-11-17T22:00:00Z"}]),
+        (gen_midnight_start, [{"period_start": "2026-11-18T00:00:00Z"}]),
+        (gen_midnight_end, [{"period_end": "2026-11-17T00:00:00Z"}]),
+        (gen_garbage, [{"period_start": "not-a-date"}]),
+    ):
+        await _insert_period_observation(connection, schema, generation, "org-1", identifiers)
+    assert await periods.resolve_stable_catalog_period_generations(
+        connection,
+        schema,
+        previous,
+        target_as_of,
+        {gen_stable, gen_utc_end, gen_midnight_start, gen_midnight_end, gen_garbage},
+    ) == {gen_stable}
+
+
+@pytest.mark.asyncio
+async def test_stable_catalog_period_generations_handles_approved_assertions(per_generation_period_database):
+    """Approved assertion crossings or malformed bounds exclude all candidate generations."""
+    connection = per_generation_period_database.connection
+    schema = per_generation_period_database.schema
+    previous = {
+        "as_of": date(2026, 11, 17),
+        "schema_name": schema,
+        "metadata_approved_revision": 6,
+    }
+    target_as_of = date(2026, 11, 18)
+    candidates, expected_stable, _, _ = await _seed_period_generation_cases(connection, schema)
+
+    await connection.execute(
+        f"INSERT INTO \"{schema}\".registry_approved_record VALUES(6,'company',$1::jsonb)",
+        json.dumps(
+            {
+                "group_assertions": [{"valid_from": "2025-01-01", "valid_to": "2026-11-18"}],
+                "identifier_assertions": [{"valid_from": "2026-11-17"}],
+            }
+        ),
+    )
+    assert (
+        await periods.resolve_stable_catalog_period_generations(connection, schema, previous, target_as_of, candidates)
+        == expected_stable
+    )
+
+    await connection.execute(
+        f"""UPDATE "{schema}".registry_approved_record
+            SET record_json=jsonb_set(record_json,'{{group_assertions,0,valid_to}}','"2026-11-17"')"""
+    )
+    assert (
+        await periods.resolve_stable_catalog_period_generations(connection, schema, previous, target_as_of, candidates)
+        == set()
+    )
+
+    await connection.execute(
+        f"""UPDATE "{schema}".registry_approved_record
+            SET record_json=jsonb_set(record_json,'{{group_assertions,0,valid_to}}','"bad-date"')"""
+    )
+    assert (
+        await periods.resolve_stable_catalog_period_generations(connection, schema, previous, target_as_of, candidates)
+        == set()
+    )
+
+
+@pytest.mark.asyncio
+async def test_stable_catalog_period_generations_handles_edge_inputs(per_generation_period_database):
+    """Empty candidates, missing previous, invalid dates, and unchanged dates behave deterministically."""
+    connection = per_generation_period_database.connection
+    schema = per_generation_period_database.schema
+    previous = {
+        "as_of": date(2026, 11, 17),
+        "schema_name": schema,
+        "metadata_approved_revision": 6,
+    }
+    target_as_of = date(2026, 11, 18)
+    candidates, _, gen_stable, gen_crossing_start = await _seed_period_generation_cases(connection, schema)
+
+    assert (
+        await periods.resolve_stable_catalog_period_generations(connection, schema, previous, target_as_of, set())
+        == set()
+    )
+    assert (
+        await periods.resolve_stable_catalog_period_generations(connection, schema, None, target_as_of, candidates)
+        == set()
+    )
+    assert (
+        await periods.resolve_stable_catalog_period_generations(connection, schema, previous, "not-a-date", candidates)
+        == set()
+    )
+    assert await periods.resolve_stable_catalog_period_generations(
+        connection, schema, previous, date(2026, 11, 17), {gen_stable, gen_crossing_start}
+    ) == {gen_stable, gen_crossing_start}

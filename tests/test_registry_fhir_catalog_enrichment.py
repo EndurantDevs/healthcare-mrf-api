@@ -3,20 +3,29 @@
 
 from copy import deepcopy
 from dataclasses import asdict, replace
-from datetime import date
+from datetime import UTC, date, datetime
 
 import pytest
 
+import process.registry_fhir_catalog_enrichment as enrichment_module
 from process.provider_directory_fhir import materialize_provider_directory_dataset_fhir_resource
 from process.provider_directory_resource_hash import SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
 from process.registry_fhir_catalog_enrichment import (
+    FHIRCatalogApprovedEnrichmentMaps,
     FHIRCatalogEnrichmentContext,
     FHIRCatalogEnrichmentError,
+    FHIRCatalogSourceEnrichmentContext,
+    compile_fhir_catalog_approved_maps,
+    compile_fhir_catalog_enrichment_context,
     enrich_fhir_catalog_edges,
     fhir_catalog_organization_id,
     fhir_company_scope,
 )
-from process.registry_fhir_catalog_extraction import extract_fhir_catalog_batch
+from process.registry_fhir_catalog_extraction import (
+    FHIRCatalogExtractionError,
+    extract_fhir_catalog_batch,
+    fhir_catalog_json_bytes,
+)
 
 COMPANY = "11111111-1111-4111-8111-111111111111"
 ADMINISTRATOR = "22222222-2222-4222-8222-222222222222"
@@ -799,3 +808,447 @@ def test_approved_group_periods_accept_dates_but_refuse_noncanonical_iso_week_da
     company_by_field["group_assertions"][0]["valid_from"] = "2025-W01-3"
     with pytest.raises(FHIRCatalogEnrichmentError):
         tuple(company_group_rows(company_by_field, groups_by_id, selected.as_of))
+
+
+def _rich_differential_org_rows():
+    return [
+        source_row(
+            "Organization",
+            "network",
+            {"name": 'Example "Network" \\ Café', "type_codes": [{"code": "ntwk"}], "active": True},
+        ),
+        source_row(
+            "Organization",
+            "insurer",
+            {
+                "name": 'Example "Insurer" \\ One',
+                "aliases": ['Carrier "A"', "Carrier \\ B"],
+                "identifiers": [{"system": "urn:oid:2.16.840.1.113883.4.4", "value": "12-3456789"}],
+            },
+        ),
+        source_row(
+            "Organization",
+            "administrator",
+            {
+                "name": "Example Administrator",
+                "identifiers": [{"system": "urn:oid:2.16.840.1.113883.6.300", "value": "01234"}],
+            },
+        ),
+        source_row(
+            "Organization",
+            "imported-insurer",
+            {"name": "Imported Carrier", "part_of_ref": "https://example.test/fhir/Organization/imported-parent"},
+        ),
+        source_row("Organization", "imported-parent", {"name": "Imported Parent Group"}),
+    ]
+
+
+def _rich_differential_plan_rows():
+    return [
+        source_row(
+            "InsurancePlan",
+            "plan-one",
+            {
+                "name": 'Gold "Plan" \\ 2026',
+                "aliases": ["Gold Plus", "Café Choice"],
+                "owned_by_ref": "https://example.test/fhir/Organization/insurer",
+                "administered_by_ref": "Organization/administrator",
+                "network_refs": ["Organization/network"],
+                "period_start": "2026-01-01",
+                "period_end": "2026-12-31",
+            },
+        ),
+        source_row(
+            "InsurancePlan",
+            "plan-two",
+            {
+                "name": "Imported Plan",
+                "owned_by_ref": "Organization/imported-insurer",
+                "administered_by_ref": "Organization/absent-org",
+                "network_refs": ["Organization/network", "not-a-valid-ref"],
+                "period_start": "2026-06-01T00:00:00Z",
+                "period_end": "2026-12-31T23:59:59Z",
+            },
+        ),
+        source_row(
+            "InsurancePlan",
+            "plan-foreign",
+            {
+                "name": "Foreign Plan",
+                "owned_by_ref": "https://foreign.test/fhir/Organization/insurer",
+                "network_refs": ["Organization/network"],
+                "period_start": "2026",
+            },
+        ),
+    ]
+
+
+def _rich_differential_approved_records():
+    companies = (
+        {
+            "company_id": COMPANY,
+            "display_name": 'Reviewed "Company" \\ Café',
+            "aliases": ['Reviewed "Alias"', "Alias \\ Two"],
+            "identifier_assertions": [
+                {
+                    "identifier_system": "ein",
+                    "identifier_scope": "US",
+                    "identifier_value": "123456789",
+                    "valid_from": "2025-01-01",
+                    "valid_to": None,
+                }
+            ],
+            "group_assertions": [
+                group_assertion(provenance="source_reference", assertion_id=OTHER_ASSERTION, group_id=OTHER_GROUP),
+                group_assertion(provenance="manual_reference", assertion_id=ASSERTION, group_id=GROUP),
+            ],
+        },
+        {
+            "company_id": ADMINISTRATOR,
+            "display_name": "Reviewed Administrator",
+            "identifier_assertions": [
+                {
+                    "identifier_system": "naic_company",
+                    "identifier_scope": "US",
+                    "identifier_value": "01234",
+                    "valid_from": "2025-01-01",
+                    "valid_to": None,
+                }
+            ],
+            "group_assertions": [
+                {
+                    "assertion_id": OTHER_ASSERTION,
+                    "company_id": ADMINISTRATOR,
+                    "group_id": OTHER_GROUP,
+                    "group_kind": "naic_group",
+                    "relationship_kind": "reported_affiliation",
+                    "valid_from": "2025-01-01",
+                    "valid_to": "2026-12-31",
+                    "provenance": {"kind": "source_reference", "evidence_ref": "naic-file"},
+                }
+            ],
+        },
+    )
+    groups = (
+        {"group_id": GROUP, "display_name": 'Parent "Group" \\ One', "group_kind": "corporate_parent"},
+        {"group_id": OTHER_GROUP, "display_name": "NAIC Group Two", "group_kind": "naic_group"},
+    )
+    return companies, groups
+
+
+def _rich_differential_case():
+    source_rows = _rich_differential_org_rows() + _rich_differential_plan_rows()
+    batch = extract_fhir_catalog_batch(source_rows, profile="retained_normalized")
+    companies, groups = _rich_differential_approved_records()
+    pinned = FHIRCatalogEnrichmentContext(
+        source_id="example-fhir",
+        as_of=date(2026, 6, 1),
+        approved_companies=companies,
+        approved_groups=groups,
+        endpoint_id="example-endpoint",
+        company_crosswalk=(("insurer", COMPANY), ("absent-org", COMPANY)),
+        source_uri="https://example.test/fhir",
+    )
+    return batch, pinned
+
+
+def test_compiled_enrichment_context_matches_uncompiled_across_roles_groups_crosswalks_and_periods():
+    batch, pinned = _rich_differential_case()
+    edges = batch.edges + batch.edges[:1]
+    expected = enrich_fhir_catalog_edges(batch.organizations, edges, pinned)
+    approved_maps = compile_fhir_catalog_approved_maps(pinned.approved_companies, pinned.approved_groups, pinned.as_of)
+    compiled_shared = compile_fhir_catalog_enrichment_context(pinned, approved_maps=approved_maps)
+    compiled_standalone = compile_fhir_catalog_enrichment_context(pinned)
+
+    assert isinstance(approved_maps, FHIRCatalogApprovedEnrichmentMaps)
+    assert isinstance(compiled_shared, FHIRCatalogSourceEnrichmentContext)
+    assert compiled_shared.source_uri == "https://example.test/fhir/"
+    assert compiled_shared.approved_maps is approved_maps
+
+    actual_shared = enrich_fhir_catalog_edges(batch.organizations, edges, pinned, compiled=compiled_shared)
+    actual_standalone = enrich_fhir_catalog_edges(batch.organizations, edges, pinned, compiled=compiled_standalone)
+    actual_equal_copy = enrich_fhir_catalog_edges(
+        batch.organizations, edges, deepcopy(pinned), compiled=compiled_shared
+    )
+
+    assert actual_shared == expected
+    assert actual_standalone == expected
+    assert actual_equal_copy == expected
+    assert fhir_catalog_json_bytes([asdict(row) for row in actual_shared]) == fhir_catalog_json_bytes(
+        [asdict(row) for row in expected]
+    )
+
+    second_source = replace(pinned, source_id="second-fhir", company_crosswalk=(("absent-org", ADMINISTRATOR),))
+    compiled_second = compile_fhir_catalog_enrichment_context(second_source, approved_maps=approved_maps)
+    assert compiled_second.approved_maps is approved_maps
+    assert enrich_fhir_catalog_edges(batch.organizations, edges, second_source, compiled=compiled_second) == (
+        enrich_fhir_catalog_edges(batch.organizations, edges, second_source)
+    )
+
+
+def test_compiled_enrichment_snapshots_are_immutable_and_validate_exact_inputs():
+    batch, pinned = _rich_differential_case()
+    approved_maps = compile_fhir_catalog_approved_maps(pinned.approved_companies, pinned.approved_groups, pinned.as_of)
+    compiled = compile_fhir_catalog_enrichment_context(pinned, approved_maps=approved_maps)
+
+    with pytest.raises(AttributeError):
+        approved_maps.as_of = date(2026, 7, 1)
+    with pytest.raises(TypeError):
+        approved_maps.companies_by_id[COMPANY] = {}
+    with pytest.raises(TypeError):
+        approved_maps.groups_by_id[GROUP] = {}
+    with pytest.raises(TypeError):
+        approved_maps.companies_by_identifier[("ein", "123456789")] = frozenset()
+    with pytest.raises(AttributeError):
+        compiled.source_uri = None
+    with pytest.raises(TypeError):
+        compiled.crosswalk_by_organization["insurer"] = frozenset()
+
+    for bad_as_of in ("2026-06-01", datetime(2026, 6, 1, tzinfo=UTC), None):
+        with pytest.raises(FHIRCatalogEnrichmentError):
+            compile_fhir_catalog_approved_maps(pinned.approved_companies, pinned.approved_groups, bad_as_of)
+
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context("not-a-context")
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(replace(pinned, source_id=""))
+    with pytest.raises(FHIRCatalogExtractionError):
+        compile_fhir_catalog_enrichment_context(replace(pinned, source_uri="ftp://example.test/fhir"))
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(pinned, approved_maps={"not": "compiled"})
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(replace(pinned, as_of=date(2026, 6, 2)), approved_maps=approved_maps)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(replace(pinned, approved_companies=()), approved_maps=approved_maps)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(replace(pinned, approved_groups=()), approved_maps=approved_maps)
+
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(batch.organizations, batch.edges, pinned, compiled="not-compiled")
+    for mismatched in (
+        replace(pinned, source_id="other-fhir"),
+        replace(pinned, as_of=date(2026, 6, 2)),
+        replace(pinned, company_crosswalk=()),
+        replace(pinned, source_uri=None),
+        replace(pinned, approved_companies=()),
+        replace(pinned, approved_groups=()),
+    ):
+        with pytest.raises(FHIRCatalogEnrichmentError):
+            enrich_fhir_catalog_edges(batch.organizations, batch.edges, mismatched, compiled=compiled)
+
+
+def test_compiled_enrichment_matches_uncompiled_input_and_output_byte_boundaries():
+    batch, pinned = _rich_differential_case()
+    compiled = compile_fhir_catalog_enrichment_context(pinned)
+    input_documents = [asdict(organization) for organization in batch.organizations] + [
+        asdict(edge) for edge in batch.edges
+    ]
+    exact_input_bytes = len(
+        fhir_catalog_json_bytes(
+            (input_documents, pinned.approved_companies, pinned.approved_groups, pinned.company_crosswalk)
+        )
+    )
+    compiled_input_bytes = (
+        5
+        + len(fhir_catalog_json_bytes(input_documents))
+        + compiled.approved_maps.approved_companies_bytes
+        + compiled.approved_maps.approved_groups_bytes
+        + compiled.company_crosswalk_bytes
+    )
+    assert compiled_input_bytes == exact_input_bytes
+
+    expected = enrich_fhir_catalog_edges(batch.organizations, batch.edges, pinned)
+    exact_output_bytes = (
+        2 + sum(len(fhir_catalog_json_bytes(asdict(row))) for row in expected) + max(len(expected) - 1, 0)
+    )
+    assert (
+        enrich_fhir_catalog_edges(
+            batch.organizations, batch.edges, pinned, max_output_bytes=exact_output_bytes, compiled=compiled
+        )
+        == expected
+    )
+    assert (
+        enrich_fhir_catalog_edges(batch.organizations, batch.edges, pinned, max_output_bytes=exact_output_bytes)
+        == expected
+    )
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(
+            batch.organizations, batch.edges, pinned, max_output_bytes=exact_output_bytes - 1, compiled=compiled
+        )
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(batch.organizations, batch.edges, pinned, max_output_bytes=exact_output_bytes - 1)
+
+
+def test_compiled_enrichment_matches_uncompiled_max_input_bytes_boundary(monkeypatch):
+    batch, pinned = _rich_differential_case()
+    # Use a single edge with a padded approved company so padded_input_bytes >= output_bytes.
+    single_edge = batch.edges[:1]
+    padded_company = {**pinned.approved_companies[0], "note": "x" * 4096}
+    padded_context = replace(pinned, approved_companies=(padded_company, *pinned.approved_companies[1:]))
+    padded_compiled = compile_fhir_catalog_enrichment_context(padded_context)
+    padded_input_documents = [asdict(organization) for organization in batch.organizations] + [
+        asdict(edge) for edge in single_edge
+    ]
+    padded_input_bytes = len(
+        fhir_catalog_json_bytes(
+            (
+                padded_input_documents,
+                padded_context.approved_companies,
+                padded_context.approved_groups,
+                padded_context.company_crosswalk,
+            )
+        )
+    )
+    padded_expected = enrich_fhir_catalog_edges(batch.organizations, single_edge, padded_context)
+    monkeypatch.setattr(enrichment_module, "MAX_BYTES", padded_input_bytes)
+    assert (
+        enrich_fhir_catalog_edges(
+            batch.organizations,
+            single_edge,
+            padded_context,
+            max_output_bytes=padded_input_bytes,
+            compiled=padded_compiled,
+        )
+        == padded_expected
+    )
+    assert (
+        enrich_fhir_catalog_edges(batch.organizations, single_edge, padded_context, max_output_bytes=padded_input_bytes)
+        == padded_expected
+    )
+
+    monkeypatch.setattr(enrichment_module, "MAX_BYTES", padded_input_bytes - 1)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(
+            batch.organizations,
+            single_edge,
+            padded_context,
+            max_output_bytes=padded_input_bytes - 1,
+            compiled=padded_compiled,
+        )
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(
+            batch.organizations, single_edge, padded_context, max_output_bytes=padded_input_bytes - 1
+        )
+
+
+def test_compiled_enrichment_skips_rebuilding_approved_and_crosswalk_maps(monkeypatch):
+    batch, pinned = _rich_differential_case()
+    expected = enrich_fhir_catalog_edges(batch.organizations, batch.edges, pinned)
+    compiled = compile_fhir_catalog_enrichment_context(pinned)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("compiled enrichment rebuilt precomputed maps")
+
+    seen_search_names = []
+    real_search_text = enrichment_module._search_text
+
+    def traced_search_text(name, aliases):
+        seen_search_names.append(name)
+        return real_search_text(name, aliases)
+
+    monkeypatch.setattr(enrichment_module, "_record_map", fail_if_called)
+    monkeypatch.setattr(enrichment_module, "_approved_identifiers", fail_if_called)
+    monkeypatch.setattr(enrichment_module, "_crosswalk_map", fail_if_called)
+    monkeypatch.setattr(enrichment_module, "_search_text", traced_search_text)
+
+    assert enrich_fhir_catalog_edges(batch.organizations, batch.edges, pinned, compiled=compiled) == expected
+    assert 'Reviewed "Company" \\ Café' not in seen_search_names
+    assert "Reviewed Administrator" not in seen_search_names
+
+
+def _assert_compiled_snapshot_mismatch(batch, live_context, approved_maps, compiled):
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(live_context, approved_maps=approved_maps)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(batch.organizations, batch.edges, live_context, compiled=compiled)
+
+
+def test_compiled_enrichment_snapshots_detach_nested_mutations():
+    batch, pinned = _rich_differential_case()
+    companies = deepcopy(pinned.approved_companies)
+    companies[0]["archived"] = False
+    groups = deepcopy(pinned.approved_groups)
+    live_context = replace(pinned, approved_companies=companies, approved_groups=groups)
+
+    approved_maps = compile_fhir_catalog_approved_maps(companies, groups, live_context.as_of)
+    compiled = compile_fhir_catalog_enrichment_context(live_context, approved_maps=approved_maps)
+    expected = enrich_fhir_catalog_edges(batch.organizations, batch.edges, live_context, compiled=compiled)
+
+    assert (
+        approved_maps.company_search_text_by_id[COMPANY] == 'reviewed "company" \\ café\nreviewed "alias"\nalias \\ two'
+    )
+    with pytest.raises(TypeError):
+        approved_maps.company_search_text_by_id[COMPANY] = "mutated"
+    with pytest.raises(TypeError):
+        approved_maps.approved_companies[0]["display_name"] = "mutated"
+    with pytest.raises(AttributeError):
+        approved_maps.approved_companies[0]["aliases"].append("extra")
+    with pytest.raises(TypeError):
+        approved_maps.approved_companies[0]["group_assertions"][0]["valid_to"] = "2020-01-01"
+    with pytest.raises(TypeError):
+        approved_maps.companies_by_id[COMPANY]["display_name"] = "mutated"
+    with pytest.raises(TypeError):
+        approved_maps.groups_by_id[GROUP]["display_name"] = "mutated"
+
+    original_company_name = companies[0]["display_name"]
+    companies[0]["display_name"] = "Mutated After Compile"
+    assert approved_maps.companies_by_id[COMPANY]["display_name"] == original_company_name
+    _assert_compiled_snapshot_mismatch(batch, live_context, approved_maps, compiled)
+    companies[0]["display_name"] = original_company_name
+
+    companies[0]["aliases"].append("Post-Compile Alias")
+    _assert_compiled_snapshot_mismatch(batch, live_context, approved_maps, compiled)
+    companies[0]["aliases"].pop()
+
+    companies[0]["group_assertions"][0]["provenance"]["evidence_ref"] = "tampered"
+    _assert_compiled_snapshot_mismatch(batch, live_context, approved_maps, compiled)
+    companies[0]["group_assertions"][0]["provenance"]["evidence_ref"] = "reviewed-example"
+
+    groups[0]["display_name"] = "Mutated Group"
+    _assert_compiled_snapshot_mismatch(batch, live_context, approved_maps, compiled)
+    groups[0]["display_name"] = 'Parent "Group" \\ One'
+
+    assert enrich_fhir_catalog_edges(batch.organizations, batch.edges, live_context, compiled=compiled) == expected
+
+
+def test_compiled_enrichment_snapshots_enforce_exact_types_and_reject_subclasses():
+    batch, pinned = _rich_differential_case()
+    companies = deepcopy(pinned.approved_companies)
+    companies[0]["archived"] = False
+    groups = deepcopy(pinned.approved_groups)
+    live_context = replace(pinned, approved_companies=companies, approved_groups=groups)
+    approved_maps = compile_fhir_catalog_approved_maps(companies, groups, live_context.as_of)
+    compiled = compile_fhir_catalog_enrichment_context(live_context, approved_maps=approved_maps)
+
+    int_archived_companies = deepcopy(companies)
+    int_archived_companies[0]["archived"] = 0
+    _assert_compiled_snapshot_mismatch(
+        batch, replace(live_context, approved_companies=int_archived_companies), approved_maps, compiled
+    )
+
+    tuple_alias_companies = deepcopy(companies)
+    tuple_alias_companies[0]["aliases"] = tuple(tuple_alias_companies[0]["aliases"])
+    _assert_compiled_snapshot_mismatch(
+        batch, replace(live_context, approved_companies=tuple_alias_companies), approved_maps, compiled
+    )
+
+    class ContextSubclass(FHIRCatalogEnrichmentContext):
+        pass
+
+    class MapsSubclass(FHIRCatalogApprovedEnrichmentMaps):
+        pass
+
+    class CompiledSubclass(FHIRCatalogSourceEnrichmentContext):
+        pass
+
+    sub_context = ContextSubclass(**live_context.__dict__)
+    sub_maps = MapsSubclass(**approved_maps.__dict__)
+    sub_compiled = CompiledSubclass(**compiled.__dict__)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(sub_context, approved_maps=approved_maps)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        compile_fhir_catalog_enrichment_context(live_context, approved_maps=sub_maps)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(batch.organizations, batch.edges, sub_context, compiled=compiled)
+    with pytest.raises(FHIRCatalogEnrichmentError):
+        enrich_fhir_catalog_edges(batch.organizations, batch.edges, live_context, compiled=sub_compiled)

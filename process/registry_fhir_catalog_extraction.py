@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from process.provider_directory_humana import API_BASE as _HUMANA_API_BASE
@@ -42,6 +42,10 @@ def is_source_resource_id_for_kind(resource_type, resource_id):
     return is_source_resource_id(resource_id)
 
 
+_RESOURCE_TYPE_SET = frozenset(RESOURCE_TYPES)
+_ROW_KEYS = frozenset(("resource_type", "resource_id", "payload_hash", "payload_json"))
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}\Z")
+_CONTROL_CHAR = re.compile(r"[\x00-\x1f\x7f]")
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
 _NETWORK_EXTENSIONS = {
     "http://hl7.org/fhir/us/davinci-pdex-plan-net/structuredefinition/network-reference",
@@ -111,14 +115,78 @@ class FHIRCatalogBatch:
     output_bytes: int
 
 
+@dataclass(frozen=True)
+class FHIRCatalogEncodedBatch:
+    organizations: tuple[tuple[FHIRCatalogOrganization, str], ...]
+    edges: tuple[tuple[FHIRCatalogReferenceEdge, str], ...]
+    source_rows: int
+    output_bytes: int
+
+
+class _ValidatedCatalogPage(tuple):
+    """Decoded page rows whose canonical JSON encoding and byte length were already checked."""
+
+    def __new__(cls, rows, encoded_bytes, *, is_exact=True):
+        page = super().__new__(cls, rows)
+        page.encoded_bytes = encoded_bytes
+        page.is_exact = is_exact
+        return page
+
+
+def validated_fhir_catalog_subset(source_page, rows):
+    """Carry page-level JSON byte validation onto an unmodified subset of rows from iter_fhir_catalog_pages."""
+    if type(source_page) is not _ValidatedCatalogPage or type(rows) not in {list, tuple, _ValidatedCatalogPage}:
+        return rows
+    if rows is source_page:
+        return source_page
+    if len(rows) == len(source_page) and all(
+        candidate_row is source_row for candidate_row, source_row in zip(rows, source_page, strict=True)
+    ):
+        return source_page
+    if len(rows) > len(source_page):
+        return rows
+    remaining_row_ids = {id(row) for row in source_page}
+    for row in rows:
+        row_id = id(row)
+        if row_id not in remaining_row_ids:
+            return rows
+        remaining_row_ids.remove(row_id)
+    return _ValidatedCatalogPage(rows, source_page.encoded_bytes, is_exact=False)
+
+
 def _fail(reason="invalid"):
     raise FHIRCatalogExtractionError("registry_fhir_catalog_" + reason)
+
+
+_CANONICAL_ENCODER = json.JSONEncoder(sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def fhir_catalog_json_text(value):
+    """Encode deterministic canonical UTF-8 JSON text and return (text, utf8_byte_length)."""
+    try:
+        text = _CANONICAL_ENCODER.encode(value)
+        byte_len = len(text) if text.isascii() else len(text.encode())
+    except TypeError, ValueError, UnicodeError, RecursionError:
+        _fail()
+    return text, byte_len
+
+
+_json_text = fhir_catalog_json_text
+
+
+def fhir_catalog_json_byte_len(value):
+    """Return exact UTF-8 byte length of canonical JSON, rejecting unsupported or nonfinite values."""
+    try:
+        text = _CANONICAL_ENCODER.encode(value)
+        return len(text) if text.isascii() else len(text.encode())
+    except TypeError, ValueError, UnicodeError, RecursionError:
+        _fail()
 
 
 def fhir_catalog_json_bytes(value):
     """Encode deterministic UTF-8 JSON and reject unsupported or nonfinite values."""
     try:
-        return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        return _CANONICAL_ENCODER.encode(value).encode()
     except TypeError, ValueError, UnicodeError, RecursionError:
         _fail()
 
@@ -144,7 +212,7 @@ def fhir_catalog_text(value, maximum, *, strip=True):
         encoded = value.encode()
     except UnicodeError:
         _fail()
-    if len(encoded) > maximum or any(ord(character) < 32 or ord(character) == 127 for character in value):
+    if len(encoded) > maximum or _CONTROL_CHAR.search(value) is not None:
         _fail()
     return value or None
 
@@ -276,10 +344,12 @@ _network_target = fhir_network_reference_target
 
 
 def _has_valid_row_identity(row, profile):
-    if type(row) is not dict or set(row) != {"resource_type", "resource_id", "payload_hash", "payload_json"}:
+    if type(row) is not dict or row.keys() != _ROW_KEYS:
         return False
     resource_type, resource_id = row["resource_type"], row["resource_id"]
-    if type(row["payload_hash"]) is not str or re.fullmatch(r"[0-9a-f]{64}", row["payload_hash"]) is None:
+    if type(resource_type) is not str or type(resource_id) is not str:
+        return False
+    if type(row["payload_hash"]) is not str or _SHA256_HEX.fullmatch(row["payload_hash"]) is None:
         return False
     payload = row["payload_json"]
     if type(payload) is not dict:
@@ -339,10 +409,15 @@ def is_non_fhir_organization_row(row, profile):
 
 
 def _resource(row, profile):
-    if type(row) is not dict or set(row) != {"resource_type", "resource_id", "payload_hash", "payload_json"}:
+    if type(row) is not dict or row.keys() != _ROW_KEYS:
         _fail()
     resource_type, resource_id = row["resource_type"], row["resource_id"]
-    if resource_type not in RESOURCE_TYPES or type(resource_id) is not str or not _FHIR_ID.fullmatch(resource_id):
+    if (
+        type(resource_type) is not str
+        or resource_type not in _RESOURCE_TYPE_SET
+        or type(resource_id) is not str
+        or not _FHIR_ID.fullmatch(resource_id)
+    ):
         _fail()
     if not _has_valid_row_identity(row, profile):
         _fail()
@@ -533,12 +608,14 @@ _EMPTY_OUTPUT_BYTES = len(b'{"organizations":[],"edges":[]}')
 
 
 def _extraction_input(resource_rows, profile, source_uri, max_rows, max_input_bytes, max_output_bytes):
-    if profile not in PROFILES or type(resource_rows) not in {list, tuple}:
+    if profile not in PROFILES or type(resource_rows) not in {list, tuple, _ValidatedCatalogPage}:
         _fail()
     _bound(max_rows, MAX_ROWS)
     _bound(max_input_bytes, MAX_BYTES)
     _bound(max_output_bytes, MAX_BYTES)
-    if len(resource_rows) > max_rows or len(_json_bytes(resource_rows)) > max_input_bytes:
+    if len(resource_rows) > max_rows:
+        _fail("input_bounds")
+    if len(_json_bytes(resource_rows)) > max_input_bytes:
         _fail("input_bounds")
     return _source_uri(source_uri)
 
@@ -559,52 +636,63 @@ def _output_bounds(resource_index, input_rows, edges, used_bytes, resource_edges
     raise error
 
 
-def _extract_catalog_rows(
-    resource_rows, profile, source_uri, max_output_bytes, identities, input_rows, resource_offset=0, plan_tiers=False
-):
+@dataclass(frozen=True, slots=True)
+class _ExtractionOptions:
+    profile: str
+    source_uri: str | None
+    max_output_bytes: int
+    input_rows: int
+    plan_tiers: bool = False
+    encoded: bool = False
+
+
+def _extract_catalog_rows(resource_rows, options, identities, resource_offset=0):
     organizations, edges = [], []
     used_bytes = _EMPTY_OUTPUT_BYTES
+    is_normalized = options.profile != "raw_fhir"
     for resource_index, source_row in enumerate(resource_rows, resource_offset):
-        resource_type, resource_id, resource_payload = _resource(source_row, profile)
+        resource_type, resource_id, resource_payload = _resource(source_row, options.profile)
         if (resource_type, resource_id) in identities:
             _fail("duplicate_resource")
         identities.add((resource_type, resource_id))
-        is_normalized = profile != "raw_fhir"
         resource_edges, resource_bytes = 0, _EMPTY_OUTPUT_BYTES
         if resource_type == "Organization":
             observation = _organization(source_row, resource_payload, is_normalized)
-            organizations.append(observation)
-            observation_bytes = len(_json_bytes(asdict(observation)))
+            observation_json, observation_bytes = _json_text(observation.__dict__)
+            organizations.append((observation, observation_json) if options.encoded else observation)
             used_bytes += observation_bytes + (len(organizations) > 1)
             resource_bytes += observation_bytes
         else:
-            for edge in _resource_edges(source_row, resource_payload, is_normalized, source_uri, plan_tiers):
-                edge_bytes = len(_json_bytes(asdict(edge)))
+            for edge in _resource_edges(
+                source_row, resource_payload, is_normalized, options.source_uri, options.plan_tiers
+            ):
+                edge_json, edge_bytes = _json_text(edge.__dict__)
                 used_bytes += edge_bytes + bool(edges)
                 resource_bytes += edge_bytes + bool(resource_edges)
                 resource_edges += 1
-                if len(edges) >= MAX_EDGES or used_bytes > max_output_bytes:
+                if len(edges) >= MAX_EDGES or used_bytes > options.max_output_bytes:
                     _output_bounds(
                         resource_index,
-                        input_rows,
+                        options.input_rows,
                         len(edges) + 1,
                         used_bytes,
                         resource_edges,
                         resource_bytes,
-                        max_output_bytes,
+                        options.max_output_bytes,
                     )
-                edges.append(edge)
-        if used_bytes > max_output_bytes:
+                edges.append((edge, edge_json) if options.encoded else edge)
+        if used_bytes > options.max_output_bytes:
             _output_bounds(
                 resource_index,
-                input_rows,
+                options.input_rows,
                 len(edges),
                 used_bytes,
                 resource_edges,
                 resource_bytes,
-                max_output_bytes,
+                options.max_output_bytes,
             )
-    return FHIRCatalogBatch(tuple(organizations), tuple(edges), len(resource_rows), used_bytes)
+    batch_type = FHIRCatalogEncodedBatch if options.encoded else FHIRCatalogBatch
+    return batch_type(tuple(organizations), tuple(edges), len(resource_rows), used_bytes)
 
 
 def extract_fhir_catalog_batch(
@@ -619,9 +707,47 @@ def extract_fhir_catalog_batch(
 ):
     """Extract source facts only; hashes, local references and names grant no authority."""
     source_uri = _extraction_input(resource_rows, profile, source_uri, max_rows, max_input_bytes, max_output_bytes)
-    return _extract_catalog_rows(
-        resource_rows, profile, source_uri, max_output_bytes, set(), len(resource_rows), plan_tiers=plan_tiers
+    options = _ExtractionOptions(profile, source_uri, max_output_bytes, len(resource_rows), plan_tiers=plan_tiers)
+    return _extract_catalog_rows(resource_rows, options, set())
+
+
+def _iter_catalog_batches(
+    resource_rows,
+    *,
+    profile,
+    source_uri,
+    max_rows,
+    max_input_bytes,
+    max_output_bytes,
+    plan_tiers,
+    encoded,
+):
+    source_uri = _extraction_input(resource_rows, profile, source_uri, max_rows, max_input_bytes, max_output_bytes)
+    options = _ExtractionOptions(
+        profile, source_uri, max_output_bytes, len(resource_rows), plan_tiers=plan_tiers, encoded=encoded
     )
+    batch_type = FHIRCatalogEncodedBatch if encoded else FHIRCatalogBatch
+    organizations, edges, identities = [], [], set()
+    source_rows, used_bytes = 0, _EMPTY_OUTPUT_BYTES
+    for resource_index, source_row in enumerate(resource_rows):
+        resource = _extract_catalog_rows((source_row,), options, identities, resource_index)
+        combined_bytes = (
+            used_bytes
+            + resource.output_bytes
+            - _EMPTY_OUTPUT_BYTES
+            + bool(organizations and resource.organizations)
+            + bool(edges and resource.edges)
+        )
+        if source_rows and (len(edges) + len(resource.edges) > MAX_EDGES or combined_bytes > max_output_bytes):
+            yield batch_type(tuple(organizations), tuple(edges), source_rows, used_bytes)
+            organizations, edges, source_rows = [], [], 0
+            combined_bytes = resource.output_bytes
+        organizations.extend(resource.organizations)
+        edges.extend(resource.edges)
+        source_rows += resource.source_rows
+        used_bytes = combined_bytes
+    if source_rows:
+        yield batch_type(tuple(organizations), tuple(edges), source_rows, used_bytes)
 
 
 def iter_fhir_catalog_batches(
@@ -635,37 +761,39 @@ def iter_fhir_catalog_batches(
     plan_tiers=False,
 ):
     """Split a validated input page at resource boundaries, preserving every bounded resource."""
-    source_uri = _extraction_input(resource_rows, profile, source_uri, max_rows, max_input_bytes, max_output_bytes)
-    organizations, edges, identities = [], [], set()
-    source_rows, used_bytes = 0, _EMPTY_OUTPUT_BYTES
-    for resource_index, source_row in enumerate(resource_rows):
-        resource = _extract_catalog_rows(
-            (source_row,),
-            profile,
-            source_uri,
-            max_output_bytes,
-            identities,
-            len(resource_rows),
-            resource_index,
-            plan_tiers,
-        )
-        combined_bytes = (
-            used_bytes
-            + resource.output_bytes
-            - _EMPTY_OUTPUT_BYTES
-            + bool(organizations and resource.organizations)
-            + bool(edges and resource.edges)
-        )
-        if source_rows and (len(edges) + len(resource.edges) > MAX_EDGES or combined_bytes > max_output_bytes):
-            yield FHIRCatalogBatch(tuple(organizations), tuple(edges), source_rows, used_bytes)
-            organizations, edges, source_rows = [], [], 0
-            combined_bytes = resource.output_bytes
-        organizations.extend(resource.organizations)
-        edges.extend(resource.edges)
-        source_rows += resource.source_rows
-        used_bytes = combined_bytes
-    if source_rows:
-        yield FHIRCatalogBatch(tuple(organizations), tuple(edges), source_rows, used_bytes)
+    return _iter_catalog_batches(
+        resource_rows,
+        profile=profile,
+        source_uri=source_uri,
+        max_rows=max_rows,
+        max_input_bytes=max_input_bytes,
+        max_output_bytes=max_output_bytes,
+        plan_tiers=plan_tiers,
+        encoded=False,
+    )
+
+
+def iter_fhir_catalog_encoded_batches(
+    resource_rows,
+    *,
+    profile,
+    source_uri=None,
+    max_rows=MAX_ROWS,
+    max_input_bytes=DEFAULT_BYTES,
+    max_output_bytes=DEFAULT_BYTES,
+    plan_tiers=False,
+):
+    """Split a validated input page at resource boundaries, keeping each row's canonical JSON once."""
+    return _iter_catalog_batches(
+        resource_rows,
+        profile=profile,
+        source_uri=source_uri,
+        max_rows=max_rows,
+        max_input_bytes=max_input_bytes,
+        max_output_bytes=max_output_bytes,
+        plan_tiers=plan_tiers,
+        encoded=True,
+    )
 
 
 _PAGE_SQL = """WITH page AS MATERIALIZED (
@@ -732,6 +860,19 @@ def _validate_fhir_catalog_page_scope(schema_name, dataset_id, after_resource, r
         _fail()
 
 
+def _compact_probe_schema(schema_name, resource_relation):
+    if resource_relation is None:
+        return schema_name
+    if (
+        type(resource_relation) is dict
+        and set(resource_relation) == {"schema", "name"}
+        and resource_relation["schema"] == schema_name
+        and resource_relation["name"] == "provider_directory_dataset_resource"
+    ):
+        return schema_name
+    return None
+
+
 async def iter_fhir_catalog_raw_pages(
     connection,
     *,
@@ -756,25 +897,32 @@ async def iter_fhir_catalog_raw_pages(
     resources = fhir_catalog_resource_relation(schema_name=schema_name, resource_relation=resource_relation)
     from process.provider_directory_compact_edition import compact_catalog_page, compact_edition_tables
 
-    compact_tables = await compact_edition_tables(connection, schema_name) if resource_relation is None else None
+    compact_schema = _compact_probe_schema(schema_name, resource_relation)
+    compact_tables = await compact_edition_tables(connection, compact_schema) if compact_schema is not None else None
     cursor = after_resource or ("", "")
     query = _PAGE_SQL.format(resources=resources)
     while True:
         if not connection.is_in_transaction():
             _fail("transaction_required")
-        source_records = (
-            await connection.fetch(query, dataset_id, resource_types, *cursor, page_rows, page_bytes)
-            if compact_tables is None
-            else await compact_catalog_page(
-                connection,
-                compact_tables,
-                dataset_id,
-                resource_types=resource_types,
-                after=cursor,
-                page_rows=page_rows,
-                page_bytes=page_bytes,
-            )
-        )
+        if compact_tables is None:
+            source_records = await connection.fetch(query, dataset_id, resource_types, *cursor, page_rows, page_bytes)
+        else:
+            try:
+                source_records = await compact_catalog_page(
+                    connection,
+                    compact_tables,
+                    dataset_id,
+                    resource_types=resource_types,
+                    after=cursor,
+                    page_rows=page_rows,
+                    page_bytes=page_bytes,
+                )
+            except ValueError as error:
+                if resource_relation is None or str(error) != "provider_directory_compact_edition_row_too_large":
+                    raise
+                source_records = await connection.fetch(
+                    query, dataset_id, resource_types, *cursor, page_rows, page_bytes
+                )
         if not source_records:
             return
         _check_fhir_catalog_page_bounds(source_records, page_bytes)
@@ -793,19 +941,22 @@ def _check_fhir_catalog_page_bounds(source_records, page_bytes):
 def _decode_fhir_catalog_page(source_records, page_bytes):
     """Decode one SQL-bounded page and reject oversized or invalid payloads."""
     _check_fhir_catalog_page_bounds(source_records, page_bytes)
-    source_rows = tuple(
-        {key: source_record[key] for key in ("resource_type", "resource_id", "payload_hash", "payload_json")}
-        for source_record in source_records
-    )
     try:
         source_rows = tuple(
-            {**source_row, "payload_json": json.loads(source_row["payload_json"])} for source_row in source_rows
+            {
+                "resource_type": source_record["resource_type"],
+                "resource_id": source_record["resource_id"],
+                "payload_hash": source_record["payload_hash"],
+                "payload_json": json.loads(source_record["payload_json"]),
+            }
+            for source_record in source_records
         )
     except TypeError, ValueError:
         _fail()
-    if len(_json_bytes(source_rows)) > page_bytes:
+    encoded_bytes = len(_json_bytes(source_rows))
+    if encoded_bytes > page_bytes:
         _fail("page_bounds")
-    return source_rows
+    return _ValidatedCatalogPage(source_rows, encoded_bytes)
 
 
 async def iter_fhir_catalog_pages(

@@ -1,6 +1,7 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Validate source-owned catalog exports and their bounded binding pages."""
 
+import inspect
 import re
 from contextlib import asynccontextmanager
 from uuid import UUID
@@ -79,6 +80,18 @@ async def iter_source_owned_catalog_legacy_bindings(source_export, descriptor, o
         yield bindings
 
 
+def _supports_parallel_replay_opt_in(factory) -> bool:
+    try:
+        parameters = inspect.signature(factory).parameters
+    except TypeError, ValueError:
+        return False
+    parameter = parameters.get("allow_parallel_replay")
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+
+
 @asynccontextmanager
 async def open_source_owned_catalog_export(factory, profile, registry_connection):
     """Keep configured logical profile agreement and Source cleanup around its export."""
@@ -86,11 +99,14 @@ async def open_source_owned_catalog_export(factory, profile, registry_connection
         raise ValueError("registry_fhir_catalog_source_export_profile_invalid")
     if not callable(factory):
         raise ValueError("registry_fhir_catalog_source_export_factory_invalid")
-    async with factory(source_profile=profile) as export:
+    factory_kwargs = {"source_profile": profile}
+    if _supports_parallel_replay_opt_in(factory):
+        factory_kwargs["allow_parallel_replay"] = True
+    async with factory(**factory_kwargs) as export:
         if (
             type(export) is not dict
             or not _OPERATIONS <= set(export)
-            or not set(export) <= _OPERATIONS | {"source_companies", "native_read_profile"}
+            or not set(export) <= _OPERATIONS | {"source_companies", "native_read_profile", "replay_parallel"}
         ):
             raise ValueError("registry_fhir_catalog_source_export_invalid")
         if "native_read_profile" in export:

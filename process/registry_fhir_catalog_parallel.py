@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, suppress
 from dataclasses import dataclass, field
+from datetime import date
 from time import perf_counter
 from typing import Any
 
@@ -15,10 +17,15 @@ import asyncpg
 
 from db.plan_release_storage import storage_identifier
 from process.network_phase_transactions import disable_coordinator_timeouts
+from process.registry_fhir_catalog_enrichment import compile_fhir_catalog_approved_maps
 from process.registry_fhir_catalog_reference_rollup import fhir_catalog_reference_workspace
 from process.registry_fhir_catalog_sources import FHIRCatalogSourceDisposition
 from process.registry_fhir_catalog_store import (
+    DEFAULT_BYTES as STORE_DEFAULT_BYTES,
+)
+from process.registry_fhir_catalog_store import (
     TABLE_COLUMNS,
+    _payload_size,
     _pool_worker_limit,
     fhir_catalog_copy_landings,
     write_fhir_catalog_rows,
@@ -28,6 +35,7 @@ from process.uhc_flex_practitioner_async_safety import drain_operation
 _PARALLEL_CATALOG_WORKERS = 6
 _EXPORT_BUFFER_MAX_BYTES = 8 * 1024 * 1024
 _EXPORT_QUEUE_MAXSIZE = 12
+_COALESCED_OBSERVATION_ROWS = 10_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,9 +61,64 @@ class _DirectExportState:
     buffered_bytes: int = 0
     direct_stack: AsyncExitStack | None = None
     direct_conn: Any = None
+    direct_writer: _ObservationBatchWriter | None = None
     counts_by_kind: dict[str, Any] = field(
         default_factory=lambda: {"source_rows": 0, "observation_rows": 0, "copy_batches": 0, "payload_bytes": 0}
     )
+
+
+class _ObservationBatchWriter:
+    """Coalesce observation rows up to 10,000 rows / 8 MiB before COPY+MERGE."""
+
+    def __init__(self, connection, target_ctx: _WriteTargetContext, counts_by_kind: dict[str, Any]):
+        self._connection = connection
+        self._target_ctx = target_ctx
+        self._counts_by_kind = counts_by_kind
+        self._rows: list[tuple] = []
+        self._bytes = 21
+
+    async def append_many(self, rows: Sequence[tuple]) -> None:
+        for row in rows:
+            row_bytes = 2 + sum(8 + _payload_size(value) for value in row)
+            if self._rows and (
+                len(self._rows) >= _COALESCED_OBSERVATION_ROWS or self._bytes + row_bytes > STORE_DEFAULT_BYTES
+            ):
+                await self.flush()
+            self._rows.append(row)
+            self._bytes += row_bytes
+
+    async def flush(self) -> None:
+        if not self._rows:
+            return
+        receipt = await write_fhir_catalog_rows(
+            self._connection,
+            self._target_ctx.copy_target,
+            "registry_fhir_catalog_observation",
+            self._rows,
+            max_rows=_COALESCED_OBSERVATION_ROWS,
+            max_bytes=STORE_DEFAULT_BYTES,
+            loader_role=self._target_ctx.loader_role,
+            control_schema=self._target_ctx.control_schema,
+        )
+        self._counts_by_kind["observation_rows"] += receipt["input_rows"]
+        self._counts_by_kind["copy_batches"] += receipt["batches"]
+        self._counts_by_kind["payload_bytes"] += receipt["payload_bytes"]
+        self._rows.clear()
+        self._bytes = 21
+
+
+def _estimated_extraction_rows(disposition: FHIRCatalogSourceDisposition) -> int:
+    admission = disposition.descriptor.get("admission")
+    if not isinstance(admission, dict):
+        return 0
+    families = admission.get("families")
+    if not isinstance(families, dict):
+        return 0
+    total = 0
+    for family in families.values():
+        if isinstance(family, dict) and isinstance(family.get("rows"), int):
+            total += family["rows"]
+    return total
 
 
 def _unwrap_group_error(exc_group: BaseExceptionGroup) -> BaseException:
@@ -63,6 +126,43 @@ def _unwrap_group_error(exc_group: BaseExceptionGroup) -> BaseException:
     while isinstance(current, BaseExceptionGroup) and current.exceptions:
         current = current.exceptions[0]
     return current
+
+
+async def _run_worker_group(
+    worker_factories: Sequence[Callable[[], Any]],
+) -> tuple[list[asyncio.Task[None]], BaseException | None]:
+    """Run workers in a TaskGroup, propagating independent cancellations cleanly without swallowing work."""
+    worker_tasks: list[asyncio.Task[None]] = []
+
+    async def _run_one(factory: Callable[[], Any]) -> None:
+        try:
+            await factory()
+        except asyncio.CancelledError:
+            for task in worker_tasks:
+                if not task.done():
+                    task.cancel()
+            raise
+
+    selected_error: BaseException | None = None
+    try:
+        async with asyncio.TaskGroup() as group:
+            for factory in worker_factories:
+                worker_tasks.append(group.create_task(_run_one(factory)))
+    except BaseExceptionGroup as exc_group:
+        selected_error = _unwrap_group_error(exc_group)
+    return worker_tasks, selected_error
+
+
+def _check_parallel_completion(
+    worker_tasks: Sequence[asyncio.Task[Any]],
+    completed_by_key: Mapping[int, Any],
+    expected_keys: set[int],
+    incomplete_error: str,
+) -> None:
+    if any(task.cancelled() for task in worker_tasks):
+        raise asyncio.CancelledError()
+    if set(completed_by_key) != expected_keys:
+        raise RuntimeError(incomplete_error)
 
 
 def _estimated_batch_bytes(rows: Sequence[tuple]) -> int:
@@ -94,17 +194,10 @@ async def _write_buffered_source_observations(
     async with worker_conn.transaction():
         await disable_coordinator_timeouts(worker_conn)
         async with fhir_catalog_copy_landings(worker_conn, target_ctx.copy_target):
+            writer = _ObservationBatchWriter(worker_conn, target_ctx, counts_by_kind)
             for obs_batch in buffered_source.batches:
-                receipt = await write_fhir_catalog_rows(
-                    worker_conn,
-                    target_ctx.copy_target,
-                    "registry_fhir_catalog_observation",
-                    obs_batch,
-                    **options_by_name,
-                )
-                counts_by_kind["observation_rows"] += receipt["input_rows"]
-                counts_by_kind["copy_batches"] += receipt["batches"]
-                counts_by_kind["payload_bytes"] += receipt["payload_bytes"]
+                await writer.append_many(obs_batch)
+            await writer.flush()
             await write_fhir_catalog_rows(
                 worker_conn,
                 target_ctx.copy_target,
@@ -182,6 +275,7 @@ async def _extract_via_source_pool(
     for idx, generation, disposition, _export in pending_entries:
         queue.put_nowait((idx, generation, disposition))
     extracted_by_index: dict[int, dict[str, Any]] = {}
+    worker_tasks: list[asyncio.Task[None]] = []
     selected_error: BaseException | None = None
     async with loader_pool_factory(max_workers=source_slots) as loader_pool:
         worker_count = min(source_slots, _pool_worker_limit(loader_pool, source_slots))
@@ -189,33 +283,29 @@ async def _extract_via_source_pool(
             return None
         for _ in range(worker_count):
             queue.put_nowait(None)
-        try:
-            async with asyncio.TaskGroup() as group:
-                for _ in range(worker_count):
-                    group.create_task(
-                        _run_source_pool_extract_worker(
-                            source_pool, loader_pool, snapshot_id, queue, target_ctx, extracted_by_index
-                        )
-                    )
-        except BaseExceptionGroup as exc_group:
-            selected_error = _unwrap_group_error(exc_group)
+        worker_tasks, selected_error = await _run_worker_group(
+            [
+                lambda _loader_pool=loader_pool: _run_source_pool_extract_worker(
+                    source_pool, _loader_pool, snapshot_id, queue, target_ctx, extracted_by_index
+                )
+                for _ in range(worker_count)
+            ]
+        )
     if selected_error is not None:
         raise selected_error
+    _check_parallel_completion(
+        worker_tasks,
+        extracted_by_index,
+        {entry[0] for entry in pending_entries},
+        "registry_fhir_catalog_parallel_extract_incomplete",
+    )
     return extracted_by_index
 
 
 async def _flush_direct_batch(state: _DirectExportState, target_ctx: _WriteTargetContext, batch: list) -> None:
-    receipt = await write_fhir_catalog_rows(
-        state.direct_conn,
-        target_ctx.copy_target,
-        "registry_fhir_catalog_observation",
-        batch,
-        loader_role=target_ctx.loader_role,
-        control_schema=target_ctx.control_schema,
-    )
-    state.counts_by_kind["observation_rows"] += receipt["input_rows"]
-    state.counts_by_kind["copy_batches"] += receipt["batches"]
-    state.counts_by_kind["payload_bytes"] += receipt["payload_bytes"]
+    if state.direct_writer is None:
+        state.direct_writer = _ObservationBatchWriter(state.direct_conn, target_ctx, state.counts_by_kind)
+    await state.direct_writer.append_many(batch)
 
 
 async def _open_direct_spill_stream(state: _DirectExportState, loader_pool, target_ctx: _WriteTargetContext) -> None:
@@ -224,6 +314,7 @@ async def _open_direct_spill_stream(state: _DirectExportState, loader_pool, targ
     await state.direct_stack.enter_async_context(state.direct_conn.transaction())
     await disable_coordinator_timeouts(state.direct_conn)
     await state.direct_stack.enter_async_context(fhir_catalog_copy_landings(state.direct_conn, target_ctx.copy_target))
+    state.direct_writer = _ObservationBatchWriter(state.direct_conn, target_ctx, state.counts_by_kind)
     for pending_batch in state.buffered_batches:
         await _flush_direct_batch(state, target_ctx, pending_batch)
     state.buffered_batches.clear()
@@ -262,6 +353,8 @@ async def _stream_single_export_entry(
     try:
         source_rows = await export["replay"](disposition.descriptor, _on_observations)
         if state.direct_conn is not None and state.direct_stack is not None:
+            if state.direct_writer is not None:
+                await state.direct_writer.flush()
             state.counts_by_kind["source_rows"] = source_rows
             await write_fhir_catalog_rows(
                 state.direct_conn,
@@ -286,6 +379,91 @@ async def _stream_single_export_entry(
     return None
 
 
+async def _run_export_parallel_worker(
+    loader_pool,
+    queue: asyncio.Queue,
+    target_ctx: _WriteTargetContext,
+    extracted_by_index: dict[int, dict[str, Any]],
+) -> None:
+    """Drain queued sources concurrently using negotiated replay_parallel streams and coalesced loader writes."""
+    from process.registry_fhir_catalog_sync import _staged_source_row
+
+    while True:
+        entry = await queue.get()
+        if entry is None:
+            return
+        idx, generation, disposition, export = entry
+        if type(disposition) is not FHIRCatalogSourceDisposition or disposition.status != "accepted":
+            raise ValueError("registry_fhir_catalog_source_not_accepted")
+        started = perf_counter()
+        counts_by_kind: dict[str, Any] = {
+            "source_rows": 0,
+            "observation_rows": 0,
+            "copy_batches": 0,
+            "payload_bytes": 0,
+        }
+        async with loader_pool.acquire() as worker_conn, worker_conn.transaction():
+            await disable_coordinator_timeouts(worker_conn)
+            async with fhir_catalog_copy_landings(worker_conn, target_ctx.copy_target):
+                writer = _ObservationBatchWriter(worker_conn, target_ctx, counts_by_kind)
+
+                async def _on_observations(observation_rows, _writer=writer) -> None:
+                    await _writer.append_many(list(observation_rows))
+
+                source_rows = await export["replay_parallel"](disposition.descriptor, _on_observations)
+                await writer.flush()
+                counts_by_kind["source_rows"] = source_rows
+                await write_fhir_catalog_rows(
+                    worker_conn,
+                    target_ctx.copy_target,
+                    "registry_fhir_catalog_source",
+                    [_staged_source_row(disposition, generation, counts_by_kind)],
+                    columns=TABLE_COLUMNS["registry_fhir_catalog_source"][:-1],
+                    loader_role=target_ctx.loader_role,
+                    control_schema=target_ctx.control_schema,
+                )
+        counts_by_kind["seconds"] = perf_counter() - started
+        extracted_by_index[idx] = counts_by_kind
+
+
+async def _extract_via_source_export_parallel(
+    loader_pool_factory,
+    target_ctx: _WriteTargetContext,
+    pending_entries: Sequence[tuple[int, str, FHIRCatalogSourceDisposition, Any]],
+) -> dict[int, dict[str, Any]] | None:
+    """Stream sources concurrently across worker tasks when every export provides replay_parallel."""
+    requested = min(_PARALLEL_CATALOG_WORKERS, len(pending_entries))
+    extracted_by_index: dict[int, dict[str, Any]] = {}
+    worker_tasks: list[asyncio.Task[None]] = []
+    selected_error: BaseException | None = None
+    async with loader_pool_factory(max_workers=requested) as loader_pool:
+        worker_count = min(requested, _pool_worker_limit(loader_pool, requested))
+        if worker_count < 2:
+            return None
+        queue: asyncio.Queue = asyncio.Queue()
+        for entry in pending_entries:
+            queue.put_nowait(entry)
+        for _ in range(worker_count):
+            queue.put_nowait(None)
+        worker_tasks, selected_error = await _run_worker_group(
+            [
+                lambda _loader_pool=loader_pool: _run_export_parallel_worker(
+                    _loader_pool, queue, target_ctx, extracted_by_index
+                )
+                for _ in range(worker_count)
+            ]
+        )
+    if selected_error is not None:
+        raise selected_error
+    _check_parallel_completion(
+        worker_tasks,
+        extracted_by_index,
+        {entry[0] for entry in pending_entries},
+        "registry_fhir_catalog_parallel_extract_incomplete",
+    )
+    return extracted_by_index
+
+
 async def _run_export_writer_worker(
     loader_pool,
     write_queue: asyncio.Queue,
@@ -307,11 +485,16 @@ async def _extract_via_source_export(
     target_ctx: _WriteTargetContext,
     pending_entries: Sequence[tuple[int, str, FHIRCatalogSourceDisposition, Any]],
 ) -> dict[int, dict[str, Any]] | None:
-    """Pipeline single-connection source_export replay into bounded concurrent loader_pool writers."""
+    """Pipeline source_export replay into bounded concurrent loader_pool writers."""
     if any(export is None for _idx, _gen, _disp, export in pending_entries):
         return None
+    if len(pending_entries) >= 2 and all(
+        callable(export.get("replay_parallel")) for _idx, _gen, _disp, export in pending_entries
+    ):
+        return await _extract_via_source_export_parallel(loader_pool_factory, target_ctx, pending_entries)
     requested = min(_PARALLEL_CATALOG_WORKERS, len(pending_entries))
     extracted_by_index: dict[int, dict[str, Any]] = {}
+    worker_tasks: list[asyncio.Task[None]] = []
     selected_error: BaseException | None = None
     async with loader_pool_factory(max_workers=requested) as loader_pool:
         worker_count = min(requested, _pool_worker_limit(loader_pool, requested))
@@ -328,17 +511,22 @@ async def _extract_via_source_export(
             for _ in range(writer_workers):
                 await write_queue.put(None)
 
-        try:
-            async with asyncio.TaskGroup() as group:
-                group.create_task(_producer())
-                for _ in range(writer_workers):
-                    group.create_task(
-                        _run_export_writer_worker(loader_pool, write_queue, target_ctx, extracted_by_index)
-                    )
-        except BaseExceptionGroup as exc_group:
-            selected_error = _unwrap_group_error(exc_group)
+        worker_factories: list[Callable[[], Any]] = [_producer]
+        worker_factories.extend(
+            lambda _loader_pool=loader_pool: _run_export_writer_worker(
+                _loader_pool, write_queue, target_ctx, extracted_by_index
+            )
+            for _ in range(writer_workers)
+        )
+        worker_tasks, selected_error = await _run_worker_group(worker_factories)
     if selected_error is not None:
         raise selected_error
+    _check_parallel_completion(
+        worker_tasks,
+        extracted_by_index,
+        {entry[0] for entry in pending_entries},
+        "registry_fhir_catalog_parallel_extract_incomplete",
+    )
     return extracted_by_index
 
 
@@ -355,15 +543,19 @@ async def extract_catalog_sources_parallel(
     """Extract pending catalog sources concurrently using either source_pool snapshot or source_export pipelining."""
     if loader_pool_factory is None or len(pending_entries) < 2:
         return None
+    ordered_pending = sorted(
+        pending_entries,
+        key=lambda entry: (-_estimated_extraction_rows(entry[2]), entry[0]),
+    )
     target_ctx = _WriteTargetContext(copy_target, loader_role, control_schema)
     if source_connection is not None and source_pool is not None:
         extracted = await _extract_via_source_pool(
-            source_connection, source_pool, loader_pool_factory, target_ctx, pending_entries
+            source_connection, source_pool, loader_pool_factory, target_ctx, ordered_pending
         )
         if extracted is not None:
             return extracted
-    if all(export is not None for _idx, _gen, _disp, export in pending_entries):
-        return await _extract_via_source_export(loader_pool_factory, target_ctx, pending_entries)
+    if all(export is not None for _idx, _gen, _disp, export in ordered_pending):
+        return await _extract_via_source_export(loader_pool_factory, target_ctx, ordered_pending)
     return None
 
 
@@ -411,6 +603,57 @@ async def prefetch_standard_network_organizations(
     return organizations_by_generation
 
 
+def _maybe_compile_approved_maps(approved_maps: tuple[tuple, tuple], snapshot: dict):
+    as_of = snapshot.get("as_of")
+    if (
+        type(as_of) is date
+        and type(approved_maps) is tuple
+        and len(approved_maps) == 2
+        and type(approved_maps[0]) is tuple
+        and type(approved_maps[1]) is tuple
+    ):
+        return compile_fhir_catalog_approved_maps(approved_maps[0], approved_maps[1], as_of)
+    return None
+
+
+async def _source_observation_weights(
+    connection, namespace: str, jobs: Sequence[tuple[int, str, FHIRCatalogSourceDisposition, str]]
+) -> dict[int, int]:
+    """Fetch observation_rows once for pending relationship jobs so chains schedule largest-first."""
+    if not jobs or not hasattr(connection, "fetch"):
+        return {}
+    generations = sorted({job[1] for job in jobs})
+    rows = await connection.fetch(
+        f"SELECT source_generation,observation_rows FROM {namespace}.registry_fhir_catalog_source "
+        "WHERE source_generation=ANY($1::text[])",
+        generations,
+    )
+    by_generation = {row["source_generation"]: int(row["observation_rows"] or 0) for row in rows}
+    return {job[0]: by_generation.get(job[1], 0) for job in jobs}
+
+
+@dataclass(frozen=True, slots=True)
+class ParallelRelationshipOptions:
+    """Execution and reporting options for parallel relationship projection."""
+
+    compiled_approved_maps: Any = None
+    weights_by_index: Mapping[int, int] | None = None
+    on_source_complete: Callable[[int, str, int, float], None] | None = None
+
+
+def _build_relationship_chains(
+    jobs: Sequence[tuple[int, str, FHIRCatalogSourceDisposition, str]],
+    weights_by_index: Mapping[int, int] | None,
+) -> list[list[tuple[int, str, FHIRCatalogSourceDisposition, str]]]:
+    chains_by_source: dict[str, list[tuple[int, str, FHIRCatalogSourceDisposition, str]]] = {}
+    for job in jobs:
+        chains_by_source.setdefault(job[2].descriptor["coordinates"]["source_id"], []).append(job)
+    chains = list(chains_by_source.values())
+    if weights_by_index:
+        chains.sort(key=lambda chain: (-sum(weights_by_index.get(job[0], 0) for job in chain), chain[0][0]))
+    return chains
+
+
 async def _run_relationship_chain_worker(
     loader_pool,
     queue: asyncio.Queue,
@@ -418,18 +661,25 @@ async def _run_relationship_chain_worker(
     snapshot: dict,
     options_by_name: dict[str, Any],
     counts_by_index: dict[int, int],
+    *,
+    on_source_complete: Callable[[int, str, int, float], None] | None = None,
 ) -> None:
-    from process.registry_fhir_catalog_sync import project_fhir_catalog_relationships
+    from process.registry_fhir_catalog_sync import _RelationshipApprovedMaps, project_fhir_catalog_relationships
 
+    approved_bundle = _RelationshipApprovedMaps(
+        options_by_name["approved_maps"],
+        options_by_name.get("compiled_approved_maps"),
+    )
     while True:
         chain = await queue.get()
         if chain is None:
             return
-        for idx, _generation, disposition, status in chain:
+        for idx, generation, disposition, status in chain:
+            rel_started = perf_counter()
             async with loader_pool.acquire() as worker_conn, worker_conn.transaction():
                 await disable_coordinator_timeouts(worker_conn)
                 async with fhir_catalog_copy_landings(worker_conn, copy_target):
-                    counts_by_index[idx] = await project_fhir_catalog_relationships(
+                    rel_count = await project_fhir_catalog_relationships(
                         worker_conn,
                         copy_target,
                         disposition,
@@ -437,8 +687,12 @@ async def _run_relationship_chain_worker(
                         grant=options_by_name["grant"],
                         loader_role=options_by_name["loader_role"],
                         status=status,
-                        approved_maps=options_by_name["approved_maps"],
+                        approved_maps=approved_bundle,
                     )
+            rel_seconds = perf_counter() - rel_started
+            counts_by_index[idx] = rel_count
+            if on_source_complete is not None:
+                on_source_complete(idx, generation, rel_count, rel_seconds)
 
 
 async def project_relationships_parallel(
@@ -450,18 +704,26 @@ async def project_relationships_parallel(
     grant,
     loader_role: str,
     approved_maps: tuple[tuple, tuple],
+    options: ParallelRelationshipOptions | None = None,
 ) -> dict[int, int]:
     """Project relationships across 6 workers grouped by source_id chains to prevent relationship_id collisions."""
     if not jobs:
         return {}
-    chains_by_source: dict[str, list[tuple[int, str, FHIRCatalogSourceDisposition, str]]] = {}
-    for job in jobs:
-        chains_by_source.setdefault(job[2].descriptor["coordinates"]["source_id"], []).append(job)
-    chains = list(chains_by_source.values())
+    run_options = options or ParallelRelationshipOptions()
+    chains = _build_relationship_chains(jobs, run_options.weights_by_index)
     requested = min(_PARALLEL_CATALOG_WORKERS, len(chains))
     counts_by_index: dict[int, int] = {}
-    selected_error: BaseException | None = None
-    options_by_name = {"grant": grant, "loader_role": loader_role, "approved_maps": approved_maps}
+    resolved_compiled = (
+        run_options.compiled_approved_maps
+        if run_options.compiled_approved_maps is not None
+        else _maybe_compile_approved_maps(approved_maps, snapshot)
+    )
+    options_by_name = {
+        "grant": grant,
+        "loader_role": loader_role,
+        "approved_maps": approved_maps,
+        "compiled_approved_maps": resolved_compiled,
+    }
     async with loader_pool_factory(max_workers=requested) as loader_pool:
         worker_count = min(requested, _pool_worker_limit(loader_pool, requested))
         queue: asyncio.Queue = asyncio.Queue()
@@ -469,18 +731,28 @@ async def project_relationships_parallel(
             queue.put_nowait(chain)
         for _ in range(worker_count):
             queue.put_nowait(None)
-        try:
-            async with asyncio.TaskGroup() as group:
-                for _ in range(worker_count):
-                    group.create_task(
-                        _run_relationship_chain_worker(
-                            loader_pool, queue, copy_target, snapshot, options_by_name, counts_by_index
-                        )
-                    )
-        except BaseExceptionGroup as exc_group:
-            selected_error = _unwrap_group_error(exc_group)
+        worker_tasks, selected_error = await _run_worker_group(
+            [
+                lambda _loader_pool=loader_pool: _run_relationship_chain_worker(
+                    _loader_pool,
+                    queue,
+                    copy_target,
+                    snapshot,
+                    options_by_name,
+                    counts_by_index,
+                    on_source_complete=run_options.on_source_complete,
+                )
+                for _ in range(worker_count)
+            ]
+        )
     if selected_error is not None:
         raise selected_error
+    _check_parallel_completion(
+        worker_tasks,
+        counts_by_index,
+        {job[0] for job in jobs},
+        "registry_fhir_catalog_parallel_relationship_incomplete",
+    )
     return counts_by_index
 
 
@@ -545,6 +817,8 @@ async def _stage_pending_extracts_for_parallel(
         control_schema=spec.config.grant.control_schema,
     )
     if extracted is not None:
+        if set(extracted) != {entry[0] for entry in pending_extracts}:
+            raise RuntimeError("registry_fhir_catalog_parallel_extract_incomplete")
         await commit_phase(spec.loader)
         await disable_coordinator_timeouts(spec.loader)
         return extracted
@@ -635,7 +909,7 @@ async def _project_stage3b_relationships(
         return
     if descriptor["coordinates"]["source_id"] not in plan_tier_source_ids:
         pending_rel_jobs.append((idx, generation, disposition, status))
-        counts_by_kind["_started"] = started
+        counts_by_kind["_org_seconds"] = perf_counter() - started
         return
     counts_by_kind["relationships"] = await project_fhir_catalog_relationships(
         spec.loader,
@@ -795,8 +1069,99 @@ async def _run_stage3b_organizations(
     return receipts_by_index, pending_rel_jobs, approved_maps
 
 
-async def _run_parallel_tail_writes(spec, reusable_generations: set[str], accounting_by_phase: dict) -> None:
-    """Run carried-relationship refresh and reviewed-product projection after Stage 3C commits."""
+async def _load_carried_relationship_jobs(
+    connection, namespace: str, current_generations: Sequence[str]
+) -> tuple[list[tuple[int, str, FHIRCatalogSourceDisposition, str]], dict[int, int]]:
+    """Read carried non-native source descriptors in deterministic source_generation COLLATE "C" order."""
+    from process.registry_native_network_catalog import is_native_catalog_source
+
+    source_records = await connection.fetch(
+        f"SELECT source_generation,descriptor_json::text AS descriptor,accepted_at,observation_rows "
+        f"FROM {namespace}.registry_fhir_catalog_source "
+        "WHERE NOT(source_generation=ANY($1::text[])) "
+        'ORDER BY source_generation COLLATE "C"',
+        list(current_generations),
+    )
+    jobs: list[tuple[int, str, FHIRCatalogSourceDisposition, str]] = []
+    weights_by_index: dict[int, int] = {}
+    for source_record in source_records:
+        descriptor = json.loads(source_record["descriptor"])
+        if is_native_catalog_source(descriptor):
+            continue
+        idx = len(jobs)
+        disposition = FHIRCatalogSourceDisposition(
+            descriptor["endpoint_id"],
+            descriptor["coordinates"]["dataset_id"],
+            tuple(descriptor["source_aliases"]),
+            len(descriptor["source_aliases"]),
+            "accepted",
+            None,
+            descriptor,
+            source_record["accepted_at"],
+        )
+        jobs.append((idx, source_record["source_generation"], disposition, "last_good"))
+        weights_by_index[idx] = int(source_record["observation_rows"] or 0)
+    return jobs, weights_by_index
+
+
+async def _has_run_parallel_carried_relationships(
+    spec,
+    accounting_by_phase: dict,
+    *,
+    loader_pool_factory,
+    approved_maps: tuple[tuple, tuple] | None,
+    compiled_approved_maps,
+) -> bool:
+    from process.network_phase_transactions import can_commit_phase, commit_phase
+    from process.registry_fhir_catalog_sync import _approved_maps
+
+    if loader_pool_factory is None or spec.source_companies_only or not can_commit_phase(spec.loader):
+        return False
+    namespace = storage_identifier(spec.copy_target.schema_name)
+    carried_jobs, weights_by_index = await _load_carried_relationship_jobs(
+        spec.loader, namespace, tuple(spec.current_by_generation)
+    )
+    distinct_sources = {job[2].descriptor["coordinates"]["source_id"] for job in carried_jobs}
+    if len(distinct_sources) < 2:
+        return False
+    resolved_approved_maps = (
+        approved_maps
+        if approved_maps is not None
+        else await _approved_maps(
+            spec.loader, spec.config.grant.control_schema, spec.snapshot["metadata_approved_revision"]
+        )
+    )
+    carried_counts = await project_relationships_parallel(
+        loader_pool_factory,
+        spec.copy_target,
+        spec.snapshot,
+        carried_jobs,
+        grant=spec.config.grant,
+        loader_role=spec.config.loader_role,
+        approved_maps=resolved_approved_maps,
+        options=ParallelRelationshipOptions(
+            compiled_approved_maps=compiled_approved_maps,
+            weights_by_index=weights_by_index,
+        ),
+    )
+    if set(carried_counts) != {job[0] for job in carried_jobs}:
+        raise RuntimeError("registry_fhir_catalog_parallel_carried_incomplete")
+    accounting_by_phase["carried_relationships"] = sum(carried_counts.values())
+    await commit_phase(spec.loader)
+    await disable_coordinator_timeouts(spec.loader)
+    return True
+
+
+async def _run_parallel_tail_writes(
+    spec,
+    reusable_generations: set[str],
+    accounting_by_phase: dict,
+    *,
+    loader_pool_factory=None,
+    approved_maps: tuple[tuple, tuple] | None = None,
+    compiled_approved_maps=None,
+) -> None:
+    """Run carried-relationship refresh (parallel across source_id chains when safe) and reviewed-product projection."""
     from process.network_phase_transactions import held_phase
     from process.registry_fhir_catalog_sync import (
         _catalog_projection_inputs,
@@ -804,6 +1169,13 @@ async def _run_parallel_tail_writes(spec, reusable_generations: set[str], accoun
         refresh_carried_fhir_catalog_relationships,
     )
 
+    has_parallel_carried = await _has_run_parallel_carried_relationships(
+        spec,
+        accounting_by_phase,
+        loader_pool_factory=loader_pool_factory,
+        approved_maps=approved_maps,
+        compiled_approved_maps=compiled_approved_maps,
+    )
     async with AsyncExitStack() as tail_writes:
         tail_writes.enter_context(held_phase(spec.loader))
         await tail_writes.enter_async_context(fhir_catalog_copy_landings(spec.loader, spec.copy_target))
@@ -812,14 +1184,15 @@ async def _run_parallel_tail_writes(spec, reusable_generations: set[str], accoun
                 spec.loader, spec.copy_target, spec.previous, spec.snapshot, generations=reusable_generations
             )
         )
-        accounting_by_phase["carried_relationships"] = await refresh_carried_fhir_catalog_relationships(
-            spec.loader,
-            spec.copy_target,
-            spec.snapshot,
-            current_generations=tuple(spec.current_by_generation),
-            grant=spec.config.grant,
-            loader_role=spec.config.loader_role,
-        )
+        if not has_parallel_carried:
+            accounting_by_phase["carried_relationships"] = await refresh_carried_fhir_catalog_relationships(
+                spec.loader,
+                spec.copy_target,
+                spec.snapshot,
+                current_generations=tuple(spec.current_by_generation),
+                grant=spec.config.grant,
+                loader_role=spec.config.loader_role,
+            )
         accounting_by_phase["products"] = await project_reviewed_fhir_catalog_products(
             spec.loader,
             spec.copy_target,
@@ -838,14 +1211,37 @@ async def _run_stage3c_and_report(
     *,
     loader_pool_factory,
     approved_maps: tuple[tuple, tuple],
+    compiled_approved_maps=None,
 ) -> None:
-    """Commit Stage 3B, project pending relationships across source_id chains, and emit source reports."""
+    """Commit Stage 3B, project pending relationships across source_id chains, and emit incremental reports."""
     from process.network_phase_transactions import commit_phase
     from process.registry_fhir_catalog_reporting import current_fhir_catalog_report
 
     await commit_phase(spec.loader)
     await disable_coordinator_timeouts(spec.loader)
+    report = current_fhir_catalog_report()
+    pending_indices = {job[0] for job in pending_rel_jobs}
+    if report is not None:
+        for idx, (generation, _disposition) in enumerate(ordered_entries):
+            if idx not in pending_indices:
+                receipt = receipts_by_index[idx]
+                if "projection" in receipt and "extraction" in receipt:
+                    report.source_prepared(generation, receipt["extraction"], receipt["projection"])
     if pending_rel_jobs:
+        weights_by_index = await _source_observation_weights(
+            spec.loader, storage_identifier(spec.copy_target.schema_name), pending_rel_jobs
+        )
+
+        def _on_source_complete(idx: int, generation: str, rel_count: int, rel_seconds: float) -> None:
+            proj = receipts_by_index[idx]["projection"]
+            org_seconds = proj.pop("_org_seconds", 0.0)
+            proj["relationships"] = rel_count
+            proj["seconds"] = org_seconds + rel_seconds
+            if report is not None:
+                receipt = receipts_by_index[idx]
+                if "projection" in receipt and "extraction" in receipt:
+                    report.source_prepared(generation, receipt["extraction"], receipt["projection"])
+
         rel_counts = await project_relationships_parallel(
             loader_pool_factory,
             spec.copy_target,
@@ -854,18 +1250,32 @@ async def _run_stage3c_and_report(
             grant=spec.config.grant,
             loader_role=spec.config.loader_role,
             approved_maps=approved_maps,
+            options=ParallelRelationshipOptions(
+                compiled_approved_maps=compiled_approved_maps,
+                weights_by_index=weights_by_index,
+                on_source_complete=_on_source_complete,
+            ),
         )
-        for idx, rel_count in rel_counts.items():
-            proj = receipts_by_index[idx]["projection"]
-            proj["relationships"] = rel_count
-            proj["seconds"] = perf_counter() - proj.pop("_started", perf_counter())
+        if set(rel_counts) != pending_indices:
+            raise RuntimeError("registry_fhir_catalog_parallel_relationship_incomplete")
         await commit_phase(spec.loader)
         await disable_coordinator_timeouts(spec.loader)
-    if report := current_fhir_catalog_report():
-        for idx, (generation, _disposition) in enumerate(ordered_entries):
-            receipt = receipts_by_index[idx]
-            if "projection" in receipt and "extraction" in receipt:
-                report.source_prepared(generation, receipt["extraction"], receipt["projection"])
+
+
+def _has_parallel_catalog_work(spec, reusable_generations: set[str], ordered_entries) -> bool:
+    from process.registry_native_network_catalog import is_native_catalog_source
+
+    pending_non_reused_generations = [
+        gen
+        for gen, disp in ordered_entries
+        if not is_native_catalog_source(disp.descriptor) and gen not in reusable_generations
+    ]
+    carried_non_current = sum(
+        1
+        for entry in spec.snapshot["source_vector_json"]
+        if entry["source_generation"] not in spec.current_by_generation
+    )
+    return len(pending_non_reused_generations) + carried_non_current > 2
 
 
 async def has_run_parallel_catalog_writes(
@@ -881,17 +1291,11 @@ async def has_run_parallel_catalog_writes(
     from process.network_phase_transactions import can_commit_phase
     from process.registry_fhir_catalog_sync import _reuse_catalog_observations, _transient_relationship_staging_indexes
     from process.registry_fhir_plan_tier import extraction_transform
-    from process.registry_native_network_catalog import is_native_catalog_source
 
     if spec.source_companies_only or loader_pool_factory is None or not can_commit_phase(spec.loader):
         return False
     ordered_entries = list(spec.current_by_generation.items())
-    pending_non_reused_generations = [
-        gen
-        for gen, disp in ordered_entries
-        if not is_native_catalog_source(disp.descriptor) and gen not in reusable_generations
-    ]
-    if len(pending_non_reused_generations) <= 2:
+    if not _has_parallel_catalog_work(spec, reusable_generations, ordered_entries):
         return False
 
     cached_generations = (
@@ -912,6 +1316,7 @@ async def has_run_parallel_catalog_writes(
                 _Stage3BState(ordered_entries, extracted_by_index, donor_by_generation, reusable_generations),
                 accounting_by_phase,
             )
+            compiled_approved_maps = _maybe_compile_approved_maps(approved_maps, spec.snapshot)
             await _run_stage3c_and_report(
                 spec,
                 ordered_entries,
@@ -919,7 +1324,15 @@ async def has_run_parallel_catalog_writes(
                 pending_rel_jobs,
                 loader_pool_factory=loader_pool_factory,
                 approved_maps=approved_maps,
+                compiled_approved_maps=compiled_approved_maps,
             )
             accounting_by_phase["sources"] = [receipts_by_index[idx] for idx in range(len(ordered_entries))]
-            await _run_parallel_tail_writes(spec, reusable_generations, accounting_by_phase)
+            await _run_parallel_tail_writes(
+                spec,
+                reusable_generations,
+                accounting_by_phase,
+                loader_pool_factory=loader_pool_factory,
+                approved_maps=approved_maps,
+                compiled_approved_maps=compiled_approved_maps,
+            )
     return True
