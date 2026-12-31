@@ -198,21 +198,34 @@ def test_provider_specialty_filter_primary_only_defaults_to_true():
 
 
 def test_npi_endpoint_has_no_shadow_table_probe_or_dead_count_stub():
+    npi_dir = ENDPOINT_DIR.parent / "npi"
     tree = ast.parse((ENDPOINT_DIR / "npi.py").read_text())
+    counts_tree = ast.parse((npi_dir / "list_providers_counts.py").read_text())
+    list_handler_tree = ast.parse((npi_dir / "list_providers_handler.py").read_text())
+    detail_handler_tree = ast.parse((npi_dir / "detail_handler.py").read_text())
+    detail_geocode_tree = ast.parse((npi_dir / "detail_geocode.py").read_text())
     list_provider_node = next(
         node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "list_providers"
     )
     detail_node = next(node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "get_npi")
+    count_rows_node = next(
+        node for node in counts_tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == "count_rows"
+    )
 
-    assert (
-        sum(
-            isinstance(node, ast.AsyncFunctionDef) and node.name == "get_formatted_count"
-            for node in ast.walk(list_provider_node)
-        )
-        == 1
+    formatted_count_defs = sum(
+        isinstance(node, ast.AsyncFunctionDef) and node.name == "get_formatted_count"
+        for module_tree in (list_provider_node, counts_tree, list_handler_tree)
+        for node in ast.walk(module_tree)
+    )
+    assert formatted_count_defs == 1
+    assert any(
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "get_formatted_count"
+        for node in ast.walk(count_rows_node)
     )
     assert not any(
-        isinstance(node, ast.AsyncFunctionDef) and node.name == "_is_table_available" for node in ast.walk(detail_node)
+        isinstance(node, ast.AsyncFunctionDef) and node.name == "_is_table_available"
+        for module_tree in (detail_node, detail_handler_tree, detail_geocode_tree)
+        for node in ast.walk(module_tree)
     )
 
 
