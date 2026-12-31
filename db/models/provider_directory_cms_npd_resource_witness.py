@@ -1,16 +1,15 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Complete CMS bulk FHIR witnesses for one admitted dataset and release."""
 
-import os
-
 from sqlalchemy import CheckConstraint, Column, ForeignKeyConstraint, PrimaryKeyConstraint, String
 from sqlalchemy.dialects.postgresql import JSONB
 
 from db.connection import Base
+from db.schema import resolve_target_schema
 
 __all__ = ("ProviderDirectoryCMSNPDResourceWitness",)
 
-_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 
 class ProviderDirectoryCMSNPDResourceWitness(Base):

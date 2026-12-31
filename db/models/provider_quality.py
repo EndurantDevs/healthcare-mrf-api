@@ -1,8 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """ORM models for the provider quality scoring family."""
 
-import os
-
 from sqlalchemy import (
     TEXT,
     BigInteger,
@@ -17,6 +15,9 @@ from sqlalchemy import (
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.schema import resolve_target_schema
+
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 
 class PricingQppProvider(Base, JSONOutputMixin):
@@ -25,7 +26,7 @@ class PricingQppProvider(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year"]
     __my_additional_indexes__ = [
@@ -57,7 +58,7 @@ class PricingSviZcta(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("zcta", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["zcta", "year"]
     __my_additional_indexes__ = [
@@ -83,7 +84,7 @@ class PricingProviderQualityFeature(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year"]
     __my_additional_indexes__ = [
@@ -138,7 +139,7 @@ class PricingProviderQualityProcedureLSH(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year", "band_no"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year", "band_no"]
     __my_additional_indexes__ = [
@@ -171,7 +172,7 @@ class PricingProviderQualityPeerTarget(Base, JSONOutputMixin):
             "taxonomy_code",
             "procedure_bucket",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = [
         "year",
@@ -259,7 +260,7 @@ class PricingProviderQualityMeasure(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year", "benchmark_mode", "measure_id", "domain"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year", "benchmark_mode", "measure_id", "domain"]
     __my_additional_indexes__ = [
@@ -342,7 +343,7 @@ class PricingProviderQualityDomain(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year", "benchmark_mode", "domain"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year", "benchmark_mode", "domain"]
     __my_additional_indexes__ = [
@@ -380,7 +381,7 @@ class PricingProviderQualityScore(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year", "benchmark_mode"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year", "benchmark_mode"]
     __my_additional_indexes__ = [
@@ -469,7 +470,7 @@ class PricingCmsPublicMeasure(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("entity_type", "entity_id", "measure_cd", "year"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["entity_type", "entity_id", "measure_cd", "year"]
     __my_additional_indexes__ = [
@@ -503,7 +504,7 @@ class PricingProviderEpisodeProfile(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year", "episode_key"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year", "episode_key"]
     __my_additional_indexes__ = [
@@ -546,7 +547,7 @@ class PricingProviderFacilityAffiliation(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("npi", "year", "medicare_ccn", "facility_type"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["npi", "year", "medicare_ccn", "facility_type"]
     __my_additional_indexes__ = [
@@ -578,7 +579,7 @@ class PricingQualityRun(Base, JSONOutputMixin):
     __runtime_schema_sync__ = False
     __table_args__ = (
         PrimaryKeyConstraint("run_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["run_id"]
     __my_additional_indexes__ = [

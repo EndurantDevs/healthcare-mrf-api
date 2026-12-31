@@ -1,12 +1,13 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Indexed source-scoped identities for retained plans and practitioner roles."""
 
-import os
-
 from sqlalchemy import TIMESTAMP, CheckConstraint, Column, Index, PrimaryKeyConstraint, String
 from sqlalchemy.dialects.postgresql import UUID
 
 from db.connection import Base
+from db.schema import resolve_target_schema
+
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 __all__ = ("ProviderDirectoryResourceIdentity",)
 
@@ -23,7 +24,7 @@ class ProviderDirectoryResourceIdentity(Base):
             "resource_type IN ('InsurancePlan', 'PractitionerRole')", name="pd_resource_identity_type_check"
         ),
         Index("pd_resource_identity_seek_idx", "source_id", "resource_type", "entity_id", unique=True),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "info": {"managed_immutable_storage": True}},
+        {"schema": _SCHEMA, "info": {"managed_immutable_storage": True}},
     )
     source_id = Column(String(64), nullable=False)
     resource_type = Column(String(64), nullable=False)

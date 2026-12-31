@@ -2,12 +2,13 @@
 
 """Source-only address observations published with facility anchors."""
 
-import os
-
 from sqlalchemy import Column, PrimaryKeyConstraint, String
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from db.connection import Base
+from db.schema import resolve_target_schema
+
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 __all__ = ("FacilityAddressContribution",)
 
@@ -17,7 +18,7 @@ class FacilityAddressContribution(Base):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("kind", "address_key"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
 
     kind = Column(String(16), nullable=False)

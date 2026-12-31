@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import os
-
 from sqlalchemy import (
     TIMESTAMP,
     CheckConstraint,
@@ -17,6 +15,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 
 from db.connection import Base
+from db.schema import resolve_target_schema
 
 __all__ = (
     "ProviderDirectoryOrganizationIdentity",
@@ -27,7 +26,7 @@ __all__ = (
     "ProviderDirectoryCMSDoctorsSiteBinding",
 )
 
-_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 
 class ProviderDirectoryOrganizationIdentity(Base):

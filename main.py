@@ -7,6 +7,7 @@ import logging.config
 import os
 import subprocess
 import sys
+import traceback
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -372,6 +373,20 @@ def manage():
     """Utility commands for maintaining an existing deployment."""
 
 
+logger = logging.getLogger(__name__)
+
+
+def _log_redacted_cli_failure(message: str, exc: BaseException) -> None:
+    """Log exception type and stack frame locations without exposing raw exception messages."""
+    frames = [
+        f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}" for frame in traceback.extract_tb(exc.__traceback__)
+    ]
+    if frames:
+        logger.error("%s (%s) trace=%s", message, type(exc).__name__, " -> ".join(frames))
+    else:
+        logger.error("%s (%s)", message, type(exc).__name__)
+
+
 @manage.command("rollback-terminology-synonyms")
 def rollback_terminology_synonyms() -> None:
     """Restore the retained terminology predecessor."""
@@ -379,7 +394,8 @@ def rollback_terminology_synonyms() -> None:
 
     try:
         result = _run_async(rollback_terminology_snapshot())
-    except Exception:
+    except Exception as exc:
+        _log_redacted_cli_failure("terminology synonym rollback failed", exc)
         raise click.ClickException("terminology synonym rollback failed") from None
     click.echo(json.dumps(result, sort_keys=True, separators=(",", ":")))
 
@@ -458,9 +474,11 @@ def verify_formulary_fhir(
         rendered_result = manual_result_json(synchronization_result)
     except ManualSynchronizationError as error:
         raise click.ClickException(str(error)) from None
-    except TimeoutError:
+    except TimeoutError as exc:
+        _log_redacted_cli_failure("FHIR formulary manual synchronization timed out", exc)
         raise click.ClickException("FHIR formulary manual synchronization timed out") from None
-    except Exception:
+    except Exception as exc:
+        _log_redacted_cli_failure("FHIR formulary manual synchronization failed", exc)
         raise click.ClickException("FHIR formulary manual synchronization failed") from None
     click.echo(rendered_result)
 

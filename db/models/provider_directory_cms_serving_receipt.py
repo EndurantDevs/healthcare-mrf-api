@@ -1,8 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Explicit managed model for immutable common serving receipts."""
 
-import os
-
 from sqlalchemy import (
     TIMESTAMP,
     BigInteger,
@@ -21,8 +19,9 @@ from sqlalchemy.types import UserDefinedType
 
 from db.cms_registry_source_pair_slot import CHECK_NAME, CHECK_SQL, INDEX_NAME
 from db.connection import Base
+from db.schema import resolve_target_schema
 
-_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
+_SCHEMA = resolve_target_schema(should_check_mismatch=False)
 
 
 class _Xid8(UserDefinedType):

@@ -27,9 +27,239 @@ rules:
   - id: silent-broad-exception
     languages: [python]
     severity: ERROR
-    message: Do not silently swallow broad exceptions.
-    pattern: |
-      try:
-        ...
-      except Exception:
-        pass
+    message: Do not silently swallow broad exceptions with pass.
+    pattern-either:
+      - pattern: |
+          try:
+            ...
+          except Exception:
+            pass
+      - pattern: |
+          try:
+            ...
+          except Exception as $ERR:
+            pass
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception:
+            pass
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception as $ERR:
+            pass
+
+  - id: silent-broad-exception-loop-control
+    languages: [python]
+    severity: ERROR
+    message: Log or narrow broad exceptions before continue/break instead of swallowing them silently.
+    pattern-either:
+      - pattern: |
+          try:
+            ...
+          except Exception:
+            continue
+      - pattern: |
+          try:
+            ...
+          except Exception as $ERR:
+            continue
+      - pattern: |
+          try:
+            ...
+          except Exception:
+            break
+      - pattern: |
+          try:
+            ...
+          except Exception as $ERR:
+            break
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception:
+            continue
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception as $ERR:
+            continue
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception:
+            break
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception as $ERR:
+            break
+    paths:
+      exclude:
+        - tests/
+        - api/endpoint/pricing.py
+        - api/provider_directory_source_catalog_outcomes.py
+        - process/florida_profile_retention.py
+        - process/lodes.py
+        - process/provider_quality.py
+        - process/ptg_parts/artifacts.py
+        - process/ptg_parts/input_artifact_retention.py
+        - process/tennessee_profile.py
+        - scripts/devops/ptg2_rebuild_snapshot_from_options.py
+
+  - id: silent-broad-exception-return
+    languages: [python]
+    severity: ERROR
+    message: Log or narrow broad exceptions before returning instead of swallowing them silently.
+    pattern-either:
+      - pattern: |
+          try:
+            ...
+          except Exception:
+            return
+      - pattern: |
+          try:
+            ...
+          except Exception:
+            return ...
+      - pattern: |
+          try:
+            ...
+          except Exception as $ERR:
+            return
+      - patterns:
+          - pattern: |
+              try:
+                ...
+              except Exception as $ERR:
+                return $VAL
+          - pattern-not: |
+              try:
+                ...
+              except Exception as $ERR:
+                return <... $ERR ...>
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception:
+            return
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception:
+            return ...
+      - pattern: |
+          try:
+            ...
+          except ...:
+            ...
+          except Exception as $ERR:
+            return
+      - patterns:
+          - pattern: |
+              try:
+                ...
+              except ...:
+                ...
+              except Exception as $ERR:
+                return $VAL
+          - pattern-not: |
+              try:
+                ...
+              except ...:
+                ...
+              except Exception as $ERR:
+                return <... $ERR ...>
+    paths:
+      exclude:
+        - tests/
+        - api/billing_search_cursor_keys.py
+        - api/billing_search_endpoint_access.py
+        - api/billing_search_entity_ref_resolution.py
+        - api/billing_search_gateway_transport.py
+        - api/billing_search_request.py
+        - api/billing_search_request_values.py
+        - api/billing_search_transport_keys.py
+        - api/billing_search_verified_transport.py
+        - api/control_batch_diagnostics.py
+        - api/control_build_continuation.py
+        - api/control_execution_evidence.py
+        - api/control_execution_stop.py
+        - api/control_failed_worker_arq.py
+        - api/control_imports.py
+        - api/control_workers.py
+        - api/endpoint/clinical.py
+        - api/endpoint/geo.py
+        - api/endpoint/npi.py
+        - api/hospital_pricing_analytics_serving.py
+        - api/network_provider_only_scope.py
+        - api/provider_directory_rooted_source_retry.py
+        - api/provider_quality_split.py
+        - api/ptg2_code_context.py
+        - api/ptg2_geo_policy.py
+        - api/reader_metadata_cache.py
+        - api/serving_epochs.py
+        - api/signed_request_reader.py
+        - process/clinical_reference_sources.py
+        - process/cms_npd_tax_candidate_followup.py
+        - process/control_lifecycle.py
+        - process/custom_import/failure_diagnostics.py
+        - process/custom_import/read_core.py
+        - process/custom_import/snowflake_bundle.py
+        - process/drug_claims.py
+        - process/ext/address_canon.py
+        - process/florida_mqa_profile.py
+        - process/hospital_pricing_metros.py
+        - process/ms_drg_sources.py
+        - process/network_ctid_waves.py
+        - process/network_fhir_typed_batch_resolver.py
+        - process/network_fhir_typed_hyperedge_mapping.py
+        - process/network_geo_search_parallel.py
+        - process/network_stats_freshness.py
+        - process/new_york_profile_resilience.py
+        - process/npi.py
+        - process/platform_coverage_summary.py
+        - process/provider_directory_address_overlay_compact_rolling.py
+        - process/provider_directory_address_overlay_role_parallel.py
+        - process/provider_directory_address_overlay_verify.py
+        - process/provider_directory_cms_npd.py
+        - process/provider_directory_cms_observation.py
+        - process/provider_directory_dataset_rehydrate.py
+        - process/provider_directory_fhir_response.py
+        - process/provider_directory_incremental_baseline.py
+        - process/provider_directory_incremental_probe.py
+        - process/provider_directory_medica.py
+        - process/provider_directory_profile_initial.py
+        - process/provider_directory_rooted_graph_acquisition_worker.py
+        - process/provider_directory_source_selection.py
+        - process/provider_directory_subject_token_fhir.py
+        - process/provider_profile_source_completion.py
+        - process/provider_quality.py
+        - process/provider_quality_parts/commercial_cost_v4_reader.py
+        - process/ptg.py
+        - process/ptg_control.py
+        - process/ptg_parts/artifacts.py
+        - process/ptg_parts/ptg2_manifest_publish.py
+        - process/ptg_parts/ptg2_tax_identity_source_copy.py
+        - process/ptg_parts/ptg2_tax_identity_source_files.py
+        - process/registry_network_import_progress.py
+        - process/registry_network_import_runtime.py
+        - process/uhc_flex_practitioner_acquisition_runtime.py
+        - scripts/research/provider_directory_coverage_audit.py
