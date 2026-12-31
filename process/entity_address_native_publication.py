@@ -721,7 +721,15 @@ async def _capture_handoff(session, ctx, handoff):
     return validate_entity_address_native_handoff(handoff)
 
 
-async def _write_handoff(session, handoff, *, payer_source_stats=None, payer_source_stats_fitted=False):
+async def _write_handoff(
+    session,
+    handoff,
+    *,
+    payer_source_stats=None,
+    payer_source_stats_fitted=False,
+    payer_captive_buildings=None,
+    payer_captive_buildings_fitted=False,
+):
     schema = handoff["schema_name"]
     changed = await session.scalar(
         text(
@@ -729,7 +737,9 @@ async def _write_handoff(session, handoff, *, payer_source_stats=None, payer_sou
             "metrics=(COALESCE(NULLIF(metrics::jsonb,'null'::jsonb),'{}'::jsonb) "
             "|| jsonb_build_object('address_handoff',CAST(:handoff AS jsonb), "
             "'payer_source_stats',CAST(:source_stats AS jsonb), "
-            "'payer_source_stats_fitted',CAST(:source_stats_fitted AS boolean)))::json,"
+            "'payer_source_stats_fitted',CAST(:source_stats_fitted AS boolean), "
+            "'payer_captive_buildings',CAST(:captive_buildings AS jsonb), "
+            "'payer_captive_buildings_fitted',CAST(:captive_buildings_fitted AS boolean)))::json,"
             "progress=(progress::jsonb || jsonb_build_object('phase',CAST(:phase AS text),'message','awaiting publication'))::json,"
             "heartbeat_at=clock_timestamp(),finished_at=NULL,error=NULL "
             "WHERE run_id=:run_id AND importer='entity-address-unified' AND status='running' "
@@ -742,6 +752,8 @@ async def _write_handoff(session, handoff, *, payer_source_stats=None, payer_sou
             "handoff": _json(handoff),
             "source_stats": json.dumps(payer_source_stats, allow_nan=False),
             "source_stats_fitted": bool(payer_source_stats_fitted),
+            "captive_buildings": json.dumps(payer_captive_buildings, allow_nan=False),
+            "captive_buildings_fitted": bool(payer_captive_buildings_fitted),
         },
     )
     _require(changed == handoff["run_id"], "attempt changed during handoff")
@@ -792,6 +804,8 @@ async def handoff_entity_address_generation(ctx, *, schema_name, import_date, de
                     captured,
                     payer_source_stats=ctx["context"].get("payer_source_stats"),
                     payer_source_stats_fitted=bool(ctx["context"].get("payer_source_stats_fitted")),
+                    payer_captive_buildings=ctx["context"].get("payer_captive_buildings"),
+                    payer_captive_buildings_fitted=bool(ctx["context"].get("payer_captive_buildings_fitted")),
                 )
         except Exception, asyncio.CancelledError:
             if captured is None:
@@ -908,6 +922,28 @@ async def _require_named_execution_catalog(
     _require(safe is True, "candidate executable catalog differs")
 
 
+def _resolve_handoff_calibration(metrics_by_key: dict) -> tuple[list | None, bool, list | None, bool]:
+    """Validate atomic V14 calibration pair in handoff metrics, preserving legacy no-fit [] compat."""
+    from process import address_corroboration_rust_runner as rust_runner
+
+    source_stats = metrics_by_key.get("payer_source_stats")
+    is_fitted = metrics_by_key.get("payer_source_stats_fitted") is True
+    captive_buildings = metrics_by_key.get("payer_captive_buildings")
+    is_captive_fitted = metrics_by_key.get("payer_captive_buildings_fitted") is True
+    # Pre-V10 handoffs wrote [] for no-fit runs; only clear calibration on an explicit authoritative fit.
+    if source_stats in (None, []) and not is_fitted and captive_buildings in (None, []) and not is_captive_fitted:
+        return None, False, None, False
+    _require(
+        is_fitted and isinstance(source_stats, list) and is_captive_fitted and isinstance(captive_buildings, list),
+        "incomplete V14 calibration handoff",
+    )
+    try:
+        validated_captive = rust_runner._validate_captive_publish_entries(captive_buildings)
+    except ValueError as exc:
+        raise RuntimeError(f"invalid V14 captive calibration handoff: {exc}") from exc
+    return source_stats, True, validated_captive, True
+
+
 async def _require_native_attempt(session, handoff):
     run = await _locked_run(session, handoff, "finalizing")
     metrics_by_key = run["metrics"] or {}
@@ -918,14 +954,7 @@ async def _require_native_attempt(session, handoff):
     _require(
         _source_contract(handoff, run["params"] or {}) == handoff["source_contract_sha256"], "source contract changed"
     )
-    source_stats = metrics_by_key.get("payer_source_stats")
-    is_fitted = metrics_by_key.get("payer_source_stats_fitted") is True
-    # Pre-V10 handoffs wrote [] for no-fit runs; only clear calibration on an explicit authoritative fit.
-    if source_stats:
-        return source_stats, is_fitted
-    if source_stats == [] and is_fitted:
-        return [], True
-    return None, False
+    return _resolve_handoff_calibration(metrics_by_key)
 
 
 async def _receipt_inventory(session, handoff):
@@ -1045,9 +1074,11 @@ async def _publish_prepared(session, handoff, prepared, receipt, continuation):
             session, schema_name=handoff["schema_name"]
         )
         _require(_logical_authority(current.as_dict()) == _logical_authority(handoff["incumbent"]), "incumbent changed")
-        source_stats, is_fitted = await _require_native_attempt(session, handoff)
+        source_stats, is_fitted, captive_buildings, is_captive_fitted = await _require_native_attempt(session, handoff)
         prepared.context["payer_source_stats"] = source_stats
         prepared.context["payer_source_stats_fitted"] = is_fitted
+        prepared.context["payer_captive_buildings"] = captive_buildings
+        prepared.context["payer_captive_buildings_fitted"] = is_captive_fitted
         callbacks = native.ordinary_address_receipt_callbacks(native.db, handoff["schema_name"], native._sql_literal)
         await native._run_entity_address_cutover(
             prepared.db_schema,

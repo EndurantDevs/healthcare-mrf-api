@@ -37,24 +37,57 @@ use ptg2_scanner::address_corroboration::{
 use ptg2_scanner::address_corroboration_parallel_io::{
     for_each_tsv_line, plan_tsv_chunks, LocalCompatSigCache, LocalShardBuffers, ShardFilePool,
 };
-use ptg2_scanner::address_corroboration_v10::quantize_reliability_for_storage;
+use ptg2_scanner::address_corroboration_v10::{
+    quantize_f32_for_storage, quantize_reliability_for_storage,
+};
 use ptg2_scanner::address_corroboration_v11::{
     evaluate_stale_doc_revocation_v13, evaluate_stale_primary_revocation_v11,
-    is_informative_source, score_npi_v11, V11ActivePayer, V11BuildingInput, V11RevokeBuildingMeta,
-    V11RevokeStalePrimaryInput, V13RevokeStaleDocInput, V13StaleDocBuildingMeta,
+    is_informative_source, score_npi_v11, V11ActivePayer, V11BuildingInput, V11BuildingOutput,
+    V11RevokeBuildingMeta, V11RevokeStalePrimaryInput, V13RevokeStaleDocInput,
+    V13StaleDocBuildingMeta,
+};
+use ptg2_scanner::address_corroboration_v14::{
+    compute_payer_captivity, detect_campus_anchors_v14, evaluate_stale_doc_revocation_v14,
+    extend_anchor_geos_v14, merge_office_v13_v14, score_npi_v14, select_building_captivity,
+    select_distance_anchors_v14, BuildingCaptivity, OfficeMergeInput, PayerCaptivityInput,
+    V14ActivePayer, V14BuildingInput, V14BuildingOutput, V14CampusBuilding, V14RelocBuilding,
+    V14RelocContext, V14RevokeStaleDocInput, V14StaleDocBuildingMeta, CAPTIVE_RELOC_MIN_ALPHA,
+    ROUTE_B_MIN_SENSITIVITY_P, SMALL_SOURCE_MAX_NPIS,
+};
+use ptg2_scanner::address_corroboration_v14_calib::{
+    compute_small_covered_states, finalize_captive_buildings, fit_small_sources_frozen_em,
+    load_pinned_captive_buildings, CaptiveBldgAcc, CaptiveBuildingOut, SmallEmFitInput,
+    ValidatedPinnedCaptive, SMALL_SOURCE_EM_MAX_ITERS,
 };
 use ptg2_scanner::address_corroboration_v8::{
     ceil_conservative_debit_6, compute_covered_states, format_covered_states,
-    format_echo_family_meta, serialize_row_payer_logits_with_flags, SampleAnchorMeta,
+    format_echo_family_meta, serialize_row_payer_logits_v14, serialize_row_payer_logits_with_flags,
+    SampleAnchorMeta,
 };
 use ptg2_scanner::address_corroboration_v9_suite::{
     evaluate_site_suite_conflicts, filter_exact_positive_parents, resolve_base_building_group,
     CompatSigInterner, SiteOfficeSupport, SuiteConflictDecision,
 };
 
-const COPY_PROTOCOL: &str = "address-corroboration/9";
+const COPY_PROTOCOL: &str = "address-corroboration/10";
 const MIN_PARALLEL_INGEST_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 const LOCAL_SHARD_FLUSH_BYTES: usize = 128 * 1024;
+
+#[path = "address_corroboration_score/stats_output.rs"]
+mod stats_output;
+#[path = "address_corroboration_score/v14_calibration.rs"]
+mod v14_calibration;
+#[path = "address_corroboration_score/v14_scoring.rs"]
+mod v14_scoring;
+
+use stats_output::{
+    build_pinned_calibration, write_stats_report, CalibrationState, StatsReportCounters,
+};
+use v14_calibration::{run_small_source_calibration_pass, run_v14_exclusivity_and_route_b_pass};
+use v14_scoring::{
+    compute_npi_bldg_captivities, emit_v14_diagnostic_credits, score_npi_v14_pass,
+    serialize_v14_merged_row, V14PassInputs, V14PassNpiFlags, V14RowMergeContext,
+};
 
 const FLAG_IS_MAIL: u16 = 1 << 0;
 const FLAG_IS_PRIMARY: u16 = 1 << 1;
@@ -90,6 +123,7 @@ struct Args {
     credits_out: Option<PathBuf>,
     stats_out: Option<PathBuf>,
     stats_in: Option<PathBuf>,
+    captive_buildings_in: Option<PathBuf>,
     recent_cutoff: String,        // YYYY-MM-DD (reference - 24 months)
     stale_primary_cutoff: String, // YYYY-MM-DD (reference - 60 months)
     recent_12m_cutoff: String,    // YYYY-MM-DD (reference - 12 months)
@@ -308,6 +342,7 @@ fn parse_args() -> Result<Args, String> {
     let mut credits_out = None;
     let mut stats_out = None;
     let mut stats_in = None;
+    let mut captive_buildings_in = None;
     let mut recent_cutoff = default_recent_cutoff_iso();
     let mut stale_primary_cutoff: Option<String> = None;
     let mut recent_12m_cutoff: Option<String> = None;
@@ -337,6 +372,7 @@ fn parse_args() -> Result<Args, String> {
             "--credits-out" => credits_out = Some(PathBuf::from(next_val()?)),
             "--stats-out" => stats_out = Some(PathBuf::from(next_val()?)),
             "--stats-in" => stats_in = Some(PathBuf::from(next_val()?)),
+            "--captive-buildings-in" => captive_buildings_in = Some(PathBuf::from(next_val()?)),
             "--recent-cutoff" => recent_cutoff = next_val()?,
             "--stale-primary-cutoff" => stale_primary_cutoff = Some(next_val()?),
             "--recent-12m-cutoff" => recent_12m_cutoff = Some(next_val()?),
@@ -372,7 +408,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--keep-work" => keep_work = true,
             "--help" | "-h" => {
-                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--npi-taxonomy PATH] [--credits-out PATH] [--stats-out PATH] [--stats-in PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--recent-12m-cutoff YYYY-MM-DD] [--recent-6m-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
+                return Err("Usage: address_corroboration_score --protocol-version | --stage PATH [--stage PATH ...] --work-dir DIR (--scores-out PATH | --scores-shards-dir DIR) [--fhir PATH ...] [--fhir-sources PATH] [--mrf PATH ...] [--issuer-parents PATH] [--hospitals PATH] [--office-aliases PATH] [--npi-taxonomy PATH] [--credits-out PATH] [--stats-out PATH] [--stats-in PATH] [--captive-buildings-in PATH] [--recent-cutoff YYYY-MM-DD] [--stale-primary-cutoff YYYY-MM-DD] [--recent-12m-cutoff YYYY-MM-DD] [--recent-6m-cutoff YYYY-MM-DD] [--shards 64] [--sample-mod 100] [--clone-min-pairs 50] [--em-iters 10] [--threads 8]".to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -407,6 +443,7 @@ fn parse_args() -> Result<Args, String> {
         credits_out,
         stats_out,
         stats_in,
+        captive_buildings_in,
         recent_cutoff,
         stale_primary_cutoff: resolved_stale_cutoff,
         recent_12m_cutoff: resolved_12m_cutoff,
@@ -563,8 +600,18 @@ struct StageRec {
     lon: f32,
     location_key: String,
     building_key: String,
+    base_building_key: Option<String>,
     unit_norm: String,
     resolved_sig: String,
+}
+
+impl StageRec {
+    #[inline]
+    fn base_building_key(&self) -> &str {
+        self.base_building_key
+            .as_deref()
+            .unwrap_or(self.building_key.as_str())
+    }
 }
 
 struct StageRecRef<'a> {
@@ -661,6 +708,7 @@ fn read_stage_shard(path: &Path) -> io::Result<Vec<StageRec>> {
             lon,
             location_key: String::from_utf8_lossy(&lk).into_owned(),
             building_key: String::from_utf8_lossy(&bk).into_owned(),
+            base_building_key: None,
             unit_norm: String::from_utf8_lossy(&un).into_owned(),
             resolved_sig: String::new(),
         });
@@ -677,6 +725,7 @@ struct PayerRec {
     bldg_hash: u64,
     compat_sig_id: u32,
     office_key: Option<[u8; 16]>,
+    is_first_party_operator: bool,
 }
 
 const PAYER_REC_LEN: usize = 40;
@@ -688,10 +737,15 @@ fn write_payer_rec<W: Write>(w: &mut W, rec: PayerRec) -> io::Result<()> {
     buf[16..20].copy_from_slice(&rec.compat_sig_id.to_le_bytes());
     buf[20..22].copy_from_slice(&rec.parent_id.to_le_bytes());
     buf[22] = rec.channel;
+    let mut flag_byte = 0u8;
     if let Some(key) = rec.office_key {
-        buf[23] = 1;
+        flag_byte |= 1;
         buf[24..40].copy_from_slice(&key);
     }
+    if rec.channel == b'f' && rec.is_first_party_operator {
+        flag_byte |= 2;
+    }
+    buf[23] = flag_byte;
     w.write_all(&buf)
 }
 
@@ -715,6 +769,7 @@ fn read_payer_shard(path: &Path) -> io::Result<Vec<PayerRec>> {
             Err(e) => return Err(e),
         }
         let base_bldg_hash = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+        let flag_byte = buf[23];
         out.push(PayerRec {
             npi: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
             base_bldg_hash,
@@ -722,7 +777,8 @@ fn read_payer_shard(path: &Path) -> io::Result<Vec<PayerRec>> {
             compat_sig_id: u32::from_le_bytes(buf[16..20].try_into().unwrap()),
             parent_id: u16::from_le_bytes(buf[20..22].try_into().unwrap()),
             channel: buf[22],
-            office_key: (buf[23] != 0).then(|| buf[24..40].try_into().unwrap()),
+            office_key: ((flag_byte & 1) != 0).then(|| buf[24..40].try_into().unwrap()),
+            is_first_party_operator: buf[22] == b'f' && (flag_byte & 2) != 0,
         });
     }
     Ok(out)
@@ -802,19 +858,19 @@ fn parse_pri_lic_states_csv(raw: &str, out: &mut Vec<[u8; 2]>) {
     }
 }
 
-/// Load `fhir_sources.tsv`: `source_id \t org_name \t api_base \t published_at \t corroboration_eligible`
+type LoadedFhirSources = (HashMap<String, (u16, bool)>, HashSet<String>);
+
+/// Load `fhir_sources.tsv`: `source_id \t org_name \t api_base \t published_at \t corroboration_eligible [\t is_first_party_operator]`
 /// Keeps only the latest `published_at` source per normalized non-empty `api_base` so stale
 /// duplicate endpoint rows (e.g. an archived duplicate `source_id`) are ignored.
-fn load_fhir_sources(
-    path: &Path,
-    interner: &mut ParentInterner,
-) -> io::Result<(HashMap<String, u16>, HashSet<String>)> {
+fn load_fhir_sources(path: &Path, interner: &mut ParentInterner) -> io::Result<LoadedFhirSources> {
     struct RawSrc {
         source_id: String,
         org_name: String,
         api_base: String,
         published_at: String,
         eligible: bool,
+        is_first_party_operator: bool,
     }
     let mut rows = Vec::new();
     let f = BufReader::new(File::open(path)?);
@@ -839,12 +895,17 @@ fn load_fhir_sources(
             .and_then(|v| pg_field_fast(v))
             .map(|v| !matches!(v, "f" | "false" | "FALSE" | "0"))
             .unwrap_or(true);
+        let is_first_party_operator = cols
+            .get(5)
+            .and_then(|v| pg_field_fast(v))
+            .is_some_and(|v| matches!(v, "t" | "true" | "TRUE" | "1"));
         rows.push(RawSrc {
             source_id,
             org_name,
             api_base,
             published_at,
             eligible,
+            is_first_party_operator,
         });
     }
 
@@ -890,7 +951,7 @@ fn load_fhir_sources(
             None,
         );
         let pid = interner.intern(parent)?;
-        active_map.insert(r.source_id, pid);
+        active_map.insert(r.source_id, (pid, r.is_first_party_operator));
     }
     Ok((active_map, dropped_ids))
 }
@@ -999,72 +1060,6 @@ impl OfficeAliases {
             .map(String::as_str)
             .unwrap_or(legacy)
     }
-}
-
-#[derive(Serialize)]
-struct SourceStatOut {
-    channel: String,
-    parent_key: String,
-    n_npis: u64,
-    avg_locs_per_npi: f64,
-    p: f64,
-    q: f64,
-    llr_pos: f64,
-    llr_neg: f64,
-    covered_states: Vec<String>,
-    high_rho_peers: Option<BTreeMap<String, serde_json::Value>>,
-}
-
-#[derive(Serialize)]
-struct CloneMergeOut {
-    channel: String,
-    source_parent: String,
-    merged_into: String,
-}
-
-#[derive(Serialize)]
-struct HighRhoOut {
-    left_channel: String,
-    left_parent: String,
-    right_channel: String,
-    right_parent: String,
-    rho: f64,
-    shared_npis: usize,
-}
-
-#[derive(Serialize)]
-struct StatsReport {
-    calibration_mode: &'static str,
-    canon_ruleset_version: u32,
-    scoring_version: u32,
-    building_identity_version: u32,
-    total_stage_rows_in: u64,
-    total_stage_rows: u64,
-    stage_rows_skipped: u64,
-    stage_rows_mailbox: u64,
-    total_credit_rows: u64,
-    total_fhir_rows_in: u64,
-    fhir_rows_accepted: u64,
-    fhir_rows_excluded_mailbox: u64,
-    fhir_rows_excluded_stale_source: u64,
-    fhir_rows_skipped: u64,
-    total_mrf_rows_in: u64,
-    mrf_rows_accepted: u64,
-    mrf_rows_excluded_mailbox: u64,
-    mrf_rows_skipped: u64,
-    dropped_stale_fhir_sources: Vec<String>,
-    score_ge_45_rows: u64,
-    tier_counts: [u64; 5],
-    p_doc: f64,
-    q_doc: f64,
-    p_pri: f64,
-    q_pri: f64,
-    elapsed_seconds: f64,
-    clone_merges: Vec<CloneMergeOut>,
-    echo_families: Vec<Vec<String>>,
-    blocked_echo_family_merges: usize,
-    high_rho_pairs: Vec<HighRhoOut>,
-    sources: Vec<SourceStatOut>,
 }
 
 fn hash_mrf_raw_key(issuer_id: &str, issuer_name: &str, source_url: &str) -> u64 {
@@ -1236,7 +1231,14 @@ fn resolve_npi_sites(
             && let Some(resolved) = by_sig.get(&r.compat_sig_id)
         {
             r.bldg_hash = resolved.site_hash;
-            r.building_key = resolved.site_key.clone();
+            if r.base_building_key.is_none() && r.building_key != resolved.site_key {
+                r.base_building_key = Some(std::mem::replace(
+                    &mut r.building_key,
+                    resolved.site_key.clone(),
+                ));
+            } else {
+                r.building_key = resolved.site_key.clone();
+            }
             r.resolved_sig = resolved.resolved_sig.clone();
         }
     }
@@ -1337,6 +1339,8 @@ struct PinnedStatEntryRaw {
     #[serde(default)]
     covered_states: Option<CoveredStatesField>,
     high_rho_peers: Option<serde_json::Value>,
+    #[serde(default)]
+    source_avg_other_families: Option<f64>,
 }
 
 struct ValidatedPinnedStat {
@@ -1350,6 +1354,7 @@ struct ValidatedPinnedStat {
     canonical_parent_key: Option<String>,
     covered_states: Vec<[u8; 2]>,
     family_key: String,
+    source_avg_other_families: Option<f32>,
 }
 
 fn parse_valid_state_code(raw: &str) -> io::Result<[u8; 2]> {
@@ -1504,10 +1509,11 @@ fn paths_alias_same_target(a: &Path, b: &Path) -> io::Result<bool> {
     Ok(ra == rb || same_existing_file(&ra, &rb)?)
 }
 
-fn ensure_outputs_do_not_alias_stats_in(args: &Args) -> io::Result<()> {
-    let Some(ref stats_in) = args.stats_in else {
-        return Ok(());
-    };
+fn ensure_outputs_do_not_alias_input(
+    args: &Args,
+    input_flag: &'static str,
+    input_path: &Path,
+) -> io::Result<()> {
     let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
     if let Some(ref p) = args.stats_out {
         candidates.push(("--stats-out", p.clone()));
@@ -1534,16 +1540,26 @@ fn ensure_outputs_do_not_alias_stats_in(args: &Args) -> io::Result<()> {
         }
     }
     for (flag, out_path) in candidates {
-        if paths_alias_same_target(stats_in, &out_path)? {
+        if paths_alias_same_target(input_path, &out_path)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "{flag} ({}) must not alias --stats-in ({})",
+                    "{flag} ({}) must not alias {input_flag} ({})",
                     out_path.display(),
-                    stats_in.display()
+                    input_path.display()
                 ),
             ));
         }
+    }
+    Ok(())
+}
+
+fn ensure_outputs_do_not_alias_stats_in(args: &Args) -> io::Result<()> {
+    if let Some(ref stats_in) = args.stats_in {
+        ensure_outputs_do_not_alias_input(args, "--stats-in", stats_in)?;
+    }
+    if let Some(ref captive_in) = args.captive_buildings_in {
+        ensure_outputs_do_not_alias_input(args, "--captive-buildings-in", captive_in)?;
     }
     Ok(())
 }
@@ -1696,6 +1712,13 @@ fn validate_pinned_stats_raw(
             }
         }
         let covered_states = parse_covered_states_field(entry.covered_states)?;
+        let source_avg_other_families = parse_finite_f32_bounded(
+            entry.source_avg_other_families,
+            "source_avg_other_families",
+            &entry.parent_key,
+            Some(0.0),
+            None,
+        )?;
         validated.push(ValidatedPinnedStat {
             channel: ch,
             parent_key: entry.parent_key,
@@ -1707,6 +1730,7 @@ fn validate_pinned_stats_raw(
             canonical_parent_key: entry.canonical_parent_key,
             covered_states,
             family_key,
+            source_avg_other_families,
         });
     }
 
@@ -1739,86 +1763,19 @@ fn load_pinned_stats(path: &Path) -> io::Result<Vec<ValidatedPinnedStat>> {
     validate_pinned_stats_raw(raw_entries)
 }
 
-struct CalibrationState {
-    em: EmModel,
-    clone_map_f: HashMap<u16, u16>,
-    clone_map_m: HashMap<u16, u16>,
-    covered_states_map: HashMap<(u8, u16), Vec<[u8; 2]>>,
-    family_of: HashMap<u16, u16>,
-    echo_edges: Vec<ptg2_scanner::address_corroboration::EchoFamilyEdge>,
-    blocked_echo_family_merges: usize,
-}
-
-fn build_pinned_calibration(
-    entries: &[ValidatedPinnedStat],
-    interner: &ParentInterner,
-    default_fhir_rel: SourceReliability,
-    default_mrf_rel: SourceReliability,
-) -> CalibrationState {
-    let mut em = EmModel {
-        fhir: HashMap::new(),
-        mrf: HashMap::new(),
-        p_doc: 0.70,
-        q_doc: 0.09,
-        p_pri: 0.65,
-        q_pri: 0.06,
-    };
-    let mut clone_map_f = HashMap::new();
-    let mut clone_map_m = HashMap::new();
-    let mut covered_states_map = HashMap::new();
-    let mut family_of = HashMap::new();
-
-    for entry in entries {
-        let pid = interner
-            .lookup(&entry.parent_key)
-            .expect("pinned parent_key pre-interned");
-        if let Some(ref canon) = entry.canonical_parent_key {
-            let cid = interner
-                .lookup(canon)
-                .expect("pinned canonical_parent_key pre-interned");
-            if entry.channel == b'f' {
-                clone_map_f.insert(pid, cid);
-            } else {
-                clone_map_m.insert(pid, cid);
-            }
-            continue;
-        }
-        let defaults = if entry.channel == b'f' {
-            default_fhir_rel
-        } else {
-            default_mrf_rel
-        };
-        let rel = SourceReliability {
-            p: entry.sensitivity_p.map_or(defaults.p, f64::from),
-            q: entry.false_positive_q.map_or(defaults.q, f64::from),
-            avg_locs_per_npi: 2.0,
-            n_npis: entry.n_npis,
-            llr_pos: entry.llr_pos.map_or(defaults.llr_pos, f64::from),
-            llr_neg: entry.llr_neg.map_or(defaults.llr_neg, f64::from),
-        };
-        if entry.channel == b'f' {
-            em.fhir.insert(pid, rel);
-        } else {
-            em.mrf.insert(pid, rel);
-        }
-        if !entry.covered_states.is_empty() {
-            covered_states_map.insert((entry.channel, pid), entry.covered_states.clone());
-        }
-        let fam_id = interner
-            .lookup(&entry.family_key)
-            .expect("pinned _family pre-interned");
-        family_of.insert(pid, fam_id);
-    }
-
-    CalibrationState {
-        em,
-        clone_map_f,
-        clone_map_m,
-        covered_states_map,
-        family_of,
-        echo_edges: Vec::new(),
-        blocked_echo_family_merges: 0,
-    }
+struct BldgMeta<'a> {
+    bh: u64,
+    bk: &'a str,
+    base_bk: &'a str,
+    stage_start: usize,
+    stage_end: usize,
+    has_doc: bool,
+    has_pecos: bool,
+    has_pri: bool,
+    has_recent_pri: bool,
+    has_street_row: bool,
+    state: [u8; 2],
+    geo: Option<(f64, f64)>,
 }
 
 fn intern_parent_shared(lock: &RwLock<ParentInterner>, name: String) -> io::Result<u16> {
@@ -1846,7 +1803,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .num_threads(args.threads)
         .build_global()
         .ok();
-    if args.stats_in.is_some() {
+    if args.captive_buildings_in.is_some() && args.stats_in.is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--captive-buildings-in requires --stats-in",
+        )
+        .into());
+    }
+    if args.stats_in.is_some() || args.captive_buildings_in.is_some() {
         ensure_outputs_do_not_alias_stats_in(&args)?;
     }
     fs::create_dir_all(&args.work_dir)?;
@@ -1858,6 +1822,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             ensure_outputs_do_not_alias_stats_in(&args)?;
             Some(load_pinned_stats(path)?)
         }
+        None => None,
+    };
+    let pinned_captive = match &args.captive_buildings_in {
+        Some(path) => Some(load_pinned_captive_buildings(path)?),
         None => None,
     };
     let should_sample = pinned_stats.is_none();
@@ -2316,16 +2284,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         raw_compat_sig
                     };
-                    let pid = if let Some(&id) = fhir_src_map.get(source_id) {
-                        id
-                    } else if let Some(&id) = fallback_src_cache.get(source_id) {
-                        id
-                    } else {
-                        let p = normalize_payer_parent_key(Some(source_id), None, None);
-                        let id = intern_parent_shared(&interner_lock, p)?;
-                        fallback_src_cache.insert(source_id.to_owned(), id);
-                        id
-                    };
+                    let (pid, is_first_party_operator) =
+                        if let Some(&(id, is_fp)) = fhir_src_map.get(source_id) {
+                            (id, is_fp)
+                        } else if let Some(&id) = fallback_src_cache.get(source_id) {
+                            (id, false)
+                        } else {
+                            let p = normalize_payer_parent_key(Some(source_id), None, None);
+                            let id = intern_parent_shared(&interner_lock, p)?;
+                            fallback_src_cache.insert(source_id.to_owned(), id);
+                            (id, false)
+                        };
                     let base_bldg_hash = xxh3_64(bk.as_bytes());
                     let compat_sig_id = sig_cache.intern(&effective_compat_sig);
                     let office_key = street_office_key(cols[5], "street", false);
@@ -2340,6 +2309,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             bldg_hash: base_bldg_hash,
                             compat_sig_id,
                             office_key,
+                            is_first_party_operator,
                         },
                     )?;
                     local_bufs.maybe_flush(sh, &payer_pool)?;
@@ -2529,6 +2499,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             bldg_hash: base_bldg_hash,
                             compat_sig_id,
                             office_key,
+                            is_first_party_operator: false,
                         },
                     )?;
                     local_bufs.maybe_flush(sh, &payer_pool)?;
@@ -2582,30 +2553,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             interner.intern(entry.family_key.clone())?;
         }
     }
+    if let Some(ref captive_entries) = pinned_captive {
+        for entry in captive_entries {
+            interner.intern(entry.family_key.clone())?;
+        }
+    }
     let parent_remap = interner.canonicalize_alphabetical();
     let default_fhir_rel = quantize_reliability_for_storage(SourceReliability::default_fhir());
     let default_mrf_rel = quantize_reliability_for_storage(SourceReliability::default_mrf());
     let is_pinned = pinned_stats.is_some();
-    let CalibrationState {
-        em,
-        clone_map_f,
-        clone_map_m,
-        covered_states_map,
-        family_of,
-        echo_edges,
-        blocked_echo_family_merges,
-    } = if let Some(ref entries) = pinned_stats {
+    let mut calib = if let Some(ref entries) = pinned_stats {
         drop(sample_stage_raw);
         drop(sample_fhir_raw);
         drop(sample_mrf_raw);
         drop(sample_bldg_keys);
-        let state = build_pinned_calibration(entries, &interner, default_fhir_rel, default_mrf_rel);
+        let state = build_pinned_calibration(
+            entries,
+            pinned_captive.as_deref(),
+            &interner,
+            default_fhir_rel,
+            default_mrf_rel,
+        );
         eprintln!(
-            "[{:.1}s] loaded pinned calibration ({} entries, {} clone merges, {} echo mappings)",
+            "[{:.1}s] loaded pinned calibration ({} entries, {} clone merges, {} echo mappings, {} captive buildings)",
             t0.elapsed().as_secs_f64(),
             entries.len(),
             state.clone_map_f.len() + state.clone_map_m.len(),
-            state.family_of.len()
+            state.family_of.len(),
+            state.captive_lookup.len()
         );
         state
     } else {
@@ -2827,8 +2802,47 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             family_of,
             echo_edges,
             blocked_echo_family_merges,
+            source_avg_other_map: HashMap::new(),
+            captive_lookup: HashMap::new(),
+            captive_buildings_out: Vec::new(),
         }
     };
+    if !is_pinned {
+        let small_fitted =
+            run_small_source_calibration_pass(&args, &parent_remap, &compat_interner, &mut calib)?;
+        eprintln!(
+            "[{:.1}s] Pass 1B fitted {} small sources (< {} NPIs) against frozen base posteriors",
+            t0.elapsed().as_secs_f64(),
+            small_fitted,
+            SMALL_SOURCE_MAX_NPIS
+        );
+        run_v14_exclusivity_and_route_b_pass(
+            &args,
+            &parent_remap,
+            &compat_interner,
+            &interner.names,
+            (default_fhir_rel, default_mrf_rel),
+            &mut calib,
+        )?;
+        eprintln!(
+            "[{:.1}s] Pass 1C computed exclusivity for {} sources and discovered {} Route B captive buildings",
+            t0.elapsed().as_secs_f64(),
+            calib.source_avg_other_map.len(),
+            calib.captive_buildings_out.len()
+        );
+    }
+    let CalibrationState {
+        em,
+        clone_map_f,
+        clone_map_m,
+        covered_states_map,
+        family_of,
+        echo_edges,
+        blocked_echo_family_merges,
+        source_avg_other_map,
+        captive_lookup,
+        captive_buildings_out,
+    } = calib;
 
     // 4. Score all K shards in parallel via Rayon and stream outputs safely.
     let scores_file = match args.scores_out {
@@ -2984,19 +2998,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .iter()
                     .any(|r| (r.flags & FLAG_RECENT_REGISTRY_6M) != 0);
                 // Build per-site summary for non-mail stage rows.
-                struct BldgMeta<'a> {
-                    bh: u64,
-                    bk: &'a str,
-                    stage_start: usize,
-                    stage_end: usize,
-                    has_doc: bool,
-                    has_pecos: bool,
-                    has_pri: bool,
-                    has_recent_pri: bool,
-                    has_street_row: bool,
-                    state: [u8; 2],
-                    geo: Option<(f64, f64)>,
-                }
                 let mut bmetas: Vec<BldgMeta<'_>> = Vec::new();
                 let mut primary_states: Vec<[u8; 2]> = Vec::new();
                 let mut n_pecos_bldgs = 0u32;
@@ -3015,11 +3016,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let mut geo = None;
                     let mut any_non_mail = false;
                     let mut bk = "";
+                    let mut base_bk = "";
                     while bi < npi_stage.len() && npi_stage[bi].bldg_hash == bh {
                         let r = &npi_stage[bi];
                         if (r.flags & FLAG_IS_MAIL) == 0 {
                             if !any_non_mail {
                                 bk = r.building_key.as_str();
+                                base_bk = r.base_building_key();
                             }
                             any_non_mail = true;
                             if (r.flags & FLAG_IS_PECOS_FFS) != 0
@@ -3065,6 +3068,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         bmetas.push(BldgMeta {
                             bh,
                             bk,
+                            base_bk,
                             stage_start,
                             stage_end: bi,
                             has_doc,
@@ -3107,6 +3111,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     HashMap::new();
                 let mut bldg_f_parents: Vec<Vec<u16>> = vec![Vec::new(); bmetas.len()];
                 let mut bldg_m_parents: Vec<Vec<u16>> = vec![Vec::new(); bmetas.len()];
+                let mut bldg_fp_obs: HashSet<(usize, u16)> = HashSet::new();
                 let mut npi_payer_states: HashMap<(u8, u16), Vec<[u8; 2]>> = HashMap::new();
                 let mut prev_pair: Option<(u8, u16, u64)> = None;
                 for p in npi_payer.iter() {
@@ -3120,13 +3125,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             .insert(p.parent_id);
                     }
                     let pair = (p.channel, p.parent_id, p.bldg_hash);
+                    let Ok(bidx) = bmetas.binary_search_by_key(&p.bldg_hash, |m| m.bh) else {
+                        prev_pair = Some(pair);
+                        continue;
+                    };
+                    if p.channel == b'f' && p.is_first_party_operator {
+                        bldg_fp_obs.insert((bidx, p.parent_id));
+                    }
                     if prev_pair == Some(pair) {
                         continue;
                     }
                     prev_pair = Some(pair);
-                    let Ok(bidx) = bmetas.binary_search_by_key(&p.bldg_hash, |m| m.bh) else {
-                        continue;
-                    };
                     if p.channel == b'f' {
                         bldg_f_parents[bidx].push(p.parent_id);
                     } else {
@@ -3244,6 +3253,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     agg.f_cred = sum_credits_ascending(&mut f_credit_terms);
                     agg.m_cred = sum_credits_ascending(&mut m_credit_terms);
                 }
+
+                let bldg_captivities = compute_npi_bldg_captivities(
+                    &bmetas,
+                    &bldg_present_indices,
+                    &active_payers,
+                    &bldg_fp_obs,
+                    &captive_lookup,
+                    &source_avg_other_map,
+                    parent_names,
+                );
+                let has_any_captive = bldg_captivities.iter().any(|c| c.alpha_b > 0.0);
+                let v14_present_indices = if has_any_captive {
+                    bldg_present_indices.clone()
+                } else {
+                    Vec::new()
+                };
 
                 let is_regionally_skipped = |ch: u8, pid: u16, st: [u8; 2]| -> bool {
                     if st == [0, 0] {
@@ -3391,7 +3416,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     states
                 } else {
-                    primary_states
+                    primary_states.clone()
                 };
 
                 let v11_inputs: Vec<V11BuildingInput> = bmetas
@@ -3441,21 +3466,65 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     is_regionally_skipped,
                 );
 
+                let v14_candidate = if has_any_captive {
+                    let v14_flags = V14PassNpiFlags {
+                        is_org,
+                        should_revoke_stale_pri: revoke_stale_pri,
+                        is_telehealth_spec,
+                        has_recent_registry,
+                        has_recent_registry_6m,
+                        has_recent_registry_12m,
+                        has_pri_any,
+                        n_pecos_bldgs,
+                        pri_lic_states: &npi_pri_lic_states,
+                        primary_states: &primary_states,
+                    };
+                    Some(score_npi_v14_pass(
+                        &V14PassInputs {
+                            bmetas: &bmetas,
+                            npi_stage,
+                            bldg_captivities: &bldg_captivities,
+                            bldg_present_indices: &v14_present_indices,
+                            bldg_positive_parents: &bldg_positive_parents,
+                            exact_office_payers: &exact_office_payers,
+                            active_payers: &active_payers,
+                            flags: &v14_flags,
+                        },
+                        is_regionally_skipped,
+                    ))
+                } else {
+                    None
+                };
+
                 let mut payer_logits: Vec<BTreeMap<&str, f64>> =
                     vec![BTreeMap::new(); bmetas.len()];
-                for (i, bm) in bmetas.iter().enumerate() {
-                    let pre_suite_z = b_scores[i].pre_suite_logit;
-                    for &(ch, pid, debit) in &b_scores[i].complete_debits {
-                        let pname = &parent_names[pid as usize];
-                        let credit = ceil_conservative_debit_6(pre_suite_z, debit);
-                        payer_logits[i].insert(pname.as_str(), credit);
-                        if credits_file.is_some() {
-                            write!(&mut out_credits, "{npi}\t")?;
-                            write_pg_escaped(&mut out_credits, bm.bk)?;
-                            out_credits.write_all(b"\t")?;
-                            write_pg_escaped(&mut out_credits, pname)?;
-                            writeln!(&mut out_credits, "\t{}\t{credit:.6}", char::from(ch))?;
-                            credit_rows += 1;
+                if let Some((ref v14_scores, _)) = v14_candidate {
+                    if credits_file.is_some() {
+                        credit_rows += emit_v14_diagnostic_credits(
+                            npi,
+                            &bmetas,
+                            &b_scores,
+                            v14_scores,
+                            &bldg_captivities,
+                            parent_names,
+                            &mut out_credits,
+                        )?;
+                    }
+                } else {
+                    for (i, bm) in bmetas.iter().enumerate() {
+                        let pre_suite_z = b_scores[i].pre_suite_logit;
+                        for &(ch, pid, debit) in &b_scores[i].complete_debits {
+                            let pname = &parent_names[pid as usize];
+                            let credit = ceil_conservative_debit_6(pre_suite_z, debit);
+                            payer_logits[i].insert(pname.as_str(), credit);
+                            if credits_file.is_some() {
+                                write!(&mut out_credits, "{npi}\t")?;
+                                write_pg_escaped(&mut out_credits, bm.bk)?;
+                                out_credits.write_all(b"\t")?;
+                                write_pg_escaped(&mut out_credits, pname)?;
+                                writeln!(&mut out_credits, "\t{}\t{credit:.6}", char::from(ch))?;
+                                credit_rows += 1;
+                            }
                         }
                     }
                 }
@@ -3523,36 +3592,57 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             let bm = &bmetas[bidx];
                             let bscore = &b_scores[bidx];
                             let d_count = agg.f_cnt + agg.m_cnt;
-                            let mut logit = bscore.pre_suite_logit;
                             let suite_decision = r
                                 .office_key
                                 .and_then(|key| suite_decisions[bidx].get(&key))
                                 .copied()
                                 .unwrap_or_default();
-                            if suite_decision.should_dampen {
-                                logit = logit.min(BELOW_DEFAULT_LOGIT);
-                            }
-                            let suite_pivotal_parent = suite_decision
-                                .pivotal_parent_id
-                                .map(|pid| parent_names[pid as usize].as_str());
-                            let (gl, sc, tr) = finalize_row_score(
-                                logit,
-                                false,
-                                (r.flags & FLAG_PREC_UNKNOWN) != 0,
-                                (r.flags & FLAG_PREC_CITY_ZIP) != 0,
-                            );
-                            let is_anchored = bscore.eff_is_anchored;
-                            let emit_unanchored_zero = !is_anchored && (bm.has_pri || bm.has_doc);
-                            let capped_raw =
-                                (logit < bscore.pre_suite_logit).then_some(bscore.pre_suite_logit);
-                            let logits_json = serialize_row_payer_logits_with_flags(
-                                &payer_logits[bidx],
-                                is_anchored,
-                                emit_unanchored_zero,
-                                capped_raw,
-                                suite_pivotal_parent,
-                                true,
-                            )?;
+                            let (gl, sc, tr, logits_json) =
+                                if let Some((ref v14_scores, ref v14_suites)) = v14_candidate {
+                                    let v14_suite = r
+                                        .office_key
+                                        .and_then(|key| v14_suites[bidx].get(&key))
+                                        .copied()
+                                        .unwrap_or_default();
+                                    serialize_v14_merged_row(&V14RowMergeContext {
+                                        rec: r,
+                                        bm,
+                                        v13_score: bscore,
+                                        v13_suite: suite_decision,
+                                        v14_score: &v14_scores[bidx],
+                                        v14_suite,
+                                        captivity: bldg_captivities[bidx],
+                                        parent_names,
+                                    })?
+                                } else {
+                                    let mut logit = bscore.pre_suite_logit;
+                                    if suite_decision.should_dampen {
+                                        logit = logit.min(BELOW_DEFAULT_LOGIT);
+                                    }
+                                    let suite_pivotal_parent = suite_decision
+                                        .pivotal_parent_id
+                                        .map(|pid| parent_names[pid as usize].as_str());
+                                    let (gl, sc, tr) = finalize_row_score(
+                                        logit,
+                                        false,
+                                        (r.flags & FLAG_PREC_UNKNOWN) != 0,
+                                        (r.flags & FLAG_PREC_CITY_ZIP) != 0,
+                                    );
+                                    let is_anchored = bscore.eff_is_anchored;
+                                    let emit_unanchored_zero =
+                                        !is_anchored && (bm.has_pri || bm.has_doc);
+                                    let capped_raw = (logit < bscore.pre_suite_logit)
+                                        .then_some(bscore.pre_suite_logit);
+                                    let logits_json = serialize_row_payer_logits_with_flags(
+                                        &payer_logits[bidx],
+                                        is_anchored,
+                                        emit_unanchored_zero,
+                                        capped_raw,
+                                        suite_pivotal_parent,
+                                        true,
+                                    )?;
+                                    (gl, sc, tr, logits_json)
+                                };
                             (
                                 d_count,
                                 agg.f_cnt,
@@ -3662,119 +3752,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(ref sp) = args.stats_out {
-        let (sources, clone_merges, echo_families, high_rho_pairs) = if is_pinned {
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new())
-        } else {
-            let mut sources = Vec::new();
-            for (&pid, &sr) in &em.fhir {
-                let cov = covered_states_map
-                    .get(&(b'f', pid))
-                    .map_or(&[][..], Vec::as_slice);
-                let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
-                sources.push(SourceStatOut {
-                    channel: "f".to_owned(),
-                    parent_key: interner.name(pid).to_owned(),
-                    n_npis: sr.n_npis,
-                    avg_locs_per_npi: (sr.avg_locs_per_npi * 1000.0).round() / 1000.0,
-                    p: (sr.p * 1_000_000.0).round() / 1_000_000.0,
-                    q: (sr.q * 1_000_000.0).round() / 1_000_000.0,
-                    llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
-                    llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
-                    covered_states: format_covered_states(cov),
-                    high_rho_peers: Some(format_echo_family_meta(fam_root)),
-                });
-            }
-            for (&pid, &sr) in &em.mrf {
-                let cov = covered_states_map
-                    .get(&(b'm', pid))
-                    .map_or(&[][..], Vec::as_slice);
-                let fam_root = interner.name(family_of.get(&pid).copied().unwrap_or(pid));
-                sources.push(SourceStatOut {
-                    channel: "m".to_owned(),
-                    parent_key: interner.name(pid).to_owned(),
-                    n_npis: sr.n_npis,
-                    avg_locs_per_npi: (sr.avg_locs_per_npi * 1000.0).round() / 1000.0,
-                    p: (sr.p * 1_000_000.0).round() / 1_000_000.0,
-                    q: (sr.q * 1_000_000.0).round() / 1_000_000.0,
-                    llr_pos: (sr.llr_pos * 1_000_000.0).round() / 1_000_000.0,
-                    llr_neg: (sr.llr_neg * 1_000_000.0).round() / 1_000_000.0,
-                    covered_states: format_covered_states(cov),
-                    high_rho_peers: Some(format_echo_family_meta(fam_root)),
-                });
-            }
-            sources.sort_by(|a, b| {
-                b.n_npis
-                    .cmp(&a.n_npis)
-                    .then_with(|| a.parent_key.cmp(&b.parent_key))
-            });
-
-            let mut clone_merges = Vec::new();
-            for (&src_id, &dst_id) in &clone_map_f {
-                clone_merges.push(CloneMergeOut {
-                    channel: "f".to_owned(),
-                    source_parent: interner.name(src_id).to_owned(),
-                    merged_into: interner.name(dst_id).to_owned(),
-                });
-            }
-            for (&src_id, &dst_id) in &clone_map_m {
-                clone_merges.push(CloneMergeOut {
-                    channel: "m".to_owned(),
-                    source_parent: interner.name(src_id).to_owned(),
-                    merged_into: interner.name(dst_id).to_owned(),
-                });
-            }
-            clone_merges.sort_by(|a, b| {
-                a.channel
-                    .cmp(&b.channel)
-                    .then_with(|| a.source_parent.cmp(&b.source_parent))
-            });
-
-            let mut fam_groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
-            for (&pid, &root) in &family_of {
-                fam_groups
-                    .entry(interner.name(root).to_owned())
-                    .or_default()
-                    .push(interner.name(pid).to_owned());
-            }
-            let mut echo_families: Vec<Vec<String>> = fam_groups
-                .into_values()
-                .filter(|members| members.len() > 1)
-                .map(|mut members| {
-                    members.sort();
-                    members.dedup();
-                    members
-                })
-                .collect();
-            echo_families.sort();
-
-            let high_rho_pairs = echo_edges
-                .into_iter()
-                .take(HIGH_RHO_DIAGNOSTIC_MAX_PAIRS)
-                .map(|edge| HighRhoOut {
-                    left_channel: "cross".to_owned(),
-                    left_parent: interner.name(edge.left_parent).to_owned(),
-                    right_channel: "cross".to_owned(),
-                    right_parent: interner.name(edge.right_parent).to_owned(),
-                    rho: (edge.similarity * 10000.0).round() / 10000.0,
-                    shared_npis: edge.shared_npis,
-                })
-                .collect();
-            (sources, clone_merges, echo_families, high_rho_pairs)
-        };
-
-        let mut dropped: Vec<String> = dropped_fhir_sources.into_iter().collect();
-        dropped.sort();
-
-        let report = StatsReport {
-            calibration_mode: if is_pinned { "pinned" } else { "fitted" },
-            canon_ruleset_version: u32::from(ADDRESS_CANON_RULESET_VERSION),
-            scoring_version: SCORING_VERSION,
-            building_identity_version: BUILDING_IDENTITY_VERSION,
+        let counters = StatsReportCounters {
+            is_pinned,
             total_stage_rows_in,
             total_stage_rows,
             stage_rows_skipped,
             stage_rows_mailbox,
-            total_credit_rows: credit_rows,
+            credit_rows,
             total_fhir_rows_in,
             fhir_rows_accepted,
             fhir_rows_excluded_mailbox,
@@ -3784,23 +3768,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             mrf_rows_accepted,
             mrf_rows_excluded_mailbox,
             mrf_rows_skipped,
-            dropped_stale_fhir_sources: dropped,
-            score_ge_45_rows: ge_45,
+            ge_45,
             tier_counts,
-            p_doc: (em.p_doc * 10000.0).round() / 10000.0,
-            q_doc: (em.q_doc * 10000.0).round() / 10000.0,
-            p_pri: (em.p_pri * 10000.0).round() / 10000.0,
-            q_pri: (em.q_pri * 10000.0).round() / 10000.0,
-            elapsed_seconds: (t0.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
-            clone_merges,
-            echo_families,
-            blocked_echo_family_merges,
-            high_rho_pairs,
-            sources,
+            elapsed_seconds: t0.elapsed().as_secs_f64(),
         };
-        let mut stats_writer = BufWriter::new(File::create(sp)?);
-        serde_json::to_writer_pretty(&mut stats_writer, &report)?;
-        stats_writer.flush()?;
+        let report_calib = CalibrationState {
+            em,
+            clone_map_f,
+            clone_map_m,
+            covered_states_map,
+            family_of,
+            echo_edges,
+            blocked_echo_family_merges,
+            source_avg_other_map,
+            captive_lookup,
+            captive_buildings_out,
+        };
+        write_stats_report(sp, &counters, report_calib, dropped_fhir_sources, &interner)?;
     }
 
     if !args.keep_work {

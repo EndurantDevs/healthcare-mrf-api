@@ -19,6 +19,7 @@ URN = "trinity-health-michigan"
 ADAPTER_ID = "trinity-health-michigan-provider-pages-v1"
 TRANSPORT = "trinity_health_michigan_provider_pages"
 COVERAGE_MODE = "health_system_provider_sitemap"
+IS_FIRST_PARTY_OPERATOR = True
 ENDPOINT_SCOPE = "https://www.trinityhealthmichigan.org"
 RESOURCE_TYPES = ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")
 

@@ -17,6 +17,7 @@ URN = "henry-ford-health"
 ADAPTER_ID = "henry-ford-health-provider-pages-v1"
 TRANSPORT = "henry_ford_health_provider_pages"
 COVERAGE_MODE = "health_system_provider_sitemap"
+IS_FIRST_PARTY_OPERATOR = True
 ENDPOINT_SCOPE = "https://www.henryford.com"
 RESOURCE_TYPES = ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")
 

@@ -212,8 +212,15 @@ async def _create_v13_parity_tables(pg_conn, schema: str) -> None:
             avg_locs_per_npi real NOT NULL DEFAULT 2.0, sensitivity_p real NOT NULL, false_positive_q real NOT NULL,
             llr_pos real NOT NULL, llr_neg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
             scoring_version smallint, canonical_parent_key varchar(128),
-            covered_states varchar(2)[], high_rho_peers jsonb,
+            covered_states varchar(2)[], high_rho_peers jsonb, source_avg_other_families real,
             PRIMARY KEY (channel, parent_key)
+        );
+        CREATE TABLE {schema}.address_corroboration_captive_buildings (
+            scoring_version smallint NOT NULL, building_key varchar(128) NOT NULL, family_key varchar(128) NOT NULL,
+            state_code varchar(2) NOT NULL DEFAULT '', n_family_npis int NOT NULL, n_solo_npis int NOT NULL,
+            avg_other_families real NOT NULL, n_anchored int NOT NULL, enrichment_ratio real NOT NULL,
+            kappa_bldg real NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY (scoring_version, building_key, family_key)
         );
         CREATE TABLE {schema}.provider_directory_source (
             source_id text PRIMARY KEY, org_name text, api_base text,
@@ -446,7 +453,7 @@ async def test_v13_tri_engine_rust_sql_partial_parity_postgres(monkeypatch):
     try:
         await _seed_v13_parity_schema(pg_conn, schema)
         stats_entries = await _run_v11_tri_engine_builds(monkeypatch, native, writer, schema)
-        assert all(entry["scoring_version"] == 13 for entry in stats_entries)
+        assert all(entry["scoring_version"] == scoring.SCORING_VERSION for entry in stats_entries)
         rust_by_key = {
             score_entry["location_key"]: score_entry
             for score_entry in await pg_conn.fetch(

@@ -7,6 +7,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import tempfile
 from dataclasses import dataclass
@@ -61,6 +62,7 @@ class RustScorerCommandConfig:
     credits_out: Path | None = None
     stats_out: Path | None = None
     stats_in: Path | None = None
+    captive_buildings_in: Path | None = None
     recent_cutoff: str | None = None
     stale_primary_cutoff: str | None = None
     recent_12m_cutoff: str | None = None
@@ -102,11 +104,13 @@ class RustCorroborationConfig:
     has_hospital_second_line: bool = False
     has_npi_registry_dates: bool = False
     has_npi_taxonomy: bool = False
+    has_first_party_operator_column: bool = False
     shards: int = 64
     threads: int | None = None
     named_dataset_headers: tuple[scoring.EndpointDatasetHeader, ...] = ()
     is_fresh_stage: bool = False
     source_stats_snapshot_json: str | None = None
+    captive_buildings_snapshot_json: str | None = None
 
 
 def _coerce_semantic_date(raw_as_of: Any) -> date | None:
@@ -220,6 +224,7 @@ def build_rust_scorer_command(binary: Path, config: RustScorerCommandConfig) -> 
         ("--npi-taxonomy", config.npi_taxonomy_path),
         ("--stats-out", config.stats_out),
         ("--stats-in", config.stats_in),
+        ("--captive-buildings-in", config.captive_buildings_in),
     )
     for flag, flag_value in optional_flags:
         if flag_value is not None:
@@ -244,7 +249,12 @@ async def _source_stats_column_set(database, db_schema: str) -> set[str]:
     return {str(col_row[0]) for col_row in column_rows}
 
 
-def _source_stats_extra_clauses(*, has_version_col: bool, has_v8_meta: bool) -> tuple[str, str, str]:
+def _source_stats_extra_clauses(
+    *,
+    has_version_col: bool,
+    has_v8_meta: bool,
+    has_avg_other_col: bool = False,
+) -> tuple[str, str, str]:
     extra_cols, extra_select, extra_update = "", "", ""
     if has_version_col:
         extra_cols += ", scoring_version"
@@ -263,22 +273,153 @@ def _source_stats_extra_clauses(*, has_version_col: bool, has_v8_meta: bool) -> 
             "covered_states = EXCLUDED.covered_states,\n            "
             "high_rho_peers = EXCLUDED.high_rho_peers,\n            "
         )
+    if has_avg_other_col:
+        extra_cols += ", source_avg_other_families"
+        extra_select += ", source_avg_other_families"
+        extra_update += "source_avg_other_families = EXCLUDED.source_avg_other_families,\n            "
     return extra_cols, extra_select, extra_update
 
 
-async def publish_context_source_stats(database, db_schema: str, context_by_key: dict) -> None:
-    """Publish calibration weights from cutover context, clearing only on an authoritative full fit."""
+async def _captive_buildings_table_exists(database, db_schema: str) -> bool:
+    table_rows = await database.all(
+        """SELECT table_name FROM information_schema.tables
+           WHERE table_schema=:schema AND table_name='address_corroboration_captive_buildings'""",
+        schema=db_schema,
+    )
+    return bool(table_rows)
+
+
+def _validate_captive_publish_entries(entries: list[dict]) -> list[dict]:
+    validated_entries: list[dict] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for entry in entries:
+        version = entry.get("scoring_version")
+        if isinstance(version, bool) or version != scoring.SCORING_VERSION:
+            raise ValueError(f"Invalid scoring_version {version!r} in captive_buildings publish payload")
+        bldg_key = entry.get("building_key")
+        fam_key = entry.get("family_key")
+        if (
+            not isinstance(bldg_key, str)
+            or not bldg_key.strip()
+            or len(bldg_key) > 128
+            or bldg_key.strip().startswith("uuid:")
+        ):
+            raise ValueError(f"Invalid captive building_key {bldg_key!r}")
+        if not isinstance(fam_key, str) or not fam_key.strip() or len(fam_key) > 128:
+            raise ValueError(f"Invalid captive family_key {fam_key!r}")
+        pair = (bldg_key, fam_key)
+        if pair in seen_pairs:
+            raise ValueError(f"Duplicate captive building entry {pair!r}")
+        seen_pairs.add(pair)
+        kappa = entry.get("kappa_bldg")
+        if isinstance(kappa, bool) or not isinstance(kappa, (int, float)) or not math.isfinite(float(kappa)):
+            raise ValueError(f"Invalid captive kappa_bldg {kappa!r} for {pair!r}")
+        if not (0.0 < float(kappa) <= 1.0):
+            raise ValueError(f"Out-of-range captive kappa_bldg {kappa!r} for {pair!r}")
+        validated_entries.append(entry)
+    return validated_entries
+
+
+async def publish_captive_buildings(
+    database,
+    db_schema: str,
+    entries: list[dict],
+    *,
+    clear_when_empty: bool = False,
+) -> None:
+    """Replace V14 Route B captive buildings in the same cutover transaction as source stats."""
+    if not await _captive_buildings_table_exists(database, db_schema):
+        raise RuntimeError(
+            f'"{db_schema}".address_corroboration_captive_buildings is required to publish '
+            f"V{scoring.SCORING_VERSION} captive corroboration calibration."
+        )
+    if not entries:
+        if clear_when_empty:
+            await database.status(
+                f'DELETE FROM "{db_schema}".address_corroboration_captive_buildings '
+                "WHERE scoring_version = :scoring_version",
+                scoring_version=scoring.SCORING_VERSION,
+            )
+        return
+    validated_entries = _validate_captive_publish_entries(entries)
+    await database.status(
+        f"""
+        WITH fitted AS (
+          SELECT * FROM jsonb_to_recordset(CAST(:entries AS jsonb)) AS cb(
+            scoring_version smallint, building_key varchar(128), family_key varchar(128),
+            state_code varchar(2), n_family_npis integer, n_solo_npis integer,
+            avg_other_families real, n_anchored integer, enrichment_ratio real, kappa_bldg real
+          )
+        ), retired AS (
+          DELETE FROM "{db_schema}".address_corroboration_captive_buildings AS old
+           WHERE old.scoring_version = :scoring_version
+             AND NOT EXISTS (
+                 SELECT 1 FROM fitted AS f
+                  WHERE f.building_key = old.building_key AND f.family_key = old.family_key
+             )
+        )
+        INSERT INTO "{db_schema}".address_corroboration_captive_buildings (
+            scoring_version, building_key, family_key, state_code,
+            n_family_npis, n_solo_npis, avg_other_families, n_anchored,
+            enrichment_ratio, kappa_bldg, updated_at
+        )
+        SELECT scoring_version, building_key, family_key, COALESCE(state_code, ''),
+               n_family_npis, n_solo_npis, avg_other_families, n_anchored,
+               enrichment_ratio, kappa_bldg, now()
+          FROM fitted
+        ON CONFLICT (scoring_version, building_key, family_key) DO UPDATE SET
+            state_code = EXCLUDED.state_code,
+            n_family_npis = EXCLUDED.n_family_npis,
+            n_solo_npis = EXCLUDED.n_solo_npis,
+            avg_other_families = EXCLUDED.avg_other_families,
+            n_anchored = EXCLUDED.n_anchored,
+            enrichment_ratio = EXCLUDED.enrichment_ratio,
+            kappa_bldg = EXCLUDED.kappa_bldg,
+            updated_at = EXCLUDED.updated_at
+        """,
+        entries=json.dumps(validated_entries, allow_nan=False),
+        scoring_version=scoring.SCORING_VERSION,
+    )
+
+
+def resolve_context_calibration_pair(context_by_key: dict) -> tuple[list[dict], list[dict]] | None:
+    """Validate atomic V14 source-stats and captive-buildings pair before publishing either."""
     source_stats = context_by_key.get("payer_source_stats")
     is_fitted = context_by_key.get("payer_source_stats_fitted") is True
+    captive_buildings = context_by_key.get("payer_captive_buildings")
+    is_captive_fitted = context_by_key.get("payer_captive_buildings_fitted") is True
     if context_by_key.get("refresh_mode") == "provider-directory-partial":
-        if source_stats is not None or is_fitted:
+        if source_stats is not None or is_fitted or captive_buildings is not None or is_captive_fitted:
             raise RuntimeError("Partial refresh must never publish or overwrite corroboration calibration stats.")
+        return None
+    if source_stats is None and not is_fitted and captive_buildings is None and not is_captive_fitted:
+        return None
+    if (
+        not is_fitted
+        or not isinstance(source_stats, list)
+        or not is_captive_fitted
+        or not isinstance(captive_buildings, list)
+    ):
+        raise RuntimeError(
+            "Incomplete V14 calibration handoff: both payer_source_stats and "
+            "payer_captive_buildings must be explicitly fitted lists."
+        )
+    validated_captive = _validate_captive_publish_entries(captive_buildings)
+    return source_stats, validated_captive
+
+
+async def publish_context_source_stats(database, db_schema: str, context_by_key: dict) -> None:
+    """Publish atomic calibration weights and captive buildings from cutover context on authoritative full fits."""
+    pair = resolve_context_calibration_pair(context_by_key)
+    if pair is None:
         return
-    if source_stats is not None and (source_stats or is_fitted):
-        await publish_source_stats(database, db_schema, source_stats, clear_when_empty=is_fitted)
+    source_stats, validated_captive = pair
+    await publish_source_stats(database, db_schema, source_stats, clear_when_empty=True)
+    await publish_captive_buildings(database, db_schema, validated_captive, clear_when_empty=True)
 
 
 _MIN_ECHO_FAMILY_SCORING_VERSION = 11
+_MIN_CAPTIVE_V14_SCORING_VERSION = 14
 
 
 def _validate_source_stats_publish(
@@ -286,7 +427,7 @@ def _validate_source_stats_publish(
     entries: list[dict],
     existing_columns: set[str],
 ) -> tuple[bool, bool, list[dict]]:
-    """Validate version consistency and V11+ metadata column compatibility before publishing stats."""
+    """Validate version consistency and V11+/V14 metadata column compatibility before publishing stats."""
     version = entries[0].get("scoring_version")
     if any(entry.get("scoring_version") != version for entry in entries):
         raise ValueError("Mixed scoring versions in fitted weights")
@@ -315,6 +456,10 @@ def _validate_source_stats_publish(
         if not has_v8_meta:
             raise ValueError(
                 f'"{db_schema}".address_corroboration_source_stats lacks required V11 echo-family metadata columns'
+            )
+        if version >= _MIN_CAPTIVE_V14_SCORING_VERSION and "source_avg_other_families" not in existing_columns:
+            raise ValueError(
+                f'"{db_schema}".address_corroboration_source_stats lacks required V14 source_avg_other_families column'
             )
         for entry in entries:
             peers = entry.get("high_rho_peers")
@@ -346,8 +491,11 @@ async def publish_source_stats(
     )
     if not filtered_entries:
         return
+    has_avg_other_col = "source_avg_other_families" in existing_columns
     extra_cols, extra_select, extra_update = _source_stats_extra_clauses(
-        has_version_col=has_version_col, has_v8_meta=has_v8_meta
+        has_version_col=has_version_col,
+        has_v8_meta=has_v8_meta,
+        has_avg_other_col=has_avg_other_col,
     )
     # An absent source uses the default reliability in Rust. Leaving its old
     # weight behind would give the next partial refresh a different model.
@@ -357,7 +505,8 @@ async def publish_source_stats(
           SELECT * FROM jsonb_to_recordset(CAST(:entries AS jsonb)) AS s(
             channel char(1), parent_key varchar(128), n_npis bigint, avg_locs_per_npi real,
             p real, q real, llr_pos real, llr_neg real, scoring_version smallint,
-            canonical_parent_key varchar(128), covered_states jsonb, high_rho_peers jsonb
+            canonical_parent_key varchar(128), covered_states jsonb, high_rho_peers jsonb,
+            source_avg_other_families real
           )
         ), retired AS (
           DELETE FROM "{db_schema}".address_corroboration_source_stats old
@@ -419,14 +568,14 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
 
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
-        f"{binary} must support address-corroboration/9. Rebuild the Rust scorer or set "
+        f"{binary} must support address-corroboration/10. Rebuild the Rust scorer or set "
         f"{scoring.RUST_SCORER_BIN_ENV} to a compatible executable."
     )
     try:
         stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--protocol-version"]), timeout=5)
     except (OSError, RuntimeError, TimeoutError) as exc:
         raise RuntimeError(diagnostic) from exc
-    if stdout != b"address-corroboration/9\n":
+    if stdout != b"address-corroboration/10\n":
         raise RuntimeError(diagnostic)
 
 
@@ -455,6 +604,10 @@ def _require_scoring_version(report: dict[str, Any], binary: Path, *, expected_m
     if expected_mode is not None and report.get("calibration_mode") != expected_mode:
         raise RuntimeError(
             f"{binary} wrote calibration_mode {report.get('calibration_mode')!r}, expected {expected_mode!r}."
+        )
+    if expected_mode == "fitted" and not isinstance(report.get("captive_buildings"), list):
+        raise RuntimeError(
+            f"{binary} fitted report missing required 'captive_buildings' list: {report.get('captive_buildings')!r}."
         )
     total_in = _require_nonneg_int_field(report, "total_stage_rows_in", str(binary))
     total_out = _require_nonneg_int_field(report, "total_stage_rows", str(binary))
@@ -530,6 +683,7 @@ def _build_scorer_config_from_manifest(
     *,
     use_sharded_scores: bool,
     stats_in_path: Path | None = None,
+    captive_buildings_in_path: Path | None = None,
 ) -> tuple[RustScorerCommandConfig, Path, Path | None, Path | None]:
     worker_threads = config.threads or _default_scorer_threads()
     is_partial = bool(config.affected_group_table)
@@ -557,6 +711,7 @@ def _build_scorer_config_from_manifest(
         npi_taxonomy_path=manifest.npi_taxonomy_path,
         stats_out=stats_out,
         stats_in=stats_in_path,
+        captive_buildings_in=captive_buildings_in_path,
         recent_cutoff=_recent_cutoff_iso(ref),
         stale_primary_cutoff=_stale_primary_cutoff_iso(ref),
         recent_12m_cutoff=_recent_12m_cutoff_iso(ref),
@@ -571,6 +726,20 @@ def _build_scorer_config_from_manifest(
 
 def _load_stats_report_sync(stats_out: Path) -> dict[str, Any]:
     return json.loads(stats_out.read_text(encoding="utf-8"))
+
+
+async def _write_pinned_calibration_files(
+    work_dir: Path, config: RustCorroborationConfig
+) -> tuple[Path | None, Path | None]:
+    if config.source_stats_snapshot_json is None:
+        return None, None
+    stats_in_path = work_dir / "stats_in.json"
+    await asyncio.to_thread(stats_in_path.write_text, config.source_stats_snapshot_json, "utf-8")
+    captive_in_path: Path | None = None
+    if config.captive_buildings_snapshot_json is not None:
+        captive_in_path = work_dir / "captive_in.json"
+        await asyncio.to_thread(captive_in_path.write_text, config.captive_buildings_snapshot_json, "utf-8")
+    return stats_in_path, captive_in_path
 
 
 async def run_rust_payer_corroboration(
@@ -589,40 +758,30 @@ async def run_rust_payer_corroboration(
         raise RuntimeError("Partial Rust corroboration requires an explicit pinned source_stats_snapshot_json.")
     await _require_scorer_protocol(binary)
     with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=temp_dir) as temp_dir_str:
-        temp_dir = Path(temp_dir_str)
-        stats_in_path: Path | None = None
-        if config.source_stats_snapshot_json is not None:
-            stats_in_path = temp_dir / "stats_in.json"
-            await asyncio.to_thread(stats_in_path.write_text, config.source_stats_snapshot_json, "utf-8")
+        work_dir = Path(temp_dir_str)
+        stats_in_path, captive_in_path = await _write_pinned_calibration_files(work_dir, config)
         manifest = await parallel_io.export_corroboration_inputs_fast(
-            database,
-            db_schema,
-            stage_table,
-            config,
-            _fhir_overlay_export_config(config),
-            temp_dir,
+            database, db_schema, stage_table, config, _fhir_overlay_export_config(config), work_dir
         )
         cmd_config, stats_out, scores_out, scores_shards_dir = _build_scorer_config_from_manifest(
             manifest,
-            temp_dir,
+            work_dir,
             config,
             use_sharded_scores=True,
             stats_in_path=stats_in_path,
+            captive_buildings_in_path=captive_in_path,
         )
         await _execute_rust_scorer(build_rust_scorer_command(binary, cmd_config))
-
         report = await asyncio.to_thread(_load_stats_report_sync, stats_out)
         expected_mode = "pinned" if stats_in_path is not None else "fitted"
         _require_scoring_version(report, binary, expected_mode=expected_mode)
         _require_export_accounting(report, manifest)
         _unlink_exported_inputs(manifest)
-
         if scores_shards_dir is not None:
             score_files: tuple[Path, ...] = tuple(sorted(scores_shards_dir.glob("scores_*.tsv")))
         else:
             assert scores_out is not None
             score_files = (scores_out,)
-
         await parallel_io.apply_scores_to_stage_fast(
             database,
             db_schema,

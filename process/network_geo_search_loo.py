@@ -124,6 +124,45 @@ def _loo_credit_rows_sql(credit_table: str | None, *, has_inline_logits: bool) -
     return " UNION ALL ".join(arms)
 
 
+def _unmatched_score_sql() -> str:
+    return (
+        "CASE WHEN jsonb_typeof(a.payer_positive_logits) = 'object' "
+        "AND a.payer_positive_logits ? '_unmatched_score' THEN "
+        "CASE WHEN jsonb_typeof(a.payer_positive_logits->'_unmatched_score') = 'number' "
+        "AND (a.payer_positive_logits->>'_unmatched_score') ~ '^[0-9]{1,3}$' THEN "
+        "CASE WHEN (a.payer_positive_logits->>'_unmatched_score')::int <= 100 THEN "
+        "CASE WHEN LOWER(COALESCE(g.address_precision, '')) = 'unknown' THEN 0::smallint "
+        "WHEN LOWER(COALESCE(g.address_precision, '')) = 'city_zip' "
+        "THEN LEAST(10, (a.payer_positive_logits->>'_unmatched_score')::int)::smallint "
+        "ELSE (a.payer_positive_logits->>'_unmatched_score')::int::smallint END "
+        "ELSE 0::smallint END ELSE 0::smallint END ELSE NULL::smallint END"
+    )
+
+
+def _parent_nets_cte_sql(parent_values_sql: str, *, has_priority: bool) -> str:
+    hdr = "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
+    if parent_values_sql:
+        return f"{hdr} AS (\n        VALUES {parent_values_sql}\n    )"
+    empty_cols = "NULL::text, ARRAY[]::integer[], 0::integer" if has_priority else "NULL::text, ARRAY[]::integer[]"
+    return f"{hdr} AS (\n        SELECT {empty_cols} WHERE FALSE\n    )"
+
+
+def _inline_unmatched_clauses(has_inline_logits: bool) -> tuple[str, str, str, str]:
+    if not has_inline_logits:
+        return (
+            "",
+            "LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint",
+            "unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)",
+            "WHERE EXISTS (SELECT 1 FROM matched)",
+        )
+    return (
+        f", unmatched_meta AS (SELECT LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint AS base_fb, {_unmatched_score_sql()} AS unmatched_clamped)",
+        "LEAST(um.base_fb, COALESCE(um.unmatched_clamped, um.base_fb))",
+        "unmatched_meta AS um CROSS JOIN unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)",
+        "WHERE EXISTS (SELECT 1 FROM matched) OR (um.unmatched_clamped IS NOT NULL AND um.unmatched_clamped < um.base_fb)",
+    )
+
+
 def _loo_lateral_subquery_sql(
     credit_table: str | None,
     *,
@@ -139,6 +178,7 @@ def _loo_lateral_subquery_sql(
         if has_priority_column
         else "ORDER BY cardinality(m.net_ids) ASC, m.loo_score ASC"
     )
+    unmatched_cte, fallback_expr, from_clause, where_clause = _inline_unmatched_clauses(has_inline_logits)
     return f"""(
         WITH matched AS MATERIALIZED (
             SELECT pn.net_ids, {priority_col} AS match_priority,
@@ -149,15 +189,15 @@ def _loo_lateral_subquery_sql(
               FROM ({credit_rows_sql}) AS c
               JOIN parent_nets AS pn ON pn.parent_key = c.parent_key
              WHERE g.canonical_network_ids && pn.net_ids
-        )
+        ){unmatched_cte}
         SELECT array_agg(sc.score ORDER BY sc.ord) AS scores, MAX(sc.score)::smallint AS max_score
           FROM (
             SELECT u.ord, COALESCE(
                 (SELECT m.loo_score FROM matched AS m WHERE u.network_id = ANY(m.net_ids) {order_clause} LIMIT 1),
-                LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint
+                {fallback_expr}
             ) AS score
-              FROM unnest(g.canonical_network_ids) WITH ORDINALITY AS u(network_id, ord)
-             WHERE EXISTS (SELECT 1 FROM matched)
+              FROM {from_clause}
+             {where_clause}
             OFFSET 0
           ) AS sc
          HAVING COUNT(*) > 0
@@ -178,10 +218,8 @@ def _parent_nets_cte_and_all_ids(
                 continue
             all_ids.extend(ids)
             id_list = ",".join(str(nid) for nid in ids)
-            if fallback_networks_by_parent is not None:
-                parent_rows.append(f"({_sql_text_literal(parent_key)}::text, ARRAY[{id_list}]::integer[], {priority})")
-            else:
-                parent_rows.append(f"({_sql_text_literal(parent_key)}::text, ARRAY[{id_list}]::integer[])")
+            suffix = f", {priority}" if fallback_networks_by_parent is not None else ""
+            parent_rows.append(f"({_sql_text_literal(parent_key)}::text, ARRAY[{id_list}]::integer[]{suffix})")
     all_ids_sorted = ",".join(str(nid) for nid in sorted(set(all_ids)))
     return ", ".join(parent_rows), f"ARRAY[{all_ids_sorted}]::integer[]"
 
@@ -203,6 +241,12 @@ def network_loo_scores_update_sql(
     so no payer corroborates its own directory listings.
     """
     lateral_sql = _loo_lateral_subquery_sql(credit_table, has_inline_logits=has_inline_logits)
+    match_predicate = (
+        "((am.all_ids IS NOT NULL AND g.canonical_network_ids && am.all_ids) "
+        "OR (jsonb_typeof(a.payer_positive_logits) = 'object' AND a.payer_positive_logits ? '_unmatched_score'))"
+        if has_inline_logits
+        else "g.canonical_network_ids && am.all_ids"
+    )
     return f"""
     WITH {network_parent_map_cte},
     parent_nets AS MATERIALIZED (
@@ -220,7 +264,7 @@ def network_loo_scores_update_sql(
           CROSS JOIN all_mapped AS am
           JOIN {address_rows or f"ONLY {base_address_table}"} AS a ON a.location_key = g.location_key
           CROSS JOIN LATERAL {lateral_sql} AS loo
-         WHERE g.canonical_network_ids && am.all_ids
+         WHERE {match_predicate}
            AND a.global_logit IS NOT NULL
            AND a.building_key IS NOT NULL
     )
@@ -302,21 +346,26 @@ def _loo_geo_select_expressions(
     return ",\n        ".join(_loo_column_expr(col, enrichment_exprs, office_lookup) for col in columns)
 
 
-def _loo_address_join_sql(base_address_table: str, all_ids_sql: str, *, uses_carried_loo: bool) -> str:
+def _loo_address_join_sql(
+    base_address_table: str, all_ids_sql: str, *, uses_carried_loo: bool, has_inline_logits: bool = False
+) -> str:
     """Build the LEFT JOIN clause supplying score-provenance address columns for inline LOO."""
     from process.network_geo_search_parallel import carried_score_lateral_sql
 
     if uses_carried_loo:
-        return carried_score_lateral_sql(all_ids_sql)
-    address_source = (
+        return carried_score_lateral_sql(all_ids_sql, has_inline_logits=has_inline_logits)
+    addr_src = (
         base_address_table if base_address_table.lstrip().startswith(("(", "ONLY ")) else f"ONLY {base_address_table}"
     )
+    match_pred = (
+        f"(g.canonical_network_ids && {all_ids_sql} "
+        "OR (jsonb_typeof(a.payer_positive_logits) = 'object' AND a.payer_positive_logits ? '_unmatched_score'))"
+        if has_inline_logits
+        else f"g.canonical_network_ids && {all_ids_sql}"
+    )
     return (
-        f"LEFT JOIN {address_source} AS a\n"
-        "        ON a.location_key = g.location_key\n"
-        "       AND a.global_logit IS NOT NULL\n"
-        "       AND a.building_key IS NOT NULL\n"
-        f"       AND g.canonical_network_ids && {all_ids_sql}"
+        f"LEFT JOIN {addr_src} AS a ON a.location_key = g.location_key "
+        f"AND a.global_logit IS NOT NULL AND a.building_key IS NOT NULL AND {match_pred}"
     )
 
 
@@ -348,11 +397,13 @@ def _render_loo_geo_insert_sql(
     office_exprs = office_map_select_expressions(office_map_table)
     col_list = ",".join(compact_identifier(col) for col in columns)
     select_list = _loo_geo_select_expressions(columns, enrichment_exprs, office_exprs=office_exprs)
-    parent_cte_hdr = (
-        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
+    cte_blocks = [_parent_nets_cte_sql(parent_values_sql, has_priority=has_priority), *enrichment_ctes]
+    address_join_sql = _loo_address_join_sql(
+        base_address_table,
+        all_ids_sql,
+        uses_carried_loo=uses_carried_loo,
+        has_inline_logits=plan.has_inline_logits,
     )
-    cte_blocks = [f"{parent_cte_hdr} AS (\n        VALUES {parent_values_sql}\n    )", *enrichment_ctes]
-    address_join_sql = _loo_address_join_sql(base_address_table, all_ids_sql, uses_carried_loo=uses_carried_loo)
     office_join = (
         f"\n      LEFT JOIN {office_map_table} AS om ON om.npi = g.npi AND om.address_key = g.address_key"
         if office_map_table
@@ -765,7 +816,7 @@ async def _resolve_loo_score_plan(
     )
     binding_table = await _resolve_selectable_relation(connection, binding_candidates, "registry_network_binding")
     if not (source_table and binding_table and (has_inline_logits or credit_table)):
-        return None
+        return _LooScorePlan(credit_table, {}, {}, True) if has_inline_logits else None
     if not has_inline_logits and not await connection.fetchval(f"SELECT EXISTS (SELECT 1 FROM {credit_table})"):
         return None
     authoritative_aliases, legacy_fallback_aliases, legacy_raw_aliases = await _load_layered_clone_alias_details(
@@ -775,7 +826,7 @@ async def _resolve_loo_score_plan(
         connection, binding_table, source_table
     )
     if not raw_parent_by_net:
-        return None
+        return _LooScorePlan(credit_table, {}, {}, True) if has_inline_logits else None
     direct_parent_by_net = {
         net_id: authoritative_aliases.get(parent_key, parent_key) for net_id, parent_key in raw_parent_by_net.items()
     }
@@ -787,11 +838,9 @@ async def _resolve_loo_score_plan(
         legacy_parent_by_net=legacy_parent_by_net,
         authoritative_aliases=authoritative_aliases,
     )
-    return (
-        _LooScorePlan(credit_table, direct_by_parent, fallback_by_parent, has_inline_logits)
-        if direct_by_parent
-        else None
-    )
+    if direct_by_parent or has_inline_logits:
+        return _LooScorePlan(credit_table, direct_by_parent, fallback_by_parent, has_inline_logits)
+    return None
 
 
 async def resolve_loo_score_inputs(
@@ -811,7 +860,9 @@ async def resolve_loo_score_inputs(
     if plan is None:
         return None
     merged_networks = _merge_network_parent_groups(plan.direct_networks_by_parent, plan.fallback_networks_by_parent)
-    return (plan.credit_table, merged_networks, plan.has_inline_logits) if merged_networks else None
+    if merged_networks or plan.has_inline_logits:
+        return (plan.credit_table, merged_networks, plan.has_inline_logits)
+    return None
 
 
 async def _resolve_enrichment_inputs(connection, base_relation: CompactAddressRelation) -> _GeoSearchEnrichmentInputs:
@@ -1230,20 +1281,21 @@ async def _materialize_inline_loo_scores_table(
         loo_plan.direct_networks_by_parent,
         fallback_networks_by_parent=loo_plan.fallback_networks_by_parent if has_priority else None,
     )
-    parent_cte_hdr = (
-        "parent_nets(parent_key, net_ids, match_priority)" if has_priority else "parent_nets(parent_key, net_ids)"
-    )
+    parent_cte_sql = _parent_nets_cte_sql(parent_values_sql, has_priority=has_priority)
     lateral_sql = _loo_lateral_subquery_sql(
         loo_plan.credit_table, has_inline_logits=loo_plan.has_inline_logits, has_priority_column=has_priority
     )
-    address_join_sql = _loo_address_join_sql(score_address_rows(layout), all_ids_sql, uses_carried_loo=has_carried_loo)
+    address_join_sql = _loo_address_join_sql(
+        score_address_rows(layout),
+        all_ids_sql,
+        uses_carried_loo=has_carried_loo,
+        has_inline_logits=loo_plan.has_inline_logits,
+    )
     await connection.execute(f"DROP TABLE IF EXISTS {loo_scores_table}")
     async with build_settings_scope(connection):
         await connection.execute(
             f"""CREATE UNLOGGED TABLE {loo_scores_table} WITH (autovacuum_enabled = false) AS
-WITH {parent_cte_hdr} AS (
-    VALUES {parent_values_sql}
-)
+WITH {parent_cte_sql}
 SELECT g.location_key,
        loo.scores AS network_scores,
        loo.max_score AS max_network_score

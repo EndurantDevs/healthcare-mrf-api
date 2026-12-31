@@ -15,7 +15,7 @@ import asyncpg
 from process.network_phase_transactions import disable_coordinator_timeouts
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
-_NATIVE_LOO_CONTRACT_VERSION = 1
+_NATIVE_LOO_CONTRACT_VERSION = 2
 _PGCOPY_HEADER = b"PGCOPY\n\xff\r\n\x00\x00\x00\x00\x00\x00\x00\x00\x00"
 _PGCOPY_TRAILER = b"\xff\xff"
 _COPY_BATCH_BYTES = 512 * 1024
@@ -81,7 +81,7 @@ def build_native_loo_lookup(loo_plan):
         fallback_entries = [
             (parent_key, sorted({int(nid) for nid in ids})) for parent_key, ids in sorted(fallback_map.items()) if ids
         ]
-        if not direct_entries and not fallback_entries:
+        if not direct_entries and not fallback_entries and not getattr(loo_plan, "has_inline_logits", False):
             return None
         return lookup_cls(direct_entries, fallback_entries)
     except TypeError, ValueError, OverflowError:

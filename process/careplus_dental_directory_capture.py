@@ -38,6 +38,7 @@ from process.careplus_dental_directory_contract import (
     validate_product_scope,
     validated_url,
 )
+from process.careplus_dental_directory_contract import IS_FIRST_PARTY_OPERATOR as IS_FIRST_PARTY_OPERATOR
 from process.careplus_dental_directory_normalization import (
     normalized_resources,
     npi_coverage_summary,

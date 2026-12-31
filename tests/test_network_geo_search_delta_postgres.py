@@ -934,14 +934,14 @@ async def test_office_extract_index_probe_fast_path_matches_wave_extract():
 def test_changed_loo_network_ids_multi_parent_and_cardinality_semantics():
     """Single-parent payer growth does not invalidate sibling networks; multi-parent cardinality drift does."""
     pred_by_field = {
-        "v": 1,
+        "v": 2,
         "has_plan": True,
         "has_inline_logits": True,
         "direct": [["payer_a", [10, 20]], ["payer_b", [20, 30]]],
         "fallback": [["payer_c", [40]]],
     }
     curr_multi_by_field = {
-        "v": 1,
+        "v": 2,
         "has_plan": True,
         "has_inline_logits": True,
         "direct": [["payer_a", [10, 20, 50]], ["payer_b", [20, 30]]],
@@ -949,7 +949,7 @@ def test_changed_loo_network_ids_multi_parent_and_cardinality_semantics():
     }
     assert geo_delta.changed_loo_network_ids(pred_by_field, curr_multi_by_field) == (20, 50)
     curr_single_by_field = {
-        "v": 1,
+        "v": 2,
         "has_plan": True,
         "has_inline_logits": True,
         "direct": [["payer_a", [10, 20]], ["payer_b", [20, 30]]],

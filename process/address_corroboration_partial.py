@@ -66,6 +66,7 @@ def _observation_sql(source):
     alias = source.alias
     second_line_expr = getattr(source, "second_line_expr", None) or "NULL::text"
     addr_expr = getattr(source, "address_key_expr", None) or "NULL::uuid"
+    first_party_expr = getattr(source, "first_party_expr", "false") or "false"
     fields = (
         f"{alias}.first_line",
         second_line_expr,
@@ -76,7 +77,7 @@ def _observation_sql(source):
     )
     bounded = ",".join(f"LEFT(({field})::text, {_FIELD_LIMIT + 1})" for field in fields)
     return f"""{source.ctes}
-        SELECT {alias}.npi::bigint, {bounded}
+        SELECT {alias}.npi::bigint, {bounded}, COALESCE(({first_party_expr})::boolean, false)
           FROM {source.relations}
          WHERE {alias}.npi IS NOT NULL{source.filters}"""
 
@@ -89,24 +90,40 @@ def _parent_sql():
         WITH ORDINALITY AS p(org, api, grp, ord) ORDER BY p.ord"""
 
 
-async def _copy_page(driver, name, prepare, page, parent_query):
+async def _copy_partition_rows(driver, name, prepare, raw_rows, parent_query, *, is_first_party: bool) -> int:
+    if not raw_rows:
+        return 0
     pairs, descriptions, filtered, duplicates = await drain_operation(
-        asyncio.to_thread(prepare, [tuple(row) for row in page]), preserve_cancellation=True
+        asyncio.to_thread(prepare, raw_rows), preserve_cancellation=True
     )
-    if filtered < 0 or duplicates < 0 or len(pairs) + filtered + duplicates != len(page):
+    if filtered < 0 or duplicates < 0 or len(pairs) + filtered + duplicates != len(raw_rows):
         raise RuntimeError("partial payer observation accounting differs")
     if not pairs:
         return 0
     parents = await parent_query.fetch(*zip(*descriptions, strict=True))
     if len(parents) != len(descriptions) or any(not 0 <= entry[3] < len(parents) for entry in pairs):
         raise RuntimeError("partial payer parent mapping differs")
-    records = (
-        (npi, building, compat_sig, parents[slot][0], addr_key) for npi, building, compat_sig, slot, addr_key in pairs
+    staged_records = (
+        (npi, building, compat_sig, parents[slot][0], addr_key, is_first_party)
+        for npi, building, compat_sig, slot, addr_key in pairs
     )
-    copied = await driver.copy_records_to_table(name, schema_name="pg_temp", records=records)
+    copied = await driver.copy_records_to_table(name, schema_name="pg_temp", records=staged_records)
     if copied != f"COPY {len(pairs)}":
         raise RuntimeError("partial payer COPY accounting differs")
     return len(pairs)
+
+
+async def _copy_page(driver, name, prepare, page, parent_query):
+    regular_rows: list[tuple] = []
+    first_party_rows: list[tuple] = []
+    for raw_entry in page:
+        if bool(raw_entry[-1]):
+            first_party_rows.append(tuple(raw_entry[:-1]))
+        else:
+            regular_rows.append(tuple(raw_entry[:-1]))
+    copied = await _copy_partition_rows(driver, name, prepare, regular_rows, parent_query, is_first_party=False)
+    copied += await _copy_partition_rows(driver, name, prepare, first_party_rows, parent_query, is_first_party=True)
+    return copied
 
 
 async def _stage_channel(driver, name, source, prepare) -> int | None:
@@ -116,14 +133,15 @@ async def _stage_channel(driver, name, source, prepare) -> int | None:
     if not _is_v3_prepare(prepare):
         raise RuntimeError("partial payer staging requires prepare_payer_evidence_v3")
     await driver.execute(f"""CREATE TEMP TABLE {name} (
-        npi bigint NOT NULL, building_key text NOT NULL, compat_sig text NOT NULL, parent_key text NOT NULL, address_key uuid
+        npi bigint NOT NULL, building_key text NOT NULL, compat_sig text NOT NULL,
+        parent_key text NOT NULL, address_key uuid, is_first_party_operator boolean NOT NULL
     ) ON COMMIT DROP""")
     cursor = await driver.cursor(_observation_sql(source))
     # This expression exceeds the driver's default statement cache limit.
     parent_query = await driver.prepare(_parent_sql())
     count = 0
     while page := await cursor.fetch(_PAGE_ROWS):
-        if any(value and len(value) > _FIELD_LIMIT for row in page for value in row[1:]):
+        if any(field_val and len(field_val) > _FIELD_LIMIT for entry in page for field_val in entry[1:-1]):
             logger.info(
                 "Partial payer channel %s using SQL after oversized input at %d staged rows", source.channel, count
             )
@@ -153,6 +171,7 @@ async def _execute(source, schema, table, config, prepare, fallback):
                 prepared=name,
                 has_prepared_address_key=True,
                 has_prepared_compat_sig=True,
+                has_prepared_first_party=True,
             )
             return await admission.tuned_status(statement)
     return await admission.tuned_status(fallback)

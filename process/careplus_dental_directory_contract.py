@@ -17,6 +17,7 @@ ADAPTER_ID = "careplus-dental-directory-html-v1"
 CAPTURE_FORMAT_VERSION = 2
 TRANSPORT = "careplus_dental_directory_html"
 COVERAGE_MODE = "wisconsin_individual_dental_associates_directory"
+IS_FIRST_PARTY_OPERATOR = True
 ENDPOINT_SCOPE = "https://www.careplusdentalplans.com"
 PRACTICE_SCOPE = "https://www.dentalassociates.com"
 INDEX_URL = f"{ENDPOINT_SCOPE}/network-dentists"

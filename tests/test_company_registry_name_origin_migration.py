@@ -17,7 +17,7 @@ from db.models.company_registry import CompanyRegistry
 ROOT = Path(__file__).parents[1]
 REVISION = "20261012010000_company_registry_name_origin"
 PREDECESSOR = "20261011010000_company_registry_group_assertions"
-CURRENT_HEAD = "20261231010000_custom_client_networks"
+CURRENT_HEAD = "20261231020000_address_corroboration_v14_captive"
 _ORIGIN_UPGRADE_REVISIONS = [
     REVISION,
     "20261013010000_registry_custom_history_events",
@@ -126,6 +126,7 @@ _ORIGIN_UPGRADE_REVISIONS = [
     "20261224010000_custom_import_edition_copy",
     "20261226120000_fhir_formulary_named_edition_pointer",
     "20261230120000_ptg2_v4_shared_lifecycle_lock",
+    "20261231010000_custom_client_networks",
     CURRENT_HEAD,
 ]
 

@@ -23,6 +23,7 @@ URN = "primary-health-partners"
 ADAPTER_ID = "primary-health-partners-wp-json-v1"
 TRANSPORT = "primary_health_partners_wp_json"
 COVERAGE_MODE = "health_system_wp_directory"
+IS_FIRST_PARTY_OPERATOR = True
 ENDPOINT_SCOPE = "https://primary-healthpartners.com"
 ALLOWED_HOSTS = frozenset({"primary-healthpartners.com"})
 RESOURCE_TYPES = ("Location", "Organization", "OrganizationAffiliation", "Practitioner", "PractitionerRole")

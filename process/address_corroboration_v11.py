@@ -146,16 +146,19 @@ def active_and_stage_payer_ctes_sql() -> str:
     ),
     stage_payer_presence AS MATERIALIZED (
         SELECT u.npi, u.building_key, u.ch, u.parent_key, u.family_key, u.n_locs, u.unit_credit,
-               u.pos_logit, u.neg_logit,
+               u.pos_logit, u.neg_logit, u.is_first_party_operator, u.sens_p, u.source_n_npis,
+               u.source_avg_other_families,
                (u.raw_llr_pos > 0.0::double precision) AS is_informative,
                (u.pos_logit > 0.0::double precision) AS is_pos
           FROM (
               SELECT npi, building_key, 'f'::char(1) AS ch, parent_key, family_key, n_locs, unit_credit,
-                     pos_logit, raw_llr_pos, neg_logit
+                     pos_logit, raw_llr_pos, neg_logit, is_first_party_operator, sens_p, source_n_npis,
+                     source_avg_other_families
                 FROM fhir_weighted
               UNION ALL
               SELECT npi, building_key, 'm'::char(1) AS ch, parent_key, family_key, n_locs, unit_credit,
-                     pos_logit, raw_llr_pos, neg_logit
+                     pos_logit, raw_llr_pos, neg_logit, is_first_party_operator, sens_p, source_n_npis,
+                     source_avg_other_families
                 FROM mrf_weighted
           ) AS u
           JOIN stage_buildings_raw AS sb ON sb.npi = u.npi AND sb.building_key = u.building_key
@@ -911,6 +914,7 @@ def _gls_loo_debits_json_ctes_sql(consts: v8_sql.V8ScoreConstants) -> str:
     return f"""
     bldg_payer_complete_debits_raw AS (
         SELECT sp.npi, sp.building_key, sp.ch, sp.parent_key, sp.is_informative,
+               br.pre_suite_logit AS br_pre_suite_logit,
                br.pre_suite_logit::real::double precision AS gl_f32,
                ({z_wo_expr}) AS z_wo,
                CASE WHEN NOT sp.is_informative OR br.pre_suite_logit <= ({z_wo_expr}) THEN 0.0::double precision
@@ -926,6 +930,9 @@ def _gls_loo_debits_json_ctes_sql(consts: v8_sql.V8ScoreConstants) -> str:
     ),
     bldg_payer_complete_debits AS MATERIALIZED (
         SELECT npi, building_key, ch, parent_key,
+               CASE WHEN NOT is_informative THEN 0.0::double precision
+                    ELSE GREATEST(0.0::double precision, br_pre_suite_logit - z_wo)
+               END AS raw_debit,
                CASE WHEN NOT is_informative OR d_ceil <= 0.0::double precision THEN 0.0::double precision
                     WHEN FLOOR(100.0::double precision / (1.0::double precision + exp(-(gl_f32 - d_ceil))) + 0.5::double precision)::int
                        > FLOOR(100.0::double precision / (1.0::double precision + exp(-z_wo)) + 0.5::double precision)::int

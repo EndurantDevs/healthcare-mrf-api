@@ -208,8 +208,15 @@ def office_page_arms_with_loo_sql(
     return f"({base_arm} OFFSET 0) UNION ALL ({custom_arm} OFFSET 0)"
 
 
-def carried_score_lateral_sql(all_ids_sql: str) -> str:
+def carried_score_lateral_sql(all_ids_sql: str, *, has_inline_logits: bool = False) -> str:
     """Expose carried _loo_* columns from staged under the exact alias shape expected by LOO SQL."""
+    match_predicate = (
+        f"(g.canonical_network_ids && {all_ids_sql} "
+        "OR (jsonb_typeof(g._loo_payer_positive_logits) = 'object' "
+        "AND g._loo_payer_positive_logits ? '_unmatched_score'))"
+        if has_inline_logits
+        else f"g.canonical_network_ids && {all_ids_sql}"
+    )
     return (
         "LEFT JOIN LATERAL ("
         "SELECT g.location_key, g._loo_npi AS npi, g._loo_inferred_npi AS inferred_npi, "
@@ -219,7 +226,7 @@ def carried_score_lateral_sql(all_ids_sql: str) -> str:
         "g._loo_payer_positive_logits AS payer_positive_logits"
         ") AS a ON g._loo_global_logit IS NOT NULL "
         "AND g._loo_building_key IS NOT NULL "
-        f"AND g.canonical_network_ids && {all_ids_sql}"
+        f"AND {match_predicate}"
     )
 
 
@@ -291,8 +298,19 @@ def _build_parent_map_setup_sql(loo_plan) -> tuple[str, list[str]]:
             parent_rows.append(
                 f"({_sql_text_literal(parent_key)}::text, {priority}::smallint, ARRAY[{id_list}]::integer[])"
             )
+    if loo_plan.has_inline_logits:
+        inline_parent_keys.add("_unmatched_score")
     if not parent_rows:
-        return "", []
+        if not loo_plan.has_inline_logits:
+            return "", []
+        empty_setup_sql = (
+            "CREATE TEMP TABLE loo_np("
+            "network_id integer NOT NULL, parent_key text NOT NULL, "
+            "match_priority smallint NOT NULL, card integer NOT NULL, "
+            "PRIMARY KEY (network_id, parent_key, match_priority)) ON COMMIT DROP; "
+            "ANALYZE pg_temp.loo_np;"
+        )
+        return empty_setup_sql, sorted(inline_parent_keys)
     values_sql = ", ".join(parent_rows)
     setup_sql = (
         "CREATE TEMP TABLE loo_np("
@@ -310,9 +328,32 @@ def _build_parent_map_setup_sql(loo_plan) -> tuple[str, list[str]]:
 
 def _loo_inverted_lateral_sql(credit_source_sql: str, *, has_inline_logits: bool) -> str:
     """Resolve row network->parent memberships once before scoring, avoiding intarray && overlap."""
-    from process.network_geo_search_loo import _loo_score_expr
+    from process.network_geo_search_loo import _loo_score_expr, _unmatched_score_sql
 
     loo_score_sql = _loo_score_expr("c", has_inline_logits=has_inline_logits)
+    unmatched_cte = (
+        ", unmatched_meta AS (\n"
+        "            SELECT LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint AS base_fb,\n"
+        f"                   {_unmatched_score_sql()} AS unmatched_clamped\n        )"
+        if has_inline_logits
+        else ""
+    )
+    fallback_expr = (
+        "LEAST(um.base_fb, COALESCE(um.unmatched_clamped, um.base_fb))"
+        if has_inline_logits
+        else "LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint"
+    )
+    from_clause = (
+        "unmatched_meta AS um\n              CROSS JOIN row_net_parents AS rnp"
+        if has_inline_logits
+        else "row_net_parents AS rnp"
+    )
+    where_clause = (
+        "WHERE EXISTS (SELECT 1 FROM parent_scores)\n"
+        "                OR (um.unmatched_clamped IS NOT NULL AND um.unmatched_clamped < um.base_fb)"
+        if has_inline_logits
+        else "WHERE EXISTS (SELECT 1 FROM parent_scores)"
+    )
     return f"""(
         WITH row_net_parents AS MATERIALIZED (
             SELECT u.ord, np.parent_key, np.match_priority, np.card
@@ -330,13 +371,13 @@ def _loo_inverted_lateral_sql(credit_source_sql: str, *, has_inline_logits: bool
                   FROM row_net_parents
                  WHERE parent_key IS NOT NULL
               ) AS rp ON rp.parent_key = c.parent_key
-        ), best_per_ord AS (
+        ){unmatched_cte}, best_per_ord AS (
             SELECT DISTINCT ON (rnp.ord) rnp.ord,
-                COALESCE(ps.loo_score, LEAST(100, GREATEST(0, COALESCE(g.confidence_score, 0)::int))::smallint) AS score
-              FROM row_net_parents AS rnp
+                COALESCE(ps.loo_score, {fallback_expr}) AS score
+              FROM {from_clause}
               LEFT JOIN parent_scores AS ps
                 ON ps.parent_key = rnp.parent_key AND ps.match_priority = rnp.match_priority
-             WHERE EXISTS (SELECT 1 FROM parent_scores)
+             {where_clause}
              ORDER BY rnp.ord, ps.match_priority ASC, ps.card ASC, ps.loo_score ASC
         )
         SELECT array_agg(score ORDER BY ord) AS scores, MAX(score)::smallint AS max_score

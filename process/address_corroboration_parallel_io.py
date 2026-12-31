@@ -595,6 +595,7 @@ def _append_fhir_export_jobs(
                     ctx.db_schema,
                     has_dataset_table=ctx.config.has_dataset,
                     has_eligible_column=ctx.config.has_eligible_column,
+                    has_first_party_operator_column=getattr(ctx.config, "has_first_party_operator_column", False),
                     named_dataset_headers=ctx.config.named_dataset_headers,
                 ),
             )

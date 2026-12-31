@@ -35,6 +35,11 @@ def source_row(adapter, observed_at):
             if hasattr(adapter, "CORROBORATION_ELIGIBLE")
             else {}
         ),
+        **(
+            {"is_first_party_operator": bool(adapter.IS_FIRST_PARTY_OPERATOR)}
+            if hasattr(adapter, "IS_FIRST_PARTY_OPERATOR")
+            else {}
+        ),
         "metadata_json": {
             "provider_directory_source_entry_id": adapter.ENTRY_ID,
             "provider_directory_transport": adapter.TRANSPORT,

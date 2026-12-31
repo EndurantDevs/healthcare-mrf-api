@@ -43359,7 +43359,7 @@ async def _upsert_provider_directory_source_rows(
         if endpoint_rows:
             await _upsert_rows(ProviderDirectoryAPIEndpoint, endpoint_rows)
         await _upsert_rows(ProviderDirectorySource, source_rows)
-        await incremental_baseline.sync_source_corroboration_eligibility(db, _schema(), source_rows)
+        await incremental_baseline.sync_provider_directory_source_flags(db, _schema(), source_rows)
         if require_reviewed_subset_generation:
             await _assert_persisted_reviewed_subset_generations(source_rows)
         return len(endpoint_rows)

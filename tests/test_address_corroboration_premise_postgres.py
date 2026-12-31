@@ -412,7 +412,7 @@ async def _seed_calibration_rollback_table(reader, schema: str, table: str, vers
         await reader.execute(
             f"ALTER TABLE {table} ADD COLUMN scoring_version smallint NOT NULL DEFAULT 5, "
             "ADD COLUMN canonical_parent_key varchar(128), ADD COLUMN covered_states varchar(2)[], "
-            "ADD COLUMN high_rho_peers jsonb"
+            "ADD COLUMN high_rho_peers jsonb, ADD COLUMN source_avg_other_families real"
         )
 
 
@@ -591,16 +591,33 @@ async def _seed_native_candidate(writer, schema):
             INSERT INTO {schema}.affected VALUES (40);
             CREATE TABLE {schema}.address_corroboration_source_stats(channel text,parent_key text,
                 n_npis bigint,llr_pos float8,llr_neg float8,scoring_version smallint,
-                canonical_parent_key text,covered_states varchar(2)[],high_rho_peers jsonb);
+                canonical_parent_key text,covered_states varchar(2)[],high_rho_peers jsonb,
+                source_avg_other_families real);
+            CREATE TABLE {schema}.address_corroboration_captive_buildings(
+                scoring_version smallint NOT NULL, building_key varchar(128) NOT NULL,
+                family_key varchar(128) NOT NULL, state_code varchar(2) NOT NULL DEFAULT '',
+                n_family_npis int NOT NULL, n_solo_npis int NOT NULL, avg_other_families real NOT NULL,
+                n_anchored int NOT NULL, enrichment_ratio real NOT NULL, kappa_bldg real NOT NULL,
+                updated_at timestamptz NOT NULL DEFAULT now(),
+                PRIMARY KEY (scoring_version, building_key, family_key));
             INSERT INTO {schema}.address_corroboration_source_stats
             VALUES ('m','ORG:PAYER_TWO',500,4.25,-0.5,{scoring.SCORING_VERSION},
-                    NULL,NULL,'{{"_family": "ORG:PAYER_TWO"}}'::jsonb);
+                    NULL,NULL,'{{"_family": "ORG:PAYER_TWO"}}'::jsonb,NULL);
             -- Fit one separate source and leave the office boundary cases at their default weights.
             INSERT INTO {schema}.offices(location_key,npi,entity_type,first_line,zip5,type,address_precision)
             VALUES ('fit',100,'npi','900 OAK ST','10001','practice','street');
             INSERT INTO {schema}.mrf_address_evidence(npi,first_line,postal_code,type,issuer_name)
             VALUES (100,'900 OAK ST','10001','practice','sample source');
             -- A second listing lifts the weaker offices of providers 49 and 50 above the default cut.
+            INSERT INTO {schema}.offices(location_key,npi,entity_type,first_line,zip5,type,address_source_mask,address_precision)
+            SELECT 'cal-m-' || g, 200 + g, 'npi', g::text || ' CAL ST', '10001', 'primary', 5, 'street'
+              FROM generate_series(1, 4) AS g
+            UNION ALL
+            SELECT 'cal-mn-' || g, 200 + g, 'npi', g::text || ' NOISE LN', '10001', 'practice', 0, 'street'
+              FROM generate_series(1, 4) AS g;
+            INSERT INTO {schema}.mrf_address_evidence(npi,first_line,postal_code,type,issuer_name)
+            SELECT 200 + g, g::text || ' NOISE LN', '10001', 'practice', 'plan-' || payer
+              FROM generate_series(1, 3) AS g CROSS JOIN generate_series(1, 6) AS payer;
             INSERT INTO {schema}.mrf_address_evidence(npi,first_line,postal_code,address_key,type,issuer_name)
             SELECT npi,first_line,postal_code,address_key,type,'payer-three'
               FROM {schema}.mrf_address_evidence WHERE npi IN (49,50);
@@ -632,8 +649,10 @@ async def test_native_full_candidate_and_partial_published_weights(monkeypatch, 
             schema, "offices", context=context_by_key, affected_group_table=None, **options_by_name
         )
         assert context_by_key["phase_timings"]["entity-address-unified rust v5 payer corroboration"]["rows"] > 0
-        (fit,) = context_by_key["payer_source_stats"]
-        assert fit["scoring_version"] == scoring.SCORING_VERSION
+        assert context_by_key["payer_source_stats"]
+        assert all(
+            entry["scoring_version"] == scoring.SCORING_VERSION for entry in context_by_key["payer_source_stats"]
+        )
         published_weight = 4.25
         first_weight = await writer.scalar(read_weight, location="40-practice")
         other_weight = await writer.scalar(read_weight, location="46-practice")
