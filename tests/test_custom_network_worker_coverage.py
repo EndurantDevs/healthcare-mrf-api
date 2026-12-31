@@ -683,6 +683,8 @@ class _SchemaProbeConn:
             return _QueryResult()
         if "SHOW transaction_read_only" in sql:
             return _QueryResult(scalar_value=cfg["tx_read_only"])
+        if "FROM pg_catalog.pg_sequence" in sql:
+            return _QueryResult(entries=[cfg["seq_row"]] if cfg["seq_row"] else [])
         if "has_schema_privilege(current_user" in sql or "has_database_privilege(current_user" in sql:
             return _QueryResult(scalar_value=cfg["can_create"])
         if "FROM pg_catalog.pg_roles" in sql:
@@ -695,8 +697,6 @@ class _SchemaProbeConn:
             return _QueryResult(scalar_value=cfg["has_live_table"])
         if "pg_get_serial_sequence" in sql:
             return _QueryResult(scalar_value=cfg["seq_name"])
-        if "FROM pg_catalog.pg_sequence" in sql:
-            return _QueryResult(entries=[cfg["seq_row"]] if cfg["seq_row"] else [])
         if "FROM pg_catalog.pg_attribute" in sql:
             return _QueryResult(entries=cfg["cols"])
         if "FROM pg_catalog.pg_class" in sql:
@@ -727,7 +727,7 @@ def _make_schema_conn(**overrides: Any) -> _SchemaProbeConn:
         "has_seq": True,
         "has_live_table": True,
         "seq_name": "mrf.network_registry_identity_network_id_seq",
-        "seq_row": (schema_mod.STANDARD_NETWORK_ID_MAX, "mrf", "network_registry_identity_network_id_seq"),
+        "seq_row": (schema_mod.STANDARD_NETWORK_ID_MAX, "mrf", "network_registry_identity_network_id_seq", True),
         "tables": list(schema_mod.ALL_CUSTOM_NETWORK_TABLES),
         "cols": [("custom_network_member", "taxonomy_array"), ("custom_network_location", "taxonomy_array")],
         "indexes": [idx for _tbl, idx, _ddl in schema_mod._INDEX_DDL],
@@ -769,10 +769,37 @@ def test_schema_catalog_checks_and_bootstrap_detection() -> None:
     )
     assert (
         schema_mod._needs_bootstrap_sync(
-            _make_schema_conn(seq_row=(2_000_000_000, "mrf", "seq")), include_indexes=True, reader_roles=()
+            _make_schema_conn(seq_row=(2_000_000_000, "mrf", "seq", True)), include_indexes=True, reader_roles=()
         )
         is True
     )
+    assert (
+        schema_mod._needs_bootstrap_sync(
+            _make_schema_conn(seq_row=(2_000_000_000, "mrf", "seq", False)), include_indexes=True, reader_roles=()
+        )
+        is False
+    )
+
+
+def test_schema_reader_discovery_excludes_owner_members_and_registry_table() -> None:
+    executed_sql: list[tuple[str, dict[str, Any]]] = []
+    conn = _make_schema_conn()
+    original_execute = conn.execute
+
+    def _recording_execute(stmt: Any, params: Any = None) -> Any:
+        executed_sql.append((str(stmt), dict(params or {})))
+        return original_execute(stmt, params)
+
+    conn.execute = _recording_execute  # type: ignore[method-assign]
+    roles = schema_mod._discover_reader_roles_sync(conn)
+    assert roles == ("serving_reader",)
+    probe_queries = [
+        (sql, params) for sql, params in executed_sql if "FROM pg_catalog.pg_roles" in sql and "live_rel" in params
+    ]
+    assert len(probe_queries) == 1
+    assert "entity_address_unified" in str(probe_queries[0][1]["live_rel"])
+    assert "alembic_version" in str(probe_queries[0][1]["owner_probe_rel"])
+    assert "NOT pg_catalog.has_table_privilege(r.oid, to_regclass(:owner_probe_rel), 'INSERT')" in probe_queries[0][0]
 
 
 def test_schema_read_only_guards_and_cap_overflow() -> None:
@@ -785,9 +812,19 @@ def test_schema_read_only_guards_and_cap_overflow() -> None:
 
     with pytest.raises(RuntimeError, match="already contains network_id"):
         schema_mod._cap_registry_identity_sequence_sync(
-            _make_schema_conn(seq_row=(2_000_000_000, "mrf", "seq"), max_existing=1_600_000_000),
+            _make_schema_conn(seq_row=(2_000_000_000, "mrf", "seq", True), max_existing=1_600_000_000),
             schema_mod._empty_bootstrap_summary(),
         )
+
+    non_owner_summary = schema_mod._empty_bootstrap_summary()
+    assert (
+        schema_mod._cap_registry_identity_sequence_sync(
+            _make_schema_conn(seq_row=(2_000_000_000, "mrf", "seq", False)),
+            non_owner_summary,
+        )
+        is None
+    )
+    assert non_owner_summary["constraints"] == []
 
     assert (
         schema_mod.ensure_custom_networks_schema_sync(

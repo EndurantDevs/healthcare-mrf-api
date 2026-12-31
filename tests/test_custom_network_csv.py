@@ -281,7 +281,7 @@ class _FakeSyncBootstrapConn:
         if "FROM pg_catalog.pg_roles" in sql:
             return _FakeResult(entries=[(self.reader_role,)])
         if "FROM pg_catalog.pg_sequence" in sql:
-            return _FakeResult(entries=[(self.seqmax, "mrf", "network_registry_identity_network_id_seq")])
+            return _FakeResult(entries=[(self.seqmax, "mrf", "network_registry_identity_network_id_seq", True)])
         if "FROM pg_catalog.pg_attribute" in sql:
             col_entries = (
                 [("custom_network_member", "taxonomy_array"), ("custom_network_location", "taxonomy_array")]
