@@ -166,8 +166,13 @@ def clear_reader_metadata_cache() -> None:
     """Clear bind-scoped reader metadata cache entries."""
     _BIND_METADATA_CACHE.clear()
     from api.plan_release_readiness import clear_release_binding_tables_cache
+    from api.ptg2_code_scope import _SEALED_CODE_ROWS_CACHE
+    from api.ptg_serving.manifests.scope import _PROVIDER_SET_CACHE_BY_ID, _PROVIDER_SET_CACHE_BY_KEY
 
     clear_release_binding_tables_cache()
+    _SEALED_CODE_ROWS_CACHE.clear()
+    _PROVIDER_SET_CACHE_BY_KEY.clear()
+    _PROVIDER_SET_CACHE_BY_ID.clear()
 
 
 async def is_table_available_cached(

@@ -523,3 +523,410 @@ async def test_dense_forward_budget_overrun_falls_back_to_reverse_and_caps_batch
         descending=False,
     )
     assert await geo_rates._select_geo_rate_request(object(), tables, req) == expected
+
+
+@pytest.mark.asyncio
+async def test_v4_slice_only_member_decode_and_lateral_block_query():
+    """V4 member decoding unpacks only the requested owner slice and block reads use LATERAL pruning."""
+    import struct
+    from typing import Any, cast
+
+    from api import ptg2_shared_blocks as shared_blocks
+    from api import ptg2_v4_graph as v4_graph
+
+    member_bytes = struct.pack("<6I", 10, 20, 30, 5, 15, 25)
+    validated_bytes, entry_count = v4_graph._validated_member_page_payload(
+        member_bytes, entry_count=6, maximum_entries=16
+    )
+    assert validated_bytes == member_bytes
+    assert entry_count == 6
+
+    lookup = cast(
+        Any,
+        SimpleNamespace(
+            relation="group_npis_exact",
+            allowed_member_keys=None,
+            manifest=SimpleNamespace(members_per_page=16),
+        ),
+    )
+    decoded = v4_graph._decode_v4_owner_members(lookup, 3, 3, {0: (validated_bytes, entry_count)})
+    assert decoded == (5, 15, 25)
+    filtered = v4_graph._decode_v4_owner_members(
+        lookup, 0, 3, {0: (validated_bytes, entry_count)}, allowed_members=frozenset({20})
+    )
+    assert filtered == (20,)
+    bad_bytes = struct.pack("<3I", 10, 10, 20)
+    with pytest.raises(shared_blocks.PTG2SharedBlockError):
+        v4_graph._decode_v4_owner_members(lookup, 0, 3, {0: (bad_bytes, 3)})
+
+    captured_queries: list[str] = []
+
+    class _RecordingSession:
+        async def execute(self, stmt, _params=None):
+            captured_queries.append(str(stmt))
+            return []
+
+    streamed_records = [
+        record
+        async for record in shared_blocks._stream_shared_physical_records(_RecordingSession(), "mrf", [b"\x01" * 32])
+    ]
+    assert streamed_records == []
+    assert captured_queries and "CROSS JOIN LATERAL" in captured_queries[0]
+    assert "block_hash = req.block_hash" in captured_queries[0]
+
+
+def _fake_v4_manifest(relation: str, owner_count: int, member_count: int) -> SimpleNamespace:
+    """Build a synthetic V4 relation manifest for Tier-3 cost-model unit tests."""
+    return SimpleNamespace(
+        snapshot_key=91,
+        relation=relation,
+        owner_base=0,
+        owner_count=owner_count,
+        vector_member_count=member_count,
+        logical_member_count=member_count,
+        locator_owner_span=1365,
+        members_per_page=4096,
+    )
+
+
+def _tier3_test_state(counts_by_sid: dict[str, int], max_members: int) -> geo_rates._ForwardSelectionState:
+    """Create a pre-seeded forward state for direct Tier-3 unit tests."""
+    caps = _V4ProviderExpansionRequestCaps(64, 256, 64, 64)
+    budget = _GeoRateSelectionBudget(caps=caps, maximum_candidate_members=max_members)
+    budget.provider_counts_by_id.update(counts_by_sid)
+    state = geo_rates._ForwardSelectionState(
+        budget=budget, hot_target=201, effective_max_sets=64, effective_max_batches=64
+    )
+    state.set_key_by_id.update({sid: idx + 1 for idx, sid in enumerate(counts_by_sid)})
+    return state
+
+
+@pytest.mark.asyncio
+async def test_direct_tier3_batches_small_groups_without_reverse_geo(monkeypatch):
+    """Small-group direct V4 Tier 3 resolves in one batch without scanning local geo."""
+    from api.ptg2_v4_graph import V4GraphRoot
+    from api.ptg_serving.expansion import geo_rates_tier3 as tier3
+
+    tables = _v4_tables("snap_t3", 91)
+    sid_a, sid_b = "a" * 32, "b" * 32
+    session = SimpleNamespace(execute=AsyncMock(), get_bind=lambda: object())
+    root = V4GraphRoot(snapshot_key=91, representation="direct_v1", map_digest=b"\x00" * 32)
+    monkeypatch.setattr(serving, "load_v4_graph_root", AsyncMock(return_value=root))
+    monkeypatch.setattr(
+        serving, "load_v4_relation_manifest", AsyncMock(return_value=_fake_v4_manifest("group_npis_exact", 500, 5_000))
+    )
+
+    async def _fake_lookup_small(_session, *, relation, owner_keys, **_kwargs):
+        return {1: (10, 11), 2: (12,)} if relation == "set_groups_direct" else {10: (100,), 11: (101,), 12: (102,)}
+
+    async def _has_fake_probe_match(_session, _tables, _args, npis, match_map):
+        for npi in npis:
+            match_map[int(npi)] = int(npi) == 1000000102
+        return True
+
+    monkeypatch.setattr(tier3, "lookup_v4_relation_members", _fake_lookup_small)
+    monkeypatch.setattr(
+        tier3, "v4_npi_values_for_keys", AsyncMock(return_value={100: 1000000100, 101: 1000000101, 102: 1000000102})
+    )
+    state_small = _tier3_test_state({sid_a: 300, sid_b: 300}, max_members=10_000)
+    rate_rows = [
+        {"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 300},
+        {"provider_set_global_id_128": sid_b, "_ptg_provider_set_key": 2, "provider_count": 300},
+    ]
+    callbacks = tier3._Tier3PageCallbacks(
+        bounded_reverse_fn=AsyncMock(side_effect=AssertionError("small-group path must not call reverse geo")),
+        probe_npis_fn=_has_fake_probe_match,
+        probe_chunks_fn=AsyncMock(),
+    )
+    assert (
+        await tier3.resolve_direct_tier3_page(
+            session, tables, {"zip5": "60601"}, rate_rows, state_small, normalized_target=1, callbacks=callbacks
+        )
+        is True
+    )
+    assert state_small.eligibility_by_set == {sid_a: False, sid_b: True}
+
+
+@pytest.mark.asyncio
+async def test_direct_tier3_uses_meet_in_the_middle_for_dense_groups(monkeypatch):
+    """Dense direct V4 Tier 3 chooses Meet-in-the-Middle npi_groups_exact over group_npis_exact."""
+    from api.ptg2_v4_graph import V4GraphRoot
+    from api.ptg_serving.expansion import geo_rates_tier3 as tier3
+
+    tables = _v4_tables("snap_t3", 91)
+    sid_a, sid_b = "a" * 32, "b" * 32
+    session = SimpleNamespace(execute=AsyncMock(), get_bind=lambda: object())
+    root = V4GraphRoot(snapshot_key=91, representation="direct_v1", map_digest=b"\x00" * 32)
+    monkeypatch.setattr(serving, "load_v4_graph_root", AsyncMock(return_value=root))
+    dense_group = _fake_v4_manifest("group_npis_exact", 800_000, 120_000_000)
+    dense_npi = _fake_v4_manifest("npi_groups_exact", 160_000, 120_000_000)
+
+    async def _load_dense_manifest(_session, *, relation, **_kwargs):
+        return dense_group if relation == "group_npis_exact" else dense_npi
+
+    queried_relations: list[str] = []
+
+    async def _fake_lookup_mitm(_session, *, relation, owner_keys, **_kwargs):
+        queried_relations.append(relation)
+        if relation == "set_groups_direct":
+            return {1: tuple(range(1000, 1500)), 2: tuple(range(2000, 2500))}
+        if relation == "npi_groups_exact":
+            return {7: (2042, 9999)}
+        raise AssertionError(f"unexpected relation: {relation}")
+
+    monkeypatch.setattr(serving, "load_v4_relation_manifest", _load_dense_manifest)
+    monkeypatch.setattr(tier3, "lookup_v4_relation_members", _fake_lookup_mitm)
+    monkeypatch.setattr(tier3, "v4_npi_keys_for_values", AsyncMock(return_value={1000000999: 7}))
+    state_dense = _tier3_test_state({sid_a: 6000, sid_b: 5000}, max_members=100_000)
+    rate_rows = [
+        {"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 6000},
+        {"provider_set_global_id_128": sid_b, "_ptg_provider_set_key": 2, "provider_count": 5000},
+    ]
+    callbacks = tier3._Tier3PageCallbacks(
+        bounded_reverse_fn=AsyncMock(return_value=((1000000999,), True)),
+        probe_npis_fn=AsyncMock(),
+        probe_chunks_fn=AsyncMock(),
+    )
+    assert (
+        await tier3.resolve_direct_tier3_page(
+            session, tables, {"zip5": "62701"}, rate_rows, state_dense, normalized_target=1, callbacks=callbacks
+        )
+        is True
+    )
+    assert queried_relations == ["set_groups_direct", "npi_groups_exact"]
+    assert state_dense.eligibility_by_set == {sid_a: False, sid_b: True}
+    assert state_dense.local_npi_set == frozenset({1000000999})
+    assert state_dense.local_first_members == frozenset({2042, 9999})
+
+
+def test_oversized_code_filter_skip_bounds_and_zcta_sql_rewrites(monkeypatch):
+    """Code-filter skip honors set/shard bounds and ZCTA SQL uses circle pruning and zip-state map."""
+    from api import ptg2_geo_projection as geo_proj
+    from api.ptg_serving.address import provenance as prov
+
+    tables = _v4_tables("snap_skip", 92)
+    caps = _V4ProviderExpansionRequestCaps(64, 256, 64, 64)
+    budget = _GeoRateSelectionBudget(caps=caps, maximum_candidate_members=10_000)
+    fwd_limits = _V4GeoRateForwardLimits(
+        maximum_retained_memberships=65_536,
+        maximum_projection_members=131_072,
+        maximum_code_occurrences=6_700,
+        maximum_code_sets=6_600,
+        maximum_graph_batches=32,
+        scan_budget=ForwardReadBudget(maximum_fragments=256, maximum_raw_payload_bytes=4 * 1024 * 1024),
+    )
+    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), tuple(range(1, 192)), budget, fwd_limits) is True
+    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), tuple(range(1, 300)), budget, fwd_limits) is False
+    scattered_sets = tuple(i * 1024 for i in range(1, 80))
+    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), scattered_sets, budget, fwd_limits) is False
+
+    issuer_sql = geo_proj.independent_issuer_sql("geo_mrf.source_issuer_names")
+    assert "COALESCE(cardinality(geo_mrf.source_issuer_names), 0) >= 2" in issuer_sql
+    mrf_sql = geo_proj._legacy_mrf_evidence_sql("addr", "mrf")
+    assert "addr.address_key IS NOT NULL" in mrf_sql
+
+    canon_zip = geo_policy._canonical_zip_state_sql("addr", "mrf")
+    qc = _MembershipLocationQuery(
+        address_table="mrf.entity_address_unified",
+        npi_scope_table="mrf.ptg2_v4_npi_scope",
+        filter_sql="TRUE",
+        parameter_map={"zip5": "60601", "geo_min_lat": 41.5, "geo_radius_miles": 25.0},
+        distance_sql="0.0",
+        knn_order_sql=None,
+        address_assurance_sql="(addr.geo_assurance_version = 1)",
+        address_filter_sql=f"addr.type IN ('primary', 'secondary', 'practice', 'site') AND {canon_zip}",
+        zcta_relation_sql="tiger.zcta5",
+        address_only_filter_sql=f"addr.type IN ('primary', 'secondary', 'practice', 'site') AND {canon_zip}",
+        has_spatial_identity_coherence=True,
+    )
+    rendered = prov._membership_zcta_npi_sql(qc)
+    assert "eligible_zip_state_map AS MATERIALIZED" in rendered
+    assert "LEAST(GREATEST(CAST(:geo_long AS double precision)" in rendered
+    assert "geo_zip_lookup AS address_zip" not in rendered
+
+
+class _DummyBindEngine:
+    """Weakref-capable dummy bind token for session-scoped cache tests."""
+
+
+class _FakeCacheReaderSession:
+    """Minimal verified-reader session fake recording DB execute counts for cache tests."""
+
+    def __init__(self, sid_hex: str) -> None:
+        self._engine = _DummyBindEngine()
+        self._sid_hex = sid_hex
+        self.info: dict[str, object] = {"api_reader_verified": True}
+        self.execute_calls = 0
+
+    def get_bind(self):
+        return self._engine
+
+    @asynccontextmanager
+    async def begin_nested(self):
+        yield
+
+    async def execute(self, stmt, _params=None):
+        self.execute_calls += 1
+        sql = str(stmt)
+        if "provider_set_global_id_128" in sql:
+            return [
+                {
+                    "provider_set_key": 7,
+                    "provider_set_global_id_128": bytes.fromhex(self._sid_hex),
+                    "provider_count": 42,
+                    "network_names": ["Net A"],
+                    "prefix_member_count": None,
+                    "prefix_member_digest": None,
+                }
+            ]
+        if "code_catalog" in sql:
+            return [{"code_system": "CPT", "code": "70551", "display_name": "MRI Brain", "short_description": "MRI"}]
+        return []
+
+
+@pytest.mark.asyncio
+async def test_provider_set_code_scope_and_catalog_caches_on_verified_reader():
+    """Verified reader sessions cache provider-set metadata, sealed code rows, and code catalog."""
+    from api import ptg2_code_scope as code_scope
+    from api.ptg_serving.manifests import scope as manifest_scope
+    from api.ptg_serving.search import manifest_response as resp_mod
+    from api.reader_metadata_cache import clear_reader_metadata_cache
+
+    clear_reader_metadata_cache()
+    tables = _v4_tables("snap_cache_test", 93)
+    sid_hex = "c" * 32
+    fake_session = _FakeCacheReaderSession(sid_hex)
+
+    id_map = await manifest_scope._provider_set_ids_for_keys(fake_session, tables, [7])
+    assert id_map == {7: sid_hex}
+    assert fake_session.execute_calls == 1
+
+    meta_map = await manifest_scope._provider_set_metadata_for_ids(fake_session, tables, [sid_hex])
+    assert meta_map[sid_hex].provider_set_key == 7
+    assert meta_map[sid_hex].provider_count == 42
+    rate_entries = [{"provider_set_global_id_128": sid_hex}]
+    await manifest_scope._hydrate_provider_set_network_names(fake_session, tables, rate_entries)
+    assert rate_entries[0]["network_names"] == ["Net A"]
+    assert fake_session.execute_calls == 1
+
+    details_1 = await resp_mod._procedure_details_for_rows(
+        fake_session, [{"reported_code_system": "CPT", "reported_code": "70551"}]
+    )
+    details_2 = await resp_mod._procedure_details_for_rows(
+        fake_session, [{"reported_code_system": "CPT", "reported_code": "70551"}]
+    )
+    assert details_1 == details_2 == {("CPT", "70551"): {"procedure_name": "MRI Brain", "procedure_description": "MRI"}}
+    assert fake_session.execute_calls == 2
+
+    clear_reader_metadata_cache()
+    assert not manifest_scope._PROVIDER_SET_CACHE_BY_KEY
+    assert not code_scope._SEALED_CODE_ROWS_CACHE
+
+
+@pytest.mark.asyncio
+async def test_cache_keys_isolate_logical_snapshots_and_allowed_only_validates(monkeypatch):
+    """Logical snapshot IDs separate shared-physical caches and allowed-only releases validate readiness."""
+    from api import plan_release_serving as prs
+    from api import ptg2_code_scope as code_scope
+    from api.ptg_serving.manifests import scope as manifest_scope
+
+    fake_session = _FakeCacheReaderSession("d" * 32)
+    tables_a = _v4_tables("snap_logical_a", 99)
+    tables_b = _v4_tables("snap_logical_b", 99)
+    key_a = code_scope._sealed_code_cache_key(
+        fake_session,
+        tables_a,
+        code_relation="mrf.ptg2_v3_code",
+        shared_snapshot_key=99,
+        requested_plan="plan_a",
+        plan_market_type="group",
+        system="CPT",
+        reported_code_values=("70551",),
+    )
+    key_b = code_scope._sealed_code_cache_key(
+        fake_session,
+        tables_b,
+        code_relation="mrf.ptg2_v3_code",
+        shared_snapshot_key=99,
+        requested_plan="plan_a",
+        plan_market_type="group",
+        system="CPT",
+        reported_code_values=("70551",),
+    )
+    assert key_a is not None and key_b is not None and key_a != key_b
+    assert manifest_scope._provider_set_cache_prefix(
+        fake_session, tables_a
+    ) != manifest_scope._provider_set_cache_prefix(fake_session, tables_b)
+
+    allowed_binding = PlanReleaseSnapshotBinding(0, "snap_allowed", "src", "plan_a", "group", "allowed_amounts", True)
+    allowed_only = prs.PlanReleaseServingSelection(
+        serving_revision_id="rev-1",
+        plan_release_id="hprelease_" + "0" * 26,
+        healthporta_plan_id="hpplan_" + "0" * 26,
+        plan_version_id=None,
+        release_month="2026-12",
+        release_status="published",
+        binding_set_digest="0" * 64,
+        bindings=(allowed_binding,),
+    )
+    readiness_mock = AsyncMock(return_value=False)
+    monkeypatch.setattr(prs, "_is_release_binding_set_serving_ready", readiness_mock)
+    assert await prs.validate_plan_release_serving_tables(fake_session, allowed_only) is None
+    readiness_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tier3_respects_candidate_budget_for_batch_and_reverse_probe(monkeypatch):
+    """Tier 3 uses sequential resolution when batch exceeds budget and reserves forward capacity."""
+    from api.ptg2_v4_graph import V4GraphRoot
+    from api.ptg_serving.expansion import geo_rates_tier3 as tier3
+
+    tables = _v4_tables("snap_t3_budget", 91)
+    sid_a, sid_b = "a" * 32, "b" * 32
+    session = SimpleNamespace(execute=AsyncMock(), get_bind=lambda: object())
+    root = V4GraphRoot(snapshot_key=91, representation="direct_v1", map_digest=b"\x00" * 32)
+    monkeypatch.setattr(serving, "load_v4_graph_root", AsyncMock(return_value=root))
+    monkeypatch.setattr(
+        serving, "load_v4_relation_manifest", AsyncMock(return_value=_fake_v4_manifest("group_npis_exact", 500, 5_000))
+    )
+
+    async def _lookup_small(_session, *, relation, owner_keys, **_kwargs):
+        return {1: (10,), 2: (11,)} if relation == "set_groups_direct" else {10: (100,), 11: (101,)}
+
+    monkeypatch.setattr(tier3, "lookup_v4_relation_members", _lookup_small)
+    monkeypatch.setattr(tier3, "v4_npi_values_for_keys", AsyncMock(return_value={100: 1000000100}))
+    state_tight = _tier3_test_state({sid_a: 2000, sid_b: 2000}, max_members=3000)
+    state_tight.checked_prefix_by_set[sid_a] = tuple(range(201))
+    state_tight.checked_prefix_by_set[sid_b] = tuple(range(201))
+    state_tight.budget.candidate_members = 402
+    rate_rows = [
+        {"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 2000},
+        {"provider_set_global_id_128": sid_b, "_ptg_provider_set_key": 2, "provider_count": 2000},
+    ]
+    callbacks = tier3._Tier3PageCallbacks(
+        bounded_reverse_fn=AsyncMock(),
+        probe_npis_fn=AsyncMock(side_effect=AssertionError("over-budget batch must fall back to sequential")),
+        probe_chunks_fn=AsyncMock(return_value=True),
+    )
+    assert (
+        await tier3.resolve_direct_tier3_page(
+            session, tables, {"zip5": "60601"}, rate_rows, state_tight, normalized_target=1, callbacks=callbacks
+        )
+        is True
+    )
+    assert state_tight.eligibility_by_set == {sid_a: True}
+
+    reverse_limits: list[int] = []
+
+    async def _bounded_reverse(_session, _tables, _args, candidate_limit):
+        reverse_limits.append(candidate_limit)
+        return tuple(range(candidate_limit)), False
+
+    ctx_state = _tier3_test_state({sid_a: 1000}, max_members=3000)
+    ctx_state.checked_prefix_by_set[sid_a] = tuple(range(201))
+    ctx_state.budget.candidate_members = 201
+    ctx = tier3._Tier3GraphContext(session, tables, {"zip5": "60601"}, 91, "mrf", ctx_state)
+    scope = await tier3._load_tier3_reverse_geo_scope(ctx, _bounded_reverse, reserved_forward_members=799)
+    assert scope is not None and scope[1] is False
+    assert reverse_limits == [2000]
+    assert ctx_state.budget.maximum_candidate_members - ctx_state.budget.candidate_members == 799

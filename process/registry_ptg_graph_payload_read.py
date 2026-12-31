@@ -58,8 +58,12 @@ async def budgeted_graph_payloads(session, metadata_result, schema_name, budget,
         (
             await session.execute(
                 text(
-                    f"SELECT block_hash,payload FROM {_identifier(schema_name)}.ptg2_v3_block "
-                    "WHERE block_hash=ANY(CAST(:block_hashes AS bytea[])) ORDER BY block_hash LIMIT :row_limit"
+                    f"SELECT b.block_hash, b.payload "
+                    f"FROM unnest(CAST(:block_hashes AS bytea[])) AS req(block_hash) "
+                    f"CROSS JOIN LATERAL ("
+                    f"SELECT block_hash, payload FROM {_identifier(schema_name)}.ptg2_v3_block "
+                    f"WHERE block_hash = req.block_hash OFFSET 0"
+                    f") b ORDER BY b.block_hash LIMIT :row_limit"
                 ),
                 {"block_hashes": tuple(frames_by_hash), "row_limit": len(frames_by_hash) + 1},
             )

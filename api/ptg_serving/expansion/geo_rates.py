@@ -9,7 +9,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -42,6 +42,24 @@ from api.ptg_serving.expansion.budgets import (
     _v4_rate_scope_set_ids,
     _V4GeoRateForwardLimits,
 )
+from api.ptg_serving.expansion.geo_rates_forward import (
+    _collect_guaranteed_large_set_ids,
+    _collect_needed_large_set_ids,
+    _ForwardResumeCursor,
+    _ForwardSelectionState,
+    _has_geo_npi_probe_results,
+    _has_tier1_prefix_results,
+    _has_tier2_large_prefix_results,
+    _new_forward_selection_state,
+    _page0_confirmed_prefix_rows,
+    _probe_tier3_npi_chunks,
+    _record_forward_row_set_keys,
+    _seed_forward_state_reverse_scope,
+)
+from api.ptg_serving.expansion.geo_rates_tier3 import (
+    _Tier3PageCallbacks,
+    resolve_direct_tier3_page,
+)
 from api.ptg_serving.graph_location.candidates import (
     _is_graph_location_source_exhausted,
     _shared_provider_set_keys_by_npi,
@@ -69,7 +87,6 @@ from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 _DENSE_REVERSE_GRAPH_DEGREE_THRESHOLD = 32.0
 _DENSE_REVERSE_GRAPH_PRODUCT_THRESHOLD = 1024.0
 _DENSE_FORWARD_MAX_RATE_ROWS = 1024
-_TIER3_SINGLE_SET_CHUNK_SIZE = 1000
 
 
 def _geo_rate_provider_counts(
@@ -662,6 +679,31 @@ async def _read_oversized_geo_rate_rows(
     )
 
 
+def _can_skip_oversized_code_filter(
+    serving_tables: PTG2ServingTables,
+    code_keys: tuple[int, ...],
+    local_provider_set_keys: tuple[int, ...],
+    budget: _GeoRateSelectionBudget,
+    forward_limits: _V4GeoRateForwardLimits,
+) -> bool:
+    """Skip provider-code bitmap scanning when local sets already fit the rate-shard budget."""
+    if (
+        serving_override("_oversized_geo_code_provider_sets", _oversized_geo_code_provider_sets)
+        is not _oversized_geo_code_provider_sets
+        or serving_override(
+            "lookup_shared_provider_code_intersections_from_db", lookup_shared_provider_code_intersections_from_db
+        )
+        is not lookup_shared_provider_code_intersections_from_db
+    ):
+        return False
+    if len(local_provider_set_keys) > min(budget.maximum_geo_provider_sets, forward_limits.maximum_code_sets):
+        return False
+    shard_span = max(int(getattr(serving_tables, "provider_shard_span", None) or 1024), 1)
+    distinct_shards = len({int(set_key) // shard_span for set_key in local_provider_set_keys})
+    fragment_limit = min(64, max(forward_limits.scan_budget.maximum_fragments // 2, 1))
+    return distinct_shards * max(len(code_keys), 1) <= fragment_limit
+
+
 async def _select_oversized_geo_rate_scope(
     session,
     serving_tables: PTG2ServingTables,
@@ -691,17 +733,20 @@ async def _select_oversized_geo_rate_scope(
             return None
         if not local_provider_set_keys:
             return _GeoRateSelection((), True)
-        provider_set_keys = await serving_override(
-            "_oversized_geo_code_provider_sets", _oversized_geo_code_provider_sets
-        )(
-            session,
-            serving_tables,
-            code_keys,
-            local_provider_set_keys,
-            budget,
-            forward_limits.maximum_retained_memberships,
-            forward_limits.maximum_code_sets,
-        )
+        if _can_skip_oversized_code_filter(serving_tables, code_keys, local_provider_set_keys, budget, forward_limits):
+            provider_set_keys = local_provider_set_keys
+        else:
+            provider_set_keys = await serving_override(
+                "_oversized_geo_code_provider_sets", _oversized_geo_code_provider_sets
+            )(
+                session,
+                serving_tables,
+                code_keys,
+                local_provider_set_keys,
+                budget,
+                forward_limits.maximum_retained_memberships,
+                forward_limits.maximum_code_sets,
+            )
     if not provider_set_keys:
         return _GeoRateSelection((), True)
     return await serving_override("_read_oversized_geo_rate_rows", _read_oversized_geo_rate_rows)(
@@ -770,20 +815,6 @@ async def _select_bounded_geo_rate_scope(
     )
 
 
-@dataclass
-class _ForwardSelectionState:
-    """Mutable per-request state shared across 3-tier forward geo rate selection helpers."""
-
-    budget: _GeoRateSelectionBudget
-    hot_target: int
-    effective_max_sets: int
-    effective_max_batches: int
-    selected_rows: list[dict[str, Any]] = field(default_factory=list)
-    eligibility_by_set: dict[str, bool] = field(default_factory=dict)
-    checked_prefix_by_set: dict[str, tuple[int, ...]] = field(default_factory=dict)
-    geo_match_by_npi: dict[int, bool] = field(default_factory=dict)
-
-
 async def _is_v4_reverse_graph_dense(
     session,
     serving_tables: PTG2ServingTables,
@@ -828,70 +859,6 @@ async def _is_v4_reverse_graph_dense(
         int(getattr(second_manifest, "owner_count", 0) or 0), 1
     )
     return (first_avg * second_avg) > _DENSE_REVERSE_GRAPH_PRODUCT_THRESHOLD
-
-
-async def _has_geo_npi_probe_results(
-    session,
-    serving_tables: PTG2ServingTables,
-    args: dict[str, Any],
-    candidate_npis: Sequence[int],
-    geo_match_by_npi: dict[int, bool],
-) -> bool:
-    """Check uncached candidate NPIs against geo assurance and update the request memo map."""
-    uncached_npis = tuple(sorted({int(npi) for npi in candidate_npis if int(npi) not in geo_match_by_npi}))
-    if not uncached_npis:
-        return True
-    chunk_size = max(serving_override("_ptg2_manifest_location_match_limit", _ptg2_manifest_location_match_limit)(), 1)
-    membership_fn = serving_override("_membership_npi_rows", _membership_npi_rows)
-    for chunk_start in range(0, len(uncached_npis), chunk_size):
-        chunk = uncached_npis[chunk_start : chunk_start + chunk_size]
-        location_rows = await membership_fn(
-            session, serving_tables, args, candidate_npis=chunk, limit=len(chunk), offset=0
-        )
-        if location_rows is None:
-            return False
-        chunk_set = set(chunk)
-        matched_chunk_npis: set[int] = set()
-        for location_row in location_rows:
-            raw_npi = location_row.get("npi")
-            if raw_npi in (None, ""):
-                continue
-            npi = int(raw_npi)
-            if npi not in chunk_set:
-                raise PTG2ManifestArtifactError("PTG2 geo membership escaped its candidate NPI scope")
-            matched_chunk_npis.add(npi)
-        for npi in chunk:
-            geo_match_by_npi[npi] = npi in matched_chunk_npis
-    return True
-
-
-async def _probe_tier3_npi_chunks(
-    session,
-    serving_tables: PTG2ServingTables,
-    args: dict[str, Any],
-    probe_npis: tuple[int, ...],
-    geo_match_by_npi: dict[int, bool],
-) -> bool | None:
-    """Probe remaining Tier-3 candidate NPIs in bounded chunks with limit=1 early exit."""
-    match_limit = max(serving_override("_ptg2_manifest_location_match_limit", _ptg2_manifest_location_match_limit)(), 1)
-    chunk_size = min(_TIER3_SINGLE_SET_CHUNK_SIZE, match_limit)
-    membership_fn = serving_override("_membership_npi_rows", _membership_npi_rows)
-    for chunk_start in range(0, len(probe_npis), chunk_size):
-        chunk = probe_npis[chunk_start : chunk_start + chunk_size]
-        location_rows = await membership_fn(session, serving_tables, args, candidate_npis=chunk, limit=1, offset=0)
-        if location_rows is None:
-            return None
-        chunk_set = set(chunk)
-        matched_npis = [int(row["npi"]) for row in location_rows if row.get("npi") not in (None, "")]
-        if matched_npis:
-            for matched_npi in matched_npis:
-                if matched_npi not in chunk_set:
-                    raise PTG2ManifestArtifactError("PTG2 geo membership escaped its candidate NPI scope")
-                geo_match_by_npi[matched_npi] = True
-            return True
-        for npi in chunk:
-            geo_match_by_npi[npi] = False
-    return False
 
 
 async def _resolve_tier3_large_set(
@@ -943,105 +910,6 @@ async def _resolve_tier3_large_set(
     return await _probe_tier3_npi_chunks(session, serving_tables, args, probe_npis, state.geo_match_by_npi)
 
 
-async def _has_tier1_small_set_results(
-    session,
-    serving_tables: PTG2ServingTables,
-    request: _GeoRateSelectionRequest,
-    small_counts: Mapping[str, int],
-    state: _ForwardSelectionState,
-) -> bool:
-    """Resolve complete hot-prefix membership for small sets on the current rate page."""
-    if not small_counts:
-        return True
-    small_members = sum(small_counts.values())
-    if (
-        state.budget.candidate_members + small_members > state.budget.maximum_candidate_members
-        or state.budget.graph_batches >= state.effective_max_batches
-    ):
-        raise PTG2OnlineWorkBudgetExceeded("candidate_members")
-    state.budget.candidate_members += small_members
-    state.budget.graph_batches += 1
-    provider_npis_fn = serving_override("_provider_npis_for_sets", _provider_npis_for_sets)
-    small_npis_by_set = await provider_npis_fn(
-        session, serving_tables, tuple(small_counts), limit_per_set=state.hot_target
-    )
-    if set(small_npis_by_set) != set(small_counts) or any(
-        len(small_npis_by_set.get(sid, ())) != cnt for sid, cnt in small_counts.items()
-    ):
-        raise PTG2ManifestArtifactError("PTG2 geo rate membership disagrees with its provider count")
-    all_small_npis = [int(npi) for npis in small_npis_by_set.values() for npi in npis]
-    if not await _has_geo_npi_probe_results(
-        session, serving_tables, request.args, all_small_npis, state.geo_match_by_npi
-    ):
-        return False
-    for sid, npis in small_npis_by_set.items():
-        state.eligibility_by_set[sid] = any(state.geo_match_by_npi.get(int(npi), False) for npi in npis)
-    return True
-
-
-def _collect_needed_large_set_ids(
-    rate_rows: Sequence[Mapping[str, Any]],
-    state: _ForwardSelectionState,
-    normalized_target: int,
-) -> list[str]:
-    """Identify large unresolved sets strictly preceding target_count confirmed hits."""
-    manifest_id_fn = serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
-    needed_large_ids: list[str] = []
-    definite_hits = len(state.selected_rows)
-    for rate_row in rate_rows:
-        sid = manifest_id_fn(rate_row.get("provider_set_global_id_128"))
-        if not sid:
-            raise PTG2ManifestArtifactError("PTG2 geo rate row lost its provider-set identity")
-        if sid in state.eligibility_by_set:
-            if state.eligibility_by_set[sid]:
-                definite_hits += 1
-                if definite_hits >= normalized_target:
-                    break
-        elif sid not in state.checked_prefix_by_set and sid not in needed_large_ids:
-            needed_large_ids.append(sid)
-    return needed_large_ids
-
-
-async def _has_tier2_large_prefix_results(
-    session,
-    serving_tables: PTG2ServingTables,
-    request: _GeoRateSelectionRequest,
-    needed_large_ids: Sequence[str],
-    state: _ForwardSelectionState,
-) -> bool:
-    """Short-circuit positive large sets via their sealed hot prefixes."""
-    if not needed_large_ids:
-        return True
-    tier2_members = len(needed_large_ids) * state.hot_target
-    if (
-        state.budget.candidate_members + tier2_members > state.budget.maximum_candidate_members
-        or state.budget.graph_batches >= state.effective_max_batches
-    ):
-        raise PTG2OnlineWorkBudgetExceeded("candidate_members")
-    state.budget.candidate_members += tier2_members
-    state.budget.graph_batches += 1
-    provider_npis_fn = serving_override("_provider_npis_for_sets", _provider_npis_for_sets)
-    prefix_by_set = await provider_npis_fn(
-        session, serving_tables, tuple(needed_large_ids), limit_per_set=state.hot_target
-    )
-    if set(prefix_by_set) != set(needed_large_ids) or any(
-        len(prefix_by_set.get(sid, ())) != min(state.budget.provider_counts_by_id[sid], state.hot_target)
-        for sid in needed_large_ids
-    ):
-        raise PTG2ManifestArtifactError("PTG2 geo rate membership disagrees with its provider count")
-    all_prefix_npis = [int(npi) for npis in prefix_by_set.values() for npi in npis]
-    if not await _has_geo_npi_probe_results(
-        session, serving_tables, request.args, all_prefix_npis, state.geo_match_by_npi
-    ):
-        return False
-    for sid in needed_large_ids:
-        prefix_npis = tuple(int(npi) for npi in prefix_by_set[sid])
-        state.checked_prefix_by_set[sid] = prefix_npis
-        if any(state.geo_match_by_npi.get(npi, False) for npi in prefix_npis):
-            state.eligibility_by_set[sid] = True
-    return True
-
-
 async def _has_page_eligible_rows(
     session,
     serving_tables: PTG2ServingTables,
@@ -1050,7 +918,22 @@ async def _has_page_eligible_rows(
     state: _ForwardSelectionState,
     normalized_target: int,
 ) -> bool:
-    """Walk one cost-ordered rate page, lazily resolving remaining Tier-3 large sets on demand."""
+    """Walk one cost-ordered rate page, resolving remaining Tier-3 large sets cost-adaptively."""
+    direct_result = await resolve_direct_tier3_page(
+        session,
+        serving_tables,
+        request.args,
+        rate_rows,
+        state,
+        normalized_target,
+        callbacks=_Tier3PageCallbacks(
+            bounded_reverse_fn=_bounded_reverse_geo_npis,
+            probe_npis_fn=_has_geo_npi_probe_results,
+            probe_chunks_fn=_probe_tier3_npi_chunks,
+        ),
+    )
+    if direct_result is False:
+        return False
     manifest_id_fn = serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
     for rate_row in rate_rows:
         sid = manifest_id_fn(rate_row.get("provider_set_global_id_128"))
@@ -1078,7 +961,7 @@ async def _fetch_buffered_rate_window(
     remaining_rate_capacity: int,
     declared_rate_count: int,
 ) -> list[dict[str, Any]] | None:
-    """Prefetch one ascending hot page or wider shard window to avoid quadratic shard re-reads."""
+    """Prefetch one ascending hot page or full remaining shard window without quadratic re-reads."""
     if not request.descending and rate_offset == 0:
         fetch_limit = min(
             max(page_limit, PTG2_SERVING_BINARY_V3_PAGE_ROWS),
@@ -1087,7 +970,7 @@ async def _fetch_buffered_rate_window(
         )
     else:
         fetch_limit = min(
-            max(page_limit, 256 if rate_offset < 256 else remaining_rate_capacity),
+            max(page_limit, remaining_rate_capacity),
             remaining_rate_capacity,
             declared_rate_count - rate_offset,
         )
@@ -1104,31 +987,6 @@ async def _fetch_buffered_rate_window(
     return None if fetched_rows is None else list(fetched_rows)
 
 
-def _new_forward_selection_state(
-    serving_tables: PTG2ServingTables,
-    budget: _GeoRateSelectionBudget,
-    *,
-    maximum_rate_rows: int,
-) -> _ForwardSelectionState:
-    """Initialize bounded state for 3-tier forward geo rate selection."""
-    hot_target = (
-        serving_override("_v4_hot_prefix_limits", _v4_hot_prefix_limits)(serving_tables).target
-        if serving_tables.uses_v4_graph
-        else 201
-    )
-    is_expanded = maximum_rate_rows > budget.caps.maximum_rate_rows
-    return _ForwardSelectionState(
-        budget=budget,
-        hot_target=hot_target,
-        effective_max_sets=max(budget.maximum_geo_provider_sets, maximum_rate_rows)
-        if is_expanded
-        else budget.maximum_geo_provider_sets,
-        effective_max_batches=max(budget.caps.maximum_graph_batches, (maximum_rate_rows // 16) + 16)
-        if is_expanded
-        else budget.caps.maximum_graph_batches,
-    )
-
-
 async def _has_processed_forward_page(
     session,
     serving_tables: PTG2ServingTables,
@@ -1136,20 +994,28 @@ async def _has_processed_forward_page(
     rate_rows: Sequence[dict[str, Any]],
     state: _ForwardSelectionState,
     normalized_target: int,
+    *,
+    allow_tier3: bool = True,
 ) -> bool:
-    """Charge sets and run Tier 1/2/3 geo checks for one buffered rate slice."""
+    """Charge sets and run Tier 1/2 (and optional Tier 3) geo checks for one buffered rate slice."""
     state.budget.rate_rows += len(rate_rows)
+    _record_forward_row_set_keys(rate_rows, state)
     new_counts_by_id = _geo_rate_provider_counts(rate_rows, state.budget.provider_counts_by_id)
     if len(state.budget.provider_set_ids) + len(new_counts_by_id) > state.effective_max_sets:
         raise PTG2OnlineWorkBudgetExceeded("candidate_members")
     state.budget.provider_counts_by_id.update(new_counts_by_id)
     state.budget.provider_set_ids.update(new_counts_by_id)
     small_counts = {sid: cnt for sid, cnt in new_counts_by_id.items() if cnt <= state.hot_target}
-    if not await _has_tier1_small_set_results(session, serving_tables, request, small_counts, state):
+    guaranteed_large_ids = _collect_guaranteed_large_set_ids(rate_rows, small_counts, state, normalized_target)
+    if not await _has_tier1_prefix_results(
+        session, serving_tables, request.args, small_counts, guaranteed_large_ids, state
+    ):
         return False
     needed_large_ids = _collect_needed_large_set_ids(rate_rows, state, normalized_target)
-    if not await _has_tier2_large_prefix_results(session, serving_tables, request, needed_large_ids, state):
+    if not await _has_tier2_large_prefix_results(session, serving_tables, request.args, needed_large_ids, state):
         return False
+    if not allow_tier3:
+        return True
     return await _has_page_eligible_rows(session, serving_tables, request, rate_rows, state, normalized_target)
 
 
@@ -1161,16 +1027,21 @@ async def _select_forward_first_geo_rate_prefix(
     declared_rate_count: int,
     *,
     maximum_rate_rows: int,
+    resume: _ForwardResumeCursor | None = None,
 ) -> _GeoRateSelection | None:
     """Resolve cost-ordered geo rates via buffered windowing and 3-tier hot-prefix probing."""
-    state = _new_forward_selection_state(serving_tables, budget, maximum_rate_rows=maximum_rate_rows)
-    rate_offset = 0
+    state = (
+        resume.state
+        if resume is not None
+        else _new_forward_selection_state(serving_tables, budget, maximum_rate_rows=maximum_rate_rows)
+    )
+    rate_offset = int(resume.rate_offset) if resume is not None else 0
     normalized_target = max(int(request.target_count), 1)
-    page_rows_target = min(max(normalized_target * 4, 16), budget.caps.rate_page_rows)
-    buffered_rows: list[dict[str, Any]] = []
-    buffered_end = 0
+    page_rows_target = min(max(normalized_target * 4, 32), budget.caps.rate_page_rows)
+    buffered_rows: list[dict[str, Any]] = list(resume.buffered_rows) if resume is not None else []
+    buffered_end = rate_offset + len(buffered_rows)
     while rate_offset < declared_rate_count and len(state.selected_rows) < normalized_target:
-        remaining_rate_capacity = maximum_rate_rows - budget.rate_rows
+        remaining_rate_capacity = maximum_rate_rows - state.budget.rate_rows
         if remaining_rate_capacity <= 0:
             raise PTG2OnlineWorkBudgetExceeded("candidate_members")
         page_limit = min(page_rows_target, remaining_rate_capacity, declared_rate_count - rate_offset)
@@ -1211,6 +1082,103 @@ def _can_fallback_to_forward_geo_rates(session) -> bool:
     )
 
 
+def _can_probe_oversized_page0(session, request: _GeoRateSelectionRequest) -> bool:
+    """Enable cheap Tier-1+2 Page-0 speculative probe on real ascending DB sessions."""
+    return (
+        not request.descending
+        and _can_fallback_to_forward_geo_rates(session)
+        and callable(getattr(session, "get_bind", None))
+        and serving_override("_select_oversized_geo_rate_scope", _select_oversized_geo_rate_scope)
+        is _select_oversized_geo_rate_scope
+        and serving_override("_oversized_geo_local_provider_sets", _oversized_geo_local_provider_sets)
+        is _oversized_geo_local_provider_sets
+        and serving_override("_oversized_geo_code_provider_sets", _oversized_geo_code_provider_sets)
+        is _oversized_geo_code_provider_sets
+    )
+
+
+async def _resume_forward_after_page0(
+    session,
+    serving_tables: PTG2ServingTables,
+    request: _GeoRateSelectionRequest,
+    state: _ForwardSelectionState,
+    page0_rows: list[dict[str, Any]],
+    declared_rate_count: int,
+    *,
+    maximum_rate_rows: int,
+    normalized_target: int,
+) -> _GeoRateSelection | None:
+    """Finish Tier-3 evaluation on Page 0 if needed and continue forward scanning through maximum_rate_rows."""
+    if not await _has_page_eligible_rows(session, serving_tables, request, page0_rows, state, normalized_target):
+        return None
+    if len(state.selected_rows) >= normalized_target or len(page0_rows) >= declared_rate_count:
+        return _GeoRateSelection(
+            tuple(state.selected_rows),
+            exhausted=(len(page0_rows) >= declared_rate_count and len(state.selected_rows) < normalized_target),
+        )
+    return await _select_forward_first_geo_rate_prefix(
+        session,
+        serving_tables,
+        request,
+        state.budget,
+        declared_rate_count,
+        maximum_rate_rows=maximum_rate_rows,
+        resume=_ForwardResumeCursor(state=state, rate_offset=len(page0_rows)),
+    )
+
+
+async def _try_oversized_page0_probe(
+    session,
+    serving_tables: PTG2ServingTables,
+    request: _GeoRateSelectionRequest,
+    declared_rate_count: int,
+    *,
+    fallback_max_rows: int,
+    normalized_target: int,
+) -> tuple[bool, _GeoRateSelection | None, _ForwardSelectionState | None, list[dict[str, Any]]]:
+    """Run cheap Tier-1+2 Page-0 speculative probe before reverse-geo scanning."""
+    probe_budget = serving_override("_geo_rate_selection_budget", _geo_rate_selection_budget)(serving_tables)
+    page0_state = _new_forward_selection_state(serving_tables, probe_budget, maximum_rate_rows=fallback_max_rows)
+    fetched = await _fetch_buffered_rate_window(
+        session,
+        serving_tables,
+        request,
+        rate_offset=0,
+        page_limit=min(PTG2_SERVING_BINARY_V3_PAGE_ROWS, declared_rate_count),
+        remaining_rate_capacity=fallback_max_rows,
+        declared_rate_count=declared_rate_count,
+    )
+    if fetched is None:
+        return True, None, None, []
+    try:
+        has_probe_results = await _has_processed_forward_page(
+            session, serving_tables, request, fetched, page0_state, normalized_target, allow_tier3=False
+        )
+    except PTG2OnlineWorkBudgetExceeded:
+        return False, None, None, []
+    if not has_probe_results:
+        return True, None, None, []
+    confirmed_rows, _has_unresolved_ahead = _page0_confirmed_prefix_rows(fetched, page0_state, normalized_target)
+    if len(confirmed_rows) >= normalized_target:
+        return True, _GeoRateSelection(tuple(confirmed_rows[:normalized_target]), exhausted=False), page0_state, fetched
+    if any(page0_state.eligibility_by_set.values()) and not _is_ptg2_provider_filter_requested(request.args):
+        try:
+            resumed = await _resume_forward_after_page0(
+                session,
+                serving_tables,
+                request,
+                page0_state,
+                fetched,
+                declared_rate_count,
+                maximum_rate_rows=fallback_max_rows,
+                normalized_target=normalized_target,
+            )
+            return True, resumed, page0_state, fetched
+        except PTG2OnlineWorkBudgetExceeded:
+            return False, None, None, []
+    return False, None, page0_state, fetched
+
+
 async def _select_oversized_or_forward_geo_rates(
     session,
     serving_tables: PTG2ServingTables,
@@ -1218,7 +1186,26 @@ async def _select_oversized_or_forward_geo_rates(
     budget: _GeoRateSelectionBudget,
     declared_rate_count: int,
 ) -> _GeoRateSelection | None:
-    """Try oversized reverse-geo scope and fall back to bounded forward probing when needed."""
+    """Try cheap Page-0 probe or oversized reverse-geo scope and fall back to bounded forward probing."""
+    fallback_max_rows = (
+        max(budget.caps.maximum_rate_rows, _DENSE_FORWARD_MAX_RATE_ROWS)
+        if callable(getattr(session, "get_bind", None))
+        else budget.caps.maximum_rate_rows
+    )
+    normalized_target = max(int(request.target_count), 1)
+    page0_state: _ForwardSelectionState | None = None
+    page0_rows: list[dict[str, Any]] = []
+    if _can_probe_oversized_page0(session, request):
+        is_decided, page0_selection, page0_state, page0_rows = await _try_oversized_page0_probe(
+            session,
+            serving_tables,
+            request,
+            declared_rate_count,
+            fallback_max_rows=fallback_max_rows,
+            normalized_target=normalized_target,
+        )
+        if is_decided:
+            return page0_selection
     try:
         return await serving_override("_select_oversized_geo_rate_scope", _select_oversized_geo_rate_scope)(
             session, serving_tables, request, budget
@@ -1226,14 +1213,31 @@ async def _select_oversized_or_forward_geo_rates(
     except PTG2LocationScopeError, PTG2OnlineWorkBudgetExceeded:
         if not _can_fallback_to_forward_geo_rates(session):
             raise
+        if page0_state is not None and page0_rows:
+            _seed_forward_state_reverse_scope(page0_state, budget)
+            return await _resume_forward_after_page0(
+                session,
+                serving_tables,
+                request,
+                page0_state,
+                page0_rows,
+                declared_rate_count,
+                maximum_rate_rows=fallback_max_rows,
+                normalized_target=normalized_target,
+            )
         forward_budget = serving_override("_geo_rate_selection_budget", _geo_rate_selection_budget)(serving_tables)
+        forward_state = _new_forward_selection_state(
+            serving_tables, forward_budget, maximum_rate_rows=fallback_max_rows
+        )
+        _seed_forward_state_reverse_scope(forward_state, budget)
         return await _select_forward_first_geo_rate_prefix(
             session,
             serving_tables,
             request,
             forward_budget,
             declared_rate_count,
-            maximum_rate_rows=forward_budget.caps.maximum_rate_rows,
+            maximum_rate_rows=fallback_max_rows,
+            resume=_ForwardResumeCursor(state=forward_state),
         )
 
 

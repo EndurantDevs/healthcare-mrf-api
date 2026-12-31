@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict
 from collections.abc import (
     Callable,
     Iterable,
     Mapping,
+    Sequence,
 )
 from dataclasses import dataclass
 from typing import Any
@@ -339,21 +341,166 @@ def _ptg2_manifest_serving_content_hash(
     return hashlib.md5(f"{int(code_key)}:{int(provider_set_key)}:{price_set_id}".encode()).hexdigest()
 
 
+@dataclass(frozen=True, slots=True)
+class _CachedProviderSetEntry:
+    provider_set_key: int
+    provider_set_id: str
+    provider_count: int | None
+    network_names: tuple[str, ...] | None
+    prefix_member_count: int | None = None
+    prefix_member_digest: bytes | None = None
+    has_graph_metadata: bool = False
+
+
+_PROVIDER_SET_DICT_CACHE_MAX = 16_384
+_PROVIDER_SET_CACHE_BY_KEY: OrderedDict[tuple[Any, ...], _CachedProviderSetEntry] = OrderedDict()
+_PROVIDER_SET_CACHE_BY_ID: OrderedDict[tuple[Any, ...], _CachedProviderSetEntry] = OrderedDict()
+
+
+def _provider_set_cache_prefix(session: Any, serving_tables: PTG2ServingTables) -> tuple[Any, ...] | None:
+    """Return a bind-scoped immutable cache prefix for verified published snapshots."""
+    info = getattr(session, "info", None)
+    if (
+        not isinstance(info, dict)
+        or info.get("api_reader_verified") is not True
+        or getattr(serving_tables, "physical_binding", None) is not None
+    ):
+        return None
+    from process.ptg_parts.ptg2_candidate_audit_cache import _session_bind_identity
+
+    bind_token = _session_bind_identity(session)
+    if bind_token is None:
+        return None
+    table_name = serving_override("_shared_v3_provider_set_table", _shared_v3_provider_set_table)(serving_tables)
+    snapshot_key = serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(serving_tables)
+    logical_snapshot_id = str(getattr(serving_tables, "snapshot_id", "") or "")
+    return (bind_token, table_name, int(snapshot_key), logical_snapshot_id, bool(serving_tables.uses_v4_graph))
+
+
+def _store_provider_set_cache_entry(
+    cache_prefix: tuple[Any, ...],
+    entry: _CachedProviderSetEntry,
+) -> None:
+    key_index = (*cache_prefix, entry.provider_set_key)
+    id_index = (*cache_prefix, entry.provider_set_id)
+    existing = _PROVIDER_SET_CACHE_BY_KEY.get(key_index)
+    merged = (
+        _CachedProviderSetEntry(
+            provider_set_key=entry.provider_set_key,
+            provider_set_id=entry.provider_set_id,
+            provider_count=entry.provider_count if entry.provider_count is not None else existing.provider_count,
+            network_names=entry.network_names if entry.network_names is not None else existing.network_names,
+            prefix_member_count=(
+                entry.prefix_member_count if entry.has_graph_metadata else existing.prefix_member_count
+            ),
+            prefix_member_digest=(
+                entry.prefix_member_digest if entry.has_graph_metadata else existing.prefix_member_digest
+            ),
+            has_graph_metadata=entry.has_graph_metadata or existing.has_graph_metadata,
+        )
+        if existing is not None
+        else entry
+    )
+    _PROVIDER_SET_CACHE_BY_KEY[key_index] = merged
+    _PROVIDER_SET_CACHE_BY_KEY.move_to_end(key_index)
+    _PROVIDER_SET_CACHE_BY_ID[id_index] = merged
+    _PROVIDER_SET_CACHE_BY_ID.move_to_end(id_index)
+    while len(_PROVIDER_SET_CACHE_BY_KEY) > _PROVIDER_SET_DICT_CACHE_MAX:
+        _evicted_k, evicted = _PROVIDER_SET_CACHE_BY_KEY.popitem(last=False)
+        _PROVIDER_SET_CACHE_BY_ID.pop((*_evicted_k[:-1], evicted.provider_set_id), None)
+    while len(_PROVIDER_SET_CACHE_BY_ID) > _PROVIDER_SET_DICT_CACHE_MAX:
+        _evicted_id, evicted = _PROVIDER_SET_CACHE_BY_ID.popitem(last=False)
+        _PROVIDER_SET_CACHE_BY_KEY.pop((*_evicted_id[:-1], evicted.provider_set_key), None)
+
+
+def _lookup_cached_provider_set_ids(
+    cache_prefix: tuple[Any, ...],
+    keys: Sequence[int],
+) -> tuple[dict[int, str], list[int]]:
+    """Return cached provider-set IDs and any uncached integer keys."""
+    resolved: dict[int, str] = {}
+    missing_keys: list[int] = []
+    for provider_key in keys:
+        cached = _PROVIDER_SET_CACHE_BY_KEY.get((*cache_prefix, provider_key))
+        if cached is not None:
+            _PROVIDER_SET_CACHE_BY_KEY.move_to_end((*cache_prefix, provider_key))
+            resolved[provider_key] = cached.provider_set_id
+        else:
+            missing_keys.append(provider_key)
+    return resolved, missing_keys
+
+
+async def _fetch_and_cache_provider_set_ids(
+    session: Any,
+    serving_tables: PTG2ServingTables,
+    cache_prefix: tuple[Any, ...],
+    missing_keys: Sequence[int],
+    resolved: dict[int, str],
+) -> dict[int, str]:
+    """Fetch complete provider-set dictionary rows once and populate the shared cache."""
+    prefix_projection, prefix_join = _v4_prefix_query_fragments(serving_tables)
+    provider_set_rows = await session.execute(
+        text(
+            f"""
+            SELECT provider_set.provider_set_key,
+                   provider_set.provider_set_global_id_128,
+                   provider_set.provider_count,
+                   provider_set.network_names
+                   {prefix_projection}
+              FROM {serving_override("_shared_v3_provider_set_table", _shared_v3_provider_set_table)(serving_tables)} AS provider_set
+              {prefix_join}
+             WHERE provider_set.snapshot_key = :shared_snapshot_key
+               AND provider_set.provider_set_key = ANY(CAST(:provider_set_keys AS integer[]))
+            """
+        ),
+        {
+            "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
+                serving_tables
+            ),
+            "provider_set_keys": list(missing_keys),
+        },
+    )
+    manifest_id_fn = serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
+    for provider_row in provider_set_rows:
+        row_map = _row_mapping(provider_row)
+        provider_set_key = row_map.get("provider_set_key")
+        manifest_id = manifest_id_fn(row_map.get("provider_set_global_id_128"))
+        if provider_set_key is None or not manifest_id:
+            continue
+        resolved[int(provider_set_key)] = manifest_id
+        metadata_pair = _provider_set_metadata_from_fields(row_map, manifest_id_fn=manifest_id_fn)
+        meta = metadata_pair[1] if metadata_pair is not None else None
+        _store_provider_set_cache_entry(
+            cache_prefix,
+            _CachedProviderSetEntry(
+                provider_set_key=int(provider_set_key),
+                provider_set_id=manifest_id,
+                provider_count=meta.provider_count if meta is not None else None,
+                network_names=tuple(_coerce_str_list_payload(row_map.get("network_names"))),
+                prefix_member_count=meta.prefix_member_count if meta is not None else None,
+                prefix_member_digest=meta.prefix_member_digest if meta is not None else None,
+                has_graph_metadata=meta is not None,
+            ),
+        )
+    return resolved
+
+
 async def _provider_set_ids_for_keys(
     session,
     serving_tables: PTG2ServingTables,
     provider_set_keys: Iterable[int],
 ) -> dict[int, str]:
+    """Resolve dense provider-set integer keys to their 128-bit hex identities."""
     keys = sorted({int(provider_key) for provider_key in provider_set_keys if provider_key is not None})
     if not keys:
         return {}
     serving_override("_require_strict_shared_v3", _require_strict_shared_v3)(serving_tables)
-    query_parameters_by_name = {
-        "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
-            serving_tables
-        ),
-        "provider_set_keys": keys,
-    }
+    cache_prefix = _provider_set_cache_prefix(session, serving_tables)
+    if cache_prefix is not None:
+        resolved, missing_keys = _lookup_cached_provider_set_ids(cache_prefix, keys)
+        if not missing_keys:
+            return resolved
+        return await _fetch_and_cache_provider_set_ids(session, serving_tables, cache_prefix, missing_keys, resolved)
     provider_set_rows = await session.execute(
         text(
             f"""
@@ -363,7 +510,12 @@ async def _provider_set_ids_for_keys(
               AND provider_set_key = ANY(CAST(:provider_set_keys AS integer[]))
             """
         ),
-        query_parameters_by_name,
+        {
+            "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
+                serving_tables
+            ),
+            "provider_set_keys": keys,
+        },
     )
     manifest_id_fn = serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
     return {
@@ -374,11 +526,73 @@ async def _provider_set_ids_for_keys(
     }
 
 
+def _lookup_cached_network_names(
+    cache_prefix: tuple[Any, ...],
+    provider_set_ids: Sequence[str],
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Return cached network names by provider-set ID and any uncached IDs."""
+    network_names_by_id: dict[str, list[str]] = {}
+    missing_ids: list[str] = []
+    for provider_set_id in provider_set_ids:
+        cached = _PROVIDER_SET_CACHE_BY_ID.get((*cache_prefix, provider_set_id))
+        if cached is not None and cached.network_names is not None:
+            _PROVIDER_SET_CACHE_BY_ID.move_to_end((*cache_prefix, provider_set_id))
+            network_names_by_id[provider_set_id] = list(cached.network_names)
+        else:
+            missing_ids.append(provider_set_id)
+    return network_names_by_id, missing_ids
+
+
+async def _fetch_provider_set_network_names(
+    session: Any,
+    serving_tables: PTG2ServingTables,
+    missing_ids: Sequence[str],
+    cache_prefix: tuple[Any, ...] | None,
+) -> dict[str, list[str]]:
+    """Load network names for uncached provider-set IDs and update the cache."""
+    network_metadata_query = await session.execute(
+        text(
+            f"""
+            SELECT provider_set_key,
+                   encode(provider_set_global_id_128, 'hex') AS provider_set_id,
+                   network_names
+              FROM {serving_override("_shared_v3_provider_set_table", _shared_v3_provider_set_table)(serving_tables)}
+             WHERE snapshot_key = :shared_snapshot_key
+               AND provider_set_global_id_128 = ANY(CAST(:provider_set_ids AS bytea[]))
+            """
+        ),
+        {
+            "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
+                serving_tables
+            ),
+            "provider_set_ids": [bytes.fromhex(provider_set_id) for provider_set_id in missing_ids],
+        },
+    )
+    fetched: dict[str, list[str]] = {}
+    for record in network_metadata_query:
+        metadata = _row_mapping(record)
+        provider_set_id = str(metadata.get("provider_set_id") or "")
+        names = _coerce_str_list_payload(metadata.get("network_names"))
+        fetched[provider_set_id] = names
+        if cache_prefix is not None and metadata.get("provider_set_key") is not None and provider_set_id:
+            _store_provider_set_cache_entry(
+                cache_prefix,
+                _CachedProviderSetEntry(
+                    provider_set_key=int(metadata["provider_set_key"]),
+                    provider_set_id=provider_set_id,
+                    provider_count=None,
+                    network_names=tuple(names),
+                ),
+            )
+    return fetched
+
+
 async def _hydrate_provider_set_network_names(
     session,
     serving_tables: PTG2ServingTables,
     provider_rows: Iterable[dict[str, Any]],
 ) -> None:
+    """Attach sealed provider-set network names to selected serving rows."""
     manifest_id_fn = serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
     provider_entries = list(provider_rows)
     provider_set_ids = sorted(
@@ -390,31 +604,16 @@ async def _hydrate_provider_set_network_names(
     )
     if not provider_set_ids:
         return
-    network_metadata_query = await session.execute(
-        text(
-            f"""
-            SELECT encode(provider_set_global_id_128, 'hex') AS provider_set_id,
-                   network_names
-              FROM {serving_override("_shared_v3_provider_set_table", _shared_v3_provider_set_table)(serving_tables)}
-             WHERE snapshot_key = :shared_snapshot_key
-               AND provider_set_global_id_128 = ANY(CAST(:provider_set_ids AS bytea[]))
-            """
-        ),
-        {
-            "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
-                serving_tables
-            ),
-            "provider_set_ids": [bytes.fromhex(provider_set_id) for provider_set_id in provider_set_ids],
-        },
+    cache_prefix = _provider_set_cache_prefix(session, serving_tables)
+    network_names_by_id, missing_ids = (
+        _lookup_cached_network_names(cache_prefix, provider_set_ids)
+        if cache_prefix is not None
+        else ({}, provider_set_ids)
     )
-    network_names_by_id = {
-        str(network_metadata.get("provider_set_id") or ""): _coerce_str_list_payload(
-            network_metadata.get("network_names")
+    if missing_ids:
+        network_names_by_id.update(
+            await _fetch_provider_set_network_names(session, serving_tables, missing_ids, cache_prefix)
         )
-        for network_metadata in (
-            _row_mapping(network_metadata_record) for network_metadata_record in network_metadata_query
-        )
-    }
     if set(network_names_by_id) != set(provider_set_ids):
         raise PTG2ManifestArtifactError("PTG2 v3 provider-set network metadata is incomplete")
     for provider_entry in provider_entries:
@@ -486,6 +685,81 @@ def _provider_set_metadata_from_fields(
     )
 
 
+def _lookup_cached_provider_set_metadata(
+    cache_prefix: tuple[Any, ...],
+    normalized_ids: Sequence[str],
+) -> tuple[dict[str, _ProviderSetGraphMetadata], list[str]]:
+    """Return cached graph metadata by provider-set ID and any uncached IDs."""
+    metadata_by_id: dict[str, _ProviderSetGraphMetadata] = {}
+    missing_ids: list[str] = []
+    for provider_set_id in normalized_ids:
+        cached = _PROVIDER_SET_CACHE_BY_ID.get((*cache_prefix, provider_set_id))
+        if cached is not None and cached.has_graph_metadata and cached.provider_count is not None:
+            _PROVIDER_SET_CACHE_BY_ID.move_to_end((*cache_prefix, provider_set_id))
+            metadata_by_id[provider_set_id] = _ProviderSetGraphMetadata(
+                provider_set_key=cached.provider_set_key,
+                provider_count=cached.provider_count,
+                prefix_member_count=cached.prefix_member_count,
+                prefix_member_digest=cached.prefix_member_digest,
+            )
+        else:
+            missing_ids.append(provider_set_id)
+    return metadata_by_id, missing_ids
+
+
+async def _query_provider_set_metadata(
+    session,
+    serving_tables: PTG2ServingTables,
+    missing_ids: Sequence[str],
+):
+    """Query authenticated provider-set cardinality and sparse-prefix rows for uncached IDs."""
+    prefix_projection, prefix_join = _v4_prefix_query_fragments(serving_tables)
+    provider_set_table = serving_override("_shared_v3_provider_set_table", _shared_v3_provider_set_table)(
+        serving_tables
+    )
+    return await session.execute(
+        text(
+            f"""
+            SELECT provider_set.provider_set_key,
+                   provider_set.provider_set_global_id_128,
+                   provider_set.provider_count
+                   {prefix_projection}
+              FROM {provider_set_table} AS provider_set
+              {prefix_join}
+             WHERE provider_set.snapshot_key = :shared_snapshot_key
+               AND provider_set.provider_set_global_id_128
+                   = ANY(CAST(:provider_set_ids AS bytea[]))
+            """
+        ),
+        {
+            "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
+                serving_tables
+            ),
+            "provider_set_ids": [bytes.fromhex(provider_set_id) for provider_set_id in missing_ids],
+        },
+    )
+
+
+def _store_provider_set_metadata(
+    cache_prefix: tuple[Any, ...],
+    provider_set_id: str,
+    provider_metadata: _ProviderSetGraphMetadata,
+) -> None:
+    """Persist immutable provider-set graph metadata into the process LRU cache."""
+    _store_provider_set_cache_entry(
+        cache_prefix,
+        _CachedProviderSetEntry(
+            provider_set_key=provider_metadata.provider_set_key,
+            provider_set_id=provider_set_id,
+            provider_count=provider_metadata.provider_count,
+            network_names=None,
+            prefix_member_count=provider_metadata.prefix_member_count,
+            prefix_member_digest=provider_metadata.prefix_member_digest,
+            has_graph_metadata=True,
+        ),
+    )
+
+
 async def _provider_set_metadata_for_ids(
     session,
     serving_tables: PTG2ServingTables,
@@ -497,36 +771,25 @@ async def _provider_set_metadata_for_ids(
     if not normalized_ids:
         return {}
     serving_override("_require_strict_shared_v3", _require_strict_shared_v3)(serving_tables)
-    prefix_projection, prefix_join = _v4_prefix_query_fragments(serving_tables)
-    query_parameters_by_name = {
-        "shared_snapshot_key": serving_override("_required_shared_snapshot_key", _required_shared_snapshot_key)(
-            serving_tables
-        ),
-        "provider_set_ids": [bytes.fromhex(provider_set_id) for provider_set_id in normalized_ids],
-    }
-    query_result = await session.execute(
-        text(
-            f"""
-            SELECT provider_set.provider_set_key,
-                   provider_set.provider_set_global_id_128,
-                   provider_set.provider_count
-                   {prefix_projection}
-              FROM {serving_override("_shared_v3_provider_set_table", _shared_v3_provider_set_table)(serving_tables)} AS provider_set
-              {prefix_join}
-             WHERE provider_set.snapshot_key = :shared_snapshot_key
-               AND provider_set.provider_set_global_id_128
-                   = ANY(CAST(:provider_set_ids AS bytea[]))
-            """
-        ),
-        query_parameters_by_name,
-    )
     metadata_from_fields_fn = serving_override("_provider_set_metadata_from_fields", _provider_set_metadata_from_fields)
+    cache_prefix = (
+        _provider_set_cache_prefix(session, serving_tables)
+        if metadata_from_fields_fn is _provider_set_metadata_from_fields
+        else None
+    )
+    metadata_by_id, missing_ids = (
+        _lookup_cached_provider_set_metadata(cache_prefix, normalized_ids)
+        if cache_prefix is not None
+        else ({}, normalized_ids)
+    )
+    if not missing_ids:
+        return metadata_by_id
+    query_result = await _query_provider_set_metadata(session, serving_tables, missing_ids)
     manifest_id_fn = (
         serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
         if metadata_from_fields_fn is _provider_set_metadata_from_fields
         else None
     )
-    metadata_by_id: dict[str, _ProviderSetGraphMetadata] = {}
     for query_record in query_result:
         metadata_entry = (
             metadata_from_fields_fn(_row_mapping(query_record), manifest_id_fn=manifest_id_fn)
@@ -539,6 +802,8 @@ async def _provider_set_metadata_for_ids(
         if provider_set_id in metadata_by_id:
             raise PTG2ManifestArtifactError("PTG2 provider-set dictionary returned a duplicate identity")
         metadata_by_id[provider_set_id] = provider_metadata
+        if cache_prefix is not None:
+            _store_provider_set_metadata(cache_prefix, provider_set_id, provider_metadata)
     return metadata_by_id
 
 

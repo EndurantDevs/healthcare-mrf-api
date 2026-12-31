@@ -612,12 +612,18 @@ async def _stream_shared_physical_records(
     schema = _quote_ident(schema_name)
     statement = text(
         f"""
-            SELECT block_hash, object_kind, format_version, codec,
-                   entry_count AS block_entry_count,
-                   raw_byte_count, stored_byte_count, payload
-              FROM {schema}.ptg2_v3_block
-             WHERE block_hash = ANY(CAST(:block_hashes AS bytea[]))
-             ORDER BY block_hash
+            SELECT b.block_hash, b.object_kind, b.format_version, b.codec,
+                   b.entry_count AS block_entry_count,
+                   b.raw_byte_count, b.stored_byte_count, b.payload
+              FROM unnest(CAST(:block_hashes AS bytea[])) AS req(block_hash)
+              CROSS JOIN LATERAL (
+                  SELECT block_hash, object_kind, format_version, codec,
+                         entry_count, raw_byte_count, stored_byte_count, payload
+                    FROM {schema}.ptg2_v3_block
+                   WHERE block_hash = req.block_hash
+                  OFFSET 0
+              ) b
+             ORDER BY b.block_hash
         """
     )
     params_by_name = {"block_hashes": requested_hashes}

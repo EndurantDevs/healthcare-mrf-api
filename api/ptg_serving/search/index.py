@@ -29,6 +29,7 @@ from api.plan_release_serving import (
     has_conflicting_release_selectors,
     prepare_plan_release_bindings,
     resolve_plan_release_serving,
+    validate_plan_release_serving_tables,
 )
 from api.pricing_address_source_filter import normalize_address_source_order
 from api.provider_service_source_policy import admitted_plan_release_bindings
@@ -681,10 +682,14 @@ async def _search_selected_plan_release(
         serving_override("current_network_address_scope", current_network_address_scope)() is None
         and selected_release.network_tables_by_snapshot() is None
     ):
-        selected_release = await serving_override("resolve_plan_release_serving", resolve_plan_release_serving)(
-            session,
-            selected_release.plan_release_id,
-        )
+        resolve_fn = serving_override("resolve_plan_release_serving", resolve_plan_release_serving)
+        if resolve_fn is resolve_plan_release_serving:
+            selected_release = await validate_plan_release_serving_tables(session, selected_release)
+        else:
+            selected_release = await resolve_fn(
+                session,
+                selected_release.plan_release_id,
+            )
         if selected_release is None:
             return None
     return await _search_plan_release_index(

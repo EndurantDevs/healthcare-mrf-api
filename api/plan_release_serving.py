@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Mapping
+from typing import Any
 
 from sqlalchemy import text
 
@@ -22,9 +23,7 @@ from api.plan_release_readiness import is_release_binding_serving_ready
 from api.plan_release_serving_metadata import (
     plan_release_header_from_rows as _release_header_from_rows,
 )
-from api.plan_release_serving_metadata import (
-    single_text_value as _single_text_value,
-)
+from api.plan_release_serving_metadata import single_text_value
 from api.plan_release_source_bindings import (
     NOT_CURRENT_SOURCE_RELEASE,
     discover_source_bindings,
@@ -32,6 +31,8 @@ from api.plan_release_source_bindings import (
 )
 from api.ptg2_types import PTG2ServingTables
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
+
+_single_text_value = single_text_value
 
 
 def _projection_schema() -> str:
@@ -449,6 +450,28 @@ async def resolve_plan_release_serving(
     from api.network_address_scope import current_network_address_scope
 
     if projection_only or current_network_address_scope() is not None:
+        return selection
+    return await validate_plan_release_serving_tables(
+        session,
+        selection,
+        include_billing_tax_identity_source=include_billing_tax_identity_source,
+    )
+
+
+async def validate_plan_release_serving_tables(
+    session: Any,
+    selection: PlanReleaseServingSelection,
+    *,
+    include_billing_tax_identity_source: bool = False,
+) -> PlanReleaseServingSelection | None:
+    """Attach validated serving tables to an already resolved release selection."""
+    if type(selection) is not PlanReleaseServingSelection or type(include_billing_tax_identity_source) is not bool:
+        return None
+    if (
+        selection.in_network_bindings
+        and selection.network_tables_by_snapshot() is not None
+        and (not include_billing_tax_identity_source or selection.includes_billing_tax_identity_source)
+    ):
         return selection
     validated_serving_tables_by_snapshot_id: dict[str, PTG2ServingTables] = {}
     if not await _is_release_binding_set_serving_ready(

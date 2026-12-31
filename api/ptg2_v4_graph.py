@@ -4,14 +4,17 @@
 from __future__ import annotations
 
 import json
+import operator
 import os
 import struct
 import threading
 from collections import OrderedDict
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Iterable, Iterator, Mapping, TypeVar
+from itertools import islice
+from typing import Any
 
 from sqlalchemy import text
 
@@ -103,9 +106,6 @@ _BLOCK_CACHE_MAX_BYTES = _env_positive_int("HLTHPRT_PTG2_V4_BLOCK_CACHE_BYTES", 
 _ROOT_CACHE_MAX_ENTRIES = _env_positive_int("HLTHPRT_PTG2_V4_ROOT_CACHE_ENTRIES", 1024)
 _HEAVY_OWNER_CACHE_MAX_ENTRIES = 16_384
 _HEAVY_OWNER_NEGATIVE_CACHE_MAX_ENTRIES = 16_384
-
-
-T = TypeVar("T")
 
 
 class _ByteLRU:
@@ -968,7 +968,7 @@ async def _load_building_v4_graph_root(
     )
 
 
-def _cache_bounded(
+def _cache_bounded[T](
     cache: OrderedDict[Any, T],
     key: Any,
     value: T,
@@ -980,7 +980,7 @@ def _cache_bounded(
     return value
 
 
-def _cache_entry_bounded(
+def _cache_entry_bounded[T](
     cache: OrderedDict[Any, T],
     key: Any,
     value: T,
@@ -1557,15 +1557,22 @@ async def _fetch_missing_physical_blocks(
 ) -> None:
     schema = _quote_ident(schema_name)
     budget = _request_io().read_budget
-    payload_expression = "payload" if budget is None else "octet_length(payload) AS payload_byte_count"
+    inner_payload_expression = "payload" if budget is None else "octet_length(payload) AS payload_byte_count"
+    outer_payload_expression = "b.payload" if budget is None else "b.payload_byte_count"
     query_result = await session.execute(
         text(
             f"""
-            SELECT block_hash, format_version, object_kind, codec,
-                   entry_count AS block_entry_count,
-                   raw_byte_count, stored_byte_count, {payload_expression}
-              FROM {schema}.ptg2_v3_block
-             WHERE block_hash = ANY(CAST(:block_hashes AS bytea[]))
+            SELECT b.block_hash, b.format_version, b.object_kind, b.codec,
+                   b.entry_count AS block_entry_count,
+                   b.raw_byte_count, b.stored_byte_count, {outer_payload_expression}
+              FROM unnest(CAST(:block_hashes AS bytea[])) AS req(block_hash)
+              CROSS JOIN LATERAL (
+                  SELECT block_hash, format_version, object_kind, codec,
+                         entry_count, raw_byte_count, stored_byte_count, {inner_payload_expression}
+                    FROM {schema}.ptg2_v3_block
+                   WHERE block_hash = req.block_hash
+                  OFFSET 0
+              ) b
             """
         ),
         {"block_hashes": missing_hashes},
@@ -1618,6 +1625,20 @@ def _decode_locator(
     return struct.unpack_from("<QI", payload, local_owner_index * 12)
 
 
+def _validated_member_page_payload(
+    member_page_payload: bytes,
+    *,
+    entry_count: int,
+    maximum_entries: int = PTG2_V4_MEMBERS_PER_PAGE,
+) -> tuple[bytes, int]:
+    """Validate fixed-width member page framing without unpacking unused entries."""
+    normalized_count = int(entry_count)
+    expected_size = normalized_count * PTG2_V4_MEMBER_WIDTH_BYTES
+    if normalized_count < 0 or normalized_count > int(maximum_entries) or len(member_page_payload) != expected_size:
+        raise PTG2SharedBlockError("PTG V4 member page is malformed")
+    return member_page_payload, normalized_count
+
+
 def _decode_member_page(
     member_page_payload: bytes,
     *,
@@ -1625,15 +1646,16 @@ def _decode_member_page(
     maximum_entries: int = PTG2_V4_MEMBERS_PER_PAGE,
 ) -> tuple[int, ...]:
     """Decode one authenticated fixed-width member page."""
-
-    expected_size = int(entry_count) * PTG2_V4_MEMBER_WIDTH_BYTES
-    if entry_count < 0 or entry_count > int(maximum_entries) or len(member_page_payload) != expected_size:
-        raise PTG2SharedBlockError("PTG V4 member page is malformed")
-    if not member_page_payload:
+    payload, normalized_count = _validated_member_page_payload(
+        member_page_payload,
+        entry_count=entry_count,
+        maximum_entries=maximum_entries,
+    )
+    if not payload:
         return ()
     # Pages may straddle owners, so ordering is checked after each owner's
     # complete member span has been reconstructed below.
-    return struct.unpack(f"<{entry_count}I", member_page_payload)
+    return struct.unpack(f"<{normalized_count}I", payload)
 
 
 def _validated_heavy_bitmap(
@@ -2655,7 +2677,7 @@ async def _load_v4_member_pages(
     session: Any,
     lookup: _V4RelationLookup,
     member_page_keys: set[int],
-) -> dict[int, tuple[int, ...]]:
+) -> dict[int, tuple[bytes, int]]:
     coordinates = await _load_map_coordinates(
         session,
         schema_name=lookup.schema_name,
@@ -2671,7 +2693,7 @@ async def _load_v4_member_pages(
         maximum_raw_bytes=lookup.manifest.member_page_bytes,
     )
     return {
-        page_key: _decode_member_page(
+        page_key: _validated_member_page_payload(
             blocks[bytes(coordinate.block_hash)].payload,
             entry_count=blocks[bytes(coordinate.block_hash)].entry_count,
             maximum_entries=lookup.manifest.members_per_page,
@@ -2686,26 +2708,56 @@ def _selected_v4_page_members(
     previous_member: int | None,
     seen_members: set[int] | None,
     allowed_members: frozenset[int] | None,
-) -> tuple[list[int], int | None]:
-    selected_members: list[int] = []
-    for member in members:
-        if seen_members is not None:
+) -> tuple[tuple[int, ...] | list[int], int | None]:
+    if not members:
+        return (), previous_member
+    if seen_members is not None:
+        selected_members: list[int] = []
+        for member in members:
             if member in seen_members:
                 raise PTG2SharedBlockError("PTG V4 ordered relation members are not unique")
             seen_members.add(member)
-        elif previous_member is not None and previous_member >= member:
-            raise PTG2SharedBlockError("PTG V4 relation members are not unique and ordered")
-        previous_member = member
-        if allowed_members is None or member in allowed_members:
-            selected_members.append(member)
-    return selected_members, previous_member
+            previous_member = member
+            if allowed_members is None or member in allowed_members:
+                selected_members.append(member)
+        return selected_members, previous_member
+    if (previous_member is not None and previous_member >= members[0]) or (
+        len(members) > 1 and any(map(operator.ge, members, islice(members, 1, None)))
+    ):
+        raise PTG2SharedBlockError("PTG V4 relation members are not unique and ordered")
+    next_previous = members[-1]
+    if allowed_members is None:
+        return members, next_previous
+    return [member for member in members if member in allowed_members], next_previous
+
+
+def _extract_v4_page_members(
+    page: tuple[bytes, int] | tuple[int, ...],
+    local_offset: int,
+    remaining: int,
+) -> tuple[tuple[int, ...], int]:
+    """Slice one owner's member range from a raw validated page payload or decoded tuple."""
+    if len(page) == 2 and isinstance(page[0], bytes) and isinstance(page[1], int):
+        page_payload, page_entry_count = page
+        if local_offset >= page_entry_count:
+            raise PTG2SharedBlockError("PTG V4 locator points outside its member page")
+        take = min(remaining, page_entry_count - local_offset)
+        if take <= 0:
+            raise PTG2SharedBlockError("PTG V4 member page cannot advance")
+        return struct.unpack_from(f"<{take}I", page_payload, local_offset * PTG2_V4_MEMBER_WIDTH_BYTES), take
+    if local_offset >= len(page):
+        raise PTG2SharedBlockError("PTG V4 locator points outside its member page")
+    take = min(remaining, len(page) - local_offset)
+    if take <= 0:
+        raise PTG2SharedBlockError("PTG V4 member page cannot advance")
+    return tuple(int(member) for member in page[local_offset : local_offset + take]), take
 
 
 def _decode_v4_owner_members(
     lookup: _V4RelationLookup,
     member_offset: int,
     member_count: int,
-    members_by_page: Mapping[int, tuple[int, ...]],
+    members_by_page: Mapping[int, tuple[bytes, int] | tuple[int, ...]],
     *,
     allowed_members: frozenset[int] | None = None,
 ) -> tuple[int, ...]:
@@ -2719,22 +2771,21 @@ def _decode_v4_owner_members(
     )
     remaining = int(member_count)
     cursor = int(member_offset)
+    members_per_page = lookup.manifest.members_per_page
     while remaining:
-        members_per_page = lookup.manifest.members_per_page
         page_key = (cursor // members_per_page) * members_per_page
-        local_offset = cursor - page_key
         page = members_by_page.get(page_key)
-        if page is None or local_offset >= len(page):
+        if page is None:
             raise PTG2SharedBlockError("PTG V4 locator points outside its member page")
-        take = min(remaining, len(page) - local_offset)
-        if take <= 0:
-            raise PTG2SharedBlockError("PTG V4 member page cannot advance")
+        page_members, take = _extract_v4_page_members(page, cursor - page_key, remaining)
         selected, previous_member = _selected_v4_page_members(
-            page[local_offset : local_offset + take],
+            page_members,
             previous_member=previous_member,
             seen_members=seen_members,
             allowed_members=effective_allowed_members,
         )
+        if remaining == take and not selected_members and type(selected) is tuple:
+            return selected
         selected_members.extend(selected)
         cursor += take
         remaining -= take
@@ -2744,7 +2795,7 @@ def _decode_v4_owner_members(
 def _decode_v4_regular_members(
     lookup: _V4RelationLookup,
     locator_by_owner: Mapping[int, tuple[int, int]],
-    members_by_page: Mapping[int, tuple[int, ...]],
+    members_by_page: Mapping[int, tuple[bytes, int] | tuple[int, ...]],
     total_members: int,
 ) -> dict[int, tuple[int, ...]]:
     members_by_owner: dict[int, tuple[int, ...]] = {}
