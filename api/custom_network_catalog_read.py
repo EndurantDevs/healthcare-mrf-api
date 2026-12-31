@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC
 from typing import TYPE_CHECKING, Any
@@ -901,3 +901,148 @@ async def read_custom_network_providers(
             driver, active_nets, npi_filter, effective_query.limit, effective_query.offset
         )
     return await _read_office_level_custom_members(driver, custom_scope, npi_filter, loc_uuid_filter, effective_query)
+
+
+_MIXED_LIST_TOP_LIMIT_SQL = "(:limit + :start)"
+_MIXED_LIST_BLOCKED_FILTERS = (
+    "address_key",
+    "address_site_key",
+    "npi",
+    "plan_release_id",
+    "plan_network",
+    "procedure_codes_input",
+    "medication_codes_input",
+)
+_MIXED_LIST_SEARCH_CLAUSE = re.compile(
+    r"c\.type (?:IN \([^()]*\)|= 'primary')|state_name = :state|city_name = :city"
+    r"|c\.taxonomy_array && (?:q\.int_codes|ARRAY\[:taxonomy_id\]::integer\[\])"
+)
+
+
+def _custom_mixed_standard_list_arm(
+    scope: Any,
+    filters: Mapping[str, Any],
+    clauses: Sequence[str],
+    schema_name: str,
+    *,
+    has_inferred_npi: bool,
+    taxonomy_join: str,
+) -> str:
+    """Build the bounded top-(limit+start) standard-network arm for mixed list_providers."""
+    from api.network_address_scope import scoped_address_relation_sql
+    from process.network_compact_layout import compact_identifier
+
+    clauses_sql = " AND ".join(f"({clause})" for clause in clauses) if clauses else "TRUE"
+    join_sql = f" {taxonomy_join}" if taxonomy_join else ""
+    npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
+    layout = scope.manifest.compact_layout
+    can_use_network_search = (
+        layout is not None
+        and layout.network_search is not None
+        and not filters.get("zip_code")
+        and bool(filters.get("state") or filters.get("city"))
+        and all(_MIXED_LIST_SEARCH_CLAUSE.fullmatch(clause) for clause in clauses)
+    )
+    if can_use_network_search:
+        search_rel = (
+            compact_identifier(layout.network_search.schema_name)
+            + "."
+            + compact_identifier(layout.network_search.table_name)
+        )
+        return (
+            f"SELECT DISTINCT COALESCE(c.npi, c.inferred_npi) AS npi "
+            f"FROM ONLY {search_rel} AS c{join_sql} "
+            "WHERE c.canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]) "
+            f"AND {clauses_sql} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL "
+            f"ORDER BY npi LIMIT {_MIXED_LIST_TOP_LIMIT_SQL}"
+        )
+    lookup_kwargs = {"zip_lookup": True} if filters.get("zip_code") else {"location_lookup": True}
+    indexed_std = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", **lookup_kwargs)
+    return (
+        f"SELECT DISTINCT {npi_expr} AS npi "
+        f"FROM {indexed_std} AS c{join_sql} "
+        f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
+        f"ORDER BY npi LIMIT {_MIXED_LIST_TOP_LIMIT_SQL}"
+    )
+
+
+def _custom_mixed_custom_list_arms(
+    custom_scope: CustomNetworkReadScope,
+    clauses_sql: str,
+    *,
+    npi_expr: str,
+    join_sql: str,
+) -> list[str]:
+    scope_mod = _scope_module()
+    arms: list[str] = []
+    if custom_scope.db_plus_csv_networks:
+        pub_rel = scope_mod.custom_public_base_address_relation_sql(custom_scope)
+        probe_sql = scope_mod.custom_db_member_probe_sql(npi_expr=npi_expr)
+        arms.append(
+            f"SELECT DISTINCT {npi_expr} AS npi "
+            f"FROM {pub_rel} AS c{join_sql} "
+            f"WHERE {probe_sql} AND {clauses_sql} AND {npi_expr} IS NOT NULL "
+            f"ORDER BY npi LIMIT {_MIXED_LIST_TOP_LIMIT_SQL}"
+        )
+    if custom_scope.csv_location_networks:
+        csv_rel = scope_mod.custom_csv_projected_relation_sql()
+        arms.append(
+            f"SELECT DISTINCT c.npi AS npi "
+            f"FROM {csv_rel} AS c{join_sql} "
+            f"WHERE {clauses_sql} AND c.npi IS NOT NULL "
+            f"ORDER BY npi LIMIT {_MIXED_LIST_TOP_LIMIT_SQL}"
+        )
+    return arms
+
+
+def build_custom_mixed_list_plain_page(
+    scope: Any,
+    filters: Mapping[str, Any],
+    clauses: Sequence[str],
+    schema_name: str,
+    *,
+    taxonomy_page: Sequence[Any],
+    address_source_spec: tuple[str | None, bool],
+) -> tuple[str | None, str | None, Callable[[str], str], str] | None:
+    """Build a bounded top-(limit+start) UNION page and indexed hydration for mixed custom list reads."""
+    address_source, has_inferred_npi = address_source_spec
+    if (
+        address_source is None
+        or not getattr(scope, "has_custom_networks", False)
+        or getattr(scope, "has_provider_only", False)
+        or not scope.is_compact_network_selection
+        or not scope.manifest.supports_location_lookup
+        or not getattr(scope, "standard_network_ids", None)
+        or any(filters.get(name) for name in _MIXED_LIST_BLOCKED_FILTERS)
+    ):
+        return None
+    from api.network_address_scope import scoped_address_relation_sql
+
+    taxonomy_join, prior_keys = taxonomy_page[0], taxonomy_page[1]
+    join_sql = f" {taxonomy_join}" if taxonomy_join else ""
+    clauses_sql = " AND ".join(f"({clause})" for clause in clauses) if clauses else "TRUE"
+    npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
+    arms = [
+        _custom_mixed_standard_list_arm(
+            scope,
+            filters,
+            clauses,
+            schema_name,
+            has_inferred_npi=has_inferred_npi,
+            taxonomy_join=taxonomy_join,
+        ),
+        *_custom_mixed_custom_list_arms(scope.custom_scope, clauses_sql, npi_expr=npi_expr, join_sql=join_sql),
+    ]
+    union_body = " UNION ".join(f"({arm})" for arm in arms)
+    mixed_page_sql = f"SELECT npi FROM ({union_body}) AS _cn_mixed_page ORDER BY npi LIMIT :limit OFFSET :start"
+    address_table_sql = address_source.split(" as c", 1)[0].strip()
+    indexed_hydration_std = scoped_address_relation_sql(f"{schema_name}.entity_address_unified", location_lookup=True)
+    indexed_hydration_rel = _scope_module().custom_list_address_relation_sql(
+        scope, indexed_hydration_std, has_inferred_npi=has_inferred_npi
+    )
+    hydration_source = (
+        address_source.replace(address_table_sql, indexed_hydration_rel, 1)
+        if " as c" in address_source and address_table_sql
+        else f"{indexed_hydration_rel} as c"
+    )
+    return prior_keys, None, lambda _page_sql: mixed_page_sql, hydration_source

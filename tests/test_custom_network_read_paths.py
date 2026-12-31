@@ -1300,3 +1300,140 @@ async def test_unfiltered_scope_filters_excluded_custom_networks():
         )
         is None
     )
+
+
+def test_mixed_custom_list_plain_page():
+    """Verify mixed standard+custom list_providers uses top-K UNION and indexed hydration."""
+    manifest = _make_manifest(with_compact=True)
+    cn1 = PinnedCustomNetwork(1500000001, 2, "db_plus_csv", 50, 10, "Alpha Custom")
+    cn2 = PinnedCustomNetwork(1500000002, 1, "csv_only", 20, 20, "Beta Custom")
+    custom_scope = _make_custom_scope(selected=(cn1, cn2))
+
+    with network_address_read_scope(
+        manifest,
+        (100, 1500000001, 1500000002),
+        access_scope_sha256="f" * 64,
+        custom_scope=custom_scope,
+    ) as scope:
+        std_rel = scoped_address_relation_sql("mrf.entity_address_unified")
+        list_rel = custom_list_address_relation_sql(scope, std_rel)
+        plan = _provider_plain_network_page(
+            scope,
+            {"state": "MI"},
+            ["c.type IN ('primary', 'secondary', 'practice', 'site')", "state_name = :state"],
+            "mrf",
+            25,
+            is_plain=True,
+            taxonomy_page=("", "prior_cte AS (SELECT 1)"),
+            address_source=(f"{list_rel} as c", True),
+        )
+        assert plan is not None
+        keys, fallback, wrap_page, hydration_source = plan
+        assert keys == "prior_cte AS (SELECT 1)"
+        assert fallback is None
+        sql = wrap_page("unused_fallback")
+        assert "network_geo_search" in sql
+        assert "custom_network_member" in sql
+        assert "custom_network_location" in sql
+        assert "LIMIT (:limit + :start)" in sql
+        assert "ORDER BY npi LIMIT :limit OFFSET :start" in sql
+        hyd_rel = hydration_source.split(" as c", 1)[0].strip()
+        assert is_scoped_address_relation(hyd_rel) is True
+
+
+def test_mixed_custom_list_zip_fallback():
+    """Verify zip-filtered and unmatched-source branches in mixed list planner."""
+    manifest = _make_manifest(with_compact=True)
+    cn_csv = PinnedCustomNetwork(1500000002, 1, "csv_only", 20, 20, "Beta Custom")
+    custom_scope = _make_custom_scope(selected=(cn_csv,))
+
+    with network_address_read_scope(
+        manifest,
+        (100, 1500000002),
+        access_scope_sha256="f" * 64,
+        custom_scope=custom_scope,
+    ) as scope:
+        std_rel = scoped_address_relation_sql("mrf.entity_address_unified")
+        list_rel = custom_list_address_relation_sql(scope, std_rel, has_inferred_npi=False)
+        zip_plan = _provider_plain_network_page(
+            scope,
+            {"zip_code": "49503"},
+            ["c.type = 'primary'", "c.zip5 = :zip5"],
+            "mrf",
+            25,
+            is_plain=True,
+            taxonomy_page=("JOIN q ON TRUE", None),
+            address_source=(f"{list_rel} as c\n    JOIN q ON TRUE", False),
+        )
+        assert zip_plan is not None
+        zip_sql = zip_plan[2]("unused")
+        assert 'network_geo_search" AS c' not in zip_sql
+        assert "projected.location_key=office.location_key" in zip_sql
+        assert "custom_network_member" not in zip_sql
+        assert "custom_network_location" in zip_sql
+        assert "JOIN q ON TRUE" in zip_plan[3]
+
+        no_match_plan = _provider_plain_network_page(
+            scope, {}, [], "mrf", 25, is_plain=True, address_source=("unmatched_alias_only", True)
+        )
+        assert no_match_plan is not None
+        assert no_match_plan[3].endswith(" as c")
+
+
+def test_mixed_custom_list_scope_guards():
+    """Verify blocked filters, db-only custom scope, and pure-custom guard."""
+    manifest = _make_manifest(with_compact=True)
+    cn_csv = PinnedCustomNetwork(1500000002, 1, "csv_only", 20, 20, "Beta Custom")
+    custom_scope = _make_custom_scope(selected=(cn_csv,))
+
+    with network_address_read_scope(
+        manifest,
+        (100, 1500000002),
+        access_scope_sha256="f" * 64,
+        custom_scope=custom_scope,
+    ) as scope:
+        blocked = _provider_plain_network_page(
+            scope,
+            {"npi": "1234567890"},
+            ["c.type = 'primary'"],
+            "mrf",
+            25,
+            is_plain=True,
+            address_source=("x as c", True),
+        )
+        assert blocked is None
+
+    db_only_net = PinnedCustomNetwork(1500000003, 1, "db_plus_csv", 5, 0, "DB Only")
+    with network_address_read_scope(
+        manifest,
+        (100, 1500000003),
+        access_scope_sha256="f" * 64,
+        custom_scope=_make_custom_scope(selected=(db_only_net,)),
+    ) as db_only_scope:
+        db_only_plan = _provider_plain_network_page(
+            db_only_scope,
+            {},
+            ["c.type = 'primary'"],
+            "mrf",
+            25,
+            is_plain=True,
+            address_source=("(SELECT 1) as c", True),
+        )
+        assert db_only_plan is not None
+        assert "custom_network_location" not in db_only_plan[2]("unused")
+
+    with network_address_read_scope(
+        manifest, (1500000002,), access_scope_sha256="f" * 64, custom_scope=custom_scope
+    ) as pure_custom_scope:
+        assert (
+            _provider_plain_network_page(
+                pure_custom_scope,
+                {"state": "MI"},
+                ["c.type = 'primary'"],
+                "mrf",
+                25,
+                is_plain=True,
+                address_source=("(SELECT 1) as c", True),
+            )
+            is None
+        )

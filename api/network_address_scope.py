@@ -768,11 +768,14 @@ def _is_custom_scoped_address_relation(scope, table_ref):
         return True
     po_scope = _provider_only_of(scope)
     for inf in (True, False):
-        std_relations = [
-            scoped_address_relation_sql("mrf.entity_address_unified")
+        std_relations = (
+            [
+                scoped_address_relation_sql("mrf.entity_address_unified", **lookup)
+                for lookup in ({}, {"location_lookup": True}, {"zip_lookup": True})
+            ]
             if _effective_standard_network_ids(scope)
-            else None
-        ]
+            else [None]
+        )
         if po_scope is not None and getattr(scope, "is_standard_pure_provider_only", False):
             from api.network_provider_only_scope import pure_provider_only_npi_probe_sql
 
