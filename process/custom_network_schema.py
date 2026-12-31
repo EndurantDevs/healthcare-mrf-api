@@ -376,6 +376,7 @@ def _verified_non_superuser_roles_sync(sync_conn: Any, candidate_roles: list[str
 def _probe_readonly_select_roles_sync(sync_conn: Any, probe_schema: str, probe_table: str) -> set[str]:
     """Find non-superuser roles that hold SELECT only (no INSERT/UPDATE/DELETE) on probe table."""
     live_rel = f"{_quote_ident(probe_schema)}.{_quote_ident(probe_table)}"
+    owner_probe_rel = f"{_quote_ident(probe_schema)}.{_quote_ident('alembic_version')}"
     has_live_table = bool(
         sync_conn.execute(
             text("SELECT to_regclass(:rel) IS NOT NULL"),
@@ -397,10 +398,14 @@ def _probe_readonly_select_roles_sync(sync_conn: Any, probe_schema: str, probe_t
               AND NOT pg_catalog.has_table_privilege(r.oid, CAST(:live_rel AS regclass), 'INSERT')
               AND NOT pg_catalog.has_table_privilege(r.oid, CAST(:live_rel AS regclass), 'UPDATE')
               AND NOT pg_catalog.has_table_privilege(r.oid, CAST(:live_rel AS regclass), 'DELETE')
+              AND (
+                  to_regclass(:owner_probe_rel) IS NULL
+                  OR NOT pg_catalog.has_table_privilege(r.oid, to_regclass(:owner_probe_rel), 'INSERT')
+              )
             ORDER BY r.rolname
             """
         ),
-        {"live_rel": live_rel},
+        {"live_rel": live_rel, "owner_probe_rel": owner_probe_rel},
     ).all()
     return {cleaned for entry in role_entries if (cleaned := str(entry[0]).strip()) and cleaned.upper() != "PUBLIC"}
 
@@ -408,11 +413,7 @@ def _probe_readonly_select_roles_sync(sync_conn: Any, probe_schema: str, probe_t
 def _discover_reader_roles_sync(sync_conn: Any) -> tuple[str, ...]:
     """Discover non-superuser read-only roles from env config and live serving table grants."""
     discovered_roles: set[str] = set(_verified_non_superuser_roles_sync(sync_conn, list(_configured_reader_roles())))
-    for probe_schema, probe_table in (
-        (_mrf_schema(), "entity_address_unified"),
-        (registry_schema(), "network_registry_identity"),
-    ):
-        discovered_roles.update(_probe_readonly_select_roles_sync(sync_conn, probe_schema, probe_table))
+    discovered_roles.update(_probe_readonly_select_roles_sync(sync_conn, _mrf_schema(), "entity_address_unified"))
     return _verified_non_superuser_roles_sync(sync_conn, list(discovered_roles))
 
 
@@ -439,7 +440,8 @@ def _inspect_registry_sequence_sync(sync_conn: Any) -> dict[str, Any] | None:
             """
             SELECT s.seqmax,
                    sn.nspname,
-                   sc.relname
+                   sc.relname,
+                   pg_catalog.has_schema_privilege(current_user, sn.nspname, 'CREATE') AS can_alter
             FROM pg_catalog.pg_sequence AS s
             JOIN pg_catalog.pg_class AS sc ON sc.oid = s.seqrelid
             JOIN pg_catalog.pg_namespace AS sn ON sn.oid = sc.relnamespace
@@ -457,6 +459,7 @@ def _inspect_registry_sequence_sync(sync_conn: Any) -> dict[str, Any] | None:
         "seqmax": int(seq_entry[0]),
         "seq_schema": str(seq_entry[1]),
         "seq_relname": str(seq_entry[2]),
+        "can_alter": bool(seq_entry[3]),
     }
 
 
@@ -603,7 +606,7 @@ def _needs_bootstrap_sync(
         if any(idx_name not in existing_indexes for _tbl, idx_name, _ddl in _INDEX_DDL):
             return True
     seq_info = _inspect_registry_sequence_sync(sync_conn)
-    if seq_info is not None and seq_info["seqmax"] > STANDARD_NETWORK_ID_MAX:
+    if seq_info is not None and seq_info["seqmax"] > STANDARD_NETWORK_ID_MAX and seq_info["can_alter"]:
         return True
     return _needs_grant_reconciliation_sync(sync_conn, reader_roles)
 
@@ -638,6 +641,13 @@ def _should_skip_read_only_bootstrap_sync(sync_conn: Any) -> bool:
 def _cap_registry_identity_sequence_sync(sync_conn: Any, summary_by_kind: dict[str, list[str]]) -> None:
     seq_info = _inspect_registry_sequence_sync(sync_conn)
     if seq_info is None or seq_info["seqmax"] <= STANDARD_NETWORK_ID_MAX:
+        return None
+    if not seq_info["can_alter"]:
+        logger.warning(
+            "Skipping MAXVALUE cap on %s.%s: current role lacks schema CREATE privilege.",
+            seq_info["seq_schema"],
+            seq_info["seq_relname"],
+        )
         return None
     reg_rel = f"{_quote_ident(seq_info['schema'])}.{_quote_ident(seq_info['table'])}"
     max_existing = sync_conn.execute(text(f"SELECT COALESCE(MAX(network_id), 0) FROM {reg_rel}")).scalar()
