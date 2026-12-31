@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from typing import NoReturn, SupportsIndex
+
 _INVALID = "billing_search_cursor_invalid"
 _REDACTED = "<redacted-billing-search-cursor>"
 
@@ -38,7 +40,7 @@ class BillingSearchSealedPageCursor:
         memo[id(self)] = self
         return self
 
-    def __reduce_ex__(self, protocol: int) -> object:
+    def __reduce_ex__(self, protocol: SupportsIndex) -> NoReturn:
         del protocol
         raise ValueError(_INVALID)
 
