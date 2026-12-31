@@ -1,8 +1,9 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Native schemas for immutable plan-release binding and pin cohorts."""
 
-import os
 import re
+
+from db.schema import resolve_target_schema
 
 BINDING_TABLE = "plan_release_snapshot_binding"
 LEGACY_BINDING_TABLE = "plan_release_snapshot_binding_legacy"
@@ -58,11 +59,7 @@ PIN_CHECKS = {
 
 def plan_release_schema():
     """Keep the existing explicit projection schema environment contract."""
-    runtime = os.getenv("HLTHPRT_DB_SCHEMA")
-    legacy = os.getenv("DB_SCHEMA")
-    if runtime and legacy and runtime != legacy:
-        raise RuntimeError("DB_SCHEMA and HLTHPRT_DB_SCHEMA must identify the same schema")
-    return runtime or legacy or "mrf"
+    return resolve_target_schema(mismatch_message="DB_SCHEMA and HLTHPRT_DB_SCHEMA must identify the same schema")
 
 
 def storage_identifier(name):

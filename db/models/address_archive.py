@@ -1,8 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Complete native canonical-address model shared by ordinary and snapshot paths."""
 
-import os
-
 from sqlalchemy import (
     DATE,
     SMALLINT,
@@ -23,6 +21,9 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.schema import resolve_target_schema
+
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 __all__ = ("AddressArchiveV2",)
 
@@ -62,7 +63,7 @@ class AddressArchiveV2(Base, JSONOutputMixin):
                 "AND merged_into IS NULL AND state_code IS NOT NULL AND zip5 IS NOT NULL"
             ),
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["address_key"]
 
@@ -101,7 +102,7 @@ class AddressArchiveV2(Base, JSONOutputMixin):
             name="address_archive_geo_source",
             native_enum=True,
             create_type=False,
-            schema=os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            schema=_SCHEMA,
         )
     )
     geocode_source = Column(TEXT)

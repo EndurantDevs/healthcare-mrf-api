@@ -59,6 +59,7 @@ from api.plan_pricing_projection_completion import has_durable_factor_phase, set
 from api.plan_pricing_worker_policy import projection_registry_entry
 from api.scoped_catalog_publisher_worker import request_cancel as request_catalog_stop
 from db.models import ImportRun, PTG2ImportRun, PTG2Snapshot, db
+from db.schema import resolve_target_schema
 from process import mrf_discovery_acquisition_guard as mrf_acquisition
 from process import plan_pricing_admission as pricing_admission
 from process.control_cancel import (
@@ -747,7 +748,7 @@ async def _ensure_import_run_table_once() -> None:
     if db.engine is None:
         return
     async with db.engine.begin() as conn:
-        schema = ImportRun.__table__.schema or (os.getenv("HLTHPRT_DB_SCHEMA") or "mrf")
+        schema = ImportRun.__table__.schema or resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
         quoted_schema = _quote_ident(schema)
         await conn.execute(text("SELECT pg_advisory_xact_lock(:lock_key)"), {"lock_key": _IMPORT_RUN_ADVISORY_LOCK_KEY})
         await conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}"))

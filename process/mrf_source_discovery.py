@@ -301,7 +301,8 @@ def _default_ssl_context() -> ssl.SSLContext:
         import certifi
 
         return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
+    except (ImportError, OSError, ssl.SSLError) as exc:
+        logging.getLogger(__name__).debug("falling back to system SSL context (%s)", type(exc).__name__)
         return ssl.create_default_context()
 
 
@@ -1142,7 +1143,8 @@ def _canonical_or_none(url: str | None) -> str | None:
         return None
     try:
         return canonicalize_url(url)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).debug("URL canonicalization failed (%s)", type(exc).__name__)
         return str(url).strip() or None
 
 
@@ -5991,15 +5993,14 @@ async def _resolve_anthem_s3_mrf(
     for script_url in dict.fromkeys(script_urls):
         try:
             script_text = await _fetch_text(
-                script_url,
-                max_bytes=int(resolver.get("max_bytes") or 1024 * 1024),
-                session=session,
+                script_url, max_bytes=int(resolver.get("max_bytes") or 1024 * 1024), session=session
             )
             if script_text:
                 break
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Anthem S3 script fetch failed (%s)", type(exc).__name__)
             continue
     bases = _anthem_s3_bases_from_script(script_text)
     for status_url in _anthem_s3_status_urls_from_script(script_text):
@@ -6045,10 +6046,7 @@ async def _resolve_hcsc_asomrf_landing(
     for state_url in state_urls[:max_state_pages]:
         try:
             for delegated_target in await _resolve_bcbs_asomrf_filelist(
-                source_record,
-                state_url,
-                nested_resolver_by_field,
-                session,
+                source_record, state_url, nested_resolver_by_field, session
             ):
                 metadata = {
                     **dict(delegated_target.metadata or {}),
@@ -6068,7 +6066,8 @@ async def _resolve_hcsc_asomrf_landing(
                 )
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("HCSC ASOMRF state page discovery failed (%s)", type(exc).__name__)
             continue
     crawl_targets = _dedupe_crawl_targets_by_url(crawl_targets)
     crawl_targets = _limit_crawl_targets_round_robin(
@@ -6224,14 +6223,12 @@ async def _resolve_html_delegated_mrf_links(
         }
         try:
             delegated_targets = await _crawl_targets_for_source(
-                nested_source_by_field,
-                delegated_url,
-                session,
-                target_limit=_as_int(resolver.get("max_targets")),
+                nested_source_by_field, delegated_url, session, target_limit=_as_int(resolver.get("max_targets"))
             )
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Delegated MRF link discovery failed (%s)", type(exc).__name__)
             continue
         for delegated_target in delegated_targets:
             crawl_targets.append(
@@ -6306,13 +6303,12 @@ async def _nested_html_directory_targets(
     for nested_directory_url in nested_directory_urls[:max_nested_directories]:
         try:
             nested_directory_html = await _fetch_text(
-                nested_directory_url,
-                max_bytes=directory_max_bytes,
-                session=session,
+                nested_directory_url, max_bytes=directory_max_bytes, session=session
             )
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Nested HTML MRF directory fetch failed (%s)", type(exc).__name__)
             continue
         crawl_targets = _crawl_targets_from_html_mrf_links(
             source_row,
@@ -6348,14 +6344,11 @@ async def _html_directory_targets(
     directory_max_bytes = int(resolver.get("directory_max_bytes") or resolver.get("max_bytes") or 5 * 1024 * 1024)
     for directory_url in directory_urls[:max_directories]:
         try:
-            directory_html = await _fetch_text(
-                directory_url,
-                max_bytes=directory_max_bytes,
-                session=session,
-            )
+            directory_html = await _fetch_text(directory_url, max_bytes=directory_max_bytes, session=session)
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("HTML MRF directory fetch failed (%s)", type(exc).__name__)
             continue
         directory_targets = _crawl_targets_from_html_mrf_links(
             source_row,
@@ -6406,14 +6399,11 @@ async def _html_frame_targets(
     )
     for frame_url in frame_urls[:max_frames]:
         try:
-            frame_html = await _fetch_text(
-                frame_url,
-                max_bytes=frame_max_bytes,
-                session=session,
-            )
+            frame_html = await _fetch_text(frame_url, max_bytes=frame_max_bytes, session=session)
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("HTML MRF iframe fetch failed (%s)", type(exc).__name__)
             continue
         frame_targets = _crawl_targets_from_html_mrf_links(
             source_row,
@@ -6576,7 +6566,7 @@ def _wordpress_elfinder_hash_path(hash_value: str | None) -> str | None:
     encoded += "=" * (-len(encoded) % 4)
     try:
         decoded = base64.urlsafe_b64decode(encoded.encode("ascii"))
-    except Exception:
+    except ValueError, UnicodeEncodeError:
         return None
     return decoded.decode("utf-8", errors="replace")
 
@@ -6893,17 +6883,12 @@ async def _ebms_client_targets(
 ) -> list[CrawlTarget]:
     try:
         client_targets, client_html = await _ebms_page_targets(
-            source_record,
-            client_url,
-            client_url,
-            client_label,
-            None,
-            resolver,
-            session,
+            source_record, client_url, client_url, client_label, None, resolver, session
         )
     except IncompleteToc:
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("EBMS client page discovery failed (%s)", type(exc).__name__)
         return []
     if client_targets:
         return client_targets
@@ -6911,18 +6896,13 @@ async def _ebms_client_targets(
     for nested_url, _nested_label in _ebms_index_page_urls(client_html, base_url=client_url)[:max_nested]:
         try:
             nested_targets, _nested_html = await _ebms_page_targets(
-                source_record,
-                nested_url,
-                client_url,
-                client_label,
-                nested_url,
-                resolver,
-                session,
+                source_record, nested_url, client_url, client_label, nested_url, resolver, session
             )
             client_targets.extend(nested_targets)
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("EBMS nested page discovery failed (%s)", type(exc).__name__)
             continue
         if len(client_targets) >= target_limit:
             break
@@ -7534,14 +7514,11 @@ async def _resolve_fchn_payor_search(
         if len(crawl_targets) >= max_targets:
             break
         try:
-            detail_html = await _fetch_text(
-                detail_url,
-                max_bytes=detail_max_bytes,
-                session=session,
-            )
+            detail_html = await _fetch_text(detail_url, max_bytes=detail_max_bytes, session=session)
         except IncompleteToc:
             raise
-        except Exception:
+        except Exception as exc:
+            logging.getLogger(__name__).warning("FCHN detail page fetch failed (%s)", type(exc).__name__)
             continue
         if _is_html_cloudflare_challenge(detail_html):
             continue
@@ -10633,14 +10610,14 @@ async def _healthcarebluebook_nested_targets(
     }
     try:
         nested_targets = await _crawl_targets_for_source(
-            nested_source_by_field,
-            link_url,
-            session,
-            target_limit=target_limit,
+            nested_source_by_field, link_url, session, target_limit=target_limit
         )
     except IncompleteToc:
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "HealthcareBluebook nested target discovery failed (%s)", type(exc).__name__
+        )
         return []
     bounded_targets = nested_targets[:target_limit] if target_limit is not None else nested_targets
     return [
@@ -11398,14 +11375,11 @@ async def _bcbs_global_solutions_toc_target(
     if not toc_url:
         return None
     try:
-        toc_payload = await _fetch_json_value(
-            toc_url,
-            max_bytes=toc_max_bytes,
-            session=session,
-        )
+        toc_payload = await _fetch_json_value(toc_url, max_bytes=toc_max_bytes, session=session)
     except IncompleteToc:
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("BCBS Global TOC fetch failed (%s)", type(exc).__name__)
         return None
     if not _is_bcbs_toc_in_network(toc_payload):
         return None
@@ -12918,14 +12892,11 @@ async def _resolve_healthsparq_direct_metadata(
 ) -> list[CrawlTarget]:
     params = _healthsparq_metadata_params_from_url(url)
     try:
-        payload = await _fetch_json(
-            url,
-            max_bytes=int(resolver.get("max_bytes") or 50 * 1024 * 1024),
-            session=session,
-        )
+        payload = await _fetch_json(url, max_bytes=int(resolver.get("max_bytes") or 50 * 1024 * 1024), session=session)
     except IncompleteToc:
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("HealthSparq metadata fetch failed (%s)", type(exc).__name__)
         return [_healthsparq_target(source, url, url, params)]
     targets = _healthsparq_targets_from_metadata(
         source,
@@ -12955,13 +12926,12 @@ async def _healthsparq_metadata_targets_or_fallback(
         if verify_metadata_url:
             await _assert_fetch_url_allowed(metadata_url)
         metadata_payload = await _fetch_json(
-            metadata_url,
-            max_bytes=int(resolver.get("max_bytes") or 50 * 1024 * 1024),
-            session=session,
+            metadata_url, max_bytes=int(resolver.get("max_bytes") or 50 * 1024 * 1024), session=session
         )
     except IncompleteToc:
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("HealthSparq fallback metadata fetch failed (%s)", type(exc).__name__)
         return [_healthsparq_target(source_row_dict, metadata_url, fallback_url, params)]
     crawl_targets = _healthsparq_targets_from_metadata(
         source_row_dict,
@@ -13829,7 +13799,8 @@ async def _query_probe_targets(
         probe_targets = await _sapphire_query_probe_targets(source_row, url_text, query, context.session)
     except IncompleteToc:
         raise
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Sapphire query probe failed (%s)", type(exc).__name__)
         return []
     return [
         matched for target in probe_targets if (matched := _matched_query_expansion_target(target, query)) is not None

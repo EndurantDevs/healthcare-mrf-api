@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 from sqlalchemy import (
     TIMESTAMP,
     BigInteger,
@@ -23,6 +21,7 @@ from sqlalchemy import (
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.schema import resolve_target_schema
 
 __all__ = (
     "ProviderDirectoryUHCFlexPractitionerAcquisition",
@@ -31,7 +30,7 @@ __all__ = (
 )
 
 
-_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 _STORAGE_CONTRACT = "healthporta.provider-directory.uhc-flex-practitioner-acquisition.v1"
 _SOURCE_ID = "pdfhir_1ceb7c0986c320b7eb924881"
 _CONNECTOR_ID = "pdufpc_16ebdbf260dc9815ae38830a6991fea5d6533ab8db7389da"

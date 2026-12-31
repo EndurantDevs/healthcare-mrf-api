@@ -15,6 +15,7 @@ from db.models import ProviderDirectoryPaginationCheckpoint
 from db.provider_directory_schema import (
     ensure_provider_directory_pagination_root_identity,
 )
+from db.schema import DEFAULT_TARGET_SCHEMA, resolve_target_schema
 
 logger = logging.getLogger(__name__)
 
@@ -296,8 +297,8 @@ def _managed_schemas() -> Tuple[str, ...]:
         schemas = tuple(part.strip() for part in configured.split(",") if part.strip())
         if schemas:
             return schemas
-    default_schema = str(os.getenv("HLTHPRT_DB_SCHEMA") or "mrf").strip() or "mrf"
-    return (default_schema,)
+    default_schema = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False).strip()
+    return (default_schema or DEFAULT_TARGET_SCHEMA,)
 
 
 def _should_manage_table_schema(schema: str | None, managed_schemas: set[str]) -> bool:

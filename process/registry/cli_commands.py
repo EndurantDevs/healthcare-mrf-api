@@ -5,11 +5,11 @@
 from __future__ import annotations
 
 import json
-import os
 
 import click
 
 import process
+from db.schema import resolve_target_schema
 from process.provider_directory_fhir_census_contract import (
     acquisition_strategy_values as provider_directory_acquisition_strategy_values,
 )
@@ -671,7 +671,7 @@ def cms_star_ratings_relink_command():
 
     async def _do_relink():
         await _init_db(_db)
-        schema = os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
+        schema = resolve_target_schema(should_check_mismatch=False)
         return await process.refresh_hospital_price_care_compare_links(_db, schema)
 
     process._run(_do_relink())

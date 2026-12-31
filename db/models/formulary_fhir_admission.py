@@ -4,35 +4,28 @@
 
 from __future__ import annotations
 
-import os
-
-from sqlalchemy import BigInteger
-from sqlalchemy import Boolean
-from sqlalchemy import CheckConstraint
-from sqlalchemy import Column
-from sqlalchemy import ForeignKeyConstraint
-from sqlalchemy import Integer
-from sqlalchemy import PrimaryKeyConstraint
-from sqlalchemy import String
-from sqlalchemy import TIMESTAMP
-from sqlalchemy import UniqueConstraint
-from sqlalchemy import text
+from sqlalchemy import (
+    TIMESTAMP,
+    BigInteger,
+    Boolean,
+    CheckConstraint,
+    Column,
+    ForeignKeyConstraint,
+    Integer,
+    PrimaryKeyConstraint,
+    String,
+    UniqueConstraint,
+    text,
+)
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
-
+from db.schema import resolve_target_schema
 
 __all__ = ("FHIRFormularyTwinAdmission", "FHIRFormularyTwinAttempt")
 
 
-def _schema() -> str:
-    runtime_schema = os.getenv("HLTHPRT_DB_SCHEMA")
-    legacy_schema = os.getenv("DB_SCHEMA")
-    if runtime_schema and legacy_schema and runtime_schema != legacy_schema:
-        raise RuntimeError("DB_SCHEMA and HLTHPRT_DB_SCHEMA must match")
-    return runtime_schema or legacy_schema or "mrf"
-
-
+_schema = resolve_target_schema
 _SCHEMA = _schema()
 
 
@@ -91,8 +84,7 @@ class FHIRFormularyTwinAttempt(Base, JSONOutputMixin):
             name="fhir_formulary_twin_attempt_candidate_fkey",
         ),
         CheckConstraint(
-            "baseline_dataset_id <> candidate_dataset_id "
-            "AND baseline_run_id <> candidate_run_id",
+            "baseline_dataset_id <> candidate_dataset_id AND baseline_run_id <> candidate_run_id",
             name="fhir_formulary_twin_attempt_identity_check",
         ),
         CheckConstraint(
@@ -189,8 +181,7 @@ class FHIRFormularyTwinAdmission(Base, JSONOutputMixin):
             name="fhir_formulary_twin_admission_predecessor_fkey",
         ),
         CheckConstraint(
-            "baseline_dataset_id <> candidate_dataset_id "
-            "AND baseline_run_id <> candidate_run_id",
+            "baseline_dataset_id <> candidate_dataset_id AND baseline_run_id <> candidate_run_id",
             name="fhir_formulary_twin_admission_identity_check",
         ),
         CheckConstraint(
@@ -204,8 +195,7 @@ class FHIRFormularyTwinAdmission(Base, JSONOutputMixin):
             name="fhir_formulary_twin_admission_proof_check",
         ),
         CheckConstraint(
-            "baseline_verified_at <= candidate_verified_at "
-            "AND candidate_verified_at <= admitted_at",
+            "baseline_verified_at <= candidate_verified_at AND candidate_verified_at <= admitted_at",
             name="fhir_formulary_twin_admission_time_check",
         ),
         {"schema": _SCHEMA, "extend_existing": True},

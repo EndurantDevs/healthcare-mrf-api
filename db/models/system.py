@@ -1,7 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-import os
-
 from sqlalchemy import (
     DATE,
     JSON,
@@ -29,6 +27,9 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.schema import resolve_target_schema
+
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 __all__ = (
     "ImportHistory",
@@ -106,7 +107,7 @@ class EntityAddressResultGeneration(Base, JSONOutputMixin):
             name="entity_address_result_generation_shape_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -126,7 +127,7 @@ class ImportHistory(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("import_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["import_id"]
     import_id = Column(String)
@@ -139,7 +140,7 @@ class ImportLog(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("issuer_id", "checksum"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["issuer_id", "checksum"]
     issuer_id = Column(Integer)
@@ -156,7 +157,7 @@ class ImportRun(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("run_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["run_id"]
     __my_additional_indexes__ = [
@@ -415,7 +416,7 @@ class PTGImportWave(Base, JSONOutputMixin):
             "OR linkage_ack IS NULL OR linkage_receipt IS NOT NULL",
             name="ptg_import_wave_v6_linkage_receipt_required_check",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     wave_id = Column(String(64), nullable=False)
     idempotency_key = Column(String(160), nullable=False)
@@ -619,7 +620,7 @@ class PTGImportWaveQuarantine(Base, JSONOutputMixin):
             "successor_wave_id",
             name="ptg_import_wave_quarantine_cutover_id_key",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     predecessor_wave_id = Column(String(64), nullable=False)
     reason = Column(String(64), nullable=False)
@@ -678,7 +679,7 @@ class PTGImportWaveSupersession(Base, JSONOutputMixin):
             "= recovery_evidence - 'proof_digest'",
             name="ptg_import_wave_supersession_evidence_check",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     predecessor_wave_id = Column(String(64), nullable=False)
     successor_wave_id = Column(String(64), nullable=False)
@@ -747,7 +748,7 @@ class PTGImportWaveAdmissionRollback(Base, JSONOutputMixin):
             name="ptg_wave_rollback_evidence_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -802,7 +803,7 @@ class PTGImportWaveIntent(Base, JSONOutputMixin):
             "AND json_typeof(params) = 'object' AND json_typeof(job_payload) = 'object'",
             name="ptg_import_wave_intent_contract_check",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     wave_id = Column(String(64), nullable=False)
     ordinal = Column(Integer, nullable=False)
@@ -866,7 +867,7 @@ class PTGImportWaveOrdinaryTerminalReceipt(Base, JSONOutputMixin):
             name="ptg_wave_ordinary_terminal_receipt_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -917,7 +918,7 @@ class PTGImportWaveClaim(Base, JSONOutputMixin):
             "AND length(run_id) > 0 AND length(job_id) > 0 AND length(pod_uid) > 0",
             name="ptg_import_wave_claim_contract_check",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     wave_id = Column(String(64), nullable=False)
     ordinal = Column(Integer, nullable=False)
@@ -963,7 +964,7 @@ class PTGImportWaveOutcome(Base, JSONOutputMixin):
             "AND length(snapshot_id) > 0 AND import_id = source_file_import_id))",
             name="ptg_import_wave_outcome_contract_check",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     wave_id = Column(String(64), nullable=False)
     ordinal = Column(Integer, nullable=False)
@@ -983,7 +984,7 @@ class MRFPayer(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("payer_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["payer_id"]
     __my_additional_indexes__ = [
@@ -1011,7 +1012,7 @@ class MRFSource(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("source_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["source_id"]
     __my_additional_indexes__ = [
@@ -1060,7 +1061,7 @@ class MRFPlan(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("mrf_plan_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["mrf_plan_id"]
     __my_additional_indexes__ = [
@@ -1090,7 +1091,7 @@ class MRFFile(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("mrf_file_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["mrf_file_id"]
     __my_additional_indexes__ = [
@@ -1132,7 +1133,7 @@ class MRFCrawlRun(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("crawl_run_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["crawl_run_id"]
     __my_additional_indexes__ = [
@@ -1163,7 +1164,7 @@ class MRFDiscoveryBatch(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("root_run_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["root_run_id"]
     __my_additional_indexes__ = [
@@ -1196,7 +1197,7 @@ class MRFDiscoverySourceCheckpoint(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("root_run_id", "source_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["root_run_id", "source_id"]
     __my_additional_indexes__ = [
@@ -1213,7 +1214,7 @@ class MRFDiscoverySourceCheckpoint(Base, JSONOutputMixin):
     root_run_id = Column(
         String(64),
         ForeignKey(
-            f"{os.getenv('HLTHPRT_DB_SCHEMA') or 'mrf'}.mrf_discovery_batch.root_run_id",
+            f"{_SCHEMA}.mrf_discovery_batch.root_run_id",
             ondelete="CASCADE",
         ),
         nullable=False,
@@ -1240,7 +1241,7 @@ class MRFPayerScorecard(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("scorecard_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["scorecard_id"]
     __my_additional_indexes__ = [
@@ -1264,7 +1265,7 @@ class MRFUrlObservation(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("observation_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["observation_id"]
     __my_additional_indexes__ = [
@@ -1303,7 +1304,7 @@ class ProviderDirectoryAPIEndpoint(Base, JSONOutputMixin):
             "endpoint_signature_hash",
             name="provider_directory_api_endpoint_identity_key",
         ),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["endpoint_id"]
 
@@ -1327,7 +1328,7 @@ class ProviderDirectoryEndpointDataset(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("dataset_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1401,7 +1402,7 @@ class ProviderDirectoryDatasetResource(Base, JSONOutputMixin):
             text('resource_id COLLATE "C"'),
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1438,7 +1439,7 @@ class ProviderDirectoryDatasetInsurancePlan(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("dataset_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1490,7 +1491,7 @@ class ProviderDirectoryDatasetNetworkPlan(Base, JSONOutputMixin):
             "insurance_plan_resource_id",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1526,7 +1527,7 @@ class ProviderDirectoryDatasetAffiliationOrganization(Base, JSONOutputMixin):
             "affiliation_resource_id",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1553,7 +1554,7 @@ class ProviderDirectorySource(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("source_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["source_id"]
     __my_additional_indexes__ = [
@@ -1628,7 +1629,7 @@ class ProviderDirectoryCapability(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("source_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["source_id"]
     __my_additional_indexes__ = [
@@ -1665,7 +1666,7 @@ class ProviderDirectoryInsurancePlan(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1710,7 +1711,7 @@ class ProviderDirectoryPractitioner(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1761,7 +1762,7 @@ class ProviderDirectoryOrganization(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1811,7 +1812,7 @@ class ProviderDirectoryLocation(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1879,7 +1880,7 @@ class ProviderDirectoryPractitionerRole(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -1951,7 +1952,7 @@ class ProviderDirectoryHealthcareService(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2003,7 +2004,7 @@ class ProviderDirectoryOrganizationAffiliation(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2063,7 +2064,7 @@ class ProviderDirectoryEndpoint(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2113,7 +2114,7 @@ class ProviderDirectoryCanonicalResource(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("canonical_api_base", "resource_type", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2151,7 +2152,7 @@ class ProviderDirectorySourceResource(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "resource_type", "resource_id"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2183,7 +2184,7 @@ class ProviderDirectoryDatasetRehydrationCheckpoint(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("source_id", "dataset_id", "acquisition_root_run_id", "resource_type"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2234,7 +2235,7 @@ class ProviderDirectoryBulkAcquisitionCheckpoint(Base, JSONOutputMixin):
             name="provider_directory_bulk_acquisition_identity_key",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2317,7 +2318,7 @@ class ProviderDirectoryBulkOutputCheckpoint(Base, JSONOutputMixin):
             name="provider_directory_bulk_output_index_key",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2381,7 +2382,7 @@ class ProviderDirectoryPaginationCheckpoint(Base, JSONOutputMixin):
             "acquisition_root_run_id",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -2505,7 +2506,7 @@ class ProviderDirectoryProfileBuildCheckpoint(Base, JSONOutputMixin):
             name="pd_profile_build_checkpoint_forecast_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2591,7 +2592,7 @@ class ProviderDirectoryProfileServingGeneration(Base, JSONOutputMixin):
             name="pd_profile_serving_generation_values_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2646,7 +2647,7 @@ class ProviderDirectoryProfileDeltaReceipt(Base, JSONOutputMixin):
             name="pd_profile_delta_receipt_values_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2728,7 +2729,7 @@ class ProviderDirectoryProfileCapacityLeaseConsumption(
             name="pd_profile_capacity_consumption_values_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2798,7 +2799,7 @@ class ProviderDirectoryProfileCapacityPreflightReceipt(
             name="pd_profile_capacity_preflight_values_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2856,7 +2857,7 @@ class ProviderDirectoryProfileSelectionAuthority(Base, JSONOutputMixin):
             name="pd_profile_selection_authority_values_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2884,7 +2885,7 @@ class ProviderDirectoryProfileSelectionProof(Base, JSONOutputMixin):
             name="pd_profile_selection_proof_identity_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2908,7 +2909,7 @@ class ProviderDirectoryProfileSelectionObservation(Base, JSONOutputMixin):
             name="pd_profile_selection_observation_revision_check",
         ),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": _SCHEMA,
             "extend_existing": True,
         },
     )
@@ -2944,7 +2945,7 @@ class ProviderDirectoryReverseLookupCheckpoint(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("canonical_api_base", "seed_resource_type", "seed_resource_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["canonical_api_base", "seed_resource_type", "seed_resource_id"]
     __my_additional_indexes__ = [
@@ -2967,7 +2968,7 @@ class PartDImportRun(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("run_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["run_id"]
     __my_additional_indexes__ = [
@@ -2989,7 +2990,7 @@ class PartDFormularySnapshot(Base, JSONOutputMixin):
     __main_table__ = __tablename__
     __table_args__ = (
         PrimaryKeyConstraint("snapshot_id"),
-        {"schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf", "extend_existing": True},
+        {"schema": _SCHEMA, "extend_existing": True},
     )
     __my_index_elements__ = ["snapshot_id"]
     __my_additional_indexes__ = [

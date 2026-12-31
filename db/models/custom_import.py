@@ -9,8 +9,6 @@ Alembic, but are deliberately excluded from the legacy runtime DDL synchronizer.
 
 from __future__ import annotations
 
-import os
-
 from sqlalchemy import (
     TIMESTAMP,
     BigInteger,
@@ -37,6 +35,7 @@ from sqlalchemy.orm import deferred
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.schema import resolve_target_schema
 
 __all__ = (
     "CustomImportBuildAttempt",
@@ -82,14 +81,7 @@ __all__ = (
 )
 
 
-def _schema() -> str:
-    runtime_schema = os.getenv("HLTHPRT_DB_SCHEMA")
-    legacy_schema = os.getenv("DB_SCHEMA")
-    if runtime_schema and legacy_schema and runtime_schema != legacy_schema:
-        raise RuntimeError("DB_SCHEMA and HLTHPRT_DB_SCHEMA must match")
-    return runtime_schema or legacy_schema or "mrf"
-
-
+_schema = resolve_target_schema
 _SCHEMA = _schema()
 
 

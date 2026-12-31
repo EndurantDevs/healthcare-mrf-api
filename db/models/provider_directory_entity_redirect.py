@@ -1,15 +1,14 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Reviewed, source-scoped organization/site aliases without rewriting source facts."""
 
-import os
-
 from sqlalchemy import TIMESTAMP, CheckConstraint, Column, ForeignKeyConstraint, Index, String, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 
 from db.connection import Base
+from db.schema import resolve_target_schema
 
 __all__ = ("ProviderDirectoryEntityRedirectDecision", "ProviderDirectoryEntityRedirect")
-_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
+_SCHEMA = resolve_target_schema(use_legacy_env=False, should_check_mismatch=False)
 
 
 class ProviderDirectoryEntityRedirectDecision(Base):

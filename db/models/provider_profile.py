@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 from sqlalchemy import (
     JSON,
     TEXT,
@@ -22,6 +20,7 @@ from sqlalchemy import (
 
 from db.connection import Base
 from db.json_mixin import JSONOutputMixin
+from db.schema import resolve_target_schema
 
 __all__ = (
     "CMSDoctorEducation",
@@ -35,7 +34,7 @@ __all__ = (
     "ProviderProfileSourcePin",
 )
 
-_SCHEMA = os.getenv("HLTHPRT_DB_SCHEMA") or os.getenv("DB_SCHEMA") or "mrf"
+_SCHEMA = resolve_target_schema(should_check_mismatch=False)
 
 
 class CMSDoctorEducation(Base, JSONOutputMixin):
@@ -47,7 +46,7 @@ class CMSDoctorEducation(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("npi", "education_key"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": resolve_target_schema(use_legacy_env=False, should_check_mismatch=False),
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
@@ -72,7 +71,7 @@ class CMSDoctorGroupSite(Base, JSONOutputMixin):
     __table_args__ = (
         PrimaryKeyConstraint("row_number"),
         {
-            "schema": os.getenv("HLTHPRT_DB_SCHEMA") or "mrf",
+            "schema": resolve_target_schema(use_legacy_env=False, should_check_mismatch=False),
             "extend_existing": True,
             "info": {"managed_immutable_storage": True},
         },
