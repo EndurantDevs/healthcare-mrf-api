@@ -2,6 +2,7 @@
 """Modular subpackage for the Provider Directory FHIR importer."""
 
 from process.importers.provider_directory import acquisition as acquisition
+from process.importers.provider_directory import artifact_sql as artifact_sql
 from process.importers.provider_directory import compat as compat
 from process.importers.provider_directory import ingestion as ingestion
 from process.importers.provider_directory import options as options
@@ -17,6 +18,7 @@ from process.importers.provider_directory.options import bind_command_signature 
 __all__ = (
     "ProviderDirectoryFhirCommandOptions",
     "acquisition",
+    "artifact_sql",
     "bind_command_signature",
     "compat",
     "ingestion",
