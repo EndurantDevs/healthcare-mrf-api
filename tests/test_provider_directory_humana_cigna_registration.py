@@ -203,3 +203,61 @@ async def test_humana_preserves_other_failures(monkeypatch, status, payload, err
         source_by_field, url, timeout=20, empty_collection_retry_delays=()
     )
     assert result == original and not reduce_size
+
+
+def test_humana_normalizes_legacy_and_gateway_absolute_references():
+    legacy = importer.humana.LEGACY_BASE
+    gateway = importer.humana.API_BASE
+    source_id = importer.humana.SOURCE_ID
+    role_by_field = {
+        "resourceType": "PractitionerRole",
+        "id": "role-1",
+        "practitioner": {"reference": f"{legacy}/Practitioner/prac-1"},
+        "organization": {"reference": f"{gateway}/Organization/org-1"},
+        "location": [{"reference": f"{legacy}/Location/loc-1"}],
+        "network": [{"reference": f"{legacy}/Organization/net-1"}],
+        "extension": [
+            {
+                "url": "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/network-reference",
+                "valueReference": {"reference": f"{legacy}/Organization/net-2"},
+            }
+        ],
+    }
+    normalized_role, url = importer.source_selection.normalize_resource_and_url(
+        source_id, role_by_field, f"{gateway}/PractitionerRole/role-1"
+    )
+    assert url == f"{gateway}/PractitionerRole/role-1"
+    assert normalized_role["practitioner"] == {"reference": "Practitioner/prac-1"}
+    assert normalized_role["organization"] == {"reference": "Organization/org-1"}
+    assert normalized_role["location"] == [{"reference": "Location/loc-1"}]
+    assert normalized_role["network"] == [{"reference": "Organization/net-1"}]
+    assert normalized_role["extension"][0]["valueReference"] == {"reference": "Organization/net-2"}
+
+    plan_by_field = {
+        "resourceType": "InsurancePlan",
+        "id": "plan-1",
+        "ownedBy": {"reference": f"{legacy}/Organization/owner-1"},
+        "administeredBy": {"reference": f"{legacy}/Organization/admin-1"},
+        "network": [{"reference": f"{legacy}/Organization/net-1"}],
+        "plan": [{"network": [{"reference": f"{legacy}/Organization/net-2"}]}],
+        "coverage": [{"network": [{"reference": f"{gateway}/Organization/net-3"}]}],
+    }
+    normalized_plan, _ = importer.humana.normalize_resource_and_url(source_id, plan_by_field, None)
+    assert normalized_plan["ownedBy"] == {"reference": "Organization/owner-1"}
+    assert normalized_plan["administeredBy"] == {"reference": "Organization/admin-1"}
+    assert normalized_plan["network"] == [{"reference": "Organization/net-1"}]
+    assert normalized_plan["plan"] == [{"network": [{"reference": "Organization/net-2"}]}]
+    assert normalized_plan["coverage"] == [{"network": [{"reference": "Organization/net-3"}]}]
+
+    untouched_by_field = {
+        "resourceType": "PractitionerRole",
+        "id": "role-2",
+        "practitioner": {"reference": "Practitioner/prac-1"},
+        "network": [
+            {"reference": "https://foreign.example/Organization/net-1"},
+            {"reference": f"{legacy}/Organization/net-1?version=1"},
+            {"reference": f"{legacy}/Organization/bad/id"},
+        ],
+    }
+    assert importer.humana.normalize_resource_and_url(source_id, untouched_by_field, None)[0] is untouched_by_field
+    assert importer.humana.normalize_resource_and_url("pdfhir_other", role_by_field, None)[0] is role_by_field

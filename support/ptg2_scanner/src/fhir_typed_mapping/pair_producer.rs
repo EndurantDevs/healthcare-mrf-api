@@ -71,10 +71,17 @@ pub(super) fn is_uhc_plan_tier_ref(raw: &[u8]) -> bool {
         && std::str::from_utf8(&raw[UHC_PLAN_TIER_PREFIX.len()..]).is_ok_and(is_lower_hex_64)
 }
 
+const HUMANA_GATEWAY_PREFIX: &[u8] = b"https://apis.humana.com/v1/provider-directory-fhir/";
+const HUMANA_LEGACY_PREFIX: &[u8] = b"https://fhir.humana.com/api/";
+
 #[inline]
 fn strip_source_prefix<'a>(raw: &'a [u8], prefix: &[u8]) -> &'a [u8] {
-    if raw.starts_with(prefix) {
-        &raw[prefix.len()..]
+    if let Some(rest) = raw.strip_prefix(prefix) {
+        rest
+    } else if prefix == HUMANA_GATEWAY_PREFIX
+        && let Some(rest) = raw.strip_prefix(HUMANA_LEGACY_PREFIX)
+    {
+        rest
     } else {
         raw
     }

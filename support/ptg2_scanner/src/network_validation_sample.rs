@@ -16,6 +16,8 @@ const MAX_RETAINED_BYTES: usize = 2 * 1024 * 1024 * 1024;
 // Covers heap/hash capacity slack, shared-key pointers and allocation metadata.
 const SLOT_BYTES: usize = 256;
 const ERROR: &str = "network validation sample input or capacity differs";
+const HUMANA_GATEWAY_PREFIX: &str = "https://apis.humana.com/v1/provider-directory-fhir/";
+const HUMANA_LEGACY_PREFIX: &str = "https://fhir.humana.com/api/";
 type Result<T> = std::result::Result<T, &'static str>;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -285,7 +287,14 @@ impl NetworkValidationSampler {
                 for reference in references.as_array().ok_or(ERROR)? {
                     let reference = reference.as_str().ok_or(ERROR)?;
                     let prefix = self.source_prefix.as_deref().ok_or(ERROR)?;
-                    let relative = reference.strip_prefix(prefix).unwrap_or(reference);
+                    let relative = reference
+                        .strip_prefix(prefix)
+                        .or_else(|| {
+                            (prefix == HUMANA_GATEWAY_PREFIX)
+                                .then(|| reference.strip_prefix(HUMANA_LEGACY_PREFIX))
+                                .flatten()
+                        })
+                        .unwrap_or(reference);
                     if let Some(network) = relative.strip_prefix("Organization/")
                         && identity(network)
                         && self.networks.contains_key(network)
@@ -606,6 +615,47 @@ mod tests {
             sample.networks["a"].keys.len()
         );
         assert!(sample.retained_bytes < 1024 * 1024);
+    }
+
+    #[test]
+    fn source_batch_accepts_humana_legacy_prefix_for_gateway_base_only() {
+        let seed = "a".repeat(64);
+        let mut humana = NetworkValidationSampler::create(
+            "source-role-witness",
+            &seed,
+            &["net-1"],
+            Some("https://apis.humana.com/v1/provider-directory-fhir"),
+            10,
+        )
+        .unwrap();
+        humana
+            .push_source_batch(&[(
+                "PractitionerRole",
+                "role-1",
+                r#"["https://fhir.humana.com/api/Organization/net-1","https://foreign.example/Organization/net-1"]"#,
+            )])
+            .unwrap();
+        assert_eq!(
+            humana.selected_rows("net-1").unwrap(),
+            vec![vec!["PractitionerRole", "role-1"]]
+        );
+
+        let mut other = NetworkValidationSampler::create(
+            "source-role-witness",
+            &seed,
+            &["net-1"],
+            Some("https://example.org/fhir"),
+            10,
+        )
+        .unwrap();
+        other
+            .push_source_batch(&[(
+                "PractitionerRole",
+                "role-1",
+                r#"["https://fhir.humana.com/api/Organization/net-1"]"#,
+            )])
+            .unwrap();
+        assert!(other.selected_rows("net-1").unwrap().is_empty());
     }
 }
 

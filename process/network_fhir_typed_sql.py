@@ -2,6 +2,8 @@
 """Strict direct-role graph projection and set extraction, without per-edge JSON."""
 
 from process.network_fhir_typed_contract import ADDRESS_FIELDS, CELL_COLUMNS
+from process.provider_directory_humana import API_BASE as _HUMANA_API_BASE
+from process.provider_directory_humana import LEGACY_BASE as _HUMANA_LEGACY_BASE
 
 CELL_UNINDEXED_DDL = """resource_type text COLLATE "C" NOT NULL,resource_id text COLLATE "C" NOT NULL,
 payload_sha256 text NOT NULL,npi text,active boolean,subject_ref text,network_refs text[] NOT NULL,
@@ -224,8 +226,10 @@ def _period(column, operator):
 
 def reference_sql(expression):
     """Render the existing scoped reference expression without changing its SQL semantics."""
-    return "CASE WHEN starts_with({e},$1::text||'/') THEN substr({e},length($1::text)+2) ELSE {e} END".format(
-        e=expression
+    return (
+        f"CASE WHEN starts_with({expression},$1::text||'/') THEN substr({expression},length($1::text)+2) "
+        f"WHEN $1::text='{_HUMANA_API_BASE}' AND starts_with({expression},'{_HUMANA_LEGACY_BASE}/') "
+        f"THEN substr({expression},{len(_HUMANA_LEGACY_BASE) + 2}) ELSE {expression} END"
     )
 
 

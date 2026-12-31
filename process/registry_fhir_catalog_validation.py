@@ -10,6 +10,7 @@ import asyncpg
 
 from db.plan_release_storage import storage_identifier
 from process.network_approved_source_bindings import RegistryNetworkSourceCoordinates
+from process.provider_directory_humana import SOURCE_ID as HUMANA_SOURCE_ID
 from process.registry_fhir_catalog_extraction import (
     fhir_source_uri,
 )
@@ -25,6 +26,7 @@ from process.registry_fhir_catalog_validation_parallel import (
     run_parallel_catalog_validation,
 )
 from process.registry_fhir_plan_tier import (
+    EQUIVALENT_REFERENCE_BASE_TRANSFORM,
     SUPPORTED_TRANSFORMS,
     TRANSFORM_VERSION,
 )
@@ -70,6 +72,15 @@ def _digest(encoded):
         _invalid("inputs_invalid")
 
 
+def _is_allowed_extraction_transform(entry):
+    transform = entry["extraction_transform"]
+    if transform == TRANSFORM_VERSION:
+        return entry["source_id"] == UHC_PROVIDER_FILE_SOURCE_ID
+    if transform == EQUIVALENT_REFERENCE_BASE_TRANSFORM:
+        return entry["source_id"] == HUMANA_SOURCE_ID
+    return False
+
+
 def validate_fhir_catalog_source_vector(vector):
     """Validate the complete ordered source vector before selecting active inputs."""
     if type(vector) is not list or len(canonical_json(vector).encode()) > PAGE_BYTES:
@@ -80,9 +91,7 @@ def validate_fhir_catalog_source_vector(vector):
         optional_fields = {"extraction_transform", "network_hygiene", "source_companies"}
         if type(entry) is not dict or not fields <= set(entry) <= fields | optional_fields:
             _invalid("inputs_invalid")
-        if "extraction_transform" in entry and (
-            entry["extraction_transform"] != TRANSFORM_VERSION or entry["source_id"] != UHC_PROVIDER_FILE_SOURCE_ID
-        ):
+        if "extraction_transform" in entry and not _is_allowed_extraction_transform(entry):
             _invalid("inputs_invalid")
         if "network_hygiene" in entry and entry["network_hygiene"] not in SUPPORTED_NETWORK_HYGIENE_POLICIES:
             _invalid("inputs_invalid")

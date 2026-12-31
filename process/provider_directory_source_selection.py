@@ -2011,6 +2011,7 @@ _SINGLE_SOURCE_NORMALIZER_MODULES = (
     bcbs_idaho,
     medica,
     hmsa,
+    humana,
     bcbs_ri,
     countycare,
     cascade,

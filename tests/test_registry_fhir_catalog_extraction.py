@@ -765,3 +765,62 @@ def test_witness_resource_id_allows_printable_non_slash_ascii_ids():
     bad_org_map = {**plan_row_map, "resource_type": "Organization", "resource_id": "org/100"}
     with pytest.raises(ValueError, match="resource_identity"):
         _page_rows((bad_org_map,), origin, {"InsurancePlan": 0, "Organization": 0}, None)
+
+
+def test_humana_gateway_source_uri_resolves_paired_legacy_references_only():
+    from process.network_fhir_typed_source import _target
+    from process.network_fhir_typed_sql import reference_sql
+    from process.provider_directory_humana import API_BASE, LEGACY_BASE
+    from process.registry_fhir_catalog_extraction import (
+        fhir_equivalent_reference_source_uris,
+        fhir_network_reference_target,
+        fhir_source_uri,
+    )
+
+    gateway_uri = fhir_source_uri(API_BASE)
+    assert fhir_equivalent_reference_source_uris(API_BASE) == (f"{LEGACY_BASE}/",)
+    assert fhir_equivalent_reference_source_uris("https://example.test/fhir") == ()
+
+    assert fhir_network_reference_target(f"{LEGACY_BASE}/Organization/net-1", gateway_uri) == ("net-1", None)
+    assert fhir_network_reference_target(f"{API_BASE}/Organization/net-2", gateway_uri) == ("net-2", None)
+    assert fhir_network_reference_target("https://foreign.test/Organization/net-1", gateway_uri) == (
+        None,
+        "reference_outside_source",
+    )
+    assert fhir_network_reference_target(f"{LEGACY_BASE}/Organization/net-1", "https://example.test/fhir/") == (
+        None,
+        "reference_outside_source",
+    )
+
+    batch = extract_fhir_catalog_batch(
+        [
+            row(
+                "InsurancePlan",
+                "plan-1",
+                {
+                    "resource_id": "plan-1",
+                    "network_refs": [
+                        f"{LEGACY_BASE}/Organization/net-1",
+                        f"{API_BASE}/Organization/net-2",
+                        "https://foreign.test/Organization/net-3",
+                    ],
+                },
+                raw=False,
+            )
+        ],
+        profile="published_normalized",
+        source_uri=API_BASE,
+    )
+    assert [(edge.network_resource_id, edge.resolution_reason) for edge in batch.edges] == [
+        ("net-1", None),
+        ("net-2", None),
+        (None, "reference_outside_source"),
+    ]
+
+    assert _target(f"{LEGACY_BASE}/Practitioner/prac-1", "Practitioner", API_BASE) == "prac-1"
+    assert _target(f"{LEGACY_BASE}/Location/loc-1", "Location", API_BASE) == "loc-1"
+    assert _target(f"{LEGACY_BASE}/Organization/org-1", "Organization", API_BASE) == "org-1"
+    assert _target(f"{LEGACY_BASE}/Organization/org-1", "Organization", "https://example.test/fhir") is None
+
+    rendered_sql = reference_sql("raw.ref")
+    assert API_BASE in rendered_sql and f"{LEGACY_BASE}/" in rendered_sql
