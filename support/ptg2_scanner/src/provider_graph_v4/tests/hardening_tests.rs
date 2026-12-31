@@ -1,6 +1,6 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-use super::*;
+use super::super::*;
 
 #[test]
 fn online_source_work_charges_heavy_bitmap_fragments_without_locator_pages() {
@@ -55,7 +55,7 @@ fn online_source_work_charges_heavy_bitmap_fragments_without_locator_pages() {
         &options,
     )
     .unwrap();
-    let (hop_locators, hop_members) = provider_graph_v4_admission::physical_owner_prefix_pages(
+    let (hop_locators, hop_members) = admission::physical_owner_prefix_pages(
         &set_patterns[0],
         &pattern_groups,
         &pattern_groups_physical,

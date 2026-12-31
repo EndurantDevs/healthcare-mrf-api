@@ -553,7 +553,6 @@ def test_repository_huge_file_inventory_matches_current_product_tree():
         "process/ptg_parts/ptg2_shared_snapshot_publish.py",
         "process/reference_family_archive.py",
         "support/ptg2_scanner/src/main.rs",
-        "support/ptg2_scanner/src/provider_graph_v4.rs",
     }
 
 
