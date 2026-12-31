@@ -3,12 +3,17 @@
 
 from __future__ import annotations
 
+import logging
 from collections import OrderedDict
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from typing import Any, Callable, Iterator, Mapping
+from typing import Any
+from uuid import uuid4
+from weakref import WeakKeyDictionary
 
 _UNSET = object()
+_LOGGER = logging.getLogger(__name__)
 
 
 class _ByteLRU:
@@ -125,12 +130,42 @@ _FINALIZER_ROOT_CACHE: OrderedDict[tuple[tuple[str, str], str, int], bool] = Ord
 _NPI_DICT_CACHE: OrderedDict[tuple[tuple[str, str], str, int, int], int | None] = OrderedDict()
 
 
+_ENGINE_BIND_TOKENS: WeakKeyDictionary[Any, str] = WeakKeyDictionary()
+
+
+def _session_bind_identity(session: Any) -> str | None:
+    """Return a GC-safe monotonic in-process token for a real SQLAlchemy engine bind."""
+    get_bind = getattr(session, "get_bind", None)
+    if not callable(get_bind):
+        return None
+    try:
+        bind = get_bind()
+    except Exception:
+        _LOGGER.debug("Skipping published snapshot cache scope because session bind lookup failed", exc_info=True)
+        return None
+    if bind is None:
+        return None
+    engine = getattr(bind, "sync_engine", None) or getattr(bind, "engine", None) or bind
+    resolved = getattr(engine, "sync_engine", None) or engine
+    try:
+        token = _ENGINE_BIND_TOKENS.get(resolved)
+        if token is None:
+            token = uuid4().hex
+            _ENGINE_BIND_TOKENS[resolved] = token
+        return token
+    except TypeError:
+        info = getattr(resolved, "info", None)
+        if isinstance(info, dict):
+            return str(info.setdefault("_ptg_cache_bind_token", uuid4().hex))
+        return None
+
+
 @contextmanager
 def candidate_audit_cache_scope(
     *,
     snapshot_id: str,
     plan_digest: str,
-) -> Iterator[tuple[str, str]]:
+) -> Generator[tuple[str, str]]:
     """Activate immutable block/pack/dictionary caching for one audit partition."""
     scope = (str(snapshot_id), str(plan_digest))
     token = _ACTIVE_CACHE_SCOPE.set(scope)
@@ -140,8 +175,38 @@ def candidate_audit_cache_scope(
         _ACTIVE_CACHE_SCOPE.reset(token)
 
 
+@contextmanager
+def published_snapshot_cache_scope(
+    session: Any,
+    *,
+    snapshot_id: str,
+    shared_snapshot_key: int,
+) -> Generator[tuple[str, str] | None]:
+    """Activate bounded immutable caching for a live published sealed snapshot."""
+    existing = _ACTIVE_CACHE_SCOPE.get()
+    if existing is not None:
+        yield existing
+        return
+    session_info = getattr(session, "info", None)
+    if isinstance(session_info, dict) and (
+        session_info.get("ptg_snapshot_candidate_reads") or session_info.get("ptg2_local_read_bindings")
+    ):
+        yield None
+        return
+    bind_token = _session_bind_identity(session)
+    if bind_token is None:
+        yield None
+        return
+    scope = (f"published:{bind_token}:{snapshot_id}", f"skey:{int(shared_snapshot_key)}")
+    token = _ACTIVE_CACHE_SCOPE.set(scope)
+    try:
+        yield scope
+    finally:
+        _ACTIVE_CACHE_SCOPE.reset(token)
+
+
 def active_candidate_audit_cache_scope() -> tuple[str, str] | None:
-    """Return the active candidate-audit cache scope, or None outside partitions."""
+    """Return the active candidate-audit or published-snapshot cache scope."""
     return _ACTIVE_CACHE_SCOPE.get()
 
 

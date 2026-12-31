@@ -652,6 +652,7 @@ def clear_pricing_catalog_cache() -> None:
     """Clear pricing table/column and precomputed-estimate availability caches."""
     _PRICING_TABLE_EXISTS_CACHE.clear()
     _PRICING_TABLE_COLUMNS_CACHE.clear()
+    _ZIP_CONTEXT_CACHE.clear()
     clear_reader_metadata_cache()
 
 
@@ -660,6 +661,10 @@ _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS = 2048
 _ZIP_RADIUS_ROWS_CACHE: OrderedDict[
     tuple[str, float, str, int],
     tuple[float, tuple[dict[str, Any], ...]],
+] = OrderedDict()
+_ZIP_CONTEXT_CACHE: OrderedDict[
+    tuple[str, str],
+    tuple[float, dict[str, Any]],
 ] = OrderedDict()
 _PROCEDURE_TAXONOMY_EVIDENCE_CACHE_TTL_SECONDS = 300.0
 _PROCEDURE_TAXONOMY_EVIDENCE_CACHE_MAX_KEYS = 512
@@ -765,10 +770,47 @@ def _zip_radius_rows_cache_put(key: tuple[str, float, str, int], rows: list[dict
         _ZIP_RADIUS_ROWS_CACHE.popitem(last=False)
 
 
+def _zip_context_cache_key(session: Any, normalized_zip: str) -> tuple[str, str] | None:
+    from process.ptg_parts.ptg2_candidate_audit_cache import _session_bind_identity
+
+    bind_token = _session_bind_identity(session)
+    if bind_token is None:
+        return None
+    return (bind_token, normalized_zip)
+
+
+def _zip_context_cache_get(key: tuple[str, str]) -> dict[str, Any] | None:
+    if _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS <= 0 or _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS <= 0:
+        return None
+    cached = _ZIP_CONTEXT_CACHE.get(key)
+    if cached is None:
+        return None
+    cached_at, cached_payload = cached
+    if (time.monotonic() - cached_at) > _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS:
+        _ZIP_CONTEXT_CACHE.pop(key, None)
+        return None
+    _ZIP_CONTEXT_CACHE.move_to_end(key)
+    return dict(cached_payload)
+
+
+def _zip_context_cache_put(key: tuple[str, str], payload: dict[str, Any]) -> None:
+    if _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS <= 0 or _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS <= 0:
+        return
+    _ZIP_CONTEXT_CACHE[key] = (time.monotonic(), dict(payload))
+    _ZIP_CONTEXT_CACHE.move_to_end(key)
+    while len(_ZIP_CONTEXT_CACHE) > _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS:
+        _ZIP_CONTEXT_CACHE.popitem(last=False)
+
+
 async def _lookup_zip_context(session, zip5: str | None) -> dict[str, Any] | None:
     normalized_zip = _normalize_zip5(zip5)
     if not normalized_zip:
         return None
+    cache_key = _zip_context_cache_key(session, normalized_zip)
+    if cache_key is not None:
+        cached_payload = _zip_context_cache_get(cache_key)
+        if cached_payload is not None:
+            return cached_payload
     lookup_result = await session.execute(
         select(
             geo_zip_table.c.zip_code.label("zip5"),
@@ -780,16 +822,18 @@ async def _lookup_zip_context(session, zip5: str | None) -> dict[str, Any] | Non
         .where(geo_zip_table.c.zip_code == normalized_zip)
         .limit(1),
     )
-    row = lookup_result.first()
-    if row is None:
+    zip_row = lookup_result.first()
+    if zip_row is None:
         return None
-    payload = _row_to_dict(row)
-    payload["zip5"] = _normalize_zip5(payload.get("zip5")) or normalized_zip
-    payload["state"] = str(payload.get("state") or "").strip().upper() or None
-    payload["city_lower"] = str(payload.get("city_lower") or "").strip().lower() or None
-    payload["latitude"] = _as_float(payload.get("latitude"))
-    payload["longitude"] = _as_float(payload.get("longitude"))
-    return payload
+    zip_context = _row_to_dict(zip_row)
+    zip_context["zip5"] = _normalize_zip5(zip_context.get("zip5")) or normalized_zip
+    zip_context["state"] = str(zip_context.get("state") or "").strip().upper() or None
+    zip_context["city_lower"] = str(zip_context.get("city_lower") or "").strip().lower() or None
+    zip_context["latitude"] = _as_float(zip_context.get("latitude"))
+    zip_context["longitude"] = _as_float(zip_context.get("longitude"))
+    if cache_key is not None:
+        _zip_context_cache_put(cache_key, zip_context)
+    return zip_context
 
 
 def _zip_radius_entries(query_result, normalized_zip, state_filter, anchor):

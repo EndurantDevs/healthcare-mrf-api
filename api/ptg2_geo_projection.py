@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from functools import partial
 from uuid import UUID
 
@@ -20,6 +22,41 @@ GEO_EVIDENCE_SOURCE_IDS = (
     GEO_EVIDENCE_MRF,
     GEO_EVIDENCE_CMS,
 )
+
+
+@dataclass(frozen=True)
+class GeoProjectionValidity:
+    """Request-scoped logical freshness proof for precomputed address assurance."""
+
+    schema_name: str
+    state_valid: bool = False
+    point_valid: bool = False
+    npi_valid: bool = False
+
+
+_PROJECTION_VALIDITY: ContextVar[GeoProjectionValidity | None] = ContextVar(
+    "provider_geo_projection_validity",
+    default=None,
+)
+
+
+def active_geo_projection_validity(schema_name: str) -> GeoProjectionValidity | None:
+    """Return the active request-scoped freshness proof when it matches schema_name."""
+    validity = _PROJECTION_VALIDITY.get()
+    if validity is not None and validity.schema_name == schema_name:
+        return validity
+    return None
+
+
+def set_geo_projection_validity(validity: GeoProjectionValidity | None) -> Token[GeoProjectionValidity | None]:
+    """Bind request-scoped projection validity for the current async context."""
+    return _PROJECTION_VALIDITY.set(validity)
+
+
+def reset_geo_projection_validity(token: Token[GeoProjectionValidity | None]) -> None:
+    """Restore the previous request-scoped projection validity."""
+    _PROJECTION_VALIDITY.reset(token)
+
 
 _SQL_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,62}$")
 _PROJECTION_DEPENDENCIES = (
@@ -618,23 +655,101 @@ def legacy_evidence_source_id_sql(
     )
 
 
+def projection_generation_probe_sql(
+    schema_name: str,
+    *,
+    include_npi_generation: bool,
+) -> str:
+    """Validate base-table storage for live/dependency relations and read NPPES generation."""
+    schema_name = _sql_identifier(schema_name, field_name="address schema")
+    npi_gen_sql = (
+        f"(SELECT jsonb_build_array(origin_lineage_id::text, origin_generation) "
+        f"FROM {schema_name}.npi_result_generation "
+        f"WHERE origin_lineage_id IS NOT NULL AND origin_generation > 0 LIMIT 1)"
+        if include_npi_generation
+        else "NULL::jsonb"
+    )
+    return f"""SELECT
+        (
+            SELECT COUNT(*) = :expected_count
+              FROM pg_catalog.pg_class AS c
+             WHERE c.oid = ANY(
+                 ARRAY(
+                     SELECT to_regclass(ref)
+                       FROM unnest(CAST(:relation_refs AS text[])) AS refs(ref)
+                 )
+             )
+               AND c.oid IS NOT NULL
+               AND c.relkind = 'r'
+               AND c.relpersistence = 'p'
+               AND NOT c.relispartition
+        ) AS all_plain_heaps,
+        {npi_gen_sql} AS npi_generation"""
+
+
 def projected_evidence_level_sql(
     alias: str,
     *,
     schema_name: str,
     legacy_level_sql: str,
 ) -> str:
-    """Recheck source semantics until a portable logical freshness proof is available."""
-    _sql_identifier(alias, field_name="unified address alias")
-    _sql_identifier(schema_name, field_name="address schema")
+    """Short-circuit verified NPPES rows via logical generation while keeping mutable sources current."""
+    alias = _sql_identifier(alias, field_name="unified address alias")
+    schema_name = _sql_identifier(schema_name, field_name="address schema")
+    validity = active_geo_projection_validity(schema_name)
+    if validity is not None and validity.npi_valid:
+        return (
+            f"(CASE WHEN {alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
+            f"AND {alias}.geo_evidence_source_id = {GEO_EVIDENCE_NPPES} "
+            f"THEN 'nppes_registry_address' ELSE ({legacy_level_sql}) END)"
+        )
     return f"({legacy_level_sql})"
 
 
 def projected_evidence_available_sql(alias: str, *, schema_name: str) -> str:
-    """Named metadata alone cannot authorize skipping current source evidence."""
-    _sql_identifier(alias, field_name="unified address alias")
-    _sql_identifier(schema_name, field_name="address schema")
+    """Authorize skipping source probes only for NPPES-admitted rows backed by current logical generation."""
+    alias = _sql_identifier(alias, field_name="unified address alias")
+    schema_name = _sql_identifier(schema_name, field_name="address schema")
+    validity = active_geo_projection_validity(schema_name)
+    if validity is not None and validity.npi_valid:
+        return (
+            f"({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
+            f"AND {alias}.geo_evidence_source_id = {GEO_EVIDENCE_NPPES})"
+        )
     return "FALSE"
+
+
+def projected_assured_address_sql(
+    alias: str,
+    *,
+    schema_name: str,
+    unified_table_name: str = "entity_address_unified",
+    dependency_bindings=None,
+) -> str | None:
+    """Return short-circuiting assured-address SQL when NPPES logical generation is verified."""
+    alias = _sql_identifier(alias, field_name="unified address alias")
+    schema_name = _sql_identifier(schema_name, field_name="address schema")
+    unified_table_name = _sql_identifier(unified_table_name, field_name="unified address table")
+    validity = active_geo_projection_validity(schema_name)
+    if validity is None or not validity.npi_valid:
+        return None
+    nppes_sql = _legacy_nppes_evidence_sql(alias, schema_name, dependency_bindings=dependency_bindings)
+    mrf_sql = _legacy_mrf_evidence_sql(alias, schema_name, dependency_bindings=dependency_bindings)
+    cms_sql = _legacy_cms_evidence_sql(
+        alias,
+        schema_name,
+        unified_table_name,
+        dependency_bindings=dependency_bindings,
+    )
+    return (
+        f"(({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
+        f"AND {alias}.geo_evidence_source_id = {GEO_EVIDENCE_NPPES}) "
+        f"OR (NOT ({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
+        f"AND {alias}.geo_evidence_source_id IN ({GEO_EVIDENCE_NONE}, {GEO_EVIDENCE_MRF}, {GEO_EVIDENCE_CMS})) "
+        f"AND ({nppes_sql})) "
+        f"OR ({mrf_sql}) "
+        f"OR ({cms_sql}))"
+    )
 
 
 def projected_boolean_sql(
@@ -650,6 +765,9 @@ def projected_boolean_sql(
     schema_name = _sql_identifier(schema_name, field_name="address schema")
     if column_name != "geo_point_coherent":
         return f"({legacy_sql})"
+    validity = active_geo_projection_validity(schema_name)
+    if validity is not None and validity.point_valid:
+        return f"({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} AND {alias}.geo_point_coherent IS TRUE)"
     return f"""CASE
         WHEN {alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION}
          AND {alias}.{column_name} IS NOT NULL
@@ -673,6 +791,8 @@ __all__ = [
     "GEO_ASSURANCE_VERSION",
     "GEO_ASSURANCE_STATE_TABLE",
     "GEO_EVIDENCE_SOURCE_IDS",
+    "GeoProjectionValidity",
+    "active_geo_projection_validity",
     "evidence_level_case_sql",
     "evidence_level_from_source_id_sql",
     "evidence_source_id_case_sql",
@@ -680,6 +800,7 @@ __all__ = [
     "legacy_evidence_source_id_sql",
     "mrf_lineage_complete_sql",
     "nonblank_array_value_sql",
+    "projected_assured_address_sql",
     "projected_boolean_sql",
     "projected_evidence_available_sql",
     "projected_evidence_level_sql",
@@ -689,8 +810,11 @@ __all__ = [
     "projection_named_dependency_lock_sql",
     "projection_named_dependency_match_sql",
     "projection_evidence_ctes_sql",
+    "projection_generation_probe_sql",
     "projection_relation_signature_sql",
     "projection_state_available_sql",
+    "reset_geo_projection_validity",
+    "set_geo_projection_validity",
     "validate_projection_dependency_bindings",
     "validate_projection_dependency_qnames",
 ]

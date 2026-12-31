@@ -21,11 +21,12 @@ from sqlalchemy import text
 
 from api import ptg2_geo_projection as geo_projection
 from api.plan_pricing_projection_contract import address_provenance_sql
-from api.ptg2_address_assurance_sql import UNIFIED_ASSURED_LOCATION_CTES_SQL as _UNIFIED_ASSURED_LOCATION_CTES_SQL
 from api.ptg2_address_assurance_sql import (
+    _ZCTA_ZIP5_MAX_RADIUS_MILES,
     build_unified_located_scan_sql,
     trim_unpaged_assured_location_sql,
 )
+from api.ptg2_address_assurance_sql import UNIFIED_ASSURED_LOCATION_CTES_SQL as _UNIFIED_ASSURED_LOCATION_CTES_SQL
 from api.ptg2_address_policy import address_display_rank_sql
 from api.ptg2_response import _coerce_json_payload
 from api.ptg2_serving_utils import _row_mapping
@@ -51,11 +52,13 @@ from api.ptg_serving.address.models import (
 )
 from api.ptg_serving.compat import serving_override
 from api.ptg_serving.hydration.membership_templates import (
+    _MEMBERSHIP_CANDIDATE_NPI_SQL,
     _MEMBERSHIP_KNN_SPARSE_SCOPE_LIMIT,
     _MEMBERSHIP_LOCATION_KNN_SQL,
     _MEMBERSHIP_LOCATION_SQL,
     _MEMBERSHIP_NPI_SQL,
     _MEMBERSHIP_UNIFIED_ASSURED_LOCATION_SQL,
+    _MEMBERSHIP_ZCTA_NPI_SQL,
     _enable_serial_knn_planning,
     _MembershipLocationQuery,
     _restore_knn_planning,
@@ -866,6 +869,85 @@ def _unpaged_membership_location_sql(query_context: _MembershipLocationQuery) ->
         sql.replace(window, ""),
         uses_unified=_is_unified_address_table(complete_context.address_table),
         location_hash_sql=_ptg2_address_location_hash_sql("ranked", complete_context.address_table),
+    )
+
+
+def _fenced_bbox_address_filter_sql(query_context: _MembershipLocationQuery) -> str:
+    """Fence PostGIS ST_DWithin and prepend a cheap degree envelope on selective NPI scans."""
+    filter_sql = query_context.address_only_filter_sql or query_context.address_filter_sql or "TRUE"
+    filter_sql = filter_sql.replace("addr.npi = ANY(CAST(:candidate_npis AS bigint[]))", "TRUE")
+    dwithin_sql = _ptg2_geo_dwithin_sql("addr.lat", "addr.long")
+    if dwithin_sql in filter_sql:
+        if "geo_min_lat" in query_context.parameter_map:
+            replacement = (
+                "(addr.lat::double precision BETWEEN CAST(:geo_min_lat AS double precision) "
+                "AND CAST(:geo_max_lat AS double precision) "
+                "AND addr.long::double precision BETWEEN CAST(:geo_min_long AS double precision) "
+                "AND CAST(:geo_max_long AS double precision) "
+                f"AND (SELECT {dwithin_sql} OFFSET 0))"
+            )
+        else:
+            replacement = f"(SELECT {dwithin_sql} OFFSET 0)"
+        filter_sql = filter_sql.replace(dwithin_sql, replacement, 1)
+    return filter_sql
+
+
+def _sc_provider_filter_sql(query_context: _MembershipLocationQuery) -> str:
+    """Rebind NPI-only provider predicates onto the snapshot scope alias."""
+    provider_filter_sql = query_context.provider_filter_sql or "TRUE"
+    if provider_filter_sql == "TRUE":
+        return "TRUE"
+    return provider_filter_sql.replace("addr.npi", "sc.npi")
+
+
+def _membership_candidate_npi_sql(query_context: _MembershipLocationQuery) -> str:
+    """Render a lightweight fenced EXISTS semi-join for candidate NPI eligibility."""
+    return _MEMBERSHIP_CANDIDATE_NPI_SQL.format(
+        address_table=query_context.address_table,
+        npi_scope_table=query_context.npi_scope_table,
+        sc_provider_filter_sql=_sc_provider_filter_sql(query_context),
+        fenced_address_filter_sql=_fenced_bbox_address_filter_sql(query_context),
+        address_assurance_sql=query_context.address_assurance_sql,
+    )
+
+
+def _can_use_zcta_reverse_npi_scan(query_context: _MembershipLocationQuery) -> bool:
+    """Return whether bounded reverse-geo NPI lookup can use the non-KNN ZCTA plan."""
+    if (
+        not query_context.zcta_relation_sql
+        or query_context.address_filter_sql is None
+        or query_context.address_assurance_sql == "TRUE"
+        or not _is_unified_address_table(query_context.address_table)
+        or "geo_min_lat" not in query_context.parameter_map
+        or "candidate_npis" in query_context.parameter_map
+    ):
+        return False
+    try:
+        radius_miles = float(query_context.parameter_map.get("geo_radius_miles") or 0.0)
+    except TypeError, ValueError:
+        return False
+    return (
+        0.0 < radius_miles <= _ZCTA_ZIP5_MAX_RADIUS_MILES
+        and query_context.has_spatial_identity_coherence
+        and "addr.type IN ('primary', 'secondary', 'practice', 'site')" in query_context.address_filter_sql
+    )
+
+
+def _membership_zcta_npi_sql(query_context: _MembershipLocationQuery) -> str:
+    """Render a 2-ring ZCTA-driven distinct-NPI reverse-geo scan without KNN or JSONB."""
+    exact_zip_union_sql = (
+        "\n        UNION ALL\n        SELECT CAST(:zip5 AS varchar) AS zip5, 0.0::double precision AS zip_dist_sq"
+        if "zip5" in query_context.parameter_map
+        else ""
+    )
+    return _MEMBERSHIP_ZCTA_NPI_SQL.format(
+        zcta_relation_sql=query_context.zcta_relation_sql,
+        exact_zip_union_sql=exact_zip_union_sql,
+        address_table=query_context.address_table,
+        npi_scope_table=query_context.npi_scope_table,
+        sc_provider_filter_sql=_sc_provider_filter_sql(query_context),
+        fenced_address_filter_sql=_fenced_bbox_address_filter_sql(query_context),
+        address_assurance_sql=query_context.address_assurance_sql,
     )
 
 

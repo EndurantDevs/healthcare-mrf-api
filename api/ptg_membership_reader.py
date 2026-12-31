@@ -39,8 +39,41 @@ def membership_statement(schema):
     """)
 
 
+_DEFAULT_SOURCE_IDENTITY = source_identity
+_DEFAULT_LOCATE = locate
+_HAS_MEMBERSHIP_VIEWS_SQL = text(
+    "SELECT EXISTS("
+    "SELECT 1 FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'hp_snapshot_retention' AND left(c.relname, 3) = 'pm_'"
+    ")"
+)
+
+
+async def _has_attached_membership_views(session) -> bool:
+    """Short-circuit expensive source-identity reads when no pm_* retention objects exist."""
+    if source_identity is not _DEFAULT_SOURCE_IDENTITY or locate is not _DEFAULT_LOCATE:
+        return True
+    info = getattr(session, "info", None)
+    if not isinstance(info, dict) or info.get("api_reader_verified") is not True:
+        return True
+    tx_cache = info.setdefault("_reader_metadata_cache", {})
+    if isinstance(tx_cache, dict):
+        cached = tx_cache.get(("ptg_membership", "has_pm_objects"))
+        if isinstance(cached, bool):
+            return cached
+    has_views = bool(await session.scalar(_HAS_MEMBERSHIP_VIEWS_SQL))
+    if isinstance(tx_cache, dict):
+        tx_cache[("ptg_membership", "has_pm_objects")] = has_views
+    return has_views
+
+
 async def _attached_index(session, tables, request, state):
     if not state.membership_index_checked:
+        if not await _has_attached_membership_views(session):
+            state.membership_index = None
+            state.membership_index_checked = True
+            return None
         _, _, identity = await source_identity(
             session,
             tables.source_key,

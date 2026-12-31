@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
 from api.ptg2_response import _is_request_flag_enabled
@@ -13,10 +14,13 @@ from api.ptg_serving.address.models import (
     _is_unified_address_table,
 )
 from api.ptg_serving.address.provenance import (
+    _can_use_zcta_reverse_npi_scan,
     _execute_membership_location_sql,
     _hydrate_address_provenance,
+    _membership_candidate_npi_sql,
     _membership_location_sql,
     _membership_npi_sql,
+    _membership_zcta_npi_sql,
 )
 from api.ptg_serving.compat import serving_override
 from api.ptg_serving.hydration.membership_sql import _membership_location_query
@@ -130,6 +134,49 @@ async def _membership_location_rows(
     )
 
 
+def _select_npi_lookup_strategy(
+    query_context: Any,
+    *,
+    candidate_npis: tuple[int, ...] | None,
+    limit: int,
+    offset: int,
+) -> tuple[str | None, Any, bool]:
+    """Choose the SQL template and execution context for a lightweight NPI lookup."""
+    is_zcta_reverse = candidate_npis is None and offset == 0 and _can_use_zcta_reverse_npi_scan(query_context)
+    is_candidate_semi_join = (
+        candidate_npis is not None
+        and offset == 0
+        and query_context.address_filter_sql is not None
+        and query_context.knn_order_sql is None
+        and _is_unified_address_table(query_context.address_table)
+        and query_context.address_assurance_sql != "TRUE"
+    )
+    if is_zcta_reverse:
+        query_context.parameter_map["probe_limit_plus_one"] = max(int(limit), 1) + 1
+        return _membership_zcta_npi_sql(query_context), replace(query_context, knn_order_sql=None), True
+    if is_candidate_semi_join:
+        return _membership_candidate_npi_sql(query_context), query_context, False
+    if (
+        query_context.address_filter_sql is None
+        or query_context.knn_order_sql is not None
+        or not _is_unified_address_table(query_context.address_table)
+        or query_context.address_assurance_sql == "TRUE"
+        or (candidate_npis is None and query_context.taxonomy_index_sql is not None)
+    ):
+        return None, query_context, False
+    return _membership_npi_sql(query_context), query_context, False
+
+
+def _empty_evidence_probe_rows(npi_rows: list[dict[str, Any]], *, limit: int) -> list[dict[str, Any]]:
+    """Preserve exact source-exhausted semantics when entity_address_evidence is unavailable."""
+    raw_source_exhausted = next(
+        (bool(npi_row["_ptg_source_exhausted"]) for npi_row in npi_rows if "_ptg_source_exhausted" in npi_row),
+        None,
+    )
+    is_exhausted = raw_source_exhausted if raw_source_exhausted is not None else len(npi_rows) < max(int(limit), 1)
+    return [{"_ptg_probe_empty": True, "_ptg_source_exhausted": is_exhausted}]
+
+
 async def _membership_npi_rows(
     session,
     serving_tables: PTG2ServingTables,
@@ -140,7 +187,6 @@ async def _membership_npi_rows(
     offset: int = 0,
 ) -> list[dict[str, Any]] | None:
     """Read only source-assured NPIs for location eligibility checks."""
-
     if candidate_npis == ():
         return []
     query_context = await serving_override("_membership_location_query", _membership_location_query)(
@@ -153,13 +199,10 @@ async def _membership_npi_rows(
     )
     if query_context is None:
         return None
-    if (
-        query_context.address_filter_sql is None
-        or query_context.knn_order_sql is not None
-        or not _is_unified_address_table(query_context.address_table)
-        or query_context.address_assurance_sql == "TRUE"
-        or (candidate_npis is None and query_context.taxonomy_index_sql is not None)
-    ):
+    npi_sql, exec_context, is_zcta_reverse = _select_npi_lookup_strategy(
+        query_context, candidate_npis=candidate_npis, limit=limit, offset=offset
+    )
+    if npi_sql is None:
         return await serving_override("_membership_location_rows", _membership_location_rows)(
             session,
             serving_tables,
@@ -169,22 +212,13 @@ async def _membership_npi_rows(
             offset=offset,
         )
     npi_rows = await serving_override("_execute_membership_location_sql", _execute_membership_location_sql)(
-        session,
-        query_context,
-        _membership_npi_sql(query_context),
-        offset=offset,
+        session, exec_context, npi_sql, offset=offset
     )
+    if is_zcta_reverse and npi_rows and all(npi_row.get("npi") is None for npi_row in npi_rows):
+        return []
     schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
     if npi_rows and not await serving_override("_is_relation_available", _is_relation_available)(
-        session,
-        f"{schema}.entity_address_evidence",
+        session, f"{schema}.entity_address_evidence"
     ):
-        if candidate_npis is None:
-            return [
-                {
-                    "_ptg_probe_empty": True,
-                    "_ptg_source_exhausted": len(npi_rows) < max(int(limit), 1),
-                }
-            ]
-        return []
+        return _empty_evidence_probe_rows(npi_rows, limit=limit) if candidate_npis is None else []
     return npi_rows

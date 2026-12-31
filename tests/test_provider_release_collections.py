@@ -3,14 +3,13 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock
 
 import pytest
 from sanic import response
 from sanic.exceptions import SanicException
 
-from api import billing_search_http, custom_import_plan_sql, provider_billing_network_read
+from api import billing_search_http, provider_billing_network_read
 from api import custom_import_provider_service_http as service
 from api.billing_search_transport_contract import _framed_sha256
 from api.endpoint import network_catalog as endpoint
@@ -278,26 +277,17 @@ async def test_group_failure_restores_reader_and_policy(boundary, monkeypatch, f
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("selector", ["plan_release_id", "plan_id", "plan_external_id", "source_key", "snapshot_id"])
-async def test_service_selector_prepares_temp_tables_before_reader(boundary, monkeypatch, selector):
-    events = []
-
-    @asynccontextmanager
-    async def prepared(*, temporary_setup):
-        assert temporary_setup is custom_import_plan_sql.prepare_plan_query_tables
-        assert not boundary.state.snapshots
-        events.append("prepare")
-        try:
-            yield
-        finally:
-            events.append("release")
+async def test_service_selector_skips_import_temp_tables_and_uses_read_snapshot(boundary, monkeypatch, selector):
+    async def forbidden_reader_session(*_args, **_kwargs):
+        raise AssertionError("non-import managed by-service reads must not allocate import temp tables")
 
     async def native(request, *, native_args):
-        assert events == ["prepare"] and boundary.state.active
+        assert boundary.state.active
         assert native_args.get(selector) == "exact-selector"
         return response.json({"items": []})
 
-    monkeypatch.setattr(provider.db, "reader_session", prepared)
+    monkeypatch.setattr(provider.db, "reader_session", forbidden_reader_session)
     monkeypatch.setattr(service, "_service_page", native)
     await _read(boundary, {"kind": "by-service", "native_query": {"code": "99213", selector: "exact-selector"}})
-    assert events == ["prepare", "release"]
+    assert boundary.state.snapshots == ["mrf"]
     assert not boundary.state.active and current_network_address_scope() is None

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, MutableMapping
+from collections import OrderedDict
+from collections.abc import MutableMapping
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import text
 
@@ -13,6 +15,16 @@ from api.ptg2_tables import PTG2_SCHEMA, snapshot_serving_tables
 from api.ptg2_types import PTG2ServingTables
 from process.ptg_parts.allowed_amounts import PTG2_ALLOWED_AMOUNT_CONTRACT
 from process.ptg_parts.domain import PTG2_DOMAIN_ALLOWED_AMOUNT
+
+_DEFAULT_SNAPSHOT_SERVING_TABLES = snapshot_serving_tables
+_RELEASE_BINDING_TABLES_CACHE_MAX = 256
+_RELEASE_BINDING_TABLES_CACHE: OrderedDict[tuple[str, str], PTG2ServingTables] = OrderedDict()
+
+
+def clear_release_binding_tables_cache() -> None:
+    """Clear live-revalidated serving-table descriptors cached for release bindings."""
+    _RELEASE_BINDING_TABLES_CACHE.clear()
+
 
 if TYPE_CHECKING:
     from api.plan_release_serving import PlanReleaseSnapshotBinding
@@ -93,15 +105,10 @@ def is_release_binding_serving_scope_exact(
     """Match the attested source and market plus a bound logical plan."""
 
     serving_plan_id = str(serving_tables.plan_id or "").strip()
-    serving_market_type = str(
-        serving_tables.plan_market_type or ""
-    ).strip().lower()
+    serving_market_type = str(serving_tables.plan_market_type or "").strip().lower()
     serving_source_key = str(serving_tables.source_key or "").strip().lower()
     return bool(
-        (
-            serving_plan_id in set(ein_plan_id_variants(binding.plan_id))
-            or binding.logical_scope_present is True
-        )
+        (serving_plan_id in set(ein_plan_id_variants(binding.plan_id)) or binding.logical_scope_present is True)
         and serving_market_type
         and serving_market_type == binding.plan_market_type.strip().lower()
         and serving_source_key
@@ -134,9 +141,7 @@ async def is_release_binding_serving_ready(
     session: Any,
     binding: PlanReleaseSnapshotBinding,
     *,
-    validated_serving_tables_by_snapshot_id: MutableMapping[
-        str, PTG2ServingTables
-    ] | None = None,
+    validated_serving_tables_by_snapshot_id: MutableMapping[str, PTG2ServingTables] | None = None,
     include_billing_tax_identity_source: bool = False,
 ) -> bool:
     """Validate selectors, strict V3 tables, scope, and role artifacts."""
@@ -163,7 +168,7 @@ async def is_release_binding_serving_ready(
             include_billing_tax_identity_source=True,
         )
     else:
-        serving_tables = await snapshot_serving_tables(session, binding.snapshot_id)
+        serving_tables = await _cached_or_loaded_release_serving_tables(session, binding.snapshot_id)
     if (
         str(serving_tables.snapshot_id or "").strip() != binding.snapshot_id
         or not serving_tables.uses_shared_blocks
@@ -171,7 +176,41 @@ async def is_release_binding_serving_ready(
     ):
         return False
     if validated_serving_tables_by_snapshot_id is not None:
-        validated_serving_tables_by_snapshot_id[
-            binding.snapshot_id
-        ] = serving_tables
+        validated_serving_tables_by_snapshot_id[binding.snapshot_id] = serving_tables
     return True
+
+
+async def _cached_or_loaded_release_serving_tables(
+    session: Any,
+    snapshot_id: str,
+) -> PTG2ServingTables:
+    """Reuse immutable serving-table descriptors after a 1-query live DB revalidation."""
+    info = getattr(session, "info", None)
+    if (
+        snapshot_serving_tables is not _DEFAULT_SNAPSHOT_SERVING_TABLES
+        or not isinstance(info, dict)
+        or info.get("api_reader_verified") is not True
+    ):
+        return await snapshot_serving_tables(session, snapshot_id)
+    from process.ptg_parts.ptg2_candidate_audit_cache import _session_bind_identity
+
+    bind_token = _session_bind_identity(session)
+    if bind_token is None:
+        return await snapshot_serving_tables(session, snapshot_id)
+    cache_key = (bind_token, snapshot_id)
+    cached = _RELEASE_BINDING_TABLES_CACHE.get(cache_key)
+    if cached is not None:
+        from api.ptg_serving.search.index import _is_cached_network_serving_tables_current
+
+        if await _is_cached_network_serving_tables_current(session, {snapshot_id: cached}):
+            if cache_key in _RELEASE_BINDING_TABLES_CACHE:
+                _RELEASE_BINDING_TABLES_CACHE.move_to_end(cache_key)
+            return cached
+        _RELEASE_BINDING_TABLES_CACHE.pop(cache_key, None)
+    serving_tables = await snapshot_serving_tables(session, snapshot_id)
+    if serving_tables.physical_binding is None:
+        _RELEASE_BINDING_TABLES_CACHE[cache_key] = serving_tables
+        _RELEASE_BINDING_TABLES_CACHE.move_to_end(cache_key)
+        while len(_RELEASE_BINDING_TABLES_CACHE) > _RELEASE_BINDING_TABLES_CACHE_MAX:
+            _RELEASE_BINDING_TABLES_CACHE.popitem(last=False)
+    return serving_tables

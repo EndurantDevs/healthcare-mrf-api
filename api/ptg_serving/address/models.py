@@ -174,7 +174,11 @@ def _safe_table_name(value: Any, *, default_schema: str = PTG2_SCHEMA) -> str | 
 
 async def _is_relation_available(session: Any, table_name: str) -> bool:
     """Probe optional reference-data relations, never snapshot serving layouts."""
+    from api.provider_profile_snapshot import snapshot_relation_available
 
+    pinned = snapshot_relation_available(table_name)
+    if pinned is not None:
+        return bool(pinned)
     try:
         result = await session.execute(
             text("SELECT to_regclass(:table_name)"),
@@ -341,7 +345,13 @@ def _geo_evidence_source_id_sql(evidence_level_sql: str) -> str:
 def _ptg2_geo_assured_address_sql(alias: str) -> str:
     """Require the same record-level evidence class returned to callers."""
 
-    return f"({serving_override('_ptg2_geo_evidence_level_sql', _ptg2_geo_evidence_level_sql)(alias)}) IS NOT NULL"
+    evidence_level_fn = serving_override("_ptg2_geo_evidence_level_sql", _ptg2_geo_evidence_level_sql)
+    if evidence_level_fn is _ptg2_geo_evidence_level_sql:
+        schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
+        projected = geo_projection.projected_assured_address_sql(alias, schema_name=schema)
+        if projected is not None:
+            return projected
+    return f"({evidence_level_fn(alias)}) IS NOT NULL"
 
 
 def _ptg2_provider_name_sql(alias: str = "n") -> str:

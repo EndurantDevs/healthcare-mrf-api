@@ -65,6 +65,7 @@ from api.ptg_serving.search.manifest_response import (
     _ptg2_source_provenance_for_rows,
 )
 from api.ptg_serving.v4_graph.sources import _v4_hot_prefix_limits
+from process.ptg_parts.ptg2_candidate_audit_cache import published_snapshot_cache_scope
 from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
 
 
@@ -608,18 +609,33 @@ async def search_ptg2_serving_table(
     """Serve a published snapshot through the strict shared V3 architecture."""
 
     mode_value = normalize_ptg2_mode(args.get("mode"))
+    candidate_audit_access = candidate_audit_access_from_args(args)
     tables = await serving_override("read_serving_tables", read_serving_tables)(
         session,
         snapshot_id,
         serving_tables=serving_tables,
-        candidate_audit_access=candidate_audit_access_from_args(args),
+        candidate_audit_access=candidate_audit_access,
     )
     serving_override("_require_strict_shared_v3", _require_strict_shared_v3)(tables)
     resolved_args_by_name = dict(args)
     if tables.source_key and not resolved_args_by_name.get("source_key"):
         resolved_args_by_name["source_key"] = tables.source_key
     scope = serving_override("v4_graph_request_scope", v4_graph_request_scope) if tables.uses_v4_graph else nullcontext
-    with scope():
+    shared_snapshot_key = getattr(tables, "shared_snapshot_key", None)
+    cache_ctx = (
+        published_snapshot_cache_scope(
+            session,
+            snapshot_id=snapshot_id,
+            shared_snapshot_key=int(shared_snapshot_key),
+        )
+        if (
+            candidate_audit_access is None
+            and getattr(tables, "physical_binding", None) is None
+            and shared_snapshot_key is not None
+        )
+        else nullcontext()
+    )
+    with cache_ctx, scope():
         return await serving_override("_search_manifest_serving_table", _search_manifest_serving_table)(
             session,
             snapshot_id,
