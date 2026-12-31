@@ -67,38 +67,61 @@ Run focused checks for the behavior you change, for example:
 pytest tests/test_healthcheck.py -q
 ```
 
-Run the fast Python correctness checks with pinned Ruff:
+Run the fast Python correctness, import-order, and formatting checks with pinned Ruff on changed Python files:
 
 ```bash
 uv pip install --require-hashes --only-binary=:all: -r requirements-quality.lock
-ruff check main.py api db process public_evidence service alembic scripts support tests
+ruff check tests/test_public_ci.py
 ruff check --select I tests/test_public_ci.py
 ruff format --check tests/test_public_ci.py
 ```
 
-Run the import-order and formatting checks on the Python files you changed.
-CI requires sorted imports and formatting for added or modified Python files.
-Unrelated historical files keep their existing readability baseline. Runtime
-import smoke tests and the existing contract tests run against locked application
-dependencies; they validate actual dependency APIs and source-module imports.
+`pyproject.toml` configures Ruff with `E9`, `F`, `W605`, `B006`, `B007`, `B904`,
+`ASYNC` (ignoring `ASYNC109` and `ASYNC240`), `UP`, and `RUF100`. CI checks
+every non-excluded added Python file cleanly against this rule set (honoring
+`extend-exclude` in `pyproject.toml`) and diffs modified files against their
+inherited base-commit findings, while requiring sorted imports (`I`) and
+formatting on every non-excluded added or modified Python file. Unrelated
+historical files retain their existing baseline rather than failing global runs.
+Runtime import smoke tests and the existing contract tests run against locked
+application dependencies; they validate actual dependency APIs and source-module
+imports.
 
-CI also checks eleven selected security, source, and publication contract modules
-with pinned ty 1.5.0 and its default diagnostics. uv manages the Python 3.14.7
-tool environment separately from the verified application dependencies, which ty
-uses to resolve real dependency APIs. A dependency-member canary checks that
-inference remains active before the pass. Ruff requires return annotations in
-these modules with ANN201, ANN202, ANN204, ANN205, and ANN206, including functions
-returning `None`; suppression comments cannot bypass this return guard.
+CI also runs pinned `ty 1.5.0` with its default diagnostics against:
 
-ty permits assigning a `None` result to an inferred variable, including results
-from functions annotated with `-> None`. This differs from Pylint's
-`assignment-from-no-return` warning. Return annotations and ty reject invalid
-consumption of those results, such as subscripting them or returning them from a
-function annotated to return `int`. Runtime import checks and contract tests remain
-part of CI alongside the static checks.
+- eleven selected security, source, and publication contract modules (which also
+  require complete return annotations via Ruff `ANN201`, `ANN202`, `ANN204`,
+  `ANN205`, and `ANN206`, including `-> None`, with `--ignore-noqa`),
+- tracked clean package roots (`db/models`, `process/registry`,
+  `scripts/readability`, `scripts/ci`, and `support/custom_import_preflight`), and
+- every newly added (or type-changed to a regular file) product Python module
+  under `main.py`, `api/`, `db/`, `process/`, `public_evidence/`, `service/`,
+  `scripts/`, or `support/`.
 
-The readability budget remains authoritative for naming, function size,
-complexity, and suppression policy.
+`uv` manages the Python 3.14.7 tool environment separately from the verified
+application dependencies, which `ty` uses to resolve real dependency APIs. A
+dependency-member canary checks that inference remains active before each pass.
+
+```bash
+uvx ty==1.5.0 check --config-file /dev/null --python "$(command -v python)" \
+  --extra-search-path support/custom_import_preflight \
+  --output-format concise --no-progress \
+  db/models process/registry scripts/readability scripts/ci support/custom_import_preflight
+```
+
+`ty` permits assigning a `None` result to an inferred variable, including
+results from functions annotated with `-> None`. Return annotations and `ty`
+reject invalid consumption of those results, such as subscripting them or
+returning them from a function annotated to return `int`. Runtime import checks
+and contract tests remain part of CI alongside the static checks.
+
+The readability budget documented in [docs/readability.md](docs/readability.md)
+remains authoritative for naming, function size, complexity, file-size and
+package-structure limits, and inline suppression policy:
+
+```bash
+python scripts/readability_budget.py --base origin/dev
+```
 
 GitHub CI is the required full-validation gate on the current pull request head.
 Do not run local pre-push suites or hooks. When a push is authorized, use
