@@ -4473,7 +4473,7 @@ def _nearby_cursor_scope(
         values.append(("network_access_scope_sha256", network_scope.access_scope_sha256 or ""))
         selection = network_scope.network_ids, network_scope.legacy_checksums, network_scope.excluded_network_ids
         values.append(("network_selection", selection))
-        po_npi.append_po_cursor_scope(values, network_scope, po_geo_source)
+    po_npi.append_po_cursor_scope(values, network_scope, po_geo_source)
     geo_office.append_office_cursor_scope(values, use_office_identity=use_office_identity, geo_source=office_geo_source)
     serialized = json.dumps(values, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -10195,7 +10195,7 @@ async def get_near_npi(
             and (not unified_cols or "entity_type" in unified_cols or min_score <= 0)
         ):
             provider_search = None
-        po_base_extra_filters = list(extra_filters) if (is_combined_po_geo or is_pure_po_geo) else None
+        po_base_extra_filters = po_npi.capture_geo_base_filters(extra_filters, active_network_scope)
         po_base_plan_pos = plan_filter_position
         po_geo_filter = (min_score, score_explicit, in_lat, in_long, radius, state_filter)
         plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
@@ -10310,7 +10310,7 @@ async def get_near_npi(
                         unified_cols,
                         claims_scope,
                     )
-                    if (is_combined_po_geo or is_pure_po_geo) and po_base_extra_filters is not None
+                    if po_base_extra_filters is not None
                     else None
                 ),
                 is_combined_po_geo=is_combined_po_geo,
@@ -10371,7 +10371,7 @@ async def get_near_npi(
                 first_page_search = (
                     initial_cursor is None
                     and bool(active_query.search_table_sql)
-                    and active_query.combined_po_branch is None
+                    and not active_query.has_multi_branches
                     and active_query.claims_scope is None
                     and not active_query.ilike_clause
                 )
@@ -10406,7 +10406,7 @@ async def get_near_npi(
                         and near_exact_npi is None
                         and not cursor_raw
                         and not is_count_only
-                        and nearby_query.combined_po_branch is None
+                        and not nearby_query.has_multi_branches
                     ),
                     list_connection_fn=_provider_list_connection,
                 )

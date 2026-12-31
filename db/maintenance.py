@@ -16,6 +16,7 @@ from db.provider_directory_schema import (
     ensure_provider_directory_pagination_root_identity,
 )
 from db.schema import DEFAULT_TARGET_SCHEMA, resolve_target_schema
+from process.custom_network_schema import ensure_custom_networks_schema_sync
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,13 @@ def _sync_structure(
             sync_conn,
             checkpoint_schema,
             sync_summary_by_kind,
+        )
+
+    if sync_conn is not None and callable(getattr(sync_conn, "execute", None)):
+        ensure_custom_networks_schema_sync(
+            sync_conn,
+            include_indexes=add_indexes,
+            summary=sync_summary_by_kind,
         )
 
 

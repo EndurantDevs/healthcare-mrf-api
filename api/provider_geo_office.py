@@ -898,6 +898,9 @@ def strip_internal_geo_office_fields(provider_results: Sequence[Any]) -> None:
 
 def apply_geo_office_identity(nearby_query: Any, *, min_score: int) -> Any:
     """Enable office.v1 on NearbySqlQuery when flag, score floor, enforced scores, projection, and non-PO all hold."""
+    has_extra_branches = bool(
+        getattr(nearby_query, "extra_geo_branches", ()) or getattr(nearby_query, "skip_primary_branch", False)
+    )
     has_enforced_scores = bool(
         getattr(nearby_query, "search_has_address_score", False)
         or getattr(nearby_query, "search_has_network_scores", False)
@@ -906,7 +909,7 @@ def apply_geo_office_identity(nearby_query: Any, *, min_score: int) -> Any:
         min_score=min_score,
         has_office_key=bool(getattr(nearby_query, "search_has_office_key", False)),
         has_search_projection=bool(getattr(nearby_query, "search_table_sql", None)),
-        is_combined_po=getattr(nearby_query, "combined_po_branch", None) is not None,
+        is_combined_po=(getattr(nearby_query, "combined_po_branch", None) is not None or has_extra_branches),
         has_enforced_score_floor=has_enforced_scores,
     )
     return replace(nearby_query, use_office_identity=use_office) if use_office else nearby_query

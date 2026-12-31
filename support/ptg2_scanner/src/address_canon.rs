@@ -1106,7 +1106,7 @@ fn is_pure_space_sep(sep: &str) -> bool {
     !sep.is_empty() && sep.bytes().all(|b| b.is_ascii_whitespace())
 }
 
-fn street_token_norm(value: &str) -> String {
+pub(crate) fn street_token_norm(value: &str) -> String {
     let lowered = value.to_ascii_lowercase();
     if is_numeric_compound_token(&lowered) {
         return lowered;
@@ -1552,6 +1552,14 @@ pub fn parse_street_and_unit_norm(
     let unit = unit_decision(first_line, second_line);
     let street = street_norm_from_text(&unit.street_text);
     (street, unit.unit)
+}
+
+/// Return the street portion with detected unit prefixes/suffixes peeled off.
+pub(crate) fn unit_decision_street_text(
+    first_line: Option<&str>,
+    second_line: Option<&str>,
+) -> String {
+    unit_decision(first_line, second_line).street_text
 }
 
 pub fn canonicalize_address(

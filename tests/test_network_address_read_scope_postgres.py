@@ -325,8 +325,10 @@ async def test_registered_http_wrapper_uses_verified_manifest_and_no_fallback(pr
         )
         assert update_rejected.status == 400
         assert update_rejected.headers["X-Network-Generation"] == str(generation_id)
-    _, absent = await app.asgi_client.get("/addresses?network_ids=2147483647", headers=headers_by_name)
+    _, absent = await app.asgi_client.get("/addresses?network_ids=1499999999", headers=headers_by_name)
     assert absent.status == 200 and absent.json == {"locations": []}
+    _, custom_forbidden = await app.asgi_client.get("/addresses?network_ids=2147483647", headers=headers_by_name)
+    assert custom_forbidden.status == 403
     _, retained = await app.asgi_client.get(
         f"/addresses?network_ids={network_id}&network_generation={generation_id}", headers=headers_by_name
     )

@@ -508,6 +508,34 @@ def _code_pricing_registry_entry() -> dict[str, Any]:
     return code_pricing_registry_entry(_membership_projection_registry_entry())
 
 
+def _custom_network_csv_registry_entry() -> dict[str, Any]:
+    return {
+        "name": "custom-network-csv",
+        "engine": ENGINE_NAME,
+        "family": "provider",
+        "kind": "control",
+        "lifecycle": "single",
+        "schedulable": False,
+        "cancelable": False,
+        "retryable": True,
+        "enqueue_adapter": "arq_single_job",
+        "queue": "arq:CustomNetworkCSV",
+        "depends_on": [],
+        "params_schema": [
+            {
+                "name": "job_id",
+                "opts": ["--job-id"],
+                "required": True,
+                "multiple": False,
+                "is_flag": False,
+                "type": "string",
+                "default": None,
+                "help": "Staged custom network CSV import job UUID.",
+            }
+        ],
+    }
+
+
 def importer_registry() -> list[dict[str, Any]]:
     """Describe the importer commands exposed by the public control API."""
 
@@ -544,6 +572,7 @@ def importer_registry() -> list[dict[str, Any]]:
             _plan_pricing_em_distance_registry_entry(),
             _membership_projection_registry_entry(),
             _code_pricing_registry_entry(),
+            _custom_network_csv_registry_entry(),
             em_attribution_registry_entry(ENGINE_NAME),
         )
     )

@@ -190,6 +190,33 @@ def _collection_read_snapshot(database, schema, kind):
     return provider_profile_read_snapshot(database, schema, include_detail=True)
 
 
+def _resolve_collection_custom_context(request, query, client_id):
+    if query.kind != "batch" and query.selector is None:
+        return None
+    from api.custom_network_read_scope import CustomNetworkRequestContext, extract_custom_network_headers
+
+    header_client_id, pinned_versions, client_rev = extract_custom_network_headers(request)
+    if header_client_id is not None and client_id is not None and header_client_id != client_id:
+        raise RegistryNetworkCatalogError("registry_network_catalog_request_invalid")
+    effective_client_id = header_client_id or client_id
+    if effective_client_id is None:
+        return None
+    return CustomNetworkRequestContext(effective_client_id, pinned_versions, client_rev)
+
+
+def _authorize_billing_collection(request, native_args, client_id):
+    from api import billing_search_http
+    from api import provider_billing_network_read as billing
+
+    try:
+        access, _ = billing.authorize_managed_billing_search(request, native_args=native_args)
+        billing.require_managed_billing_client(access, client_id)
+    except Exception as error:
+        raise SanicException(
+            "Provider data is unavailable.", status_code=billing_search_http._failure_status(error)
+        ) from None
+
+
 async def read_managed_provider_collection(
     request, query, *, excluded_network_ids, access_scope_sha256, organization_policy=None, client_id=None
 ):
@@ -202,16 +229,7 @@ async def read_managed_provider_collection(
         raise RegistryNetworkCatalogError("registry_network_catalog_request_invalid")
     try:
         if query.kind == "billing-search":
-            from api import billing_search_http
-            from api import provider_billing_network_read as billing
-
-            try:
-                access, _ = billing.authorize_managed_billing_search(request, native_args=native_args)
-                billing.require_managed_billing_client(access, client_id)
-            except Exception as error:
-                raise SanicException(
-                    "Provider data is unavailable.", status_code=billing_search_http._failure_status(error)
-                ) from None
+            _authorize_billing_collection(request, native_args, client_id)
         async with AsyncExitStack() as stack:
             if query.kind == "by-service" and any(
                 native_args.get(name)
@@ -223,6 +241,7 @@ async def read_managed_provider_collection(
             session = await stack.enter_async_context(
                 _collection_read_snapshot(provider.db, provider._runtime_db_schema(), query.kind)
             )
+            custom_context = _resolve_collection_custom_context(request, query, client_id)
             async with managed_provider_network_read_scope(
                 session,
                 selector=query.selector,
@@ -231,6 +250,7 @@ async def read_managed_provider_collection(
                 access_scope_sha256=access_scope_sha256,
                 organization_policy=organization_policy,
                 office_only=query.office_only,
+                custom_context=custom_context,
             ) as manifest:
                 with _request_reader(request, session):
                     document = await _collection_data(request, query, session, native_args, batch_params)

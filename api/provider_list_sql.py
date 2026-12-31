@@ -667,6 +667,7 @@ def _provider_indexed_location_address(scope, address_sql, schema, zip_code, cit
         scope is not None
         and scope.is_compact_network_selection
         and not getattr(scope, "has_provider_only", False)
+        and not getattr(scope, "has_custom_networks", False)
         and scope.manifest.supports_location_lookup
         and (zip_code or city_state)
     ):
@@ -757,6 +758,7 @@ def _provider_network_count_plan(
         or scope is None
         or not scope.is_compact_network_selection
         or getattr(scope, "has_provider_only", False)
+        or getattr(scope, "has_custom_networks", False)
     ):
         return None, address_sql, {}
     if not all(_COUNT_PROJECTION_CLAUSE.fullmatch(clause) for clause in address_clauses):
@@ -952,7 +954,7 @@ def _provider_plain_network_page(
             address_source=address_source,
             has_inferred_npi=has_inferred_npi,
         )
-    if getattr(scope, "has_provider_only", False):
+    if getattr(scope, "has_provider_only", False) or getattr(scope, "has_custom_networks", False):
         return None
     if scope is None or not scope.is_compact_network_selection or not scope.manifest.supports_location_lookup:
         if taxonomy_page[0] or address_source is None:
@@ -997,7 +999,10 @@ def _provider_page_access(
 ):
     """Choose NPI ordering and the office source for page discovery."""
     compact = (
-        scope is not None and scope.is_compact_network_selection and not getattr(scope, "has_provider_only", False)
+        scope is not None
+        and scope.is_compact_network_selection
+        and not getattr(scope, "has_provider_only", False)
+        and not getattr(scope, "has_custom_networks", False)
     )
     network_count = len(scope.network_ids) if compact else 0
     location_lookup = compact and scope.manifest.supports_location_lookup
