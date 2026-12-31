@@ -2,8 +2,11 @@
 """Modular subpackage for the Provider Directory FHIR importer."""
 
 from process.importers.provider_directory import acquisition as acquisition
+from process.importers.provider_directory import compat as compat
+from process.importers.provider_directory import ingestion as ingestion
 from process.importers.provider_directory import options as options
 from process.importers.provider_directory import pagination as pagination
+from process.importers.provider_directory import projection as projection
 from process.importers.provider_directory import publication as publication
 from process.importers.provider_directory.options import (
     ProviderDirectoryFhirCommandOptions as ProviderDirectoryFhirCommandOptions,
@@ -14,7 +17,10 @@ __all__ = (
     "ProviderDirectoryFhirCommandOptions",
     "acquisition",
     "bind_command_signature",
+    "compat",
+    "ingestion",
     "options",
     "pagination",
+    "projection",
     "publication",
 )
