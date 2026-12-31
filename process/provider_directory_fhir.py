@@ -51,8 +51,8 @@ from sqlalchemy.sql.sqltypes import JSON as SQLAlchemyJSON
 from yarl import URL
 
 from db.connection import ConnectionProxy
+from db.models import ImportRun as ImportRun
 from db.models import (
-    ImportRun,
     ProviderDirectoryAPIEndpoint,
     ProviderDirectoryBulkAcquisitionCheckpoint,
     ProviderDirectoryBulkOutputCheckpoint,
@@ -91,8 +91,6 @@ from db.plan_release_storage import storage_relation as storage_relation
 from process import provider_directory_address_overlay_keys as overlay_keys
 from process import provider_directory_anthem as anthem
 from process import provider_directory_anthem_partition as anthem_partition
-from process import provider_directory_bcbs_minnesota as bcbs_minnesota
-from process import provider_directory_bulk_parallel as bulk_parallel
 from process import provider_directory_capped_partition as capped_partition
 from process import provider_directory_christus as christus
 from process import provider_directory_cigna as cigna
@@ -101,7 +99,6 @@ from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
 from process import provider_directory_highmark as highmark
 from process import provider_directory_humana as humana
-from process import provider_directory_incremental_baseline as incremental_baseline
 from process import provider_directory_kaiser as kaiser
 from process import provider_directory_leaf_census as leaf_census
 from process import provider_directory_molina as molina
@@ -110,16 +107,13 @@ from process import provider_directory_network_traversal as network_traversal
 from process import provider_directory_pacificsource as pacificsource
 from process import provider_directory_postal_checkpoint as postal_checkpoint
 from process import provider_directory_profile as profile_artifact
-from process import provider_directory_profile_scope_copy as profile_scope_copy
-from process import provider_directory_resource_retry as rest_retry
 from process import provider_directory_selecthealth as selecthealth
 from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
-from process import provider_directory_timestamp_recovery as timestamp_recovery
 from process import provider_directory_uhc_scan as uhc_scan
 from process.control_cancel import ImportCancelledError as ImportCancelledError
 from process.control_cancel import raise_if_cancelled as raise_if_cancelled
-from process.control_lifecycle import mark_control_run
+from process.control_lifecycle import mark_control_run as mark_control_run
 from process.control_lifecycle import (
     suppress_control_run_heartbeat_persistence as suppress_control_run_heartbeat_persistence,
 )
@@ -3781,6 +3775,552 @@ from process.importers.provider_directory.capacity.checkpoints import (
 from process.importers.provider_directory.capacity.observation import (
     profile_control_custody as profile_control_custody,
 )
+from process.importers.provider_directory.endpoint_verification import (
+    _REVIEWED_PARTITION_GENERATION_METADATA_KEYS as _REVIEWED_PARTITION_GENERATION_METADATA_KEYS,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _REVIEWED_SUBSET_GENERATION_METADATA_KEYS as _REVIEWED_SUBSET_GENERATION_METADATA_KEYS,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_COUNTERS_DETAIL as PROVIDER_DIRECTORY_PROGRESS_COUNTERS_DETAIL,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_CATALOG as PROVIDER_DIRECTORY_PROGRESS_STAGE_CATALOG,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_ID_DETAIL as PROVIDER_DIRECTORY_PROGRESS_STAGE_ID_DETAIL,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_IDS as PROVIDER_DIRECTORY_PROGRESS_STAGE_IDS,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT as PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_ORDINAL_DETAIL as PROVIDER_DIRECTORY_PROGRESS_STAGE_ORDINAL_DETAIL,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_PROBE as PROVIDER_DIRECTORY_PROGRESS_STAGE_PROBE,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH as PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    PROVIDER_DIRECTORY_PROGRESS_STAGE_SOURCES as PROVIDER_DIRECTORY_PROGRESS_STAGE_SOURCES,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    SOURCE_CATALOG_STALE_TABLE_MODELS as SOURCE_CATALOG_STALE_TABLE_MODELS,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _accumulated_endpoint_dataset_rows as _accumulated_endpoint_dataset_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _alohr_graphql_acquisition_contract as _alohr_graphql_acquisition_contract,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _apply_provider_directory_progress_presentation as _apply_provider_directory_progress_presentation,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_compatible_twin_root_baseline as _assert_compatible_twin_root_baseline,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_empty_endpoint_dataset_orphan as _assert_empty_endpoint_dataset_orphan,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_empty_orphan_candidate_identity as _assert_empty_orphan_candidate_identity,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_matched_twin_root_dataset_proof as _assert_matched_twin_root_dataset_proof,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_no_conflicting_endpoint_candidate as _assert_no_conflicting_endpoint_candidate,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_persisted_reviewed_partition_generations as _assert_persisted_reviewed_partition_generations,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_persisted_reviewed_subset_generations as _assert_persisted_reviewed_subset_generations,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_practitioner_semantic_projection_as_of as _assert_practitioner_semantic_projection_as_of,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _assert_twin_root_resource_hash_contract as _assert_twin_root_resource_hash_contract,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _attach_provider_directory_endpoint_ids as _attach_provider_directory_endpoint_ids,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _bulk_export_mode_metrics as _bulk_export_mode_metrics,
+)
+from process.importers.provider_directory.endpoint_verification import _can_limit_accept_more as _can_limit_accept_more
+from process.importers.provider_directory.endpoint_verification import (
+    _candidate_hash_metadata as _candidate_hash_metadata,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _candidate_proof_resource_scope as _candidate_proof_resource_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _candidate_with_locked_twin_root_admission as _candidate_with_locked_twin_root_admission,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _checkpoint_candidate_dataset_id as _checkpoint_candidate_dataset_id,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _checkpoint_candidate_dataset_sql as _checkpoint_candidate_dataset_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _compatibility_storage_source as _compatibility_storage_source,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _compatible_twin_root_baseline as _compatible_twin_root_baseline,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _configured_catalog_protected_source_ids as _configured_catalog_protected_source_ids,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _current_endpoint_dataset_id as _current_endpoint_dataset_id,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _dataset_proof_resource_scope as _dataset_proof_resource_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _dataset_resource_hash_contract as _dataset_resource_hash_contract,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _dataset_semantic_projection_as_of as _dataset_semantic_projection_as_of,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _delete_source_catalog_rows_except as _delete_source_catalog_rows_except,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _delete_stale_provider_directory_source_catalog as _delete_stale_provider_directory_source_catalog,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _delete_stale_resource_rows as _delete_stale_resource_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _delete_stale_rows_with_seen_table as _delete_stale_rows_with_seen_table,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _discard_pagination_guard_connection as _discard_pagination_guard_connection,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _effective_resource_scan_concurrency as _effective_resource_scan_concurrency,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _empty_orphan_expected_metadata as _empty_orphan_expected_metadata,
+)
+from process.importers.provider_directory.endpoint_verification import _empty_resource_stats as _empty_resource_stats
+from process.importers.provider_directory.endpoint_verification import (
+    _empty_subset_resource_stats as _empty_subset_resource_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_batch_identity as _endpoint_dataset_batch_identity,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_candidate_id as _endpoint_dataset_candidate_id,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_candidate_metadata as _endpoint_dataset_candidate_metadata,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_candidate_upsert_sql as _endpoint_dataset_candidate_upsert_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_parent_metadata as _endpoint_dataset_parent_metadata,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_parent_proof_resource_scope as _endpoint_dataset_parent_proof_resource_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_parent_selected_resources as _endpoint_dataset_parent_selected_resources,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_state as _endpoint_dataset_state,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_dataset_write_scope as _endpoint_dataset_write_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _endpoint_verification_baseline_count_sql as _endpoint_verification_baseline_count_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _EndpointDatasetBatchIdentity as _EndpointDatasetBatchIdentity,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _ensure_endpoint_dataset_candidate as _ensure_endpoint_dataset_candidate,
+)
+from process.importers.provider_directory.endpoint_verification import _env_int as _env_int
+from process.importers.provider_directory.endpoint_verification import (
+    _group_resource_import_sources as _group_resource_import_sources,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _has_bound_resource_scan_checkpoint as _has_bound_resource_scan_checkpoint,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _has_empty_locked_candidate as _has_empty_locked_candidate,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _has_parallel_resource_transport as _has_parallel_resource_transport,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _incoming_semantic_dataset_rows_by_id as _incoming_semantic_dataset_rows_by_id,
+)
+from process.importers.provider_directory.endpoint_verification import _int_or_default as _int_or_default
+from process.importers.provider_directory.endpoint_verification import (
+    _is_admitted_profile_progress_written as _is_admitted_profile_progress_written,
+)
+from process.importers.provider_directory.endpoint_verification import _is_bool_or_default as _is_bool_or_default
+from process.importers.provider_directory.endpoint_verification import (
+    _is_embedded_twin_hash_contract_exact as _is_embedded_twin_hash_contract_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_finalized_semantic_outcome_exact as _is_finalized_semantic_outcome_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_finalized_semantic_twin_proof_exact as _is_finalized_semantic_twin_proof_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_finalized_subset_content_exact as _is_finalized_subset_content_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_nonnegative_resource_count as _is_nonnegative_resource_count,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_nonnegative_resource_count_map as _is_nonnegative_resource_count_map,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_ordinary_endpoint_candidate as _is_ordinary_endpoint_candidate,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_pagination_checkpoint_mode_enabled as _is_pagination_checkpoint_mode_enabled,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_private_candidate_blocking as _is_private_candidate_blocking,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_profile_progress_phase_admitted as _is_profile_progress_phase_admitted,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_publish_corroboration_enabled as _is_publish_corroboration_enabled,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_resource_fetch_complete_for_publish as _is_resource_fetch_complete_for_publish,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_reviewed_partition_generation_exact as _is_reviewed_partition_generation_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_reviewed_subset_generation_exact as _is_reviewed_subset_generation_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_source_catalog_stale_cleanup_enabled as _is_source_catalog_stale_cleanup_enabled,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_twin_root_proof_hash_exact as _is_twin_root_proof_hash_exact,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _is_twin_root_proof_lineage_exact as _is_twin_root_proof_lineage_exact,
+)
+from process.importers.provider_directory.endpoint_verification import _json_text_list as _json_text_list
+from process.importers.provider_directory.endpoint_verification import (
+    _linked_resource_flush_rows as _linked_resource_flush_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _lock_endpoint_dataset_candidate_admission as _lock_endpoint_dataset_candidate_admission,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _lock_endpoint_dataset_resource_family as _lock_endpoint_dataset_resource_family,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _locked_endpoint_verification_filter_sql as _locked_endpoint_verification_filter_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _locked_endpoint_verification_state as _locked_endpoint_verification_state,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _locked_endpoint_verification_state_sql as _locked_endpoint_verification_state_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _locked_private_verification_state as _locked_private_verification_state,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _mark_provider_directory_progress as _mark_provider_directory_progress,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _merged_semantic_dataset_payload as _merged_semantic_dataset_payload,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _open_pagination_checkpoint_guard_connection as _open_pagination_checkpoint_guard_connection,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_connection_guard as _pagination_checkpoint_connection_guard,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_context as _pagination_checkpoint_context,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_root_run_id as _pagination_checkpoint_root_run_id,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_row_mapping as _pagination_checkpoint_row_mapping,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_scope_identity as _pagination_checkpoint_scope_identity,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_strategy_version as _pagination_checkpoint_strategy_version,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _pagination_checkpoint_worker_guard as _pagination_checkpoint_worker_guard,
+)
+from process.importers.provider_directory.endpoint_verification import _pagination_url_hash as _pagination_url_hash
+from process.importers.provider_directory.endpoint_verification import (
+    _partition_fetch_concurrency as _partition_fetch_concurrency,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _partition_window_concurrency as _partition_window_concurrency,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _persist_compatible_resource_rows as _persist_compatible_resource_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _persist_endpoint_dataset_rows as _persist_endpoint_dataset_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _persist_provider_directory_progress as _persist_provider_directory_progress,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _prepared_resource_write_rows as _prepared_resource_write_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _private_verification_state_sql as _private_verification_state_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _profile_progress_payload as _profile_progress_payload,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_api_endpoint_row as _provider_directory_api_endpoint_row,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_endpoint_metadata as _provider_directory_endpoint_metadata,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_import_progress_pct as _provider_directory_import_progress_pct,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_import_progress_scope as _provider_directory_import_progress_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_progress_details as _provider_directory_progress_details,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_publish_artifact_targets as _provider_directory_publish_artifact_targets,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _provider_directory_publish_target_skipped as _provider_directory_publish_target_skipped,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_bulk_export_fetch_stats as _record_bulk_export_fetch_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_caresource_opaque_cursor_stats as _record_caresource_opaque_cursor_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_current_version_census_stats as _record_current_version_census_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_last_updated_partition_stats as _record_last_updated_partition_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_page_prefetch_stats as _record_page_prefetch_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_pagination_cooldown_stats as _record_pagination_cooldown_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_resource_completion as _record_resource_completion,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _record_resource_fetch_stats as _record_resource_fetch_stats,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _reserve_profile_progress as _reserve_profile_progress,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _reset_new_endpoint_candidate as _reset_new_endpoint_candidate,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resolve_protected_catalog_source_ids as _resolve_protected_catalog_source_ids,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resolved_resource_write_identity as _resolved_resource_write_identity,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_endpoint_signature as _resource_endpoint_signature,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_fetch_completeness_diagnostics as _resource_fetch_completeness_diagnostics,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_fetch_diagnostic as _resource_fetch_diagnostic,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_fetch_metric_total as _resource_fetch_metric_total,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_fetch_timing_diagnostic as _resource_fetch_timing_diagnostic,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_hash_contract_proof_scope as _resource_hash_contract_proof_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_import_group_key as _resource_import_group_key,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _resource_rows_with_location_contacts as _resource_rows_with_location_contacts,
+)
+from process.importers.provider_directory.endpoint_verification import _ResourceWriteIdentity as _ResourceWriteIdentity
+from process.importers.provider_directory.endpoint_verification import (
+    _retired_partition_candidate_nonblocking_sql as _retired_partition_candidate_nonblocking_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _retired_partition_predecessor_sql as _retired_partition_predecessor_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _retired_partition_source_contract_sql as _retired_partition_source_contract_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _retired_partition_source_profile_sql as _retired_partition_source_profile_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _safe_source_fetch_diagnostic as _safe_source_fetch_diagnostic,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _sanitized_server_issued_subset_execution_proof as _sanitized_server_issued_subset_execution_proof,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _scoped_partition_source_record as _scoped_partition_source_record,
+)
+from process.importers.provider_directory.endpoint_verification import _selected_resources as _selected_resources
+from process.importers.provider_directory.endpoint_verification import (
+    _selection_with_semantic_projection_as_of as _selection_with_semantic_projection_as_of,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _server_issued_subset_coverage as _server_issued_subset_coverage,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _server_issued_subset_internal_replay_evidence as _server_issued_subset_internal_replay_evidence,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _source_resource_fetch_order as _source_resource_fetch_order,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _source_resource_scan_concurrency as _source_resource_scan_concurrency,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _terminal_twin_successor_filter_sql as _terminal_twin_successor_filter_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _twin_root_baseline_proof as _twin_root_baseline_proof,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _twin_root_dataset_proof as _twin_root_dataset_proof,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _twin_root_dataset_proof_state as _twin_root_dataset_proof_state,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _TwinRootDatasetProofState as _TwinRootDatasetProofState,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _update_source_resource_import_metadata as _update_source_resource_import_metadata,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _upsert_deferred_resource_rows as _upsert_deferred_resource_rows,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _upsert_endpoint_dataset_candidate as _upsert_endpoint_dataset_candidate,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _upsert_provider_directory_source_rows as _upsert_provider_directory_source_rows,
+)
+from process.importers.provider_directory.endpoint_verification import _upsert_resource_rows as _upsert_resource_rows
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_current_version_census_lineage as _validate_current_version_census_lineage,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_finalized_content_proof as _validate_finalized_content_proof,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_finalized_subset_completion_pair as _validate_finalized_subset_completion_pair,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_provider_directory_endpoint_scope as _validate_provider_directory_endpoint_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_subset_coverage_totals as _validate_subset_coverage_totals,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_subset_dataset_coverage as _validate_subset_dataset_coverage,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_subset_resource_continuation as _validate_subset_resource_continuation,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_subset_resource_coverage as _validate_subset_resource_coverage,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_subset_resource_geometry as _validate_subset_resource_geometry,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validate_subset_unresolved_coverage as _validate_subset_unresolved_coverage,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_endpoint_candidate_blocks_admission_sql as _validated_endpoint_candidate_blocks_admission_sql,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_endpoint_dataset_resource_scope as _validated_endpoint_dataset_resource_scope,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_finalized_stored_proof as _validated_finalized_stored_proof,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_parent_subset_completion_pair as _validated_parent_subset_completion_pair,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_persisted_subset_completion_pair as _validated_persisted_subset_completion_pair,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_semantic_dataset_payload as _validated_semantic_dataset_payload,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    _validated_subset_coverage_root as _validated_subset_coverage_root,
+)
+from process.importers.provider_directory.endpoint_verification import (
+    is_provider_directory_publish_target_enabled as is_provider_directory_publish_target_enabled,
+)
+from process.importers.provider_directory.endpoint_verification.catalog_cleanup import (
+    _validated_resource_scan_concurrency as _validated_resource_scan_concurrency,
+)
+from process.importers.provider_directory.endpoint_verification.catalog_cleanup import bulk_parallel as bulk_parallel
+from process.importers.provider_directory.endpoint_verification.checkpoint_scope import (
+    bcbs_minnesota as bcbs_minnesota,
+)
+from process.importers.provider_directory.endpoint_verification.checkpoint_scope import (
+    profile_scope_copy as profile_scope_copy,
+)
+from process.importers.provider_directory.endpoint_verification.progress import rest_retry as rest_retry
+from process.importers.provider_directory.endpoint_verification.resource_stats import (
+    timestamp_recovery as timestamp_recovery,
+)
+from process.importers.provider_directory.endpoint_verification.source_grouping import (
+    incremental_baseline as incremental_baseline,
+)
+from process.importers.provider_directory.endpoint_verification.subset_proofs import (
+    subset_canonical_sha256 as subset_canonical_sha256,
+)
 from process.importers.provider_directory.ingestion import (
     _DATASET_SERVING_RELATION_ROOT_UNSET as _DATASET_SERVING_RELATION_ROOT_UNSET,
 )
@@ -5454,8 +5994,10 @@ from process.provider_directory_admission_seal import (
     ADMISSION_KIND_UHC_CANONICAL as ADMISSION_KIND_UHC_CANONICAL,
 )
 from process.provider_directory_admission_seal import (
-    ADMISSION_LEGACY_METADATA_MAX_BYTES,
-    ADMISSION_LEGACY_SHARD_MAX_COUNT,
+    ADMISSION_LEGACY_METADATA_MAX_BYTES as ADMISSION_LEGACY_METADATA_MAX_BYTES,
+)
+from process.provider_directory_admission_seal import (
+    ADMISSION_LEGACY_SHARD_MAX_COUNT as ADMISSION_LEGACY_SHARD_MAX_COUNT,
 )
 from process.provider_directory_admission_seal import (
     ADMISSION_SEAL_VERSION as ADMISSION_SEAL_VERSION,
@@ -5472,7 +6014,7 @@ from process.provider_directory_artifact_scope_projection import (
     PARSED_PAYLOAD_SQL as PARSED_PAYLOAD_SQL,
 )
 from process.provider_directory_backend_wal_diagnostic import BackendWalDiagnosticResult as BackendWalDiagnosticResult
-from process.provider_directory_cms_npd_recovery import candidate_available_sql
+from process.provider_directory_cms_npd_recovery import candidate_available_sql as candidate_available_sql
 from process.provider_directory_compact_source_migration import (
     initialize_source_candidate as initialize_source_candidate,
 )
@@ -5481,28 +6023,31 @@ from process.provider_directory_dataset_rehydrate import DatasetScope as Dataset
 from process.provider_directory_dataset_rehydrate import RehydrationRequest as RehydrationRequest
 from process.provider_directory_dataset_rehydrate import RehydrationRuntime as RehydrationRuntime
 from process.provider_directory_endpoint_admission import (
-    ProviderDirectoryEndpointIdentityError,
-    _admit_provider_directory_endpoint_components,
+    ProviderDirectoryEndpointIdentityError as ProviderDirectoryEndpointIdentityError,
+)
+from process.provider_directory_endpoint_admission import (
+    _admit_provider_directory_endpoint_components as _admit_provider_directory_endpoint_components,
 )
 from process.provider_directory_fetch_types import (
-    MAX_RESOURCE_SCAN_CONCURRENCY,
+    MAX_RESOURCE_SCAN_CONCURRENCY as MAX_RESOURCE_SCAN_CONCURRENCY,
+)
+from process.provider_directory_fetch_types import LastUpdatedPartitionFetchOptions as LastUpdatedPartitionFetchOptions
+from process.provider_directory_fetch_types import (
     PaginationCheckpointContext,
     PartitionFetchState,
     ResourceFetchResult,
-    ResourceScanConcurrencyOptions,
 )
-from process.provider_directory_fetch_types import LastUpdatedPartitionFetchOptions as LastUpdatedPartitionFetchOptions
 from process.provider_directory_fetch_types import PaginationResumeState as PaginationResumeState
 from process.provider_directory_fetch_types import PartitionChainRequest as PartitionChainRequest
 from process.provider_directory_fetch_types import PartitionFetchOptions as PartitionFetchOptions
 from process.provider_directory_fetch_types import PartitionPageFetchResult as PartitionPageFetchResult
 from process.provider_directory_fetch_types import PartitionPageRequest as PartitionPageRequest
+from process.provider_directory_fetch_types import (
+    ResourceScanConcurrencyOptions as ResourceScanConcurrencyOptions,
+)
 from process.provider_directory_fetch_types import RestPagePrefetchEligibility as RestPagePrefetchEligibility
 from process.provider_directory_fetch_types import RestPagePrefetchState as RestPagePrefetchState
 from process.provider_directory_fetch_types import RestPaginationCooldownResult as RestPaginationCooldownResult
-from process.provider_directory_fetch_types import (
-    validated_resource_scan_concurrency as _validated_resource_scan_concurrency,
-)
 from process.provider_directory_fhir_census_binding import CurrentVersionCensusContract as CurrentVersionCensusContract
 from process.provider_directory_fhir_census_binding import (
     bind_current_version_census_contract as bind_current_version_census_contract,
@@ -5524,13 +6069,15 @@ from process.provider_directory_fhir_census_contract import (
     CURRENT_VERSION_CENSUS_START_URLS_FIELD,
     CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD,
     CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD,
-    SERVER_ISSUED_SUBSET_RESOURCE_TYPES,
 )
 from process.provider_directory_fhir_census_contract import (
     CURRENT_VERSION_CENSUS_CONTRACT_FIELD as CURRENT_VERSION_CENSUS_CONTRACT_FIELD,
 )
 from process.provider_directory_fhir_census_contract import (
     SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION as SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION,
+)
+from process.provider_directory_fhir_census_contract import (
+    SERVER_ISSUED_SUBSET_RESOURCE_TYPES as SERVER_ISSUED_SUBSET_RESOURCE_TYPES,
 )
 from process.provider_directory_fhir_census_contract import (
     SERVER_ISSUED_SUBSET_SEMANTICS as SERVER_ISSUED_SUBSET_SEMANTICS,
@@ -5558,11 +6105,13 @@ from process.provider_directory_fhir_census_execution import (
     CURRENT_VERSION_CENSUS_BLOCKED_ERROR as CURRENT_VERSION_CENSUS_BLOCKED_ERROR,
 )
 from process.provider_directory_fhir_census_execution import (
-    CURRENT_VERSION_CENSUS_FETCH_MODE,
-    SERVER_ISSUED_SUBSET_FETCH_MODE,
+    CURRENT_VERSION_CENSUS_FETCH_MODE as CURRENT_VERSION_CENSUS_FETCH_MODE,
 )
 from process.provider_directory_fhir_census_execution import (
     CURRENT_VERSION_CENSUS_RETRYABLE_ERROR as CURRENT_VERSION_CENSUS_RETRYABLE_ERROR,
+)
+from process.provider_directory_fhir_census_execution import (
+    SERVER_ISSUED_SUBSET_FETCH_MODE as SERVER_ISSUED_SUBSET_FETCH_MODE,
 )
 from process.provider_directory_fhir_census_execution import (
     current_version_census_checkpoint_proof as current_version_census_checkpoint_proof,
@@ -5625,9 +6174,7 @@ from process.provider_directory_fhir_subset_activation_contract import (
     VERIFIED_STATUS as REVIEWED_SUBSET_VERIFIED_STATUS,
 )
 from process.provider_directory_fhir_subset_completion import (
-    SERVER_ISSUED_SUBSET_REQUIRED_VERSION,
-    validate_subset_completion_proof_pair,
-    validate_subset_replay_evidence_pair,
+    SERVER_ISSUED_SUBSET_REQUIRED_VERSION as SERVER_ISSUED_SUBSET_REQUIRED_VERSION,
 )
 from process.provider_directory_fhir_subset_completion import (
     build_subset_completion_proof as build_subset_completion_proof,
@@ -5639,13 +6186,18 @@ from process.provider_directory_fhir_subset_completion import (
     canonical_payload_sha256 as subset_payload_sha256,
 )
 from process.provider_directory_fhir_subset_completion import (
-    canonical_sha256 as subset_canonical_sha256,
+    validate_subset_completion_proof_pair as validate_subset_completion_proof_pair,
+)
+from process.provider_directory_fhir_subset_completion import (
+    validate_subset_replay_evidence_pair as validate_subset_replay_evidence_pair,
 )
 from process.provider_directory_fhir_subset_identity import is_reviewed_subset_profile as is_reviewed_subset_profile
 from process.provider_directory_fhir_subset_identity import (
     server_issued_subset_source_scope_payload as server_issued_subset_source_scope_payload,
 )
-from process.provider_directory_fhir_subset_identity import subset_activation_source_contract_payload
+from process.provider_directory_fhir_subset_identity import (
+    subset_activation_source_contract_payload as subset_activation_source_contract_payload,
+)
 from process.provider_directory_generic_source_adapters import resource_scan_types as resource_scan_types
 from process.provider_directory_generic_source_policy import is_source_storage_required
 from process.provider_directory_generic_source_policy import require_source_selection as require_source_selection
@@ -5809,13 +6361,9 @@ from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID as PROVIDER_DIRECTORY_CONTENT_PROOF_CONTRACT_ID,
 )
 from process.provider_directory_proof_store import (
-    PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
-    PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
-    ProviderDirectoryProofStoreError,
-    ProviderDirectoryStoredProofOptions,
-    delete_dataset_proof_shards,
-    validate_stored_dataset_proof_metadata,
+    PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY as PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
 )
+from process.provider_directory_proof_store import PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY
 from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_PROOF_SHARD_TABLE as PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
 )
@@ -5825,24 +6373,34 @@ from process.provider_directory_proof_store import (
 from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID as PROVIDER_DIRECTORY_SEMANTIC_CONTENT_V4_PROOF_CONTRACT_ID,
 )
+from process.provider_directory_proof_store import (
+    ProviderDirectoryProofStoreError as ProviderDirectoryProofStoreError,
+)
+from process.provider_directory_proof_store import (
+    ProviderDirectoryStoredProofOptions as ProviderDirectoryStoredProofOptions,
+)
 from process.provider_directory_proof_store import build_dataset_proof_record as build_dataset_proof_record
 from process.provider_directory_proof_store import build_stored_dataset_proof as build_stored_dataset_proof
 from process.provider_directory_proof_store import decode_dataset_proof_record as decode_dataset_proof_record
+from process.provider_directory_proof_store import delete_dataset_proof_shards as delete_dataset_proof_shards
 from process.provider_directory_proof_store import (
     delete_dataset_resource_proof_shards as delete_dataset_resource_proof_shards,
 )
 from process.provider_directory_proof_store import ensure_dataset_proof_shard_table as ensure_dataset_proof_shard_table
 from process.provider_directory_proof_store import persist_dataset_proof_shard as persist_dataset_proof_shard
 from process.provider_directory_proof_store import reduce_dataset_proof_records as reduce_dataset_proof_records
+from process.provider_directory_proof_store import (
+    validate_stored_dataset_proof_metadata as validate_stored_dataset_proof_metadata,
+)
 from process.provider_directory_publication_catalog_authority import (
     bootstrap_catalog_authority as bootstrap_catalog_authority,
 )
 from process.provider_directory_refresh_preset import (
     PROVIDER_DIRECTORY_REFRESH_PRESETS,
 )
+from process.provider_directory_registry_network_metadata import candidate_hash_metadata as candidate_hash_metadata
 from process.provider_directory_registry_network_metadata import (
-    candidate_hash_metadata,
-    candidate_registry_network_metadata,
+    candidate_registry_network_metadata as candidate_registry_network_metadata,
 )
 from process.provider_directory_registry_network_metadata import (
     configured_fhir_network_metadata as configured_fhir_network_metadata,
@@ -5853,18 +6411,22 @@ from process.provider_directory_resource_hash import (
     RESOURCE_HASH_CONTRACTS,
     SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT,
     SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
-    TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT,
     canonical_practitioner_payload,
     is_semantic_resource_hash_contract,
     merge_practitioner_semantic_payloads,
-    persisted_resource_hash_contract,
     resource_content_hash_payload,
     resource_payload_sha256_for_contract,
 )
 from process.provider_directory_resource_hash import (
     LEGACY_RESOURCE_HASH_CONTRACT as LEGACY_RESOURCE_HASH_CONTRACT,
 )
+from process.provider_directory_resource_hash import (
+    TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT as TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT,
+)
 from process.provider_directory_resource_hash import is_resource_payload_hash_match as is_resource_payload_hash_match
+from process.provider_directory_resource_hash import (
+    persisted_resource_hash_contract as persisted_resource_hash_contract,
+)
 from process.provider_directory_role_merge import merge_semantic_resource_payloads, merged_role_rows
 from process.provider_directory_source_checkpoint_control import (
     RELEASE_BULK_CHECKPOINT_SQL as RELEASE_BULK_CHECKPOINT_SQL,
@@ -5875,7 +6437,7 @@ from process.provider_directory_source_checkpoint_control import (
 from process.provider_directory_source_checkpoint_control import (
     bulk_checkpoint_worker_guard as bulk_checkpoint_worker_guard,
 )
-from process.provider_directory_source_checkpoint_control import persist_control_progress
+from process.provider_directory_source_checkpoint_control import persist_control_progress as persist_control_progress
 from process.provider_directory_source_checkpoint_control import (
     require_checkpoint_executor as require_checkpoint_executor,
 )
@@ -5933,12 +6495,12 @@ from process.provider_directory_time_partition import (
     PartitionPlan,
     PartitionPlanError,
     parse_utc_instant,
-    partition_window_concurrency,
 )
 from process.provider_directory_time_partition import PlanStatus as PlanStatus
 from process.provider_directory_time_partition import TimeWindow as TimeWindow
 from process.provider_directory_time_partition import WindowPass as WindowPass
 from process.provider_directory_time_partition import fingerprint_resource as fingerprint_resource
+from process.provider_directory_time_partition import partition_window_concurrency as partition_window_concurrency
 from process.provider_directory_time_partition import partition_window_slots as partition_window_slots
 from process.provider_directory_time_partition import run_partition_passes as run_partition_passes
 from process.provider_directory_validated_publication_contract import (
@@ -15954,3907 +16516,6 @@ async def _fetch_resource_rows(
             timing_progress_callback=timing_progress_callback,
         )
     )
-
-
-def _empty_resource_stats() -> dict[str, Any]:
-    """Return zeroed resource accounting for a source with no acquired rows."""
-
-    return {
-        "sources_attempted": 0,
-        "sources_completed": 0,
-        "sources_bounded": 0,
-        "sources_failed": 0,
-        "sources_empty": 0,
-        "bulk_export_requested_sources": 0,
-        "bulk_export_eligible_sources": 0,
-        "bulk_export_ineligible_sources": 0,
-        "bulk_export_checkpoint_blocked_sources": 0,
-        "bulk_export_rest_fallback_sources": 0,
-        "bulk_export_sources": 0,
-        "plan_graph_complete_sources": 0,
-        "collection_complete_sources": 0,
-        "pages_fetched": 0,
-        "rows_fetched": 0,
-        "source_fetch_elapsed_ms": 0,
-        "stream_write_elapsed_seconds": 0.0,
-        "checkpoint_persist_elapsed_seconds": 0.0,
-        "page_prefetch_eligible_sources": 0,
-        "page_prefetch_started": 0,
-        "page_prefetch_consumed": 0,
-        "page_prefetch_discarded": 0,
-        "page_prefetch_wait_seconds": 0.0,
-        "pagination_cooldown_retries": 0,
-        "pagination_cooldown_wait_seconds": 0.0,
-        "pagination_cooldown_recovered_sources": 0,
-        "pagination_cooldown_exhausted_sources": 0,
-        "pagination_cooldown_deadline_blocked_sources": 0,
-        "last_updated_partition_sources": 0,
-        "last_updated_completeness_verified_sources": 0,
-        "last_updated_unfiltered_pre": 0,
-        "last_updated_ranged_root_pre": 0,
-        "last_updated_exact_leaf_count_sum": 0,
-        "last_updated_pass1_unique": 0,
-        "last_updated_pass2_unique": 0,
-        "last_updated_staged_candidate_count": 0,
-        "last_updated_ranged_root_post": 0,
-        "last_updated_unfiltered_post": 0,
-        "caresource_opaque_cursor_sources": 0,
-        "timestamp_recovery_traversal_completed_sources": 0,
-        "caresource_opaque_cursor_verified_sources": 0,
-        "caresource_opaque_cursor_pre_count": 0,
-        "caresource_opaque_cursor_processed_rows": 0,
-        "caresource_opaque_cursor_unique_candidate_rows": 0,
-        "caresource_opaque_cursor_post_count": 0,
-        "current_version_census_sources": 0,
-        "current_version_census_verified_sources": 0,
-        "current_version_census_pre_count": 0,
-        "current_version_census_processed_rows": 0,
-        "current_version_census_unique_candidate_rows": 0,
-        "current_version_census_post_count": 0,
-        **_empty_subset_resource_stats(),
-    }
-
-
-def _empty_subset_resource_stats() -> dict[str, int]:
-    """Return explicit subset accounting without exact-census aliases."""
-
-    return {
-        "server_issued_subset_sources": 0,
-        "server_issued_subset_verified_sources": 0,
-        "server_issued_subset_traversal_completed_sources": 0,
-        "server_issued_subset_advertised_pre": 0,
-        "server_issued_subset_advertised_post": 0,
-        "server_issued_subset_returned_unique": 0,
-        "server_issued_subset_deficit": 0,
-    }
-
-
-def _bulk_export_mode_metrics(
-    requested: bool,
-    resource_fetch_stats: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    effective_resource_fetches = _resource_fetch_metric_total(
-        resource_fetch_stats,
-        "bulk_export_sources",
-    )
-    return {
-        "requested": requested,
-        "effective": effective_resource_fetches > 0,
-        "requested_resource_fetches": _resource_fetch_metric_total(
-            resource_fetch_stats,
-            "bulk_export_requested_sources",
-        ),
-        "effective_resource_fetches": effective_resource_fetches,
-        "ineligible_resource_fetches": _resource_fetch_metric_total(
-            resource_fetch_stats,
-            "bulk_export_ineligible_sources",
-        ),
-        "checkpoint_blocked_resource_fetches": _resource_fetch_metric_total(
-            resource_fetch_stats, "bulk_export_checkpoint_blocked_sources"
-        ),
-        "rest_fallback_resource_fetches": _resource_fetch_metric_total(
-            resource_fetch_stats, "bulk_export_rest_fallback_sources"
-        ),
-    }
-
-
-def _resource_fetch_metric_total(
-    resource_fetch_stats: dict[str, dict[str, Any]],
-    metric_name: str,
-) -> int:
-    """Sum one numeric fetch metric across resource types."""
-    return sum(int(fetch_stats.get(metric_name) or 0) for fetch_stats in resource_fetch_stats.values())
-
-
-def _record_pagination_cooldown_stats(
-    resource_stats: dict[str, Any],
-    fetch_result: ResourceFetchResult,
-) -> None:
-    """Accumulate the bounded REST cooldown outcome for one fetch."""
-    resource_stats["pagination_cooldown_retries"] += fetch_result.pagination_cooldown_retries
-    resource_stats["pagination_cooldown_wait_seconds"] += fetch_result.pagination_cooldown_wait_seconds
-    if fetch_result.is_pagination_cooldown_recovered:
-        resource_stats["pagination_cooldown_recovered_sources"] += 1
-    if fetch_result.is_pagination_cooldown_exhausted:
-        resource_stats["pagination_cooldown_exhausted_sources"] += 1
-    if fetch_result.is_pagination_cooldown_deadline_blocked:
-        resource_stats["pagination_cooldown_deadline_blocked_sources"] += 1
-
-
-def _record_last_updated_partition_stats(resource_stats: dict[str, Any], fetch_result: ResourceFetchResult) -> None:
-    capped_partition.record_stats(sys.modules[__name__], resource_stats, fetch_result)
-
-
-def _record_caresource_opaque_cursor_stats(
-    resource_stats: dict[str, Any],
-    fetch_result: ResourceFetchResult,
-) -> None:
-    if fetch_result.fetch_mode != CARESOURCE_OPAQUE_CURSOR_FETCH_MODE:
-        return
-    resource_stats["caresource_opaque_cursor_sources"] += 1
-    proof = fetch_result.fetch_diagnostic
-    if not isinstance(proof, dict) or proof.get("verified") is not True:
-        return
-    resource_stats["caresource_opaque_cursor_verified_sources"] += 1
-    for proof_field in (
-        "pre_count",
-        "processed_rows",
-        "unique_candidate_rows",
-        "post_count",
-    ):
-        proof_value = proof.get(proof_field)
-        if isinstance(proof_value, int) and not isinstance(proof_value, bool):
-            resource_stats[f"caresource_opaque_cursor_{proof_field}"] += proof_value
-
-
-def _record_current_version_census_stats(
-    resource_stats: dict[str, Any],
-    fetch_result: ResourceFetchResult,
-) -> None:
-    if fetch_result.fetch_mode == SERVER_ISSUED_SUBSET_FETCH_MODE:
-        resource_stats["server_issued_subset_sources"] += 1
-        proof_by_field = fetch_result.fetch_diagnostic
-        if not isinstance(proof_by_field, dict) or proof_by_field.get("verified") is not True:
-            return
-        resource_stats["server_issued_subset_verified_sources"] += 1
-        for proof_field in (
-            "advertised_pre",
-            "advertised_post",
-            "returned_unique",
-            "deficit",
-        ):
-            proof_value = proof_by_field.get(proof_field)
-            if type(proof_value) is int:
-                resource_stats[f"server_issued_subset_{proof_field}"] += proof_value
-        return
-    if fetch_result.fetch_mode != CURRENT_VERSION_CENSUS_FETCH_MODE:
-        return
-    resource_stats["current_version_census_sources"] += 1
-    proof_by_field = fetch_result.fetch_diagnostic
-    if not isinstance(proof_by_field, dict) or proof_by_field.get("verified") is not True:
-        return
-    resource_stats["current_version_census_verified_sources"] += 1
-    for proof_field in (
-        "pre_count",
-        "processed_rows",
-        "unique_candidate_rows",
-        "post_count",
-    ):
-        proof_value = proof_by_field.get(proof_field)
-        if isinstance(proof_value, int) and not isinstance(proof_value, bool):
-            resource_stats[f"current_version_census_{proof_field}"] += proof_value
-
-
-def _record_page_prefetch_stats(
-    resource_stats: dict[str, Any],
-    fetch_result: ResourceFetchResult,
-) -> None:
-    """Accumulate nonsecret speculative-page lifecycle metrics."""
-    if fetch_result.page_prefetch_eligible:
-        resource_stats["page_prefetch_eligible_sources"] += 1
-    resource_stats["page_prefetch_started"] += fetch_result.page_prefetch_started
-    resource_stats["page_prefetch_consumed"] += fetch_result.page_prefetch_consumed
-    resource_stats["page_prefetch_discarded"] += fetch_result.page_prefetch_discarded
-    resource_stats["page_prefetch_wait_seconds"] += fetch_result.page_prefetch_wait_seconds
-
-
-def _record_bulk_export_fetch_stats(
-    resource_stats: dict[str, Any],
-    fetch_result: ResourceFetchResult,
-    bulk_export_selection: str | None,
-) -> None:
-    """Accumulate Bulk selection and REST fallback metrics."""
-
-    if fetch_result.fetch_mode in {"bulk_export", "checkpointed_bulk_export"}:
-        resource_stats["bulk_export_sources"] += 1
-    requested_selections = {
-        BULK_EXPORT_SELECTION_SOURCE_INELIGIBLE,
-        BULK_EXPORT_SELECTION_CHECKPOINT_REQUIRED,
-        BULK_EXPORT_SELECTION_EFFECTIVE,
-    }
-    if bulk_export_selection in requested_selections:
-        resource_stats["bulk_export_requested_sources"] += 1
-    if bulk_export_selection == BULK_EXPORT_SELECTION_SOURCE_INELIGIBLE:
-        resource_stats["bulk_export_ineligible_sources"] += 1
-    elif bulk_export_selection == BULK_EXPORT_SELECTION_CHECKPOINT_REQUIRED:
-        resource_stats["bulk_export_checkpoint_blocked_sources"] += 1
-    elif bulk_export_selection == BULK_EXPORT_SELECTION_EFFECTIVE:
-        resource_stats["bulk_export_eligible_sources"] += 1
-    if bulk_export_selection in requested_selections and fetch_result.fetch_mode in {
-        "paged",
-        "partitioned_paged",
-        "checkpoint_complete",
-    }:
-        resource_stats["bulk_export_rest_fallback_sources"] += 1
-
-
-def _record_resource_fetch_stats(
-    resource_stats_by_type: dict[str, dict[str, Any]],
-    resource_type: str,
-    fetch_result: ResourceFetchResult,
-    *,
-    bulk_export_selection: str | None = None,
-) -> None:
-    """Accumulate one resource fetch's nonsecret operational metrics."""
-    resource_stats = resource_stats_by_type.setdefault(
-        resource_type,
-        _empty_resource_stats(),
-    )
-    resource_stats["sources_attempted"] += 1
-    resource_stats["pages_fetched"] += fetch_result.pages_fetched
-    resource_stats["rows_fetched"] += fetch_result.rows_fetched
-    resource_stats["source_fetch_elapsed_ms"] += fetch_result.source_fetch_elapsed_ms
-    resource_stats["stream_write_elapsed_seconds"] += fetch_result.stream_write_elapsed_seconds
-    resource_stats["checkpoint_persist_elapsed_seconds"] += fetch_result.checkpoint_persist_elapsed_seconds
-    _record_page_prefetch_stats(resource_stats, fetch_result)
-    _record_pagination_cooldown_stats(resource_stats, fetch_result)
-    if fetch_result.complete:
-        resource_stats["sources_completed"] += 1
-        if fetch_result.fetch_mode == timestamp_recovery.FETCH_MODE:
-            resource_stats["timestamp_recovery_traversal_completed_sources"] += 1
-        elif fetch_result.fetch_mode == SERVER_ISSUED_SUBSET_FETCH_MODE:
-            resource_stats["server_issued_subset_traversal_completed_sources"] += 1
-        else:
-            resource_stats["collection_complete_sources"] += 1
-    if fetch_result.is_bounded:
-        resource_stats["sources_bounded"] += 1
-    if fetch_result.error:
-        resource_stats["sources_failed"] += 1
-    if fetch_result.complete and fetch_result.rows_fetched == 0:
-        resource_stats["sources_empty"] += 1
-    _record_last_updated_partition_stats(resource_stats, fetch_result)
-    _record_caresource_opaque_cursor_stats(resource_stats, fetch_result)
-    _record_current_version_census_stats(resource_stats, fetch_result)
-    _record_bulk_export_fetch_stats(
-        resource_stats,
-        fetch_result,
-        bulk_export_selection,
-    )
-
-
-def _is_resource_fetch_complete_for_publish(result: ResourceFetchResult) -> bool:
-    """Delegate completion accounting to the shared response checks."""
-    return fhir_response.is_resource_fetch_complete_for_publish(sys.modules[__name__], result)
-
-
-def _record_resource_completion(
-    completion: dict[str, set[str]] | None, resource_type: str, source_ids: list[str], result: ResourceFetchResult
-) -> None:
-    """Delegate completion accounting to the shared response checks."""
-    return fhir_response.record_resource_completion(
-        sys.modules[__name__], completion, resource_type, source_ids, result
-    )
-
-
-def _resource_fetch_timing_diagnostic(fetch_result: ResourceFetchResult) -> dict[str, Any]:
-    """Return transport, persistence, and prefetch timings and counts."""
-    return fhir_response.resource_fetch_timing_diagnostic(sys.modules[__name__], fetch_result)
-
-
-def _resource_fetch_completeness_diagnostics(fetch_result: ResourceFetchResult) -> dict[str, Any]:
-    """Return mode-specific completeness proof fields."""
-    return fhir_response.resource_fetch_completeness_diagnostics(sys.modules[__name__], fetch_result)
-
-
-def _sanitized_server_issued_subset_execution_proof(proof_by_field: Any) -> dict[str, Any] | None:
-    """Exclude root-specific opaque-hop hashes from status diagnostics."""
-    return fhir_response.sanitized_server_issued_subset_execution_proof(sys.modules[__name__], proof_by_field)
-
-
-def _server_issued_subset_internal_replay_evidence(proof_by_field: Any) -> dict[str, Any] | None:
-    """Retain token-inclusive replay hashes only for sealed dataset evidence."""
-    return fhir_response.server_issued_subset_internal_replay_evidence(sys.modules[__name__], proof_by_field)
-
-
-def _server_issued_subset_coverage(proof_by_field: Any) -> dict[str, Any] | None:
-    """Return safe resource-level coverage without implying absent targets."""
-    return fhir_response.server_issued_subset_coverage(sys.modules[__name__], proof_by_field)
-
-
-def _resource_fetch_diagnostic(fetch_result: ResourceFetchResult, *, rows_written: int) -> dict[str, Any]:
-    """Return one resource fetch's nonsecret operational diagnostics."""
-    return fhir_response.resource_fetch_diagnostic(sys.modules[__name__], fetch_result, rows_written=rows_written)
-
-
-def _safe_source_fetch_diagnostic(fetch_result: ResourceFetchResult) -> dict[str, Any] | None:
-    """Hide source transport detail for reviewed cursor proof modes."""
-    return fhir_response.safe_source_fetch_diagnostic(sys.modules[__name__], fetch_result)
-
-
-async def _update_source_resource_import_metadata(
-    source_ids: list[str],
-    *,
-    run_id: str | None,
-    diagnostics: dict[str, dict[str, Any]],
-) -> None:
-    if not run_id or not source_ids or not diagnostics:
-        return
-    payload = {
-        "run_id": run_id,
-        "observed_at": _now().isoformat(timespec="seconds") + "Z",
-        "resources": _sanitized_resource_diagnostics(diagnostics),
-    }
-    payload_json = json.dumps(payload, sort_keys=True, default=str)
-    for source_id in source_ids:
-        await db.status(
-            f"""
-            UPDATE {_qt(_schema(), "provider_directory_source")}
-               SET metadata_json = COALESCE(metadata_json::jsonb, '{{}}'::jsonb)
-                                   || jsonb_build_object('last_resource_import', CAST(:payload AS jsonb)),
-                   updated_at = now()
-             WHERE source_id = :source_id;
-            """,
-            payload=payload_json,
-            source_id=source_id,
-        )
-
-
-def _resource_rows_with_location_contacts(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Populate retained Location contact fields before either write mode."""
-
-    if model is ProviderDirectoryLocation and _has_missing_location_contact_fields(resource_rows):
-        return _attach_location_contact_fields(resource_rows)
-    return resource_rows
-
-
-def _assert_practitioner_semantic_projection_as_of(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    resource_hash_contract: str,
-    semantic_projection_as_of: str | None,
-) -> None:
-    """Fence every v3 derived profile value to the immutable root date."""
-
-    if model is not ProviderDirectoryPractitioner or not is_semantic_resource_hash_contract(resource_hash_contract):
-        return
-    expected_as_of = _validated_semantic_projection_as_of(semantic_projection_as_of)
-    for resource_row_by_field in resource_rows:
-        age_projection = (
-            resource_row_by_field.get("age_years"),
-            resource_row_by_field.get("age_as_of"),
-        )
-        practice_projection = (
-            resource_row_by_field.get("years_of_practice"),
-            resource_row_by_field.get("years_of_practice_as_of"),
-            resource_row_by_field.get("years_of_practice_basis"),
-            resource_row_by_field.get("years_of_practice_start_date"),
-        )
-        if any(projection_value is None for projection_value in age_projection) and any(
-            projection_value is not None for projection_value in age_projection
-        ):
-            raise ValueError("provider_directory_semantic_age_projection_incomplete")
-        if any(projection_value is None for projection_value in practice_projection) and any(
-            projection_value is not None for projection_value in practice_projection
-        ):
-            raise ValueError("provider_directory_semantic_practice_projection_incomplete")
-        for observed_as_of in (
-            age_projection[1],
-            practice_projection[1],
-        ):
-            if observed_as_of is not None and observed_as_of != expected_as_of:
-                raise ValueError("provider_directory_semantic_projection_as_of_mismatch")
-
-
-async def _persist_endpoint_dataset_rows(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    dataset_id: str | None,
-    *,
-    resource_hash_contract: str,
-    semantic_projection_as_of: str | None,
-) -> list[dict[str, Any]]:
-    """Prepare purely, then append observations and page proof within the original publisher transaction."""
-    from process.provider_directory_generic_source_completion import persist_ordered_endpoint_dataset_rows
-
-    return await persist_ordered_endpoint_dataset_rows(
-        sys.modules[__name__],
-        model,
-        resource_rows,
-        dataset_id,
-        resource_hash_contract=resource_hash_contract,
-        semantic_projection_as_of=semantic_projection_as_of,
-    )
-
-
-def _validated_endpoint_dataset_resource_scope(
-    raw_scope: Any,
-) -> tuple[str, ...]:
-    """Return one canonical list of supported resource families."""
-
-    if (
-        type(raw_scope) is not list
-        or not raw_scope
-        or not all(
-            isinstance(resource_type, str)
-            and resource_type == resource_type.strip()
-            and resource_type in DEFAULT_RESOURCES
-            for resource_type in raw_scope
-        )
-        or len(set(raw_scope)) != len(raw_scope)
-        or raw_scope != sorted(raw_scope)
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-    return tuple(raw_scope)
-
-
-def _endpoint_dataset_parent_metadata(
-    parent_by_field: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Decode one parent metadata object without normalizing its identity."""
-
-    metadata = parent_by_field.get("publication_metadata_json")
-    if isinstance(metadata, str):
-        try:
-            metadata = json.loads(metadata)
-        except json.JSONDecodeError as error:
-            raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid") from error
-    if not isinstance(metadata, Mapping):
-        raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-    return metadata
-
-
-def _endpoint_dataset_parent_selected_resources(
-    parent_by_field: Mapping[str, Any],
-) -> tuple[str, ...]:
-    """Return the crawl-root scope committed by one parent."""
-
-    metadata = _endpoint_dataset_parent_metadata(parent_by_field)
-    return _validated_endpoint_dataset_resource_scope(metadata.get("selected_resources"))
-
-
-def _endpoint_dataset_parent_proof_resource_scope(
-    parent_by_field: Mapping[str, Any],
-    resource_hash_contract: str,
-) -> tuple[str, ...] | None:
-    """Return the exact v3 proof closure while preserving old contracts."""
-
-    if not is_semantic_resource_hash_contract(resource_hash_contract):
-        raw_metadata = parent_by_field.get("publication_metadata_json")
-        if raw_metadata is None:
-            return None
-        metadata = _endpoint_dataset_parent_metadata(parent_by_field)
-        if PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY in metadata:
-            raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-        return None
-    metadata = _endpoint_dataset_parent_metadata(parent_by_field)
-    selected_resources = _endpoint_dataset_parent_selected_resources(parent_by_field)
-    proof_resource_scope = _validated_endpoint_dataset_resource_scope(
-        metadata.get(PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY)
-    )
-    if not set(selected_resources).issubset(proof_resource_scope):
-        raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-    return proof_resource_scope
-
-
-async def _lock_endpoint_dataset_resource_family(database_executor: Any, dataset_id: str, resource_type: str) -> None:
-    """Require the publisher; the immutable header/candidate lifecycle fences writes."""
-    from process.provider_directory_generic_source_adapters import require_source_transaction
-
-    require_source_transaction()
-
-
-def _validated_semantic_dataset_payload(
-    dataset_row_by_field: Mapping[str, Any],
-    resource_type: str,
-    resource_hash_contract: str,
-) -> dict[str, Any]:
-    """Return semantic payload only when its contract hash is valid."""
-
-    payload_by_field = dataset_row_by_field.get("payload_json")
-    if not isinstance(payload_by_field, dict):
-        raise RuntimeError("provider_directory_semantic_resource_payload_invalid")
-    if dataset_row_by_field.get("acquired_resource_sha256") is not None:
-        raise RuntimeError("provider_directory_semantic_resource_subset_invalid")
-    expected_payload_hash = resource_payload_sha256_for_contract(
-        payload_by_field,
-        resource_hash_contract,
-        resource_type=resource_type,
-    )
-    if dataset_row_by_field.get("payload_hash") != expected_payload_hash:
-        raise RuntimeError("provider_directory_semantic_resource_payload_hash_mismatch")
-    return payload_by_field
-
-
-def _merged_semantic_dataset_payload(
-    resource_type: str,
-    first_payload: Mapping[str, Any],
-    second_payload: Mapping[str, Any],
-    resource_hash_contract: str,
-) -> dict[str, Any]:
-    """Merge only the reviewed semantic shape for one repeated identity."""
-
-    if resource_type == "Practitioner":
-        return merge_practitioner_semantic_payloads(
-            first_payload,
-            second_payload,
-        )
-    if resource_type == "Organization" and resource_hash_contract == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT:
-        return merge_organization_semantic_payloads(
-            first_payload,
-            second_payload,
-        )
-    return merge_semantic_resource_payloads(first_payload, second_payload)
-
-
-@dataclass(frozen=True)
-class _EndpointDatasetBatchIdentity:
-    dataset_id: str
-    resource_type: str
-
-
-def _endpoint_dataset_batch_identity(
-    incoming_dataset_rows: list[dict[str, Any]],
-    dataset_id: str | None,
-) -> _EndpointDatasetBatchIdentity:
-    """Require one dataset and one resource family per mutable batch."""
-
-    resolved_dataset_ids = {
-        _clean_text(dataset_row_by_field.get("dataset_id")) for dataset_row_by_field in incoming_dataset_rows
-    }
-    if dataset_id is not None:
-        resolved_dataset_ids.add(dataset_id)
-    if None in resolved_dataset_ids or len(resolved_dataset_ids) != 1:
-        raise RuntimeError("provider_directory_semantic_union_dataset_scope_invalid")
-    resource_types = {
-        _clean_text(dataset_row_by_field.get("resource_type")) for dataset_row_by_field in incoming_dataset_rows
-    }
-    if None in resource_types or len(resource_types) != 1:
-        raise RuntimeError("provider_directory_semantic_resource_type_scope_invalid")
-    resolved_dataset_id = next(iter(resolved_dataset_ids))
-    resource_type = next(iter(resource_types))
-    assert resolved_dataset_id is not None
-    assert resource_type is not None
-    return _EndpointDatasetBatchIdentity(
-        dataset_id=resolved_dataset_id,
-        resource_type=resource_type,
-    )
-
-
-def _incoming_semantic_dataset_rows_by_id(
-    incoming_dataset_rows: list[dict[str, Any]],
-    resource_type: str,
-    resource_hash_contract: str,
-    semantic_projection_as_of: str | None,
-) -> dict[str, dict[str, Any]]:
-    """Validate and index one duplicate-free v3 resource-family batch."""
-
-    incoming_by_id: dict[str, dict[str, Any]] = {}
-    for incoming_dataset_row in incoming_dataset_rows:
-        resource_id = _clean_text(incoming_dataset_row.get("resource_id"))
-        if resource_id is None:
-            raise RuntimeError("provider_directory_semantic_resource_identity_invalid")
-        incoming_payload = _validated_semantic_dataset_payload(
-            incoming_dataset_row,
-            resource_type,
-            resource_hash_contract,
-        )
-        if resource_type == "Practitioner":
-            _assert_practitioner_semantic_projection_as_of(
-                ProviderDirectoryPractitioner,
-                [incoming_payload],
-                resource_hash_contract,
-                semantic_projection_as_of,
-            )
-        if resource_id in incoming_by_id:
-            raise RuntimeError("provider_directory_semantic_resource_batch_duplicate")
-        incoming_by_id[resource_id] = incoming_dataset_row
-    return incoming_by_id
-
-
-async def _accumulated_endpoint_dataset_rows(
-    database_executor: Any,
-    incoming_dataset_rows: list[dict[str, Any]],
-    *,
-    dataset_id: str | None = None,
-    resource_hash_contract: str | None,
-    semantic_projection_as_of: str | None = None,
-) -> list[dict[str, Any]]:
-    """Prepare observations purely; complete-key union happens after intake closes."""
-    from process.provider_directory_generic_source_adapters import require_source_transaction
-
-    require_source_transaction()
-    if not incoming_dataset_rows:
-        return incoming_dataset_rows
-    if resource_hash_contract not in RESOURCE_HASH_CONTRACTS:
-        raise RuntimeError("provider_directory_resource_hash_contract_required")
-    identity = _endpoint_dataset_batch_identity(incoming_dataset_rows, dataset_id)
-    if is_semantic_resource_hash_contract(resource_hash_contract):
-        _incoming_semantic_dataset_rows_by_id(
-            incoming_dataset_rows, identity.resource_type, resource_hash_contract, semantic_projection_as_of
-        )
-    return incoming_dataset_rows
-
-
-async def _upsert_deferred_resource_rows(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    *,
-    dataset_id: str | None,
-    track_seen: bool,
-    resource_hash_contract: str | None = None,
-    semantic_projection_as_of: str | None = None,
-) -> int:
-    """Retain a checkpointed FHIR batch without compatibility materialization."""
-
-    if not resource_rows:
-        return 0
-    if not dataset_id:
-        raise ValueError("provider_directory_deferred_typed_materialization_dataset_required")
-    if track_seen:
-        raise ValueError("provider_directory_deferred_typed_materialization_seen_tracking_unsupported")
-    if resource_hash_contract is None:
-        raise ValueError("provider_directory_resource_hash_contract_required")
-    resource_rows = _resource_rows_with_location_contacts(model, resource_rows)
-    dataset_rows = await _persist_endpoint_dataset_rows(
-        model,
-        resource_rows,
-        dataset_id,
-        resource_hash_contract=resource_hash_contract,
-        semantic_projection_as_of=semantic_projection_as_of,
-    )
-    return len(dataset_rows)
-
-
-def _endpoint_dataset_write_scope(
-    source_record: Mapping[str, Any],
-    dataset_id: str | None = None,
-) -> EndpointDatasetWriteScope | None:
-    """Build one complete dataset-write scope from prepared source state."""
-
-    resolved_dataset_id = _clean_text(dataset_id or source_record.get("_endpoint_dataset_id"))
-    if not resolved_dataset_id:
-        return None
-    return EndpointDatasetWriteScope(
-        dataset_id=resolved_dataset_id,
-        resource_hash_contract=source_record.get("_resource_hash_contract"),
-        semantic_projection_as_of=source_record.get("_semantic_projection_as_of"),
-    )
-
-
-@dataclass(frozen=True)
-class _ResourceWriteIdentity:
-    dataset_id: str | None
-    resource_hash_contract: str
-    semantic_projection_as_of: str | None
-
-
-def _resolved_resource_write_identity(
-    options: ProviderDirectoryResourceWriteOptions,
-) -> _ResourceWriteIdentity:
-    """Resolve and validate one write's dataset-scoped hash identity."""
-
-    dataset_scope = options.dataset_scope
-    if dataset_scope is not None and options.resource_hash_contract not in {
-        None,
-        dataset_scope.resource_hash_contract,
-    }:
-        raise ValueError("provider_directory_resource_hash_contract_scope_mismatch")
-    if dataset_scope is not None and options.semantic_projection_as_of not in {
-        None,
-        dataset_scope.semantic_projection_as_of,
-    }:
-        raise ValueError("provider_directory_semantic_projection_scope_mismatch")
-    resource_hash_contract = (
-        dataset_scope.resource_hash_contract
-        if dataset_scope
-        else options.resource_hash_contract or TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT
-    )
-    projection_as_of = dataset_scope.semantic_projection_as_of if dataset_scope else options.semantic_projection_as_of
-    if resource_hash_contract not in RESOURCE_HASH_CONTRACTS:
-        raise ValueError("provider_directory_resource_hash_contract_invalid")
-    if is_semantic_resource_hash_contract(resource_hash_contract):
-        projection_as_of = _validated_semantic_projection_as_of(projection_as_of)
-    return _ResourceWriteIdentity(
-        dataset_id=dataset_scope.dataset_id if dataset_scope else None,
-        resource_hash_contract=resource_hash_contract,
-        semantic_projection_as_of=projection_as_of,
-    )
-
-
-def _prepared_resource_write_rows(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    options: ProviderDirectoryResourceWriteOptions,
-    write_identity: _ResourceWriteIdentity,
-) -> list[dict[str, Any]]:
-    """Apply deterministic derivations and enforce the projection date."""
-
-    prepared_rows = (
-        _resource_rows_with_location_contacts(model, resource_rows)
-        if options.derive_location_contacts
-        else resource_rows
-    )
-    if (
-        model is ProviderDirectoryOrganization
-        and write_identity.resource_hash_contract == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
-    ):
-        prepared_rows = [
-            canonical_organization_payload(resource_row_by_field) for resource_row_by_field in prepared_rows
-        ]
-    _assert_practitioner_semantic_projection_as_of(
-        model,
-        prepared_rows,
-        write_identity.resource_hash_contract,
-        write_identity.semantic_projection_as_of,
-    )
-    return prepared_rows
-
-
-async def _persist_compatible_resource_rows(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    options: ProviderDirectoryResourceWriteOptions,
-    write_identity: _ResourceWriteIdentity,
-) -> int:
-    """Persist isolated SOURCE; serving compatibility rows use completed stages."""
-
-    if write_identity.dataset_id is None:
-        raise RuntimeError("provider_directory_output_snapshot_dataset_scope_required")
-    dataset_rows = await _persist_endpoint_dataset_rows(
-        model,
-        resource_rows,
-        write_identity.dataset_id,
-        resource_hash_contract=write_identity.resource_hash_contract,
-        semantic_projection_as_of=(write_identity.semantic_projection_as_of),
-    )
-    return len(dataset_rows)
-
-
-async def _upsert_resource_rows(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    *,
-    options: ProviderDirectoryResourceWriteOptions,
-) -> int:
-    """Persist one FHIR batch with its durable dataset proof shard."""
-
-    if not resource_rows:
-        return 0
-    if options.dataset_scope is None:
-        raise RuntimeError("provider_directory_output_snapshot_dataset_scope_required")
-    write_identity = _resolved_resource_write_identity(options)
-    prepared_rows = _prepared_resource_write_rows(
-        model,
-        resource_rows,
-        options,
-        write_identity,
-    )
-    from process.provider_directory_generic_source_policy import source_transaction
-
-    async with source_transaction(db):
-        return await _persist_compatible_resource_rows(
-            model,
-            prepared_rows,
-            options,
-            write_identity,
-        )
-
-
-async def _delete_stale_rows_with_seen_table(
-    model: type,
-    source_id: str,
-    run_id: str,
-    resource_type: str,
-    seen_table: str | None,
-) -> int:
-    seen_ref = _qt(
-        _schema(),
-        seen_table or PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE,
-    )
-    run_filter = "AND seen.run_id = CAST(:run_id AS varchar)" if not seen_table else ""
-    await db.status(
-        f"""
-        DELETE FROM {_qt(_schema(), ProviderDirectorySourceResource.__tablename__)} AS edge
-         WHERE edge.source_id = :source_id
-           AND edge.resource_type = :resource_type
-           AND NOT EXISTS (
-                SELECT 1
-                  FROM {seen_ref} AS seen
-                 WHERE seen.resource_type = :resource_type
-                   {run_filter}
-                   AND seen.source_id = edge.source_id
-                   AND seen.resource_id = edge.resource_id
-           );
-        """,
-        source_id=source_id,
-        run_id=run_id,
-        resource_type=resource_type,
-    )
-    return int(
-        await db.status(
-            f"""
-            DELETE FROM {_qt(_schema(), model.__tablename__)} AS resource
-             WHERE resource.source_id = :source_id
-               AND NOT EXISTS (
-                    SELECT 1
-                      FROM {seen_ref} AS seen
-                     WHERE seen.resource_type = :resource_type
-                       {run_filter}
-                       AND seen.source_id = resource.source_id
-                       AND seen.resource_id = resource.resource_id
-               );
-            """,
-            source_id=source_id,
-            run_id=run_id,
-            resource_type=resource_type,
-        )
-        or 0
-    )
-
-
-async def _delete_stale_resource_rows(
-    model: type,
-    source_id: str,
-    run_id: str | None,
-    *,
-    use_seen_table: bool = False,
-    seen_table: str | None = None,
-) -> int:
-    """Delete stale resource rows after a successful snapshot refresh."""
-    if not run_id:
-        return 0
-    resource_type = RESOURCE_TYPES_BY_MODEL.get(model)
-    if (use_seen_table or seen_table) and resource_type:
-        return await _delete_stale_rows_with_seen_table(
-            model,
-            source_id,
-            run_id,
-            resource_type,
-            seen_table,
-        )
-    if resource_type:
-        await db.status(
-            f"""
-            DELETE FROM {_qt(_schema(), ProviderDirectorySourceResource.__tablename__)}
-             WHERE source_id = :source_id
-               AND resource_type = :resource_type
-               AND last_seen_run_id IS DISTINCT FROM :run_id;
-            """,
-            source_id=source_id,
-            run_id=run_id,
-            resource_type=resource_type,
-        )
-    return int(
-        await db.status(
-            f"""
-            DELETE FROM {_qt(_schema(), model.__tablename__)}
-             WHERE source_id = :source_id
-               AND last_seen_run_id IS DISTINCT FROM :run_id;
-            """,
-            source_id=source_id,
-            run_id=run_id,
-        )
-        or 0
-    )
-
-
-SOURCE_CATALOG_STALE_TABLE_MODELS = (
-    *RESOURCE_MODELS,
-    ProviderDirectoryCapability,
-    ProviderDirectorySourceResource,
-)
-
-
-def _is_source_catalog_stale_cleanup_enabled(
-    *,
-    stale_cleanup: bool,
-    full_refresh: bool,
-    source_query: str | None,
-    limit: int | None,
-    requested_source_ids: list[str] | tuple[str, ...] | None = None,
-    retest_results_configured: bool = True,
-) -> bool:
-    return bool(
-        stale_cleanup
-        and full_refresh
-        and not source_query
-        and not limit
-        and not requested_source_ids
-        and retest_results_configured
-    )
-
-
-def _configured_catalog_protected_source_ids(
-    task: dict[str, Any], catalog_source_rows: Iterable[Mapping[str, Any]] = ()
-) -> list[str]:
-    """Return explicit and manifest-pinned acquisition source IDs to retain."""
-    configured_source_ids = _clean_source_id_list(
-        task.get("protected_source_ids") or task.get("provider_directory_protected_source_ids")
-    )
-    try:
-        manifest = json.loads(PROVIDER_DIRECTORY_ENDPOINT_ACQUISITION_MANIFEST_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError("provider_directory_acquisition_manifest_unavailable") from exc
-    entries = manifest.get("entries") if isinstance(manifest, dict) else None
-    if not isinstance(entries, list):
-        raise RuntimeError("provider_directory_acquisition_manifest_invalid")
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise RuntimeError("provider_directory_acquisition_manifest_invalid")
-        if entry.get("classification") in PROVIDER_DIRECTORY_CATALOG_RETENTION_CLASSIFICATIONS:
-            configured_source_ids.extend(_clean_source_id_list(entry.get("source_ids")))
-    configured_source_ids.extend(
-        source_id
-        for row in catalog_source_rows
-        if _canonical_base(row.get("canonical_api_base") or row.get("api_base")) == anthem.API_BASE
-        and (source_id := _clean_text(row.get("source_id")))
-    )
-    return sorted(set(configured_source_ids))
-
-
-async def _delete_stale_provider_directory_source_catalog(
-    current_source_ids: list[str],
-    *,
-    protected_source_ids: list[str] | tuple[str, ...] | None = None,
-) -> dict[str, Any]:
-    """Delete stale catalog rows only after every protected alias is verified."""
-    retained_source_ids = sorted(
-        {cleaned_source_id for source_id in current_source_ids if (cleaned_source_id := _clean_text(source_id))}
-    )
-    protected_ids = sorted(
-        {_clean_text(source_id) for source_id in protected_source_ids or () if _clean_text(source_id)}
-    )
-    existing_protected_ids, missing_protected_ids = await _resolve_protected_catalog_source_ids(protected_ids)
-    if missing_protected_ids:
-        return {"deleted": {}, "protected_source_ids_missing": missing_protected_ids}
-    retained_source_ids = sorted(set(retained_source_ids).union(existing_protected_ids))
-    if not retained_source_ids:
-        return {"deleted": {}, "protected_source_ids_missing": []}
-    deleted_rows = await _delete_source_catalog_rows_except(retained_source_ids)
-    return {"deleted": deleted_rows, "protected_source_ids_missing": []}
-
-
-async def _resolve_protected_catalog_source_ids(
-    protected_source_ids: list[str],
-) -> tuple[set[str], list[str]]:
-    """Resolve every protected alias or report the exact missing IDs."""
-    if not protected_source_ids:
-        return set(), []
-    protected_source_records = await db.all(
-        f"""
-        SELECT source_id
-          FROM {_qt(_schema(), ProviderDirectorySource.__tablename__)}
-         WHERE source_id = ANY(CAST(:source_ids AS varchar[]));
-        """,
-        source_ids=protected_source_ids,
-    )
-    existing_source_ids = {
-        source_id
-        for source_record in protected_source_records
-        if (source_id := _clean_text(source_record.get("source_id")))
-    }
-    missing_source_ids = sorted(set(protected_source_ids) - existing_source_ids)
-    return existing_source_ids, missing_source_ids
-
-
-async def _delete_source_catalog_rows_except(
-    retained_source_ids: list[str],
-) -> dict[str, int]:
-    """Delete source-catalog rows not owned by the retained aliases."""
-    query_params_by_name = {"source_ids": sorted(source_selection.RETAINED_SOURCE_IDS.union(retained_source_ids))}
-    deleted_row_counts_by_table: dict[str, int] = {}
-    predicate = "NOT (source_id = ANY(CAST(:source_ids AS varchar[])))"
-    for model in SOURCE_CATALOG_STALE_TABLE_MODELS:
-        count = int(
-            await db.status(
-                f"""
-                DELETE FROM {_qt(_schema(), model.__tablename__)}
-                 WHERE {predicate};
-                """,
-                **query_params_by_name,
-            )
-            or 0
-        )
-        if count:
-            deleted_row_counts_by_table[model.__tablename__] = count
-    source_count = int(
-        await db.status(
-            f"""
-            DELETE FROM {_qt(_schema(), ProviderDirectorySource.__tablename__)}
-             WHERE {predicate};
-            """,
-            **query_params_by_name,
-        )
-        or 0
-    )
-    if source_count:
-        deleted_row_counts_by_table[ProviderDirectorySource.__tablename__] = source_count
-    return deleted_row_counts_by_table
-
-
-def _selected_resources(resources_input: Any) -> list[str]:
-    if resources_input is None:
-        return list(DEFAULT_RESOURCES)
-    if isinstance(resources_input, str):
-        resources_input = resources_input.strip()
-        if not resources_input:
-            return list(DEFAULT_RESOURCES)
-        if resources_input.startswith(("[", "{")):
-            try:
-                resources_input = json.loads(resources_input)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    "Provider Directory FHIR resources must be a valid JSON array or comma-separated string"
-                ) from exc
-            if not isinstance(resources_input, list):
-                raise ValueError("Provider Directory FHIR resources JSON value must be an array")
-    selected_resources = []
-    if isinstance(resources_input, (list, tuple)):
-        for index, resource_name in enumerate(resources_input):
-            if not isinstance(resource_name, str):
-                raise ValueError(
-                    "Provider Directory FHIR resource at index "
-                    f"{index} must be a string, got {type(resource_name).__name__}"
-                )
-            resource_name = resource_name.strip()
-            if not resource_name:
-                raise ValueError(f"Provider Directory FHIR resource at index {index} must not be empty")
-            selected_resources.append(resource_name)
-    elif isinstance(resources_input, str):
-        for resource_name in resources_input.split(","):
-            resource_name = resource_name.strip()
-            if resource_name:
-                selected_resources.append(resource_name)
-    else:
-        raise ValueError(
-            "Provider Directory FHIR resources must be a list, tuple, JSON array, "
-            f"or comma-separated string, got {type(resources_input).__name__}"
-        )
-    allowed_resource_names = set(DEFAULT_RESOURCES)
-    unknown = sorted(set(selected_resources) - allowed_resource_names)
-    if unknown:
-        raise ValueError(f"Unsupported Provider Directory FHIR resources: {', '.join(unknown)}")
-    return selected_resources
-
-
-def _source_resource_fetch_order(
-    source: dict[str, Any],
-    requested_resources: list[str],
-) -> list[str]:
-    """Return the requested resources in the order appropriate for one source."""
-    priority = _source_metadata(source).get("provider_directory_resource_fetch_order")
-    if priority is not None:
-        if (
-            not isinstance(priority, list)
-            or any(not isinstance(item, str) or item not in DEFAULT_RESOURCES for item in priority)
-            or len(set(priority)) != len(priority)
-        ):
-            raise ValueError("provider_directory_resource_fetch_order_invalid")
-        return [item for item in priority if item in requested_resources] + [
-            item for item in requested_resources if item not in priority
-        ]
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if api_base != CIGNA_PROVIDER_DIRECTORY_BASE:
-        return list(requested_resources)
-    foundational_resources = [
-        resource_type for resource_type in requested_resources if resource_type != "PractitionerRole"
-    ]
-    practitioner_role_resources = [
-        resource_type for resource_type in requested_resources if resource_type == "PractitionerRole"
-    ]
-    return foundational_resources + practitioner_role_resources
-
-
-def _has_parallel_resource_transport(
-    source_record: dict[str, Any],
-    resource_types: tuple[str, ...],
-    page_count: int,
-    *,
-    minimum_resources: int = 2,
-) -> bool:
-    return bulk_parallel.has_parallel_rest_transport(
-        sys.modules[__name__], source_record, resource_types, page_count, minimum_resources=minimum_resources
-    )
-
-
-def _has_bound_resource_scan_checkpoint(
-    source_record: dict[str, Any],
-    checkpoint_context: Any,
-) -> bool:
-    """Require one candidate-bound checkpoint identity for the source group."""
-    if not isinstance(checkpoint_context, PaginationCheckpointContext):
-        return False
-    scoped_source_ids = source_record.get("_partition_checkpoint_source_ids")
-    if isinstance(scoped_source_ids, str):
-        scoped_source_ids = (scoped_source_ids,)
-    if not scoped_source_ids:
-        scoped_source_ids = (source_record.get("source_id"),)
-    normalized_source_ids = tuple(
-        sorted({source_id for raw_source_id in scoped_source_ids if (source_id := _clean_text(raw_source_id))})
-    )
-    return bool(
-        normalized_source_ids
-        and checkpoint_context.source_ids == normalized_source_ids
-        and checkpoint_context.source_scope_hash
-        and checkpoint_context.owner_run_id
-        and checkpoint_context.acquisition_root_run_id
-        and checkpoint_context.endpoint_id
-        and checkpoint_context.dataset_id
-        and checkpoint_context.lineage_verified
-        and _clean_text(source_record.get("_endpoint_id")) == checkpoint_context.endpoint_id
-        and _clean_text(source_record.get("_endpoint_dataset_id")) == checkpoint_context.dataset_id
-    )
-
-
-def _effective_resource_scan_concurrency(
-    source_record: dict[str, Any],
-    options: ResourceScanConcurrencyOptions,
-) -> int:
-    return bulk_parallel.effective_resource_concurrency(sys.modules[__name__], source_record, options)
-
-
-def _source_resource_scan_concurrency(source_record: dict[str, Any]) -> int:
-    """Apply an optional lower source cap to the explicit request concurrency."""
-    configured = _source_metadata(source_record).get("provider_directory_resource_scan_concurrency")
-    return MAX_RESOURCE_SCAN_CONCURRENCY if configured is None else _validated_resource_scan_concurrency(configured)
-
-
-def _partition_window_concurrency(source_record: dict[str, Any], request_url: str) -> int:
-    return partition_window_concurrency(sys.modules[__name__], source_record, request_url)
-
-
-def _is_bool_or_default(value: Any, default: bool) -> bool:
-    if value is None or value == "":
-        return default
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "y", "on"}:
-        return True
-    if text in {"0", "false", "no", "n", "off"}:
-        return False
-    return bool(value)
-
-
-def _is_publish_corroboration_enabled(value: Any) -> bool:
-    return _is_bool_or_default(value, DEFAULT_PUBLISH_CORROBORATION_ENABLED)
-
-
-def _provider_directory_publish_artifact_targets(raw_targets: Any) -> set[str] | None:
-    if raw_targets in (None, ""):
-        return None
-    if isinstance(raw_targets, str):
-        target_values = raw_targets.split(",")
-    elif isinstance(raw_targets, (bytes, bytearray, dict)) or not hasattr(raw_targets, "__iter__"):
-        target_values = (raw_targets,)
-    else:
-        target_values = raw_targets
-
-    selected_targets: set[str] = set()
-    for target_candidate in target_values:
-        target_text = _clean_text(target_candidate)
-        if not target_text:
-            continue
-        normalized = target_text.strip().lower().replace("-", "_").replace(" ", "_")
-        expanded = PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGET_ALIASES.get(normalized)
-        if expanded is not None:
-            selected_targets.update(expanded)
-            continue
-        if normalized not in PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS:
-            raise ValueError(
-                "Unsupported Provider Directory publish_artifacts_targets value "
-                f"{target_text!r}; expected one of "
-                f"{', '.join(PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS)}"
-            )
-        selected_targets.add(normalized)
-    return selected_targets or None
-
-
-def is_provider_directory_publish_target_enabled(targets: set[str] | None, target: str) -> bool:
-    """Return whether a publish artifact target should be emitted for this task."""
-    return targets is None or target in targets
-
-
-def _provider_directory_publish_target_skipped() -> dict[str, Any]:
-    return {"skipped": True, "reason": "target_not_requested"}
-
-
-def _int_or_default(value: Any, default: int) -> int:
-    if value is None or value == "":
-        return default
-    return int(value)
-
-
-def _env_int(name: str, default: int) -> int:
-    value = os.getenv(name)
-    if value is None or value == "":
-        return default
-    return int(value)
-
-
-def _linked_resource_flush_rows() -> int:
-    return DEFAULT_LINKED_RESOURCE_FLUSH_ROWS
-
-
-def _partition_fetch_concurrency() -> int:
-    return max(1, _env_int("HLTHPRT_PROVIDER_DIRECTORY_PARTITION_CONCURRENCY", 16))
-
-
-PROVIDER_DIRECTORY_PROGRESS_STAGE_CATALOG = 10
-PROVIDER_DIRECTORY_PROGRESS_STAGE_SOURCES = 20
-PROVIDER_DIRECTORY_PROGRESS_STAGE_PROBE = 30
-PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT = 40
-PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH = 50
-PROVIDER_DIRECTORY_PROGRESS_STAGE_IDS = {
-    PROVIDER_DIRECTORY_PROGRESS_STAGE_CATALOG: "provider-directory-catalog",
-    PROVIDER_DIRECTORY_PROGRESS_STAGE_SOURCES: "provider-directory-sources",
-    PROVIDER_DIRECTORY_PROGRESS_STAGE_PROBE: "provider-directory-probe",
-    PROVIDER_DIRECTORY_PROGRESS_STAGE_IMPORT: "provider-directory-import",
-    PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH: "provider-directory-publish",
-}
-PROVIDER_DIRECTORY_PROGRESS_STAGE_ID_DETAIL = "_progress_stage_id"
-PROVIDER_DIRECTORY_PROGRESS_STAGE_ORDINAL_DETAIL = "_progress_stage_ordinal"
-PROVIDER_DIRECTORY_PROGRESS_COUNTERS_DETAIL = "_progress_counters"
-
-
-def _provider_directory_import_progress_pct() -> float:
-    """Return the current outer import percentage for a nested operation."""
-    progress_pct = _PROVIDER_DIRECTORY_IMPORT_PROGRESS_PCT.get()
-    if progress_pct is None:
-        return 0.0
-    return max(0.0, min(float(progress_pct()), 100.0))
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_import_progress_scope(
-    progress_pct: Callable[[], float],
-    cleanup: Callable[[], Awaitable[None]],
-) -> AsyncIterator[None]:
-    """Bind nested progress and clear group activity after every exit."""
-    progress_pct_token = _PROVIDER_DIRECTORY_IMPORT_PROGRESS_PCT.set(progress_pct)
-    try:
-        yield
-    finally:
-        _PROVIDER_DIRECTORY_IMPORT_PROGRESS_PCT.reset(progress_pct_token)
-        await cleanup()
-
-
-def _provider_directory_progress_details(
-    details: Mapping[str, Any] | None = None,
-    *,
-    stage_id: str | None = None,
-    stage_ordinal: int | None = None,
-    counters: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Attach typed presentation fields to an internal detail mapping."""
-    progress_details_by_name = dict(details or {})
-    if stage_id is not None:
-        progress_details_by_name[PROVIDER_DIRECTORY_PROGRESS_STAGE_ID_DETAIL] = stage_id
-    if stage_ordinal is not None:
-        progress_details_by_name[PROVIDER_DIRECTORY_PROGRESS_STAGE_ORDINAL_DETAIL] = int(stage_ordinal)
-    if counters is not None:
-        progress_details_by_name[PROVIDER_DIRECTORY_PROGRESS_COUNTERS_DETAIL] = dict(counters)
-    return progress_details_by_name
-
-
-def _apply_provider_directory_progress_presentation(
-    progress_by_name: dict[str, Any],
-    progress_details_by_name: dict[str, Any],
-) -> None:
-    """Move internal stage fields into the public progress payload."""
-    stage_id = _clean_text(progress_details_by_name.pop(PROVIDER_DIRECTORY_PROGRESS_STAGE_ID_DETAIL, None))
-    stage_ordinal = progress_details_by_name.pop(
-        PROVIDER_DIRECTORY_PROGRESS_STAGE_ORDINAL_DETAIL,
-        None,
-    )
-    counters = progress_details_by_name.pop(
-        PROVIDER_DIRECTORY_PROGRESS_COUNTERS_DETAIL,
-        None,
-    )
-    if stage_ordinal is not None:
-        progress_by_name["stage_ordinal"] = int(stage_ordinal)
-        stage_id = stage_id or PROVIDER_DIRECTORY_PROGRESS_STAGE_IDS.get(int(stage_ordinal))
-    if stage_id is not None:
-        progress_by_name["stage_id"] = stage_id
-    if counters is not None:
-        progress_by_name["counters"] = dict(counters)
-
-
-def _profile_progress_payload(
-    phase: str,
-    done: int,
-    total: int,
-    overall_pct: float | None,
-    message: str,
-    details: Mapping[str, Any] | None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Build normalized progress and remaining detail mappings."""
-    progress_details_by_name = dict(details or {})
-    progress_unit = _clean_text(progress_details_by_name.pop("_progress_unit", None)) or "steps"
-    progress_by_name = {
-        "unit": progress_unit,
-        "done": done,
-        "total": total,
-        "pct": (round((done / total) * 100, 2) if overall_pct is None else round(max(0.0, min(overall_pct, 100.0)), 2)),
-        "phase": phase,
-        "message": message,
-    }
-    _apply_provider_directory_progress_presentation(
-        progress_by_name,
-        progress_details_by_name,
-    )
-    if progress_details_by_name:
-        progress_by_name["detail"] = progress_details_by_name
-    return progress_by_name, progress_details_by_name
-
-
-async def _reserve_profile_progress(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    phase: str,
-    done: int,
-    message: str,
-    progress_by_name: Mapping[str, Any],
-    details_by_name: Mapping[str, Any],
-    metrics: Mapping[str, Any] | None,
-) -> None:
-    """Reserve the exact signed control-row WAL for one progress write."""
-    phase_name = "evidence" if phase == _PROFILE_EVIDENCE_PROGRESS_PHASE else "profile"
-    is_phase_start = done == int(details_by_name.get("resumed_from_batch") or 0)
-    operation_name = f"{phase_name}_progress_start" if is_phase_start else f"{phase_name}_import_run_progress"
-    _checked_serialized_metadata_payload_bytes(
-        {
-            "status": "running",
-            "phase_detail": phase,
-            "progress_message": message,
-            "progress": progress_by_name,
-            "metrics": metrics,
-        },
-        fixed_row_overhead=4_096,
-    )
-    await _reserve_provider_directory_profile_wal_budget(
-        admission,
-        control_operation_counts={operation_name: 1},
-    )
-
-
-async def _is_admitted_profile_progress_written(
-    run_id: str,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    *,
-    phase: str,
-    message: str,
-    progress_by_name: Mapping[str, Any],
-    metrics: Mapping[str, Any] | None,
-) -> bool:
-    """Lock the signed import-run layout and persist one progress row."""
-    async with _provider_directory_profile_capacity_transaction(
-        reuse_borrowed=True,
-        control_identity=("import_run_progress", run_id, phase, progress_by_name, metrics),
-    ):
-        import_run_ref = _unscoped_qt(_schema(), ImportRun.__tablename__)
-        await db.status(f"LOCK TABLE {import_run_ref} IN ACCESS SHARE MODE;")
-        await _profile_capacity_named_layout(admission.geometry, "import_run")
-        return await mark_control_run(
-            run_id,
-            status="running",
-            phase_detail=phase,
-            progress_message=message,
-            progress=dict(progress_by_name),
-            metrics=dict(metrics) if metrics is not None else None,
-        )
-
-
-async def _persist_provider_directory_progress(
-    run_id: str,
-    admission: _ProviderDirectoryProfileCapacityAdmission | None,
-    *,
-    phase: str,
-    message: str,
-    progress_by_name: Mapping[str, Any],
-    metrics: Mapping[str, Any] | None,
-) -> None:
-    """Persist one progress row and enforce signed ownership when admitted."""
-    if admission is not None:
-        marked = await _is_admitted_profile_progress_written(
-            run_id,
-            admission,
-            phase=phase,
-            message=message,
-            progress_by_name=progress_by_name,
-            metrics=metrics,
-        )
-    else:
-        marked = await persist_control_progress(
-            mark_control_run,
-            run_id,
-            status="running",
-            phase_detail=phase,
-            progress_message=message,
-            progress=dict(progress_by_name),
-            metrics=dict(metrics) if metrics is not None else None,
-        )
-    if admission is not None and marked is not True:
-        raise RuntimeError("provider_directory_profile_capacity_progress_ownership_lost")
-
-
-def _is_profile_progress_phase_admitted(
-    admission: _ProviderDirectoryProfileCapacityAdmission | None,
-    phase: str,
-) -> bool:
-    """Return whether this progress phase may write under admission."""
-    return admission is None or phase in {
-        _PROFILE_EVIDENCE_PROGRESS_PHASE,
-        _PROFILE_COMPACT_PROGRESS_PHASE,
-    }
-
-
-async def _mark_provider_directory_progress(
-    run_id: str | None,
-    *,
-    phase: str,
-    done: int,
-    total: int,
-    overall_pct: float | None = None,
-    message: str,
-    details: dict[str, Any] | None = None,
-    metrics: dict[str, Any] | None = None,
-) -> None:
-    """Persist one bounded progress observation for the active run."""
-
-    if not run_id:
-        return
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    if not _is_profile_progress_phase_admitted(capacity_admission, phase):
-        # The signed Profile ledger owns only its bounded nested progress
-        # writes. Outer publishing progress remains in memory and the control
-        # wrapper records the terminal state after admitted execution.
-        return
-    rest_retry.update_metrics(sys.modules[__name__], metrics)
-    total = max(total, 1)
-    done = max(0, min(done, total))
-    progress_by_name, progress_details_by_name = _profile_progress_payload(
-        phase,
-        done,
-        total,
-        overall_pct,
-        message,
-        details,
-    )
-    if capacity_admission is not None:
-        await _reserve_profile_progress(
-            capacity_admission,
-            phase,
-            done,
-            message,
-            progress_by_name,
-            progress_details_by_name,
-            metrics,
-        )
-    try:
-        await _persist_provider_directory_progress(
-            run_id,
-            capacity_admission,
-            phase=phase,
-            message=message,
-            progress_by_name=progress_by_name,
-            metrics=metrics,
-        )
-    except Exception as exc:
-        if _provider_directory_profile_capacity_admission() is not None:
-            raise RuntimeError("provider_directory_profile_capacity_progress_update_failed") from exc
-        print(f"Provider Directory progress update failed: {type(exc).__name__}: {exc}")
-
-
-def _can_limit_accept_more(current: int, limit: int) -> bool:
-    return limit <= 0 or current < limit
-
-
-def _alohr_graphql_acquisition_contract(
-    source: dict[str, Any],
-) -> dict[str, Any] | None:
-    if not _uses_alohr_graphql_connector(source):
-        return None
-    return {
-        "transport": "graphql",
-        "url": ALOHR_GRAPHQL_URL,
-        "tenant_header": "tenantId",
-        "tenant_id": ALOHR_TENANT_ID,
-        "streams": [
-            {
-                "root": ALOHR_PROVIDER_GRAPHQL_ROOT,
-                "item_root": ALOHR_PROVIDER_GRAPHQL_ITEM_ROOT,
-                "query_sha256": hashlib.sha256(ALOHR_PROVIDER_QUERY.encode("utf-8")).hexdigest(),
-            },
-            {
-                "root": ALOHR_ORGANIZATION_GRAPHQL_ROOT,
-                "item_root": ALOHR_ORGANIZATION_GRAPHQL_ITEM_ROOT,
-                "query_sha256": hashlib.sha256(ALOHR_ORGANIZATION_QUERY.encode("utf-8")).hexdigest(),
-            },
-        ],
-    }
-
-
-def _resource_endpoint_signature(source: dict[str, Any]) -> tuple[tuple[str, str], ...]:
-    """Keep alias grouping bound to each source's effective continuation policy."""
-    return source_selection.resource_endpoint_signature(sys.modules[__name__], source)
-
-
-def _resource_import_group_key(source: dict[str, Any]) -> tuple[str, str, tuple[tuple[str, str], ...]]:
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if not api_base:
-        return source.get("source_id") or "", "", ()
-    proxy_run = source_proxy.current_run()
-    if source_selection.is_anonymous_directory_source(sys.modules[__name__], source):
-        credential_descriptor_by_field = None
-    elif api_base in source_selection.API_KEY_HEADERS:
-        credential_descriptor_by_field = {
-            "header_names": [source_selection.API_KEY_HEADERS[api_base]],
-            "query_param_names": [],
-        }
-    elif proxy_run is not None and source.get("source_id") in proxy_run.descriptors:
-        credential_descriptor_by_field = proxy_run.descriptors[source["source_id"]]
-    else:
-        credential_descriptor_by_field = _credential_request_options_for_source(source, f"{api_base}/metadata")[
-            "descriptor"
-        ]
-    return (
-        api_base,
-        json.dumps(credential_descriptor_by_field or {}, sort_keys=True, default=str),
-        _resource_endpoint_signature(source),
-    )
-
-
-def _provider_directory_endpoint_metadata(
-    endpoint_signature_by_field: Mapping[str, Any],
-) -> dict[str, Any]:
-    connector_contract_json = endpoint_signature_by_field.get("connector_acquisition_contract")
-    connector_contract = json.loads(connector_contract_json) if connector_contract_json else None
-    census_identity_json = endpoint_signature_by_field.get("current_version_census_identity")
-    census_identity = json.loads(census_identity_json) if census_identity_json else None
-    endpoint_metadata_by_field = {
-        "identity_version": (
-            "resource-import-group-v3"
-            if census_identity is not None
-            else ("resource-import-group-v2" if connector_contract is not None else "resource-import-group-v1")
-        )
-    }
-    if connector_contract is not None:
-        endpoint_metadata_by_field["connector_acquisition_contract"] = connector_contract
-    if census_identity is not None:
-        endpoint_metadata_by_field["current_version_census_identity"] = census_identity
-    return endpoint_metadata_by_field
-
-
-def _provider_directory_api_endpoint_row(
-    source_record: dict[str, Any],
-    *,
-    observed_at: datetime.datetime | None = None,
-) -> dict[str, Any] | None:
-    from process.delta_dental_directory_producer import SOURCE_ID, observed_endpoint_row
-
-    if source_record.get("source_id") == SOURCE_ID:
-        return observed_endpoint_row(source_record, observed_at or _now())
-    try:
-        api_base, credential_json, endpoint_signature_items = _resource_import_group_key(source_record)
-    except TypeError, UnicodeError, ValueError:
-        return None
-    if not api_base or not endpoint_signature_items:
-        return None
-    try:
-        admitted_fields = _admit_provider_directory_endpoint_components(
-            canonical_api_base=api_base,
-            credential_descriptor_json=json.loads(credential_json or "{}"),
-            endpoint_signature_json=dict(endpoint_signature_items),
-        )
-    except ProviderDirectoryEndpointIdentityError, TypeError, ValueError:
-        return None
-    endpoint_signature_by_field = admitted_fields["endpoint_signature_json"]
-    now = observed_at or _now()
-    return {
-        "endpoint_id": admitted_fields["endpoint_id"],
-        "canonical_api_base": admitted_fields["canonical_api_base"],
-        "credential_descriptor_hash": admitted_fields["credential_descriptor_hash"],
-        "endpoint_signature_hash": admitted_fields["endpoint_signature_hash"],
-        "credential_descriptor_json": admitted_fields["credential_descriptor_json"],
-        "endpoint_signature_json": endpoint_signature_by_field,
-        "first_seen_at": now,
-        "last_seen_at": now,
-        "metadata_json": _provider_directory_endpoint_metadata(endpoint_signature_by_field),
-        "created_at": now,
-        "updated_at": now,
-    }
-
-
-def _attach_provider_directory_endpoint_ids(
-    source_rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    endpoint_rows_by_id: dict[str, dict[str, Any]] = {}
-    observed_at = _now()
-    for source_row in source_rows:
-        endpoint_row = _provider_directory_api_endpoint_row(
-            source_row,
-            observed_at=observed_at,
-        )
-        configured_endpoint_id = endpoint_row["endpoint_id"] if endpoint_row is not None else None
-        source_row["endpoint_id"] = configured_endpoint_id
-        source_metadata = _json_object(source_row.get("metadata_json"))
-        source_metadata[PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY] = configured_endpoint_id
-        source_row["metadata_json"] = source_metadata
-        if endpoint_row is not None:
-            endpoint_rows_by_id[endpoint_row["endpoint_id"]] = endpoint_row
-    return list(endpoint_rows_by_id.values())
-
-
-async def _upsert_provider_directory_source_rows(
-    source_rows: list[dict[str, Any]],
-    *,
-    require_reviewed_subset_generation: bool = False,
-) -> int:
-    endpoint_rows = _attach_provider_directory_endpoint_ids(source_rows)
-
-    async def upsert_and_require_generation() -> int:
-        """Persist one source generation inside the selected boundary."""
-        if endpoint_rows:
-            await _upsert_rows(ProviderDirectoryAPIEndpoint, endpoint_rows)
-        await _upsert_rows(ProviderDirectorySource, source_rows)
-        await incremental_baseline.sync_provider_directory_source_flags(db, _schema(), source_rows)
-        if require_reviewed_subset_generation:
-            await _assert_persisted_reviewed_subset_generations(source_rows)
-        return len(endpoint_rows)
-
-    if not require_reviewed_subset_generation:
-        return await upsert_and_require_generation()
-    async with db.transaction():
-        return await upsert_and_require_generation()
-
-
-_REVIEWED_PARTITION_GENERATION_METADATA_KEYS = tuple(
-    dict.fromkeys(
-        (
-            "provider_directory_candidate_status",
-            PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY,
-            *TWIN_ROOT_ACQUISITION_METADATA_KEYS,
-            PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY,
-            REVIEWED_ROOT_POLICY_METADATA_KEY,
-            REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-            REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-        )
-    )
-)
-
-_REVIEWED_SUBSET_GENERATION_METADATA_KEYS = (
-    "provider_directory_candidate_status",
-    REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-    REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-)
-
-
-def _is_reviewed_subset_generation_exact(
-    expected_source: Mapping[str, Any],
-    persisted_source: Mapping[str, Any],
-) -> bool:
-    """Compare one pending reviewed subset generation fail closed."""
-
-    expected_metadata = _source_metadata(dict(expected_source))
-    persisted_metadata = _json_object(persisted_source.get("metadata_json"))
-    expected_pending_status = (
-        PROVIDER_DIRECTORY_ROOT_POLICY_PENDING
-        if REVIEWED_ROOT_POLICY_METADATA_KEY in expected_metadata
-        else PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_PENDING
-    )
-    if (
-        expected_metadata.get("provider_directory_candidate_status") != expected_pending_status
-        or any(
-            key in expected_metadata
-            for key in (
-                REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-                REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-            )
-        )
-        or any(
-            (key in expected_metadata) != (key in persisted_metadata)
-            or expected_metadata.get(key) != persisted_metadata.get(key)
-            for key in _REVIEWED_SUBSET_GENERATION_METADATA_KEYS
-        )
-    ):
-        return False
-    try:
-        return subset_activation_source_contract_payload(expected_source) == subset_activation_source_contract_payload(
-            persisted_source
-        )
-    except ValueError:
-        return False
-
-
-async def _assert_persisted_reviewed_subset_generations(
-    source_rows: list[dict[str, Any]],
-) -> None:
-    """Require the bound reviewed generation before any source request."""
-
-    expected_sources = [
-        source_record
-        for source_record in source_rows
-        if (contract := current_version_census_contract(source_record)) is not None
-        and contract.is_server_issued_subset_v3
-    ]
-    if len(expected_sources) != 1:
-        raise RuntimeError("provider_directory_reviewed_subset_generation_persistence_mismatch")
-    expected_source = expected_sources[0]
-    persisted_rows = await db.all(
-        f"""
-        SELECT source_id, endpoint_id, canonical_api_base,
-               requires_registration, requires_api_key, auth_type,
-               metadata_json
-          FROM {_qt(_schema(), ProviderDirectorySource.__tablename__)}
-         WHERE source_id = :source_id
-         ORDER BY endpoint_id
-         LIMIT 2
-        """,
-        source_id=expected_source.get("source_id"),
-    )
-    persisted_sources = [
-        dict(
-            persisted_source_record._mapping
-            if hasattr(persisted_source_record, "_mapping")
-            else persisted_source_record
-        )
-        for persisted_source_record in persisted_rows
-    ]
-    if len(persisted_sources) != 1 or not _is_reviewed_subset_generation_exact(
-        expected_source,
-        persisted_sources[0],
-    ):
-        raise RuntimeError("provider_directory_reviewed_subset_generation_persistence_mismatch")
-
-
-def _is_reviewed_partition_generation_exact(
-    expected_source: Mapping[str, Any],
-    persisted_source: Mapping[str, Any],
-) -> bool:
-    """Compare one persisted reviewed partition generation fail closed."""
-
-    expected_metadata = _source_metadata(dict(expected_source))
-    persisted_metadata = _json_object(persisted_source.get("metadata_json"))
-    expected_partition_by_field = {
-        "enabled": True,
-        "resources": REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES,
-    }
-    if expected_metadata.get(LAST_UPDATED_PARTITION_METADATA_KEY) != expected_partition_by_field or any(
-        key in expected_metadata
-        for key in (
-            "provider_directory_candidate_status",
-            PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY,
-            REVIEWED_ROOT_POLICY_METADATA_KEY,
-            REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-            REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-        )
-    ):
-        return False
-    if any(
-        (key in expected_metadata) != (key in persisted_metadata)
-        or expected_metadata.get(key) != persisted_metadata.get(key)
-        for key in _REVIEWED_PARTITION_GENERATION_METADATA_KEYS
-    ):
-        return False
-    return bool(
-        persisted_source.get("source_id") == expected_source.get("source_id")
-        and persisted_source.get("endpoint_id") == expected_source.get("endpoint_id")
-        and _canonical_base(persisted_source.get("canonical_api_base"))
-        == _canonical_base(expected_source.get("canonical_api_base"))
-    )
-
-
-async def _assert_persisted_reviewed_partition_generations(
-    source_rows: list[dict[str, Any]],
-) -> None:
-    """Read back each new reviewed generation before probe or acquisition."""
-
-    expected_sources = [
-        source_record
-        for source_record in source_rows
-        if _source_metadata(source_record).get(LAST_UPDATED_PARTITION_METADATA_KEY)
-        == {
-            "enabled": True,
-            "resources": REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES,
-        }
-    ]
-    for expected_source in expected_sources:
-        persisted_rows = await db.all(
-            f"""
-            SELECT source_id, endpoint_id, canonical_api_base, metadata_json
-              FROM {_qt(_schema(), ProviderDirectorySource.__tablename__)}
-             WHERE source_id = :source_id
-             ORDER BY endpoint_id
-             LIMIT 2
-            """,
-            source_id=expected_source.get("source_id"),
-        )
-        persisted_sources = [
-            dict(
-                persisted_source_record._mapping
-                if hasattr(persisted_source_record, "_mapping")
-                else persisted_source_record
-            )
-            for persisted_source_record in persisted_rows
-        ]
-        if len(persisted_sources) != 1 or not _is_reviewed_partition_generation_exact(
-            expected_source,
-            persisted_sources[0],
-        ):
-            raise RuntimeError("provider_directory_reviewed_partition_generation_persistence_mismatch")
-
-
-def _group_resource_import_sources(
-    sources: list[dict[str, Any]],
-    *,
-    linked_resource_limit: int,
-) -> list[list[dict[str, Any]]]:
-    groups_by_key: dict[
-        tuple[str, str, tuple[tuple[str, str], ...]],
-        list[dict[str, Any]],
-    ] = {}
-    ordered_groups: list[list[dict[str, Any]]] = []
-    for source in sources:
-        key = _resource_import_group_key(source)
-        if key not in groups_by_key:
-            groups_by_key[key] = []
-            ordered_groups.append(groups_by_key[key])
-        groups_by_key[key].append(source)
-    return [
-        sorted(
-            source_group,
-            key=lambda source_record: _clean_text(source_record.get("source_id")) or "",
-        )
-        for source_group in ordered_groups
-    ]
-
-
-def _validate_provider_directory_endpoint_scope(
-    source_records: list[dict[str, Any]],
-    requested_scope: str | None,
-) -> str | None:
-    return source_selection.validate_endpoint_scope(sys.modules[__name__], source_records, requested_scope)
-
-
-def _compatibility_storage_source(
-    source_group: list[dict[str, Any]],
-) -> dict[str, Any]:
-    source_records = [source_record for source_record in source_group if _clean_text(source_record.get("source_id"))]
-    if not source_records:
-        raise ValueError("resource import group has no source identity")
-    return min(
-        source_records,
-        key=lambda source_record: _clean_text(source_record.get("source_id")) or "",
-    )
-
-
-def _scoped_partition_source_record(
-    source_group: list[dict[str, Any]],
-    source_ids: list[str],
-) -> dict[str, Any]:
-    source_by_name = dict(_compatibility_storage_source(source_group))
-    source_by_name["_partition_checkpoint_source_ids"] = tuple(source_ids)
-    return source_by_name
-
-
-def _is_pagination_checkpoint_mode_enabled(
-    *,
-    run_id: str | None,
-    full_refresh: bool,
-    resource_limit: int,
-    page_limit: int,
-    stream_batch_size: int,
-    stale_cleanup: bool,
-    publish_artifacts: bool,
-) -> bool:
-    return bool(
-        run_id
-        and full_refresh
-        and resource_limit <= 0
-        and page_limit <= 0
-        and stream_batch_size > 0
-        and not stale_cleanup
-        and not publish_artifacts
-    )
-
-
-def _pagination_checkpoint_root_run_id(
-    run_id: str,
-    retry_of_run_id: str | None,
-    pagination_root_run_id: str | None,
-) -> str:
-    """Validate and return the immutable checkpoint acquisition root."""
-    if retry_of_run_id:
-        if not pagination_root_run_id:
-            raise ValueError("provider_directory_pagination_retry_root_missing")
-        return pagination_root_run_id
-    if pagination_root_run_id and pagination_root_run_id != run_id:
-        raise ValueError("provider_directory_pagination_fresh_root_mismatch")
-    return run_id
-
-
-def _validate_current_version_census_lineage(
-    run_id: str | None,
-    retry_of_run_id: str | None,
-    pagination_root_run_id: str | None,
-) -> None:
-    """Reject ambiguous reviewed traversal lineage before database access."""
-
-    if run_id is None:
-        raise ValueError("provider_directory_current_version_census_run_id_required")
-    if retry_of_run_id is None:
-        _pagination_checkpoint_root_run_id(
-            run_id,
-            None,
-            pagination_root_run_id,
-        )
-        return
-    if retry_of_run_id == run_id or pagination_root_run_id is None or pagination_root_run_id == run_id:
-        raise ValueError("provider_directory_current_version_census_retry_lineage_invalid")
-    _pagination_checkpoint_root_run_id(
-        run_id,
-        retry_of_run_id,
-        pagination_root_run_id,
-    )
-
-
-def _pagination_checkpoint_strategy_version(
-    canonical_api_base: str | None,
-    last_updated_partition_config: dict[str, Any],
-    *,
-    is_opaque_cursor_census: bool = False,
-) -> str:
-    """Select the checkpoint compatibility contract for one endpoint."""
-    if canonical_api_base == bcbs_minnesota.API_BASE:
-        return bcbs_minnesota.STRATEGY_VERSION
-    if canonical_api_base == CARESOURCE_PROVIDER_DIRECTORY_BASE or is_opaque_cursor_census:
-        return CARESOURCE_OPAQUE_CURSOR_STRATEGY_VERSION
-    if last_updated_partition_config:
-        return LAST_UPDATED_PARTITION_STRATEGY_VERSION
-    if canonical_api_base == UHC_PROVIDER_DIRECTORY_BASE:
-        return UHC_PLAN_GRAPH_STRATEGY_VERSION
-    if synthetic_strategy := source_selection.synthetic_checkpoint_strategy(sys.modules[__name__], canonical_api_base):
-        return synthetic_strategy
-    return PAGINATION_CHECKPOINT_STRATEGY_VERSION
-
-
-def _pagination_checkpoint_scope_identity(
-    source_record: dict[str, Any], source_ids: list[str], *, include_location_zip_plan: bool = True
-) -> tuple[str, str] | None:
-    """Return the endpoint strategy/source identity shared by root retries."""
-    canonical_api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    last_updated_partition_config = _last_updated_partition_resource_configs(source_record)
-    census_contract = current_version_census_contract(source_record)
-    is_opaque_cursor_census = _source_metadata(source_record).get("provider_directory_opaque_cursor_census") is True
-    supports_checkpoint = (
-        canonical_api_base in PAGINATION_CHECKPOINT_API_BASES
-        or _is_amerihealth_caritas_provider_api_base(canonical_api_base)
-        or bool(last_updated_partition_config)
-        or census_contract is not None
-        or is_opaque_cursor_census
-        or isinstance(_source_metadata(source_record).get("provider_directory_network_snapshot"), dict)
-        or source_selection.search_directory_adapter(source_record)
-    )
-    if not (source_ids and supports_checkpoint and canonical_api_base):
-        return None
-    strategy_version = (
-        census_contract.strategy_version
-        if census_contract is not None
-        else _pagination_checkpoint_strategy_version(
-            canonical_api_base, last_updated_partition_config, is_opaque_cursor_census=is_opaque_cursor_census
-        )
-    )
-    scope_payload_dict = {
-        "strategy_version": strategy_version,
-        "source_ids": sorted(set(source_ids)),
-        "resource_group": _resource_import_group_key(source_record),
-    }
-    if (
-        include_location_zip_plan
-        and canonical_api_base == UHC_PROVIDER_DIRECTORY_BASE
-        and (zip_plan := uhc_scan.location_plan_identity(sys.modules[__name__], source_record))
-    ):
-        scope_payload_dict["location_zip_plan"] = zip_plan
-    if _source_metadata(source_record).get("provider_directory_network_snapshot") is not None:
-        scope_payload_dict["network_snapshot"] = _source_metadata(source_record)["provider_directory_network_snapshot"]
-    if _source_metadata(source_record).get("provider_directory_pagination_same_collection") is True:
-        scope_payload_dict["pagination_same_collection"] = True
-    if last_updated_partition_config:
-        scope_payload_dict["last_updated_partition_config"] = last_updated_partition_config
-    if census_contract is not None:
-        scope_payload_dict["current_version_census_identity"] = census_contract.identity()
-    scope_payload = json.dumps(scope_payload_dict, sort_keys=True, separators=(",", ":"), default=str)
-    return canonical_api_base, hashlib.sha256(scope_payload.encode("utf-8")).hexdigest()
-
-
-def _pagination_checkpoint_context(
-    source_record: dict[str, Any],
-    source_ids: list[str],
-    *,
-    run_id: str | None,
-    retry_of_run_id: str | None,
-    pagination_root_run_id: str | None = None,
-    restart_expired_current_census_slice: bool = True,
-    allow_retained_pagination_reset: bool = True,
-) -> PaginationCheckpointContext | None:
-    """Build the durable acquisition identity for one checkpointed source group."""
-    scope_identity = _pagination_checkpoint_scope_identity(source_record, source_ids)
-    if not run_id or scope_identity is None:
-        return None
-    acquisition_root_run_id = _pagination_checkpoint_root_run_id(
-        run_id,
-        retry_of_run_id,
-        pagination_root_run_id,
-    )
-    canonical_api_base, source_scope_hash = scope_identity
-    return PaginationCheckpointContext(
-        canonical_api_base=canonical_api_base,
-        source_scope_hash=source_scope_hash,
-        source_ids=tuple(sorted(set(source_ids))),
-        owner_run_id=run_id,
-        retry_of_run_id=retry_of_run_id,
-        acquisition_root_run_id=acquisition_root_run_id,
-        restart_expired_current_census_slice=restart_expired_current_census_slice,
-        allow_retained_pagination_reset=allow_retained_pagination_reset,
-    )
-
-
-async def _open_pagination_checkpoint_guard_connection() -> Any:
-    if db.engine is None:
-        await db.connect()
-    assert db.engine is not None
-    return await db.engine.connect()
-
-
-async def _discard_pagination_guard_connection(guard_connection: Any) -> None:
-    """Invalidate one uncertain guard backend before returning it to the pool."""
-
-    with contextlib.suppress(BaseException):
-        await guard_connection.invalidate()
-    with contextlib.suppress(BaseException):
-        await guard_connection.close()
-
-
-@contextlib.asynccontextmanager
-async def _pagination_checkpoint_worker_guard(
-    context: PaginationCheckpointContext | None,
-) -> AsyncIterator[_PaginationCheckpointGuardLease | None]:
-    """Serialize all writes and checkpoint changes for one FHIR endpoint."""
-    if context is None:
-        yield None
-        return
-    from process.provider_directory_generic_source_policy import is_source_storage_required, source_checkpoint_guard
-
-    if is_source_storage_required():
-        async with source_checkpoint_guard(db) as (connection, transaction):
-            async with _pagination_checkpoint_connection_guard(context, connection, transaction) as lease:
-                yield lease
-        return
-    connection = await _open_pagination_checkpoint_guard_connection()
-    async with _pagination_checkpoint_connection_guard(context, connection) as lease:
-        yield lease
-
-
-@contextlib.asynccontextmanager
-async def _pagination_checkpoint_connection_guard(context, guard_connection, transaction=None):
-    """Retain one session lock while its bounded store transactions commit."""
-    lock_key = _pagination_checkpoint_guard_key(context)
-    guard_database = _PaginationCheckpointGuardDatabase(
-        db,
-        guard_connection,
-        None,
-    )
-    try:
-        await guard_database.scalar(
-            "SELECT pg_advisory_lock(hashtextextended(:lock_key, 0));",
-            lock_key=lock_key,
-        )
-        await guard_connection.commit()
-    except asyncio.CancelledError:
-        await _discard_pagination_guard_connection(guard_connection)
-        raise
-    except Exception as exc:
-        await _discard_pagination_guard_connection(guard_connection)
-        raise RuntimeError("provider_directory_pagination_checkpoint_guard_unavailable") from exc
-    guard_lease = _PaginationCheckpointGuardLease(
-        context=context,
-        database=db if transaction is not None else guard_database,
-        transaction=transaction,
-    )
-    try:
-        yield guard_lease
-    finally:
-        try:
-            await guard_database.scalar(
-                "SELECT pg_advisory_unlock(hashtextextended(:lock_key, 0));",
-                lock_key=lock_key,
-            )
-            await guard_connection.commit()
-        except asyncio.CancelledError:
-            await _discard_pagination_guard_connection(guard_connection)
-            raise
-        except Exception:
-            await _discard_pagination_guard_connection(guard_connection)
-        else:
-            if transaction is None:
-                try:
-                    await guard_connection.close()
-                except asyncio.CancelledError:
-                    await _discard_pagination_guard_connection(guard_connection)
-                    raise
-                except Exception:
-                    await _discard_pagination_guard_connection(guard_connection)
-        finally:
-            guard_lease.is_held = False
-
-
-def _pagination_url_hash(url: str) -> str:
-    identity = _pagination_url_identity(url)
-    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
-
-
-def _json_text_list(value: Any) -> list[str]:
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except json.JSONDecodeError:
-            return []
-    if not isinstance(value, list):
-        return []
-    return [text for item in value if (text := _clean_text(item))]
-
-
-def _pagination_checkpoint_row_mapping(row: Any) -> dict[str, Any]:
-    if row is None:
-        return {}
-    if hasattr(row, "_mapping"):
-        return dict(row._mapping)
-    return dict(row)
-
-
-def _endpoint_dataset_candidate_id(
-    endpoint_id: str,
-    selected_resources: tuple[str, ...],
-    owner_key: str,
-) -> str:
-    identity_payload_map = {
-        "endpoint_id": endpoint_id,
-        "owner_key": owner_key,
-        "selected_resources": selected_resources,
-    }
-    return f"pdds_{_identity_hash(identity_payload_map)}"
-
-
-def _checkpoint_candidate_dataset_sql() -> str:
-    """Return the root-fenced checkpoint candidate lookup."""
-    return f"""
-        WITH checkpoint AS (
-            SELECT dataset_id, owner_run_id, updated_at
-              FROM {_qt(_schema(), ProviderDirectoryPaginationCheckpoint.__tablename__)}
-             WHERE canonical_api_base = :canonical_api_base
-               AND source_scope_hash = :source_scope_hash
-               AND acquisition_root_run_id = :acquisition_root_run_id
-               AND (
-                    owner_run_id = :expected_owner_run_id
-                    OR CAST(:allow_ancestor_owner AS boolean)
-                   )
-            UNION ALL
-            SELECT dataset_id, owner_run_id, updated_at
-              FROM {_bulk_acquisition_checkpoint_table_ref()}
-             WHERE canonical_api_base = :canonical_api_base
-               AND source_scope_hash = :source_scope_hash
-               AND acquisition_root_run_id = :acquisition_root_run_id
-               AND (
-                    owner_run_id = :expected_owner_run_id
-                    OR CAST(:allow_ancestor_owner AS boolean)
-                   )
-        )
-        SELECT checkpoint.dataset_id
-          FROM checkpoint
-          JOIN {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)} AS dataset
-            ON dataset.dataset_id = checkpoint.dataset_id
-         WHERE dataset.endpoint_id = :endpoint_id
-           AND dataset.is_current = false
-           AND dataset.acquisition_root_run_id = :acquisition_root_run_id
-           AND dataset.status = ANY(CAST(:resumable_statuses AS varchar[]))
-           AND COALESCE(
-                dataset.publication_metadata_json::jsonb -> 'selected_resources',
-                '[]'::jsonb
-               ) = CAST(:selected_resources AS jsonb)
-         ORDER BY (checkpoint.owner_run_id = :expected_owner_run_id) DESC,
-                  checkpoint.updated_at DESC
-         LIMIT 1;
-        """
-
-
-async def _checkpoint_candidate_dataset_id(
-    context: PaginationCheckpointContext | None,
-    endpoint_id: str,
-    selected_resources: tuple[str, ...],
-) -> str | None:
-    """Resolve the resumable dataset proven by this root and source scope."""
-    if context is None or not context.acquisition_root_run_id:
-        return None
-    expected_owner_run_id = context.retry_of_run_id or context.owner_run_id
-    async with profile_scope_copy.source_read_transaction(sys.modules[__name__]):
-        checkpoint_row = await db.first(
-            _checkpoint_candidate_dataset_sql(),
-            canonical_api_base=context.canonical_api_base,
-            source_scope_hash=context.source_scope_hash,
-            acquisition_root_run_id=context.acquisition_root_run_id,
-            expected_owner_run_id=expected_owner_run_id,
-            allow_ancestor_owner=context.retry_of_run_id is not None,
-            endpoint_id=endpoint_id,
-            resumable_statuses=[
-                ENDPOINT_DATASET_ACQUIRING,
-                ENDPOINT_DATASET_INCOMPLETE,
-                ENDPOINT_DATASET_FAILED,
-                ENDPOINT_DATASET_VALIDATED,
-            ],
-            selected_resources=json.dumps(selected_resources),
-        )
-    return _clean_text(_pagination_checkpoint_row_mapping(checkpoint_row).get("dataset_id"))
-
-
-async def _endpoint_dataset_state(dataset_id: str) -> dict[str, Any]:
-    async with profile_scope_copy.source_read_transaction(sys.modules[__name__]):
-        row = await db.first(
-            f"""
-            SELECT dataset_id, endpoint_id, import_run_id,
-                   acquisition_root_run_id, status,
-                   is_current, previous_dataset_id, dataset_hash, resource_count,
-                   validated_at, published_at,
-                   publication_metadata_json, completion_proof_required_version,
-                   completion_proof_json, completion_proof_sha256
-              FROM {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)}
-             WHERE dataset_id = :dataset_id;
-            """,
-            dataset_id=dataset_id,
-        )
-    return _pagination_checkpoint_row_mapping(row)
-
-
-def _dataset_resource_hash_contract(
-    dataset_map: Mapping[str, Any],
-) -> str:
-    """Select the immutable hash contract for one existing or fresh root."""
-
-    if not dataset_map:
-        return DEFAULT_RESOURCE_HASH_CONTRACT
-    raw_metadata = dataset_map.get("publication_metadata_json")
-    if raw_metadata is None:
-        metadata = None
-    elif isinstance(raw_metadata, Mapping):
-        metadata = raw_metadata
-    elif isinstance(raw_metadata, str):
-        try:
-            decoded_metadata = json.loads(raw_metadata)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("provider_directory_resource_hash_contract_invalid") from exc
-        if not isinstance(decoded_metadata, dict):
-            raise RuntimeError("provider_directory_resource_hash_contract_invalid")
-        metadata = decoded_metadata
-    else:
-        raise RuntimeError("provider_directory_resource_hash_contract_invalid")
-    try:
-        return persisted_resource_hash_contract(metadata)
-    except ValueError as exc:
-        raise RuntimeError("provider_directory_resource_hash_contract_invalid") from exc
-
-
-def _dataset_semantic_projection_as_of(
-    dataset_map: Mapping[str, Any],
-    resource_hash_contract: str,
-) -> str | None:
-    """Create or recover the immutable v3 derived-field date."""
-
-    if not is_semantic_resource_hash_contract(resource_hash_contract):
-        return None
-    if not dataset_map:
-        return _now().date().isoformat()
-    metadata = _json_object(dataset_map.get("publication_metadata_json"))
-    return _validated_semantic_projection_as_of(metadata.get(SEMANTIC_PROJECTION_AS_OF_METADATA_KEY))
-
-
-def _resource_hash_contract_proof_scope(
-    selected_resources: Iterable[str],
-    resource_hash_contract: str,
-) -> tuple[str, ...] | None:
-    """Derive the proof-bearing resource closure only for semantic v3."""
-
-    if not is_semantic_resource_hash_contract(resource_hash_contract):
-        return None
-    return _provider_directory_proof_resource_scope(selected_resources)
-
-
-def _candidate_proof_resource_scope(
-    candidate: EndpointDatasetCandidate,
-) -> tuple[str, ...] | None:
-    if not is_semantic_resource_hash_contract(candidate.resource_hash_contract):
-        if candidate.proof_resource_scope is not None:
-            raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-        return None
-    proof_resource_scope = (
-        candidate.proof_resource_scope
-        if candidate.proof_resource_scope is not None
-        else _provider_directory_proof_resource_scope(candidate.selected_resources)
-    )
-    if (
-        proof_resource_scope != tuple(sorted(set(proof_resource_scope)))
-        or not set(candidate.selected_resources).issubset(proof_resource_scope)
-        or not set(proof_resource_scope).issubset(DEFAULT_RESOURCES)
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-    return proof_resource_scope
-
-
-def _dataset_proof_resource_scope(
-    dataset_map: Mapping[str, Any],
-    selected_resources: Iterable[str],
-    resource_hash_contract: str,
-) -> tuple[str, ...] | None:
-    """Validate a persisted proof closure against its deterministic roots."""
-
-    persisted_scope = _endpoint_dataset_parent_proof_resource_scope(
-        dataset_map,
-        resource_hash_contract,
-    )
-    if is_semantic_resource_hash_contract(resource_hash_contract) and (
-        _endpoint_dataset_parent_selected_resources(dataset_map) != tuple(sorted(set(selected_resources)))
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_resource_scope_invalid")
-    return persisted_scope
-
-
-def _selection_with_semantic_projection_as_of(
-    selection: EndpointDatasetCandidateSelection,
-    dataset_map: Mapping[str, Any],
-    selected_resources: Iterable[str],
-) -> EndpointDatasetCandidateSelection:
-    """Bind one selection to its persisted or fresh v3 projection date."""
-
-    return replace(
-        selection,
-        semantic_projection_as_of=_dataset_semantic_projection_as_of(
-            dataset_map,
-            selection.resource_hash_contract,
-        ),
-        proof_resource_scope=(
-            _dataset_proof_resource_scope(
-                dataset_map,
-                selected_resources,
-                selection.resource_hash_contract,
-            )
-            if dataset_map
-            else _resource_hash_contract_proof_scope(
-                selected_resources,
-                selection.resource_hash_contract,
-            )
-        ),
-    )
-
-
-async def _current_endpoint_dataset_id(
-    endpoint_id: str,
-    *,
-    exclude_dataset_id: str,
-) -> str | None:
-    """Read the serving predecessor through the ordinary catalog credentials."""
-    from process.provider_directory_generic_source_adapters import current_endpoint_dataset_record
-
-    predecessor = await current_endpoint_dataset_record(
-        sys.modules[__name__], endpoint_id, exclude_dataset_id=exclude_dataset_id
-    )
-    return _clean_text(predecessor.get("dataset_id"))
-
-
-async def _has_empty_locked_candidate(
-    connection: Any,
-    candidate: EndpointDatasetCandidate,
-) -> bool:
-    """Lock a candidate and reject stale or unproven orphan reuse."""
-    existing_candidate = await connection.first(
-        f"""
-        SELECT dataset_id, endpoint_id, acquisition_root_run_id, status,
-               is_current, publication_metadata_json,
-               completion_proof_required_version, import_run_id, resource_count,
-               published_at, validated_at, dataset_hash, completion_proof_json,
-               completion_proof_sha256, candidate_storage_json
-          FROM {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)}
-         WHERE dataset_id = :dataset_id
-         FOR UPDATE;
-        """,
-        dataset_id=candidate.dataset_id,
-    )
-    if existing_candidate is not None and not candidate.reused_from_checkpoint and not candidate.repair_empty_orphan:
-        raise RuntimeError("provider_directory_endpoint_dataset_active_conflict")
-    existing_candidate_map = _pagination_checkpoint_row_mapping(existing_candidate)
-    if existing_candidate_map and (
-        existing_candidate_map.get("is_current") is True
-        or _clean_text(existing_candidate_map.get("status")) in IMMUTABLE_ENDPOINT_DATASET_STATUSES
-        or _clean_text(existing_candidate_map.get("acquisition_root_run_id")) != candidate.acquisition_root_run_id
-        or existing_candidate_map.get("completion_proof_required_version")
-        != candidate.completion_proof_required_version
-        or _dataset_resource_hash_contract(existing_candidate_map) != candidate.resource_hash_contract
-        or _dataset_semantic_projection_as_of(
-            existing_candidate_map,
-            candidate.resource_hash_contract,
-        )
-        != candidate.semantic_projection_as_of
-        or _dataset_proof_resource_scope(
-            existing_candidate_map,
-            candidate.selected_resources,
-            candidate.resource_hash_contract,
-        )
-        != _candidate_proof_resource_scope(candidate)
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_candidate_stale")
-    from process.provider_directory_source_failure_control import has_verified_empty_orphan
-
-    return await has_verified_empty_orphan(sys.modules[__name__], existing_candidate_map, candidate)
-
-
-def _assert_empty_orphan_candidate_identity(
-    existing_candidate_map: dict[str, Any],
-    candidate: EndpointDatasetCandidate,
-    *,
-    expected_status: str = ENDPOINT_DATASET_ACQUIRING,
-) -> None:
-    """Require an empty orphan row to retain its exact acquisition identity."""
-    from process.provider_directory_source_failure_control import assert_empty_orphan_candidate_identity
-
-    assert_empty_orphan_candidate_identity(sys.modules[__name__], existing_candidate_map, candidate, expected_status)
-
-
-def _empty_orphan_expected_metadata(
-    candidate: EndpointDatasetCandidate,
-) -> dict[str, Any]:
-    expected_metadata_by_field = {
-        "acquisition_root_run_id": candidate.acquisition_root_run_id,
-        "selected_resources": list(candidate.selected_resources),
-        "source_ids": list(candidate.source_ids),
-        "requires_twin_root_verification": (candidate.requires_twin_root_verification),
-        TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY: candidate.verification_campaign_id,
-        TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY: (candidate.verification_source_scope_hash),
-        TWIN_ROOT_VERIFICATION_ROLE_KEY: candidate.verification_role,
-        TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY: (candidate.verification_baseline_dataset_id),
-        "completion_proof_required_version": (candidate.completion_proof_required_version),
-        SEMANTIC_PROJECTION_AS_OF_METADATA_KEY: (candidate.semantic_projection_as_of),
-        PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY: (
-            list(proof_resource_scope)
-            if (proof_resource_scope := _candidate_proof_resource_scope(candidate)) is not None
-            else None
-        ),
-    }
-    if candidate.reviewed_root_policy is not None:
-        expected_metadata_by_field[REVIEWED_ROOT_POLICY_METADATA_KEY] = candidate.reviewed_root_policy.document()
-        if not candidate.reviewed_root_policy.is_twin_root_required:
-            expected_metadata_by_field.pop(
-                TWIN_ROOT_VERIFICATION_ROLE_KEY,
-                None,
-            )
-            expected_metadata_by_field.pop(
-                TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY,
-                None,
-            )
-    return expected_metadata_by_field
-
-
-async def _assert_empty_endpoint_dataset_orphan(
-    connection: Any,
-    candidate: EndpointDatasetCandidate,
-) -> None:
-    if not candidate.repair_empty_orphan:
-        return
-    orphan_counts = await connection.first(
-        f"""
-        SELECT
-          (SELECT count(*)
-             FROM {_qt(_schema(), ProviderDirectoryDatasetResource.__tablename__)}
-            WHERE dataset_id = :dataset_id) AS resource_count,
-          (SELECT count(*)
-             FROM {_pagination_checkpoint_table_ref()}
-            WHERE dataset_id = :dataset_id
-              AND acquisition_root_run_id = :acquisition_root_run_id)
-            AS pagination_checkpoint_count,
-          (SELECT count(*)
-             FROM {_bulk_acquisition_checkpoint_table_ref()}
-            WHERE dataset_id = :dataset_id
-              AND acquisition_root_run_id = :acquisition_root_run_id)
-            AS bulk_checkpoint_count;
-        """,
-        dataset_id=candidate.dataset_id,
-        acquisition_root_run_id=candidate.acquisition_root_run_id,
-    )
-    orphan_count_map = _pagination_checkpoint_row_mapping(orphan_counts)
-    if any(
-        int(orphan_count_map.get(count_name) or 0)
-        for count_name in (
-            "resource_count",
-            "pagination_checkpoint_count",
-            "bulk_checkpoint_count",
-        )
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_orphan_not_empty")
-
-
-def _validated_subset_coverage_root(
-    metadata: Mapping[str, Any],
-    completion_proof: Mapping[str, Any],
-    completion_sha256: str,
-) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    """Validate fixed coverage identity and return both resource maps."""
-
-    coverage = metadata.get(SERVER_ISSUED_SUBSET_COVERAGE_KEY)
-    expected_fields = {
-        "cutoff",
-        "scope",
-        "advertised_pre",
-        "advertised_post",
-        "returned_unique",
-        "deficit",
-        "resources",
-        "traversal_complete",
-        "twin_state",
-        "proof_sha256",
-        "unresolved_reference_count",
-        "unresolved_reference_counts",
-        "missing_target_semantics",
-        "absence_semantics",
-        "publication_state_at_completion",
-    }
-    resources = coverage.get("resources") if isinstance(coverage, Mapping) else None
-    twin_verification = metadata.get(TWIN_ROOT_VERIFICATION_METADATA_KEY)
-    expected_twin_state = twin_verification.get("result") if isinstance(twin_verification, Mapping) else "not_required"
-    if (
-        not isinstance(coverage, Mapping)
-        or set(coverage) != expected_fields
-        or coverage.get("cutoff") != completion_proof["cutoff"]
-        or coverage.get("scope") != "server_issued_traversal_subset"
-        or coverage.get("traversal_complete") is not True
-        or coverage.get("twin_state") != expected_twin_state
-        or coverage.get("proof_sha256") != completion_sha256
-        or coverage.get("missing_target_semantics") != "preserved_not_synthesized"
-        or coverage.get("absence_semantics") != "unknown_under_subset"
-        or coverage.get("publication_state_at_completion") != "not_published"
-        or not isinstance(resources, Mapping)
-        or set(resources) != set(SERVER_ISSUED_SUBSET_RESOURCE_TYPES)
-    ):
-        raise ValueError("provider_directory_subset_coverage_invalid")
-    return coverage, resources
-
-
-def _validate_subset_coverage_totals(
-    coverage: Mapping[str, Any],
-    completion_resources: Mapping[str, Any],
-) -> None:
-    """Require aggregate counters to equal their per-resource totals."""
-
-    for count_name in (
-        "advertised_pre",
-        "advertised_post",
-        "returned_unique",
-        "deficit",
-    ):
-        if coverage.get(count_name) != sum(resource[count_name] for resource in completion_resources.values()):
-            raise ValueError("provider_directory_subset_coverage_invalid")
-
-
-def _validate_subset_resource_geometry(
-    geometry: Any,
-    resource_proof: Mapping[str, Any],
-) -> None:
-    """Bind sanitized page geometry to one canonical resource proof."""
-
-    expected_fields = {
-        "pages",
-        "logical_terminal_offset",
-        "sparse_pages",
-        "empty_pages",
-        "page_entry_counts_sha256",
-        "geometry_sha256",
-    }
-    if (
-        not isinstance(geometry, Mapping)
-        or set(geometry) != expected_fields
-        or geometry.get("pages") != resource_proof["pages"]
-        or geometry.get("logical_terminal_offset") != resource_proof["logical_terminal_offset"]
-        or geometry.get("sparse_pages") != resource_proof["sparse_pages"]
-        or geometry.get("empty_pages") != resource_proof["empty_pages"]
-        or geometry.get("page_entry_counts_sha256") != subset_canonical_sha256(resource_proof["page_entry_counts"])
-        or geometry.get("geometry_sha256") != resource_proof["geometry_sha256"]
-    ):
-        raise ValueError("provider_directory_subset_coverage_invalid")
-
-
-def _validate_subset_resource_continuation(
-    continuation: Any,
-    resource_proof: Mapping[str, Any],
-) -> None:
-    """Bind sanitized continuation geometry to one canonical proof."""
-
-    if (
-        not isinstance(continuation, Mapping)
-        or set(continuation) != {"validated_hops", "chain_sha256"}
-        or continuation.get("validated_hops") != resource_proof["pages"] - 1
-        or continuation.get("chain_sha256") != resource_proof["continuation_shape_chain_sha256"]
-    ):
-        raise ValueError("provider_directory_subset_coverage_invalid")
-
-
-def _validate_subset_resource_coverage(
-    resource_coverage: Any,
-    resource_proof: Mapping[str, Any],
-    cutoff: str,
-    *,
-    expected_twin_state: str = "pending_matching_reviewed_root",
-) -> None:
-    """Validate one resource's safe coverage projection."""
-
-    expected_fields = {
-        "cutoff",
-        "scope",
-        "advertised_pre",
-        "advertised_post",
-        "returned_unique",
-        "deficit",
-        "geometry",
-        "continuation",
-        "twin_state",
-        "proof_state",
-        "unresolved_reference_count",
-        "absence_semantics",
-    }
-    if (
-        not isinstance(resource_coverage, Mapping)
-        or set(resource_coverage) != expected_fields
-        or resource_coverage.get("cutoff") != cutoff
-        or resource_coverage.get("scope") != "server_issued_traversal_subset"
-        or any(
-            resource_coverage.get(count_name) != resource_proof[count_name]
-            for count_name in ("advertised_pre", "advertised_post", "returned_unique", "deficit")
-        )
-        or resource_coverage.get("absence_semantics") != "unknown_under_subset"
-        or resource_coverage.get("twin_state") != expected_twin_state
-        or resource_coverage.get("proof_state") != "resource_terminal_verified"
-        or resource_coverage.get("unresolved_reference_count") is not None
-    ):
-        raise ValueError("provider_directory_subset_coverage_invalid")
-    _validate_subset_resource_geometry(resource_coverage.get("geometry"), resource_proof)
-    _validate_subset_resource_continuation(resource_coverage.get("continuation"), resource_proof)
-
-
-def _validate_subset_unresolved_coverage(
-    coverage: Mapping[str, Any],
-) -> None:
-    """Validate the optional exact unresolved-reference accounting."""
-
-    unresolved_count = coverage.get("unresolved_reference_count")
-    unresolved_counts = coverage.get("unresolved_reference_counts")
-    if (unresolved_count is None) != (unresolved_counts is None):
-        raise ValueError("provider_directory_subset_coverage_invalid")
-    if unresolved_counts is not None and (
-        not isinstance(unresolved_counts, Mapping)
-        or set(unresolved_counts)
-        != {
-            PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
-            PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY,
-        }
-        or any(type(count) is not int or count < 0 for count in unresolved_counts.values())
-        or unresolved_count != sum(unresolved_counts.values())
-    ):
-        raise ValueError("provider_directory_subset_coverage_invalid")
-
-
-def _validate_subset_dataset_coverage(
-    metadata: Mapping[str, Any],
-    completion_proof: Mapping[str, Any],
-    completion_sha256: str,
-) -> None:
-    """Bind sanitized status coverage to the canonical completion proof."""
-
-    coverage, resources = _validated_subset_coverage_root(metadata, completion_proof, completion_sha256)
-    completion_resources = completion_proof["resources"]
-    _validate_subset_coverage_totals(coverage, completion_resources)
-    for resource_type, resource_proof in completion_resources.items():
-        _validate_subset_resource_coverage(
-            resources.get(resource_type),
-            resource_proof,
-            completion_proof["cutoff"],
-            expected_twin_state=(
-                "not_required" if coverage.get("twin_state") == "not_required" else "pending_matching_reviewed_root"
-            ),
-        )
-    _validate_subset_unresolved_coverage(coverage)
-
-
-def _validated_parent_subset_completion_pair(
-    dataset_map: Mapping[str, Any],
-) -> tuple[dict[str, Any], str] | None:
-    """Validate the direct parent marker and atomic canonical proof pair."""
-
-    marker = dataset_map.get("completion_proof_required_version")
-    proof_json = dataset_map.get("completion_proof_json")
-    proof_sha256 = dataset_map.get("completion_proof_sha256")
-    if marker is None:
-        if proof_json is not None or proof_sha256 is not None:
-            raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-        return None
-    if marker != SERVER_ISSUED_SUBSET_REQUIRED_VERSION:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-    try:
-        completion_proof, completion_sha256 = validate_subset_completion_proof_pair(proof_json, proof_sha256)
-        metadata = _json_object(dataset_map.get("publication_metadata_json"))
-        validate_subset_replay_evidence_pair(
-            metadata.get(SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_KEY),
-            metadata.get(SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_SHA256_KEY),
-            completion_proof,
-            completion_sha256,
-        )
-        _validate_subset_dataset_coverage(
-            metadata,
-            completion_proof,
-            completion_sha256,
-        )
-    except ValueError as exc:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid") from exc
-    return completion_proof, completion_sha256
-
-
-def _validated_persisted_subset_completion_pair(
-    dataset_map: Mapping[str, Any],
-    embedded_proof: Mapping[str, Any],
-    metadata: Mapping[str, Any],
-) -> tuple[dict[str, Any], str] | None:
-    completion_pair = _validated_parent_subset_completion_pair(dataset_map)
-    if completion_pair is None:
-        if (
-            embedded_proof.get("completion_proof") is not None
-            or embedded_proof.get("completion_proof_sha256") is not None
-        ):
-            raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-        return None
-    completion_proof, completion_sha256 = completion_pair
-    dataset_proof = completion_proof["dataset"]
-    if (
-        embedded_proof.get("completion_proof") != completion_proof
-        or embedded_proof.get("completion_proof_sha256") != completion_sha256
-        or completion_proof["campaign_id"] != metadata.get(TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY)
-        or dataset_proof["hash"] != dataset_map.get("dataset_hash")
-        or dataset_proof["count"] != dataset_map.get("resource_count")
-        or dataset_proof["resource_hashes"] != embedded_proof.get("resource_hashes")
-        or dataset_proof["resource_counts"] != embedded_proof.get("resource_counts")
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-    return completion_proof, completion_sha256
-
-
-def _validated_finalized_stored_proof(
-    dataset_map: Mapping[str, Any],
-    metadata: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Validate the sealed shard proof bound to one finalized dataset."""
-
-    dataset_id = _clean_text(dataset_map.get("dataset_id"))
-    endpoint_id = _clean_text(dataset_map.get("endpoint_id"))
-    acquisition_root_run_id = _clean_text(dataset_map.get("acquisition_root_run_id"))
-    source_ids = metadata.get("source_ids")
-    selected_resources = metadata.get("selected_resources")
-    if (
-        dataset_id is None
-        or endpoint_id is None
-        or acquisition_root_run_id is None
-        or type(source_ids) is not list
-        or type(selected_resources) is not list
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-    resource_hash_contract = _dataset_resource_hash_contract(dataset_map)
-    try:
-        return validate_stored_dataset_proof_metadata(
-            metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY),
-            dataset_id=dataset_id,
-            endpoint_id=endpoint_id,
-            acquisition_root_run_id=acquisition_root_run_id,
-            source_ids=source_ids,
-            selected_resources=selected_resources,
-            options=ProviderDirectoryStoredProofOptions(
-                proof_resource_scope=_dataset_proof_resource_scope(
-                    dataset_map,
-                    selected_resources,
-                    resource_hash_contract,
-                ),
-                expected_resource_hash_contract=resource_hash_contract,
-                expected_semantic_projection_as_of=(
-                    _dataset_semantic_projection_as_of(
-                        dataset_map,
-                        resource_hash_contract,
-                    )
-                ),
-            ),
-        )
-    except ProviderDirectoryProofStoreError as exc:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid") from exc
-
-
-def _is_finalized_subset_content_exact(
-    dataset_map: Mapping[str, Any],
-    metadata: Mapping[str, Any],
-    completion_proof: Mapping[str, Any],
-    stored_proof: Mapping[str, Any],
-) -> bool:
-    """Return whether direct, shard, and parent commitments are identical."""
-
-    completion_dataset = completion_proof["dataset"]
-    return bool(
-        completion_proof["campaign_id"] == metadata.get(TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY)
-        and completion_dataset["hash"] == dataset_map.get("dataset_hash")
-        and completion_dataset["count"] == dataset_map.get("resource_count")
-        and completion_dataset["hash"] == stored_proof.get("dataset_hash")
-        and completion_dataset["count"] == stored_proof.get("resource_count")
-        and completion_dataset["resource_hashes"] == stored_proof.get("resource_hashes")
-        and completion_dataset["resource_counts"] == stored_proof.get("resource_counts")
-    )
-
-
-def _validate_finalized_subset_completion_pair(
-    dataset_map: Mapping[str, Any],
-    metadata: Mapping[str, Any],
-) -> None:
-    """Require a valid direct v3 pair on every finalized replay path."""
-
-    completion_pair = _validated_parent_subset_completion_pair(dataset_map)
-    if completion_pair is None:
-        return
-    completion_proof, _completion_sha256 = completion_pair
-    stored_proof = _validated_finalized_stored_proof(
-        dataset_map,
-        metadata,
-    )
-    if not _is_finalized_subset_content_exact(
-        dataset_map,
-        metadata,
-        completion_proof,
-        stored_proof,
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-
-
-def _is_finalized_semantic_outcome_exact(
-    dataset_map: Mapping[str, Any],
-    metadata: Mapping[str, Any],
-    stored_proof: Mapping[str, Any],
-) -> bool:
-    """Return whether the finalized row and outcome bind the sealed proof."""
-
-    outcome_proof = metadata.get(PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY)
-    return bool(
-        isinstance(outcome_proof, Mapping)
-        and outcome_proof.get("complete") is True
-        and type(outcome_proof.get("version")) is int
-        and outcome_proof.get("version") == 1
-        and _is_nonnegative_resource_count(outcome_proof.get("resource_count"))
-        and _is_nonnegative_resource_count(dataset_map.get("resource_count"))
-        and _is_nonnegative_resource_count(stored_proof.get("resource_count"))
-        and _is_nonnegative_resource_count_map(outcome_proof.get("resource_counts"))
-        and _is_nonnegative_resource_count_map(stored_proof.get("resource_counts"))
-        and outcome_proof.get("dataset_id") == dataset_map.get("dataset_id")
-        and outcome_proof.get("endpoint_id") == dataset_map.get("endpoint_id")
-        and outcome_proof.get("acquisition_root_run_id") == dataset_map.get("acquisition_root_run_id")
-        and outcome_proof.get("source_ids") == metadata.get("source_ids")
-        and outcome_proof.get("selected_resources") == metadata.get("selected_resources")
-        and outcome_proof.get("dataset_hash") == dataset_map.get("dataset_hash") == stored_proof.get("dataset_hash")
-        and outcome_proof.get("resource_count")
-        == dataset_map.get("resource_count")
-        == stored_proof.get("resource_count")
-        and outcome_proof.get("resource_counts") == stored_proof.get("resource_counts")
-    )
-
-
-def _is_finalized_semantic_twin_proof_exact(
-    metadata: Mapping[str, Any],
-    stored_proof: Mapping[str, Any],
-) -> bool:
-    """Return whether an optional embedded twin proof matches the seal."""
-
-    verification = metadata.get(TWIN_ROOT_VERIFICATION_METADATA_KEY)
-    if verification is None:
-        return True
-    if not isinstance(verification, Mapping):
-        return False
-    embedded_proof = verification.get("proof")
-    return bool(
-        isinstance(embedded_proof, Mapping)
-        and _is_embedded_twin_hash_contract_exact(
-            embedded_proof,
-            stored_proof.get(RESOURCE_HASH_CONTRACT_METADATA_KEY),
-        )
-        and _is_nonnegative_resource_count(embedded_proof.get("resource_count"))
-        and _is_nonnegative_resource_count(stored_proof.get("resource_count"))
-        and _is_nonnegative_resource_count_map(embedded_proof.get("resource_counts"))
-        and _is_nonnegative_resource_count_map(stored_proof.get("resource_counts"))
-        and embedded_proof.get("dataset_hash") == stored_proof.get("dataset_hash")
-        and embedded_proof.get("resource_count") == stored_proof.get("resource_count")
-        and embedded_proof.get("resource_hashes") == stored_proof.get("resource_hashes")
-        and embedded_proof.get("resource_counts") == stored_proof.get("resource_counts")
-    )
-
-
-def _is_embedded_twin_hash_contract_exact(
-    embedded_proof: Mapping[str, Any],
-    resource_hash_contract: Any,
-) -> bool:
-    """Bind v4 twin proofs while preserving frozen v1-v3 proof shapes."""
-
-    if resource_hash_contract == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT:
-        return embedded_proof.get(RESOURCE_HASH_CONTRACT_METADATA_KEY) == (SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT)
-    return RESOURCE_HASH_CONTRACT_METADATA_KEY not in embedded_proof
-
-
-def _is_nonnegative_resource_count(value: Any) -> bool:
-    """Return whether a proof count is a strict nonnegative JSON integer."""
-
-    return type(value) is int and value >= 0
-
-
-def _is_nonnegative_resource_count_map(value: Any) -> bool:
-    """Return whether every per-family proof count is a strict integer."""
-
-    return bool(
-        isinstance(value, Mapping)
-        and all(
-            isinstance(resource_type, str) and _is_nonnegative_resource_count(resource_count)
-            for resource_type, resource_count in value.items()
-        )
-    )
-
-
-def _validate_finalized_content_proof(
-    dataset_map: Mapping[str, Any],
-    metadata: Mapping[str, Any],
-) -> None:
-    """Bind finalized subset or semantic proof to every replay path."""
-
-    _validate_finalized_subset_completion_pair(dataset_map, metadata)
-    if not is_semantic_resource_hash_contract(_dataset_resource_hash_contract(dataset_map)):
-        return
-    stored_proof = _validated_finalized_stored_proof(dataset_map, metadata)
-    if not _is_finalized_semantic_outcome_exact(
-        dataset_map,
-        metadata,
-        stored_proof,
-    ) or not _is_finalized_semantic_twin_proof_exact(
-        metadata,
-        stored_proof,
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-
-
-@dataclass(frozen=True)
-class _TwinRootDatasetProofState:
-    metadata: Any
-    verification: Any
-    proof: Any
-    semantic_projection_as_of: str | None
-    stored_proof_resource_scope: list[str] | None
-    proof_resource_count: int
-    dataset_resource_count: int
-
-
-def _twin_root_dataset_proof_state(
-    dataset_map: dict[str, Any],
-) -> _TwinRootDatasetProofState:
-    """Recover the normalized fields used by twin-root identity checks."""
-
-    metadata = dataset_map.get("publication_metadata_json")
-    verification = metadata.get(TWIN_ROOT_VERIFICATION_METADATA_KEY) if isinstance(metadata, dict) else None
-    proof = verification.get("proof") if isinstance(verification, dict) else None
-    resource_hash_contract = _dataset_resource_hash_contract(dataset_map)
-    projection_as_of = _dataset_semantic_projection_as_of(
-        dataset_map,
-        resource_hash_contract,
-    )
-    selected_resources = metadata.get("selected_resources") if isinstance(metadata, dict) else ()
-    proof_resource_scope = _dataset_proof_resource_scope(
-        dataset_map,
-        selected_resources,
-        resource_hash_contract,
-    )
-    try:
-        proof_resource_count = int(proof.get("resource_count") or 0)
-        dataset_resource_count = int(dataset_map.get("resource_count") or 0)
-    except AttributeError, TypeError, ValueError:
-        proof_resource_count = -1
-        dataset_resource_count = -2
-    return _TwinRootDatasetProofState(
-        metadata=metadata,
-        verification=verification,
-        proof=proof,
-        semantic_projection_as_of=projection_as_of,
-        stored_proof_resource_scope=(list(proof_resource_scope) if proof_resource_scope is not None else None),
-        proof_resource_count=proof_resource_count,
-        dataset_resource_count=dataset_resource_count,
-    )
-
-
-def _is_twin_root_proof_lineage_exact(
-    dataset_map: dict[str, Any],
-    proof_state: _TwinRootDatasetProofState,
-    verification_role: str,
-    admission_role: str,
-) -> bool:
-    """Return whether roles and immutable dataset lineage match."""
-
-    metadata = proof_state.metadata
-    verification = proof_state.verification
-    proof = proof_state.proof
-    if not all(isinstance(document, dict) for document in (metadata, verification, proof)):
-        return False
-    return bool(
-        verification.get("role") == verification_role
-        and verification.get("admission_role") == admission_role
-        and metadata.get(TWIN_ROOT_VERIFICATION_ROLE_KEY) == admission_role
-        and _clean_text(metadata.get(TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY))
-        and _clean_text(metadata.get(TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY))
-        and proof.get(TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY) == metadata.get(TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY)
-        and proof.get(TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY) == metadata.get(TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY)
-        and _clean_text(proof.get("endpoint_id")) == _clean_text(dataset_map.get("endpoint_id"))
-        and _clean_text(proof.get("acquisition_root_run_id")) == _clean_text(dataset_map.get("acquisition_root_run_id"))
-        and proof.get("source_ids") == metadata.get("source_ids")
-        and proof.get("selected_resources") == metadata.get("selected_resources")
-        and proof.get("expected_resources") == metadata.get("expected_resources")
-    )
-
-
-def _is_twin_root_proof_hash_exact(
-    dataset_map: dict[str, Any],
-    proof_state: _TwinRootDatasetProofState,
-) -> bool:
-    """Return whether proof scope, date, hashes, and count all match."""
-
-    metadata = proof_state.metadata
-    proof = proof_state.proof
-    if not isinstance(metadata, dict) or not isinstance(proof, dict):
-        return False
-    resource_hash_contract = _dataset_resource_hash_contract(dataset_map)
-    return bool(
-        _is_embedded_twin_hash_contract_exact(
-            proof,
-            resource_hash_contract,
-        )
-        and metadata.get(PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY)
-        == proof_state.stored_proof_resource_scope
-        and proof.get(PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY) == proof_state.stored_proof_resource_scope
-        and metadata.get(SEMANTIC_PROJECTION_AS_OF_METADATA_KEY) == proof_state.semantic_projection_as_of
-        and proof.get(SEMANTIC_PROJECTION_AS_OF_METADATA_KEY) == proof_state.semantic_projection_as_of
-        and isinstance(proof.get("resource_hashes"), dict)
-        and isinstance(proof.get("resource_counts"), dict)
-        and _clean_text(proof.get("dataset_hash")) == _clean_text(dataset_map.get("dataset_hash"))
-        and proof_state.proof_resource_count == proof_state.dataset_resource_count
-    )
-
-
-def _twin_root_dataset_proof(
-    dataset_map: dict[str, Any],
-    *,
-    verification_role: str,
-    admission_role: str,
-) -> dict[str, Any]:
-    """Validate and return one persisted twin-root proof identity."""
-
-    proof_state = _twin_root_dataset_proof_state(dataset_map)
-    if not _is_twin_root_proof_lineage_exact(
-        dataset_map,
-        proof_state,
-        verification_role,
-        admission_role,
-    ) or not _is_twin_root_proof_hash_exact(dataset_map, proof_state):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_proof_invalid")
-    _validate_finalized_content_proof(
-        dataset_map,
-        proof_state.metadata,
-    )
-    _validated_persisted_subset_completion_pair(
-        dataset_map,
-        proof_state.proof,
-        proof_state.metadata,
-    )
-    return proof_state.proof
-
-
-def _twin_root_baseline_proof(
-    dataset_map: dict[str, Any],
-) -> dict[str, Any]:
-    try:
-        proof = _twin_root_dataset_proof(
-            dataset_map,
-            verification_role="baseline",
-            admission_role=TWIN_ROOT_BASELINE_CANDIDATE_ROLE,
-        )
-    except RuntimeError as exc:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_invalid") from exc
-    metadata = dataset_map["publication_metadata_json"]
-    verification = metadata[TWIN_ROOT_VERIFICATION_METADATA_KEY]
-    if (
-        metadata.get(TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY) is not None
-        or verification.get("result") != "baseline_recorded"
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_invalid")
-    return proof
-
-
-def _assert_matched_twin_root_dataset_proof(
-    dataset_map: dict[str, Any],
-) -> None:
-    _twin_root_dataset_proof(
-        dataset_map,
-        verification_role=TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE,
-        admission_role=TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE,
-    )
-    metadata = dataset_map["publication_metadata_json"]
-    verification = metadata[TWIN_ROOT_VERIFICATION_METADATA_KEY]
-    if (
-        verification.get("result") != "matched"
-        or verification.get("mismatch_fields") != []
-        or _clean_text(verification.get("baseline_dataset_id"))
-        != _clean_text(metadata.get(TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY))
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_match_invalid")
-
-
-def _assert_compatible_twin_root_baseline(
-    candidate: EndpointDatasetCandidate,
-    dataset_map: dict[str, Any],
-) -> None:
-    """Require one baseline to match every persisted twin-root identity."""
-    proof = _twin_root_baseline_proof(dataset_map)
-    if dataset_map.get("completion_proof_required_version") != (candidate.completion_proof_required_version):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_incompatible")
-    baseline_hash_contract = _dataset_resource_hash_contract(dataset_map)
-    baseline_proof_resource_scope = _dataset_proof_resource_scope(
-        dataset_map,
-        candidate.selected_resources,
-        baseline_hash_contract,
-    )
-    expected_identity_by_field = {
-        "endpoint_id": candidate.endpoint_id,
-        "source_ids": list(candidate.source_ids),
-        "selected_resources": list(candidate.selected_resources),
-        **_embedded_twin_hash_contract_fields(baseline_hash_contract),
-        **(
-            {PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY: list(baseline_proof_resource_scope)}
-            if baseline_proof_resource_scope is not None
-            else {}
-        ),
-        "expected_resources": list(candidate.expected_resources),
-        TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY: (candidate.verification_campaign_id),
-        TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY: (candidate.verification_source_scope_hash),
-        SEMANTIC_PROJECTION_AS_OF_METADATA_KEY: (
-            _dataset_semantic_projection_as_of(
-                dataset_map,
-                baseline_hash_contract,
-            )
-        ),
-    }
-    if any(
-        proof.get(field_name) != expected_value for field_name, expected_value in expected_identity_by_field.items()
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_incompatible")
-
-
-def _locked_endpoint_verification_state_sql(dataset_ref: str) -> str:
-    """Select and lock the first state that constrains twin-root admission."""
-    baseline_count_sql = _endpoint_verification_baseline_count_sql(dataset_ref)
-    state_filter_sql = _locked_endpoint_verification_filter_sql(dataset_ref)
-    return f"""
-        SELECT dataset.dataset_id, dataset.endpoint_id,
-               dataset.acquisition_root_run_id, dataset.status,
-               dataset.dataset_hash, dataset.resource_count,
-               CASE
-                   WHEN CAST(:include_twin_states AS boolean)
-                   THEN dataset.publication_metadata_json::jsonb
-                   ELSE NULL::jsonb
-               END AS publication_metadata_json,
-               completion_proof_required_version,
-               CASE
-                   WHEN CAST(:include_twin_states AS boolean)
-                   THEN dataset.completion_proof_json::jsonb
-                   ELSE NULL::jsonb
-               END AS completion_proof_json,
-               completion_proof_sha256,
-               CASE
-                   WHEN CAST(:include_twin_states AS boolean)
-                   THEN ({baseline_count_sql})
-                   ELSE 0::bigint
-               END AS verification_baseline_count
-          FROM {dataset_ref} AS dataset
-         WHERE dataset.endpoint_id = :endpoint_id
-           AND dataset.dataset_id <> :dataset_id
-           AND {candidate_available_sql("dataset", _schema(), dataset_relation=dataset_ref)}
-           AND ({state_filter_sql})
-         ORDER BY CASE
-                    WHEN dataset.status = :verification_baseline_status
-                    THEN 1 ELSE 0
-                  END,
-                  dataset.created_at
-         LIMIT 1
-         FOR UPDATE;
-        """
-
-
-def _endpoint_verification_baseline_count_sql(dataset_ref: str) -> str:
-    return f"""
-        SELECT count(*)
-          FROM {dataset_ref} AS baseline
-         WHERE baseline.endpoint_id = :endpoint_id
-           AND baseline.dataset_id <> :dataset_id
-           AND baseline.is_current = false
-           AND baseline.status = :verification_baseline_status
-           AND baseline.publication_metadata_json::jsonb
-                 ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-                 = :verification_campaign_id
-           AND baseline.publication_metadata_json::jsonb
-                 ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-                 = :verification_source_scope_hash
-    """
-
-
-def _locked_endpoint_verification_filter_sql(dataset_ref: str, *, private_metadata: bool = False) -> str:
-    terminal_successor_sql = _terminal_twin_successor_filter_sql(dataset_ref)
-    validated_candidate_sql = (
-        "true" if private_metadata else _validated_endpoint_candidate_blocks_admission_sql(dataset_ref)
-    )
-    return f"""
-        (
-            dataset.is_current = false
-        AND dataset.status = ANY(CAST(:endpoint_wide_statuses AS varchar[]))
-        )
-        OR (
-            CASE
-                WHEN NOT CAST(:include_twin_states AS boolean)
-                 AND dataset.is_current = false
-                 AND dataset.status = ANY(
-                         CAST(:non_twin_statuses AS varchar[])
-                     )
-                THEN ({validated_candidate_sql})
-                ELSE false
-            END
-        )
-        OR (
-            CASE
-                WHEN CAST(:include_twin_states AS boolean) THEN (
-                    dataset.publication_metadata_json::jsonb
-                        ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-                        = :verification_campaign_id
-                    AND dataset.publication_metadata_json::jsonb
-                        ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-                        = :verification_source_scope_hash
-                    AND (
-                        (
-                            dataset.is_current = false
-                        AND dataset.status = ANY(
-                            CAST(:twin_generation_statuses AS varchar[])
-                        )
-                        )
-                        OR ({terminal_successor_sql})
-                    )
-                )
-                ELSE false
-            END
-        )
-    """
-
-
-def _is_ordinary_endpoint_candidate(candidate: EndpointDatasetCandidate) -> bool:
-    """Require a fresh singleton candidate with no reviewed profile state."""
-    return bool(
-        len(candidate.source_ids) == 1
-        and candidate.expected_resources
-        and candidate.previous_dataset_id
-        and not candidate.requires_twin_root_verification
-        and not candidate.already_validated
-        and not candidate.already_published
-        and all(
-            value is None
-            for value in (
-                candidate.reviewed_root_policy,
-                candidate.verification_campaign_id,
-                candidate.verification_source_scope_hash,
-                candidate.verification_role,
-                candidate.verification_baseline_dataset_id,
-                candidate.verification_terminal_status,
-                candidate.verification_terminal_metadata,
-                candidate.validated_metadata,
-                candidate.published_metadata,
-                candidate.completion_proof_required_version,
-                candidate.subset_contract,
-            )
-        )
-    )
-
-
-def _retired_partition_source_contract_sql(source_metadata: str) -> str:
-    """Require the exact ordinary successor profile for the retired source."""
-    expected_partition = _sql_string_literal(
-        json.dumps(
-            {
-                "enabled": True,
-                "resources": REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES,
-            },
-            sort_keys=True,
-        )
-    )
-    expected_resources = "to_jsonb(CAST(:candidate_expected_resources AS varchar[]))"
-    absent_keys = (
-        "provider_directory_candidate_status",
-        PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY,
-        REVIEWED_ROOT_POLICY_METADATA_KEY,
-        REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-        REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-    )
-    resource_contract = " AND ".join(
-        f"({source_metadata} -> '{key}') @> {expected_resources} AND "
-        f"{expected_resources} @> ({source_metadata} -> '{key}')"
-        for key in (
-            "provider_directory_supported_resources",
-            "provider_directory_fully_enumerable_resources",
-        )
-    )
-    return f"""
-        {source_metadata} ->> 'provider_directory_override' =
-            'reviewed_candidate_acquisition'
-        AND {source_metadata} -> 'provider_directory_acquisition_enabled' =
-            'true'::jsonb
-        AND {source_metadata} ->> 'provider_directory_coverage_mode' = 'full'
-        AND {source_metadata} -> '{LAST_UPDATED_PARTITION_METADATA_KEY}' =
-            {expected_partition}::jsonb
-        AND {resource_contract}
-        AND {" AND ".join(f"NOT ({source_metadata} ? '{key}')" for key in absent_keys)}
-    """
-
-
-def _retired_partition_source_profile_sql(source_ref: str, metadata: str) -> str:
-    """Bind the retired evidence to one exact ordinary source alias."""
-    source_metadata = "retired_source.metadata_json::jsonb"
-    configured_endpoint = f"NULLIF({source_metadata} ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}', '')"
-    alias_configured_endpoint = (
-        f"NULLIF(endpoint_alias.metadata_json::jsonb ->> '{PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY}', '')"
-    )
-    return f"""
-        EXISTS (
-            SELECT 1
-              FROM {source_ref} AS retired_source
-             WHERE retired_source.source_id = :candidate_source_id
-               AND {metadata} -> 'source_ids' = jsonb_build_array(:candidate_source_id)
-               AND retired_source.endpoint_id = dataset.endpoint_id
-               AND {configured_endpoint} = dataset.endpoint_id
-               AND ({_retired_partition_source_contract_sql(source_metadata)})
-               AND NOT EXISTS (
-                    SELECT 1
-                      FROM {source_ref} AS endpoint_alias
-                     WHERE endpoint_alias.source_id <> retired_source.source_id
-                       AND (
-                            endpoint_alias.endpoint_id = dataset.endpoint_id
-                            OR {alias_configured_endpoint} = dataset.endpoint_id
-                       )
-               )
-        )
-    """
-
-
-def _retired_partition_predecessor_sql(dataset_ref: str) -> str:
-    """Bind the fresh and retained candidates to valid endpoint history."""
-    current_status = ENDPOINT_DATASET_PUBLISHED
-    return f"""
-        EXISTS (
-            SELECT 1 FROM {dataset_ref} AS current_incumbent
-             WHERE current_incumbent.endpoint_id = dataset.endpoint_id
-               AND current_incumbent.dataset_id = :expected_previous_dataset_id
-               AND current_incumbent.status = '{current_status}'
-               AND current_incumbent.is_current = true
-               AND current_incumbent.published_at IS NOT NULL
-               AND current_incumbent.superseded_at IS NULL
-        )
-        AND EXISTS (
-            SELECT 1 FROM {dataset_ref} AS stale_predecessor
-             WHERE stale_predecessor.endpoint_id = dataset.endpoint_id
-               AND stale_predecessor.dataset_id = dataset.previous_dataset_id
-               AND stale_predecessor.published_at IS NOT NULL
-               AND (
-                    (stale_predecessor.status = '{current_status}'
-                     AND stale_predecessor.is_current = true
-                     AND stale_predecessor.superseded_at IS NULL)
-                    OR (stale_predecessor.status = '{ENDPOINT_DATASET_SUPERSEDED}'
-                        AND stale_predecessor.is_current = false
-                        AND stale_predecessor.superseded_at IS NOT NULL
-                        AND stale_predecessor.superseded_at >= stale_predecessor.published_at)
-               )
-        )
-    """
-
-
-def _retired_partition_candidate_nonblocking_sql(dataset_ref: str) -> str:
-    """Recognize one obsolete twin generation after its source reset."""
-    metadata = "dataset.publication_metadata_json::jsonb"
-    source_ref = _qt(_schema(), ProviderDirectorySource.__tablename__)
-    return f"""
-        CAST(:ordinary_candidate AS boolean)
-        AND dataset.completion_proof_required_version IS NULL
-        AND dataset.completion_proof_json IS NULL
-        AND dataset.completion_proof_sha256 IS NULL
-        AND dataset.validated_at IS NOT NULL
-        AND dataset.published_at IS NULL
-        AND dataset.superseded_at IS NULL
-        AND {metadata} ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}' =
-            '{LEGACY_REVIEWED_PARTITION_CAMPAIGN_ID}'
-        AND {metadata} -> 'requires_twin_root_verification' = 'true'::jsonb
-        AND {metadata} ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}' =
-            '{TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE}'
-        AND NULLIF(
-            {metadata} ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}', ''
-        ) IS NOT NULL
-        AND NOT ({metadata} ? '{REVIEWED_ROOT_POLICY_METADATA_KEY}')
-        AND ({_retired_partition_predecessor_sql(dataset_ref)})
-        AND ({_retired_partition_source_profile_sql(source_ref, metadata)})
-    """
-
-
-def _validated_endpoint_candidate_blocks_admission_sql(
-    dataset_ref: str | None = None,
-) -> str:
-    """Ignore only proven-invalid or exactly retired legacy evidence."""
-
-    dataset_ref = dataset_ref or _qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)
-    metadata = "legacy_candidate.metadata"
-    proof_valid = _artifact_content_proof_valid_sql(
-        metadata,
-        "COALESCE(dataset.acquisition_root_run_id, dataset.import_run_id)",
-    )
-    retired_partition = _retired_partition_candidate_nonblocking_sql(dataset_ref)
-    return f"""
-        CASE
-            WHEN ({retired_partition}) THEN false
-            WHEN ({_artifact_admission_seal_shape_valid_sql()}) THEN true
-            WHEN NOT ({_artifact_admission_seal_absent_sql()})
-              OR dataset.artifact_selection_receipt_json IS NOT NULL
-            THEN true
-            ELSE (
-                WITH legacy_candidate AS MATERIALIZED (
-                    SELECT {_artifact_safe_publication_metadata_sql()}
-                               AS metadata
-                )
-                SELECT CASE
-                    WHEN legacy_candidate.metadata IS NULL THEN true
-                    WHEN NOT ({_artifact_legacy_metadata_is_bounded_sql(metadata)})
-                    THEN true
-                    ELSE ({proof_valid}) IS TRUE
-                END
-                  FROM legacy_candidate
-            )
-        END
-    """
-
-
-def _terminal_twin_successor_filter_sql(dataset_ref: str) -> str:
-    return f"""
-        dataset.status = ANY(CAST(:terminal_successor_statuses AS varchar[]))
-        AND dataset.publication_metadata_json::jsonb
-                ->> '{TWIN_ROOT_VERIFICATION_ROLE_KEY}'
-                = :verification_candidate_role
-        AND EXISTS (
-            SELECT 1
-              FROM {dataset_ref} AS terminal_baseline
-             WHERE terminal_baseline.dataset_id =
-                   dataset.publication_metadata_json::jsonb
-                     ->> '{TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY}'
-               AND terminal_baseline.endpoint_id = dataset.endpoint_id
-               AND terminal_baseline.is_current = false
-               AND terminal_baseline.status = :verification_baseline_status
-               AND terminal_baseline.publication_metadata_json::jsonb
-                     ->> '{TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY}'
-                     = :verification_campaign_id
-               AND terminal_baseline.publication_metadata_json::jsonb
-                     ->> '{TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY}'
-                     = :verification_source_scope_hash
-        )
-    """
-
-
-async def _locked_endpoint_verification_state(
-    connection: Any,
-    candidate: EndpointDatasetCandidate,
-) -> dict[str, Any]:
-    """Keep canonical SQL admission and private application validation on their own actors."""
-    from process.provider_directory_generic_source_policy import current_source_storage_binding
-
-    dataset_ref = _qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)
-    parameters_by_name = dict(
-        endpoint_id=candidate.endpoint_id,
-        dataset_id=candidate.dataset_id,
-        verification_baseline_status=ENDPOINT_DATASET_VERIFICATION_BASELINE,
-        include_twin_states=candidate.requires_twin_root_verification,
-        verification_campaign_id=candidate.verification_campaign_id or "",
-        verification_source_scope_hash=(candidate.verification_source_scope_hash or ""),
-        verification_candidate_role=TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE,
-        ordinary_candidate=_is_ordinary_endpoint_candidate(candidate),
-        candidate_source_id=(candidate.source_ids[0] if len(candidate.source_ids) == 1 else ""),
-        candidate_expected_resources=sorted(candidate.expected_resources),
-        expected_previous_dataset_id=candidate.previous_dataset_id or "",
-        endpoint_wide_statuses=[
-            ENDPOINT_DATASET_ACQUIRING,
-            ENDPOINT_DATASET_INCOMPLETE,
-        ],
-        non_twin_statuses=[
-            ENDPOINT_DATASET_VALIDATED,
-        ],
-        twin_generation_statuses=[
-            ENDPOINT_DATASET_VALIDATED,
-            ENDPOINT_DATASET_VERIFICATION_BASELINE,
-            ENDPOINT_DATASET_VERIFICATION_MISMATCH,
-        ],
-        terminal_successor_statuses=[
-            ENDPOINT_DATASET_FAILED,
-            ENDPOINT_DATASET_PUBLISHED,
-            ENDPOINT_DATASET_SUPERSEDED,
-        ],
-    )
-    if current_source_storage_binding() is not None:
-        return await _locked_private_verification_state(connection, dataset_ref, parameters_by_name)
-    state_record = await connection.first(_locked_endpoint_verification_state_sql(dataset_ref), **parameters_by_name)
-    return _pagination_checkpoint_row_mapping(state_record)
-
-
-def _private_verification_state_sql(dataset_ref: str) -> str:
-    """Lock one private contender with bounded metadata and native-only predicates."""
-    from process.provider_directory_source_candidate_admission import DISPOSED_PRIVATE_CANDIDATE_SQL
-
-    receipt_present = (
-        f"NOT ({_artifact_admission_seal_absent_sql()}) OR dataset.artifact_selection_receipt_json IS NOT NULL"
-    )
-    return f"""
-        SELECT dataset.dataset_id, dataset.endpoint_id, dataset.import_run_id, dataset.acquisition_root_run_id,
-               dataset.status, dataset.dataset_hash, dataset.resource_count,
-               ({receipt_present}) AS has_admission_receipt, {DISPOSED_PRIVATE_CANDIDATE_SQL} AS disposed_candidate,
-               ({_retired_partition_candidate_nonblocking_sql(dataset_ref)}) AS retired_candidate,
-               CASE WHEN CAST(:include_twin_states AS boolean) THEN dataset.publication_metadata_json::jsonb
-                   WHEN ({receipt_present}) THEN NULL::jsonb
-                   WHEN octet_length(dataset.publication_metadata_json::text)
-                        <= {ADMISSION_LEGACY_METADATA_MAX_BYTES}
-                   THEN dataset.publication_metadata_json::jsonb
-                   ELSE NULL::jsonb
-               END AS publication_metadata_json,
-               dataset.completion_proof_required_version,
-               CASE WHEN CAST(:include_twin_states AS boolean)
-                    THEN dataset.completion_proof_json::jsonb ELSE NULL::jsonb
-               END AS completion_proof_json,
-               dataset.completion_proof_sha256,
-               CASE WHEN CAST(:include_twin_states AS boolean)
-                    THEN ({_endpoint_verification_baseline_count_sql(dataset_ref)}) ELSE 0::bigint
-               END AS verification_baseline_count
-          FROM {dataset_ref} AS dataset
-         WHERE dataset.endpoint_id = :endpoint_id
-           AND dataset.dataset_id <> :dataset_id
-           AND dataset.dataset_id <> ALL(CAST(:rejected_dataset_ids AS varchar[]))
-           AND {candidate_available_sql("dataset", _schema(), dataset_relation=dataset_ref)}
-           AND ({_locked_endpoint_verification_filter_sql(dataset_ref, private_metadata=True)})
-         ORDER BY CASE WHEN dataset.status = :verification_baseline_status THEN 1 ELSE 0 END,
-                  dataset.created_at
-         LIMIT 1 FOR UPDATE;
-    """
-
-
-def _is_private_candidate_blocking(state_by_field: dict[str, Any]) -> bool:
-    """Ignore only a bounded, provably invalid unsealed private content proof."""
-    if state_by_field["retired_candidate"] is True or state_by_field.get("disposed_candidate") is True:
-        return False
-    metadata = state_by_field["publication_metadata_json"]
-    if state_by_field["has_admission_receipt"] or not isinstance(metadata, Mapping):
-        return True
-    if PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY not in metadata:
-        return True
-    proof_by_field = metadata[PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY]
-    shards = proof_by_field.get("shards") if isinstance(proof_by_field, Mapping) else None
-    if isinstance(shards, list) and len(shards) > ADMISSION_LEGACY_SHARD_MAX_COUNT:
-        return True
-    dataset_by_field = dict(state_by_field)
-    dataset_by_field["acquisition_root_run_id"] = (
-        state_by_field["acquisition_root_run_id"] or state_by_field["import_run_id"]
-    )
-    try:
-        proof_by_field = _validated_finalized_stored_proof(dataset_by_field, metadata)
-    except RuntimeError, ValueError, TypeError:
-        return False
-    return (
-        proof_by_field["dataset_hash"] == state_by_field["dataset_hash"]
-        and proof_by_field["resource_count"] == state_by_field["resource_count"]
-    )
-
-
-async def _locked_private_verification_state(connection, dataset_ref, parameters_by_name):
-    """Keep each examined contender locked while selecting the first blocking state."""
-    import sys
-
-    from process.provider_directory_source_candidate_admission import locked_private_verification_state
-
-    return await locked_private_verification_state(sys.modules[__name__], connection, dataset_ref, parameters_by_name)
-
-
-def _compatible_twin_root_baseline(
-    candidate: EndpointDatasetCandidate,
-    state: dict[str, Any],
-) -> dict[str, Any] | None:
-    if not state:
-        return None
-    if (
-        _clean_text(state.get("status")) != ENDPOINT_DATASET_VERIFICATION_BASELINE
-        or int(state.get("verification_baseline_count") or 0) != 1
-        or _clean_text(state.get("acquisition_root_run_id")) == candidate.acquisition_root_run_id
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_active_conflict")
-    _assert_compatible_twin_root_baseline(candidate, state)
-    return state
-
-
-def _candidate_with_locked_twin_root_admission(
-    candidate: EndpointDatasetCandidate,
-    state: dict[str, Any],
-) -> EndpointDatasetCandidate:
-    if not (candidate.verification_campaign_id and candidate.verification_source_scope_hash):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_identity_required")
-    if candidate.verification_role is None:
-        baseline = _compatible_twin_root_baseline(candidate, state)
-        if baseline is None:
-            return replace(
-                candidate,
-                verification_role=TWIN_ROOT_BASELINE_CANDIDATE_ROLE,
-            )
-        baseline_hash_contract = _dataset_resource_hash_contract(baseline)
-        return replace(
-            candidate,
-            verification_role=TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE,
-            verification_baseline_dataset_id=_clean_text(baseline.get("dataset_id")),
-            resource_hash_contract=baseline_hash_contract,
-            semantic_projection_as_of=_dataset_semantic_projection_as_of(
-                baseline,
-                baseline_hash_contract,
-            ),
-            proof_resource_scope=_dataset_proof_resource_scope(
-                baseline,
-                candidate.selected_resources,
-                baseline_hash_contract,
-            ),
-        )
-    if candidate.verification_role == TWIN_ROOT_BASELINE_CANDIDATE_ROLE:
-        if candidate.verification_baseline_dataset_id or state:
-            raise RuntimeError("provider_directory_endpoint_dataset_verification_admission_mismatch")
-        return candidate
-    if candidate.verification_role != TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_role_invalid")
-    baseline = _compatible_twin_root_baseline(candidate, state)
-    if baseline is None or _clean_text(baseline.get("dataset_id")) != candidate.verification_baseline_dataset_id:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_admission_mismatch")
-    _assert_twin_root_resource_hash_contract(candidate, baseline)
-    return candidate
-
-
-def _assert_twin_root_resource_hash_contract(
-    candidate: EndpointDatasetCandidate,
-    baseline: Mapping[str, Any],
-) -> None:
-    """Prevent one twin campaign from mixing content-hash contracts."""
-
-    baseline_hash_contract = _dataset_resource_hash_contract(baseline)
-    if baseline_hash_contract != candidate.resource_hash_contract:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_incompatible")
-    if (
-        _dataset_semantic_projection_as_of(
-            baseline,
-            baseline_hash_contract,
-        )
-        != candidate.semantic_projection_as_of
-    ):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_incompatible")
-    if _dataset_proof_resource_scope(
-        baseline,
-        candidate.selected_resources,
-        baseline_hash_contract,
-    ) != _candidate_proof_resource_scope(candidate):
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_baseline_incompatible")
-
-
-async def _assert_no_conflicting_endpoint_candidate(
-    connection: Any,
-    candidate: EndpointDatasetCandidate,
-) -> EndpointDatasetCandidate:
-    state = await _locked_endpoint_verification_state(connection, candidate)
-    if candidate.requires_twin_root_verification:
-        admitted_candidate = _candidate_with_locked_twin_root_admission(
-            candidate,
-            state,
-        )
-        _assert_candidate_hash_contract_supported(admitted_candidate)
-        return admitted_candidate
-    if state:
-        raise RuntimeError("provider_directory_endpoint_dataset_active_conflict")
-    _assert_candidate_hash_contract_supported(candidate)
-    return candidate
-
-
-def _endpoint_dataset_candidate_upsert_sql() -> str:
-    return f"""
-        INSERT INTO {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)} AS candidate (
-            dataset_id, endpoint_id, import_run_id, acquisition_root_run_id,
-            previous_dataset_id, status, is_current, resource_count,
-            created_at, publication_metadata_json,
-            completion_proof_required_version
-        ) VALUES (
-            :dataset_id, :endpoint_id, :import_run_id,
-            :acquisition_root_run_id, :previous_dataset_id, :status,
-            false, 0, now() AT TIME ZONE 'UTC', CAST(:publication_metadata_json AS jsonb),
-            :completion_proof_required_version
-        )
-        ON CONFLICT (dataset_id) DO UPDATE SET
-            import_run_id = EXCLUDED.import_run_id,
-            previous_dataset_id = COALESCE(
-                candidate.previous_dataset_id,
-                EXCLUDED.previous_dataset_id
-            ),
-            completion_proof_required_version =
-                candidate.completion_proof_required_version,
-            status = CASE
-                WHEN candidate.is_current
-                  OR candidate.status = ANY(
-                      CAST(:immutable_statuses AS varchar[])
-                  )
-                THEN candidate.status
-                ELSE EXCLUDED.status
-            END,
-            publication_metadata_json = CASE
-                WHEN candidate.is_current
-                  OR candidate.status = ANY(
-                      CAST(:immutable_statuses AS varchar[])
-                  )
-                THEN candidate.publication_metadata_json
-                ELSE EXCLUDED.publication_metadata_json
-            END;
-        """
-
-
-async def _upsert_endpoint_dataset_candidate(
-    connection: Any,
-    candidate: EndpointDatasetCandidate,
-    metadata: dict[str, Any],
-) -> None:
-    await connection.status(
-        _endpoint_dataset_candidate_upsert_sql(),
-        dataset_id=candidate.dataset_id,
-        endpoint_id=candidate.endpoint_id,
-        import_run_id=candidate.import_run_id,
-        acquisition_root_run_id=candidate.acquisition_root_run_id,
-        previous_dataset_id=candidate.previous_dataset_id,
-        status=ENDPOINT_DATASET_ACQUIRING,
-        immutable_statuses=list(IMMUTABLE_ENDPOINT_DATASET_STATUSES),
-        publication_metadata_json=json.dumps(metadata, sort_keys=True),
-        completion_proof_required_version=(candidate.completion_proof_required_version),
-    )
-
-
-def _candidate_hash_metadata(
-    candidate: EndpointDatasetCandidate,
-) -> dict[str, Any]:
-    """Return optional v3 hash identity fields for candidate metadata."""
-    return candidate_hash_metadata(
-        _candidate_proof_resource_scope(candidate),
-        candidate.semantic_projection_as_of,
-        PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
-        SEMANTIC_PROJECTION_AS_OF_METADATA_KEY,
-    )
-
-
-def _endpoint_dataset_candidate_metadata(
-    candidate: EndpointDatasetCandidate,
-) -> dict[str, Any]:
-    """Build the immutable acquisition identity stored on a candidate."""
-    metadata = {
-        "acquisition_root_run_id": candidate.acquisition_root_run_id,
-        "selected_resources": list(candidate.selected_resources),
-        "expected_resources": list(candidate.expected_resources),
-        "source_ids": list(candidate.source_ids),
-        "requires_twin_root_verification": (candidate.requires_twin_root_verification),
-        TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY: (candidate.verification_campaign_id),
-        TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY: (candidate.verification_source_scope_hash),
-        TWIN_ROOT_VERIFICATION_ROLE_KEY: candidate.verification_role,
-        TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY: (candidate.verification_baseline_dataset_id),
-        "completion_proof_required_version": (candidate.completion_proof_required_version),
-        RESOURCE_HASH_CONTRACT_METADATA_KEY: (candidate.resource_hash_contract),
-        **_candidate_hash_metadata(candidate),
-        **candidate_registry_network_metadata(candidate, _schema()),
-        **({"source_release": candidate.source_release} if candidate.source_release is not None else {}),
-        **({"delta_positive_observation_v1": candidate.delta_observation} if candidate.delta_observation else {}),
-    }
-    if candidate.reviewed_root_policy is not None:
-        metadata[REVIEWED_ROOT_POLICY_METADATA_KEY] = candidate.reviewed_root_policy.document()
-        if not candidate.reviewed_root_policy.is_twin_root_required:
-            metadata.pop(TWIN_ROOT_VERIFICATION_ROLE_KEY, None)
-            metadata.pop(
-                TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY,
-                None,
-            )
-    return metadata
-
-
-async def _lock_endpoint_dataset_candidate_admission(
-    connection: Any,
-    endpoint_id: str,
-) -> None:
-    await source_adapters.lock_endpoint_dataset_candidate_admission(sys.modules[__name__], connection, endpoint_id)
-
-
-async def _reset_new_endpoint_candidate(
-    connection: Any,
-    candidate: EndpointDatasetCandidate,
-    partition_initializations: tuple[LastUpdatedPartitionInitialization, ...],
-) -> None:
-    """Restart by advancing a control cutoff, preserving append-only input storage."""
-    from process.provider_directory_generic_source_storage import reset_generic_source_family
-
-    if candidate.reused_from_checkpoint:
-        return
-    await reset_generic_source_family(db, sys.modules[__name__], candidate)
-    await delete_dataset_proof_shards(connection, _schema(), candidate.dataset_id)
-    context = candidate.checkpoint_context
-    if partition_initializations and not isinstance(context, PaginationCheckpointContext):
-        raise RuntimeError("provider_directory_last_updated_partition_checkpoint_context_missing")
-    for initialization in partition_initializations:
-        await _reset_pagination_checkpoint(
-            context,
-            initialization.checkpoint_resource_type,
-            initialization.checkpoint_payload,
-            initialization.start_url_hash,
-            database_connection=connection,
-        )
-
-
-async def _ensure_endpoint_dataset_candidate(
-    candidate: EndpointDatasetCandidate,
-    partition_initializations: tuple[LastUpdatedPartitionInitialization, ...] = (),
-) -> EndpointDatasetCandidate:
-    """Prepare one immutable acquisition and private input group as its publisher."""
-    from process.provider_directory_generic_source_policy import source_transaction
-
-    async with source_transaction(db):
-        from process.provider_directory_generic_source_adapters import require_source_transaction
-        from process.provider_directory_generic_source_storage import prepare_generic_source_candidate
-        from process.provider_directory_source_failure_control import should_prepare_candidate
-
-        require_source_transaction()
-        from process.provider_directory_generic_source_adapters import require_generic_source_layout
-
-        await require_generic_source_layout(sys.modules[__name__])
-        async with db.acquire() as connection:
-            await _lock_endpoint_dataset_candidate_admission(connection, candidate.endpoint_id)
-            has_empty_isolated_storage = await _has_empty_locked_candidate(connection, candidate)
-            if not has_empty_isolated_storage:
-                await _assert_empty_endpoint_dataset_orphan(connection, candidate)
-            candidate = await _assert_no_conflicting_endpoint_candidate(connection, candidate)
-            metadata = _endpoint_dataset_candidate_metadata(candidate)
-            await _upsert_endpoint_dataset_candidate(connection, candidate, metadata)
-            if should_prepare_candidate(sys.modules[__name__], candidate, has_empty_isolated_storage):
-                await prepare_generic_source_candidate(db, sys.modules[__name__], candidate)
-                await _reset_new_endpoint_candidate(connection, candidate, partition_initializations)
-        return candidate
 
 
 async def _import_resources(
