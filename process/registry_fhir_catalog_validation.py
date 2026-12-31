@@ -156,6 +156,33 @@ def snapshot_inputs(snapshot):
     return inputs_by_field
 
 
+def has_imported_source_inventory(snapshot) -> bool:
+    """Return True when a snapshot carries or declares imported_source_inventory."""
+    accounting = snapshot["accounting_json"] if "accounting_json" in snapshot else None
+    if type(accounting) is str:
+        try:
+            accounting = json.loads(accounting)
+        except ValueError:
+            return True
+    if accounting is not None and (type(accounting) is not dict or "imported_source_inventory" in accounting):
+        return True
+    custody = snapshot["custody_json"] if "custody_json" in snapshot else None
+    if type(custody) is str:
+        try:
+            custody = json.loads(custody)
+        except ValueError:
+            return True
+    if custody is not None:
+        if type(custody) is not dict:
+            return True
+        validation = custody.get("validation", custody)
+        if type(validation) is dict:
+            inputs = validation.get("inputs")
+            if type(inputs) is dict and "imported_source_inventory" in inputs:
+                return True
+    return False
+
+
 def metadata_generation(snapshot):
     """Hash semantic pins independently of the metadata candidate location."""
     inputs = snapshot_inputs(snapshot)

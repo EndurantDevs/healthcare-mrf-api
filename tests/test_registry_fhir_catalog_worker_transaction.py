@@ -369,6 +369,27 @@ async def test_enqueue_refuses_missing_or_changed_closed_snapshot_before_authori
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["accounting_json", "custody_json"])
+async def test_standalone_publication_rejects_imported_inventory_snapshot(monkeypatch, field):
+    selected, command_by_field, _record = service_request()
+    inventory = {"contract": "registry-imported-catalog-inputs-v1", "token": "c" * 64, "native_sources": []}
+    if field == "accounting_json":
+        selected["accounting_json"] = {"imported_source_inventory": inventory}
+    else:
+        selected["custody_json"] = {"inputs": {"imported_source_inventory": inventory}}
+    connection = Mock(is_in_transaction=Mock(return_value=True), fetchrow=AsyncMock(return_value=selected))
+    verify = AsyncMock()
+    authorize = AsyncMock()
+    monkeypatch.setattr(publication, "validate_fhir_catalog_snapshot_record", verify)
+    with pytest.raises(publication.RegistryApprovalConflict, match="registry_fhir_catalog_snapshot_changed"):
+        await publication.enqueue_fhir_catalog_publication(
+            connection, command_by_field, authorize_metadata=authorize, control_schema="catalog_control"
+        )
+    authorize.assert_not_awaited()
+    verify.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_same_serving_generation_cannot_hide_a_changed_manifest_fingerprint(monkeypatch):
     selected, command_by_field, _record = service_request()
     connection = SimpleNamespace(

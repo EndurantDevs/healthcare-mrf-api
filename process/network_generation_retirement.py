@@ -76,13 +76,22 @@ async def _control_versions(connection, control):
 async def _selection(connection, control, generations, expected_head):
     head = await connection.fetchrow(
         f"""SELECT h.generation_id,h.metadata_generation,
+          m.source_generations->>'fhir_catalog' AS native_metadata_generation,
           (h.metadata_generation IS NULL AND m.source_generations->>'fhir_catalog' IS NULL
+             AND c.source_generations->>'fhir_catalog' IS NULL
            OR s.published_at IS NOT NULL AND s.network_generation=h.generation_id AND s.manifest_sha256=m.manifest_sha256
-             AND coalesce(m.source_generations->>'fhir_catalog',h.metadata_generation)=h.metadata_generation) AS paired
+             AND c.source_generations->>'fhir_catalog' IS NOT DISTINCT FROM m.source_generations->>'fhir_catalog'
+             AND (h.metadata_generation IS NOT DISTINCT FROM m.source_generations->>'fhir_catalog'
+               OR NOT (s.accounting_json ? 'imported_source_inventory'))
+             AND (m.source_generations->>'fhir_catalog' IS NULL
+               OR (native.published_at IS NOT NULL
+                 AND native.metadata_approved_revision<=m.approved_custom_revision))) AS paired
         FROM {control}.network_serving_control h
         JOIN {control}.network_serving_manifest m USING(generation_id)
         JOIN {control}.network_membership_candidate c USING(candidate_id)
         LEFT JOIN {control}.registry_fhir_catalog_snapshot s ON s.metadata_generation=h.metadata_generation
+        LEFT JOIN {control}.registry_fhir_catalog_snapshot native
+          ON native.metadata_generation=m.source_generations->>'fhir_catalog'
         WHERE h.id=1 AND m.eligible AND c.state='published'"""
     )
     _require(head is not None and head["generation_id"] == expected_head, "head_changed")
@@ -113,7 +122,11 @@ async def _selection(connection, control, generations, expected_head):
         "schema_invalid",
     )
     _require(
-        all(catalog["metadata_generation"] != head["metadata_generation"] for catalog in catalogs), "active_catalog"
+        all(
+            catalog["metadata_generation"] not in (head["metadata_generation"], head["native_metadata_generation"])
+            for catalog in catalogs
+        ),
+        "active_catalog",
     )
     return networks, catalogs
 

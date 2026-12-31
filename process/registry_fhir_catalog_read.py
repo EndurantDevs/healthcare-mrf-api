@@ -27,6 +27,7 @@ from process.network_approved_source_bindings import RegistryNetworkSourceCoordi
 from process.network_compact_layout import CompactNetworkLayout
 from process.network_published_api_pin import read_published_api_pin
 from process.registry_catalog_policy import RegistryOrganizationVisibility
+from process.registry_fhir_catalog_validation import has_imported_source_inventory
 from process.registry_network_catalog_read import (
     RegistryNetworkCatalogError,
     RegistryNetworkCatalogQuery,
@@ -510,13 +511,14 @@ async def _directory_manifest(connection, query, snapshot, control_schema):
     native_generation = getattr(manifest, "source_generations", {}).get("fhir_catalog")
     if manifest.generation_id != generation:
         _invalid("source_changed")
-    if native_generation is not None:
-        if (
-            native_generation != snapshot["metadata_generation"]
-            or manifest.approved_custom_revision < snapshot["metadata_approved_revision"]
-        ):
+    if native_generation is not None and native_generation == snapshot["metadata_generation"]:
+        if manifest.approved_custom_revision < snapshot["metadata_approved_revision"]:
             _invalid("source_changed")
-    elif snapshot["network_generation"] != generation or manifest.manifest_sha256 != digest:
+    elif (
+        snapshot["network_generation"] != generation
+        or manifest.manifest_sha256 != digest
+        or has_imported_source_inventory(snapshot)
+    ):
         _invalid("source_changed")
     return manifest
 
