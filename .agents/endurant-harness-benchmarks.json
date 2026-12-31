@@ -20,7 +20,24 @@
       },
       "source_files": [
         "process/ptg_parts/ptg2_v4_graph_compiler.py",
-        "support/ptg2_scanner/src/provider_graph_v4.rs"
+        "support/ptg2_scanner/src/provider_graph_v4/admission.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/encoding.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/factors.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/inferred_taxonomy.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/inputs.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/layout.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/layout_sizing.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/memory.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/mod.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/model.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/npi_scope.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/options.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/prefix_plan.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/prefix_work.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/publication.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/relation_emitter.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/summary.rs",
+        "support/ptg2_scanner/src/provider_graph_v4/tax_model.rs"
       ],
       "workload_files": [
         ".agents/ptg_v4_npi_scope_benchmark.py",
