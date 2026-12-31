@@ -675,6 +675,7 @@ class _SchemaProbeConn:
     def __init__(self, cfg: dict[str, Any]):
         self.cfg = cfg
         self.is_locked = False
+        self.executed_queries: list[tuple[str, dict[str, Any]]] = []
 
     def _dispatch_schema_sql(self, sql: str, bound: dict[str, Any]) -> _QueryResult:
         cfg = self.cfg
@@ -718,7 +719,9 @@ class _SchemaProbeConn:
         return _QueryResult()
 
     def execute(self, stmt, params=None):
-        return self._dispatch_schema_sql(str(stmt), dict(params or {}))
+        bound_params = dict(params or {})
+        self.executed_queries.append((str(stmt), bound_params))
+        return self._dispatch_schema_sql(str(stmt), bound_params)
 
 
 def _make_schema_conn(**overrides: Any) -> _SchemaProbeConn:
@@ -781,20 +784,14 @@ def test_schema_catalog_checks_and_bootstrap_detection() -> None:
     )
 
 
-def test_schema_reader_discovery_excludes_owner_members_and_registry_table() -> None:
-    executed_sql: list[tuple[str, dict[str, Any]]] = []
+def test_schema_reader_discovery_scope() -> None:
     conn = _make_schema_conn()
-    original_execute = conn.execute
-
-    def _recording_execute(stmt: Any, params: Any = None) -> Any:
-        executed_sql.append((str(stmt), dict(params or {})))
-        return original_execute(stmt, params)
-
-    conn.execute = _recording_execute  # type: ignore[method-assign]
     roles = schema_mod._discover_reader_roles_sync(conn)
     assert roles == ("serving_reader",)
     probe_queries = [
-        (sql, params) for sql, params in executed_sql if "FROM pg_catalog.pg_roles" in sql and "live_rel" in params
+        (sql, params)
+        for sql, params in conn.executed_queries
+        if "FROM pg_catalog.pg_roles" in sql and "live_rel" in params
     ]
     assert len(probe_queries) == 1
     assert "entity_address_unified" in str(probe_queries[0][1]["live_rel"])
