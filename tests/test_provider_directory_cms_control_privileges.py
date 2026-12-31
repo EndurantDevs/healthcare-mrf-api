@@ -253,7 +253,7 @@ def _source_function(relative, name):
 
 
 def _sql_constant(name):
-    tree = ast.parse((ROOT / "process/provider_directory_fhir.py").read_text())
+    tree = ast.parse((ROOT / "process/importers/provider_directory/artifacts/profile_delta_commit.py").read_text())
     assignment = next(
         node
         for node in tree.body
@@ -275,14 +275,18 @@ def test_granted_profile_delta_columns_match_actual_cas_and_receipt_sql():
 def test_final_checkpoint_forecast_grants_match_actual_cas(grant_statements):
     rights = _control_grants(grant_statements)
     forecast_source = _source_function(
-        "process/provider_directory_fhir.py", "_persist_provider_directory_profile_cutover_forecast"
+        "process/importers/provider_directory/artifacts/profile_delta_forecast.py",
+        "_persist_provider_directory_profile_cutover_forecast",
     )
     assignments = forecast_source.split("SET", 1)[1].split("WHERE", 1)[0]
     columns = set(re.findall(r"\b([a-z_]+)\s*=", assignments))
     assert columns == {"cutover_forecast_status", "cutover_forecast_hash", "cutover_forecast_json", "updated_at"}
     assert rights["provider_directory_profile_build_checkpoint", "UPDATE"] == columns
     assert "FOR UPDATE" in forecast_source
-    assert "FOR UPDATE" in _source_function("process/provider_directory_fhir.py", "_lock_profile_delta_checkpoint")
+    assert "FOR UPDATE" in _source_function(
+        "process/importers/provider_directory/artifacts/profile_delta_receipt.py",
+        "_lock_profile_delta_checkpoint",
+    )
 
 
 def test_granted_profile_initial_columns_match_actual_initial_cut():

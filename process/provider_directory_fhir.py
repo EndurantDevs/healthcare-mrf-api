@@ -30,7 +30,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+from collections.abc import Sequence as Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from html.parser import HTMLParser
@@ -41,12 +42,11 @@ import aiohttp
 import asyncpg as asyncpg
 from cryptography.fernet import Fernet as Fernet
 from sqlalchemy import and_, case, func, literal, or_
-from sqlalchemy import text as sa_text
-from sqlalchemy.dialects import postgresql
+from sqlalchemy.dialects import postgresql as postgresql
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError as SQLAlchemyError
-from sqlalchemy.schema import CreateColumn
+from sqlalchemy.schema import CreateColumn as CreateColumn
 from sqlalchemy.sql.sqltypes import JSON as SQLAlchemyJSON
 from yarl import URL
 
@@ -74,20 +74,21 @@ from db.models import (
     ProviderDirectoryPractitioner,
     ProviderDirectoryPractitionerRole,
     ProviderDirectoryProfileBuildCheckpoint,
-    ProviderDirectoryProfileCapacityLeaseConsumption,
     ProviderDirectoryReverseLookupCheckpoint,
     ProviderDirectorySource,
     ProviderDirectorySourceResource,
     db,
 )
 from db.models import (
+    ProviderDirectoryProfileCapacityLeaseConsumption as ProviderDirectoryProfileCapacityLeaseConsumption,
+)
+from db.models import (
     ProviderDirectoryProfileCapacityPreflightReceipt as ProviderDirectoryProfileCapacityPreflightReceipt,
 )
 from db.models import ProviderDirectoryProfileDeltaReceipt as ProviderDirectoryProfileDeltaReceipt
 from db.models import ProviderDirectoryProfileServingGeneration as ProviderDirectoryProfileServingGeneration
-from db.plan_release_storage import storage_relation
+from db.plan_release_storage import storage_relation as storage_relation
 from process import provider_directory_address_overlay_keys as overlay_keys
-from process import provider_directory_address_overlay_schema as overlay_schema
 from process import provider_directory_anthem as anthem
 from process import provider_directory_anthem_partition as anthem_partition
 from process import provider_directory_bcbs_minnesota as bcbs_minnesota
@@ -95,7 +96,6 @@ from process import provider_directory_bulk_parallel as bulk_parallel
 from process import provider_directory_capped_partition as capped_partition
 from process import provider_directory_christus as christus
 from process import provider_directory_cigna as cigna
-from process import provider_directory_cms_desired_fence as cms_desired_fence
 from process import provider_directory_compact_v2 as compact_v2
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
@@ -106,31 +106,25 @@ from process import provider_directory_kaiser as kaiser
 from process import provider_directory_leaf_census as leaf_census
 from process import provider_directory_molina as molina
 from process import provider_directory_mvp as mvp
-from process import provider_directory_named_edition as named_source_editions
 from process import provider_directory_network_traversal as network_traversal
 from process import provider_directory_pacificsource as pacificsource
 from process import provider_directory_postal_checkpoint as postal_checkpoint
 from process import provider_directory_profile as profile_artifact
-from process import provider_directory_profile_artifact_custody as profile_artifact_custody
-from process import provider_directory_profile_artifact_layout as profile_artifact_layout
-from process import provider_directory_profile_capacity as profile_capacity
-from process import provider_directory_profile_capacity_cutover as profile_capacity_cutover
-from process import provider_directory_profile_initial as profile_initial
 from process import provider_directory_profile_scope_copy as profile_scope_copy
 from process import provider_directory_resource_retry as rest_retry
 from process import provider_directory_selecthealth as selecthealth
-from process import provider_directory_serving_recovery as serving_recovery
 from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
 from process import provider_directory_timestamp_recovery as timestamp_recovery
 from process import provider_directory_uhc_scan as uhc_scan
 from process.control_cancel import ImportCancelledError as ImportCancelledError
 from process.control_cancel import raise_if_cancelled as raise_if_cancelled
+from process.control_lifecycle import mark_control_run
 from process.control_lifecycle import (
-    mark_control_run,
-    suppress_control_run_heartbeat_persistence,
+    suppress_control_run_heartbeat_persistence as suppress_control_run_heartbeat_persistence,
 )
-from process.ext import address_alias_sql, address_fast
+from process.ext import address_alias_sql as address_alias_sql
+from process.ext import address_fast as address_fast
 from process.ext.address_canon import resolve_into_archive as resolve_into_archive
 from process.ext.address_format import ADDRESS_FORMAT_FUNCTION as ADDRESS_FORMAT_FUNCTION
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE as ADDRESS_FORMAT_SOURCE
@@ -1349,6 +1343,1198 @@ from process.importers.provider_directory.artifact_sql import (
 from process.importers.provider_directory.artifact_sql import (
     provider_directory_location_coordinate_batch_sql as provider_directory_location_coordinate_batch_sql,
 )
+from process.importers.provider_directory.artifact_sql.corroboration_sql import overlay_schema as overlay_schema
+from process.importers.provider_directory.artifacts import (
+    _CANDIDATE_ARTIFACT_METRIC_BY_TARGET as _CANDIDATE_ARTIFACT_METRIC_BY_TARGET,
+)
+from process.importers.provider_directory.artifacts import (
+    _PROFILE_DELTA_RECEIPT_INSERT_SQL as _PROFILE_DELTA_RECEIPT_INSERT_SQL,
+)
+from process.importers.provider_directory.artifacts import (
+    _PROFILE_DELTA_SERVING_UPDATE_SQL as _PROFILE_DELTA_SERVING_UPDATE_SQL,
+)
+from process.importers.provider_directory.artifacts import (
+    ProviderDirectoryArtifactBundle as ProviderDirectoryArtifactBundle,
+)
+from process.importers.provider_directory.artifacts import (
+    _acquire_provider_directory_artifact_build_lock as _acquire_provider_directory_artifact_build_lock,
+)
+from process.importers.provider_directory.artifacts import (
+    _acquire_provider_directory_artifact_cutover_lock as _acquire_provider_directory_artifact_cutover_lock,
+)
+from process.importers.provider_directory.artifacts import (
+    _acquire_provider_directory_artifact_target_lock as _acquire_provider_directory_artifact_target_lock,
+)
+from process.importers.provider_directory.artifacts import (
+    _add_profile_cutover_forecast_layouts as _add_profile_cutover_forecast_layouts,
+)
+from process.importers.provider_directory.artifacts import (
+    _address_corroboration_network_metrics as _address_corroboration_network_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _address_corroboration_publication_metrics as _address_corroboration_publication_metrics,
+)
+from process.importers.provider_directory.artifacts import _admit_artifact_scope_totals as _admit_artifact_scope_totals
+from process.importers.provider_directory.artifacts import (
+    _aggregate_dataset_serving_relation_proofs as _aggregate_dataset_serving_relation_proofs,
+)
+from process.importers.provider_directory.artifacts import (
+    _analyze_artifact_scope_table as _analyze_artifact_scope_table,
+)
+from process.importers.provider_directory.artifacts import _AppliedProfileDeltaRows as _AppliedProfileDeltaRows
+from process.importers.provider_directory.artifacts import (
+    _apply_locked_provider_directory_artifact_bundle as _apply_locked_provider_directory_artifact_bundle,
+)
+from process.importers.provider_directory.artifacts import (
+    _apply_prepared_artifact_bundle_in_transaction as _apply_prepared_artifact_bundle_in_transaction,
+)
+from process.importers.provider_directory.artifacts import (
+    _apply_profile_delta_target_rows as _apply_profile_delta_target_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _apply_provider_directory_profile_delta as _apply_provider_directory_profile_delta,
+)
+from process.importers.provider_directory.artifacts import (
+    _apply_provider_directory_profile_delta_rows as _apply_provider_directory_profile_delta_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_candidate_proof_fields as _artifact_candidate_proof_fields,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_completion_state_from_row as _artifact_completion_state_from_row,
+)
+from process.importers.provider_directory.artifacts import _artifact_content_proof as _artifact_content_proof
+from process.importers.provider_directory.artifacts import (
+    _artifact_current_source_scope_hashes as _artifact_current_source_scope_hashes,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_authority_state_from_row as _artifact_dataset_authority_state_from_row,
+)
+from process.importers.provider_directory.artifacts import _artifact_dataset_for_source as _artifact_dataset_for_source
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_profile_violations as _artifact_dataset_profile_violations,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_profiles_from_row as _artifact_dataset_profiles_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_projection_batches as _artifact_dataset_projection_batches,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_root_policy as _artifact_dataset_root_policy,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_row_verification_fields as _artifact_dataset_row_verification_fields,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_rows_by_source as _artifact_dataset_rows_by_source,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_scoped_state_from_row as _artifact_dataset_scoped_state_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_selection_from_row as _artifact_dataset_selection_from_row,
+)
+from process.importers.provider_directory.artifacts import _artifact_dataset_source_ids as _artifact_dataset_source_ids
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_source_summary_source_ids as _artifact_dataset_source_summary_source_ids,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_state_from_row as _artifact_dataset_state_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_dataset_verification_fields as _artifact_dataset_verification_fields,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_eligible_validated_ids as _artifact_eligible_validated_ids,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_endpoint_selection_identity as _artifact_endpoint_selection_identity,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_expected_verified_status as _artifact_expected_verified_status,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_fence_dataset_row_identity as _artifact_fence_dataset_row_identity,
+)
+from process.importers.provider_directory.artifacts import _artifact_fence_dataset_rows as _artifact_fence_dataset_rows
+from process.importers.provider_directory.artifacts import _artifact_fence_for_dataset as _artifact_fence_for_dataset
+from process.importers.provider_directory.artifacts import (
+    _artifact_fence_selection_identity as _artifact_fence_selection_identity,
+)
+from process.importers.provider_directory.artifacts import _artifact_payload_relation as _artifact_payload_relation
+from process.importers.provider_directory.artifacts import (
+    _artifact_promotion_alias_from_row as _artifact_promotion_alias_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_promotion_source_contract as _artifact_promotion_source_contract,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_publication_metadata_hash_from_row as _artifact_publication_metadata_hash_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_resource_dataset_exact_projection as _artifact_resource_dataset_exact_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_resource_materialization_context as _artifact_resource_materialization_context,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_resource_projection_batch as _artifact_resource_projection_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_retained_resources_from_row as _artifact_retained_resources_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_reviewed_root_policy as _artifact_reviewed_root_policy,
+)
+from process.importers.provider_directory.artifacts import _artifact_scope_alias_counts as _artifact_scope_alias_counts
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_consumption_owners as _artifact_scope_consumption_owners,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_materialization_plan as _artifact_scope_materialization_plan,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_owner_from_row as _artifact_scope_owner_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_owner_relation_names as _artifact_scope_owner_relation_names,
+)
+from process.importers.provider_directory.artifacts import _artifact_scope_owner_rows as _artifact_scope_owner_rows
+from process.importers.provider_directory.artifacts import _artifact_scope_pk_names as _artifact_scope_pk_names
+from process.importers.provider_directory.artifacts import _artifact_scope_pk_sql as _artifact_scope_pk_sql
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_prior_coordinates as _artifact_scope_prior_coordinates,
+)
+from process.importers.provider_directory.artifacts import _artifact_scope_prior_owner as _artifact_scope_prior_owner
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_projection_plan as _artifact_scope_projection_plan,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_projection_summary as _artifact_scope_projection_summary,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_recovery_coordinates as _artifact_scope_recovery_coordinates,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_recovery_heap_fingerprint as _artifact_scope_recovery_heap_fingerprint,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_recovery_index_phase as _artifact_scope_recovery_index_phase,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_recovery_pk_shape as _artifact_scope_recovery_pk_shape,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_relation_identities as _artifact_scope_relation_identities,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_resource_datasets as _artifact_scope_resource_datasets,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_resource_pairs as _artifact_scope_resource_pairs,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_resource_rows as _artifact_scope_resource_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_scope_scratch_projection as _artifact_scope_scratch_projection,
+)
+from process.importers.provider_directory.artifacts import _artifact_scope_source as _artifact_scope_source
+from process.importers.provider_directory.artifacts import _artifact_scope_tokens as _artifact_scope_tokens
+from process.importers.provider_directory.artifacts import _artifact_selection_snapshot as _artifact_selection_snapshot
+from process.importers.provider_directory.artifacts import (
+    _artifact_source_contract_json_value as _artifact_source_contract_json_value,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_source_contract_metadata_value as _artifact_source_contract_metadata_value,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_source_identity_fields as _artifact_source_identity_fields,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_source_scope_batches as _artifact_source_scope_batches,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_source_verification_contract as _artifact_source_verification_contract,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_source_with_subset_contract as _artifact_source_with_subset_contract,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_subset_contract_from_metadata as _artifact_subset_contract_from_metadata,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_target_dependency_violation as _artifact_target_dependency_violation,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_verification_field_map as _artifact_verification_field_map,
+)
+from process.importers.provider_directory.artifacts import (
+    _artifact_verification_source_ids as _artifact_verification_source_ids,
+)
+from process.importers.provider_directory.artifacts import (
+    _ArtifactScopeBatchProjectionPlan as _ArtifactScopeBatchProjectionPlan,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_candidate_universe as _assert_artifact_candidate_universe,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_dataset_content_proof as _assert_artifact_dataset_content_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_dataset_selection_state as _assert_artifact_dataset_selection_state,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_endpoint_consistency as _assert_artifact_endpoint_consistency,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_fence_selection_unchanged as _assert_artifact_fence_selection_unchanged,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_resource_batches as _assert_artifact_resource_batches,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_native_not_null as _assert_artifact_scope_native_not_null,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_prior_owner as _assert_artifact_scope_prior_owner,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_projection as _assert_artifact_scope_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_recovery_identity as _assert_artifact_scope_recovery_identity,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_recovery_layouts as _assert_artifact_scope_recovery_layouts,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_recovery_unreferenced as _assert_artifact_scope_recovery_unreferenced,
+)
+from process.importers.provider_directory.artifacts import _assert_artifact_scope_usage as _assert_artifact_scope_usage
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_scope_usage_in_transaction as _assert_artifact_scope_usage_in_transaction,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_artifact_source_batches as _assert_artifact_source_batches,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_candidate_artifact_bundle_complete as _assert_candidate_artifact_bundle_complete,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_candidate_artifact_metrics_complete as _assert_candidate_artifact_metrics_complete,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_candidate_artifact_stage_relations_complete as _assert_candidate_artifact_stage_relations_complete,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_cms_npd_dedicated_candidate_promotion as _assert_cms_npd_dedicated_candidate_promotion,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_locked_artifact_endpoint_state as _assert_locked_artifact_endpoint_state,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_locked_artifact_fence_aliases as _assert_locked_artifact_fence_aliases,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_locked_artifact_fence_datasets as _assert_locked_artifact_fence_datasets,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_locked_artifact_source_contract as _assert_locked_artifact_source_contract,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_no_resource_npi_candidates as _assert_no_resource_npi_candidates,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_no_snapshot_npi_candidates as _assert_no_snapshot_npi_candidates,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_prior_artifact_scope_owners_terminal as _assert_prior_artifact_scope_owners_terminal,
+)
+from process.importers.provider_directory.artifacts import _assert_profile_delta_stage as _assert_profile_delta_stage
+from process.importers.provider_directory.artifacts import (
+    _assert_profile_selection_matches_artifact_fence as _assert_profile_selection_matches_artifact_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_provider_directory_artifact_build_fence as _assert_provider_directory_artifact_build_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_provider_directory_artifact_scope_capacity as _assert_provider_directory_artifact_scope_capacity,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_provider_directory_artifact_target_dependencies as _assert_provider_directory_artifact_target_dependencies,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_provider_directory_logged_relation as _assert_provider_directory_logged_relation,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_provider_directory_profile_delta_identity as _assert_provider_directory_profile_delta_identity,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_reviewed_activation_ready as _assert_reviewed_activation_ready,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_uhc_flex_profile_fence_ready as _assert_uhc_flex_profile_fence_ready,
+)
+from process.importers.provider_directory.artifacts import (
+    _assert_validated_publication_candidate_fence as _assert_validated_publication_candidate_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _attach_aggregate_source_summary_proof as _attach_aggregate_source_summary_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _attach_artifact_fence_metrics as _attach_artifact_fence_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _attach_profile_selection_result as _attach_profile_selection_result,
+)
+from process.importers.provider_directory.artifacts import (
+    _attested_profile_publication_fence as _attested_profile_publication_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _backfill_staged_location_coordinates as _backfill_staged_location_coordinates,
+)
+from process.importers.provider_directory.artifacts import (
+    _best_effort_drop_address_corroboration_stage as _best_effort_drop_address_corroboration_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _bind_validated_publication_candidate as _bind_validated_publication_candidate,
+)
+from process.importers.provider_directory.artifacts import (
+    _build_address_corroboration_stage as _build_address_corroboration_stage,
+)
+from process.importers.provider_directory.artifacts import _build_artifact_scope_pk as _build_artifact_scope_pk
+from process.importers.provider_directory.artifacts import _build_location_key_record as _build_location_key_record
+from process.importers.provider_directory.artifacts import (
+    _candidate_artifact_deferred_relations as _candidate_artifact_deferred_relations,
+)
+from process.importers.provider_directory.artifacts import (
+    _candidate_artifact_skip_reason as _candidate_artifact_skip_reason,
+)
+from process.importers.provider_directory.artifacts import (
+    _capture_address_corroboration_fence as _capture_address_corroboration_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _capture_provider_directory_artifact_promotion_identities as _capture_provider_directory_artifact_promotion_identities,
+)
+from process.importers.provider_directory.artifacts import (
+    _checked_serialized_metadata_payload_bytes as _checked_serialized_metadata_payload_bytes,
+)
+from process.importers.provider_directory.artifacts import (
+    _cleanup_failed_artifact_scope as _cleanup_failed_artifact_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _clear_promoted_endpoint_dataset_retry_state as _clear_promoted_endpoint_dataset_retry_state,
+)
+from process.importers.provider_directory.artifacts import (
+    _collect_artifact_target_dependency_violations as _collect_artifact_target_dependency_violations,
+)
+from process.importers.provider_directory.artifacts import (
+    _collect_provider_directory_artifact_stage as _collect_provider_directory_artifact_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _configure_provider_directory_artifact_promotion as _configure_provider_directory_artifact_promotion,
+)
+from process.importers.provider_directory.artifacts import (
+    _create_artifact_scope_layouts as _create_artifact_scope_layouts,
+)
+from process.importers.provider_directory.artifacts import (
+    _create_artifact_scope_layouts_rows as _create_artifact_scope_layouts_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _create_provider_directory_address_corroboration_indexes as _create_provider_directory_address_corroboration_indexes,
+)
+from process.importers.provider_directory.artifacts import (
+    _create_provider_directory_artifact_scope_layout as _create_provider_directory_artifact_scope_layout,
+)
+from process.importers.provider_directory.artifacts import (
+    _create_recovery_artifact_scope_layouts as _create_recovery_artifact_scope_layouts,
+)
+from process.importers.provider_directory.artifacts import (
+    _current_artifact_dataset_source_summary_candidate as _current_artifact_dataset_source_summary_candidate,
+)
+from process.importers.provider_directory.artifacts import (
+    _current_artifact_scope_owner as _current_artifact_scope_owner,
+)
+from process.importers.provider_directory.artifacts import _current_profile_dataset_map as _current_profile_dataset_map
+from process.importers.provider_directory.artifacts import (
+    _current_published_artifact_dataset_ids as _current_published_artifact_dataset_ids,
+)
+from process.importers.provider_directory.artifacts import (
+    _cutover_provider_directory_artifact_sources as _cutover_provider_directory_artifact_sources,
+)
+from process.importers.provider_directory.artifacts import (
+    _cutover_provider_directory_artifact_stage as _cutover_provider_directory_artifact_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _dataset_affiliation_organization_aggregate_proof as _dataset_affiliation_organization_aggregate_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _dataset_network_plan_aggregate_proof as _dataset_network_plan_aggregate_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _delete_endpoint_dataset_retry_state as _delete_endpoint_dataset_retry_state,
+)
+from process.importers.provider_directory.artifacts import (
+    _discover_provider_directory_artifact_scope_tables as _discover_provider_directory_artifact_scope_tables,
+)
+from process.importers.provider_directory.artifacts import (
+    _drain_artifact_scope_cleanup as _drain_artifact_scope_cleanup,
+)
+from process.importers.provider_directory.artifacts import _drop_artifact_scope_tables as _drop_artifact_scope_tables
+from process.importers.provider_directory.artifacts import (
+    _execute_admitted_artifact_resource_batch as _execute_admitted_artifact_resource_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _execute_artifact_resource_batch as _execute_artifact_resource_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _execute_artifact_source_batch as _execute_artifact_source_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _existing_artifact_dataset_source_summary as _existing_artifact_dataset_source_summary,
+)
+from process.importers.provider_directory.artifacts import (
+    _expand_reviewed_artifact_promotion_aliases as _expand_reviewed_artifact_promotion_aliases,
+)
+from process.importers.provider_directory.artifacts import (
+    _expected_artifact_fence_dataset_identity as _expected_artifact_fence_dataset_identity,
+)
+from process.importers.provider_directory.artifacts import (
+    _fence_source_endpoint_tuples as _fence_source_endpoint_tuples,
+)
+from process.importers.provider_directory.artifacts import (
+    _finalize_provider_directory_profile_delta_scratch as _finalize_provider_directory_profile_delta_scratch,
+)
+from process.importers.provider_directory.artifacts import (
+    _finish_artifact_scope_indexes as _finish_artifact_scope_indexes,
+)
+from process.importers.provider_directory.artifacts import (
+    _finish_provider_directory_artifact_delta_cutover as _finish_provider_directory_artifact_delta_cutover,
+)
+from process.importers.provider_directory.artifacts import (
+    _finish_provider_directory_prepared_stage as _finish_provider_directory_prepared_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _finish_provider_directory_profile_delta as _finish_provider_directory_profile_delta,
+)
+from process.importers.provider_directory.artifacts import (
+    _generic_artifact_content_proof as _generic_artifact_content_proof,
+)
+from process.importers.provider_directory.artifacts import _has_address_canon_functions as _has_address_canon_functions
+from process.importers.provider_directory.artifacts import (
+    _has_dataset_publication_followup_trigger as _has_dataset_publication_followup_trigger,
+)
+from process.importers.provider_directory.artifacts import _has_location_key_change as _has_location_key_change
+from process.importers.provider_directory.artifacts import (
+    _has_nonnegative_profile_delta_counts as _has_nonnegative_profile_delta_counts,
+)
+from process.importers.provider_directory.artifacts import (
+    _has_provider_directory_profile_delta_replay as _has_provider_directory_profile_delta_replay,
+)
+from process.importers.provider_directory.artifacts import (
+    _has_validated_artifact_verification_profile as _has_validated_artifact_verification_profile,
+)
+from process.importers.provider_directory.artifacts import (
+    _hydrate_legacy_artifact_dataset_rows as _hydrate_legacy_artifact_dataset_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _insert_artifact_source_batch as _insert_artifact_source_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _insert_profile_delta_receipt as _insert_profile_delta_receipt,
+)
+from process.importers.provider_directory.artifacts import (
+    _insert_projected_artifact_resource_batch as _insert_projected_artifact_resource_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _install_provider_directory_prepared_stage as _install_provider_directory_prepared_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_bundle_promotion_committed as _is_artifact_bundle_promotion_committed,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_cursor_continuing as _is_artifact_cursor_continuing,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_fence_dataset_row_exact as _is_artifact_fence_dataset_row_exact,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_incumbent_superseded as _is_artifact_incumbent_superseded,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_resource_iteration_continuing as _is_artifact_resource_iteration_continuing,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_scope_recovery_referenced as _is_artifact_scope_recovery_referenced,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_source_endpoint_cutover_committed as _is_artifact_source_endpoint_cutover_committed,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_artifact_source_verification_profile_present as _is_artifact_source_verification_profile_present,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_dataset_relation_only_artifact_target as _is_dataset_relation_only_artifact_target,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_delta_affected_stage_incomplete as _is_delta_affected_stage_incomplete,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_delta_affected_stage_invalid as _is_delta_affected_stage_invalid,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_delta_evidence_stage_invalid as _is_delta_evidence_stage_invalid,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_delta_profile_stage_invalid as _is_delta_profile_stage_invalid,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_existing_source_summary_outcome_proof as _is_existing_source_summary_outcome_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_expected_profile_followup_dataset as _is_expected_profile_followup_dataset,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_generic_catalog_authority_exact as _is_generic_catalog_authority_exact,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_generic_publication_authority_exact as _is_generic_publication_authority_exact,
+)
+from process.importers.provider_directory.artifacts import _is_initial_cutover_resolved as _is_initial_cutover_resolved
+from process.importers.provider_directory.artifacts import (
+    _is_legacy_twin_publication_authority_exact as _is_legacy_twin_publication_authority_exact,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_profile_delta_geometry_matching as _is_profile_delta_geometry_matching,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_profile_delta_receipt_matching as _is_profile_delta_receipt_matching,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_profile_delta_receipt_replay as _is_profile_delta_receipt_replay,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_profile_delta_serving_committed as _is_profile_delta_serving_committed,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_provider_directory_artifact_cutover_retryable as _is_provider_directory_artifact_cutover_retryable,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_provider_directory_artifact_promotion_committed as _is_provider_directory_artifact_promotion_committed,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_provider_directory_corroboration_artifact_published as _is_provider_directory_corroboration_artifact_published,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_provider_directory_dataset_cutover_committed as _is_provider_directory_dataset_cutover_committed,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_provider_directory_profile_delta_committed as _is_provider_directory_profile_delta_committed,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_retained_cutover_forecast_matching as _is_retained_cutover_forecast_matching,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_reviewed_publication_authority_exact as _is_reviewed_publication_authority_exact,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_reviewed_subset_source_metadata as _is_reviewed_subset_source_metadata,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_summary_relation_proof_exact as _is_summary_relation_proof_exact,
+)
+from process.importers.provider_directory.artifacts import _is_table_present as _is_table_present
+from process.importers.provider_directory.artifacts import (
+    _is_validated_publication_authority_exact as _is_validated_publication_authority_exact,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_validated_publication_identity_exact as _is_validated_publication_identity_exact,
+)
+from process.importers.provider_directory.artifacts import (
+    _is_validated_publication_incumbent_exact as _is_validated_publication_incumbent_exact,
+)
+from process.importers.provider_directory.artifacts import _location_canonical_fields as _location_canonical_fields
+from process.importers.provider_directory.artifacts import _location_key_inputs as _location_key_inputs
+from process.importers.provider_directory.artifacts import (
+    _lock_and_verify_artifact_dataset_fence as _lock_and_verify_artifact_dataset_fence,
+)
+from process.importers.provider_directory.artifacts import _lock_artifact_cutover_fence as _lock_artifact_cutover_fence
+from process.importers.provider_directory.artifacts import _lock_artifact_fence_aliases as _lock_artifact_fence_aliases
+from process.importers.provider_directory.artifacts import (
+    _lock_artifact_fence_endpoint_advisories as _lock_artifact_fence_endpoint_advisories,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_artifact_fence_endpoints as _lock_artifact_fence_endpoints,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_dataset_serving_relation_build as _lock_dataset_serving_relation_build,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_profile_delta_checkpoint as _lock_profile_delta_checkpoint,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_profile_delta_relations as _lock_profile_delta_relations,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_provider_directory_artifact_bundle_targets as _lock_provider_directory_artifact_bundle_targets,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_provider_directory_artifact_live_tables as _lock_provider_directory_artifact_live_tables,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_provider_directory_artifact_tables as _lock_provider_directory_artifact_tables,
+)
+from process.importers.provider_directory.artifacts import (
+    _lock_source_publication_controls as _lock_source_publication_controls,
+)
+from process.importers.provider_directory.artifacts import _locked_artifact_dataset_ids as _locked_artifact_dataset_ids
+from process.importers.provider_directory.artifacts import _locked_dataset_rows_by_id as _locked_dataset_rows_by_id
+from process.importers.provider_directory.artifacts import (
+    _locked_finalized_retry_cleanup_dataset_ids as _locked_finalized_retry_cleanup_dataset_ids,
+)
+from process.importers.provider_directory.artifacts import _log_artifact_resource_batch as _log_artifact_resource_batch
+from process.importers.provider_directory.artifacts import (
+    _match_provider_directory_artifact_promotion as _match_provider_directory_artifact_promotion,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_artifact_resource_waves as _materialize_artifact_resource_waves,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_artifact_scope_payload as _materialize_artifact_scope_payload,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_artifact_scope_plan as _materialize_artifact_scope_plan,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_artifact_scope_tables as _materialize_artifact_scope_tables,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_provider_directory_artifact_resource_dataset as _materialize_provider_directory_artifact_resource_dataset,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_provider_directory_artifact_resource_scope as _materialize_provider_directory_artifact_resource_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _materialize_provider_directory_artifact_source_scope as _materialize_provider_directory_artifact_source_scope,
+)
+from process.importers.provider_directory.artifacts import _next_artifact_resource_id as _next_artifact_resource_id
+from process.importers.provider_directory.artifacts import (
+    _normalize_provider_directory_artifact_stages as _normalize_provider_directory_artifact_stages,
+)
+from process.importers.provider_directory.artifacts import (
+    _observe_provider_directory_artifact_promotion_revisions as _observe_provider_directory_artifact_promotion_revisions,
+)
+from process.importers.provider_directory.artifacts import (
+    _ordered_provider_directory_artifact_bundle as _ordered_provider_directory_artifact_bundle,
+)
+from process.importers.provider_directory.artifacts import _owned_artifact_scope_name as _owned_artifact_scope_name
+from process.importers.provider_directory.artifacts import (
+    _persist_provider_directory_profile_cutover_forecast as _persist_provider_directory_profile_cutover_forecast,
+)
+from process.importers.provider_directory.artifacts import (
+    _populate_address_corroboration_stage as _populate_address_corroboration_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _preflight_provider_directory_artifact_scope_capacity as _preflight_provider_directory_artifact_scope_capacity,
+)
+from process.importers.provider_directory.artifacts import (
+    _prepare_artifact_bundle_from_fence as _prepare_artifact_bundle_from_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _prepare_artifact_publication_fence as _prepare_artifact_publication_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _prepare_profile_delta_capacity as _prepare_profile_delta_capacity,
+)
+from process.importers.provider_directory.artifacts import (
+    _prepare_provider_directory_artifact_stage as _prepare_provider_directory_artifact_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _prepared_address_corroboration_result as _prepared_address_corroboration_result,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_actual_scalars as _profile_cutover_actual_scalars,
+)
+from process.importers.provider_directory.artifacts import _profile_cutover_forecast as _profile_cutover_forecast
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_forecast_payload as _profile_cutover_forecast_payload,
+)
+from process.importers.provider_directory.artifacts import _profile_cutover_hash_domain as _profile_cutover_hash_domain
+from process.importers.provider_directory.artifacts import _profile_cutover_hashes as _profile_cutover_hashes
+from process.importers.provider_directory.artifacts import _profile_cutover_layout_pair as _profile_cutover_layout_pair
+from process.importers.provider_directory.artifacts import _profile_cutover_lock_count as _profile_cutover_lock_count
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_metadata_input as _profile_cutover_metadata_input,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_metadata_layouts as _profile_cutover_metadata_layouts,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_metadata_payload_bytes as _profile_cutover_metadata_payload_bytes,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_metadata_projection as _profile_cutover_metadata_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_metadata_toast_counts as _profile_cutover_metadata_toast_counts,
+)
+from process.importers.provider_directory.artifacts import _profile_cutover_observation as _profile_cutover_observation
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_receipt_parts as _profile_cutover_receipt_parts,
+)
+from process.importers.provider_directory.artifacts import _profile_cutover_refs as _profile_cutover_refs
+from process.importers.provider_directory.artifacts import (
+    _profile_cutover_target_layouts as _profile_cutover_target_layouts,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_commit_receipt_values as _profile_delta_commit_receipt_values,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_cutover_actual as _profile_delta_cutover_actual,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_cutover_actual_values as _profile_delta_cutover_actual_values,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_cutover_wal_bytes as _profile_delta_cutover_wal_bytes,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_deletion_projection as _profile_delta_deletion_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_evidence_deletion as _profile_delta_evidence_deletion,
+)
+from process.importers.provider_directory.artifacts import _profile_delta_locked_state as _profile_delta_locked_state
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_profile_deletion as _profile_delta_profile_deletion,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_receipt_values as _profile_delta_receipt_values,
+)
+from process.importers.provider_directory.artifacts import _profile_delta_relation_refs as _profile_delta_relation_refs
+from process.importers.provider_directory.artifacts import _profile_delta_relations as _profile_delta_relations
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_serving_update_values as _profile_delta_serving_update_values,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_serving_values as _profile_delta_serving_values,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_target_bytes_after as _profile_delta_target_bytes_after,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_delta_target_wal_start_lsn as _profile_delta_target_wal_start_lsn,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_evidence_cutover_input as _profile_evidence_cutover_input,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_target_cutover_input as _profile_target_cutover_input,
+)
+from process.importers.provider_directory.artifacts import (
+    _profile_target_cutover_projection as _profile_target_cutover_projection,
+)
+from process.importers.provider_directory.artifacts import _profile_toast_chunk_sql as _profile_toast_chunk_sql
+from process.importers.provider_directory.artifacts import (
+    _profile_toast_column_queries as _profile_toast_column_queries,
+)
+from process.importers.provider_directory.artifacts import _ProfileDeltaLockedState as _ProfileDeltaLockedState
+from process.importers.provider_directory.artifacts import _ProfileDeltaRelations as _ProfileDeltaRelations
+from process.importers.provider_directory.artifacts import _ProfileDeltaTargetBytes as _ProfileDeltaTargetBytes
+from process.importers.provider_directory.artifacts import (
+    _project_artifact_batch_capacity as _project_artifact_batch_capacity,
+)
+from process.importers.provider_directory.artifacts import (
+    _promote_provider_directory_artifact_bundle as _promote_provider_directory_artifact_bundle,
+)
+from process.importers.provider_directory.artifacts import (
+    _promote_provider_directory_artifact_bundle_transaction as _promote_provider_directory_artifact_bundle_transaction,
+)
+from process.importers.provider_directory.artifacts import (
+    _promote_provider_directory_artifact_datasets as _promote_provider_directory_artifact_datasets,
+)
+from process.importers.provider_directory.artifacts import (
+    _promote_provider_directory_artifact_stage as _promote_provider_directory_artifact_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _promote_provider_directory_artifact_stage_transaction as _promote_provider_directory_artifact_stage_transaction,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_active_artifact_dataset_transaction as _provider_directory_active_artifact_dataset_transaction,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_build_guard as _provider_directory_artifact_build_guard,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_bundle_context as _provider_directory_artifact_bundle_context,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_bundle_scope as _provider_directory_artifact_bundle_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_dataset_from_row as _provider_directory_artifact_dataset_from_row,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_dataset_scope as _provider_directory_artifact_dataset_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_promotion_readback as _provider_directory_artifact_promotion_readback,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_relation_scope as _provider_directory_artifact_relation_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_resource_exact_projection as _provider_directory_artifact_resource_exact_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_resource_types as _provider_directory_artifact_resource_types,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_batch_size as _provider_directory_artifact_scope_batch_size,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_exact_projection as _provider_directory_artifact_scope_exact_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_guard as _provider_directory_artifact_scope_guard,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_projection as _provider_directory_artifact_scope_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_row_limit as _provider_directory_artifact_scope_row_limit,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_table_name as _provider_directory_artifact_scope_table_name,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_table_prefix as _provider_directory_artifact_scope_table_prefix,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_table_sql as _provider_directory_artifact_scope_table_sql,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_scope_workers as _provider_directory_artifact_scope_workers,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_source_exact_projection as _provider_directory_artifact_source_exact_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_artifact_transaction_timeout_seconds as _provider_directory_artifact_transaction_timeout_seconds,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_database_pool_capacity as _provider_directory_database_pool_capacity,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_dataset_artifact_targets as _provider_directory_dataset_artifact_targets,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_dataset_followup as _provider_directory_dataset_followup,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_global_profile_followup as _provider_directory_global_profile_followup,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_positive_config as _provider_directory_positive_config,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_prepared_stage_relations as _provider_directory_prepared_stage_relations,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_current_wal_bytes as _provider_directory_profile_current_wal_bytes,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_cutover_layout_payload as _provider_directory_profile_cutover_layout_payload,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_cutover_receipt_identity as _provider_directory_profile_cutover_receipt_identity,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_delta_capacity_projection as _provider_directory_profile_delta_capacity_projection,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_delta_counts as _provider_directory_profile_delta_counts,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_delta_stage_identities as _provider_directory_profile_delta_stage_identities,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_replay_publish_metrics as _provider_directory_profile_replay_publish_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_resource_scope_fence as _provider_directory_profile_resource_scope_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_selection_catalog as _provider_directory_profile_selection_catalog,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_profile_toast_chunk_count as _provider_directory_profile_toast_chunk_count,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_relation_attribute as _provider_directory_relation_attribute,
+)
+from process.importers.provider_directory.artifacts import (
+    _provider_directory_relation_oid as _provider_directory_relation_oid,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_artifact_bundle_from_fence as _publish_artifact_bundle_from_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_attested_provider_directory_profile as _publish_attested_provider_directory_profile,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_attested_provider_directory_profile_build as _publish_attested_provider_directory_profile_build,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_current_attested_provider_directory_profile as _publish_current_attested_provider_directory_profile,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_current_dataset_relation_artifacts as _publish_current_dataset_relation_artifacts,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_provider_directory_dataset_artifacts as _publish_provider_directory_dataset_artifacts,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_selected_provider_directory_artifacts as _publish_selected_provider_directory_artifacts,
+)
+from process.importers.provider_directory.artifacts import (
+    _publish_validated_artifact_dataset as _publish_validated_artifact_dataset,
+)
+from process.importers.provider_directory.artifacts import (
+    _reap_provider_directory_artifact_scope_tables as _reap_provider_directory_artifact_scope_tables,
+)
+from process.importers.provider_directory.artifacts import (
+    _rebuild_current_dataset_serving_relations as _rebuild_current_dataset_serving_relations,
+)
+from process.importers.provider_directory.artifacts import (
+    _rebuild_one_current_dataset_artifacts as _rebuild_one_current_dataset_artifacts,
+)
+from process.importers.provider_directory.artifacts import (
+    _rebuild_one_current_dataset_relation_set as _rebuild_one_current_dataset_relation_set,
+)
+from process.importers.provider_directory.artifacts import (
+    _record_artifact_promotion_metrics as _record_artifact_promotion_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _record_artifact_scope_metrics as _record_artifact_scope_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _record_current_dataset_publication_proof as _record_current_dataset_publication_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _record_current_dataset_selection_receipt as _record_current_dataset_selection_receipt,
+)
+from process.importers.provider_directory.artifacts import (
+    _record_current_dataset_serving_relation_proof as _record_current_dataset_serving_relation_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _recover_provider_directory_artifact_scope as _recover_provider_directory_artifact_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _recover_provider_directory_artifact_scope_rows as _recover_provider_directory_artifact_scope_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _refresh_bundle_profile_delta_metrics as _refresh_bundle_profile_delta_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _refresh_current_artifact_dataset_source_summary as _refresh_current_artifact_dataset_source_summary,
+)
+from process.importers.provider_directory.artifacts import (
+    _refresh_provider_directory_profile_delta_metrics as _refresh_provider_directory_profile_delta_metrics,
+)
+from process.importers.provider_directory.artifacts import (
+    _release_provider_directory_artifact_build_lock as _release_provider_directory_artifact_build_lock,
+)
+from process.importers.provider_directory.artifacts import (
+    _remove_provider_directory_artifact_stage as _remove_provider_directory_artifact_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _remove_provider_directory_profile_delta_stages as _remove_provider_directory_profile_delta_stages,
+)
+from process.importers.provider_directory.artifacts import (
+    _rename_address_corroboration_stage_indexes as _rename_address_corroboration_stage_indexes,
+)
+from process.importers.provider_directory.artifacts import (
+    _replace_profile_delta_evidence as _replace_profile_delta_evidence,
+)
+from process.importers.provider_directory.artifacts import (
+    _replace_profile_delta_profiles as _replace_profile_delta_profiles,
+)
+from process.importers.provider_directory.artifacts import (
+    _replace_profile_target_windows as _replace_profile_target_windows,
+)
+from process.importers.provider_directory.artifacts import (
+    _replace_terminal_artifact_scope as _replace_terminal_artifact_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    _reserve_artifact_scope_layout_wal as _reserve_artifact_scope_layout_wal,
+)
+from process.importers.provider_directory.artifacts import (
+    _reserve_provider_directory_artifact_cutover_budget as _reserve_provider_directory_artifact_cutover_budget,
+)
+from process.importers.provider_directory.artifacts import (
+    _resolve_initial_cutover_cancellation as _resolve_initial_cutover_cancellation,
+)
+from process.importers.provider_directory.artifacts import (
+    _resolve_provider_directory_artifact_datasets as _resolve_provider_directory_artifact_datasets,
+)
+from process.importers.provider_directory.artifacts import (
+    _resolve_provider_directory_profile_delta_replay as _resolve_provider_directory_profile_delta_replay,
+)
+from process.importers.provider_directory.artifacts import (
+    _resolved_artifact_scope_resource_types as _resolved_artifact_scope_resource_types,
+)
+from process.importers.provider_directory.artifacts import (
+    _retry_provider_directory_artifact_bundle_promotion as _retry_provider_directory_artifact_bundle_promotion,
+)
+from process.importers.provider_directory.artifacts import (
+    _retry_provider_directory_artifact_promotion as _retry_provider_directory_artifact_promotion,
+)
+from process.importers.provider_directory.artifacts import (
+    _reviewed_promotion_dataset_by_source_id as _reviewed_promotion_dataset_by_source_id,
+)
+from process.importers.provider_directory.artifacts import (
+    _should_select_validated_artifacts as _should_select_validated_artifacts,
+)
+from process.importers.provider_directory.artifacts import (
+    _source_contract_metadata_keys as _source_contract_metadata_keys,
+)
+from process.importers.provider_directory.artifacts import (
+    _source_local_dataset_followup_if_current as _source_local_dataset_followup_if_current,
+)
+from process.importers.provider_directory.artifacts import (
+    _source_local_profile_followup_if_current as _source_local_profile_followup_if_current,
+)
+from process.importers.provider_directory.artifacts import (
+    _source_summary_candidate_from_metadata_record as _source_summary_candidate_from_metadata_record,
+)
+from process.importers.provider_directory.artifacts import _sql_coalesce as _sql_coalesce
+from process.importers.provider_directory.artifacts import (
+    _supersede_artifact_dataset_incumbent as _supersede_artifact_dataset_incumbent,
+)
+from process.importers.provider_directory.artifacts import (
+    _swap_address_corroboration_stage as _swap_address_corroboration_stage,
+)
+from process.importers.provider_directory.artifacts import (
+    _swap_profile_artifact_bundle as _swap_profile_artifact_bundle,
+)
+from process.importers.provider_directory.artifacts import (
+    _tighten_provider_directory_artifact_cutover_timeout as _tighten_provider_directory_artifact_cutover_timeout,
+)
+from process.importers.provider_directory.artifacts import (
+    _try_provider_directory_artifact_build_lock as _try_provider_directory_artifact_build_lock,
+)
+from process.importers.provider_directory.artifacts import _uhc_artifact_content_proof as _uhc_artifact_content_proof
+from process.importers.provider_directory.artifacts import _unique_artifact_datasets as _unique_artifact_datasets
+from process.importers.provider_directory.artifacts import (
+    _update_profile_delta_serving_generation as _update_profile_delta_serving_generation,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_artifact_finalized_content_proof as _validate_artifact_finalized_content_proof,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_artifact_resource_batch_coordinate as _validate_artifact_resource_batch_coordinate,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_artifact_resource_inserted_rows as _validate_artifact_resource_inserted_rows,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_artifact_source_batch as _validate_artifact_source_batch,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_cutover_actual as _validate_profile_cutover_actual,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_cutover_budget as _validate_profile_cutover_budget,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_cutover_database as _validate_profile_cutover_database,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_cutover_semantics as _validate_profile_cutover_semantics,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_checkpoint_completion as _validate_profile_delta_checkpoint_completion,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_checkpoint_fields as _validate_profile_delta_checkpoint_fields,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_checkpoint_geometry as _validate_profile_delta_checkpoint_geometry,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_final_wal as _validate_profile_delta_final_wal,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_relations as _validate_profile_delta_relations,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_serving_state as _validate_profile_delta_serving_state,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_profile_delta_total_wal as _validate_profile_delta_total_wal,
+)
+from process.importers.provider_directory.artifacts import (
+    _validate_provider_directory_artifact_datasets as _validate_provider_directory_artifact_datasets,
+)
+from process.importers.provider_directory.artifacts import (
+    _validated_artifact_dataset_ids as _validated_artifact_dataset_ids,
+)
+from process.importers.provider_directory.artifacts import (
+    _validated_artifact_promotion_source as _validated_artifact_promotion_source,
+)
+from process.importers.provider_directory.artifacts import (
+    _validated_existing_artifact_dataset_source_summary as _validated_existing_artifact_dataset_source_summary,
+)
+from process.importers.provider_directory.artifacts import (
+    _verify_active_profile_selection_at_cutover as _verify_active_profile_selection_at_cutover,
+)
+from process.importers.provider_directory.artifacts import (
+    _verify_provider_directory_artifact_dataset_fence as _verify_provider_directory_artifact_dataset_fence,
+)
+from process.importers.provider_directory.artifacts import (
+    _yield_artifact_dataset_scope as _yield_artifact_dataset_scope,
+)
+from process.importers.provider_directory.artifacts import (
+    backfill_provider_directory_location_coordinates as backfill_provider_directory_location_coordinates,
+)
+from process.importers.provider_directory.artifacts import (
+    backfill_provider_directory_resource_id_npis as backfill_provider_directory_resource_id_npis,
+)
+from process.importers.provider_directory.artifacts import (
+    ensure_provider_directory_published_source_alias as ensure_provider_directory_published_source_alias,
+)
+from process.importers.provider_directory.artifacts import (
+    publish_provider_directory_address_corroboration_table as publish_provider_directory_address_corroboration_table,
+)
+from process.importers.provider_directory.artifacts import (
+    publish_provider_directory_address_corroboration_view as publish_provider_directory_address_corroboration_view,
+)
+from process.importers.provider_directory.artifacts import (
+    publish_provider_directory_location_address_keys as publish_provider_directory_location_address_keys,
+)
+from process.importers.provider_directory.artifacts import (
+    resolve_provider_directory_artifact_repair_targets as resolve_provider_directory_artifact_repair_targets,
+)
+from process.importers.provider_directory.artifacts.artifact_locks import sa_text as sa_text
+from process.importers.provider_directory.artifacts.bundle_cutover import profile_initial as profile_initial
+from process.importers.provider_directory.artifacts.dataset_resolution import (
+    named_source_editions as named_source_editions,
+)
+from process.importers.provider_directory.artifacts.fence_verification import cms_desired_fence as cms_desired_fence
+from process.importers.provider_directory.artifacts.profile_delta_commit import profile_capacity as profile_capacity
+from process.importers.provider_directory.artifacts.profile_delta_deletion import (
+    profile_capacity_cutover as profile_capacity_cutover,
+)
+from process.importers.provider_directory.artifacts.scope_layout import (
+    profile_artifact_layout as profile_artifact_layout,
+)
+from process.importers.provider_directory.artifacts.stage_promotion import (
+    profile_artifact_custody as profile_artifact_custody,
+)
+from process.importers.provider_directory.artifacts.stage_promotion import serving_recovery as serving_recovery
 from process.importers.provider_directory.bulk_export import (
     _accept_bulk_export_checkpoint as _accept_bulk_export_checkpoint,
 )
@@ -4263,13 +5449,13 @@ from process.provider_directory_address_overlay_components import (
 from process.provider_directory_admission_seal import (
     ADMISSION_GENERIC_PROOF_SUMMARY_KEY as ADMISSION_GENERIC_PROOF_SUMMARY_KEY,
 )
-from process.provider_directory_admission_seal import (
-    ADMISSION_KIND_GENERIC,
-    ADMISSION_LEGACY_METADATA_MAX_BYTES,
-    ADMISSION_LEGACY_SHARD_MAX_COUNT,
-)
+from process.provider_directory_admission_seal import ADMISSION_KIND_GENERIC as ADMISSION_KIND_GENERIC
 from process.provider_directory_admission_seal import (
     ADMISSION_KIND_UHC_CANONICAL as ADMISSION_KIND_UHC_CANONICAL,
+)
+from process.provider_directory_admission_seal import (
+    ADMISSION_LEGACY_METADATA_MAX_BYTES,
+    ADMISSION_LEGACY_SHARD_MAX_COUNT,
 )
 from process.provider_directory_admission_seal import (
     ADMISSION_SEAL_VERSION as ADMISSION_SEAL_VERSION,
@@ -4317,10 +5503,11 @@ from process.provider_directory_fetch_types import RestPaginationCooldownResult 
 from process.provider_directory_fetch_types import (
     validated_resource_scan_concurrency as _validated_resource_scan_concurrency,
 )
-from process.provider_directory_fhir_census_binding import CurrentVersionCensusContract, current_version_census_contract
+from process.provider_directory_fhir_census_binding import CurrentVersionCensusContract as CurrentVersionCensusContract
 from process.provider_directory_fhir_census_binding import (
     bind_current_version_census_contract as bind_current_version_census_contract,
 )
+from process.provider_directory_fhir_census_binding import current_version_census_contract
 from process.provider_directory_fhir_census_binding import (
     current_version_census_count_url as current_version_census_count_url,
 )
@@ -4331,18 +5518,28 @@ from process.provider_directory_fhir_census_contract import (
     CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD,
     CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD,
     CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_CONTRACT_FIELD,
     CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD,
     CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD,
     CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD,
     CURRENT_VERSION_CENSUS_START_URLS_FIELD,
     CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD,
     CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD,
-    SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION,
     SERVER_ISSUED_SUBSET_RESOURCE_TYPES,
-    SERVER_ISSUED_SUBSET_SEMANTICS,
-    SERVER_ISSUED_SUBSET_SMILE_CONTINUATION_STRATEGY,
-    SERVER_ISSUED_SUBSET_TRAVERSAL_VERSION,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_CONTRACT_FIELD as CURRENT_VERSION_CENSUS_CONTRACT_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION as SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION,
+)
+from process.provider_directory_fhir_census_contract import (
+    SERVER_ISSUED_SUBSET_SEMANTICS as SERVER_ISSUED_SUBSET_SEMANTICS,
+)
+from process.provider_directory_fhir_census_contract import (
+    SERVER_ISSUED_SUBSET_SMILE_CONTINUATION_STRATEGY as SERVER_ISSUED_SUBSET_SMILE_CONTINUATION_STRATEGY,
+)
+from process.provider_directory_fhir_census_contract import (
+    SERVER_ISSUED_SUBSET_TRAVERSAL_VERSION as SERVER_ISSUED_SUBSET_TRAVERSAL_VERSION,
 )
 from process.provider_directory_fhir_census_contract import CurrentVersionCensusRuntime as CurrentVersionCensusRuntime
 from process.provider_directory_fhir_census_contract import (
@@ -4414,7 +5611,9 @@ from process.provider_directory_fhir_root_policy import (
     ordinary_reviewed_generation_reset_expression,
     ordinary_reviewed_generation_reset_sql,
     reviewed_root_policy_for_status,
-    reviewed_root_policy_from_document,
+)
+from process.provider_directory_fhir_root_policy import (
+    reviewed_root_policy_from_document as reviewed_root_policy_from_document,
 )
 from process.provider_directory_fhir_subset_activation_contract import (
     ACTIVATION_METADATA_KEY as REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
@@ -4442,13 +5641,11 @@ from process.provider_directory_fhir_subset_completion import (
 from process.provider_directory_fhir_subset_completion import (
     canonical_sha256 as subset_canonical_sha256,
 )
-from process.provider_directory_fhir_subset_identity import (
-    is_reviewed_subset_profile,
-    subset_activation_source_contract_payload,
-)
+from process.provider_directory_fhir_subset_identity import is_reviewed_subset_profile as is_reviewed_subset_profile
 from process.provider_directory_fhir_subset_identity import (
     server_issued_subset_source_scope_payload as server_issued_subset_source_scope_payload,
 )
+from process.provider_directory_fhir_subset_identity import subset_activation_source_contract_payload
 from process.provider_directory_generic_source_adapters import resource_scan_types as resource_scan_types
 from process.provider_directory_generic_source_policy import is_source_storage_required
 from process.provider_directory_generic_source_policy import require_source_selection as require_source_selection
@@ -4567,15 +5764,21 @@ from process.provider_directory_profile_selection import (
     PROFILE_SELECTION_RESULT_CONTRACT_ID as PROFILE_SELECTION_RESULT_CONTRACT_ID,
 )
 from process.provider_directory_profile_selection import (
-    PROFILE_SELECTION_RESULT_METRIC,
+    PROFILE_SELECTION_RESULT_METRIC as PROFILE_SELECTION_RESULT_METRIC,
+)
+from process.provider_directory_profile_selection import (
     ProviderDirectoryProfileExecution,
-    assert_profile_selection_current_in_transaction,
-    assert_registered_profile_selection_current,
-    profile_selection_result,
 )
 from process.provider_directory_profile_selection import (
     ProviderDirectoryProfileSelectionError as ProviderDirectoryProfileSelectionError,
 )
+from process.provider_directory_profile_selection import (
+    assert_profile_selection_current_in_transaction as assert_profile_selection_current_in_transaction,
+)
+from process.provider_directory_profile_selection import (
+    assert_registered_profile_selection_current as assert_registered_profile_selection_current,
+)
+from process.provider_directory_profile_selection import profile_selection_result as profile_selection_result
 from process.provider_directory_profile_selection import validated_profile_execution as validated_profile_execution
 from process.provider_directory_profile_selection import (
     validated_profile_selection_attestation as validated_profile_selection_attestation,
@@ -4584,14 +5787,20 @@ from process.provider_directory_profile_selection_snapshot import (
     _source_context_digest,
 )
 from process.provider_directory_profile_uhc_flex import (
-    annotate_uhc_flex_profile_dataset_readiness,
-    is_uhc_flex_fence_dataset_ready,
-    is_uhc_flex_profile_source,
-    load_uhc_flex_profile_dataset_readiness,
-    lock_uhc_flex_profile_publication,
+    annotate_uhc_flex_profile_dataset_readiness as annotate_uhc_flex_profile_dataset_readiness,
 )
 from process.provider_directory_profile_uhc_flex import (
+    is_uhc_flex_fence_dataset_ready as is_uhc_flex_fence_dataset_ready,
+)
+from process.provider_directory_profile_uhc_flex import is_uhc_flex_profile_source as is_uhc_flex_profile_source
+from process.provider_directory_profile_uhc_flex import (
     is_uhc_flex_publication_metadata_valid as is_uhc_flex_publication_metadata_valid,
+)
+from process.provider_directory_profile_uhc_flex import (
+    load_uhc_flex_profile_dataset_readiness as load_uhc_flex_profile_dataset_readiness,
+)
+from process.provider_directory_profile_uhc_flex import (
+    lock_uhc_flex_profile_publication as lock_uhc_flex_profile_publication,
 )
 from process.provider_directory_profile_uhc_flex import (
     uhc_flex_profile_expected_resources as uhc_flex_profile_expected_resources,
@@ -4626,7 +5835,7 @@ from process.provider_directory_proof_store import ensure_dataset_proof_shard_ta
 from process.provider_directory_proof_store import persist_dataset_proof_shard as persist_dataset_proof_shard
 from process.provider_directory_proof_store import reduce_dataset_proof_records as reduce_dataset_proof_records
 from process.provider_directory_publication_catalog_authority import (
-    bootstrap_catalog_authority,
+    bootstrap_catalog_authority as bootstrap_catalog_authority,
 )
 from process.provider_directory_refresh_preset import (
     PROVIDER_DIRECTORY_REFRESH_PRESETS,
@@ -4677,8 +5886,10 @@ from process.provider_directory_source_coverage import (
     INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE,
     MICHIGAN_PROVIDER_DIRECTORY_BASE,
     MICHIGAN_SUPPORTED_RESOURCES,
-    acquisition_coverage_blocked_reason,
     michigan_provider_directory_metadata,
+)
+from process.provider_directory_source_coverage import (
+    acquisition_coverage_blocked_reason as acquisition_coverage_blocked_reason,
 )
 from process.provider_directory_source_selection import (
     resource_import_selection_metrics as _resource_import_selection_metrics,
@@ -4692,19 +5903,25 @@ from process.provider_directory_source_summary import (
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID,
     SOURCE_SUMMARY_METADATA_KEY,
-    SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
-    ProviderDirectorySourceSummaryError,
-    validate_semantic_source_summary,
 )
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS as SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS,
 )
 from process.provider_directory_source_summary import (
+    SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID as SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID,
+)
+from process.provider_directory_source_summary import (
     ProviderDirectorySourceSummaryBinding as ProviderDirectorySourceSummaryBinding,
+)
+from process.provider_directory_source_summary import (
+    ProviderDirectorySourceSummaryError as ProviderDirectorySourceSummaryError,
 )
 from process.provider_directory_source_summary import build_source_summary as build_source_summary
 from process.provider_directory_source_summary import (
     validate_fhir_source_summary as validate_fhir_source_summary,
+)
+from process.provider_directory_source_summary import (
+    validate_semantic_source_summary as validate_semantic_source_summary,
 )
 from process.provider_directory_source_summary_sql import (
     source_summary_metrics_sql as source_summary_metrics_sql,
@@ -4725,27 +5942,39 @@ from process.provider_directory_time_partition import fingerprint_resource as fi
 from process.provider_directory_time_partition import partition_window_slots as partition_window_slots
 from process.provider_directory_time_partition import run_partition_passes as run_partition_passes
 from process.provider_directory_validated_publication_contract import (
-    AUTOMATIC_GENERIC_ADMISSION_PUBLICATION_POLICY,
-    AUTOMATIC_GENERIC_BOOTSTRAP_PUBLICATION_POLICY,
-    AUTOMATIC_REVIEWED_SINGLE_ROOT_PUBLICATION_POLICY,
-    AUTOMATIC_REVIEWED_TWIN_ROOT_PUBLICATION_POLICY,
-    AUTOMATIC_VALIDATED_PUBLICATION_POLICY,
-    ValidatedPublicationCandidate,
-    canonical_utc_timestamp,
-    validated_publication_source_status,
+    AUTOMATIC_GENERIC_ADMISSION_PUBLICATION_POLICY as AUTOMATIC_GENERIC_ADMISSION_PUBLICATION_POLICY,
 )
+from process.provider_directory_validated_publication_contract import (
+    AUTOMATIC_GENERIC_BOOTSTRAP_PUBLICATION_POLICY as AUTOMATIC_GENERIC_BOOTSTRAP_PUBLICATION_POLICY,
+)
+from process.provider_directory_validated_publication_contract import (
+    AUTOMATIC_REVIEWED_SINGLE_ROOT_PUBLICATION_POLICY as AUTOMATIC_REVIEWED_SINGLE_ROOT_PUBLICATION_POLICY,
+)
+from process.provider_directory_validated_publication_contract import (
+    AUTOMATIC_REVIEWED_TWIN_ROOT_PUBLICATION_POLICY as AUTOMATIC_REVIEWED_TWIN_ROOT_PUBLICATION_POLICY,
+)
+from process.provider_directory_validated_publication_contract import (
+    AUTOMATIC_VALIDATED_PUBLICATION_POLICY as AUTOMATIC_VALIDATED_PUBLICATION_POLICY,
+)
+from process.provider_directory_validated_publication_contract import (
+    ValidatedPublicationCandidate as ValidatedPublicationCandidate,
+)
+from process.provider_directory_validated_publication_contract import canonical_utc_timestamp as canonical_utc_timestamp
 from process.provider_directory_validated_publication_contract import (
     validated_publication_candidate_from_params as validated_publication_candidate_from_params,
 )
+from process.provider_directory_validated_publication_contract import (
+    validated_publication_source_status as validated_publication_source_status,
+)
 from process.provider_directory_validated_publication_policies import (
-    REVIEWED_PUBLICATION_POLICIES,
+    REVIEWED_PUBLICATION_POLICIES as REVIEWED_PUBLICATION_POLICIES,
 )
 from process.uhc_canonical_proof import (
-    UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY,
-    UhcCanonicalProofError,
-    bind_uhc_canonical_content_proof,
-    validate_uhc_canonical_content_proof,
+    UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY as UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY,
 )
+from process.uhc_canonical_proof import UhcCanonicalProofError as UhcCanonicalProofError
+from process.uhc_canonical_proof import bind_uhc_canonical_content_proof as bind_uhc_canonical_content_proof
+from process.uhc_canonical_proof import validate_uhc_canonical_content_proof as validate_uhc_canonical_content_proof
 from process.uhc_final_publication_contract import (
     PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
     UhcFinalPublicationError,
@@ -4765,9 +5994,7 @@ from process.uhc_retained_summary_contract import (
 from process.uhc_retained_summary_contract import (
     UHC_RETAINED_PUBLICATION_METADATA_KEY as UHC_RETAINED_PUBLICATION_METADATA_KEY,
 )
-from process.uhc_retained_summary_contract import (
-    UHC_RETAINED_SOURCE_ID,
-)
+from process.uhc_retained_summary_contract import UHC_RETAINED_SOURCE_ID as UHC_RETAINED_SOURCE_ID
 from process.uhc_retained_summary_contract import (
     UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID as UHC_RETAINED_SUMMARY_INPUT_CONTRACT_ID,
 )
@@ -11127,10437 +12354,6 @@ def _append_alohr_organization_rows(
             run_id=run_id,
             semantic_projection_as_of=semantic_projection_as_of,
         )
-
-
-async def publish_provider_directory_address_corroboration_view(db_schema: str | None = None) -> None:
-    """Publish provider directory address corroboration view for provider-directory serving."""
-    schema = db_schema or _schema()
-    has_member_ids = await overlay_schema.has_overlay_member_column(sys.modules[__name__], schema)
-    await db.status(provider_directory_address_corroboration_sql(schema, has_member_record_ids=has_member_ids))
-
-
-async def _create_provider_directory_address_corroboration_indexes(
-    schema: str,
-    table_name: str = PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
-) -> None:
-    table_ref = _qt(schema, table_name)
-    index_name = partial(_address_corroboration_index_name, table_name)
-    statements = (
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name("pd_price_addr_corrob_lookup_idx"))}
-            ON {table_ref} (npi, address_key);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name("pd_price_addr_corrob_active_lookup_idx"))}
-            ON {table_ref} (npi, address_key, provider_directory_observed_at DESC NULLS LAST)
-            WHERE provider_directory_active_match IS TRUE;
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name("pd_price_addr_corrob_source_snapshot_idx"))}
-            ON {table_ref} (source_key, snapshot_id);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name("pd_price_addr_corrob_plan_pair_idx"))}
-            ON {table_ref} (snapshot_id, plan_id, ptg_plan_id);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name("pd_price_addr_corrob_pd_source_idx"))}
-            ON {table_ref} (provider_directory_source_id);
-        """,
-        f"""
-        CREATE INDEX IF NOT EXISTS {_q(index_name("pd_price_addr_corrob_network_names_gin"))}
-            ON {table_ref} USING gin (provider_directory_network_names);
-        """,
-    )
-    for statement in statements:
-        await db.status(statement)
-
-
-async def _rename_address_corroboration_stage_indexes(schema: str, stage_table: str) -> None:
-    for target_index_name in PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_INDEXES:
-        stage_index_name = _address_corroboration_index_name(stage_table, target_index_name)
-        if stage_index_name == target_index_name:
-            continue
-        await db.status(f"ALTER INDEX IF EXISTS {_qt(schema, stage_index_name)} RENAME TO {_q(target_index_name)};")
-
-
-@dataclass
-class ProviderDirectoryArtifactBundle:
-    """Collect serving stages and promote or clean them as one unit."""
-
-    stages: list[ProviderDirectoryPreparedArtifactStage] = field(default_factory=list)
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None
-    archive_delta: Any = None
-    promoted: bool = False
-
-    def add(
-        self,
-        stage: ProviderDirectoryPreparedArtifactStage | None,
-    ) -> None:
-        """Register a prepared stage when its target is available."""
-        if stage is not None:
-            self.stages.append(stage)
-
-    def add_profile_delta(
-        self,
-        profile_delta: ProviderDirectoryPreparedProfileDelta,
-    ) -> None:
-        """Register the single global Profile delta in this bundle."""
-        if self.profile_delta is not None:
-            raise RuntimeError("provider_directory_profile_delta_duplicate")
-        self.profile_delta = profile_delta
-
-    @property
-    def relation_overrides(self) -> dict[str, str]:
-        """Map serving relations to their prepared dependency stages."""
-        overrides_by_target = {stage.target_relation: stage.stage_table for stage in self.stages}
-        if self.archive_delta is not None:
-            overrides_by_target.update(self.archive_delta.relation_overrides)
-        return overrides_by_target
-
-    @property
-    def target_relations(self) -> set[str]:
-        """Return logical serving relations completed by this bundle."""
-        targets = {stage.target_relation for stage in self.stages}
-        if self.profile_delta is not None:
-            targets.update(
-                {
-                    profile_artifact.PROFILE_EVIDENCE_TABLE,
-                    profile_artifact.PROFILE_TABLE,
-                }
-            )
-        return targets
-
-    async def promote(self) -> int:
-        """Atomically promote every registered serving stage."""
-        if self.archive_delta is not None:
-            raise RuntimeError("cms_archive_common_publication_required")
-        if self.stages or self.profile_delta is not None:
-            if self.profile_delta is None:
-                await _retry_provider_directory_artifact_bundle_promotion(tuple(self.stages))
-            else:
-                await _retry_provider_directory_artifact_bundle_promotion(
-                    tuple(self.stages),
-                    profile_delta=self.profile_delta,
-                )
-        return await self.mark_promoted()
-
-    async def mark_promoted(self) -> int:
-        """Consume preparation only after the owning publication has committed."""
-        if db._transaction_binding() is not None:
-            raise RuntimeError("provider_directory_artifact_bundle_commit_pending")
-        if self.archive_delta is not None and not self.archive_delta.committed:
-            raise RuntimeError("cms_archive_commit_result_missing")
-        self.promoted = True
-        for schema, build_id in sorted(
-            {
-                stage.resume_checkpoint
-                for stage in self.stages
-                if getattr(stage, "resume_checkpoint", None) is not None and stage.profile_initial_build is None
-            }
-        ):
-            await _delete_provider_directory_profile_build_checkpoint(
-                schema,
-                build_id,
-            )
-        overlay_stages = [
-            stage
-            for stage in self.stages
-            if getattr(stage, "partition_swap_plan", None) is not None
-            or getattr(stage, "retired_overlay_relation", None) is not None
-            or stage.target_relation == PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
-        ]
-        if overlay_stages:
-            from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-            await overlay_cutover.cleanup_bundle_swap_stages(sys.modules[__name__], overlay_stages)
-        return len(self.stages) + int(self.profile_delta is not None)
-
-    async def cleanup(self) -> None:
-        """Remove every stage name that was not consumed by promotion."""
-        for stage in reversed(self.stages):
-            if self.promoted and stage.profile_initial_build is not None:
-                continue
-            if self.promoted and getattr(stage, "partition_swap_plan", None) is not None:
-                continue
-            if stage.retain_on_failed_bundle and not self.promoted:
-                continue
-            await _remove_provider_directory_artifact_stage(stage)
-        if self.archive_delta is not None:
-            await self.archive_delta.cleanup(sys.modules[__name__])
-
-
-@contextlib.contextmanager
-def _provider_directory_artifact_relation_scope(
-    relation_overrides: dict[str, str | tuple[str, str]],
-) -> Iterator[None]:
-    """Temporarily route artifact dependencies to prepared stage relations."""
-    merged_overrides_by_relation = dict(_PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.get())
-    merged_overrides_by_relation.update(relation_overrides)
-    relation_token = _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.set(merged_overrides_by_relation)
-    try:
-        yield
-    finally:
-        _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.reset(relation_token)
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_artifact_bundle_scope() -> AsyncIterator[ProviderDirectoryArtifactBundle]:
-    """Clean every prepared stage after bundle promotion or failure."""
-    bundle = ProviderDirectoryArtifactBundle()
-    bundle_token = _PROVIDER_DIRECTORY_ARTIFACT_BUNDLE.set(bundle)
-    try:
-        yield bundle
-    finally:
-        try:
-            await bundle.cleanup()
-        finally:
-            _PROVIDER_DIRECTORY_ARTIFACT_BUNDLE.reset(bundle_token)
-
-
-async def _try_provider_directory_artifact_build_lock(engine: Any, build_lock_key: str) -> Any | None:
-    """Acquire one session advisory lock attempt on a dedicated connection."""
-
-    connection = await engine.connect()
-    try:
-        lock_result = await connection.execute(
-            sa_text("SELECT pg_try_advisory_lock(hashtextextended(:build_lock_key, 0));"),
-            {"build_lock_key": build_lock_key},
-        )
-        acquired = bool(lock_result.scalar())
-        await connection.commit()
-    except Exception:
-        await connection.close()
-        raise
-    if acquired:
-        return connection
-    await connection.close()
-    return None
-
-
-async def _acquire_provider_directory_artifact_build_lock(engine: Any, build_lock_key: str) -> Any | None:
-    """Retry bounded acquisition of the artifact build guard."""
-
-    for attempt_index in range(PROVIDER_DIRECTORY_ARTIFACT_BUILD_LOCK_ATTEMPTS):
-        connection = await _try_provider_directory_artifact_build_lock(engine, build_lock_key)
-        if connection is not None:
-            return connection
-        if attempt_index + 1 < PROVIDER_DIRECTORY_ARTIFACT_BUILD_LOCK_ATTEMPTS:
-            await asyncio.sleep(PROVIDER_DIRECTORY_ARTIFACT_BUILD_LOCK_BACKOFF_SECONDS * (attempt_index + 1))
-    return None
-
-
-async def _release_provider_directory_artifact_build_lock(
-    connection: Any, build_lock_key: str, *, maintenance_admission: Any = None
-) -> None:
-    """Release and close the dedicated artifact build-lock connection."""
-
-    outcome = (
-        maintenance_admission.wal_tracker.owned_control_maintenance_outcome
-        if maintenance_admission is not None
-        else None
-    )
-    if (
-        outcome is not None
-        and outcome.connection is connection
-        and not outcome.cleanup_complete
-        or getattr(connection, "closed", False)
-        or getattr(connection, "invalidated", False)
-    ):
-        return
-    try:
-        unlock_result = await connection.execute(
-            sa_text("SELECT pg_advisory_unlock(hashtextextended(:build_lock_key, 0));"),
-            {"build_lock_key": build_lock_key},
-        )
-        unlocked = bool(unlock_result.scalar())
-        await connection.commit()
-        if not unlocked:
-            LOGGER.error("Provider Directory artifact build lock was lost: %s", build_lock_key)
-    except Exception:
-        LOGGER.exception("Failed to release Provider Directory artifact build lock: %s", build_lock_key)
-        with contextlib.suppress(Exception):
-            await connection.invalidate()
-    finally:
-        await connection.close()
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_artifact_build_guard(
-    schema: str,
-    target_relation: str,
-) -> AsyncIterator[ProviderDirectoryArtifactBuildFence]:
-    """Serialize staged builds with an independently owned advisory connection."""
-
-    if db.engine is None:
-        await db.connect()
-    assert db.engine is not None
-    build_lock_key = f"provider-directory-artifact-build:{schema}.{target_relation}"
-    connection = await _acquire_provider_directory_artifact_build_lock(db.engine, build_lock_key)
-    if connection is None:
-        raise ProviderDirectoryArtifactCutoverConflict(target_relation)
-    maintenance_admission = _provider_directory_profile_capacity_admission()
-    try:
-        from process.provider_directory_cms_preparation import active_nonprofile_sql_transaction
-
-        async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-            from process.provider_directory_artifact_bundle_preparation import artifact_publication
-
-            publication = (
-                (False, None)
-                if target_relation == "provider_directory_artifact_scope"
-                else await artifact_publication(sys.modules[__name__], schema, target_relation)
-            )
-        from process.provider_directory_profile_control_maintenance import control_maintenance_fence
-
-        maintenance = (
-            control_maintenance_fence(sys.modules[__name__], connection)
-            if target_relation == "provider_directory_artifact_scope"
-            else contextlib.nullcontext()
-        )
-        async with maintenance:
-            yield ProviderDirectoryArtifactBuildFence((schema, target_relation), publication)
-    finally:
-        await _release_provider_directory_artifact_build_lock(
-            connection, build_lock_key, maintenance_admission=maintenance_admission
-        )
-
-
-async def _provider_directory_relation_oid(schema: str, relation: str) -> int | None:
-    """Return the PostgreSQL relation identity used to fence stale builds."""
-
-    relation_oid = await db.scalar(
-        """
-        SELECT cls.oid::bigint
-          FROM pg_class cls
-          JOIN pg_namespace ns ON ns.oid = cls.relnamespace
-         WHERE ns.nspname = :schema_name
-           AND cls.relname = :relation_name;
-        """,
-        schema_name=schema,
-        relation_name=relation,
-    )
-    return int(relation_oid) if relation_oid is not None else None
-
-
-async def _capture_provider_directory_artifact_promotion_identities(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-) -> tuple[ProviderDirectoryArtifactPromotionIdentity, ...]:
-    """Allocate expectations; only the owning writer may bind a post-publication revision."""
-    return tuple(ProviderDirectoryArtifactPromotionIdentity(stage) for stage in stages)
-
-
-async def _observe_provider_directory_artifact_promotion_revisions(identities, *, before=False):
-    """Observe revisions under the original writer's locks, never after acknowledgement loss."""
-    from process.provider_directory_artifact_bundle_preparation import artifact_publication
-
-    for identity in identities:
-        if not before and identity.publication_before is None:
-            continue
-        try:
-            publication = await artifact_publication(
-                sys.modules[__name__], identity.stage.schema, identity.stage.target_relation
-            )
-        except ProviderDirectoryArtifactBuildStale:
-            continue  # Unversioned targets cannot resolve an uncertain commit.
-        if before:
-            identity.publication_before = publication
-            identity.publication_revision = None
-        elif publication[0] and publication[1] is not None and publication[1] != identity.publication_before[1]:
-            identity.publication_revision = publication[1]
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_artifact_promotion_readback():
-    """Own a fresh bounded observation, never a caller's uncommitted or pinned snapshot."""
-    if db._transaction_binding() is not None or db._reader_binding() is not None:
-        yield False
-        return
-    async with asyncio.timeout(10), db.transaction():
-        await db.status("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-        await db.status("SET LOCAL statement_timeout='8s'")
-        await db.status("SET LOCAL lock_timeout='100ms'")
-        yield True
-
-
-async def _is_provider_directory_artifact_promotion_committed(
-    identities: tuple[ProviderDirectoryArtifactPromotionIdentity, ...],
-    dataset_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-) -> bool:
-    """Confirm writer-observed revisions and named pointers in a fresh committed snapshot."""
-    if not identities or any(identity.publication_revision is None for identity in identities):
-        return False
-    async with _provider_directory_artifact_promotion_readback() as can_observe:
-        return can_observe and await _match_provider_directory_artifact_promotion(identities, dataset_fence)
-
-
-async def _match_provider_directory_artifact_promotion(identities, dataset_fence):
-    """Match all components inside the caller-owned coherent readback scope."""
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    return await overlay_cutover.is_artifact_promotion_matching(sys.modules[__name__], identities, dataset_fence)
-
-
-async def _is_provider_directory_dataset_cutover_committed(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> bool:
-    """Confirm that every selected pointer matches the committed cutover."""
-    dataset_rows = await _artifact_fence_dataset_rows(
-        fence,
-        db,
-        for_update=False,
-    )
-    dataset_rows_by_id = {
-        dataset_id: dataset_row_map
-        for dataset_row in dataset_rows
-        if (dataset_row_map := _pagination_checkpoint_row_mapping(dataset_row))
-        and (dataset_id := _clean_text(dataset_row_map.get("dataset_id")))
-    }
-    for dataset in _unique_artifact_datasets(fence):
-        selected_row = dataset_rows_by_id.get(dataset.dataset_id)
-        if selected_row is None:
-            return False
-        expected_published_dataset = (
-            replace(
-                dataset,
-                status=ENDPOINT_DATASET_PUBLISHED,
-                is_current=True,
-            )
-            if dataset.promote_on_cutover
-            else dataset
-        )
-        if not _is_artifact_fence_dataset_row_exact(
-            expected_published_dataset,
-            selected_row,
-        ):
-            return False
-        current_dataset_ids = _current_published_artifact_dataset_ids(
-            dataset_rows_by_id.values(),
-            dataset.endpoint_id,
-        )
-        if current_dataset_ids != [dataset.dataset_id]:
-            return False
-        if not _is_artifact_incumbent_superseded(
-            dataset,
-            dataset_rows_by_id,
-        ):
-            return False
-    return _fence_source_endpoint_tuples(dataset_rows) == fence.published_source_endpoint_tuples
-
-
-def _fence_source_endpoint_tuples(
-    dataset_rows: list[Any],
-) -> tuple[tuple[str, str], ...]:
-    """Read source aliases captured in the same dataset-fence snapshot."""
-
-    if not dataset_rows:
-        return ()
-    row_map = _pagination_checkpoint_row_mapping(dataset_rows[0])
-    raw_tuples = row_map.get("fence_source_endpoint_tuples")
-    if not isinstance(raw_tuples, list):
-        return ()
-    source_endpoint_tuples: list[tuple[str, str]] = []
-    for raw_tuple in raw_tuples:
-        if (
-            not isinstance(raw_tuple, list)
-            or len(raw_tuple) != 2
-            or type(raw_tuple[0]) is not str
-            or type(raw_tuple[1]) is not str
-        ):
-            return ()
-        source_endpoint_tuples.append((raw_tuple[0], raw_tuple[1]))
-    return tuple(source_endpoint_tuples)
-
-
-async def _is_artifact_source_endpoint_cutover_committed(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> bool:
-    source_rows = await db.all(
-        f"""
-        SELECT source_id, endpoint_id
-          FROM {_qt(_schema(), ProviderDirectorySource.__tablename__)}
-         WHERE source_id = ANY(CAST(:source_ids AS varchar[]))
-         ORDER BY source_id;
-        """,
-        source_ids=fence.locked_source_ids,
-    )
-    actual_source_endpoint_tuples = tuple(
-        (
-            _clean_text(source_row_map.get("source_id")) or "",
-            _clean_text(source_row_map.get("endpoint_id")) or "",
-        )
-        for source_row in source_rows
-        if (source_row_map := _pagination_checkpoint_row_mapping(source_row))
-    )
-    return actual_source_endpoint_tuples == fence.published_source_endpoint_tuples
-
-
-def _is_artifact_incumbent_superseded(
-    dataset: ProviderDirectoryArtifactDataset,
-    dataset_rows_by_id: dict[str, dict[str, Any]],
-) -> bool:
-    incumbent_dataset_id = dataset.expected_incumbent_dataset_id
-    if not dataset.promote_on_cutover or not incumbent_dataset_id:
-        return True
-    incumbent_row = dataset_rows_by_id.get(incumbent_dataset_id)
-    return bool(
-        incumbent_row is not None
-        and incumbent_row.get("is_current") is not True
-        and _clean_text(incumbent_row.get("status")) == ENDPOINT_DATASET_SUPERSEDED
-        and incumbent_row.get("superseded_at") is not None
-    )
-
-
-async def _provider_directory_relation_attribute(
-    schema: str,
-    relation: str,
-    attribute: str,
-) -> str | None:
-    if attribute not in {"relkind", "relpersistence"}:
-        raise ValueError(f"unsupported PostgreSQL relation attribute: {attribute}")
-    value = await db.scalar(
-        f"""
-        SELECT cls.{attribute}::text
-          FROM pg_class cls
-          JOIN pg_namespace ns ON ns.oid = cls.relnamespace
-         WHERE ns.nspname = :schema_name
-           AND cls.relname = :relation_name;
-        """,
-        schema_name=schema,
-        relation_name=relation,
-    )
-    return str(value) if value is not None else None
-
-
-async def _assert_provider_directory_logged_relation(schema: str, relation: str) -> None:
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    persistence = await _provider_directory_relation_attribute(schema, relation, "relpersistence")
-    if persistence != "p":
-        raise RuntimeError(f"Provider Directory artifact relation {schema}.{relation} is not LOGGED: {persistence!r}")
-    await overlay_stage_ops.assert_partitioned_relation_logged(sys.modules[__name__], schema, relation)
-
-
-def _is_provider_directory_artifact_cutover_retryable(exc: Exception) -> bool:
-    if isinstance(exc, ProviderDirectoryArtifactCutoverConflict):
-        return True
-    error_values = (exc, getattr(exc, "orig", None), getattr(exc, "__cause__", None))
-    return any(
-        getattr(error, "pgcode", None) == "55P03" or getattr(error, "sqlstate", None) == "55P03"
-        for error in error_values
-        if error is not None
-    )
-
-
-async def _lock_provider_directory_artifact_tables(
-    schema: str,
-    relations: tuple[str, ...],
-    *,
-    read_only: bool = False,
-) -> None:
-    for relation in relations:
-        relkind = await _provider_directory_relation_attribute(schema, relation, "relkind")
-        if relkind in {"r", "p"}:
-            mode = "ACCESS SHARE" if read_only else "ACCESS EXCLUSIVE"
-            only_prefix = "ONLY " if relkind == "p" else ""
-            await db.status(f"LOCK TABLE {only_prefix}{_qt(schema, relation)} IN {mode} MODE NOWAIT;")
-
-
-async def _prepare_provider_directory_artifact_stage(schema: str, stage_table: str) -> None:
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-    from process.provider_directory_artifact_bundle_preparation import freeze_artifact_stage
-    from process.provider_directory_cms_preparation import active_nonprofile_sql_transaction, check_stage_logging
-
-    await check_stage_logging(sys.modules[__name__], schema, stage_table)
-    async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-        await overlay_cutover.set_stage_logged_for_kind(sys.modules[__name__], schema, stage_table)
-        await _assert_provider_directory_logged_relation(schema, stage_table)
-        await freeze_artifact_stage(sys.modules[__name__], schema, stage_table)
-
-
-async def _acquire_provider_directory_artifact_cutover_lock(
-    stage: ProviderDirectoryPreparedArtifactStage,
-) -> None:
-    await _acquire_provider_directory_artifact_target_lock(
-        stage.schema,
-        stage.target_relation,
-    )
-
-
-async def _acquire_provider_directory_artifact_target_lock(
-    schema: str,
-    target_relation: str,
-) -> None:
-    """Acquire one deterministic transaction-scoped artifact lock."""
-
-    acquired = await db.scalar(
-        "SELECT pg_try_advisory_xact_lock(hashtextextended(:target_lock_key, 0));",
-        target_lock_key=(f"provider-directory-artifact-cutover:{schema}.{target_relation}"),
-    )
-    if not acquired:
-        raise ProviderDirectoryArtifactCutoverConflict(target_relation)
-
-
-async def _assert_provider_directory_artifact_build_fence(stage: ProviderDirectoryPreparedArtifactStage) -> None:
-    from process.provider_directory_artifact_bundle_preparation import assert_artifact_build_fence
-
-    await assert_artifact_build_fence(sys.modules[__name__], stage)
-
-
-def _provider_directory_prepared_stage_relations(
-    stage: ProviderDirectoryPreparedArtifactStage,
-) -> tuple[str, ...]:
-    plan = getattr(stage, "partition_swap_plan", None)
-    if plan is not None:
-        return (*plan.candidate_relations, stage.target_relation)
-    retired_name = getattr(stage.build_fence, "rollback_relation", None) or getattr(
-        stage, "retired_overlay_relation", None
-    )
-    return (stage.stage_table, stage.target_relation, retired_name or f"{stage.target_relation}_old")
-
-
-async def _install_provider_directory_prepared_stage(
-    stage: ProviderDirectoryPreparedArtifactStage,
-) -> None:
-    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    if getattr(stage, "partition_swap_plan", None) is not None:
-        await overlay_partitioning.install_partition_swap_stage(sys.modules[__name__], stage)
-        return
-    schema, stage_ref, target_ref = (
-        stage.schema,
-        _qt(stage.schema, stage.stage_table),
-        _qt(stage.schema, stage.target_relation),
-    )
-    incumbent_kind = await _provider_directory_relation_attribute(schema, stage.target_relation, "relkind")
-    await overlay_stage_ops.assert_overlay_stage_kind_compatible(
-        sys.modules[__name__], schema, stage.target_relation, stage.stage_table, incumbent_kind
-    )
-    await serving_recovery.retain_overlay(sys.modules[__name__], stage)
-    rollback_name = getattr(stage.build_fence, "rollback_relation", None)
-    retired_name = rollback_name or getattr(stage, "retired_overlay_relation", None)
-    old_relation = retired_name or f"{stage.target_relation}_old"
-    target_kind = await _provider_directory_relation_attribute(schema, stage.target_relation, "relkind")
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    await overlay_cutover.prepare_retired_stage_slot(
-        sys.modules[__name__], schema, old_relation, has_retired_name=bool(retired_name)
-    )
-    if target_kind in {"r", "p"}:
-        await db.status(f"ALTER TABLE {target_ref} RENAME TO {_q(old_relation)};")
-        if retired_name:
-            await overlay_cutover.rename_retired_target_indexes(
-                sys.modules[__name__], schema, stage.target_relation, old_relation
-            )
-    elif target_kind in {"v", "m"}:
-        await db.status(_drop_address_corroboration_sql(schema, stage.target_relation))
-    elif target_kind is not None:
-        raise RuntimeError(f"Unsupported Provider Directory artifact target relation kind: {target_kind!r}")
-    await db.status(f"ALTER TABLE {stage_ref} RENAME TO {_q(stage.target_relation)};")
-
-
-async def _finish_provider_directory_prepared_stage(
-    stage: ProviderDirectoryPreparedArtifactStage,
-) -> None:
-    from process.provider_directory_published_source_replacement import require_retained_output
-
-    await require_retained_output(sys.modules[__name__], stage)
-    if getattr(stage, "partition_swap_plan", None) is not None:
-        await _assert_provider_directory_logged_relation(stage.schema, stage.target_relation)
-        return
-    if not getattr(stage.build_fence, "rollback_relation", None) and not getattr(
-        stage, "retired_overlay_relation", None
-    ):
-        await db.status(_drop_address_corroboration_sql(stage.schema, f"{stage.target_relation}_old"))
-    await stage.rename_stage_indexes(stage.schema, stage.stage_table)
-    await _assert_provider_directory_logged_relation(stage.schema, stage.target_relation)
-
-
-async def _promote_provider_directory_artifact_datasets(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    """Atomically move incumbents, aliases, and validated candidates in order."""
-    for dataset in fence.promotion_datasets:
-        await _supersede_artifact_dataset_incumbent(dataset)
-    await _cutover_provider_directory_artifact_sources(fence)
-    for dataset in fence.promotion_datasets:
-        await _publish_validated_artifact_dataset(dataset)
-
-
-def _provider_directory_profile_selection_catalog() -> dict[str, Any]:
-    """Load the deployed reviewed catalog without coupling module import order."""
-
-    from api.provider_directory_sources import provider_directory_source_catalog
-
-    return provider_directory_source_catalog()
-
-
-async def _verify_active_profile_selection_at_cutover() -> None:
-    """Recompute a global Profile proof inside the atomic cutover fence."""
-
-    execution = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get()
-    if execution is None:
-        return
-    await assert_profile_selection_current_in_transaction(
-        execution.attestation,
-        _provider_directory_profile_selection_catalog(),
-    )
-
-
-async def _cutover_provider_directory_artifact_sources(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    from process.provider_directory_published_source_replacement import cutover_sources
-
-    await cutover_sources(sys.modules[__name__], fence)
-
-
-async def _supersede_artifact_dataset_incumbent(
-    dataset: ProviderDirectoryArtifactDataset,
-) -> None:
-    incumbent_dataset_id = dataset.expected_incumbent_dataset_id
-    if not incumbent_dataset_id:
-        return
-    superseded_count = await db.status(
-        f"""
-        UPDATE {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)}
-           SET status = :superseded_status,
-               is_current = false,
-               superseded_at = now()
-         WHERE dataset_id = :incumbent_dataset_id
-           AND endpoint_id = :endpoint_id
-           AND status = :published_status
-           AND is_current = true
-           AND superseded_at IS NULL;
-        """,
-        incumbent_dataset_id=incumbent_dataset_id,
-        endpoint_id=dataset.endpoint_id,
-        published_status=ENDPOINT_DATASET_PUBLISHED,
-        superseded_status=ENDPOINT_DATASET_SUPERSEDED,
-    )
-    if _coerce_rowcount(superseded_count) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_current_changed")
-
-
-async def _publish_validated_artifact_dataset(
-    dataset: ProviderDirectoryArtifactDataset,
-) -> None:
-    """Publish one validated artifact dataset under its immutable identity."""
-    publish_sql, parameters = _artifact_dataset_publication_statement(dataset)
-    promoted_count = await db.status(publish_sql, **parameters)
-    if _coerce_rowcount(promoted_count) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_candidate_changed")
-
-
-async def _promote_provider_directory_artifact_stage_transaction(
-    schema: str,
-    stage_table: str,
-    target_relation: str,
-    rename_stage_indexes: Callable[[str, str], Awaitable[None]],
-    build_fence: ProviderDirectoryArtifactBuildFence | None,
-    cutover_timeout: asyncio.Timeout | None = None,
-    promotion_identities: tuple[ProviderDirectoryArtifactPromotionIdentity, ...] = (),
-    partition_swap_plan: Any = None,
-) -> None:
-    """Run only the bounded metadata swap inside one database transaction."""
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-    from process import provider_directory_address_overlay_partitioning as overlay_partitioning
-
-    retired_overlay_relation = next(
-        (
-            getattr(identity.stage, "retired_overlay_relation", None)
-            for identity in promotion_identities
-            if getattr(identity.stage, "retired_overlay_relation", None)
-        ),
-        None,
-    )
-    prepared_stage = ProviderDirectoryPreparedArtifactStage(
-        schema=schema,
-        stage_table=stage_table,
-        target_relation=target_relation,
-        rename_stage_indexes=rename_stage_indexes,
-        build_fence=build_fence,
-        partition_swap_plan=partition_swap_plan,
-        retired_overlay_relation=retired_overlay_relation,
-    )
-    async with profile_artifact_custody.cutover_transaction(sys.modules[__name__], "stage", prepared_stage):
-        await db.status(f"SET LOCAL lock_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT}';")
-        await db.status(f"SET LOCAL statement_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_STATEMENT_TIMEOUT}';")
-        await _acquire_provider_directory_artifact_cutover_lock(prepared_stage)
-        await db.scalar(address_alias_sql.alias_advisory_xact_lock_sql())
-        await _verify_active_profile_selection_at_cutover()
-        active_fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
-        if active_fence is not None:
-            await _lock_artifact_cutover_fence(active_fence)
-        _tighten_provider_directory_artifact_cutover_timeout(cutover_timeout, active_fence)
-        await _assert_provider_directory_artifact_build_fence(prepared_stage)
-        if partition_swap_plan is not None:
-            await overlay_partitioning.lock_partition_swap_relations_nowait(
-                db.status, sys.modules[__name__], schema, target_relation, partition_swap_plan
-            )
-        else:
-            await _lock_provider_directory_artifact_tables(
-                schema, _provider_directory_prepared_stage_relations(prepared_stage)
-            )
-        await _observe_provider_directory_artifact_promotion_revisions(promotion_identities, before=True)
-        await _install_provider_directory_prepared_stage(prepared_stage)
-        await _finish_provider_directory_prepared_stage(prepared_stage)
-        await _record_address_alias_artifact_generation(prepared_stage)
-        if active_fence is not None:
-            await _promote_provider_directory_artifact_datasets(active_fence)
-        await _observe_provider_directory_artifact_promotion_revisions(promotion_identities)
-        overlay_cutover.record_promoted_overlay_revision(sys.modules[__name__], promotion_identities)
-
-
-def _provider_directory_profile_delta_stage_identities(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> tuple[tuple[str, str], ...]:
-    return (
-        (profile_delta.schema, profile_delta.evidence_stage),
-        (profile_delta.schema, profile_delta.profile_stage),
-        (profile_delta.schema, profile_delta.affected_npi_stage),
-    )
-
-
-async def _assert_provider_directory_profile_delta_identity(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Refuse a delta unless every target, stage, and checkpoint is exact."""
-
-    await _validate_profile_delta_relations(profile_delta)
-    checkpoint = await _lock_profile_delta_checkpoint(profile_delta)
-    _validate_profile_delta_checkpoint_fields(profile_delta, checkpoint)
-    _validate_profile_delta_checkpoint_geometry(profile_delta, checkpoint)
-    _validate_profile_delta_checkpoint_completion(profile_delta, checkpoint)
-
-
-async def _validate_profile_delta_relations(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Validate the named target/stage shapes before the atomic cutover."""
-    for target in profile_delta.targets.values():
-        await _assert_provider_directory_logged_relation(target["schema"], target["name"])
-    for stage_schema, stage_table in _provider_directory_profile_delta_stage_identities(profile_delta):
-        await _assert_provider_directory_logged_relation(stage_schema, stage_table)
-
-
-async def _lock_profile_delta_checkpoint(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> Mapping[str, Any]:
-    """Lock and return the exact ready checkpoint for one prepared delta."""
-    checkpoint_row = await db.first(
-        f"""
-        SELECT *
-          FROM {_provider_directory_profile_checkpoint_ref(profile_delta.schema)}
-         WHERE build_id = :build_id
-         FOR UPDATE;
-        """,
-        build_id=profile_delta.build_id,
-    )
-    if checkpoint_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_checkpoint_missing")
-    return _pagination_checkpoint_row_mapping(checkpoint_row)
-
-
-def _validate_profile_delta_checkpoint_fields(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    checkpoint: Mapping[str, Any],
-) -> None:
-    """Verify the checkpoint's scalar lineage and source-vector fields."""
-    expected_checkpoint_by_field = {
-        "owner_run_id": profile_delta.owner_run_id,
-        "state": "ready",
-        "resume_lineage_hash": profile_delta.resume_lineage_hash,
-        "executable_plan_hash": profile_delta.executable_plan_hash,
-        "materialization_mode": "source_delta",
-        "evidence_stage": profile_delta.evidence_stage,
-        "profile_stage": profile_delta.profile_stage,
-        "affected_npi_stage": profile_delta.affected_npi_stage,
-        "current_source_vector_hash": (profile_delta.from_source_vector_hash),
-        "desired_source_vector_hash": profile_delta.to_source_vector_hash,
-        "current_source_context_vector_hash": (profile_delta.from_source_context_vector_hash),
-        "desired_source_context_vector_hash": (profile_delta.to_source_context_vector_hash),
-        "profile_as_of": profile_delta.profile_as_of,
-        "capacity_geometry_status": (profile_delta.capacity_geometry_status),
-        "capacity_geometry_hash": profile_delta.capacity_geometry_hash,
-    }
-    for field_name, expected_value in expected_checkpoint_by_field.items():
-        if checkpoint.get(field_name) != expected_value:
-            raise ProviderDirectoryArtifactBuildStale(
-                "provider_directory_profile_delta_checkpoint_changed:" + field_name
-            )
-
-
-def _validate_profile_delta_checkpoint_geometry(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    checkpoint: Mapping[str, Any],
-) -> None:
-    """Verify the canonical capacity geometry retained by the checkpoint."""
-    try:
-        checkpoint_capacity_geometry = _provider_directory_profile_capacity_geometry_identity(
-            status=checkpoint.get("capacity_geometry_status"),
-            geometry_hash=checkpoint.get("capacity_geometry_hash"),
-            geometry_json=checkpoint.get("capacity_geometry_json"),
-        )
-    except RuntimeError as exc:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_profile_delta_checkpoint_changed:capacity_geometry"
-        ) from exc
-    if checkpoint_capacity_geometry != (
-        profile_delta.capacity_geometry_status,
-        profile_delta.capacity_geometry_hash,
-        profile_delta.capacity_geometry_json,
-    ):
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_profile_delta_checkpoint_changed:capacity_geometry"
-        )
-
-
-def _validate_profile_delta_checkpoint_completion(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    checkpoint: Mapping[str, Any],
-) -> None:
-    """Verify logical targets, source sets, and terminal batch coordinates."""
-    if _json_object(checkpoint.get("targets_json")) != profile_delta.targets:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_checkpoint_changed:targets")
-    if (
-        _provider_directory_profile_checkpoint_array(checkpoint.get("refresh_source_ids"))
-        != profile_delta.refresh_source_ids
-        or _provider_directory_profile_checkpoint_array(checkpoint.get("removed_source_ids"))
-        != profile_delta.removed_source_ids
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_checkpoint_changed:sources")
-    checkpoint_state = _provider_directory_profile_checkpoint_state(checkpoint)
-    if (
-        checkpoint_state.evidence_next_batch != checkpoint_state.evidence_total_batches
-        or checkpoint_state.profile_next_batch != checkpoint_state.profile_total_batches
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_checkpoint_incomplete")
-
-
-def _profile_delta_receipt_values(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> dict[str, Any]:
-    return {
-        "build_id": profile_delta.build_id,
-        "executable_plan_hash": profile_delta.executable_plan_hash,
-        "from_capacity_geometry_status": (profile_delta.from_capacity_geometry_status),
-        "from_capacity_geometry_hash": (profile_delta.from_capacity_geometry_hash),
-        "capacity_geometry_status": (profile_delta.capacity_geometry_status),
-        "capacity_geometry_hash": profile_delta.capacity_geometry_hash,
-        "from_source_vector_hash": (profile_delta.from_source_vector_hash),
-        "to_source_vector_hash": profile_delta.to_source_vector_hash,
-        "from_source_context_vector_hash": (profile_delta.from_source_context_vector_hash),
-        "to_source_context_vector_hash": (profile_delta.to_source_context_vector_hash),
-        "from_generation_id": profile_delta.from_generation_id,
-        "generation_id": profile_delta.generation_id,
-        "operation": profile_delta.operation,
-        "profile_as_of": profile_delta.profile_as_of,
-        "selection_proof_id": profile_delta.selection_proof_id,
-        "control_generation": profile_delta.control_generation,
-        "authority_revision": profile_delta.authority_revision,
-        "targets_json": _stable_identity_json(profile_delta.targets),
-    }
-
-
-def _is_profile_delta_geometry_matching(
-    receipt: Mapping[str, Any],
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> bool:
-    """Return whether both receipt capacity geometries match the delta."""
-    try:
-        receipt_from_geometry = _provider_directory_profile_capacity_geometry_identity(
-            status=receipt.get("from_capacity_geometry_status"),
-            geometry_hash=receipt.get("from_capacity_geometry_hash"),
-            geometry_json=receipt.get("from_capacity_geometry_json"),
-        )
-        receipt_geometry = _provider_directory_profile_capacity_geometry_identity(
-            status=receipt.get("capacity_geometry_status"),
-            geometry_hash=receipt.get("capacity_geometry_hash"),
-            geometry_json=receipt.get("capacity_geometry_json"),
-        )
-    except RuntimeError:
-        return False
-    return receipt_from_geometry == (
-        profile_delta.from_capacity_geometry_status,
-        profile_delta.from_capacity_geometry_hash,
-        profile_delta.from_capacity_geometry_json,
-    ) and receipt_geometry == (
-        profile_delta.capacity_geometry_status,
-        profile_delta.capacity_geometry_hash,
-        profile_delta.capacity_geometry_json,
-    )
-
-
-def _has_nonnegative_profile_delta_counts(
-    receipt: Mapping[str, Any],
-) -> bool:
-    """Return whether every committed delta counter is present and valid."""
-    for field_name in (
-        "evidence_rows",
-        "profile_rows",
-        "evidence_inserted",
-        "evidence_deleted",
-        "profile_inserted",
-        "profile_deleted",
-    ):
-        raw_value = receipt.get(field_name)
-        if raw_value is None:
-            return False
-        try:
-            if int(raw_value) < 0:
-                return False
-        except TypeError, ValueError:
-            return False
-    return True
-
-
-def _is_profile_delta_receipt_matching(
-    receipt: Mapping[str, Any],
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> bool:
-    """Return whether a receipt exactly matches one prepared delta."""
-    for field_name, expected_value in _provider_directory_profile_delta_receipt_static_values(profile_delta).items():
-        actual_value = receipt.get(field_name)
-        if field_name == "targets_json":
-            actual_value = _stable_identity_json(_json_object(actual_value))
-        if isinstance(expected_value, int):
-            try:
-                actual_value = int(actual_value)
-            except TypeError, ValueError:
-                return False
-        if actual_value != expected_value:
-            return False
-    return _is_profile_delta_geometry_matching(
-        receipt,
-        profile_delta,
-    ) and _has_nonnegative_profile_delta_counts(receipt)
-
-
-def _provider_directory_profile_cutover_receipt_identity(
-    receipt: Mapping[str, Any],
-    *,
-    geometry: (profile_capacity.ProviderDirectoryProfileCapacityGeometry | None) = None,
-    expected_run_id: str | None = None,
-) -> tuple[str, str] | None:
-    """Return the verified forecast and actual cutover hashes."""
-
-    receipt_parts = _profile_cutover_receipt_parts(receipt)
-    if receipt_parts is None:
-        return None
-    cutover_fields_by_name, forecast_by_field, actual_by_field = receipt_parts
-    forecast_hash, actual_hash = _profile_cutover_hashes(
-        forecast_by_field,
-        actual_by_field,
-    )
-    scalar_actual_by_field = _profile_cutover_actual_scalars(cutover_fields_by_name)
-    _validate_profile_cutover_actual(
-        cutover_fields_by_name,
-        forecast_by_field,
-        actual_by_field,
-        forecast_hash,
-        actual_hash,
-        scalar_actual_by_field,
-    )
-    if geometry is not None:
-        _validate_profile_cutover_semantics(
-            receipt,
-            geometry,
-            expected_run_id,
-            forecast_by_field,
-            actual_by_field,
-            forecast_hash,
-        )
-    return forecast_hash, actual_hash
-
-
-def _profile_cutover_receipt_parts(
-    receipt: Mapping[str, Any],
-) -> (
-    tuple[
-        dict[str, Any],
-        Mapping[str, Any],
-        Mapping[str, Any],
-    ]
-    | None
-):
-    """Decode the complete forecast and actual sections of a receipt."""
-    field_names = (
-        "cutover_forecast_hash",
-        "cutover_forecast_json",
-        "cutover_actual_hash",
-        "cutover_actual_json",
-        "cutover_wal_start_lsn",
-        "cutover_wal_observed_lsn",
-        "cutover_wal_bytes",
-        "evidence_target_bytes_before",
-        "evidence_target_bytes_after",
-        "evidence_target_growth_bytes",
-        "profile_target_bytes_before",
-        "profile_target_bytes_after",
-        "profile_target_growth_bytes",
-    )
-    cutover_fields_by_name = {field_name: receipt.get(field_name) for field_name in field_names}
-    if all(field_value is None for field_value in cutover_fields_by_name.values()):
-        return None
-    if any(field_value is None for field_value in cutover_fields_by_name.values()):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_receipt_incomplete")
-    forecast_by_field = cutover_fields_by_name["cutover_forecast_json"]
-    actual_by_field = cutover_fields_by_name["cutover_actual_json"]
-    if isinstance(forecast_by_field, str):
-        forecast_by_field = json.loads(forecast_by_field)
-    if isinstance(actual_by_field, str):
-        actual_by_field = json.loads(actual_by_field)
-    if not isinstance(forecast_by_field, Mapping) or not isinstance(
-        actual_by_field,
-        Mapping,
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_receipt_invalid")
-    return cutover_fields_by_name, forecast_by_field, actual_by_field
-
-
-def _profile_cutover_hashes(
-    forecast_by_field: Mapping[str, Any],
-    actual_by_field: Mapping[str, Any],
-) -> tuple[str, str]:
-    """Return canonical hashes for the signed forecast and actual payloads."""
-    forecast_hash = _identity_hash(
-        {
-            "contract": (_profile_cutover_hash_domain(forecast_by_field, "forecast")),
-            "forecast": forecast_by_field,
-        }
-    )
-    actual_hash = _identity_hash(
-        {
-            "contract": (_profile_cutover_hash_domain(actual_by_field, "actual")),
-            "actual": actual_by_field,
-        }
-    )
-    return forecast_hash, actual_hash
-
-
-def _profile_cutover_hash_domain(payload: Mapping[str, Any], kind: str) -> str:
-    contract = payload.get("contract_id")
-    version_by_contract = {
-        f"healthporta.provider-directory-profile-cutover-{kind}.v{version}": version for version in (1, 2, 3, 4)
-    }
-    if kind not in {"forecast", "actual"} or contract not in version_by_contract:
-        raise RuntimeError("provider_directory_profile_cutover_contract_invalid")
-    return f"provider-directory-profile-cutover-{kind}-hash-v{version_by_contract[contract]}"
-
-
-def _profile_cutover_actual_scalars(
-    cutover_fields_by_name: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Return the receipt scalars embedded in the signed actual payload."""
-    return {
-        "forecast_hash": cutover_fields_by_name["cutover_forecast_hash"],
-        "wal_start_lsn": cutover_fields_by_name["cutover_wal_start_lsn"],
-        "wal_observed_lsn": cutover_fields_by_name["cutover_wal_observed_lsn"],
-        "cutover_wal_bytes": int(cutover_fields_by_name["cutover_wal_bytes"]),
-        "evidence_target_bytes_before": int(cutover_fields_by_name["evidence_target_bytes_before"]),
-        "evidence_target_bytes_after": int(cutover_fields_by_name["evidence_target_bytes_after"]),
-        "evidence_target_growth_bytes": int(cutover_fields_by_name["evidence_target_growth_bytes"]),
-        "profile_target_bytes_before": int(cutover_fields_by_name["profile_target_bytes_before"]),
-        "profile_target_bytes_after": int(cutover_fields_by_name["profile_target_bytes_after"]),
-        "profile_target_growth_bytes": int(cutover_fields_by_name["profile_target_growth_bytes"]),
-    }
-
-
-def _validate_profile_cutover_actual(
-    cutover_fields_by_name: Mapping[str, Any],
-    forecast_by_field: Mapping[str, Any],
-    actual_by_field: Mapping[str, Any],
-    forecast_hash: str,
-    actual_hash: str,
-    scalar_actual_by_field: Mapping[str, Any],
-) -> None:
-    """Require the signed actual payload and growth arithmetic to agree."""
-    if (
-        forecast_hash != cutover_fields_by_name["cutover_forecast_hash"]
-        or actual_hash != cutover_fields_by_name["cutover_actual_hash"]
-        or any(
-            actual_by_field.get(field_name) != expected_value
-            for field_name, expected_value in scalar_actual_by_field.items()
-        )
-        or scalar_actual_by_field["evidence_target_growth_bytes"]
-        != max(
-            scalar_actual_by_field["evidence_target_bytes_after"]
-            - scalar_actual_by_field["evidence_target_bytes_before"],
-            0,
-        )
-        or scalar_actual_by_field["profile_target_growth_bytes"]
-        != max(
-            scalar_actual_by_field["profile_target_bytes_after"]
-            - scalar_actual_by_field["profile_target_bytes_before"],
-            0,
-        )
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_receipt_changed")
-
-
-def _validate_profile_cutover_semantics(
-    receipt: Mapping[str, Any],
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    expected_run_id: str | None,
-    forecast_by_field: Mapping[str, Any],
-    actual_by_field: Mapping[str, Any],
-    forecast_hash: str,
-) -> None:
-    """Validate one cutover receipt against the admitted capacity geometry."""
-    if expected_run_id is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_run_missing")
-    try:
-        profile_capacity.validate_profile_delta_cutover_evidence(
-            geometry,
-            forecast_by_field,
-            actual_by_field,
-            build_id=str(receipt.get("build_id") or ""),
-            run_id=expected_run_id,
-            forecast_hash=forecast_hash,
-            evidence_inserted=int(receipt["evidence_inserted"]),
-            evidence_deleted=int(receipt["evidence_deleted"]),
-            profile_inserted=int(receipt["profile_inserted"]),
-            profile_deleted=int(receipt["profile_deleted"]),
-        )
-    except profile_capacity.ProviderDirectoryProfileCapacityError as exc:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_profile_cutover_receipt_semantics_invalid"
-        ) from exc
-
-
-def _profile_delta_serving_values(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    receipt: Mapping[str, Any],
-    cutover_identity: tuple[str, str] | None,
-) -> dict[str, Any]:
-    """Return the serving fields that prove one committed source delta."""
-    return {
-        "status": ("published" if profile_delta.operation == "publish" else "purged"),
-        "operation": profile_delta.operation,
-        "generation_id": profile_delta.generation_id,
-        "selection_proof_id": profile_delta.selection_proof_id,
-        "control_generation": profile_delta.control_generation,
-        "authority_revision": profile_delta.authority_revision,
-        "profile_schema_version": profile_delta.profile_schema_version,
-        "profile_strategy_version": profile_delta.profile_strategy_version,
-        "source_vector": profile_delta.to_source_vector,
-        "source_vector_hash": profile_delta.to_source_vector_hash,
-        "source_context_vector": profile_delta.to_source_context_vector,
-        "source_context_vector_hash": (profile_delta.to_source_context_vector_hash),
-        "executable_plan_hash": profile_delta.executable_plan_hash,
-        "capacity_geometry_status": profile_delta.capacity_geometry_status,
-        "capacity_geometry_hash": profile_delta.capacity_geometry_hash,
-        "capacity_geometry_json": profile_delta.capacity_geometry_json,
-        "targets": copy.deepcopy(profile_delta.targets),
-        "evidence_rows": int(receipt["evidence_rows"]),
-        "profile_rows": int(receipt["profile_rows"]),
-        "profile_as_of": profile_delta.profile_as_of,
-        "cutover_forecast_hash": (cutover_identity[0] if cutover_identity is not None else None),
-    }
-
-
-def _is_profile_delta_serving_committed(
-    serving_state: _ProviderDirectoryProfileServingState | None,
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    receipt: Mapping[str, Any],
-    cutover_identity: tuple[str, str] | None,
-) -> bool:
-    """Return whether the global singleton exactly records this delta."""
-    if serving_state is None:
-        return False
-    expected_by_field = _profile_delta_serving_values(
-        profile_delta,
-        receipt,
-        cutover_identity,
-    )
-    observed_by_field = {field_name: getattr(serving_state, field_name) for field_name in expected_by_field}
-    return observed_by_field == expected_by_field
-
-
-async def _is_provider_directory_profile_delta_committed(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> bool:
-    """Resolve an ambiguous commit from its receipt and global singleton."""
-
-    receipt_row = await db.first(
-        f"SELECT * FROM "
-        f"{_provider_directory_profile_delta_receipt_ref(profile_delta.schema)} "
-        "WHERE build_id = :build_id;",
-        build_id=profile_delta.build_id,
-    )
-    if receipt_row is None:
-        return False
-    receipt = _pagination_checkpoint_row_mapping(receipt_row)
-    if not _is_provider_directory_profile_delta_receipt_matching(
-        receipt,
-        profile_delta,
-    ):
-        return False
-    serving_state = await _provider_directory_profile_serving_state(profile_delta.schema)
-    evidence_target_identity = await _provider_directory_profile_stage_relation_identity(
-        profile_delta.schema,
-        profile_artifact.PROFILE_EVIDENCE_TABLE,
-    )
-    profile_target_identity = await _provider_directory_profile_stage_relation_identity(
-        profile_delta.schema,
-        profile_artifact.PROFILE_TABLE,
-    )
-    cutover_identity = _provider_directory_profile_cutover_receipt_identity(receipt)
-    return (
-        _is_profile_delta_serving_committed(
-            serving_state,
-            profile_delta,
-            receipt,
-            cutover_identity,
-        )
-        and evidence_target_identity is not None
-        and evidence_target_identity[1:] == ("r", "p")
-        and profile_target_identity is not None
-        and profile_target_identity[1:] == ("r", "p")
-    )
-
-
-async def _has_provider_directory_profile_delta_replay(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    dataset_fence: ProviderDirectoryArtifactDatasetFence | None,
-) -> bool:
-    """Resolve an exact committed delta before requiring retained scratch."""
-
-    receipt_row = await db.first(
-        f"SELECT * FROM "
-        f"{_provider_directory_profile_delta_receipt_ref(profile_delta.schema)} "
-        "WHERE build_id = :build_id;",
-        build_id=profile_delta.build_id,
-    )
-    if receipt_row is None:
-        return False
-    receipt = _pagination_checkpoint_row_mapping(receipt_row)
-    if not _is_provider_directory_profile_delta_receipt_matching(
-        receipt,
-        profile_delta,
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_receipt_conflict")
-    if not await _is_provider_directory_profile_delta_committed(profile_delta):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_receipt_incomplete")
-    if dataset_fence is not None and not await _is_provider_directory_dataset_cutover_committed(dataset_fence):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_dataset_pointer_incomplete")
-    return True
-
-
-_resolve_provider_directory_profile_delta_replay = _has_provider_directory_profile_delta_replay
-
-
-async def _refresh_provider_directory_profile_delta_metrics(
-    metrics: dict[str, Any],
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Replace staged estimates with immutable committed delta counts."""
-
-    receipt_row = await db.first(
-        f"SELECT * FROM "
-        f"{_provider_directory_profile_delta_receipt_ref(profile_delta.schema)} "
-        "WHERE build_id = :build_id;",
-        build_id=profile_delta.build_id,
-    )
-    if receipt_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_receipt_missing")
-    receipt = _pagination_checkpoint_row_mapping(receipt_row)
-    if not _is_provider_directory_profile_delta_receipt_matching(
-        receipt,
-        profile_delta,
-    ) or not await _is_provider_directory_profile_delta_committed(profile_delta):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_receipt_unverified")
-    committed_counts_by_name = {
-        field_name: int(receipt[field_name])
-        for field_name in (
-            "evidence_rows",
-            "profile_rows",
-            "evidence_inserted",
-            "evidence_deleted",
-            "profile_inserted",
-            "profile_deleted",
-        )
-    }
-    metrics.update(committed_counts_by_name)
-    metrics["selected_evidence_rows"] = committed_counts_by_name["evidence_rows"]
-
-
-async def _is_delta_evidence_stage_invalid(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    refs_by_name: Mapping[str, str],
-) -> bool:
-    """Return whether staged evidence escaped its exact source vector."""
-    source_vector_json = json.dumps(_provider_directory_profile_source_vector_json(profile_delta.to_source_vector))
-    return bool(
-        await db.scalar(
-            f"""
-            WITH expected AS MATERIALIZED (
-                SELECT source_id, dataset_id
-                  FROM jsonb_to_recordset(
-                           CAST(:source_vector_json AS jsonb)
-                       ) AS item(source_id text, dataset_id text)
-            )
-            SELECT EXISTS (
-                SELECT 1
-                  FROM {refs_by_name["evidence_stage"]} AS evidence
-                  LEFT JOIN expected
-                    ON expected.source_id = evidence.source_id
-                   AND expected.dataset_id = evidence.dataset_id
-                 WHERE expected.source_id IS NULL
-                    OR evidence.source_id <> ALL(
-                           CAST(:refreshed_source_ids AS varchar[])
-                       )
-            );
-            """,
-            source_vector_json=source_vector_json,
-            refreshed_source_ids=list(profile_delta.refresh_source_ids),
-        )
-    )
-
-
-async def _is_delta_profile_stage_invalid(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    refs_by_name: Mapping[str, str],
-) -> bool:
-    """Return whether compact rows escaped affected NPIs or generation."""
-    return bool(
-        await db.scalar(
-            f"""
-            SELECT EXISTS (
-                SELECT 1
-                  FROM {refs_by_name["profile_stage"]} AS profile
-                  LEFT JOIN {refs_by_name["affected"]} AS affected
-                    ON affected.npi = profile.npi
-                 WHERE affected.npi IS NULL
-                    OR profile.generation_id <> :generation_id
-            );
-            """,
-            generation_id=profile_delta.generation_id,
-        )
-    )
-
-
-async def _is_delta_affected_stage_invalid(
-    refs_by_name: Mapping[str, str],
-    changed_source_ids: list[str],
-) -> bool:
-    """Return whether affected NPIs are invalid or unrelated to the delta."""
-    return bool(
-        await db.scalar(
-            f"""
-            SELECT EXISTS (
-                SELECT 1
-                  FROM {refs_by_name["affected"]} AS affected
-                 WHERE affected.npi < :npi_min
-                    OR affected.npi > :npi_max
-                    OR (
-                        NOT EXISTS (
-                            SELECT 1
-                              FROM {refs_by_name["evidence_target"]}
-                                   AS current_evidence
-                             WHERE current_evidence.npi = affected.npi
-                               AND current_evidence.source_id = ANY(
-                                   CAST(:changed_source_ids AS varchar[])
-                               )
-                        )
-                        AND NOT EXISTS (
-                            SELECT 1
-                              FROM {refs_by_name["evidence_stage"]}
-                                   AS delta_evidence
-                             WHERE delta_evidence.npi = affected.npi
-                        )
-                    )
-            );
-            """,
-            npi_min=profile_artifact.NPI_MIN,
-            npi_max=profile_artifact.NPI_MAX,
-            changed_source_ids=changed_source_ids,
-        )
-    )
-
-
-async def _is_delta_affected_stage_incomplete(
-    refs_by_name: Mapping[str, str],
-    changed_source_ids: list[str],
-) -> bool:
-    """Return whether any current or staged evidence NPI is missing."""
-    return bool(
-        await db.scalar(
-            f"""
-            SELECT EXISTS (
-                SELECT 1
-                  FROM {refs_by_name["evidence_target"]} AS current_evidence
-                 WHERE current_evidence.source_id = ANY(
-                           CAST(:changed_source_ids AS varchar[])
-                       )
-                   AND NOT EXISTS (
-                       SELECT 1
-                         FROM {refs_by_name["affected"]} AS affected
-                        WHERE affected.npi = current_evidence.npi
-                   )
-                UNION ALL
-                SELECT 1
-                  FROM {refs_by_name["evidence_stage"]} AS delta_evidence
-                 WHERE NOT EXISTS (
-                       SELECT 1
-                         FROM {refs_by_name["affected"]} AS affected
-                        WHERE affected.npi = delta_evidence.npi
-                   )
-            );
-            """,
-            changed_source_ids=changed_source_ids,
-        )
-    )
-
-
-async def _assert_profile_delta_stage(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Fence exact delta source pairs, affected NPIs, and profile generation."""
-
-    refs_by_name = _profile_delta_relation_refs(profile_delta)
-    changed_source_ids = sorted(set(profile_delta.refresh_source_ids) | set(profile_delta.removed_source_ids))
-    invalid_evidence = await _is_delta_evidence_stage_invalid(
-        profile_delta,
-        refs_by_name,
-    )
-    invalid_profile = await _is_delta_profile_stage_invalid(
-        profile_delta,
-        refs_by_name,
-    )
-    invalid_affected = await _is_delta_affected_stage_invalid(
-        refs_by_name,
-        changed_source_ids,
-    )
-    missing_affected = await _is_delta_affected_stage_incomplete(
-        refs_by_name,
-        changed_source_ids,
-    )
-    if invalid_evidence:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_evidence_stage_content_changed")
-    if invalid_profile:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_profile_stage_content_changed")
-    if invalid_affected or missing_affected:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_affected_stage_content_changed")
-
-
-def _profile_toast_chunk_sql(
-    source_sql: str,
-    chunk_queries: str,
-    compression_queries: str,
-    toast_ref: str,
-) -> str:
-    """Return the exact chunk and compression projection query."""
-    return f"""
-    WITH exact_rows AS MATERIALIZED (
-        {source_sql}
-    ), candidate_chunks AS (
-        {chunk_queries}
-    ), toast_ids AS MATERIALIZED (
-        SELECT DISTINCT chunk_id
-          FROM candidate_chunks
-         WHERE chunk_id IS NOT NULL
-    ), compression_methods AS (
-        {compression_queries}
-    )
-    SELECT (
-               SELECT count(*)::bigint
-                 FROM {toast_ref} AS toast_chunk
-                 JOIN toast_ids
-                   ON toast_ids.chunk_id = toast_chunk.chunk_id
-           ) AS toast_chunk_count,
-           COALESCE(
-               (
-                   SELECT array_agg(
-                              DISTINCT compression_method
-                              ORDER BY compression_method
-                          )
-                     FROM compression_methods
-                    WHERE compression_method IS NOT NULL
-               ),
-               CAST(ARRAY[] AS text[])
-           ) AS compression_methods;
-    """
-
-
-def _profile_toast_column_queries(
-    toastable_columns: tuple[str, ...],
-) -> tuple[str, str]:
-    """Return exact chunk-ID and compression projections for TOAST columns."""
-    chunk_queries = " UNION ALL ".join(
-        f"SELECT pg_column_toast_chunk_id(exact_rows.{_q(column_name)}) AS chunk_id FROM exact_rows"
-        for column_name in toastable_columns
-    )
-    compression_queries = " UNION ALL ".join(
-        f"SELECT pg_column_compression(exact_rows.{_q(column_name)}) AS compression_method FROM exact_rows"
-        for column_name in toastable_columns
-    )
-    return chunk_queries, compression_queries
-
-
-async def _provider_directory_profile_toast_chunk_count(
-    *,
-    source_sql: str,
-    relation_oid: int,
-    toast_oid: int | None,
-    toastable_columns: tuple[str, ...],
-    expected_compression: str,
-    params: Mapping[str, Any] | None = None,
-) -> int:
-    """Count exact PG18 external chunks for a fixed, locked row scope."""
-
-    if not toastable_columns or toast_oid is None:
-        return 0
-    if relation_oid < 1 or toast_oid < 1 or expected_compression not in {"pglz", "lz4"}:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_toast_identity_invalid")
-    toast_ref = _unscoped_qt(
-        "pg_toast",
-        f"pg_toast_{relation_oid}",
-    )
-    chunk_queries, compression_queries = _profile_toast_column_queries(toastable_columns)
-    chunk_row = await db.first(
-        _profile_toast_chunk_sql(
-            source_sql,
-            chunk_queries,
-            compression_queries,
-            toast_ref,
-        ),
-        **dict(params or {}),
-    )
-    if chunk_row is None:
-        raise RuntimeError("provider_directory_profile_capacity_toast_projection_missing")
-    chunk_map = _pagination_checkpoint_row_mapping(chunk_row)
-    compression_methods = tuple(chunk_map["compression_methods"] or ())
-    if any(compression_method != expected_compression for compression_method in compression_methods):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_toast_compression_changed")
-    chunk_count = int(chunk_map["toast_chunk_count"])
-    if chunk_count < 0:
-        raise RuntimeError("provider_directory_profile_capacity_toast_projection_invalid")
-    return chunk_count
-
-
-async def _provider_directory_profile_current_wal_bytes(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> int:
-    wal_bytes = int(
-        await db.scalar(
-            """
-            SELECT pg_wal_lsn_diff(
-                       pg_current_wal_insert_lsn(),
-                       CAST(CAST(:initial_wal_lsn AS text) AS pg_lsn)
-                   )::bigint;
-            """,
-            initial_wal_lsn=admission.initial_wal_lsn,
-        )
-        or 0
-    )
-    if wal_bytes < 0:
-        raise RuntimeError("provider_directory_profile_capacity_wal_bytes_invalid")
-    offset_bytes = getattr(admission, "initial_wal_offset_bytes", 0)
-    if type(offset_bytes) is not int or offset_bytes < 0:
-        raise RuntimeError("provider_directory_profile_capacity_wal_offset_invalid")
-    return wal_bytes + offset_bytes
-
-
-def _checked_serialized_metadata_payload_bytes(payload: Mapping[str, Any], *, fixed_row_overhead: int) -> int:
-    def timestamp_json_value(value: Any) -> str:
-        """Estimate only supported timestamps without changing their SQL values."""
-        if isinstance(value, datetime.datetime):
-            return value.isoformat()
-        raise TypeError(f"Unsupported metadata value: {type(value).__name__}")
-
-    encoded_payload = json.dumps(
-        payload,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-        default=timestamp_json_value,
-    )
-    payload_upper_bytes = len(encoded_payload.encode("ascii")) + fixed_row_overhead
-    if fixed_row_overhead < 0 or payload_upper_bytes > profile_capacity.METADATA_PAYLOAD_UPPER_BOUND_BYTES:
-        raise RuntimeError("provider_directory_profile_capacity_metadata_payload_exceeded")
-    return payload_upper_bytes
-
-
-def _provider_directory_profile_cutover_layout_payload(
-    layout: _ProviderDirectoryProfileCapacityLayout,
-    *,
-    inserted_toast_chunks: int | None = None,
-    deleted_toast_chunks: int,
-) -> dict[str, Any]:
-    """Serialize logical coordinates and every numeric replay formula input."""
-    payload: dict[str, Any] = {
-        "schema": layout.schema_name,
-        "name": layout.relation_name,
-        "main_index_pages": layout.main_index_pages,
-        "toast_index_pages": layout.toast_index_pages,
-        "deleted_toast_chunks": deleted_toast_chunks,
-    }
-    if inserted_toast_chunks is not None:
-        payload["inserted_toast_chunks"] = inserted_toast_chunks
-    return payload
-
-
-async def _validate_profile_cutover_database(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    serving_state: _ProviderDirectoryProfileServingState,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> None:
-    """Preserve admitted logical scope and PostgreSQL numeric assumptions."""
-    await _admission_database_guard(admission.admitted_identity, admission.database_identity)
-
-
-async def _profile_cutover_layout_pair(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    relation_name: str,
-    schema: str,
-    stage_table: str,
-) -> tuple[_ProviderDirectoryProfileCapacityLayout, _ProviderDirectoryProfileCapacityLayout]:
-    """Measure the named target and stage within the admitted numeric bounds."""
-    target = await _profile_capacity_named_layout(admission.geometry, relation_name)
-    stage = await _provider_directory_profile_stage_layout(schema, stage_table, lock_relation=False)
-    if target.toastable_columns != stage.toastable_columns:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_profile_capacity_stage_shape_changed:" + relation_name
-        )
-    return target, stage
-
-
-async def _profile_cutover_target_layouts(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> dict[str, tuple[_ProviderDirectoryProfileCapacityLayout, _ProviderDirectoryProfileCapacityLayout]]:
-    return {
-        role + "_target": await _profile_cutover_layout_pair(admission, role + "_target", profile_delta.schema, stage)
-        for role, stage in (("evidence", profile_delta.evidence_stage), ("profile", profile_delta.profile_stage))
-    }
-
-
-def _profile_cutover_refs(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> _ProfileCutoverRefs:
-    """Return quoted cutover relations and changed source IDs."""
-    schema = profile_delta.schema
-    return _ProfileCutoverRefs(
-        evidence_target=_unscoped_qt(
-            schema,
-            profile_artifact.PROFILE_EVIDENCE_TABLE,
-        ),
-        profile_target=_unscoped_qt(
-            schema,
-            profile_artifact.PROFILE_TABLE,
-        ),
-        evidence_stage=_unscoped_qt(
-            schema,
-            profile_delta.evidence_stage,
-        ),
-        profile_stage=_unscoped_qt(
-            schema,
-            profile_delta.profile_stage,
-        ),
-        affected_npi=_unscoped_qt(
-            schema,
-            profile_delta.affected_npi_stage,
-        ),
-        changed_source_ids=sorted(set(profile_delta.refresh_source_ids) | set(profile_delta.removed_source_ids)),
-    )
-
-
-async def _profile_evidence_cutover_input(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts: Mapping[str, int],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    refs: _ProfileCutoverRefs,
-    layouts: tuple[
-        _ProviderDirectoryProfileRelationStorageLayout,
-        _ProviderDirectoryProfileRelationStorageLayout,
-    ],
-) -> _ProfileTargetCutoverInput:
-    """Build the exact evidence-target capacity input."""
-    target_layout, stage_layout = layouts
-    geometry = admission.geometry
-    inserted_toast_chunks = await _provider_directory_profile_toast_chunk_count(
-        source_sql=f"SELECT * FROM {refs.evidence_stage}",
-        relation_oid=stage_layout.relation_oid,
-        toast_oid=stage_layout.toast_oid,
-        toastable_columns=stage_layout.toastable_columns,
-        expected_compression=(geometry.postgres_default_toast_compression),
-    )
-    deleted_toast_chunks = await _provider_directory_profile_toast_chunk_count(
-        source_sql=(
-            f"SELECT * FROM {refs.evidence_target} WHERE source_id = ANY(CAST(:changed_source_ids AS varchar[]))"
-        ),
-        relation_oid=target_layout.relation_oid,
-        toast_oid=target_layout.toast_oid,
-        toastable_columns=target_layout.toastable_columns,
-        expected_compression=(geometry.postgres_default_toast_compression),
-        params={"changed_source_ids": refs.changed_source_ids},
-    )
-    return _ProfileTargetCutoverInput(
-        target_layout=target_layout,
-        stage_layout=stage_layout,
-        inserted_toast_chunks=inserted_toast_chunks,
-        deleted_toast_chunks=deleted_toast_chunks,
-        delta_input=profile_capacity.ProviderDirectoryProfileTargetDeltaInput(
-            relation_name="evidence_target",
-            inserted_rows=counts["evidence_inserted"],
-            inserted_toast_chunks=inserted_toast_chunks,
-            deleted_rows=counts["evidence_deleted"],
-            deleted_logical_bytes=counts["evidence_deleted_logical_bytes"],
-            deleted_toast_chunks=deleted_toast_chunks,
-            main_index_pages=target_layout.main_index_pages,
-            toast_index_pages=target_layout.toast_index_pages,
-        ),
-    )
-
-
-async def _profile_target_cutover_input(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts: Mapping[str, int],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    refs: _ProfileCutoverRefs,
-    layouts: tuple[
-        _ProviderDirectoryProfileRelationStorageLayout,
-        _ProviderDirectoryProfileRelationStorageLayout,
-    ],
-) -> _ProfileTargetCutoverInput:
-    """Build the exact compact-profile target capacity input."""
-    target_layout, stage_layout = layouts
-    compression = admission.geometry.postgres_default_toast_compression
-    inserted_toast_chunks = await _provider_directory_profile_toast_chunk_count(
-        source_sql=f"SELECT * FROM {refs.profile_stage}",
-        relation_oid=stage_layout.relation_oid,
-        toast_oid=stage_layout.toast_oid,
-        toastable_columns=stage_layout.toastable_columns,
-        expected_compression=compression,
-    )
-    deleted_toast_chunks = await _provider_directory_profile_toast_chunk_count(
-        source_sql=(
-            f"SELECT profile.* FROM {refs.profile_target} AS profile "
-            f"JOIN {refs.affected_npi} AS affected "
-            "ON affected.npi = profile.npi"
-        ),
-        relation_oid=target_layout.relation_oid,
-        toast_oid=target_layout.toast_oid,
-        toastable_columns=target_layout.toastable_columns,
-        expected_compression=compression,
-    )
-    return _ProfileTargetCutoverInput(
-        target_layout=target_layout,
-        stage_layout=stage_layout,
-        inserted_toast_chunks=inserted_toast_chunks,
-        deleted_toast_chunks=deleted_toast_chunks,
-        delta_input=profile_capacity.ProviderDirectoryProfileTargetDeltaInput(
-            relation_name="profile_target",
-            inserted_rows=counts["profile_inserted"],
-            inserted_toast_chunks=inserted_toast_chunks,
-            deleted_rows=counts["profile_deleted"],
-            deleted_logical_bytes=counts["profile_deleted_logical_bytes"],
-            deleted_toast_chunks=deleted_toast_chunks,
-            main_index_pages=target_layout.main_index_pages,
-            toast_index_pages=target_layout.toast_index_pages,
-        ),
-    )
-
-
-async def _profile_cutover_metadata_layouts(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-) -> dict[str, _ProviderDirectoryProfileCapacityLayout]:
-    return {
-        role: await _profile_capacity_named_layout(geometry, role)
-        for role in ("build_checkpoint", "serving_generation", "delta_receipt")
-    }
-
-
-async def _profile_cutover_metadata_toast_counts(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    layouts_by_name: Mapping[
-        str,
-        _ProviderDirectoryProfileRelationStorageLayout,
-    ],
-) -> dict[str, int]:
-    """Count replaced TOAST chunks for checkpoint and serving updates."""
-    checkpoint_layout = layouts_by_name["build_checkpoint"]
-    serving_layout = layouts_by_name["serving_generation"]
-    checkpoint_ref = _provider_directory_profile_checkpoint_ref(profile_delta.schema)
-    serving_ref = _provider_directory_profile_serving_generation_ref(profile_delta.schema)
-    return {
-        "build_checkpoint": (
-            await _provider_directory_profile_toast_chunk_count(
-                source_sql=(f"SELECT * FROM {checkpoint_ref} WHERE build_id = :build_id"),
-                relation_oid=checkpoint_layout.relation_oid,
-                toast_oid=checkpoint_layout.toast_oid,
-                toastable_columns=checkpoint_layout.toastable_columns,
-                expected_compression=(geometry.postgres_default_toast_compression),
-                params={"build_id": profile_delta.build_id},
-            )
-        ),
-        "serving_generation": (
-            await _provider_directory_profile_toast_chunk_count(
-                source_sql=(f"SELECT * FROM {serving_ref} WHERE singleton_key = 'global'"),
-                relation_oid=serving_layout.relation_oid,
-                toast_oid=serving_layout.toast_oid,
-                toastable_columns=serving_layout.toastable_columns,
-                expected_compression=(geometry.postgres_default_toast_compression),
-            )
-        ),
-        "delta_receipt": 0,
-    }
-
-
-def _profile_cutover_metadata_payload_bytes(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts: Mapping[str, int],
-) -> dict[str, int]:
-    """Return exact upper bounds for all cutover metadata payloads."""
-    serving_payload_by_field = {
-        **_provider_directory_profile_delta_receipt_static_values(profile_delta),
-        "source_vector": profile_delta.to_source_vector,
-        "source_context_vector": profile_delta.to_source_context_vector,
-        "capacity_geometry_json": profile_delta.capacity_geometry_json,
-        "counts": dict(counts),
-    }
-    return {
-        "build_checkpoint": (profile_capacity.METADATA_PAYLOAD_UPPER_BOUND_BYTES),
-        "serving_generation": (
-            _checked_serialized_metadata_payload_bytes(
-                serving_payload_by_field,
-                fixed_row_overhead=4_096,
-            )
-        ),
-        "delta_receipt": (profile_capacity.METADATA_PAYLOAD_UPPER_BOUND_BYTES),
-    }
-
-
-def _profile_cutover_metadata_projection(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    layouts_by_name: Mapping[
-        str,
-        _ProviderDirectoryProfileRelationStorageLayout,
-    ],
-    deleted_toast_chunks_by_name: Mapping[str, int],
-    payload_bytes_by_name: Mapping[str, int],
-    pending_commit_items: int,
-) -> profile_capacity.ProviderDirectoryProfileMetadataProjection:
-    """Project metadata WAL and data bytes for the committed cutover."""
-    mutations = []
-    for relation_name, operation in (
-        ("build_checkpoint", "update"),
-        ("serving_generation", "update"),
-        ("delta_receipt", "insert"),
-    ):
-        layout = layouts_by_name[relation_name]
-        mutations.append(
-            profile_capacity.ProviderDirectoryProfileMetadataMutationInput(
-                relation_name=relation_name,
-                operation=operation,
-                payload_upper_bytes=payload_bytes_by_name[relation_name],
-                deleted_toast_chunks=deleted_toast_chunks_by_name[relation_name],
-                main_index_pages=layout.main_index_pages,
-                toast_index_pages=layout.toast_index_pages,
-            )
-        )
-    return profile_capacity.project_profile_delta_metadata_capacity(
-        geometry,
-        tuple(mutations),
-        pending_commit_items=pending_commit_items,
-    )
-
-
-async def _profile_cutover_metadata_input(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts: Mapping[str, int],
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    pending_commit_items: int,
-) -> _ProfileMetadataCutoverInput:
-    """Build exact persistent-metadata cutover inputs and projection."""
-    layouts_by_name = await _profile_cutover_metadata_layouts(geometry)
-    deleted_toast_chunks_by_name = await _profile_cutover_metadata_toast_counts(
-        profile_delta,
-        geometry,
-        layouts_by_name,
-    )
-    payload_bytes_by_name = _profile_cutover_metadata_payload_bytes(
-        profile_delta,
-        counts,
-    )
-    return _ProfileMetadataCutoverInput(
-        projection=_profile_cutover_metadata_projection(
-            geometry,
-            layouts_by_name,
-            deleted_toast_chunks_by_name,
-            payload_bytes_by_name,
-            pending_commit_items,
-        ),
-        layouts_by_name=layouts_by_name,
-        deleted_toast_chunks_by_name=deleted_toast_chunks_by_name,
-        payload_bytes_by_name=payload_bytes_by_name,
-    )
-
-
-async def _profile_cutover_observation(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    refs: _ProfileCutoverRefs,
-) -> _ProfileCutoverObservation:
-    """Capture WAL and serving-target bytes immediately before target DML."""
-    wal_state = await db.first(
-        """
-        WITH observed AS MATERIALIZED (
-            SELECT pg_current_wal_insert_lsn() AS wal_lsn
-        )
-        SELECT observed.wal_lsn::text AS wal_start_lsn,
-               pg_wal_lsn_diff(
-                   observed.wal_lsn,
-                   CAST(CAST(:initial_wal_lsn AS text) AS pg_lsn)
-               )::bigint AS wal_bytes_before
-          FROM observed;
-        """,
-        initial_wal_lsn=admission.initial_wal_lsn,
-    )
-    if wal_state is None:
-        raise RuntimeError("provider_directory_profile_capacity_wal_state_missing")
-    wal_map = _pagination_checkpoint_row_mapping(wal_state)
-    offset_bytes = getattr(admission, "initial_wal_offset_bytes", 0)
-    if type(offset_bytes) is not int or offset_bytes < 0:
-        raise RuntimeError("provider_directory_profile_capacity_wal_offset_invalid")
-    return _ProfileCutoverObservation(
-        wal_start_lsn=str(wal_map["wal_start_lsn"]),
-        wal_bytes=int(wal_map["wal_bytes_before"]) + offset_bytes,
-        evidence_target_bytes=(await _provider_directory_profile_capacity_relation_bytes((refs.evidence_target,))),
-        profile_target_bytes=(await _provider_directory_profile_capacity_relation_bytes((refs.profile_target,))),
-    )
-
-
-def _validate_profile_cutover_budget(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    target_projection: (profile_capacity.ProviderDirectoryProfileDeltaProjection),
-    metadata_projection: (profile_capacity.ProviderDirectoryProfileMetadataProjection),
-    observation: _ProfileCutoverObservation,
-) -> None:
-    """Require pre-DML WAL and data forecasts to fit the signed lease."""
-    if geometry.bounded_admission:
-        forecast_wal_bytes = metadata_projection.wal_bytes + metadata_projection.commit_envelope_bytes
-        if observation.wal_bytes + forecast_wal_bytes > geometry.reservation_bytes_by_storage_class["wal"]:
-            raise RuntimeError("provider_directory_profile_capacity_pre_dml_wal_exceeded")
-        return
-    forecast_wal_bytes = (
-        target_projection.wal_bytes + metadata_projection.wal_bytes + metadata_projection.commit_envelope_bytes
-    )
-    maximum_wal_bytes = geometry.reservation_bytes_by_storage_class["wal"]
-    if observation.wal_bytes + forecast_wal_bytes > maximum_wal_bytes:
-        raise RuntimeError(
-            "provider_directory_profile_capacity_pre_dml_wal_exceeded:"
-            f"observed={observation.wal_bytes}:"
-            f"forecast={forecast_wal_bytes}:maximum={maximum_wal_bytes}"
-        )
-    maximum_scratch_bytes = sum(relation_cap.max_scratch_bytes for relation_cap in geometry.relation_byte_caps)
-    if (
-        maximum_scratch_bytes + target_projection.target_data_bytes + metadata_projection.data_bytes
-        > geometry.reservation_bytes_by_storage_class["data"]
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_pre_dml_data_exceeded")
-
-
-def _add_profile_cutover_forecast_layouts(
-    payload_by_name: dict[str, Any],
-    metadata_input: _ProfileMetadataCutoverInput,
-    evidence_input: _ProfileTargetCutoverInput,
-    profile_input: _ProfileTargetCutoverInput,
-) -> None:
-    """Add target and metadata layouts to a cutover forecast payload."""
-    target_inputs_by_name = {
-        "evidence_target": evidence_input,
-        "profile_target": profile_input,
-    }
-    for relation_name, target_input in target_inputs_by_name.items():
-        payload_by_name[f"{relation_name}_layout"] = _provider_directory_profile_cutover_layout_payload(
-            target_input.target_layout,
-            inserted_toast_chunks=target_input.inserted_toast_chunks,
-            deleted_toast_chunks=target_input.deleted_toast_chunks,
-        )
-    payload_keys_by_relation = {
-        "build_checkpoint": "build_checkpoint_payload_upper_bytes",
-        "serving_generation": "serving_payload_upper_bytes",
-        "delta_receipt": "receipt_payload_upper_bytes",
-    }
-    for relation_name, layout in metadata_input.layouts_by_name.items():
-        payload_by_name[f"{relation_name}_layout"] = _provider_directory_profile_cutover_layout_payload(
-            layout,
-            deleted_toast_chunks=(metadata_input.deleted_toast_chunks_by_name[relation_name]),
-        )
-        payload_by_name[payload_keys_by_relation[relation_name]] = metadata_input.payload_bytes_by_name[relation_name]
-
-
-def _profile_cutover_forecast_payload(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    target_projection: (profile_capacity.ProviderDirectoryProfileDeltaProjection),
-    metadata_input: _ProfileMetadataCutoverInput,
-    observation: _ProfileCutoverObservation,
-    evidence_input: _ProfileTargetCutoverInput,
-    profile_input: _ProfileTargetCutoverInput,
-    pending_commit_items: int,
-) -> dict[str, Any]:
-    """Return the canonical signed cutover forecast payload."""
-    payload_by_name = {
-        "contract_id": admission.geometry.cutover_forecast_contract_id,
-        "build_id": profile_delta.build_id,
-        "run_id": admission.run_id,
-        "capacity_geometry_hash": (profile_capacity.capacity_geometry_hash(admission.geometry)),
-        "target_projection": asdict(target_projection),
-        "metadata_projection": asdict(metadata_input.projection),
-        "wal_start_lsn": observation.wal_start_lsn,
-        "wal_bytes_before": observation.wal_bytes,
-        "evidence_target_bytes_before": observation.evidence_target_bytes,
-        "profile_target_bytes_before": observation.profile_target_bytes,
-        "pending_commit_items": pending_commit_items,
-    }
-    if admission.geometry.bounded_admission:
-        payload_by_name["admission_wal_start_lsn"] = admission.initial_wal_lsn
-        payload_by_name["admission_wal_offset_bytes"] = admission.initial_wal_offset_bytes
-    _add_profile_cutover_forecast_layouts(
-        payload_by_name,
-        metadata_input,
-        evidence_input,
-        profile_input,
-    )
-    return payload_by_name
-
-
-def _profile_cutover_forecast(
-    payload_by_name: Mapping[str, Any],
-    target_projection: (profile_capacity.ProviderDirectoryProfileDeltaProjection),
-    metadata_projection: (profile_capacity.ProviderDirectoryProfileMetadataProjection),
-    observation: _ProfileCutoverObservation,
-) -> _ProviderDirectoryProfileCutoverCapacityForecast:
-    """Hash and return one canonical pre-DML cutover forecast."""
-    forecast_json = json.dumps(
-        payload_by_name,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=True,
-        allow_nan=False,
-    )
-    _checked_serialized_metadata_payload_bytes(
-        payload_by_name,
-        fixed_row_overhead=4_096,
-    )
-    forecast_hash = _identity_hash(
-        {
-            "contract": (_profile_cutover_hash_domain(payload_by_name, "forecast")),
-            "forecast": payload_by_name,
-        }
-    )
-    return _ProviderDirectoryProfileCutoverCapacityForecast(
-        target_projection=target_projection,
-        metadata_projection=metadata_projection,
-        forecast_hash=forecast_hash,
-        forecast_json=forecast_json,
-        wal_start_lsn=observation.wal_start_lsn,
-        wal_bytes_before=observation.wal_bytes,
-        evidence_target_bytes_before=observation.evidence_target_bytes,
-        profile_target_bytes_before=observation.profile_target_bytes,
-    )
-
-
-async def _profile_target_cutover_projection(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts: Mapping[str, int],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> _ProfileTargetCutoverProjection:
-    """Project evidence and profile target growth for one delta cutover."""
-    refs = _profile_cutover_refs(profile_delta)
-    layouts_by_name = await _profile_cutover_target_layouts(
-        profile_delta,
-        admission,
-    )
-    evidence_input = await _profile_evidence_cutover_input(
-        profile_delta,
-        counts,
-        admission,
-        refs,
-        layouts_by_name["evidence_target"],
-    )
-    profile_input = await _profile_target_cutover_input(
-        profile_delta,
-        counts,
-        admission,
-        refs,
-        layouts_by_name["profile_target"],
-    )
-    return _ProfileTargetCutoverProjection(
-        projection=profile_capacity.project_profile_delta_capacity(
-            admission.geometry,
-            (evidence_input.delta_input, profile_input.delta_input),
-            enforce_caps=not admission.geometry.bounded_admission,
-        ),
-        evidence_input=evidence_input,
-        profile_input=profile_input,
-    )
-
-
-async def _provider_directory_profile_delta_capacity_projection(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts: Mapping[str, int],
-    serving_state: _ProviderDirectoryProfileServingState,
-    *,
-    pending_commit_items: int,
-) -> _ProviderDirectoryProfileCutoverCapacityForecast | None:
-    """Prove strict PG18 target growth and WAL bounds before target DML."""
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return None
-    await _validate_profile_cutover_database(
-        profile_delta,
-        serving_state,
-        admission,
-    )
-    target_cutover = await _profile_target_cutover_projection(
-        profile_delta,
-        counts,
-        admission,
-    )
-    metadata_input = await _profile_cutover_metadata_input(
-        profile_delta,
-        counts,
-        admission.geometry,
-        pending_commit_items,
-    )
-    observation = await _profile_cutover_observation(
-        admission,
-        _profile_cutover_refs(profile_delta),
-    )
-    _validate_profile_cutover_budget(
-        admission.geometry,
-        target_cutover.projection,
-        metadata_input.projection,
-        observation,
-    )
-    payload_by_name = _profile_cutover_forecast_payload(
-        profile_delta,
-        admission,
-        target_cutover.projection,
-        metadata_input,
-        observation,
-        target_cutover.evidence_input,
-        target_cutover.profile_input,
-        pending_commit_items,
-    )
-    return _profile_cutover_forecast(
-        payload_by_name,
-        target_cutover.projection,
-        metadata_input.projection,
-        observation,
-    )
-
-
-def _is_retained_cutover_forecast_matching(
-    checkpoint: Mapping[str, Any],
-    forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-) -> bool:
-    """Return whether the checkpoint retained this exact forecast."""
-    retained_json = checkpoint.get("cutover_forecast_json")
-    if not isinstance(retained_json, str):
-        retained_json = json.dumps(
-            retained_json,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-            allow_nan=False,
-        )
-    return checkpoint.get("cutover_forecast_hash") == forecast.forecast_hash and retained_json == forecast.forecast_json
-
-
-async def _persist_provider_directory_profile_cutover_forecast(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-) -> None:
-    """Persist one immutable cutover forecast before the delta writes."""
-    checkpoint_ref = _provider_directory_profile_checkpoint_ref(profile_delta.schema)
-    checkpoint_row = await db.first(
-        f"""
-        SELECT cutover_forecast_status, cutover_forecast_hash,
-               cutover_forecast_json
-          FROM {checkpoint_ref}
-         WHERE build_id = :build_id
-         FOR UPDATE;
-        """,
-        build_id=profile_delta.build_id,
-    )
-    if checkpoint_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_forecast_checkpoint_missing")
-    checkpoint = _pagination_checkpoint_row_mapping(checkpoint_row)
-    status = checkpoint.get("cutover_forecast_status")
-    if status == "verified":
-        if not _is_retained_cutover_forecast_matching(
-            checkpoint,
-            forecast,
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_forecast_changed")
-        return
-    if status != "not_started":
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_forecast_status_invalid")
-    updated_count = _coerce_rowcount(
-        await db.status(
-            f"""
-            UPDATE {checkpoint_ref}
-               SET cutover_forecast_status = 'verified',
-                   cutover_forecast_hash = :forecast_hash,
-                   cutover_forecast_json =
-                       CAST(:forecast_json AS jsonb),
-                   updated_at = now()
-             WHERE build_id = :build_id
-               AND cutover_forecast_status = 'not_started'
-               AND cutover_forecast_hash IS NULL
-               AND cutover_forecast_json IS NULL;
-            """,
-            build_id=profile_delta.build_id,
-            forecast_hash=forecast.forecast_hash,
-            forecast_json=forecast.forecast_json,
-        )
-    )
-    if updated_count != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_forecast_cas_failed")
-
-
-def _profile_delta_relation_refs(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> dict[str, str]:
-    """Return serving and stage relations for one prepared source delta."""
-    schema = profile_delta.schema
-    return {
-        "evidence_target": _unscoped_qt(
-            schema,
-            profile_artifact.PROFILE_EVIDENCE_TABLE,
-        ),
-        "profile_target": _unscoped_qt(
-            schema,
-            profile_artifact.PROFILE_TABLE,
-        ),
-        "evidence_stage": _unscoped_qt(
-            schema,
-            profile_delta.evidence_stage,
-        ),
-        "profile_stage": _unscoped_qt(
-            schema,
-            profile_delta.profile_stage,
-        ),
-        "affected": _unscoped_qt(
-            schema,
-            profile_delta.affected_npi_stage,
-        ),
-    }
-
-
-async def _profile_delta_deletion_projection(
-    projection_sql: str,
-    missing_error: str,
-    params_by_name: Mapping[str, Any] | None = None,
-) -> tuple[int, int]:
-    """Return exact rows and logical bytes deleted by one delta relation."""
-    projection_row = await db.first(
-        projection_sql,
-        **dict(params_by_name or {}),
-    )
-    if projection_row is None:
-        raise RuntimeError(missing_error)
-    projection_map = _pagination_checkpoint_row_mapping(projection_row)
-    return (
-        int(projection_map["row_count"]),
-        int(projection_map["logical_bytes"]),
-    )
-
-
-async def _profile_delta_evidence_deletion(
-    refs_by_name: Mapping[str, str],
-    changed_source_ids: list[str],
-) -> tuple[int, int]:
-    """Project evidence rows and logical bytes removed by source scope."""
-    return await _profile_delta_deletion_projection(
-        f"""
-        SELECT count(*)::bigint AS row_count,
-               COALESCE(sum(pg_column_size(evidence)), 0)::bigint
-                   AS logical_bytes
-          FROM {refs_by_name["evidence_target"]} AS evidence
-         WHERE source_id = ANY(CAST(:changed_source_ids AS varchar[]));
-        """,
-        "provider_directory_profile_delta_evidence_projection_missing",
-        {"changed_source_ids": changed_source_ids},
-    )
-
-
-async def _profile_delta_profile_deletion(
-    refs_by_name: Mapping[str, str],
-) -> tuple[int, int]:
-    """Project compact rows and logical bytes removed by affected NPIs."""
-    return await _profile_delta_deletion_projection(
-        f"""
-        SELECT count(*)::bigint AS row_count,
-               COALESCE(sum(pg_column_size(profile)), 0)::bigint
-                   AS logical_bytes
-          FROM {refs_by_name["profile_target"]} AS profile
-          JOIN {refs_by_name["affected"]} AS affected
-            ON affected.npi = profile.npi;
-        """,
-        "provider_directory_profile_delta_profile_projection_missing",
-    )
-
-
-async def _provider_directory_profile_delta_counts(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> dict[str, int]:
-    """Count the exact serving and staged rows for one prepared delta."""
-
-    refs_by_name = _profile_delta_relation_refs(profile_delta)
-    changed_source_ids = sorted(set(profile_delta.refresh_source_ids) | set(profile_delta.removed_source_ids))
-    evidence_inserted = int(await db.scalar(f"SELECT count(*) FROM {refs_by_name['evidence_stage']};") or 0)
-    evidence_deleted, evidence_deleted_logical_bytes = await _profile_delta_evidence_deletion(
-        refs_by_name,
-        changed_source_ids,
-    )
-    profile_inserted = int(await db.scalar(f"SELECT count(*) FROM {refs_by_name['profile_stage']};") or 0)
-    profile_deleted, profile_deleted_logical_bytes = await _profile_delta_profile_deletion(refs_by_name)
-    evidence_rows = profile_delta.expected_evidence_rows - evidence_deleted + evidence_inserted
-    profile_rows = profile_delta.expected_profile_rows - profile_deleted + profile_inserted
-    if evidence_rows < 0 or profile_rows < 0:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_count_invalid")
-    return {
-        "evidence_rows": evidence_rows,
-        "profile_rows": profile_rows,
-        "evidence_inserted": evidence_inserted,
-        "evidence_deleted": evidence_deleted,
-        "evidence_deleted_logical_bytes": (evidence_deleted_logical_bytes),
-        "profile_inserted": profile_inserted,
-        "profile_deleted": profile_deleted,
-        "profile_deleted_logical_bytes": (profile_deleted_logical_bytes),
-    }
-
-
-@dataclass(frozen=True, slots=True)
-class _ProfileDeltaRelations:
-    """Qualified relation references used by one delta transaction."""
-
-    receipt: str
-    evidence_target: str
-    profile_target: str
-    evidence_stage: str
-    profile_stage: str
-    affected_npi_stage: str
-
-
-@dataclass(frozen=True, slots=True)
-class _ProfileDeltaTargetBytes:
-    """Observed target relation bytes after delta DML."""
-
-    evidence_after: int
-    profile_after: int
-
-
-@dataclass(frozen=True, slots=True)
-class _ProfileDeltaLockedState:
-    """Locked base state and counts for one non-replay delta."""
-
-    receipt_ref: str
-    serving_state: _ProviderDirectoryProfileServingState
-    relations: _ProfileDeltaRelations
-    counts_by_name: Mapping[str, int]
-
-
-def _profile_delta_relations(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> _ProfileDeltaRelations:
-    """Return all qualified relation references for one prepared delta."""
-    return _ProfileDeltaRelations(
-        receipt=_provider_directory_profile_delta_receipt_ref(profile_delta.schema),
-        evidence_target=_unscoped_qt(
-            profile_delta.schema,
-            profile_artifact.PROFILE_EVIDENCE_TABLE,
-        ),
-        profile_target=_unscoped_qt(
-            profile_delta.schema,
-            profile_artifact.PROFILE_TABLE,
-        ),
-        evidence_stage=_unscoped_qt(
-            profile_delta.schema,
-            profile_delta.evidence_stage,
-        ),
-        profile_stage=_unscoped_qt(
-            profile_delta.schema,
-            profile_delta.profile_stage,
-        ),
-        affected_npi_stage=_unscoped_qt(
-            profile_delta.schema,
-            profile_delta.affected_npi_stage,
-        ),
-    )
-
-
-async def _is_profile_delta_receipt_replay(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    receipt_ref: str,
-) -> bool:
-    """Return whether an exact committed receipt makes this a replay."""
-    existing_receipt = await db.first(
-        f"SELECT * FROM {receipt_ref} WHERE build_id = :build_id FOR UPDATE;",
-        build_id=profile_delta.build_id,
-    )
-    if existing_receipt is None:
-        return False
-    if not _is_provider_directory_profile_delta_receipt_matching(
-        _pagination_checkpoint_row_mapping(existing_receipt),
-        profile_delta,
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_receipt_conflict")
-    if not await _is_provider_directory_profile_delta_committed(profile_delta):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_receipt_incomplete")
-    return True
-
-
-def _validate_profile_delta_serving_state(
-    serving_state: _ProviderDirectoryProfileServingState | None,
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Require the locked serving row to match the prepared delta base."""
-    if (
-        serving_state is None
-        or (serving_state.status, serving_state.operation) not in {("published", "publish"), ("purged", "purge")}
-        or serving_state.generation_id != profile_delta.from_generation_id
-        or serving_state.source_vector_hash != profile_delta.from_source_vector_hash
-        or serving_state.source_context_vector_hash != profile_delta.from_source_context_vector_hash
-        or serving_state.profile_as_of != (profile_delta.from_profile_as_of or profile_delta.profile_as_of)
-        or serving_state.capacity_geometry_status != profile_delta.from_capacity_geometry_status
-        or serving_state.capacity_geometry_hash != profile_delta.from_capacity_geometry_hash
-        or serving_state.capacity_geometry_json != profile_delta.from_capacity_geometry_json
-        or serving_state.targets != profile_delta.targets
-        or serving_state.evidence_rows != profile_delta.expected_evidence_rows
-        or serving_state.profile_rows != profile_delta.expected_profile_rows
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_serving_generation_changed")
-
-
-async def _lock_profile_delta_relations(
-    relations: _ProfileDeltaRelations,
-) -> None:
-    """Lock serving targets for writes and prepared stages for reads."""
-    for relation_ref in (
-        relations.evidence_target,
-        relations.profile_target,
-    ):
-        await db.status(f"LOCK TABLE {relation_ref} IN SHARE ROW EXCLUSIVE MODE NOWAIT;")
-    for stage_ref in (
-        relations.evidence_stage,
-        relations.profile_stage,
-        relations.affected_npi_stage,
-    ):
-        await db.status(f"LOCK TABLE {stage_ref} IN SHARE MODE NOWAIT;")
-
-
-async def _profile_delta_locked_state(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> _ProfileDeltaLockedState | None:
-    """Lock and validate the exact base state, or identify a replay."""
-    await _assert_provider_directory_profile_delta_identity(profile_delta)
-    receipt_ref = _provider_directory_profile_delta_receipt_ref(profile_delta.schema)
-    if await _is_profile_delta_receipt_replay(profile_delta, receipt_ref):
-        return None
-    serving_state = await _provider_directory_profile_serving_state(
-        profile_delta.schema,
-        for_update=True,
-    )
-    _validate_profile_delta_serving_state(serving_state, profile_delta)
-    relations = _profile_delta_relations(profile_delta)
-    await _lock_profile_delta_relations(relations)
-    await _assert_provider_directory_profile_delta_identity(profile_delta)
-    await _assert_provider_directory_profile_delta_stage_content(profile_delta)
-    return _ProfileDeltaLockedState(
-        receipt_ref=receipt_ref,
-        serving_state=serving_state,
-        relations=relations,
-        counts_by_name=(await _provider_directory_profile_delta_counts(profile_delta)),
-    )
-
-
-async def _prepare_profile_delta_capacity(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts_by_name: Mapping[str, int],
-    serving_state: _ProviderDirectoryProfileServingState,
-    capacity_admission: _ProviderDirectoryProfileCapacityAdmission | None,
-    pending_commit_items: int,
-) -> _ProviderDirectoryProfileCutoverCapacityForecast:
-    """Validate row caps, reserve WAL, and persist the cutover forecast."""
-    if capacity_admission is not None and (
-        counts_by_name["evidence_rows"] > capacity_admission.geometry.max_evidence_rows
-        or counts_by_name["profile_rows"] > capacity_admission.geometry.max_profile_rows
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_serving_rows_exceeded")
-    capacity_forecast = await _provider_directory_profile_delta_capacity_projection(
-        profile_delta,
-        counts_by_name,
-        serving_state,
-        pending_commit_items=pending_commit_items,
-    )
-    if capacity_forecast is None:
-        raise RuntimeError("provider_directory_profile_capacity_forecast_required")
-    await _reserve_provider_directory_profile_wal_budget(
-        capacity_admission,
-        relation_wal_bytes={}
-        if capacity_admission.geometry.bounded_admission
-        else {
-            target_projection.relation_name: target_projection.wal_bytes
-            for target_projection in (capacity_forecast.target_projection.targets)
-        },
-        metadata_wal_bytes=(
-            capacity_forecast.metadata_projection.wal_bytes
-            + capacity_forecast.metadata_projection.commit_envelope_bytes
-        ),
-    )
-    if capacity_admission.geometry.bounded_admission:
-        capacity_admission.wal_tracker.target_bytes_before.update(
-            evidence_target=capacity_forecast.evidence_target_bytes_before,
-            profile_target=capacity_forecast.profile_target_bytes_before,
-        )
-    await _persist_provider_directory_profile_cutover_forecast(
-        profile_delta,
-        capacity_forecast,
-    )
-    return capacity_forecast
-
-
-async def _profile_delta_target_wal_start_lsn() -> str:
-    """Return the non-empty WAL position immediately before target DML."""
-    target_wal_start_lsn = str(await db.scalar("SELECT pg_current_wal_insert_lsn()::text;") or "")
-    if not target_wal_start_lsn:
-        raise RuntimeError("provider_directory_profile_target_wal_start_missing")
-    return target_wal_start_lsn
-
-
-async def _replace_profile_target_windows(
-    relation_name: str,
-    target_ref: str,
-    stage_ref: str,
-    *,
-    key_column: str,
-    key_type: str,
-    columns: Iterable[str],
-    delete_predicate: str,
-    params: Mapping[str, Any],
-) -> tuple[int, int]:
-    """Replace one locked target in finite keysets on the owner's transaction."""
-    return await profile_capacity_cutover.replace_target_windows(
-        sys.modules[__name__],
-        relation_name,
-        target_ref,
-        stage_ref,
-        key_column=key_column,
-        key_type=key_type,
-        columns=columns,
-        delete_predicate=delete_predicate,
-        params=params,
-    )
-
-
-async def _replace_profile_delta_evidence(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    relations: _ProfileDeltaRelations,
-) -> tuple[int, int]:
-    """Delete changed sources and insert their staged evidence."""
-    changed_source_ids = sorted(set(profile_delta.refresh_source_ids) | set(profile_delta.removed_source_ids))
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None and admission.geometry.bounded_admission:
-        return await _replace_profile_target_windows(
-            "evidence_target",
-            relations.evidence_target,
-            relations.evidence_stage,
-            key_column="evidence_key",
-            key_type="char(32)",
-            columns=profile_artifact.profile_evidence_columns(),
-            delete_predicate="target.source_id = ANY(CAST(:changed_source_ids AS varchar[]))",
-            params={"changed_source_ids": changed_source_ids},
-        )
-    deleted_evidence = _coerce_rowcount(
-        await db.status(
-            f"DELETE FROM {relations.evidence_target} "
-            "WHERE source_id = ANY("
-            "CAST(:refresh_and_removed_source_ids AS varchar[]));",
-            refresh_and_removed_source_ids=changed_source_ids,
-        )
-    )
-    evidence_columns = ", ".join(_q(column) for column in profile_artifact.profile_evidence_columns())
-    inserted_evidence = _coerce_rowcount(
-        await db.status(
-            f"INSERT INTO {relations.evidence_target} "
-            f"({evidence_columns}) SELECT {evidence_columns} "
-            f"FROM {relations.evidence_stage};"
-        )
-    )
-    return deleted_evidence, inserted_evidence
-
-
-async def _replace_profile_delta_profiles(
-    relations: _ProfileDeltaRelations,
-) -> tuple[int, int]:
-    """Delete affected compact rows and insert their staged replacements."""
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None and admission.geometry.bounded_admission:
-        return await _replace_profile_target_windows(
-            "profile_target",
-            relations.profile_target,
-            relations.profile_stage,
-            key_column="npi",
-            key_type="bigint",
-            columns=profile_artifact.profile_columns(),
-            delete_predicate=f"EXISTS (SELECT 1 FROM {relations.affected_npi_stage} AS affected WHERE affected.npi = target.npi)",
-            params={},
-        )
-    deleted_profiles = _coerce_rowcount(
-        await db.status(
-            f"DELETE FROM {relations.profile_target} AS profile "
-            f"USING {relations.affected_npi_stage} AS affected "
-            "WHERE affected.npi = profile.npi;"
-        )
-    )
-    profile_columns = ", ".join(_q(column) for column in profile_artifact.profile_columns())
-    inserted_profiles = _coerce_rowcount(
-        await db.status(
-            f"INSERT INTO {relations.profile_target} "
-            f"({profile_columns}) SELECT {profile_columns} "
-            f"FROM {relations.profile_stage};"
-        )
-    )
-    return deleted_profiles, inserted_profiles
-
-
-async def _apply_profile_delta_target_rows(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    relations: _ProfileDeltaRelations,
-    expected_counts_by_name: Mapping[str, int],
-) -> None:
-    """Replace changed evidence and affected compact profiles exactly once."""
-    deleted_evidence, inserted_evidence = await _replace_profile_delta_evidence(profile_delta, relations)
-    deleted_profiles, inserted_profiles = await _replace_profile_delta_profiles(relations)
-    observed_counts_by_name = {
-        "evidence_deleted": deleted_evidence,
-        "evidence_inserted": inserted_evidence,
-        "profile_deleted": deleted_profiles,
-        "profile_inserted": inserted_profiles,
-    }
-    if any(observed_counts_by_name[name] != expected_counts_by_name[name] for name in observed_counts_by_name):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_rowcount_changed")
-
-
-async def _profile_delta_target_bytes_after(
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-    relations: _ProfileDeltaRelations,
-) -> _ProfileDeltaTargetBytes:
-    """Validate both target sizes against the pre-DML projections."""
-    targets_by_name = {
-        target_projection.relation_name: target_projection
-        for target_projection in capacity_forecast.target_projection.targets
-    }
-    evidence_after = await _assert_provider_directory_profile_capacity_target(
-        "evidence_target",
-        relations.evidence_target,
-        bytes_before=capacity_forecast.evidence_target_bytes_before,
-        deleted_logical_bytes=(targets_by_name["evidence_target"].deleted_logical_bytes),
-        projected_growth_bytes=(targets_by_name["evidence_target"].target_growth_bytes),
-    )
-    profile_after = await _assert_provider_directory_profile_capacity_target(
-        "profile_target",
-        relations.profile_target,
-        bytes_before=capacity_forecast.profile_target_bytes_before,
-        deleted_logical_bytes=(targets_by_name["profile_target"].deleted_logical_bytes),
-        projected_growth_bytes=(targets_by_name["profile_target"].target_growth_bytes),
-    )
-    return _ProfileDeltaTargetBytes(
-        evidence_after=evidence_after,
-        profile_after=profile_after,
-    )
-
-
-def _profile_delta_cutover_actual_values(
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-    target_wal_start_lsn: str,
-    wal_observation: Mapping[str, Any],
-    target_wal_bytes: int,
-    target_bytes: _ProfileDeltaTargetBytes,
-) -> dict[str, Any]:
-    """Return canonical observed target DML capacity values."""
-    evidence_before = capacity_forecast.evidence_target_bytes_before
-    profile_before = capacity_forecast.profile_target_bytes_before
-    forecast_payload = json.loads(capacity_forecast.forecast_json)
-    is_bounded = forecast_payload["contract_id"] == profile_capacity.BOUNDED_CUTOVER_FORECAST_CONTRACT_ID
-    return {
-        "contract_id": (
-            profile_capacity.BOUNDED_CUTOVER_ACTUAL_CONTRACT_ID
-            if is_bounded
-            else profile_capacity.CUTOVER_ACTUAL_CONTRACT_ID
-        ),
-        "forecast_hash": capacity_forecast.forecast_hash,
-        "wal_start_lsn": capacity_forecast.wal_start_lsn,
-        "target_wal_start_lsn": target_wal_start_lsn,
-        "wal_observed_lsn": str(wal_observation["wal_observed_lsn"]),
-        "cutover_wal_bytes": target_wal_bytes,
-        "evidence_target_bytes_before": evidence_before,
-        "evidence_target_bytes_after": target_bytes.evidence_after,
-        "evidence_target_growth_bytes": max(
-            target_bytes.evidence_after - evidence_before,
-            0,
-        ),
-        "profile_target_bytes_before": profile_before,
-        "profile_target_bytes_after": target_bytes.profile_after,
-        "profile_target_growth_bytes": max(
-            target_bytes.profile_after - profile_before,
-            0,
-        ),
-        "metadata_wal_forecast_bytes": (capacity_forecast.metadata_projection.wal_bytes),
-        "commit_envelope_bytes": (capacity_forecast.metadata_projection.commit_envelope_bytes),
-    }
-
-
-async def _profile_delta_cutover_actual(
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-    target_wal_start_lsn: str,
-    target_bytes: _ProfileDeltaTargetBytes,
-) -> dict[str, Any]:
-    """Measure target WAL and bind it to the persisted forecast."""
-    return await profile_capacity_cutover.cutover_actual(
-        sys.modules[__name__],
-        capacity_forecast,
-        target_wal_start_lsn,
-        target_bytes,
-    )
-
-
-_PROFILE_DELTA_SERVING_UPDATE_SQL = """
-UPDATE {serving_ref}
-   SET status = :status,
-       operation = :operation,
-       control_generation = :control_generation,
-       generation_id = :generation_id,
-       selection_proof_id = :selection_proof_id,
-       authority_revision = :authority_revision,
-       profile_schema_version = :profile_schema_version,
-       profile_strategy_version = :profile_strategy_version,
-       source_vector_hash = :source_vector_hash,
-       source_vector_json = CAST(:source_vector_json AS jsonb),
-       source_context_vector_hash = :source_context_vector_hash,
-       source_context_vector_json =
-           CAST(:source_context_vector_json AS jsonb),
-       executable_plan_hash = :executable_plan_hash,
-       profile_as_of = :profile_as_of,
-       capacity_geometry_status = :capacity_geometry_status,
-       capacity_geometry_hash = :capacity_geometry_hash,
-       capacity_geometry_json = CAST(:capacity_geometry_json AS jsonb),
-       cutover_forecast_hash = :cutover_forecast_hash,
-       evidence_rows = :evidence_rows,
-       profile_rows = :profile_rows,
-       published_at = now(),
-       updated_at = now()
- WHERE singleton_key = 'global'
-   AND generation_id = :from_generation_id
-   AND source_vector_hash = :from_source_vector_hash
-   AND source_context_vector_hash = :from_source_context_vector_hash
-   AND capacity_geometry_status = :from_capacity_geometry_status
-   AND capacity_geometry_hash IS NOT DISTINCT FROM
-       :from_capacity_geometry_hash
-   AND capacity_geometry_json::jsonb IS NOT DISTINCT FROM
-       CAST(:from_capacity_geometry_json AS jsonb)
-   AND profile_as_of = :from_profile_as_of
-   AND targets_json::jsonb = CAST(:targets_json AS jsonb)
-   AND evidence_rows = :expected_evidence_rows
-   AND profile_rows = :expected_profile_rows;
-"""
-
-
-def _profile_delta_serving_update_values(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts_by_name: Mapping[str, int],
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-) -> dict[str, Any]:
-    """Return the serving-generation compare-and-swap parameters."""
-    return {
-        "control_generation": profile_delta.control_generation,
-        "status": ("published" if profile_delta.operation == "publish" else "purged"),
-        "operation": profile_delta.operation,
-        "generation_id": profile_delta.generation_id,
-        "selection_proof_id": profile_delta.selection_proof_id,
-        "authority_revision": profile_delta.authority_revision,
-        "profile_schema_version": profile_delta.profile_schema_version,
-        "profile_strategy_version": profile_delta.profile_strategy_version,
-        "source_vector_hash": profile_delta.to_source_vector_hash,
-        "source_vector_json": json.dumps(
-            _provider_directory_profile_source_vector_json(profile_delta.to_source_vector)
-        ),
-        "source_context_vector_hash": (profile_delta.to_source_context_vector_hash),
-        "source_context_vector_json": json.dumps(
-            _provider_directory_profile_source_context_vector_json(profile_delta.to_source_context_vector)
-        ),
-        "executable_plan_hash": profile_delta.executable_plan_hash,
-        "capacity_geometry_status": profile_delta.capacity_geometry_status,
-        "capacity_geometry_hash": profile_delta.capacity_geometry_hash,
-        "capacity_geometry_json": profile_delta.capacity_geometry_json,
-        "cutover_forecast_hash": capacity_forecast.forecast_hash,
-        "evidence_rows": counts_by_name["evidence_rows"],
-        "profile_rows": counts_by_name["profile_rows"],
-        "from_generation_id": profile_delta.from_generation_id,
-        "from_source_vector_hash": profile_delta.from_source_vector_hash,
-        "from_source_context_vector_hash": (profile_delta.from_source_context_vector_hash),
-        "from_capacity_geometry_status": (profile_delta.from_capacity_geometry_status),
-        "from_capacity_geometry_hash": (profile_delta.from_capacity_geometry_hash),
-        "from_capacity_geometry_json": (profile_delta.from_capacity_geometry_json),
-        "profile_as_of": profile_delta.profile_as_of,
-        "from_profile_as_of": profile_delta.from_profile_as_of or profile_delta.profile_as_of,
-        "targets_json": _stable_identity_json(profile_delta.targets),
-        "expected_evidence_rows": profile_delta.expected_evidence_rows,
-        "expected_profile_rows": profile_delta.expected_profile_rows,
-    }
-
-
-async def _update_profile_delta_serving_generation(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts_by_name: Mapping[str, int],
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-) -> None:
-    """Advance the singleton serving generation with an exact CAS."""
-    serving_ref = _provider_directory_profile_serving_generation_ref(profile_delta.schema)
-    updated_count = _coerce_rowcount(
-        await db.status(
-            _PROFILE_DELTA_SERVING_UPDATE_SQL.format(serving_ref=serving_ref),
-            **_profile_delta_serving_update_values(
-                profile_delta,
-                counts_by_name,
-                capacity_forecast,
-            ),
-        )
-    )
-    if updated_count != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_delta_serving_generation_changed")
-
-
-_PROFILE_DELTA_RECEIPT_INSERT_SQL = """
-INSERT INTO {receipt_ref} (
-    build_id, executable_plan_hash,
-    from_capacity_geometry_status,
-    from_capacity_geometry_hash,
-    from_capacity_geometry_json,
-    capacity_geometry_status, capacity_geometry_hash,
-    capacity_geometry_json,
-    from_source_vector_hash, to_source_vector_hash,
-    from_source_context_vector_hash,
-    to_source_context_vector_hash,
-    from_generation_id, generation_id, operation,
-    profile_as_of,
-    selection_proof_id,
-    control_generation, authority_revision,
-    targets_json,
-    evidence_rows, profile_rows,
-    evidence_inserted, evidence_deleted,
-    profile_inserted, profile_deleted,
-    cutover_forecast_hash, cutover_forecast_json,
-    cutover_actual_hash, cutover_actual_json,
-    cutover_wal_start_lsn, cutover_wal_observed_lsn,
-    cutover_wal_bytes,
-    evidence_target_bytes_before,
-    evidence_target_bytes_after,
-    evidence_target_growth_bytes,
-    profile_target_bytes_before,
-    profile_target_bytes_after,
-    profile_target_growth_bytes,
-    committed_at
-) VALUES (
-    :build_id, :executable_plan_hash,
-    :from_capacity_geometry_status,
-    :from_capacity_geometry_hash,
-    CAST(:from_capacity_geometry_json AS jsonb),
-    :capacity_geometry_status, :capacity_geometry_hash,
-    CAST(:capacity_geometry_json AS jsonb),
-    :from_source_vector_hash, :to_source_vector_hash,
-    :from_source_context_vector_hash,
-    :to_source_context_vector_hash,
-    :from_generation_id, :generation_id, :operation,
-    :profile_as_of,
-    :selection_proof_id,
-    :control_generation, :authority_revision,
-    :targets_json,
-    :evidence_rows, :profile_rows,
-    :evidence_inserted, :evidence_deleted,
-    :profile_inserted, :profile_deleted,
-    :cutover_forecast_hash,
-    CAST(:cutover_forecast_json AS jsonb),
-    :cutover_actual_hash,
-    CAST(:cutover_actual_json AS jsonb),
-    :wal_start_lsn, :wal_observed_lsn,
-    :cutover_wal_bytes,
-    :evidence_target_bytes_before,
-    :evidence_target_bytes_after,
-    :evidence_target_growth_bytes,
-    :profile_target_bytes_before,
-    :profile_target_bytes_after,
-    :profile_target_growth_bytes,
-    now()
-);
-"""
-
-
-def _profile_delta_commit_receipt_values(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    counts_by_name: Mapping[str, int],
-    cutover_actual_by_field: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Return complete receipt parameters for the committed delta."""
-    return {
-        **_provider_directory_profile_delta_receipt_static_values(profile_delta),
-        "from_capacity_geometry_json": (profile_delta.from_capacity_geometry_json),
-        "capacity_geometry_json": profile_delta.capacity_geometry_json,
-        **cutover_actual_by_field,
-        **counts_by_name,
-    }
-
-
-async def _insert_profile_delta_receipt(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    receipt_ref: str,
-    counts_by_name: Mapping[str, int],
-    cutover_actual_by_field: Mapping[str, Any],
-) -> None:
-    """Validate and insert the immutable committed delta receipt."""
-    receipt_values_by_name = _profile_delta_commit_receipt_values(
-        profile_delta,
-        counts_by_name,
-        cutover_actual_by_field,
-    )
-    _checked_serialized_metadata_payload_bytes(
-        receipt_values_by_name,
-        fixed_row_overhead=4_096,
-    )
-    await db.status(
-        _PROFILE_DELTA_RECEIPT_INSERT_SQL.format(receipt_ref=receipt_ref),
-        **receipt_values_by_name,
-    )
-
-
-async def _profile_delta_cutover_wal_bytes(wal_start_lsn: str) -> int:
-    """Measure the current commit envelope from its exact retained WAL start."""
-    return int(
-        await db.scalar(
-            """
-            SELECT pg_wal_lsn_diff(
-                       pg_current_wal_insert_lsn(),
-                       CAST(CAST(:wal_start_lsn AS text) AS pg_lsn)
-                   )::bigint;
-            """,
-            wal_start_lsn=wal_start_lsn,
-        )
-        or 0
-    )
-
-
-async def _validate_profile_delta_final_wal(
-    capacity_admission: _ProviderDirectoryProfileCapacityAdmission,
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast,
-    *,
-    metadata_wal_start_lsn: str | None = None,
-    bulk_wal_bytes: int = 0,
-) -> None:
-    """Validate transaction WAL before admitting the commit envelope."""
-    bounded = capacity_admission.geometry.bounded_admission
-    tracker = capacity_admission.wal_tracker
-    try:
-        async with (
-            tracker.mutation_lock if bounded else contextlib.nullcontext(),
-            tracker.lock if bounded else contextlib.nullcontext(),
-        ):
-            if bounded:
-                await _profile_capacity_remaining_ms(capacity_admission)
-            cutover_wal_bytes = await _profile_delta_cutover_wal_bytes(
-                metadata_wal_start_lsn or capacity_forecast.wal_start_lsn
-            )
-            metadata_wal_bytes = cutover_wal_bytes
-            cutover_wal_bytes += bulk_wal_bytes
-            projected_cutover_wal_bytes = (
-                capacity_forecast.target_projection.wal_bytes + capacity_forecast.metadata_projection.wal_bytes
-            )
-            candidate_admission = capacity_admission
-            if bounded:
-                if metadata_wal_bytes < 0:
-                    raise RuntimeError("provider_directory_profile_capacity_metadata_wal_exceeded")
-                pending_metadata = tracker.pending_metadata_wal_bytes - capacity_forecast.metadata_projection.wal_bytes
-                if pending_metadata < capacity_forecast.metadata_projection.commit_envelope_bytes:
-                    raise RuntimeError("provider_directory_profile_capacity_metadata_reservation_missing")
-                # The original ledger stays charged until every candidate guard succeeds.
-                candidate_admission = replace(
-                    capacity_admission,
-                    wal_tracker=replace(tracker, pending_metadata_wal_bytes=pending_metadata, lock=asyncio.Lock()),
-                )
-            if (
-                not 0 <= bulk_wal_bytes <= cutover_wal_bytes
-                or not bounded
-                and cutover_wal_bytes > projected_cutover_wal_bytes
-            ):
-                raise RuntimeError(
-                    "provider_directory_profile_capacity_cutover_wal_exceeded:"
-                    f"observed={cutover_wal_bytes}:"
-                    f"projected={projected_cutover_wal_bytes}"
-                )
-            await _validate_profile_delta_total_wal(candidate_admission, capacity_forecast)
-            if bounded:
-                await _profile_capacity_remaining_ms(capacity_admission)
-                tracker.pending_metadata_wal_bytes = pending_metadata
-    except BaseException:
-        if bounded:
-            tracker.unresolved_window = True
-        raise
-
-
-async def _validate_profile_delta_total_wal(capacity_admission, capacity_forecast):
-    from process.provider_directory_artifact_bundle_preparation import validate_profile_delta_total_wal
-
-    await validate_profile_delta_total_wal(sys.modules[__name__], capacity_admission, capacity_forecast)
-
-
-async def _apply_provider_directory_profile_delta_rows(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-    *,
-    pending_commit_items: int,
-):
-    """Apply bulk rows with reader-compatible locks, retaining final metadata for cutover."""
-
-    if _provider_directory_profile_capacity_admission() is None:
-        raise RuntimeError("provider_directory_profile_capacity_admission_required")
-    locked_state = await _profile_delta_locked_state(profile_delta)
-    if locked_state is None:
-        return
-    relations, counts_by_name = locked_state.relations, locked_state.counts_by_name
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    capacity_forecast = await _prepare_profile_delta_capacity(
-        profile_delta,
-        counts_by_name,
-        locked_state.serving_state,
-        capacity_admission,
-        pending_commit_items,
-    )
-    cutover_actual_by_field: dict[str, Any] = {}
-    async with _observe_profile_capacity_wave(
-        "target",
-        {
-            "evidence_target": relations.evidence_target,
-            "profile_target": relations.profile_target,
-        },
-        coordinate_by_field={"wave": 1},
-        target_actuals_by_field=cutover_actual_by_field,
-    ):
-        target_wal_start_lsn = await _profile_delta_target_wal_start_lsn()
-        await _apply_profile_delta_target_rows(profile_delta, relations, counts_by_name)
-        target_bytes = await _profile_delta_target_bytes_after(capacity_forecast, relations)
-        await _complete_profile_capacity_relation_class("evidence_target")
-        await _complete_profile_capacity_relation_class("profile_target")
-        cutover_actual_by_field.update(
-            await _profile_delta_cutover_actual(
-                capacity_forecast,
-                target_wal_start_lsn,
-                target_bytes,
-            )
-        )
-    bulk_wal_bytes = int(
-        await db.scalar(
-            "SELECT pg_wal_lsn_diff(pg_current_wal_insert_lsn(), CAST(CAST(:start AS text) AS pg_lsn))::bigint",
-            start=capacity_forecast.wal_start_lsn,
-        )
-    )
-    return _AppliedProfileDeltaRows(locked_state, capacity_forecast, cutover_actual_by_field, bulk_wal_bytes)
-
-
-@dataclass(frozen=True)
-class _AppliedProfileDeltaRows:
-    locked_state: _ProfileDeltaLockedState
-    capacity_forecast: _ProviderDirectoryProfileCutoverCapacityForecast
-    cutover_actual_by_field: dict[str, Any]
-    bulk_wal_bytes: int
-
-
-async def _finish_provider_directory_profile_delta(profile_delta, applied_rows):
-    """Finalize after source promotion; count only the two Profile spans in its projection."""
-    if applied_rows is None:
-        return None
-    locked_state = applied_rows.locked_state
-    counts_by_name = locked_state.counts_by_name
-    capacity_forecast = applied_rows.capacity_forecast
-    metadata_wal_start_lsn = await _profile_delta_target_wal_start_lsn()
-    await _update_profile_delta_serving_generation(profile_delta, counts_by_name, capacity_forecast)
-    await _insert_profile_delta_receipt(
-        profile_delta, locked_state.receipt_ref, counts_by_name, applied_rows.cutover_actual_by_field
-    )
-    await _validate_profile_delta_final_wal(
-        _provider_directory_profile_capacity_admission(),
-        capacity_forecast,
-        metadata_wal_start_lsn=metadata_wal_start_lsn,
-        bulk_wal_bytes=applied_rows.bulk_wal_bytes,
-    )
-    return capacity_forecast
-
-
-async def _apply_provider_directory_profile_delta(profile_delta, *, pending_commit_items):
-    """Retain the direct atomic delta operation for owners without intervening swaps."""
-    applied_rows = await _apply_provider_directory_profile_delta_rows(
-        profile_delta, pending_commit_items=pending_commit_items
-    )
-    return await _finish_provider_directory_profile_delta(profile_delta, applied_rows)
-
-
-async def _remove_provider_directory_profile_delta_stages(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Best-effort removal of exact committed delta scratch relations."""
-
-    for stage_table in (
-        profile_delta.profile_stage,
-        profile_delta.evidence_stage,
-        profile_delta.affected_npi_stage,
-    ):
-        capacity_admission = _provider_directory_profile_capacity_admission()
-        try:
-            if capacity_admission is not None:
-                await _reserve_provider_directory_profile_wal_budget(
-                    capacity_admission,
-                    control_operation_counts={"profile_stage_drop": 1},
-                )
-            await _provider_directory_profile_capacity_status(
-                f"DROP TABLE IF EXISTS {_unscoped_qt(profile_delta.schema, stage_table)};"
-            )
-        except Exception:
-            if capacity_admission is not None:
-                raise
-            LOGGER.warning(
-                "Failed to clean Provider Directory Profile delta stage %s",
-                stage_table,
-                exc_info=True,
-            )
-
-
-async def _finalize_provider_directory_profile_delta_scratch(
-    profile_delta: ProviderDirectoryPreparedProfileDelta,
-) -> None:
-    """Atomically remove admitted scratch before retiring its owner checkpoint."""
-
-    expected_checkpoint = (
-        profile_delta.schema,
-        profile_delta.build_id,
-    )
-    if profile_delta.resume_checkpoint != expected_checkpoint:
-        raise RuntimeError("provider_directory_profile_delta_resume_checkpoint_invalid")
-    await _remove_provider_directory_profile_delta_stages(profile_delta)
-    await _delete_provider_directory_profile_build_checkpoint(*expected_checkpoint)
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None:
-        await _assert_provider_directory_profile_wal_budget(admission)
-
-
-def _ordered_provider_directory_artifact_bundle(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-) -> tuple[ProviderDirectoryPreparedArtifactStage, ...]:
-    """Validate and deterministically order one serving artifact bundle."""
-    ordered_stages = tuple(sorted(stages, key=lambda stage: stage.target_relation))
-    schemas = {stage.schema for stage in ordered_stages}
-    targets = [stage.target_relation for stage in ordered_stages]
-    if len(schemas) > 1:
-        raise ValueError("provider_directory_artifact_bundle_schema_mismatch")
-    if len(targets) != len(set(targets)):
-        raise ValueError("provider_directory_artifact_bundle_target_duplicate")
-    return ordered_stages
-
-
-def _provider_directory_artifact_bundle_context(
-    ordered_stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None,
-) -> tuple[str, tuple[str, ...], str, str]:
-    """Validate a bundle and resolve its exact transaction coordinates."""
-    schemas = {stage.schema for stage in ordered_stages}
-    if profile_delta is not None:
-        schemas.add(profile_delta.schema)
-        ordinary_targets = {stage.target_relation for stage in ordered_stages}
-        profile_targets = {
-            profile_artifact.PROFILE_EVIDENCE_TABLE,
-            profile_artifact.PROFILE_TABLE,
-        }
-        if ordinary_targets.intersection(profile_targets):
-            raise ValueError("provider_directory_profile_delta_target_duplicate")
-    if len(schemas) != 1:
-        raise ValueError("provider_directory_artifact_bundle_schema_mismatch")
-    if (
-        profile_delta is not None
-        and _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get() is not None
-        and _provider_directory_profile_capacity_admission() is None
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_admission_required")
-    relation_names = tuple(
-        sorted(
-            {
-                relation_name
-                for stage in ordered_stages
-                for relation_name in _provider_directory_prepared_stage_relations(stage)
-            }
-        )
-    )
-    if profile_delta is not None:
-        return (
-            next(iter(schemas)),
-            relation_names,
-            PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_LOCK_TIMEOUT,
-            PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_STATEMENT_TIMEOUT,
-        )
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    stmt_timeout = overlay_cutover.bundle_statement_timeout(
-        ordered_stages, PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_STATEMENT_TIMEOUT
-    )
-    return next(iter(schemas)), relation_names, PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT, stmt_timeout
-
-
-def _provider_directory_artifact_transaction_timeout_seconds(
-    dataset_fence: ProviderDirectoryArtifactDatasetFence | None,
-    *,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
-    stages: Sequence[ProviderDirectoryPreparedArtifactStage] = (),
-) -> float:
-    """Return the outer wall for one exact publication transaction."""
-    if profile_delta is not None:
-        return PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_TIMEOUT_SECONDS
-    if dataset_fence is not None and dataset_fence.should_select_validated_candidates:
-        return PROVIDER_DIRECTORY_ARTIFACT_CANDIDATE_TRANSACTION_TIMEOUT_SECONDS
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    base = serving_recovery.preparation_timeout(
-        sys.modules[__name__], PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_TRANSACTION_TIMEOUT_SECONDS
-    )
-    return overlay_cutover.partition_swap_cutover_timeout_seconds(stages, base)
-
-
-def _tighten_provider_directory_artifact_cutover_timeout(
-    cutover_timeout: asyncio.Timeout | None,
-    dataset_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-    *,
-    stages: Sequence[ProviderDirectoryPreparedArtifactStage] = (),
-) -> None:
-    """Restore the short wall unless a validated candidate must publish."""
-    if cutover_timeout is None or dataset_fence is not None and dataset_fence.should_select_validated_candidates:
-        return
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    overlay_cutover.reschedule_cutover_timeout(
-        cutover_timeout, stages, PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_TRANSACTION_TIMEOUT_SECONDS
-    )
-
-
-async def _configure_provider_directory_artifact_promotion(
-    lock_timeout: str,
-    statement_timeout: str,
-) -> _ProviderDirectoryProfileCapacityAdmission | None:
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    if capacity_admission is None:
-        await db.status(f"SET LOCAL lock_timeout = '{lock_timeout}';")
-        await db.status(f"SET LOCAL statement_timeout = '{statement_timeout}';")
-    else:
-        await _apply_provider_directory_profile_capacity_settings(capacity_admission)
-    return capacity_admission
-
-
-async def _lock_provider_directory_artifact_bundle_targets(
-    ordered_stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    schema: str,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None,
-) -> None:
-    if profile_delta is None:
-        for stage in ordered_stages:
-            await _acquire_provider_directory_artifact_cutover_lock(stage)
-        return
-    target_relations = {stage.target_relation for stage in ordered_stages}
-    target_relations.update(
-        {
-            profile_artifact.PROFILE_EVIDENCE_TABLE,
-            profile_artifact.PROFILE_TABLE,
-        }
-    )
-    for target_relation in sorted(target_relations):
-        await _acquire_provider_directory_artifact_target_lock(
-            schema,
-            target_relation,
-        )
-
-
-async def _reserve_provider_directory_artifact_cutover_budget(
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None,
-    capacity_admission: _ProviderDirectoryProfileCapacityAdmission | None,
-) -> ProviderDirectoryArtifactDatasetFence | None:
-    active_fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
-    if capacity_admission is None or (profile_delta is None and not profile_initial.requested(sys.modules[__name__])):
-        return active_fence
-    if active_fence is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_fence_missing")
-    cutover_row_lock_count = _provider_directory_profile_cutover_row_lock_count(active_fence)
-    if cutover_row_lock_count * PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS != (
-        _provider_directory_profile_control_operation_count(
-            capacity_admission,
-            "cutover_row_lock",
-        )
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_cutover_row_lock_count_changed")
-    await _reserve_provider_directory_profile_wal_budget(
-        capacity_admission,
-        control_operation_counts={
-            "cutover_row_lock": cutover_row_lock_count,
-        },
-    )
-    return active_fence
-
-
-async def _swap_profile_artifact_bundle(ordered_stages, initial_cutover):
-    """Finish initial swaps under their window before ordinary stage swaps."""
-    await profile_initial.begin_cutover(sys.modules[__name__], initial_cutover, ordered_stages)
-    async with profile_initial.swap_window(sys.modules[__name__], initial_cutover):
-        for stage in ordered_stages:
-            if stage.profile_initial_build is not None:
-                await _install_provider_directory_prepared_stage(stage)
-        for stage in ordered_stages:
-            if stage.profile_initial_build is not None:
-                await _finish_provider_directory_prepared_stage(stage)
-    for stage in ordered_stages:
-        if stage.profile_initial_build is None:
-            await _install_provider_directory_prepared_stage(stage)
-    for stage in ordered_stages:
-        if stage.profile_initial_build is None:
-            await _finish_provider_directory_prepared_stage(stage)
-            await _record_address_alias_artifact_generation(stage)
-    return initial_cutover
-
-
-async def _apply_locked_provider_directory_artifact_bundle(
-    ordered_stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    schema: str,
-    relation_names: tuple[str, ...],
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None,
-    active_fence: ProviderDirectoryArtifactDatasetFence | None,
-    cutover_timeout: asyncio.Timeout | None = None,
-    publication=None,
-):
-    """Apply only the already locked and validated atomic publication bundle."""
-    from process.provider_directory_artifact_bundle_preparation import ArtifactBundlePublication
-
-    publication = publication or ArtifactBundlePublication()
-    await _verify_active_profile_selection_at_cutover()
-    if (
-        profile_delta is not None
-        and not ordered_stages
-        and await _resolve_provider_directory_profile_delta_replay(
-            profile_delta,
-            active_fence,
-        )
-    ):
-        return
-    if active_fence is not None:
-        async with _profile_capacity_mutation_window(None):
-            await _lock_artifact_cutover_fence(active_fence, profile_delta=profile_delta)
-    if profile_delta is None and profile_initial.build_from_stages(sys.modules[__name__], ordered_stages) is None:
-        _tighten_provider_directory_artifact_cutover_timeout(cutover_timeout, active_fence, stages=ordered_stages)
-    await serving_recovery.before_overlay(sys.modules[__name__])
-    for stage in ordered_stages:
-        await _assert_provider_directory_artifact_build_fence(stage)
-    if profile_delta is not None:
-        await _assert_provider_directory_profile_delta_identity(profile_delta)
-    live_names = {stage.target_relation for stage in ordered_stages}
-    await publication.lock_candidates(sys.modules[__name__], schema, relation_names, live_names)
-    applied_rows = None
-    if profile_delta is not None:
-        applied_rows = await _apply_provider_directory_profile_delta_rows(
-            profile_delta,
-            pending_commit_items=len(relation_names) + (len(active_fence.datasets) if active_fence else 0),
-        )
-        await _finalize_provider_directory_profile_delta_scratch(profile_delta)
-    initial_cutover = await profile_initial.prepare_cutover(sys.modules[__name__], ordered_stages, active_fence)
-    await profile_initial.arm_cutover(sys.modules[__name__], initial_cutover, cutover_timeout, active_fence)
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    await overlay_cutover.lock_bundle_live_and_swap_relations(
-        sys.modules[__name__], ordered_stages, schema, live_names, publication
-    )
-    await _observe_provider_directory_artifact_promotion_revisions(publication.promotion_identities, before=True)
-    if publication.before_swaps is not None:
-        await publication.before_swaps()
-    initial_cutover = await _swap_profile_artifact_bundle(ordered_stages, initial_cutover)
-    if active_fence is not None:
-        await _promote_provider_directory_artifact_datasets(active_fence)
-    if initial_cutover is not None:
-        await profile_initial.finish_cutover(sys.modules[__name__], initial_cutover, active_fence)
-    if profile_delta is None:
-        return
-    return await _finish_provider_directory_artifact_delta_cutover(profile_delta, applied_rows)
-
-
-async def _finish_provider_directory_artifact_delta_cutover(profile_delta, applied_rows):
-    """Complete delta accounting before binding publication's committed-state expectation."""
-    capacity_forecast = await _finish_provider_directory_profile_delta(profile_delta, applied_rows)
-    if capacity_forecast is not None:
-        await _validate_profile_delta_total_wal(_provider_directory_profile_capacity_admission(), capacity_forecast)
-    return capacity_forecast
-
-
-async def _lock_provider_directory_artifact_live_tables(schema, relation_names, *, read_only=False):
-    from process.entity_address_cutover_contract import lock_live_serving_relations
-    from process.provider_directory_projection_stage import _copy_driver
-
-    installed_names = [
-        name
-        for name in sorted(relation_names)
-        if await _provider_directory_relation_attribute(schema, name, "relkind") in {"r", "p"}
-    ]
-    execute = db.status
-    binding = db._transaction_binding()
-    if binding is not None and binding.borrowed:
-        # Cancel the raw wait without discarding the caller's SQLAlchemy connection.
-        execute = (await _copy_driver(binding.session)).execute
-    await lock_live_serving_relations(execute, schema, installed_names, **({"read_only": True} if read_only else {}))
-
-
-async def _apply_prepared_artifact_bundle_in_transaction(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    *,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
-    cutover_timeout: asyncio.Timeout | None = None,
-    promotion_identities: tuple[ProviderDirectoryArtifactPromotionIdentity, ...] = (),
-) -> _ProviderDirectoryProfileCutoverCapacityForecast | None:
-    """Apply prepared relations without committing the owner's publication."""
-    from process.provider_directory_artifact_bundle_preparation import ArtifactBundlePublication
-
-    return await ArtifactBundlePublication(promotion_identities=promotion_identities).apply(
-        sys.modules[__name__], stages, profile_delta=profile_delta, cutover_timeout=cutover_timeout
-    )
-
-
-async def _promote_provider_directory_artifact_bundle_transaction(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    *,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
-    cutover_timeout: asyncio.Timeout | None = None,
-    promotion_identities: tuple[ProviderDirectoryArtifactPromotionIdentity, ...] = (),
-) -> None:
-    """Publish relation swaps and an optional source delta atomically."""
-    from process.provider_directory_profile_serving_receipt import ordinary_profile_receipt_continuity
-
-    if not stages and profile_delta is None:
-        return
-    schema, _relations, lock_timeout, statement_timeout = _provider_directory_artifact_bundle_context(
-        _ordered_provider_directory_artifact_bundle(stages), profile_delta
-    )
-    async with profile_artifact_custody.cutover_transaction(sys.modules[__name__], "bundle", (stages, profile_delta)):
-        await _configure_provider_directory_artifact_promotion(lock_timeout, statement_timeout)
-        await profile_initial.lock_metadata(sys.modules[__name__], stages, profile_delta)
-        async with ordinary_profile_receipt_continuity(
-            sys.modules[__name__], schema, profile_delta, lock_timeout, statement_timeout
-        ):
-            capacity_forecast = await _apply_prepared_artifact_bundle_in_transaction(
-                stages,
-                profile_delta=profile_delta,
-                cutover_timeout=cutover_timeout,
-                **({"promotion_identities": promotion_identities} if promotion_identities else {}),
-            )
-        if profile_initial.build_from_stages(sys.modules[__name__], stages) is not None:
-            await db.status("SET CONSTRAINTS ALL IMMEDIATE")
-            await _profile_capacity_remaining_ms(_provider_directory_profile_capacity_admission())
-        if capacity_forecast is not None:
-            await _validate_profile_delta_total_wal(_provider_directory_profile_capacity_admission(), capacity_forecast)
-        await _observe_provider_directory_artifact_promotion_revisions(promotion_identities)
-        from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-        overlay_cutover.record_promoted_overlay_revision(sys.modules[__name__], promotion_identities)
-
-
-async def _is_artifact_bundle_promotion_committed(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    promotion_identities: tuple[Any, ...],
-    dataset_fence: ProviderDirectoryArtifactDatasetFence | None,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None,
-) -> bool:
-    """Verify all atomic cutover components after acknowledgement loss."""
-    try:
-        async with _provider_directory_artifact_promotion_readback() as can_observe:
-            if not can_observe:
-                return False
-            relation_swap_committed = not stages or await _match_provider_directory_artifact_promotion(
-                promotion_identities,
-                dataset_fence,
-            )
-            delta_committed = profile_delta is None or await _is_provider_directory_profile_delta_committed(
-                profile_delta
-            )
-            dataset_committed = dataset_fence is None or await _is_provider_directory_dataset_cutover_committed(
-                dataset_fence
-            )
-            initial_committed = await profile_initial.is_committed(sys.modules[__name__], stages)
-            return relation_swap_committed and delta_committed and dataset_committed and initial_committed
-    except Exception:
-        LOGGER.warning(
-            "Provider Directory artifact cutover acknowledgement was lost and committed-state verification also failed",
-            exc_info=True,
-        )
-        return False
-
-
-async def _resolve_initial_cutover_cancellation(stages, dataset_fence, promotion_identities):
-    """Finish or drain the initial acknowledgement verifier before cancellation."""
-    if profile_initial.build_from_stages(sys.modules[__name__], stages) is None:
-        return
-    verifier = asyncio.create_task(
-        profile_initial.resolve_completion(
-            sys.modules[__name__],
-            stages,
-            dataset_fence,
-            promotion_identities,
-        )
-    )
-    try:
-        await asyncio.shield(verifier)
-    except BaseException:
-        if not verifier.done():
-            verifier.cancel()
-        await asyncio.gather(verifier, return_exceptions=True)
-
-
-async def _is_initial_cutover_resolved(stages, dataset_fence, promotion_identities):
-    """Resolve a lost initial acknowledgement without swallowing cancellation."""
-    try:
-        return await profile_initial.resolve_completion(
-            sys.modules[__name__],
-            stages,
-            dataset_fence,
-            promotion_identities,
-        )
-    except Exception:
-        return False
-
-
-async def _promote_provider_directory_artifact_bundle(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    *,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
-) -> None:
-    """Apply a hard wall-clock limit to one atomic artifact bundle cutover."""
-
-    promotion_identities = await _capture_provider_directory_artifact_promotion_identities(stages)
-    dataset_fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
-    try:
-        transaction_timeout_seconds = await profile_initial.preparation_timeout_seconds(
-            sys.modules[__name__],
-            stages,
-            _provider_directory_artifact_transaction_timeout_seconds(
-                dataset_fence, profile_delta=profile_delta, stages=stages
-            ),
-        )
-        async with asyncio.timeout(transaction_timeout_seconds) as cutover_timeout:
-            await _promote_provider_directory_artifact_bundle_transaction(
-                stages,
-                profile_delta=profile_delta,
-                cutover_timeout=None if profile_delta is not None else cutover_timeout,
-                promotion_identities=promotion_identities,
-            )
-    except asyncio.CancelledError:
-        await _resolve_initial_cutover_cancellation(stages, dataset_fence, promotion_identities)
-        raise
-    except Exception as promotion_error:
-        if profile_initial.build_from_stages(sys.modules[__name__], stages) is not None:
-            if await _is_initial_cutover_resolved(stages, dataset_fence, promotion_identities):
-                return
-            raise
-        if await _is_artifact_bundle_promotion_committed(
-            stages,
-            promotion_identities,
-            dataset_fence,
-            profile_delta,
-        ):
-            LOGGER.warning(
-                "Provider Directory artifact cutover acknowledgement "
-                "was lost after commit (%s); verified promoted targets "
-                "by exact logical revision: %s",
-                type(promotion_error).__name__,
-                ",".join(stage.target_relation for stage in stages),
-            )
-            return
-        raise
-
-
-async def _retry_provider_directory_artifact_bundle_promotion(
-    stages: tuple[ProviderDirectoryPreparedArtifactStage, ...],
-    *,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
-) -> None:
-    """Retry transient lock conflicts without rebuilding immutable stages."""
-    if _provider_directory_profile_capacity_admission() is None and any(
-        getattr(stage, "partition_swap_plan", None) is not None for stage in stages
-    ):
-        from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-        delta_args_by_name = {} if profile_delta is None else {"profile_delta": profile_delta}
-        await overlay_cutover.retry_promotion_if_swap(
-            sys.modules[__name__], lambda: _promote_provider_directory_artifact_bundle(stages, **delta_args_by_name)
-        )
-        return
-    for attempt_index in range(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS):
-        try:
-            if profile_delta is None:
-                await _promote_provider_directory_artifact_bundle(stages)
-            else:
-                await _promote_provider_directory_artifact_bundle(
-                    stages,
-                    profile_delta=profile_delta,
-                )
-            return
-        except Exception as exc:
-            if not _is_provider_directory_artifact_cutover_retryable(exc):
-                raise
-            admission = _provider_directory_profile_capacity_admission()
-            if (
-                profile_delta is not None
-                and admission is not None
-                and admission.geometry.bounded_admission
-                and admission.wal_tracker.completed_relation_classes & {"evidence_target", "profile_target"}
-            ):
-                # A rolled-back target attempt needs fresh admission before writing again.
-                raise
-            if attempt_index + 1 >= PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS:
-                raise
-            await asyncio.sleep(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_BACKOFF_SECONDS * (attempt_index + 1))
-
-
-async def _remove_provider_directory_artifact_stage(
-    stage: ProviderDirectoryPreparedArtifactStage,
-) -> None:
-    """Drop an unpromoted stage without masking the publication result."""
-    from process.provider_directory_cms_preparation import is_stage_cleanup_handled
-
-    if await is_stage_cleanup_handled(sys.modules[__name__], stage):
-        return
-    if getattr(stage, "partition_swap_plan", None) is not None:
-        from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-        await overlay_cutover.drop_removed_stage(sys.modules[__name__], stage)
-        return
-    stage_ref = _qt(stage.schema, stage.stage_table)
-    try:
-        await _provider_directory_profile_capacity_status(f"DROP TABLE IF EXISTS {stage_ref};")
-    except Exception:
-        LOGGER.warning(
-            "Failed to clean Provider Directory artifact stage %s",
-            stage_ref,
-            exc_info=True,
-        )
-
-
-async def _promote_provider_directory_artifact_stage(
-    schema: str,
-    stage_table: str,
-    target_relation: str,
-    rename_stage_indexes: Callable[[str, str], Awaitable[None]],
-    build_fence: ProviderDirectoryArtifactBuildFence | None = None,
-    *,
-    partition_swap_plan: Any = None,
-    retired_overlay_relation: str | None = None,
-) -> None:
-    """Apply a hard wall-clock deadline to the live artifact cutover."""
-
-    stage = ProviderDirectoryPreparedArtifactStage(
-        schema=schema,
-        stage_table=stage_table,
-        target_relation=target_relation,
-        rename_stage_indexes=rename_stage_indexes,
-        build_fence=build_fence,
-        partition_swap_plan=partition_swap_plan,
-        retired_overlay_relation=retired_overlay_relation,
-    )
-    promotion_identities = await _capture_provider_directory_artifact_promotion_identities((stage,))
-    dataset_fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
-    try:
-        async with asyncio.timeout(
-            _provider_directory_artifact_transaction_timeout_seconds(
-                dataset_fence,
-            )
-        ) as cutover_timeout:
-            tx_options_by_name: dict[str, Any] = {"promotion_identities": promotion_identities}
-            if partition_swap_plan is not None:
-                tx_options_by_name["partition_swap_plan"] = partition_swap_plan
-            await _promote_provider_directory_artifact_stage_transaction(
-                schema,
-                stage_table,
-                target_relation,
-                rename_stage_indexes,
-                build_fence,
-                cutover_timeout,
-                **tx_options_by_name,
-            )
-    except Exception as promotion_error:
-        if not isinstance(promotion_error, TimeoutError) and partition_swap_plan is None:
-            raise
-        if await _is_provider_directory_artifact_promotion_committed(
-            promotion_identities,
-            dataset_fence,
-        ):
-            LOGGER.warning(
-                "Provider Directory artifact cutover acknowledgement was lost after commit (%s); "
-                "verified promoted target by exact logical revision: %s",
-                type(promotion_error).__name__,
-                target_relation,
-            )
-            return
-        raise
-
-
-async def _retry_provider_directory_artifact_promotion(
-    schema: str,
-    stage_table: str,
-    target_relation: str,
-    rename_stage_indexes: Callable[[str, str], Awaitable[None]],
-    build_fence: ProviderDirectoryArtifactBuildFence | None,
-    *,
-    partition_swap_plan: Any = None,
-    retired_overlay_relation: str | None = None,
-) -> None:
-    promo_options_by_name: dict[str, Any] = {}
-    if partition_swap_plan is not None:
-        promo_options_by_name["partition_swap_plan"] = partition_swap_plan
-    if retired_overlay_relation is not None:
-        promo_options_by_name["retired_overlay_relation"] = retired_overlay_relation
-    if partition_swap_plan is not None:
-        from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-        await overlay_cutover.retry_promotion_if_swap(
-            sys.modules[__name__],
-            lambda: _promote_provider_directory_artifact_stage(
-                schema,
-                stage_table,
-                target_relation,
-                rename_stage_indexes,
-                build_fence,
-                **promo_options_by_name,
-            ),
-        )
-        return
-    for attempt_index in range(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS):
-        try:
-            await _promote_provider_directory_artifact_stage(
-                schema,
-                stage_table,
-                target_relation,
-                rename_stage_indexes,
-                build_fence,
-                **promo_options_by_name,
-            )
-            return
-        except Exception as exc:
-            if not _is_provider_directory_artifact_cutover_retryable(exc):
-                raise
-            if attempt_index + 1 >= PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS:
-                raise
-            await asyncio.sleep(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_BACKOFF_SECONDS * (attempt_index + 1))
-
-
-async def _cutover_provider_directory_artifact_stage(
-    *,
-    schema: str,
-    stage_table: str,
-    target_relation: str,
-    rename_stage_indexes: Callable[[str, str], Awaitable[None]],
-    build_fence: ProviderDirectoryArtifactBuildFence | None = None,
-    partition_swap_plan: Any = None,
-) -> None:
-    """Promote a prepared stage without ever changing a live table's persistence."""
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    await overlay_cutover.run_cutover_with_cleanup(
-        sys.modules[__name__],
-        schema,
-        stage_table,
-        target_relation,
-        rename_stage_indexes,
-        build_fence,
-        partition_swap_plan=partition_swap_plan,
-    )
-
-
-async def _swap_address_corroboration_stage(
-    schema: str,
-    stage_table: str,
-    stage_ref: str,
-    target_relation: str,
-    build_fence: ProviderDirectoryArtifactBuildFence | None = None,
-) -> None:
-    del stage_ref
-    await _cutover_provider_directory_artifact_stage(
-        schema=schema,
-        stage_table=stage_table,
-        target_relation=target_relation,
-        rename_stage_indexes=_rename_address_corroboration_stage_indexes,
-        build_fence=build_fence,
-    )
-
-
-async def _populate_address_corroboration_stage(
-    schema: str,
-    stage_ref: str,
-    target_ref: str,
-    select_sql: str,
-    source_ids: list[str],
-    *,
-    target_kind: str | None = "",
-) -> int:
-    """Create a stage while retaining corroboration outside a source scope."""
-    resolved_kind = (
-        await _provider_directory_relation_attribute(schema, PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW, "relkind")
-        if target_kind == ""
-        else target_kind
-    )
-    if source_ids and resolved_kind is not None:
-        await db.status(
-            f"""
-            CREATE UNLOGGED TABLE {stage_ref} AS
-            SELECT *
-              FROM {target_ref}
-             WHERE NOT (
-                 provider_directory_source_id = ANY(
-                     CAST(:source_ids AS varchar[])
-                 )
-             );
-            """,
-            source_ids=source_ids,
-        )
-        copied_existing = int(await db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
-        await db.status(f"INSERT INTO {stage_ref}\n{select_sql};", source_ids=source_ids)
-        return copied_existing
-    await db.status(f"CREATE UNLOGGED TABLE {stage_ref} AS\n{select_sql};")
-    return 0
-
-
-def _address_corroboration_publication_metrics(
-    target_ref: str,
-    row_count: int,
-    network_catalog_metrics: dict[str, Any],
-    source_ids: list[str],
-    copied_existing: int,
-) -> dict[str, Any]:
-    metrics_by_field = {
-        "published": True,
-        "relation": target_ref,
-        "rows": row_count,
-        "storage": "table",
-        "network_catalog": network_catalog_metrics,
-    }
-    if source_ids:
-        metrics_by_field["copied_existing"], metrics_by_field["source_ids"] = copied_existing, source_ids
-    return metrics_by_field
-
-
-async def _address_corroboration_network_metrics(
-    schema: str,
-    source_ids: list[str],
-    *,
-    refresh_network_catalog: bool,
-    metrics_override: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """Return network metrics without rebuilding a prepared bundle stage."""
-    if metrics_override is not None:
-        return metrics_override
-    if refresh_network_catalog:
-        return await publish_provider_directory_network_catalog(
-            schema, **({"source_ids": source_ids} if source_ids else {})
-        )
-    return await _ensure_provider_directory_network_catalog_populated(schema)
-
-
-async def _prepared_address_corroboration_result(
-    schema: str,
-    stage_table: str,
-    publish_metrics: dict[str, Any],
-    build_fence: ProviderDirectoryArtifactBuildFence,
-) -> tuple[dict[str, Any], ProviderDirectoryPreparedArtifactStage]:
-    """Mark a corroboration stage logged and package it for bundle cutover."""
-    from process import provider_directory_address_overlay_stage_ops as overlay_stage_ops
-
-    await _prepare_provider_directory_artifact_stage(schema, stage_table)
-    return (
-        publish_metrics,
-        ProviderDirectoryPreparedArtifactStage(
-            schema=schema,
-            stage_table=stage_table,
-            target_relation=PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW,
-            rename_stage_indexes=_rename_address_corroboration_stage_indexes,
-            build_fence=build_fence,
-            retired_overlay_relation=None
-            if getattr(build_fence, "rollback_relation", None) is not None
-            else overlay_stage_ops.sibling_overlay_stage_table_name(sys.modules[__name__], stage_table),
-        ),
-    )
-
-
-async def _best_effort_drop_address_corroboration_stage(stage_ref: str) -> None:
-    """Clean a failed corroboration stage without masking its build error."""
-    try:
-        await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
-    except Exception:
-        LOGGER.warning("Failed to clean provider directory address stage table %s", stage_ref, exc_info=True)
-
-
-async def _capture_address_corroboration_fence(
-    schema: str, relation: str, source_ids: list[str], build_fence: ProviderDirectoryArtifactBuildFence
-) -> ProviderDirectoryArtifactBuildFence:
-    """Capture the selected logical overlay publication for corroboration."""
-    from process.provider_directory_artifact_bundle_preparation import capture_address_corroboration_fence
-
-    return await capture_address_corroboration_fence(sys.modules[__name__], schema, relation, source_ids, build_fence)
-
-
-async def _build_address_corroboration_stage(
-    schema: str,
-    stage_table: str,
-    stage_ref: str,
-    target_ref: str,
-    select_sql: str,
-    source_ids: list[str],
-    network_catalog_metrics: dict[str, Any],
-    *,
-    target_kind: str | None = "",
-) -> dict[str, Any]:
-    """Populate and index a corroboration stage, returning publish metrics."""
-    await db.status(f"DROP TABLE IF EXISTS {stage_ref};")
-    copied_existing = await _populate_address_corroboration_stage(
-        schema, stage_ref, target_ref, select_sql, source_ids, target_kind=target_kind
-    )
-    row_count = int(await db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
-    await _create_provider_directory_address_corroboration_indexes(schema, stage_table)
-    await db.status(f"ANALYZE {stage_ref};")
-    return _address_corroboration_publication_metrics(
-        target_ref, row_count, network_catalog_metrics, source_ids, copied_existing
-    )
-
-
-async def publish_provider_directory_address_corroboration_table(
-    db_schema: str | None = None,
-    *,
-    refresh_network_catalog: bool = True,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    defer_cutover: bool = False,
-    network_catalog_metrics_override: dict[str, Any] | None = None,
-) -> Any:
-    """Publish provider directory address corroboration table for provider-directory serving."""
-    schema = db_schema or _schema()
-    relation = PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW
-    effective_source_ids = _clean_source_id_list(source_ids)
-    from process import provider_directory_address_overlay_cutover as overlay_cutover
-
-    target_kind = await _provider_directory_relation_attribute(schema, relation, "relkind")
-    overlay_cutover.ensure_corroboration_compatible_with_bundle(
-        sys.modules[__name__], effective_source_ids, target_kind=target_kind
-    )
-    network_catalog_metrics = await _address_corroboration_network_metrics(
-        schema,
-        effective_source_ids,
-        refresh_network_catalog=refresh_network_catalog,
-        metrics_override=network_catalog_metrics_override,
-    )
-    async with _provider_directory_artifact_build_guard(schema, relation) as build_fence:
-        build_fence = await _capture_address_corroboration_fence(schema, relation, effective_source_ids, build_fence)
-        stage_table = _stage_table_name()
-        stage_ref, target_ref = _qt(schema, stage_table), _qt(schema, relation)
-        target_kind, select_sql = await overlay_cutover.resolve_locked_corroboration_plan(
-            sys.modules[__name__], schema, relation, effective_source_ids
-        )
-        try:
-            publish_result = await _build_address_corroboration_stage(
-                schema,
-                stage_table,
-                stage_ref,
-                target_ref,
-                select_sql,
-                effective_source_ids,
-                network_catalog_metrics,
-                target_kind=target_kind,
-            )
-            if defer_cutover:
-                return await _prepared_address_corroboration_result(schema, stage_table, publish_result, build_fence)
-            await _swap_address_corroboration_stage(schema, stage_table, stage_ref, relation, build_fence)
-            await db.status(f"ANALYZE {_qt(schema, relation)};")
-            return publish_result
-        except Exception:
-            await _best_effort_drop_address_corroboration_stage(stage_ref)
-            raise
-
-
-async def backfill_provider_directory_location_coordinates(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-    batch_size: int | None = None,
-) -> int:
-    """Repair stored Provider Directory coordinates that can be normalized safely."""
-
-    from process.provider_directory_artifact_scratch_inputs import active_scratch_inputs
-
-    if (
-        active_scratch_inputs(sys.modules[__name__]) is not None
-        or ProviderDirectoryLocation.__tablename__ not in _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.get()
-    ):
-        from process.provider_directory_output_coordinate_backfill import backfill_location_coordinates
-
-        return await backfill_location_coordinates(
-            sys.modules[__name__],
-            db_schema,
-            run_id=run_id,
-            source_ids=source_ids,
-            seen_table=seen_table,
-        )
-    return await _backfill_staged_location_coordinates(
-        db_schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-        batch_size=batch_size,
-    )
-
-
-async def _backfill_staged_location_coordinates(db_schema, *, run_id, source_ids, seen_table, batch_size):
-    """Repair only the caller-owned staged Location relation in bounded transactions."""
-    schema = db_schema or _schema()
-    if not await _is_table_present(schema, "provider_directory_location"):
-        return 0
-    query_param_dict: dict[str, Any] = {}
-    if run_id is not None:
-        query_param_dict["run_id"] = run_id
-    if source_ids:
-        query_param_dict["source_ids"] = list(source_ids)
-    total_updated = 0
-    after_source_id: str | None = None
-    after_resource_id: str | None = None
-    bounded_batch_size = max(int(batch_size or _location_coordinate_batch_size()), 1)
-    coordinate_batch_sql = provider_directory_location_coordinate_batch_sql(
-        schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-    )
-    from process.provider_directory_cms_preparation import active_nonprofile_sql_transaction
-
-    while True:
-        async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-            coordinate_batch_result = await db.first(
-                coordinate_batch_sql,
-                **query_param_dict,
-                after_source_id=after_source_id,
-                after_resource_id=after_resource_id,
-                batch_size=bounded_batch_size,
-            )
-        batch_result_mapping = (
-            coordinate_batch_result._mapping
-            if hasattr(coordinate_batch_result, "_mapping")
-            else dict(coordinate_batch_result or {})
-        )
-        candidate_rows = int(batch_result_mapping.get("candidate_rows") or 0)
-        updated_rows = int(batch_result_mapping.get("updated_rows") or 0)
-        total_updated += updated_rows
-        next_source_id = _clean_text(batch_result_mapping.get("last_source_id"))
-        next_resource_id = _clean_text(batch_result_mapping.get("last_resource_id"))
-        if candidate_rows <= 0 or not next_source_id or not next_resource_id:
-            break
-        if next_source_id == after_source_id and next_resource_id == after_resource_id:
-            break
-        after_source_id = next_source_id
-        after_resource_id = next_resource_id
-    return total_updated
-
-
-async def _has_address_canon_functions(db_schema: str) -> bool:
-    value = await db.scalar(
-        "SELECT to_regprocedure(:signature);",
-        signature=f"{db_schema}.addr_key_v1(text,text,text,text,text,text)",
-    )
-    return isinstance(value, str) and bool(value)
-
-
-async def _is_table_present(db_schema: str, table_name: str) -> bool:
-    return bool(
-        await db.scalar(
-            "SELECT to_regclass(:qualified_name) IS NOT NULL;",
-            qualified_name=f"{db_schema}.{table_name}",
-        )
-    )
-
-
-def _artifact_dataset_row_verification_fields(
-    dataset_row_map: Mapping[str, Any],
-    source_record: dict[str, Any],
-    publication_metadata: dict[str, Any],
-    recorded_expected_resources: tuple[str, ...],
-    selection_state: dict[str, Any],
-    dataset_id: str,
-) -> dict[str, Any]:
-    """Build verification fields from one already-validated dataset row."""
-
-    return _artifact_dataset_verification_fields(
-        source_record,
-        publication_metadata,
-        recorded_expected_resources,
-        dataset_id,
-        should_repoint_source_alias=(
-            selection_state["promote_on_cutover"] or selection_state["reconcile_source_alias_on_cutover"]
-        ),
-        completion_proof_required_version=selection_state["completion_proof_required_version"],
-        completion_proof_cutoff=selection_state["completion_proof_cutoff"],
-    )
-
-
-def _validate_artifact_finalized_content_proof(
-    dataset_row_map: Mapping[str, Any],
-    publication_metadata: Mapping[str, Any],
-    evidence_run_id: str,
-    dataset_id: str,
-    *,
-    source_id: str,
-    dataset_scoped_ready: bool = False,
-) -> None:
-    """Bind an artifact row to the same finalized proof used by replay."""
-
-    if is_uhc_flex_profile_source(source_id) and dataset_scoped_ready:
-        return
-    finalized_dataset_by_field = dict(dataset_row_map)
-    finalized_dataset_by_field["acquisition_root_run_id"] = evidence_run_id
-    try:
-        _validate_finalized_content_proof(
-            finalized_dataset_by_field,
-            publication_metadata,
-        )
-    except RuntimeError as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_artifact_content_proof_invalid:" + dataset_id
-        ) from error
-
-
-def _artifact_retained_resources_from_row(
-    dataset_row_map: Mapping[str, Any],
-    value_by_name: Mapping[str, str | None],
-    dataset_id: str,
-    selected_resources: tuple[str, ...],
-    publication_metadata: dict[str, Any],
-) -> tuple[str, ...]:
-    """Validate one selected row and return its exact retained resource set."""
-
-    source_id = value_by_name["source_id"] or ""
-    evidence_run_id = value_by_name["evidence_run_id"] or ""
-    is_dataset_scoped_ready = dataset_row_map.get("dataset_scoped_ready") is True
-    if dataset_row_map.get("normalized_receipt_present") is True:
-        retained_resources = _artifact_normalized_receipt_resources(
-            dataset_row_map,
-            source_id=source_id,
-            endpoint_id=value_by_name["endpoint_id"] or "",
-            dataset_id=dataset_id,
-            evidence_run_id=evidence_run_id,
-            selected_resources=selected_resources,
-            publication_metadata=publication_metadata,
-        )
-    elif "content_proof_valid" in dataset_row_map:
-        if dataset_row_map.get("content_proof_valid") is not True:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_content_proof_invalid:" + dataset_id)
-        retained_resources = _artifact_projected_retained_resources(
-            dataset_row_map,
-            source_id=source_id,
-            endpoint_id=value_by_name["endpoint_id"] or "",
-            dataset_id=dataset_id,
-            evidence_run_id=evidence_run_id,
-            selected_resources=selected_resources,
-            publication_metadata=publication_metadata,
-            dataset_scoped_ready=is_dataset_scoped_ready,
-        )
-    else:
-        retained_resources = _artifact_dataset_retained_resources(
-            source_id=source_id,
-            endpoint_id=value_by_name["endpoint_id"] or "",
-            dataset_id=dataset_id,
-            evidence_run_id=evidence_run_id,
-            selected_resources=selected_resources,
-            publication_metadata=publication_metadata,
-            dataset_scoped_ready=is_dataset_scoped_ready,
-        )
-        _validate_artifact_finalized_content_proof(
-            dataset_row_map,
-            publication_metadata,
-            evidence_run_id,
-            dataset_id,
-            source_id=source_id,
-            dataset_scoped_ready=is_dataset_scoped_ready,
-        )
-    return retained_resources
-
-
-def _provider_directory_artifact_dataset_from_row(
-    dataset_row: Any,
-) -> ProviderDirectoryArtifactDataset | None:
-    """Build one immutable artifact selection from a query result."""
-    dataset_row_map = _pagination_checkpoint_row_mapping(dataset_row)
-    identity = _artifact_dataset_row_identity(dataset_row_map)
-    if identity is None:
-        return None
-    value_by_name, serving_endpoint_id = identity
-    dataset_id = value_by_name["dataset_id"] or ""
-    selected_resources, expected_resources, recorded_expected_resources = _artifact_dataset_profiles_from_row(
-        dataset_row_map, dataset_id
-    )
-    selection_state = _artifact_dataset_state_from_row(
-        dataset_row_map,
-        dataset_id,
-        value_by_name["endpoint_id"] or "",
-    )
-    source_record = _json_object(dataset_row_map.get("source_record_json"))
-    if selection_state["promote_on_cutover"] and (
-        coverage_issue := acquisition_coverage_blocked_reason(
-            value_by_name["source_id"],
-            _canonical_base(source_record.get("api_base")),
-            _canonical_base(source_record.get("canonical_api_base")),
-        )
-    ):
-        raise RuntimeError(f"provider_directory_artifact_coverage_blocked:{dataset_id}:{coverage_issue}")
-    publication_metadata = _json_object(dataset_row_map.get("publication_metadata_json"))
-    retained_resources = _artifact_retained_resources_from_row(
-        dataset_row_map,
-        value_by_name,
-        dataset_id=dataset_id,
-        selected_resources=selected_resources,
-        publication_metadata=publication_metadata,
-    )
-    verification_fields_by_name = _artifact_dataset_row_verification_fields(
-        dataset_row_map,
-        source_record,
-        publication_metadata,
-        recorded_expected_resources,
-        selection_state,
-        dataset_id,
-    )
-    return ProviderDirectoryArtifactDataset(
-        source_id=value_by_name["source_id"] or "",
-        endpoint_id=value_by_name["endpoint_id"] or "",
-        dataset_id=dataset_id,
-        evidence_run_id=value_by_name["evidence_run_id"] or "",
-        serving_endpoint_id=serving_endpoint_id,
-        storage_schema=_clean_text(dataset_row_map.get("storage_schema")),
-        selected_resources=selected_resources,
-        retained_resources=retained_resources,
-        expected_resources=expected_resources,
-        recorded_expected_resources=recorded_expected_resources,
-        **verification_fields_by_name,
-        **selection_state,
-    )
-
-
-def _artifact_verification_field_map(
-    source_record: dict[str, Any],
-    should_repoint_source_alias: bool,
-    verification_campaign_id: str | None,
-    verification_source_scope_hash: str | None,
-    verification_source_ids: tuple[str, ...],
-    reviewed_root_policy: ReviewedRootPolicy | None,
-    source_contract: tuple[Any, ...],
-) -> dict[str, Any]:
-    return {
-        "verification_campaign_id": verification_campaign_id,
-        "verification_source_scope_hash": verification_source_scope_hash,
-        "verification_source_status": (
-            _clean_text(_source_metadata(source_record).get("provider_directory_candidate_status"))
-            if should_repoint_source_alias
-            else None
-        ),
-        "verification_source_ids": verification_source_ids,
-        "reviewed_root_policy": reviewed_root_policy,
-        "source_verification_contract": source_contract,
-        "source_verification_contract_hash": (_identity_hash(source_contract) if source_contract else None),
-    }
-
-
-def _artifact_dataset_verification_fields(
-    source_record: dict[str, Any],
-    publication_metadata: dict[str, Any],
-    recorded_expected_resources: tuple[str, ...],
-    dataset_id: str,
-    *,
-    should_repoint_source_alias: bool,
-    completion_proof_required_version: int | None,
-    completion_proof_cutoff: str | None,
-) -> dict[str, Any]:
-    """Freeze the reviewed source contract attached to alias cutover."""
-    reviewed_root_policy = (
-        _artifact_reviewed_root_policy(
-            source_record,
-            publication_metadata,
-            dataset_id,
-        )
-        if should_repoint_source_alias
-        else _artifact_dataset_root_policy(publication_metadata, dataset_id)
-    )
-    verification_campaign_id = _clean_text(publication_metadata.get(TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY))
-    verification_source_scope_hash = _clean_text(publication_metadata.get(TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY))
-    verification_source_ids, source_contract = ((), ())
-    if should_repoint_source_alias:
-        verification_source_ids, source_contract = _artifact_promotion_source_contract(
-            source_record,
-            publication_metadata,
-            recorded_expected_resources,
-            _ArtifactPromotionEvidence(
-                dataset_id=dataset_id,
-                verification_campaign_id=verification_campaign_id,
-                verification_source_scope_hash=(verification_source_scope_hash),
-                completion_proof_required_version=(completion_proof_required_version),
-                completion_proof_cutoff=completion_proof_cutoff,
-                reviewed_root_policy=reviewed_root_policy,
-            ),
-        )
-    return _artifact_verification_field_map(
-        source_record,
-        should_repoint_source_alias,
-        verification_campaign_id,
-        verification_source_scope_hash,
-        verification_source_ids,
-        reviewed_root_policy,
-        source_contract,
-    )
-
-
-def _artifact_source_contract_metadata_value(
-    metadata: dict[str, Any],
-    key: str,
-) -> tuple[str, bool, str | None]:
-    """Preserve key presence as well as its normalized string value."""
-    return key, key in metadata, _clean_text(metadata.get(key))
-
-
-def _artifact_source_contract_json_value(
-    metadata: dict[str, Any],
-    key: str,
-) -> tuple[str, bool, str | None]:
-    """Preserve one source configuration value with stable JSON identity."""
-    return (
-        key,
-        key in metadata,
-        _stable_identity_json(metadata.get(key)) if key in metadata else None,
-    )
-
-
-def _artifact_verification_source_ids(
-    publication_metadata: dict[str, Any],
-    dataset_id: str,
-    source_record: dict[str, Any],
-    *,
-    is_required: bool,
-) -> tuple[str, ...]:
-    raw_source_ids = publication_metadata.get("source_ids")
-    source_ids = (
-        tuple(sorted(_clean_text(value) or "" for value in raw_source_ids)) if isinstance(raw_source_ids, list) else ()
-    )
-    is_valid = bool(source_ids and all(source_ids) and len(source_ids) == len(set(source_ids)))
-    if is_valid:
-        return source_ids
-    if is_required:
-        raise RuntimeError("provider_directory_artifact_candidate_source_ids_invalid:" + dataset_id)
-    source_id = _clean_text(source_record.get("source_id"))
-    return (source_id,) if source_id else ()
-
-
-def _is_artifact_source_verification_profile_present(
-    source_record: dict[str, Any],
-) -> bool:
-    source_metadata = _source_metadata(source_record)
-    return bool(
-        "provider_directory_candidate_status" in source_metadata
-        or PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY in source_metadata
-    )
-
-
-def _source_contract_metadata_keys(
-    metadata: Mapping[str, Any],
-    *,
-    artifact: bool,
-) -> tuple[str, ...]:
-    """Preserve legacy tuples while binding explicit traversal controls."""
-
-    base_keys = ARTIFACT_SOURCE_CONTRACT_METADATA_KEYS if artifact else TWIN_ROOT_ACQUISITION_METADATA_KEYS
-    for key in (
-        "provider_directory_pagination_same_collection",
-        "provider_directory_opaque_cursor_census",
-        network_traversal.METADATA_KEY,
-    ):
-        if key in metadata:
-            base_keys += (key,)
-    is_subset_shape = bool(
-        metadata.get(CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD) == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-        and metadata.get(CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD) == SERVER_ISSUED_SUBSET_SEMANTICS
-    )
-    if not is_subset_shape:
-        return base_keys
-    subset_keys = (
-        SERVER_ISSUED_SUBSET_ARTIFACT_METADATA_KEYS if artifact else SERVER_ISSUED_SUBSET_ACQUISITION_METADATA_KEYS
-    )
-    if REVIEWED_ROOT_POLICY_METADATA_KEY in metadata:
-        subset_keys = subset_keys + (REVIEWED_ROOT_POLICY_METADATA_KEY,)
-    return base_keys + subset_keys
-
-
-def _is_reviewed_subset_source_metadata(metadata: Mapping[str, Any]) -> bool:
-    resources = metadata.get("provider_directory_server_issued_subset_resources")
-    start_urls = metadata.get(CURRENT_VERSION_CENSUS_START_URLS_FIELD)
-    return bool(
-        metadata.get("provider_directory_manual_only") is True
-        and type(resources) is list
-        and len(resources) == len(SERVER_ISSUED_SUBSET_RESOURCE_TYPES)
-        and set(resources) == set(SERVER_ISSUED_SUBSET_RESOURCE_TYPES)
-        and isinstance(start_urls, Mapping)
-        and set(start_urls) == set(SERVER_ISSUED_SUBSET_RESOURCE_TYPES)
-        and metadata.get(CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD) == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-        and metadata.get(CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD) == SERVER_ISSUED_SUBSET_SEMANTICS
-        and is_reviewed_subset_profile(
-            metadata.get(CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD),
-            tuple(metadata[CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD])
-            if type(metadata.get(CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD)) is list
-            else None,
-        )
-        and metadata.get(CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD) == SERVER_ISSUED_SUBSET_TRAVERSAL_VERSION
-        and metadata.get(CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD)
-        == SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION
-        and metadata.get(CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD)
-        == SERVER_ISSUED_SUBSET_SMILE_CONTINUATION_STRATEGY
-        and type(metadata.get(CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD)) is int
-        and 1 <= metadata[CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD] <= 1000
-        and bool(_clean_text(metadata.get(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY)))
-    )
-
-
-def _artifact_expected_verified_status(
-    source_metadata: dict[str, Any],
-    dataset_id: str,
-    completion_proof_required_version: int | None,
-    reviewed_root_policy: ReviewedRootPolicy | None,
-) -> tuple[ReviewedRootPolicy | None, str]:
-    if reviewed_root_policy is None and REVIEWED_ROOT_POLICY_METADATA_KEY in source_metadata:
-        try:
-            reviewed_root_policy = reviewed_root_policy_from_document(
-                source_metadata.get(REVIEWED_ROOT_POLICY_METADATA_KEY)
-            )
-        except ValueError as exc:
-            raise RuntimeError("provider_directory_artifact_reviewed_root_policy_invalid:" + dataset_id) from exc
-    expected_status = (
-        PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED
-        if reviewed_root_policy is not None
-        else (
-            PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED
-            if completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-            else PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED
-        )
-    )
-    return reviewed_root_policy, expected_status
-
-
-def _has_validated_artifact_verification_profile(
-    source_record: dict[str, Any],
-    dataset_id: str,
-    verification_campaign_id: str | None,
-    completion_proof_required_version: int | None,
-    reviewed_root_policy: ReviewedRootPolicy | None = None,
-) -> bool:
-    """Validate status and reviewed identity; return profile presence."""
-
-    has_verification_profile = _is_artifact_source_verification_profile_present(source_record)
-    source_metadata = _source_metadata(source_record)
-    _, expected_verified_status = _artifact_expected_verified_status(
-        source_metadata,
-        dataset_id,
-        completion_proof_required_version,
-        reviewed_root_policy,
-    )
-    if (
-        has_verification_profile
-        and _clean_text(source_metadata.get("provider_directory_candidate_status")) != expected_verified_status
-    ):
-        raise RuntimeError("provider_directory_artifact_candidate_status_not_verified:" + dataset_id)
-    is_subset = completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-    campaign = _clean_text(source_metadata.get(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY))
-    if is_subset and (not _is_reviewed_subset_source_metadata(source_metadata) or campaign != verification_campaign_id):
-        raise RuntimeError("provider_directory_artifact_subset_contract_invalid:" + dataset_id)
-    if completion_proof_required_version not in (
-        None,
-        SERVER_ISSUED_SUBSET_REQUIRED_VERSION,
-    ):
-        raise RuntimeError("provider_directory_artifact_subset_contract_invalid:" + dataset_id)
-    return has_verification_profile
-
-
-def _artifact_reviewed_root_policy(
-    source_record: Mapping[str, Any],
-    publication_metadata: Mapping[str, Any],
-    dataset_id: str,
-) -> ReviewedRootPolicy | None:
-    """Validate the explicit policy shared by source and dataset evidence."""
-
-    source_metadata = _source_metadata(dict(source_record))
-    has_source_policy = REVIEWED_ROOT_POLICY_METADATA_KEY in source_metadata
-    has_dataset_policy = REVIEWED_ROOT_POLICY_METADATA_KEY in publication_metadata
-    if has_source_policy != has_dataset_policy:
-        raise RuntimeError("provider_directory_artifact_reviewed_root_policy_changed:" + dataset_id)
-    if not has_source_policy:
-        return None
-    try:
-        source_policy = reviewed_root_policy_from_document(source_metadata.get(REVIEWED_ROOT_POLICY_METADATA_KEY))
-        dataset_policy = reviewed_root_policy_from_document(publication_metadata.get(REVIEWED_ROOT_POLICY_METADATA_KEY))
-    except ValueError as exc:
-        raise RuntimeError("provider_directory_artifact_reviewed_root_policy_invalid:" + dataset_id) from exc
-    if source_policy != dataset_policy:
-        raise RuntimeError("provider_directory_artifact_reviewed_root_policy_changed:" + dataset_id)
-    return source_policy
-
-
-def _artifact_dataset_root_policy(
-    publication_metadata: Mapping[str, Any],
-    dataset_id: str,
-) -> ReviewedRootPolicy | None:
-    """Parse only the immutable dataset policy for an incumbent artifact."""
-
-    if REVIEWED_ROOT_POLICY_METADATA_KEY not in publication_metadata:
-        return None
-    try:
-        return reviewed_root_policy_from_document(publication_metadata.get(REVIEWED_ROOT_POLICY_METADATA_KEY))
-    except ValueError as exc:
-        raise RuntimeError("provider_directory_artifact_reviewed_root_policy_invalid:" + dataset_id) from exc
-
-
-def _artifact_scope_source(
-    source_record: dict[str, Any],
-    completion_proof_cutoff: str | None,
-    recorded_expected_resources: tuple[str, ...] | None,
-    dataset_id: str,
-    *,
-    profile_required: bool,
-) -> dict[str, Any]:
-    """Reconstruct the source contract and validate its resource profile."""
-
-    scope_source = _artifact_source_with_subset_contract(source_record, completion_proof_cutoff)
-    current_expected_resources = _endpoint_dataset_expected_resources([scope_source])
-    if profile_required and (
-        recorded_expected_resources is None or current_expected_resources != recorded_expected_resources
-    ):
-        raise RuntimeError("provider_directory_artifact_candidate_resource_profile_changed:" + dataset_id)
-    return scope_source
-
-
-def _artifact_promotion_source_contract(
-    source_record: dict[str, Any],
-    publication_metadata: dict[str, Any],
-    recorded_expected_resources: tuple[str, ...] | None,
-    evidence: _ArtifactPromotionEvidence,
-) -> tuple[tuple[str, ...], tuple[Any, ...]]:
-    """Build and validate the current source contract for one promotion."""
-    has_verification_profile = _has_validated_artifact_verification_profile(
-        source_record,
-        evidence.dataset_id,
-        evidence.verification_campaign_id,
-        evidence.completion_proof_required_version,
-        evidence.reviewed_root_policy,
-    )
-    source_ids = _artifact_verification_source_ids(
-        publication_metadata,
-        evidence.dataset_id,
-        source_record,
-        is_required=has_verification_profile,
-    )
-    scope_source = _artifact_scope_source(
-        source_record,
-        evidence.completion_proof_cutoff,
-        recorded_expected_resources,
-        evidence.dataset_id,
-        profile_required=has_verification_profile,
-    )
-    contract = _artifact_source_verification_contract(
-        scope_source,
-        verification_campaign_id=evidence.verification_campaign_id,
-        verification_source_scope_hash=evidence.verification_source_scope_hash,
-        source_ids=source_ids,
-        completion_proof_cutoff=evidence.completion_proof_cutoff,
-    )
-    current_scope_hash = contract[-1][1]
-    if has_verification_profile and (
-        not evidence.verification_campaign_id
-        or not evidence.verification_source_scope_hash
-        or current_scope_hash != evidence.verification_source_scope_hash
-    ):
-        raise RuntimeError("provider_directory_artifact_candidate_source_scope_changed:" + evidence.dataset_id)
-    return source_ids, contract
-
-
-def _artifact_subset_contract_from_metadata(
-    source_id: str,
-    source_metadata: Mapping[str, Any],
-    completion_proof_cutoff: str,
-) -> CurrentVersionCensusContract:
-    """Reconstruct one reviewed v3 contract from durable metadata."""
-
-    resources = tuple(source_metadata["provider_directory_server_issued_subset_resources"])
-    expected_nonempty_resources = tuple(
-        source_metadata.get(
-            "provider_directory_expected_nonempty_resources",
-            (),
-        )
-    )
-    start_url_by_resource = source_metadata[CURRENT_VERSION_CENSUS_START_URLS_FIELD]
-    return CurrentVersionCensusContract(
-        source_id=source_id,
-        cutoff=completion_proof_cutoff,
-        resources=resources,
-        expected_nonempty_resources=expected_nonempty_resources,
-        start_urls=tuple((resource_type, start_url_by_resource[resource_type]) for resource_type in resources),
-        continuation_strategy=source_metadata[CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD],
-        strategy_version=source_metadata[CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD],
-        contract_version=source_metadata[CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD],
-        semantics=source_metadata[CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD],
-        page_count=source_metadata[CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD],
-        traversal_version=source_metadata[CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD],
-        canonicalization_version=source_metadata[CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD],
-        completion_scopes=tuple(source_metadata[CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD]),
-        campaign_id=_clean_text(source_metadata.get(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY)),
-    )
-
-
-def _artifact_source_with_subset_contract(
-    source_record: dict[str, Any],
-    completion_proof_cutoff: str | None,
-) -> dict[str, Any]:
-    """Reconstruct the admitted v3 contract from durable neutral identity."""
-
-    if completion_proof_cutoff is None:
-        return source_record
-    source_metadata = _source_metadata(source_record)
-    if not _is_reviewed_subset_source_metadata(source_metadata):
-        raise RuntimeError("provider_directory_artifact_subset_contract_invalid")
-    contract = _artifact_subset_contract_from_metadata(
-        _clean_text(source_record.get("source_id")) or "",
-        source_metadata,
-        completion_proof_cutoff,
-    )
-    if not contract.is_server_issued_subset_v3:
-        raise RuntimeError("provider_directory_artifact_subset_contract_invalid")
-    scoped_source_by_field = dict(source_record)
-    scoped_source_by_field[CURRENT_VERSION_CENSUS_CONTRACT_FIELD] = contract
-    return scoped_source_by_field
-
-
-def _artifact_current_source_scope_hashes(
-    source_record: dict[str, Any],
-    source_ids: tuple[str, ...],
-    completion_proof_cutoff: str | None,
-) -> tuple[str | None, str | None]:
-    """Return legacy checkpoint and reviewed verification scope hashes."""
-    scope_source = _artifact_source_with_subset_contract(
-        source_record,
-        completion_proof_cutoff,
-    )
-    checkpoint_identity = _pagination_checkpoint_scope_identity(
-        scope_source,
-        list(source_ids),
-    )
-    checkpoint_scope_hash = checkpoint_identity[1] if checkpoint_identity else None
-    if not (_is_artifact_source_verification_profile_present(source_record) and checkpoint_scope_hash):
-        return checkpoint_scope_hash, checkpoint_scope_hash
-    subset_scope_hash = _server_issued_subset_source_scope_hash(
-        [scope_source],
-        list(source_ids),
-    )
-    if subset_scope_hash is not None:
-        return checkpoint_scope_hash, subset_scope_hash
-    reviewed_scope_hash = _twin_root_verification_scope_hash(
-        [scope_source],
-        list(source_ids),
-        checkpoint_scope_hash,
-    )
-    return checkpoint_scope_hash, reviewed_scope_hash
-
-
-def _artifact_source_identity_fields(
-    source_metadata: dict[str, Any],
-) -> tuple[Any, ...]:
-    """Return the legacy-or-v3 source configuration identity fields."""
-
-    return tuple(
-        _artifact_source_contract_json_value(source_metadata, key)
-        for key in _source_contract_metadata_keys(
-            source_metadata,
-            artifact=True,
-        )
-    )
-
-
-def _artifact_source_verification_contract(
-    source_record: dict[str, Any],
-    *,
-    verification_campaign_id: str | None,
-    verification_source_scope_hash: str | None,
-    source_ids: tuple[str, ...],
-    completion_proof_cutoff: str | None,
-) -> tuple[Any, ...]:
-    """Freeze source admission and acquisition config used by an artifact."""
-    contract_source = _artifact_source_with_subset_contract(
-        source_record,
-        completion_proof_cutoff,
-    )
-    source_metadata = _source_metadata(contract_source)
-    checkpoint_scope_hash, current_verification_scope_hash = _artifact_current_source_scope_hashes(
-        contract_source,
-        source_ids,
-        completion_proof_cutoff,
-    )
-    return (
-        "provider-directory-artifact-source-contract-v1",
-        _artifact_source_contract_metadata_value(
-            source_metadata,
-            "provider_directory_candidate_status",
-        ),
-        _artifact_source_contract_metadata_value(
-            source_metadata,
-            PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY,
-        ),
-        _artifact_source_contract_metadata_value(
-            source_metadata,
-            PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY,
-        ),
-        ("dataset_verification_campaign_id", verification_campaign_id),
-        (
-            "dataset_verification_source_scope_hash",
-            verification_source_scope_hash,
-        ),
-        (
-            "current_expected_resources",
-            _endpoint_dataset_expected_resources([contract_source]),
-        ),
-        *_artifact_source_identity_fields(source_metadata),
-        ("acquisition_config", _resource_import_group_key(contract_source)),
-        (
-            "current_checkpoint_source_scope_hash",
-            checkpoint_scope_hash,
-        ),
-        (
-            "current_verification_source_scope_hash",
-            current_verification_scope_hash,
-        ),
-    )
-
-
-def _artifact_dataset_profiles_from_row(
-    dataset_row_map: dict[str, Any],
-    dataset_id: str,
-) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...] | None]:
-    selected_resources = _artifact_dataset_resource_profile(
-        dataset_row_map.get("selected_resources"),
-        dataset_id=dataset_id,
-        field_name="selected_resources",
-    )
-    raw_recorded_expected_resources = dataset_row_map.get("recorded_expected_resources")
-    if raw_recorded_expected_resources is None:
-        source_record = _json_object(dataset_row_map.get("source_record_json"))
-        expected_resources = _endpoint_dataset_expected_resources([source_record])
-        recorded_expected_resources = None
-    else:
-        recorded_expected_resources = _artifact_dataset_resource_profile(
-            raw_recorded_expected_resources,
-            dataset_id=dataset_id,
-            field_name="expected_resources",
-        )
-        expected_resources = recorded_expected_resources
-    return (
-        selected_resources,
-        expected_resources,
-        recorded_expected_resources,
-    )
-
-
-def _artifact_candidate_proof_fields(
-    dataset_row_map: Mapping[str, Any],
-    dataset_id: str,
-    *,
-    promotion_required: bool,
-) -> tuple[str | None, str | None, dict[str, Any]]:
-    """Validate and return the row proof fields required for promotion."""
-
-    publication_metadata = _json_object(dataset_row_map.get("publication_metadata_json"))
-    dataset_hash = _clean_text(dataset_row_map.get("dataset_hash"))
-    validated_at_value = dataset_row_map.get("validated_at")
-    validated_at = str(validated_at_value) if validated_at_value is not None else None
-    if promotion_required and (not dataset_hash or validated_at is None or not publication_metadata):
-        raise RuntimeError("provider_directory_artifact_validated_candidate_proof_invalid:" + dataset_id)
-    return dataset_hash, validated_at, publication_metadata
-
-
-def _artifact_publication_metadata_hash_from_row(
-    dataset_row_map: Mapping[str, Any],
-    publication_metadata: Mapping[str, Any],
-) -> str:
-    """Require an exact server digest or hash one legacy direct row."""
-
-    if is_source_storage_required() and (
-        dataset_row_map.get("normalized_receipt_present") is True or "publication_metadata_hash" not in dataset_row_map
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_publication_metadata_hash_invalid")
-    if dataset_row_map.get("normalized_receipt_present") is True:
-        content_proof_contract_id = dataset_row_map.get("content_proof_contract_id")
-        content_proof_sha256 = dataset_row_map.get("content_proof_sha256")
-        if (
-            type(content_proof_contract_id) is not str
-            or not content_proof_contract_id
-            or type(content_proof_sha256) is not str
-            or re.fullmatch(r"[0-9a-f]{64}", content_proof_sha256) is None
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_publication_metadata_hash_invalid")
-        return subset_payload_sha256(
-            {
-                "contract_id": (PROVIDER_DIRECTORY_ARTIFACT_SELECTION_RECEIPT_CONTRACT_ID),
-                "publication_metadata": dict(publication_metadata),
-                "content_proof_contract_id": content_proof_contract_id,
-                "content_proof_sha256": content_proof_sha256,
-            }
-        )
-    if "publication_metadata_hash" not in dataset_row_map:
-        return _identity_hash(publication_metadata)
-    metadata_hash = dataset_row_map.get("publication_metadata_hash")
-    if type(metadata_hash) is not str or re.fullmatch(r"[0-9a-f]{64}", metadata_hash) is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_publication_metadata_hash_invalid")
-    return metadata_hash
-
-
-def _artifact_completion_state_from_row(
-    dataset_row_map: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Return the direct completion marker and proof identity fields."""
-
-    marker = dataset_row_map.get("completion_proof_required_version")
-    completion_proof_cutoff = (
-        _clean_text(dataset_row_map.get("completion_proof_cutoff"))
-        if "completion_proof_cutoff" in dataset_row_map
-        else _clean_text(_json_object(dataset_row_map.get("completion_proof_json")).get("cutoff"))
-    )
-    return {
-        "completion_proof_required_version": (int(marker) if marker is not None else None),
-        "completion_proof_sha256": _clean_text(dataset_row_map.get("completion_proof_sha256")),
-        "completion_proof_cutoff": completion_proof_cutoff,
-    }
-
-
-def _artifact_dataset_scoped_state_from_row(
-    dataset_row_map: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Return exact dataset admission identity fields used only by Profile."""
-
-    cohort_complete = dataset_row_map.get("dataset_scoped_cohort_complete")
-    retry_exhausted = dataset_row_map.get("dataset_scoped_retry_exhausted_count")
-    semantic_as_of = _clean_text(dataset_row_map.get("dataset_scoped_projection_as_of"))
-    if dataset_row_map.get("source_id") == "cms-npd":
-        semantic_as_of = _dataset_semantic_projection_as_of(
-            dataset_row_map, _dataset_resource_hash_contract(dataset_row_map)
-        )
-    return {
-        "dataset_scoped_ready": (dataset_row_map.get("dataset_scoped_ready") is True),
-        "dataset_scoped_variant": _clean_text(dataset_row_map.get("dataset_scoped_variant")),
-        "dataset_scoped_cohort_complete": cohort_complete if type(cohort_complete) is bool else None,
-        "dataset_scoped_retry_exhausted_count": retry_exhausted if type(retry_exhausted) is int else None,
-        "semantic_projection_as_of": semantic_as_of,
-        "source_authority_id": _clean_text(dataset_row_map.get("dataset_scoped_authority_id")),
-        "admission_id": _clean_text(dataset_row_map.get("dataset_scoped_admission_id")),
-        "operation_key": _clean_text(dataset_row_map.get("dataset_scoped_operation_key")),
-    }
-
-
-def _artifact_dataset_authority_state_from_row(
-    dataset_row_map: Mapping[str, Any],
-    publication_metadata: Mapping[str, Any],
-) -> dict[str, Any]:
-    return {
-        "publication_metadata_hash": _artifact_publication_metadata_hash_from_row(
-            dataset_row_map,
-            publication_metadata,
-        ),
-        "content_proof_admission_sha256": _clean_text(dataset_row_map.get("content_proof_admission_sha256")),
-        "normalized_receipt_present": (dataset_row_map.get("normalized_receipt_present") is True),
-        "generic_admission_sealed": (dataset_row_map.get("generic_admission_sealed") is True),
-        "artifact_selection_receipt_present": (dataset_row_map.get("artifact_selection_receipt_present") is True),
-    }
-
-
-def _artifact_dataset_state_from_row(
-    dataset_row_map: dict[str, Any],
-    dataset_id: str,
-    endpoint_id: str,
-) -> dict[str, Any]:
-    """Validate and project artifact lifecycle and completion state."""
-
-    selection_state = _artifact_dataset_selection_from_row(
-        dataset_row_map,
-        dataset_id,
-        endpoint_id,
-    )
-    should_promote_on_cutover = selection_state["should_promote_on_cutover"]
-    should_reconcile_source_alias = selection_state["should_reconcile_source_alias"]
-    dataset_hash, validated_at, publication_metadata = _artifact_candidate_proof_fields(
-        dataset_row_map,
-        dataset_id,
-        promotion_required=should_promote_on_cutover,
-    )
-    return {
-        "status": selection_state["status"],
-        "is_current": selection_state["is_current"],
-        "previous_dataset_id": selection_state["previous_dataset_id"],
-        "expected_incumbent_dataset_id": (selection_state["current_dataset_id"] if should_promote_on_cutover else None),
-        "promote_on_cutover": should_promote_on_cutover,
-        "reconcile_source_alias_on_cutover": (should_reconcile_source_alias),
-        "dataset_hash": dataset_hash,
-        "resource_count": (
-            int(dataset_row_map.get("resource_count")) if dataset_row_map.get("resource_count") is not None else None
-        ),
-        "validated_at": validated_at,
-        "published_at": selection_state["published_at"],
-        **_artifact_dataset_authority_state_from_row(
-            dataset_row_map,
-            publication_metadata,
-        ),
-        **_artifact_dataset_scoped_state_from_row(dataset_row_map),
-        **_artifact_completion_state_from_row(dataset_row_map),
-    }
-
-
-def _artifact_dataset_selection_from_row(
-    dataset_row_map: dict[str, Any],
-    dataset_id: str,
-    endpoint_id: str,
-) -> dict[str, Any]:
-    status = _clean_text(dataset_row_map.get("status")) or ENDPOINT_DATASET_PUBLISHED
-    is_current = dataset_row_map.get("is_current")
-    if not isinstance(is_current, bool):
-        is_current = status == ENDPOINT_DATASET_PUBLISHED
-    should_promote_on_cutover = bool(dataset_row_map.get("promote_on_cutover"))
-    should_reconcile_source_alias = bool(dataset_row_map.get("reconcile_source_alias_on_cutover"))
-    current_dataset_count = int(
-        dataset_row_map.get("current_dataset_count")
-        if dataset_row_map.get("current_dataset_count") is not None
-        else (1 if is_current else 0)
-    )
-    current_dataset_id = _clean_text(dataset_row_map.get("current_dataset_id"))
-    if current_dataset_id is None and is_current:
-        current_dataset_id = dataset_id
-    validated_candidate_count = int(
-        dataset_row_map.get("validated_candidate_count")
-        if dataset_row_map.get("validated_candidate_count") is not None
-        else (1 if should_promote_on_cutover else 0)
-    )
-    previous_dataset_id = _clean_text(dataset_row_map.get("previous_dataset_id"))
-    selection_state_map = {
-        "status": status,
-        "is_current": is_current,
-        "should_promote_on_cutover": should_promote_on_cutover,
-        "should_reconcile_source_alias": should_reconcile_source_alias,
-        "current_dataset_count": current_dataset_count,
-        "current_dataset_id": current_dataset_id,
-        "validated_candidate_count": validated_candidate_count,
-        "previous_dataset_id": previous_dataset_id,
-        "published_at": (
-            str(dataset_row_map["published_at"])
-            if dataset_row_map.get("source_id") == "cms-npd"
-            and status == ENDPOINT_DATASET_PUBLISHED
-            and is_current is False
-            and dataset_row_map.get("published_at") is not None
-            and dataset_row_map.get("superseded_at") is None
-            else None
-        ),
-    }
-    _assert_artifact_dataset_selection_state(
-        selection_state_map,
-        dataset_id,
-        endpoint_id,
-    )
-    return selection_state_map
-
-
-def _assert_artifact_dataset_selection_state(
-    selection_state: dict[str, Any],
-    dataset_id: str,
-    endpoint_id: str,
-) -> None:
-    cms_desired_fence.require_dataset_selection_state(sys.modules[__name__], selection_state, dataset_id, endpoint_id)
-
-
-def _validate_provider_directory_artifact_datasets(
-    dataset_rows: list[Any],
-    requested_source_ids: list[str],
-    *,
-    should_select_validated_candidates: bool = False,
-) -> ProviderDirectoryArtifactDatasetFence:
-    """Turn a current-dataset query result into one exact alias fence."""
-    rows_by_source_id = _artifact_dataset_rows_by_source(dataset_rows)
-    selected_source_ids = _artifact_dataset_source_ids(
-        rows_by_source_id,
-        requested_source_ids,
-    )
-    selected_datasets = [
-        _artifact_dataset_for_source(source_id, rows_by_source_id[source_id]) for source_id in selected_source_ids
-    ]
-    _assert_artifact_endpoint_consistency(selected_datasets)
-    return ProviderDirectoryArtifactDatasetFence(
-        tuple(selected_datasets),
-        should_select_validated_candidates=(should_select_validated_candidates),
-    )
-
-
-def _artifact_dataset_rows_by_source(
-    dataset_rows: list[Any],
-) -> dict[str, list[Any]]:
-    rows_by_source_id: dict[str, list[Any]] = {}
-    for dataset_row in dataset_rows:
-        source_id = _clean_text(_pagination_checkpoint_row_mapping(dataset_row).get("source_id"))
-        if source_id:
-            rows_by_source_id.setdefault(source_id, []).append(dataset_row)
-    return rows_by_source_id
-
-
-def _artifact_dataset_source_ids(
-    rows_by_source_id: dict[str, list[Any]],
-    requested_source_ids: list[str],
-) -> list[str]:
-    missing_requested_aliases = [source_id for source_id in requested_source_ids if source_id not in rows_by_source_id]
-    if missing_requested_aliases:
-        raise RuntimeError("provider_directory_artifact_source_alias_missing:" + ",".join(missing_requested_aliases))
-    selected_source_ids = list(requested_source_ids) if requested_source_ids else sorted(rows_by_source_id)
-    if not selected_source_ids:
-        raise RuntimeError("provider_directory_artifact_source_aliases_empty")
-    return selected_source_ids
-
-
-def _artifact_dataset_for_source(
-    source_id: str,
-    dataset_rows: list[Any],
-) -> ProviderDirectoryArtifactDataset:
-    """Build a promotion candidate only after full proof validation."""
-
-    candidates = [
-        dataset
-        for dataset_row in dataset_rows
-        if (dataset := _provider_directory_artifact_dataset_from_row(dataset_row)) is not None
-    ]
-    if not candidates:
-        raise RuntimeError(f"provider_directory_artifact_current_dataset_missing:{source_id}")
-    if len({candidate.dataset_id for candidate in candidates}) != 1 or len(candidates) != 1:
-        raise RuntimeError(f"provider_directory_artifact_current_dataset_ambiguous:{source_id}")
-    return candidates[0]
-
-
-def _assert_artifact_endpoint_consistency(
-    selected_datasets: list[ProviderDirectoryArtifactDataset],
-) -> None:
-    """Require every alias of an endpoint to carry one exact selection."""
-    identity_by_endpoint_id: dict[str, tuple[Any, ...]] = {}
-    for dataset in selected_datasets:
-        selection_identity = _artifact_endpoint_selection_identity(dataset)
-        incumbent_identity = identity_by_endpoint_id.setdefault(
-            dataset.endpoint_id,
-            selection_identity,
-        )
-        if incumbent_identity == selection_identity:
-            continue
-        if incumbent_identity[0] != dataset.dataset_id:
-            raise RuntimeError("provider_directory_artifact_endpoint_dataset_ambiguous:" + dataset.endpoint_id)
-        raise RuntimeError("provider_directory_artifact_endpoint_metadata_ambiguous:" + dataset.endpoint_id)
-
-
-def _artifact_endpoint_selection_identity(
-    dataset: ProviderDirectoryArtifactDataset,
-) -> tuple[Any, ...]:
-    return (
-        dataset.dataset_id,
-        dataset.selected_resources,
-        dataset.artifact_resources,
-        dataset.expected_resources,
-        dataset.recorded_expected_resources,
-        dataset.status,
-        dataset.is_current,
-        dataset.previous_dataset_id,
-        dataset.expected_incumbent_dataset_id,
-        dataset.promote_on_cutover,
-        dataset.reconcile_source_alias_on_cutover,
-        dataset.dataset_hash,
-        dataset.resource_count,
-        dataset.validated_at,
-        dataset.publication_metadata_hash,
-        dataset.completion_proof_required_version,
-        dataset.completion_proof_sha256,
-        dataset.completion_proof_cutoff,
-        dataset.source_verification_contract_hash,
-        dataset.dataset_scoped_ready,
-        dataset.dataset_scoped_variant,
-        dataset.dataset_scoped_cohort_complete,
-        dataset.dataset_scoped_retry_exhausted_count,
-        dataset.semantic_projection_as_of,
-        dataset.source_authority_id,
-        dataset.admission_id,
-        dataset.operation_key,
-        dataset.published_at,
-        dataset.storage_schema,
-    )
-
-
-async def _hydrate_legacy_artifact_dataset_rows(
-    dataset_rows: list[Any],
-) -> list[dict[str, Any]]:
-    """Normalize selected rows already validated by the bounded SQL projection."""
-
-    return [dict(_pagination_checkpoint_row_mapping(dataset_row)) for dataset_row in dataset_rows]
-
-
-def _artifact_payload_relation(schema: str, model: Any, datasets=()) -> str:
-    """Overlay exact selected editions without consulting the later current pointer."""
-    return named_source_editions.artifact_payload_relation(sys.modules[__name__], schema, model, datasets)
-
-
-def _artifact_selection_snapshot(source_ids=None):
-    """Resolve named pointers and selected headers in the caller's one snapshot."""
-    return named_source_editions.artifact_selection_snapshot(sys.modules[__name__], source_ids)
-
-
-async def _resolve_provider_directory_artifact_datasets(
-    source_ids: list[str] | tuple[str, ...] | None,
-    *,
-    should_select_validated_candidates: bool = False,
-    allow_published_replacement: bool = False,
-) -> ProviderDirectoryArtifactDatasetFence:
-    return await named_source_editions.resolve_artifact_datasets(
-        sys.modules[__name__],
-        source_ids,
-        should_select_validated_candidates=should_select_validated_candidates,
-        allow_published_replacement=allow_published_replacement,
-    )
-
-
-async def ensure_provider_directory_published_source_alias(
-    *,
-    source_id: str,
-    expected_dataset_id: str,
-    expected_root_run_id: str,
-) -> None:
-    """Reconcile one proven published alias under its exact dataset fence."""
-
-    fence = await _resolve_provider_directory_artifact_datasets(
-        [source_id],
-        should_select_validated_candidates=False,
-    )
-    if len(fence.datasets) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_published_source_alias_fence_changed")
-    dataset = fence.datasets[0]
-    if (
-        dataset.source_id != source_id
-        or dataset.dataset_id != expected_dataset_id
-        or dataset.evidence_run_id != expected_root_run_id
-        or dataset.status != ENDPOINT_DATASET_PUBLISHED
-        or dataset.is_current is not True
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_published_source_alias_fence_changed")
-    if dataset.reconcile_source_alias_on_cutover:
-        async with db.transaction():
-            await _lock_and_verify_artifact_dataset_fence(fence)
-            await _cutover_provider_directory_artifact_sources(fence)
-
-
-def _reviewed_promotion_dataset_by_source_id(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> dict[str, ProviderDirectoryArtifactDataset]:
-    dataset_by_source_id: dict[str, ProviderDirectoryArtifactDataset] = {}
-    for dataset in fence.source_alias_cutover_datasets:
-        expected_verified_status = (
-            PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED
-            if dataset.reviewed_root_policy is not None
-            else (
-                PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED
-                if dataset.completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-                else PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED
-            )
-        )
-        if not (
-            dataset.verification_source_status == expected_verified_status
-            and dataset.verification_campaign_id
-            and dataset.verification_source_scope_hash
-            and dataset.verification_source_ids
-            and (
-                (
-                    dataset.completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-                    and dataset.completion_proof_sha256 is not None
-                )
-                or (dataset.completion_proof_required_version is None and dataset.completion_proof_sha256 is None)
-            )
-        ):
-            continue
-        for source_id in dataset.verification_source_ids:
-            incumbent = dataset_by_source_id.setdefault(source_id, dataset)
-            if incumbent.dataset_id != dataset.dataset_id:
-                raise RuntimeError("provider_directory_artifact_promotion_source_ambiguous:" + source_id)
-    return dataset_by_source_id
-
-
-def _validated_artifact_promotion_source(
-    dataset: ProviderDirectoryArtifactDataset,
-    source_row: Any,
-) -> tuple[str, str, dict[str, Any]]:
-    source_row_map = _pagination_checkpoint_row_mapping(source_row)
-    source_id = _clean_text(source_row_map.get("source_id"))
-    serving_endpoint_id = _clean_text(source_row_map.get("endpoint_id"))
-    source_record = _json_object(source_row_map.get("source_record_json"))
-    source_metadata = _source_metadata(source_record)
-    source_root_policy = _artifact_reviewed_root_policy(
-        source_record,
-        (
-            {REVIEWED_ROOT_POLICY_METADATA_KEY: dataset.reviewed_root_policy.document()}
-            if dataset.reviewed_root_policy is not None
-            else {}
-        ),
-        dataset.dataset_id,
-    )
-    scope_source = _artifact_source_with_subset_contract(
-        source_record,
-        dataset.completion_proof_cutoff,
-    )
-    if (
-        not source_id
-        or not serving_endpoint_id
-        or _clean_text(source_metadata.get("provider_directory_candidate_status")) != dataset.verification_source_status
-        or _clean_text(source_metadata.get(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY))
-        != dataset.verification_campaign_id
-        or _clean_text(source_metadata.get(PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY)) != dataset.endpoint_id
-        or _endpoint_dataset_expected_resources([scope_source]) != dataset.recorded_expected_resources
-        or source_root_policy != dataset.reviewed_root_policy
-    ):
-        raise RuntimeError("provider_directory_artifact_promotion_source_contract_invalid:" + (source_id or "missing"))
-    return source_id, serving_endpoint_id, scope_source
-
-
-def _artifact_promotion_alias_from_row(
-    dataset: ProviderDirectoryArtifactDataset,
-    source_row: Any,
-) -> ProviderDirectoryArtifactDataset:
-    """Bind one locked source alias to its reviewed promotion contract."""
-
-    source_id, serving_endpoint_id, scope_source = _validated_artifact_promotion_source(dataset, source_row)
-    source_contract = _artifact_source_verification_contract(
-        scope_source,
-        verification_campaign_id=dataset.verification_campaign_id,
-        verification_source_scope_hash=dataset.verification_source_scope_hash,
-        source_ids=dataset.verification_source_ids,
-        completion_proof_cutoff=dataset.completion_proof_cutoff,
-    )
-    if source_contract[-1][1] != dataset.verification_source_scope_hash:
-        raise RuntimeError("provider_directory_artifact_promotion_source_scope_changed:" + source_id)
-    return replace(
-        dataset,
-        source_id=source_id,
-        serving_endpoint_id=serving_endpoint_id,
-        source_verification_contract=source_contract,
-        source_verification_contract_hash=_identity_hash(source_contract),
-    )
-
-
-async def _expand_reviewed_artifact_promotion_aliases(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> ProviderDirectoryArtifactDatasetFence:
-    dataset_by_source_id = _reviewed_promotion_dataset_by_source_id(fence)
-    if not dataset_by_source_id:
-        return fence
-    source_ref = _qt(_schema(), ProviderDirectorySource.__tablename__)
-    source_rows = await db.all(
-        f"""
-        SELECT source_id, endpoint_id, to_jsonb(source) AS source_record_json
-          FROM {source_ref} AS source
-         WHERE source_id = ANY(CAST(:source_ids AS varchar[]))
-         ORDER BY source_id;
-        """,
-        source_ids=sorted(dataset_by_source_id),
-    )
-    promotion_aliases = tuple(
-        _artifact_promotion_alias_from_row(
-            dataset_by_source_id[source_id],
-            source_row,
-        )
-        for source_row in source_rows
-        if (source_id := _clean_text(_pagination_checkpoint_row_mapping(source_row).get("source_id")))
-        and source_id in dataset_by_source_id
-    )
-    if {alias.source_id for alias in promotion_aliases} != set(dataset_by_source_id):
-        raise RuntimeError("provider_directory_artifact_promotion_source_alias_missing")
-    return replace(fence, promotion_aliases=promotion_aliases)
-
-
-def _should_select_validated_artifacts(
-    publish_artifacts_targets: set[str] | None,
-) -> bool:
-    """Select validated data only for a complete non-Profile serving bundle.
-
-    Profile publication uses its separately attested global selection and
-    capacity contract. Corroboration is an optional consumer of the serving
-    bundle, so neither target may prevent the bundle from making a reviewed
-    dataset current.
-    """
-    if publish_artifacts_targets is None:
-        return True
-    required_targets = set(PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS) - {
-        "corroboration",
-        "profile",
-    }
-    return required_targets.issubset(publish_artifacts_targets)
-
-
-def _provider_directory_dataset_artifact_targets(
-    publish_artifacts_targets: set[str] | None,
-    *,
-    publish_corroboration: bool,
-) -> tuple[str, ...]:
-    targets = [
-        target
-        for target in PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS
-        if is_provider_directory_publish_target_enabled(publish_artifacts_targets, target)
-        and (target != "corroboration" or publish_corroboration)
-    ]
-    return tuple(targets)
-
-
-def _assert_provider_directory_artifact_target_dependencies(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    publish_artifacts_targets: set[str] | None,
-    publish_corroboration: bool,
-) -> None:
-    """Reject a target before scoped rows could omit its required evidence."""
-    enabled_targets = _provider_directory_dataset_artifact_targets(
-        publish_artifacts_targets,
-        publish_corroboration=publish_corroboration,
-    )
-    for target in enabled_targets:
-        missing_prerequisites = [
-            prerequisite_target
-            for prerequisite_target in PROVIDER_DIRECTORY_ARTIFACT_TARGET_PREREQUISITES.get(target, ())
-            if prerequisite_target not in enabled_targets
-        ]
-        if missing_prerequisites:
-            raise RuntimeError(
-                f"provider_directory_artifact_{target}_prerequisites_missing:" + ",".join(missing_prerequisites)
-            )
-    violations = _artifact_dataset_profile_violations(fence)
-    violations.extend(_collect_artifact_target_dependency_violations(fence, enabled_targets))
-    if violations:
-        raise RuntimeError("provider_directory_artifact_target_dependencies_missing:" + ";".join(violations))
-
-
-def resolve_provider_directory_artifact_repair_targets(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: tuple[str, ...] | frozenset[str],
-    *,
-    configured_targets: set[str] | None = None,
-    publish_corroboration: bool = True,
-) -> tuple[str, ...]:
-    """Close the existing target dependencies without widening the repair selector."""
-    selected_resources = frozenset(resource_types)
-    if not selected_resources <= set(RESOURCE_MODELS_BY_TYPE):
-        raise ValueError("provider_directory_artifact_repair_resources_invalid")
-    if configured_targets is not None and not configured_targets <= set(PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS):
-        raise ValueError("provider_directory_artifact_repair_targets_invalid")
-    allowed_targets = set(
-        _provider_directory_dataset_artifact_targets(
-            configured_targets,
-            publish_corroboration=publish_corroboration,
-        )
-    )
-    repair_targets = {
-        artifact_target
-        for artifact_target in allowed_targets
-        if selected_resources.intersection(PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_TYPES[artifact_target])
-    }
-    pending_targets = list(repair_targets)
-    while pending_targets:
-        for prerequisite in PROVIDER_DIRECTORY_ARTIFACT_TARGET_PREREQUISITES.get(pending_targets.pop(), ()):
-            if prerequisite not in allowed_targets:
-                raise RuntimeError("provider_directory_artifact_repair_prerequisite_disabled:" + prerequisite)
-            if prerequisite not in repair_targets:
-                repair_targets.add(prerequisite)
-                pending_targets.append(prerequisite)
-    ordered_targets = tuple(
-        artifact_target
-        for artifact_target in PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS
-        if artifact_target in repair_targets
-    )
-    _assert_provider_directory_artifact_target_dependencies(
-        fence,
-        publish_artifacts_targets=set(ordered_targets),
-        publish_corroboration=publish_corroboration,
-    )
-    return ordered_targets
-
-
-def _artifact_dataset_profile_violations(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> list[str]:
-    """Return current datasets that cover less than their source profile."""
-    violations: list[str] = []
-    for dataset in fence.datasets:
-        if dataset.selected_resources != dataset.expected_resources:
-            violations.append(
-                ":".join(
-                    (
-                        "dataset_profile",
-                        dataset.source_id,
-                        dataset.endpoint_id,
-                        dataset.dataset_id,
-                        ",".join(dataset.selected_resources),
-                        ",".join(dataset.expected_resources),
-                    )
-                )
-            )
-        if (
-            dataset.recorded_expected_resources is not None
-            and dataset.recorded_expected_resources != dataset.expected_resources
-        ):
-            violations.append(
-                ":".join(
-                    (
-                        "dataset_recorded_profile",
-                        dataset.source_id,
-                        dataset.endpoint_id,
-                        dataset.dataset_id,
-                        ",".join(dataset.recorded_expected_resources),
-                        ",".join(dataset.expected_resources),
-                    )
-                )
-            )
-    return violations
-
-
-def _provider_directory_artifact_resource_types(
-    publish_artifacts_targets: set[str] | None,
-    *,
-    publish_corroboration: bool,
-) -> frozenset[str]:
-    """Return the immutable resource types read by enabled artifact targets."""
-    enabled_targets = _provider_directory_dataset_artifact_targets(
-        publish_artifacts_targets,
-        publish_corroboration=publish_corroboration,
-    )
-    return frozenset().union(*(PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_TYPES[target] for target in enabled_targets))
-
-
-def _collect_artifact_target_dependency_violations(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    enabled_targets: tuple[str, ...],
-) -> list[str]:
-    """Return source-specific artifact paths missing a complete alternative."""
-    violations: list[str] = []
-    sorted_datasets = sorted(
-        fence.datasets,
-        key=lambda dataset: (
-            dataset.source_id,
-            dataset.endpoint_id,
-            dataset.dataset_id,
-        ),
-    )
-    for artifact_target in enabled_targets:
-        for dataset in sorted_datasets:
-            violation = _artifact_target_dependency_violation(
-                artifact_target,
-                dataset,
-            )
-            if violation:
-                violations.append(violation)
-    return violations
-
-
-def _artifact_target_dependency_violation(
-    artifact_target: str,
-    dataset: ProviderDirectoryArtifactDataset,
-) -> str | None:
-    """Return one missing dependency; roots decide applicability, the overlay may use sealed-proof linked families."""
-    alternatives = PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_ALTERNATIVES[artifact_target]
-    resources = set(dataset.selected_resources)
-    covered = set(dataset.artifact_resources) if artifact_target == "address_overlay" else resources
-    if artifact_target == "corroboration" and "InsurancePlan" not in resources:
-        return None
-    if not resources.intersection(set().union(*alternatives)):
-        return None
-    if any(alternative.issubset(covered) for alternative in alternatives):
-        return None
-    return ":".join(
-        (
-            artifact_target,
-            dataset.source_id,
-            dataset.endpoint_id,
-            dataset.dataset_id,
-            "|".join(",".join(sorted(alternative)) for alternative in alternatives),
-        )
-    )
-
-
-def _provider_directory_artifact_scope_row_limit() -> int:
-    configured = _positive_int(os.getenv("HLTHPRT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_MAX_PROJECTED_ROWS"))
-    return configured or DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_MAX_PROJECTED_ROWS
-
-
-def _provider_directory_artifact_scope_batch_size() -> int:
-    return max(1, DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_BATCH_SIZE)
-
-
-def _provider_directory_positive_config(
-    env_name: str,
-    default_value: int,
-) -> tuple[int, bool]:
-    raw_value = os.getenv(env_name)
-    if raw_value is None or raw_value == "":
-        return default_value, False
-    configured_value = _positive_int(raw_value)
-    if configured_value is None:
-        raise RuntimeError("provider_directory_positive_config_invalid:" + env_name)
-    return configured_value, True
-
-
-def _provider_directory_database_pool_capacity() -> int:
-    capacity, _ = _provider_directory_positive_config(
-        "HLTHPRT_DB_POOL_MAX_SIZE",
-        5,
-    )
-    return capacity
-
-
-def _provider_directory_artifact_scope_workers() -> int:
-    capacity_admission = _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get()
-    if capacity_admission is not None:
-        return int(capacity_admission.geometry.artifact_scope_worker_count)
-    is_explicitly_configured = ARTIFACT_SCOPE_WORKERS_OVERRIDE is not None
-    requested_workers = (
-        DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS
-        if ARTIFACT_SCOPE_WORKERS_OVERRIDE is None
-        else ARTIFACT_SCOPE_WORKERS_OVERRIDE
-    )
-    admitted_workers = min(
-        MAX_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS,
-        _provider_directory_database_pool_capacity() - 2,
-    )
-    if admitted_workers < 1 or (is_explicitly_configured and requested_workers > admitted_workers):
-        raise RuntimeError("provider_directory_artifact_scope_worker_capacity_exceeded")
-    return min(requested_workers, admitted_workers)
-
-
-def _artifact_scope_alias_counts(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> dict[str, int]:
-    """Count source aliases represented by each immutable dataset."""
-    alias_count_by_dataset_id: dict[str, int] = {}
-    for dataset in fence.datasets:
-        alias_count_by_dataset_id[dataset.dataset_id] = alias_count_by_dataset_id.get(dataset.dataset_id, 0) + 1
-    return alias_count_by_dataset_id
-
-
-def _artifact_scope_resource_pairs(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-) -> list[tuple[str, str]]:
-    """Return validated dataset and resource pairs needed by this publish."""
-    return sorted(
-        {
-            (dataset.dataset_id, resource_type)
-            for dataset in fence.datasets
-            for resource_type in dataset.artifact_resources
-            if resource_type in resource_types
-        }
-    )
-
-
-async def _artifact_scope_resource_rows(
-    dataset_resource_pairs: list[tuple[str, str]],
-) -> list[Any]:
-    """Count immutable rows for the exact validated dataset profile."""
-    if not dataset_resource_pairs:
-        return []
-    return await db.all(
-        f"""
-        WITH selected(dataset_id, resource_type) AS (SELECT * FROM unnest(CAST(:dataset_ids AS varchar[]), CAST(:resource_types AS varchar[])))
-        SELECT resource.dataset_id, resource.resource_type, COUNT(*)::bigint AS resource_rows
-          FROM {_qt(_schema(), ProviderDirectoryDatasetResource.__tablename__)} AS resource
-          JOIN selected ON selected.dataset_id = resource.dataset_id AND selected.resource_type = resource.resource_type
-         WHERE resource.dataset_id = ANY(CAST(:dataset_ids AS varchar[]))
-         GROUP BY resource.dataset_id, resource.resource_type
-         ORDER BY resource.dataset_id, resource.resource_type;
-        """,
-        dataset_ids=[pair[0] for pair in dataset_resource_pairs],
-        resource_types=[pair[1] for pair in dataset_resource_pairs],
-    )
-
-
-def _artifact_scope_projection_summary(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    alias_count_by_dataset_id: dict[str, int],
-    resource_rows: list[Any],
-) -> dict[str, Any]:
-    """Summarize row and alias amplification before materialization."""
-    dataset_rows = 0
-    projected_rows = 0
-    projected_rows_by_resource: dict[str, int] = {}
-    for resource_row in resource_rows:
-        resource_row_map = _pagination_checkpoint_row_mapping(resource_row)
-        dataset_id = _clean_text(resource_row_map.get("dataset_id"))
-        resource_type = _clean_text(resource_row_map.get("resource_type"))
-        resource_count = int(resource_row_map.get("resource_rows") or 0)
-        if not dataset_id or not resource_type:
-            continue
-        dataset_rows += resource_count
-        projected_count = resource_count * alias_count_by_dataset_id.get(dataset_id, 0)
-        projected_rows += projected_count
-        projected_rows_by_resource[resource_type] = projected_rows_by_resource.get(resource_type, 0) + projected_count
-    return {
-        "dataset_count": len(alias_count_by_dataset_id),
-        "alias_count": len(fence.datasets),
-        "dataset_rows": dataset_rows,
-        "projected_rows": projected_rows,
-        "resource_types": sorted(resource_types),
-        "alias_amplification": (projected_rows / dataset_rows if dataset_rows else 0.0),
-        "aliases_by_dataset": dict(sorted(alias_count_by_dataset_id.items())),
-        "projected_rows_by_resource": dict(sorted(projected_rows_by_resource.items())),
-    }
-
-
-async def _provider_directory_artifact_scope_projection(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str] | None = None,
-) -> dict[str, Any]:
-    """Project bounded immutable scope size for selected artifact targets."""
-    scoped_resource_types = resource_types if resource_types is not None else PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_TYPES
-    alias_count_by_dataset_id = _artifact_scope_alias_counts(fence)
-    resource_rows = await _artifact_scope_resource_rows(_artifact_scope_resource_pairs(fence, scoped_resource_types))
-    return _artifact_scope_projection_summary(
-        fence,
-        scoped_resource_types,
-        alias_count_by_dataset_id,
-        resource_rows,
-    )
-
-
-def _assert_provider_directory_artifact_scope_capacity(
-    projection: dict[str, Any],
-) -> None:
-    projected_rows = int(projection["projected_rows"])
-    capacity_admission = _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get()
-    capacity = (
-        int(capacity_admission.geometry.max_artifact_scope_rows)
-        if capacity_admission is not None
-        else _provider_directory_artifact_scope_row_limit()
-    )
-    if capacity_admission is not None and projected_rows != capacity:
-        raise ProviderDirectoryArtifactBuildStale(
-            f"provider_directory_profile_artifact_projection_changed:projected={projected_rows}:admitted={capacity}"
-        )
-    if projected_rows > capacity:
-        raise RuntimeError(
-            f"provider_directory_artifact_scope_projected_rows_exceeded:projected={projected_rows}:capacity={capacity}"
-        )
-
-
-def _assert_artifact_scope_projection(
-    projection: _ProviderDirectoryArtifactScopeExactProjection,
-) -> None:
-    """Bind the exact typed scope projection to the signed admission."""
-
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        if projection.projected_rows > _provider_directory_artifact_scope_row_limit():
-            raise RuntimeError("provider_directory_artifact_scope_projected_rows_exceeded")
-        return
-    geometry = admission.geometry
-    if (
-        projection.projected_rows != geometry.max_artifact_scope_rows
-        or projection.projected_logical_bytes != geometry.artifact_scope_projected_logical_bytes
-        or projection.projection_hash != geometry.artifact_scope_projection_hash
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_artifact_projection_changed")
-
-
-async def _discover_provider_directory_artifact_scope_tables(
-    schema: str,
-) -> list[str]:
-    """Return prior scratch tables without mutating admitted state."""
-
-    prefixes = tuple(
-        sorted(
-            {
-                _provider_directory_artifact_scope_table_prefix(model.__tablename__) + "_"
-                for model in (ProviderDirectorySource, *RESOURCE_MODELS)
-            }
-        )
-    )
-    table_rows = await db.all(
-        """
-        SELECT tablename
-          FROM pg_tables
-         WHERE schemaname = :schema_name
-           AND tablename LIKE ANY(CAST(:scope_patterns AS text[]))
-         ORDER BY tablename;
-        """,
-        schema_name=schema,
-        scope_patterns=[f"{prefix}%" for prefix in prefixes],
-    )
-    table_names = sorted(
-        table_name
-        for table_row in table_rows
-        if (table_name := _clean_text(_pagination_checkpoint_row_mapping(table_row).get("tablename")))
-        and any(table_name.startswith(prefix) for prefix in prefixes)
-    )
-    return table_names
-
-
-async def _reap_provider_directory_artifact_scope_tables(schema: str) -> list[str]:
-    table_names = await _discover_provider_directory_artifact_scope_tables(schema)
-    for table_name in table_names:
-        await _provider_directory_profile_capacity_status(f"DROP TABLE IF EXISTS {_qt(schema, table_name)};")
-    return table_names
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_artifact_scope_guard(schema: str) -> AsyncIterator[None]:
-    """Serialize scoped table ownership so prefix cleanup cannot reap live work."""
-    async with _provider_directory_artifact_build_guard(
-        schema,
-        "provider_directory_artifact_scope",
-    ):
-        yield
-
-
-def _provider_directory_artifact_scope_table_name(
-    table_name: str,
-    run_id: str | None,
-) -> str:
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None:
-        if run_id != admission.run_id:
-            raise RuntimeError("provider_directory_artifact_scope_owner_run_changed")
-        return _owned_artifact_scope_name(
-            table_name,
-            run_id=admission.run_id,
-        )
-    identity = f"{table_name}:{run_id or 'artifact'}:{os.getpid()}:{time.time_ns()}:{os.urandom(8).hex()}"
-    digest = hashlib.sha1(identity.encode("utf-8")).hexdigest()[:16]
-    return _provider_directory_artifact_scope_table_prefix(table_name) + "_" + digest
-
-
-def _provider_directory_artifact_scope_table_prefix(
-    table_name: str,
-) -> str:
-    """Return one stable, discoverable prefix with room for owner identity."""
-
-    raw_prefix = f"{table_name}_artifact_scope"
-    maximum_prefix_length = POSTGRES_IDENTIFIER_MAX_LENGTH - 33
-    if len(raw_prefix) <= maximum_prefix_length:
-        return raw_prefix
-    digest = hashlib.sha1(table_name.encode("utf-8")).hexdigest()[:8]
-    readable_length = maximum_prefix_length - len(digest) - 1
-    return f"{raw_prefix[:readable_length]}_{digest}"
-
-
-def _owned_artifact_scope_name(
-    table_name: str,
-    *,
-    run_id: str,
-) -> str:
-    """Bind one scratch name to its exact immutable control-run owner."""
-
-    owner_match = re.fullmatch(r"run_([0-9a-f]{32})", run_id)
-    if owner_match is None:
-        raise RuntimeError("provider_directory_artifact_scope_owner_identity_invalid")
-    return _provider_directory_artifact_scope_table_prefix(table_name) + "_" + owner_match.group(1)
-
-
-def _artifact_scope_owner_from_row(
-    owner_row: Any,
-) -> _ArtifactScopeConsumptionOwner:
-    """Validate one immutable scratch-owner ledger row."""
-
-    owner_map = dict(_pagination_checkpoint_row_mapping(owner_row))
-    run_id = _clean_text(owner_map.get("run_id"))
-    build_id = _clean_text(owner_map.get("build_id"))
-    geometry_hash = _clean_text(owner_map.get("capacity_geometry_hash"))
-    status = _clean_text(owner_map.get("status"))
-    if (
-        run_id is None
-        or build_id is None
-        or geometry_hash is None
-        or status is None
-        or _clean_text(owner_map.get("importer")) != "provider-directory-fhir"
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_owner_invalid")
-    return _ArtifactScopeConsumptionOwner(
-        run_id=run_id,
-        build_id=build_id,
-        capacity_geometry_hash=geometry_hash,
-        status=status,
-        finished_at=owner_map.get("finished_at"),
-        consumption=owner_map,
-    )
-
-
-def _artifact_scope_owner_relation_names(
-    owner: _ArtifactScopeConsumptionOwner,
-) -> dict[str, str]:
-    """Return every exact relation name owned by one consumed lease."""
-
-    return {
-        model.__tablename__: _owned_artifact_scope_name(
-            model.__tablename__,
-            run_id=owner.run_id,
-        )
-        for model in (ProviderDirectorySource, *RESOURCE_MODELS)
-    }
-
-
-async def _artifact_scope_owner_rows(
-    schema: str,
-    owner_run_ids: tuple[str, ...],
-) -> tuple[_ArtifactScopeConsumptionOwner, ...]:
-    """Load a bounded exact set of scratch owners from immutable capacity use."""
-    consumption_ref = _unscoped_qt(
-        schema,
-        ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__,
-    )
-    import_run_ref = _unscoped_qt(schema, ImportRun.__tablename__)
-    owner_rows = await db.all(
-        f"""
-        SELECT consumption.attestation_id,
-               consumption.lease_digest,
-               consumption.capacity_geometry_hash,
-               consumption.executable_plan_hash,
-               consumption.selection_proof_id,
-               consumption.source_vector_hash,
-               consumption.source_context_vector_hash,
-               consumption.run_id,
-               consumption.build_id,
-               consumption.profile_as_of,
-               control.importer,
-               control.status,
-               control.finished_at
-          FROM {consumption_ref} AS consumption
-          LEFT JOIN {import_run_ref} AS control
-            ON control.run_id = consumption.run_id
-         WHERE consumption.run_id = ANY(CAST(:owner_run_ids AS varchar[]))
-           AND consumption.admission_purpose = 'profile'
-         ORDER BY consumption.run_id;
-        """,
-        owner_run_ids=list(owner_run_ids),
-    )
-    return tuple(_artifact_scope_owner_from_row(owner_row) for owner_row in owner_rows)
-
-
-def _current_artifact_scope_owner(
-    owners: tuple[_ArtifactScopeConsumptionOwner, ...],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> _ArtifactScopeConsumptionOwner:
-    """Return the one exact current run owner or refuse ledger drift."""
-    current_owners = tuple(owner for owner in owners if owner.run_id == admission.run_id)
-    expected_consumption = _expected_profile_capacity_consumption(admission)
-    if (
-        len(current_owners) != 1
-        or {field_name: current_owners[0].consumption.get(field_name) for field_name in expected_consumption}
-        != expected_consumption
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_current_owner_invalid")
-    if current_owners[0].status != "running":
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_current_owner_inactive")
-    return current_owners[0]
-
-
-def _assert_prior_artifact_scope_owners_terminal(
-    owners: tuple[_ArtifactScopeConsumptionOwner, ...],
-    current_run_id: str,
-) -> None:
-    terminal_statuses = {
-        "succeeded",
-        "failed",
-        "canceled",
-        "cancelled",
-        "dead_letter",
-    }
-    if any(
-        owner.status not in terminal_statuses or owner.finished_at is None
-        for owner in owners
-        if owner.run_id != current_run_id
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_competing_owner")
-
-
-async def _artifact_scope_consumption_owners(
-    schema: str,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    prior_run_ids: Iterable[str],
-) -> tuple[_ArtifactScopeConsumptionOwner, ...]:
-    """Validate current and exact prior owners of one bounded scratch set."""
-    owner_run_ids = tuple(sorted({admission.run_id, *prior_run_ids}))
-    if len(owner_run_ids) > 2:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_owner_ambiguous")
-    owners = await _artifact_scope_owner_rows(schema, owner_run_ids)
-    if {owner.run_id for owner in owners} != set(owner_run_ids):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_owner_invalid")
-    _current_artifact_scope_owner(owners, admission)
-    _assert_prior_artifact_scope_owners_terminal(
-        owners,
-        admission.run_id,
-    )
-    return owners
-
-
-def _provider_directory_artifact_scope_table_sql(
-    model: Any,
-    schema: str,
-    table_name: str,
-) -> str:
-    dialect = postgresql.dialect()
-    column_definitions = [
-        str(CreateColumn(column).compile(dialect=dialect)).strip() for column in model.__table__.columns
-    ]
-    return f"CREATE UNLOGGED TABLE {_qt(schema, table_name)} (\n    " + ",\n    ".join(column_definitions) + "\n);"
-
-
-def _artifact_scope_pk_names(table_name: str) -> tuple[str, str]:
-    return profile_artifact_layout._artifact_scope_pk_names(sys.modules[__name__], table_name)
-
-
-def _artifact_scope_pk_sql(model: Any, schema: str, table_name: str) -> tuple[str, ...]:
-    return profile_artifact_layout._artifact_scope_pk_sql(sys.modules[__name__], model, schema, table_name)
-
-
-async def _build_artifact_scope_pk(
-    model: Any, schema: str, table_name: str, *, status_executor: Callable[..., Awaitable[Any]] | None = None
-) -> None:
-    return await profile_artifact_layout._build_artifact_scope_pk(
-        sys.modules[__name__], model, schema, table_name, status_executor=status_executor
-    )
-
-
-async def _artifact_scope_recovery_heap_fingerprint(schema, relation_name, model):
-    """Remove only independently verified index phases from native heap comparison."""
-    return await profile_artifact_layout._artifact_scope_recovery_heap_fingerprint(
-        sys.modules[__name__], schema, relation_name, model
-    )
-
-
-async def _artifact_scope_recovery_index_phase(schema, relation_name, model, indexes, constraints):
-    """Allow only the exact heap, PK-build, is_attached-PK and optional bucket prefix."""
-    return await profile_artifact_layout._artifact_scope_recovery_index_phase(
-        sys.modules[__name__], schema, relation_name, model, indexes, constraints
-    )
-
-
-def _assert_artifact_scope_native_not_null(model, constraints):
-    """Retain native NOT NULL enforcement while comparing permitted index phases."""
-    return profile_artifact_layout._assert_artifact_scope_native_not_null(sys.modules[__name__], model, constraints)
-
-
-def _artifact_scope_recovery_pk_shape(index_map, model, is_attached):
-    """Require the exact ordinary model-key btree, including native key definitions."""
-    return profile_artifact_layout._artifact_scope_recovery_pk_shape(
-        sys.modules[__name__], index_map, model, is_attached
-    )
-
-
-async def _finish_artifact_scope_indexes(
-    schema: str, relation_by_table: Mapping[str, str], model_by_table_name: Mapping[str, Any]
-) -> None:
-    """Execute the legacy index DDL only after the caller completes all payloads."""
-    return await profile_artifact_layout._finish_artifact_scope_indexes(
-        sys.modules[__name__], schema, relation_by_table, model_by_table_name
-    )
-
-
-async def _create_provider_directory_artifact_scope_layout(
-    model: Any, schema: str, table_name: str, *, status_executor: Callable[..., Awaitable[Any]] | None = None
-) -> None:
-    """Create only the unlogged heap; completed payload precedes its indexes."""
-    return await profile_artifact_layout._create_provider_directory_artifact_scope_layout(
-        sys.modules[__name__], model, schema, table_name, status_executor=status_executor
-    )
-
-
-async def _provider_directory_artifact_source_exact_projection(
-    schema: str,
-    source_ids: list[str],
-) -> _ProviderDirectoryArtifactScopeTableProjection:
-    """Project the exact ProviderDirectorySource rows and logical bytes."""
-
-    model = ProviderDirectorySource
-    projection_sql = _provider_directory_artifact_source_projection_sql(
-        model,
-        schema,
-    )
-    batches: list[_ProviderDirectoryArtifactScopeBatchProjection] = []
-    for batch_number, source_id in enumerate(
-        sorted(set(source_ids)),
-        start=1,
-    ):
-        projection_row = await db.first(
-            projection_sql,
-            source_ids=[source_id],
-        )
-        batch_rows, batch_logical_bytes, _ = _provider_directory_artifact_projection_values(projection_row)
-        if batch_rows != 1:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_source_projection_changed")
-        batches.append(
-            _ProviderDirectoryArtifactScopeBatchProjection(
-                batch_number=batch_number,
-                source_id=source_id,
-                dataset_id=None,
-                evidence_run_id=None,
-                resource_type="source",
-                after_resource_id=None,
-                last_resource_id=None,
-                projected_rows=batch_rows,
-                projected_logical_bytes=batch_logical_bytes,
-            )
-        )
-    return _ProviderDirectoryArtifactScopeTableProjection(
-        table_name=model.__tablename__,
-        resource_type="source",
-        projected_rows=sum(batch.projected_rows for batch in batches),
-        projected_logical_bytes=sum(batch.projected_logical_bytes for batch in batches),
-        batches=tuple(batches),
-    )
-
-
-async def _artifact_resource_projection_batch(
-    schema: str,
-    model: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    resource_type: str,
-    *,
-    batch_size: int,
-    after_resource_id: str | None,
-    batch_number: int,
-) -> _ProviderDirectoryArtifactScopeBatchProjection:
-    """Project and validate one typed resource keyset batch."""
-
-    projection_row = await db.first(
-        _artifact_resource_batch_projection_sql(model, schema, dataset),
-        source_id=dataset.source_id,
-        dataset_id=dataset.dataset_id,
-        evidence_run_id=dataset.evidence_run_id,
-        resource_type=resource_type,
-        after_resource_id=after_resource_id,
-        scope_batch_size=batch_size,
-    )
-    batch_rows, batch_logical_bytes, next_resource_id = _provider_directory_artifact_projection_values(projection_row)
-    if batch_rows > batch_size:
-        raise RuntimeError("provider_directory_artifact_scope_batch_row_count_invalid")
-    if batch_rows == 0 and (batch_logical_bytes != 0 or next_resource_id is not None):
-        raise RuntimeError("provider_directory_artifact_scope_terminal_projection_invalid")
-    if batch_rows > 0 and (next_resource_id is None or next_resource_id == after_resource_id):
-        raise RuntimeError("provider_directory_artifact_scope_batch_cursor_invalid")
-    return _ProviderDirectoryArtifactScopeBatchProjection(
-        batch_number=batch_number,
-        source_id=dataset.source_id,
-        dataset_id=dataset.dataset_id,
-        evidence_run_id=dataset.evidence_run_id,
-        resource_type=resource_type,
-        after_resource_id=after_resource_id,
-        last_resource_id=next_resource_id,
-        projected_rows=batch_rows,
-        projected_logical_bytes=batch_logical_bytes,
-        storage_schema=dataset.storage_schema,
-    )
-
-
-async def _artifact_resource_dataset_exact_projection(
-    schema: str,
-    model: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    resource_type: str,
-    *,
-    batch_size: int,
-) -> tuple[
-    int,
-    int,
-    tuple[_ProviderDirectoryArtifactScopeBatchProjection, ...],
-]:
-    """Project one alias-aware resource dataset in exact keyset batches."""
-
-    batches: list[_ProviderDirectoryArtifactScopeBatchProjection] = []
-    after_resource_id: str | None = None
-    while True:
-        batch = await _artifact_resource_projection_batch(
-            schema,
-            model,
-            dataset,
-            resource_type,
-            batch_size=batch_size,
-            after_resource_id=after_resource_id,
-            batch_number=len(batches) + 1,
-        )
-        batches.append(batch)
-        if batch.projected_rows == 0:
-            break
-        after_resource_id = batch.last_resource_id
-    return (
-        sum(batch.projected_rows for batch in batches),
-        sum(batch.projected_logical_bytes for batch in batches),
-        tuple(batches),
-    )
-
-
-async def _provider_directory_artifact_resource_exact_projection(
-    schema: str,
-    model: Any,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    *,
-    batch_size: int,
-) -> _ProviderDirectoryArtifactScopeTableProjection:
-    """Project one resource scope table across all selected aliases."""
-
-    resource_type = RESOURCE_TYPES_BY_MODEL[model]
-    projected_rows = 0
-    projected_logical_bytes = 0
-    batches: list[_ProviderDirectoryArtifactScopeBatchProjection] = []
-    selected_datasets = sorted(
-        (
-            dataset
-            for dataset in fence.datasets
-            if resource_type in resource_types and resource_type in dataset.artifact_resources
-        ),
-        key=lambda item: (item.source_id, item.dataset_id),
-    )
-    for dataset in selected_datasets:
-        dataset_rows, dataset_logical_bytes, dataset_batches = await _artifact_resource_dataset_exact_projection(
-            schema,
-            model,
-            dataset,
-            resource_type,
-            batch_size=batch_size,
-        )
-        projected_rows += dataset_rows
-        projected_logical_bytes += dataset_logical_bytes
-        batches.extend(dataset_batches)
-    return _ProviderDirectoryArtifactScopeTableProjection(
-        table_name=model.__tablename__,
-        resource_type=resource_type,
-        projected_rows=projected_rows,
-        projected_logical_bytes=projected_logical_bytes,
-        batches=tuple(batches),
-    )
-
-
-async def _provider_directory_artifact_scope_exact_projection(
-    schema: str,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    *,
-    source_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-    batch_size: int | None = None,
-) -> _ProviderDirectoryArtifactScopeExactProjection:
-    """Return a canonical exact projection for source and resource tables."""
-
-    resolved_batch_size = batch_size or _provider_directory_artifact_scope_batch_size()
-    resolved_source_fence = source_fence or fence
-    source_projection = await _provider_directory_artifact_source_exact_projection(
-        schema,
-        [dataset.source_id for dataset in resolved_source_fence.datasets],
-    )
-    resource_projections: list[_ProviderDirectoryArtifactScopeTableProjection] = []
-    for model in RESOURCE_MODELS:
-        resource_projections.append(
-            await _provider_directory_artifact_resource_exact_projection(
-                schema,
-                model,
-                fence,
-                resource_types,
-                batch_size=resolved_batch_size,
-            )
-        )
-    return _ProviderDirectoryArtifactScopeExactProjection(tables=(source_projection, *tuple(resource_projections)))
-
-
-def _assert_artifact_source_batches(
-    source_ids: list[str],
-    projection: _ProviderDirectoryArtifactScopeTableProjection,
-) -> None:
-    """Refuse an incomplete or reordered signed source write plan."""
-
-    expected_source_ids = sorted(set(source_ids))
-    if projection.resource_type != "source" or len(projection.batches) != len(expected_source_ids):
-        raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-    for batch_number, (source_id, batch) in enumerate(
-        zip(
-            expected_source_ids,
-            projection.batches,
-            strict=True,
-        ),
-        start=1,
-    ):
-        if (
-            batch.batch_number != batch_number
-            or batch.source_id != source_id
-            or batch.dataset_id is not None
-            or batch.evidence_run_id is not None
-            or batch.resource_type != "source"
-            or batch.after_resource_id is not None
-            or batch.last_resource_id is not None
-            or batch.projected_rows != 1
-            or batch.projected_logical_bytes < 1
-        ):
-            raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-
-
-def _assert_artifact_resource_batches(
-    dataset: ProviderDirectoryArtifactDataset,
-    resource_type: str,
-    projection_batches: tuple[
-        _ProviderDirectoryArtifactScopeBatchProjection,
-        ...,
-    ],
-    *,
-    batch_size: int,
-) -> None:
-    """Require a complete ordered plan ending in one signed zero probe."""
-
-    if not projection_batches:
-        raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-    after_resource_id: str | None = None
-    for batch_number, batch in enumerate(projection_batches, start=1):
-        is_terminal = batch_number == len(projection_batches)
-        if (
-            batch.batch_number != batch_number
-            or batch.source_id != dataset.source_id
-            or batch.dataset_id != dataset.dataset_id
-            or batch.evidence_run_id != dataset.evidence_run_id
-            or batch.resource_type != resource_type
-            or batch.after_resource_id != after_resource_id
-        ):
-            raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-        if is_terminal:
-            if batch.projected_rows != 0 or batch.projected_logical_bytes != 0 or batch.last_resource_id is not None:
-                raise RuntimeError("provider_directory_artifact_scope_terminal_projection_invalid")
-            continue
-        if (
-            not 1 <= batch.projected_rows <= batch_size
-            or batch.projected_logical_bytes < 1
-            or batch.last_resource_id is None
-            or batch.last_resource_id == after_resource_id
-        ):
-            raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-        after_resource_id = batch.last_resource_id
-
-
-def _artifact_source_scope_batches(
-    source_ids: Iterable[str],
-    projection: _ProviderDirectoryArtifactScopeTableProjection | None,
-) -> tuple[_ProviderDirectoryArtifactScopeBatchProjection, ...]:
-    """Return frozen or synthetic source-scope batches."""
-    if projection is not None:
-        return projection.batches
-    return tuple(
-        _ProviderDirectoryArtifactScopeBatchProjection(
-            batch_number=batch_number,
-            source_id=source_id,
-            dataset_id=None,
-            evidence_run_id=None,
-            resource_type="source",
-            after_resource_id=None,
-            last_resource_id=None,
-            projected_rows=-1,
-            projected_logical_bytes=0,
-        )
-        for batch_number, source_id in enumerate(
-            sorted(set(source_ids)),
-            start=1,
-        )
-    )
-
-
-def _validate_artifact_source_batch(
-    batch: _ProviderDirectoryArtifactScopeBatchProjection,
-    expected_batch_number: int,
-) -> None:
-    """Require one source batch to retain its frozen coordinate."""
-    if (
-        batch.batch_number != expected_batch_number
-        or batch.resource_type != "source"
-        or batch.dataset_id is not None
-        or batch.evidence_run_id is not None
-        or batch.after_resource_id is not None
-        or batch.last_resource_id is not None
-    ):
-        raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-
-
-async def _insert_artifact_source_batch(
-    batch: _ProviderDirectoryArtifactScopeBatchProjection,
-    projection: _ProviderDirectoryArtifactScopeTableProjection | None,
-    projection_sql: str,
-    insert_sql: str,
-) -> int:
-    """Validate and insert one source-scope batch under admission."""
-    if projection is not None:
-        projection_row = await db.first(
-            projection_sql,
-            source_ids=[batch.source_id],
-        )
-        observed_rows, observed_bytes, observed_cursor = _provider_directory_artifact_projection_values(projection_row)
-        if (
-            observed_rows != batch.projected_rows
-            or observed_bytes != batch.projected_logical_bytes
-            or observed_cursor is not None
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_source_projection_changed")
-    if profile_scope_copy.is_enabled(sys.modules[__name__]):
-        return await profile_scope_copy.copy_batch(
-            sys.modules[__name__],
-            ProviderDirectorySource,
-            batch,
-            _provider_directory_artifact_source_select_sql(ProviderDirectorySource, _schema()),
-            {"source_ids": [batch.source_id]},
-        )
-    return await profile_artifact_custody.execute_insert(
-        sys.modules[__name__], insert_sql, {"source_ids": [batch.source_id]}
-    )
-
-
-async def _execute_artifact_source_batch(
-    batch: _ProviderDirectoryArtifactScopeBatchProjection,
-    projection: _ProviderDirectoryArtifactScopeTableProjection | None,
-    projection_sql: str,
-    insert_sql: str,
-    *,
-    relation_ref: str | None = None,
-) -> int:
-    """Execute one source batch through its capacity-safe path."""
-    admission = _provider_directory_profile_capacity_admission()
-    if projection is None:
-        if admission is not None and admission.geometry.bounded_admission:
-            raise RuntimeError("provider_directory_profile_capacity_artifact_projection_required")
-        return _coerce_rowcount(
-            await _provider_directory_profile_capacity_status(
-                insert_sql,
-                source_ids=[batch.source_id],
-            )
-        )
-    if admission is not None:
-        async with _profile_capacity_mutation_window("artifact_scope", (relation_ref,)):
-            if admission.geometry.bounded_admission:
-                await _project_artifact_batch_capacity(admission, relation_ref, batch)
-            await _reserve_provider_directory_profile_wal_budget(
-                admission,
-                control_operation_counts={"artifact_scope_payload": 1},
-            )
-            async with profile_scope_copy.payload_transaction(
-                sys.modules[__name__],
-                "source",
-                relation_ref,
-                batch,
-                projection,
-                insert_sql,
-                {"source_ids": [batch.source_id]},
-            ):
-                inserted = await _insert_artifact_source_batch(batch, projection, projection_sql, insert_sql)
-                if inserted != batch.projected_rows:
-                    raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_source_projection_changed")
-            return inserted
-    from process.provider_directory_cms_preparation import (
-        active_nonprofile_sql_transaction,
-    )
-
-    async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-        return await _insert_artifact_source_batch(batch, projection, projection_sql, insert_sql)
-
-
-async def _analyze_artifact_scope_table(
-    schema: str,
-    table_name: str,
-) -> None:
-    """Analyze one artifact-scope table under its signed WAL budget."""
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None:
-        await _reserve_provider_directory_profile_wal_budget(
-            admission,
-            control_operation_counts={"artifact_scope_analyze": 1},
-        )
-    await profile_artifact_custody.status(
-        sys.modules[__name__],
-        "artifact_scope_analyze",
-        _unscoped_qt(schema, table_name),
-        f"ANALYZE {_qt(schema, table_name)};",
-    )
-
-
-async def _materialize_provider_directory_artifact_source_scope(
-    schema: str,
-    table_name: str,
-    source_ids: list[str],
-    *,
-    projection: (_ProviderDirectoryArtifactScopeTableProjection | None) = None,
-) -> int:
-    """Materialize the exact bounded source rows for an artifact scope."""
-
-    model = ProviderDirectorySource
-    insert_sql = _provider_directory_artifact_source_insert_sql(
-        model,
-        schema,
-        table_name,
-    )
-    projection_sql = _provider_directory_artifact_source_projection_sql(
-        model,
-        schema,
-    )
-    if projection is not None:
-        _assert_provider_directory_artifact_source_projection_batches(
-            source_ids,
-            projection,
-        )
-    batches = _artifact_source_scope_batches(source_ids, projection)
-    total_rows = 0
-    for expected_batch_number, batch in enumerate(batches, start=1):
-        if projection is not None:
-            _validate_artifact_source_batch(batch, expected_batch_number)
-        inserted_rows = await _execute_artifact_source_batch(
-            batch,
-            projection,
-            projection_sql,
-            insert_sql,
-            relation_ref=_unscoped_qt(schema, table_name),
-        )
-        if inserted_rows < 0 or (projection is not None and inserted_rows != batch.projected_rows):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_source_projection_changed")
-        total_rows += inserted_rows
-    if projection is not None and total_rows != projection.projected_rows:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_source_projection_changed")
-    if not profile_scope_copy.is_enabled(sys.modules[__name__]):
-        await _analyze_artifact_scope_table(schema, table_name)
-    return total_rows
-
-
-_ArtifactScopeBatchProjectionPlan = tuple[
-    _ProviderDirectoryArtifactScopeBatchProjection,
-    ...,
-]
-
-
-def _validate_artifact_resource_batch_coordinate(
-    expected_batch: _ProviderDirectoryArtifactScopeBatchProjection | None,
-    state: _ArtifactResourceMaterializationState,
-    dataset: ProviderDirectoryArtifactDataset,
-    resource_type: str,
-) -> None:
-    """Require one projected batch to retain its immutable coordinate."""
-    if expected_batch is not None and (
-        expected_batch.batch_number != state.expected_batch_number
-        or expected_batch.source_id != dataset.source_id
-        or expected_batch.dataset_id != dataset.dataset_id
-        or expected_batch.evidence_run_id != dataset.evidence_run_id
-        or expected_batch.storage_schema != dataset.storage_schema
-        or expected_batch.resource_type != resource_type
-        or expected_batch.after_resource_id != state.after_resource_id
-    ):
-        raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-
-
-async def _insert_projected_artifact_resource_batch(
-    model: Any,
-    schema: str,
-    insert_sql: str,
-    insert_params_by_name: Mapping[str, Any],
-    expected_batch: _ProviderDirectoryArtifactScopeBatchProjection,
-) -> int:
-    """Insert one projected resource batch after exact preflight."""
-    projection_row = await db.first(
-        _artifact_resource_batch_projection_sql(model, schema, expected_batch),
-        **insert_params_by_name,
-    )
-    observed_rows, observed_bytes, observed_cursor = _provider_directory_artifact_projection_values(projection_row)
-    if (
-        observed_rows != expected_batch.projected_rows
-        or observed_bytes != expected_batch.projected_logical_bytes
-        or observed_cursor != expected_batch.last_resource_id
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_resource_projection_changed")
-    if observed_rows == 0:
-        return 0
-    if profile_scope_copy.is_enabled(sys.modules[__name__]):
-        return await profile_scope_copy.copy_batch(
-            sys.modules[__name__],
-            model,
-            expected_batch,
-            _artifact_resource_batch_select_sql(model, schema, expected_batch),
-            insert_params_by_name,
-        )
-    return await profile_artifact_custody.execute_insert(sys.modules[__name__], insert_sql, insert_params_by_name)
-
-
-async def _execute_artifact_resource_batch(
-    model: Any,
-    schema: str,
-    insert_sql: str,
-    insert_params_by_name: Mapping[str, Any],
-    expected_batch: (_ProviderDirectoryArtifactScopeBatchProjection | None),
-    *,
-    relation_ref: str | None = None,
-) -> int:
-    """Execute one resource batch through projected or legacy admission."""
-    admission = _provider_directory_profile_capacity_admission()
-    if expected_batch is None and admission is not None and admission.geometry.bounded_admission:
-        raise RuntimeError("provider_directory_profile_capacity_artifact_projection_required")
-    if expected_batch is not None and admission is not None:
-        return await _execute_admitted_artifact_resource_batch(
-            model, schema, insert_sql, insert_params_by_name, expected_batch, relation_ref, admission
-        )
-    if expected_batch is not None:
-        from process.provider_directory_cms_preparation import (
-            active_nonprofile_sql_transaction,
-        )
-
-        async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-            return await _insert_projected_artifact_resource_batch(
-                model,
-                schema,
-                insert_sql,
-                insert_params_by_name,
-                expected_batch,
-            )
-    return _coerce_rowcount(
-        await _provider_directory_profile_capacity_status(
-            insert_sql,
-            **insert_params_by_name,
-        )
-    )
-
-
-async def _execute_admitted_artifact_resource_batch(
-    model, schema, insert_sql, insert_params_by_name, expected_batch, relation_ref, admission
-):
-    """Keep the original zero probe, projection, reservation and exact insert sequence."""
-    if expected_batch.projected_rows == 0:
-        async with profile_scope_copy.payload_transaction(
-            sys.modules[__name__],
-            "resource",
-            relation_ref,
-            expected_batch,
-            None,
-            insert_sql,
-            insert_params_by_name,
-            mutating=expected_batch.projected_rows != 0,
-        ):
-            return await _insert_projected_artifact_resource_batch(
-                model, schema, insert_sql, insert_params_by_name, expected_batch
-            )
-    async with _profile_capacity_mutation_window("artifact_scope", (relation_ref,)):
-        if admission.geometry.bounded_admission:
-            await _project_artifact_batch_capacity(admission, relation_ref, expected_batch)
-        await _reserve_provider_directory_profile_wal_budget(
-            admission,
-            control_operation_counts={"artifact_scope_payload": 1},
-        )
-        async with profile_scope_copy.payload_transaction(
-            sys.modules[__name__],
-            "resource",
-            relation_ref,
-            expected_batch,
-            None,
-            insert_sql,
-            insert_params_by_name,
-            mutating=expected_batch.projected_rows != 0,
-        ):
-            inserted = await _insert_projected_artifact_resource_batch(
-                model, schema, insert_sql, insert_params_by_name, expected_batch
-            )
-            if inserted != expected_batch.projected_rows:
-                raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_resource_projection_changed")
-        return inserted
-
-
-async def _next_artifact_resource_id(
-    schema: str,
-    table_name: str,
-    dataset: ProviderDirectoryArtifactDataset,
-    previous_resource_id: str | None,
-) -> str:
-    """Return the next strict keyset cursor for a legacy batch."""
-    next_resource_id = _clean_text(
-        await db.scalar(
-            f"SELECT MAX(resource_id) FROM {_qt(schema, table_name)} WHERE source_id = :source_id;",
-            source_id=dataset.source_id,
-        )
-    )
-    if next_resource_id is None or next_resource_id == previous_resource_id:
-        raise RuntimeError("provider_directory_artifact_scope_batch_cursor_invalid")
-    return next_resource_id
-
-
-def _log_artifact_resource_batch(
-    context: _ArtifactResourceMaterializationContext,
-    state: _ArtifactResourceMaterializationState,
-    inserted_rows: int,
-    batch_started_at: float,
-) -> None:
-    """Log one completed artifact resource batch."""
-    LOGGER.info(
-        "Materialized Provider Directory artifact scope batch "
-        "table=%s source_id=%s dataset_id=%s resource_type=%s "
-        "batch=%d rows=%d total_rows=%d elapsed_seconds=%.3f",
-        context.table_name,
-        context.dataset.source_id,
-        context.dataset.dataset_id,
-        context.resource_type,
-        state.batch_number,
-        inserted_rows,
-        state.total_rows,
-        time.monotonic() - batch_started_at,
-    )
-
-
-async def _is_artifact_cursor_continuing(context, state, expected_batch, inserted_rows):
-    """Choose the next cursor from the frozen batch or the live keyset."""
-    if expected_batch is not None:
-        if expected_batch.last_resource_id is None:
-            raise RuntimeError("provider_directory_artifact_scope_batch_projection_invalid")
-        state.after_resource_id = expected_batch.last_resource_id
-        return True
-    if inserted_rows < context.batch_size:
-        return False
-    state.after_resource_id = await _next_artifact_resource_id(
-        context.schema,
-        context.table_name,
-        context.dataset,
-        state.after_resource_id,
-    )
-    return True
-
-
-async def _is_artifact_resource_iteration_continuing(
-    context: _ArtifactResourceMaterializationContext,
-    state: _ArtifactResourceMaterializationState,
-    expected_batch: _ProviderDirectoryArtifactScopeBatchProjection | None,
-) -> bool:
-    """Execute one resource batch and advance its bounded cursor."""
-    _validate_artifact_resource_batch_coordinate(
-        expected_batch,
-        state,
-        context.dataset,
-        context.resource_type,
-    )
-    batch_started_at = time.monotonic()
-    insert_params_by_name = {
-        "source_id": context.dataset.source_id,
-        "dataset_id": context.dataset.dataset_id,
-        "evidence_run_id": context.dataset.evidence_run_id,
-        "resource_type": context.resource_type,
-        "after_resource_id": state.after_resource_id,
-        "scope_batch_size": context.batch_size,
-    }
-    inserted_rows = await _execute_artifact_resource_batch(
-        context.model,
-        context.schema,
-        context.insert_sql,
-        insert_params_by_name,
-        expected_batch,
-        relation_ref=_unscoped_qt(context.schema, context.table_name),
-    )
-    _validate_artifact_resource_inserted_rows(
-        inserted_rows,
-        context.batch_size,
-        expected_batch,
-    )
-    if inserted_rows == 0:
-        state.is_terminal_projection_observed = expected_batch is not None
-        return False
-    state.total_rows += inserted_rows
-    state.batch_number += 1
-    _log_artifact_resource_batch(
-        context,
-        state,
-        inserted_rows,
-        batch_started_at,
-    )
-    return await _is_artifact_cursor_continuing(context, state, expected_batch, inserted_rows)
-
-
-def _validate_artifact_resource_inserted_rows(
-    inserted_rows: int,
-    batch_size: int,
-    expected_batch: (_ProviderDirectoryArtifactScopeBatchProjection | None),
-) -> None:
-    """Require observed rows to fit both batch and signed projection."""
-    if inserted_rows < 0 or inserted_rows > batch_size:
-        raise RuntimeError("provider_directory_artifact_scope_batch_row_count_invalid")
-    if expected_batch is not None and (inserted_rows != expected_batch.projected_rows):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_resource_projection_changed")
-
-
-def _artifact_resource_materialization_context(
-    schema: str,
-    table_name: str,
-    model: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    resource_type: str,
-    batch_size: int,
-) -> _ArtifactResourceMaterializationContext:
-    """Return immutable inputs shared by every resource batch."""
-    return _ArtifactResourceMaterializationContext(
-        schema=schema,
-        table_name=table_name,
-        model=model,
-        dataset=dataset,
-        resource_type=resource_type,
-        insert_sql=_artifact_resource_batch_insert_sql(
-            model,
-            schema,
-            table_name,
-            dataset,
-        ),
-        batch_size=batch_size,
-    )
-
-
-async def _materialize_provider_directory_artifact_resource_dataset(
-    schema: str,
-    table_name: str,
-    model: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    resource_type: str,
-    *,
-    batch_size: int,
-    projection_batches: _ArtifactScopeBatchProjectionPlan | None = None,
-) -> int:
-    """Project one immutable source/dataset pair in bounded keyset batches."""
-    context = _artifact_resource_materialization_context(
-        schema,
-        table_name,
-        model,
-        dataset,
-        resource_type,
-        batch_size,
-    )
-    if projection_batches is not None:
-        _assert_provider_directory_artifact_resource_projection_batches(
-            dataset,
-            resource_type,
-            projection_batches,
-            batch_size=batch_size,
-        )
-    expected_batches = iter(projection_batches or ())
-    state = _ArtifactResourceMaterializationState()
-    while True:
-        expected_batch = next(expected_batches, None) if projection_batches is not None else None
-        if projection_batches is not None and expected_batch is None:
-            if not state.is_terminal_projection_observed:
-                raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_resource_projection_changed")
-            break
-        state.expected_batch_number += 1
-        should_continue = await _is_artifact_resource_iteration_continuing(
-            context,
-            state,
-            expected_batch,
-        )
-        if not should_continue:
-            break
-    if projection_batches is not None and (
-        not state.is_terminal_projection_observed or next(expected_batches, None) is not None
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_resource_projection_changed")
-    return state.total_rows
-
-
-def _artifact_scope_resource_datasets(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    resource_type: str,
-) -> list[ProviderDirectoryArtifactDataset]:
-    """Return selected datasets that contribute one resource relation."""
-    return sorted(
-        (
-            dataset
-            for dataset in fence.datasets
-            if resource_type in resource_types and resource_type in dataset.artifact_resources
-        ),
-        key=lambda dataset: (dataset.source_id, dataset.dataset_id),
-    )
-
-
-def _artifact_dataset_projection_batches(
-    projection: _ProviderDirectoryArtifactScopeTableProjection | None,
-    dataset: ProviderDirectoryArtifactDataset,
-) -> tuple[_ProviderDirectoryArtifactScopeBatchProjection, ...] | None:
-    """Return the frozen projection batches for one selected dataset."""
-    if projection is None:
-        return None
-    return tuple(
-        batch
-        for batch in projection.batches
-        if batch.source_id == dataset.source_id
-        and batch.dataset_id == dataset.dataset_id
-        and batch.evidence_run_id == dataset.evidence_run_id
-    )
-
-
-async def _materialize_provider_directory_artifact_resource_scope(
-    schema: str,
-    table_name: str,
-    model: Any,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    *,
-    batch_size: int | None = None,
-    projection: (_ProviderDirectoryArtifactScopeTableProjection | None) = None,
-) -> int:
-    """Materialize one bounded resource relation from the fenced datasets."""
-    resource_type = RESOURCE_TYPES_BY_MODEL[model]
-    resolved_batch_size = batch_size or _provider_directory_artifact_scope_batch_size()
-    total_rows = 0
-    for dataset in _artifact_scope_resource_datasets(fence, resource_types, resource_type):
-        total_rows += await _materialize_provider_directory_artifact_resource_dataset(
-            schema,
-            table_name,
-            model,
-            dataset,
-            resource_type,
-            batch_size=resolved_batch_size,
-            projection_batches=_artifact_dataset_projection_batches(
-                projection,
-                dataset,
-            ),
-        )
-    if projection is not None and total_rows != projection.projected_rows:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_resource_projection_changed")
-    if not profile_scope_copy.is_enabled(sys.modules[__name__]):
-        await _analyze_artifact_scope_table(schema, table_name)
-    return total_rows
-
-
-async def _verify_provider_directory_artifact_dataset_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    dataset_rows = await _artifact_fence_dataset_rows(
-        fence,
-        db,
-        for_update=False,
-    )
-    eligible_ids_by_endpoint = await _artifact_eligible_validated_ids(
-        fence,
-        db,
-    )
-    _assert_locked_artifact_fence_datasets(
-        fence,
-        dataset_rows,
-        eligible_ids_by_endpoint,
-    )
-    await _assert_uhc_flex_profile_fence_ready(fence, db)
-
-
-async def _lock_source_publication_controls() -> None:
-    """Hold metadata names while the cut takes its endpoint, alias and dataset row fences."""
-    from process.provider_directory_generic_source_policy import require_source_publication_transaction
-
-    publisher = await require_source_publication_transaction(db)
-    if publisher.policy.schema != _schema():
-        raise RuntimeError("provider_directory_source_publication_schema_changed")
-    endpoint_ref = _unscoped_qt(_schema(), ProviderDirectoryAPIEndpoint.__tablename__)
-    source_ref = _unscoped_qt(_schema(), ProviderDirectorySource.__tablename__)
-    await db.status(f"LOCK TABLE {endpoint_ref} IN ACCESS SHARE MODE NOWAIT;")
-    await db.status(f"LOCK TABLE {source_ref} IN ACCESS SHARE MODE NOWAIT;")
-
-
-async def _lock_and_verify_artifact_dataset_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any | None = None,
-) -> None:
-    """Fence alias and dataset identity while an artifact becomes live."""
-    from process import provider_directory_published_source_replacement as published_replacement
-    from process.provider_directory_generic_source_artifacts import is_fence_held
-
-    if not fence.datasets or is_fence_held(sys.modules[__name__], fence, executor):
-        return
-    query_executor = executor or db
-    if any(is_uhc_flex_profile_source(dataset.source_id) for dataset in fence.datasets):
-        await lock_uhc_flex_profile_publication(query_executor)
-    await _lock_artifact_fence_endpoint_advisories(fence, query_executor)
-    await _lock_artifact_fence_endpoints(fence, query_executor)
-    locked_alias_rows = await _lock_artifact_fence_aliases(
-        fence,
-        query_executor,
-    )
-    _assert_locked_artifact_fence_aliases(fence, locked_alias_rows)
-    locked_dataset_rows = await _artifact_fence_dataset_rows(
-        fence,
-        query_executor,
-        for_update=True,
-    )
-    eligible_ids_by_endpoint = await _artifact_eligible_validated_ids(
-        fence,
-        query_executor,
-    )
-    _assert_locked_artifact_fence_datasets(
-        fence,
-        locked_dataset_rows,
-        eligible_ids_by_endpoint,
-    )
-    await _assert_reviewed_activation_ready(
-        fence,
-        query_executor,
-    )
-    await _assert_uhc_flex_profile_fence_ready(fence, query_executor)
-    await published_replacement.verify_locked(sys.modules[__name__], fence, query_executor)
-
-
-async def _assert_reviewed_activation_ready(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-) -> None:
-    """Recheck reviewed activation while source and dataset rows are locked."""
-
-    candidate = getattr(fence, "validated_publication_candidate", None)
-    if candidate is None:
-        return
-    legacy_reviewed = bool(
-        candidate.automatic_publication_policy == AUTOMATIC_VALIDATED_PUBLICATION_POLICY
-        and len(fence.datasets) == 1
-        and fence.datasets[0].reviewed_root_policy is None
-        and fence.datasets[0].verification_source_status == PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED
-        and fence.datasets[0].completion_proof_required_version == SERVER_ISSUED_SUBSET_REQUIRED_VERSION
-    )
-    if candidate.automatic_publication_policy not in REVIEWED_PUBLICATION_POLICIES and not legacy_reviewed:
-        return
-    if (
-        await executor.scalar(
-            "SELECT "
-            + storage_relation(
-                _schema(),
-                "provider_directory_reviewed_subset_activation_valid",
-            )
-            + "(:source_id);",
-            source_id=candidate.source_id,
-        )
-        is not True
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_reviewed_subset_activation_changed")
-
-
-async def _assert_uhc_flex_profile_fence_ready(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-) -> None:
-    """Recheck the exact admission-backed cohort inside every fence."""
-
-    for dataset in fence.datasets:
-        if not is_uhc_flex_profile_source(dataset.source_id):
-            continue
-        readiness = await load_uhc_flex_profile_dataset_readiness(
-            dataset.source_id,
-            dataset.dataset_id,
-            database=executor,
-        )
-        if not is_uhc_flex_fence_dataset_ready(dataset, readiness):
-            raise ProviderDirectoryArtifactBuildStale(
-                "provider_directory_artifact_dataset_scoped_readiness_changed:" + dataset.dataset_id
-            )
-
-
-async def _lock_artifact_fence_endpoint_advisories(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-) -> None:
-    """Serialize each endpoint before taking source or dataset row locks."""
-
-    for endpoint_id in fence.endpoint_ids:
-        await executor.status(
-            "SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(:endpoint_id, 0));",
-            endpoint_id=endpoint_id,
-        )
-
-
-async def _lock_artifact_cutover_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    profile_delta: ProviderDirectoryPreparedProfileDelta | None = None,
-) -> None:
-    """Give candidate metadata validation its own pre-cutover budget."""
-    use_candidate_budget = profile_delta is None and fence.should_select_validated_candidates
-    if use_candidate_budget:
-        await db.status(f"SET LOCAL statement_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_FENCE_STATEMENT_TIMEOUT}';")
-    await _lock_and_verify_artifact_dataset_fence(fence)
-    if use_candidate_budget:
-        await db.status(f"SET LOCAL statement_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_FENCE_STATEMENT_TIMEOUT}';")
-
-
-async def _lock_artifact_fence_endpoints(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-) -> None:
-    """Serialize cutover with endpoint dataset promotion."""
-    endpoint_ref = _unscoped_qt(
-        _schema(),
-        ProviderDirectoryAPIEndpoint.__tablename__,
-    )
-    endpoint_rows = await executor.all(
-        f"""
-        SELECT endpoint_id
-          FROM {endpoint_ref}
-         WHERE endpoint_id = ANY(CAST(:endpoint_ids AS varchar[]))
-         ORDER BY endpoint_id
-         FOR UPDATE;
-        """,
-        endpoint_ids=fence.endpoint_ids,
-    )
-    locked_endpoint_ids = sorted(
-        endpoint_id
-        for endpoint_row in endpoint_rows
-        if (endpoint_id := _clean_text(_pagination_checkpoint_row_mapping(endpoint_row).get("endpoint_id")))
-    )
-    if locked_endpoint_ids != fence.endpoint_ids:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_api_endpoint_changed")
-
-
-async def _lock_artifact_fence_aliases(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-) -> list[Any]:
-    """Lock and return the source aliases explicitly selected by the fence."""
-    source_ref = _unscoped_qt(_schema(), ProviderDirectorySource.__tablename__)
-    return await executor.all(
-        f"""
-        SELECT source.source_id,
-               source.endpoint_id,
-               to_jsonb(source) AS source_record_json
-          FROM {source_ref} AS source
-         WHERE source.source_id = ANY(CAST(:source_ids AS varchar[]))
-         ORDER BY source.source_id, source.endpoint_id
-         FOR SHARE OF source;
-        """,
-        source_ids=fence.locked_source_ids,
-    )
-
-
-def _assert_locked_artifact_fence_aliases(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    locked_alias_rows: list[Any],
-) -> None:
-    """Ensure the held publication source scope remains exact."""
-    alias_rows_by_source_id = {
-        source_id: alias_row_map
-        for alias_row in locked_alias_rows
-        if (alias_row_map := _pagination_checkpoint_row_mapping(alias_row))
-        and (source_id := _clean_text(alias_row_map.get("source_id")))
-    }
-    actual_source_endpoint_tuples = tuple(
-        sorted(
-            (
-                source_id,
-                _clean_text(alias_row_map.get("endpoint_id")) or "",
-            )
-            for source_id, alias_row_map in alias_rows_by_source_id.items()
-        )
-    )
-    if actual_source_endpoint_tuples != fence.source_endpoint_tuples:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_source_endpoint_dataset_changed")
-    for dataset in fence.locked_alias_datasets:
-        alias_row_map = alias_rows_by_source_id[dataset.source_id]
-        source_record = _json_object(alias_row_map.get("source_record_json"))
-        _assert_locked_artifact_source_contract(dataset, source_record)
-        if dataset.recorded_expected_resources is not None:
-            continue
-        if _endpoint_dataset_expected_resources([source_record]) != dataset.expected_resources:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_expected_metadata_changed")
-
-
-def _assert_locked_artifact_source_contract(
-    dataset: ProviderDirectoryArtifactDataset,
-    source_record: dict[str, Any],
-) -> None:
-    """Reject source admission or acquisition drift before artifact cutover."""
-    expected_contract = dataset.source_verification_contract
-    expected_hash = dataset.source_verification_contract_hash
-    if not expected_contract and expected_hash is None:
-        return
-    if not expected_contract or expected_hash != _identity_hash(expected_contract):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_source_verification_contract_invalid")
-    current_contract = _artifact_source_verification_contract(
-        source_record,
-        verification_campaign_id=dataset.verification_campaign_id,
-        verification_source_scope_hash=(dataset.verification_source_scope_hash),
-        source_ids=dataset.verification_source_ids,
-        completion_proof_cutoff=dataset.completion_proof_cutoff,
-    )
-    if current_contract != expected_contract or _identity_hash(current_contract) != expected_hash:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_source_verification_contract_changed")
-
-
-def _locked_artifact_dataset_ids(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> list[str]:
-    """Return the exact selected and incumbent dataset rows locked at cutover."""
-
-    return sorted(
-        {
-            dataset_id
-            for dataset in _unique_artifact_datasets(fence)
-            for dataset_id in (
-                dataset.dataset_id,
-                dataset.expected_incumbent_dataset_id,
-                dataset.previous_dataset_id,
-            )
-            if dataset_id
-        }
-    )
-
-
-def _profile_cutover_lock_count(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> int:
-    """Count every bounded tuple-lock statement in one admitted cutover."""
-
-    return (
-        len(fence.endpoint_ids)
-        + len(fence.locked_source_ids)
-        + len(_provider_directory_artifact_fence_locked_dataset_ids(fence))
-        + PROVIDER_DIRECTORY_PROFILE_CUTOVER_FIXED_ROW_LOCK_COUNT
-    )
-
-
-async def _artifact_fence_dataset_rows(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-    *,
-    for_update: bool,
-) -> list[Any]:
-    selected_datasets = _unique_artifact_datasets(fence)
-    query_params_by_name: dict[str, Any] = {
-        "normalized_dataset_ids": sorted(
-            dataset.dataset_id for dataset in selected_datasets if dataset.normalized_receipt_present
-        ),
-        "source_ids": fence.locked_source_ids,
-        "published_status": ENDPOINT_DATASET_PUBLISHED,
-    }
-    if for_update:
-        locked_dataset_ids = _provider_directory_artifact_fence_locked_dataset_ids(fence)
-        query_params_by_name.update(
-            dataset_ids=locked_dataset_ids,
-        )
-    else:
-        query_params_by_name["endpoint_ids"] = fence.endpoint_ids
-    if any(dataset.storage_schema is not None for dataset in selected_datasets):
-        return await named_source_editions.artifact_fence_dataset_rows(
-            sys.modules[__name__],
-            executor,
-            selected_datasets,
-            query_params_by_name,
-            for_update=for_update,
-        )
-    return await executor.all(_artifact_fence_dataset_rows_sql(for_update=for_update), **query_params_by_name)
-
-
-async def _artifact_eligible_validated_ids(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    executor: Any,
-) -> dict[str, list[str]]:
-    if not fence.should_select_validated_candidates:
-        return {}
-    if not fence.locked_source_ids:
-        return {}
-    dataset_ref = _unscoped_qt(
-        _schema(),
-        ProviderDirectoryEndpointDataset.__tablename__,
-    )
-    source_ref = _unscoped_qt(
-        _schema(),
-        ProviderDirectorySource.__tablename__,
-    )
-    option_rows = await executor.all(
-        f"""
-        WITH {_artifact_explicit_candidate_ids_ctes(dataset_ref, source_ref)}
-        SELECT endpoint_id, dataset_id
-          FROM eligible_candidate_ids
-         ORDER BY endpoint_id, dataset_id;
-        """,
-        source_ids=fence.locked_source_ids,
-        validated_status=ENDPOINT_DATASET_VALIDATED,
-    )
-    eligible_ids_by_endpoint: dict[str, list[str]] = {}
-    for option_row in option_rows:
-        option_row_map = _pagination_checkpoint_row_mapping(option_row)
-        endpoint_id = _clean_text(option_row_map.get("endpoint_id"))
-        dataset_id = _clean_text(option_row_map.get("dataset_id"))
-        if endpoint_id and dataset_id:
-            eligible_ids_by_endpoint.setdefault(endpoint_id, []).append(dataset_id)
-    return eligible_ids_by_endpoint
-
-
-def _artifact_fence_dataset_row_identity(
-    dataset_row_map: dict[str, Any],
-) -> tuple[Any, ...]:
-    validated_at = dataset_row_map.get("validated_at")
-    return (
-        _clean_text(dataset_row_map.get("endpoint_id")),
-        _clean_text(dataset_row_map.get("acquisition_root_run_id"))
-        or _clean_text(dataset_row_map.get("import_run_id")),
-        _clean_text(dataset_row_map.get("status")),
-        dataset_row_map.get("is_current") is True,
-        _clean_text(dataset_row_map.get("previous_dataset_id")),
-        _clean_text(dataset_row_map.get("dataset_hash")),
-        (int(dataset_row_map.get("resource_count")) if dataset_row_map.get("resource_count") is not None else None),
-        str(validated_at) if validated_at is not None else None,
-        _artifact_publication_metadata_hash_from_row(
-            dataset_row_map,
-            _json_object(dataset_row_map.get("publication_metadata_json")),
-        ),
-        dataset_row_map.get("completion_proof_required_version"),
-        _clean_text(dataset_row_map.get("completion_proof_sha256")),
-    )
-
-
-def _expected_artifact_fence_dataset_identity(
-    dataset: ProviderDirectoryArtifactDataset,
-) -> tuple[Any, ...]:
-    return (
-        dataset.endpoint_id,
-        dataset.evidence_run_id,
-        dataset.status,
-        dataset.is_current,
-        dataset.previous_dataset_id,
-        dataset.dataset_hash,
-        dataset.resource_count,
-        dataset.validated_at,
-        dataset.publication_metadata_hash,
-        dataset.completion_proof_required_version,
-        dataset.completion_proof_sha256,
-    )
-
-
-def _is_artifact_fence_dataset_row_exact(
-    dataset: ProviderDirectoryArtifactDataset,
-    dataset_row_map: dict[str, Any],
-) -> bool:
-    return cms_desired_fence.is_dataset_row_exact(sys.modules[__name__], dataset, dataset_row_map)
-
-
-def _current_published_artifact_dataset_ids(
-    dataset_row_maps: Iterable[dict[str, Any]],
-    endpoint_id: str,
-) -> list[str]:
-    return sorted(
-        _clean_text(dataset_row_map.get("dataset_id")) or ""
-        for dataset_row_map in dataset_row_maps
-        if _clean_text(dataset_row_map.get("endpoint_id")) == endpoint_id
-        and dataset_row_map.get("is_current") is True
-        and _clean_text(dataset_row_map.get("status")) == ENDPOINT_DATASET_PUBLISHED
-        and dataset_row_map.get("superseded_at") is None
-    )
-
-
-def _validated_artifact_dataset_ids(
-    dataset_row_maps: Iterable[dict[str, Any]],
-) -> list[str]:
-    return sorted(
-        _clean_text(dataset_row_map.get("dataset_id")) or ""
-        for dataset_row_map in dataset_row_maps
-        if dataset_row_map.get("is_current") is not True
-        and _clean_text(dataset_row_map.get("status")) == ENDPOINT_DATASET_VALIDATED
-        and dataset_row_map.get("superseded_at") is None
-    )
-
-
-def _locked_dataset_rows_by_id(
-    locked_dataset_rows: list[Any],
-) -> dict[str, Mapping[str, Any]]:
-    """Index locked dataset rows by their exact nonempty identifier."""
-    return {
-        dataset_id: dataset_row_map
-        for dataset_row in locked_dataset_rows
-        if (dataset_row_map := _pagination_checkpoint_row_mapping(dataset_row))
-        and (dataset_id := _clean_text(dataset_row_map.get("dataset_id")))
-    }
-
-
-def _is_validated_publication_identity_exact(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: ValidatedPublicationCandidate,
-    expected_current_dataset_id: str | None,
-) -> bool:
-    return bool(
-        fence.should_select_validated_candidates
-        and dataset.promote_on_cutover
-        and dataset.source_id == candidate.source_id
-        and dataset.endpoint_id == candidate.endpoint_id
-        and dataset.dataset_id == candidate.dataset_id
-        and dataset.dataset_hash == candidate.dataset_hash
-        and dataset.evidence_run_id == candidate.acquisition_root_run_id
-        and canonical_utc_timestamp(dataset.validated_at) == candidate.validated_at
-        and dataset.previous_dataset_id == expected_current_dataset_id
-        and dataset.expected_incumbent_dataset_id == expected_current_dataset_id
-        and dataset.status == ENDPOINT_DATASET_VALIDATED
-        and dataset.is_current is False
-        and dataset.verification_source_ids == (candidate.source_id,)
-        and dataset.reviewed_root_policy
-        == {
-            AUTOMATIC_REVIEWED_SINGLE_ROOT_PUBLICATION_POLICY: ReviewedRootPolicy(1),
-            AUTOMATIC_REVIEWED_TWIN_ROOT_PUBLICATION_POLICY: ReviewedRootPolicy(2),
-        }.get(candidate.automatic_publication_policy)
-    )
-
-
-def _is_reviewed_publication_authority_exact(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: ValidatedPublicationCandidate,
-    locked_dataset_row: Mapping[str, Any],
-) -> bool:
-    proof_is_exact = bool(
-        dataset.completion_proof_required_version == candidate.completion_proof_required_version
-        and dataset.completion_proof_sha256 == candidate.completion_proof_sha256
-        and dataset.verification_source_status == PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED
-        and dataset.verification_campaign_id == candidate.verification_campaign_id
-        and dataset.verification_source_scope_hash == candidate.verification_source_scope_sha256
-    )
-    if candidate.automatic_publication_policy == (AUTOMATIC_REVIEWED_TWIN_ROOT_PUBLICATION_POLICY):
-        return proof_is_exact and candidate.content_proof_admission_sha256 is None
-    return bool(
-        proof_is_exact
-        and candidate.automatic_publication_policy == AUTOMATIC_REVIEWED_SINGLE_ROOT_PUBLICATION_POLICY
-        and dataset.content_proof_admission_sha256 == candidate.content_proof_admission_sha256
-        and dataset.generic_admission_sealed is True
-        and dataset.artifact_selection_receipt_present is True
-        and _clean_text(locked_dataset_row.get("content_proof_admission_sha256"))
-        == candidate.content_proof_admission_sha256
-        and locked_dataset_row.get("generic_admission_sealed") is True
-        and locked_dataset_row.get("artifact_selection_receipt_present") is True
-    )
-
-
-def _is_legacy_twin_publication_authority_exact(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: ValidatedPublicationCandidate,
-) -> bool:
-    expected_source_status = validated_publication_source_status(candidate)
-    return bool(
-        dataset.completion_proof_required_version == candidate.completion_proof_required_version
-        and dataset.completion_proof_sha256 == candidate.completion_proof_sha256
-        and dataset.verification_source_status == expected_source_status
-        and dataset.verification_campaign_id == candidate.verification_campaign_id
-        and dataset.verification_source_scope_hash == candidate.verification_source_scope_sha256
-    )
-
-
-def _is_generic_catalog_authority_exact(
-    candidate: ValidatedPublicationCandidate,
-) -> bool:
-    if candidate.automatic_publication_policy == (AUTOMATIC_GENERIC_ADMISSION_PUBLICATION_POLICY):
-        return bool(
-            candidate.expected_current is not None
-            and candidate.source_catalog_entry_id is None
-            and candidate.source_catalog_digest_sha256 is None
-        )
-    if candidate.automatic_publication_policy != (AUTOMATIC_GENERIC_BOOTSTRAP_PUBLICATION_POLICY):
-        return False
-    return bool(
-        candidate.expected_current is None
-        and bootstrap_catalog_authority(candidate.source_id)
-        == (
-            candidate.source_catalog_entry_id,
-            candidate.source_catalog_digest_sha256,
-        )
-    )
-
-
-def _is_generic_publication_authority_exact(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: ValidatedPublicationCandidate,
-    locked_dataset_row: Mapping[str, Any],
-) -> bool:
-    return bool(
-        _is_generic_catalog_authority_exact(candidate)
-        and dataset.content_proof_admission_sha256 == candidate.content_proof_admission_sha256
-        and dataset.generic_admission_sealed is True
-        and dataset.artifact_selection_receipt_present is True
-        and dataset.completion_proof_required_version is None
-        and dataset.completion_proof_sha256 is None
-        and dataset.completion_proof_cutoff is None
-        and dataset.verification_source_status is None
-        and dataset.verification_campaign_id is None
-        and dataset.verification_source_scope_hash is None
-        and _clean_text(locked_dataset_row.get("content_proof_admission_sha256"))
-        == candidate.content_proof_admission_sha256
-        and locked_dataset_row.get("generic_admission_sealed") is True
-        and locked_dataset_row.get("artifact_selection_receipt_present") is True
-    )
-
-
-def _is_validated_publication_authority_exact(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: ValidatedPublicationCandidate,
-    locked_dataset_row: Mapping[str, Any],
-) -> bool:
-    """Recheck the exact policy authority against locked candidate state."""
-
-    if candidate.automatic_publication_policy == (AUTOMATIC_VALIDATED_PUBLICATION_POLICY):
-        return _is_legacy_twin_publication_authority_exact(dataset, candidate)
-    if candidate.automatic_publication_policy in REVIEWED_PUBLICATION_POLICIES:
-        return _is_reviewed_publication_authority_exact(
-            dataset,
-            candidate,
-            locked_dataset_row,
-        )
-    return _is_generic_publication_authority_exact(
-        dataset,
-        candidate,
-        locked_dataset_row,
-    )
-
-
-def _is_validated_publication_incumbent_exact(
-    expected_current: Any,
-    dataset_rows_by_id: Mapping[str, Mapping[str, Any]],
-) -> bool:
-    if expected_current is None:
-        return True
-    incumbent = dataset_rows_by_id.get(expected_current.dataset_id)
-    return bool(
-        incumbent is not None
-        and _clean_text(incumbent.get("endpoint_id")) == expected_current.endpoint_id
-        and _clean_text(incumbent.get("dataset_hash")) == expected_current.dataset_hash
-        and _clean_text(incumbent.get("acquisition_root_run_id")) == expected_current.acquisition_root_run_id
-        and _clean_text(incumbent.get("status")) == ENDPOINT_DATASET_PUBLISHED
-        and incumbent.get("is_current") is True
-        and incumbent.get("published_at") is not None
-        and incumbent.get("superseded_at") is None
-    )
-
-
-def _assert_validated_publication_candidate_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    dataset_rows_by_id: Mapping[str, Mapping[str, Any]],
-) -> None:
-    """Bind one automatic request to its candidate and current incumbent."""
-
-    candidate = fence.validated_publication_candidate
-    if candidate is None:
-        return
-    stale_reason = "provider_directory_validated_publication_fence_changed"
-    if len(fence.datasets) != 1:
-        raise ProviderDirectoryArtifactBuildStale(stale_reason)
-    dataset = fence.datasets[0]
-    locked_dataset_row = dataset_rows_by_id.get(dataset.dataset_id)
-    if locked_dataset_row is None:
-        raise ProviderDirectoryArtifactBuildStale(stale_reason)
-    expected_current = candidate.expected_current
-    expected_dataset_id = expected_current.dataset_id if expected_current is not None else None
-    if (
-        not _is_validated_publication_identity_exact(
-            fence,
-            dataset,
-            candidate,
-            expected_dataset_id,
-        )
-        or not _is_validated_publication_authority_exact(
-            dataset,
-            candidate,
-            locked_dataset_row,
-        )
-        or not _is_validated_publication_incumbent_exact(
-            expected_current,
-            dataset_rows_by_id,
-        )
-    ):
-        raise ProviderDirectoryArtifactBuildStale(stale_reason)
-
-
-def _assert_locked_artifact_fence_datasets(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    locked_dataset_rows: list[Any],
-    eligible_ids_by_endpoint: dict[str, list[str]] | None = None,
-) -> None:
-    """Reverify selected datasets, candidates, and expected incumbents."""
-    _assert_artifact_candidate_universe(fence, eligible_ids_by_endpoint)
-    dataset_rows_by_id = _locked_dataset_rows_by_id(locked_dataset_rows)
-    _assert_validated_publication_candidate_fence(fence, dataset_rows_by_id)
-    rows_by_endpoint_id: dict[str, list[dict[str, Any]]] = {}
-    current_ids_by_endpoint_id: dict[str, list[str]] = {}
-    for dataset_row_map in dataset_rows_by_id.values():
-        endpoint_id = _clean_text(dataset_row_map.get("endpoint_id"))
-        if endpoint_id:
-            rows_by_endpoint_id.setdefault(endpoint_id, []).append(dataset_row_map)
-            raw_current_ids = dataset_row_map.get("locked_current_dataset_ids")
-            if raw_current_ids is not None:
-                current_ids = sorted(
-                    dataset_id for candidate in raw_current_ids if (dataset_id := _clean_text(candidate))
-                )
-                prior_current_ids = current_ids_by_endpoint_id.setdefault(
-                    endpoint_id,
-                    current_ids,
-                )
-                if prior_current_ids != current_ids:
-                    raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_current_changed")
-    for dataset in _unique_artifact_datasets(fence):
-        _assert_locked_artifact_endpoint_state(
-            dataset,
-            rows_by_endpoint_id.get(dataset.endpoint_id, []),
-            actual_current_ids=current_ids_by_endpoint_id.get(dataset.endpoint_id),
-            should_select_validated_candidates=(fence.should_select_validated_candidates),
-            eligible_dataset_ids=(
-                eligible_ids_by_endpoint.get(dataset.endpoint_id, []) if eligible_ids_by_endpoint is not None else None
-            ),
-        )
-        selected_dataset_row = dataset_rows_by_id.get(dataset.dataset_id)
-        if selected_dataset_row is None or not _is_artifact_fence_dataset_row_exact(dataset, selected_dataset_row):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_metadata_changed")
-
-
-def _assert_artifact_candidate_universe(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    eligible_ids_by_endpoint: dict[str, list[str]] | None,
-) -> None:
-    """Require the complete source-bound candidate set to remain exact."""
-
-    if not fence.should_select_validated_candidates or eligible_ids_by_endpoint is None:
-        return
-    expected_candidate_ids = {
-        (dataset.endpoint_id, dataset.dataset_id)
-        for dataset in fence.locked_alias_datasets
-        if dataset.promote_on_cutover
-    }
-    actual_candidate_ids = {
-        (endpoint_id, dataset_id)
-        for endpoint_id, dataset_ids in eligible_ids_by_endpoint.items()
-        for dataset_id in dataset_ids
-    }
-    if actual_candidate_ids != expected_candidate_ids:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_candidate_changed")
-
-
-def _assert_locked_artifact_endpoint_state(
-    dataset: ProviderDirectoryArtifactDataset,
-    endpoint_dataset_rows: list[dict[str, Any]],
-    *,
-    actual_current_ids: list[str] | None = None,
-    should_select_validated_candidates: bool,
-    eligible_dataset_ids: list[str] | None,
-) -> None:
-    """Require the locked endpoint to retain its selected candidate set."""
-    if actual_current_ids is None:
-        actual_current_ids = _current_published_artifact_dataset_ids(
-            endpoint_dataset_rows,
-            dataset.endpoint_id,
-        )
-    expected_incumbent_id = dataset.expected_incumbent_dataset_id if dataset.promote_on_cutover else dataset.dataset_id
-    expected_current_ids = [expected_incumbent_id] if expected_incumbent_id else []
-    if actual_current_ids != expected_current_ids:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_current_changed")
-    if not should_select_validated_candidates:
-        return
-    actual_validated_ids = (
-        sorted(eligible_dataset_ids)
-        if eligible_dataset_ids is not None
-        else _validated_artifact_dataset_ids(endpoint_dataset_rows)
-    )
-    expected_validated_ids = [dataset.dataset_id] if dataset.promote_on_cutover else []
-    if actual_validated_ids != expected_validated_ids:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_candidate_changed")
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_active_artifact_dataset_transaction() -> AsyncIterator[None]:
-    """Keep endpoint dataset identity stable during additive archive mutation."""
-    fence = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.get()
-    if fence is None:
-        yield
-        return
-    async with db.transaction():
-        await _lock_and_verify_artifact_dataset_fence(fence, db)
-        yield
-
-
-async def _artifact_scope_projection_plan(
-    schema: str,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    admission: _ProviderDirectoryProfileCapacityAdmission | None,
-) -> tuple[
-    dict[str, Any] | _ProviderDirectoryArtifactScopeExactProjection,
-    _ProviderDirectoryArtifactScopeExactProjection | None,
-    list[str],
-]:
-    """Resolve and validate either legacy or exact artifact-scope projection."""
-    if admission is None:
-        projection = await _provider_directory_artifact_scope_projection(
-            resource_fence,
-            resource_types,
-        )
-        _assert_provider_directory_artifact_scope_capacity(projection)
-        reaped_tables = await _reap_provider_directory_artifact_scope_tables(schema)
-        return projection, None, reaped_tables
-    async with profile_scope_copy.input_transaction(sys.modules[__name__]):
-        exact_projection = await _provider_directory_artifact_scope_exact_projection(
-            schema,
-            resource_fence,
-            resource_types,
-            source_fence=fence,
-            batch_size=admission.geometry.artifact_scope_batch_size,
-        )
-    _assert_provider_directory_artifact_scope_exact_capacity(exact_projection)
-    return exact_projection, exact_projection, []
-
-
-async def _materialize_artifact_scope_plan(
-    schema: str,
-    run_id: str | None,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    projection: _ProviderDirectoryArtifactScopeExactProjection | None,
-    admission: _ProviderDirectoryProfileCapacityAdmission | None,
-) -> tuple[dict[str, str], list[str]]:
-    """Materialize one projection under its signed worker geometry."""
-    return await _materialize_artifact_scope_tables(
-        schema,
-        run_id,
-        fence,
-        resource_types,
-        resource_fence=resource_fence,
-        projection=projection,
-        batch_size=(admission.geometry.artifact_scope_batch_size if admission is not None else None),
-        worker_count=(admission.geometry.artifact_scope_worker_count if admission is not None else None),
-    )
-
-
-@contextlib.contextmanager
-def _artifact_scope_tokens(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    relation_overrides: Mapping[str, str],
-) -> Iterator[None]:
-    """Install and restore artifact-scope context variables together."""
-    relation_token = _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.set(dict(relation_overrides))
-    fence_token = _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.set(fence)
-    resource_scope_token = _PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_SCOPE_SOURCE_IDS.set(tuple(resource_fence.source_ids))
-    try:
-        yield
-    finally:
-        _PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_SCOPE_SOURCE_IDS.reset(resource_scope_token)
-        _PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.reset(fence_token)
-        _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.reset(relation_token)
-
-
-@contextlib.asynccontextmanager
-async def _yield_artifact_dataset_scope(
-    schema: str,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    relation_overrides: Mapping[str, str],
-    created_tables: list[str],
-    *,
-    projection: _ProviderDirectoryArtifactScopeExactProjection | None = None,
-) -> AsyncIterator[ProviderDirectoryArtifactDatasetFence]:
-    """Yield one scoped artifact fence and always drain its scratch tables."""
-    try:
-        identities = await _artifact_scope_relation_identities(
-            schema,
-            relation_overrides.values(),
-        )
-        if set(identities) != set(relation_overrides.values()):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_identity_missing")
-        with _artifact_scope_tokens(
-            fence,
-            resource_fence,
-            relation_overrides,
-        ):
-            from process.provider_directory_profile_scope_reads import prepared_scope
-
-            read_scope = (
-                prepared_scope(
-                    sys.modules[__name__],
-                    projection,
-                    relation_overrides,
-                    fence,
-                    resource_fence,
-                )
-                if profile_scope_copy.is_enabled(sys.modules[__name__])
-                else contextlib.nullcontext()
-            )
-            async with read_scope:
-                yield fence
-    except BaseException as scope_error:
-        try:
-            await _drain_artifact_scope_cleanup(schema, created_tables)
-        except BaseException as cleanup_error:
-            if not (
-                isinstance(scope_error, asyncio.CancelledError) and isinstance(cleanup_error, asyncio.CancelledError)
-            ):
-                raise BaseExceptionGroup(
-                    "provider_directory_artifact_scope_and_cleanup_failed",
-                    [scope_error, cleanup_error],
-                ) from scope_error
-        raise
-    else:
-        await _drain_artifact_scope_cleanup(schema, created_tables)
-
-
-def _resolved_artifact_scope_resource_types(
-    resource_types: frozenset[str] | None,
-) -> frozenset[str]:
-    """Keep an explicit empty resource selection distinct from the default."""
-    if resource_types is not None:
-        return resource_types
-    return PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_TYPES
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_artifact_dataset_scope(
-    *,
-    run_id: str | None,
-    source_ids: list[str] | tuple[str, ...] | None,
-    fence: ProviderDirectoryArtifactDatasetFence | None = None,
-    resource_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-    metrics: dict[str, Any] | None = None,
-    resource_types: frozenset[str] | None = None,
-) -> AsyncIterator[ProviderDirectoryArtifactDatasetFence]:
-    """Materialize and clean one bounded alias-aware artifact source scope."""
-    from process.provider_directory_generic_source_artifacts import current, reuse_artifact_scope
-    from process.provider_directory_generic_source_policy import is_source_storage_required
-
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    is_source_profile = is_source_storage_required() and capacity_admission is not None
-    if current(sys.modules[__name__]) is not None or (is_source_storage_required() and not is_source_profile):
-        yield await reuse_artifact_scope(sys.modules[__name__], fence, resource_fence, metrics, resource_types)
-        return
-    schema = _schema()
-    fence = fence or await _resolve_provider_directory_artifact_datasets(source_ids)
-    materialized_resource_fence = resource_fence or fence
-    scope_guard = contextlib.nullcontext() if is_source_profile else _provider_directory_artifact_scope_guard(schema)
-    async with scope_guard:
-        scoped_resource_types = _resolved_artifact_scope_resource_types(resource_types)
-        projection, exact_projection, reaped_tables = await _artifact_scope_projection_plan(
-            schema,
-            fence,
-            materialized_resource_fence,
-            scoped_resource_types,
-            capacity_admission,
-        )
-        _record_artifact_scope_metrics(metrics, projection, reaped_tables)
-        relation_overrides, created_tables = await _materialize_artifact_scope_plan(
-            schema,
-            run_id,
-            fence,
-            materialized_resource_fence,
-            scoped_resource_types,
-            exact_projection,
-            capacity_admission,
-        )
-        if capacity_admission is not None:
-            await profile_scope_copy.completed_capacity(
-                sys.modules[__name__], schema, relation_overrides, exact_projection, created_tables
-            )
-        async with _yield_artifact_dataset_scope(
-            schema,
-            fence,
-            materialized_resource_fence,
-            relation_overrides,
-            created_tables,
-            projection=exact_projection,
-        ) as scoped_fence:
-            yield scoped_fence
-
-
-def _record_artifact_scope_metrics(
-    metrics: dict[str, Any] | None,
-    projection: (dict[str, Any] | _ProviderDirectoryArtifactScopeExactProjection),
-    reaped_tables: list[str],
-) -> None:
-    if metrics is None:
-        return
-    if isinstance(
-        projection,
-        _ProviderDirectoryArtifactScopeExactProjection,
-    ):
-        metrics["artifact_scope_projected_rows"] = projection.projected_rows
-        metrics["artifact_scope_projected_logical_bytes"] = projection.projected_logical_bytes
-        metrics["artifact_scope_projection_hash"] = projection.projection_hash
-        metrics["artifact_scope_projected_rows_by_resource"] = {
-            table.resource_type: table.projected_rows for table in projection.tables
-        }
-        metrics["artifact_scope_projected_bytes_by_resource"] = {
-            table.resource_type: table.projected_logical_bytes for table in projection.tables
-        }
-        metrics["artifact_scope_reaped_table_count"] = len(reaped_tables)
-        return
-    metrics["artifact_scope_dataset_count"] = projection["dataset_count"]
-    metrics["artifact_scope_alias_count"] = projection["alias_count"]
-    metrics["artifact_scope_dataset_rows"] = projection["dataset_rows"]
-    metrics["artifact_scope_projected_rows"] = projection["projected_rows"]
-    metrics["artifact_scope_resource_types"] = projection["resource_types"]
-    metrics["artifact_scope_alias_amplification"] = projection["alias_amplification"]
-    metrics["artifact_scope_projected_rows_by_resource"] = projection["projected_rows_by_resource"]
-    metrics["artifact_scope_aliases_by_dataset"] = projection["aliases_by_dataset"]
-    metrics["artifact_scope_reaped_table_count"] = len(reaped_tables)
-
-
-async def _artifact_scope_scratch_projection(
-    schema: str,
-    scope_table_name: str,
-    table_projection: _ProviderDirectoryArtifactScopeTableProjection,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> tuple[
-    str,
-    profile_capacity.ProviderDirectoryProfileScratchProjection,
-]:
-    """Project one exact unlogged artifact-scope relation."""
-    relation_ref = _unscoped_qt(schema, scope_table_name)
-    relation_oid = int(
-        await db.scalar(
-            "SELECT to_regclass(:relation_ref)::oid::bigint;",
-            relation_ref=relation_ref,
-        )
-        or 0
-    )
-    if relation_oid <= 0:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_scratch_oid_changed")
-    layout = await _provider_directory_profile_capacity_relation_layout(
-        relation_oid,
-        expected_persistence="u",
-    )
-    scratch_projection = profile_capacity.project_profile_scratch_capacity(
-        admission.geometry,
-        profile_capacity.ProviderDirectoryProfileScratchInput(
-            relation_name="artifact_scope",
-            inserted_rows=table_projection.projected_rows,
-            inserted_logical_bytes=table_projection.projected_logical_bytes,
-            toastable_column_count=len(layout.toastable_columns),
-            main_index_pages=layout.main_index_pages,
-            toast_index_pages=layout.toast_index_pages,
-        ),
-        enforce_caps=not admission.geometry.bounded_admission,
-    )
-    return relation_ref, scratch_projection
-
-
-async def _project_artifact_batch_capacity(admission, relation_ref, batch):
-    """Reuse the typed, frozen artifact batch with aggregate class accounting."""
-    if not relation_ref:
-        raise RuntimeError("provider_directory_profile_capacity_scratch_relation_missing")
-    relation_oid = int(
-        await db.scalar("SELECT to_regclass(:relation_ref)::oid::bigint;", relation_ref=relation_ref) or 0
-    )
-    if relation_oid < 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_scratch_oid_changed")
-    await _project_provider_directory_profile_scratch_window(
-        "artifact_scope",
-        relation_ref,
-        relation_oid,
-        inserted_rows=batch.projected_rows,
-        inserted_logical_bytes=batch.projected_logical_bytes,
-        expected_persistence="u",
-    )
-
-
-async def _admit_artifact_scope_totals(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    projected_relations: list[
-        tuple[
-            str,
-            profile_capacity.ProviderDirectoryProfileScratchProjection,
-        ]
-    ],
-) -> None:
-    """Admit aggregate artifact-scope data and WAL across all relations."""
-    relation_refs = [relation_ref for relation_ref, _projection in projected_relations]
-    scratch_projections = [scratch_projection for _relation_ref, scratch_projection in projected_relations]
-    relation_cap = _provider_directory_profile_capacity_relation_cap(
-        admission,
-        "artifact_scope",
-    )
-    base_bytes = await _provider_directory_profile_capacity_relation_bytes(relation_refs)
-    if admission.geometry.bounded_admission:
-        admission.wal_tracker.relation_refs_by_class["artifact_scope"] = set(relation_refs)
-        if base_bytes > relation_cap.max_scratch_bytes:
-            raise RuntimeError("provider_directory_profile_capacity_artifact_bytes_exceeded")
-        await _assert_provider_directory_profile_wal_budget(admission)
-        return
-    projected_growth_bytes = sum(scratch_projection.growth_bytes for scratch_projection in scratch_projections)
-    projected_wal_bytes = sum(scratch_projection.wal_bytes for scratch_projection in scratch_projections)
-    if (
-        projected_growth_bytes > relation_cap.max_scratch_bytes
-        or base_bytes + projected_growth_bytes > relation_cap.max_scratch_bytes
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_artifact_growth_projected")
-    if projected_wal_bytes > relation_cap.max_wal_bytes:
-        raise RuntimeError("provider_directory_profile_capacity_artifact_wal_projected")
-    await _reserve_provider_directory_profile_wal_budget(
-        admission,
-        relation_wal_bytes={"artifact_scope": projected_wal_bytes},
-    )
-
-
-async def _preflight_provider_directory_artifact_scope_capacity(
-    schema: str,
-    relation_by_table: Mapping[str, str],
-    projection: _ProviderDirectoryArtifactScopeExactProjection,
-) -> None:
-    """Admit the complete nine-table scratch scope before payload DML."""
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return
-    projections_by_table = {table_projection.table_name: table_projection for table_projection in projection.tables}
-    if set(projections_by_table) != set(relation_by_table):
-        raise RuntimeError("provider_directory_artifact_scope_projection_tables_invalid")
-    projected_relations = [
-        await _artifact_scope_scratch_projection(
-            schema,
-            scope_table_name,
-            projections_by_table[base_table_name],
-            admission,
-        )
-        for base_table_name, scope_table_name in sorted(relation_by_table.items())
-    ]
-    await _admit_artifact_scope_totals(admission, projected_relations)
-
-
-async def _assert_artifact_scope_usage(
-    schema: str,
-    relation_by_table: Mapping[str, str],
-    projection: _ProviderDirectoryArtifactScopeExactProjection,
-    *,
-    check_rows: bool = True,
-) -> None:
-    """Authenticate storage observations before touching closed SOURCE heaps."""
-    async with profile_scope_copy.source_read_transaction(sys.modules[__name__]):
-        await _assert_artifact_scope_usage_in_transaction(schema, relation_by_table, projection, check_rows=check_rows)
-
-
-async def _assert_artifact_scope_usage_in_transaction(
-    schema: str,
-    relation_by_table: Mapping[str, str],
-    projection: _ProviderDirectoryArtifactScopeExactProjection,
-    *,
-    check_rows: bool = True,
-) -> None:
-    """Observe preventive storage/WAL limits and the final aggregate row count."""
-
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return
-    relation_refs = [_unscoped_qt(schema, scope_table_name) for scope_table_name in relation_by_table.values()]
-    if check_rows:
-        actual_rows = 0
-        for relation_ref in relation_refs:
-            actual_rows += int(await db.scalar(f"SELECT count(*) FROM {relation_ref};") or 0)
-        if actual_rows > projection.projected_rows:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_observed_rows_exceeded")
-    relation_cap = _provider_directory_profile_capacity_relation_cap(
-        admission,
-        "artifact_scope",
-    )
-    actual_bytes = await _provider_directory_profile_capacity_relation_bytes(relation_refs)
-    if actual_bytes > relation_cap.max_scratch_bytes:
-        raise RuntimeError("provider_directory_profile_capacity_artifact_bytes_exceeded")
-    await _assert_provider_directory_profile_wal_budget(admission)
-
-
-def _artifact_scope_materialization_plan(
-    run_id: str | None,
-) -> _ArtifactScopeMaterializationPlan:
-    """Return all deterministic scratch relation coordinates."""
-    source_table = _provider_directory_artifact_scope_table_name(
-        ProviderDirectorySource.__tablename__,
-        run_id,
-    )
-    created_tables: list[str] = []
-    relation_by_table = {ProviderDirectorySource.__tablename__: source_table}
-    resource_scope_jobs: list[tuple[Any, str]] = []
-    for model in RESOURCE_MODELS:
-        scope_table = _provider_directory_artifact_scope_table_name(
-            model.__tablename__,
-            run_id,
-        )
-        relation_by_table[model.__tablename__] = scope_table
-        resource_scope_jobs.append((model, scope_table))
-    return _ArtifactScopeMaterializationPlan(
-        source_table=source_table,
-        created_tables=created_tables,
-        relation_by_table=relation_by_table,
-        resource_scope_jobs=tuple(resource_scope_jobs),
-        model_by_table_name={model.__tablename__: model for model in (ProviderDirectorySource, *RESOURCE_MODELS)},
-    )
-
-
-async def _create_artifact_scope_layouts(schema: str, plan: _ArtifactScopeMaterializationPlan) -> None:
-    """Complete the bounded control group before releasing its exposure."""
-    async with _profile_capacity_mutation_window(None):
-        return await _create_artifact_scope_layouts_rows(schema, plan)
-
-
-async def _create_artifact_scope_layouts_rows(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-) -> None:
-    """Create every admitted artifact-scope scratch layout."""
-    await _reserve_artifact_scope_layout_wal()
-    for base_table_name, scope_table_name in sorted(plan.relation_by_table.items()):
-        plan.created_tables.append(scope_table_name)
-        await _create_provider_directory_artifact_scope_layout(
-            plan.model_by_table_name[base_table_name],
-            schema,
-            scope_table_name,
-        )
-
-
-async def _reserve_artifact_scope_layout_wal(*, statement_count: int | None = None) -> None:
-    """Reserve only the DDL phase about to execute, retaining the signed total."""
-    return await profile_artifact_layout._reserve_artifact_scope_layout_wal(
-        sys.modules[__name__], statement_count=statement_count
-    )
-
-
-def _artifact_scope_prior_owner(
-    relation_name: str,
-) -> tuple[str, str]:
-    """Parse one exact base relation and run owner from a scratch name."""
-    matches: list[tuple[str, str]] = []
-    for model in (ProviderDirectorySource, *RESOURCE_MODELS):
-        base_name = model.__tablename__
-        prefix = _provider_directory_artifact_scope_table_prefix(base_name) + "_"
-        if not relation_name.startswith(prefix):
-            continue
-        owner_suffix = relation_name.removeprefix(prefix)
-        if re.fullmatch(r"[0-9a-f]{32}", owner_suffix):
-            matches.append((base_name, "run_" + owner_suffix))
-    if len(matches) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_artifact_stale_scope_present")
-    return matches[0]
-
-
-def _artifact_scope_prior_coordinates(
-    relation_names: Iterable[str],
-) -> dict[str, tuple[str, str]]:
-    """Return one complete, unambiguous prior scratch family."""
-    coordinates_by_base: dict[str, tuple[str, str]] = {}
-    for relation_name in relation_names:
-        base_name, owner_run_id = _artifact_scope_prior_owner(relation_name)
-        if base_name in coordinates_by_base:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_owner_collision")
-        coordinates_by_base[base_name] = (
-            relation_name,
-            owner_run_id,
-        )
-    expected_bases = {model.__tablename__ for model in (ProviderDirectorySource, *RESOURCE_MODELS)}
-    if set(coordinates_by_base) != expected_bases:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_artifact_stale_scope_present")
-    return coordinates_by_base
-
-
-def _assert_artifact_scope_prior_owner(
-    prior_by_base: Mapping[str, tuple[str, str]],
-    owners: tuple[_ArtifactScopeConsumptionOwner, ...],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> str:
-    """Return the sole terminal prior run and refuse current-run replay."""
-    prior_run_ids = {owner_run_id for _relation_name, owner_run_id in prior_by_base.values()}
-    if prior_run_ids == {admission.run_id}:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_current_owner_present")
-    if len(prior_run_ids) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_owner_ambiguous")
-    prior_run_id = next(iter(prior_run_ids))
-    prior_owner = next(owner for owner in owners if owner.run_id == prior_run_id)
-    if {
-        base_name: relation_name for base_name, (relation_name, _run_id) in prior_by_base.items()
-    } != _artifact_scope_owner_relation_names(prior_owner):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_owner_invalid")
-    return prior_run_id
-
-
-async def _artifact_scope_recovery_coordinates(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> tuple[_ArtifactScopeRecoveryCoordinate, ...]:
-    """Resolve only prior terminal-owner names from the immutable ledger."""
-    discovered_names = await _discover_provider_directory_artifact_scope_tables(schema)
-    if not discovered_names:
-        return ()
-    prior_by_base = _artifact_scope_prior_coordinates(discovered_names)
-    prior_run_ids = {owner_run_id for _relation_name, owner_run_id in prior_by_base.values()}
-    owners = await _artifact_scope_consumption_owners(
-        schema,
-        admission,
-        prior_run_ids,
-    )
-    _assert_artifact_scope_prior_owner(
-        prior_by_base,
-        owners,
-        admission,
-    )
-    return tuple(
-        _ArtifactScopeRecoveryCoordinate(
-            base_table_name=base_name,
-            prior_table_name=prior_by_base[base_name][0],
-            current_table_name=plan.relation_by_table[base_name],
-        )
-        for base_name in sorted(prior_by_base)
-    )
-
-
-async def _artifact_scope_relation_identities(
-    schema: str,
-    relation_names: Iterable[str],
-) -> dict[str, tuple[str, str, str]]:
-    """Return declared names, native kind and persistence for scratch relations."""
-
-    names = sorted(set(relation_names))
-    if not names:
-        return {}
-    identity_rows = await db.all(
-        """
-        SELECT relation.relname::text AS relation_name,
-               relation.relkind::text AS relkind,
-               relation.relpersistence::text AS relpersistence
-          FROM pg_class AS relation
-          JOIN pg_namespace AS namespace
-            ON namespace.oid = relation.relnamespace
-         WHERE namespace.nspname = :schema_name
-           AND relation.relname = ANY(CAST(:relation_names AS text[]))
-         ORDER BY relation.relname;
-        """,
-        schema_name=schema,
-        relation_names=names,
-    )
-    return {
-        str(row_map["relation_name"]): (
-            str(row_map["relation_name"]),
-            str(row_map["relkind"]),
-            str(row_map["relpersistence"]),
-        )
-        for row_map in (_pagination_checkpoint_row_mapping(identity_row) for identity_row in identity_rows)
-    }
-
-
-async def _assert_artifact_scope_recovery_unreferenced(
-    schema: str,
-    relation_names: list[str],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> None:
-    """Refuse current targets and any scratch retained by logical control records."""
-
-    geometry = admission.geometry
-    protected_names = {(coordinate["schema"], coordinate["name"]) for coordinate in geometry.relations.values()}
-    if protected_names.intersection((schema, name) for name in relation_names):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_protected_relation")
-    if await _is_artifact_scope_recovery_referenced(
-        schema,
-        relation_names,
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_referenced")
-
-
-async def _is_artifact_scope_recovery_referenced(schema: str, relation_names: list[str]) -> bool:
-    """Return whether serving or checkpoint state retains a scratch QName."""
-    return await profile_artifact_layout._is_artifact_scope_recovery_referenced(
-        sys.modules[__name__], schema, relation_names
-    )
-
-
-def _assert_artifact_scope_recovery_identity(
-    expected_names: Iterable[str],
-    observed: Mapping[str, tuple[str, str, str]],
-) -> None:
-    """Require every recovery relation to remain one unlogged heap."""
-
-    names = set(expected_names)
-    if set(observed) != names or any(identity[1:] != ("r", "u") for identity in observed.values()):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_scope_recovery_identity_changed")
-
-
-async def _create_recovery_artifact_scope_layouts(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-) -> None:
-    """Create current-run layouts inside the atomic ownership takeover."""
-
-    for base_name, current_name in sorted(plan.relation_by_table.items()):
-        plan.created_tables.append(current_name)
-        await _create_provider_directory_artifact_scope_layout(
-            plan.model_by_table_name[base_name],
-            schema,
-            current_name,
-            status_executor=partial(profile_artifact_custody.recovery_status, sys.modules[__name__]),
-        )
-
-
-async def _assert_artifact_scope_recovery_layouts(
-    schema: str,
-    coordinates: tuple[_ArtifactScopeRecoveryCoordinate, ...],
-    prior_identities: Mapping[str, tuple[str, str, str]],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> None:
-    """Authenticate exact old index phases before comparing fresh heap layouts."""
-    return await profile_artifact_layout._assert_artifact_scope_recovery_layouts(
-        sys.modules[__name__], schema, coordinates, prior_identities, admission
-    )
-
-
-async def _recover_provider_directory_artifact_scope(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-) -> tuple[str, ...]:
-    """Complete the bounded control group before releasing its exposure."""
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return ()
-    coordinates = await _artifact_scope_recovery_coordinates(schema, plan, admission)
-    if not coordinates:
-        return ()
-    async with _profile_capacity_mutation_window(None):
-        return await _recover_provider_directory_artifact_scope_rows(schema, plan, coordinates)
-
-
-async def _recover_provider_directory_artifact_scope_rows(
-    schema: str, plan: _ArtifactScopeMaterializationPlan, coordinates: tuple[_ArtifactScopeRecoveryCoordinate, ...]
-) -> tuple[str, ...]:
-    """Atomically replace exact hard-crash residue with current-run layouts."""
-    return await profile_artifact_layout._recover_provider_directory_artifact_scope_rows(
-        sys.modules[__name__], schema, plan, coordinates
-    )
-
-
-async def _replace_terminal_artifact_scope(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-    coordinates: tuple[_ArtifactScopeRecoveryCoordinate, ...],
-    prior_names: tuple[str, ...],
-    initial_identities: Mapping[str, tuple[str, str, str]],
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> None:
-    """Replace locked prior scratch with current layouts in one transaction."""
-    return await profile_artifact_layout._replace_terminal_artifact_scope(
-        sys.modules[__name__], schema, plan, coordinates, prior_names, initial_identities, admission
-    )
-
-
-async def _materialize_artifact_resource_waves(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    projection: _ProviderDirectoryArtifactScopeExactProjection | None,
-    projection_by_table: Mapping[str, _ProviderDirectoryArtifactScopeTableProjection],
-    batch_size: int | None,
-    worker_count: int | None,
-) -> None:
-    """Materialize resource relations in bounded worker waves."""
-    resolved_worker_count = min(
-        worker_count or _provider_directory_artifact_scope_workers(),
-        len(plan.resource_scope_jobs),
-    )
-    wave_width = max(resolved_worker_count, 1)
-    for wave_start in range(0, len(plan.resource_scope_jobs), wave_width):
-        wave_jobs = plan.resource_scope_jobs[wave_start : wave_start + wave_width]
-        async with _observe_profile_capacity_wave(
-            "artifact",
-            {
-                table_name: _qt(schema, relation_name)
-                for table_name, relation_name in sorted(plan.relation_by_table.items())
-            },
-            coordinate_by_field={
-                "wave": (wave_start // wave_width) + 1,
-                "job_start": wave_start,
-                "job_end": wave_start + len(wave_jobs),
-            },
-        ):
-            await profile_scope_copy.gather_materialization_tasks(
-                sys.modules[__name__],
-                [
-                    (
-                        _materialize_provider_directory_artifact_resource_scope(
-                            schema,
-                            scope_table,
-                            model,
-                            fence,
-                            resource_types,
-                            batch_size=batch_size,
-                            projection=projection_by_table.get(model.__tablename__),
-                        ),
-                        dict(
-                            model=model,
-                            relation=scope_table,
-                            table_projection=projection_by_table.get(model.__tablename__),
-                        ),
-                    )
-                    for model, scope_table in wave_jobs
-                ],
-            )
-        if projection is not None:
-            await profile_scope_copy.loading_capacity(
-                sys.modules[__name__],
-                schema,
-                plan.relation_by_table,
-                projection,
-            )
-
-
-async def _materialize_artifact_scope_payload(
-    schema: str,
-    plan: _ArtifactScopeMaterializationPlan,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    projection: _ProviderDirectoryArtifactScopeExactProjection | None,
-    batch_size: int | None,
-    worker_count: int | None,
-) -> None:
-    """Materialize source and resource payloads under one exact projection."""
-    if not plan.created_tables:
-        await _create_artifact_scope_layouts(schema, plan)
-    if projection is not None:
-        await _preflight_provider_directory_artifact_scope_capacity(
-            schema,
-            plan.relation_by_table,
-            projection,
-        )
-    projection_by_table = (
-        {table_projection.table_name: table_projection for table_projection in projection.tables}
-        if projection is not None
-        else {}
-    )
-    async with _observe_profile_capacity_wave(
-        "artifact",
-        {ProviderDirectorySource.__tablename__: _qt(schema, plan.source_table)},
-        coordinate_by_field={"wave": 0},
-    ):
-        await _materialize_provider_directory_artifact_source_scope(
-            schema,
-            plan.source_table,
-            [dataset.source_id for dataset in fence.datasets],
-            projection=projection_by_table.get(ProviderDirectorySource.__tablename__),
-        )
-    if projection is not None:
-        await profile_scope_copy.loading_capacity(
-            sys.modules[__name__],
-            schema,
-            plan.relation_by_table,
-            projection,
-        )
-    await _materialize_artifact_resource_waves(
-        schema,
-        plan,
-        resource_fence,
-        resource_types,
-        projection,
-        projection_by_table,
-        batch_size,
-        worker_count,
-    )
-
-
-async def _cleanup_failed_artifact_scope(
-    schema: str,
-    created_tables: list[str],
-    materialization_error: BaseException,
-) -> None:
-    """Drain partial scratch tables or combine materialization failures."""
-    try:
-        await _drain_artifact_scope_cleanup(schema, created_tables)
-    except BaseException as cleanup_error:
-        if not (
-            isinstance(materialization_error, asyncio.CancelledError)
-            and isinstance(cleanup_error, asyncio.CancelledError)
-        ):
-            raise BaseExceptionGroup(
-                "provider_directory_artifact_materialization_and_cleanup_failed",
-                [materialization_error, cleanup_error],
-            ) from materialization_error
-
-
-async def _materialize_artifact_scope_tables(
-    schema: str,
-    run_id: str | None,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_types: frozenset[str],
-    *,
-    resource_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-    projection: (_ProviderDirectoryArtifactScopeExactProjection | None) = None,
-    batch_size: int | None = None,
-    worker_count: int | None = None,
-) -> tuple[dict[str, str], list[str]]:
-    """Materialize all fenced artifact-scope tables for one build."""
-    plan = _artifact_scope_materialization_plan(run_id)
-    with profile_scope_copy.materialization_scope(sys.modules[__name__], projection):
-        try:
-            await _recover_provider_directory_artifact_scope(schema, plan)
-            await _materialize_artifact_scope_payload(
-                schema, plan, fence, resource_fence or fence, resource_types, projection, batch_size, worker_count
-            )
-            await _finish_artifact_scope_indexes(schema, plan.relation_by_table, plan.model_by_table_name)
-            if profile_scope_copy.is_enabled(sys.modules[__name__]):
-                for table_name in sorted(plan.relation_by_table.values()):
-                    await _analyze_artifact_scope_table(schema, table_name)
-            await profile_scope_copy.validate_snapshot(
-                sys.modules[__name__], schema, plan, fence, resource_fence or fence, resource_types
-            )
-            # Every writer is drained and the completed snapshot is verified.
-            await _complete_profile_capacity_relation_class("artifact_scope")
-        except BaseException as materialization_error:
-            await _cleanup_failed_artifact_scope(schema, plan.created_tables, materialization_error)
-            raise
-    return plan.relation_by_table, plan.created_tables
-
-
-async def _drain_artifact_scope_cleanup(
-    schema: str,
-    table_names: list[str],
-) -> None:
-    """Finish exact scope cleanup before propagating repeated cancellation."""
-
-    cleanup_task = asyncio.create_task(_drop_artifact_scope_tables(schema, table_names))
-    cancellation_error: asyncio.CancelledError | None = None
-    while not cleanup_task.done():
-        try:
-            await asyncio.shield(cleanup_task)
-        except asyncio.CancelledError as exc:
-            cancellation_error = exc
-            continue
-    cleanup_task.result()
-    if cancellation_error is not None:
-        raise cancellation_error
-
-
-async def _drop_artifact_scope_tables(
-    schema: str,
-    table_names: list[str],
-) -> None:
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    for table_name in reversed(table_names):
-        try:
-            if capacity_admission is not None:
-                await _reserve_provider_directory_profile_wal_budget(
-                    capacity_admission,
-                    control_operation_counts={"artifact_scope_drop": 1},
-                )
-            await profile_artifact_custody.status(
-                sys.modules[__name__],
-                "artifact_scope_drop",
-                _unscoped_qt(schema, table_name),
-                f"DROP TABLE IF EXISTS {_qt(schema, table_name)};",
-            )
-        except Exception:
-            LOGGER.warning(
-                "Failed to clean Provider Directory artifact scope %s",
-                table_name,
-                exc_info=True,
-            )
-            if capacity_admission is not None:
-                raise
-
-
-def _sql_coalesce(new_value: Any, old_value: Any) -> Any:
-    """Return the Python equivalent of SQL COALESCE for one value."""
-
-    return old_value if new_value is None else new_value
-
-
-def _has_location_key_change(
-    location_by_field: Mapping[str, Any],
-    canonical_by_field: Mapping[str, Any],
-    *,
-    restored_city_name: str | None,
-    restored_state_name: str | None,
-    normalized_country: str | None,
-) -> bool:
-    """Match the SQL keyset updater's exact eligible-change predicate."""
-
-    address_key = _clean_text(canonical_by_field.get("address_key"))
-    if address_key is None:
-        return False
-    new_values = (
-        ("old_address_key", address_key),
-        ("old_zip5", _sql_coalesce(canonical_by_field.get("zip5"), location_by_field.get("old_zip5"))),
-        ("old_city_name", _sql_coalesce(restored_city_name, location_by_field.get("old_city_name"))),
-        ("old_state_name", _sql_coalesce(restored_state_name, location_by_field.get("old_state_name"))),
-        (
-            "old_state_code",
-            _sql_coalesce(canonical_by_field.get("state_code"), location_by_field.get("old_state_code")),
-        ),
-        ("old_city_norm", _sql_coalesce(canonical_by_field.get("city_norm"), location_by_field.get("old_city_norm"))),
-        ("old_country_code", _sql_coalesce(normalized_country, location_by_field.get("old_country_code"))),
-    )
-    return any(location_by_field.get(old_field) != new_value for old_field, new_value in new_values)
-
-
-def _location_canonical_fields(canonical_values: Any) -> dict[str, Any]:
-    """Normalize one compact native result into named fields."""
-
-    if isinstance(canonical_values, Mapping):
-        return {field: canonical_values.get(field) for field in ("address_key", "state_code", "city_norm")}
-    try:
-        address_key, state_code, city_norm = canonical_values
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("provider_directory_location_address_native_row_invalid") from exc
-    return {
-        "address_key": address_key,
-        "state_code": state_code,
-        "city_norm": city_norm,
-    }
-
-
-def _build_location_key_record(
-    location_row: Any,
-    canonical_values: Any,
-) -> tuple[tuple[Any, ...], bool]:
-    """Build one native Location sidecar record."""
-
-    row_by_field = location_row._mapping if hasattr(location_row, "_mapping") else dict(location_row)
-    canonical_by_field = _location_canonical_fields(canonical_values)
-    canonical_by_field["zip5"] = row_by_field.get("computed_zip5")
-    address_key = canonical_by_field["address_key"]
-    state_code = canonical_by_field["state_code"]
-    city_norm = canonical_by_field["city_norm"]
-    normalized_country = row_by_field.get("normalized_country")
-    restored_city_name = row_by_field.get("restored_city_name")
-    restored_state_name = _clean_text(state_code) if row_by_field.get("restore_state_name") is True else None
-    has_change = _has_location_key_change(
-        row_by_field,
-        canonical_by_field,
-        restored_city_name=restored_city_name,
-        restored_state_name=restored_state_name,
-        normalized_country=normalized_country,
-    )
-    return (
-        str(row_by_field["source_id"]),
-        str(row_by_field["resource_id"]),
-        _clean_text(address_key),
-        _clean_text(row_by_field.get("computed_zip5")),
-        _clean_text(state_code),
-        _clean_text(city_norm),
-        restored_city_name,
-        restored_state_name,
-        normalized_country,
-        has_change,
-    ), has_change
-
-
-def _location_key_inputs(location_rows: list[Any]) -> list[tuple[Any, ...]]:
-    """Project SQL-resolved rows into the compact native input."""
-
-    return [
-        tuple(
-            row_by_field.get(field)
-            for field in (
-                "first_line",
-                "second_line",
-                "resolved_city",
-                "resolved_state",
-                "postal_code",
-                "effective_country",
-            )
-        )
-        for location_row in location_rows
-        for row_by_field in [location_row._mapping if hasattr(location_row, "_mapping") else dict(location_row)]
-    ]
-
-
-async def publish_provider_directory_location_address_keys(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-    batch_size: int | None = None,
-) -> int:
-    """Publish address keys through bounded native snapshot preparation."""
-    from process.provider_directory_output_address_key_backfill import publish_location_address_keys
-
-    return await publish_location_address_keys(
-        sys.modules[__name__],
-        db_schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-        batch_size=batch_size,
-    )
-
-
-async def backfill_provider_directory_resource_id_npis(
-    db_schema: str | None = None,
-    *,
-    run_id: str | None = None,
-    source_ids: list[str] | tuple[str, ...] | None = None,
-    seen_table: str | None = None,
-) -> dict[str, int]:
-    """Backfill payer rows that use the FHIR resource id as the NPI."""
-    from process.provider_directory_output_npi_backfill import backfill_resource_id_npis
-
-    return await backfill_resource_id_npis(
-        sys.modules[__name__],
-        db_schema,
-        run_id=run_id,
-        source_ids=source_ids,
-        seen_table=seen_table,
-    )
-
-
-async def _assert_no_resource_npi_candidates(
-    schema: str,
-    source_ids: list[str] | tuple[str, ...],
-) -> None:
-    """Refuse admitted publication if canonical NPI repair is still required."""
-
-    cleaned_source_ids = [
-        source_id for source_id in _clean_source_id_list(source_ids) if source_id != CMS_NPD_SOURCE_ID
-    ]
-    if not cleaned_source_ids:
-        return
-    async with profile_scope_copy.prepared_read_transaction(sys.modules[__name__]):
-        await _assert_no_snapshot_npi_candidates(schema, cleaned_source_ids)
-
-
-async def _assert_no_snapshot_npi_candidates(schema, cleaned_source_ids):
-    """Keep the original set-based refusal on the authenticated current scope."""
-    for resource_type, table_name in (
-        ("Practitioner", "provider_directory_practitioner"),
-        ("Organization", "provider_directory_organization"),
-    ):
-        candidate_exists = bool(
-            await db.scalar(
-                f"""
-                SELECT EXISTS (
-                    SELECT 1
-                      FROM {_qt(schema, table_name)} AS resource
-                     WHERE resource.source_id = ANY(
-                               CAST(:source_ids AS varchar[])
-                           )
-                       AND resource.npi IS NULL
-                       AND resource.resource_id ~ '^[0-9]{{10}}$'
-                     LIMIT 1
-                );
-                """,
-                source_ids=cleaned_source_ids,
-            )
-        )
-        if candidate_exists:
-            raise RuntimeError(
-                "provider_directory_profile_resource_id_npi_backfill_"
-                "required_before_capacity_admission:" + resource_type
-            )
-
-
-def _unique_artifact_datasets(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> list[ProviderDirectoryArtifactDataset]:
-    datasets_by_id: dict[str, ProviderDirectoryArtifactDataset] = {}
-    for dataset in fence.datasets:
-        incumbent = datasets_by_id.setdefault(dataset.dataset_id, dataset)
-        if incumbent.endpoint_id != dataset.endpoint_id:
-            raise RuntimeError("provider_directory_artifact_dataset_endpoint_ambiguous:" + dataset.dataset_id)
-    return [datasets_by_id[dataset_id] for dataset_id in sorted(datasets_by_id)]
-
-
-def _artifact_fence_for_dataset(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    dataset_id: str,
-) -> ProviderDirectoryArtifactDatasetFence:
-    return ProviderDirectoryArtifactDatasetFence(
-        datasets=tuple(dataset for dataset in fence.datasets if dataset.dataset_id == dataset_id),
-        should_select_validated_candidates=(fence.should_select_validated_candidates),
-        promotion_aliases=tuple(alias for alias in fence.promotion_aliases if alias.dataset_id == dataset_id),
-        validated_publication_candidate=(
-            fence.validated_publication_candidate
-            if fence.validated_publication_candidate is not None
-            and fence.validated_publication_candidate.dataset_id == dataset_id
-            else None
-        ),
-    )
-
-
-async def _lock_dataset_serving_relation_build(
-    executor: Any,
-    dataset_id: str,
-) -> None:
-    await executor.scalar(
-        "SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0));",
-        lock_key=f"provider-directory-dataset-serving-relations:{dataset_id}",
-    )
-
-
-async def _record_current_dataset_serving_relation_proof(
-    dataset: ProviderDirectoryArtifactDataset,
-    metadata_key: str,
-    proof: dict[str, Any],
-) -> None:
-    await _record_current_dataset_publication_proof(
-        dataset,
-        metadata_key,
-        proof,
-    )
-
-
-async def _record_current_dataset_publication_proof(
-    dataset: ProviderDirectoryArtifactDataset,
-    metadata_key: str,
-    proof: dict[str, Any],
-) -> None:
-    """Write one additive proof while the exact dataset row is locked."""
-    if metadata_key not in PROVIDER_DIRECTORY_ADMISSION_MUTABLE_METADATA_KEYS:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_metadata_key_invalid")
-    dataset_ref = _qt(
-        _schema(),
-        ProviderDirectoryEndpointDataset.__tablename__,
-    )
-    metadata_digest = storage_relation(
-        _schema(),
-        "provider_directory_endpoint_dataset_admission_metadata_sha256",
-    )
-    identity = _artifact_publication_identity_sql()
-    query_parameters_by_name = _artifact_publication_parameters(dataset, proof)
-    updated = await db.status(
-        _sealed_publication_proof_sql(dataset_ref, metadata_digest, metadata_key, identity),
-        **query_parameters_by_name,
-    )
-    if _coerce_rowcount(updated) == 1:
-        return
-    updated = await db.status(
-        _legacy_publication_proof_sql(dataset_ref, metadata_key, identity),
-        **query_parameters_by_name,
-    )
-    if _coerce_rowcount(updated) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_metadata_changed")
-
-
-async def _record_current_dataset_selection_receipt(
-    dataset: ProviderDirectoryArtifactDataset,
-    publication_metadata: Mapping[str, Any],
-) -> None:
-    """Store a compact receipt for a current row or sealed candidate."""
-
-    if not dataset.is_current and not dataset.generic_admission_sealed:
-        return
-
-    sealed_proof_sha256 = dataset.content_proof_admission_sha256 if dataset.generic_admission_sealed else None
-    if dataset.generic_admission_sealed and sealed_proof_sha256 is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_selection_receipt_invalid")
-    receipt = _artifact_selection_receipt(
-        publication_metadata,
-        sealed_proof_sha256=sealed_proof_sha256,
-    )
-    if receipt is None:
-        if sealed_proof_sha256 is not None:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_selection_receipt_invalid")
-        return
-    dataset_ref = _qt(
-        _schema(),
-        ProviderDirectoryEndpointDataset.__tablename__,
-    )
-    updated = await db.status(
-        _artifact_selection_receipt_update_sql(dataset_ref),
-        receipt_json=json.dumps(receipt, sort_keys=True, default=_json_default),
-        dataset_id=dataset.dataset_id,
-        endpoint_id=dataset.endpoint_id,
-        evidence_run_id=dataset.evidence_run_id,
-        previous_dataset_id=dataset.previous_dataset_id,
-        dataset_hash=dataset.dataset_hash,
-        is_current=dataset.is_current,
-        expected_status=dataset.status,
-        sealed_proof_sha256=sealed_proof_sha256,
-        generic_admission_kind=ADMISSION_KIND_GENERIC,
-    )
-    if _coerce_rowcount(updated) != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_metadata_changed")
-
-
-def _artifact_dataset_source_summary_source_ids(
-    publication_metadata: dict[str, Any],
-    dataset: ProviderDirectoryArtifactDataset,
-    required_source_ids: tuple[str, ...],
-) -> tuple[str, ...]:
-    raw_source_ids = publication_metadata.get("source_ids")
-    normalized_source_ids = (
-        tuple(sorted(raw_source_ids))
-        if isinstance(raw_source_ids, list)
-        and all(
-            isinstance(source_id, str) and bool(source_id) and source_id == source_id.strip()
-            for source_id in raw_source_ids
-        )
-        else ()
-    )
-    if (
-        not normalized_source_ids
-        or len(normalized_source_ids) != len(set(normalized_source_ids))
-        or not set(required_source_ids).issubset(normalized_source_ids)
-    ):
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_source_summary_source_ids_invalid:" + dataset.dataset_id
-        )
-    return normalized_source_ids
-
-
-async def _current_artifact_dataset_source_summary_candidate(
-    executor: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    required_source_ids: tuple[str, ...],
-) -> tuple[EndpointDatasetCandidate, dict[str, Any]]:
-    """Load one exact locked dataset binding for retained summary work."""
-    metadata_record = await executor.first(
-        _artifact_source_summary_candidate_sql(dataset),
-        dataset_id=dataset.dataset_id,
-        endpoint_id=dataset.endpoint_id,
-        evidence_run_id=dataset.evidence_run_id,
-        previous_dataset_id=dataset.previous_dataset_id,
-        dataset_hash=dataset.dataset_hash,
-        is_current=dataset.is_current,
-        expected_status=dataset.status,
-    )
-    return _source_summary_candidate_from_metadata_record(
-        metadata_record,
-        dataset,
-        required_source_ids,
-    )
-
-
-def _source_summary_candidate_from_metadata_record(
-    metadata_record: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    required_source_ids: tuple[str, ...],
-) -> tuple[EndpointDatasetCandidate, dict[str, Any]]:
-    """Validate lineage and preserve the dataset's complete source scope."""
-    metadata_record_map = _pagination_checkpoint_row_mapping(metadata_record)
-    publication_metadata = _json_object(metadata_record_map.get("publication_metadata_json"))
-    acquisition_root_run_id = _clean_text(metadata_record_map.get("acquisition_root_run_id"))
-    if acquisition_root_run_id != dataset.evidence_run_id:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_source_summary_lineage_missing:" + dataset.dataset_id
-        )
-    source_ids = _artifact_dataset_source_summary_source_ids(
-        publication_metadata,
-        dataset,
-        required_source_ids,
-    )
-    try:
-        resource_hash_contract = _dataset_resource_hash_contract({"publication_metadata_json": publication_metadata})
-        semantic_projection_as_of = _dataset_semantic_projection_as_of(
-            {"publication_metadata_json": publication_metadata},
-            resource_hash_contract,
-        )
-        proof_resource_scope = _dataset_proof_resource_scope(
-            {"publication_metadata_json": publication_metadata},
-            dataset.selected_resources,
-            resource_hash_contract,
-        )
-    except RuntimeError as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_source_summary_hash_identity_invalid:" + dataset.dataset_id
-        ) from error
-    return (
-        EndpointDatasetCandidate(
-            endpoint_id=dataset.endpoint_id,
-            dataset_id=dataset.dataset_id,
-            acquisition_root_run_id=acquisition_root_run_id,
-            source_ids=source_ids,
-            selected_resources=dataset.selected_resources,
-            import_run_id=dataset.evidence_run_id,
-            previous_dataset_id=dataset.previous_dataset_id,
-            resource_hash_contract=resource_hash_contract,
-            semantic_projection_as_of=semantic_projection_as_of,
-            proof_resource_scope=proof_resource_scope,
-            expected_resources=dataset.expected_resources,
-        ),
-        publication_metadata,
-    )
-
-
-def _assert_artifact_dataset_content_proof(
-    dataset: ProviderDirectoryArtifactDataset,
-    content_proof: EndpointDatasetContentProof,
-) -> None:
-    if (
-        dataset.dataset_hash is None
-        or dataset.resource_count is None
-        or content_proof.dataset_hash != dataset.dataset_hash
-        or content_proof.resource_count != dataset.resource_count
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_endpoint_dataset_content_changed")
-
-
-def _validated_existing_artifact_dataset_source_summary(
-    publication_metadata: dict[str, Any],
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: EndpointDatasetCandidate,
-) -> dict[str, Any] | None:
-    """Validate a retained summary without changing its semantic type."""
-    raw_source_summary = publication_metadata.get(SOURCE_SUMMARY_METADATA_KEY)
-    if raw_source_summary is None:
-        return None
-    try:
-        source_summary = validate_semantic_source_summary(
-            raw_source_summary,
-            expected_by_field={
-                "dataset_id": dataset.dataset_id,
-                "endpoint_id": dataset.endpoint_id,
-                "acquisition_root_run_id": dataset.evidence_run_id,
-                "dataset_hash": dataset.dataset_hash,
-                "source_ids": list(candidate.source_ids),
-                "selected_resources": list(candidate.selected_resources),
-                "total_resources": dataset.resource_count,
-            },
-        )
-    except ProviderDirectorySourceSummaryError as error:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_source_summary_invalid:" + dataset.dataset_id
-        ) from error
-    return source_summary
-
-
-def _is_summary_relation_proof_exact(
-    source_summary: dict[str, Any],
-    relation_proof_by_name: dict[str, dict[str, Any]],
-) -> bool:
-    expected_relation_count_by_field = {
-        "network_plan_links": _source_summary_relation_edge_count(
-            relation_proof_by_name,
-            PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
-        ),
-        "organization_affiliation_links": (
-            _source_summary_relation_edge_count(
-                relation_proof_by_name,
-                PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY,
-            )
-        ),
-    }
-    return all(
-        source_summary.get(field_name) == expected_count
-        for field_name, expected_count in expected_relation_count_by_field.items()
-    )
-
-
-def _existing_artifact_dataset_source_summary(
-    publication_metadata: dict[str, Any],
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: EndpointDatasetCandidate,
-    relation_proof_by_name: dict[str, dict[str, Any]],
-) -> dict[str, Any] | None:
-    """Reuse one exact FHIR or UHC summary without semantic retyping."""
-    source_summary = _validated_existing_artifact_dataset_source_summary(
-        publication_metadata,
-        dataset,
-        candidate,
-    )
-    if source_summary is None:
-        return None
-    outcome_proof = publication_metadata.get(PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY)
-    if not _is_existing_source_summary_outcome_proof(
-        outcome_proof,
-        dataset,
-        candidate,
-        source_summary,
-    ):
-        if source_summary["semantic_contract_id"] == SOURCE_SUMMARY_UHC_SEMANTIC_CONTRACT_ID:
-            raise ProviderDirectoryArtifactBuildStale(
-                "provider_directory_uhc_source_summary_outcome_invalid:" + dataset.dataset_id
-            )
-        return None
-    if source_summary["semantic_contract_id"] != SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID:
-        return source_summary
-    return (
-        source_summary
-        if _is_summary_relation_proof_exact(
-            source_summary,
-            relation_proof_by_name,
-        )
-        else None
-    )
-
-
-def _is_existing_source_summary_outcome_proof(
-    raw_proof: Any,
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: EndpointDatasetCandidate,
-    source_summary: dict[str, Any],
-) -> bool:
-    return bool(
-        isinstance(raw_proof, dict)
-        and raw_proof.get("complete") is True
-        and type(raw_proof.get("version")) is int
-        and raw_proof.get("version") == 1
-        and raw_proof.get("dataset_id") == dataset.dataset_id
-        and raw_proof.get("endpoint_id") == dataset.endpoint_id
-        and raw_proof.get("acquisition_root_run_id") == dataset.evidence_run_id
-        and raw_proof.get("dataset_hash") == dataset.dataset_hash
-        and raw_proof.get("source_ids") == list(candidate.source_ids)
-        and raw_proof.get("selected_resources") == list(candidate.selected_resources)
-        and raw_proof.get("resource_count") == dataset.resource_count
-        and raw_proof.get("resource_counts") == source_summary.get("resource_counts")
-    )
-
-
-def _dataset_network_plan_aggregate_proof(
-    dataset_proofs: list[dict[str, Any]],
-    *,
-    build_run_id: str | None,
-) -> dict[str, Any]:
-    count_fields = (
-        "insurance_plan_resource_count",
-        "insurance_plan_with_network_refs_count",
-        "zero_network_reference_plan_count",
-        "malformed_network_refs_payload_count",
-        "network_reference_value_count",
-        "valid_network_reference_count",
-        "invalid_network_reference_count",
-        "expected_edge_count",
-        "edge_count",
-        "duplicate_network_reference_count",
-        "replaced_edge_count",
-        "plan_projection_count",
-        "replaced_plan_projection_count",
-        "inserted_plan_projection_count",
-    )
-    return {
-        "complete": True,
-        "version": PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_VERSION,
-        "build_run_id": build_run_id,
-        "dataset_count": len(dataset_proofs),
-        "dataset_ids": [proof["dataset_id"] for proof in dataset_proofs],
-        **{field_name: sum(int(proof[field_name]) for proof in dataset_proofs) for field_name in count_fields},
-        "datasets": dataset_proofs,
-    }
-
-
-def _dataset_affiliation_organization_aggregate_proof(
-    dataset_proofs: list[dict[str, Any]],
-    *,
-    build_run_id: str | None,
-) -> dict[str, Any]:
-    count_fields = (
-        "affiliation_resource_count",
-        "affiliation_with_participating_organization_count",
-        "empty_participating_organization_reference_count",
-        "malformed_reference_payload_count",
-        "valid_reference_count",
-        "invalid_reference_count",
-        "expected_edge_count",
-        "edge_count",
-        "replaced_edge_count",
-    )
-    return {
-        "complete": True,
-        "version": (PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_VERSION),
-        "build_run_id": build_run_id,
-        "dataset_count": len(dataset_proofs),
-        "dataset_ids": [proof["dataset_id"] for proof in dataset_proofs],
-        **{field_name: sum(int(proof[field_name]) for proof in dataset_proofs) for field_name in count_fields},
-        "datasets": dataset_proofs,
-    }
-
-
-async def _rebuild_one_current_dataset_relation_set(
-    dataset: ProviderDirectoryArtifactDataset,
-    *,
-    build_run_id: str | None,
-    should_rebuild_network_plan: bool,
-    should_rebuild_affiliation_organization: bool,
-) -> dict[str, dict[str, Any]]:
-    proof_by_relation: dict[str, dict[str, Any]] = {}
-    if should_rebuild_network_plan:
-        network_proof = await _build_provider_directory_dataset_network_plan(
-            db,
-            dataset.dataset_id,
-            build_run_id=build_run_id,
-            expected_acquisition_root_run_id=dataset.evidence_run_id,
-        )
-        proof_by_relation[PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY] = network_proof
-    if should_rebuild_affiliation_organization:
-        affiliation_proof = await _build_provider_directory_dataset_affiliation_organization(
-            db,
-            dataset.dataset_id,
-            build_run_id=build_run_id,
-            expected_acquisition_root_run_id=dataset.evidence_run_id,
-        )
-        proof_by_relation[PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY] = affiliation_proof
-    for metadata_key, relation_proof in proof_by_relation.items():
-        await _record_current_dataset_serving_relation_proof(
-            dataset,
-            metadata_key,
-            relation_proof,
-        )
-    return proof_by_relation
-
-
-def _aggregate_dataset_serving_relation_proofs(
-    proof_list_by_relation: dict[str, list[dict[str, Any]]],
-    *,
-    build_run_id: str | None,
-) -> dict[str, dict[str, Any]]:
-    aggregate_by_relation: dict[str, dict[str, Any]] = {}
-    network_key = PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY
-    affiliation_key = PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY
-    if network_key in proof_list_by_relation:
-        aggregate_by_relation[network_key] = _dataset_network_plan_aggregate_proof(
-            proof_list_by_relation[network_key],
-            build_run_id=build_run_id,
-        )
-    if affiliation_key in proof_list_by_relation:
-        aggregate_by_relation[affiliation_key] = _dataset_affiliation_organization_aggregate_proof(
-            proof_list_by_relation[affiliation_key],
-            build_run_id=build_run_id,
-        )
-    return aggregate_by_relation
-
-
-def _uhc_artifact_content_proof(
-    dataset: ProviderDirectoryArtifactDataset,
-    publication_metadata: dict[str, Any],
-) -> EndpointDatasetContentProof:
-    try:
-        uhc_proof = validate_uhc_canonical_content_proof(
-            publication_metadata.get(UHC_CANONICAL_CONTENT_PROOF_METADATA_KEY),
-            dataset_id=dataset.dataset_id,
-            endpoint_id=dataset.endpoint_id,
-            acquisition_root_run_id=dataset.evidence_run_id,
-        )
-    except UhcCanonicalProofError as error:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_uhc_canonical_proof_invalid") from error
-    return EndpointDatasetContentProof(
-        dataset_hash=uhc_proof["dataset_hash"],
-        resource_count=uhc_proof["resource_count"],
-        resource_hashes=dict(uhc_proof["resource_hashes"]),
-        resource_counts=dict(uhc_proof["resource_counts"]),
-    )
-
-
-async def _generic_artifact_content_proof(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: EndpointDatasetCandidate,
-    publication_metadata: dict[str, Any],
-) -> EndpointDatasetContentProof:
-    proof_resource_scope = _candidate_proof_resource_scope(candidate)
-    content_resource_scope = proof_resource_scope or dataset.selected_resources
-    raw_content_proof = publication_metadata.get(PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY)
-    if raw_content_proof is None:
-        return await _endpoint_dataset_content_proof(
-            db,
-            dataset.dataset_id,
-            content_resource_scope,
-            verify_payload_hashes=True,
-            resource_hash_contract=candidate.resource_hash_contract,
-        )
-    try:
-        stored_proof = validate_stored_dataset_proof_metadata(
-            raw_content_proof,
-            dataset_id=dataset.dataset_id,
-            endpoint_id=dataset.endpoint_id,
-            acquisition_root_run_id=dataset.evidence_run_id,
-            source_ids=candidate.source_ids,
-            selected_resources=dataset.selected_resources,
-            options=ProviderDirectoryStoredProofOptions(
-                proof_resource_scope=proof_resource_scope,
-                expected_resource_hash_contract=(candidate.resource_hash_contract),
-                expected_semantic_projection_as_of=(candidate.semantic_projection_as_of),
-            ),
-        )
-    except ProviderDirectoryProofStoreError as error:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_content_proof_invalid") from error
-    return EndpointDatasetContentProof(
-        dataset_hash=stored_proof["dataset_hash"],
-        resource_count=stored_proof["resource_count"],
-        resource_hashes=dict(stored_proof["resource_hashes"]),
-        resource_counts=dict(stored_proof["resource_counts"]),
-        source_metrics=dict(stored_proof["source_metrics"]),
-        proof_metadata=stored_proof,
-    )
-
-
-async def _artifact_content_proof(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: EndpointDatasetCandidate,
-    publication_metadata: dict[str, Any],
-) -> EndpointDatasetContentProof:
-    if dataset.source_id == UHC_RETAINED_SOURCE_ID:
-        return _uhc_artifact_content_proof(dataset, publication_metadata)
-    return await _generic_artifact_content_proof(
-        dataset,
-        candidate,
-        publication_metadata,
-    )
-
-
-async def _refresh_current_artifact_dataset_source_summary(
-    dataset: ProviderDirectoryArtifactDataset,
-    candidate: EndpointDatasetCandidate,
-    publication_metadata: dict[str, Any],
-    relation_proof_by_name: dict[str, dict[str, Any]],
-) -> dict[str, Any]:
-    """Reuse a sealed summary or rebuild it from verified retained rows."""
-    source_summary = _existing_artifact_dataset_source_summary(
-        publication_metadata,
-        dataset,
-        candidate,
-        relation_proof_by_name,
-    )
-    if source_summary is not None:
-        await _record_current_dataset_selection_receipt(
-            dataset,
-            publication_metadata,
-        )
-        return source_summary
-    content_proof = await _artifact_content_proof(
-        dataset,
-        candidate,
-        publication_metadata,
-    )
-    _assert_artifact_dataset_content_proof(dataset, content_proof)
-    outcome_proof = _outcome_resource_count_proof(candidate, content_proof)
-    await _record_current_dataset_publication_proof(
-        dataset,
-        PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
-        outcome_proof,
-    )
-    publication_metadata[PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY] = outcome_proof
-    source_summary = await _endpoint_dataset_source_summary(
-        db,
-        candidate,
-        content_proof,
-        relation_proof_by_name,
-    )
-    if source_summary is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_source_summary_lineage_missing")
-    await _record_current_dataset_publication_proof(
-        dataset,
-        SOURCE_SUMMARY_METADATA_KEY,
-        source_summary,
-    )
-    publication_metadata[SOURCE_SUMMARY_METADATA_KEY] = source_summary
-    await _record_current_dataset_selection_receipt(
-        dataset,
-        publication_metadata,
-    )
-    return source_summary
-
-
-async def _rebuild_one_current_dataset_artifacts(
-    dataset: ProviderDirectoryArtifactDataset,
-    dataset_fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    build_run_id: str | None,
-    should_rebuild_network_plan: bool,
-    should_rebuild_affiliation_organization: bool,
-    should_rebuild_source_summary: bool,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
-    """Rebuild one dataset's proofs in a single stable transaction."""
-    if dataset.storage_schema is not None:
-        return await named_source_editions.reuse_artifact_relations(
-            sys.modules[__name__],
-            dataset,
-            dataset_fence,
-            network_plan=should_rebuild_network_plan,
-            affiliation_organization=should_rebuild_affiliation_organization,
-            source_summary=should_rebuild_source_summary,
-        )
-    async with db.transaction():
-        if should_rebuild_source_summary:
-            await db.status("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
-        await _lock_and_verify_artifact_dataset_fence(dataset_fence, db)
-        await _lock_dataset_serving_relation_build(db, dataset.dataset_id)
-        summary_context = None
-        if should_rebuild_source_summary:
-            required_source_ids = tuple(sorted(alias.source_id for alias in dataset_fence.datasets))
-            summary_context = await _current_artifact_dataset_source_summary_candidate(
-                db,
-                dataset,
-                required_source_ids,
-            )
-        relation_proof_by_name = await _rebuild_one_current_dataset_relation_set(
-            dataset,
-            build_run_id=build_run_id,
-            should_rebuild_network_plan=should_rebuild_network_plan,
-            should_rebuild_affiliation_organization=(should_rebuild_affiliation_organization),
-        )
-        source_summary = (
-            await _refresh_current_artifact_dataset_source_summary(
-                dataset,
-                summary_context[0],
-                summary_context[1],
-                relation_proof_by_name,
-            )
-            if summary_context is not None
-            else None
-        )
-        return relation_proof_by_name, source_summary
-
-
-def _attach_aggregate_source_summary_proof(
-    aggregate_proof_by_name: dict[str, dict[str, Any]],
-    source_summaries: list[dict[str, Any]],
-) -> None:
-    """Attach the aggregate identity of rebuilt dataset source summaries."""
-    if not source_summaries:
-        return
-    aggregate_proof_by_name[SOURCE_SUMMARY_METADATA_KEY] = {
-        "complete": True,
-        "version": 1,
-        "dataset_count": len(source_summaries),
-        "dataset_ids": [summary["dataset_id"] for summary in source_summaries],
-        "summary_sha256_by_dataset": {summary["dataset_id"]: summary["summary_sha256"] for summary in source_summaries},
-    }
-
-
-async def _rebuild_current_dataset_serving_relations(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    build_run_id: str | None,
-    should_rebuild_network_plan: bool,
-    should_rebuild_affiliation_organization: bool,
-    should_rebuild_source_summary: bool = False,
-) -> dict[str, dict[str, Any]]:
-    """Refresh selected dataset relations without global-table cutover."""
-    selected_datasets = _unique_artifact_datasets(fence)
-    proof_list_by_relation: dict[str, list[dict[str, Any]]] = {}
-    source_summaries: list[dict[str, Any]] = []
-    for dataset in selected_datasets:
-        dataset_fence = _artifact_fence_for_dataset(fence, dataset.dataset_id)
-        relation_proof_by_name, source_summary = await _rebuild_one_current_dataset_artifacts(
-            dataset,
-            dataset_fence,
-            build_run_id=build_run_id,
-            should_rebuild_network_plan=should_rebuild_network_plan,
-            should_rebuild_affiliation_organization=(should_rebuild_affiliation_organization),
-            should_rebuild_source_summary=should_rebuild_source_summary,
-        )
-        if source_summary is not None:
-            source_summaries.append(source_summary)
-        for relation_name, relation_proof in relation_proof_by_name.items():
-            proof_list_by_relation.setdefault(
-                relation_name,
-                [],
-            ).append(relation_proof)
-    for relation_name, should_rebuild in (
-        (
-            PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
-            should_rebuild_network_plan,
-        ),
-        (
-            PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY,
-            should_rebuild_affiliation_organization,
-        ),
-    ):
-        if should_rebuild:
-            proof_list_by_relation.setdefault(relation_name, [])
-    aggregate_proof_by_name = _aggregate_dataset_serving_relation_proofs(
-        proof_list_by_relation,
-        build_run_id=build_run_id,
-    )
-    _attach_aggregate_source_summary_proof(
-        aggregate_proof_by_name,
-        source_summaries,
-    )
-    return aggregate_proof_by_name
-
-
-async def _publish_current_dataset_relation_artifacts(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    run_id: str | None,
-    metrics: dict[str, Any],
-    publish_artifacts_targets: set[str] | None,
-) -> None:
-    should_rebuild_network_plan = is_provider_directory_publish_target_enabled(
-        publish_artifacts_targets,
-        "dataset_network_plan",
-    )
-    should_rebuild_affiliation_organization = is_provider_directory_publish_target_enabled(
-        publish_artifacts_targets,
-        "dataset_affiliation_organization",
-    )
-    relation_proof_by_name: dict[str, dict[str, Any]] = {}
-    if should_rebuild_network_plan or should_rebuild_affiliation_organization:
-        relation_proof_by_name = await _rebuild_current_dataset_serving_relations(
-            fence,
-            build_run_id=run_id,
-            should_rebuild_network_plan=should_rebuild_network_plan,
-            should_rebuild_affiliation_organization=(should_rebuild_affiliation_organization),
-            should_rebuild_source_summary=(should_rebuild_network_plan and should_rebuild_affiliation_organization),
-        )
-    metrics.update(relation_proof_by_name)
-    if not should_rebuild_network_plan:
-        metrics[PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY] = _provider_directory_publish_target_skipped()
-    if not should_rebuild_affiliation_organization:
-        metrics[PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY] = (
-            _provider_directory_publish_target_skipped()
-        )
-
-
-def _is_dataset_relation_only_artifact_target(
-    publish_artifacts_targets: set[str] | None,
-) -> bool:
-    dataset_relation_targets = {
-        "dataset_network_plan",
-        "dataset_affiliation_organization",
-    }
-    return publish_artifacts_targets is not None and publish_artifacts_targets.issubset(dataset_relation_targets)
-
-
-def _artifact_fence_selection_identity(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> tuple[Any, ...]:
-    """Return immutable selection fields that relation-proof refresh may not alter."""
-    return (
-        fence.should_select_validated_candidates,
-        fence.validated_publication_candidate,
-        tuple(
-            sorted(
-                (
-                    dataset.source_id,
-                    dataset.endpoint_id,
-                    dataset.dataset_id,
-                    dataset.evidence_run_id,
-                    dataset.selected_resources,
-                    dataset.artifact_resources,
-                    dataset.expected_resources,
-                    dataset.recorded_expected_resources,
-                    dataset.status,
-                    dataset.is_current,
-                    dataset.previous_dataset_id,
-                    dataset.expected_incumbent_dataset_id,
-                    dataset.promote_on_cutover,
-                    dataset.dataset_hash,
-                    dataset.resource_count,
-                    dataset.validated_at,
-                    dataset.published_at,
-                )
-                for dataset in fence.datasets
-            )
-        ),
-    )
-
-
-def _assert_artifact_fence_selection_unchanged(
-    expected_fence: ProviderDirectoryArtifactDatasetFence,
-    refreshed_fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    if _artifact_fence_selection_identity(expected_fence) != _artifact_fence_selection_identity(refreshed_fence):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_artifact_dataset_selection_changed")
-
-
-async def _publish_provider_directory_dataset_artifacts(
-    *,
-    run_id: str | None,
-    metrics: dict[str, Any],
-    source_ids: list[str] | tuple[str, ...] | None,
-    publish_corroboration: bool,
-    publish_artifacts_targets: set[str] | None,
-    require_complete_global_profile_fence: bool = False,
-    full_address_artifact_rebuild: bool = False,
-    validated_publication_candidate: ValidatedPublicationCandidate | None = None,
-) -> dict[str, Any]:
-    """Build one selected dataset bundle and atomically publish its pointers."""
-    source_ids = None if require_complete_global_profile_fence and source_ids == [] else source_ids
-    if require_complete_global_profile_fence and not (
-        is_provider_directory_publish_target_enabled(
-            publish_artifacts_targets,
-            "profile",
-        )
-    ):
-        raise RuntimeError("provider_directory_profile_global_target_required")
-    if require_complete_global_profile_fence and _clean_source_id_list(source_ids):
-        raise RuntimeError("provider_directory_profile_global_fence_required")
-    from process.provider_directory_published_replacement_followup import publish_dataset_artifacts
-
-    return await publish_dataset_artifacts(
-        sys.modules[__name__],
-        ProviderDirectoryArtifactPublishRequest(
-            run_id=run_id,
-            metrics=metrics,
-            source_ids=source_ids,
-            publish_corroboration=publish_corroboration,
-            publish_artifacts_targets=publish_artifacts_targets,
-            full_address_artifact_rebuild=full_address_artifact_rebuild,
-        ),
-        validated_publication_candidate=validated_publication_candidate,
-    )
-
-
-def _assert_profile_selection_matches_artifact_fence(
-    execution: ProviderDirectoryProfileExecution,
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    """Bind the artifact scope to every authoritative proof pair exactly."""
-
-    expected_pairs = [
-        (
-            pair["source_id"],
-            pair["endpoint_id"],
-            pair["dataset_id"],
-            pair["dataset_hash"],
-            pair["acquisition_root_run_id"],
-            pair["publication_status"],
-            pair["is_current"],
-        )
-        for pair in execution.attestation.pairs
-    ]
-    actual_pairs = sorted(
-        (
-            dataset.source_id,
-            dataset.endpoint_id,
-            dataset.dataset_id,
-            dataset.dataset_hash,
-            dataset.evidence_run_id,
-            dataset.status,
-            dataset.is_current,
-        )
-        for dataset in fence.datasets
-    )
-    if expected_pairs != actual_pairs:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_selection_fence_changed")
-
-
-def _provider_directory_global_profile_followup(
-    *,
-    source_id: str,
-    dataset_id: str,
-    parent_run_id: str,
-) -> dict[str, Any]:
-    """Return the source-local descriptor consumed by global orchestration."""
-
-    from process.provider_directory_global_profile_followup_contract import (
-        build_provider_directory_global_profile_followup,
-    )
-
-    return build_provider_directory_global_profile_followup(
-        source_id=source_id,
-        dataset_id=dataset_id,
-        parent_run_id=parent_run_id,
-    )
-
-
-def _provider_directory_dataset_followup(
-    *,
-    source_id: str,
-    endpoint_id: str,
-    dataset_id: str,
-    dataset_hash: str,
-    parent_run_id: str,
-) -> dict[str, Any]:
-    """Describe the source-local serving work required after publication."""
-
-    return {
-        "version": 1,
-        "status": "required",
-        "kind": "provider_directory_dataset_publication",
-        "intent": "ensure_address_overlay_then_unified_address",
-        "importer": "provider-directory-fhir",
-        "source_id": source_id,
-        "endpoint_id": endpoint_id,
-        "dataset_id": dataset_id,
-        "dataset_hash": dataset_hash,
-        "parent_run_id": parent_run_id,
-        "idempotency_key": "provider-directory-dataset-followup:" + dataset_id,
-        "triggered_by": "pd_dataset_followup",
-    }
-
-
-async def _current_profile_dataset_map(source_id: str) -> dict[str, Any]:
-    """Read the current logical dataset within one repeatable selection snapshot."""
-    return await named_source_editions.current_profile_dataset_map(sys.modules[__name__], source_id)
-
-
-async def _source_local_dataset_followup_if_current(
-    *,
-    source_ids: list[str],
-    expected_acquisition_root_run_id: str | None,
-) -> dict[str, Any] | None:
-    """Return a follow-up only for one exact current published dataset."""
-
-    if len(source_ids) != 1:
-        return None
-    source_id = source_ids[0]
-    dataset_fence = await _resolve_provider_directory_artifact_datasets(
-        [source_id],
-        should_select_validated_candidates=False,
-    )
-    if len(dataset_fence.datasets) != 1:
-        return None
-    dataset = dataset_fence.datasets[0]
-    acquisition_root_run_id = _clean_text(dataset.evidence_run_id)
-    expected_root_run_id = expected_acquisition_root_run_id or acquisition_root_run_id
-    if (
-        expected_root_run_id is None
-        or acquisition_root_run_id != expected_root_run_id
-        or dataset.source_id != source_id
-        or dataset.status != ENDPOINT_DATASET_PUBLISHED
-        or dataset.is_current is not True
-    ):
-        return None
-    endpoint_id = _clean_text(dataset.endpoint_id)
-    dataset_id = _clean_text(dataset.dataset_id)
-    dataset_hash = _clean_text(dataset.dataset_hash)
-    if endpoint_id is None or dataset_id is None or dataset_hash is None:
-        return None
-    followup = _provider_directory_dataset_followup(
-        source_id=source_id,
-        endpoint_id=endpoint_id,
-        dataset_id=dataset_id,
-        dataset_hash=dataset_hash,
-        parent_run_id=expected_root_run_id,
-    )
-    from process import provider_directory_network_snapshot_scope as network_scope
-
-    return await network_scope.followup_scope_metadata(sys.modules[__name__], dataset, followup)
-
-
-def _has_dataset_publication_followup_trigger(
-    metrics: Mapping[str, Any],
-    source_ids: list[str],
-    importable_sources: list[dict[str, Any]],
-) -> bool:
-    """Recognize only a completed atomic source-dataset publication path."""
-
-    if len(source_ids) != 1 or len(importable_sources) != 1:
-        return False
-    if metrics.get("publish_source_dataset_only") is True:
-        return True
-    resource_fetch_stats = metrics.get("resource_fetch_stats")
-    if isinstance(resource_fetch_stats, Mapping) and any(
-        isinstance(resource_stats, Mapping)
-        and type(resource_stats.get("official_provider_file_sources")) is int
-        and resource_stats["official_provider_file_sources"] == 1
-        and type(resource_stats.get("collection_complete_sources")) is int
-        and resource_stats["collection_complete_sources"] == 1
-        for resource_stats in resource_fetch_stats.values()
-    ):
-        return True
-    dataset_ids = metrics.get("artifact_dataset_ids")
-    evidence_run_ids = metrics.get("artifact_dataset_evidence_run_ids")
-    return bool(
-        isinstance(dataset_ids, list)
-        and len(dataset_ids) == 1
-        and _clean_text(dataset_ids[0]) is not None
-        and isinstance(evidence_run_ids, list)
-        and len(evidence_run_ids) == 1
-        and _clean_text(evidence_run_ids[0]) is not None
-    )
-
-
-def _is_expected_profile_followup_dataset(
-    dataset_state_map: Mapping[str, Any],
-    *,
-    source_id: str,
-    expected_acquisition_root_run_id: str,
-) -> bool:
-    acquisition_root_run_id = _clean_text(dataset_state_map.get("acquisition_root_run_id"))
-    publication_metadata = _json_object(dataset_state_map.get("publication_metadata_json"))
-    publication_source_ids = _clean_source_id_list(publication_metadata.get("source_ids"))
-    return not (
-        _clean_text(dataset_state_map.get("dataset_id")) is None
-        or acquisition_root_run_id != expected_acquisition_root_run_id
-        or _clean_text(dataset_state_map.get("dataset_hash")) is None
-        or source_id not in publication_source_ids
-        or _clean_text(dataset_state_map.get("status")) != ENDPOINT_DATASET_PUBLISHED
-        or dataset_state_map.get("is_current") is not True
-        or dataset_state_map.get("superseded_at") is not None
-    )
-
-
-async def _source_local_profile_followup_if_current(
-    *,
-    source_ids: list[str],
-    expected_acquisition_root_run_id: str | None,
-) -> dict[str, Any] | None:
-    """Describe only an exact source-local dataset that is now current."""
-
-    if (
-        len(source_ids) != 1
-        or expected_acquisition_root_run_id is None
-        or source_ids[0] not in set(profile_artifact.configured_profile_source_ids())
-    ):
-        return None
-    source_id = source_ids[0]
-    dataset_state_map = await _current_profile_dataset_map(source_id)
-    if not _is_expected_profile_followup_dataset(
-        dataset_state_map,
-        source_id=source_id,
-        expected_acquisition_root_run_id=expected_acquisition_root_run_id,
-    ):
-        return None
-    return _provider_directory_global_profile_followup(
-        source_id=source_id,
-        dataset_id=str(dataset_state_map["dataset_id"]),
-        parent_run_id=expected_acquisition_root_run_id,
-    )
-
-
-async def _attested_profile_publication_fence(
-    *,
-    run_id: str | None,
-    metrics: dict[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    source_ids: list[str],
-) -> ProviderDirectoryArtifactDatasetFence:
-    if execution.attestation.operation == "purge":
-        return ProviderDirectoryArtifactDatasetFence(())
-    return await _prepare_artifact_publication_fence(
-        source_ids,
-        run_id=run_id,
-        metrics=metrics,
-        publish_artifacts_targets={"profile"},
-        publish_corroboration=False,
-        should_select_validated_candidates=False,
-    )
-
-
-def _attach_profile_selection_result(
-    execution: ProviderDirectoryProfileExecution,
-    published_metrics_by_name: dict[str, Any],
-) -> None:
-    profile_metrics = published_metrics_by_name.get("profile")
-    if not isinstance(profile_metrics, dict):
-        raise RuntimeError("provider_directory_profile_selection_result_missing")
-    profile_generation_id = _clean_text(profile_metrics.get("generation_id"))
-    profile_as_of = _clean_text(profile_metrics.get("profile_as_of"))
-    if profile_generation_id is None:
-        raise RuntimeError("provider_directory_profile_selection_generation_missing")
-    if profile_as_of is None:
-        raise RuntimeError("provider_directory_profile_selection_as_of_missing")
-    profile_rows = int(profile_metrics.get("profile_rows") or 0)
-    evidence_rows = int(profile_metrics.get("evidence_rows") or 0)
-    selected_evidence_rows = int(profile_metrics.get("selected_evidence_rows") or 0)
-    if evidence_rows != selected_evidence_rows:
-        raise RuntimeError("provider_directory_profile_selection_evidence_scope_incomplete")
-    published_metrics_by_name[PROFILE_SELECTION_RESULT_METRIC] = profile_selection_result(
-        execution,
-        profile_generation_id=profile_generation_id,
-        profile_as_of=profile_as_of,
-        profile_rows=profile_rows,
-        profile_source_evidence_rows=evidence_rows,
-    )
-
-
-async def _provider_directory_profile_replay_publish_metrics(
-    metrics: dict[str, Any],
-    fence: ProviderDirectoryArtifactDatasetFence,
-    profile_metrics: dict[str, Any],
-) -> dict[str, Any]:
-    published_metrics_by_name = dict(metrics)
-    published_metrics_by_name["profile"] = profile_metrics
-    published_metrics_by_name["artifact_dataset_ids"] = sorted({dataset.dataset_id for dataset in fence.datasets})
-    published_metrics_by_name["artifact_dataset_evidence_run_ids"] = sorted(
-        {dataset.evidence_run_id for dataset in fence.datasets}
-    )
-    return await _record_artifact_promotion_metrics(
-        fence,
-        published_metrics_by_name,
-        0,
-    )
-
-
-async def _publish_attested_provider_directory_profile_build(
-    *,
-    run_id: str | None,
-    control_run_id: str | None,
-    metrics: dict[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    source_ids: list[str],
-) -> dict[str, Any]:
-    """Publish a profile build only while its attestation remains current."""
-    if run_id is None:
-        raise RuntimeError("provider_directory_profile_capacity_run_id_invalid")
-    async with suppress_control_run_heartbeat_persistence(run_id):
-        publish_targets = {"profile"}
-        artifact_resource_types = _provider_directory_artifact_resource_types(
-            publish_targets,
-            publish_corroboration=False,
-        )
-        resource_fence = await _provider_directory_profile_resource_scope_fence(
-            fence,
-            publish_targets,
-        )
-        if execution.attestation.operation == "publish":
-            await _assert_no_provider_directory_resource_id_npi_backfill_candidates(
-                _schema(),
-                source_ids,
-            )
-        capacity_admission = await _admit_provider_directory_profile_capacity(
-            run_id=run_id,
-            control_run_id=control_run_id,
-            execution=execution,
-            fence=fence,
-            resource_fence=resource_fence,
-            artifact_resource_types=artifact_resource_types,
-        )
-        capacity_token = _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.set(capacity_admission)
-        try:
-            return await _publish_artifact_bundle_from_fence(
-                fence,
-                ProviderDirectoryArtifactPublishRequest(
-                    run_id=run_id,
-                    metrics=metrics,
-                    source_ids=source_ids,
-                    publish_corroboration=False,
-                    publish_artifacts_targets=publish_targets,
-                ),
-                artifact_resource_types=artifact_resource_types,
-                resource_fence=resource_fence,
-            )
-        finally:
-            _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.reset(capacity_token)
-
-
-async def _publish_attested_provider_directory_profile(
-    *,
-    run_id: str | None,
-    control_run_id: str | None,
-    metrics: dict[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    registry_source_invocation=None,
-) -> dict[str, Any]:
-    """Stage and atomically publish or purge one proof-bound global Profile."""
-    from process.provider_directory_cms_replay import replay_committed_cms_profile
-
-    historical = await replay_committed_cms_profile(
-        sys.modules[__name__],
-        run_id=run_id,
-        control_run_id=control_run_id,
-        execution=execution,
-        metrics=metrics,
-    )
-    if historical is not None:
-        return historical
-    return await _publish_current_attested_provider_directory_profile(
-        run_id=run_id,
-        control_run_id=control_run_id,
-        metrics=metrics,
-        execution=execution,
-        registry_source_invocation=registry_source_invocation,
-    )
-
-
-async def _publish_current_attested_provider_directory_profile(
-    *,
-    run_id: str | None,
-    control_run_id: str | None,
-    metrics: dict[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    registry_source_invocation=None,
-) -> dict[str, Any]:
-    """Validate the current selection before replaying or preparing its publication."""
-    from process.provider_directory_cms_serving import publish_current_attested_profile
-
-    return await publish_current_attested_profile(
-        sys.modules[__name__],
-        run_id=run_id,
-        control_run_id=control_run_id,
-        metrics=metrics,
-        execution=execution,
-        registry_source_invocation=registry_source_invocation,
-    )
-
-
-async def _bind_validated_publication_candidate(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    candidate: ValidatedPublicationCandidate | None,
-) -> ProviderDirectoryArtifactDatasetFence:
-    if candidate is None:
-        return fence
-    bound_fence = replace(
-        fence,
-        validated_publication_candidate=candidate,
-    )
-    await _verify_provider_directory_artifact_dataset_fence(bound_fence)
-    return bound_fence
-
-
-async def _prepare_artifact_publication_fence(
-    source_ids: list[str] | tuple[str, ...] | None,
-    *,
-    run_id: str | None,
-    metrics: dict[str, Any],
-    publish_artifacts_targets: set[str] | None,
-    publish_corroboration: bool,
-    should_select_validated_candidates: bool,
-    validated_publication_candidate: ValidatedPublicationCandidate | None = None,
-) -> ProviderDirectoryArtifactDatasetFence:
-    from process.provider_directory_generic_source_artifacts import require_overlay_followup_fence
-
-    fence = await _resolve_provider_directory_artifact_datasets(
-        source_ids,
-        should_select_validated_candidates=should_select_validated_candidates,
-    )
-    require_overlay_followup_fence(sys.modules[__name__], fence, metrics)
-    _assert_cms_npd_dedicated_candidate_promotion(fence)
-    if any(
-        dataset.source_id == "cms-npd" for dataset in fence.datasets
-    ) and is_provider_directory_publish_target_enabled(publish_artifacts_targets, "location_archive"):
-        raise RuntimeError("cms_archive_admitted_publication_required")
-    fence = await _bind_validated_publication_candidate(
-        fence,
-        validated_publication_candidate,
-    )
-    _assert_provider_directory_artifact_target_dependencies(
-        fence,
-        publish_artifacts_targets=publish_artifacts_targets,
-        publish_corroboration=publish_corroboration,
-    )
-    await _publish_current_dataset_relation_artifacts(
-        fence,
-        run_id=run_id,
-        metrics=metrics,
-        publish_artifacts_targets=publish_artifacts_targets,
-    )
-    refreshed_fence = await _resolve_provider_directory_artifact_datasets(
-        source_ids,
-        should_select_validated_candidates=should_select_validated_candidates,
-    )
-    _assert_cms_npd_dedicated_candidate_promotion(refreshed_fence)
-    refreshed_fence = await _bind_validated_publication_candidate(
-        refreshed_fence,
-        validated_publication_candidate,
-    )
-    _assert_artifact_fence_selection_unchanged(fence, refreshed_fence)
-    return refreshed_fence
-
-
-def _assert_cms_npd_dedicated_candidate_promotion(
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    """Reserve CMS candidate cutover for the retained-release verifier."""
-
-    if any(dataset.source_id == "cms-npd" for dataset in fence.promotion_datasets):
-        raise RuntimeError("cms_npd_verified_publication_required")
-
-
-_CANDIDATE_ARTIFACT_METRIC_BY_TARGET = {
-    "dataset_network_plan": PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
-    "dataset_affiliation_organization": (PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY),
-    "location_contacts": "location_contacts_backfilled",
-    "location_coordinates": "location_coordinates_backfilled",
-    "resource_id_npis": "resource_id_npis_backfilled",
-    "location_address_keys": "location_address_keys_stamped",
-    "location_archive": "location_archive",
-    "address_overlay": "address_overlay",
-    "profile": "profile",
-    "network_catalog": "network_catalog",
-}
-
-
-def _candidate_artifact_skip_reason(value: Any) -> str | None:
-    if not isinstance(value, dict) or value.get("skipped") is not True:
-        return None
-    return _clean_text(value.get("reason")) or "unspecified"
-
-
-def _candidate_artifact_deferred_relations(
-    enabled_targets: set[str],
-    publish_metrics_by_name: dict[str, Any],
-) -> set[str]:
-    relations: set[str] = set()
-    if "address_overlay" in enabled_targets:
-        relations.add(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    if "profile" in enabled_targets and _candidate_artifact_skip_reason(publish_metrics_by_name.get("profile")) is None:
-        relations.update(
-            {
-                profile_artifact.PROFILE_EVIDENCE_TABLE,
-                profile_artifact.PROFILE_TABLE,
-            }
-        )
-    if "network_catalog" in enabled_targets:
-        relations.add(PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE)
-    if "corroboration" in enabled_targets:
-        relations.add(PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW)
-    return relations
-
-
-def _assert_candidate_artifact_metrics_complete(
-    enabled_targets: set[str],
-    publish_metrics_by_name: dict[str, Any],
-    *,
-    allow_no_profile_sources: bool = True,
-) -> None:
-    for artifact_target_name in sorted(enabled_targets - {"corroboration"}):
-        metric_name = _CANDIDATE_ARTIFACT_METRIC_BY_TARGET.get(artifact_target_name)
-        if metric_name is None or metric_name not in publish_metrics_by_name:
-            raise RuntimeError("provider_directory_candidate_artifact_metric_missing:" + artifact_target_name)
-        skip_reason = _candidate_artifact_skip_reason(publish_metrics_by_name[metric_name])
-        if skip_reason is None:
-            continue
-        if (
-            artifact_target_name == "profile"
-            and skip_reason == "no_profile_enabled_sources_in_scope"
-            and allow_no_profile_sources
-        ):
-            continue
-        raise RuntimeError(f"provider_directory_candidate_artifact_skipped:{artifact_target_name}:{skip_reason}")
-    if (
-        "corroboration" in enabled_targets
-        and publish_metrics_by_name.get("ptg_corroboration_view_published") is not True
-    ):
-        raise RuntimeError("provider_directory_candidate_artifact_skipped:corroboration")
-
-
-def _assert_candidate_artifact_stage_relations_complete(
-    enabled_targets: set[str],
-    publish_metrics_by_name: dict[str, Any],
-    artifact_bundle: ProviderDirectoryArtifactBundle,
-) -> None:
-    expected_relations = _candidate_artifact_deferred_relations(
-        enabled_targets,
-        publish_metrics_by_name,
-    )
-    actual_relations = artifact_bundle.target_relations
-    if actual_relations != expected_relations:
-        missing_relations = sorted(expected_relations - actual_relations)
-        unexpected_relations = sorted(actual_relations - expected_relations)
-        raise RuntimeError(
-            "provider_directory_candidate_artifact_bundle_incomplete:"
-            f"missing={','.join(missing_relations) or '-'}:"
-            f"unexpected={','.join(unexpected_relations) or '-'}"
-        )
-
-
-def _assert_candidate_artifact_bundle_complete(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    publish_metrics_by_name: dict[str, Any],
-    artifact_bundle: ProviderDirectoryArtifactBundle,
-    *,
-    publish_corroboration: bool,
-    publish_artifacts_targets: set[str] | None,
-) -> None:
-    """Fail closed before a validated dataset can outpace its serving bundle."""
-    has_cms = any(dataset.source_id == "cms-npd" for dataset in fence.datasets)
-    if not fence.promotion_datasets and not has_cms:
-        return
-    enabled_targets = set(
-        _provider_directory_dataset_artifact_targets(
-            publish_artifacts_targets,
-            publish_corroboration=publish_corroboration,
-        )
-    )
-    _assert_candidate_artifact_metrics_complete(
-        enabled_targets,
-        publish_metrics_by_name,
-        allow_no_profile_sources=not has_cms,
-    )
-    if has_cms and "location_archive" in enabled_targets:
-        from process.provider_directory_cms_archive import PreparedArchiveDelta
-
-        if not isinstance(artifact_bundle.archive_delta, PreparedArchiveDelta):
-            raise RuntimeError("provider_directory_candidate_archive_preparation_missing")
-    _assert_candidate_artifact_stage_relations_complete(
-        enabled_targets,
-        publish_metrics_by_name,
-        artifact_bundle,
-    )
-
-
-async def _record_artifact_promotion_metrics(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    publish_metrics_by_name: dict[str, Any],
-    promoted_stage_count: int,
-) -> dict[str, Any]:
-    """Record pointer promotion and best-effort retry-state cleanup."""
-    promoted_dataset_ids = (
-        sorted({dataset.dataset_id for dataset in fence.promotion_datasets}) if promoted_stage_count > 0 else []
-    )
-    publish_metrics_by_name["artifact_promoted_dataset_ids"] = promoted_dataset_ids
-    retry_cleanup_expected_ids = promoted_dataset_ids if fence.should_select_validated_candidates else []
-    retry_cleanup_cleared_ids = (
-        await _clear_promoted_endpoint_dataset_retry_state(retry_cleanup_expected_ids)
-        if retry_cleanup_expected_ids
-        else []
-    )
-    publish_metrics_by_name["artifact_retry_state_cleared_dataset_ids"] = retry_cleanup_cleared_ids
-    publish_metrics_by_name["artifact_retry_state_pending_dataset_ids"] = sorted(
-        set(retry_cleanup_expected_ids) - set(retry_cleanup_cleared_ids)
-    )
-    return publish_metrics_by_name
-
-
-async def _provider_directory_profile_resource_scope_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    publish_artifacts_targets: set[str] | None,
-) -> ProviderDirectoryArtifactDatasetFence:
-    """Narrow typed-resource scratch to changed Profile sources only."""
-
-    execution = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get()
-    if profile_initial.requested(sys.modules[__name__]):
-        return fence
-    if (
-        execution is None
-        or publish_artifacts_targets != {"profile"}
-        or not await _has_provider_directory_profile_artifacts(_schema())
-    ):
-        return fence
-    desired_source_vector = _provider_directory_profile_source_vector(
-        (
-            str(pair["source_id"]),
-            str(pair["dataset_id"]),
-        )
-        for pair in execution.attestation.pairs
-    )
-    (
-        _selected_source_ids,
-        _retained_source_ids,
-        desired_source_contexts,
-    ) = await _provider_directory_profile_scope_source_ids(
-        _schema(),
-        {source_id for source_id, _dataset_id in desired_source_vector},
-    )
-    desired_source_context_vector = _provider_directory_profile_source_context_vector(desired_source_contexts)
-    serving_state = await _provider_directory_profile_delta_serving_state(
-        _schema(),
-        allow_adoption=False,
-    )
-    refresh_source_ids, _removed_source_ids = _provider_directory_profile_delta_sources(
-        serving_state,
-        desired_source_vector,
-        desired_source_context_vector,
-    )
-    refresh_source_id_set = set(refresh_source_ids)
-    return ProviderDirectoryArtifactDatasetFence(
-        datasets=tuple(dataset for dataset in fence.datasets if dataset.source_id in refresh_source_id_set),
-        should_select_validated_candidates=(fence.should_select_validated_candidates),
-    )
-
-
-def _attach_artifact_fence_metrics(
-    metrics: dict[str, Any],
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> None:
-    """Attach immutable dataset lineage to one publication metric set."""
-    metrics["artifact_dataset_ids"] = sorted({dataset.dataset_id for dataset in fence.datasets})
-    metrics["artifact_dataset_evidence_run_ids"] = sorted({dataset.evidence_run_id for dataset in fence.datasets})
-
-
-async def _refresh_bundle_profile_delta_metrics(
-    artifact_bundle: ProviderDirectoryArtifactBundle,
-    publish_metrics: Mapping[str, Any],
-) -> None:
-    """Replace staged profile estimates after a committed source delta."""
-    if artifact_bundle.profile_delta is None:
-        return
-    profile_metrics = publish_metrics.get("profile")
-    if not isinstance(profile_metrics, dict):
-        raise RuntimeError("provider_directory_profile_metrics_missing")
-    await _refresh_provider_directory_profile_delta_metrics(
-        profile_metrics,
-        artifact_bundle.profile_delta,
-    )
-
-
-@contextlib.asynccontextmanager
-async def _prepare_artifact_bundle_from_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    request: ProviderDirectoryArtifactPublishRequest,
-    *,
-    artifact_resource_types: frozenset[str],
-    resource_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-) -> Any:
-    """Keep an immutable serving bundle staged until its owner publishes it."""
-    from process.provider_directory_artifact_bundle_preparation import prepare_artifact_bundle
-    from process.provider_directory_profile_control_maintenance import release_before_cutover
-
-    async with prepare_artifact_bundle(
-        sys.modules[__name__],
-        fence,
-        request,
-        artifact_resource_types=artifact_resource_types,
-        resource_fence=resource_fence,
-    ) as prepared:
-        await release_before_cutover(sys.modules[__name__])
-        yield prepared
-
-
-async def _publish_artifact_bundle_from_fence(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    request: ProviderDirectoryArtifactPublishRequest,
-    *,
-    artifact_resource_types: frozenset[str],
-    resource_fence: ProviderDirectoryArtifactDatasetFence | None = None,
-) -> dict[str, Any]:
-    """Build one immutable serving bundle and publish it behind its fence."""
-    from process.provider_directory_generic_source_artifacts import publish_bundle
-
-    return await publish_bundle(
-        sys.modules[__name__],
-        fence,
-        request,
-        artifact_resource_types=artifact_resource_types,
-        resource_fence=resource_fence,
-    )
-
-
-async def _publish_selected_provider_directory_artifacts(
-    *,
-    run_id: str | None,
-    metrics: dict[str, Any],
-    source_ids: list[str],
-    seen_table: str | None,
-    publish_after_acquisition: bool,
-    publish_corroboration: bool,
-    publish_artifacts_targets: set[str] | None,
-) -> dict[str, Any]:
-    if publish_after_acquisition:
-        return await _publish_provider_directory_dataset_artifacts(
-            run_id=run_id,
-            metrics=metrics,
-            source_ids=source_ids,
-            publish_corroboration=publish_corroboration,
-            publish_artifacts_targets=publish_artifacts_targets,
-        )
-    return await _publish_provider_directory_artifacts(
-        ProviderDirectoryArtifactPublishRequest(
-            run_id=run_id,
-            metrics=metrics,
-            seen_table=seen_table,
-            address_key_run_id=run_id,
-            publish_scope_run_id=run_id,
-            source_ids=source_ids,
-            publish_corroboration=publish_corroboration,
-            publish_artifacts_targets=publish_artifacts_targets,
-        )
-    )
-
-
-def _normalize_provider_directory_artifact_stages(
-    raw_stages: Any,
-) -> tuple[ProviderDirectoryPreparedArtifactStage, ...] | None:
-    stages = (raw_stages,) if isinstance(raw_stages, ProviderDirectoryPreparedArtifactStage) else raw_stages
-    if (
-        isinstance(stages, (list, tuple))
-        and stages
-        and all(isinstance(stage, ProviderDirectoryPreparedArtifactStage) for stage in stages)
-    ):
-        return tuple(stages)
-    return None
-
-
-def _collect_provider_directory_artifact_stage(
-    publish_result: Any,
-    artifact_bundle: ProviderDirectoryArtifactBundle | None,
-) -> dict[str, Any]:
-    """Register a deferred stage and return its serializable metrics."""
-    if isinstance(publish_result, dict):
-        return publish_result
-    if artifact_bundle is not None and isinstance(publish_result, tuple) and len(publish_result) == 2:
-        metrics, raw_stages = publish_result
-        if isinstance(metrics, dict) and isinstance(
-            raw_stages,
-            ProviderDirectoryPreparedProfileDelta,
-        ):
-            artifact_bundle.add_profile_delta(raw_stages)
-            return metrics
-        stages = _normalize_provider_directory_artifact_stages(raw_stages)
-        if isinstance(metrics, dict) and stages is not None:
-            for stage in stages:
-                artifact_bundle.add(stage)
-            return metrics
-    raise RuntimeError("provider_directory_artifact_stage_result_invalid")
-
-
-async def _locked_finalized_retry_cleanup_dataset_ids(
-    selected_dataset_ids: list[str],
-) -> list[str]:
-    finalized_rows = await db.all(
-        f"""
-        SELECT dataset_id
-          FROM {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)}
-         WHERE dataset_id = ANY(CAST(:dataset_ids AS varchar[]))
-           AND status = ANY(CAST(:finalized_statuses AS varchar[]))
-         ORDER BY dataset_id
-         FOR UPDATE;
-        """,
-        dataset_ids=selected_dataset_ids,
-        finalized_statuses=[
-            ENDPOINT_DATASET_PUBLISHED,
-            ENDPOINT_DATASET_SUPERSEDED,
-        ],
-    )
-    return sorted(
-        dataset_id
-        for finalized_row in finalized_rows
-        if (dataset_id := _clean_text(_pagination_checkpoint_row_mapping(finalized_row).get("dataset_id")))
-    )
-
-
-async def _delete_endpoint_dataset_retry_state(selected_dataset_ids: list[str]) -> None:
-    """Inputs were dropped atomically on attach; only low-volume cursors remain."""
-    from process.provider_directory_generic_source_policy import source_transaction
-
-    async with source_transaction(db):
-        from process.provider_directory_generic_source_adapters import require_source_transaction
-
-        require_source_transaction()
-        await db.status(
-            f"DELETE FROM {_pagination_checkpoint_table_ref()} WHERE dataset_id = ANY(CAST(:dataset_ids AS varchar[]));",
-            dataset_ids=selected_dataset_ids,
-        )
-
-
-async def _clear_promoted_endpoint_dataset_retry_state(
-    dataset_ids: Iterable[str],
-) -> list[str]:
-    """Atomically clear exact finalized datasets, including transaction-exit failures."""
-    from process.provider_directory_generic_source_policy import source_transaction
-
-    selected_dataset_ids = sorted(
-        {cleaned_dataset_id for dataset_id in dataset_ids if (cleaned_dataset_id := _clean_text(dataset_id))}
-    )
-    if not selected_dataset_ids:
-        return []
-    try:
-        async with source_transaction(db):
-            async with asyncio.timeout(PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_TRANSACTION_TIMEOUT_SECONDS):
-                await db.status(f"SET LOCAL lock_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_LOCK_TIMEOUT}';")
-                await db.status(
-                    f"SET LOCAL statement_timeout = '{PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_STATEMENT_TIMEOUT}';"
-                )
-                finalized_dataset_ids = await _locked_finalized_retry_cleanup_dataset_ids(selected_dataset_ids)
-                if finalized_dataset_ids != selected_dataset_ids:
-                    return []
-                await _delete_endpoint_dataset_retry_state(selected_dataset_ids)
-    except Exception:
-        LOGGER.warning(
-            "Provider Directory retry-state cleanup remains pending for %s",
-            ",".join(selected_dataset_ids),
-            exc_info=True,
-        )
-        return []
-    return selected_dataset_ids
-
-
-async def _is_provider_directory_corroboration_artifact_published(
-    *,
-    source_ids: list[str] | tuple[str, ...] | None,
-    network_catalog_metrics: dict[str, Any],
-    artifact_bundle: ProviderDirectoryArtifactBundle | None,
-) -> bool:
-    """Build corroboration from either live artifacts or prepared bundle stages."""
-    if artifact_bundle is None:
-        return await _is_address_corroboration_published(
-            refresh_network_catalog=False,
-            source_ids=source_ids,
-        )
-    schema = _schema()
-    if not await _is_table_present(schema, "entity_address_unified"):
-        return False
-    cleaned_source_ids = _clean_source_id_list(source_ids)
-    with _provider_directory_artifact_relation_scope(artifact_bundle.relation_overrides):
-        publish_result = await publish_provider_directory_address_corroboration_table(
-            schema,
-            refresh_network_catalog=False,
-            source_ids=cleaned_source_ids,
-            defer_cutover=True,
-            network_catalog_metrics_override=network_catalog_metrics,
-        )
-    _collect_provider_directory_artifact_stage(
-        publish_result,
-        artifact_bundle,
-    )
-    return True
 
 
 def _profile_source_authority_from_row(

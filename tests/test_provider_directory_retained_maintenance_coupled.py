@@ -319,14 +319,23 @@ async def test_failed_release_retains_genuine_outcome_and_exact_transport_quaran
 
 def release_helper():
     """Load the exact teardown definition without importing unrelated runtime."""
-    source = Path(maintenance.__file__).with_name("provider_directory_fhir.py")
+    import contextlib
+    import logging
+
+    source = Path(maintenance.__file__).parent / "importers/provider_directory/artifacts/artifact_locks.py"
     tree = ast.parse(source.read_text())
     definition = next(
         node
         for node in tree.body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "_release_provider_directory_artifact_build_lock"
     )
-    globals_by_name = {"Any": object, "sa_text": text}
+    globals_by_name = {
+        "Any": object,
+        "contextlib": contextlib,
+        "monolith_logger": lambda: logging.getLogger(__name__),
+        "monolith_override": lambda _name, default: default,
+        "sa_text": text,
+    }
     exec(compile(ast.Module(body=[definition], type_ignores=[]), str(source), "exec"), globals_by_name)
     return globals_by_name[definition.name]
 
