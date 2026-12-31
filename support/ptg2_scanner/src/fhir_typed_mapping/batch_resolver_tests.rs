@@ -735,3 +735,64 @@ fn batch_resolver_accounts_new_identity_bytes_before_buffering_and_compacts_grou
     }
     assert_eq!(rows_out, 1);
 }
+
+#[test]
+fn batch_resolver_tracks_empty_approved_and_parallel_pass1_preserves_first_seen_order() {
+    let mut r = TypedBatchOfficeResolver::new_inner(2, DEFAULT_MAX_BUFFERED_BYTES);
+    r.mark_empty_approved_inner(0).unwrap();
+    assert!(r.is_graph_empty_approved_inner(0).unwrap());
+    assert!(!r.is_graph_empty_approved_inner(1).unwrap());
+
+    // Build a graph with > 8192 offices to exercise parallel chunked prepare_pass1_local_inner.
+    let office_count = 9_000usize;
+    let mut locs = Vec::with_capacity(office_count);
+    let mut lsets = Vec::with_capacity(office_count);
+    let mut roles = Vec::with_capacity(office_count);
+    let mut prov_strings = Vec::with_capacity(office_count);
+    let mut ident_strings = Vec::with_capacity(office_count);
+    let mut loc_seq_bufs: Vec<[i32; 1]> = Vec::with_capacity(office_count);
+    for i in 0..office_count {
+        let mut loc_id = [0u8; 16];
+        loc_id[..8].copy_from_slice(&(i as u64 + 1).to_be_bytes());
+        let mut ak = [0u8; 16];
+        ak[..8].copy_from_slice(&((i % 1000) as u64 + 100).to_be_bytes());
+        prov_strings.push(format!("{:010}", 1_000_000_000u64 + (i % 500) as u64));
+        ident_strings.push(format!("addr-{}", i % 1000));
+        loc_seq_bufs.push([i as i32]);
+        locs.push((i as i32, loc_id, ak));
+    }
+    let locs_refs: Vec<(i32, [u8; 16], [u8; 16], &str)> = locs
+        .iter()
+        .enumerate()
+        .map(|(i, &(seq, lid, ak))| (seq, lid, ak, ident_strings[i].as_str()))
+        .collect();
+    let mult_one = [1i64];
+    for (i, seqs) in loc_seq_bufs.iter().enumerate() {
+        lsets.push((i as i32, seqs.as_slice(), mult_one.as_slice()));
+        roles.push((prov_strings[i].as_str(), 0i32, i as i32));
+    }
+    let mut sc = TypedBatchGraphScanner::new_inner();
+    sc.feed_approved_inner(&encode_approved(&[("net-a", 10)]))
+        .unwrap();
+    sc.finish_approved_inner().unwrap();
+    sc.feed_dictionary_inner("networks", &encode_networks(&[(0, "net-a")]))
+        .unwrap();
+    sc.feed_dictionary_inner("locations_4col", &encode_locations_4col(&locs_refs))
+        .unwrap();
+    sc.feed_dictionary_inner("network_sets", &encode_sets(&[(0, &[0], &[1])]))
+        .unwrap();
+    sc.feed_dictionary_inner("location_sets", &encode_sets(&lsets))
+        .unwrap();
+    sc.finish_dictionaries_inner().unwrap();
+    sc.feed_roles_compact_inner(&encode_roles_compact(&roles))
+        .unwrap();
+    sc.finish_roles_chunk_inner().unwrap();
+    sc.prepare_pass1_local_inner().unwrap();
+
+    assert!(r.ingest_scanned_graph_inner(1, &mut sc).unwrap());
+    let (req_count, buffered, spilled) = r.finish_pass1_inner().unwrap();
+    assert_eq!(buffered, 1);
+    assert_eq!(spilled, 0);
+    // 500 providers x 2 distinct address_keys per provider (since i%500 and i%1000 correlate mod 500!) = 1000 unique (prov, ak) pairs.
+    assert_eq!(req_count, 1000);
+}

@@ -67,6 +67,7 @@ class _NativeProofStreamState:
         self.descriptor_file = io.BytesIO()
         self.complete = True
         self.mode = "root"
+        self.capture = None
         self.is_native_validated = True
         self.seen_root_keys = set(seen_root_keys)
         self.metadata: dict[str, Any] = {}
@@ -101,6 +102,10 @@ class _NativeProofStreamState:
 
     def _proof_digest(self) -> str:
         return self._proof_hex
+
+    def close(self) -> None:
+        """No-op stream cleanup matching `_GenericProofStream.close()`."""
+        return None
 
 
 def _completion_expectation(

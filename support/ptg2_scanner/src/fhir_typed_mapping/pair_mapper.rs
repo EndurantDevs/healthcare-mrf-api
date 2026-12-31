@@ -560,8 +560,8 @@ impl TypedPairMapper {
         super::feed_py_chunk(py, chunk, |bytes| self.feed_pairs_factored_inner(bytes))
     }
 
-    fn finish_pairs_factored_chunk(&mut self) -> pyo3::PyResult<()> {
-        self.finish_pairs_factored_chunk_inner()
+    fn finish_pairs_factored_chunk(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
+        py.detach(|| self.finish_pairs_factored_chunk_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 

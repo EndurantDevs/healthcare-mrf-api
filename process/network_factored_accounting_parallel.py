@@ -20,12 +20,13 @@ from process.network_phase_transactions import (
     current_worker_pool_factory,
     disable_coordinator_timeouts,
 )
+from process.network_worker_resources import scaled_worker_count
 from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _FACTORED_MEMBERSHIP_TABLE = "network_office_membership"
 _FACTORED_SET_DICT_TABLE = "network_set_dict"
-_PARALLEL_STREAM_WORKERS = 6
+_PARALLEL_STREAM_WORKERS = scaled_worker_count(6, cpu_divisor=1.5, minimum=6, maximum=8)
 _TARGET_SHARDS_PER_DOMINANT_SYSTEM = 24
 _MAX_PARALLEL_SYSTEMS = 128
 _MAX_FACTORED_SHARDS = 256
@@ -772,7 +773,7 @@ async def has_streamed_factored_checked_parallel(connection, schema: str, hasher
             hasher=hasher,
             use_lockfree=use_lockfree,
         )
-        hasher.finish_factored_office_shards()
+        await drain_operation(asyncio.to_thread(hasher.finish_factored_office_shards), preserve_cancellation=True)
     log_substep_elapsed(
         "factored_checked_stream_parallel",
         time.monotonic() - started_at,

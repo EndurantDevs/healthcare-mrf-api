@@ -5,8 +5,47 @@ use super::array_codec::{write_bool_field, write_i32_array_field, write_i64_arra
 use super::hyperedge_producer::TypedHyperedgeProducer;
 use super::streaming_capture::StreamingTypedHyperedgeCapture;
 use super::write_field;
+use crate::network_membership_codec::COPY_HEADER;
 
 const STREAMING_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+
+fn emit_batch_parallel<F, S>(
+    cursor: &mut usize,
+    total_len: usize,
+    limit: usize,
+    max_bytes: usize,
+    row_size: S,
+    write_row: F,
+) -> Result<(Vec<u8>, usize), &'static str>
+where
+    S: Fn(usize) -> usize,
+    F: Fn(usize, &mut Vec<u8>) -> Result<(), &'static str>,
+{
+    if *cursor >= total_len {
+        return Ok((Vec::new(), 0));
+    }
+    let budget = max_bytes.max(1);
+    let start = *cursor;
+    let mut cur_bytes = COPY_HEADER.len();
+    let mut end = start;
+    let max_end = total_len.min(start.saturating_add(limit));
+    while end < max_end {
+        if end > start && cur_bytes >= budget {
+            break;
+        }
+        cur_bytes = cur_bytes.saturating_add(row_size(end));
+        end += 1;
+    }
+    let emitted = end - start;
+    *cursor = end;
+    let mut out = Vec::with_capacity(cur_bytes.saturating_add(2));
+    out.extend_from_slice(COPY_HEADER);
+    for idx in start..end {
+        write_row(idx, &mut out)?;
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    Ok((out, emitted))
+}
 
 #[inline]
 fn write_opt_text_field(out: &mut Vec<u8>, value: Option<&str>) {
@@ -105,11 +144,15 @@ impl StreamingTypedHyperedgeCapture {
             }
             "network_sets" => {
                 let sets = &self.canon_net_sets;
-                TypedHyperedgeProducer::emit_batch_budgeted(
+                emit_batch_parallel(
                     &mut self.cursors.network_sets,
                     sets.len(),
                     limit,
                     STREAMING_MAX_BATCH_BYTES,
+                    |idx| {
+                        let set = &sets[idx];
+                        2 + 8 + 4 + 20 + set.seqs.len() * 8 + 4 + 20 + set.mults.len() * 12
+                    },
                     |idx, out| {
                         let set = &sets[idx];
                         out.extend_from_slice(&3i16.to_be_bytes());
@@ -122,11 +165,15 @@ impl StreamingTypedHyperedgeCapture {
             }
             "location_sets" => {
                 let sets = &self.canon_loc_sets;
-                TypedHyperedgeProducer::emit_batch_budgeted(
+                emit_batch_parallel(
                     &mut self.cursors.location_sets,
                     sets.len(),
                     limit,
                     STREAMING_MAX_BATCH_BYTES,
+                    |idx| {
+                        let set = &sets[idx];
+                        2 + 8 + 4 + 20 + set.seqs.len() * 8 + 4 + 20 + set.mults.len() * 12
+                    },
                     |idx, out| {
                         let set = &sets[idx];
                         out.extend_from_slice(&3i16.to_be_bytes());
@@ -140,11 +187,21 @@ impl StreamingTypedHyperedgeCapture {
             "roles" => {
                 let roles = &self.accepted_roles;
                 let arena = &self.accepted_arena;
-                TypedHyperedgeProducer::emit_batch_budgeted(
+                emit_batch_parallel(
                     &mut self.cursors.roles,
                     roles.len(),
                     limit,
                     STREAMING_MAX_BATCH_BYTES,
+                    |idx| {
+                        let role = &roles[idx];
+                        2 + 4
+                            + role.npi.len as usize
+                            + 5
+                            + 4
+                            + role.resource_id.len as usize
+                            + 8
+                            + 8
+                    },
                     |idx, out| {
                         let role = &roles[idx];
                         out.extend_from_slice(&5i16.to_be_bytes());
@@ -160,11 +217,21 @@ impl StreamingTypedHyperedgeCapture {
             "provider_only_roles" => {
                 let roles = &self.provider_only_roles;
                 let arena = &self.provider_only_arena;
-                TypedHyperedgeProducer::emit_batch_budgeted(
+                emit_batch_parallel(
                     &mut self.cursors.provider_only_roles,
                     roles.len(),
                     limit,
                     STREAMING_MAX_BATCH_BYTES,
+                    |idx| {
+                        let role = &roles[idx];
+                        2 + 4
+                            + role.network_key.len as usize
+                            + 4
+                            + role.provider_id.len as usize
+                            + 5
+                            + 4
+                            + role.resource_id.len as usize
+                    },
                     |idx, out| {
                         let role = &roles[idx];
                         out.extend_from_slice(&4i16.to_be_bytes());

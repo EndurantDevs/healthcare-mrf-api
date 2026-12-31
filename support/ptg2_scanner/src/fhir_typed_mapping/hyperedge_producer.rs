@@ -515,25 +515,33 @@ impl TypedHyperedgeProducer {
         raw_sets: &[Vec<(u32, i64)>],
         raw_to_canon_elem: &[i32],
     ) -> Result<(Vec<i32>, Vec<CanonicalSet>), &'static str> {
-        let mut mapped: Vec<(usize, Vec<i32>, Vec<i64>, i64)> = Vec::with_capacity(raw_sets.len());
-        for (raw_idx, entries) in raw_sets.iter().enumerate() {
-            let mut pairs: Vec<(i32, i64)> = entries
-                .iter()
-                .map(|&(raw_id, mult)| (raw_to_canon_elem[raw_id as usize], mult))
-                .collect();
-            pairs.sort_unstable_by_key(|&(seq, _)| seq);
-            let mut seqs = Vec::with_capacity(pairs.len());
-            let mut mults = Vec::with_capacity(pairs.len());
-            let mut mult_sum = 0i64;
-            for (seq, mult) in pairs {
-                seqs.push(seq);
-                mults.push(mult);
-                mult_sum = mult_sum
-                    .checked_add(mult)
-                    .ok_or("set multiplicity sum overflow")?;
-            }
-            mapped.push((raw_idx, seqs, mults, mult_sum));
-        }
+        type CanonicalSetEntry = (usize, Vec<i32>, Vec<i64>, i64);
+        let mut mapped: Vec<CanonicalSetEntry> = raw_sets
+            .par_iter()
+            .enumerate()
+            .map(
+                |(raw_idx, entries)| -> Result<CanonicalSetEntry, &'static str> {
+                    let mut pairs: Vec<(i32, i64)> = entries
+                        .iter()
+                        .map(|&(raw_id, mult)| (raw_to_canon_elem[raw_id as usize], mult))
+                        .collect();
+                    if pairs.len() > 1 {
+                        pairs.sort_unstable_by_key(|&(seq, _)| seq);
+                    }
+                    let mut seqs = Vec::with_capacity(pairs.len());
+                    let mut mults = Vec::with_capacity(pairs.len());
+                    let mut mult_sum = 0i64;
+                    for (seq, mult) in pairs {
+                        seqs.push(seq);
+                        mults.push(mult);
+                        mult_sum = mult_sum
+                            .checked_add(mult)
+                            .ok_or("set multiplicity sum overflow")?;
+                    }
+                    Ok((raw_idx, seqs, mults, mult_sum))
+                },
+            )
+            .collect::<Result<Vec<_>, _>>()?;
         mapped.par_sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
         let mut raw_to_canon = vec![0i32; raw_sets.len()];
         let mut canon_sets = Vec::with_capacity(raw_sets.len());

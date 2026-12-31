@@ -793,25 +793,34 @@ async def _has_frozen_copied_binding_chunks(
     )
     copy_kwargs = {"freeze": True} if can_freeze else {}
     copied_total = 0
-    while True:
-        chunk_batch = await drain_operation(asyncio.to_thread(next_chunk_fn), preserve_cancellation=True)
-        if chunk_batch is None:
-            break
-        chunk_bytes, chunk_rows = chunk_batch
-        status = await drain_operation(
-            connection.copy_to_table(
-                BINDING_TABLE_NAME,
-                schema_name=scratch.schema_name,
-                columns=BINDING_COLUMNS,
-                source=copy_bytes_chunks(chunk_bytes),
-                format="binary",
-                **copy_kwargs,
-            ),
-            preserve_cancellation=True,
-        )
-        chunk_bytes = None
-        require(status == f"COPY {chunk_rows}", "office_lookup_counts")
-        copied_total += chunk_rows
+    next_task = asyncio.create_task(asyncio.to_thread(next_chunk_fn))
+    try:
+        while True:
+            chunk_batch = await drain_operation(next_task, preserve_cancellation=True)
+            next_task = None
+            if chunk_batch is None:
+                break
+            chunk_bytes, chunk_rows = chunk_batch
+            next_task = asyncio.create_task(asyncio.to_thread(next_chunk_fn))
+            status = await drain_operation(
+                connection.copy_to_table(
+                    BINDING_TABLE_NAME,
+                    schema_name=scratch.schema_name,
+                    columns=BINDING_COLUMNS,
+                    source=copy_bytes_chunks(chunk_bytes),
+                    format="binary",
+                    **copy_kwargs,
+                ),
+                preserve_cancellation=True,
+            )
+            chunk_bytes = None
+            require(status == f"COPY {chunk_rows}", "office_lookup_counts")
+            copied_total += chunk_rows
+    except BaseException:
+        if next_task is not None:
+            with contextlib.suppress(Exception):
+                await drain_operation(next_task, preserve_cancellation=True)
+        raise
     require(copied_total == expected_count, "office_lookup_counts")
     return can_freeze
 

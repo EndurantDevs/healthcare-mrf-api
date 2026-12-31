@@ -556,10 +556,36 @@ impl crate::fhir_typed_mapping::StreamingTypedHyperedgeCapture {
 
     fn load_compact_v2_network_refs(
         &mut self,
+        py: Python<'_>,
         sets: Vec<(i32, Vec<i32>)>,
         tokens: Vec<(i32, String)>,
     ) -> PyResult<()> {
-        self.load_compact_v2_network_refs_inner(sets, tokens)
+        py.detach(|| self.load_compact_v2_network_refs_inner(sets, tokens))
+            .map_err(PyValueError::new_err)
+    }
+
+    fn feed_compact_v2_network_tokens_copy_chunk(
+        &mut self,
+        py: Python<'_>,
+        chunk: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_compact_v2_network_tokens_copy_chunk_inner(bytes)
+        })
+    }
+
+    fn feed_compact_v2_network_sets_copy_chunk(
+        &mut self,
+        py: Python<'_>,
+        chunk: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        crate::fhir_typed_mapping::feed_py_chunk(py, chunk, |bytes| {
+            self.feed_compact_v2_network_sets_copy_chunk_inner(bytes)
+        })
+    }
+
+    fn finish_compact_v2_network_refs(&mut self, py: Python<'_>) -> PyResult<()> {
+        py.detach(|| self.finish_compact_v2_network_refs_inner())
             .map_err(PyValueError::new_err)
     }
 

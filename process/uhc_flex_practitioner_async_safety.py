@@ -16,7 +16,7 @@ async def drain_operation(
 ) -> Any:
     """Shield and drain one fence-changing operation through cancellation."""
 
-    operation_task = asyncio.create_task(operation)
+    operation_task = asyncio.ensure_future(operation)
     cancellation: asyncio.CancelledError | None = None
     while not operation_task.done():
         try:

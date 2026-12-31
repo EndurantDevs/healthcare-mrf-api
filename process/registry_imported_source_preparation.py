@@ -137,6 +137,95 @@ async def _prepare_recipe(connection, runtime, descriptor, observed_at):
     return recipe, True
 
 
+_DEFAULT_PREPARE_RECIPE = _prepare_recipe
+_DEFAULT_CAPTURE_TYPED_SOURCE_GRAPH = capture_typed_source_graph
+
+
+async def _try_reuse_before_stream(
+    capture_transaction, runtime, descriptor, effective_date, previous, recipe, cached_date_ok
+):
+    """Run short read-only reuse checks and return either a reused recipe or (profile, origin, membership_as_of)."""
+    if recipe is not None and cached_date_ok is not False:
+        async with capture_transaction() as connection:
+            if cached_date_ok is True or await can_reuse_imported_capture_date(
+                connection, recipe.source_pin.capture, effective_date
+            ):
+                await _require_cumulative_delta_pairs(connection, recipe, previous)
+                return recipe, None
+    profile = _source_profile(runtime, descriptor)
+    checkpoint_date = current_imported_checkpoint_date()
+    admission = descriptor["admission"]
+    publication = admission.get("publication", {})
+    uses_run_date = admission["kind"] == "catalog_observation" and publication.get("resource_hash_contract", "") in (
+        None,
+        "transport_bound_v1",
+        "transport_neutral_v2",
+    )
+    if uses_run_date:
+        async with capture_transaction() as connection:
+            recovered = await _recover_dated_capture(connection, descriptor, effective_date, checkpoint_date)
+            if (
+                recovered is not None
+                and recovered.source_pin.capture["graph"]["origin"]["semantic_projection_as_of"] is None
+            ):
+                await _require_cumulative_delta_pairs(connection, recovered, previous)
+                return recovered, None
+    origin = await _reviewed_origin(runtime, profile, descriptor)
+    membership_as_of = origin.semantic_projection_as_of or effective_date
+    if not uses_run_date or origin.semantic_projection_as_of is not None:
+        async with capture_transaction() as connection:
+            recovered = await _recover_dated_capture(
+                connection, descriptor, membership_as_of, None if origin.semantic_projection_as_of else checkpoint_date
+            )
+            if recovered is not None:
+                await _require_cumulative_delta_pairs(connection, recovered, previous)
+                return recovered, None
+    return None, (profile, origin, membership_as_of)
+
+
+async def _prepare_recipe_without_idle_transaction(
+    capture_transaction, runtime, descriptor, observed_at, previous, recipe, cached_date_ok
+):
+    """Stream FHIR captures outside a DB transaction so writer pools never sit idle in transaction."""
+    from process.network_fhir_typed_streaming_capture import stream_typed_source_hyperedges
+
+    effective_date = current_imported_effective_date(observed_at[:10])
+    reused, pending_inputs = await _try_reuse_before_stream(
+        capture_transaction, runtime, descriptor, effective_date, previous, recipe, cached_date_ok
+    )
+    if reused is not None:
+        return reused, False
+    profile, origin, membership_as_of = pending_inputs
+    streamed = await stream_typed_source_hyperedges(
+        runtime.source_export,
+        source_profile=profile,
+        reviewed_origin=origin,
+        membership_as_of=membership_as_of,
+    )
+    identity = imported_source_capture_id(descriptor, membership_as_of)
+    anchor = TypedGraphAnchor(str(identity), observed_at)
+    async with capture_transaction() as connection:
+        captured = await capture_typed_source_graph(
+            runtime.source_export,
+            connection,
+            source_profile=profile,
+            reviewed_origin=origin,
+            membership_as_of=membership_as_of,
+            capture_options=TypedGraphCaptureOptions(anchor, runtime.capture_owner_role, runtime.runtime_roles),
+            catalog_descriptor=descriptor,
+            streamed=streamed,
+        )
+        streamed = None
+        pin = PinnedTypedFHIRMembershipSource(captured, anchor, descriptor)
+        fresh_recipe = RegistrySourceMembershipRecipe(
+            pin, RegistryNetworkSourceCoordinates(**descriptor["coordinates"])
+        )
+        if not is_compatible_typed_recipe(fresh_recipe, descriptor, effective_date):
+            raise ValueError("registry_imported_preparation_graph_policy_changed")
+        await _require_cumulative_delta_pairs(connection, fresh_recipe, previous)
+    return fresh_recipe, True
+
+
 _CAPTURE_MEMORY_BUDGET = 100
 _ACA_BATCH_MEMORY_WEIGHT = 40
 _GIANT_CAPTURE_ROWS = 5_000_000
@@ -432,6 +521,10 @@ async def _capture_or_reuse_fhir(capture_transaction, runtime, descriptor, obser
     cached_date_ok = date_reuse_cache.get(cache_key) if date_reuse_cache is not None and cache_key is not None else None
     if cached_date_ok is True and not is_delta_positive_catalog_descriptor(descriptor):
         return recipe, False
+    if _prepare_recipe is _DEFAULT_PREPARE_RECIPE and capture_typed_source_graph is _DEFAULT_CAPTURE_TYPED_SOURCE_GRAPH:
+        return await _prepare_recipe_without_idle_transaction(
+            capture_transaction, runtime, descriptor, observed_at, previous, recipe, cached_date_ok
+        )
     async with capture_transaction() as connection:
         if (
             recipe is not None

@@ -36,6 +36,7 @@ from process.network_legacy_membership_source import (
     read_aca_raw_fact_batch,
 )
 from process.network_membership_copy import COPY_COLUMNS, _encode
+from process.network_worker_resources import scaled_worker_count
 from process.registry_ptg_office_membership import (
     PTGOfficeBatchBoundsError,
     read_ptg_office_membership_batch,
@@ -56,7 +57,7 @@ from process.registry_source_recipe_store import canonical_registry_source_recip
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 OFFICE_MAPPING_KEY = "registry_retained_fhir_office_mapping"
-IMPORTED_FHIR_CAPTURE_WORKERS = 4
+IMPORTED_FHIR_CAPTURE_WORKERS = scaled_worker_count(4, cpu_divisor=2, minimum=4, maximum=6)
 
 
 class RegistrySourceCompositionError(ValueError):

@@ -76,6 +76,32 @@ async def test_drain_operation_preserves_repeated_cancellation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_drain_operation_accepts_existing_tasks() -> None:
+    started = asyncio.Event()
+    allow_completion = asyncio.Event()
+
+    async def finish_after_gate() -> str:
+        started.set()
+        await allow_completion.wait()
+        return "done"
+
+    done_task = asyncio.create_task(asyncio.sleep(0, result="ready"))
+    await done_task
+    assert await drain_operation(done_task, preserve_cancellation=True) == "ready"
+
+    running_task = asyncio.create_task(finish_after_gate())
+    await started.wait()
+    drain_task = asyncio.create_task(drain_operation(running_task, preserve_cancellation=True))
+    await asyncio.sleep(0)
+    drain_task.cancel()
+    await asyncio.sleep(0)
+    allow_completion.set()
+    with pytest.raises(asyncio.CancelledError):
+        await drain_task
+    assert running_task.result() == "done"
+
+
+@pytest.mark.asyncio
 async def test_cancel_and_drain_accepts_already_completed_task() -> None:
     task = asyncio.create_task(asyncio.sleep(0))
     await task

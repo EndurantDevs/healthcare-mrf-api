@@ -4,25 +4,24 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
 from process.uhc_provider_file_source_identity import (
-    UHCProviderFileIdentityError,
     UHC_PROVIDER_FILE_ENTRY_ID,
+    UHCProviderFileIdentityError,
     _exact_fields,
     _read_json_document,
 )
 
-
 UHC_CENSUS_CONTRACT = "healthporta-uhc-provider-file-census-v1"
-UHC_CENSUS_SEMANTIC_SHA256 = (
-    "b19c778496debc8453bffde8672d2df34f4c52f26376ae6bfd5b7fb41e5c14a1"
-)
+UHC_CENSUS_SEMANTIC_SHA256 = "b19c778496debc8453bffde8672d2df34f4c52f26376ae6bfd5b7fb41e5c14a1"
 SOURCE_FILE_CONTRACT = "healthporta-uhc-source-file-identity-v1"
 LOGICAL_SCOPE_CONTRACT = "healthporta-uhc-logical-scope-v1"
 
@@ -38,9 +37,7 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 UHC_CENSUS_PATH = _REPOSITORY_ROOT / "specs/uhc_provider_file_census_v1.json"
 _PRODUCT_PATTERN = re.compile(r"^[A-Z0-9_]{2,32}$")
 _JURISDICTION_PATTERN = re.compile(r"^[A-Z]{2}$")
-_CANONICAL_FILE_PATTERN = re.compile(
-    r"^JSON_(?:Providers_[A-Z0-9_]+|PLANS_[A-Z]{2})\.json$"
-)
+_CANONICAL_FILE_PATTERN = re.compile(r"^JSON_(?:Providers_[A-Z0-9_]+|PLANS_[A-Z]{2})\.json$")
 
 
 @dataclass(frozen=True)
@@ -94,6 +91,7 @@ def _sha256_json(value: Any) -> str:
     return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
 
 
+@functools.lru_cache(maxsize=1)
 def provider_file_census_from_spec() -> UHCProviderFileCensus:
     """Validate and return the reviewed 102-file census metadata."""
 
@@ -121,9 +119,7 @@ def _provider_file_census_from_path(census_path: Path) -> UHCProviderFileCensus:
     _validate_census_header(census_document)
     cs_products = _validated_cs_products(census_document["cs_provider_products"])
     ifp_states = _validated_ifp_states(census_document["ifp_paired_states"])
-    unpaired_product = _validated_unpaired_product(
-        census_document["ifp_unpaired_provider_products"]
-    )
+    unpaired_product = _validated_unpaired_product(census_document["ifp_unpaired_provider_products"])
     census = UHCProviderFileCensus(
         observed_on=census_document["observed_on"],
         provenance=census_document["provenance"],
@@ -156,11 +152,7 @@ def _validated_cs_products(value: Any) -> tuple[UHCProductJurisdiction, ...]:
         raise UHCProviderFileIdentityError("CS product census is invalid")
     products = []
     for product, jurisdiction in value.items():
-        if (
-            not isinstance(product, str)
-            or not _PRODUCT_PATTERN.fullmatch(product)
-            or jurisdiction is not None
-        ):
+        if not isinstance(product, str) or not _PRODUCT_PATTERN.fullmatch(product) or jurisdiction is not None:
             raise UHCProviderFileIdentityError("CS product census is invalid")
         products.append(UHCProductJurisdiction(product, jurisdiction))
     return tuple(products)
@@ -170,10 +162,7 @@ def _validated_ifp_states(value: Any) -> tuple[str, ...]:
     if (
         not isinstance(value, list)
         or len(value) != 24
-        or not all(
-            isinstance(state, str) and _JURISDICTION_PATTERN.fullmatch(state)
-            for state in value
-        )
+        or not all(isinstance(state, str) and _JURISDICTION_PATTERN.fullmatch(state) for state in value)
     ):
         raise UHCProviderFileIdentityError("IFP paired-state census is invalid")
     if value != sorted(value) or len(value) != len(set(value)):
@@ -272,12 +261,9 @@ def logical_scope_for_file(
 def _validate_source_file_descriptor(source_file: Any) -> None:
     if type(source_file) is not UHCSourceFileDescriptor:
         raise UHCProviderFileIdentityError("source file descriptor type is invalid")
-    if (
-        source_file.family not in ("cs", "ifp")
-        or source_file.collection_kind not in (
-            PROVIDER_MEMBERSHIP,
-            PLAN_REFERENCE,
-        )
+    if source_file.family not in ("cs", "ifp") or source_file.collection_kind not in (
+        PROVIDER_MEMBERSHIP,
+        PLAN_REFERENCE,
     ):
         raise UHCProviderFileIdentityError("source file classification is invalid")
     _validate_canonical_file_name(source_file.file_name)
@@ -405,9 +391,7 @@ def logical_scopes_for_current_census(
     expected_files = _source_files_for_census(reviewed_census)
     expected_keys = {_source_file_sort_key(source_file) for source_file in expected_files}
     if set(supplied_keys) != expected_keys:
-        raise UHCProviderFileIdentityError(
-            "UHC census is incomplete or contains an unknown file"
-        )
+        raise UHCProviderFileIdentityError("UHC census is incomplete or contains an unknown file")
     scopes = tuple(
         _scope_for_validated_source_file(source_file, reviewed_census)
         for source_file in sorted(supplied_files, key=_source_file_sort_key)
@@ -423,16 +407,11 @@ def _validate_scope_pairing(
     ifp_kinds_by_jurisdiction: dict[str, set[str]] = {}
     for scope in scopes:
         if scope.family == "cs":
-            if (
-                scope.collection_kind != PROVIDER_MEMBERSHIP
-                or scope.pairing_status != PAIRING_NOT_APPLICABLE
-            ):
+            if scope.collection_kind != PROVIDER_MEMBERSHIP or scope.pairing_status != PAIRING_NOT_APPLICABLE:
                 raise UHCProviderFileIdentityError("CS scope pairing is invalid")
             continue
         if scope.pairing_status == PAIRING_PAIRED:
-            ifp_kinds_by_jurisdiction.setdefault(scope.jurisdiction, set()).add(
-                scope.collection_kind
-            )
+            ifp_kinds_by_jurisdiction.setdefault(scope.jurisdiction, set()).add(scope.collection_kind)
         elif (
             scope.product != census.ifp_unpaired_product.product
             or scope.collection_kind != PROVIDER_MEMBERSHIP
@@ -440,8 +419,7 @@ def _validate_scope_pairing(
         ):
             raise UHCProviderFileIdentityError("IFP unpaired scope is invalid")
     expected_kinds_by_jurisdiction = {
-        state: {PROVIDER_MEMBERSHIP, PLAN_REFERENCE}
-        for state in census.ifp_paired_states
+        state: {PROVIDER_MEMBERSHIP, PLAN_REFERENCE} for state in census.ifp_paired_states
     }
     if ifp_kinds_by_jurisdiction != expected_kinds_by_jurisdiction:
         raise UHCProviderFileIdentityError("IFP provider and plan scopes are unpaired")

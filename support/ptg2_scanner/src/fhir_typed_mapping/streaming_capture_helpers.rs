@@ -196,7 +196,20 @@ pub(super) fn take_10_chars(text: &str) -> String {
 }
 
 /// Exact SHA-256 of PostgreSQL `jsonb_build_array(f0, f1, f2, f3, f4, f5)::text` UTF-8 bytes.
+#[cfg(test)]
 pub(super) fn raw_address_sha256(fields: &[Option<String>; 6]) -> [u8; 32] {
+    let borrowed: [Option<&str>; 6] = [
+        fields[0].as_deref(),
+        fields[1].as_deref(),
+        fields[2].as_deref(),
+        fields[3].as_deref(),
+        fields[4].as_deref(),
+        fields[5].as_deref(),
+    ];
+    raw_address_sha256_str(&borrowed)
+}
+
+pub(super) fn raw_address_sha256_str(fields: &[Option<&str>; 6]) -> [u8; 32] {
     let mut buf = Vec::with_capacity(128);
     buf.push(b'[');
     for (idx, field) in fields.iter().enumerate() {

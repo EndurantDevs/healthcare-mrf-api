@@ -8,8 +8,9 @@
 
 use super::batch_graph_scanner::TypedBatchGraphScanner;
 use super::batch_office_resolver_emit::{
-    encode_global_bindings_copy_chunk, encode_memberships_copy_chunk, encode_requested_copy_chunk,
-    EmittedMembershipRow, GlobalBindingEntry,
+    compact_group_rows_in_place, encode_global_bindings_copy_chunk, encode_memberships_copy_chunk,
+    encode_requested_copy_chunk, merge_sorted_group_rows, BatchIdentityArena, EmittedMembershipRow,
+    GlobalBindingEntry,
 };
 use super::factored_mapper::FactoredNetworkSetInterner;
 use super::office_verifier::{RequestedSlotState, TypedOfficeMatchVerifier};
@@ -21,13 +22,9 @@ use super::{
     FastHashMap, EMPTY_SLOT,
 };
 use rayon::prelude::*;
-use std::collections::HashSet;
-use std::hash::BuildHasherDefault;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use xxhash_rust::xxh3::xxh3_64;
-
-type FastHashSet<K> = HashSet<K, BuildHasherDefault<super::Xxh3Hasher>>;
 
 static NEXT_RESOLVER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -110,127 +107,6 @@ impl BatchProviderArena {
         self.heads = Vec::new();
         self.next = Vec::new();
         std::mem::take(&mut self.arena)
-    }
-}
-
-struct BatchIdentityArena {
-    arena: Vec<u8>,
-    spans: Vec<(u32, u32)>,
-    heads: Vec<u32>,
-    next: Vec<u32>,
-}
-
-impl BatchIdentityArena {
-    fn new() -> Self {
-        Self {
-            arena: Vec::new(),
-            spans: Vec::new(),
-            heads: vec![EMPTY_SLOT; 1024],
-            next: Vec::new(),
-        }
-    }
-
-    fn ensure_capacity(&mut self) {
-        if (self.spans.len() + 1) * 10 <= self.heads.len() * 7 {
-            return;
-        }
-        let new_cap = (self.heads.len() * 2).max(1024);
-        let mask = new_cap - 1;
-        let mut heads = vec![EMPTY_SLOT; new_cap];
-        self.next.resize(self.spans.len(), EMPTY_SLOT);
-        for (idx, &(off, len)) in self.spans.iter().enumerate() {
-            let slice = &self.arena[off as usize..off as usize + len as usize];
-            let bucket = (xxh3_64(slice) as usize) & mask;
-            self.next[idx] = heads[bucket];
-            heads[bucket] = idx as u32;
-        }
-        self.heads = heads;
-    }
-
-    fn intern(&mut self, bytes: &[u8]) -> Result<u32, &'static str> {
-        let hash = xxh3_64(bytes);
-        let mask = self.heads.len() - 1;
-        let mut cursor = self.heads[(hash as usize) & mask];
-        while cursor != EMPTY_SLOT {
-            let idx = cursor as usize;
-            let (off, len) = self.spans[idx];
-            if len as usize == bytes.len()
-                && &self.arena[off as usize..off as usize + len as usize] == bytes
-            {
-                return Ok(cursor);
-            }
-            cursor = self.next[idx];
-        }
-        if self.spans.len() >= EMPTY_SLOT as usize {
-            return Err("batch canonical_identity capacity exceeded");
-        }
-        let off =
-            u32::try_from(self.arena.len()).map_err(|_| "identity arena capacity exceeded")?;
-        let len = u32::try_from(bytes.len()).map_err(|_| "canonical_identity length overflow")?;
-        self.arena.extend_from_slice(bytes);
-        self.ensure_capacity();
-        let idx = self.spans.len();
-        self.spans.push((off, len));
-        let mask = self.heads.len() - 1;
-        let bucket = (hash as usize) & mask;
-        self.next.push(self.heads[bucket]);
-        self.heads[bucket] = idx as u32;
-        Ok(idx as u32)
-    }
-
-    #[inline]
-    fn get(&self, id: u32) -> &[u8] {
-        let (off, len) = self.spans[id as usize];
-        &self.arena[off as usize..off as usize + len as usize]
-    }
-
-    fn contains(&self, bytes: &[u8]) -> bool {
-        if self.heads.is_empty() {
-            return false;
-        }
-        let hash = xxh3_64(bytes);
-        let mask = self.heads.len() - 1;
-        let mut cursor = self.heads[(hash as usize) & mask];
-        while cursor != EMPTY_SLOT {
-            let idx = cursor as usize;
-            let (off, len) = self.spans[idx];
-            if len as usize == bytes.len()
-                && &self.arena[off as usize..off as usize + len as usize] == bytes
-            {
-                return true;
-            }
-            cursor = self.next[idx];
-        }
-        false
-    }
-
-    fn estimate_additional_bytes(&self, ident_arena: &[u8], ident_spans: &[(u32, u32)]) -> usize {
-        let mut seen_new: FastHashSet<&[u8]> = FastHashSet::default();
-        let mut added = 0usize;
-        let span_bytes = std::mem::size_of::<(u32, u32)>();
-        for &(id_off, id_len) in ident_spans {
-            let slice = &ident_arena[id_off as usize..id_off as usize + id_len as usize];
-            if !self.contains(slice) && seen_new.insert(slice) {
-                added = added.saturating_add(slice.len()).saturating_add(span_bytes);
-            }
-        }
-        added
-    }
-
-    fn resident_bytes(&self) -> usize {
-        self.arena.len() + self.spans.len() * std::mem::size_of::<(u32, u32)>()
-    }
-
-    fn drop_index(&mut self) {
-        self.heads = Vec::new();
-        self.next = Vec::new();
-    }
-
-    fn clear_all(&mut self) {
-        self.arena = Vec::new();
-        self.spans = Vec::new();
-        self.heads = Vec::new();
-        self.next = Vec::new();
     }
 }
 
@@ -547,15 +423,25 @@ impl TypedBatchOfficeResolver {
         let scan = scanner.take_prepared()?;
         let office_count = scan.office_count();
         let needed_graph_bytes = scan.buffered_heap_bytes();
-        let needed_identity_bytes = self
-            .identities
-            .estimate_additional_bytes(&scan.ident_arena, &scan.ident_spans);
-        let projected_total = self
+        let base_bytes = self
             .buffered_graph_bytes
             .saturating_add(self.identities.resident_bytes())
-            .saturating_add(needed_graph_bytes)
-            .saturating_add(needed_identity_bytes);
-        let should_buffer = office_count == 0 || projected_total <= self.max_buffered_bytes;
+            .saturating_add(needed_graph_bytes);
+        let max_ident_upper = scan.ident_arena.len().saturating_add(
+            scan.ident_spans
+                .len()
+                .saturating_mul(std::mem::size_of::<(u32, u32)>()),
+        );
+        let should_buffer = if office_count == 0
+            || base_bytes.saturating_add(max_ident_upper) <= self.max_buffered_bytes
+        {
+            true
+        } else {
+            let needed_identity_bytes = self
+                .identities
+                .estimate_additional_bytes(&scan.ident_arena, &scan.ident_spans);
+            base_bytes.saturating_add(needed_identity_bytes) <= self.max_buffered_bytes
+        };
 
         if !should_buffer {
             let content_digest = scan.content_digest();
@@ -634,6 +520,14 @@ impl TypedBatchOfficeResolver {
         self.requested_lookup
             .as_ref()
             .map_or(self.requested_keys.len(), |l| l.keys.len())
+    }
+
+    pub fn is_graph_empty_approved_inner(&self, graph_idx: usize) -> Result<bool, &'static str> {
+        let slot = self
+            .graphs
+            .get(graph_idx)
+            .ok_or("graph_idx out of bounds")?;
+        Ok(matches!(slot, BatchGraphSlot::EmptyApproved))
     }
 
     pub fn is_graph_spilled_inner(&self, graph_idx: usize) -> Result<bool, &'static str> {
@@ -1039,8 +933,9 @@ impl TypedBatchOfficeResolver {
             .as_ref()
             .ok_or("requested lookup already released")?;
         let mut local_to_global = vec![0i32; state.local_sets.len()];
+        let mut staged_group_rows: Vec<EmittedMembershipRow> = Vec::new();
         let out_rows = match group_id {
-            Some(gid) => self.group_buffers.entry(gid).or_default(),
+            Some(_) => &mut staged_group_rows,
             None => {
                 self.memberships_export_cursor = 0;
                 &mut self.pending_memberships
@@ -1059,27 +954,66 @@ impl TypedBatchOfficeResolver {
         };
 
         let office_count = state.req_slots.len();
-        for i in 0..office_count {
-            let req_slot = state.req_slots[i] as usize;
-            let span_start = state.span_offsets[i] as usize;
-            let span_end = state.span_offsets[i + 1] as usize;
-            let mut office_pair_rows = 0i64;
-            for &r in &state.span_rows[span_start..span_end] {
-                office_pair_rows = office_pair_rows
-                    .checked_add(r)
-                    .ok_or("office pair_rows overflow")?;
-            }
-            let office_ref_rows = state.ref_rows[i];
-            let cand_ident = self.identities.get(state.ident_ids[i]);
-            let verified_match = match self.verified_slots[req_slot] {
-                VerifiedSlot::Verified(vspan) => {
-                    let v_ident = &self.verified_arena[vspan.ident_off as usize
-                        ..vspan.ident_off as usize + vspan.ident_len as usize];
-                    (v_ident == cand_ident).then_some(vspan)
+        let checked: Vec<(i64, Option<VerifiedSpan>)> = if office_count >= 8_192 {
+            let identities = &self.identities;
+            let verified_slots = &self.verified_slots;
+            let verified_arena = &self.verified_arena;
+            (0..office_count)
+                .into_par_iter()
+                .map(|i| -> Result<(i64, Option<VerifiedSpan>), &'static str> {
+                    let req_slot = state.req_slots[i] as usize;
+                    let span_start = state.span_offsets[i] as usize;
+                    let span_end = state.span_offsets[i + 1] as usize;
+                    let mut office_pair_rows = 0i64;
+                    for &r in &state.span_rows[span_start..span_end] {
+                        office_pair_rows = office_pair_rows
+                            .checked_add(r)
+                            .ok_or("office pair_rows overflow")?;
+                    }
+                    let cand_ident = identities.get(state.ident_ids[i]);
+                    let verified_match = match verified_slots[req_slot] {
+                        VerifiedSlot::Verified(vspan) => {
+                            let v_ident = &verified_arena[vspan.ident_off as usize
+                                ..vspan.ident_off as usize + vspan.ident_len as usize];
+                            (v_ident == cand_ident).then_some(vspan)
+                        }
+                        VerifiedSlot::Unpopulated | VerifiedSlot::Unmatched => None,
+                    };
+                    Ok((office_pair_rows, verified_match))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut v = Vec::with_capacity(office_count);
+            for i in 0..office_count {
+                let req_slot = state.req_slots[i] as usize;
+                let span_start = state.span_offsets[i] as usize;
+                let span_end = state.span_offsets[i + 1] as usize;
+                let mut office_pair_rows = 0i64;
+                for &r in &state.span_rows[span_start..span_end] {
+                    office_pair_rows = office_pair_rows
+                        .checked_add(r)
+                        .ok_or("office pair_rows overflow")?;
                 }
-                VerifiedSlot::Unpopulated | VerifiedSlot::Unmatched => None,
-            };
+                let cand_ident = self.identities.get(state.ident_ids[i]);
+                let verified_match = match self.verified_slots[req_slot] {
+                    VerifiedSlot::Verified(vspan) => {
+                        let v_ident = &self.verified_arena[vspan.ident_off as usize
+                            ..vspan.ident_off as usize + vspan.ident_len as usize];
+                        (v_ident == cand_ident).then_some(vspan)
+                    }
+                    VerifiedSlot::Unpopulated | VerifiedSlot::Unmatched => None,
+                };
+                v.push((office_pair_rows, verified_match));
+            }
+            v
+        };
+
+        for (i, (office_pair_rows, verified_match)) in checked.into_iter().enumerate() {
+            let office_ref_rows = state.ref_rows[i];
             if let Some(vspan) = verified_match {
+                let req_slot = state.req_slots[i] as usize;
+                let span_start = state.span_offsets[i] as usize;
+                let span_end = state.span_offsets[i + 1] as usize;
                 let req_key = &lookup.keys[req_slot];
                 let location_id = state.location_ids[i];
                 self.global_bindings.insert(
@@ -1132,8 +1066,16 @@ impl TypedBatchOfficeResolver {
             }
         }
 
-        if group_id.is_some() {
-            compact_group_rows_in_place(&lookup.arena, out_rows)?;
+        if let Some(gid) = group_id
+            && !staged_group_rows.is_empty()
+        {
+            compact_group_rows_in_place(&lookup.arena, &mut staged_group_rows)?;
+            let existing = self.group_buffers.entry(gid).or_default();
+            if existing.is_empty() {
+                *existing = staged_group_rows;
+            } else {
+                merge_sorted_group_rows(&lookup.arena, existing, &staged_group_rows)?;
+            }
         }
         self.buffered_graph_bytes = self
             .buffered_graph_bytes
@@ -1211,8 +1153,9 @@ impl TypedBatchOfficeResolver {
             .as_ref()
             .ok_or("requested lookup already released")?;
         let mut local_to_global = vec![0i32; scan.local_sets.len()];
+        let mut staged_group_rows: Vec<EmittedMembershipRow> = Vec::new();
         let out_rows = match group_id {
-            Some(gid) => self.group_buffers.entry(gid).or_default(),
+            Some(_) => &mut staged_group_rows,
             None => {
                 self.memberships_export_cursor = 0;
                 &mut self.pending_memberships
@@ -1230,32 +1173,80 @@ impl TypedBatchOfficeResolver {
             missing_offices: 0,
         };
 
-        for i in 0..scan.office_count() {
-            let (p_off, p_len) = scan.prov_spans[i];
-            let prov_bytes = &scan.prov_arena[p_off as usize..p_off as usize + p_len as usize];
-            let req_slot = lookup
-                .find_slot(prov_bytes, &scan.address_keys[i])
-                .ok_or("spilled graph requested key missing from lookup")?;
-            let span_start = scan.span_offsets[i] as usize;
-            let span_end = scan.span_offsets[i + 1] as usize;
-            let mut office_pair_rows = 0i64;
-            for &r in &scan.span_rows[span_start..span_end] {
-                office_pair_rows = office_pair_rows
-                    .checked_add(r)
-                    .ok_or("office pair_rows overflow")?;
-            }
-            let office_ref_rows = scan.ref_rows[i];
-            let (id_off, id_len) = scan.ident_spans[i];
-            let cand_ident = &scan.ident_arena[id_off as usize..id_off as usize + id_len as usize];
-            let verified_match = match self.verified_slots[req_slot] {
-                VerifiedSlot::Verified(vspan) => {
-                    let v_ident = &self.verified_arena[vspan.ident_off as usize
-                        ..vspan.ident_off as usize + vspan.ident_len as usize];
-                    (v_ident == cand_ident).then_some(vspan)
+        let office_count = scan.office_count();
+        let checked: Vec<(usize, i64, Option<VerifiedSpan>)> = if office_count >= 8_192 {
+            let verified_slots = &self.verified_slots;
+            let verified_arena = &self.verified_arena;
+            (0..office_count)
+                .into_par_iter()
+                .map(
+                    |i| -> Result<(usize, i64, Option<VerifiedSpan>), &'static str> {
+                        let (p_off, p_len) = scan.prov_spans[i];
+                        let prov_bytes =
+                            &scan.prov_arena[p_off as usize..p_off as usize + p_len as usize];
+                        let req_slot = lookup
+                            .find_slot(prov_bytes, &scan.address_keys[i])
+                            .ok_or("spilled graph requested key missing from lookup")?;
+                        let span_start = scan.span_offsets[i] as usize;
+                        let span_end = scan.span_offsets[i + 1] as usize;
+                        let mut office_pair_rows = 0i64;
+                        for &r in &scan.span_rows[span_start..span_end] {
+                            office_pair_rows = office_pair_rows
+                                .checked_add(r)
+                                .ok_or("office pair_rows overflow")?;
+                        }
+                        let (id_off, id_len) = scan.ident_spans[i];
+                        let cand_ident =
+                            &scan.ident_arena[id_off as usize..id_off as usize + id_len as usize];
+                        let verified_match = match verified_slots[req_slot] {
+                            VerifiedSlot::Verified(vspan) => {
+                                let v_ident = &verified_arena[vspan.ident_off as usize
+                                    ..vspan.ident_off as usize + vspan.ident_len as usize];
+                                (v_ident == cand_ident).then_some(vspan)
+                            }
+                            VerifiedSlot::Unpopulated | VerifiedSlot::Unmatched => None,
+                        };
+                        Ok((req_slot, office_pair_rows, verified_match))
+                    },
+                )
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut v = Vec::with_capacity(office_count);
+            for i in 0..office_count {
+                let (p_off, p_len) = scan.prov_spans[i];
+                let prov_bytes = &scan.prov_arena[p_off as usize..p_off as usize + p_len as usize];
+                let req_slot = lookup
+                    .find_slot(prov_bytes, &scan.address_keys[i])
+                    .ok_or("spilled graph requested key missing from lookup")?;
+                let span_start = scan.span_offsets[i] as usize;
+                let span_end = scan.span_offsets[i + 1] as usize;
+                let mut office_pair_rows = 0i64;
+                for &r in &scan.span_rows[span_start..span_end] {
+                    office_pair_rows = office_pair_rows
+                        .checked_add(r)
+                        .ok_or("office pair_rows overflow")?;
                 }
-                VerifiedSlot::Unpopulated | VerifiedSlot::Unmatched => None,
-            };
+                let (id_off, id_len) = scan.ident_spans[i];
+                let cand_ident =
+                    &scan.ident_arena[id_off as usize..id_off as usize + id_len as usize];
+                let verified_match = match self.verified_slots[req_slot] {
+                    VerifiedSlot::Verified(vspan) => {
+                        let v_ident = &self.verified_arena[vspan.ident_off as usize
+                            ..vspan.ident_off as usize + vspan.ident_len as usize];
+                        (v_ident == cand_ident).then_some(vspan)
+                    }
+                    VerifiedSlot::Unpopulated | VerifiedSlot::Unmatched => None,
+                };
+                v.push((req_slot, office_pair_rows, verified_match));
+            }
+            v
+        };
+
+        for (i, (req_slot, office_pair_rows, verified_match)) in checked.into_iter().enumerate() {
+            let office_ref_rows = scan.ref_rows[i];
             if let Some(vspan) = verified_match {
+                let span_start = scan.span_offsets[i] as usize;
+                let span_end = scan.span_offsets[i + 1] as usize;
                 let req_key = &lookup.keys[req_slot];
                 let location_id = scan.location_ids[i];
                 self.global_bindings.insert(
@@ -1307,8 +1298,16 @@ impl TypedBatchOfficeResolver {
                     .ok_or("unmatched_office_reference_rows overflow")?;
             }
         }
-        if group_id.is_some() {
-            compact_group_rows_in_place(&lookup.arena, out_rows)?;
+        if let Some(gid) = group_id
+            && !staged_group_rows.is_empty()
+        {
+            compact_group_rows_in_place(&lookup.arena, &mut staged_group_rows)?;
+            let existing = self.group_buffers.entry(gid).or_default();
+            if existing.is_empty() {
+                *existing = staged_group_rows;
+            } else {
+                merge_sorted_group_rows(&lookup.arena, existing, &staged_group_rows)?;
+            }
         }
         Ok(summary)
     }
@@ -1323,17 +1322,16 @@ impl TypedBatchOfficeResolver {
     }
 
     fn flush_source_group_body(&mut self, group_id: u32) -> Result<usize, &'static str> {
-        let Some(mut group_rows) = self.group_buffers.remove(&group_id) else {
+        let Some(group_rows) = self.group_buffers.remove(&group_id) else {
             return Ok(0);
         };
         if group_rows.is_empty() {
             return Ok(0);
         }
-        let lookup = self
+        let _ = self
             .requested_lookup
             .as_ref()
             .ok_or("requested lookup already released")?;
-        compact_group_rows_in_place(&lookup.arena, &mut group_rows)?;
         let merged_len = group_rows.len();
         self.pending_memberships = group_rows;
         self.memberships_export_cursor = 0;
@@ -1443,45 +1441,6 @@ impl TypedBatchOfficeResolver {
         }
         Ok(chunk)
     }
-}
-
-fn compact_group_rows_in_place(
-    arena: &[u8],
-    rows: &mut Vec<EmittedMembershipRow>,
-) -> Result<(), &'static str> {
-    if rows.len() <= 1 {
-        return Ok(());
-    }
-    rows.par_sort_unstable_by(|left, right| {
-        let lp = &arena[left.prov_off as usize..left.prov_off as usize + left.prov_len as usize];
-        let rp = &arena[right.prov_off as usize..right.prov_off as usize + right.prov_len as usize];
-        lp.cmp(rp)
-            .then_with(|| left.location_id.cmp(&right.location_id))
-            .then_with(|| left.global_set_id.cmp(&right.global_set_id))
-    });
-    let mut write_idx = 0usize;
-    for read_idx in 1..rows.len() {
-        let cur = rows[read_idx];
-        let dst = &mut rows[write_idx];
-        if dst.prov_off == cur.prov_off
-            && dst.prov_len == cur.prov_len
-            && dst.location_id == cur.location_id
-            && dst.global_set_id == cur.global_set_id
-        {
-            dst.membership_rows = dst
-                .membership_rows
-                .checked_add(cur.membership_rows)
-                .ok_or("merged source group membership_rows overflow")?;
-        } else {
-            write_idx += 1;
-            rows[write_idx] = cur;
-        }
-    }
-    rows.truncate(write_idx + 1);
-    if rows.capacity() > rows.len().saturating_mul(2).saturating_add(1024) {
-        rows.shrink_to_fit();
-    }
-    Ok(())
 }
 
 #[cfg(test)]

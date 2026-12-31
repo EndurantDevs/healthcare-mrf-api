@@ -251,7 +251,8 @@ mod python_api {
         if let Some(pool) = LOCATION_CANON_POOL.get() {
             return Ok(pool);
         }
-        let pool = match ThreadPoolBuilder::new().num_threads(4).build() {
+        let threads = rayon::current_num_threads().clamp(1, 64);
+        let pool = match ThreadPoolBuilder::new().num_threads(threads).build() {
             Ok(pool) => pool,
             Err(error) => return Err(PyRuntimeError::new_err(error.to_string())),
         };

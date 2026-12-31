@@ -12,7 +12,7 @@ use super::hyperedge_producer::{
 };
 use super::pair_producer::LocationEntry;
 use super::streaming_capture_helpers::{
-    parse_iso_ymd, parse_projected_row, raw_address_sha256, take_10_chars, DirectRoleContext,
+    parse_iso_ymd, parse_projected_row, raw_address_sha256_str, take_10_chars, DirectRoleContext,
     DirectRoleResolution, FastHashSet, ParseRowOutcome, ParsedRow,
 };
 use super::{parse_uuid_str, FastHashMap};
@@ -343,24 +343,59 @@ impl StreamingTypedHyperedgeCapture {
     }
 
     pub(super) fn ingest_locations(&mut self, run: &[ParsedRow<'_>]) -> Result<(), &'static str> {
-        for row in run {
-            let addr: [Option<String>; 6] = [
-                row.fields.address[0].as_deref().map(str::to_owned),
-                row.fields.address[1].as_deref().map(str::to_owned),
-                row.fields.address[2].as_deref().map(str::to_owned),
-                row.fields.address[3].as_deref().map(str::to_owned),
-                row.fields.address[4].as_deref().map(str::to_owned),
-                row.fields.address[5].as_deref().map(str::to_owned),
-            ];
-            let raw_key = raw_address_sha256(&addr);
+        let keys: Vec<[u8; 32]> = if run.len() >= PARALLEL_THRESHOLD {
+            run.par_iter()
+                .map(|row| {
+                    let borrowed: [Option<&str>; 6] = [
+                        row.fields.address[0].as_deref(),
+                        row.fields.address[1].as_deref(),
+                        row.fields.address[2].as_deref(),
+                        row.fields.address[3].as_deref(),
+                        row.fields.address[4].as_deref(),
+                        row.fields.address[5].as_deref(),
+                    ];
+                    raw_address_sha256_str(&borrowed)
+                })
+                .collect()
+        } else {
+            run.iter()
+                .map(|row| {
+                    let borrowed: [Option<&str>; 6] = [
+                        row.fields.address[0].as_deref(),
+                        row.fields.address[1].as_deref(),
+                        row.fields.address[2].as_deref(),
+                        row.fields.address[3].as_deref(),
+                        row.fields.address[4].as_deref(),
+                        row.fields.address[5].as_deref(),
+                    ];
+                    raw_address_sha256_str(&borrowed)
+                })
+                .collect()
+        };
+        for (row, raw_key) in run.iter().zip(keys) {
             let addr_idx = match self.raw_addr_by_key.get(&raw_key) {
                 Some(&existing_idx) => {
-                    if self.raw_addrs[existing_idx] != addr {
+                    let existing = &self.raw_addrs[existing_idx];
+                    if existing[0].as_deref() != row.fields.address[0].as_deref()
+                        || existing[1].as_deref() != row.fields.address[1].as_deref()
+                        || existing[2].as_deref() != row.fields.address[2].as_deref()
+                        || existing[3].as_deref() != row.fields.address[3].as_deref()
+                        || existing[4].as_deref() != row.fields.address[4].as_deref()
+                        || existing[5].as_deref() != row.fields.address[5].as_deref()
+                    {
                         return Err("raw_address_collision");
                     }
                     existing_idx
                 }
                 None => {
+                    let addr: [Option<String>; 6] = [
+                        row.fields.address[0].as_deref().map(str::to_owned),
+                        row.fields.address[1].as_deref().map(str::to_owned),
+                        row.fields.address[2].as_deref().map(str::to_owned),
+                        row.fields.address[3].as_deref().map(str::to_owned),
+                        row.fields.address[4].as_deref().map(str::to_owned),
+                        row.fields.address[5].as_deref().map(str::to_owned),
+                    ];
                     let idx = self.raw_addrs.len();
                     self.raw_addrs.push(addr);
                     self.raw_addr_by_key.insert(raw_key, idx);
@@ -676,29 +711,44 @@ impl StreamingTypedHyperedgeCapture {
         let _ = std::mem::take(&mut self.raw_loc_set_list);
         drop(raw_to_canon_loc);
 
-        let mut pair_rows = 0i64;
-        let mut reference_rows = 0i64;
-        for role in &mut self.accepted_roles {
-            let ns = raw_to_canon_net_set[role.net_set_id as usize];
-            let ls = raw_to_canon_loc_set[role.loc_set_id as usize];
-            role.net_set_id = ns;
-            role.loc_set_id = ls;
-            let net_set = &canon_net_sets[ns as usize];
-            let loc_set = &canon_loc_sets[ls as usize];
-            let role_pairs = (net_set.seqs.len() as i64)
-                .checked_mul(loc_set.seqs.len() as i64)
-                .ok_or("pair_rows overflow")?;
-            let role_refs = net_set
-                .mult_sum
-                .checked_mul(loc_set.mult_sum)
-                .ok_or("reference_rows overflow")?;
-            pair_rows = pair_rows
-                .checked_add(role_pairs)
-                .ok_or("pair_rows sum overflow")?;
-            reference_rows = reference_rows
-                .checked_add(role_refs)
-                .ok_or("reference_rows sum overflow")?;
-        }
+        let (pair_rows, reference_rows) = self
+            .accepted_roles
+            .par_chunks_mut(16_384)
+            .map(|chunk| -> Result<(i64, i64), &'static str> {
+                let mut local_pairs = 0i64;
+                let mut local_refs = 0i64;
+                for role in chunk {
+                    let ns = raw_to_canon_net_set[role.net_set_id as usize];
+                    let ls = raw_to_canon_loc_set[role.loc_set_id as usize];
+                    role.net_set_id = ns;
+                    role.loc_set_id = ls;
+                    let net_set = &canon_net_sets[ns as usize];
+                    let loc_set = &canon_loc_sets[ls as usize];
+                    let role_pairs = (net_set.seqs.len() as i64)
+                        .checked_mul(loc_set.seqs.len() as i64)
+                        .ok_or("pair_rows overflow")?;
+                    let role_refs = net_set
+                        .mult_sum
+                        .checked_mul(loc_set.mult_sum)
+                        .ok_or("reference_rows overflow")?;
+                    local_pairs = local_pairs
+                        .checked_add(role_pairs)
+                        .ok_or("pair_rows sum overflow")?;
+                    local_refs = local_refs
+                        .checked_add(role_refs)
+                        .ok_or("reference_rows sum overflow")?;
+                }
+                Ok((local_pairs, local_refs))
+            })
+            .try_reduce(
+                || (0i64, 0i64),
+                |(p1, r1), (p2, r2)| {
+                    Ok((
+                        p1.checked_add(p2).ok_or("pair_rows sum overflow")?,
+                        r1.checked_add(r2).ok_or("reference_rows sum overflow")?,
+                    ))
+                },
+            )?;
         drop(raw_to_canon_net_set);
         drop(raw_to_canon_loc_set);
 

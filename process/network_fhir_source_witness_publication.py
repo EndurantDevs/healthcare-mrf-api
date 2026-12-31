@@ -284,9 +284,45 @@ def _summary(summary, origin):
     return source_ids
 
 
+_ADMITTED_SKIPPED_ROOT_KEYS = (
+    "completion_proof_v1",
+    "resource_diagnostics",
+    "server_issued_subset_replay_evidence",
+)
+
+
+def _open_native_metadata_stream(path, admission_profile, origin):
+    """Parse original publication COPY bytes in Rust when the native extension is available."""
+    from process import provider_directory_admission_copy as admission_copy
+
+    native_parser = getattr(admission_copy._native_stream, "parse_provider_directory_admission_copy", None)
+    if not (admission_copy._can_use_native_admission_copy() and callable(native_parser)):
+        return None
+    skip_keys = (
+        list(_ADMITTED_SKIPPED_ROOT_KEYS)
+        if admission_profile in {ADMITTED_LEGACY_PROFILE, ADMITTED_TRANSPORT_PROFILE}
+        else None
+    )
+    args = (path, origin.dataset_id, origin.endpoint_id, origin.root_run_id, path.parent)
+    try:
+        parsed_tuple = native_parser(*args) if skip_keys is None else native_parser(*args, skip_keys)
+    except TypeError:
+        return None
+    except ValueError as error:
+        raise AdmissionSealError(str(error)) from error
+    return admission_copy._NativeProofStreamState(parsed_tuple)
+
+
 @contextmanager
-def _metadata_stream(path, *, admission_profile=None):
+def _metadata_stream(path, *, admission_profile=None, origin=None):
     """Reuse the bounded original parser, including duplicate-key and COPY-trailer guards."""
+    native_stream = _open_native_metadata_stream(path, admission_profile, origin) if origin is not None else None
+    if native_stream is not None:
+        try:
+            yield native_stream
+        finally:
+            native_stream.close()
+        return
     stream_type = (
         _AdmittedGenericWitnessStream
         if admission_profile in {ADMITTED_LEGACY_PROFILE, ADMITTED_TRANSPORT_PROFILE}
@@ -501,7 +537,7 @@ async def verify_publication(reader, declaration, header):
         require(header["completion_proof_required_version"] is None and header["completion_absent"] is True)
     try:
         async with _publication_metadata_copy(reader, origin) as path:
-            with _metadata_stream(path, admission_profile=origin.admission_profile) as stream:
+            with _metadata_stream(path, admission_profile=origin.admission_profile, origin=origin) as stream:
                 _validate_metadata(stream, origin, header)
     except AdmissionSealError:
         require(False)

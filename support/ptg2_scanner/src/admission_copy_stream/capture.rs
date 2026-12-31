@@ -48,6 +48,10 @@ impl CaptureBudget {
         Ok(())
     }
 
+    pub fn reset_event_bytes(&mut self) {
+        self.estimated_bytes = 0;
+    }
+
     pub fn add_bytes(&mut self, bytes: usize) -> Result<(), &'static str> {
         self.estimated_bytes = self
             .estimated_bytes
@@ -94,6 +98,125 @@ fn read_captured_string<R: Read>(
         raw_bytes.extend_from_slice(&chunk[..read_len]);
     }
     String::from_utf8(raw_bytes).map_err(|_| "provider_directory_admission_copy_parse_invalid")
+}
+
+fn skip_captured_string<R: Read>(
+    json_reader: &mut JsonStreamReader<R>,
+    budget: &mut CaptureBudget,
+) -> Result<(), &'static str> {
+    budget.reset_event_bytes();
+    budget.add(2)?;
+    let mut string_reader = json_reader
+        .next_string_reader()
+        .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read_len = string_reader
+            .read(&mut chunk)
+            .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+        if read_len == 0 {
+            break;
+        }
+        let escaped_len = json_escaped_utf8_bytes_len(&chunk[..read_len]);
+        budget.add_bytes(escaped_len)?;
+    }
+    Ok(())
+}
+
+pub(super) fn skip_captured_value<R: Read>(
+    json_reader: &mut JsonStreamReader<R>,
+    budget: &mut CaptureBudget,
+) -> Result<(), &'static str> {
+    enum SkipFrame {
+        Array,
+        Object,
+    }
+    let mut stack: Vec<SkipFrame> = Vec::new();
+    loop {
+        let kind = json_reader
+            .peek()
+            .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+        match kind {
+            ValueType::Null => {
+                json_reader
+                    .next_null()
+                    .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                budget.reset_event_bytes();
+                budget.add(4)?;
+            }
+            ValueType::Boolean => {
+                let flag = json_reader
+                    .next_bool()
+                    .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                budget.reset_event_bytes();
+                budget.add(if flag { 4 } else { 5 })?;
+            }
+            ValueType::Number => {
+                let raw = json_reader
+                    .next_number_as_str()
+                    .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                let (_val, len) = normalize_decimal_number(raw, budget.allow_payload_numbers)?;
+                budget.reset_event_bytes();
+                budget.add(len)?;
+            }
+            ValueType::String => {
+                skip_captured_string(json_reader, budget)?;
+            }
+            ValueType::Array => {
+                json_reader
+                    .begin_array()
+                    .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                budget.reset_event_bytes();
+                budget.add(1)?;
+                stack.push(SkipFrame::Array);
+            }
+            ValueType::Object => {
+                json_reader
+                    .begin_object()
+                    .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                budget.reset_event_bytes();
+                budget.add(1)?;
+                stack.push(SkipFrame::Object);
+            }
+        }
+        loop {
+            let Some(frame) = stack.last() else {
+                return Ok(());
+            };
+            if json_reader
+                .has_next()
+                .map_err(|_| "provider_directory_admission_copy_parse_invalid")?
+            {
+                if matches!(frame, SkipFrame::Object) {
+                    let key_ref = json_reader
+                        .next_name()
+                        .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                    let key_budget = 2usize
+                        .checked_add(json_escaped_utf8_bytes_len(key_ref.as_bytes()))
+                        .and_then(|value| value.checked_add(1))
+                        .ok_or("provider_directory_admission_capture_unbounded")?;
+                    budget.reset_event_bytes();
+                    budget.add(key_budget)?;
+                }
+                break;
+            }
+            match stack.pop() {
+                Some(SkipFrame::Array) => {
+                    json_reader
+                        .end_array()
+                        .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                }
+                Some(SkipFrame::Object) => {
+                    json_reader
+                        .end_object()
+                        .map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
+                }
+                None => unreachable!(),
+            }
+            budget.reset_event_bytes();
+            budget.add(1)?;
+        }
+    }
 }
 
 pub(super) fn require_captured_ascii(val: &CapturedValue) -> Result<(), &'static str> {
