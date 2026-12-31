@@ -282,16 +282,43 @@ def _skip_rust_quoted_string(text: str, start_index: int) -> int:
     return limit
 
 
+def _skip_rust_char_escape(text: str, cursor: int, limit: int, start_index: int) -> int:
+    if cursor + 2 < limit and text[cursor + 1] == "u" and text[cursor + 2] == "{":
+        close_brace = text.find("}", cursor + 3)
+        if close_brace != -1 and close_brace + 1 < limit and text[close_brace + 1] == "'":
+            return close_brace + 2
+        return start_index
+    if cursor + 4 < limit and text[cursor + 1] == "x" and text[cursor + 4] == "'":
+        return cursor + 5
+    if cursor + 2 < limit and text[cursor + 2] == "'":
+        return cursor + 3
+    return start_index
+
+
+def _skip_rust_char_literal(text: str, start_index: int) -> int:
+    """Skip a Rust char or byte literal while leaving lifetimes like `'a` untouched."""
+    quote_index = start_index + 1 if text.startswith("b'", start_index) else start_index
+    cursor = quote_index + 1
+    limit = len(text)
+    if cursor >= limit:
+        return start_index
+    if text[cursor] == "\\":
+        return _skip_rust_char_escape(text, cursor, limit, start_index)
+    if text[cursor] not in {"'", "\n"} and cursor + 1 < limit and text[cursor + 1] == "'":
+        return cursor + 2
+    return start_index
+
+
 def _advance_rust_token(text: str, index: int) -> int:
     if text.startswith("//", index):
         newline_pos = text.find("\n", index + 2)
         return len(text) if newline_pos == -1 else newline_pos + 1
     if text.startswith("/*", index):
         return _skip_rust_block_comment(text, index)
-    if text[index] == '"':
-        return _skip_rust_quoted_string(text, index)
-    if text.startswith('b"', index):
-        return _skip_rust_quoted_string(text, index + 1)
+    if text[index] == '"' or text.startswith('b"', index):
+        return _skip_rust_quoted_string(text, index + (1 if text[index] == "b" else 0))
+    if text[index] == "'" or text.startswith("b'", index):
+        return _skip_rust_char_literal(text, index)
     if text[index] == "r" or text.startswith("br", index):
         return _skip_rust_raw_string(text, index)
     return index
