@@ -9,6 +9,7 @@ never materialize flat `roles x networks` membership heaps or 4-column B-tree in
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import time
 from dataclasses import dataclass
@@ -157,19 +158,32 @@ async def copy_factored_sets_to_temp(
     )
     copy_kwargs = {"freeze": True} if can_freeze else {}
     copied_total = 0
-    while (chunk := interner.take_set_dict_copy_chunk(chunk_bytes)) is not None:
-        status = await drain_operation(
-            connection.copy_to_table(
-                sets_table,
-                schema_name=schema_name,
-                columns=_SET_DICT_COLUMNS,
-                source=copy_bytes_chunks(chunk),
-                format="binary",
-                **copy_kwargs,
-            ),
-            preserve_cancellation=True,
-        )
-        copied_total += int(status.removeprefix("COPY "))
+    next_task = asyncio.create_task(asyncio.to_thread(interner.take_set_dict_copy_chunk, chunk_bytes))
+    try:
+        while True:
+            chunk = await drain_operation(next_task, preserve_cancellation=True)
+            next_task = None
+            if chunk is None:
+                break
+            next_task = asyncio.create_task(asyncio.to_thread(interner.take_set_dict_copy_chunk, chunk_bytes))
+            status = await drain_operation(
+                connection.copy_to_table(
+                    sets_table,
+                    schema_name=schema_name,
+                    columns=_SET_DICT_COLUMNS,
+                    source=copy_bytes_chunks(chunk),
+                    format="binary",
+                    **copy_kwargs,
+                ),
+                preserve_cancellation=True,
+            )
+            chunk = None
+            copied_total += int(status.removeprefix("COPY "))
+    except BaseException:
+        if next_task is not None:
+            with contextlib.suppress(Exception):
+                await drain_operation(next_task, preserve_cancellation=True)
+        raise
     return copied_total
 
 

@@ -141,8 +141,8 @@ impl NetworkSliceRefHasher {
         })
     }
 
-    fn finish_factored_office_shards(&mut self) -> pyo3::PyResult<()> {
-        self.finish_factored_office_shards_inner()
+    fn finish_factored_office_shards(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<()> {
+        py.detach(|| self.finish_factored_office_shards_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
@@ -222,7 +222,7 @@ impl NetworkSliceRefHasher {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
-    fn release_v2_factored(&mut self) {
-        self.release_v2_factored_inner();
+    fn release_v2_factored(&mut self, py: pyo3::Python<'_>) {
+        py.detach(|| self.release_v2_factored_inner());
     }
 }

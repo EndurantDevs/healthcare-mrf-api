@@ -765,91 +765,178 @@ impl TypedBatchGraphScanner {
             });
         }
 
-        let mut local_interner = LocalNetworkSetInterner::default();
-        let mut local_cache = vec![LocalNetSetCache::Uncomputed; eval_net_sets.len()];
-        let mut counts_map: FastHashMap<i32, i64> = FastHashMap::default();
-        let mut counts_scratch: Vec<(i32, i64)> = Vec::new();
-        let mut group_ids: Vec<i32> = Vec::new();
-        let mut office_spans_tmp: Vec<(u32, u32, i64)> = Vec::new();
-
-        let mut prov_spans = Vec::with_capacity(office_count);
-        let mut location_ids = Vec::with_capacity(office_count);
-        let mut address_keys = Vec::with_capacity(office_count);
-        let mut ident_spans = Vec::with_capacity(office_count);
-        let mut ref_rows = Vec::with_capacity(office_count);
-        let mut span_offsets = Vec::with_capacity(office_count + 1);
-        let mut span_local_set_ids = Vec::with_capacity(office_count);
-        let mut span_rows = Vec::with_capacity(office_count);
-        span_offsets.push(0u32);
-
-        let accumulate_weighted_set_ids = |ns_idx: usize,
-                                           role_count: i64,
-                                           dst: &mut FastHashMap<i32, i64>|
-         -> Result<(), &'static str> {
-            for entry in &eval_net_sets[ns_idx].approved_entries {
-                for &id in &approved_ids_pool[entry.ids_start..entry.ids_start + entry.ids_len] {
-                    let acc = dst.entry(id).or_insert(0);
-                    *acc = acc
-                        .checked_add(role_count)
-                        .ok_or("factored office network multiplicity overflow")?;
+        #[derive(Clone)]
+        enum PreEvalNetSet {
+            Uniform(Box<[i32]>),
+            Weighted,
+        }
+        let pre_eval_net_sets: Vec<PreEvalNetSet> = eval_net_sets
+            .par_iter()
+            .map(|net_set| {
+                let mut ids: Vec<i32> = Vec::new();
+                for app in &net_set.approved_entries {
+                    ids.extend_from_slice(
+                        &approved_ids_pool[app.ids_start..app.ids_start + app.ids_len],
+                    );
                 }
-            }
-            Ok(())
-        };
-
-        for (sorted_idx, &orig_u32) in sorted_order.iter().enumerate() {
-            let orig_idx = orig_u32 as usize;
-            let entry = &cands[orig_idx];
-            let loc = &locations[entry.first_loc_seq as usize];
-            prov_spans.push((entry.prov_off, entry.prov_len));
-            location_ids.push(entry.location_id);
-            address_keys.push(loc.address_key);
-            ident_spans.push((loc.ident_off, loc.ident_len));
-            ref_rows.push(entry.ref_rows);
-
-            let rows = entry.pair_rows;
-            office_spans_tmp.clear();
-            match &cand_net_sets[orig_idx] {
-                OfficeNetSets::Empty => {
-                    return Err("factored office has positive rows but no network sets");
+                if ids.len() > 1 {
+                    ids.sort_unstable();
                 }
-                OfficeNetSets::One(ns_id, role_count) => {
-                    let ns_idx = *ns_id as usize;
-                    let cached = match local_cache[ns_idx] {
-                        LocalNetSetCache::Uncomputed => {
-                            group_ids.clear();
-                            for app in &eval_net_sets[ns_idx].approved_entries {
-                                group_ids.extend_from_slice(
-                                    &approved_ids_pool[app.ids_start..app.ids_start + app.ids_len],
-                                );
+                if ids.windows(2).all(|p| p[0] != p[1]) {
+                    PreEvalNetSet::Uniform(ids.into_boxed_slice())
+                } else {
+                    PreEvalNetSet::Weighted
+                }
+            })
+            .collect();
+
+        struct Pass1ChunkOut {
+            prov_spans: Vec<(u32, u32)>,
+            location_ids: Vec<[u8; 16]>,
+            address_keys: Vec<[u8; 16]>,
+            ident_spans: Vec<(u32, u32)>,
+            ref_rows: Vec<i64>,
+            span_counts: Vec<u32>,
+            span_local_set_ids: Vec<u32>,
+            span_rows: Vec<i64>,
+            local_sets: Vec<Box<[i32]>>,
+        }
+
+        let chunk_size = 4_096usize;
+        let process_chunk = |chunk_start: usize,
+                             chunk_slice: &[u32]|
+         -> Result<Pass1ChunkOut, &'static str> {
+            let n = chunk_slice.len();
+            let mut local_interner = LocalNetworkSetInterner::default();
+            let mut local_cache: Vec<LocalNetSetCache> =
+                vec![LocalNetSetCache::Uncomputed; eval_net_sets.len()];
+            let mut counts_map: FastHashMap<i32, i64> = FastHashMap::default();
+            let mut counts_scratch: Vec<(i32, i64)> = Vec::new();
+            let mut group_ids: Vec<i32> = Vec::new();
+            let mut office_spans_tmp: Vec<(u32, u32, i64)> = Vec::new();
+
+            let mut prov_spans = Vec::with_capacity(n);
+            let mut location_ids = Vec::with_capacity(n);
+            let mut address_keys = Vec::with_capacity(n);
+            let mut ident_spans = Vec::with_capacity(n);
+            let mut ref_rows = Vec::with_capacity(n);
+            let mut span_counts = Vec::with_capacity(n);
+            let mut span_local_set_ids = Vec::with_capacity(n);
+            let mut span_rows = Vec::with_capacity(n);
+
+            let accumulate_weighted_set_ids = |ns_idx: usize,
+                                               role_count: i64,
+                                               dst: &mut FastHashMap<i32, i64>|
+             -> Result<(), &'static str> {
+                for entry in &eval_net_sets[ns_idx].approved_entries {
+                    for &id in &approved_ids_pool[entry.ids_start..entry.ids_start + entry.ids_len]
+                    {
+                        let acc = dst.entry(id).or_insert(0);
+                        *acc = acc
+                            .checked_add(role_count)
+                            .ok_or("factored office network multiplicity overflow")?;
+                    }
+                }
+                Ok(())
+            };
+
+            for (offset_in_chunk, &orig_u32) in chunk_slice.iter().enumerate() {
+                let sorted_idx = chunk_start + offset_in_chunk;
+                let orig_idx = orig_u32 as usize;
+                let entry = &cands[orig_idx];
+                let loc = &locations[entry.first_loc_seq as usize];
+                prov_spans.push((entry.prov_off, entry.prov_len));
+                location_ids.push(entry.location_id);
+                address_keys.push(loc.address_key);
+                ident_spans.push((loc.ident_off, loc.ident_len));
+                ref_rows.push(entry.ref_rows);
+
+                let rows = entry.pair_rows;
+                office_spans_tmp.clear();
+                match &cand_net_sets[orig_idx] {
+                    OfficeNetSets::Empty => {
+                        return Err("factored office has positive rows but no network sets");
+                    }
+                    OfficeNetSets::One(ns_id, role_count) => {
+                        let ns_idx = *ns_id as usize;
+                        let cached = match local_cache[ns_idx] {
+                            LocalNetSetCache::Uncomputed => {
+                                let cache_val = match &pre_eval_net_sets[ns_idx] {
+                                    PreEvalNetSet::Uniform(ids) => {
+                                        let local_set_idx =
+                                            local_interner.intern_sorted_unique(ids)?;
+                                        LocalNetSetCache::Uniform {
+                                            local_set_idx,
+                                            len: ids.len() as i64,
+                                        }
+                                    }
+                                    PreEvalNetSet::Weighted => LocalNetSetCache::Weighted,
+                                };
+                                local_cache[ns_idx] = cache_val;
+                                cache_val
                             }
-                            group_ids.sort_unstable();
-                            let cache_val = if group_ids.windows(2).all(|p| p[0] != p[1]) {
-                                let local_set_idx =
-                                    local_interner.intern_sorted_unique(&group_ids)?;
-                                LocalNetSetCache::Uniform {
-                                    local_set_idx,
-                                    len: group_ids.len() as i64,
-                                }
-                            } else {
-                                LocalNetSetCache::Weighted
-                            };
-                            local_cache[ns_idx] = cache_val;
-                            cache_val
+                            existing => existing,
+                        };
+                        if let LocalNetSetCache::Uniform { local_set_idx, len } = cached {
+                            let expected = (*role_count as i64)
+                                .checked_mul(len)
+                                .ok_or("factored office membership_rows overflow")?;
+                            if expected != rows {
+                                return Err("factored office membership_rows accounting mismatch");
+                            }
+                            office_spans_tmp.push((sorted_idx as u32, local_set_idx, rows));
+                        } else {
+                            counts_map.clear();
+                            accumulate_weighted_set_ids(
+                                ns_idx,
+                                *role_count as i64,
+                                &mut counts_map,
+                            )?;
+                            counts_scratch.clear();
+                            counts_scratch.extend(counts_map.drain());
+                            let mut intern_local =
+                                |ids: &[i32]| local_interner.intern_sorted_unique(ids);
+                            emit_weighted_office_sets(
+                                sorted_idx as u32,
+                                rows,
+                                &mut counts_scratch,
+                                &mut group_ids,
+                                &mut intern_local,
+                                &mut office_spans_tmp,
+                            )?;
                         }
-                        existing => existing,
-                    };
-                    if let LocalNetSetCache::Uniform { local_set_idx, len } = cached {
-                        let expected = (*role_count as i64)
-                            .checked_mul(len)
-                            .ok_or("factored office membership_rows overflow")?;
-                        if expected != rows {
-                            return Err("factored office membership_rows accounting mismatch");
-                        }
-                        office_spans_tmp.push((sorted_idx as u32, local_set_idx, rows));
-                    } else {
+                    }
+                    OfficeNetSets::Small(entries) => {
                         counts_map.clear();
-                        accumulate_weighted_set_ids(ns_idx, *role_count as i64, &mut counts_map)?;
+                        for &(ns_id, role_count) in entries {
+                            accumulate_weighted_set_ids(
+                                ns_id as usize,
+                                role_count as i64,
+                                &mut counts_map,
+                            )?;
+                        }
+                        counts_scratch.clear();
+                        counts_scratch.extend(counts_map.drain());
+                        let mut intern_local =
+                            |ids: &[i32]| local_interner.intern_sorted_unique(ids);
+                        emit_weighted_office_sets(
+                            sorted_idx as u32,
+                            rows,
+                            &mut counts_scratch,
+                            &mut group_ids,
+                            &mut intern_local,
+                            &mut office_spans_tmp,
+                        )?;
+                    }
+                    OfficeNetSets::Large(map) => {
+                        counts_map.clear();
+                        for (&ns_id, &role_count) in map {
+                            accumulate_weighted_set_ids(
+                                ns_id as usize,
+                                role_count as i64,
+                                &mut counts_map,
+                            )?;
+                        }
                         counts_scratch.clear();
                         counts_scratch.extend(counts_map.drain());
                         let mut intern_local =
@@ -864,57 +951,120 @@ impl TypedBatchGraphScanner {
                         )?;
                     }
                 }
-                OfficeNetSets::Small(entries) => {
-                    counts_map.clear();
-                    for &(ns_id, role_count) in entries {
-                        accumulate_weighted_set_ids(
-                            ns_id as usize,
-                            role_count as i64,
-                            &mut counts_map,
-                        )?;
-                    }
-                    counts_scratch.clear();
-                    counts_scratch.extend(counts_map.drain());
-                    let mut intern_local = |ids: &[i32]| local_interner.intern_sorted_unique(ids);
-                    emit_weighted_office_sets(
-                        sorted_idx as u32,
-                        rows,
-                        &mut counts_scratch,
-                        &mut group_ids,
-                        &mut intern_local,
-                        &mut office_spans_tmp,
-                    )?;
+                for &(_, local_set_idx, span_row_count) in &office_spans_tmp {
+                    span_local_set_ids.push(local_set_idx);
+                    span_rows.push(span_row_count);
                 }
-                OfficeNetSets::Large(map) => {
-                    counts_map.clear();
-                    for (&ns_id, &role_count) in map {
-                        accumulate_weighted_set_ids(
-                            ns_id as usize,
-                            role_count as i64,
-                            &mut counts_map,
-                        )?;
-                    }
-                    counts_scratch.clear();
-                    counts_scratch.extend(counts_map.drain());
-                    let mut intern_local = |ids: &[i32]| local_interner.intern_sorted_unique(ids);
-                    emit_weighted_office_sets(
-                        sorted_idx as u32,
-                        rows,
-                        &mut counts_scratch,
-                        &mut group_ids,
-                        &mut intern_local,
-                        &mut office_spans_tmp,
-                    )?;
+                span_counts.push(office_spans_tmp.len() as u32);
+            }
+
+            Ok(Pass1ChunkOut {
+                prov_spans,
+                location_ids,
+                address_keys,
+                ident_spans,
+                ref_rows,
+                span_counts,
+                span_local_set_ids,
+                span_rows,
+                local_sets: local_interner.sets,
+            })
+        };
+
+        let chunk_outputs: Vec<Pass1ChunkOut> = if office_count >= chunk_size * 2 {
+            sorted_order
+                .par_chunks(chunk_size)
+                .enumerate()
+                .map(|(chunk_idx, slice)| process_chunk(chunk_idx * chunk_size, slice))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vec![process_chunk(0, &sorted_order)?]
+        };
+
+        let (
+            prov_spans,
+            location_ids,
+            address_keys,
+            ident_spans,
+            ref_rows,
+            span_offsets,
+            span_local_set_ids,
+            span_rows,
+            local_sets,
+        ) = if chunk_outputs.len() == 1 {
+            let single = chunk_outputs.into_iter().next().unwrap();
+            let mut span_offsets = Vec::with_capacity(office_count + 1);
+            span_offsets.push(0u32);
+            let mut acc = 0u32;
+            for count in single.span_counts {
+                acc = acc
+                    .checked_add(count)
+                    .ok_or("batch scanner span offset overflow")?;
+                span_offsets.push(acc);
+            }
+            (
+                single.prov_spans,
+                single.location_ids,
+                single.address_keys,
+                single.ident_spans,
+                single.ref_rows,
+                span_offsets,
+                single.span_local_set_ids,
+                single.span_rows,
+                single.local_sets,
+            )
+        } else {
+            let total_spans: usize = chunk_outputs
+                .iter()
+                .map(|c| c.span_local_set_ids.len())
+                .sum();
+            let mut global_interner = LocalNetworkSetInterner::default();
+            let mut prov_spans = Vec::with_capacity(office_count);
+            let mut location_ids = Vec::with_capacity(office_count);
+            let mut address_keys = Vec::with_capacity(office_count);
+            let mut ident_spans = Vec::with_capacity(office_count);
+            let mut ref_rows = Vec::with_capacity(office_count);
+            let mut span_offsets = Vec::with_capacity(office_count + 1);
+            let mut span_local_set_ids = Vec::with_capacity(total_spans);
+            let mut span_rows = Vec::with_capacity(total_spans);
+            span_offsets.push(0u32);
+            let mut acc = 0u32;
+            let mut remap: Vec<u32> = Vec::new();
+            for chunk in chunk_outputs {
+                remap.clear();
+                remap.reserve(chunk.local_sets.len());
+                for set in &chunk.local_sets {
+                    let gid = global_interner.intern_sorted_unique(set)?;
+                    remap.push(gid);
                 }
+                prov_spans.extend(chunk.prov_spans);
+                location_ids.extend(chunk.location_ids);
+                address_keys.extend(chunk.address_keys);
+                ident_spans.extend(chunk.ident_spans);
+                ref_rows.extend(chunk.ref_rows);
+                for count in chunk.span_counts {
+                    acc = acc
+                        .checked_add(count)
+                        .ok_or("batch scanner span offset overflow")?;
+                    span_offsets.push(acc);
+                }
+                for local_id in chunk.span_local_set_ids {
+                    span_local_set_ids.push(remap[local_id as usize]);
+                }
+                span_rows.extend(chunk.span_rows);
             }
-            for &(_, local_set_idx, span_row_count) in &office_spans_tmp {
-                span_local_set_ids.push(local_set_idx);
-                span_rows.push(span_row_count);
-            }
-            let next_off = u32::try_from(span_local_set_ids.len())
-                .map_err(|_| "batch scanner span offset overflow")?;
-            span_offsets.push(next_off);
-        }
+            (
+                prov_spans,
+                location_ids,
+                address_keys,
+                ident_spans,
+                ref_rows,
+                span_offsets,
+                span_local_set_ids,
+                span_rows,
+                global_interner.sets,
+            )
+        };
 
         self.prepared = Some(PreparedGraphScan {
             unapproved_pair_rows: self.unapproved_pair_rows,
@@ -931,7 +1081,7 @@ impl TypedBatchGraphScanner {
             span_offsets,
             span_local_set_ids,
             span_rows,
-            local_sets: local_interner.sets,
+            local_sets,
         });
         self.chunk_failed = false;
         Ok(office_count)

@@ -60,6 +60,22 @@ async def _drop_temp_requested_safely(connection, target_rel: str) -> None:
         await drain_operation(connection.execute(f"DROP TABLE IF EXISTS {target_rel}"), preserve_cancellation=True)
 
 
+def _start_requested_chunk_task(
+    resolver, slot_range: tuple[int, int], *, with_seq: bool, ordered_by_address: bool
+) -> asyncio.Task:
+    start_pos, end_pos = slot_range
+    return asyncio.create_task(
+        asyncio.to_thread(
+            resolver.take_requested_copy_chunk,
+            start_pos,
+            end_pos,
+            _REQ_COPY_CHUNK_BYTES,
+            with_seq,
+            ordered_by_address,
+        )
+    )
+
+
 async def _copy_requested_slice_to_table(
     connection,
     resolver,
@@ -78,33 +94,36 @@ async def _copy_requested_slice_to_table(
         preserve_cancellation=True,
     )
     copied_total = 0
-    while True:
-        chunk_bytes, chunk_rows = await drain_operation(
-            asyncio.to_thread(
-                resolver.take_requested_copy_chunk,
-                start_pos,
-                end_pos,
-                _REQ_COPY_CHUNK_BYTES,
-                with_seq,
-                ordered_by_address,
-            ),
-            preserve_cancellation=True,
-        )
-        if not chunk_rows:
-            break
-        status = await drain_operation(
-            connection.copy_to_table(
-                table_name,
-                schema_name=schema_name,
-                columns=columns,
-                source=copy_bytes_chunks(chunk_bytes),
-                format="binary",
-            ),
-            preserve_cancellation=True,
-        )
-        chunk_bytes = None
-        require(status == f"COPY {chunk_rows}", "office_lookup_counts")
-        copied_total += chunk_rows
+    next_task = _start_requested_chunk_task(
+        resolver, slot_range, with_seq=with_seq, ordered_by_address=ordered_by_address
+    )
+    try:
+        while True:
+            chunk_bytes, chunk_rows = await drain_operation(next_task, preserve_cancellation=True)
+            next_task = None
+            if not chunk_rows:
+                break
+            next_task = _start_requested_chunk_task(
+                resolver, slot_range, with_seq=with_seq, ordered_by_address=ordered_by_address
+            )
+            status = await drain_operation(
+                connection.copy_to_table(
+                    table_name,
+                    schema_name=schema_name,
+                    columns=columns,
+                    source=copy_bytes_chunks(chunk_bytes),
+                    format="binary",
+                ),
+                preserve_cancellation=True,
+            )
+            chunk_bytes = None
+            require(status == f"COPY {chunk_rows}", "office_lookup_counts")
+            copied_total += chunk_rows
+    except BaseException:
+        if next_task is not None:
+            with suppress(Exception):
+                await drain_operation(next_task, preserve_cancellation=True)
+        raise
     require(copied_total == end_pos - start_pos, "office_lookup_counts")
     return copied_total
 

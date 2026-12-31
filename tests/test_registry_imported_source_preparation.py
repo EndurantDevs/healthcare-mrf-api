@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -130,7 +130,7 @@ def prepared_case(monkeypatch):
     connection = SimpleNamespace(
         is_in_transaction=lambda: True,
         transaction=transaction,
-        fetchval=AsyncMock(return_value=datetime(2026, 11, 1, tzinfo=timezone.utc)),
+        fetchval=AsyncMock(return_value=datetime(2026, 11, 1, tzinfo=UTC)),
         fetchrow=AsyncMock(return_value=None),
     )
     return SimpleNamespace(
@@ -371,3 +371,83 @@ async def test_delta_registry_guard_runs_only_for_diverged_generation(
         else:
             await preparation._require_cumulative_delta_pairs(connection, pending, previous)
         assert connection.fetchval.await_count == int(source_predecessor != "source-B")
+
+
+def _synthetic_captured_document(template, arguments):
+    anchor = arguments["capture_options"].expected_anchor
+    document = deepcopy(template.capture)
+    schema = PREFIX + UUID(anchor.capture_id).hex
+    document.update(
+        capture_id=anchor.capture_id,
+        observed_at=anchor.observed_at,
+        schema_name=schema,
+        catalog_descriptor=arguments["catalog_descriptor"],
+        tables={
+            kind: {"schema": schema, "name": relation["name"]} for kind, relation in template.capture["tables"].items()
+        },
+    )
+    document.pop("capture_sha256")
+    document["capture_sha256"] = digest(document)
+    return document
+
+
+@pytest.mark.asyncio
+async def test_default_capture_streams_outside_database_transaction(monkeypatch):
+    """Stream FHIR capture inputs outside capture_transaction so DB connections stay out of idle-in-tx."""
+    from process import network_fhir_typed_streaming_capture as streaming_capture
+
+    template = _recipe().source_pin
+    descriptor = deepcopy(template.catalog_descriptor)
+    origin = source_origin(template.capture["graph"]["origin"])
+    tx_state_by_key = {"is_active": False}
+    tx_active_by_step = {}
+
+    @asynccontextmanager
+    async def capture_transaction():
+        tx_state_by_key["is_active"] = True
+        try:
+            yield SimpleNamespace(
+                is_in_transaction=lambda: True,
+                fetchval=AsyncMock(return_value=None),
+                fetchrow=AsyncMock(return_value=None),
+            )
+        finally:
+            tx_state_by_key["is_active"] = False
+
+    @asynccontextmanager
+    async def source_export(**_selection):
+        tx_active_by_step["reviewed_origin"] = tx_state_by_key["is_active"]
+        yield {"origin": origin}
+
+    async def fake_stream(*_args, **_kwargs):
+        tx_active_by_step["stream_typed_source_hyperedges"] = tx_state_by_key["is_active"]
+        return ("sentinel-capture", template.capture["graph"])
+
+    async def fake_default_capture(_export, _writer, **kwargs):
+        tx_active_by_step["materialize_capture"] = tx_state_by_key["is_active"]
+        assert kwargs.get("streamed") == ("sentinel-capture", template.capture["graph"])
+        return _synthetic_captured_document(template, kwargs)
+
+    monkeypatch.setattr(preparation, "completed_capture", AsyncMock(return_value=None))
+    monkeypatch.setattr(streaming_capture, "stream_typed_source_hyperedges", fake_stream)
+    monkeypatch.setattr(preparation, "capture_typed_source_graph", fake_default_capture)
+    monkeypatch.setattr(preparation, "_DEFAULT_CAPTURE_TYPED_SOURCE_GRAPH", fake_default_capture)
+
+    scope = PublishedFHIRCatalogBindingScope("d" * 64)
+    runtime = SourceWitnessRuntime(
+        source_export,
+        (parse_fhir_catalog_source_profile(descriptor["native_read_profile"]),),
+        "typed_owner",
+        ("typed_reader",),
+        catalog_bindings=scope,
+    )
+    recipe, is_new = await preparation._capture_or_reuse_fhir(
+        capture_transaction, runtime, descriptor, "2026-11-01T00:00:00.000000+00:00", ()
+    )
+    assert is_new is True
+    assert recipe.source_pin.capture["graph"] == template.capture["graph"]
+    assert tx_active_by_step == {
+        "reviewed_origin": False,
+        "stream_typed_source_hyperedges": False,
+        "materialize_capture": True,
+    }

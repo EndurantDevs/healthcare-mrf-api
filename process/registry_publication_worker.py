@@ -381,11 +381,14 @@ async def _close_pool(pool):
 
 def _lazy_worker_pool_factory(url, sql_limits):
     """Return an on-demand bounded pool factory with explicit SQL limit verification on every connection."""
+    from process.network_worker_resources import scaled_worker_count
+
+    pool_cap = scaled_worker_count(6, cpu_divisor=1, minimum=6, maximum=12)
 
     @asynccontextmanager
     async def open_worker_pool(max_workers: int = 4):
         """Open a short-lived verified pool for post-commit parallel DDL or scoring and close on exit."""
-        bounded_workers = max(1, min(int(max_workers), 6))
+        bounded_workers = max(1, min(int(max_workers), pool_cap))
         options_by_name = _pool_options(url, bounded_workers, sql_limits)
         if sql_limits is not None:
             options_by_name["init"] = sql_limits.verify

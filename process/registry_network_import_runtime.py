@@ -422,46 +422,52 @@ async def native_network_import_runtime(worker_config, cleanup):
 
 async def prepare_network_import_catalog(catalog, runtime, cleanup):
     """Reuse the isolated catalogue builder; publish its pointer only with memberships."""
+    from contextlib import AsyncExitStack
+
     from process.registry_imported_catalog_preparation import prepare_imported_catalog_snapshot
     from process.registry_imported_source_inventory import current_imported_source_inventory
     from process.registry_network_import_progress import network_import_stage
 
+    _ = cleanup
     await network_import_stage("Source inventory")
     inventory = await current_imported_source_inventory()
     await network_import_stage("Catalog preparation")
-    pools = []
-    for url, maximum in ((catalog.source_url, 6), (catalog.loader_url, 6), (catalog.sealer_url, 2)):
-        pools.append(
-            None
-            if url is None
-            else await cleanup.enter_async_context(
-                asyncpg.create_pool(
-                    url.set(drivername="postgresql").render_as_string(hide_password=False),
-                    min_size=1,
-                    max_size=maximum,
+    async with AsyncExitStack() as catalog_cleanup:
+        pools = []
+        for url, maximum in ((catalog.source_url, 6), (catalog.loader_url, 6), (catalog.sealer_url, 2)):
+            pools.append(
+                None
+                if url is None
+                else await catalog_cleanup.enter_async_context(
+                    asyncpg.create_pool(
+                        url.set(drivername="postgresql").render_as_string(hide_password=False),
+                        min_size=1,
+                        max_size=maximum,
+                    )
                 )
             )
-        )
-    source_pool, loader_pool, sealer_pool = pools
-    async with loader_pool.acquire() as loader:
-        key = "registry-fhir-catalog:" + catalog.consumer.control_schema
-        if not await loader.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", key):
-            raise ValueError("registry_fhir_catalog_sync_already_running")
-        try:
-            prepared = await prepare_imported_catalog_snapshot(
-                catalog,
-                loader,
-                source_pool,
-                sealer_pool,
-                source_export=runtime.catalog_export,
-                inventory=inventory,
-            )
-            finished = await _finish_import_catalog(catalog, runtime, prepared, sealer_pool, loader=loader)
-            if finished.inventory_token != inventory.token:
-                runtime.inventory.observed[0] = inventory.at_date(finished.snapshot["as_of"].isoformat())
-            return finished
-        finally:
-            await loader.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", key)
+        source_pool, loader_pool, sealer_pool = pools
+        if loader_pool is None:
+            raise RuntimeError("catalog_loader_pool_missing")
+        async with loader_pool.acquire() as loader:
+            key = "registry-fhir-catalog:" + catalog.consumer.control_schema
+            if not await loader.fetchval("SELECT pg_try_advisory_lock(hashtextextended($1,0))", key):
+                raise ValueError("registry_fhir_catalog_sync_already_running")
+            try:
+                prepared = await prepare_imported_catalog_snapshot(
+                    catalog,
+                    loader,
+                    source_pool,
+                    sealer_pool,
+                    source_export=runtime.catalog_export,
+                    inventory=inventory,
+                )
+                finished = await _finish_import_catalog(catalog, runtime, prepared, sealer_pool, loader=loader)
+                if finished.inventory_token != inventory.token:
+                    runtime.inventory.observed[0] = inventory.at_date(finished.snapshot["as_of"].isoformat())
+                return finished
+            finally:
+                await loader.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", key)
 
 
 async def _finish_import_catalog(catalog, runtime, prepared, sealer_pool, *, loader=None):

@@ -103,7 +103,7 @@ class _InMemoryPlanTierProjection:
             )
 
     def _evict_overflow(self):
-        while len(self.cache_by_selector) > 4096:
+        while len(self.cache_by_selector) > 262_144:
             evicted_key, _ = self.cache_by_selector.popitem(last=False)
             if self.native_cache is not None:
                 self.native_cache.remove(evicted_key)
@@ -197,6 +197,9 @@ class _CompactV2Fallback(Exception):
 _COMPACT_V2_STREAM_KEYS = frozenset(
     {"network_sets", "network_tokens", "non_projected_counts", "entity_chunks", "role_chunks"}
 )
+_COMPACT_V2_COPY_DICT_STREAM_KEYS = frozenset(
+    {"network_set_chunks", "network_token_chunks", "non_projected_counts", "entity_chunks", "role_chunks"}
+)
 
 
 def _supports_compact_v2_stream(source_export):
@@ -249,18 +252,47 @@ async def _is_compact_v2_chunks_accepted(chunks_factory, feed_fn):
 
 async def _has_streamed_compact_v2(capture, compact_stream):
     require(
-        type(compact_stream) is dict and set(compact_stream) == _COMPACT_V2_STREAM_KEYS,
+        type(compact_stream) is dict
+        and set(compact_stream) in (_COMPACT_V2_STREAM_KEYS, _COMPACT_V2_COPY_DICT_STREAM_KEYS),
         "source_export",
     )
     require(
         callable(compact_stream["entity_chunks"]) and callable(compact_stream["role_chunks"]),
         "source_export",
     )
-    try:
-        capture.load_compact_v2_network_refs(compact_stream["network_sets"], compact_stream["network_tokens"])
-        capture.record_compact_v2_non_projected_counts(compact_stream["non_projected_counts"])
-    except (UnicodeError, ValueError) as error:
-        _translate_native_error(error)
+    if "network_set_chunks" in compact_stream:
+        require(
+            callable(compact_stream["network_set_chunks"]) and callable(compact_stream["network_token_chunks"]),
+            "source_export",
+        )
+        if not hasattr(capture, "feed_compact_v2_network_tokens_copy_chunk"):
+            return False
+        if not await _is_compact_v2_chunks_accepted(
+            compact_stream["network_token_chunks"], capture.feed_compact_v2_network_tokens_copy_chunk
+        ):
+            return False
+        if not await _is_compact_v2_chunks_accepted(
+            compact_stream["network_set_chunks"], capture.feed_compact_v2_network_sets_copy_chunk
+        ):
+            return False
+        try:
+            await drain_operation(asyncio.to_thread(capture.finish_compact_v2_network_refs), preserve_cancellation=True)
+            capture.record_compact_v2_non_projected_counts(compact_stream["non_projected_counts"])
+        except (UnicodeError, ValueError) as error:
+            _translate_native_error(error)
+    else:
+        try:
+            await drain_operation(
+                asyncio.to_thread(
+                    capture.load_compact_v2_network_refs,
+                    compact_stream["network_sets"],
+                    compact_stream["network_tokens"],
+                ),
+                preserve_cancellation=True,
+            )
+            capture.record_compact_v2_non_projected_counts(compact_stream["non_projected_counts"])
+        except (UnicodeError, ValueError) as error:
+            _translate_native_error(error)
     if not await _is_compact_v2_chunks_accepted(
         compact_stream["entity_chunks"], capture.feed_compact_v2_entity_copy_chunk
     ):
@@ -272,7 +304,7 @@ async def _has_streamed_compact_v2(capture, compact_stream):
     if not await _is_compact_v2_chunks_accepted(compact_stream["role_chunks"], capture.feed_compact_v2_role_copy_chunk):
         return False
     try:
-        capture.finish_compact_v2_roles()
+        await drain_operation(asyncio.to_thread(capture.finish_compact_v2_roles), preserve_cancellation=True)
     except (UnicodeError, ValueError) as error:
         _translate_native_error(error)
     return True

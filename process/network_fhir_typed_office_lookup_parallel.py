@@ -24,13 +24,14 @@ from process.network_phase_transactions import (
     phase_address_descriptor,
     phase_source_sql,
 )
+from process.network_worker_resources import scaled_worker_count
 from process.registry_network_import_progress import log_substep_elapsed
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
-_MAX_SCAN_WORKERS = 4
-_LARGE_SCAN_WORKERS = 2
+_MAX_SCAN_WORKERS = scaled_worker_count(4, cpu_divisor=1.5, minimum=4, maximum=8)
+_LARGE_SCAN_WORKERS = scaled_worker_count(2, cpu_divisor=2, minimum=2, maximum=6)
 _LARGE_PARTITION_ROW_LIMIT = 20_000_000
-_PARALLEL_PAGED_WORKERS = 6
+_PARALLEL_PAGED_WORKERS = scaled_worker_count(6, cpu_divisor=1.5, minimum=6, maximum=8)
 _PARALLEL_PAGED_CHUNK_ROWS = 50_000
 
 _WORKER_CANCEL_ERRORS = (

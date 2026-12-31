@@ -768,18 +768,33 @@ async def _copy_factored_pair_chunks(
     connection, pair_mapper, target_schema: str, target_table: str, office_count: int
 ) -> None:
     copied_total = 0
-    while (chunk := pair_mapper.take_factored_office_copy_chunk(32 * 1024 * 1024)) is not None:
-        status = await drain_operation(
-            connection.copy_to_table(
-                target_table,
-                schema_name=target_schema,
-                columns=_FACTORED_OFFICE_COLUMNS,
-                source=copy_bytes_chunks(chunk),
-                format="binary",
-            ),
-            preserve_cancellation=True,
-        )
-        copied_total += int(status.removeprefix("COPY "))
+    next_task = asyncio.create_task(asyncio.to_thread(pair_mapper.take_factored_office_copy_chunk, 32 * 1024 * 1024))
+    try:
+        while True:
+            chunk = await drain_operation(next_task, preserve_cancellation=True)
+            next_task = None
+            if chunk is None:
+                break
+            next_task = asyncio.create_task(
+                asyncio.to_thread(pair_mapper.take_factored_office_copy_chunk, 32 * 1024 * 1024)
+            )
+            status = await drain_operation(
+                connection.copy_to_table(
+                    target_table,
+                    schema_name=target_schema,
+                    columns=_FACTORED_OFFICE_COLUMNS,
+                    source=copy_bytes_chunks(chunk),
+                    format="binary",
+                ),
+                preserve_cancellation=True,
+            )
+            chunk = None
+            copied_total += int(status.removeprefix("COPY "))
+    except BaseException:
+        if next_task is not None:
+            with suppress(Exception):
+                await drain_operation(next_task, preserve_cancellation=True)
+        raise
     require(copied_total == office_count, "mapping_counts")
 
 
@@ -1499,7 +1514,9 @@ class _FactoredSourceGroupMerger:
         self._temp_tables_by_sid.clear()
 
 
-_FROZEN_FACT_READERS = 4
+from process.network_worker_resources import scaled_worker_count
+
+_FROZEN_FACT_READERS = scaled_worker_count(4, cpu_divisor=1.5, minimum=4, maximum=8)
 _OFFICE_INPUT_READERS = 4
 # Delta collectors at or above 1M pair rows run solo; total concurrent in-flight pair rows stay bounded at 4M.
 _OFFICE_PREFETCH_SOLO_PAIR_ROWS = 1_000_000

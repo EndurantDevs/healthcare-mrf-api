@@ -931,3 +931,247 @@ fn compact_v2_rejects_raw_duplicate_keys_before_semantic_filtering() {
     cross_type.finish_compact_v2_roles_inner().unwrap();
     assert_eq!(cross_type.finalize_inner().unwrap().source_rows, 2);
 }
+
+fn encode_network_tokens_copy(rows: &[(i32, &str)]) -> Vec<u8> {
+    let mut out = COPY_HEADER.to_vec();
+    for &(token_id, text) in rows {
+        out.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut out, &token_id.to_be_bytes());
+        write_field(&mut out, text.as_bytes());
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+fn encode_network_sets_copy(rows: &[(i32, &[i32])]) -> Vec<u8> {
+    let mut out = COPY_HEADER.to_vec();
+    for &(set_id, token_ids) in rows {
+        out.extend_from_slice(&2i16.to_be_bytes());
+        write_field(&mut out, &set_id.to_be_bytes());
+        let mut arr = Vec::with_capacity(20 + token_ids.len() * 8);
+        arr.extend_from_slice(&1i32.to_be_bytes()); // ndim
+        arr.extend_from_slice(&0i32.to_be_bytes()); // has_null
+        arr.extend_from_slice(&23i32.to_be_bytes()); // INT4 OID
+        arr.extend_from_slice(&(token_ids.len() as i32).to_be_bytes());
+        arr.extend_from_slice(&1i32.to_be_bytes()); // lower bound
+        for &tid in token_ids {
+            arr.extend_from_slice(&4i32.to_be_bytes());
+            arr.extend_from_slice(&tid.to_be_bytes());
+        }
+        write_field(&mut out, &arr);
+    }
+    out.extend_from_slice(&(-1i16).to_be_bytes());
+    out
+}
+
+#[test]
+fn compact_v2_binary_copy_network_dict_matches_list_loader_byte_for_byte() {
+    let mut expected = BTreeMap::new();
+    expected.insert("Location".to_string(), 1);
+    expected.insert("Organization".to_string(), 2);
+    expected.insert("Practitioner".to_string(), 1);
+    expected.insert("PractitionerRole".to_string(), 3);
+    let policy = TypedCellPolicy::default();
+
+    let entity_copy = encode_entity_copy(&[
+        (
+            "Location",
+            "loc-1",
+            HASH_A,
+            None,
+            128,
+            Some(
+                r#"{"status":"active","first_line":"100 Main St","city_name":"Boston","state_name":"MA","postal_code":"02110","country_code":"US"}"#,
+            ),
+        ),
+        (
+            "Organization",
+            "org-a",
+            HASH_A,
+            None,
+            64,
+            Some(r#"{"active":true}"#),
+        ),
+        (
+            "Organization",
+            "org-b",
+            HASH_B,
+            None,
+            64,
+            Some(r#"{"active":true}"#),
+        ),
+        (
+            "Practitioner",
+            "prac-1",
+            HASH_A,
+            None,
+            64,
+            Some(&format!(r#"{{"active":true,"npi":"{VALID_NPI_1}"}}"#)),
+        ),
+    ]);
+    let role_copy = encode_role_copy(&[
+        (
+            "PractitionerRole",
+            "role-1",
+            HASH_A,
+            None,
+            128,
+            2,
+            Some(10),
+            Some(
+                r#"{"active":true,"practitioner_ref":"Practitioner/prac-1","location_refs":["Location/loc-1"]}"#,
+            ),
+        ),
+        (
+            "PractitionerRole",
+            "role-2",
+            HASH_B,
+            None,
+            128,
+            2,
+            Some(20),
+            Some(r#"{"active":true,"practitioner_ref":"Practitioner/prac-1","location_refs":[]}"#),
+        ),
+        (
+            "PractitionerRole",
+            "role-3",
+            HASH_C,
+            None,
+            128,
+            2,
+            Some(30),
+            Some(
+                r#"{"active":true,"practitioner_ref":"Practitioner/prac-1","location_refs":["Location/loc-1"]}"#,
+            ),
+        ),
+    ]);
+
+    let mut list_cap =
+        StreamingTypedHyperedgeCapture::new_inner(base_config(expected.clone(), false, policy))
+            .unwrap();
+    list_cap
+        .load_compact_v2_network_refs_inner(
+            vec![
+                (10, vec![1, 2, 1]),
+                (20, vec![2]),
+                (30, vec![]),
+                (99, vec![999]),
+            ],
+            vec![
+                (1, "Organization/org-a".to_string()),
+                (2, "Organization/org-b".to_string()),
+            ],
+        )
+        .unwrap();
+    list_cap
+        .feed_compact_v2_entity_copy_chunk_inner(&entity_copy)
+        .unwrap();
+    list_cap.finish_compact_v2_entities_inner().unwrap();
+    list_cap
+        .feed_compact_v2_role_copy_chunk_inner(&role_copy)
+        .unwrap();
+    list_cap.finish_compact_v2_roles_inner().unwrap();
+    let list_counts = list_cap.finalize_inner().unwrap();
+    let list_tables = collect_all_table_bytes(&mut list_cap);
+
+    let tokens_copy =
+        encode_network_tokens_copy(&[(1, "Organization/org-a"), (2, "Organization/org-b")]);
+    let sets_copy =
+        encode_network_sets_copy(&[(10, &[1, 2, 1]), (20, &[2]), (30, &[]), (99, &[999])]);
+
+    let mut copy_cap =
+        StreamingTypedHyperedgeCapture::new_inner(base_config(expected.clone(), false, policy))
+            .unwrap();
+    for chunk in tokens_copy.chunks(7) {
+        copy_cap
+            .feed_compact_v2_network_tokens_copy_chunk_inner(chunk)
+            .unwrap();
+    }
+    for chunk in sets_copy.chunks(9) {
+        copy_cap
+            .feed_compact_v2_network_sets_copy_chunk_inner(chunk)
+            .unwrap();
+    }
+    copy_cap.finish_compact_v2_network_refs_inner().unwrap();
+    for chunk in entity_copy.chunks(11) {
+        assert_eq!(
+            copy_cap
+                .feed_compact_v2_entity_copy_chunk_inner(chunk)
+                .unwrap(),
+            FeedPageStatus::Accepted {
+                has_insurance_plan: false
+            }
+        );
+    }
+    copy_cap.finish_compact_v2_entities_inner().unwrap();
+    for chunk in role_copy.chunks(13) {
+        assert_eq!(
+            copy_cap
+                .feed_compact_v2_role_copy_chunk_inner(chunk)
+                .unwrap(),
+            FeedPageStatus::Accepted {
+                has_insurance_plan: false
+            }
+        );
+    }
+    copy_cap.finish_compact_v2_roles_inner().unwrap();
+    let copy_counts = copy_cap.finalize_inner().unwrap();
+    let copy_tables = collect_all_table_bytes(&mut copy_cap);
+
+    assert_eq!(copy_counts, list_counts);
+    assert_eq!(copy_tables, list_tables);
+
+    // NUL token in binary COPY dictionary stream triggers fallback when referenced by a role.
+    let mut nul_cap =
+        StreamingTypedHyperedgeCapture::new_inner(base_config(expected.clone(), false, policy))
+            .unwrap();
+    let nul_tokens = encode_network_tokens_copy(&[(1, "Organization/org\0bad")]);
+    let nul_sets = encode_network_sets_copy(&[(10, &[1])]);
+    nul_cap
+        .feed_compact_v2_network_tokens_copy_chunk_inner(&nul_tokens)
+        .unwrap();
+    nul_cap
+        .feed_compact_v2_network_sets_copy_chunk_inner(&nul_sets)
+        .unwrap();
+    nul_cap.finish_compact_v2_network_refs_inner().unwrap();
+    nul_cap
+        .feed_compact_v2_entity_copy_chunk_inner(&entity_copy)
+        .unwrap();
+    nul_cap.finish_compact_v2_entities_inner().unwrap();
+    assert_eq!(
+        nul_cap
+            .feed_compact_v2_role_copy_chunk_inner(&role_copy)
+            .unwrap(),
+        FeedPageStatus::Fallback
+    );
+
+    // Reject wrong column count in binary COPY token stream.
+    let mut bad_cols =
+        StreamingTypedHyperedgeCapture::new_inner(base_config(expected.clone(), false, policy))
+            .unwrap();
+    let mut wrong_col_buf = COPY_HEADER.to_vec();
+    wrong_col_buf.extend_from_slice(&3i16.to_be_bytes());
+    assert!(bad_cols
+        .feed_compact_v2_network_tokens_copy_chunk_inner(&wrong_col_buf)
+        .is_err());
+
+    // Reject unfinalized streamed network refs when finishing entities.
+    let mut unfin =
+        StreamingTypedHyperedgeCapture::new_inner(base_config(expected.clone(), false, policy))
+            .unwrap();
+    unfin
+        .feed_compact_v2_network_tokens_copy_chunk_inner(&tokens_copy)
+        .unwrap();
+    unfin
+        .feed_compact_v2_entity_copy_chunk_inner(&entity_copy)
+        .unwrap();
+    assert!(unfin.finish_compact_v2_entities_inner().is_err());
+
+    // Reject truncated token stream on finish_compact_v2_network_refs_inner.
+    let mut trunc =
+        StreamingTypedHyperedgeCapture::new_inner(base_config(expected, false, policy)).unwrap();
+    trunc
+        .feed_compact_v2_network_tokens_copy_chunk_inner(&tokens_copy[..tokens_copy.len() - 2])
+        .unwrap();
+    assert!(trunc.finish_compact_v2_network_refs_inner().is_err());
+}

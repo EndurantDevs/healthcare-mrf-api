@@ -15,6 +15,7 @@ mod batch_office_resolver_emit;
 mod batch_office_resolver_py;
 #[cfg(test)]
 mod batch_resolver_tests;
+mod compact_v2_copy;
 mod compact_v2_stream;
 #[cfg(test)]
 mod compact_v2_stream_tests;

@@ -6,7 +6,8 @@ mod capture;
 use crate::provider_directory_rows::is_sha256_hex;
 use crate::retained_fhir_capture::hash::{sha256_bytes_hex, write_string};
 use capture::{
-    read_captured_value, require_captured_ascii, write_captured_json, CaptureBudget, CapturedValue,
+    read_captured_value, require_captured_ascii, skip_captured_value, write_captured_json,
+    CaptureBudget, CapturedValue,
 };
 use flate2::read::DeflateDecoder;
 use flate2::write::DeflateEncoder;
@@ -27,7 +28,7 @@ const RESOURCE_TYPE_MAX_COUNT: usize = 64;
 const RESOURCE_TYPE_MAX_BYTES: usize = 64;
 const RESERVED_SUMMARY_KEY: &str = "provider_directory_content_proof_admission_summary_v1";
 const GENERIC_PROOF_KEY: &str = "provider_directory_content_proof_v1";
-const UHC_PROOF_KEY: &str = "uhc_provider_directory_content_proof_v1";
+const UHC_PROOF_KEY: &str = "uhc_canonical_content_proof_v1";
 
 const SEMANTIC_PROOF_FIELDS: [&str; 21] = [
     "acquisition_root_run_id",
@@ -469,6 +470,24 @@ pub fn parse_admission_copy_file(
     expected_root_run_id: &str,
     scratch_directory: Option<&Path>,
 ) -> Result<AdmissionCopySummary, &'static str> {
+    parse_admission_copy_file_with_options(
+        copy_path,
+        expected_dataset_id,
+        expected_endpoint_id,
+        expected_root_run_id,
+        scratch_directory,
+        &[],
+    )
+}
+
+pub fn parse_admission_copy_file_with_options(
+    copy_path: &Path,
+    expected_dataset_id: &str,
+    expected_endpoint_id: &str,
+    expected_root_run_id: &str,
+    scratch_directory: Option<&Path>,
+    skip_root_keys: &[&str],
+) -> Result<AdmissionCopySummary, &'static str> {
     let file =
         File::open(copy_path).map_err(|_| "provider_directory_admission_copy_parse_invalid")?;
     let mut reader = BufReader::with_capacity(256 * 1024, file);
@@ -534,7 +553,10 @@ pub fn parse_admission_copy_file(
             if root_key == RESERVED_SUMMARY_KEY {
                 return Err("provider_directory_admission_reserved_metadata_key");
             }
-            if root_key == UHC_PROOF_KEY {
+            if skip_root_keys.contains(&root_key.as_str()) {
+                let mut skip_budget = CaptureBudget::new(true);
+                skip_captured_value(&mut json_reader, &mut skip_budget)?;
+            } else if root_key == UHC_PROOF_KEY {
                 let mut budget = CaptureBudget::new(false);
                 let captured = read_captured_value(&mut json_reader, &mut budget)?;
                 record_root_metadata_entry(
@@ -764,5 +786,139 @@ mod tests {
         assert_eq!(err, "provider_directory_admission_shard_count_invalid");
         assert_eq!(state.resource_count, u64::MAX);
         assert_eq!(state.resource_counts.get("Practitioner"), Some(&u64::MAX));
+    }
+
+    #[test]
+    fn skipped_root_keys_enforce_scalar_numeric_and_duplicate_guards_without_aggregate_cap() {
+        let dir = tempdir().unwrap();
+
+        // Oversized skipped field (> 1 MiB aggregate, each scalar < 1 MiB) passes when skipped, fails otherwise.
+        let mut oversized = br#"{"resource_diagnostics":{"entries":["#.to_vec();
+        for idx in 0..1100 {
+            if idx > 0 {
+                oversized.push(b',');
+            }
+            oversized.push(b'"');
+            oversized.resize(oversized.len() + 1024, b'x');
+            oversized.push(b'"');
+        }
+        oversized.extend_from_slice(br#"]},"following":true}"#);
+        let copy_path = dir.path().join("skipped_ok.copy");
+        write_binary_copy(&copy_path, &oversized);
+        assert_eq!(
+            parse_admission_copy_file(&copy_path, "ds", "ep", "run", Some(dir.path()))
+                .err()
+                .unwrap(),
+            "provider_directory_admission_capture_unbounded"
+        );
+        let parsed = parse_admission_copy_file_with_options(
+            &copy_path,
+            "ds",
+            "ep",
+            "run",
+            Some(dir.path()),
+            &["resource_diagnostics"],
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.seen_root_keys,
+            vec!["resource_diagnostics".to_owned(), "following".to_owned()]
+        );
+        assert_eq!(
+            parsed.root_entries_json,
+            vec![("following".to_owned(), "true".to_owned())]
+        );
+
+        // Deep nesting (256 arrays) works without stack overflow.
+        let mut nested = br#"{"resource_diagnostics":"#.to_vec();
+        nested.resize(nested.len() + 256, b'[');
+        nested.push(b'0');
+        nested.resize(nested.len() + 256, b']');
+        nested.extend_from_slice(br#","ok":1}"#);
+        let nested_path = dir.path().join("nested.copy");
+        write_binary_copy(&nested_path, &nested);
+        let nested_parsed = parse_admission_copy_file_with_options(
+            &nested_path,
+            "ds",
+            "ep",
+            "run",
+            Some(dir.path()),
+            &["resource_diagnostics"],
+        )
+        .unwrap();
+        assert_eq!(
+            nested_parsed.root_entries_json,
+            vec![("ok".to_owned(), "1".to_owned())]
+        );
+
+        // Invalid number inside skipped field is still rejected.
+        let bad_num_path = dir.path().join("bad_num.copy");
+        write_binary_copy(&bad_num_path, br#"{"resource_diagnostics":1e4096}"#);
+        assert_eq!(
+            parse_admission_copy_file_with_options(
+                &bad_num_path,
+                "ds",
+                "ep",
+                "run",
+                Some(dir.path()),
+                &["resource_diagnostics"],
+            )
+            .err()
+            .unwrap(),
+            "provider_directory_admission_number_invalid"
+        );
+
+        // Single >1 MiB scalar string inside skipped field is still rejected.
+        let mut huge_scalar = br#"{"resource_diagnostics":""#.to_vec();
+        huge_scalar.resize(huge_scalar.len() + 1_048_577, b'a');
+        huge_scalar.extend_from_slice(br#""}"#);
+        let huge_scalar_path = dir.path().join("huge_scalar.copy");
+        write_binary_copy(&huge_scalar_path, &huge_scalar);
+        assert_eq!(
+            parse_admission_copy_file_with_options(
+                &huge_scalar_path,
+                "ds",
+                "ep",
+                "run",
+                Some(dir.path()),
+                &["resource_diagnostics"],
+            )
+            .err()
+            .unwrap(),
+            "provider_directory_admission_capture_unbounded"
+        );
+
+        // Duplicate skipped root key is still rejected.
+        let dup_path = dir.path().join("dup.copy");
+        write_binary_copy(
+            &dup_path,
+            br#"{"resource_diagnostics":{},"resource_diagnostics":{}}"#,
+        );
+        assert_eq!(
+            parse_admission_copy_file_with_options(
+                &dup_path,
+                "ds",
+                "ep",
+                "run",
+                Some(dir.path()),
+                &["resource_diagnostics"],
+            )
+            .err()
+            .unwrap(),
+            "provider_directory_admission_metadata_duplicate"
+        );
+
+        // UHC canonical proof key enforces allow_payload_numbers = false.
+        let uhc_float_path = dir.path().join("uhc_float.copy");
+        write_binary_copy(
+            &uhc_float_path,
+            br#"{"uhc_canonical_content_proof_v1":{"bad":1.5}}"#,
+        );
+        assert_eq!(
+            parse_admission_copy_file(&uhc_float_path, "ds", "ep", "run", Some(dir.path()))
+                .err()
+                .unwrap(),
+            "provider_directory_admission_proof_shape_invalid"
+        );
     }
 }

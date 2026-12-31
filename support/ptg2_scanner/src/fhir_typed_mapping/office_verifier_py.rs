@@ -41,8 +41,8 @@ impl TypedOfficeMatchVerifier {
         true
     }
 
-    fn reserve_requested(&mut self, count: usize) -> pyo3::PyResult<()> {
-        self.reserve_requested_inner(count)
+    fn reserve_requested(&mut self, py: pyo3::Python<'_>, count: usize) -> pyo3::PyResult<()> {
+        py.detach(|| self.reserve_requested_inner(count))
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
@@ -85,8 +85,8 @@ impl TypedOfficeMatchVerifier {
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
-    fn new_scan_shard(&mut self) -> pyo3::PyResult<TypedOfficeScanShard> {
-        self.new_scan_shard_inner()
+    fn new_scan_shard(&mut self, py: pyo3::Python<'_>) -> pyo3::PyResult<TypedOfficeScanShard> {
+        py.detach(|| self.new_scan_shard_inner())
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 

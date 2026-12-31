@@ -437,3 +437,25 @@ def test_semantic_witness_refuses_admitted_source_mismatch(tmp_path):
             origin,
             "generic",
         )
+
+
+@pytest.mark.parametrize("oversized", [False, True])
+def test_native_metadata_stream_matches_python_ijson_parser_and_skips_fields(tmp_path, oversized):
+    """Verify native Rust witness metadata stream matches Python ijson output and seals."""
+    encoded, origin, _header = _admitted_inputs(tmp_path, oversized=oversized)
+    path = tmp_path / "metadata.copy"
+    _binary_copy_payload(encoded, path)
+    expected = _expectation(json.loads(encoded))
+    with publication._metadata_stream(path, admission_profile=origin.admission_profile) as py_stream:
+        py_seal = admission._validate_finished_stream(py_stream, expected)
+        py_metadata_by_key = dict(py_stream.metadata)
+        py_seen_root_keys = set(py_stream.seen_root_keys)
+        py_counts_by_kind = dict(py_stream.resource_counts)
+    with publication._metadata_stream(path, admission_profile=origin.admission_profile, origin=origin) as native_stream:
+        assert getattr(native_stream, "is_native_validated", False) is True
+        native_seal = admission._validate_finished_stream(native_stream, expected)
+        assert native_stream.metadata == py_metadata_by_key
+        assert native_stream.seen_root_keys == py_seen_root_keys
+        assert native_stream.resource_counts == py_counts_by_kind
+        assert native_seal == py_seal
+    assert list(tmp_path.iterdir()) == [path]

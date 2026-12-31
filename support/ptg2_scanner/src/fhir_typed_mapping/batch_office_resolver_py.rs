@@ -141,6 +141,11 @@ impl TypedBatchOfficeResolver {
         self.requested_count_inner()
     }
 
+    fn is_graph_empty_approved(&self, graph_idx: usize) -> pyo3::PyResult<bool> {
+        self.is_graph_empty_approved_inner(graph_idx)
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     fn is_graph_spilled(&self, graph_idx: usize) -> pyo3::PyResult<bool> {
         self.is_graph_spilled_inner(graph_idx)
             .map_err(pyo3::exceptions::PyValueError::new_err)

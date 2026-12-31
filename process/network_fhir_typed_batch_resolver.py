@@ -10,8 +10,6 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from uuid import uuid4
 
-import asyncpg
-
 from process import network_fhir_typed_mapping as typed_mapping
 from process.network_address_projection import _identifier
 from process.network_binding_scratch_parallel import build_scratch_bindings_from_chunks
@@ -54,10 +52,11 @@ from process.network_phase_transactions import (
     optional_build_settings_scope,
     phase_savepoint,
 )
+from process.network_worker_resources import scaled_batch_buffer_bytes
 from process.registry_network_import_progress import log_substep_elapsed, network_source_mapped
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
-_MAX_BUFFERED_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_BUFFERED_BYTES = scaled_batch_buffer_bytes()
 _BINDING_COPY_CHUNK_BYTES = 8 * 1024 * 1024
 
 
@@ -526,7 +525,12 @@ async def _resolve_single_graph(
     scanner_cls,
 ) -> tuple[dict[str, int], int, int]:
     """Resolve one graph in recipe order (empty, buffered, or spilled Pass-2) and translate office collisions."""
-    if _init_scanner_approved(scanner_cls, entry.approved_copy_bytes) is None:
+    is_empty = (
+        resolver.is_graph_empty_approved(entry.index)
+        if hasattr(resolver, "is_graph_empty_approved")
+        else (_init_scanner_approved(scanner_cls, entry.approved_copy_bytes) is None)
+    )
+    if is_empty:
         return await _empty_approved_totals(connection, entry.stage), 0, 0
     try:
         if not resolver.is_graph_spilled(entry.index):

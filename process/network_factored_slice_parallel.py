@@ -24,14 +24,15 @@ from process.network_phase_transactions import (
     is_live_asyncpg_connection,
     register_phase_rollback_cleanup,
 )
+from process.network_worker_resources import scaled_worker_count
 from process.registry_network_import_progress import log_substep_elapsed
 from process.registry_typed_membership_parity import is_typed_candidate
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _LOGGER = logging.getLogger(__name__)
 _V2_BUCKET_COUNT = 64
-_V2_COPY_WORKERS = 2
-_V2_COMPILE_CONCURRENCY = 4
+_V2_COPY_WORKERS = scaled_worker_count(2, cpu_divisor=3, minimum=2, maximum=4)
+_V2_COMPILE_CONCURRENCY = scaled_worker_count(4, cpu_divisor=1.5, minimum=4, maximum=8)
 _MIN_PARALLEL_BUCKETS = 2
 _V2_COPY_CHUNK_BYTES = 16 * 1024 * 1024
 _DOMAIN = b"network-office-slice-v1\0"
@@ -746,7 +747,8 @@ async def prepare_v2_slices_factored_parallel(
                 pool, copy_target, prepared_slices, totals, (expected_offices, expected_edges)
             )
     finally:
-        hasher.release_v2_factored()
+        if hasher is not None:
+            await drain_operation(asyncio.to_thread(hasher.release_v2_factored), preserve_cancellation=True)
     log_substep_elapsed(
         "slice_v2_parallel_copy",
         time.monotonic() - started_at,

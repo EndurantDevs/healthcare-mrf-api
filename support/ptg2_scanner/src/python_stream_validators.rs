@@ -217,7 +217,7 @@ fn csv_staging_err_to_py(py: Python<'_>, err: crate::csv_staging::CsvStagingErro
 }
 
 #[pyfunction]
-#[pyo3(signature = (copy_path, dataset_id, endpoint_id, evidence_run_id, scratch_directory=None))]
+#[pyo3(signature = (copy_path, dataset_id, endpoint_id, evidence_run_id, scratch_directory=None, skip_root_keys=None))]
 fn parse_provider_directory_admission_copy(
     py: Python<'_>,
     copy_path: std::path::PathBuf,
@@ -225,15 +225,23 @@ fn parse_provider_directory_admission_copy(
     endpoint_id: &str,
     evidence_run_id: &str,
     scratch_directory: Option<std::path::PathBuf>,
+    skip_root_keys: Option<Vec<String>>,
 ) -> PyResult<PyAdmissionCopyResult> {
     let parsed = py
         .detach(|| {
-            crate::admission_copy_stream::parse_admission_copy_file(
+            let skip_refs: Vec<&str> = skip_root_keys
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str)
+                .collect();
+            crate::admission_copy_stream::parse_admission_copy_file_with_options(
                 &copy_path,
                 dataset_id,
                 endpoint_id,
                 evidence_run_id,
                 scratch_directory.as_deref(),
+                &skip_refs,
             )
         })
         .map_err(PyValueError::new_err)?;
