@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import base64 as base64
 import contextlib
 import contextvars
 import copy as copy
 import csv as csv
-import datetime
+import datetime as datetime
 import email as email
 import hashlib
 import hmac as hmac
@@ -17,22 +17,24 @@ import io as io
 import ipaddress as ipaddress
 import json
 import logging
-import math
+import math as math
 import os
 import re
 import shutil as shutil
 import sqlite3 as sqlite3
 import ssl
-import string
+import string as string
 import sys
 import tempfile as tempfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
+import urllib as urllib
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import Iterator as Iterator
 from collections.abc import Sequence as Sequence
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict
+from dataclasses import dataclass as dataclass
+from dataclasses import field as field
+from dataclasses import replace as replace
 from functools import partial
 from html.parser import HTMLParser as HTMLParser
 from pathlib import Path
@@ -94,25 +96,18 @@ from db.plan_release_storage import storage_relation as storage_relation
 from process import provider_directory_address_overlay_keys as overlay_keys
 from process import provider_directory_anthem as anthem
 from process import provider_directory_anthem_partition as anthem_partition
-from process import provider_directory_capped_partition as capped_partition
 from process import provider_directory_christus as christus
-from process import provider_directory_cigna as cigna
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
 from process import provider_directory_highmark as highmark
 from process import provider_directory_humana as humana
 from process import provider_directory_kaiser as kaiser
-from process import provider_directory_leaf_census as leaf_census
 from process import provider_directory_molina as molina
 from process import provider_directory_mvp as mvp
-from process import provider_directory_network_traversal as network_traversal
 from process import provider_directory_pacificsource as pacificsource
-from process import provider_directory_postal_checkpoint as postal_checkpoint
 from process import provider_directory_profile as profile_artifact
 from process import provider_directory_selecthealth as selecthealth
-from process import provider_directory_source_proxy as source_proxy
 from process import provider_directory_source_selection as source_selection
-from process import provider_directory_uhc_scan as uhc_scan
 from process.control_cancel import ImportCancelledError as ImportCancelledError
 from process.control_cancel import raise_if_cancelled as raise_if_cancelled
 from process.control_lifecycle import mark_control_run as mark_control_run
@@ -125,9 +120,8 @@ from process.ext.address_canon import resolve_into_archive as resolve_into_archi
 from process.ext.address_format import ADDRESS_FORMAT_FUNCTION as ADDRESS_FORMAT_FUNCTION
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE as ADDRESS_FORMAT_SOURCE
 from process.ext.address_format import ADDRESS_FORMAT_VERSION as ADDRESS_FORMAT_VERSION
-from process.ext.contact_canon import canonicalize_batch as canonicalize_contact_batch
 from process.ext.utils import ensure_database as ensure_database
-from process.ext.utils import is_matching_host
+from process.ext.utils import is_matching_host as is_matching_host
 from process.importers.provider_directory.acquisition import RESOURCE_ACCESS_PROBE_ORDER as RESOURCE_ACCESS_PROBE_ORDER
 from process.importers.provider_directory.acquisition import ResourceFetchRequest as ResourceFetchRequest
 from process.importers.provider_directory.acquisition import (
@@ -5270,12 +5264,375 @@ from process.importers.provider_directory.ingestion import (
 from process.importers.provider_directory.ingestion import import_resources as _import_resources_impl
 from process.importers.provider_directory.ingestion.dataset_validation import subset_coverage as subset_coverage
 from process.importers.provider_directory.ingestion.group_import import network_first as network_first
+from process.importers.provider_directory.ingestion.group_import import uhc_scan as uhc_scan
 from process.importers.provider_directory.ingestion.resource_import import (
     import_completion_policy as import_completion_policy,
 )
 from process.importers.provider_directory.ingestion.resource_import import (
     incremental_probe as incremental_probe,
 )
+from process.importers.provider_directory.normalization import FHIR_SENSITIVE_PATH_KEYS as FHIR_SENSITIVE_PATH_KEYS
+from process.importers.provider_directory.normalization import (
+    FHIR_URL_IDENTITY_INPUT_MAX_LENGTH as FHIR_URL_IDENTITY_INPUT_MAX_LENGTH,
+)
+from process.importers.provider_directory.normalization import (
+    FHIR_URL_IDENTITY_MAX_LENGTH as FHIR_URL_IDENTITY_MAX_LENGTH,
+)
+from process.importers.provider_directory.normalization import _address as _address
+from process.importers.provider_directory.normalization import _administrative_gender as _administrative_gender
+from process.importers.provider_directory.normalization import (
+    _aetna_provider_directory_data_seed_rows as _aetna_provider_directory_data_seed_rows,
+)
+from process.importers.provider_directory.normalization import (
+    _aetna_provider_directory_override as _aetna_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _alohr_address_items as _alohr_address_items
+from process.importers.provider_directory.normalization import _alohr_location_resource as _alohr_location_resource
+from process.importers.provider_directory.normalization import _alohr_npi as _alohr_npi
+from process.importers.provider_directory.normalization import (
+    _alohr_practitioner_resource as _alohr_practitioner_resource,
+)
+from process.importers.provider_directory.normalization import (
+    _alohr_provider_directory_override as _alohr_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _alohr_provider_role_resource as _alohr_provider_role_resource,
+)
+from process.importers.provider_directory.normalization import _alohr_resource_id as _alohr_resource_id
+from process.importers.provider_directory.normalization import (
+    _alohr_reviewed_boolean_extensions as _alohr_reviewed_boolean_extensions,
+)
+from process.importers.provider_directory.normalization import _alohr_specialty_codings as _alohr_specialty_codings
+from process.importers.provider_directory.normalization import _alohr_telecom as _alohr_telecom
+from process.importers.provider_directory.normalization import (
+    _amerihealth_caritas_api_plan_code as _amerihealth_caritas_api_plan_code,
+)
+from process.importers.provider_directory.normalization import (
+    _amerihealth_caritas_override_metadata as _amerihealth_caritas_override_metadata,
+)
+from process.importers.provider_directory.normalization import (
+    _amerihealth_caritas_plan_code as _amerihealth_caritas_plan_code,
+)
+from process.importers.provider_directory.normalization import (
+    _amerihealth_caritas_provider_directory_base as _amerihealth_caritas_provider_directory_base,
+)
+from process.importers.provider_directory.normalization import (
+    _amerihealth_caritas_provider_directory_override as _amerihealth_caritas_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _api_key_header as _api_key_header
+from process.importers.provider_directory.normalization import (
+    _append_alohr_organization_rows as _append_alohr_organization_rows,
+)
+from process.importers.provider_directory.normalization import (
+    _append_alohr_parsed_resource as _append_alohr_parsed_resource,
+)
+from process.importers.provider_directory.normalization import (
+    _append_alohr_provider_rows as _append_alohr_provider_rows,
+)
+from process.importers.provider_directory.normalization import _append_unique as _append_unique
+from process.importers.provider_directory.normalization import (
+    _attach_location_contact_fields as _attach_location_contact_fields,
+)
+from process.importers.provider_directory.normalization import _bool_from_seed as _bool_from_seed
+from process.importers.provider_directory.normalization import _candidate_base_urls as _candidate_base_urls
+from process.importers.provider_directory.normalization import _candidate_metadata_urls as _candidate_metadata_urls
+from process.importers.provider_directory.normalization import _canonical_base as _canonical_base
+from process.importers.provider_directory.normalization import (
+    _capability_resource_support as _capability_resource_support,
+)
+from process.importers.provider_directory.normalization import (
+    _caresource_provider_directory_override as _caresource_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _centene_provider_directory_override as _centene_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _cigna_provider_directory_override as _cigna_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _clean_text as _clean_text
+from process.importers.provider_directory.normalization import _codings as _codings
+from process.importers.provider_directory.normalization import (
+    _credential_api_base_candidates as _credential_api_base_candidates,
+)
+from process.importers.provider_directory.normalization import (
+    _credential_request_options_for_source as _credential_request_options_for_source,
+)
+from process.importers.provider_directory.normalization import (
+    _credential_spec_for_source as _credential_spec_for_source,
+)
+from process.importers.provider_directory.normalization import _derived_age as _derived_age
+from process.importers.provider_directory.normalization import _derived_years_of_practice as _derived_years_of_practice
+from process.importers.provider_directory.normalization import (
+    _el_dorado_provider_directory_metadata as _el_dorado_provider_directory_metadata,
+)
+from process.importers.provider_directory.normalization import (
+    _el_dorado_provider_directory_override as _el_dorado_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _expected_nonempty_resource_types as _expected_nonempty_resource_types,
+)
+from process.importers.provider_directory.normalization import _extension_references as _extension_references
+from process.importers.provider_directory.normalization import _extension_url as _extension_url
+from process.importers.provider_directory.normalization import (
+    _fail_closed_on_unexpected_empty_resource as _fail_closed_on_unexpected_empty_resource,
+)
+from process.importers.provider_directory.normalization import _fax as _fax
+from process.importers.provider_directory.normalization import (
+    _fetch_oauth2_client_token_sync as _fetch_oauth2_client_token_sync,
+)
+from process.importers.provider_directory.normalization import _fhir_acquisition_fields as _fhir_acquisition_fields
+from process.importers.provider_directory.normalization import _fhir_resource_base_fields as _fhir_resource_base_fields
+from process.importers.provider_directory.normalization import _first_reference as _first_reference
+from process.importers.provider_directory.normalization import _format_coordinate as _format_coordinate
+from process.importers.provider_directory.normalization import _full_fhir_date as _full_fhir_date
+from process.importers.provider_directory.normalization import (
+    _hap_provider_directory_override as _hap_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _has_exact_url_host as _has_exact_url_host
+from process.importers.provider_directory.normalization import (
+    _has_missing_location_contact_fields as _has_missing_location_contact_fields,
+)
+from process.importers.provider_directory.normalization import (
+    _has_source_declared_credentialed_access as _has_source_declared_credentialed_access,
+)
+from process.importers.provider_directory.normalization import (
+    _humana_provider_directory_override as _humana_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _iehp_provider_directory_override as _iehp_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _initial_resource_import_source_decision as _initial_resource_import_source_decision,
+)
+from process.importers.provider_directory.normalization import (
+    _insurance_plan_network_references as _insurance_plan_network_references,
+)
+from process.importers.provider_directory.normalization import (
+    _is_amerihealth_caritas_provider_api_base as _is_amerihealth_caritas_provider_api_base,
+)
+from process.importers.provider_directory.normalization import (
+    _is_credential_allowed_for_url as _is_credential_allowed_for_url,
+)
+from process.importers.provider_directory.normalization import _is_manual_only_source as _is_manual_only_source
+from process.importers.provider_directory.normalization import _is_placeholder_url as _is_placeholder_url
+from process.importers.provider_directory.normalization import (
+    _is_plausible_us_coordinate_pair as _is_plausible_us_coordinate_pair,
+)
+from process.importers.provider_directory.normalization import _is_url_within_api_base as _is_url_within_api_base
+from process.importers.provider_directory.normalization import _is_usable_coordinate_pair as _is_usable_coordinate_pair
+from process.importers.provider_directory.normalization import _json_object as _json_object
+from process.importers.provider_directory.normalization import _load_credentials_config as _load_credentials_config
+from process.importers.provider_directory.normalization import _location_contact_fields as _location_contact_fields
+from process.importers.provider_directory.normalization import (
+    _maine_provider_directory_override as _maine_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _mapping as _mapping
+from process.importers.provider_directory.normalization import _merge_credential_spec as _merge_credential_spec
+from process.importers.provider_directory.normalization import (
+    _michigan_provider_directory_override as _michigan_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _molina_provider_directory_override as _molina_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _name as _name
+from process.importers.provider_directory.normalization import (
+    _needs_source_group_twin_root_verification as _needs_source_group_twin_root_verification,
+)
+from process.importers.provider_directory.normalization import _network_references as _network_references
+from process.importers.provider_directory.normalization import _normalize_country_code as _normalize_country_code
+from process.importers.provider_directory.normalization import _normalize_credential_key as _normalize_credential_key
+from process.importers.provider_directory.normalization import _normalize_fhir_position as _normalize_fhir_position
+from process.importers.provider_directory.normalization import (
+    _normalize_identifier_record as _normalize_identifier_record,
+)
+from process.importers.provider_directory.normalization import _normalize_import_id as _normalize_import_id
+from process.importers.provider_directory.normalization import (
+    _normalize_source_seed_base as _normalize_source_seed_base,
+)
+from process.importers.provider_directory.normalization import _normalize_state_code as _normalize_state_code
+from process.importers.provider_directory.normalization import _normalize_state_name as _normalize_state_name
+from process.importers.provider_directory.normalization import _normalized_communications as _normalized_communications
+from process.importers.provider_directory.normalization import _normalized_fhir_addresses as _normalized_fhir_addresses
+from process.importers.provider_directory.normalization import _normalized_human_names as _normalized_human_names
+from process.importers.provider_directory.normalization import _normalized_identifiers as _normalized_identifiers
+from process.importers.provider_directory.normalization import (
+    _normalized_insurance_plan_backbones as _normalized_insurance_plan_backbones,
+)
+from process.importers.provider_directory.normalization import (
+    _normalized_insurance_plan_benefits as _normalized_insurance_plan_benefits,
+)
+from process.importers.provider_directory.normalization import (
+    _normalized_insurance_plan_coverage as _normalized_insurance_plan_coverage,
+)
+from process.importers.provider_directory.normalization import (
+    _normalized_network_reference as _normalized_network_reference,
+)
+from process.importers.provider_directory.normalization import (
+    _normalized_organization_contacts as _normalized_organization_contacts,
+)
+from process.importers.provider_directory.normalization import _normalized_photo_metadata as _normalized_photo_metadata
+from process.importers.provider_directory.normalization import _normalized_qualifications as _normalized_qualifications
+from process.importers.provider_directory.normalization import _normalized_quantity as _normalized_quantity
+from process.importers.provider_directory.normalization import (
+    _normalized_service_eligibility as _normalized_service_eligibility,
+)
+from process.importers.provider_directory.normalization import _now as _now
+from process.importers.provider_directory.normalization import _npi as _npi
+from process.importers.provider_directory.normalization import _oauth2_cache_key as _oauth2_cache_key
+from process.importers.provider_directory.normalization import _oauth2_spec as _oauth2_spec
+from process.importers.provider_directory.normalization import _oauth2_token_request as _oauth2_token_request
+from process.importers.provider_directory.normalization import (
+    _organization_reference_identity as _organization_reference_identity,
+)
+from process.importers.provider_directory.normalization import _parent_base_url as _parent_base_url
+from process.importers.provider_directory.normalization import _parse_coordinate_number as _parse_coordinate_number
+from process.importers.provider_directory.normalization import _parse_endpoint_resource as _parse_endpoint_resource
+from process.importers.provider_directory.normalization import (
+    _parse_healthcare_service_resource as _parse_healthcare_service_resource,
+)
+from process.importers.provider_directory.normalization import (
+    _parse_insurance_plan_resource as _parse_insurance_plan_resource,
+)
+from process.importers.provider_directory.normalization import _parse_location_resource as _parse_location_resource
+from process.importers.provider_directory.normalization import (
+    _parse_organization_affiliation_resource as _parse_organization_affiliation_resource,
+)
+from process.importers.provider_directory.normalization import (
+    _parse_organization_resource as _parse_organization_resource,
+)
+from process.importers.provider_directory.normalization import (
+    _parse_practitioner_resource as _parse_practitioner_resource,
+)
+from process.importers.provider_directory.normalization import (
+    _parse_practitioner_role_resource as _parse_practitioner_role_resource,
+)
+from process.importers.provider_directory.normalization import _payer_alias_key as _payer_alias_key
+from process.importers.provider_directory.normalization import _period as _period
+from process.importers.provider_directory.normalization import _phone as _phone
+from process.importers.provider_directory.normalization import (
+    _plan_net_accepting_patient_entry as _plan_net_accepting_patient_entry,
+)
+from process.importers.provider_directory.normalization import (
+    _plan_net_accepting_patients as _plan_net_accepting_patients,
+)
+from process.importers.provider_directory.normalization import (
+    _practitioner_derived_profile_fields as _practitioner_derived_profile_fields,
+)
+from process.importers.provider_directory.normalization import (
+    _practitioner_role_completeness_fields as _practitioner_role_completeness_fields,
+)
+from process.importers.provider_directory.normalization import _profile_text as _profile_text
+from process.importers.provider_directory.normalization import (
+    _rebased_derived_endpoint_fields as _rebased_derived_endpoint_fields,
+)
+from process.importers.provider_directory.normalization import _references as _references
+from process.importers.provider_directory.normalization import (
+    _requested_source_import_empty_error as _requested_source_import_empty_error,
+)
+from process.importers.provider_directory.normalization import _resolve_secret_text as _resolve_secret_text
+from process.importers.provider_directory.normalization import _resource_id as _resource_id
+from process.importers.provider_directory.normalization import (
+    _resource_import_source_decision as _resource_import_source_decision,
+)
+from process.importers.provider_directory.normalization import _resource_npi as _resource_npi
+from process.importers.provider_directory.normalization import (
+    _resource_or_metadata_parent_base as _resource_or_metadata_parent_base,
+)
+from process.importers.provider_directory.normalization import (
+    _reviewed_boolean_extension as _reviewed_boolean_extension,
+)
+from process.importers.provider_directory.normalization import (
+    _reviewed_source_profile_key as _reviewed_source_profile_key,
+)
+from process.importers.provider_directory.normalization import _reviewed_telehealth as _reviewed_telehealth
+from process.importers.provider_directory.normalization import _ReviewedProfileKey as _ReviewedProfileKey
+from process.importers.provider_directory.normalization import _safe_profile_photo_url as _safe_profile_photo_url
+from process.importers.provider_directory.normalization import _sanitized_fhir_meta as _sanitized_fhir_meta
+from process.importers.provider_directory.normalization import (
+    _sanitized_fhir_meta_codings as _sanitized_fhir_meta_codings,
+)
+from process.importers.provider_directory.normalization import (
+    _sanitized_fhir_url_identity as _sanitized_fhir_url_identity,
+)
+from process.importers.provider_directory.normalization import _sanitized_fhir_url_path as _sanitized_fhir_url_path
+from process.importers.provider_directory.normalization import (
+    _scan_provider_directory_override as _scan_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _select_resource_import_sources as _select_resource_import_sources,
+)
+from process.importers.provider_directory.normalization import (
+    _source_group_reviewed_root_policy_profile as _source_group_reviewed_root_policy_profile,
+)
+from process.importers.provider_directory.normalization import (
+    _source_group_twin_root_verification_profile as _source_group_twin_root_verification_profile,
+)
+from process.importers.provider_directory.normalization import _source_hosts as _source_hosts
+from process.importers.provider_directory.normalization import _source_metadata as _source_metadata
+from process.importers.provider_directory.normalization import (
+    _source_override_endpoint_fields as _source_override_endpoint_fields,
+)
+from process.importers.provider_directory.normalization import _source_row_from_seed as _source_row_from_seed
+from process.importers.provider_directory.normalization import (
+    _source_rows_allowed_for_probe as _source_rows_allowed_for_probe,
+)
+from process.importers.provider_directory.normalization import _source_seed_direct_fields as _source_seed_direct_fields
+from process.importers.provider_directory.normalization import (
+    _source_seed_endpoint_fields as _source_seed_endpoint_fields,
+)
+from process.importers.provider_directory.normalization import _source_seed_metadata as _source_seed_metadata
+from process.importers.provider_directory.normalization import _source_seed_override as _source_seed_override
+from process.importers.provider_directory.normalization import (
+    _source_seed_override_fields as _source_seed_override_fields,
+)
+from process.importers.provider_directory.normalization import _stable_source_id as _stable_source_id
+from process.importers.provider_directory.normalization import (
+    _state_public_provider_directory_override as _state_public_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import _string_list as _string_list
+from process.importers.provider_directory.normalization import _telecom as _telecom
+from process.importers.provider_directory.normalization import (
+    _uhc_provider_directory_override as _uhc_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import (
+    _uhc_provider_directory_override_metadata as _uhc_provider_directory_override_metadata,
+)
+from process.importers.provider_directory.normalization import _url_with_query_params as _url_with_query_params
+from process.importers.provider_directory.normalization import (
+    _uses_alohr_graphql_connector as _uses_alohr_graphql_connector,
+)
+from process.importers.provider_directory.normalization import (
+    _uses_source_known_onboarding_gateway as _uses_source_known_onboarding_gateway,
+)
+from process.importers.provider_directory.normalization import (
+    _validate_current_version_census_source_transport as _validate_current_version_census_source_transport,
+)
+from process.importers.provider_directory.normalization import (
+    _verification_profile_from_key as _verification_profile_from_key,
+)
+from process.importers.provider_directory.normalization import (
+    _washington_provider_directory_override as _washington_provider_directory_override,
+)
+from process.importers.provider_directory.normalization import parse_capability as parse_capability
+from process.importers.provider_directory.normalization import parse_fhir_resource as parse_fhir_resource
+from process.importers.provider_directory.normalization.credentials import source_proxy as source_proxy
+from process.importers.provider_directory.normalization.fhir_fields import _policy_resource_npi as _policy_resource_npi
+from process.importers.provider_directory.normalization.fhir_profiles import (
+    canonicalize_contact_batch as canonicalize_contact_batch,
+)
+from process.importers.provider_directory.normalization.fhir_resources import _identifier_value as _identifier_value
+from process.importers.provider_directory.normalization.fhir_resources import _tin as _tin
+from process.importers.provider_directory.normalization.payer_overrides import cigna as cigna
+from process.importers.provider_directory.normalization.source_selection import (
+    PROVIDER_DIRECTORY_ROOT_POLICY_PENDING as PROVIDER_DIRECTORY_ROOT_POLICY_PENDING,
+)
+from process.importers.provider_directory.normalization.source_selection import (
+    PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED as PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED,
+)
+from process.importers.provider_directory.normalization.source_selection import (
+    _resource_import_selection_metrics as _resource_import_selection_metrics,
+)
+from process.importers.provider_directory.normalization.source_selection import network_traversal as network_traversal
 from process.importers.provider_directory.options import (
     _PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS as _PROVIDER_DIRECTORY_SOURCE_SCOPE_FIELDS,
 )
@@ -6266,6 +6623,210 @@ from process.importers.provider_directory.publication import (
     _PublishedSourceReplacementFence as _PublishedSourceReplacementFence,
 )
 from process.importers.provider_directory.publication import _stable_identity_json as _stable_identity_json
+from process.importers.provider_directory.reverse_lookup import (
+    PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON as PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON,
+)
+from process.importers.provider_directory.reverse_lookup import SCAN_SEARCH_ALPHABET as SCAN_SEARCH_ALPHABET
+from process.importers.provider_directory.reverse_lookup import (
+    UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH as UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    UHC_ADAPTIVE_PARTITION_TOTAL_CAP as UHC_ADAPTIVE_PARTITION_TOTAL_CAP,
+)
+from process.importers.provider_directory.reverse_lookup import UHC_NAME_ROOT_ALPHABET as UHC_NAME_ROOT_ALPHABET
+from process.importers.provider_directory.reverse_lookup import (
+    UHC_PARTITION_CHECKPOINT_TYPE as UHC_PARTITION_CHECKPOINT_TYPE,
+)
+from process.importers.provider_directory.reverse_lookup import UHC_PLAN_GRAPH_FETCH_MODE as UHC_PLAN_GRAPH_FETCH_MODE
+from process.importers.provider_directory.reverse_lookup import (
+    UHC_PLAN_GRAPH_INCOMPLETE_ERROR as UHC_PLAN_GRAPH_INCOMPLETE_ERROR,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    UHC_PLAN_GRAPH_STRATEGY_VERSION as UHC_PLAN_GRAPH_STRATEGY_VERSION,
+)
+from process.importers.provider_directory.reverse_lookup import UHC_POSTAL_ROOT_ALPHABET as UHC_POSTAL_ROOT_ALPHABET
+from process.importers.provider_directory.reverse_lookup import (
+    UHC_ROLE_POSTAL_CHECKPOINT_TYPE as UHC_ROLE_POSTAL_CHECKPOINT_TYPE,
+)
+from process.importers.provider_directory.reverse_lookup import UHC_TEXT_SEARCH_ALPHABET as UHC_TEXT_SEARCH_ALPHABET
+from process.importers.provider_directory.reverse_lookup import FHIRAcquisitionContext as FHIRAcquisitionContext
+from process.importers.provider_directory.reverse_lookup import (
+    _aetna_medicaid_targeted_search_error as _aetna_medicaid_targeted_search_error,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _assert_resource_acquisition_allowed as _assert_resource_acquisition_allowed,
+)
+from process.importers.provider_directory.reverse_lookup import _bounded_page_count as _bounded_page_count
+from process.importers.provider_directory.reverse_lookup import _build_partition_config as _build_partition_config
+from process.importers.provider_directory.reverse_lookup import _bundle_total as _bundle_total
+from process.importers.provider_directory.reverse_lookup import (
+    _clear_reverse_lookup_checkpoints as _clear_reverse_lookup_checkpoints,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _compact_linked_reference_rows as _compact_linked_reference_rows,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _flush_partition_checkpoints as _flush_partition_checkpoints,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _has_partition_configs_for_resources as _has_partition_configs_for_resources,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _is_aetna_medicaid_targeted_search as _is_aetna_medicaid_targeted_search,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _is_aetna_medicaid_targeted_source as _is_aetna_medicaid_targeted_source,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _is_practitioner_role_reverse_lookup_planned as _is_practitioner_role_reverse_lookup_planned,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _is_uhc_partition_cap_exhausted as _is_uhc_partition_cap_exhausted,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _is_uhc_role_postal_partition_enabled as _is_uhc_role_postal_partition_enabled,
+)
+from process.importers.provider_directory.reverse_lookup import _is_uhc_role_zip_cap_hit as _is_uhc_role_zip_cap_hit
+from process.importers.provider_directory.reverse_lookup import (
+    _iter_scan_practitioner_role_seed_rows as _iter_scan_practitioner_role_seed_rows,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _last_updated_partition_config as _last_updated_partition_config,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _last_updated_partition_resource_configs as _last_updated_partition_resource_configs,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _load_partition_checkpoints as _load_partition_checkpoints,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _mark_checkpointed_reverse_lookup_roles_seen as _mark_checkpointed_reverse_lookup_roles_seen,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _mark_postal_checkpointed_roles_seen as _mark_postal_checkpointed_roles_seen,
+)
+from process.importers.provider_directory.reverse_lookup import _max_page_count as _max_page_count
+from process.importers.provider_directory.reverse_lookup import (
+    _metadata_resource_page_count_cap as _metadata_resource_page_count_cap,
+)
+from process.importers.provider_directory.reverse_lookup import _minimal_resource_id_rows as _minimal_resource_id_rows
+from process.importers.provider_directory.reverse_lookup import (
+    _needs_practitioner_role_reverse_lookup as _needs_practitioner_role_reverse_lookup,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _partition_boundary_precision_value as _partition_boundary_precision_value,
+)
+from process.importers.provider_directory.reverse_lookup import _partition_ceiling_value as _partition_ceiling_value
+from process.importers.provider_directory.reverse_lookup import (
+    _partition_checkpoint_flush_rows as _partition_checkpoint_flush_rows,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _partition_checkpoint_owner_run_id as _partition_checkpoint_owner_run_id,
+)
+from process.importers.provider_directory.reverse_lookup import _partition_end_value as _partition_end_value
+from process.importers.provider_directory.reverse_lookup import _partition_maximum_pages as _partition_maximum_pages
+from process.importers.provider_directory.reverse_lookup import _partition_page_count as _partition_page_count
+from process.importers.provider_directory.reverse_lookup import _partition_volatile_paths as _partition_volatile_paths
+from process.importers.provider_directory.reverse_lookup import _partition_width_value as _partition_width_value
+from process.importers.provider_directory.reverse_lookup import (
+    _partitioned_resource_start_urls as _partitioned_resource_start_urls,
+)
+from process.importers.provider_directory.reverse_lookup import _positive_int as _positive_int
+from process.importers.provider_directory.reverse_lookup import (
+    _postal_checkpoint_seen_params as _postal_checkpoint_seen_params,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _practitioner_role_reverse_lookup_params as _practitioner_role_reverse_lookup_params,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _practitioner_role_reverse_lookup_resources as _practitioner_role_reverse_lookup_resources,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _PractitionerRoleReverseLookupState as _PractitionerRoleReverseLookupState,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _record_partition_checkpoint as _record_partition_checkpoint,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _resource_acquisition_blocked_reason as _resource_acquisition_blocked_reason,
+)
+from process.importers.provider_directory.reverse_lookup import _resource_start_url as _resource_start_url
+from process.importers.provider_directory.reverse_lookup import (
+    _ResourceImportCancellation as _ResourceImportCancellation,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _reverse_lookup_checkpoint_exclusion_sql as _reverse_lookup_checkpoint_exclusion_sql,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _reverse_lookup_checkpoint_flush_rows as _reverse_lookup_checkpoint_flush_rows,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _reverse_lookup_checkpoint_role_match_sql as _reverse_lookup_checkpoint_role_match_sql,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _reverse_lookup_checkpoint_row as _reverse_lookup_checkpoint_row,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _reverse_lookup_checkpoint_source_ids as _reverse_lookup_checkpoint_source_ids,
+)
+from process.importers.provider_directory.reverse_lookup import _scan_partition_values as _scan_partition_values
+from process.importers.provider_directory.reverse_lookup import (
+    _scan_practitioner_role_reverse_lookup_url as _scan_practitioner_role_reverse_lookup_url,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _scan_practitioner_role_seed_rows as _scan_practitioner_role_seed_rows,
+)
+from process.importers.provider_directory.reverse_lookup import _scan_role_db_seed_rows as _scan_role_db_seed_rows
+from process.importers.provider_directory.reverse_lookup import _scan_role_stage_seeds as _scan_role_stage_seeds
+from process.importers.provider_directory.reverse_lookup import _source_coverage_mode as _source_coverage_mode
+from process.importers.provider_directory.reverse_lookup import (
+    _source_full_refresh_page_count as _source_full_refresh_page_count,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _source_fully_enumerable_resource_types as _source_fully_enumerable_resource_types,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _source_pagination_start_url as _source_pagination_start_url,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _source_resource_page_count as _source_resource_page_count,
+)
+from process.importers.provider_directory.reverse_lookup import _source_resource_timeout as _source_resource_timeout
+from process.importers.provider_directory.reverse_lookup import (
+    _source_supported_resource_types as _source_supported_resource_types,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_adaptive_partition_child_urls as _uhc_adaptive_partition_child_urls,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_exact_partition_entries as _uhc_exact_partition_entries,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_location_partition_predicate_error as _uhc_location_partition_predicate_error,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_partition_checkpoint_type as _uhc_partition_checkpoint_type,
+)
+from process.importers.provider_directory.reverse_lookup import _uhc_partition_identity as _uhc_partition_identity
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_partition_residual_error as _uhc_partition_residual_error,
+)
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_provider_directory_partition_values as _uhc_provider_directory_partition_values,
+)
+from process.importers.provider_directory.reverse_lookup import _uhc_query_prefix as _uhc_query_prefix
+from process.importers.provider_directory.reverse_lookup import (
+    _uhc_role_postal_checkpoint_type as _uhc_role_postal_checkpoint_type,
+)
+from process.importers.provider_directory.reverse_lookup import _uhc_role_postal_prefix as _uhc_role_postal_prefix
+from process.importers.provider_directory.reverse_lookup import _url_with_count as _url_with_count
+from process.importers.provider_directory.reverse_lookup import _url_with_query_item as _url_with_query_item
+from process.importers.provider_directory.reverse_lookup import (
+    _url_with_replaced_query_item as _url_with_replaced_query_item,
+)
+from process.importers.provider_directory.reverse_lookup.partition_config import capped_partition as capped_partition
+from process.importers.provider_directory.reverse_lookup.partition_config import leaf_census as leaf_census
+from process.importers.provider_directory.reverse_lookup.partitions import postal_checkpoint as postal_checkpoint
 from process.provider_directory_address_overlay_components import (
     ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES as ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES,
 )
@@ -6341,12 +6902,12 @@ from process.provider_directory_fetch_types import (
 from process.provider_directory_fetch_types import LastUpdatedPartitionFetchOptions as LastUpdatedPartitionFetchOptions
 from process.provider_directory_fetch_types import (
     PaginationCheckpointContext,
-    PartitionFetchState,
     ResourceFetchResult,
 )
 from process.provider_directory_fetch_types import PaginationResumeState as PaginationResumeState
 from process.provider_directory_fetch_types import PartitionChainRequest as PartitionChainRequest
 from process.provider_directory_fetch_types import PartitionFetchOptions as PartitionFetchOptions
+from process.provider_directory_fetch_types import PartitionFetchState as PartitionFetchState
 from process.provider_directory_fetch_types import PartitionPageFetchResult as PartitionPageFetchResult
 from process.provider_directory_fetch_types import PartitionPageRequest as PartitionPageRequest
 from process.provider_directory_fetch_types import (
@@ -6359,7 +6920,9 @@ from process.provider_directory_fhir_census_binding import CurrentVersionCensusC
 from process.provider_directory_fhir_census_binding import (
     bind_current_version_census_contract as bind_current_version_census_contract,
 )
-from process.provider_directory_fhir_census_binding import current_version_census_contract
+from process.provider_directory_fhir_census_binding import (
+    current_version_census_contract as current_version_census_contract,
+)
 from process.provider_directory_fhir_census_binding import (
     current_version_census_count_url as current_version_census_count_url,
 )
@@ -6454,25 +7017,19 @@ from process.provider_directory_fhir_response import SOURCE_HTTP_REQUEST_SLOTS
 from process.provider_directory_fhir_response import (
     has_operation_outcome_error as _has_operation_outcome_error,
 )
-from process.provider_directory_fhir_root_policy import (
-    POLICY_PENDING_STATUS as PROVIDER_DIRECTORY_ROOT_POLICY_PENDING,
-)
-from process.provider_directory_fhir_root_policy import (
-    POLICY_VERIFIED_STATUS as PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED,
-)
-from process.provider_directory_fhir_root_policy import (
-    REVIEWED_ROOT_POLICY_METADATA_KEY,
-    ReviewedRootPolicy,
-    reviewed_root_policy_for_status,
-)
+from process.provider_directory_fhir_root_policy import REVIEWED_ROOT_POLICY_METADATA_KEY
 from process.provider_directory_fhir_root_policy import (
     REVIEWED_ROOT_POLICY_VERSION as REVIEWED_ROOT_POLICY_VERSION,
 )
+from process.provider_directory_fhir_root_policy import ReviewedRootPolicy as ReviewedRootPolicy
 from process.provider_directory_fhir_root_policy import (
     ordinary_reviewed_generation_reset_expression as ordinary_reviewed_generation_reset_expression,
 )
 from process.provider_directory_fhir_root_policy import (
     ordinary_reviewed_generation_reset_sql as ordinary_reviewed_generation_reset_sql,
+)
+from process.provider_directory_fhir_root_policy import (
+    reviewed_root_policy_for_status as reviewed_root_policy_for_status,
 )
 from process.provider_directory_fhir_root_policy import (
     reviewed_root_policy_from_document as reviewed_root_policy_from_document,
@@ -6500,27 +7057,18 @@ from process.provider_directory_fhir_subset_identity import (
     subset_activation_source_contract_payload as subset_activation_source_contract_payload,
 )
 from process.provider_directory_generic_source_adapters import resource_scan_types as resource_scan_types
-from process.provider_directory_generic_source_policy import is_source_storage_required
+from process.provider_directory_generic_source_policy import is_source_storage_required as is_source_storage_required
 from process.provider_directory_generic_source_policy import require_source_selection as require_source_selection
 from process.provider_directory_generic_source_policy import source_copy_executor as source_copy_executor
 from process.provider_directory_identifier_policy import (
-    CMS_NPD_PSEUDO_EIN_SYSTEM,
-    CMS_NPD_SOURCE_ID,
+    CMS_NPD_PSEUDO_EIN_SYSTEM as CMS_NPD_PSEUDO_EIN_SYSTEM,
 )
+from process.provider_directory_identifier_policy import CMS_NPD_SOURCE_ID as CMS_NPD_SOURCE_ID
 from process.provider_directory_identifier_policy import (
     identifier_descriptor as _identifier_descriptor,
 )
 from process.provider_directory_identifier_policy import (
-    identifier_value as _identifier_value,
-)
-from process.provider_directory_identifier_policy import (
     npi_from_resource_id as _npi_from_resource_id,
-)
-from process.provider_directory_identifier_policy import (
-    resource_npi as _policy_resource_npi,
-)
-from process.provider_directory_identifier_policy import (
-    tax_id as _tin,
 )
 from process.provider_directory_location_fallback import overlay_location_ref_context as overlay_location_ref_context
 from process.provider_directory_organization_hash import (
@@ -6764,16 +7312,17 @@ from process.provider_directory_source_checkpoint_control import (
     source_checkpoint_transaction as source_checkpoint_transaction,
 )
 from process.provider_directory_source_coverage import (
-    INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE,
+    INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE as INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE,
+)
+from process.provider_directory_source_coverage import (
     MICHIGAN_PROVIDER_DIRECTORY_BASE,
     MICHIGAN_SUPPORTED_RESOURCES,
-    michigan_provider_directory_metadata,
 )
 from process.provider_directory_source_coverage import (
     acquisition_coverage_blocked_reason as acquisition_coverage_blocked_reason,
 )
-from process.provider_directory_source_selection import (
-    resource_import_selection_metrics as _resource_import_selection_metrics,
+from process.provider_directory_source_coverage import (
+    michigan_provider_directory_metadata as michigan_provider_directory_metadata,
 )
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_CONTRACT_ID as SOURCE_SUMMARY_CONTRACT_ID,
@@ -6810,15 +7359,13 @@ from process.provider_directory_source_summary_sql import (
 from process.provider_directory_time_partition import CountKind as CountKind
 from process.provider_directory_time_partition import CountObservation as CountObservation
 from process.provider_directory_time_partition import LastUpdatedWindowPage as LastUpdatedWindowPage
-from process.provider_directory_time_partition import (
-    PartitionPlan,
-    PartitionPlanError,
-    parse_utc_instant,
-)
+from process.provider_directory_time_partition import PartitionPlan as PartitionPlan
+from process.provider_directory_time_partition import PartitionPlanError as PartitionPlanError
 from process.provider_directory_time_partition import PlanStatus as PlanStatus
 from process.provider_directory_time_partition import TimeWindow as TimeWindow
 from process.provider_directory_time_partition import WindowPass as WindowPass
 from process.provider_directory_time_partition import fingerprint_resource as fingerprint_resource
+from process.provider_directory_time_partition import parse_utc_instant as parse_utc_instant
 from process.provider_directory_time_partition import partition_window_concurrency as partition_window_concurrency
 from process.provider_directory_time_partition import partition_window_slots as partition_window_slots
 from process.provider_directory_time_partition import run_partition_passes as run_partition_passes
@@ -7697,6 +8244,7 @@ UHC_SUPPORTED_RESOURCES = (
     "Practitioner",
     "PractitionerRole",
 )
+UHC_PLAN_GRAPH_RESOURCE_TYPES = frozenset(UHC_SUPPORTED_RESOURCES)
 MAINE_SUPPORTED_RESOURCES = (
     "Location",
     "Organization",
@@ -8031,508 +8579,8 @@ IMMUTABLE_ENDPOINT_DATASET_STATUSES = (
 FHIR_CONTINUATION_QUERY_NAMES = source_selection.FHIR_CONTINUATION_QUERY_NAMES
 
 
-@dataclass(frozen=True)
-class FHIRAcquisitionContext:
-    self_url: str | None = None
-    fetch_url: str | None = None
-    fetch_mode: str | None = None
-    semantic_projection_as_of: datetime.date | None = None
-
-    def __post_init__(self) -> None:
-        if self.fetch_mode is not None and self.fetch_mode not in FHIR_FETCH_MODES:
-            raise ValueError(f"unsupported FHIR fetch mode: {self.fetch_mode}")
-        if self.semantic_projection_as_of is not None and not isinstance(
-            self.semantic_projection_as_of,
-            datetime.date,
-        ):
-            raise ValueError("provider_directory_semantic_projection_as_of_invalid")
-
-
-@dataclass(frozen=True)
-class _ResourceImportCancellation:
-    context: dict[str, Any] | None
-    task: dict[str, Any] | None
-
-    async def check(self) -> None:
-        """Raise before an irreversible acquisition lifecycle transition."""
-        await _raise_if_resource_import_cancelled(self.context, self.task)
-
-
-@dataclass
-class _PractitionerRoleReverseLookupState:
-    """Shared counters and streaming output for concurrent role lookup workers."""
-
-    result_model: type
-    retained_resource_rows: list[dict[str, Any]]
-    streamed_rows: _StreamedResourceRowBuffer
-    retain_rows: bool
-    page_limit: int
-    seen_role_ids: set[str] | None = None
-    seed_count: int = 0
-    fetched_count: int = 0
-    page_count: int = 0
-    reverse_error_count: int = 0
-    error_message: str | None = None
-    is_hard_page_limit_reached: bool = False
-    is_deadline_reached: bool = False
-    has_next_url_remaining: bool = False
-    completed_seed_rows: list[dict[str, Any]] = field(default_factory=list)
-    state_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    writer_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    checkpoint_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-
-    async def add_seed(self) -> None:
-        """Count a queued reverse lookup seed."""
-        async with self.state_lock:
-            self.seed_count += 1
-
-    async def mark_deadline_reached(self) -> None:
-        """Record that unfinished reverse lookup work remains after deadline."""
-        async with self.state_lock:
-            self.is_deadline_reached = True
-            self.has_next_url_remaining = True
-
-    async def record_reverse_lookup_error(self, current_error: str) -> None:
-        """Record the latest reverse lookup error with a running count."""
-        async with self.state_lock:
-            self.reverse_error_count += 1
-            self.error_message = f"reverse_lookup_errors_{self.reverse_error_count}_last_{current_error}"
-
-    async def add_completed_seed(
-        self,
-        request: _PractitionerRoleReverseLookupRequest,
-        seed_resource_type: str,
-        seed_resource_id: str,
-    ) -> None:
-        """Persist finished reverse lookup seeds in bounded batches for resumption."""
-        if not request.options.resume_completed_seeds:
-            return
-        checkpoint_rows: list[dict[str, Any]] = []
-        async with self.checkpoint_lock:
-            self.completed_seed_rows.append(
-                _reverse_lookup_checkpoint_row(
-                    request.source,
-                    seed_resource_type,
-                    seed_resource_id,
-                    request.options.run_id,
-                )
-            )
-            if len(self.completed_seed_rows) >= _reverse_lookup_checkpoint_flush_rows():
-                checkpoint_rows = list(self.completed_seed_rows)
-                self.completed_seed_rows.clear()
-        if checkpoint_rows:
-            await _upsert_rows(ProviderDirectoryReverseLookupCheckpoint, checkpoint_rows)
-
-    async def flush_completed_seed_rows(self) -> None:
-        """Write checkpoints that did not fill a full streaming batch."""
-        async with self.checkpoint_lock:
-            checkpoint_rows = list(self.completed_seed_rows)
-            self.completed_seed_rows.clear()
-        if checkpoint_rows:
-            await _upsert_rows(ProviderDirectoryReverseLookupCheckpoint, checkpoint_rows)
-
-    async def has_reached_page_limit(self) -> bool:
-        """Return whether the shared reverse lookup page limit has been reached."""
-        async with self.state_lock:
-            return self.is_hard_page_limit_reached
-
-    async def add_practitioner_role_page(self, resource_rows: list[dict[str, Any]]) -> None:
-        """Add parsed PractitionerRole rows and update shared page counters."""
-        accepted_rows: list[dict[str, Any]] = []
-        async with self.state_lock:
-            self.page_count += 1
-            if self.page_limit > 0 and self.page_count >= self.page_limit:
-                self.is_hard_page_limit_reached = True
-                self.has_next_url_remaining = True
-            for row in resource_rows:
-                role_id = _clean_text(row.get("resource_id"))
-                if not role_id:
-                    continue
-                if self.seen_role_ids is not None and role_id in self.seen_role_ids:
-                    continue
-                if self.seen_role_ids is not None:
-                    self.seen_role_ids.add(role_id)
-                if self.retain_rows:
-                    self.retained_resource_rows.append(row)
-                self.fetched_count += 1
-                accepted_rows.append(row)
-        if not accepted_rows:
-            return
-        async with self.writer_lock:
-            for row in accepted_rows:
-                await self.streamed_rows.add(row)
-
-    async def produce_seed_rows(
-        self,
-        request: _PractitionerRoleReverseLookupRequest,
-        seed_queue: asyncio.Queue[tuple[str, str, str] | None],
-        worker_count: int,
-    ) -> None:
-        """Queue Practitioner/Organization/Location seeds for reverse lookup workers."""
-        try:
-            async for seed in _iter_scan_practitioner_role_seed_rows(
-                request.rows_by_resource,
-                request.options,
-            ):
-                if request.options.cancel_ctx is not None:
-                    await _raise_if_resource_import_cancelled(
-                        request.options.cancel_ctx,
-                        request.options.cancel_task,
-                    )
-                if _is_lookup_deadline_elapsed(request.deadline_at):
-                    await self.mark_deadline_reached()
-                    break
-                await self.add_seed()
-                await seed_queue.put(seed)
-        finally:
-            for _unused_worker_index in range(worker_count):
-                await seed_queue.put(None)
-
-    async def fetch_seed_rows(
-        self,
-        request: _PractitionerRoleReverseLookupRequest,
-        seed_queue: asyncio.Queue[tuple[str, str, str] | None],
-    ) -> None:
-        """Consume queued seeds and fetch matching PractitionerRole pages."""
-        while True:
-            seed = await seed_queue.get()
-            try:
-                if seed is None:
-                    return
-                await self.fetch_seed_pages(request, seed)
-            finally:
-                seed_queue.task_done()
-
-    async def fetch_seed_pages(
-        self,
-        request: _PractitionerRoleReverseLookupRequest,
-        seed: tuple[str, str, str],
-    ) -> None:
-        """Fetch all PractitionerRole pages for one reverse lookup seed."""
-        search_param, seed_resource_type, seed_resource_id = seed
-        next_lookup_url = _scan_practitioner_role_reverse_lookup_url(
-            request.source,
-            search_param,
-            seed_resource_type,
-            seed_resource_id,
-            page_count=request.options.page_count,
-        )
-        while next_lookup_url:
-            if request.options.cancel_ctx is not None:
-                await _raise_if_resource_import_cancelled(
-                    request.options.cancel_ctx,
-                    request.options.cancel_task,
-                )
-            if _is_lookup_deadline_elapsed(request.deadline_at):
-                await self.mark_deadline_reached()
-                return
-            if await self.has_reached_page_limit():
-                return
-            status_code, bundle_payload, error, _elapsed = await _fetch_source_json(
-                request.source,
-                next_lookup_url,
-                timeout=request.resource_timeout,
-            )
-            if status_code != 200 or error:
-                await self.record_reverse_lookup_error(error or f"http_{status_code}")
-                return
-            if not bundle_payload or bundle_payload.get("resourceType") != "Bundle":
-                await self.record_reverse_lookup_error("non_bundle_payload")
-                return
-            resource_rows = _parse_practitioner_role_reverse_lookup_rows(
-                request.source["source_id"],
-                bundle_payload,
-                request.options.run_id,
-                fetch_url=next_lookup_url,
-            )
-            await self.add_practitioner_role_page(resource_rows)
-            next_link = _next_link(bundle_payload)
-            try:
-                next_lookup_url = _resolved_fhir_next_url(
-                    request.source,
-                    next_lookup_url,
-                    next_link,
-                )
-            except ValueError as exc:
-                await self.record_reverse_lookup_error(str(exc))
-                return
-            if await self.has_reached_page_limit():
-                return
-        await self.add_completed_seed(request, seed_resource_type, seed_resource_id)
-
-
 def _schema() -> str:
     return os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
-
-
-def _reverse_lookup_checkpoint_flush_rows() -> int:
-    return max(1, DEFAULT_REVERSE_LOOKUP_CHECKPOINT_FLUSH_ROWS)
-
-
-def _partition_checkpoint_owner_run_id(
-    source_record: dict[str, Any],
-    run_id: str | None,
-) -> str | None:
-    return _clean_text(source_record.get("_partition_checkpoint_owner_run_id")) or _clean_text(run_id)
-
-
-def _reverse_lookup_checkpoint_row(
-    source: dict[str, Any],
-    seed_resource_type: str,
-    seed_resource_id: str,
-    run_id: str | None,
-) -> dict[str, Any]:
-    canonical_api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if not canonical_api_base:
-        raise ValueError("reverse lookup checkpoint requires a canonical API base")
-    now = _now()
-    return {
-        "canonical_api_base": canonical_api_base,
-        "seed_resource_type": seed_resource_type,
-        "seed_resource_id": seed_resource_id,
-        "last_completed_run_id": _partition_checkpoint_owner_run_id(source, run_id),
-        "completed_at": now,
-        "updated_at": now,
-    }
-
-
-def _reverse_lookup_checkpoint_exclusion_sql(
-    options: ScanPractitionerRoleFetchOptions,
-    resource_id_expr: str,
-) -> str:
-    """Exclude seeds already completed for the same canonical public endpoint."""
-    canonical_api_base = _canonical_base(
-        (options.source or {}).get("canonical_api_base") or (options.source or {}).get("api_base")
-    )
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        options.source or {},
-        options.run_id,
-    )
-    if not options.resume_completed_seeds or not canonical_api_base or not checkpoint_owner_run_id:
-        return ""
-    checkpoint_ref = _qt(_schema(), ProviderDirectoryReverseLookupCheckpoint.__tablename__)
-    return f"""
-                   AND NOT EXISTS (
-                       SELECT 1
-                         FROM {checkpoint_ref} AS checkpoint
-                        WHERE checkpoint.canonical_api_base = :checkpoint_canonical_api_base
-                          AND checkpoint.last_completed_run_id = :checkpoint_owner_run_id
-                          AND checkpoint.seed_resource_type = :resource_type
-                          AND checkpoint.seed_resource_id = {resource_id_expr}
-                   )
-            """
-
-
-async def _clear_reverse_lookup_checkpoints(
-    source_record: dict[str, Any],
-    *,
-    seed_resource_type: str | None = None,
-    run_id: str | None = None,
-) -> int:
-    """Start the next completed scan fresh after every seed finished once."""
-    canonical_api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if not canonical_api_base:
-        return 0
-    seed_type_filter = "AND seed_resource_type = :seed_resource_type" if seed_resource_type else ""
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        source_record,
-        run_id,
-    )
-    owner_filter = "AND last_completed_run_id = :checkpoint_owner_run_id" if checkpoint_owner_run_id else ""
-    query_params_by_name = {"canonical_api_base": canonical_api_base}
-    if seed_resource_type:
-        query_params_by_name["seed_resource_type"] = seed_resource_type
-    if checkpoint_owner_run_id:
-        query_params_by_name["checkpoint_owner_run_id"] = checkpoint_owner_run_id
-    deleted_count = await db.status(
-        f"""
-        DELETE FROM {_qt(_schema(), ProviderDirectoryReverseLookupCheckpoint.__tablename__)}
-         WHERE canonical_api_base = :canonical_api_base
-           {seed_type_filter}
-           {owner_filter};
-        """,
-        **query_params_by_name,
-    )
-    return int(deleted_count or 0)
-
-
-def _reverse_lookup_checkpoint_source_ids(
-    options: ScanPractitionerRoleFetchOptions,
-) -> list[str]:
-    return list(options.seed_source_ids or options.existing_seed_source_ids or ())
-
-
-def _reverse_lookup_checkpoint_role_match_sql(
-    role_alias: str,
-    checkpoint_alias: str,
-) -> str:
-    practitioner_match = _sql_ref_matches_resource(
-        f"{role_alias}.practitioner_ref",
-        "Practitioner",
-        f"{checkpoint_alias}.seed_resource_id",
-    )
-    organization_match = _sql_ref_matches_resource(
-        f"{role_alias}.organization_ref",
-        "Organization",
-        f"{checkpoint_alias}.seed_resource_id",
-    )
-    location_match = _sql_ref_matches_resource(
-        "location_ref.value",
-        "Location",
-        f"{checkpoint_alias}.seed_resource_id",
-    )
-    return f"""
-        (
-            ({checkpoint_alias}.seed_resource_type = 'Practitioner' AND {practitioner_match})
-         OR ({checkpoint_alias}.seed_resource_type = 'Organization' AND {organization_match})
-         OR (
-                {checkpoint_alias}.seed_resource_type = 'Location'
-            AND EXISTS (
-                SELECT 1
-                  FROM jsonb_array_elements_text(
-                           COALESCE({role_alias}.location_refs::jsonb, '[]'::jsonb)
-                       ) AS location_ref(value)
-                 WHERE {location_match}
-            )
-         )
-        )
-    """
-
-
-async def _mark_checkpointed_reverse_lookup_roles_seen(
-    options: ScanPractitionerRoleFetchOptions,
-) -> int:
-    """Keep earlier reverse-lookup rows visible to stale cleanup during resumption."""
-    if not options.resume_completed_seeds or not options.run_id:
-        return 0
-    source_ids = _reverse_lookup_checkpoint_source_ids(options)
-    canonical_api_base = _canonical_base(
-        (options.source or {}).get("canonical_api_base") or (options.source or {}).get("api_base")
-    )
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        options.source or {},
-        options.run_id,
-    )
-    if not source_ids or not canonical_api_base or not checkpoint_owner_run_id:
-        return 0
-    role_ref = _qt(_schema(), ProviderDirectoryPractitionerRole.__tablename__)
-    checkpoint_ref = _qt(_schema(), ProviderDirectoryReverseLookupCheckpoint.__tablename__)
-    seen_ref = _qt(_schema(), options.seen_table or PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE)
-    role_match_sql = _reverse_lookup_checkpoint_role_match_sql("role", "checkpoint")
-    run_filter = "" if options.seen_table else "ON CONFLICT (run_id, resource_type, source_id, resource_id) DO NOTHING"
-    await db.status(
-        f"""
-        UPDATE {role_ref} AS role
-           SET last_seen_run_id = :run_id,
-               updated_at = now()
-          FROM {checkpoint_ref} AS checkpoint
-         WHERE role.source_id = ANY(CAST(:source_ids AS varchar[]))
-           AND checkpoint.canonical_api_base = :canonical_api_base
-           AND checkpoint.last_completed_run_id = :checkpoint_owner_run_id
-           AND {role_match_sql};
-        """,
-        run_id=options.run_id,
-        source_ids=source_ids,
-        canonical_api_base=canonical_api_base,
-        checkpoint_owner_run_id=checkpoint_owner_run_id,
-    )
-    return int(
-        await db.status(
-            f"""
-            INSERT INTO {seen_ref} (run_id, resource_type, source_id, resource_id)
-            SELECT DISTINCT :run_id,
-                            'PractitionerRole',
-                            role.source_id,
-                            role.resource_id
-              FROM {role_ref} AS role
-              JOIN {checkpoint_ref} AS checkpoint
-                ON checkpoint.canonical_api_base = :canonical_api_base
-               AND checkpoint.last_completed_run_id = :checkpoint_owner_run_id
-               AND {role_match_sql}
-             WHERE role.source_id = ANY(CAST(:source_ids AS varchar[]))
-            {run_filter};
-            """,
-            run_id=options.run_id,
-            source_ids=source_ids,
-            canonical_api_base=canonical_api_base,
-            checkpoint_owner_run_id=checkpoint_owner_run_id,
-        )
-        or 0
-    )
-
-
-def _postal_checkpoint_seen_params(
-    source_record: dict[str, Any],
-    source_ids: list[str],
-    run_id: str | None,
-) -> dict[str, Any] | None:
-    canonical_api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        source_record,
-        run_id,
-    )
-    if not run_id or not source_ids or not canonical_api_base or not checkpoint_owner_run_id:
-        return None
-    return {
-        "run_id": run_id,
-        "source_ids": source_ids,
-        "canonical_api_base": canonical_api_base,
-        "checkpoint_owner_run_id": checkpoint_owner_run_id,
-        "checkpoint_type": _uhc_role_postal_checkpoint_type(source_record),
-    }
-
-
-async def _mark_postal_checkpointed_roles_seen(
-    source_record: dict[str, Any],
-    source_ids: list[str],
-    run_id: str | None,
-    seen_table: str | None,
-) -> int:
-    """Preserve prior ZIP-partition rows during a resumed stale-cleanup run."""
-    query_params_by_name = _postal_checkpoint_seen_params(
-        source_record,
-        source_ids,
-        run_id,
-    )
-    if query_params_by_name is None:
-        return 0
-    role_ref = _qt(_schema(), ProviderDirectoryPractitionerRole.__tablename__)
-    checkpoint_ref = _qt(_schema(), ProviderDirectoryReverseLookupCheckpoint.__tablename__)
-    seen_ref = _qt(_schema(), seen_table or PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE)
-    checkpoint_exists_sql = f"""
-        EXISTS (
-            SELECT 1
-              FROM {checkpoint_ref} AS checkpoint
-             WHERE checkpoint.canonical_api_base = :canonical_api_base
-               AND checkpoint.last_completed_run_id = :checkpoint_owner_run_id
-               AND checkpoint.seed_resource_type = :checkpoint_type
-        )
-    """
-    run_conflict_sql = "" if seen_table else "ON CONFLICT (run_id, resource_type, source_id, resource_id) DO NOTHING"
-    await db.status(
-        f"""
-        UPDATE {role_ref} AS role
-           SET last_seen_run_id = :run_id,
-               updated_at = now()
-         WHERE role.source_id = ANY(CAST(:source_ids AS varchar[]))
-           AND {checkpoint_exists_sql};
-        """,
-        **query_params_by_name,
-    )
-    return int(
-        await db.status(
-            f"""
-            INSERT INTO {seen_ref} (run_id, resource_type, source_id, resource_id)
-            SELECT :run_id, 'PractitionerRole', role.source_id, role.resource_id
-              FROM {role_ref} AS role
-             WHERE role.source_id = ANY(CAST(:source_ids AS varchar[]))
-               AND {checkpoint_exists_sql}
-            {run_conflict_sql};
-            """,
-            **query_params_by_name,
-        )
-        or 0
-    )
 
 
 def _q(identifier: str) -> str:
@@ -8613,117 +8661,6 @@ def _sql_reference_resource_id(ref_expr: str, resource_type: str) -> str:
     return profile_artifact.fhir_reference_resource_id_sql(ref_expr, resource_type)
 
 
-def _now() -> datetime.datetime:
-    return datetime.datetime.utcnow()
-
-
-def _normalize_import_id(raw: str | None) -> str:
-    raw = raw or os.getenv("HLTHPRT_IMPORT_ID_OVERRIDE")
-    if raw:
-        cleaned = "".join(ch for ch in str(raw) if ch.isalnum())
-        if cleaned:
-            return cleaned[:32]
-    return _now().strftime("%Y%m%d%H%M%S")
-
-
-def _clean_text(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
-
-
-def _normalize_state_code(value: Any) -> str | None:
-    text = _clean_text(value)
-    if not text:
-        return None
-    upper = text.upper()
-    if re.fullmatch(r"[A-Z]{2}", upper):
-        return upper
-    if re.fullmatch(r"\d{1,2}", upper):
-        return US_STATE_FIPS_TO_ABBR.get(upper.zfill(2))
-    return None
-
-
-def _normalize_state_name(value: Any) -> str | None:
-    text = _clean_text(value)
-    if not text:
-        return None
-    if re.fullmatch(r"\d{1,2}", text):
-        return _normalize_state_code(text)
-    return text
-
-
-def _normalize_country_code(value: Any) -> str | None:
-    text = _clean_text(value)
-    if not text:
-        return None
-    token = re.sub(r"[^A-Za-z0-9]+", "", text).upper()
-    if token in {"US", "USA", "UNITEDSTATES", "UNITEDSTATESOFAMERICA", "840", "001"}:
-        return "US"
-    if re.fullmatch(r"[A-Z]{2}", token):
-        return token
-    return text.upper()
-
-
-def _format_coordinate(value: float) -> str:
-    return f"{value:.8f}".rstrip("0").rstrip(".")
-
-
-def _is_plausible_us_coordinate_pair(latitude: float, longitude: float) -> bool:
-    return (
-        (24 <= latitude <= 50 and -125 <= longitude <= -66)
-        or (51 <= latitude <= 72 and -180 <= longitude <= -129)
-        or (18 <= latitude <= 23 and -161 <= longitude <= -154)
-        or (17 <= latitude <= 19 and -68 <= longitude <= -64)
-        or (13 <= latitude <= 16 and 144 <= longitude <= 146)
-        or (-15 <= latitude <= -10 and -171 <= longitude <= -168)
-    )
-
-
-def _is_usable_coordinate_pair(latitude: float, longitude: float, country_code: str | None) -> bool:
-    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-        return False
-    if abs(latitude) < 0.0000001 and abs(longitude) < 0.0000001:
-        return False
-    if not country_code or country_code == "US":
-        return _is_plausible_us_coordinate_pair(latitude, longitude)
-    return True
-
-
-def _parse_coordinate_number(value: Any) -> float | None:
-    text = _clean_text(value)
-    if not text:
-        return None
-    try:
-        parsed = float(text)
-    except TypeError, ValueError:
-        return None
-    if not math.isfinite(parsed):
-        return None
-    return parsed
-
-
-def _normalize_fhir_position(
-    position: dict[str, Any],
-    *,
-    country_code: str | None,
-) -> tuple[str | None, str | None]:
-    latitude = _parse_coordinate_number(position.get("latitude"))
-    longitude = _parse_coordinate_number(position.get("longitude"))
-    if latitude is None or longitude is None:
-        return None, None
-
-    candidates = [(latitude, longitude)]
-    if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
-        candidates.extend((latitude / divisor, longitude / divisor) for divisor in (1_000_000, 10_000_000))
-
-    for candidate_latitude, candidate_longitude in candidates:
-        if _is_usable_coordinate_pair(candidate_latitude, candidate_longitude, country_code):
-            return _format_coordinate(candidate_latitude), _format_coordinate(candidate_longitude)
-    return None, None
-
-
 def _state_fips_restore_sql(value_sql: str) -> str:
     cases = "\n".join(
         f"                    WHEN '{fips}' THEN '{abbr}'" for fips, abbr in sorted(US_STATE_FIPS_TO_ABBR.items())
@@ -8755,3335 +8692,6 @@ def _country_restore_sql(value_sql: str) -> str:
 
 def _country_restore_default_us_sql(value_sql: str) -> str:
     return f"COALESCE(NULLIF(({_country_restore_sql(value_sql)}), ''), 'US')"
-
-
-def _bool_from_seed(value: Any) -> bool | None:
-    if value is None:
-        return None
-    if isinstance(value, bool):
-        return value
-    text = str(value).strip().lower()
-    if text in {"1", "true", "yes", "y"}:
-        return True
-    if text in {"0", "false", "no", "n"}:
-        return False
-    return None
-
-
-def _canonical_base(api_base: str | None) -> str | None:
-    text = _clean_text(api_base)
-    if not text or text.upper() == "N/A":
-        return None
-    parsed = urllib.parse.urlsplit(text)
-    if not parsed.scheme or not parsed.netloc:
-        return text.rstrip("/")
-    path = parsed.path.rstrip("/")
-    return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), path, "", ""))
-
-
-FHIR_URL_IDENTITY_MAX_LENGTH = 2048
-FHIR_URL_IDENTITY_INPUT_MAX_LENGTH = 65536
-FHIR_SENSITIVE_PATH_KEYS = frozenset(
-    {
-        "access-token",
-        "access_token",
-        "api-key",
-        "api_key",
-        "apikey",
-        "authorization",
-        "client-secret",
-        "client_secret",
-        "credential",
-        "key",
-        "password",
-        "secret",
-        "subscription-key",
-        "subscription_key",
-        "token",
-    }
-)
-
-
-def _sanitized_fhir_url_path(path: str) -> str:
-    """Remove matrix parameters and named credential path segments."""
-
-    sanitized_segments: list[str] = []
-    should_skip_credential_value = False
-    for raw_segment in path.split("/"):
-        segment = raw_segment.split(";", 1)[0]
-        if should_skip_credential_value:
-            should_skip_credential_value = False
-            continue
-        decoded = urllib.parse.unquote(segment).strip().lower()
-        key, separator, _value = decoded.partition("=")
-        if key in FHIR_SENSITIVE_PATH_KEYS:
-            should_skip_credential_value = not separator
-            continue
-        sanitized_segments.append(segment)
-    return "/".join(sanitized_segments)
-
-
-def _sanitized_fhir_url_identity(url: str | None) -> str | None:
-    """Return a persistence-safe URL identity without credentials or query values."""
-
-    text = _clean_text(url)
-    if not text or len(text) > FHIR_URL_IDENTITY_INPUT_MAX_LENGTH:
-        return None
-    try:
-        parsed = urllib.parse.urlsplit(text)
-        port = parsed.port
-    except ValueError:
-        return None
-    sanitized_path = _sanitized_fhir_url_path(parsed.path)
-    if parsed.scheme and not parsed.hostname:
-        sanitized = urllib.parse.urlunsplit((parsed.scheme.lower(), "", sanitized_path, "", ""))
-        return _profile_text(sanitized, max_length=FHIR_URL_IDENTITY_MAX_LENGTH)
-    if not parsed.scheme or not parsed.hostname:
-        return _profile_text(
-            sanitized_path,
-            max_length=FHIR_URL_IDENTITY_MAX_LENGTH,
-        )
-    hostname = parsed.hostname.lower()
-    if ":" in hostname and not hostname.startswith("["):
-        hostname = f"[{hostname}]"
-    netloc = f"{hostname}:{port}" if port is not None else hostname
-    sanitized = urllib.parse.urlunsplit((parsed.scheme.lower(), netloc, sanitized_path, "", ""))
-    return _profile_text(sanitized, max_length=FHIR_URL_IDENTITY_MAX_LENGTH)
-
-
-def _sanitized_fhir_meta_codings(value: Any) -> list[dict[str, Any]]:
-    """Keep a bounded, replay-safe projection of FHIR Meta codings."""
-
-    coding_values = [value] if isinstance(value, dict) else value
-    if not isinstance(coding_values, list):
-        return []
-    codings: list[dict[str, Any]] = []
-    for coding in coding_values[:32]:
-        if not isinstance(coding, dict):
-            continue
-        coding_by_field = {
-            "system": _sanitized_fhir_url_identity(coding.get("system")),
-            "version": _profile_text(coding.get("version"), max_length=256),
-            "code": _profile_text(coding.get("code"), max_length=256),
-            "display": _profile_text(coding.get("display")),
-            "userSelected": (coding.get("userSelected") if isinstance(coding.get("userSelected"), bool) else None),
-        }
-        cleaned_coding_by_field = {
-            key: field_value for key, field_value in coding_by_field.items() if field_value is not None
-        }
-        if cleaned_coding_by_field:
-            codings.append(cleaned_coding_by_field)
-    return codings
-
-
-def _sanitized_fhir_meta(value: Any) -> dict[str, Any] | None:
-    """Return the reviewed subset of FHIR Meta without replayable URLs."""
-
-    if not isinstance(value, dict):
-        return None
-    profile_values = value.get("profile")
-    if isinstance(profile_values, str):
-        profile_values = [profile_values]
-    profiles = []
-    if isinstance(profile_values, list):
-        for profile in profile_values[:32]:
-            sanitized = _sanitized_fhir_url_identity(profile)
-            if sanitized:
-                profiles.append(sanitized)
-    meta_by_field = {
-        "versionId": _profile_text(value.get("versionId"), max_length=256),
-        "lastUpdated": _profile_text(value.get("lastUpdated"), max_length=64),
-        "source": _sanitized_fhir_url_identity(value.get("source")),
-        "profile": profiles or None,
-        "security": _sanitized_fhir_meta_codings(value.get("security")) or None,
-        "tag": _sanitized_fhir_meta_codings(value.get("tag")) or None,
-    }
-    cleaned_meta_by_field = {key: field_value for key, field_value in meta_by_field.items() if field_value is not None}
-    return cleaned_meta_by_field or None
-
-
-def _fhir_acquisition_fields(
-    resource: dict[str, Any],
-    acquisition: FHIRAcquisitionContext | None,
-) -> dict[str, Any]:
-    return {
-        "fhir_meta": _sanitized_fhir_meta(resource.get("meta")),
-        "fhir_self_url": _sanitized_fhir_url_identity(acquisition.self_url if acquisition else None),
-        "fhir_fetch_url": _sanitized_fhir_url_identity(acquisition.fetch_url if acquisition else None),
-        "fhir_fetch_mode": acquisition.fetch_mode if acquisition else None,
-    }
-
-
-def _parent_base_url(api_base: str) -> str | None:
-    parsed = urllib.parse.urlsplit(api_base)
-    if not parsed.scheme or not parsed.netloc:
-        return None
-    path = parsed.path.rstrip("/")
-    if not path or path == "/":
-        return None
-    parent = path.rsplit("/", 1)[0] or ""
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parent.rstrip("/"), "", ""))
-
-
-def _resource_or_metadata_parent_base(api_base: str | None) -> str | None:
-    canonical = _canonical_base(api_base)
-    if not canonical:
-        return None
-    parsed = urllib.parse.urlsplit(canonical)
-    if not parsed.scheme or not parsed.netloc:
-        return None
-    segments = [segment for segment in parsed.path.strip("/").split("/") if segment]
-    last_segment = segments[-1].lower() if segments else ""
-    if (
-        last_segment == "metadata"
-        or last_segment in FHIR_RESOURCE_PATH_SEGMENTS
-        or last_segment in FHIR_RESOURCE_TEMPLATE_PATH_SEGMENTS
-    ):
-        return _parent_base_url(canonical)
-    return None
-
-
-def _rebased_derived_endpoint_fields(
-    row: dict[str, Any],
-    endpoint_overrides: dict[str, Any],
-    previous_api_base: str,
-    normalized_api_base: str,
-) -> dict[str, Any]:
-    rebased_fields_by_name = dict(endpoint_overrides)
-    normalized_fields_by_name = _source_override_endpoint_fields(normalized_api_base)
-    previous_base = _canonical_base(previous_api_base)
-    for endpoint_field, normalized_endpoint in normalized_fields_by_name.items():
-        current_endpoint = (
-            rebased_fields_by_name.get(endpoint_field)
-            if endpoint_field in rebased_fields_by_name
-            else row.get(endpoint_field)
-        )
-        canonical_endpoint = _canonical_base(current_endpoint)
-        is_derived_from_previous = bool(
-            previous_base
-            and canonical_endpoint
-            and (canonical_endpoint == previous_base or canonical_endpoint.startswith(previous_base.rstrip("/") + "/"))
-        )
-        if not canonical_endpoint or is_derived_from_previous:
-            rebased_fields_by_name[endpoint_field] = normalized_endpoint
-    return rebased_fields_by_name
-
-
-def _append_unique(values: list[str], value: str | None) -> None:
-    if value and value not in values:
-        values.append(value)
-
-
-def _candidate_base_urls(source_record: dict[str, Any]) -> list[str]:
-    candidates: list[str] = []
-
-    def add(raw_url: str | None) -> None:
-        """Add one normalized candidate base URL without duplicates."""
-        api_base = _canonical_base(raw_url)
-        if not api_base:
-            return
-        parsed = urllib.parse.urlsplit(api_base)
-        if not parsed.scheme or not parsed.netloc:
-            return
-        _append_unique(candidates, api_base)
-        segments = [segment for segment in parsed.path.strip("/").split("/") if segment]
-        last_segment = segments[-1].lower() if segments else ""
-        if last_segment == "metadata":
-            _append_unique(candidates, _parent_base_url(api_base))
-            return
-        if (
-            last_segment in FHIR_RESOURCE_PATH_SEGMENTS
-            or last_segment in FHIR_RESOURCE_TEMPLATE_PATH_SEGMENTS
-            or last_segment in FHIR_BASE_TRAILING_PATH_SEGMENTS
-        ):
-            _append_unique(candidates, _parent_base_url(api_base))
-
-    add(source_record.get("api_base"))
-    for field_name in (
-        "endpoint_insurance_plan",
-        "endpoint_practitioner",
-        "endpoint_practitioner_role",
-        "endpoint_organization",
-        "endpoint_organization_affiliation",
-        "endpoint_location",
-        "endpoint_healthcare_service",
-        "endpoint_network",
-        "endpoint_endpoint",
-    ):
-        add(source_record.get(field_name))
-    return candidates
-
-
-def _candidate_metadata_urls(
-    source_record: dict[str, Any],
-) -> list[tuple[str, str]]:
-    if _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base")) == humana.API_BASE:
-        return [(humana.API_BASE, HUMANA_PROVIDER_DIRECTORY_METADATA_URL)]
-    census_contract = current_version_census_contract(source_record)
-    if census_contract is not None:
-        api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        if api_base is None:
-            return []
-        return [
-            (api_base, f"{api_base}/metadata?_format=json"),
-            (api_base, f"{api_base}/metadata"),
-        ]
-    metadata_url_pairs: list[tuple[str, str]] = []
-    seen_metadata_urls: set[str] = set()
-    metadata = _source_metadata(source_record)
-    for explicit_url in (
-        metadata.get("provider_directory_confirmed_metadata_url"),
-        metadata.get("metadata_url"),
-    ):
-        metadata_url = _clean_text(explicit_url)
-        if not metadata_url or metadata_url in seen_metadata_urls:
-            continue
-        metadata_base = _provider_directory_base_from_metadata_url(metadata_url)
-        api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-        candidate_base = _canonical_base(metadata_base or api_base)
-        if not candidate_base:
-            continue
-        metadata_url_pairs.append((candidate_base, metadata_url))
-        seen_metadata_urls.add(metadata_url)
-    for api_base in _candidate_base_urls(source_record):
-        for candidate_url in (
-            f"{api_base}/metadata?_format=json",
-            f"{api_base}/metadata",
-        ):
-            if candidate_url in seen_metadata_urls:
-                continue
-            metadata_url_pairs.append((api_base, candidate_url))
-            seen_metadata_urls.add(candidate_url)
-    return metadata_url_pairs
-
-
-def _is_placeholder_url(value: str | None) -> bool:
-    text = (value or "").strip()
-    if not text or text.upper() in {"N/A", "NA", "NONE", "NULL", "UNCONFIRMED", "TBD"}:
-        return True
-    lowered = text.lower()
-    return (
-        "may need query parameter" in lowered
-        or "http 400" in lowered
-        or "http 404" in lowered
-        or "not a direct endpoint" in lowered
-        or "unreachable" in lowered
-    )
-
-
-def _max_page_count() -> int:
-    return max(1, DEFAULT_MAX_PAGE_COUNT)
-
-
-def _bounded_page_count(page_count: int) -> int:
-    return max(1, min(int(page_count or 1), _max_page_count()))
-
-
-def _positive_int(value: Any) -> int | None:
-    try:
-        number = int(value)
-    except TypeError, ValueError:
-        return None
-    return number if number > 0 else None
-
-
-def _metadata_resource_page_count_cap(source: dict[str, Any], resource_type: str) -> int | None:
-    metadata = _source_metadata(source)
-    raw_caps = metadata.get("provider_directory_resource_page_count_caps") or metadata.get(
-        "provider_directory_page_count_caps"
-    )
-    if isinstance(raw_caps, dict):
-        for key in (resource_type, resource_type.lower()):
-            if key in raw_caps and (cap := _positive_int(raw_caps.get(key))):
-                return cap
-    raw_resource = metadata.get("provider_directory_resource_page_count_cap")
-    if isinstance(raw_resource, dict):
-        for key in (resource_type, resource_type.lower()):
-            if key in raw_resource and (cap := _positive_int(raw_resource.get(key))):
-                return cap
-    return None
-
-
-def _source_resource_page_count(source: dict[str, Any], resource_type: str, page_count: int) -> int:
-    bounded_count = _bounded_page_count(page_count)
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    hard_cap = PROVIDER_DIRECTORY_RESOURCE_PAGE_COUNT_CAPS.get((api_base or "", resource_type))
-    metadata_cap = _metadata_resource_page_count_cap(source, resource_type)
-    if api_base == anthem.API_BASE and resource_type == "PractitionerRole" and metadata_cap == 500:
-        metadata_cap = anthem.PAGE_COUNT_CAPS[resource_type]
-    caps = [cap for cap in (hard_cap, metadata_cap) if cap]
-    if not caps:
-        return bounded_count
-    return max(1, min(bounded_count, min(caps)))
-
-
-def _source_full_refresh_page_count(
-    source: dict[str, Any],
-    page_count: int,
-    per_resource_limit: int,
-    page_limit: int,
-) -> int:
-    if per_resource_limit > 0 or page_limit > 0:
-        return page_count
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    preferred_count = PREFERRED_FULL_REFRESH_PAGE_COUNT_BY_BASE.get(api_base or "")
-    if _is_amerihealth_caritas_provider_api_base(api_base):
-        preferred_count = 250
-    if not preferred_count:
-        return page_count
-    return max(page_count, _bounded_page_count(preferred_count))
-
-
-def _source_resource_timeout(source: dict[str, Any], resource_type: str, timeout: int) -> int:
-    base_timeout = max(int(timeout or 0), 1)
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    min_timeout = SOURCE_RESOURCE_TIMEOUT_MIN_SECONDS.get((api_base or "", resource_type))
-    if min_timeout is None:
-        return base_timeout
-    return max(base_timeout, min_timeout)
-
-
-def _source_supported_resource_types(source: dict[str, Any]) -> set[str] | None:
-    configured_resources = _source_metadata(source).get("provider_directory_supported_resources")
-    if not isinstance(configured_resources, list):
-        api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-        if api_base == MAINE_PROVIDER_DIRECTORY_BASE:
-            return set(MAINE_SUPPORTED_RESOURCES)
-        return None
-    return {
-        resource_type
-        for resource_type in (_clean_text(value) for value in configured_resources)
-        if resource_type in DEFAULT_RESOURCES
-    }
-
-
-def _source_fully_enumerable_resource_types(
-    source: dict[str, Any],
-) -> set[str] | None:
-    configured_resources = _source_metadata(source).get("provider_directory_fully_enumerable_resources")
-    if not isinstance(configured_resources, list):
-        return None
-    return {
-        resource_type
-        for resource_type in (_clean_text(value) for value in configured_resources)
-        if resource_type in DEFAULT_RESOURCES
-    }
-
-
-def _source_coverage_mode(source: dict[str, Any]) -> str | None:
-    return _clean_text(_source_metadata(source).get("provider_directory_coverage_mode"))
-
-
-PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON = "coverage_mode_probe_only"
-
-
-def _last_updated_partition_resource_configs(
-    source: dict[str, Any],
-) -> dict[str, Any]:
-    raw_config = _source_metadata(source).get(LAST_UPDATED_PARTITION_METADATA_KEY)
-    if not isinstance(raw_config, dict) or raw_config.get("enabled") is not True:
-        return {}
-    resources = raw_config.get("resources")
-    return dict(resources) if isinstance(resources, dict) else {}
-
-
-def _partition_end_value(
-    configured_end: Any,
-) -> tuple[datetime.datetime | None, str]:
-    if configured_end == "resolved_now":
-        return None, "resolved_now"
-    return parse_utc_instant(configured_end), "fixed"
-
-
-def _partition_ceiling_value(raw_ceiling: Any) -> int:
-    if isinstance(raw_ceiling, bool) or not isinstance(raw_ceiling, int) or raw_ceiling <= 0:
-        raise ValueError("ceiling_must_be_positive_integer")
-    return raw_ceiling
-
-
-def _partition_width_value(raw_seconds: Any) -> datetime.timedelta:
-    if isinstance(raw_seconds, bool) or not isinstance(raw_seconds, (int, float)) or raw_seconds <= 0:
-        raise ValueError("minimum_width_seconds_must_be_positive")
-    return datetime.timedelta(seconds=raw_seconds)
-
-
-def _partition_boundary_precision_value(raw_seconds: Any) -> datetime.timedelta:
-    if raw_seconds is None:
-        return datetime.timedelta(microseconds=1)
-    return _partition_width_value(raw_seconds)
-
-
-def _partition_page_count(raw_page_count: Any, ceiling: int) -> int:
-    if (
-        isinstance(raw_page_count, bool)
-        or not isinstance(raw_page_count, int)
-        or raw_page_count <= 0
-        or raw_page_count > ceiling
-    ):
-        raise ValueError("page_count_must_be_positive_and_at_most_ceiling")
-    return raw_page_count
-
-
-def _partition_maximum_pages(
-    raw_maximum_pages: Any,
-    ceiling: int,
-) -> int | None:
-    if raw_maximum_pages is None:
-        return None
-    if (
-        isinstance(raw_maximum_pages, bool)
-        or not isinstance(raw_maximum_pages, int)
-        or raw_maximum_pages <= 0
-        or raw_maximum_pages > ceiling
-    ):
-        raise ValueError("maximum_pages_per_window_invalid")
-    return raw_maximum_pages
-
-
-def _partition_volatile_paths(raw_paths: Any) -> tuple[str, ...]:
-    if not isinstance(raw_paths, list) or not all(isinstance(path, str) for path in raw_paths):
-        raise ValueError("volatile_metadata_paths_must_be_string_list")
-    return tuple(raw_paths)
-
-
-def _build_partition_config(
-    resource_settings: dict[str, Any],
-) -> LastUpdatedPartitionConfig:
-    partition_start = parse_utc_instant(resource_settings["start"])
-    partition_end, end_mode = _partition_end_value(resource_settings["end"])
-    ceiling = _partition_ceiling_value(resource_settings["ceiling"])
-    minimum_width = _partition_width_value(resource_settings["minimum_width_seconds"])
-    boundary_precision = _partition_boundary_precision_value(resource_settings.get("boundary_precision_seconds"))
-    page_count = _partition_page_count(
-        resource_settings.get("page_count", min(100, ceiling)),
-        ceiling,
-    )
-    volatile_paths = _partition_volatile_paths(resource_settings.get("volatile_metadata_paths", []))
-    maximum_pages = _partition_maximum_pages(
-        resource_settings.get("maximum_pages_per_window"),
-        ceiling,
-    )
-    if partition_end is not None and partition_start >= partition_end:
-        raise ValueError("start_must_precede_end")
-    partition_config = LastUpdatedPartitionConfig(
-        start=partition_start,
-        end=partition_end,
-        end_mode=end_mode,
-        ceiling=ceiling,
-        minimum_width=minimum_width,
-        boundary_precision=boundary_precision,
-        page_count=page_count,
-        volatile_metadata_paths=volatile_paths,
-        maximum_pages_per_window=maximum_pages,
-        versioned_search_limit=capped_partition.search_limit(resource_settings, ceiling),
-        census_mode=leaf_census.mode(resource_settings),
-    )
-    validation_end = partition_end or (partition_start + minimum_width)
-    PartitionPlan.create(
-        partition_start,
-        validation_end,
-        ceiling=ceiling,
-        minimum_width=minimum_width,
-        volatile_metadata_paths=volatile_paths,
-        boundary_precision=boundary_precision,
-    )
-    return partition_config
-
-
-def _last_updated_partition_config(
-    source_record: dict[str, Any],
-    resource_type: str,
-) -> tuple[LastUpdatedPartitionConfig | None, str | None]:
-    resource_settings = _last_updated_partition_resource_configs(source_record).get(resource_type)
-    if resource_settings is None:
-        return None, "resource_not_opted_in"
-    if not isinstance(resource_settings, dict):
-        return None, "resource_config_not_object"
-    try:
-        partition_config = _build_partition_config(resource_settings)
-    except (KeyError, TypeError, ValueError, PartitionPlanError) as exc:
-        detail = str(exc) or type(exc).__name__
-        return None, f"invalid_config:{detail}"
-    return partition_config, None
-
-
-def _has_partition_configs_for_resources(
-    source_record: dict[str, Any],
-    requested_resource_types: list[str] | tuple[str, ...] | None,
-) -> bool:
-    if not requested_resource_types:
-        return False
-    return all(
-        _last_updated_partition_config(source_record, resource_type)[0] is not None
-        for resource_type in requested_resource_types
-    )
-
-
-def _resource_acquisition_blocked_reason(
-    source_record: dict[str, Any],
-    requested_resource_types: list[str] | tuple[str, ...] | None = None,
-) -> str | None:
-    """Return the catalog safety reason that forbids generic resource import."""
-    return source_selection.acquisition_blocked_reason(sys.modules[__name__], source_record, requested_resource_types)
-
-
-def _assert_resource_acquisition_allowed(
-    source: dict[str, Any],
-    requested_resource_types: list[str] | tuple[str, ...] | None = None,
-) -> None:
-    blocked_reason = _resource_acquisition_blocked_reason(
-        source,
-        requested_resource_types,
-    )
-    if blocked_reason is None:
-        return
-    source_id = _clean_text(source.get("source_id")) or "unknown-source"
-    raise RuntimeError(f"provider_directory_resource_acquisition_blocked:{source_id}:{blocked_reason}")
-
-
-def _is_aetna_medicaid_targeted_source(source: dict[str, Any]) -> bool:
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    return api_base == AETNA_PROVIDER_DIRECTORY_BASE and _source_coverage_mode(source) == "targeted"
-
-
-def _is_aetna_medicaid_targeted_search(search_url: str) -> bool:
-    parsed_url = urllib.parse.urlsplit(search_url)
-    query_names = {
-        query_name.lower().split(":", 1)[0]
-        for query_name, _query_value in urllib.parse.parse_qsl(
-            parsed_url.query,
-            keep_blank_values=True,
-        )
-    }
-    has_npi = bool({"identifier", "npi"}.intersection(query_names))
-    has_name = bool({"name", "family", "given"}.intersection(query_names))
-    has_location = bool(
-        {
-            "location",
-            "address",
-            "address-city",
-            "address-state",
-            "address-postalcode",
-        }.intersection(query_names)
-    )
-    return has_npi or (has_name and has_location)
-
-
-def _aetna_medicaid_targeted_search_error(
-    source: dict[str, Any],
-    search_urls: list[str],
-) -> str | None:
-    if not _is_aetna_medicaid_targeted_source(source):
-        return None
-    if search_urls and all(_is_aetna_medicaid_targeted_search(search_url) for search_url in search_urls):
-        return None
-    return AETNA_MEDICAID_TARGETED_QUERY_REQUIRED_ERROR
-
-
-def _url_with_count(url: str, page_count: int) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    if not any(key == "_count" for key, _value in query_items):
-        query_items.append(("_count", str(_bounded_page_count(page_count))))
-    query = urllib.parse.urlencode(query_items, doseq=True)
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
-
-
-def _source_pagination_start_url(source: dict[str, Any], url: str) -> str:
-    return source_selection.pagination_start_url(sys.modules[__name__], source, url)
-
-
-def _resource_start_url(source_record: dict[str, Any], resource_type: str, *, page_count: int) -> str | None:
-    supported_resource_types = _source_supported_resource_types(source_record)
-    if supported_resource_types is not None and resource_type not in supported_resource_types:
-        return None
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    # This collection rejects _count.
-    if api_base == INDEPENDENCE_PROVIDER_DIRECTORY_BASE and resource_type == "Endpoint":
-        return f"{api_base}/Endpoint"
-    resource_page_count = _source_resource_page_count(
-        source_record,
-        resource_type,
-        page_count,
-    )
-    endpoint_field = RESOURCE_ENDPOINT_FIELDS.get(resource_type)
-    endpoint = _clean_text(source_record.get(endpoint_field)) if endpoint_field else None
-    if api_base == anthem.API_BASE:
-        return anthem.start_url(
-            resource_type, resource_page_count, endpoint if endpoint and not _is_placeholder_url(endpoint) else None
-        )
-    census_contract = current_version_census_contract(source_record)
-    if census_contract is not None:
-        if resource_type not in census_contract.resources:
-            return None
-        return census_contract.start_url(resource_type, resource_page_count)
-    if endpoint and not _is_placeholder_url(endpoint):
-        parsed = urllib.parse.urlsplit(endpoint)
-        if parsed.scheme and parsed.netloc:
-            return _source_pagination_start_url(
-                source_record,
-                _url_with_count(endpoint, resource_page_count),
-            )
-        if api_base:
-            return _source_pagination_start_url(
-                source_record,
-                _url_with_count(
-                    urllib.parse.urljoin(api_base.rstrip("/") + "/", endpoint),
-                    resource_page_count,
-                ),
-            )
-    if not api_base:
-        return None
-    return _source_pagination_start_url(
-        source_record,
-        _url_with_count(f"{api_base}/{resource_type}", resource_page_count),
-    )
-
-
-SCAN_SEARCH_ALPHABET = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-# Optum treats blank and comma-only searches as unfiltered and returns HTTP 500
-# for apostrophes. Space, hyphen, and period work after a nonempty prefix.
-UHC_NAME_ROOT_ALPHABET = tuple(string.ascii_uppercase + string.digits)
-UHC_TEXT_SEARCH_ALPHABET = tuple(string.ascii_uppercase + string.digits + " -.")
-UHC_POSTAL_ROOT_ALPHABET = tuple("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-UHC_ADAPTIVE_PARTITION_TOTAL_CAP = 10000
-UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH = 4
-UHC_ROLE_POSTAL_CHECKPOINT_TYPE = "PractitionerRolePostalPrefix"
-UHC_PARTITION_CHECKPOINT_TYPE = "UHCPartition"
-UHC_PLAN_GRAPH_STRATEGY_VERSION = "provider-directory-uhc-plan-graph-v1"
-UHC_PLAN_GRAPH_FETCH_MODE = "plan_graph"
-UHC_PLAN_GRAPH_INCOMPLETE_ERROR = "provider_directory_uhc_plan_graph_incomplete"
-UHC_PLAN_GRAPH_RESOURCE_TYPES = frozenset(UHC_SUPPORTED_RESOURCES)
-
-
-def _scan_partition_values(resource_type: str) -> tuple[tuple[str, str], ...]:
-    if resource_type == "Practitioner":
-        two_letter_prefixes = tuple(
-            ("family", first + second) for first in SCAN_SEARCH_ALPHABET for second in SCAN_SEARCH_ALPHABET
-        )
-        exact_single_letters = tuple(("family:exact", letter) for letter in SCAN_SEARCH_ALPHABET)
-        apostrophe_prefixes = tuple(("family", letter + "'") for letter in SCAN_SEARCH_ALPHABET)
-        return two_letter_prefixes + exact_single_letters + apostrophe_prefixes
-    if resource_type == "Organization":
-        letter_prefixes = tuple(
-            ("name", first + second) for first in SCAN_SEARCH_ALPHABET for second in SCAN_SEARCH_ALPHABET
-        )
-        numeric_prefixes = tuple(("name", digit) for digit in "0123456789")
-        return letter_prefixes + numeric_prefixes
-    if resource_type == "Location":
-        return tuple(("name", value) for value in SCAN_SEARCH_ALPHABET)
-    return ()
-
-
-def _uhc_provider_directory_partition_values(resource_type: str) -> tuple[tuple[str, str], ...]:
-    if resource_type == "Practitioner":
-        return tuple(("family", prefix) for prefix in UHC_NAME_ROOT_ALPHABET)
-    if resource_type == "Organization":
-        return tuple(("name", prefix) for prefix in UHC_NAME_ROOT_ALPHABET)
-    if postal_param := uhc_scan.POSTAL_SEARCH_PARAMS.get(resource_type):
-        return tuple((postal_param, prefix) for prefix in UHC_POSTAL_ROOT_ALPHABET)
-    return ()
-
-
-def _url_with_query_item(url: str, key: str, value: str) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    query_items = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    if not any(item_key == key for item_key, _item_value in query_items):
-        query_items.append((key, value))
-    query = urllib.parse.urlencode(query_items, doseq=True)
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
-
-
-def _url_with_replaced_query_item(url: str, key: str, value: str) -> str:
-    parsed = urllib.parse.urlsplit(url)
-    query_items = [
-        (item_key, item_value)
-        for item_key, item_value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-        if item_key != key
-    ]
-    query_items.append((key, value))
-    query = urllib.parse.urlencode(query_items, doseq=True)
-    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, query, parsed.fragment))
-
-
-def _bundle_total(payload: dict[str, Any]) -> int | None:
-    total = payload.get("total")
-    try:
-        return int(total)
-    except TypeError, ValueError:
-        return None
-
-
-def _uhc_query_prefix(query_by_name: dict[str, str], parameter_name: str) -> str | None:
-    """Return a nonempty search prefix without stripping significant spaces."""
-    value = query_by_name.get(parameter_name)
-    return value if isinstance(value, str) and value else None
-
-
-def _normalized_network_reference(reference: str) -> str | None:
-    identity = _organization_reference_identity(reference)
-    if not identity:
-        return None
-    _resource_type, resource_id = identity.split("/", 1)
-    return f"Organization/{resource_id}"
-
-
-def _insurance_plan_network_references(resource: dict[str, Any]) -> list[str]:
-    """Collect direct and nested InsurancePlan network references."""
-    references = list(_references(resource.get("network")))
-    for field_name in ("plan", "coverage"):
-        for entry in resource.get(field_name) or []:
-            if isinstance(entry, dict):
-                references.extend(_references(entry.get("network")))
-    return list(dict.fromkeys(references))
-
-
-def _uhc_adaptive_partition_child_urls(
-    source_record: dict[str, Any],
-    resource_type: str,
-    url: str,
-    bundle_payload: dict[str, Any],
-) -> list[str]:
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base != UHC_PROVIDER_DIRECTORY_BASE:
-        return []
-    query_items = urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=True)
-    query_by_name = dict(query_items)
-    if _has_fhir_continuation_query(url):
-        return []
-    search_param = {"Practitioner": "family", "Organization": "name", **uhc_scan.POSTAL_SEARCH_PARAMS}.get(
-        resource_type
-    )
-    total = _bundle_total(bundle_payload)
-    prefix = _uhc_query_prefix(query_by_name, search_param or "")
-    if not search_param or total is None or total < UHC_ADAPTIVE_PARTITION_TOTAL_CAP or not prefix:
-        return []
-    if resource_type in uhc_scan.POSTAL_SEARCH_PARAMS:
-        child_prefixes = uhc_scan.postal_child_prefixes(prefix)
-    elif len(prefix) < UHC_ADAPTIVE_PARTITION_DEFAULT_MAX_PREFIX_LENGTH:
-        child_prefixes = [prefix + character for character in UHC_TEXT_SEARCH_ALPHABET]
-    else:
-        child_prefixes = []
-    return [_url_with_replaced_query_item(url, search_param, child_prefix) for child_prefix in child_prefixes]
-
-
-def _uhc_location_partition_predicate_error(
-    source_record: dict[str, Any],
-    resource_type: str,
-    url: str,
-    bundle_payload: dict[str, Any],
-) -> str | None:
-    return uhc_scan.location_partition_predicate_error(
-        sys.modules[__name__], source_record, resource_type, url, bundle_payload
-    )
-
-
-def _uhc_exact_partition_entries(
-    resource_type: str,
-    partition_start_url: str,
-    bundle_payload: dict[str, Any],
-) -> list[dict[str, Any]] | None:
-    """Keep exact parent-prefix rows while longer values move to child searches."""
-    query_by_name = dict(
-        urllib.parse.parse_qsl(
-            urllib.parse.urlsplit(partition_start_url).query,
-            keep_blank_values=True,
-        )
-    )
-    search_param = {"Practitioner": "family", "Organization": "name"}.get(resource_type)
-    if not search_param:
-        return None
-    expected_value = _uhc_query_prefix(query_by_name, search_param)
-    exact_entries: list[dict[str, Any]] = []
-    for entry in _bundle_entries(bundle_payload):
-        resource = entry.get("resource")
-        if not isinstance(resource, dict) or resource.get("resourceType") != resource_type:
-            continue
-        candidate_values: list[str | None]
-        if resource_type == "Practitioner":
-            candidate_values = [
-                _clean_text(name.get("family")) for name in resource.get("name", []) if isinstance(name, dict)
-            ]
-        else:
-            candidate_values = [
-                _clean_text(resource.get("name")),
-                *[_clean_text(alias) for alias in resource.get("alias", []) if isinstance(alias, str)],
-            ]
-        if expected_value is None:
-            is_exact_match = any(not candidate_value for candidate_value in candidate_values)
-        else:
-            expected_casefold = expected_value.casefold()
-            is_exact_match = any(
-                candidate_value is not None and candidate_value.casefold() == expected_casefold
-                for candidate_value in candidate_values
-            )
-        if is_exact_match:
-            exact_entries.append(entry)
-    return exact_entries
-
-
-def _is_uhc_role_zip_cap_hit(
-    source: dict[str, Any],
-    resource_type: str,
-    url: str,
-    payload: dict[str, Any],
-) -> bool:
-    if resource_type != "PractitionerRole" or not _is_uhc_role_postal_partition_enabled(source):
-        return False
-    query_by_name = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=True))
-    if _has_fhir_continuation_query(url):
-        return False
-    prefix = _clean_text(query_by_name.get("location.address-postalcode"))
-    return bool(
-        prefix
-        and not uhc_scan.postal_child_prefixes(prefix)
-        and (_bundle_total(payload) or 0) >= UHC_ADAPTIVE_PARTITION_TOTAL_CAP
-    )
-
-
-def _is_uhc_partition_cap_exhausted(
-    source_record: dict[str, Any],
-    url: str,
-    payload: dict[str, Any],
-) -> bool:
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base != UHC_PROVIDER_DIRECTORY_BASE:
-        return False
-    return not _has_fhir_continuation_query(url) and (_bundle_total(payload) or 0) >= UHC_ADAPTIVE_PARTITION_TOTAL_CAP
-
-
-def _is_uhc_role_postal_partition_enabled(source: dict[str, Any]) -> bool:
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if api_base != UHC_PROVIDER_DIRECTORY_BASE:
-        return False
-    return bool(DEFAULT_UHC_ROLE_POSTAL_PARTITIONS_ENABLED)
-
-
-def _uhc_partition_residual_error(
-    source_record: dict[str, Any],
-    resource_type: str,
-) -> str | None:
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base != UHC_PROVIDER_DIRECTORY_BASE:
-        return None
-    if resource_type == "PractitionerRole" and not _is_uhc_role_postal_partition_enabled(source_record):
-        return None
-    return {
-        "Practitioner": "uhc_practitioner_name_residual_unverified",
-        "PractitionerRole": "uhc_practitionerrole_residual_unverified",
-        "Organization": "uhc_organization_name_residual_unverified",
-        "Location": "uhc_location_state_residual_unverified",
-    }.get(resource_type)
-
-
-def _uhc_role_postal_checkpoint_type(
-    source_record: dict[str, Any],
-    source_ids: list[str] | tuple[str, ...] | None = None,
-) -> str:
-    scoped_source_ids = source_ids or source_record.get("_partition_checkpoint_source_ids")
-    if isinstance(scoped_source_ids, str):
-        scoped_source_ids = (scoped_source_ids,)
-    if not scoped_source_ids:
-        scoped_source_ids = (_clean_text(source_record.get("source_id")) or "canonical",)
-    scope_payload = "\x1f".join(sorted(set(scoped_source_ids)))
-    scope_hash = hashlib.sha256(scope_payload.encode("utf-8")).hexdigest()[:16]
-    return f"{UHC_ROLE_POSTAL_CHECKPOINT_TYPE}:{scope_hash}"
-
-
-def _uhc_partition_checkpoint_type(
-    source_record: dict[str, Any],
-    resource_type: str,
-) -> str | None:
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base != UHC_PROVIDER_DIRECTORY_BASE or resource_type not in {
-        "Practitioner",
-        "PractitionerRole",
-        "Organization",
-        "Location",
-        "OrganizationAffiliation",
-    }:
-        return None
-    if resource_type == "PractitionerRole" and not _is_uhc_role_postal_partition_enabled(source_record):
-        return None
-    if resource_type == "PractitionerRole":
-        return _uhc_role_postal_checkpoint_type(source_record)
-    role_checkpoint_type = _uhc_role_postal_checkpoint_type(source_record)
-    scope_hash = role_checkpoint_type.rsplit(":", 1)[-1]
-    return f"{UHC_PARTITION_CHECKPOINT_TYPE}:{resource_type}:{scope_hash}"
-
-
-def _uhc_partition_identity(
-    source_record: dict[str, Any],
-    resource_type: str,
-    request_url: str,
-) -> str | None:
-    api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    if api_base != UHC_PROVIDER_DIRECTORY_BASE:
-        return None
-    query_by_name = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(request_url).query, keep_blank_values=True))
-    if _has_fhir_continuation_query(request_url):
-        return None
-    if resource_type == "PractitionerRole":
-        if not _is_uhc_role_postal_partition_enabled(source_record):
-            return None
-        return _clean_text(query_by_name.get("location.address-postalcode"))
-    partition_params = {
-        "Practitioner": ("family",),
-        "Organization": ("name",),
-        "Location": ("address-postalcode",),
-        "OrganizationAffiliation": ("location.address-postalcode",),
-    }.get(resource_type)
-    if not partition_params:
-        return None
-    identity_items = [
-        (parameter_name, parameter_value)
-        for parameter_name in partition_params
-        if (parameter_value := _uhc_query_prefix(query_by_name, parameter_name))
-    ]
-    required_parameter_name = partition_params[0]
-    if not identity_items or identity_items[0][0] != required_parameter_name:
-        return None
-    return urllib.parse.urlencode(identity_items)
-
-
-def _uhc_role_postal_prefix(
-    source_record: dict[str, Any],
-    resource_type: str,
-    request_url: str,
-) -> str | None:
-    if resource_type != "PractitionerRole":
-        return None
-    return _uhc_partition_identity(source_record, resource_type, request_url)
-
-
-def _partition_checkpoint_flush_rows() -> int:
-    return max(1, DEFAULT_PARTITION_CHECKPOINT_FLUSH_ROWS)
-
-
-async def _load_partition_checkpoints(
-    source_record: dict[str, Any],
-    resource_type: str,
-    run_id: str | None,
-) -> set[str]:
-    if not run_id:
-        return set()
-    canonical_api_base = _canonical_base(source_record.get("canonical_api_base") or source_record.get("api_base"))
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        source_record,
-        run_id,
-    )
-    checkpoint_type = _uhc_partition_checkpoint_type(source_record, resource_type)
-    if not canonical_api_base or not checkpoint_owner_run_id or not checkpoint_type:
-        return set()
-    checkpoint_rows = await db.all(
-        f"""
-        SELECT seed_resource_id
-          FROM {_qt(_schema(), ProviderDirectoryReverseLookupCheckpoint.__tablename__)}
-         WHERE canonical_api_base = :canonical_api_base
-           AND last_completed_run_id = :checkpoint_owner_run_id
-           AND seed_resource_type = :seed_resource_type;
-        """,
-        canonical_api_base=canonical_api_base,
-        checkpoint_owner_run_id=checkpoint_owner_run_id,
-        seed_resource_type=checkpoint_type,
-    )
-    return {prefix for checkpoint_row in checkpoint_rows if (prefix := _clean_text(checkpoint_row[0]))}
-
-
-async def _record_partition_checkpoint(
-    state: PartitionFetchState,
-    source_record: dict[str, Any],
-    resource_type: str,
-    request_url: str,
-    run_id: str | None,
-    *,
-    pages_fetched: int = 0,
-    rows_fetched: int = 0,
-) -> None:
-    await postal_checkpoint.record_partition(
-        sys.modules[__name__],
-        state,
-        source_record,
-        resource_type,
-        request_url,
-        run_id,
-        pages_fetched=pages_fetched,
-        rows_fetched=rows_fetched,
-    )
-
-
-async def _flush_partition_checkpoints(state: PartitionFetchState) -> None:
-    await postal_checkpoint.flush_partitions(sys.modules[__name__], state)
-
-
-def _partitioned_resource_start_urls(source: dict[str, Any], resource_type: str, *, page_count: int) -> list[str]:
-    start_url = _resource_start_url(source, resource_type, page_count=page_count)
-    if not start_url:
-        return []
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if api_base == UHC_PROVIDER_DIRECTORY_BASE:
-        partitions = _uhc_provider_directory_partition_values(resource_type)
-        if not partitions:
-            return [start_url]
-        return [_url_with_query_item(start_url, key, value) for key, value in partitions]
-    if api_base != SCAN_PROVIDER_DIRECTORY_BASE:
-        return [start_url]
-    partitions = _scan_partition_values(resource_type)
-    if not partitions:
-        return [start_url]
-    return [_url_with_query_item(start_url, key, value) for key, value in partitions]
-
-
-def _needs_practitioner_role_reverse_lookup(source: dict[str, Any], resource_type: str) -> bool:
-    last_updated_config, _config_error = _last_updated_partition_config(
-        source,
-        resource_type,
-    )
-    return (
-        resource_type == "PractitionerRole"
-        and last_updated_config is None
-        and not _is_uhc_role_postal_partition_enabled(source)
-        and bool(_practitioner_role_reverse_lookup_resources(source))
-    )
-
-
-def _is_practitioner_role_reverse_lookup_planned(source: dict[str, Any], resources: list[str]) -> bool:
-    reverse_lookup_resources = _practitioner_role_reverse_lookup_resources(source)
-    return (
-        _needs_practitioner_role_reverse_lookup(source, "PractitionerRole")
-        and "PractitionerRole" in resources
-        and any(resource in resources for resource in reverse_lookup_resources)
-    )
-
-
-def _practitioner_role_reverse_lookup_resources(source: dict[str, Any] | None) -> tuple[str, ...]:
-    source = source or {}
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if api_base == SCAN_PROVIDER_DIRECTORY_BASE:
-        return SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_RESOURCES
-    if api_base == UHC_PROVIDER_DIRECTORY_BASE:
-        return UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_RESOURCES
-    return ()
-
-
-def _practitioner_role_reverse_lookup_params(source: dict[str, Any] | None) -> dict[str, str]:
-    source = source or {}
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if api_base == SCAN_PROVIDER_DIRECTORY_BASE:
-        return SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS
-    if api_base == UHC_PROVIDER_DIRECTORY_BASE:
-        return UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS
-    return {}
-
-
-def _scan_practitioner_role_seed_rows(
-    source: dict[str, Any] | None, rows_by_resource: dict[str, list[dict[str, Any]]]
-) -> Iterator[tuple[str, str, str]]:
-    seen_resource_keys: set[tuple[str, str]] = set()
-    search_params = _practitioner_role_reverse_lookup_params(source)
-    for resource_type in _practitioner_role_reverse_lookup_resources(source):
-        search_param = search_params.get(resource_type)
-        if not search_param:
-            continue
-        for row in rows_by_resource.get(resource_type, []):
-            resource_id = _clean_text(row.get("resource_id"))
-            if not resource_id:
-                continue
-            key = (resource_type, resource_id)
-            if key in seen_resource_keys:
-                continue
-            seen_resource_keys.add(key)
-            yield (search_param, resource_type, resource_id)
-
-
-async def _iter_scan_practitioner_role_seed_rows(
-    rows_by_resource: dict[str, list[dict[str, Any]]],
-    options: ScanPractitionerRoleFetchOptions,
-) -> AsyncIterator[tuple[str, str, str]]:
-    if options.seed_stage_table and options.seed_source_ids:
-        async for seed in _scan_role_stage_seeds(options):
-            yield seed
-        return
-    in_memory_seed_count = 0
-    for seed in _scan_practitioner_role_seed_rows(options.source, rows_by_resource):
-        in_memory_seed_count += 1
-        yield seed
-    if in_memory_seed_count:
-        return
-    if options.existing_seed_source_ids:
-        async for seed in _scan_role_db_seed_rows(options):
-            yield seed
-        return
-
-
-async def _scan_role_stage_seeds(
-    options: ScanPractitionerRoleFetchOptions,
-) -> AsyncIterator[tuple[str, str, str]]:
-    """Page reverse lookup seed resource ids from the current import stage."""
-    stage_ref = _qt(_schema(), options.seed_stage_table or "")
-    source_ids = list(options.seed_source_ids or ())
-    page_size = max(1, options.seed_page_size)
-    search_params = _practitioner_role_reverse_lookup_params(options.source)
-    checkpoint_exclusion_sql = _reverse_lookup_checkpoint_exclusion_sql(options, "seed.resource_id")
-    checkpoint_canonical_api_base = _canonical_base(
-        (options.source or {}).get("canonical_api_base") or (options.source or {}).get("api_base")
-    )
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        options.source or {},
-        options.run_id,
-    )
-    for resource_type in _practitioner_role_reverse_lookup_resources(options.source):
-        search_param = search_params.get(resource_type)
-        if not search_param:
-            continue
-        last_resource_id = ""
-        while True:
-            resource_rows = await db.all(
-                f"""
-                SELECT DISTINCT seed.resource_id
-                  FROM {stage_ref} AS seed
-                 WHERE seed.resource_type = :resource_type
-                   AND seed.source_id = ANY(CAST(:source_ids AS varchar[]))
-                   AND seed.resource_id > :last_resource_id
-                   {checkpoint_exclusion_sql}
-                 ORDER BY seed.resource_id
-                 LIMIT :limit;
-                """,
-                resource_type=resource_type,
-                source_ids=source_ids,
-                last_resource_id=last_resource_id,
-                limit=page_size,
-                checkpoint_canonical_api_base=checkpoint_canonical_api_base,
-                checkpoint_owner_run_id=checkpoint_owner_run_id,
-            )
-            if not resource_rows:
-                break
-            for resource_row in resource_rows:
-                resource_id = _clean_text(resource_row[0])
-                if not resource_id:
-                    continue
-                last_resource_id = resource_id
-                yield (search_param, resource_type, resource_id)
-            if len(resource_rows) < page_size:
-                break
-
-
-async def _scan_role_db_seed_rows(
-    options: ScanPractitionerRoleFetchOptions,
-) -> AsyncIterator[tuple[str, str, str]]:
-    """Page reverse lookup seed resource ids from already imported source rows."""
-    source_ids = list(options.existing_seed_source_ids or ())
-    if not source_ids:
-        return
-    page_size = max(1, options.seed_page_size)
-    search_params = _practitioner_role_reverse_lookup_params(options.source)
-    checkpoint_exclusion_sql = _reverse_lookup_checkpoint_exclusion_sql(options, "seed.resource_id")
-    checkpoint_canonical_api_base = _canonical_base(
-        (options.source or {}).get("canonical_api_base") or (options.source or {}).get("api_base")
-    )
-    checkpoint_owner_run_id = _partition_checkpoint_owner_run_id(
-        options.source or {},
-        options.run_id,
-    )
-    seed_table_by_resource_type = {
-        "Practitioner": "provider_directory_practitioner",
-        "Organization": "provider_directory_organization",
-        "Location": "provider_directory_location",
-    }
-    for resource_type in _practitioner_role_reverse_lookup_resources(options.source):
-        search_param = search_params.get(resource_type)
-        table_name = seed_table_by_resource_type.get(resource_type)
-        if not search_param or not table_name:
-            continue
-        last_resource_id = ""
-        while True:
-            resource_rows = await db.all(
-                f"""
-                SELECT DISTINCT seed.resource_id
-                  FROM {_qt(_schema(), table_name)} AS seed
-                 WHERE seed.source_id = ANY(CAST(:source_ids AS varchar[]))
-                   AND seed.resource_id > :last_resource_id
-                   {checkpoint_exclusion_sql}
-                 ORDER BY seed.resource_id
-                 LIMIT :limit;
-                """,
-                resource_type=resource_type,
-                source_ids=source_ids,
-                last_resource_id=last_resource_id,
-                limit=page_size,
-                checkpoint_canonical_api_base=checkpoint_canonical_api_base,
-                checkpoint_owner_run_id=checkpoint_owner_run_id,
-            )
-            if not resource_rows:
-                break
-            for resource_row in resource_rows:
-                resource_id = _clean_text(resource_row[0])
-                if not resource_id:
-                    continue
-                last_resource_id = resource_id
-                yield (search_param, resource_type, resource_id)
-            if len(resource_rows) < page_size:
-                break
-
-
-def _scan_practitioner_role_reverse_lookup_url(
-    source: dict[str, Any],
-    search_param: str,
-    resource_type: str,
-    resource_id: str,
-    *,
-    page_count: int,
-) -> str | None:
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if not api_base:
-        return None
-    reference = f"{resource_type}/{resource_id}"
-    return _url_with_query_params(
-        f"{api_base}/PractitionerRole",
-        {
-            search_param: reference,
-            "_count": str(_source_resource_page_count(source, "PractitionerRole", page_count)),
-        },
-    )
-
-
-def _minimal_resource_id_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [{"resource_id": resource_id} for row in rows if (resource_id := _clean_text(row.get("resource_id")))]
-
-
-def _compact_linked_reference_rows(resource_type: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    reference_fields = tuple(
-        field
-        for fields_by_target in LINKED_REFERENCE_FIELDS.get(resource_type, {}).values()
-        for field in fields_by_target
-    )
-    compact_rows: list[dict[str, Any]] = []
-    for row in rows:
-        resource_id = _clean_text(row.get("resource_id"))
-        if not resource_id:
-            continue
-        compact_row_dict: dict[str, Any] = {"resource_id": resource_id}
-        for field_name in reference_fields:
-            value = row.get(field_name)
-            if isinstance(value, list):
-                compact_values = [_clean_text(item) for item in value if _clean_text(item)]
-                if compact_values:
-                    compact_row_dict[field_name] = compact_values
-            elif cleaned := _clean_text(value):
-                compact_row_dict[field_name] = cleaned
-        compact_rows.append(compact_row_dict)
-    return compact_rows
-
-
-def _load_credentials_config() -> dict[str, Any]:
-    config_by_name: dict[str, Any] = {}
-    path = _clean_text(_PROVIDER_DIRECTORY_CREDENTIALS_FILE_OVERRIDE.get()) or _clean_text(
-        os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV)
-    )
-    if path:
-        try:
-            payload = json.loads(Path(path).read_text(encoding="utf-8"))
-            if isinstance(payload, dict):
-                config_by_name.update(payload)
-        except OSError, UnicodeDecodeError, json.JSONDecodeError:
-            payload = None
-    raw = _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV))
-    if raw:
-        try:
-            payload = json.loads(raw)
-            if isinstance(payload, dict):
-                config_by_name.update(payload)
-        except json.JSONDecodeError:
-            payload = None
-    return config_by_name
-
-
-def _mapping(value: Any) -> dict[str, Any]:
-    return dict(value) if isinstance(value, dict) else {}
-
-
-def _json_object(value: Any) -> dict[str, Any]:
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str) and value:
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
-
-
-def _source_metadata(source: dict[str, Any]) -> dict[str, Any]:
-    return _json_object(source.get("metadata_json"))
-
-
-def _source_group_twin_root_verification_profile(
-    source_records: list[dict[str, Any]],
-) -> tuple[bool, str | None]:
-    """Parse an explicit, alias-consistent reviewed-candidate generation."""
-    profile = _source_group_reviewed_root_policy_profile(source_records)
-    return profile.is_twin_root_required, profile.campaign_id
-
-
-_ReviewedProfileKey = tuple[str | None, str | None, int | None, bool]
-
-
-def _reviewed_source_profile_key(
-    source_record: dict[str, Any],
-) -> _ReviewedProfileKey:
-    metadata = _source_metadata(source_record)
-    has_status = "provider_directory_candidate_status" in metadata
-    status = _clean_text(metadata.get("provider_directory_candidate_status"))
-    campaign_id = _clean_text(metadata.get(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY))
-    if not has_status:
-        if campaign_id:
-            raise RuntimeError("provider_directory_endpoint_dataset_verification_campaign_unexpected")
-        try:
-            reviewed_root_policy_for_status(metadata, None)
-        except ValueError as exc:
-            raise RuntimeError(str(exc)) from exc
-        return None, None, None, False
-    valid_statuses = {
-        PROVIDER_DIRECTORY_TWIN_ROOT_PENDING,
-        PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
-        PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_PENDING,
-        PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED,
-        PROVIDER_DIRECTORY_ROOT_POLICY_PENDING,
-        PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED,
-    }
-    if status not in valid_statuses:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_status_invalid")
-    if not campaign_id:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_campaign_required")
-    is_policy_status = status in {
-        PROVIDER_DIRECTORY_ROOT_POLICY_PENDING,
-        PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED,
-    }
-    is_subset_status = status in {
-        PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_PENDING,
-        PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED,
-        PROVIDER_DIRECTORY_ROOT_POLICY_PENDING,
-        PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED,
-    }
-    if not is_subset_status:
-        if REVIEWED_ROOT_POLICY_METADATA_KEY in metadata:
-            raise RuntimeError("provider_directory_reviewed_root_policy_scope_invalid")
-        return status, campaign_id, None, False
-    try:
-        root_policy = reviewed_root_policy_for_status(metadata, status)
-    except ValueError as exc:
-        raise RuntimeError(str(exc)) from exc
-    return status, campaign_id, root_policy.required_root_count, is_policy_status
-
-
-def _verification_profile_from_key(
-    profile_key: _ReviewedProfileKey,
-) -> EndpointDatasetVerificationProfile:
-    status, campaign_id, required_root_count, is_policy_status = profile_key
-    reviewed_root_policy = (
-        ReviewedRootPolicy(required_root_count) if is_policy_status and required_root_count is not None else None
-    )
-    is_pending = status in {
-        PROVIDER_DIRECTORY_TWIN_ROOT_PENDING,
-        PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_PENDING,
-        PROVIDER_DIRECTORY_ROOT_POLICY_PENDING,
-    }
-    is_twin_root_required = bool(
-        is_pending and (reviewed_root_policy.is_twin_root_required if reviewed_root_policy is not None else True)
-    )
-    is_deprecated_multi_root_profile = bool(
-        status
-        in {
-            PROVIDER_DIRECTORY_TWIN_ROOT_PENDING,
-            PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED,
-            PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_PENDING,
-            PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED,
-        }
-        or (reviewed_root_policy is not None and reviewed_root_policy.is_twin_root_required)
-    )
-    return EndpointDatasetVerificationProfile(
-        is_twin_root_required=is_twin_root_required,
-        campaign_id=campaign_id,
-        reviewed_root_policy=reviewed_root_policy,
-        is_deprecated_multi_root_profile=(is_deprecated_multi_root_profile),
-    )
-
-
-def _source_group_reviewed_root_policy_profile(
-    source_records: list[dict[str, Any]],
-) -> EndpointDatasetVerificationProfile:
-    """Parse one alias-consistent campaign and immutable root policy."""
-
-    profiles = {_reviewed_source_profile_key(source_record) for source_record in source_records}
-    if len(profiles) > 1:
-        raise RuntimeError("provider_directory_endpoint_dataset_verification_profile_ambiguous")
-    return _verification_profile_from_key(next(iter(profiles), (None, None, None, False)))
-
-
-def _needs_source_group_twin_root_verification(
-    source_records: list[dict[str, Any]],
-) -> bool:
-    return _source_group_twin_root_verification_profile(source_records)[0]
-
-
-def _expected_nonempty_resource_types(source: dict[str, Any]) -> set[str]:
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if api_base == AETNA_PROVIDER_DIRECTORY_DATA_BASE:
-        return set(AETNA_COMMERCIAL_EXPECTED_NONEMPTY_RESOURCES)
-    if api_base == CIGNA_PROVIDER_DIRECTORY_BASE:
-        return set(CIGNA_EXPECTED_NONEMPTY_RESOURCES)
-    if _is_amerihealth_caritas_provider_api_base(api_base):
-        return set(STATE_EXPECTED_NONEMPTY_RESOURCES)
-    if api_base in EXPECTED_NONEMPTY_RESOURCES_BY_BASE:
-        return set(EXPECTED_NONEMPTY_RESOURCES_BY_BASE[api_base])
-    configured_resources = _source_metadata(source).get("provider_directory_expected_nonempty_resources")
-    if not isinstance(configured_resources, list):
-        return set()
-    return {resource_type for resource_type in (_clean_text(value) for value in configured_resources) if resource_type}
-
-
-def _fail_closed_on_unexpected_empty_resource(
-    source: dict[str, Any],
-    resource_type: str,
-    result: ResourceFetchResult,
-) -> ResourceFetchResult:
-    if (
-        resource_type not in _expected_nonempty_resource_types(source)
-        or not result.complete
-        or result.error
-        or result.is_bounded
-        or result.rows_fetched > 0
-        or result.rows_written > 0
-    ):
-        return result
-    api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    return replace(
-        result,
-        complete=False,
-        error=(
-            CIGNA_UNEXPECTED_EMPTY_RESOURCE_ERROR
-            if api_base == CIGNA_PROVIDER_DIRECTORY_BASE
-            else EXPECTED_NONEMPTY_RESOURCE_ERROR
-        ),
-    )
-
-
-def _normalize_credential_key(value: Any) -> str:
-    return str(value or "").strip().lower()
-
-
-def _resolve_secret_text(value: Any) -> str | None:
-    text = _clean_text(value)
-    if not text:
-        return None
-    if text.startswith(SECRET_ENV_PREFIX):
-        return _clean_text(os.getenv(text[len(SECRET_ENV_PREFIX) :]))
-    return text
-
-
-def _merge_credential_spec(base: dict[str, Any], overlay: dict[str, Any], *, matched_by: str) -> dict[str, Any]:
-    merged_by_name = dict(base)
-    headers_by_name = {**_mapping(base.get("headers")), **_mapping(overlay.get("headers"))}
-    query_by_name = {
-        **_mapping(base.get("query")),
-        **_mapping(base.get("query_params")),
-        **_mapping(overlay.get("query")),
-        **_mapping(overlay.get("query_params")),
-    }
-    if headers_by_name:
-        merged_by_name["headers"] = headers_by_name
-    if query_by_name:
-        merged_by_name["query_params"] = query_by_name
-    for key in ("bearer_token", "api_key", "oauth2", "oauth", "enabled"):
-        if key in overlay:
-            merged_by_name[key] = overlay[key]
-    matched_rules = list(merged_by_name.get("_matched_by") or [])
-    matched_rules.append(matched_by)
-    merged_by_name["_matched_by"] = matched_rules
-    return merged_by_name
-
-
-def _source_hosts(source: dict[str, Any]) -> set[str]:
-    hosts: set[str] = set()
-    for api_base in _candidate_base_urls(source):
-        parsed = urllib.parse.urlsplit(api_base)
-        if parsed.netloc:
-            hosts.add(parsed.netloc.lower())
-    return hosts
-
-
-def _credential_api_base_candidates(
-    canonical_api_base: str | None,
-    metadata: dict[str, Any],
-    normalized_api_bases: dict[str, Any],
-) -> list[str]:
-    candidate_api_bases: list[str] = []
-    has_exact_aetna_base_rule = (
-        canonical_api_base in AETNA_PROVIDER_DIRECTORY_BASES and canonical_api_base in normalized_api_bases
-    )
-    _append_unique(candidate_api_bases, canonical_api_base)
-    if has_exact_aetna_base_rule:
-        return candidate_api_bases
-    for equivalent_base in metadata.get("provider_directory_equivalent_api_bases") or []:
-        _append_unique(candidate_api_bases, _canonical_base(equivalent_base))
-    if canonical_api_base == AETNA_PROVIDER_DIRECTORY_DATA_BASE:
-        _append_unique(candidate_api_bases, AETNA_PROVIDER_DIRECTORY_BASE)
-    elif canonical_api_base == AETNA_PROVIDER_DIRECTORY_BASE:
-        _append_unique(candidate_api_bases, AETNA_PROVIDER_DIRECTORY_DATA_BASE)
-    return candidate_api_bases
-
-
-def _credential_spec_for_source(source_record: dict[str, Any]) -> dict[str, Any]:
-    frozen = source_proxy.frozen_credentials(source_record)
-    if frozen is not None:
-        return frozen
-    config = _load_credentials_config()
-    if not config:
-        return {}
-    credential_spec_by_field: dict[str, Any] = {}
-    defaults = _mapping(config.get("defaults") or config.get("default"))
-    if defaults:
-        credential_spec_by_field = _merge_credential_spec(credential_spec_by_field, defaults, matched_by="defaults")
-
-    source_id = _clean_text(source_record.get("source_id"))
-    canonical_api_base = _canonical_base(source_record.get("api_base") or source_record.get("canonical_api_base"))
-    host = urllib.parse.urlsplit(canonical_api_base or "").netloc.lower()
-    org_name = _normalize_credential_key(source_record.get("org_name"))
-    metadata = _source_metadata(source_record)
-
-    hosts = _mapping(config.get("hosts"))
-    if host and host in {str(key).lower(): key for key in hosts}:
-        key = {str(key).lower(): key for key in hosts}[host]
-        credential_spec_by_field = _merge_credential_spec(
-            credential_spec_by_field, _mapping(hosts.get(key)), matched_by=f"hosts:{host}"
-        )
-
-    api_bases = _mapping(config.get("api_bases") or config.get("apiBases"))
-    api_base_key_lookup = {_canonical_base(str(key)) or str(key).rstrip("/"): key for key in api_bases}
-    for candidate_api_base in _credential_api_base_candidates(
-        canonical_api_base,
-        metadata,
-        api_base_key_lookup,
-    ):
-        if candidate_api_base and candidate_api_base in api_base_key_lookup:
-            key = api_base_key_lookup[candidate_api_base]
-            credential_spec_by_field = _merge_credential_spec(
-                credential_spec_by_field,
-                _mapping(api_bases.get(key)),
-                matched_by=f"api_bases:{candidate_api_base}",
-            )
-
-    org_names = _mapping(config.get("org_names") or config.get("orgNames"))
-    org_key_lookup = {_normalize_credential_key(key): key for key in org_names}
-    if org_name and org_name in org_key_lookup:
-        key = org_key_lookup[org_name]
-        credential_spec_by_field = _merge_credential_spec(
-            credential_spec_by_field, _mapping(org_names.get(key)), matched_by=f"org_names:{org_name}"
-        )
-
-    source_records = _mapping(config.get("sources"))
-    if source_id and source_id in source_records:
-        credential_spec_by_field = _merge_credential_spec(
-            credential_spec_by_field, _mapping(source_records.get(source_id)), matched_by=f"sources:{source_id}"
-        )
-    if credential_spec_by_field.get("enabled") is False:
-        return {}
-    return credential_spec_by_field
-
-
-def _is_url_within_api_base(url: str, api_base: str) -> bool:
-    parsed_url = urllib.parse.urlsplit(url)
-    parsed_base = urllib.parse.urlsplit(api_base)
-    try:
-        url_port = parsed_url.port or (443 if parsed_url.scheme.lower() == "https" else 80)
-        base_port = parsed_base.port or (443 if parsed_base.scheme.lower() == "https" else 80)
-    except ValueError:
-        return False
-    if (
-        parsed_url.scheme.lower() != parsed_base.scheme.lower()
-        or (parsed_url.hostname or "").lower() != (parsed_base.hostname or "").lower()
-        or url_port != base_port
-        or parsed_url.username is not None
-        or parsed_url.password is not None
-    ):
-        return False
-    base_path = parsed_base.path.rstrip("/")
-    request_path = parsed_url.path.rstrip("/")
-    return request_path == base_path or request_path.startswith(f"{base_path}/")
-
-
-def _is_credential_allowed_for_url(source: dict[str, Any], url: str) -> bool:
-    if source_selection.is_credentialed_rest_source(sys.modules[__name__], source):
-        return source_selection.credentialed_rest_request_allowed(sys.modules[__name__], source, url)
-    parsed = urllib.parse.urlsplit(url)
-    if not parsed.netloc:
-        return True
-    canonical_api_base = _canonical_base(source.get("canonical_api_base") or source.get("api_base"))
-    if canonical_api_base in AETNA_PROVIDER_DIRECTORY_BASES:
-        return _is_url_within_api_base(url, canonical_api_base)
-    return parsed.netloc.lower() in _source_hosts(source)
-
-
-def _api_key_header(spec: dict[str, Any]) -> tuple[str, str] | None:
-    api_key = spec.get("api_key")
-    if isinstance(api_key, dict):
-        value = _resolve_secret_text(api_key.get("value") or api_key.get("key"))
-        header = _resolve_secret_text(api_key.get("header") or api_key.get("name")) or "X-API-Key"
-    else:
-        value = _resolve_secret_text(api_key)
-        header = "X-API-Key"
-    if not value:
-        return None
-    return header, value
-
-
-def _oauth2_spec(spec: dict[str, Any]) -> dict[str, Any]:
-    raw = spec.get("oauth2") if "oauth2" in spec else spec.get("oauth")
-    if isinstance(raw, dict):
-        nested = _mapping(raw.get("client_credentials") or raw.get("clientCredentials"))
-        return {**raw, **nested}
-    return {}
-
-
-def _oauth2_cache_key(oauth2: dict[str, Any]) -> str:
-    parts = [
-        _resolve_secret_text(oauth2.get("token_url") or oauth2.get("tokenUrl")) or "",
-        _resolve_secret_text(oauth2.get("client_id") or oauth2.get("clientId")) or "",
-        _resolve_secret_text(oauth2.get("scope")) or "",
-        _resolve_secret_text(oauth2.get("audience")) or "",
-    ]
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
-
-
-def _oauth2_token_request(
-    oauth2: Mapping[str, Any],
-) -> urllib.request.Request | None:
-    """Build one client-credentials token request from resolved secrets."""
-    token_url = _resolve_secret_text(oauth2.get("token_url") or oauth2.get("tokenUrl"))
-    client_id = _resolve_secret_text(oauth2.get("client_id") or oauth2.get("clientId"))
-    client_secret = _resolve_secret_text(oauth2.get("client_secret") or oauth2.get("clientSecret"))
-    if not token_url or not client_id or not client_secret:
-        return None
-    form_by_name: dict[str, str] = {"grant_type": "client_credentials"}
-    for field_name in ("scope", "audience", "resource"):
-        resolved = _resolve_secret_text(oauth2.get(field_name))
-        if resolved:
-            form_by_name[field_name] = resolved
-    for key, token_value in _mapping(oauth2.get("extra_params") or oauth2.get("extraParams")).items():
-        resolved = _resolve_secret_text(token_value)
-        if resolved:
-            form_by_name[str(key)] = resolved
-
-    auth_mode = (
-        _clean_text(oauth2.get("auth") or oauth2.get("client_auth") or oauth2.get("clientAuth")) or "basic"
-    ).lower()
-    headers_by_name = {
-        "Accept": "application/json",
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": USER_AGENT,
-    }
-    if auth_mode in {"body", "post", "client_secret_post"}:
-        form_by_name["client_id"] = client_id
-        form_by_name["client_secret"] = client_secret
-    else:
-        token = base64.b64encode(f"{client_id}:{client_secret}".encode("utf-8")).decode("ascii")
-        headers_by_name["Authorization"] = f"Basic {token}"
-
-    return urllib.request.Request(
-        token_url,
-        data=urllib.parse.urlencode(form_by_name).encode("utf-8"),
-        headers=headers_by_name,
-        method="POST",
-    )
-
-
-def _fetch_oauth2_client_token_sync(
-    oauth2: dict[str, Any],
-    *,
-    timeout: int = 15,
-) -> str | None:
-    """Fetch oauth2 client credentials token sync for provider-directory ingestion."""
-    request = _oauth2_token_request(oauth2)
-    if request is None:
-        return None
-    cache_key = _oauth2_cache_key(oauth2)
-    cached = _OAUTH_TOKEN_CACHE.get(cache_key)
-    now = time.time()
-    if cached and cached[1] > now:
-        return cached[0]
-    try:
-        with source_selection.open_token_request(sys.modules[__name__], request, timeout=timeout) as response:
-            payload_by_field = _decode_json_body(response.read(1024 * 1024))
-    except Exception:
-        return None
-    if not payload_by_field:
-        return None
-    access_token = _clean_text(payload_by_field.get("access_token"))
-    if not access_token:
-        return None
-    try:
-        expires_in = int(payload_by_field.get("expires_in") or 3600)
-    except Exception:
-        expires_in = 3600
-    _OAUTH_TOKEN_CACHE[cache_key] = (
-        access_token,
-        now + max(0, expires_in - OAUTH_TOKEN_EXPIRY_SKEW_SECONDS),
-    )
-    return access_token
-
-
-def _credential_request_options_for_source(
-    source_record: dict[str, Any], url: str, *, spec: dict[str, Any] | None = None
-) -> dict[str, Any]:
-    source_selection.require_qualification_url(sys.modules[__name__], url)
-    spec = _credential_spec_for_source(source_record) if spec is None else spec
-    if not spec or not _is_credential_allowed_for_url(source_record, url):
-        return {"headers": {}, "query_params": {}, "descriptor": None}
-    source_selection.require_credentialed_rest_spec(sys.modules[__name__], source_record, spec)
-    headers_by_name: dict[str, str] = {}
-    bearer = _resolve_secret_text(spec.get("bearer_token"))
-    if bearer:
-        headers_by_name["Authorization"] = f"Bearer {bearer}"
-    elif _oauth2_spec(spec):
-        oauth_token = _fetch_oauth2_client_token_sync(_oauth2_spec(spec))
-        if oauth_token:
-            headers_by_name["Authorization"] = f"Bearer {oauth_token}"
-    api_key_header = _api_key_header(spec)
-    if api_key_header:
-        headers_by_name[api_key_header[0]] = api_key_header[1]
-    for key, credential_value in _mapping(spec.get("headers")).items():
-        resolved = _resolve_secret_text(credential_value)
-        if resolved:
-            headers_by_name[str(key)] = resolved
-    query_params_by_name: dict[str, str] = {}
-    for key, credential_value in _mapping(spec.get("query_params")).items():
-        resolved = _resolve_secret_text(credential_value)
-        if resolved:
-            query_params_by_name[str(key)] = resolved
-    descriptor_by_field = None
-    if headers_by_name or query_params_by_name:
-        descriptor_by_field = {
-            "matched_by": list(spec.get("_matched_by") or []),
-            "header_names": sorted(headers_by_name),
-            "query_param_names": sorted(query_params_by_name),
-        }
-    return {"headers": headers_by_name, "query_params": query_params_by_name, "descriptor": descriptor_by_field}
-
-
-def _has_source_declared_credentialed_access(source: dict[str, Any]) -> bool:
-    if _bool_from_seed(source.get("requires_registration")) or _bool_from_seed(source.get("requires_api_key")):
-        return True
-    metadata = _source_metadata(source)
-    note = _clean_text(metadata.get("note"))
-    if note and CMS_NON_PUBLIC_PROVIDER_DIRECTORY_RE.search(note):
-        return True
-    auth_type = (_clean_text(source.get("auth_type")) or "").lower()
-    if not auth_type or auth_type in {"n/a", "na", "none", "open", "public"}:
-        return False
-    return any(marker in auth_type for marker in ("oauth", "api key", "bearer", "token", "client credential"))
-
-
-def _uses_source_known_onboarding_gateway(source: dict[str, Any]) -> bool:
-    return (
-        urllib.parse.urlsplit(
-            _canonical_base(source.get("canonical_api_base") or source.get("api_base")) or ""
-        ).netloc.lower()
-        in FHIR_ONBOARDING_GATEWAY_HOSTS
-    )
-
-
-def _is_manual_only_source(source_record: Mapping[str, Any]) -> bool:
-    """Return whether source transport is disabled pending manual admission."""
-
-    return _source_metadata(dict(source_record)).get("provider_directory_manual_only") is True
-
-
-def _source_rows_allowed_for_probe(
-    source_rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Exclude dormant manual sources before any metadata transport."""
-
-    return [
-        source_record
-        for source_record in source_rows
-        if (not _is_manual_only_source(source_record) or current_version_census_contract(source_record) is not None)
-        and (
-            not network_traversal.is_registered_origin(source_record)
-            or (network_traversal.is_source(source_record) and is_source_storage_required())
-        )
-    ]
-
-
-def _validate_current_version_census_source_transport(
-    source_record: dict[str, Any],
-) -> None:
-    """Require anonymous reviewed transport before any census network call."""
-
-    if current_version_census_contract(source_record) is None:
-        return
-    if _has_source_declared_credentialed_access(source_record) or _credential_spec_for_source(source_record):
-        raise ValueError("provider_directory_current_version_census_credentials_forbidden")
-
-
-def _initial_resource_import_source_decision(
-    source_record: Mapping[str, Any],
-    requested_resource_types: list[str] | None,
-) -> ResourceImportSourceDecision | None:
-    """Return a fail-closed decision before probe and auth evaluation."""
-    return source_selection.initial_import_decision(sys.modules[__name__], source_record, requested_resource_types)
-
-
-def _resource_import_source_decision(
-    source_record: Mapping[str, Any],
-    *,
-    valid_source_ids: set[str] | None,
-    open_only: bool,
-    include_auth_required: bool,
-    checkpoint_retry_ids: set[str],
-    requested_resource_types: list[str] | None,
-) -> ResourceImportSourceDecision:
-    """Evaluate probe, authentication, and status admission for one source."""
-
-    initial_decision = _initial_resource_import_source_decision(
-        source_record,
-        requested_resource_types,
-    )
-    if initial_decision is not None:
-        return initial_decision
-    auth_type = (_clean_text(source_record.get("auth_type")) or "").lower()
-    validation = (_clean_text(source_record.get("last_validated_status")) or "").lower()
-    source_id = source_record["source_id"]
-    is_live_probe_valid = valid_source_ids is not None and source_id in valid_source_ids
-    is_checkpoint_retry = source_id in checkpoint_retry_ids
-    has_valid_probe = is_live_probe_valid or is_checkpoint_retry
-    skip_metric = None
-    if valid_source_ids is not None and not has_valid_probe:
-        skip_metric = "source_import_skipped_probe_not_valid"
-    elif open_only and auth_type not in {"open", "none", ""} and not has_valid_probe:
-        skip_metric = "source_import_skipped_open_only"
-    elif valid_source_ids is None and not is_checkpoint_retry:
-        if not include_auth_required and validation == "auth_required":
-            skip_metric = "source_import_skipped_auth_required_policy"
-        allowed_statuses = {"", "valid"}
-        if include_auth_required:
-            allowed_statuses.add("auth_required")
-        if skip_metric is None and validation not in allowed_statuses:
-            skip_metric = "source_import_skipped_validation_status"
-    return ResourceImportSourceDecision(
-        skip_metric,
-        None,
-        validation,
-        is_live_probe_valid,
-        is_checkpoint_retry,
-    )
-
-
-def _select_resource_import_sources(
-    source_rows: list[dict[str, Any]],
-    *,
-    valid_source_ids: set[str] | None,
-    open_only: bool,
-    include_auth_required: bool,
-    checkpoint_retry_source_ids: set[str] | None = None,
-    requested_resource_types: list[str] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Select runnable sources under probe, auth, and checkpoint policy."""
-    selected_sources: list[dict[str, Any]] = []
-    metrics = _resource_import_selection_metrics(len(source_rows))
-    checkpoint_retry_ids = checkpoint_retry_source_ids or set()
-    for source_record in source_rows:
-        decision = _resource_import_source_decision(
-            source_record,
-            valid_source_ids=valid_source_ids,
-            open_only=open_only,
-            include_auth_required=include_auth_required,
-            checkpoint_retry_ids=checkpoint_retry_ids,
-            requested_resource_types=requested_resource_types,
-        )
-        if decision.skip_metric:
-            metrics[decision.skip_metric] += 1
-            if decision.blocked_reason:
-                metrics[f"source_import_skipped_blocked_source_{decision.blocked_reason}"] += 1
-            continue
-        selected_sources.append(source_record)
-        metrics["source_import_sources_selected"] += 1
-        if decision.is_live_probe_valid:
-            metrics["source_import_sources_selected_live_probe_valid"] += 1
-        if decision.is_checkpoint_retry:
-            metrics["source_import_sources_selected_checkpoint_retry"] += 1
-        if _has_source_declared_credentialed_access(source_record):
-            metrics["source_import_sources_selected_declared_credentialed"] += 1
-        if decision.validation == "auth_required":
-            metrics["source_import_sources_selected_auth_required_seed"] += 1
-    return selected_sources, metrics
-
-
-def _requested_source_import_empty_error(
-    requested_source_ids: list[str],
-    selection_metrics: dict[str, int],
-) -> str:
-    skip_counts_by_reason = {
-        metric_name.removeprefix("source_import_skipped_"): metric_count
-        for metric_name, metric_count in selection_metrics.items()
-        if metric_name.startswith("source_import_skipped_") and metric_count
-    }
-    return (
-        f"{REQUESTED_SOURCE_IMPORT_EMPTY_ERROR}: "
-        f"source_ids={','.join(requested_source_ids)}; "
-        f"skip_counts={json.dumps(skip_counts_by_reason, sort_keys=True)}"
-    )
-
-
-def _url_with_query_params(url: str, query_params_by_name: dict[str, str] | None) -> str:
-    if not query_params_by_name:
-        return url
-    parsed = urllib.parse.urlsplit(url)
-    query = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
-    query.extend((key, value) for key, value in query_params_by_name.items())
-    return urllib.parse.urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(query), parsed.fragment)
-    )
-
-
-def _stable_source_id(row: dict[str, Any]) -> str:
-    parts = [
-        _clean_text(row.get("org_tin")) or "",
-        _clean_text(row.get("org_name")) or "",
-        _clean_text(row.get("plan_name")) or "",
-        _canonical_base(row.get("api_base")) or "",
-        _clean_text(row.get("source")) or "",
-    ]
-    digest = hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:24]
-    return f"pdfhir_{digest}"
-
-
-def _source_override_endpoint_fields(api_base: str) -> dict[str, str]:
-    return {
-        endpoint_field: f"{api_base.rstrip('/')}/{resource_type}"
-        for resource_type, endpoint_field in RESOURCE_ENDPOINT_FIELDS.items()
-    }
-
-
-def _payer_alias_key(value: Any) -> str:
-    text = (_clean_text(value) or "").lower()
-    return re.sub(r"[^a-z0-9]+", " ", text).strip()
-
-
-def _aetna_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    if api_base == AETNA_PROVIDER_DIRECTORY_DATA_BASE:
-        return None
-    parsed_api_base = urllib.parse.urlsplit(api_base or "")
-    api_host = parsed_api_base.netloc.lower()
-    api_path = parsed_api_base.path.lower()
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    should_override = (
-        api_base == "https://fhir-ehr.cerner.com/r4/aetna"
-        or api_base == AETNA_PROVIDER_DIRECTORY_BASE
-        or (api_host == "vteapif1.aetna.com" and "/fhirdirectory/" in api_path and "/patientaccess" in api_path)
-        or "developerportal.aetna.com" in portal_url
-        or "developerportal.aetna.com" in source_url
-    )
-    if not should_override:
-        return None
-    auth_type = _clean_text(seed_row_by_field.get("auth_type"))
-    if (auth_type or "").strip().lower() in {"", "n/a", "na", "none", "open", "public"}:
-        auth_type = "OAuth2/SMART"
-    return {
-        "api_base": AETNA_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": AETNA_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": True,
-        "auth_type": auth_type,
-        "last_validated_status": "auth_required",
-        "endpoints": _source_override_endpoint_fields(AETNA_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "aetna_apif1_providerdirectory",
-            "provider_directory_override_reason": (
-                "Aetna developer portal metadata is open, but resource reads require OAuth client credentials."
-            ),
-            "provider_directory_confirmed_base": AETNA_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_token_url": (AETNA_PROVIDER_DIRECTORY_TOKEN_URL),
-            "provider_directory_equivalent_api_bases": [
-                AETNA_PROVIDER_DIRECTORY_DATA_BASE,
-            ],
-            "provider_directory_supported_resources": list(AETNA_MEDICAID_SUPPORTED_RESOURCES),
-            "provider_directory_coverage_mode": "targeted",
-            "provider_directory_fully_enumerable_resources": [],
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-        },
-    }
-
-
-def _aetna_provider_directory_data_seed_rows(*, source_query: str | None = None) -> list[dict[str, Any]]:
-    commercial_seed_map = {
-        "id": "aetna-provider-directory-commercial-medicare-bulk",
-        "org_name": "Aetna",
-        "plan_name": "Aetna Commercial and Medicare Provider Directory",
-        "api_base": AETNA_PROVIDER_DIRECTORY_DATA_BASE,
-        "auth_type": "OAuth2/SMART",
-        "last_validated_status": "auth_required",
-        "requires_registration": True,
-        "source": "aetna-developer-portal",
-        "source_detail": "official Aetna Commercial and Medicare Provider Directory FHIR server",
-        "source_url": "https://developerportal.aetna.com/apis",
-        "note": (
-            "Supplemental Aetna source for Commercial and Medicare Provider Directory data. "
-            "This base supports Bulk Data $export with OAuth2 client credentials."
-        ),
-        "metadata_json": {
-            "provider_directory_override": "aetna_apif1_providerdirectorydata",
-            "provider_directory_confirmed_base": AETNA_PROVIDER_DIRECTORY_DATA_BASE,
-            "provider_directory_confirmed_token_url": AETNA_PROVIDER_DIRECTORY_TOKEN_URL,
-            "provider_directory_equivalent_api_bases": [
-                AETNA_PROVIDER_DIRECTORY_BASE,
-            ],
-            "provider_directory_supported_resources": list(AETNA_COMMERCIAL_SUPPORTED_RESOURCES),
-            "provider_directory_coverage_mode": "full",
-            "provider_directory_fully_enumerable_resources": list(AETNA_COMMERCIAL_SUPPORTED_RESOURCES),
-            "provider_directory_resource_page_count_caps": {
-                resource_type: 30 for resource_type in AETNA_COMMERCIAL_SUPPORTED_RESOURCES
-            },
-            "provider_directory_bulk_export_eligible": True,
-            "provider_directory_bulk_export_omit_output_format": True,
-            "provider_directory_bulk_export_auto_enabled": True,
-            "provider_directory_bulk_export_output_hosts": [
-                "storage.googleapis.com",
-            ],
-            "provider_directory_bulk_export_range_resume": True,
-            "provider_directory_bulk_export_output_concurrency": 8,
-            "provider_directory_expected_nonempty_resources": sorted(AETNA_COMMERCIAL_EXPECTED_NONEMPTY_RESOURCES),
-        },
-    }
-    return [commercial_seed_map] if _is_seed_row_query_match(commercial_seed_map, source_query) else []
-
-
-def _alohr_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    should_override = (
-        api_base in {ALOHR_PUBLIC_PROVIDER_DIRECTORY_BASE, ALOHR_FHIR_PROVIDER_DIRECTORY_BASE}
-        or "alohr.esante.us" in portal_url
-        or "alohr.esante.us" in source_url
-        or "developers.bcbsal.org" in portal_url
-        or "developers.bcbsal.org" in source_url
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": ALOHR_FHIR_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": ALOHR_FHIR_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": True,
-        "auth_type": "OAuth2/SMART",
-        "endpoints": _source_override_endpoint_fields(ALOHR_FHIR_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "alohr_healthshare_providerdirectory",
-            "provider_directory_override_reason": (
-                "ALOHR serves open CapabilityStatement metadata at its HealthShare FHIR base, "
-                "FHIR resource reads require auth, and public provider search is available through "
-                "the ALOHR GraphQL directory connector."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": ALOHR_FHIR_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_graphql_url": ALOHR_GRAPHQL_URL,
-            "provider_directory_graphql_tenant_id": ALOHR_TENANT_ID,
-        },
-    }
-
-
-def _cigna_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    return cigna.provider_directory_override(sys.modules[__name__], seed_row_by_field)
-
-
-def _caresource_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    if api_base != CARESOURCE_PROVIDER_DIRECTORY_BASE:
-        return None
-    supported_resources = list(DEFAULT_RESOURCES)
-    return {
-        "api_base": CARESOURCE_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": CARESOURCE_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "requires_api_key": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(CARESOURCE_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "caresource_public_provider_directory",
-            "provider_directory_override_reason": (
-                "CareSource publishes anonymous R4 Provider Directory metadata and resources "
-                "at its CareEvolution orchestration endpoint; the catalog auth label is stale."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": CARESOURCE_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_metadata_url": (CARESOURCE_PROVIDER_DIRECTORY_METADATA_URL),
-            "provider_directory_supported_resources": supported_resources,
-            "provider_directory_expected_nonempty_resources": sorted(CARESOURCE_EXPECTED_NONEMPTY_RESOURCES),
-            "provider_directory_fully_enumerable_resources": supported_resources,
-            "provider_directory_coverage_mode": "carrier_directory",
-            "provider_directory_directory_scope": "carrier",
-            "provider_directory_acquisition_enabled": True,
-        },
-    }
-
-
-def _centene_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    source_detail = (_clean_text(seed_row_by_field.get("source_detail")) or "").lower()
-    should_override = (
-        api_base in {CENTENE_PARTNER_PORTAL_APIS_URL, CENTENE_PROVIDER_DIRECTORY_BASE, CENTENE_STALE_GENERIC_BASE}
-        or "partners.centene.com/apis" in portal_url
-        or "partners.centene.com/apis" in source_url
-        or urllib.parse.urlsplit(api_base or "").netloc.lower() == "fhir.centene.com"
-        or "partner portal" in source_detail
-        and "centene" in source_detail
-    )
-    if not should_override:
-        return None
-    return source_selection.centene.seed_override(sys.modules[__name__], seed_row_by_field)
-
-
-def _amerihealth_caritas_api_plan_code(api_base: str | None) -> str | None:
-    parsed_api_base = urllib.parse.urlsplit(_canonical_base(api_base) or "")
-    if parsed_api_base.netloc.lower() != "api-ext.amerihealthcaritas.com":
-        return None
-    path_match = re.fullmatch(
-        r"/([^/]+)/provider-api",
-        parsed_api_base.path.rstrip("/"),
-        re.IGNORECASE,
-    )
-    return _clean_text(path_match.group(1)) if path_match else None
-
-
-def _is_amerihealth_caritas_provider_api_base(api_base: str | None) -> bool:
-    return bool(_amerihealth_caritas_api_plan_code(api_base))
-
-
-def _amerihealth_caritas_plan_code(row: dict[str, Any]) -> str | None:
-    api_plan_code = _amerihealth_caritas_api_plan_code(row.get("api_base"))
-    if api_plan_code:
-        return api_plan_code
-    plan_name_key = _payer_alias_key(row.get("plan_name"))
-    if plan_name_key in AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS:
-        return AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS[plan_name_key]
-    org_name_key = _payer_alias_key(row.get("org_name"))
-    if org_name_key in AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS:
-        return AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS[org_name_key]
-    return None
-
-
-def _amerihealth_caritas_provider_directory_base(plan_code: str) -> str:
-    return f"{AMERIHEALTH_CARITAS_PROVIDER_API_PREFIX}/{plan_code}/provider-api"
-
-
-def _amerihealth_caritas_override_metadata(
-    seed_row: dict[str, Any],
-    plan_code: str,
-    alias_base: str,
-    *,
-    is_carrier_acquisition: bool,
-) -> dict[str, Any]:
-    """Build provenance while keeping carrier acquisition plan-neutral."""
-    supported_resources = list(AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES)
-    metadata = {
-        "provider_directory_override": "amerihealth_caritas_api_ext_provider_api",
-        "provider_directory_override_reason": (
-            "AmeriHealth Caritas publishes plan-specific public Provider Directory FHIR bases "
-            "at api-ext.amerihealthcaritas.com; seed rows can point at stale Availity or "
-            "fhir.amerihealthcaritas.com paths."
-        ),
-        "provider_directory_previous_api_base": _clean_text(seed_row.get("api_base")),
-        "provider_directory_confirmed_base": alias_base,
-        "provider_directory_confirmed_metadata_url": f"{alias_base}/metadata",
-        "provider_directory_confirmed_catalog_url": AMERIHEALTH_CARITAS_DOC_URL,
-        "provider_directory_plan_code": (None if is_carrier_acquisition else plan_code),
-        "provider_directory_supported_resources": supported_resources,
-        "provider_directory_fully_enumerable_resources": (supported_resources if is_carrier_acquisition else []),
-        "provider_directory_coverage_mode": ("carrier_directory" if is_carrier_acquisition else "probe_only"),
-        "provider_directory_acquisition_enabled": is_carrier_acquisition,
-    }
-    if not is_carrier_acquisition:
-        metadata["provider_directory_acquisition_blocked_reason"] = (
-            "Exhaustive equivalence with the 0900 carrier directory is not "
-            "established; this plan alias remains catalog/probe-only."
-        )
-        return metadata
-    metadata.update(
-        {
-            "provider_directory_directory_scope": "carrier",
-            "provider_directory_plan_provenance_neutralized": True,
-            "provider_directory_original_alias": {
-                "plan_code": plan_code,
-                "org_name": _clean_text(seed_row.get("org_name")),
-                "plan_name": _clean_text(seed_row.get("plan_name")),
-                "api_base": alias_base,
-            },
-        }
-    )
-    return metadata
-
-
-def _amerihealth_caritas_provider_directory_override(seed_row_by_field: dict[str, Any]) -> dict[str, Any] | None:
-    """Resolve a catalog alias without assigning graph rows to its product."""
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    org_name = (_clean_text(seed_row_by_field.get("org_name")) or "").lower()
-    plan_code = _amerihealth_caritas_plan_code(seed_row_by_field)
-    parsed_api_base = urllib.parse.urlsplit(api_base or "")
-    api_host = parsed_api_base.netloc.lower()
-    should_override = plan_code and (
-        _is_amerihealth_caritas_provider_api_base(api_base)
-        or "amerihealth caritas" in org_name
-        or api_host in {"apps.availity.com", "fhir.amerihealthcaritas.com"}
-        or is_matching_host(portal_url, "amerihealthcaritas.com")
-        or is_matching_host(source_url, "amerihealthcaritas.com")
-    )
-    if not should_override or source_selection.subject_token_fhir.is_api_base(api_base):
-        return None
-    provider_base = _amerihealth_caritas_provider_directory_base(plan_code)
-    is_carrier_acquisition = plan_code == AMERIHEALTH_CARITAS_CARRIER_ACQUISITION_PLAN_CODE
-    return {
-        "api_base": provider_base,
-        "canonical_api_base": provider_base,
-        "org_name": (
-            AMERIHEALTH_CARITAS_CARRIER_ORG_NAME
-            if is_carrier_acquisition
-            else _clean_text(seed_row_by_field.get("org_name"))
-        ),
-        "plan_name": (None if is_carrier_acquisition else _clean_text(seed_row_by_field.get("plan_name"))),
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": ("valid" if is_carrier_acquisition else "probe_only"),
-        "endpoints": _source_override_endpoint_fields(provider_base),
-        "metadata": _amerihealth_caritas_override_metadata(
-            seed_row_by_field,
-            plan_code,
-            provider_base,
-            is_carrier_acquisition=is_carrier_acquisition,
-        ),
-    }
-
-
-def _molina_provider_directory_override(
-    seed_row_by_field: dict[str, Any],
-) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    org_name = (_clean_text(seed_row_by_field.get("org_name")) or "").lower()
-    parsed_api_base = urllib.parse.urlsplit(api_base or "")
-    api_host = parsed_api_base.netloc.lower()
-    api_path = parsed_api_base.path.lower()
-    should_override = (
-        api_base in {MOLINA_DEVELOPER_PORTAL_URL, MOLINA_PROVIDER_DIRECTORY_BASE}
-        or (api_host == "fhir.molinahealthcare.com" and api_path.rstrip("/") == "/provider-directory")
-        or "developer.interop.molinahealthcare.com" in portal_url
-        or "developer.interop.molinahealthcare.com" in source_url
-        or ("molina" in org_name and api_base == MOLINA_DEVELOPER_PORTAL_URL)
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": MOLINA_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": MOLINA_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": {
-            **_source_override_endpoint_fields(MOLINA_PROVIDER_DIRECTORY_BASE),
-            "endpoint_insurance_plan": (f"{MOLINA_PROVIDER_DIRECTORY_BASE}/InsurancePlan?status:not=entered-in-error"),
-            "endpoint_healthcare_service": (f"{MOLINA_PROVIDER_DIRECTORY_BASE}/HealthcareService?name:missing=false"),
-            "endpoint_endpoint": f"{MOLINA_PROVIDER_DIRECTORY_BASE}/Endpoint?_id:missing=false",
-        },
-        "metadata": {
-            "provider_directory_override": "molina_interop_providerdirectory",
-            "provider_directory_override_reason": (
-                "Molina's developer portal documents a public Provider Directory API, while the "
-                "working FHIR metadata base is api.interop.molinahealthcare.com/providerdirectory; "
-                "seed and retest rows can point at the portal or stale fhir.molinahealthcare.com host."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": MOLINA_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_catalog_url": MOLINA_DEVELOPER_PORTAL_URL,
-            "provider_directory_confirmed_metadata_url": MOLINA_PROVIDER_DIRECTORY_METADATA_URL,
-            "provider_directory_supported_resources": list(DEFAULT_RESOURCES),
-            "provider_directory_resource_probe_caveat": (
-                "Capability metadata omits collection routes that require explicit search parameters; "
-                "all configured resource types retain the shared acquisition and pagination checks."
-            ),
-        },
-    }
-
-
-def _uhc_provider_directory_override_metadata(
-    source_row: dict[str, Any],
-) -> dict[str, Any]:
-    """Build acquisition metadata for the public Optum FLEX endpoint."""
-    return {
-        "provider_directory_override": "uhc_flex_optum_fhirpublic_r4",
-        "provider_directory_override_reason": (
-            "UnitedHealthcare publishes Provider Directory Core metadata under the Optum FLEX "
-            "public R4 FHIR base; seed rows can point at the UHC interoperability landing page."
-        ),
-        "provider_directory_previous_api_base": _clean_text(source_row.get("api_base")),
-        "provider_directory_confirmed_base": UHC_PROVIDER_DIRECTORY_BASE,
-        "provider_directory_confirmed_catalog_url": UHC_INTEROPERABILITY_APIS_URL,
-        "provider_directory_confirmed_metadata_url": UHC_PROVIDER_DIRECTORY_METADATA_URL,
-        "provider_directory_resource_page_count_caps": {"InsurancePlan": 1},
-        "provider_directory_supported_resources": list(UHC_SUPPORTED_RESOURCES),
-        "provider_directory_fully_enumerable_resources": list(UHC_SUPPORTED_RESOURCES),
-        "provider_directory_coverage_mode": "carrier_directory",
-        "provider_directory_directory_scope": "carrier",
-        "provider_directory_acquisition_enabled": True,
-        "provider_directory_expected_nonempty_resources": sorted(STATE_EXPECTED_NONEMPTY_RESOURCES),
-    }
-
-
-def _uhc_provider_directory_override(
-    source_row: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Normalize UHC portal and stale hosts to the public FLEX base."""
-    api_base = _canonical_base(source_row.get("api_base"))
-    portal_url = (_clean_text(source_row.get("portal_url")) or "").lower()
-    source_url = (_clean_text(source_row.get("source_url")) or "").lower()
-    org_name = (_clean_text(source_row.get("org_name")) or "").lower()
-    parsed_api_base = urllib.parse.urlsplit(api_base or "")
-    api_host = parsed_api_base.netloc.lower()
-    api_path = parsed_api_base.path.lower()
-    should_override = (
-        api_base
-        in {
-            UHC_INTEROPERABILITY_APIS_URL,
-            f"{UHC_INTEROPERABILITY_APIS_URL}/patient-access-api",
-            UHC_PROVIDER_DIRECTORY_BASE,
-        }
-        or (api_host == "fhir.uhc.com" and api_path.rstrip("/") == "/v1/provider-directory")
-        or "uhc.com/legal/interoperability-apis" in portal_url
-        or "uhc.com/legal/interoperability-apis" in source_url
-        or ("unitedhealthcare" in org_name and "uhc.com/legal/interoperability-apis" in (api_base or ""))
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": UHC_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": UHC_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(UHC_PROVIDER_DIRECTORY_BASE),
-        "metadata": _uhc_provider_directory_override_metadata(source_row),
-    }
-
-
-def _el_dorado_provider_directory_metadata(
-    api_base: str | None,
-) -> dict[str, Any]:
-    """Record the current registered endpoint and bounded legacy evidence."""
-    return {
-        "provider_directory_override": ("el_dorado_registered_system_access_provider_directory"),
-        "provider_directory_override_reason": (
-            "The county's April 2026 documentation names the registered "
-            "system-access endpoint. US-dev probes returned HTTP 200 for its "
-            "CapabilityStatement and HTTP 401 for Practitioner. The older "
-            "payer/provider-directory endpoint remains bounded evidence only."
-        ),
-        "provider_directory_previous_api_base": api_base,
-        "provider_directory_confirmed_base": (EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE),
-        "provider_directory_confirmed_metadata_url": (f"{EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE}/metadata"),
-        "provider_directory_confirmed_catalog_url": (EL_DORADO_COUNTY_DEVELOPER_RESOURCES_URL),
-        "provider_directory_confirmed_doc_url": (EL_DORADO_COUNTY_PROVIDER_DIRECTORY_DOCUMENT_URL),
-        "provider_directory_documented_access_requirement": ("registration-approval"),
-        "provider_directory_equivalent_api_bases": [EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE],
-        "provider_directory_live_probe_checked_at": "2026-07-20",
-        "provider_directory_documented_metadata_probe_status": 200,
-        "provider_directory_documented_practitioner_probe_status": 401,
-        "provider_directory_legacy_probe_base": (EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE),
-        "provider_directory_legacy_metadata_probe_status": 200,
-        "provider_directory_legacy_practitioner_probe_status": 200,
-        "provider_directory_legacy_probe_scope": "bounded_only",
-    }
-
-
-def _el_dorado_provider_directory_override(
-    source_row: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Prefer the registered county endpoint while preserving source identity."""
-    api_base = _canonical_base(source_row.get("api_base"))
-    if api_base not in {
-        EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE,
-    }:
-        return None
-    return {
-        "api_base": EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        "source_identity_api_base": (EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE),
-        "requires_registration": True,
-        "auth_type": "oauth2",
-        "last_validated_status": "auth_required",
-        "endpoints": _source_override_endpoint_fields(EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE),
-        "metadata": _el_dorado_provider_directory_metadata(api_base),
-    }
-
-
-def _michigan_provider_directory_override(
-    source_row: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Normalize the Michigan relay and direct endpoint to its public upstream."""
-    api_base = _canonical_base(source_row.get("api_base"))
-    if api_base not in {
-        INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE,
-        MICHIGAN_PROVIDER_DIRECTORY_BASE,
-    }:
-        return None
-    return {
-        "api_base": MICHIGAN_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": MICHIGAN_PROVIDER_DIRECTORY_BASE,
-        "source_identity_api_base": INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(MICHIGAN_PROVIDER_DIRECTORY_BASE),
-        "metadata": michigan_provider_directory_metadata(_clean_text(source_row.get("api_base"))),
-    }
-
-
-def _washington_provider_directory_override(
-    source_row: dict[str, Any],
-) -> dict[str, Any] | None:
-    """Keep Washington probeable without restarting its opaque cursor lineage."""
-    api_base = _canonical_base(source_row.get("api_base"))
-    if api_base != WASHINGTON_PROVIDER_DIRECTORY_BASE:
-        return None
-    return {
-        "api_base": WASHINGTON_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": WASHINGTON_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(WASHINGTON_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "washington_probe_only",
-            "provider_directory_override_reason": (
-                "Washington exposes public FHIR samples, but its opaque HAPI cursor "
-                "expires during full traversal and HealthcareService times out."
-            ),
-            "provider_directory_previous_api_base": _clean_text(source_row.get("api_base")),
-            "provider_directory_confirmed_base": WASHINGTON_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_metadata_url": (f"{WASHINGTON_PROVIDER_DIRECTORY_BASE}/metadata"),
-            "provider_directory_supported_resources": list(DEFAULT_RESOURCES),
-            "provider_directory_fully_enumerable_resources": [],
-            "provider_directory_coverage_mode": "probe_only",
-            "provider_directory_acquisition_enabled": False,
-            "provider_directory_acquisition_blocked_reason": (
-                "Opaque cursors expire and restart from page one, checkpoint progress "
-                "regresses, Bundle.total is unusable, and HealthcareService returns "
-                "HTTP 504 even at _count=1. No exhaustive acquisition is verified."
-            ),
-        },
-    }
-
-
-def _state_public_provider_directory_override(
-    seed_row_by_field: dict[str, Any],
-) -> dict[str, Any] | None:
-    return source_selection.state_public_provider_directory_override(sys.modules[__name__], seed_row_by_field)
-
-
-def _maine_provider_directory_override(seed_row: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row.get("api_base"))
-    if api_base != MAINE_PROVIDER_DIRECTORY_BASE:
-        return None
-    return {
-        "api_base": MAINE_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": MAINE_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(MAINE_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "maine_public_resource_subset",
-            "provider_directory_override_reason": (
-                "Maine exposes five Provider Directory collections anonymously while "
-                "InsurancePlan, HealthcareService, and Endpoint remain access-gated."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row.get("api_base")),
-            "provider_directory_confirmed_base": MAINE_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_metadata_url": (f"{MAINE_PROVIDER_DIRECTORY_BASE}/metadata"),
-            "provider_directory_supported_resources": list(MAINE_SUPPORTED_RESOURCES),
-            "provider_directory_expected_nonempty_resources": sorted(STATE_EXPECTED_NONEMPTY_RESOURCES),
-            "provider_directory_resource_probe_caveat": (
-                "Capability metadata advertises OAuth, but the configured five-resource "
-                "subset is publicly readable; excluded collections return HTTP 403."
-            ),
-        },
-    }
-
-
-def _hap_provider_directory_override(
-    seed_row_by_field: dict[str, Any],
-) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    org_key = _payer_alias_key(seed_row_by_field.get("org_name"))
-    parsed_api_base = urllib.parse.urlsplit(api_base or "")
-    api_host = parsed_api_base.netloc.lower()
-    api_path = parsed_api_base.path.lower()
-    should_override = (
-        api_base in {HAP_PROVIDER_DIRECTORY_DOC_URL, HAP_PROVIDER_DIRECTORY_BASE}
-        or (api_host == "api.hap.org" and api_path.rstrip("/") in {"/providerdirectoryapi", "/fhir/provider-directory"})
-        or "api.hap.org/providerdirectoryapi" in portal_url
-        or "api.hap.org/providerdirectoryapi" in source_url
-        or org_key in {"hap", "health alliance plan"}
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": HAP_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": HAP_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(HAP_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "hap_provider_directory_r4",
-            "provider_directory_override_reason": (
-                "HAP's developer portal publishes a public no-auth Provider Directory production "
-                "base at provider-directory-r4.api.hap.org; seed rows can point at the docs page, "
-                "a stale api.hap.org/fhir/provider-directory path, or contain only the HAP payer name."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": HAP_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_catalog_url": HAP_PROVIDER_DIRECTORY_DOC_URL,
-            "provider_directory_confirmed_metadata_url": HAP_PROVIDER_DIRECTORY_METADATA_URL,
-            "provider_directory_request_interval_seconds": 20,
-            "provider_directory_supported_resources": [
-                "InsurancePlan",
-                "Location",
-                "Organization",
-                "Practitioner",
-                "PractitionerRole",
-            ],
-        },
-    }
-
-
-def _has_exact_url_host(
-    raw_text: str,
-    expected_host: str,
-    *,
-    required_path_prefix: str = "",
-) -> bool:
-    """Return True when raw_text contains a URL or host token matching expected_host."""
-    for raw_token in re.split(r"[\s(),;<>\"']+", raw_text):
-        token = raw_token.rstrip(".,;:")
-        if not token:
-            continue
-        candidate = token if "://" in token else f"https://{token}"
-        try:
-            parsed = urllib.parse.urlsplit(candidate)
-        except ValueError:
-            continue
-        if (parsed.hostname or "").lower() != expected_host:
-            continue
-        if required_path_prefix and not parsed.path.lower().startswith(required_path_prefix):
-            continue
-        return True
-    return False
-
-
-def _humana_provider_directory_override(
-    seed_row_by_field: dict[str, Any],
-) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    source_detail = (_clean_text(seed_row_by_field.get("source_detail")) or "").lower()
-    should_override = (
-        api_base == HUMANA_PROVIDER_DIRECTORY_BASE
-        or api_base == humana.LEGACY_BASE
-        or bool(api_base and api_base.startswith(f"{humana.LEGACY_BASE}/"))
-        or any(
-            _has_exact_url_host(url, "fhir.humana.com", required_path_prefix="/api") for url in (portal_url, source_url)
-        )
-        or ("humana" in source_detail and _has_exact_url_host(source_detail, "fhir.humana.com"))
-    )
-    if not should_override:
-        return None
-    return humana.gateway_override(sys.modules[__name__], seed_row_by_field)
-
-
-def _iehp_provider_directory_override(seed_row: dict[str, Any]) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row.get("api_base"))
-    org_name = (_clean_text(seed_row.get("org_name")) or "").lower()
-    portal_url = (_clean_text(seed_row.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row.get("source_url")) or "").lower()
-    should_override = (
-        bool(api_base and api_base.startswith(IEHP_PROVIDER_DIRECTORY_BASE))
-        or "fhir.iehp.org/provider-directory" in portal_url
-        or "fhir.iehp.org/provider-directory" in source_url
-        or "inland empire health plan" in org_name
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": IEHP_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": IEHP_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(IEHP_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "iehp_public_provider_directory",
-            "provider_directory_override_reason": (
-                "IEHP publishes one public R4 Provider Directory base; seed aliases can contain "
-                "double-slash resource paths that return HTTP 400."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row.get("api_base")),
-            "provider_directory_confirmed_base": IEHP_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_metadata_url": IEHP_PROVIDER_DIRECTORY_METADATA_URL,
-            "provider_directory_supported_resources": [
-                "HealthcareService",
-                "InsurancePlan",
-                "Location",
-                "Organization",
-                "Practitioner",
-                "PractitionerRole",
-            ],
-        },
-    }
-
-
-def _scan_provider_directory_override(
-    seed_row_by_field: dict[str, Any],
-) -> dict[str, Any] | None:
-    api_base = _canonical_base(seed_row_by_field.get("api_base"))
-    portal_url = (_clean_text(seed_row_by_field.get("portal_url")) or "").lower()
-    source_url = (_clean_text(seed_row_by_field.get("source_url")) or "").lower()
-    org_name = (_clean_text(seed_row_by_field.get("org_name")) or "").lower()
-    should_override = (
-        api_base in {SCAN_DEVELOPER_PORTAL_URL, SCAN_PROVIDER_DIRECTORY_BASE}
-        or "developer.scanhealthplan.com" in portal_url
-        or "developer.scanhealthplan.com" in source_url
-        or ("scan health plan" in org_name and "developer.scanhealthplan.com" in (api_base or ""))
-    )
-    if not should_override:
-        return None
-    return {
-        "api_base": SCAN_PROVIDER_DIRECTORY_BASE,
-        "canonical_api_base": SCAN_PROVIDER_DIRECTORY_BASE,
-        "requires_registration": False,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "endpoints": _source_override_endpoint_fields(SCAN_PROVIDER_DIRECTORY_BASE),
-        "metadata": {
-            "provider_directory_override": "scan_providerdirectory_intersystems",
-            "provider_directory_override_reason": (
-                "SCAN's developer portal embeds the Provider Directory OpenAPI spec with "
-                "providerdirectory.scanhealthplan.com as the FHIR server."
-            ),
-            "provider_directory_previous_api_base": _clean_text(seed_row_by_field.get("api_base")),
-            "provider_directory_confirmed_base": SCAN_PROVIDER_DIRECTORY_BASE,
-            "provider_directory_confirmed_catalog_url": SCAN_DEVELOPER_PORTAL_URL,
-            "provider_directory_confirmed_doc_url": SCAN_PROVIDER_DIRECTORY_DOC_URL,
-            "provider_directory_coverage_mode": "probe_only",
-            "provider_directory_fully_enumerable_resources": [],
-            "provider_directory_acquisition_enabled": True,
-            "provider_directory_expected_nonempty_resources": list(SCAN_EXPECTED_NONEMPTY_RESOURCES),
-            LAST_UPDATED_PARTITION_METADATA_KEY: {
-                "enabled": True,
-                "resources": SCAN_LAST_UPDATED_PARTITION_RESOURCES,
-            },
-            "provider_directory_blocked_reason": (PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON),
-        },
-    }
-
-
-def _source_seed_metadata(seed_row: dict[str, Any]) -> dict[str, Any]:
-    metadata = {
-        "external_seed_id": _clean_text(seed_row.get("id")),
-        "note": _clean_text(seed_row.get("note")),
-    }
-    seed_metadata = _json_object(seed_row.get("metadata_json"))
-    if seed_metadata:
-        metadata.update(seed_metadata)
-        metadata["external_seed_id"] = _clean_text(seed_row.get("id"))
-        metadata["note"] = _clean_text(seed_row.get("note"))
-    if _clean_text(seed_row.get("source")) == "amerihealth-caritas-developer-portal":
-        metadata["provider_directory_replaces_stale_generic_api_bases"] = [AMERIHEALTH_CARITAS_STALE_GENERIC_BASE]
-        metadata["provider_directory_confirmed_catalog_url"] = AMERIHEALTH_CARITAS_DOC_URL
-    return metadata
-
-
-def _source_seed_override(seed_row: dict[str, Any]) -> dict[str, Any] | None:
-    override_builders = (
-        _aetna_provider_directory_override,
-        _alohr_provider_directory_override,
-        _cigna_provider_directory_override,
-        _caresource_provider_directory_override,
-        _centene_provider_directory_override,
-        _amerihealth_caritas_provider_directory_override,
-        _molina_provider_directory_override,
-        _uhc_provider_directory_override,
-        _el_dorado_provider_directory_override,
-        _michigan_provider_directory_override,
-        _washington_provider_directory_override,
-        _state_public_provider_directory_override,
-        _maine_provider_directory_override,
-        _hap_provider_directory_override,
-        _humana_provider_directory_override,
-        _iehp_provider_directory_override,
-        _scan_provider_directory_override,
-    )
-    return next(
-        (override for builder in override_builders if (override := builder(seed_row))),
-        None,
-    )
-
-
-def _normalize_source_seed_base(
-    seed_row: dict[str, Any],
-    api_base: str | None,
-    canonical_api_base: str | None,
-    metadata: dict[str, Any],
-    endpoint_overrides: dict[str, Any],
-) -> tuple[str | None, str | None, dict[str, Any]]:
-    parent_api_base = _resource_or_metadata_parent_base(api_base)
-    if parent_api_base and _canonical_base(parent_api_base) != canonical_api_base:
-        previous_api_base = api_base
-        metadata.setdefault("provider_directory_previous_api_base", api_base)
-        metadata["provider_directory_base_normalization"] = "resource_or_metadata_parent_base"
-        metadata["provider_directory_confirmed_base"] = parent_api_base
-        endpoint_overrides = _rebased_derived_endpoint_fields(
-            seed_row,
-            endpoint_overrides,
-            previous_api_base,
-            parent_api_base,
-        )
-        api_base = parent_api_base
-        canonical_api_base = _canonical_base(parent_api_base)
-    return api_base, canonical_api_base, endpoint_overrides
-
-
-def _source_seed_endpoint_fields(seed_row: dict[str, Any], endpoint_overrides: dict[str, Any]) -> dict[str, str | None]:
-    endpoint_fields = (
-        "endpoint_insurance_plan",
-        "endpoint_practitioner",
-        "endpoint_practitioner_role",
-        "endpoint_organization",
-        "endpoint_organization_affiliation",
-        "endpoint_location",
-        "endpoint_healthcare_service",
-        "endpoint_network",
-        "endpoint_endpoint",
-    )
-    return {
-        field_name: _clean_text(
-            endpoint_overrides.get(field_name) if field_name in endpoint_overrides else seed_row.get(field_name)
-        )
-        for field_name in endpoint_fields
-    }
-
-
-def _source_seed_direct_fields(seed_row: dict[str, Any]) -> dict[str, Any]:
-    clean_field_by_output = {
-        "fhir_version": "fhir_version",
-        "compliance_flag": "compliance_flag",
-        "violation_type": "violation_type",
-        "violation_detail": "violation_detail",
-        "data_quality_flag": "data_quality_flag",
-        "data_quality_sample_npi": "data_quality_sample_npi",
-        "data_quality_practitioner_count": "data_quality_practitioner_count",
-        "data_quality_checked": "data_quality_checked",
-        "seed_source": "source",
-        "seed_source_detail": "source_detail",
-        "seed_source_url": "source_url",
-        "seed_source_date": "source_date",
-        "seed_row_id": "id",
-        "id_provider_alt": "id_provider_alt",
-        "team_status": "team_status",
-    }
-    bool_fields = (
-        "is_medicare_advantage",
-        "is_medicaid_mco",
-        "is_chip",
-        "is_qhp",
-    )
-    return {
-        **{
-            output_name: _clean_text(seed_row.get(seed_name))
-            for output_name, seed_name in clean_field_by_output.items()
-        },
-        **{field_name: _bool_from_seed(seed_row.get(field_name)) for field_name in bool_fields},
-    }
-
-
-def _source_seed_override_fields(seed_row: dict[str, Any], override: dict[str, Any] | None) -> dict[str, Any]:
-    return {
-        "org_name": (
-            override.get("org_name")
-            if override and "org_name" in override
-            else _clean_text(seed_row.get("org_name")) or "Unknown payer"
-        ),
-        "plan_name": (
-            override.get("plan_name")
-            if override and "plan_name" in override
-            else _clean_text(seed_row.get("plan_name"))
-        ),
-        "requires_registration": (
-            bool(override["requires_registration"])
-            if override and "requires_registration" in override
-            else bool(_bool_from_seed(seed_row.get("requires_registration")))
-        ),
-        "requires_api_key": (
-            bool(override["requires_api_key"])
-            if override and "requires_api_key" in override
-            else bool(_bool_from_seed(seed_row.get("requires_api_key")))
-        ),
-        "auth_type": (override.get("auth_type") if override else _clean_text(seed_row.get("auth_type"))),
-        "last_validated_status": (
-            _clean_text(override.get("last_validated_status"))
-            if override and "last_validated_status" in override
-            else _clean_text(seed_row.get("last_validated_status"))
-        ),
-    }
-
-
-def _source_row_from_seed(seed_row: dict[str, Any]) -> dict[str, Any]:
-    """Run the source row from seed step within provider-directory ingestion."""
-    now = _now()
-    api_base = _clean_text(seed_row.get("api_base"))
-    canonical_api_base = _canonical_base(api_base)
-    metadata = _source_seed_metadata(seed_row)
-    override = _source_seed_override(seed_row)
-    if override:
-        api_base = override["api_base"]
-        canonical_api_base = override["canonical_api_base"]
-        metadata = {**metadata, **override["metadata"]}
-    endpoint_overrides = override.get("endpoints", {}) if override else {}
-    api_base, canonical_api_base, endpoint_overrides = _normalize_source_seed_base(
-        seed_row, api_base, canonical_api_base, metadata, endpoint_overrides
-    )
-    source_identity_api_base = (override.get("source_identity_api_base") if override else None) or api_base
-    source_id = _stable_source_id(
-        {
-            **seed_row,
-            "api_base": source_identity_api_base,
-        }
-    )
-    return {
-        "source_id": source_id,
-        "org_tin": _clean_text(seed_row.get("org_tin")),
-        **_source_seed_override_fields(seed_row, override),
-        "portal_url": _clean_text(seed_row.get("portal_url")),
-        "api_base": api_base,
-        "canonical_api_base": canonical_api_base,
-        **_source_seed_endpoint_fields(seed_row, endpoint_overrides),
-        "last_validated": _clean_text(seed_row.get("last_validated")),
-        **_source_seed_direct_fields(seed_row),
-        "metadata_json": metadata,
-        "created_at": now,
-        "updated_at": now,
-    }
-
-
-def _resource_id(resource: dict[str, Any]) -> str:
-    raw = _clean_text(resource.get("id"))
-    if raw:
-        return raw[:256]
-    digest = hashlib.sha256(json.dumps(resource, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    return f"generated-{digest[:48]}"
-
-
-def _codings(values: Any) -> list[dict[str, Any]]:
-    coding_rows: list[dict[str, Any]] = []
-    if isinstance(values, dict):
-        values = [values]
-    if not isinstance(values, list):
-        return coding_rows
-    for value in values:
-        if not isinstance(value, dict):
-            continue
-        concept_items: list[dict[str, Any]] = []
-        for coding in value.get("coding") or []:
-            if not isinstance(coding, dict):
-                continue
-            coding_item_by_field = {
-                "system": _clean_text(coding.get("system")),
-                "code": _clean_text(coding.get("code")),
-                "display": _clean_text(coding.get("display")),
-            }
-            if any(coding_item_by_field.values()):
-                concept_items.append(coding_item_by_field)
-        text = _clean_text(value.get("text"))
-        if text:
-            if concept_items:
-                concept_items[0]["text"] = text
-            else:
-                concept_items.append({"text": text})
-        coding_rows.extend(concept_items)
-    return coding_rows
-
-
-def _references(values: Any) -> list[str]:
-    if isinstance(values, dict):
-        values = [values]
-    refs: list[str] = []
-    if not isinstance(values, list):
-        return refs
-    for value in values:
-        if not isinstance(value, dict):
-            continue
-        ref = _clean_text(value.get("reference"))
-        if ref:
-            refs.append(ref)
-    return refs
-
-
-def _extension_references(resource: dict[str, Any], *extension_urls: str) -> list[str]:
-    """Collect references from matching FHIR extensions, including nested extensions."""
-
-    expected_urls = {url.strip().rstrip("/").lower() for url in extension_urls if url.strip()}
-    references: list[str] = []
-
-    def visit(raw_extensions: Any) -> None:
-        """Append matching references while recursively traversing extensions."""
-
-        extensions = [raw_extensions] if isinstance(raw_extensions, dict) else raw_extensions
-        if not isinstance(extensions, list):
-            return
-        for extension in extensions:
-            if not isinstance(extension, dict):
-                continue
-            extension_url = (_clean_text(extension.get("url")) or "").split("|", 1)[0]
-            if extension_url.rstrip("/").lower() in expected_urls:
-                references.extend(_references(extension.get("valueReference")))
-            visit(extension.get("extension"))
-
-    visit(resource.get("extension"))
-    return list(dict.fromkeys(references))
-
-
-def _organization_reference_identity(reference: str) -> str | None:
-    """Return a stable identity for relative or absolute Organization references."""
-
-    path_segments = [
-        urllib.parse.unquote(segment) for segment in urllib.parse.urlsplit(reference).path.split("/") if segment
-    ]
-    for index, segment in enumerate(path_segments[:-1]):
-        if segment.lower() != "organization":
-            continue
-        resource_id = path_segments[index + 1]
-        if re.fullmatch(r"[A-Za-z0-9\-.]{1,64}", resource_id):
-            return f"organization/{resource_id}"
-    return None
-
-
-def _network_references(resource: dict[str, Any]) -> list[str]:
-    """Read and logically deduplicate PractitionerRole Plan-Net networks."""
-
-    extension_references = [
-        reference
-        for reference in _extension_references(
-            resource,
-            *PLAN_NET_NETWORK_REFERENCE_EXTENSION_URLS,
-        )
-        if _organization_reference_identity(reference) is not None
-    ]
-    references: list[str] = []
-    seen_identities: set[str] = set()
-    for reference in _references(resource.get("network")) + extension_references:
-        identity = _organization_reference_identity(reference) or f"raw:{reference}"
-        if identity in seen_identities:
-            continue
-        seen_identities.add(identity)
-        references.append(reference)
-    return references
-
-
-def _plan_net_accepting_patient_entry(extension: Any) -> dict[str, str] | None:
-    """Normalize one Plan-Net NewPatients extension into its safe stored fields."""
-
-    if not isinstance(extension, dict):
-        return None
-    extension_url = (_clean_text(extension.get("url")) or "").split("|", 1)[0]
-    if extension_url.rstrip("/").lower() not in PLAN_NET_NEW_PATIENTS_EXTENSION_URLS:
-        return None
-    accepting_patient_code: str | None = None
-    network_reference: str | None = None
-    for nested_extension in extension.get("extension") or []:
-        if not isinstance(nested_extension, dict):
-            continue
-        nested_url = _clean_text(nested_extension.get("url"))
-        if nested_url == "acceptingPatients":
-            codeable_concept = nested_extension.get("valueCodeableConcept")
-            codings = codeable_concept.get("coding") if isinstance(codeable_concept, dict) else []
-            for coding in codings or []:
-                if not isinstance(coding, dict):
-                    continue
-                code = (_clean_text(coding.get("code")) or "").lower()
-                if code in PLAN_NET_ACCEPTING_PATIENTS_CODES:
-                    accepting_patient_code = code
-                    break
-        elif nested_url == "fromNetwork":
-            network_reference = _first_reference(nested_extension.get("valueReference"))
-    if not accepting_patient_code:
-        return None
-    normalized_entry_dict = {"code": accepting_patient_code}
-    if network_reference:
-        normalized_entry_dict["from_network_ref"] = network_reference
-    return normalized_entry_dict
-
-
-def _plan_net_accepting_patients(resource: dict[str, Any]) -> list[dict[str, str]]:
-    """Return normalized Plan-Net NewPatients values without retaining arbitrary extensions."""
-
-    return [
-        normalized_entry
-        for extension in resource.get("extension") or []
-        if (normalized_entry := _plan_net_accepting_patient_entry(extension)) is not None
-    ]
-
-
-def _normalize_identifier_record(identifier: Any) -> dict[str, Any] | None:
-    if not isinstance(identifier, dict):
-        return None
-    period = identifier.get("period") if isinstance(identifier.get("period"), dict) else {}
-    identifier_map = {
-        "use": _clean_text(identifier.get("use")),
-        "type_codes": _codings(identifier.get("type")),
-        "system": _clean_text(identifier.get("system")),
-        "value": _clean_text(identifier.get("value")),
-        "period_start": _clean_text(period.get("start")),
-        "period_end": _clean_text(period.get("end")),
-        "assigner_ref": _first_reference(identifier.get("assigner")),
-        "assigner_display": _clean_text(
-            identifier.get("assigner", {}).get("display") if isinstance(identifier.get("assigner"), dict) else None
-        ),
-    }
-    return {key: value for key, value in identifier_map.items() if value not in (None, [], {})} or None
-
-
-def _normalized_identifiers(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    return [normalized for identifier in value if (normalized := _normalize_identifier_record(identifier)) is not None]
-
-
-def _normalized_insurance_plan_backbones(resource: dict[str, Any]) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    for plan in resource.get("plan") or []:
-        if not isinstance(plan, dict):
-            continue
-        rows.append(
-            {
-                "identifiers": _normalized_identifiers(plan.get("identifier")),
-                "type_codes": _codings(plan.get("type")),
-                "coverage_area_refs": _references(plan.get("coverageArea")),
-                "network_refs": _references(plan.get("network")),
-            }
-        )
-    return rows
-
-
-def _normalized_quantity(value: Any) -> dict[str, Any] | None:
-    if not isinstance(value, dict):
-        return None
-    quantity_map = {
-        "value": value.get("value"),
-        "comparator": _clean_text(value.get("comparator")),
-        "unit": _clean_text(value.get("unit")),
-        "system": _clean_text(value.get("system")),
-        "code": _clean_text(value.get("code")),
-    }
-    return {key: quantity_value for key, quantity_value in quantity_map.items() if quantity_value is not None} or None
-
-
-def _normalized_insurance_plan_benefits(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    benefits: list[dict[str, Any]] = []
-    for benefit in value:
-        if not isinstance(benefit, dict):
-            continue
-        limits = []
-        for limit in benefit.get("limit") or []:
-            if not isinstance(limit, dict):
-                continue
-            limits.append(
-                {
-                    "value": _normalized_quantity(limit.get("value")),
-                    "code_codes": _codings(limit.get("code")),
-                }
-            )
-        benefits.append(
-            {
-                "type_codes": _codings(benefit.get("type")),
-                "requirement": _clean_text(benefit.get("requirement")),
-                "limits": limits,
-            }
-        )
-    return benefits
-
-
-def _normalized_insurance_plan_coverage(resource: dict[str, Any]) -> list[dict[str, Any]]:
-    coverage_rows: list[dict[str, Any]] = []
-    for coverage in resource.get("coverage") or []:
-        if not isinstance(coverage, dict):
-            continue
-        coverage_rows.append(
-            {
-                "type_codes": _codings(coverage.get("type")),
-                "network_refs": _references(coverage.get("network")),
-                "benefits": _normalized_insurance_plan_benefits(coverage.get("benefit")),
-            }
-        )
-    return coverage_rows
-
-
-def _extension_url(extension: dict[str, Any]) -> str:
-    return (_clean_text(extension.get("url")) or "").split("|", 1)[0].rstrip("/").lower()
-
-
-def _reviewed_telehealth(resource: dict[str, Any]) -> list[dict[str, Any]]:
-    from process.telehealth_location_modality import reviewed_telehealth_entries
-
-    return reviewed_telehealth_entries(
-        resource,
-        extension_url_fn=_extension_url,
-        codings_fn=_codings,
-        clean_text_fn=_clean_text,
-        telehealth_urls=REVIEWED_TELEHEALTH_EXTENSION_URLS,
-        delivery_method_urls=PLAN_NET_DELIVERY_METHOD_EXTENSION_URLS,
-    )
-
-
-def _reviewed_boolean_extension(
-    resource: dict[str, Any],
-    extension_urls: frozenset[str],
-) -> bool | None:
-    values = {
-        extension["valueBoolean"]
-        for extension in resource.get("extension") or []
-        if isinstance(extension, dict)
-        and _extension_url(extension) in extension_urls
-        and isinstance(extension.get("valueBoolean"), bool)
-    }
-    return next(iter(values)) if len(values) == 1 else None
-
-
-def _practitioner_role_completeness_fields(
-    resource: dict[str, Any],
-) -> dict[str, Any]:
-    new_patient_entries = _plan_net_accepting_patients(resource)
-    return {
-        "accepting_patients": new_patient_entries,
-        "available_time": [entry for entry in resource.get("availableTime") or [] if isinstance(entry, dict)],
-        "not_available": [entry for entry in resource.get("notAvailable") or [] if isinstance(entry, dict)],
-        "availability_exceptions": _clean_text(resource.get("availabilityExceptions")),
-        "new_patient_acceptance": new_patient_entries,
-        "telehealth": _reviewed_telehealth(resource),
-        "accepting_medicaid": _reviewed_boolean_extension(
-            resource,
-            REVIEWED_ACCEPTING_MEDICAID_EXTENSION_URLS,
-        ),
-    }
-
-
-def _first_reference(value: Any) -> str | None:
-    refs = _references(value)
-    return refs[0] if refs else None
-
-
-def _resource_npi(resource: dict[str, Any], *, source_id: str, allow_id_fallback: bool = True) -> int | None:
-    resource_id = _resource_id(resource) if allow_id_fallback and source_id != CMS_NPD_SOURCE_ID else None
-    return _policy_resource_npi(resource, source_id=source_id, resource_id=resource_id)
-
-
-def _npi(resource: dict[str, Any]) -> int | None:
-    """Retain the identifier-only helper for existing legacy callers."""
-    return _resource_npi(resource, source_id="", allow_id_fallback=False)
-
-
-def _telecom(resource: dict[str, Any]) -> list[dict[str, Any]]:
-    telecom = resource.get("telecom") or []
-    return [item for item in telecom if isinstance(item, dict)]
-
-
-def _string_list(raw_values: Any) -> list[str]:
-    if raw_values is None:
-        return []
-    if isinstance(raw_values, str):
-        raw_values = [raw_values]
-    if not isinstance(raw_values, list):
-        return []
-    return [text for item in raw_values if (text := _clean_text(item))]
-
-
-def _phone(telecom: list[dict[str, Any]], *, system: str = "phone") -> str | None:
-    for item in telecom:
-        if _clean_text(item.get("system")) == system:
-            return _clean_text(item.get("value"))
-    return None
-
-
-def _fax(telecom: list[dict[str, Any]]) -> str | None:
-    return _phone(telecom, system="fax")
-
-
-def _location_contact_fields(
-    telephone_number: str | None,
-    fax_number: str | None,
-    country_code: str | None,
-) -> dict[str, str | None]:
-    canonical = canonicalize_contact_batch([(telephone_number, fax_number, country_code)])[0]
-    phone_number = canonical.get("phone_number")
-    fax_number_digits = canonical.get("fax_number_digits") or canonical.get("fax_number")
-    phone_extension = canonical.get("phone_extension")
-    fax_extension = canonical.get("fax_extension")
-    return {
-        "phone_number": phone_number if isinstance(phone_number, str) else None,
-        "fax_number_digits": fax_number_digits if isinstance(fax_number_digits, str) else None,
-        "phone_extension": phone_extension if isinstance(phone_extension, str) else None,
-        "fax_extension": fax_extension if isinstance(fax_extension, str) else None,
-    }
-
-
-def _attach_location_contact_fields(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if not rows:
-        return rows
-    canonical_rows = canonicalize_contact_batch(
-        (
-            row.get("telephone_number"),
-            row.get("fax_number"),
-            row.get("country_code") or "US",
-        )
-        for row in rows
-    )
-    for row, canonical in zip(rows, canonical_rows):
-        phone_number = canonical.get("phone_number")
-        fax_number_digits = canonical.get("fax_number_digits") or canonical.get("fax_number")
-        phone_extension = canonical.get("phone_extension")
-        fax_extension = canonical.get("fax_extension")
-        row["phone_number"] = phone_number if isinstance(phone_number, str) else None
-        row["fax_number_digits"] = fax_number_digits if isinstance(fax_number_digits, str) else None
-        row["phone_extension"] = phone_extension if isinstance(phone_extension, str) else None
-        row["fax_extension"] = fax_extension if isinstance(fax_extension, str) else None
-    return rows
-
-
-def _has_missing_location_contact_fields(rows: list[dict[str, Any]]) -> bool:
-    contact_keys = ("phone_number", "phone_extension", "fax_number_digits", "fax_extension")
-    return any(
-        (row.get("telephone_number") or row.get("fax_number")) and any(key not in row for key in contact_keys)
-        for row in rows
-    )
 
 
 def _contact_main_expr(expr: str) -> str:
@@ -12142,1101 +8750,6 @@ def _contact_extension_expr(expr: str) -> str:
         f"THEN NULLIF(regexp_replace(COALESCE({expr}, ''), {extract_pattern}, '\\2', 'i'), '')::varchar "
         "ELSE NULL::varchar END"
     )
-
-
-def _name(resource: dict[str, Any]) -> tuple[str | None, list[str], str | None]:
-    names = resource.get("name")
-    if isinstance(names, dict):
-        names = [names]
-    if not isinstance(names, list) or not names:
-        return None, [], _clean_text(resource.get("name"))
-    first = next((item for item in names if isinstance(item, dict)), None)
-    if not first:
-        return None, [], None
-    family = _clean_text(first.get("family"))
-    given_names = [str(value) for value in first.get("given") or [] if _clean_text(value)]
-    text = _clean_text(first.get("text"))
-    if not text:
-        parts = given_names + ([family] if family else [])
-        text = " ".join(parts) if parts else None
-    return family, given_names, text
-
-
-def _profile_text(value: Any, *, max_length: int = 2048) -> str | None:
-    text = _clean_text(value)
-    return text[:max_length] if text else None
-
-
-def _derived_age(
-    birth_date_value: Any,
-    *,
-    as_of: datetime.date,
-) -> tuple[int | None, str | None]:
-    birth_date_text = _clean_text(birth_date_value)
-    if not birth_date_text or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", birth_date_text):
-        return None, None
-    try:
-        birth_date = datetime.date.fromisoformat(birth_date_text)
-    except ValueError:
-        return None, None
-    age_years = as_of.year - birth_date.year - ((as_of.month, as_of.day) < (birth_date.month, birth_date.day))
-    if not MIN_CREDIBLE_PROVIDER_AGE_YEARS <= age_years <= MAX_CREDIBLE_PROVIDER_AGE_YEARS:
-        return None, None
-    return age_years, as_of.isoformat()
-
-
-def _full_fhir_date(value: Any) -> datetime.date | None:
-    date_text = _clean_text(value)
-    if not date_text:
-        return None
-    matched = re.match(r"^(\d{4}-\d{2}-\d{2})(?:$|T)", date_text)
-    if not matched:
-        return None
-    try:
-        return datetime.date.fromisoformat(matched.group(1))
-    except ValueError:
-        return None
-
-
-def _derived_years_of_practice(
-    qualification_value: Any,
-    *,
-    as_of: datetime.date,
-    birth_date_value: Any = None,
-) -> tuple[int | None, str | None, str | None, str | None]:
-    if not isinstance(qualification_value, list):
-        return None, None, None, None
-    birth_date = _full_fhir_date(birth_date_value)
-    candidate_start_dates: list[datetime.date] = []
-    for qualification in qualification_value:
-        if not isinstance(qualification, dict):
-            continue
-        period = qualification.get("period")
-        if not isinstance(period, dict):
-            continue
-        start_date = _full_fhir_date(period.get("start"))
-        if start_date is None or start_date > as_of:
-            continue
-        if birth_date is not None:
-            age_at_start = (
-                start_date.year
-                - birth_date.year
-                - ((start_date.month, start_date.day) < (birth_date.month, birth_date.day))
-            )
-            if age_at_start < 16:
-                continue
-        candidate_start_dates.append(start_date)
-    if not candidate_start_dates:
-        return None, None, None, None
-    earliest_start = min(candidate_start_dates)
-    years = as_of.year - earliest_start.year - ((as_of.month, as_of.day) < (earliest_start.month, earliest_start.day))
-    if not 0 <= years <= 80:
-        return None, None, None, None
-    return (
-        years,
-        as_of.isoformat(),
-        "FHIR Practitioner.qualification.period.start",
-        earliest_start.isoformat(),
-    )
-
-
-def _practitioner_derived_profile_fields(
-    resource: dict[str, Any],
-    *,
-    as_of: datetime.date,
-) -> dict[str, Any]:
-    """Return privacy-safe age and estimated practice-tenure fields."""
-    age_years, age_as_of = _derived_age(
-        resource.get("birthDate"),
-        as_of=as_of,
-    )
-    (
-        years_of_practice,
-        years_of_practice_as_of,
-        years_of_practice_basis,
-        years_of_practice_start_date,
-    ) = _derived_years_of_practice(
-        resource.get("qualification"),
-        as_of=as_of,
-        birth_date_value=resource.get("birthDate"),
-    )
-    return {
-        "age_years": age_years,
-        "age_as_of": age_as_of,
-        "years_of_practice": years_of_practice,
-        "years_of_practice_as_of": years_of_practice_as_of,
-        "years_of_practice_basis": years_of_practice_basis,
-        "years_of_practice_start_date": years_of_practice_start_date,
-    }
-
-
-def _normalized_human_names(name_value: Any) -> list[dict[str, Any]]:
-    names = [name_value] if isinstance(name_value, dict) else name_value
-    if not isinstance(names, list):
-        return []
-    normalized_names: list[dict[str, Any]] = []
-    for name in names:
-        if not isinstance(name, dict):
-            continue
-        period = name.get("period") if isinstance(name.get("period"), dict) else {}
-        profile_by_field = {
-            "use": _profile_text(name.get("use"), max_length=32),
-            "text": _profile_text(name.get("text"), max_length=512),
-            "family": _profile_text(name.get("family"), max_length=256),
-            "given": [
-                text for given_value in name.get("given") or [] if (text := _profile_text(given_value, max_length=256))
-            ],
-            "prefix": [
-                text
-                for prefix_value in name.get("prefix") or []
-                if (text := _profile_text(prefix_value, max_length=64))
-            ],
-            "suffix": [
-                text
-                for suffix_value in name.get("suffix") or []
-                if (text := _profile_text(suffix_value, max_length=64))
-            ],
-            "period_start": _profile_text(period.get("start"), max_length=64),
-            "period_end": _profile_text(period.get("end"), max_length=64),
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            normalized_names.append(cleaned_by_field)
-    return normalized_names
-
-
-def _normalized_fhir_addresses(address_value: Any) -> list[dict[str, Any]]:
-    addresses = [address_value] if isinstance(address_value, dict) else address_value
-    if not isinstance(addresses, list):
-        return []
-    normalized_addresses: list[dict[str, Any]] = []
-    for address in addresses:
-        if not isinstance(address, dict):
-            continue
-        period = address.get("period") if isinstance(address.get("period"), dict) else {}
-        profile_by_field = {
-            "use": _profile_text(address.get("use"), max_length=32),
-            "type": _profile_text(address.get("type"), max_length=32),
-            "text": _profile_text(address.get("text"), max_length=1024),
-            "line": [
-                text for line_value in address.get("line") or [] if (text := _profile_text(line_value, max_length=512))
-            ],
-            "city": _profile_text(address.get("city"), max_length=256),
-            "district": _profile_text(address.get("district"), max_length=256),
-            "state": _profile_text(address.get("state"), max_length=128),
-            "postal_code": _profile_text(address.get("postalCode"), max_length=32),
-            "country": _profile_text(address.get("country"), max_length=128),
-            "period_start": _profile_text(period.get("start"), max_length=64),
-            "period_end": _profile_text(period.get("end"), max_length=64),
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            normalized_addresses.append(cleaned_by_field)
-    return normalized_addresses
-
-
-def _normalized_qualifications(qualification_value: Any) -> list[dict[str, Any]]:
-    if not isinstance(qualification_value, list):
-        return []
-    qualifications: list[dict[str, Any]] = []
-    for qualification in qualification_value:
-        if not isinstance(qualification, dict):
-            continue
-        period = qualification.get("period") if isinstance(qualification.get("period"), dict) else {}
-        issuer = qualification.get("issuer") if isinstance(qualification.get("issuer"), dict) else {}
-        profile_by_field = {
-            "identifiers": _normalized_identifiers(qualification.get("identifier")),
-            "code_codes": _codings(qualification.get("code")),
-            "code_text": _profile_text(
-                qualification.get("code", {}).get("text") if isinstance(qualification.get("code"), dict) else None,
-                max_length=512,
-            ),
-            "period_start": _profile_text(period.get("start"), max_length=64),
-            "period_end": _profile_text(period.get("end"), max_length=64),
-            "issuer_ref": _profile_text(issuer.get("reference"), max_length=2048),
-            "issuer_display": _profile_text(issuer.get("display"), max_length=512),
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            qualifications.append(cleaned_by_field)
-    return qualifications
-
-
-def _normalized_communications(value: Any) -> list[dict[str, Any]]:
-    communications = [value] if isinstance(value, dict) else value
-    if not isinstance(communications, list):
-        return []
-    normalized_communications: list[dict[str, Any]] = []
-    for communication in communications:
-        if not isinstance(communication, dict):
-            continue
-        concept = communication.get("language") if isinstance(communication.get("language"), dict) else communication
-        profile_by_field = {
-            "codes": _codings(concept),
-            "text": _profile_text(concept.get("text"), max_length=256),
-            "preferred": communication.get("preferred") if isinstance(communication.get("preferred"), bool) else None,
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            normalized_communications.append(cleaned_by_field)
-    return normalized_communications
-
-
-def _safe_profile_photo_url(value: Any) -> str | None:
-    url = _profile_text(value, max_length=2048)
-    if not url:
-        return None
-    parsed = urllib.parse.urlsplit(url)
-    if (
-        parsed.scheme.lower() not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-        or parsed.query
-        or parsed.fragment
-    ):
-        return None
-    return url
-
-
-def _normalized_photo_metadata(value: Any) -> list[dict[str, Any]]:
-    attachments = [value] if isinstance(value, dict) else value
-    if not isinstance(attachments, list):
-        return []
-    photos: list[dict[str, Any]] = []
-    for attachment in attachments:
-        if not isinstance(attachment, dict):
-            continue
-        profile_by_field = {
-            "content_type": _profile_text(attachment.get("contentType"), max_length=128),
-            "language": _profile_text(attachment.get("language"), max_length=64),
-            "url": _safe_profile_photo_url(attachment.get("url")),
-            "title": _profile_text(attachment.get("title"), max_length=512),
-            "creation": _profile_text(attachment.get("creation"), max_length=64),
-            "size": attachment.get("size")
-            if isinstance(attachment.get("size"), int) and 0 <= attachment["size"] <= 100_000_000
-            else None,
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            photos.append(cleaned_by_field)
-    return photos
-
-
-def _normalized_organization_contacts(value: Any) -> list[dict[str, Any]]:
-    contacts = [value] if isinstance(value, dict) else value
-    if not isinstance(contacts, list):
-        return []
-    normalized_contacts: list[dict[str, Any]] = []
-    for contact in contacts:
-        if not isinstance(contact, dict):
-            continue
-        profile_by_field = {
-            "purpose_codes": _codings(contact.get("purpose")),
-            "name": _normalized_human_names(contact.get("name")),
-            "telecom": [item for item in contact.get("telecom") or [] if isinstance(item, dict)],
-            "address": _normalized_fhir_addresses(contact.get("address")),
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            normalized_contacts.append(cleaned_by_field)
-    return normalized_contacts
-
-
-def _normalized_service_eligibility(value: Any) -> list[dict[str, Any]]:
-    eligibility = [value] if isinstance(value, dict) else value
-    if not isinstance(eligibility, list):
-        return []
-    rows: list[dict[str, Any]] = []
-    for entry in eligibility:
-        if not isinstance(entry, dict):
-            continue
-        profile_by_field = {
-            "code_codes": _codings(entry.get("code")),
-            "comment": _profile_text(entry.get("comment"), max_length=2048),
-        }
-        cleaned_by_field = {
-            key: field_value for key, field_value in profile_by_field.items() if field_value not in (None, [], {})
-        }
-        if cleaned_by_field:
-            rows.append(cleaned_by_field)
-    return rows
-
-
-def _administrative_gender(resource: dict[str, Any]) -> str | None:
-    gender = _clean_text(resource.get("gender"))
-    return gender if gender in {"male", "female", "other", "unknown"} else None
-
-
-def _period(resource: dict[str, Any]) -> tuple[str | None, str | None]:
-    period = resource.get("period")
-    if not isinstance(period, dict):
-        return None, None
-    return _clean_text(period.get("start")), _clean_text(period.get("end"))
-
-
-def _address(resource: dict[str, Any]) -> dict[str, Any]:
-    addresses = resource.get("address")
-    if isinstance(addresses, dict):
-        addresses = [addresses]
-    first = next((address_entry for address_entry in addresses or [] if isinstance(address_entry, dict)), {})
-    lines = [
-        str(address_line_value).strip()
-        for address_line_value in first.get("line") or []
-        if _clean_text(address_line_value)
-    ]
-    postal_code = _clean_text(first.get("postalCode"))
-    zip5 = None
-    if postal_code:
-        match = ZIP5_RE.search(postal_code)
-        zip5 = match.group(1) if match else None
-    city = _clean_text(first.get("city"))
-    raw_state = _clean_text(first.get("state"))
-    state = _normalize_state_name(raw_state)
-    state_code = _normalize_state_code(raw_state)
-    country_code = _normalize_country_code(first.get("country"))
-    position = resource.get("position") if isinstance(resource.get("position"), dict) else {}
-    latitude, longitude = _normalize_fhir_position(position, country_code=country_code)
-    return {
-        "first_line": lines[0] if lines else None,
-        "second_line": lines[1] if len(lines) > 1 else None,
-        "city_name": city,
-        "state_name": state,
-        "state_code": state_code,
-        "postal_code": postal_code,
-        "zip5": zip5,
-        "city_norm": city.upper() if city else None,
-        "country_code": country_code,
-        "latitude": latitude,
-        "longitude": longitude,
-        "address_json": first if first else None,
-    }
-
-
-def _capability_resource_support(
-    capability_payload: Mapping[str, Any],
-) -> tuple[list[str], dict[str, list[str]]]:
-    """Extract advertised resource types and their search parameters."""
-    rest_resources: list[str] = []
-    search_params_by_resource: dict[str, list[str]] = {}
-    for rest in capability_payload.get("rest") or []:
-        if not isinstance(rest, dict):
-            continue
-        for resource in rest.get("resource") or []:
-            if not isinstance(resource, dict):
-                continue
-            resource_type = _clean_text(resource.get("type"))
-            if not resource_type:
-                continue
-            rest_resources.append(resource_type)
-            names = [
-                str(search_parameter.get("name"))
-                for search_parameter in resource.get("searchParam") or []
-                if isinstance(search_parameter, dict) and _clean_text(search_parameter.get("name"))
-            ]
-            search_params_by_resource[resource_type] = names
-    return rest_resources, search_params_by_resource
-
-
-def parse_capability(
-    source_record: dict[str, Any],
-    capability_payload: dict[str, Any],
-    probe: dict[str, Any],
-) -> dict[str, Any]:
-    """Parse capability into normalized provider-directory records."""
-    rest_resources, search_params_by_resource = _capability_resource_support(capability_payload)
-    software = capability_payload.get("software") if isinstance(capability_payload.get("software"), dict) else {}
-    implementation = (
-        capability_payload.get("implementation") if isinstance(capability_payload.get("implementation"), dict) else {}
-    )
-    digest = hashlib.sha256(json.dumps(capability_payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    return {
-        "source_id": source_record["source_id"],
-        "api_base": source_record.get("api_base"),
-        "metadata_url": probe.get("url"),
-        "probe_status": probe["status"],
-        "http_status": probe.get("http_status"),
-        "response_time_ms": probe.get("response_time_ms"),
-        "resource_type": _clean_text(capability_payload.get("resourceType")),
-        "fhir_version": _clean_text(capability_payload.get("fhirVersion")),
-        "software_name": _clean_text(software.get("name")),
-        "software_version": _clean_text(software.get("version")),
-        "implementation_url": _clean_text(implementation.get("url")),
-        "formats": capability_payload.get("format") or [],
-        "supported_resources": sorted(set(rest_resources)),
-        "search_params": search_params_by_resource,
-        "auth_required": probe["status"] == "auth_required",
-        "error": probe.get("error"),
-        "capability_hash": digest,
-        "probed_at": _now(),
-        "run_id": probe.get("run_id"),
-        "metadata_json": {
-            "publisher": _clean_text(capability_payload.get("publisher")),
-            "date": _clean_text(capability_payload.get("date")),
-            "kind": _clean_text(capability_payload.get("kind")),
-        },
-    }
-
-
-def _fhir_resource_base_fields(
-    source_id: str,
-    resource: dict[str, Any],
-    resource_url: str | None,
-    acquisition: FHIRAcquisitionContext | None,
-    run_id: str | None,
-) -> dict[str, Any]:
-    observed_at = _now()
-    return {
-        "source_id": source_id,
-        "resource_id": _resource_id(resource),
-        "resource_url": _sanitized_fhir_url_identity(resource_url),
-        **_fhir_acquisition_fields(resource, acquisition),
-        "last_seen_run_id": run_id,
-        "observed_at": observed_at,
-        "updated_at": observed_at,
-    }
-
-
-def _parse_insurance_plan_resource(resource: dict[str, Any], base: dict[str, Any]) -> tuple[type, dict[str, Any]]:
-    period_start, period_end = _period(resource)
-    plan = next(
-        (resource_item for resource_item in resource.get("plan") or [] if isinstance(resource_item, dict)),
-        {},
-    )
-    identifier = _identifier_value(plan, "planid", "plan-id", "hios", allow_systemless=True) or _identifier_value(
-        resource, "plan", "hios", "formulary_id", allow_systemless=True
-    )
-    return ProviderDirectoryInsurancePlan, {
-        **base,
-        "plan_identifier": identifier,
-        "product_identifiers": _normalized_identifiers(resource.get("identifier")),
-        "plan_backbones": _normalized_insurance_plan_backbones(resource),
-        "coverage": _normalized_insurance_plan_coverage(resource),
-        "status": _clean_text(resource.get("status")),
-        "name": _clean_text(resource.get("name")),
-        "aliases": resource.get("alias") or [],
-        "type_codes": _codings(resource.get("type")),
-        "owned_by_ref": _first_reference(resource.get("ownedBy")),
-        "administered_by_ref": _first_reference(resource.get("administeredBy")),
-        "network_refs": _insurance_plan_network_references(resource),
-        "coverage_area_refs": _references(resource.get("coverageArea")),
-        "plan_json": plan or None,
-        "period_start": period_start,
-        "period_end": period_end,
-    }
-
-
-def _parse_practitioner_resource(
-    resource: dict[str, Any],
-    base: dict[str, Any],
-    acquisition: FHIRAcquisitionContext | None,
-) -> tuple[type, dict[str, Any]]:
-    family, given, full_name = _name(resource)
-    return ProviderDirectoryPractitioner, {
-        **base,
-        "npi": _resource_npi(resource, source_id=base["source_id"]),
-        "active": resource.get("active") if isinstance(resource.get("active"), bool) else None,
-        "identifiers": _normalized_identifiers(resource.get("identifier")),
-        "names": _normalized_human_names(resource.get("name")),
-        "family_name": family,
-        "given_names": given,
-        "full_name": full_name,
-        "administrative_gender": _administrative_gender(resource),
-        **_practitioner_derived_profile_fields(
-            resource,
-            as_of=(
-                acquisition.semantic_projection_as_of
-                if acquisition is not None and acquisition.semantic_projection_as_of is not None
-                else base["observed_at"].date()
-            ),
-        ),
-        "telecom": _telecom(resource),
-        "addresses": _normalized_fhir_addresses(resource.get("address")),
-        "qualification_codes": _codings(
-            [
-                resource_item.get("code")
-                for resource_item in resource.get("qualification") or []
-                if isinstance(resource_item, dict)
-            ]
-        ),
-        "qualifications": _normalized_qualifications(resource.get("qualification")),
-        "communication_codes": _codings(resource.get("communication")),
-        "communications": _normalized_communications(resource.get("communication")),
-        "photos": _normalized_photo_metadata(resource.get("photo")),
-    }
-
-
-def _parse_organization_resource(resource: dict[str, Any], base: dict[str, Any]) -> tuple[type, dict[str, Any]]:
-    return ProviderDirectoryOrganization, {
-        **base,
-        "npi": _resource_npi(resource, source_id=base["source_id"]),
-        "tax_id": _tin(resource, source_id=base["source_id"]),
-        "active": resource.get("active") if isinstance(resource.get("active"), bool) else None,
-        "identifiers": _normalized_identifiers(resource.get("identifier")),
-        "name": _clean_text(resource.get("name")),
-        "aliases": resource.get("alias") or [],
-        "type_codes": _codings(resource.get("type")),
-        "telecom": _telecom(resource),
-        "address_json": resource.get("address") or [],
-        "contacts": _normalized_organization_contacts(resource.get("contact")),
-        "part_of_ref": _first_reference(resource.get("partOf")),
-        "endpoint_refs": _references(resource.get("endpoint")),
-    }
-
-
-def _parse_location_resource(
-    resource: dict[str, Any],
-    base: dict[str, Any],
-    *,
-    normalize_location_contacts: bool,
-) -> tuple[type, dict[str, Any]]:
-    telecom = _telecom(resource)
-    address = _address(resource)
-    telephone_number = _phone(telecom)
-    fax_number = _fax(telecom)
-    resource_row_map = {
-        **base,
-        "status": _clean_text(resource.get("status")),
-        "name": _clean_text(resource.get("name")),
-        "description": _profile_text(resource.get("description")),
-        "mode": _clean_text(resource.get("mode")),
-        "type_codes": _codings(resource.get("type")),
-        "physical_type_codes": _codings(resource.get("physicalType")),
-        "managing_organization_ref": _first_reference(resource.get("managingOrganization")),
-        "telephone_number": telephone_number,
-        "fax_number": fax_number,
-        "telecom": telecom,
-        "addresses": _normalized_fhir_addresses(resource.get("address")),
-        "hours_of_operation": [
-            hours_entry for hours_entry in resource.get("hoursOfOperation") or [] if isinstance(hours_entry, dict)
-        ],
-        "availability_exceptions": _profile_text(resource.get("availabilityExceptions")),
-        "photos": _normalized_photo_metadata(resource.get("photo")),
-        **{key: address_value for key, address_value in address.items() if key != "address_json"},
-    }
-    if normalize_location_contacts:
-        resource_row_map.update(_location_contact_fields(telephone_number, fax_number, address.get("country_code")))
-    return ProviderDirectoryLocation, resource_row_map
-
-
-def _parse_practitioner_role_resource(resource: dict[str, Any], base: dict[str, Any]) -> tuple[type, dict[str, Any]]:
-    resource = selecthealth.normalize_practitioner_role_resource(resource)
-    period_start, period_end = _period(resource)
-    return ProviderDirectoryPractitionerRole, {
-        **base,
-        "npi": _resource_npi(resource, source_id=base["source_id"], allow_id_fallback=False),
-        "active": resource.get("active") if isinstance(resource.get("active"), bool) else None,
-        "identifiers": _normalized_identifiers(resource.get("identifier")),
-        "practitioner_ref": _first_reference(resource.get("practitioner")),
-        "organization_ref": _first_reference(resource.get("organization")),
-        "location_refs": _references(resource.get("location")),
-        "healthcare_service_refs": _references(resource.get("healthcareService")),
-        "network_refs": _network_references(resource),
-        "insurance_plan_refs": _references(resource.get("insurancePlan")),
-        "endpoint_refs": _references(resource.get("endpoint")),
-        "specialty_codes": _codings(resource.get("specialty")),
-        "code_codes": _codings(resource.get("code")),
-        "telecom": _telecom(resource),
-        **_practitioner_role_completeness_fields(resource),
-        "period_start": period_start,
-        "period_end": period_end,
-    }
-
-
-def _parse_healthcare_service_resource(resource: dict[str, Any], base: dict[str, Any]) -> tuple[type, dict[str, Any]]:
-    return ProviderDirectoryHealthcareService, {
-        **base,
-        "provided_by_ref": _first_reference(resource.get("providedBy")),
-        "accepting_patients": _plan_net_accepting_patients(resource),
-        "npi": _resource_npi(resource, source_id=base["source_id"], allow_id_fallback=False),
-        "active": resource.get("active") if isinstance(resource.get("active"), bool) else None,
-        "identifiers": _normalized_identifiers(resource.get("identifier")),
-        "name": _clean_text(resource.get("name")),
-        "type_codes": _codings(resource.get("type")),
-        "category_codes": _codings(resource.get("category")),
-        "specialty_codes": _codings(resource.get("specialty")),
-        "program_codes": _codings(resource.get("program")),
-        "characteristic_codes": _codings(resource.get("characteristic")),
-        "communication_codes": _codings(resource.get("communication")),
-        "referral_method_codes": _codings(resource.get("referralMethod")),
-        "service_provision_codes": _codings(resource.get("serviceProvisionCode")),
-        "eligibility": _normalized_service_eligibility(resource.get("eligibility")),
-        "appointment_required": resource.get("appointmentRequired")
-        if isinstance(resource.get("appointmentRequired"), bool)
-        else None,
-        "location_refs": _references(resource.get("location")),
-        "endpoint_refs": _references(resource.get("endpoint")),
-        "telecom": _telecom(resource),
-        "coverage_area_refs": _references(resource.get("coverageArea")),
-        "available_time": [
-            availability_entry
-            for availability_entry in resource.get("availableTime") or []
-            if isinstance(availability_entry, dict)
-        ],
-        "not_available": [
-            exception_entry
-            for exception_entry in resource.get("notAvailable") or []
-            if isinstance(exception_entry, dict)
-        ],
-        "availability_exceptions": _profile_text(resource.get("availabilityExceptions")),
-        "extra_details": _profile_text(resource.get("extraDetails")),
-        "comment": _profile_text(resource.get("comment")),
-        "photos": _normalized_photo_metadata(resource.get("photo")),
-    }
-
-
-def _parse_organization_affiliation_resource(
-    resource: dict[str, Any], base: dict[str, Any]
-) -> tuple[type, dict[str, Any]]:
-    period_start, period_end = _period(resource)
-    return ProviderDirectoryOrganizationAffiliation, {
-        **base,
-        "active": resource.get("active") if isinstance(resource.get("active"), bool) else None,
-        "identifiers": _normalized_identifiers(resource.get("identifier")),
-        "organization_ref": _first_reference(resource.get("organization")),
-        "participating_organization_ref": _first_reference(resource.get("participatingOrganization")),
-        "network_refs": _references(resource.get("network")),
-        "insurance_plan_refs": _references(resource.get("insurancePlan")),
-        "location_refs": _references(resource.get("location")),
-        "healthcare_service_refs": _references(resource.get("healthcareService")),
-        "endpoint_refs": _references(resource.get("endpoint")),
-        "specialty_codes": _codings(resource.get("specialty")),
-        "code_codes": _codings(resource.get("code")),
-        "telecom": _telecom(resource),
-        "period_start": period_start,
-        "period_end": period_end,
-    }
-
-
-def _parse_endpoint_resource(resource: dict[str, Any], base: dict[str, Any]) -> tuple[type, dict[str, Any]]:
-    period_start, period_end = _period(resource)
-    connection_type = resource.get("connectionType") if isinstance(resource.get("connectionType"), dict) else {}
-    contact = resource.get("contact") or []
-    return ProviderDirectoryEndpoint, {
-        **base,
-        "status": _clean_text(resource.get("status")),
-        "connection_type_system": _clean_text(connection_type.get("system")),
-        "connection_type_code": _clean_text(connection_type.get("code")),
-        "connection_type_display": _clean_text(connection_type.get("display")),
-        "name": _clean_text(resource.get("name")),
-        "managing_organization_ref": _first_reference(resource.get("managingOrganization")),
-        "contact": ([item for item in contact if isinstance(item, dict)] if isinstance(contact, list) else []),
-        "period_start": period_start,
-        "period_end": period_end,
-        "payload_type_codes": _codings(resource.get("payloadType")),
-        "payload_mime_types": _string_list(resource.get("payloadMimeType")),
-        "address": _clean_text(resource.get("address")),
-        "header": _string_list(resource.get("header")),
-    }
-
-
-def parse_fhir_resource(
-    source_id: str,
-    resource: dict[str, Any],
-    *,
-    resource_url: str | None = None,
-    acquisition: FHIRAcquisitionContext | None = None,
-    run_id: str | None = None,
-    normalize_location_contacts: bool = True,
-) -> tuple[type, dict[str, Any]] | None:
-    """Parse fhir resource into normalized provider-directory records."""
-    resource, resource_url, acquisition = source_selection.normalize_resource_and_acquisition(
-        sys.modules[__name__], source_id, resource, resource_url, acquisition
-    )
-    base = _fhir_resource_base_fields(source_id, resource, resource_url, acquisition, run_id)
-    resource_type = resource.get("resourceType")
-    if resource_type == "InsurancePlan":
-        return _parse_insurance_plan_resource(resource, base)
-    if resource_type == "Practitioner":
-        return _parse_practitioner_resource(resource, base, acquisition)
-    if resource_type == "Organization":
-        return _parse_organization_resource(resource, base)
-    if resource_type == "Location":
-        return _parse_location_resource(
-            resource,
-            base,
-            normalize_location_contacts=normalize_location_contacts,
-        )
-    if resource_type == "PractitionerRole":
-        return _parse_practitioner_role_resource(resource, base)
-    if resource_type == "HealthcareService":
-        return _parse_healthcare_service_resource(resource, base)
-    if resource_type == "OrganizationAffiliation":
-        return _parse_organization_affiliation_resource(resource, base)
-    if resource_type == "Endpoint":
-        return _parse_endpoint_resource(resource, base)
-    return None
-
-
-def _uses_alohr_graphql_connector(source: dict[str, Any]) -> bool:
-    api_base = _canonical_base(source.get("api_base") or source.get("canonical_api_base"))
-    if api_base in {ALOHR_PUBLIC_PROVIDER_DIRECTORY_BASE, ALOHR_FHIR_PROVIDER_DIRECTORY_BASE}:
-        return True
-    metadata = source.get("metadata_json") if isinstance(source.get("metadata_json"), dict) else {}
-    return metadata.get("provider_directory_graphql_tenant_id") == ALOHR_TENANT_ID
-
-
-def _alohr_resource_id(prefix: str, *parts: Any) -> str:
-    cleaned_parts = [_clean_text(part) or "" for part in parts]
-    raw = "|".join(cleaned_parts)
-    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
-    candidate = _clean_text(parts[0]) if parts else None
-    if candidate and re.fullmatch(r"[A-Za-z0-9_.:-]{1,160}", candidate):
-        return candidate if prefix == "" else f"{prefix}-{candidate}"
-    return f"{prefix}-{digest}" if prefix else digest
-
-
-def _alohr_npi(value: Any) -> int | None:
-    text = _clean_text(value)
-    if not text or not text.isdigit():
-        return None
-    try:
-        return int(text)
-    except Exception:
-        return None
-
-
-def _alohr_telecom(*telecom_items: Any) -> list[dict[str, Any]]:
-    telecom_rows: list[dict[str, Any]] = []
-    for telecom_item_by_field in telecom_items:
-        if not telecom_item_by_field:
-            continue
-        if isinstance(telecom_item_by_field, list):
-            nested_telecom_items = telecom_item_by_field
-        elif isinstance(telecom_item_by_field, dict):
-            contacts = telecom_item_by_field.get("contacts")
-            nested_telecom_items = (
-                [contacts] if isinstance(contacts, dict) else contacts if isinstance(contacts, list) else []
-            )
-        else:
-            telecom_value = _clean_text(telecom_item_by_field)
-            if telecom_value:
-                system = "email" if "@" in telecom_value else "phone"
-                telecom_rows.append({"system": system, "value": telecom_value})
-            continue
-        for nested in nested_telecom_items:
-            if not isinstance(nested, dict):
-                continue
-            system = _clean_text(nested.get("system"))
-            telecom_value = _clean_text(nested.get("value"))
-            if system and telecom_value:
-                telecom_rows.append(
-                    {
-                        "system": system,
-                        "value": telecom_value,
-                        "use": _clean_text(nested.get("use")),
-                    }
-                )
-    deduped_telecom_rows: list[dict[str, Any]] = []
-    seen_telecom_keys: set[tuple[str | None, str | None, str | None]] = set()
-    for telecom_item_by_field in telecom_rows:
-        key = (
-            telecom_item_by_field.get("system"),
-            telecom_item_by_field.get("value"),
-            telecom_item_by_field.get("use"),
-        )
-        if key in seen_telecom_keys:
-            continue
-        seen_telecom_keys.add(key)
-        deduped_telecom_rows.append(
-            {key: telecom_value for key, telecom_value in telecom_item_by_field.items() if telecom_value is not None}
-        )
-    return deduped_telecom_rows
-
-
-def _alohr_specialty_codings(code: Any, display: Any) -> list[dict[str, Any]]:
-    clean_code = _clean_text(code)
-    clean_display = _clean_text(display)
-    if not clean_code and not clean_display:
-        return []
-    coding_by_field: dict[str, Any] = {}
-    if clean_code:
-        coding_by_field.update({"system": "http://nucc.org/provider-taxonomy", "code": clean_code})
-    if clean_display:
-        coding_by_field["display"] = clean_display
-    return [coding_by_field]
-
-
-def _alohr_address_items(address_item_by_field: dict[str, Any]) -> list[dict[str, Any]]:
-    raw_addresses = (
-        address_item_by_field.get("addresses") if isinstance(address_item_by_field.get("addresses"), list) else []
-    )
-    if not raw_addresses and isinstance(address_item_by_field.get("address"), dict):
-        raw_addresses = [address_item_by_field["address"]]
-    addresses: list[dict[str, Any]] = []
-    seen_address_keys: set[tuple[str | None, ...]] = set()
-    for raw in raw_addresses:
-        if not isinstance(raw, dict):
-            continue
-        street1 = _clean_text(raw.get("street1"))
-        street2 = _clean_text(raw.get("street2"))
-        city = _clean_text(raw.get("city"))
-        state = _clean_text(raw.get("state"))
-        zip_code = _clean_text(raw.get("zip"))
-        if not any((street1, city, state, zip_code)):
-            continue
-        key = (street1, street2, city, state, zip_code)
-        if key in seen_address_keys:
-            continue
-        seen_address_keys.add(key)
-        address_by_field: dict[str, Any] = {
-            "use": _clean_text(raw.get("type")) or "work",
-            "line": [address_value for address_value in (street1, street2) if address_value],
-            "city": city,
-            "state": state,
-            "postalCode": zip_code,
-            "country": "US",
-        }
-        if _clean_text(raw.get("county")):
-            address_by_field["district"] = _clean_text(raw.get("county"))
-        addresses.append(address_by_field)
-    return addresses
-
-
-def _alohr_location_resource(
-    owner_id: str, owner_name: str | None, address: dict[str, Any], telecom: list[dict[str, Any]]
-) -> dict[str, Any]:
-    address_key = json.dumps(address, sort_keys=True)
-    resource_id = _alohr_resource_id("loc", owner_id, address_key)
-    return {
-        "resourceType": "Location",
-        "id": resource_id,
-        "status": "active",
-        "name": owner_name,
-        "address": address,
-        "telecom": telecom,
-    }
-
-
-def _append_alohr_parsed_resource(
-    rows_by_model: dict[type, list[dict[str, Any]]],
-    source_id: str,
-    resource: dict[str, Any],
-    *,
-    run_id: str | None,
-    semantic_projection_as_of: str | None = None,
-) -> None:
-    resource_type = _clean_text(resource.get("resourceType")) or "Resource"
-    resource_id = _resource_id(resource)
-    parsed = parse_fhir_resource(
-        source_id,
-        resource,
-        resource_url=(f"urn:healthporta:provider-directory:alohr:{resource_type}:{resource_id}"),
-        acquisition=FHIRAcquisitionContext(
-            fetch_url=ALOHR_GRAPHQL_URL,
-            fetch_mode="graphql",
-            semantic_projection_as_of=(
-                datetime.date.fromisoformat(_validated_semantic_projection_as_of(semantic_projection_as_of))
-                if semantic_projection_as_of is not None
-                else None
-            ),
-        ),
-        run_id=run_id,
-        normalize_location_contacts=resource.get("resourceType") != "Location",
-    )
-    if parsed:
-        model, parsed_resource_row = parsed
-        rows_by_model.setdefault(model, []).append(parsed_resource_row)
-
-
-def _alohr_reviewed_boolean_extensions(
-    provider: dict[str, Any],
-) -> list[dict[str, Any]]:
-    """Map only explicit ALOHR booleans into reviewed local extensions."""
-
-    extensions = []
-    for extension_url, value in (
-        (
-            "https://healthporta.com/fhir/provider-directory/telehealth",
-            provider.get("telehealth"),
-        ),
-        (
-            "https://healthporta.com/fhir/provider-directory/accepting-medicaid",
-            provider.get("acceptingMedicaid"),
-        ),
-    ):
-        if isinstance(value, bool):
-            extensions.append({"url": extension_url, "valueBoolean": value})
-    return extensions
-
-
-def _alohr_provider_role_resource(
-    provider: dict[str, Any],
-    provider_id: str,
-    location_refs: list[dict[str, str]],
-    specialty: list[dict[str, Any]],
-    telecom: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build one role without requiring an address-backed Location."""
-
-    return {
-        "resourceType": "PractitionerRole",
-        "id": _alohr_resource_id(
-            "role",
-            provider_id,
-            ",".join(ref["reference"] for ref in location_refs),
-        ),
-        "active": True,
-        "practitioner": {"reference": f"Practitioner/{provider_id}"},
-        "location": location_refs,
-        "specialty": [{"coding": specialty}] if specialty else [],
-        "telecom": telecom,
-        "extension": _alohr_reviewed_boolean_extensions(provider),
-    }
-
-
-def _alohr_practitioner_resource(
-    provider: dict[str, Any],
-    provider_id: str,
-    full_name: str,
-    telecom: list[dict[str, Any]],
-    specialty: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build one normalized Practitioner from an ALOHR provider."""
-
-    first_name = _clean_text(provider.get("firstName"))
-    npi = _clean_text(provider.get("npi"))
-    identifiers = [{"system": "http://hl7.org/fhir/sid/us-npi", "value": npi}] if npi else []
-    return {
-        "resourceType": "Practitioner",
-        "id": provider_id,
-        "active": True,
-        "identifier": identifiers,
-        "name": [
-            {
-                "family": _clean_text(provider.get("lastName")),
-                "given": [first_name] if first_name else [],
-                "text": full_name or None,
-            }
-        ],
-        "telecom": telecom,
-        "qualification": ([{"code": {"coding": specialty}}] if specialty else []),
-        "communication": [
-            {"coding": [{"display": language}]} for language in provider.get("languages") or [] if _clean_text(language)
-        ],
-    }
-
-
-def _append_alohr_provider_rows(
-    rows_by_model: dict[type, list[dict[str, Any]]],
-    source_id: str,
-    provider: dict[str, Any],
-    *,
-    run_id: str | None,
-    semantic_projection_as_of: str | None = None,
-) -> None:
-    """Append normalized Practitioner, Location, and role rows for ALOHR."""
-
-    provider_id = _clean_text(provider.get("providerId")) or _alohr_resource_id(
-        "prac", provider.get("npi"), provider.get("firstName"), provider.get("lastName")
-    )
-    full_name = " ".join(
-        provider_value
-        for provider_value in (_clean_text(provider.get("firstName")), _clean_text(provider.get("lastName")))
-        if provider_value
-    )
-    telecom = _alohr_telecom(provider.get("phone"), provider.get("email"))
-    specialty = _alohr_specialty_codings(provider.get("specialty"), provider.get("specialtyDescription"))
-    practitioner_by_field = _alohr_practitioner_resource(
-        provider,
-        provider_id,
-        full_name,
-        telecom,
-        specialty,
-    )
-    _append_alohr_parsed_resource(
-        rows_by_model,
-        source_id,
-        practitioner_by_field,
-        run_id=run_id,
-        semantic_projection_as_of=semantic_projection_as_of,
-    )
-    location_refs: list[dict[str, str]] = []
-    for address in _alohr_address_items(provider):
-        location = _alohr_location_resource(provider_id, full_name or provider_id, address, telecom)
-        _append_alohr_parsed_resource(
-            rows_by_model,
-            source_id,
-            location,
-            run_id=run_id,
-            semantic_projection_as_of=semantic_projection_as_of,
-        )
-        location_refs.append({"reference": f"Location/{location['id']}"})
-    role = _alohr_provider_role_resource(
-        provider,
-        provider_id,
-        location_refs,
-        specialty,
-        telecom,
-    )
-    _append_alohr_parsed_resource(
-        rows_by_model,
-        source_id,
-        role,
-        run_id=run_id,
-        semantic_projection_as_of=semantic_projection_as_of,
-    )
-
-
-def _append_alohr_organization_rows(
-    rows_by_model: dict[type, list[dict[str, Any]]],
-    source_id: str,
-    organization: dict[str, Any],
-    *,
-    run_id: str | None,
-    semantic_projection_as_of: str | None = None,
-) -> None:
-    org_id = _clean_text(organization.get("orgId")) or _alohr_resource_id(
-        "org", organization.get("npi"), organization.get("name")
-    )
-    contacts = []
-    for organization_item_by_field in organization.get("contacts") or []:
-        if isinstance(organization_item_by_field, dict):
-            contacts.extend(organization_item_by_field.get("contacts") or [])
-    contacts.extend(organization.get("organizationContact") or [])
-    telecom = _alohr_telecom(contacts)
-    specialty = _alohr_specialty_codings(organization.get("specialty"), organization.get("specialtyDescription"))
-    identifiers = []
-    if _clean_text(organization.get("npi")):
-        identifiers.append({"system": "http://hl7.org/fhir/sid/us-npi", "value": _clean_text(organization.get("npi"))})
-    organization_resource_by_field = {
-        "resourceType": "Organization",
-        "id": org_id,
-        "active": True,
-        "identifier": identifiers,
-        "name": _clean_text(organization.get("name")),
-        "type": [{"coding": specialty}] if specialty else [],
-        "telecom": telecom,
-        "address": _alohr_address_items(organization),
-    }
-    _append_alohr_parsed_resource(
-        rows_by_model,
-        source_id,
-        organization_resource_by_field,
-        run_id=run_id,
-        semantic_projection_as_of=semantic_projection_as_of,
-    )
-    for address in _alohr_address_items(organization):
-        location = _alohr_location_resource(org_id, _clean_text(organization.get("name")) or org_id, address, telecom)
-        _append_alohr_parsed_resource(
-            rows_by_model,
-            source_id,
-            location,
-            run_id=run_id,
-            semantic_projection_as_of=semantic_projection_as_of,
-        )
 
 
 def _profile_source_authority_from_row(
@@ -13832,7 +9345,8 @@ def _classify_http(
 def _decode_json_body(body: bytes) -> dict[str, Any] | None:
     try:
         payload = json.loads(body.decode("utf-8-sig", errors="replace"))
-    except Exception:
+    except Exception as error:
+        LOGGER.debug("Unable to decode provider directory JSON response body: %s", error)
         return None
     return payload if isinstance(payload, dict) else None
 

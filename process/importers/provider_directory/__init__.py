@@ -10,11 +10,13 @@ from process.importers.provider_directory import capacity as capacity
 from process.importers.provider_directory import compat as compat
 from process.importers.provider_directory import endpoint_verification as endpoint_verification
 from process.importers.provider_directory import ingestion as ingestion
+from process.importers.provider_directory import normalization as normalization
 from process.importers.provider_directory import options as options
 from process.importers.provider_directory import orchestration as orchestration
 from process.importers.provider_directory import pagination as pagination
 from process.importers.provider_directory import projection as projection
 from process.importers.provider_directory import publication as publication
+from process.importers.provider_directory import reverse_lookup as reverse_lookup
 from process.importers.provider_directory.options import (
     ProviderDirectoryFhirCommandOptions as ProviderDirectoryFhirCommandOptions,
 )
@@ -32,9 +34,11 @@ __all__ = (
     "compat",
     "endpoint_verification",
     "ingestion",
+    "normalization",
     "options",
     "orchestration",
     "pagination",
     "projection",
     "publication",
+    "reverse_lookup",
 )
