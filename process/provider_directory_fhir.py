@@ -75,14 +75,16 @@ from db.models import (
     ProviderDirectoryPractitionerRole,
     ProviderDirectoryProfileBuildCheckpoint,
     ProviderDirectoryProfileCapacityLeaseConsumption,
-    ProviderDirectoryProfileCapacityPreflightReceipt,
-    ProviderDirectoryProfileDeltaReceipt,
-    ProviderDirectoryProfileServingGeneration,
     ProviderDirectoryReverseLookupCheckpoint,
     ProviderDirectorySource,
     ProviderDirectorySourceResource,
     db,
 )
+from db.models import (
+    ProviderDirectoryProfileCapacityPreflightReceipt as ProviderDirectoryProfileCapacityPreflightReceipt,
+)
+from db.models import ProviderDirectoryProfileDeltaReceipt as ProviderDirectoryProfileDeltaReceipt
+from db.models import ProviderDirectoryProfileServingGeneration as ProviderDirectoryProfileServingGeneration
 from db.plan_release_storage import storage_relation
 from process import provider_directory_address_overlay_keys as overlay_keys
 from process import provider_directory_address_overlay_schema as overlay_schema
@@ -111,19 +113,9 @@ from process import provider_directory_postal_checkpoint as postal_checkpoint
 from process import provider_directory_profile as profile_artifact
 from process import provider_directory_profile_artifact_custody as profile_artifact_custody
 from process import provider_directory_profile_artifact_layout as profile_artifact_layout
-from process import provider_directory_profile_batch_geometry as profile_batch_geometry
 from process import provider_directory_profile_capacity as profile_capacity
-from process import provider_directory_profile_capacity_control_operations as profile_capacity_operations
-from process import provider_directory_profile_capacity_control_projection as profile_capacity_projection
 from process import provider_directory_profile_capacity_cutover as profile_capacity_cutover
-from process import (
-    provider_directory_profile_capacity_runtime as profile_capacity_runtime,
-)
-from process import provider_directory_profile_compact_inventory as profile_compact_inventory
-from process import provider_directory_profile_control_custody as profile_control_custody
-from process import provider_directory_profile_desired_snapshot as profile_snapshot
 from process import provider_directory_profile_initial as profile_initial
-from process import provider_directory_profile_initial_contract as profile_initial_contract
 from process import provider_directory_profile_scope_copy as profile_scope_copy
 from process import provider_directory_resource_retry as rest_retry
 from process import provider_directory_selecthealth as selecthealth
@@ -1356,6 +1348,766 @@ from process.importers.provider_directory.artifact_sql import (
 )
 from process.importers.provider_directory.artifact_sql import (
     provider_directory_location_coordinate_batch_sql as provider_directory_location_coordinate_batch_sql,
+)
+from process.importers.provider_directory.capacity import _INSERT_PROFILE_ADOPTION_SQL as _INSERT_PROFILE_ADOPTION_SQL
+from process.importers.provider_directory.capacity import _PROFILE_ACTIVE_RUN_STATUSES as _PROFILE_ACTIVE_RUN_STATUSES
+from process.importers.provider_directory.capacity import (
+    _PROFILE_ADOPTION_ATTESTATION_FIELDS as _PROFILE_ADOPTION_ATTESTATION_FIELDS,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_AFFILIATION_RESOURCE_BUCKET_SCHEME as _PROFILE_AFFILIATION_RESOURCE_BUCKET_SCHEME,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_ATTRIBUTE_SQL as _PROFILE_CAPACITY_ATTRIBUTE_SQL,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_CONSTRAINT_SQL as _PROFILE_CAPACITY_CONSTRAINT_SQL,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_DATABASE_IDENTITY_SQL as _PROFILE_CAPACITY_DATABASE_IDENTITY_SQL,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_MUTATION_WINDOW as _PROFILE_CAPACITY_MUTATION_WINDOW,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_PREFLIGHT_LOCK_KEY as _PROFILE_CAPACITY_PREFLIGHT_LOCK_KEY,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_PREFLIGHT_RECEIPT_FIELDS as _PROFILE_CAPACITY_PREFLIGHT_RECEIPT_FIELDS,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_SETTINGS_SQL as _PROFILE_CAPACITY_SETTINGS_SQL,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_CAPACITY_TARGET_ACTUAL_FIELDS as _PROFILE_CAPACITY_TARGET_ACTUAL_FIELDS,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_COMPACT_PROGRESS_PHASE as _PROFILE_COMPACT_PROGRESS_PHASE,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_EVIDENCE_PROGRESS_PHASE as _PROFILE_EVIDENCE_PROGRESS_PHASE,
+)
+from process.importers.provider_directory.capacity import _PROFILE_PARENT_PROGRESS_DONE as _PROFILE_PARENT_PROGRESS_DONE
+from process.importers.provider_directory.capacity import (
+    _PROFILE_PARENT_PROGRESS_TOTAL as _PROFILE_PARENT_PROGRESS_TOTAL,
+)
+from process.importers.provider_directory.capacity import (
+    _PROFILE_ROLE_RESOURCE_BUCKET_SCHEME as _PROFILE_ROLE_RESOURCE_BUCKET_SCHEME,
+)
+from process.importers.provider_directory.capacity import (
+    _PROVIDER_DIRECTORY_PROFILE_BUCKET_SCHEMES_BY_FACT_TYPE as _PROVIDER_DIRECTORY_PROFILE_BUCKET_SCHEMES_BY_FACT_TYPE,
+)
+from process.importers.provider_directory.capacity import (
+    _PROVIDER_DIRECTORY_PROFILE_DELTA_COMPATIBLE_STRATEGIES as _PROVIDER_DIRECTORY_PROFILE_DELTA_COMPATIBLE_STRATEGIES,
+)
+from process.importers.provider_directory.capacity import (
+    _PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES as _PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES,
+)
+from process.importers.provider_directory.capacity import (
+    PROVIDER_DIRECTORY_PROFILE_CAPACITY_PREFLIGHT_CONTRACT_ID as PROVIDER_DIRECTORY_PROFILE_CAPACITY_PREFLIGHT_CONTRACT_ID,
+)
+from process.importers.provider_directory.capacity import _admission_database_guard as _admission_database_guard
+from process.importers.provider_directory.capacity import (
+    _admit_provider_directory_profile_capacity as _admit_provider_directory_profile_capacity,
+)
+from process.importers.provider_directory.capacity import (
+    _adopt_provider_directory_profile_serving_generation as _adopt_provider_directory_profile_serving_generation,
+)
+from process.importers.provider_directory.capacity import (
+    _advance_provider_directory_profile_build_checkpoint as _advance_provider_directory_profile_build_checkpoint,
+)
+from process.importers.provider_directory.capacity import (
+    _apply_provider_directory_profile_capacity_settings as _apply_provider_directory_profile_capacity_settings,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_admission_lock_projection as _assert_admission_lock_projection,
+)
+from process.importers.provider_directory.capacity import _assert_admission_run_toast as _assert_admission_run_toast
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_build_unconsumed as _assert_profile_capacity_build_unconsumed,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_consumption_replay as _assert_profile_capacity_consumption_replay,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_layout_bounds as _assert_profile_capacity_layout_bounds,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_native_guards as _assert_profile_capacity_native_guards,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_preflight_static_binding as _assert_profile_capacity_preflight_static_binding,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_receipt_body_binding as _assert_profile_capacity_receipt_body_binding,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_receipt_open as _assert_profile_capacity_receipt_open,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_receipt_serving as _assert_profile_capacity_receipt_serving,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_receipt_state as _assert_profile_capacity_receipt_state,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_receipt_storage as _assert_profile_capacity_receipt_storage,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_receipt_trigger_shape as _assert_profile_capacity_receipt_trigger_shape,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_run_unconsumed as _assert_profile_capacity_run_unconsumed,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_serving as _assert_profile_capacity_serving,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_capacity_trigger_shape as _assert_profile_capacity_trigger_shape,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_profile_control_layout_identities as _assert_profile_control_layout_identities,
+)
+from process.importers.provider_directory.capacity import _assert_profile_stage_storage as _assert_profile_stage_storage
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_capacity_build as _assert_provider_directory_profile_capacity_build,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_capacity_consumption as _assert_provider_directory_profile_capacity_consumption,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_capacity_scratch as _assert_provider_directory_profile_capacity_scratch,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_capacity_target as _assert_provider_directory_profile_capacity_target,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_checkpoint_ready as _assert_provider_directory_profile_checkpoint_ready,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_replay_receipt as _assert_provider_directory_profile_replay_receipt,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_replay_serving as _assert_provider_directory_profile_replay_serving,
+)
+from process.importers.provider_directory.capacity import (
+    _assert_provider_directory_profile_wal_budget as _assert_provider_directory_profile_wal_budget,
+)
+from process.importers.provider_directory.capacity import _assert_replay_database as _assert_replay_database
+from process.importers.provider_directory.capacity import _assert_replay_owner as _assert_replay_owner
+from process.importers.provider_directory.capacity import _assert_replay_timeline as _assert_replay_timeline
+from process.importers.provider_directory.capacity import (
+    _assert_terminal_profile_capacity_owners as _assert_terminal_profile_capacity_owners,
+)
+from process.importers.provider_directory.capacity import (
+    _attach_profile_capacity_owned_captures as _attach_profile_capacity_owned_captures,
+)
+from process.importers.provider_directory.capacity import (
+    _bind_initial_capacity_identity as _bind_initial_capacity_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _bootstrap_provider_directory_profile_serving_generation as _bootstrap_provider_directory_profile_serving_generation,
+)
+from process.importers.provider_directory.capacity import (
+    _canonical_profile_adoption_result as _canonical_profile_adoption_result,
+)
+from process.importers.provider_directory.capacity import _canonical_profile_datasets as _canonical_profile_datasets
+from process.importers.provider_directory.capacity import (
+    _claim_profile_checkpoint_rows as _claim_profile_checkpoint_rows,
+)
+from process.importers.provider_directory.capacity import (
+    _claim_provider_directory_profile_build_checkpoint as _claim_provider_directory_profile_build_checkpoint,
+)
+from process.importers.provider_directory.capacity import (
+    _claim_provider_directory_profile_build_checkpoint_rows as _claim_provider_directory_profile_build_checkpoint_rows,
+)
+from process.importers.provider_directory.capacity import _committed_replay_result as _committed_replay_result
+from process.importers.provider_directory.capacity import (
+    _complete_profile_capacity_relation_class as _complete_profile_capacity_relation_class,
+)
+from process.importers.provider_directory.capacity import (
+    _consume_admission_transaction as _consume_admission_transaction,
+)
+from process.importers.provider_directory.capacity import (
+    _consume_admission_transaction_rows as _consume_admission_transaction_rows,
+)
+from process.importers.provider_directory.capacity import _consume_admission_values as _consume_admission_values
+from process.importers.provider_directory.capacity import (
+    _consume_profile_capacity_preflight_receipt as _consume_profile_capacity_preflight_receipt,
+)
+from process.importers.provider_directory.capacity import (
+    _consume_provider_directory_profile_capacity_lease as _consume_provider_directory_profile_capacity_lease,
+)
+from process.importers.provider_directory.capacity import (
+    _delete_provider_directory_profile_build_checkpoint as _delete_provider_directory_profile_build_checkpoint,
+)
+from process.importers.provider_directory.capacity import (
+    _drop_profile_stages_for_reinitialize as _drop_profile_stages_for_reinitialize,
+)
+from process.importers.provider_directory.capacity import (
+    _emit_profile_capacity_observation as _emit_profile_capacity_observation,
+)
+from process.importers.provider_directory.capacity import (
+    _expected_profile_capacity_consumption as _expected_profile_capacity_consumption,
+)
+from process.importers.provider_directory.capacity import (
+    _expected_profile_capacity_identity as _expected_profile_capacity_identity,
+)
+from process.importers.provider_directory.capacity import _geometry_execution_values as _geometry_execution_values
+from process.importers.provider_directory.capacity import _geometry_postgres_values as _geometry_postgres_values
+from process.importers.provider_directory.capacity import _geometry_relation_values as _geometry_relation_values
+from process.importers.provider_directory.capacity import _geometry_selection_values as _geometry_selection_values
+from process.importers.provider_directory.capacity import _insert_profile_adoption as _insert_profile_adoption
+from process.importers.provider_directory.capacity import _is_canonical_profile_as_of as _is_canonical_profile_as_of
+from process.importers.provider_directory.capacity import (
+    _is_checkpoint_core_lineage_matching as _is_checkpoint_core_lineage_matching,
+)
+from process.importers.provider_directory.capacity import (
+    _is_checkpoint_source_lineage_matching as _is_checkpoint_source_lineage_matching,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_build_checkpoint_lineage_matching as _is_profile_build_checkpoint_lineage_matching,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_build_checkpoint_reusable as _is_profile_build_checkpoint_reusable,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_build_stage_set_matching as _is_profile_build_stage_set_matching,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_checkpoint_geometry_matching as _is_profile_checkpoint_geometry_matching,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_checkpoint_reuse_identity_matching as _is_profile_checkpoint_reuse_identity_matching,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_checkpoint_state_progress_valid as _is_profile_checkpoint_state_progress_valid,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_copy_batch_required as _is_profile_copy_batch_required,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_serving_lineage_valid as _is_profile_serving_lineage_valid,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_serving_numeric_valid as _is_profile_serving_numeric_valid,
+)
+from process.importers.provider_directory.capacity import (
+    _is_profile_stage_pair_matching as _is_profile_stage_pair_matching,
+)
+from process.importers.provider_directory.capacity import _is_reinit_stage_locked as _is_reinit_stage_locked
+from process.importers.provider_directory.capacity import (
+    _lock_profile_capacity_preflight_state as _lock_profile_capacity_preflight_state,
+)
+from process.importers.provider_directory.capacity import _lock_profile_capacity_run as _lock_profile_capacity_run
+from process.importers.provider_directory.capacity import (
+    _locked_profile_admission_serving_state as _locked_profile_admission_serving_state,
+)
+from process.importers.provider_directory.capacity import (
+    _locked_profile_adoption_target_oids as _locked_profile_adoption_target_oids,
+)
+from process.importers.provider_directory.capacity import (
+    _mark_profile_build_checkpoint_failed as _mark_profile_build_checkpoint_failed,
+)
+from process.importers.provider_directory.capacity import (
+    _mark_profile_build_checkpoint_state as _mark_profile_build_checkpoint_state,
+)
+from process.importers.provider_directory.capacity import (
+    _mark_profile_capacity_receipt_consumed as _mark_profile_capacity_receipt_consumed,
+)
+from process.importers.provider_directory.capacity import (
+    _mark_provider_directory_profile_batch_progress as _mark_provider_directory_profile_batch_progress,
+)
+from process.importers.provider_directory.capacity import (
+    _observe_profile_capacity_wave as _observe_profile_capacity_wave,
+)
+from process.importers.provider_directory.capacity import (
+    _observed_profile_capacity_identity as _observed_profile_capacity_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _persist_or_replay_capacity_receipt as _persist_or_replay_capacity_receipt,
+)
+from process.importers.provider_directory.capacity import _profile_admission_binding as _profile_admission_binding
+from process.importers.provider_directory.capacity import _profile_admission_geometry as _profile_admission_geometry
+from process.importers.provider_directory.capacity import _profile_admission_identity as _profile_admission_identity
+from process.importers.provider_directory.capacity import _profile_admission_inputs as _profile_admission_inputs
+from process.importers.provider_directory.capacity import _profile_admission_result as _profile_admission_result
+from process.importers.provider_directory.capacity import (
+    _profile_admission_runtime_state as _profile_admission_runtime_state,
+)
+from process.importers.provider_directory.capacity import _profile_admission_workload as _profile_admission_workload
+from process.importers.provider_directory.capacity import _profile_adoption_as_of as _profile_adoption_as_of
+from process.importers.provider_directory.capacity import _profile_adoption_attestation as _profile_adoption_attestation
+from process.importers.provider_directory.capacity import (
+    _profile_adoption_attested_row_counts as _profile_adoption_attested_row_counts,
+)
+from process.importers.provider_directory.capacity import _profile_adoption_candidate as _profile_adoption_candidate
+from process.importers.provider_directory.capacity import (
+    _profile_adoption_candidate_from_legacy as _profile_adoption_candidate_from_legacy,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_adoption_candidate_serving_state as _profile_adoption_candidate_serving_state,
+)
+from process.importers.provider_directory.capacity import _profile_adoption_result_row as _profile_adoption_result_row
+from process.importers.provider_directory.capacity import (
+    _profile_adoption_target_presence as _profile_adoption_target_presence,
+)
+from process.importers.provider_directory.capacity import _profile_adoption_targets as _profile_adoption_targets
+from process.importers.provider_directory.capacity import _profile_adoption_vectors as _profile_adoption_vectors
+from process.importers.provider_directory.capacity import _profile_batch_detail_by_name as _profile_batch_detail_by_name
+from process.importers.provider_directory.capacity import _profile_batch_execution as _profile_batch_execution
+from process.importers.provider_directory.capacity import _profile_batch_plan_payload as _profile_batch_plan_payload
+from process.importers.provider_directory.capacity import _profile_batch_plan_result as _profile_batch_plan_result
+from process.importers.provider_directory.capacity import _profile_batch_window_sizes as _profile_batch_window_sizes
+from process.importers.provider_directory.capacity import _profile_build_candidate as _profile_build_candidate
+from process.importers.provider_directory.capacity import _profile_build_checkpoint_map as _profile_build_checkpoint_map
+from process.importers.provider_directory.capacity import _profile_build_coordinates as _profile_build_coordinates
+from process.importers.provider_directory.capacity import _profile_build_core_values as _profile_build_core_values
+from process.importers.provider_directory.capacity import _profile_build_delta_values as _profile_build_delta_values
+from process.importers.provider_directory.capacity import (
+    _profile_build_identity_inputs as _profile_build_identity_inputs,
+)
+from process.importers.provider_directory.capacity import _profile_build_resume_as_of as _profile_build_resume_as_of
+from process.importers.provider_directory.capacity import (
+    _profile_build_target_coordinates as _profile_build_target_coordinates,
+)
+from process.importers.provider_directory.capacity import _profile_build_with_as_of as _profile_build_with_as_of
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_authority_projection as _profile_capacity_authority_projection,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_database_row as _profile_capacity_database_row,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_existing_receipt_exemption as _profile_capacity_existing_receipt_exemption,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_expected_execution_identity as _profile_capacity_expected_execution_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_expected_settings as _profile_capacity_expected_settings,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_index_groups as _profile_capacity_index_groups,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_index_page_union_bound as _profile_capacity_index_page_union_bound,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_measured_layout as _profile_capacity_measured_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_mutation_window as _profile_capacity_mutation_window,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_named_layout as _profile_capacity_named_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_native_guard_policy as _profile_capacity_native_guard_policy,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_observation_measurement as _profile_capacity_observation_measurement,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_observation_sample as _profile_capacity_observation_sample,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_observed_settings as _profile_capacity_observed_settings,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_clock as _profile_capacity_preflight_clock,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_existing_receipt as _profile_capacity_preflight_existing_receipt,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_fences as _profile_capacity_preflight_fences,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_geometry as _profile_capacity_preflight_geometry,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_receipt_layout as _profile_capacity_preflight_receipt_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_receipt_ref as _profile_capacity_preflight_receipt_ref,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_receipt_values as _profile_capacity_preflight_receipt_values,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_serving as _profile_capacity_preflight_serving,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_serving_payload as _profile_capacity_preflight_serving_payload,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_snapshot as _profile_capacity_preflight_snapshot,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_preflight_stored_receipt as _profile_capacity_preflight_stored_receipt,
+)
+from process.importers.provider_directory.capacity import _profile_capacity_quiescence as _profile_capacity_quiescence
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_quiescence_sql as _profile_capacity_quiescence_sql,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_receipt_context as _profile_capacity_receipt_context,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_receipt_issued_at as _profile_capacity_receipt_issued_at,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_relation_catalog as _profile_capacity_relation_catalog,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_relation_row as _profile_capacity_relation_row,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_remaining_ms as _profile_capacity_remaining_ms,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_storage_layout as _profile_capacity_storage_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_structural_attributes as _profile_capacity_structural_attributes,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_capacity_structural_constraints as _profile_capacity_structural_constraints,
+)
+from process.importers.provider_directory.capacity import _profile_capacity_tablespaces as _profile_capacity_tablespaces
+from process.importers.provider_directory.capacity import _profile_capacity_timeouts as _profile_capacity_timeouts
+from process.importers.provider_directory.capacity import (
+    _profile_checkpoint_relation_params as _profile_checkpoint_relation_params,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_compact_sql_contracts as _profile_compact_sql_contracts,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_context_vector_from_json as _profile_context_vector_from_json,
+)
+from process.importers.provider_directory.capacity import _profile_context_vector_hash as _profile_context_vector_hash
+from process.importers.provider_directory.capacity import _profile_context_vector_json as _profile_context_vector_json
+from process.importers.provider_directory.capacity import (
+    _profile_control_artifact_batch_counts as _profile_control_artifact_batch_counts,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_control_deleted_toast_counts as _profile_control_deleted_toast_counts,
+)
+from process.importers.provider_directory.capacity import _profile_control_layouts as _profile_control_layouts
+from process.importers.provider_directory.capacity import (
+    _profile_control_metadata_mutations as _profile_control_metadata_mutations,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_control_wal_candidate as _profile_control_wal_candidate,
+)
+from process.importers.provider_directory.capacity import _profile_control_wal_plan as _profile_control_wal_plan
+from process.importers.provider_directory.capacity import _profile_desired_identity as _profile_desired_identity
+from process.importers.provider_directory.capacity import (
+    _profile_evidence_sql_contracts as _profile_evidence_sql_contracts,
+)
+from process.importers.provider_directory.capacity import _profile_identity_batch_plan as _profile_identity_batch_plan
+from process.importers.provider_directory.capacity import (
+    _profile_identity_input_result as _profile_identity_input_result,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_legacy_replay_geometry as _profile_legacy_replay_geometry,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_materialization_identity as _profile_materialization_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_metadata_wal_candidate as _profile_metadata_wal_candidate,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_primary_control_layouts as _profile_primary_control_layouts,
+)
+from process.importers.provider_directory.capacity import _profile_receipt_targets as _profile_receipt_targets
+from process.importers.provider_directory.capacity import (
+    _profile_reinitialize_stage_fields as _profile_reinitialize_stage_fields,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_relation_wal_candidate as _profile_relation_wal_candidate,
+)
+from process.importers.provider_directory.capacity import _profile_replay_lease_binding as _profile_replay_lease_binding
+from process.importers.provider_directory.capacity import _profile_replay_owner_run_id as _profile_replay_owner_run_id
+from process.importers.provider_directory.capacity import (
+    _profile_replay_serving_values as _profile_replay_serving_values,
+)
+from process.importers.provider_directory.capacity import _profile_selection_lineage as _profile_selection_lineage
+from process.importers.provider_directory.capacity import (
+    _profile_serving_numeric_values as _profile_serving_numeric_values,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_serving_state_from_row as _profile_serving_state_from_row,
+)
+from process.importers.provider_directory.capacity import _profile_serving_text_values as _profile_serving_text_values
+from process.importers.provider_directory.capacity import _profile_serving_vectors as _profile_serving_vectors
+from process.importers.provider_directory.capacity import (
+    _profile_source_vector_from_json as _profile_source_vector_from_json,
+)
+from process.importers.provider_directory.capacity import (
+    _profile_wal_reservation_inputs as _profile_wal_reservation_inputs,
+)
+from process.importers.provider_directory.capacity import (
+    _project_provider_directory_profile_scratch_window as _project_provider_directory_profile_scratch_window,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_admitted_capacity_geometry as _provider_directory_profile_admitted_capacity_geometry,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_adopted_plan_hash as _provider_directory_profile_adopted_plan_hash,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_adoption_result as _provider_directory_profile_adoption_result,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_batch_plan as _provider_directory_profile_batch_plan,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_build_id as _provider_directory_profile_build_id,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_build_plan as _provider_directory_profile_build_plan,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_build_ref as _provider_directory_profile_build_ref,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_acceptance_time as _provider_directory_profile_capacity_acceptance_time,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_admission as _provider_directory_profile_capacity_admission,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_artifact_workers as _provider_directory_profile_capacity_artifact_workers,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_consumption_identity as _provider_directory_profile_capacity_consumption_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_database_identity as _provider_directory_profile_capacity_database_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_geometry_identity as _provider_directory_profile_capacity_geometry_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_metric_map as _provider_directory_profile_capacity_metric_map,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_preflight_receipt as _provider_directory_profile_capacity_preflight_receipt,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_relation_bytes as _provider_directory_profile_capacity_relation_bytes,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_relation_cap as _provider_directory_profile_capacity_relation_cap,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_relation_layout as _provider_directory_profile_capacity_relation_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_status as _provider_directory_profile_capacity_status,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_capacity_transaction as _provider_directory_profile_capacity_transaction,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_checkpoint_array as _provider_directory_profile_checkpoint_array,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_checkpoint_oid as _provider_directory_profile_checkpoint_oid,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_checkpoint_ref as _provider_directory_profile_checkpoint_ref,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_checkpoint_state as _provider_directory_profile_checkpoint_state,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_committed_receipt as _provider_directory_profile_committed_receipt,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_committed_run_replay as _provider_directory_profile_committed_run_replay,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_compact_batches as _provider_directory_profile_compact_batches,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_compact_plan as _provider_directory_profile_compact_plan,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_compact_window_size as _provider_directory_profile_compact_window_size,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_control_metadata_input as _provider_directory_profile_control_metadata_input,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_control_operation_count as _provider_directory_profile_control_operation_count,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_delta_receipt_ref as _provider_directory_profile_delta_receipt_ref,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_delta_serving_state as _provider_directory_profile_delta_serving_state,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_delta_sources as _provider_directory_profile_delta_sources,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_evidence_batches as _provider_directory_profile_evidence_batches,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_evidence_plan as _provider_directory_profile_evidence_plan,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_evidence_window_size as _provider_directory_profile_evidence_window_size,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_max_wave_width as _provider_directory_profile_max_wave_width,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_npi_ranges as _provider_directory_profile_npi_ranges,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_overall_pct as _provider_directory_profile_overall_pct,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_plan_waves as _provider_directory_profile_plan_waves,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_relation_storage_fingerprint as _provider_directory_profile_relation_storage_fingerprint,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_replay_counts as _provider_directory_profile_replay_counts,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_replay_geometry as _provider_directory_profile_replay_geometry,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_replay_metrics as _provider_directory_profile_replay_metrics,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_replay_source_context as _provider_directory_profile_replay_source_context,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_replay_timestamp as _provider_directory_profile_replay_timestamp,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_resume_lineage_hash as _provider_directory_profile_resume_lineage_hash,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_serving_generation_ref as _provider_directory_profile_serving_generation_ref,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_serving_state as _provider_directory_profile_serving_state,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_source_context_vector as _provider_directory_profile_source_context_vector,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_source_vector as _provider_directory_profile_source_vector,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_source_vector_hash as _provider_directory_profile_source_vector_hash,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_source_vector_json as _provider_directory_profile_source_vector_json,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_sql_contract_digest as _provider_directory_profile_sql_contract_digest,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_sql_contract_hashes as _provider_directory_profile_sql_contract_hashes,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_stage_layout as _provider_directory_profile_stage_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_stage_relation_identity as _provider_directory_profile_stage_relation_identity,
+)
+from process.importers.provider_directory.capacity import (
+    _provider_directory_profile_window_size as _provider_directory_profile_window_size,
+)
+from process.importers.provider_directory.capacity import _replay_bound_consumption as _replay_bound_consumption
+from process.importers.provider_directory.capacity import _replay_capacity_artifacts as _replay_capacity_artifacts
+from process.importers.provider_directory.capacity import _replay_control_run as _replay_control_run
+from process.importers.provider_directory.capacity import _replay_current_consumption as _replay_current_consumption
+from process.importers.provider_directory.capacity import _replay_exact_receipt as _replay_exact_receipt
+from process.importers.provider_directory.capacity import _replay_serving_state as _replay_serving_state
+from process.importers.provider_directory.capacity import (
+    _require_provider_directory_profile_stage_oid as _require_provider_directory_profile_stage_oid,
+)
+from process.importers.provider_directory.capacity import (
+    _reserve_profile_capacity_growth as _reserve_profile_capacity_growth,
+)
+from process.importers.provider_directory.capacity import (
+    _reserve_provider_directory_profile_wal_budget as _reserve_provider_directory_profile_wal_budget,
+)
+from process.importers.provider_directory.capacity import (
+    _resolve_provider_directory_profile_build as _resolve_provider_directory_profile_build,
+)
+from process.importers.provider_directory.capacity import _set_profile_capacity_limits as _set_profile_capacity_limits
+from process.importers.provider_directory.capacity import (
+    _validate_profile_adoption_serving as _validate_profile_adoption_serving,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_profile_batch_plan_options as _validate_profile_batch_plan_options,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_profile_build_admission as _validate_profile_build_admission,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_profile_capacity_relation_row as _validate_profile_capacity_relation_row,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_profile_checkpoint_layout as _validate_profile_checkpoint_layout,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_profile_materialized_resource_scope as _validate_profile_materialized_resource_scope,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_profile_total_wal_budget as _validate_profile_total_wal_budget,
+)
+from process.importers.provider_directory.capacity import (
+    _validate_provider_directory_profile_batch_scope as _validate_provider_directory_profile_batch_scope,
+)
+from process.importers.provider_directory.capacity import _validated_admission_run_id as _validated_admission_run_id
+from process.importers.provider_directory.capacity import (
+    _validated_profile_checkpoint_stage_names as _validated_profile_checkpoint_stage_names,
+)
+from process.importers.provider_directory.capacity import (
+    _validated_quiescence_receipts as _validated_quiescence_receipts,
+)
+from process.importers.provider_directory.capacity import _verified_admission_lease as _verified_admission_lease
+from process.importers.provider_directory.capacity import (
+    _verified_provider_directory_profile_replay_lease as _verified_provider_directory_profile_replay_lease,
+)
+from process.importers.provider_directory.capacity import (
+    provider_directory_profile_capacity_authority_projection as provider_directory_profile_capacity_authority_projection,
+)
+from process.importers.provider_directory.capacity import (
+    provider_directory_profile_capacity_preflight as provider_directory_profile_capacity_preflight,
+)
+from process.importers.provider_directory.capacity.admission import (
+    profile_capacity_runtime as profile_capacity_runtime,
+)
+from process.importers.provider_directory.capacity.admission import (
+    profile_initial_contract as profile_initial_contract,
+)
+from process.importers.provider_directory.capacity.admission import profile_snapshot as profile_snapshot
+from process.importers.provider_directory.capacity.batch_plan import profile_batch_geometry as profile_batch_geometry
+from process.importers.provider_directory.capacity.batch_plan import (
+    profile_compact_inventory as profile_compact_inventory,
+)
+from process.importers.provider_directory.capacity.catalog import (
+    profile_capacity_projection as profile_capacity_projection,
+)
+from process.importers.provider_directory.capacity.checkpoints import (
+    profile_capacity_operations as profile_capacity_operations,
+)
+from process.importers.provider_directory.capacity.observation import (
+    profile_control_custody as profile_control_custody,
 )
 from process.importers.provider_directory.ingestion import (
     _DATASET_SERVING_RELATION_ROOT_UNSET as _DATASET_SERVING_RELATION_ROOT_UNSET,
@@ -3239,51 +3991,105 @@ from process.provider_directory_organization_hash import (
     merge_organization_semantic_payloads,
 )
 from process.provider_directory_profile_capacity_attestation import (
-    CapacityLeaseConsumptionBinding,
-    ProviderDirectoryCapacityLeaseError,
-    VerifiedDatabaseCapacityLease,
-    assert_database_capacity_lease_reservation,
-    capacity_lease_consumption_values,
-    verify_database_capacity_lease,
+    CapacityLeaseConsumptionBinding as CapacityLeaseConsumptionBinding,
+)
+from process.provider_directory_profile_capacity_attestation import (
+    ProviderDirectoryCapacityLeaseError as ProviderDirectoryCapacityLeaseError,
+)
+from process.provider_directory_profile_capacity_attestation import (
+    VerifiedDatabaseCapacityLease as VerifiedDatabaseCapacityLease,
+)
+from process.provider_directory_profile_capacity_attestation import (
+    assert_database_capacity_lease_reservation as assert_database_capacity_lease_reservation,
+)
+from process.provider_directory_profile_capacity_attestation import (
+    capacity_lease_consumption_values as capacity_lease_consumption_values,
+)
+from process.provider_directory_profile_capacity_attestation import (
+    verify_database_capacity_lease as verify_database_capacity_lease,
 )
 from process.provider_directory_profile_capacity_preflight_contract import (
-    CAPACITY_AUTHORITY_PROJECTION_CONTRACT_ID,
-    CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD,
-    CAPACITY_PREFLIGHT_CONTRACT_ID,
-    CAPACITY_PREFLIGHT_REQUEST_CONTRACT_ID,
-    CAPACITY_QUIESCENCE_CONTRACT_ID,
-    CAPACITY_QUIESCENCE_DIGEST_DOMAIN,
-    CAPACITY_SERVING_PREFLIGHT_CONTRACT_ID,
-    CAPACITY_SERVING_PREFLIGHT_DIGEST_DOMAIN,
-    ProfileCapacityAuthorityProjectionRequest,
-    ProviderDirectoryProfileCapacityPreflightError,
-    ProviderDirectoryProfileCapacityPreflightRequest,
-    assert_preflight_expiry,
-    canonical_capacity_limits_payload,
+    CAPACITY_AUTHORITY_PROJECTION_CONTRACT_ID as CAPACITY_AUTHORITY_PROJECTION_CONTRACT_ID,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD as CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_PREFLIGHT_CONTRACT_ID as CAPACITY_PREFLIGHT_CONTRACT_ID,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_PREFLIGHT_REQUEST_CONTRACT_ID as CAPACITY_PREFLIGHT_REQUEST_CONTRACT_ID,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_QUIESCENCE_CONTRACT_ID as CAPACITY_QUIESCENCE_CONTRACT_ID,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_QUIESCENCE_DIGEST_DOMAIN as CAPACITY_QUIESCENCE_DIGEST_DOMAIN,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_SERVING_PREFLIGHT_CONTRACT_ID as CAPACITY_SERVING_PREFLIGHT_CONTRACT_ID,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    CAPACITY_SERVING_PREFLIGHT_DIGEST_DOMAIN as CAPACITY_SERVING_PREFLIGHT_DIGEST_DOMAIN,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    ProfileCapacityAuthorityProjectionRequest as ProfileCapacityAuthorityProjectionRequest,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    ProviderDirectoryProfileCapacityPreflightError as ProviderDirectoryProfileCapacityPreflightError,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    ProviderDirectoryProfileCapacityPreflightRequest as ProviderDirectoryProfileCapacityPreflightRequest,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    assert_preflight_expiry as assert_preflight_expiry,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    canonical_capacity_limits_payload as canonical_capacity_limits_payload,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
     canonical_preflight_json,
-    capacity_limits_sha256,
-    preflight_domain_sha256,
-    profile_execution_identity_payload,
-    utc_second_text,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    capacity_limits_sha256 as capacity_limits_sha256,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    preflight_domain_sha256 as preflight_domain_sha256,
+)
+from process.provider_directory_profile_capacity_preflight_contract import (
+    profile_execution_identity_payload as profile_execution_identity_payload,
+)
+from process.provider_directory_profile_capacity_preflight_contract import utc_second_text as utc_second_text
+from process.provider_directory_profile_runtime_observation import (
+    assert_capacity_lease_matches_runtime_observation as assert_capacity_lease_matches_runtime_observation,
 )
 from process.provider_directory_profile_runtime_observation import (
-    assert_capacity_lease_matches_runtime_observation,
-    assert_runtime_observation_matches_geometry,
-    observe_profile_runtime,
+    assert_runtime_observation_matches_geometry as assert_runtime_observation_matches_geometry,
+)
+from process.provider_directory_profile_runtime_observation import observe_profile_runtime as observe_profile_runtime
+from process.provider_directory_profile_selection import (
+    PROFILE_EXECUTION_CONTRACT_ID as PROFILE_EXECUTION_CONTRACT_ID,
 )
 from process.provider_directory_profile_selection import (
-    PROFILE_EXECUTION_CONTRACT_ID,
-    PROFILE_SELECTION_ATTESTATION_CONTRACT_ID,
-    PROFILE_SELECTION_RESULT_CONTRACT_ID,
+    PROFILE_SELECTION_ATTESTATION_CONTRACT_ID as PROFILE_SELECTION_ATTESTATION_CONTRACT_ID,
+)
+from process.provider_directory_profile_selection import (
+    PROFILE_SELECTION_RESULT_CONTRACT_ID as PROFILE_SELECTION_RESULT_CONTRACT_ID,
+)
+from process.provider_directory_profile_selection import (
     PROFILE_SELECTION_RESULT_METRIC,
     ProviderDirectoryProfileExecution,
-    ProviderDirectoryProfileSelectionError,
     assert_profile_selection_current_in_transaction,
     assert_registered_profile_selection_current,
     profile_selection_result,
-    validated_profile_selection_attestation,
+)
+from process.provider_directory_profile_selection import (
+    ProviderDirectoryProfileSelectionError as ProviderDirectoryProfileSelectionError,
 )
 from process.provider_directory_profile_selection import validated_profile_execution as validated_profile_execution
+from process.provider_directory_profile_selection import (
+    validated_profile_selection_attestation as validated_profile_selection_attestation,
+)
 from process.provider_directory_profile_selection_snapshot import (
     _source_context_digest,
 )
@@ -20470,101 +21276,6 @@ async def _remove_provider_directory_profile_stage_table(
         )
 
 
-_PROFILE_CAPACITY_MUTATION_WINDOW = contextvars.ContextVar(
-    "provider_directory_profile_capacity_mutation_window", default=None
-)
-
-
-def _provider_directory_profile_capacity_geometry_identity(
-    *,
-    status: Any,
-    geometry_hash: Any,
-    geometry_json: Any,
-) -> tuple[str, str | None, str | None]:
-    """Validate and canonicalize one persisted capacity-geometry identity."""
-
-    normalized_status = _clean_text(status)
-    normalized_hash = _clean_text(geometry_hash)
-    if normalized_status == "legacy_unavailable":
-        if normalized_hash is not None or geometry_json is not None:
-            raise RuntimeError("provider_directory_profile_capacity_legacy_geometry_invalid")
-        return normalized_status, None, None
-    if normalized_status != "verified":
-        raise RuntimeError("provider_directory_profile_capacity_geometry_status_invalid")
-    if isinstance(geometry_json, str):
-        try:
-            geometry_json = json.loads(geometry_json)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError("provider_directory_profile_capacity_geometry_json_invalid") from exc
-    if not isinstance(geometry_json, Mapping):
-        raise RuntimeError("provider_directory_profile_capacity_geometry_json_invalid")
-    if geometry_json.get("contract_id") in {
-        "healthporta.provider-directory-profile-capacity-geometry.v5",
-        "healthporta.provider-directory-profile-initial-capacity-geometry.v1",
-    }:
-        from process.provider_directory_profile_capacity_geometry import _legacy_geometry_hash
-
-        computed_hash = _legacy_geometry_hash(geometry_json)
-        canonical_json = json.dumps(
-            geometry_json, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
-        )
-    else:
-        geometry = profile_capacity.validated_capacity_geometry(dict(geometry_json))
-        canonical_json = profile_capacity.canonical_capacity_geometry_json(geometry)
-        computed_hash = profile_capacity.capacity_geometry_hash(geometry)
-    if normalized_hash != computed_hash:
-        raise RuntimeError("provider_directory_profile_capacity_geometry_hash_invalid")
-    return "verified", computed_hash, canonical_json
-
-
-def _provider_directory_profile_admitted_capacity_geometry() -> tuple[str, str | None, str | None]:
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return "legacy_unavailable", None, None
-    geometry = profile_capacity.revalidate_capacity_geometry(admission.geometry)
-    return (
-        "verified",
-        profile_capacity.capacity_geometry_hash(geometry),
-        profile_capacity.canonical_capacity_geometry_json(geometry),
-    )
-
-
-def _provider_directory_profile_max_wave_width(
-    waves: tuple[tuple[int, int], ...],
-) -> int:
-    return max((wave_end - wave_start for wave_start, wave_end in waves), default=0)
-
-
-def _provider_directory_profile_capacity_artifact_workers(
-    *,
-    database_pool_size: int,
-    pool_reserve_connections: int,
-) -> int:
-    is_explicitly_configured = ARTIFACT_SCOPE_WORKERS_OVERRIDE is not None
-    requested_workers = (
-        DEFAULT_PROVIDER_DIRECTORY_ARTIFACT_SCOPE_WORKERS
-        if ARTIFACT_SCOPE_WORKERS_OVERRIDE is None
-        else ARTIFACT_SCOPE_WORKERS_OVERRIDE
-    )
-    admitted_workers = min(
-        2,
-        len(RESOURCE_MODELS),
-        database_pool_size - pool_reserve_connections,
-    )
-    if admitted_workers < 1 or (is_explicitly_configured and requested_workers > admitted_workers):
-        raise RuntimeError("provider_directory_profile_capacity_artifact_workers_exceeded")
-    return min(requested_workers, admitted_workers)
-
-
-def _provider_directory_profile_sql_contract_digest() -> str:
-    return _identity_hash(
-        {
-            "contract": "provider-directory-profile-sql-contract-v1",
-            "sql_contract_hashes": (_provider_directory_profile_sql_contract_hashes()),
-        }
-    )
-
-
 _PROFILE_CAPACITY_RELATION_SQL = """
     SELECT relation.oid::bigint AS relation_oid,
            namespace.nspname::text AS schema_name,
@@ -20630,38 +21341,6 @@ _PROFILE_CAPACITY_RELATION_SQL = """
         ON toast_am.oid = toast_relation.relam
      WHERE relation.oid = CAST(:relation_oid AS oid);
 """
-_PROFILE_CAPACITY_ATTRIBUTE_SQL = """
-    SELECT attribute.attrelid::bigint AS relation_oid,
-           attribute.attnum,
-           attribute.attname::text AS attname,
-           attribute.atttypid::bigint AS atttypid,
-           attribute.atttypmod,
-           attribute.attcollation::bigint AS attcollation,
-           attribute.attnotnull,
-           attribute.attstorage::text AS attstorage,
-           attribute.attcompression::text AS attcompression,
-           attribute.attgenerated::text AS attgenerated,
-           attribute.attidentity::text AS attidentity,
-           attribute.atthasdef,
-           type_row.typlen,
-           COALESCE(
-               pg_get_expr(
-                   default_row.adbin,
-                   default_row.adrelid,
-                   true
-               ),
-               ''
-           ) AS default_expression
-      FROM pg_attribute AS attribute
-      JOIN pg_type AS type_row ON type_row.oid = attribute.atttypid
-      LEFT JOIN pg_attrdef AS default_row
-        ON default_row.adrelid = attribute.attrelid
-       AND default_row.adnum = attribute.attnum
-     WHERE attribute.attrelid = ANY(CAST(:relation_oids AS oid[]))
-       AND attribute.attnum > 0
-       AND NOT attribute.attisdropped
-     ORDER BY attribute.attrelid, attribute.attnum;
-"""
 _PROFILE_CAPACITY_INDEX_SQL = """
     SELECT index_row.indrelid::bigint AS relation_oid,
            index_row.indexrelid::bigint AS index_oid,
@@ -20723,23 +21402,6 @@ _PROFILE_CAPACITY_INDEX_SQL = """
      WHERE index_row.indrelid = ANY(CAST(:relation_oids AS oid[]))
      ORDER BY index_row.indrelid, index_row.indexrelid;
 """
-_PROFILE_CAPACITY_CONSTRAINT_SQL = """
-    SELECT constraint_row.conrelid::bigint AS relation_oid,
-           constraint_row.contype::text AS constraint_type,
-           constraint_row.condeferrable,
-           constraint_row.condeferred,
-           constraint_row.convalidated,
-           constraint_row.connoinherit,
-           pg_get_constraintdef(
-               constraint_row.oid,
-               true
-           ) AS constraint_definition
-      FROM pg_constraint AS constraint_row
-     WHERE constraint_row.conrelid = ANY(CAST(:relation_oids AS oid[]))
-     ORDER BY constraint_row.conrelid,
-              constraint_row.contype,
-              pg_get_constraintdef(constraint_row.oid, true);
-"""
 _PROFILE_CAPACITY_TRIGGER_SQL = """
     SELECT trigger_row.tgrelid::bigint AS relation_oid,
            trigger_row.tgname::text AS trigger_name,
@@ -20761,124 +21423,6 @@ _PROFILE_CAPACITY_TRIGGER_SQL = """
        AND NOT trigger_row.tgisinternal
      ORDER BY trigger_row.tgrelid, trigger_row.tgname;
 """
-
-
-async def _profile_capacity_relation_row(
-    relation_oid: int,
-    expected_persistence: str,
-    expected_user_trigger_count: int,
-    *,
-    database=None,
-) -> tuple[dict[str, Any], int | None]:
-    database = db if database is None else database
-    relation_row = await database.first(
-        _PROFILE_CAPACITY_RELATION_SQL,
-        relation_oid=relation_oid,
-    )
-    return await _validate_profile_capacity_relation_row(
-        relation_row, expected_persistence, expected_user_trigger_count, database=database
-    )
-
-
-async def _validate_profile_capacity_relation_row(
-    relation_row,
-    expected_persistence: str,
-    expected_user_trigger_count: int,
-    *,
-    database=None,
-) -> tuple[dict[str, Any], int | None]:
-    """Validate fresh metadata through the shared native relation contract."""
-    from process.provider_directory_relation_validation import validate_relation_row
-
-    return await validate_relation_row(
-        sys.modules[__name__], relation_row, expected_persistence, expected_user_trigger_count, database=database
-    )
-
-
-async def _profile_capacity_relation_catalog(
-    relation_oids: list[int],
-    *,
-    database=None,
-) -> tuple[
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-    list[dict[str, Any]],
-]:
-    catalog_queries = (
-        _PROFILE_CAPACITY_ATTRIBUTE_SQL,
-        _PROFILE_CAPACITY_INDEX_SQL,
-        _PROFILE_CAPACITY_CONSTRAINT_SQL,
-        _PROFILE_CAPACITY_TRIGGER_SQL,
-    )
-    database = db if database is None else database
-    catalog_rows = [await database.all(catalog_query, relation_oids=relation_oids) for catalog_query in catalog_queries]
-    return tuple(
-        [dict(_pagination_checkpoint_row_mapping(catalog_row)) for catalog_row in relation_rows]
-        for relation_rows in catalog_rows
-    )
-
-
-def _assert_profile_capacity_receipt_trigger_shape(
-    triggers: list[dict[str, Any]],
-    observed_trigger_sources: set[str],
-) -> None:
-    """Require immutable history plus one exact single-use update."""
-
-    expected_update_source = (
-        "BEGIN IF OLD.consumed_at IS NOT NULL OR NEW.consumed_at IS NULL "
-        "OR NEW.consumed_run_id IS NULL OR NEW.consumed_attestation_id IS NULL "
-        "OR to_jsonb(NEW) - ARRAY[ 'consumed_at', 'consumed_run_id', "
-        "'consumed_attestation_id' ]::text[] IS DISTINCT FROM to_jsonb(OLD) - "
-        "ARRAY[ 'consumed_at', 'consumed_run_id', 'consumed_attestation_id' ]::text[] "
-        "THEN RAISE EXCEPTION "
-        "'provider_directory_profile_capacity_preflight_update_invalid'; "
-        "END IF; RETURN NEW; END;"
-    )
-    expected_delete_source = (
-        "BEGIN RAISE EXCEPTION 'provider_directory_profile_capacity_preflight_history_immutable'; END;"
-    )
-    has_invalid_trigger = (
-        {int(trigger["tgtype"]) for trigger in triggers} != {10, 19, 34}
-        or any(trigger.get("trigger_enabled") != "A" for trigger in triggers)
-        or observed_trigger_sources != {expected_update_source, expected_delete_source}
-    )
-    if has_invalid_trigger:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_trigger_shape_changed")
-
-
-def _assert_profile_capacity_trigger_shape(
-    triggers: list[dict[str, Any]],
-    expected_user_trigger_count: int,
-    expected_immutable_trigger_error: str | None,
-    expected_single_use_receipt: bool = False,
-) -> None:
-    """Require the exact immutable or single-use trigger catalog shape."""
-
-    if len(triggers) != expected_user_trigger_count:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_trigger_shape_changed")
-    if not expected_user_trigger_count:
-        return
-    observed_trigger_sources = {
-        re.sub(r"\s+", " ", str(entry.get("trigger_function_source") or "")).strip() for entry in triggers
-    }
-    if expected_single_use_receipt:
-        if expected_user_trigger_count != 3 or expected_immutable_trigger_error is not None:
-            raise ProviderDirectoryArtifactBuildStale(
-                "provider_directory_profile_capacity_preflight_trigger_shape_changed"
-            )
-        _assert_profile_capacity_receipt_trigger_shape(triggers, observed_trigger_sources)
-        return
-    expected_trigger_source = f"BEGIN RAISE EXCEPTION '{expected_immutable_trigger_error}'; END;"
-    has_invalid_trigger = (
-        expected_user_trigger_count != 2
-        or not expected_immutable_trigger_error
-        or {int(trigger["tgtype"]) for trigger in triggers} != {26, 34}
-        or any(trigger.get("trigger_enabled") != "A" for trigger in triggers)
-        or observed_trigger_sources != {expected_trigger_source}
-    )
-    if has_invalid_trigger:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_immutable_trigger_shape_changed")
 
 
 def _profile_capacity_structural_indexes(
@@ -20912,53 +21456,6 @@ def _profile_capacity_structural_indexes(
         structural_indexes,
         key=lambda index_shape: json.dumps(
             index_shape,
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-    )
-
-
-def _profile_capacity_structural_attributes(
-    attributes: list[dict[str, Any]],
-    relation_oid: int,
-) -> list[dict[str, Any]]:
-    return sorted(
-        (
-            {
-                **{
-                    field_name: field_value
-                    for field_name, field_value in attribute.items()
-                    if field_name != "relation_oid"
-                },
-                "relation_kind": ("main" if int(attribute["relation_oid"]) == relation_oid else "toast"),
-            }
-            for attribute in attributes
-        ),
-        key=lambda attribute_shape: (
-            attribute_shape["relation_kind"],
-            int(attribute_shape["attnum"]),
-        ),
-    )
-
-
-def _profile_capacity_structural_constraints(
-    constraints: list[dict[str, Any]],
-    relation_oid: int,
-) -> list[dict[str, Any]]:
-    return sorted(
-        (
-            {
-                **{
-                    field_name: field_value
-                    for field_name, field_value in constraint.items()
-                    if field_name != "relation_oid"
-                },
-                "relation_kind": ("main" if int(constraint["relation_oid"]) == relation_oid else "toast"),
-            }
-            for constraint in constraints
-        ),
-        key=lambda constraint_shape: json.dumps(
-            constraint_shape,
             sort_keys=True,
             separators=(",", ":"),
         ),
@@ -21015,122 +21512,6 @@ def _profile_capacity_fingerprint_payloads(
     return exact_payload_by_field, structural_payload_by_field
 
 
-def _profile_capacity_index_groups(
-    indexes: list[dict[str, Any]],
-    relation_oid: int,
-    toast_oid: int | None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    main_indexes = [index for index in indexes if int(index["relation_oid"]) == relation_oid]
-    toast_indexes = [index for index in indexes if toast_oid is not None and int(index["relation_oid"]) == toast_oid]
-    return main_indexes, toast_indexes
-
-
-def _profile_capacity_tablespaces(
-    relation_map: Mapping[str, Any],
-    indexes: list[dict[str, Any]],
-    toast_oid: int | None,
-) -> tuple[int, ...]:
-    tablespace_oids = {
-        int(relation_map["effective_tablespace_oid"]),
-        *(int(index["effective_tablespace_oid"]) for index in indexes),
-    }
-    if toast_oid is not None:
-        tablespace_oids.add(int(relation_map["toast_effective_tablespace_oid"]))
-    return tuple(sorted(tablespace_oids))
-
-
-def _profile_capacity_storage_layout(
-    relation_oid: int,
-    toast_oid: int | None,
-    relation_map: Mapping[str, Any],
-    attributes: list[dict[str, Any]],
-    indexes: list[dict[str, Any]],
-    exact_payload_by_field: dict[str, Any],
-    structural_payload_by_field: dict[str, Any],
-) -> _ProviderDirectoryProfileRelationStorageLayout:
-    main_indexes, toast_indexes = _profile_capacity_index_groups(
-        indexes,
-        relation_oid,
-        toast_oid,
-    )
-    block_size = profile_capacity.POSTGRES_BLOCK_SIZE_BYTES
-    return _ProviderDirectoryProfileRelationStorageLayout(
-        exact_fingerprint=_identity_hash(exact_payload_by_field),
-        structural_fingerprint=_identity_hash(structural_payload_by_field),
-        relation_oid=relation_oid,
-        toast_oid=toast_oid,
-        main_index_oids=tuple(int(index["index_oid"]) for index in main_indexes),
-        main_index_pages=tuple(max(1, math.ceil(int(index["main_bytes"]) / block_size)) for index in main_indexes),
-        toast_index_oids=tuple(int(index["index_oid"]) for index in toast_indexes),
-        toast_index_pages=tuple(max(1, math.ceil(int(index["main_bytes"]) / block_size)) for index in toast_indexes),
-        toastable_columns=tuple(
-            str(attribute["attname"])
-            for attribute in attributes
-            if int(attribute["relation_oid"]) == relation_oid
-            and attribute.get("attstorage") != "p"
-            and int(attribute.get("typlen") or 0) == -1
-        ),
-        effective_tablespace_oids=_profile_capacity_tablespaces(
-            relation_map,
-            indexes,
-            toast_oid,
-        ),
-    )
-
-
-async def _provider_directory_profile_relation_storage_fingerprint(
-    relation_oid: int,
-    *,
-    expected_persistence: str,
-    expected_user_trigger_count: int = 0,
-    expected_immutable_trigger_error: str | None = None,
-    expected_single_use_receipt: bool = False,
-    database=None,
-) -> _ProviderDirectoryProfileRelationStorageLayout:
-    """Prove exact PG18 heap/B-tree identity and cutover structure."""
-    from process.provider_directory_cms_nonprofile_observation import catalog_observation
-
-    catalog_reader = catalog_observation(sys.modules[__name__], database)
-    relation_map, toast_oid = await catalog_reader._profile_capacity_relation_row(
-        relation_oid,
-        expected_persistence,
-        expected_user_trigger_count,
-    )
-    relation_oids = [relation_oid]
-    if toast_oid is not None:
-        relation_oids.append(toast_oid)
-    attributes, indexes, constraints, triggers = await catalog_reader._profile_capacity_relation_catalog(relation_oids)
-    dependencies = await profile_capacity_projection.assert_relation_guards(
-        catalog_reader,
-        relation_map,
-        triggers,
-        relation_oid,
-        attributes,
-        indexes,
-        constraints,
-        (expected_user_trigger_count, expected_immutable_trigger_error, expected_single_use_receipt),
-    )
-    exact_payload, structural_payload = _profile_capacity_fingerprint_payloads(
-        relation_map,
-        attributes,
-        indexes,
-        constraints,
-        triggers,
-        relation_oid,
-    )
-    if dependencies is not None:
-        exact_payload["guard_dependencies"] = dependencies
-    return _profile_capacity_storage_layout(
-        relation_oid,
-        toast_oid,
-        relation_map,
-        attributes,
-        indexes,
-        exact_payload,
-        structural_payload,
-    )
-
-
 _PROFILE_CAPACITY_NUMERIC_RELATION_SQL = """SELECT c.oid::bigint AS relation_oid, n.nspname AS schema_name,
                   c.relname AS relation_name, NULLIF(c.reltoastrelid,0)::bigint AS toast_oid,
                   c.relkind::text AS relkind, c.relpersistence::text AS relpersistence,
@@ -21144,6737 +21525,6 @@ _PROFILE_CAPACITY_NUMERIC_RELATION_SQL = """SELECT c.oid::bigint AS relation_oid
              FROM pg_class AS c JOIN pg_namespace AS n ON n.oid=c.relnamespace
              LEFT JOIN pg_am AS am ON am.oid=c.relam LEFT JOIN pg_class t ON t.oid=c.reltoastrelid
              LEFT JOIN pg_am tam ON tam.oid=t.relam WHERE c.oid=CAST(:relation_oid AS oid)"""
-
-
-def _profile_capacity_native_guard_policy(
-    role, expected_user_trigger_count, expected_immutable_trigger_error, expected_single_use_receipt
-):
-    """Resolve the existing native controls without treating unknown triggers as safe."""
-    inferred_policy_by_role = {
-        ProviderDirectoryProfileDeltaReceipt.__tablename__: (
-            2,
-            "provider_directory_profile_delta_receipt_immutable",
-            False,
-        ),
-        ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__: (
-            2,
-            "provider_directory_profile_capacity_consumption_immutable",
-            False,
-        ),
-        ProviderDirectoryProfileCapacityPreflightReceipt.__tablename__: (3, None, True),
-        profile_initial_contract.RECEIPT_TABLE: (3, None, False),
-        "provider_directory_cms_serving_receipt": (2, None, False),
-    }
-    if expected_user_trigger_count == 0 and role in inferred_policy_by_role:
-        expected_user_trigger_count, inferred_error, inferred_single_use = inferred_policy_by_role[role]
-        expected_immutable_trigger_error = inferred_error or expected_immutable_trigger_error
-        expected_single_use_receipt = expected_single_use_receipt or inferred_single_use
-    if (
-        expected_single_use_receipt
-        and expected_user_trigger_count != 3
-        or expected_immutable_trigger_error is not None
-        and expected_user_trigger_count != 2
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_trigger_expectations_invalid")
-    return expected_user_trigger_count, expected_immutable_trigger_error, expected_single_use_receipt
-
-
-async def _provider_directory_profile_capacity_relation_layout(
-    relation_oid: int,
-    *,
-    expected_persistence: str,
-    expected_user_trigger_count: int = 0,
-    expected_immutable_trigger_error: str | None = None,
-    expected_single_use_receipt: bool = False,
-    database=None,
-) -> _ProviderDirectoryProfileCapacityLayout:
-    """Validate native semantics and measure numeric layout without a custody digest."""
-    database = db if database is None else database
-    relation_row = await database.first(_PROFILE_CAPACITY_NUMERIC_RELATION_SQL, relation_oid=relation_oid)
-    if relation_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_storage_shape_missing")
-    relation_by_field = dict(_pagination_checkpoint_row_mapping(relation_row))
-    role = relation_by_field["relation_name"]
-    expected_user_trigger_count, expected_immutable_trigger_error, expected_single_use_receipt = (
-        _profile_capacity_native_guard_policy(
-            role, expected_user_trigger_count, expected_immutable_trigger_error, expected_single_use_receipt
-        )
-    )
-    relation_by_field, toast_oid = await _validate_profile_capacity_relation_row(
-        relation_row, expected_persistence, expected_user_trigger_count, database=database
-    )
-    relations = [observed_oid for observed_oid in (relation_oid, toast_oid) if observed_oid is not None]
-    attributes, indexes, constraints, triggers = await _profile_capacity_relation_catalog(relations, database=database)
-    _profile_capacity_structural_indexes(indexes, relation_oid)
-    if any(entry.get("convalidated") is not True for entry in constraints):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_constraint_unvalidated")
-    await _assert_profile_capacity_native_guards(
-        database,
-        relation_by_field,
-        attributes,
-        indexes,
-        constraints,
-        triggers,
-        (expected_user_trigger_count, expected_immutable_trigger_error, expected_single_use_receipt),
-    )
-    return _profile_capacity_measured_layout(relation_by_field, toast_oid, attributes, indexes)
-
-
-def _profile_capacity_measured_layout(relation, toast_oid, attributes, indexes):
-    """Return only names and numeric native layout inputs for bounded projections."""
-    relation_oid = int(relation["relation_oid"])
-    main, toast = _profile_capacity_index_groups(indexes, relation_oid, toast_oid)
-    return _ProviderDirectoryProfileCapacityLayout(
-        schema_name=relation["schema_name"],
-        relation_name=relation["relation_name"],
-        relation_oid=relation_oid,
-        toast_oid=toast_oid,
-        main_index_oids=tuple(int(item["index_oid"]) for item in main),
-        main_index_pages=tuple(
-            max(1, math.ceil(int(item["main_bytes"]) / profile_capacity.POSTGRES_BLOCK_SIZE_BYTES)) for item in main
-        ),
-        toast_index_oids=tuple(int(item["index_oid"]) for item in toast),
-        toast_index_pages=tuple(
-            max(1, math.ceil(int(item["main_bytes"]) / profile_capacity.POSTGRES_BLOCK_SIZE_BYTES)) for item in toast
-        ),
-        toastable_columns=tuple(
-            str(item["attname"])
-            for item in attributes
-            if int(item["relation_oid"]) == relation_oid
-            and item.get("attstorage") != "p"
-            and int(item.get("typlen") or 0) == -1
-        ),
-    )
-
-
-async def _assert_profile_capacity_native_guards(
-    database, relation, attributes, indexes, constraints, triggers, expectations
-):
-    """Reuse native guard semantics; never retain their catalog identity as authority."""
-    role = relation["relation_name"]
-    if role == profile_initial_contract.RECEIPT_TABLE:
-        from process.provider_directory_profile_initial_guards import (
-            assert_initial_receipt_catalog,
-            assert_initial_receipt_guards,
-        )
-
-        await assert_initial_receipt_guards(database, relation, triggers)
-        assert_initial_receipt_catalog(relation["relation_oid"], attributes, indexes, constraints)
-    elif role == ProviderDirectoryProfileServingGeneration.__tablename__:
-        from process.provider_directory_cms_receipt_guard import assert_profile_receipt_guards
-
-        if relation["user_trigger_count"]:
-            await assert_profile_receipt_guards(database, relation, triggers)
-    elif role == "provider_directory_cms_serving_receipt":
-        from process.provider_directory_cms_receipt_guard import assert_common_receipt_guards
-
-        await assert_common_receipt_guards(database, relation, triggers)
-    elif role == ImportRun.__tablename__ and triggers:
-        from process.provider_directory_import_run_guards import assert_import_run_guards
-
-        await assert_import_run_guards(database, relation, triggers)
-    else:
-        _assert_profile_capacity_trigger_shape(triggers, *expectations)
-
-
-_PROFILE_CAPACITY_DATABASE_IDENTITY_SQL = """
-SELECT current_setting('server_version_num')::integer
-                   AS postgres_server_version_num,
-               pg_size_bytes(current_setting('block_size'))::bigint
-                   AS postgres_block_size_bytes,
-               pg_size_bytes(current_setting('wal_block_size'))::bigint
-                   AS postgres_wal_block_size_bytes,
-               pg_size_bytes(current_setting('wal_segment_size'))::bigint
-                   AS postgres_wal_segment_size_bytes,
-               current_setting('full_page_writes')::boolean
-                   AS postgres_full_page_writes,
-               current_setting('wal_compression')::text
-                   AS postgres_wal_compression,
-               current_setting('wal_level')::text
-                   AS postgres_wal_level,
-               current_setting('wal_log_hints')::boolean
-                   AS postgres_wal_log_hints,
-               current_setting('data_checksums')::boolean
-                   AS postgres_data_checksums,
-               current_setting('default_toast_compression')::text
-                   AS postgres_default_toast_compression,
-               EXTRACT(
-                   epoch FROM current_setting(
-                       'checkpoint_timeout'
-                   )::interval
-               )::bigint AS postgres_checkpoint_timeout_seconds,
-               pg_size_bytes(current_setting('max_wal_size'))::bigint
-                   AS postgres_max_wal_size_bytes,
-               pg_current_wal_insert_lsn()::text AS wal_lsn;
-"""
-
-
-async def _profile_capacity_database_row(
-    serving_state: _ProviderDirectoryProfileServingState,
-) -> Mapping[str, Any]:
-    """Read numeric PostgreSQL settings used by conservative capacity math."""
-    row = await db.first(_PROFILE_CAPACITY_DATABASE_IDENTITY_SQL)
-    if row is None:
-        raise RuntimeError("provider_directory_profile_capacity_database_settings_missing")
-    return _pagination_checkpoint_row_mapping(row)
-
-
-async def _provider_directory_profile_capacity_database_identity(
-    schema: str,
-    serving_state: _ProviderDirectoryProfileServingState,
-) -> _ProviderDirectoryProfileDatabaseCapacityIdentity:
-    """Measure configured logical targets and numeric PostgreSQL capacity."""
-    numeric_by_field = dict(await _profile_capacity_database_row(serving_state))
-    relations_by_role = {}
-    table_by_role = {
-        "evidence_target": profile_artifact.PROFILE_EVIDENCE_TABLE,
-        "profile_target": profile_artifact.PROFILE_TABLE,
-        "build_checkpoint": ProviderDirectoryProfileBuildCheckpoint.__tablename__,
-        "serving_generation": ProviderDirectoryProfileServingGeneration.__tablename__,
-        "delta_receipt": ProviderDirectoryProfileDeltaReceipt.__tablename__,
-        "import_run": ImportRun.__tablename__,
-        "capacity_consumption": ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__,
-    }
-    for role, name in table_by_role.items():
-        coordinate_by_field = {"schema": schema, "name": name}
-        if role.endswith("_target"):
-            targets_by_role = getattr(serving_state, "targets", {})
-            coordinate_by_field = dict(targets_by_role.get(role.removesuffix("_target"), coordinate_by_field))
-        oid = await _provider_directory_relation_oid(coordinate_by_field["schema"], coordinate_by_field["name"])
-        if oid is None:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_relation_missing")
-        layout = await _provider_directory_profile_capacity_relation_layout(oid, expected_persistence="p")
-        relations_by_role[role] = {
-            **coordinate_by_field,
-            "main_index_pages": list(_profile_capacity_index_page_union_bound(layout.main_index_pages)),
-            "toast_index_pages": list(_profile_capacity_index_page_union_bound(layout.toast_index_pages)),
-            "toastable_column_count": len(layout.toastable_columns),
-        }
-    return _ProviderDirectoryProfileDatabaseCapacityIdentity(**numeric_by_field, relations=relations_by_role)
-
-
-def _assert_profile_capacity_serving(
-    expected: _ProviderDirectoryProfileServingState,
-    observed: _ProviderDirectoryProfileServingState | None,
-) -> None:
-    if observed != expected:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_serving_generation_changed")
-
-
-def _provider_directory_profile_capacity_consumption_identity(
-    values_by_name: Mapping[str, Any],
-) -> dict[str, Any]:
-    return {
-        "admission_purpose": values_by_name.get("admission_purpose", "profile"),
-        **{
-            field_name: values_by_name[field_name]
-            for field_name in (
-                "attestation_id",
-                "reservation_id",
-                "lease_digest",
-                "capacity_geometry_hash",
-                "executable_plan_hash",
-                "selection_proof_id",
-                "source_vector_hash",
-                "source_context_vector_hash",
-                "run_id",
-                "build_id",
-                "profile_as_of",
-                "contract_id",
-                "key_id",
-                "environment_id",
-                "attestor_id",
-                "attestor_release_digest",
-                "public_key_fingerprint",
-                "canonical_lease_json",
-                "signature",
-                "observed_at",
-                "issued_at",
-                "accepted_at",
-                "expires_at",
-                "max_build_deadline",
-                "recorded_at",
-            )
-        },
-    }
-
-
-def _provider_directory_profile_capacity_metric_map(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-) -> dict[str, Any]:
-    """Return the non-secret capacity receipt shared by build and replay."""
-
-    return {
-        "contract_id": geometry.contract_id,
-        "capacity_geometry_hash": (profile_capacity.capacity_geometry_hash(geometry)),
-        "attestation_id": lease.attestation_id,
-        "reservation_id": lease.reservation_id,
-        "reservation_bytes_by_storage_class": (geometry.reservation_bytes_by_storage_class),
-        "control_wal_plan_input_hash": (geometry.control_wal_plan_input_hash),
-        "control_wal_upper_bound_bytes": (geometry.control_wal_upper_bound_bytes),
-        "control_metadata_data_upper_bound_bytes": (geometry.control_metadata_data_upper_bound_bytes),
-        "minimum_remaining_bytes": geometry.minimum_remaining_bytes,
-        "database_pool_size": geometry.database_pool_size,
-        "pool_reserve_connections": geometry.pool_reserve_connections,
-        "maximum_worker_count": geometry.maximum_worker_count,
-        "artifact_scope_worker_count": (geometry.artifact_scope_worker_count),
-        "evidence_worker_count": geometry.evidence_worker_count,
-        "compact_worker_count": geometry.compact_worker_count,
-        "artifact_scope_wave_count": geometry.artifact_scope_wave_count,
-        "evidence_wave_count": geometry.evidence_wave_count,
-        "compact_wave_count": geometry.compact_wave_count,
-        "max_artifact_scope_rows": geometry.max_artifact_scope_rows,
-        "max_evidence_rows": geometry.max_evidence_rows,
-        "max_affected_npis": geometry.max_affected_npis,
-        "max_profile_rows": geometry.max_profile_rows,
-        "temp_file_limit_bytes_per_backend": (geometry.temp_file_limit_bytes),
-        "max_build_deadline": lease.max_build_deadline.isoformat(),
-    }
-
-
-async def _consume_provider_directory_profile_capacity_lease(
-    *,
-    schema: str,
-    values_by_name: Mapping[str, Any],
-) -> None:
-    """Insert once or accept only an exact immutable replay."""
-    values_by_name = {"admission_purpose": "profile", **values_by_name}
-    if values_by_name["admission_purpose"] not in {"profile", "cms_nonprofile"}:
-        raise RuntimeError("provider_directory_capacity_admission_purpose_invalid")
-    field_names = tuple(values_by_name)
-    field_sql = ", ".join(_q(field_name) for field_name in field_names)
-    value_sql = ", ".join(":" + field_name for field_name in field_names)
-    consumption_ref = _unscoped_qt(schema, ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__)
-    inserted_count = _coerce_rowcount(
-        await db.status(
-            f"""
-            INSERT INTO {consumption_ref} ({field_sql})
-            VALUES ({value_sql})
-            ON CONFLICT DO NOTHING;
-            """,
-            **dict(values_by_name),
-        )
-    )
-    if inserted_count == 1:
-        return
-    existing_rows = await db.all(
-        f"""
-        SELECT admission_purpose, attestation_id, reservation_id, lease_digest,
-               capacity_geometry_hash, executable_plan_hash,
-               selection_proof_id, source_vector_hash,
-               source_context_vector_hash, run_id, build_id,
-               profile_as_of, contract_id, key_id, environment_id,
-               attestor_id, attestor_release_digest,
-               public_key_fingerprint, canonical_lease_json, signature,
-               observed_at, issued_at, accepted_at, expires_at,
-               max_build_deadline, recorded_at
-          FROM {consumption_ref}
-         WHERE attestation_id = :attestation_id
-            OR reservation_id = :reservation_id
-         ORDER BY attestation_id;
-        """,
-        attestation_id=values_by_name["attestation_id"],
-        reservation_id=values_by_name["reservation_id"],
-    )
-    _assert_profile_capacity_consumption_replay(existing_rows, values_by_name)
-
-
-def _assert_profile_capacity_consumption_replay(existing_rows, values_by_name) -> None:
-    """Reject any conflict which is not this exact immutable consumption."""
-    observed_identities = [
-        _provider_directory_profile_capacity_consumption_identity(_pagination_checkpoint_row_mapping(existing_row))
-        for existing_row in existing_rows
-    ]
-    expected_identity_by_name = _provider_directory_profile_capacity_consumption_identity(values_by_name)
-    if observed_identities != [expected_identity_by_name]:
-        raise RuntimeError("provider_directory_profile_capacity_lease_already_consumed")
-
-
-async def _lock_profile_capacity_run(
-    *,
-    schema: str,
-    run_id: str,
-) -> None:
-    """Lock and verify the exact active Provider Directory control run."""
-
-    control_row = await db.first(
-        f"""
-        SELECT run_id, importer, status
-          FROM {_unscoped_qt(schema, ImportRun.__tablename__)}
-         WHERE run_id = :run_id
-         FOR UPDATE;
-        """,
-        run_id=run_id,
-    )
-    if control_row is None:
-        raise RuntimeError("provider_directory_profile_capacity_control_run_missing")
-    control_map = _pagination_checkpoint_row_mapping(control_row)
-    if (
-        _clean_text(control_map.get("run_id")) != run_id
-        or _clean_text(control_map.get("importer")) != "provider-directory-fhir"
-        or _clean_text(control_map.get("status")) != "running"
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_control_run_invalid")
-
-
-def _provider_directory_profile_control_metadata_input(
-    layout: _ProviderDirectoryProfileRelationStorageLayout,
-    *,
-    relation_name: str,
-    operation: str,
-    observed_deleted_toast_chunks: int = 0,
-) -> profile_capacity.ProviderDirectoryProfileMetadataMutationInput:
-    """Return a fixed 64-KiB mutation envelope for one control relation."""
-
-    deleted_toast_chunks = 0
-    if operation == "update":
-        deleted_toast_chunks = max(
-            observed_deleted_toast_chunks,
-            math.ceil(
-                profile_capacity.METADATA_PAYLOAD_UPPER_BOUND_BYTES
-                / profile_capacity.POSTGRES_TOAST_MAX_CHUNK_SIZE_BYTES
-            )
-            * max(1, len(layout.toastable_columns)),
-        )
-    return profile_capacity.ProviderDirectoryProfileMetadataMutationInput(
-        relation_name=relation_name,
-        operation=operation,
-        payload_upper_bytes=(profile_capacity.METADATA_PAYLOAD_UPPER_BOUND_BYTES),
-        deleted_toast_chunks=deleted_toast_chunks,
-        main_index_pages=_profile_capacity_index_page_union_bound(layout.main_index_pages),
-        toast_index_pages=_profile_capacity_index_page_union_bound(layout.toast_index_pages),
-    )
-
-
-def _assert_profile_capacity_layout_bounds(layout, geometry, role):
-    expected = geometry.relations[role]
-    if (layout.schema_name, layout.relation_name) != (expected["schema"], expected["name"]) or len(
-        layout.toastable_columns
-    ) != expected["toastable_column_count"]:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_layout_scope_changed:" + role)
-    for actual, limit in (
-        (layout.main_index_pages, expected["main_index_pages"]),
-        (layout.toast_index_pages, expected["toast_index_pages"]),
-    ):
-        if len(actual) != len(limit) or any(
-            pages > maximum
-            for pages, maximum in zip(sorted(actual, reverse=True), sorted(limit, reverse=True), strict=True)
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_index_bound_changed:" + role)
-
-
-async def _profile_capacity_named_layout(geometry, role):
-    coordinate = geometry.relations[role]
-    oid = await _provider_directory_relation_oid(coordinate["schema"], coordinate["name"])
-    if oid is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_relation_missing:" + role)
-    layout = await _provider_directory_profile_capacity_relation_layout(oid, expected_persistence="p")
-    _assert_profile_capacity_layout_bounds(layout, geometry, role)
-    return layout
-
-
-async def _profile_primary_control_layouts(
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-) -> tuple[_ProviderDirectoryProfileRelationStorageLayout, ...]:
-    """Measure the named control relations used by admission accounting."""
-    layouts = []
-    for role in ("build_checkpoint", "import_run", "capacity_consumption", "serving_generation"):
-        entry = database_identity.relations[role]
-        oid = await _provider_directory_relation_oid(entry["schema"], entry["name"])
-        if oid is None:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_control_relation_missing")
-        layouts.append(await _provider_directory_profile_capacity_relation_layout(oid, expected_persistence="p"))
-    return tuple(layouts)
-
-
-def _assert_profile_control_layout_identities(
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    layouts: tuple[_ProviderDirectoryProfileRelationStorageLayout, ...],
-) -> None:
-    expected_coordinates = tuple(
-        (database_identity.relations[role]["schema"], database_identity.relations[role]["name"])
-        for role in ("build_checkpoint", "import_run", "capacity_consumption", "serving_generation")
-    )
-    if tuple((layout.schema_name, layout.relation_name) for layout in layouts) != expected_coordinates:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_control_relation_changed")
-
-
-async def _profile_control_layouts(
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-) -> tuple[_ProviderDirectoryProfileRelationStorageLayout, ...]:
-    """Load and verify the persistent admission-control layouts."""
-
-    (
-        checkpoint_layout,
-        import_run_layout,
-        capacity_consumption_layout,
-        serving_generation_layout,
-    ) = await _profile_primary_control_layouts(database_identity)
-    preflight_receipt_oid = await _provider_directory_relation_oid(
-        _schema(),
-        ProviderDirectoryProfileCapacityPreflightReceipt.__tablename__,
-    )
-    if preflight_receipt_oid is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_relation_missing")
-    preflight_receipt_layout = await _provider_directory_profile_capacity_relation_layout(
-        preflight_receipt_oid,
-        expected_persistence="p",
-        expected_user_trigger_count=3,
-        expected_single_use_receipt=True,
-    )
-    _assert_profile_control_layout_identities(
-        database_identity,
-        (
-            checkpoint_layout,
-            import_run_layout,
-            capacity_consumption_layout,
-            serving_generation_layout,
-        ),
-    )
-    admission_metadata_layout = replace(
-        capacity_consumption_layout,
-        main_index_pages=_profile_capacity_index_page_union_bound(
-            capacity_consumption_layout.main_index_pages,
-            preflight_receipt_layout.main_index_pages,
-            serving_generation_layout.main_index_pages,
-        ),
-        toast_index_pages=_profile_capacity_index_page_union_bound(
-            capacity_consumption_layout.toast_index_pages,
-            preflight_receipt_layout.toast_index_pages,
-            serving_generation_layout.toast_index_pages,
-        ),
-    )
-    return checkpoint_layout, import_run_layout, admission_metadata_layout
-
-
-def _profile_capacity_index_page_union_bound(*page_sets: tuple[int, ...]) -> tuple[int, ...]:
-    """Cover validated B-trees, including the first insert's metapage and leaf."""
-    sorted_sets = [sorted(pages, reverse=True) for pages in page_sets]
-    maximum_count = max(len(pages) for pages in sorted_sets)
-    return tuple(
-        max(2, max((pages[index] if index < len(pages) else 0) for pages in sorted_sets))
-        for index in range(maximum_count)
-    )
-
-
-async def _profile_control_deleted_toast_counts(
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    checkpoint_layout: _ProviderDirectoryProfileRelationStorageLayout,
-) -> int:
-    """Count only checkpoint TOAST; run updates use a fixed hard ceiling."""
-
-    build_id = "pdpb_" + identity.resume_lineage_hash[:32]
-    return await _provider_directory_profile_toast_chunk_count(
-        source_sql=(
-            f"SELECT * FROM {_provider_directory_profile_checkpoint_ref(_schema())} WHERE build_id = :build_id"
-        ),
-        relation_oid=checkpoint_layout.relation_oid,
-        toast_oid=checkpoint_layout.toast_oid,
-        toastable_columns=checkpoint_layout.toastable_columns,
-        expected_compression=(database_identity.postgres_default_toast_compression),
-        params={"build_id": build_id},
-    )
-
-
-def _profile_control_metadata_mutations(
-    checkpoint_layout: _ProviderDirectoryProfileRelationStorageLayout,
-    import_run_layout: _ProviderDirectoryProfileRelationStorageLayout,
-    capacity_consumption_layout: (_ProviderDirectoryProfileRelationStorageLayout),
-    checkpoint_deleted_toast_chunks: int,
-) -> dict[
-    str,
-    profile_capacity.ProviderDirectoryProfileMetadataMutationInput,
-]:
-    """Build the four immutable metadata-mutation inputs."""
-    return {
-        "build_checkpoint_insert": (
-            _provider_directory_profile_control_metadata_input(
-                checkpoint_layout,
-                relation_name="build_checkpoint",
-                operation="insert",
-            )
-        ),
-        "build_checkpoint_update": (
-            _provider_directory_profile_control_metadata_input(
-                checkpoint_layout,
-                relation_name="build_checkpoint",
-                operation="update",
-                observed_deleted_toast_chunks=checkpoint_deleted_toast_chunks,
-            )
-        ),
-        "import_run_update": (
-            _provider_directory_profile_control_metadata_input(
-                import_run_layout,
-                relation_name="import_run",
-                operation="update",
-            )
-        ),
-        "capacity_consumption_insert": (
-            _provider_directory_profile_control_metadata_input(
-                capacity_consumption_layout,
-                relation_name="capacity_consumption",
-                operation="insert",
-            )
-        ),
-    }
-
-
-def _profile_control_artifact_batch_counts(
-    artifact_projection: _ProviderDirectoryArtifactScopeExactProjection,
-) -> tuple[profile_capacity.ProfileControlArtifactBatchCount, ...]:
-    """Return ordered nonterminal artifact batch counts."""
-    return tuple(
-        profile_capacity.ProfileControlArtifactBatchCount(
-            artifact_name=table_projection.resource_type,
-            batch_count=(
-                len(table_projection.batches)
-                if table_projection.resource_type == "source"
-                else sum(batch.projected_rows > 0 for batch in table_projection.batches)
-            ),
-        )
-        for table_projection in artifact_projection.tables
-    )
-
-
-async def _profile_control_wal_plan(
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    artifact_projection: _ProviderDirectoryArtifactScopeExactProjection,
-    batch_plan: _ProviderDirectoryProfileBatchPlan,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> profile_capacity.ProfileControlWalPlanInput:
-    """Freeze exact control coordinates and metadata layouts before admission."""
-    artifact_resource_types = tuple(table_projection.resource_type for table_projection in artifact_projection.tables)
-    if artifact_resource_types != (profile_capacity.CONTROL_WAL_ARTIFACT_SCOPE_NAMES):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_control_artifact_order_changed")
-    layouts = await _profile_control_layouts(database_identity)
-    checkpoint_deleted_toast_chunks = await _profile_control_deleted_toast_counts(
-        database_identity,
-        identity,
-        layouts[0],
-    )
-    metadata_mutations = _profile_control_metadata_mutations(
-        *layouts,
-        checkpoint_deleted_toast_chunks,
-    )
-    return profile_capacity.ProfileControlWalPlanInput(
-        artifact_batch_counts=_profile_control_artifact_batch_counts(artifact_projection),
-        artifact_scope_recovery_contract_id=(profile_capacity.ARTIFACT_SCOPE_RECOVERY_CONTRACT_ID),
-        evidence_batch_count=len(batch_plan.evidence_batches),
-        compact_batch_count=len(batch_plan.compact_batches),
-        affected_source_count=len(set(identity.source_ids) | set(identity.removed_source_ids)),
-        admission_row_lock_count=(PROVIDER_DIRECTORY_PROFILE_ADMISSION_ROW_LOCK_COUNT),
-        cutover_row_lock_count=(
-            _provider_directory_profile_cutover_row_lock_count(fence) * PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS
-        ),
-        **metadata_mutations,
-    )
-
-
-async def _provider_directory_profile_capacity_acceptance_time(
-    lease: VerifiedDatabaseCapacityLease,
-) -> datetime.datetime:
-    """Read the post-lock PostgreSQL clock and enforce the signed deadline."""
-
-    acceptance_row = await db.first(
-        """
-        WITH observed AS (
-            SELECT clock_timestamp() AS accepted_at
-        )
-        SELECT accepted_at,
-               accepted_at < :expires_at
-               AND accepted_at < :max_build_deadline AS deadline_open
-          FROM observed;
-        """,
-        expires_at=lease.expires_at,
-        max_build_deadline=lease.max_build_deadline,
-    )
-    if acceptance_row is None:
-        raise RuntimeError("provider_directory_profile_capacity_acceptance_time_missing")
-    acceptance_map = _pagination_checkpoint_row_mapping(acceptance_row)
-    accepted_at = acceptance_map.get("accepted_at")
-    if (
-        acceptance_map.get("deadline_open") is not True
-        or not isinstance(accepted_at, datetime.datetime)
-        or accepted_at.tzinfo is None
-        or accepted_at.utcoffset() is None
-    ):
-        raise ProviderDirectoryCapacityLeaseError(
-            "deadline_reached",
-            "max_build_deadline",
-        )
-    return accepted_at.astimezone(datetime.timezone.utc)
-
-
-def _validated_admission_run_id(
-    run_id: str | None,
-    control_run_id: str | None,
-    execution: ProviderDirectoryProfileExecution,
-) -> str:
-    """Validate exact control ownership and strategy identity."""
-    if (
-        run_id is None
-        or control_run_id is None
-        or run_id != control_run_id
-        or re.fullmatch(r"run_[0-9a-f]{32}", run_id) is None
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_run_id_invalid")
-    if (
-        execution.attestation.profile_schema_version != profile_artifact.PROFILE_SCHEMA_VERSION
-        or execution.attestation.profile_strategy_version != profile_artifact.PROFILE_BUILD_STRATEGY_VERSION
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_strategy_mismatch")
-    return run_id
-
-
-async def _profile_admission_identity(
-    fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    serving_state: _ProviderDirectoryProfileServingState | None = None,
-) -> _ProviderDirectoryProfileIdentityInputs:
-    """Resolve and validate the exact source-delta build identity."""
-    if isinstance(serving_state, profile_initial_contract.InitialTargets):
-        return await profile_initial.admission_identity(sys.modules[__name__], fence, serving_state)
-    identity = await _profile_build_identity_inputs(
-        _schema(),
-        fence,
-        has_existing_artifacts=True,
-        allow_serving_generation_adoption=False,
-        serving_state_override=serving_state,
-    )
-    if (
-        identity.materialization_mode != "source_delta"
-        or identity.serving_state is None
-        or identity.current_source_vector_hash is None
-        or identity.desired_source_vector_hash is None
-        or identity.current_source_context_vector_hash is None
-        or identity.desired_source_context_vector_hash is None
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_delta_required")
-    return identity
-
-
-async def _assert_profile_capacity_run_unconsumed(
-    run_id: str,
-) -> None:
-    """Keep worker repair fail-closed until WAL state is durably replayable."""
-    consumption_ref = _unscoped_qt(
-        _schema(),
-        ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__,
-    )
-    if bool(
-        await db.scalar(
-            f"""
-            SELECT EXISTS (
-                SELECT 1
-                  FROM {consumption_ref}
-                 WHERE run_id = :run_id
-                   AND admission_purpose = 'profile'
-            );
-            """,
-            run_id=run_id,
-        )
-    ):
-        raise RuntimeError("provider_directory_profile_same_run_capacity_replay_unsupported")
-
-
-async def _assert_profile_capacity_build_unconsumed(build_id: str) -> None:
-    """A new lease cannot reconstruct a lost bounded window ledger."""
-    consumption_ref = _unscoped_qt(_schema(), ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__)
-    if await db.scalar(
-        f"SELECT EXISTS (SELECT 1 FROM {consumption_ref} "
-        "WHERE build_id = :build_id AND admission_purpose = 'profile');",
-        build_id=build_id,
-    ):
-        raise RuntimeError("provider_directory_profile_prior_capacity_charge_reconstruction_unsupported")
-
-
-async def _profile_admission_workload(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    artifact_resource_types: frozenset[str],
-    *,
-    limits: (profile_capacity_runtime.ProviderDirectoryProfileCapacityLimits | None) = None,
-) -> _ProfileAdmissionWorkload:
-    """Resolve exact artifact, worker, database, and control-WAL inputs."""
-    resource_source_ids = tuple(sorted({dataset.source_id for dataset in resource_fence.datasets}))
-    if resource_source_ids != tuple(identity.source_ids):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_resource_scope_changed")
-    limits = limits or profile_capacity_runtime.configured_capacity_limits()
-    limits_payload = canonical_capacity_limits_payload(limits)
-    artifact_projection = await _provider_directory_artifact_scope_exact_projection(
-        _schema(),
-        resource_fence,
-        artifact_resource_types,
-        source_fence=fence,
-        batch_size=limits.artifact_scope_batch_size,
-    )
-    database_pool_size = _provider_directory_database_pool_capacity()
-    artifact_worker_count = _provider_directory_profile_capacity_artifact_workers(
-        database_pool_size=database_pool_size,
-        pool_reserve_connections=limits.pool_reserve_connections,
-    )
-    database_identity = await _provider_directory_profile_capacity_database_identity(
-        _schema(),
-        profile_initial.targets(identity),
-    )
-    batch_plan = identity.batch_plan
-    control_wal_plan_input = await _provider_directory_profile_control_wal_plan_input(
-        database_identity,
-        artifact_projection,
-        batch_plan,
-        identity,
-        fence,
-    )
-    return _ProfileAdmissionWorkload(
-        limits=limits,
-        limits_payload=limits_payload,
-        limits_sha256=capacity_limits_sha256(limits_payload),
-        artifact_projection=artifact_projection,
-        database_pool_size=database_pool_size,
-        artifact_worker_count=artifact_worker_count,
-        database_identity=database_identity,
-        batch_plan=batch_plan,
-        control_wal_plan_input=control_wal_plan_input,
-        initial_receipt_layout=(
-            await profile_initial.receipt_layout(sys.modules[__name__], _schema())
-            if identity.initial_targets is not None
-            else None
-        ),
-    )
-
-
-def _geometry_selection_values(
-    execution: ProviderDirectoryProfileExecution,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    batch_plan: _ProviderDirectoryProfileBatchPlan,
-    control_wal_plan_input: profile_capacity.ProfileControlWalPlanInput,
-) -> dict[str, Any]:
-    """Return selection and source-lineage geometry fields."""
-    return {
-        "selection_proof_id": execution.attestation.proof_id,
-        "profile_input_digest": execution.attestation.profile_input_digest,
-        "profile_schema_version": (execution.attestation.profile_schema_version),
-        "profile_strategy_version": (execution.attestation.profile_strategy_version),
-        "executable_plan_hash": batch_plan.fingerprint,
-        "profile_as_of": profile_snapshot.profile_as_of(execution, identity.serving_state),
-        "current_source_vector_hash": identity.current_source_vector_hash,
-        "desired_source_vector_hash": identity.desired_source_vector_hash,
-        "current_context_vector_hash": (identity.current_source_context_vector_hash),
-        "desired_context_vector_hash": (identity.desired_source_context_vector_hash),
-        "sql_contract_digest": (_provider_directory_profile_sql_contract_digest()),
-        "control_wal_plan_input_hash": (profile_capacity.profile_control_wal_plan_input_hash(control_wal_plan_input)),
-    }
-
-
-def _geometry_postgres_values(
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-) -> dict[str, Any]:
-    """Return the PostgreSQL numeric assumptions used by the projections."""
-    return {
-        field.name: getattr(database_identity, field.name)
-        for field in type(database_identity).__dataclass_fields__.values()
-        if field.name.startswith("postgres_")
-    }
-
-
-def _geometry_relation_values(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-) -> dict[str, Any]:
-    """Return the named target/control relations with numeric layout bounds."""
-    return {"relations": copy.deepcopy(database_identity.relations)}
-
-
-def _geometry_execution_values(
-    workload: _ProfileAdmissionWorkload,
-) -> dict[str, Any]:
-    """Return bounded wave, worker, pool, and artifact projection fields."""
-    return {
-        "control_wal_upper_bound_bytes": 1,
-        "control_metadata_data_upper_bound_bytes": 1,
-        "artifact_scope_wave_count": (1 + math.ceil(len(RESOURCE_MODELS) / workload.artifact_worker_count)),
-        "evidence_wave_count": len(workload.batch_plan.evidence_waves),
-        "compact_wave_count": len(workload.batch_plan.compact_waves),
-        "artifact_scope_worker_count": workload.artifact_worker_count,
-        "evidence_worker_count": (_provider_directory_profile_max_wave_width(workload.batch_plan.evidence_waves)),
-        "compact_worker_count": (_provider_directory_profile_max_wave_width(workload.batch_plan.compact_waves)),
-        "database_pool_size": workload.database_pool_size,
-        "artifact_scope_projected_rows": int(workload.artifact_projection.projected_rows),
-        "artifact_scope_projected_logical_bytes": int(workload.artifact_projection.projected_logical_bytes),
-        "artifact_scope_projection_hash": (workload.artifact_projection.projection_hash),
-    }
-
-
-def _profile_admission_inputs(
-    execution: ProviderDirectoryProfileExecution,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    workload: _ProfileAdmissionWorkload,
-) -> profile_capacity_runtime.ProviderDirectoryProfileCapacityGeometryInputs:
-    """Assemble the exact immutable capacity-geometry input."""
-    values_by_name = {
-        **_geometry_selection_values(
-            execution,
-            identity,
-            workload.batch_plan,
-            workload.control_wal_plan_input,
-        ),
-        **_geometry_postgres_values(workload.database_identity),
-        **_geometry_relation_values(identity, workload.database_identity),
-        **_geometry_execution_values(workload),
-    }
-    inputs = profile_capacity_runtime.ProviderDirectoryProfileCapacityGeometryInputs(**values_by_name)
-    return (
-        profile_initial.geometry_inputs(sys.modules[__name__], identity, inputs, workload.initial_receipt_layout)
-        if identity.initial_targets is not None
-        else inputs
-    )
-
-
-def _profile_admission_geometry(
-    workload: _ProfileAdmissionWorkload,
-    geometry_inputs: (profile_capacity_runtime.ProviderDirectoryProfileCapacityGeometryInputs),
-) -> _ProfileAdmissionGeometry:
-    """Build and revalidate geometry against its exact control-WAL plan."""
-    seed_geometry = profile_capacity_runtime.build_capacity_geometry(
-        workload.limits,
-        geometry_inputs,
-    )
-    seed_projection = profile_capacity.project_profile_control_wal_capacity(
-        seed_geometry,
-        workload.control_wal_plan_input,
-    )
-    from process.provider_directory_profile_capacity_control_budget import control_relation_index_page_bounds
-
-    relations_by_role = copy.deepcopy(geometry_inputs.relations)
-    for role, bounds in control_relation_index_page_bounds(seed_geometry, workload.control_wal_plan_input).items():
-        relations_by_role[role].update(bounds)
-    geometry = profile_capacity_runtime.build_capacity_geometry(
-        workload.limits,
-        replace(
-            geometry_inputs,
-            relations=relations_by_role,
-            control_wal_upper_bound_bytes=(seed_projection.total_control_wal_bytes),
-            control_metadata_data_upper_bound_bytes=(seed_projection.total_control_metadata_data_bytes),
-        ),
-    )
-    control_wal_projection = profile_capacity.revalidate_profile_control_wal_projection(
-        geometry,
-        profile_capacity.project_profile_control_wal_capacity(
-            geometry,
-            workload.control_wal_plan_input,
-        ),
-    )
-    return _ProfileAdmissionGeometry(
-        geometry=geometry,
-        control_wal_projection=control_wal_projection,
-    )
-
-
-def _assert_admission_lock_projection(
-    control_wal_projection: (profile_capacity.ProviderDirectoryProfileControlWalProjection),
-) -> None:
-    """Verify the control plan retains the single admission row lock."""
-    admission_lock_operations = [
-        operation for operation in control_wal_projection.operations if operation.operation_name == "admission_row_lock"
-    ]
-    if (
-        len(admission_lock_operations) != 1
-        or admission_lock_operations[0].operation_count != PROVIDER_DIRECTORY_PROFILE_ADMISSION_ROW_LOCK_COUNT
-    ):
-        raise RuntimeError("provider_directory_profile_admission_row_lock_projection_invalid")
-
-
-def _verified_admission_lease(
-    execution: ProviderDirectoryProfileExecution,
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-) -> VerifiedDatabaseCapacityLease:
-    """Verify current source/key authority and the complete numeric reservation."""
-    lease = verify_database_capacity_lease(
-        execution.capacity_attestation,
-        trust=profile_capacity_runtime.configured_capacity_lease_trust(),
-        now=datetime.datetime.now(datetime.UTC),
-        expected_capacity_geometry_hash=profile_capacity.capacity_geometry_hash(geometry),
-    )
-    assert_database_capacity_lease_reservation(
-        lease,
-        required_bytes_by_storage_class=geometry.reservation_bytes_by_storage_class,
-        minimum_remaining_bytes=geometry.minimum_remaining_bytes,
-        required_build_seconds=geometry.max_build_seconds,
-    )
-    return lease
-
-
-def _profile_admission_binding(
-    run_id: str,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    execution: ProviderDirectoryProfileExecution,
-) -> tuple[str, CapacityLeaseConsumptionBinding]:
-    """Bind one run to the admitted source and executable-plan identity."""
-    build_id = "pdpb_" + identity.resume_lineage_hash[:32]
-    return build_id, CapacityLeaseConsumptionBinding(
-        run_id=run_id,
-        build_id=build_id,
-        executable_plan_hash=identity.batch_plan.fingerprint,
-        selection_proof_id=execution.attestation.proof_id,
-        source_vector_hash=identity.desired_source_vector_hash,
-        source_context_vector_hash=(identity.desired_source_context_vector_hash),
-        profile_as_of=profile_snapshot.profile_as_of(execution, identity.serving_state),
-    )
-
-
-async def _admission_database_guard(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    expected_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-) -> _ProviderDirectoryProfileDatabaseCapacityIdentity:
-    """Recheck named scope and numeric assumptions inside the admission fence."""
-    observed = await _provider_directory_profile_capacity_database_identity(
-        _schema(), profile_initial.targets(identity)
-    )
-    expected_by_role = {role: (entry["schema"], entry["name"]) for role, entry in expected_identity.relations.items()}
-    observed_by_role = {role: (entry["schema"], entry["name"]) for role, entry in observed.relations.items()}
-    if expected_by_role != observed_by_role or _geometry_postgres_values(
-        expected_identity
-    ) != _geometry_postgres_values(observed):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_scope_or_settings_changed")
-    return observed
-
-
-async def _assert_admission_run_toast(
-    run_id: str,
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    control_wal_plan_input: profile_capacity.ProfileControlWalPlanInput,
-) -> None:
-    """Verify the locked import-run update remains within its toast bound."""
-    import_run_layout = await _provider_directory_profile_capacity_relation_layout(
-        await _provider_directory_relation_oid(
-            database_identity.relations["import_run"]["schema"], database_identity.relations["import_run"]["name"]
-        ),
-        expected_persistence="p",
-    )
-    toast_columns_sql = ", ".join(_q(name) for name in import_run_layout.toastable_columns)
-    deleted_toast_chunks = await _provider_directory_profile_toast_chunk_count(
-        source_sql=(
-            f"SELECT {toast_columns_sql} FROM {_unscoped_qt(_schema(), ImportRun.__tablename__)} WHERE run_id = :run_id"
-        ),
-        relation_oid=import_run_layout.relation_oid,
-        toast_oid=import_run_layout.toast_oid,
-        toastable_columns=import_run_layout.toastable_columns,
-        expected_compression=(geometry.postgres_default_toast_compression),
-        params={"run_id": run_id},
-    )
-    if deleted_toast_chunks > control_wal_plan_input.import_run_update.deleted_toast_chunks:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_import_run_toast_changed")
-
-
-async def _consume_admission_values(
-    lease: VerifiedDatabaseCapacityLease,
-    binding: CapacityLeaseConsumptionBinding,
-) -> None:
-    """Persist one immutable lease consumption after deadline validation."""
-    accepted_at = await _provider_directory_profile_capacity_acceptance_time(lease)
-    consumption_values = capacity_lease_consumption_values(
-        lease,
-        binding,
-        accepted_at=accepted_at,
-    )
-    _checked_serialized_metadata_payload_bytes(
-        consumption_values,
-        fixed_row_overhead=4_096,
-    )
-    await _consume_provider_directory_profile_capacity_lease(
-        schema=_schema(),
-        values_by_name=consumption_values,
-    )
-
-
-_PROFILE_CAPACITY_PREFLIGHT_RECEIPT_FIELDS = frozenset(
-    {
-        "contract_id",
-        "request_contract_id",
-        "request_sha256",
-        "request_nonce",
-        CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD,
-        "issued_at",
-        "expires_at",
-        "profile_execution_identity",
-        "capacity_limits",
-        "capacity_limits_sha256",
-        "capacity_geometry_hash",
-        "capacity_geometry",
-        "required_reservation_bytes_by_storage_class",
-        "artifact_scope_projection",
-        "runtime_observation",
-        "serving_generation_preflight",
-        "serving_generation_preflight_sha256",
-        "quiescence",
-        "quiescence_sha256",
-        "preflight_receipt_storage",
-        "receipt_sha256",
-    }
-)
-
-
-def _profile_capacity_preflight_stored_receipt(
-    receipt_row: Mapping[str, Any],
-    lease: VerifiedDatabaseCapacityLease,
-) -> dict[str, Any]:
-    from process.provider_directory_cms_capacity_contract import read_capacity_preflight_receipt
-
-    try:
-        return read_capacity_preflight_receipt(receipt_row, lease)
-    except (ProviderDirectoryProfileCapacityPreflightError, ValueError) as exc:
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_profile_capacity_preflight_receipt_invalid"
-        ) from exc
-
-
-def _profile_capacity_expected_execution_identity(
-    execution: ProviderDirectoryProfileExecution,
-) -> dict[str, Any]:
-    attestation = execution.attestation
-    return {
-        "execution_contract_id": PROFILE_EXECUTION_CONTRACT_ID,
-        "selection_proof_id": attestation.proof_id,
-        "selection_fingerprint": attestation.selection_fingerprint,
-        "profile_input_digest": attestation.profile_input_digest,
-        "source_context_digest": attestation.source_context_digest,
-        "generation": execution.generation,
-        "operation": attestation.operation,
-        "profile_schema_version": attestation.profile_schema_version,
-        "profile_strategy_version": attestation.profile_strategy_version,
-        "materialization_mode": "full_swap"
-        if profile_initial_contract.execution_initial_requested(execution)
-        else "source_delta",
-    }
-
-
-def _assert_profile_capacity_receipt_body_binding(
-    receipt_row_by_field: Mapping[str, Any],
-    receipt_by_field: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    workload: _ProfileAdmissionWorkload,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-) -> None:
-    geometry_hash = profile_capacity.capacity_geometry_hash(geometry)
-    signing_guard = lease.signing_preflight_guard
-    initial = isinstance(geometry, profile_initial_contract.InitialCapacityGeometry)
-    has_changed_binding = (
-        receipt_by_field.get("contract_id")
-        != (profile_initial_contract.RECEIPT_CONTRACT if initial else CAPACITY_PREFLIGHT_CONTRACT_ID)
-        or receipt_by_field.get("request_contract_id")
-        != (profile_initial_contract.REQUEST_CONTRACT if initial else CAPACITY_PREFLIGHT_REQUEST_CONTRACT_ID)
-        or receipt_by_field.get("profile_execution_identity")
-        != _profile_capacity_expected_execution_identity(execution)
-        or receipt_by_field.get("capacity_limits") != workload.limits_payload
-        or receipt_by_field.get("capacity_limits_sha256") != workload.limits_sha256
-        or receipt_by_field.get("capacity_geometry_hash") != geometry_hash
-        or receipt_by_field.get("capacity_geometry") != profile_capacity.capacity_geometry_payload(geometry)
-        or receipt_by_field.get("required_reservation_bytes_by_storage_class")
-        != geometry.reservation_bytes_by_storage_class
-        or receipt_row_by_field.get("expires_at") != lease.expires_at
-        or receipt_by_field.get("expires_at") != utc_second_text(lease.expires_at)
-        or signing_guard.get("healthcare_receipt") != dict(receipt_by_field)
-        or signing_guard.get("healthcare_receipt_sha256") != lease.nonce
-        or signing_guard.get("healthcare_request_sha256") != receipt_by_field.get("request_sha256")
-        or signing_guard.get(CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD)
-        != receipt_by_field.get(CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD)
-        or signing_guard.get("capacity_limits_sha256") != workload.limits_sha256
-    )
-    if has_changed_binding:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_binding_changed")
-
-
-def _assert_profile_capacity_preflight_static_binding(
-    receipt_row: Mapping[str, Any],
-    receipt_by_field: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    workload: _ProfileAdmissionWorkload,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-) -> None:
-    """Require the durable row and signed receipt to match exact admission."""
-
-    geometry_hash = profile_capacity.capacity_geometry_hash(geometry)
-    initial = isinstance(geometry, profile_initial_contract.InitialCapacityGeometry)
-    expected_by_field = {
-        "request_sha256": receipt_by_field.get("request_sha256"),
-        "request_nonce": receipt_by_field.get("request_nonce"),
-        CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD: receipt_by_field.get(CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD),
-        "contract_id": profile_initial_contract.RECEIPT_CONTRACT if initial else CAPACITY_PREFLIGHT_CONTRACT_ID,
-        "request_contract_id": profile_initial_contract.REQUEST_CONTRACT
-        if initial
-        else CAPACITY_PREFLIGHT_REQUEST_CONTRACT_ID,
-        "limits_contract_id": workload.limits_payload["contract_id"],
-        "selection_proof_id": execution.attestation.proof_id,
-        "profile_input_digest": execution.attestation.profile_input_digest,
-        "control_generation": execution.generation,
-        "profile_schema_version": execution.attestation.profile_schema_version,
-        "profile_strategy_version": (execution.attestation.profile_strategy_version),
-        "materialization_mode": geometry.materialization_mode,
-        "limits_sha256": workload.limits_sha256,
-        "capacity_geometry_hash": geometry_hash,
-        "serving_preflight_sha256": receipt_by_field.get("serving_generation_preflight_sha256"),
-        "quiescence_sha256": receipt_by_field.get("quiescence_sha256"),
-    }
-    if any(receipt_row.get(field_name) != expected_value for field_name, expected_value in expected_by_field.items()):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_binding_changed")
-    _assert_profile_capacity_receipt_body_binding(receipt_row, receipt_by_field, execution, workload, geometry, lease)
-
-
-def _assert_profile_capacity_receipt_open(
-    receipt_row_by_field: Mapping[str, Any],
-    lease: VerifiedDatabaseCapacityLease,
-    observed_at: datetime.datetime,
-) -> None:
-    if (
-        receipt_row_by_field.get("consumed_at") is not None
-        or not isinstance(receipt_row_by_field.get("issued_at"), datetime.datetime)
-        or receipt_row_by_field.get("expires_at") <= observed_at
-        or lease.observed_at > lease.issued_at
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_receipt_expired")
-
-
-async def _assert_profile_capacity_receipt_storage(
-    schema: str,
-    receipt_by_field: Mapping[str, Any],
-) -> None:
-    observed_storage = await _profile_capacity_preflight_receipt_layout(schema)
-    if receipt_by_field.get("preflight_receipt_storage") != observed_storage:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_storage_changed")
-
-
-def _assert_profile_capacity_receipt_serving(
-    receipt_by_field: Mapping[str, Any],
-    identity: _ProviderDirectoryProfileIdentityInputs,
-) -> None:
-    serving_by_field = receipt_by_field.get("serving_generation_preflight")
-    if not isinstance(serving_by_field, Mapping):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_serving_changed")
-    if identity.initial_targets is not None:
-        payload_by_field = identity.initial_targets.payload
-        if serving_by_field != payload_by_field or receipt_by_field.get(
-            "serving_generation_preflight_sha256"
-        ) != profile_initial_contract.target_state_sha256(payload_by_field):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_initial_target_changed")
-        return
-    observed_serving_by_field = _profile_capacity_preflight_serving_payload(
-        identity.serving_state,
-        resolution=str(serving_by_field.get("resolution")),
-    )
-    observed_serving_sha256 = preflight_domain_sha256(
-        CAPACITY_SERVING_PREFLIGHT_DIGEST_DOMAIN,
-        observed_serving_by_field,
-    )
-    if (
-        dict(serving_by_field) != observed_serving_by_field
-        or receipt_by_field.get("serving_generation_preflight_sha256") != observed_serving_sha256
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_serving_changed")
-
-
-async def _assert_profile_capacity_receipt_state(
-    schema: str,
-    run_id: str,
-    receipt_by_field: Mapping[str, Any],
-    runtime_observation: Mapping[str, Any],
-    observed_at: datetime.datetime,
-) -> None:
-    quiescence_by_field, quiescence_sha256 = await _profile_capacity_quiescence(
-        schema,
-        observed_at=observed_at,
-        request_sha256=str(receipt_by_field["request_sha256"]),
-        current_run_id=run_id,
-        verified_receipts=(receipt_by_field,),
-    )
-    if (
-        receipt_by_field.get("quiescence") != quiescence_by_field
-        or receipt_by_field.get("quiescence_sha256") != quiescence_sha256
-        or receipt_by_field.get("runtime_observation") != dict(runtime_observation)
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_state_changed")
-
-
-async def _mark_profile_capacity_receipt_consumed(
-    schema: str,
-    run_id: str,
-    lease: VerifiedDatabaseCapacityLease,
-    observed_at: datetime.datetime,
-) -> None:
-    updated_count = _coerce_rowcount(
-        await db.status(
-            f"""
-            UPDATE {_profile_capacity_preflight_receipt_ref(schema)}
-               SET consumed_at = :consumed_at,
-                   consumed_run_id = :run_id,
-                   consumed_attestation_id = :attestation_id
-             WHERE receipt_sha256 = :receipt_sha256
-               AND consumed_at IS NULL
-               AND expires_at > :consumed_at;
-            """,
-            consumed_at=observed_at,
-            run_id=run_id,
-            attestation_id=lease.attestation_id,
-            receipt_sha256=lease.nonce,
-        )
-    )
-    if updated_count != 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_consume_lost")
-
-
-async def _consume_profile_capacity_preflight_receipt(
-    *,
-    schema: str,
-    run_id: str,
-    execution: ProviderDirectoryProfileExecution,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    workload: _ProfileAdmissionWorkload,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-    runtime_observation: Mapping[str, Any],
-) -> None:
-    """Recheck and atomically consume the signed receipt hash."""
-
-    receipt_row = await db.first(
-        f"""
-        SELECT *
-          FROM {_profile_capacity_preflight_receipt_ref(schema)}
-         WHERE receipt_sha256 = :receipt_sha256
-         FOR UPDATE;
-        """,
-        receipt_sha256=lease.nonce,
-    )
-    if receipt_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_receipt_missing")
-    receipt_row_by_field = _pagination_checkpoint_row_mapping(receipt_row)
-    receipt_by_field = _profile_capacity_preflight_stored_receipt(
-        receipt_row_by_field,
-        lease,
-    )
-    observed_at = await _profile_capacity_preflight_clock()
-    _assert_profile_capacity_receipt_open(receipt_row_by_field, lease, observed_at)
-    _assert_profile_capacity_preflight_static_binding(
-        receipt_row_by_field,
-        receipt_by_field,
-        execution,
-        workload,
-        geometry,
-        lease,
-    )
-    await _assert_profile_capacity_receipt_storage(schema, receipt_by_field)
-    _assert_profile_capacity_receipt_serving(receipt_by_field, identity)
-    await _assert_profile_capacity_receipt_state(schema, run_id, receipt_by_field, runtime_observation, observed_at)
-    await _mark_profile_capacity_receipt_consumed(schema, run_id, lease, observed_at)
-
-
-async def _locked_profile_admission_serving_state(
-    lease: VerifiedDatabaseCapacityLease,
-) -> _ProviderDirectoryProfileServingState:
-    observed_state = await _provider_directory_profile_serving_state(_schema(), for_update=True)
-    if observed_state is not None:
-        return observed_state
-    signed_serving_by_field = lease.signing_preflight_guard["healthcare_receipt"]["serving_generation_preflight"]
-    if signed_serving_by_field.get("resolution") != "legacy_adoption":
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_serving_adoption_not_signed")
-    return await _adopt_provider_directory_profile_serving_generation(_schema())
-
-
-async def _profile_admission_runtime_state(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-) -> tuple[
-    _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    Mapping[str, Any],
-]:
-    await db.status(
-        f"LOCK TABLE "
-        f"{_unscoped_qt(_schema(), ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__)} "
-        "IN ACCESS SHARE MODE;"
-    )
-    observed_database_identity = await _admission_database_guard(identity, database_identity)
-    runtime_observation = await observe_profile_runtime(db)
-    assert_runtime_observation_matches_geometry(runtime_observation, geometry)
-    assert_capacity_lease_matches_runtime_observation(lease, runtime_observation)
-    return observed_database_identity, runtime_observation
-
-
-async def _consume_admission_transaction(
-    run_id: str,
-    execution: ProviderDirectoryProfileExecution,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    lease: VerifiedDatabaseCapacityLease,
-    binding: CapacityLeaseConsumptionBinding,
-    workload: _ProfileAdmissionWorkload,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    *,
-    control_groups: list[dict[str, Any]] | None = None,
-) -> _ProviderDirectoryProfileDatabaseCapacityIdentity:
-    """Consume the lease under the exact serialized admission fence."""
-    catalog = _provider_directory_profile_selection_catalog()
-    async with profile_control_custody.transaction(
-        sys.modules[__name__],
-        db.transaction(),
-        identity=("capacity_admission", binding, lease, identity),
-        enabled=geometry.bounded_admission,
-        groups=control_groups if control_groups is not None else [],
-    ):
-        observed_database_identity = await _consume_admission_transaction_rows(
-            run_id,
-            execution,
-            identity,
-            lease,
-            binding,
-            workload,
-            geometry,
-            catalog,
-        )
-    return observed_database_identity
-
-
-async def _consume_admission_transaction_rows(run_id, execution, identity, lease, binding, workload, geometry, catalog):
-    """Execute the unchanged serialized admission statements under their real owner."""
-    from process.provider_directory_generic_source_policy import is_source_storage_required
-
-    if is_source_storage_required():
-        if await db.scalar("SHOW transaction_isolation") != "serializable":
-            raise RuntimeError("provider_directory_profile_capacity_serializable_owner_required")
-    else:
-        await db.status("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
-    await _lock_profile_capacity_preflight_state(_schema())
-    await _lock_provider_directory_profile_capacity_control_run(
-        schema=_schema(),
-        run_id=run_id,
-    )
-    if geometry.bounded_admission:
-        await _assert_profile_capacity_build_unconsumed(binding.build_id)
-    await assert_profile_selection_current_in_transaction(
-        execution.attestation,
-        catalog,
-    )
-    if identity.initial_targets is not None:
-        observed_targets = await profile_initial.capture_targets(sys.modules[__name__], _schema())
-        receipt_layout = await profile_initial.receipt_layout(sys.modules[__name__], _schema())
-        if observed_targets != identity.initial_targets:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_initial_target_changed")
-        _assert_profile_capacity_layout_bounds(receipt_layout, geometry, "initial_receipt")
-    else:
-        observed_serving_state = await _locked_profile_admission_serving_state(lease)
-        _assert_provider_directory_profile_capacity_serving_state(identity.serving_state, observed_serving_state)
-    observed_database_identity, runtime_observation = await _profile_admission_runtime_state(
-        identity,
-        workload.database_identity,
-        geometry,
-        lease,
-    )
-    await _consume_profile_capacity_preflight_receipt(
-        schema=_schema(),
-        run_id=run_id,
-        execution=execution,
-        identity=identity,
-        workload=workload,
-        geometry=geometry,
-        lease=lease,
-        runtime_observation=runtime_observation,
-    )
-    await _assert_admission_run_toast(
-        run_id,
-        observed_database_identity,
-        geometry,
-        workload.control_wal_plan_input,
-    )
-    await _consume_admission_values(lease, binding)
-    return observed_database_identity
-
-
-def _profile_admission_result(
-    run_id: str,
-    build_id: str,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    geometry_state: _ProfileAdmissionGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-    database_identity: _ProviderDirectoryProfileDatabaseCapacityIdentity,
-    initial_wal_lsn: str,
-    control_groups: list[dict[str, Any]] | None = None,
-) -> _ProviderDirectoryProfileCapacityAdmission:
-    """Return the admitted lease, geometry, identity, and WAL tracker."""
-    return _ProviderDirectoryProfileCapacityAdmission(
-        geometry=geometry_state.geometry,
-        control_wal_projection=geometry_state.control_wal_projection,
-        lease=lease,
-        database_identity=database_identity,
-        build_id=build_id,
-        run_id=run_id,
-        initial_wal_lsn=initial_wal_lsn,
-        wal_tracker=_ProviderDirectoryProfileWalTracker(
-            owned_control_transaction_groups=control_groups or [],
-            owned_control_admission_group=(control_groups[0] if control_groups and len(control_groups) == 1 else None),
-            accounted_control_operation_counts={
-                "admission_row_lock": (PROVIDER_DIRECTORY_PROFILE_ADMISSION_ROW_LOCK_COUNT),
-                "capacity_consumption_insert": 3,
-            },
-        ),
-        admitted_identity=identity,
-    )
-
-
-async def _admit_provider_directory_profile_capacity(
-    *,
-    run_id: str | None,
-    control_run_id: str | None,
-    execution: ProviderDirectoryProfileExecution,
-    fence: ProviderDirectoryArtifactDatasetFence,
-    resource_fence: ProviderDirectoryArtifactDatasetFence,
-    artifact_resource_types: frozenset[str],
-) -> _ProviderDirectoryProfileCapacityAdmission:
-    """Consume one exact signed lease before any Profile scratch mutation."""
-    run_id = _validated_admission_run_id(run_id, control_run_id, execution)
-    async with profile_scope_copy.input_transaction(sys.modules[__name__]):
-        await _assert_profile_capacity_run_unconsumed(run_id)
-        serving = await _profile_capacity_preflight_serving(_schema())
-        identity = await _profile_admission_identity(fence, serving_state=serving.state)
-        workload = await _profile_admission_workload(identity, fence, resource_fence, artifact_resource_types)
-    geometry_state = _profile_admission_geometry(
-        workload,
-        _profile_admission_inputs(execution, identity, workload),
-    )
-    lease = _verified_admission_lease(
-        execution,
-        workload.database_identity,
-        geometry_state.geometry,
-    )
-    _assert_admission_lock_projection(geometry_state.control_wal_projection)
-    build_id, binding = _profile_admission_binding(
-        run_id,
-        identity,
-        execution,
-    )
-    control_groups = []
-    database_identity = await _consume_admission_transaction(
-        run_id,
-        execution,
-        identity,
-        lease,
-        binding,
-        workload,
-        geometry_state.geometry,
-        control_groups=control_groups,
-    )
-    return _profile_admission_result(
-        run_id,
-        build_id,
-        identity,
-        geometry_state,
-        lease,
-        database_identity,
-        workload.database_identity.wal_lsn,
-        control_groups,
-    )
-
-
-PROVIDER_DIRECTORY_PROFILE_CAPACITY_PREFLIGHT_CONTRACT_ID = CAPACITY_PREFLIGHT_CONTRACT_ID
-_PROFILE_CAPACITY_PREFLIGHT_LOCK_KEY = "provider-directory-profile-capacity-preflight:v3"
-_PROFILE_ACTIVE_RUN_STATUSES = (
-    "queued",
-    "starting",
-    "running",
-    "finalizing",
-    "canceling",
-)
-
-
-def _profile_capacity_preflight_serving_payload(
-    state: _ProviderDirectoryProfileServingState,
-    *,
-    resolution: str,
-) -> dict[str, Any]:
-    """Return the complete serving identity used by the preflight geometry."""
-
-    if resolution not in {"existing", "legacy_adoption"}:
-        raise RuntimeError("provider_directory_profile_capacity_preflight_serving_resolution_invalid")
-    return {
-        "contract_id": CAPACITY_SERVING_PREFLIGHT_CONTRACT_ID,
-        "resolution": resolution,
-        "status": state.status,
-        "operation": state.operation,
-        "control_generation": state.control_generation,
-        "generation_id": state.generation_id,
-        "selection_proof_id": state.selection_proof_id,
-        "authority_revision": state.authority_revision,
-        "profile_schema_version": state.profile_schema_version,
-        "profile_strategy_version": state.profile_strategy_version,
-        "source_vector_hash": state.source_vector_hash,
-        "source_context_vector_hash": state.source_context_vector_hash,
-        "executable_plan_hash": state.executable_plan_hash,
-        "capacity_geometry_status": state.capacity_geometry_status,
-        "capacity_geometry_hash": state.capacity_geometry_hash,
-        "targets": copy.deepcopy(state.targets),
-        "evidence_rows": state.evidence_rows,
-        "profile_rows": state.profile_rows,
-        "profile_as_of": state.profile_as_of,
-        "published_at": state.published_at,
-    }
-
-
-async def _profile_capacity_preflight_serving(
-    schema: str,
-) -> _ProfileCapacityPreflightServing:
-    """Read an incumbent row or safely project the exact legacy adoption."""
-    if profile_initial.requested(sys.modules[__name__]):
-        targets_by_name = await profile_initial.capture_targets(sys.modules[__name__], schema)
-        return _ProfileCapacityPreflightServing(
-            targets_by_name,
-            targets_by_name.payload,
-            profile_initial_contract.target_state_sha256(targets_by_name.payload),
-        )
-
-    state = await _provider_directory_profile_serving_state(
-        schema,
-        for_update=False,
-    )
-    resolution = "existing"
-    if state is None:
-        candidate = await _profile_adoption_candidate_from_legacy(schema)
-        state = _validate_profile_adoption_serving(
-            _profile_adoption_candidate_serving_state(candidate),
-            candidate,
-        )
-        resolution = "legacy_adoption"
-    payload_by_field = _profile_capacity_preflight_serving_payload(
-        state,
-        resolution=resolution,
-    )
-    return _ProfileCapacityPreflightServing(
-        state=state,
-        payload=payload_by_field,
-        payload_sha256=preflight_domain_sha256(
-            CAPACITY_SERVING_PREFLIGHT_DIGEST_DOMAIN,
-            payload_by_field,
-        ),
-    )
-
-
-def _profile_capacity_preflight_receipt_ref(schema: str) -> str:
-    return _unscoped_qt(
-        schema,
-        ProviderDirectoryProfileCapacityPreflightReceipt.__tablename__,
-    )
-
-
-async def _profile_capacity_preflight_receipt_layout(schema: str) -> dict[str, Any]:
-    """Measure the named single-use ledger without catalog identity authority."""
-    oid = await _provider_directory_relation_oid(schema, ProviderDirectoryProfileCapacityPreflightReceipt.__tablename__)
-    if oid is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_relation_missing")
-    layout = await _provider_directory_profile_capacity_relation_layout(oid, expected_persistence="p")
-    return {
-        "contract_id": "healthporta.provider-directory-profile-capacity-preflight-storage.v2",
-        "schema": schema,
-        "name": ProviderDirectoryProfileCapacityPreflightReceipt.__tablename__,
-        "main_index_pages": list(_profile_capacity_index_page_union_bound(layout.main_index_pages)),
-        "toast_index_pages": list(_profile_capacity_index_page_union_bound(layout.toast_index_pages)),
-        "toastable_column_count": len(layout.toastable_columns),
-    }
-
-
-async def _lock_profile_capacity_preflight_state(schema: str) -> None:
-    """Serialize receipt issuance and freeze every local Profile claim ledger."""
-
-    await db.scalar(
-        "SELECT pg_advisory_xact_lock(hashtextextended(:lock_key, 0));",
-        lock_key=_PROFILE_CAPACITY_PREFLIGHT_LOCK_KEY,
-    )
-    table_refs = (
-        _unscoped_qt(schema, ImportRun.__tablename__),
-        _provider_directory_profile_checkpoint_ref(schema),
-        _unscoped_qt(
-            schema,
-            ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__,
-        ),
-        _provider_directory_profile_serving_generation_ref(schema),
-        _profile_capacity_preflight_receipt_ref(schema),
-    )
-    if profile_initial.requested(sys.modules[__name__]):
-        table_refs += (_unscoped_qt(schema, profile_initial_contract.RECEIPT_TABLE),)
-    await db.status("LOCK TABLE " + ", ".join(table_refs) + " IN SHARE ROW EXCLUSIVE MODE NOWAIT;")
-
-
-async def _profile_capacity_preflight_clock() -> datetime.datetime:
-    clock_row = await db.first("SELECT date_trunc('second', clock_timestamp()) AS observed_at;")
-    observed_at = _pagination_checkpoint_row_mapping(clock_row).get("observed_at") if clock_row is not None else None
-    if (
-        not isinstance(observed_at, datetime.datetime)
-        or observed_at.tzinfo is None
-        or observed_at.utcoffset() is None
-        or observed_at.microsecond != 0
-    ):
-        raise ProviderDirectoryProfileCapacityPreflightError(
-            "provider_directory_profile_capacity_preflight_clock_invalid"
-        )
-    return observed_at.astimezone(datetime.timezone.utc)
-
-
-async def _profile_capacity_preflight_existing_receipt(
-    schema: str,
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-) -> Mapping[str, Any] | None:
-    receipt_rows = await db.all(
-        f"""
-        SELECT *
-          FROM {_profile_capacity_preflight_receipt_ref(schema)}
-         WHERE request_sha256 = :request_sha256
-            OR request_nonce = :request_nonce
-         ORDER BY receipt_sha256;
-        """,
-        request_sha256=request.request_sha256,
-        request_nonce=request.request_nonce,
-    )
-    if not receipt_rows:
-        return None
-    if len(receipt_rows) != 1:
-        raise RuntimeError("provider_directory_profile_capacity_preflight_ledger_corrupt")
-    existing = _pagination_checkpoint_row_mapping(receipt_rows[0])
-    if (
-        existing.get("request_sha256") != request.request_sha256
-        or existing.get("request_nonce") != request.request_nonce
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_nonce_reused")
-    return existing
-
-
-def _profile_capacity_quiescence_sql(schema: str) -> str:
-    """Return the closed four-boundary quiescence query."""
-
-    return f"""
-        SELECT (
-                   SELECT count(*)::bigint
-                     FROM {_unscoped_qt(schema, ImportRun.__tablename__)} AS run
-                    WHERE run.importer = 'provider-directory-fhir'
-                      AND run.status = ANY(CAST(:active_statuses AS text[]))
-                      AND run.params::jsonb @> CAST(:profile_params AS jsonb)
-                      AND (CAST(:current_run_id AS text) IS NULL
-                           OR run.run_id <> CAST(:current_run_id AS text))
-               ) AS active_profile_run_count,
-               (
-                   SELECT count(*)::bigint
-                     FROM {_provider_directory_profile_checkpoint_ref(schema)}
-                    WHERE state <> 'failed'
-                      AND (CAST(:current_run_id AS text) IS NULL
-                           OR owner_run_id IS DISTINCT FROM CAST(:current_run_id AS text))
-               ) AS claimed_profile_checkpoint_count,
-               (
-                   SELECT count(*)::bigint
-                     FROM {_unscoped_qt(schema, ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__)}
-                    WHERE expires_at > CAST(:observed_at AS timestamptz)
-                      AND (CAST(:current_run_id AS text) IS NULL
-                           OR run_id <> CAST(:current_run_id AS text))
-               ) + (
-                   SELECT count(*)::bigint
-                     FROM {_unscoped_qt(schema, "provider_directory_profile_failed_cleanup_claim")}
-                    WHERE expires_at > CAST(:observed_at AS timestamptz)
-               ) AS unexpired_capacity_consumption_count,
-               (
-                   SELECT count(*)::bigint
-                     FROM {_profile_capacity_preflight_receipt_ref(schema)}
-                    WHERE consumed_at IS NULL
-                      AND expires_at > CAST(:observed_at AS timestamptz)
-                      AND NOT EXISTS (
-                          SELECT 1 FROM jsonb_array_elements(CAST(:verified_receipts AS jsonb)) AS exempt(body)
-                           WHERE exempt.body ->> 'request_sha256' = request_sha256
-                             AND exempt.body ->> 'receipt_sha256' = receipt_sha256
-                             AND exempt.body = receipt_json::jsonb
-                      )
-               ) AS outstanding_preflight_receipt_count;
-    """
-
-
-def _validated_quiescence_receipts(receipts):
-    if not isinstance(receipts, tuple) or len(receipts) > 2:
-        raise RuntimeError("provider_directory_profile_capacity_quiescence_exemptions_invalid")
-    receipt_by_sha256 = {}
-    for receipt in receipts:
-        if (
-            not isinstance(receipt, Mapping)
-            or receipt.get("contract_id")
-            not in {
-                CAPACITY_PREFLIGHT_CONTRACT_ID,
-                profile_initial_contract.RECEIPT_CONTRACT,
-                "healthporta.provider-directory-profile-capacity-preflight.v8",
-            }
-            or any(
-                not isinstance(receipt.get(name), str) or re.fullmatch(r"[0-9a-f]{64}", receipt[name]) is None
-                for name in ("request_sha256", "receipt_sha256")
-            )
-            or receipt["receipt_sha256"]
-            != preflight_domain_sha256(
-                receipt["contract_id"], {name: value for name, value in receipt.items() if name != "receipt_sha256"}
-            )
-        ):
-            raise RuntimeError("provider_directory_profile_capacity_quiescence_exemptions_invalid")
-        key = receipt["receipt_sha256"]
-        if key in receipt_by_sha256 and receipt_by_sha256[key] != receipt:
-            raise RuntimeError("provider_directory_profile_capacity_quiescence_exemptions_conflict")
-        receipt_by_sha256[key] = dict(receipt)
-    return list(receipt_by_sha256.values())
-
-
-def _profile_capacity_existing_receipt_exemption(existing, request):
-    if existing is None:
-        return ()
-    receipt = _json_object(existing.get("receipt_json"))
-    if (
-        existing.get("consumed_at") is not None
-        or existing.get("request_sha256") != request.request_sha256
-        or existing.get("request_nonce") != request.request_nonce
-        or existing.get("receipt_sha256") != receipt.get("receipt_sha256")
-        or receipt.get("request_sha256") != request.request_sha256
-        or receipt.get("request_nonce") != request.request_nonce
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_replay_changed")
-    _validated_quiescence_receipts((receipt,))
-    return (receipt,)
-
-
-async def _profile_capacity_quiescence(
-    schema: str,
-    *,
-    observed_at: datetime.datetime,
-    request_sha256: str,
-    current_run_id: str | None = None,
-    verified_receipts: tuple[Mapping[str, Any], ...] = (),
-) -> tuple[dict[str, Any], str]:
-    """Exclude active writers/permits and observe separately accounted lease ceilings."""
-
-    counts_row = await db.first(
-        _profile_capacity_quiescence_sql(schema),
-        active_statuses=list(_PROFILE_ACTIVE_RUN_STATUSES),
-        profile_params=json.dumps(
-            {
-                "provider_directory_profile_contract_id": PROFILE_EXECUTION_CONTRACT_ID,
-                "publish_artifacts_only": True,
-                "publish_artifacts_targets": ["profile"],
-            },
-            sort_keys=True,
-            separators=(",", ":"),
-        ),
-        current_run_id=current_run_id,
-        observed_at=observed_at,
-        verified_receipts=_stable_identity_json(_validated_quiescence_receipts(verified_receipts)),
-    )
-    if counts_row is None:
-        raise RuntimeError("provider_directory_profile_capacity_preflight_quiescence_missing")
-    counts_map = _pagination_checkpoint_row_mapping(counts_row)
-    count_fields = (
-        "active_profile_run_count",
-        "claimed_profile_checkpoint_count",
-        "unexpired_capacity_consumption_count",
-        "outstanding_preflight_receipt_count",
-    )
-    count_by_field = {field_name: counts_map.get(field_name) for field_name in count_fields}
-    if any(
-        type(count_value) is not int or not 0 <= count_value <= profile_capacity._MAX_SIGNED_BIGINT
-        for count_value in count_by_field.values()
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_preflight_quiescence_counts_invalid")
-    if any(count_by_field[name] for name in count_fields if name != "unexpired_capacity_consumption_count"):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_not_quiescent")
-    quiescence_by_field = {
-        "contract_id": CAPACITY_QUIESCENCE_CONTRACT_ID,
-        **count_by_field,
-        "active_profile_run_statuses": list(_PROFILE_ACTIVE_RUN_STATUSES),
-        "claimed_checkpoint_states": [
-            "building_evidence",
-            "evidence_complete",
-            "building_profile",
-            "ready",
-        ],
-        "capacity_consumption_boundary": "unexpired",
-        "preflight_receipt_boundary": "unconsumed_and_unexpired",
-    }
-    return quiescence_by_field, preflight_domain_sha256(
-        CAPACITY_QUIESCENCE_DIGEST_DOMAIN,
-        quiescence_by_field,
-    )
-
-
-def _provider_directory_profile_capacity_preflight_receipt(
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-    context: _ProfileCapacityReceiptContext,
-) -> dict[str, Any]:
-    """Return the closed single-use input needed by an external attestor."""
-
-    geometry = context.geometry_state.geometry
-    workload = context.workload
-    is_initial = profile_initial_contract.is_initial_request(request)
-    receipt_by_field = {
-        "contract_id": profile_initial_contract.RECEIPT_CONTRACT if is_initial else CAPACITY_PREFLIGHT_CONTRACT_ID,
-        "request_contract_id": request.request_payload["contract_id"],
-        **({"profile_materialization": profile_initial_contract.MATERIALIZATION} if is_initial else {}),
-        "request_sha256": request.request_sha256,
-        "request_nonce": request.request_nonce,
-        CAPACITY_CONTROL_PLANE_RECEIPT_SHA256_FIELD: (request.control_plane_receipt_sha256),
-        "issued_at": utc_second_text(context.issued_at),
-        "expires_at": utc_second_text(request.expires_at),
-        "profile_execution_identity": (profile_execution_identity_payload(request)),
-        "capacity_limits": workload.limits_payload,
-        "capacity_limits_sha256": workload.limits_sha256,
-        "capacity_geometry_hash": (profile_capacity.capacity_geometry_hash(geometry)),
-        "capacity_geometry": (profile_capacity.capacity_geometry_payload(geometry)),
-        "required_reservation_bytes_by_storage_class": (geometry.reservation_bytes_by_storage_class),
-        "artifact_scope_projection": {
-            "projected_rows": (workload.artifact_projection.projected_rows),
-            "projected_logical_bytes": (workload.artifact_projection.projected_logical_bytes),
-            "projection_hash": (workload.artifact_projection.projection_hash),
-        },
-        "runtime_observation": dict(context.runtime_observation),
-        "serving_generation_preflight": context.serving.payload,
-        "serving_generation_preflight_sha256": context.serving.payload_sha256,
-        "quiescence": dict(context.quiescence),
-        "quiescence_sha256": context.quiescence_sha256,
-        "preflight_receipt_storage": dict(context.receipt_storage),
-    }
-    receipt_by_field["receipt_sha256"] = preflight_domain_sha256(
-        receipt_by_field["contract_id"],
-        receipt_by_field,
-    )
-    return receipt_by_field
-
-
-def _profile_capacity_preflight_receipt_values(
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-    receipt: Mapping[str, Any],
-    *,
-    issued_at: datetime.datetime,
-) -> dict[str, Any]:
-    from process.provider_directory_cms_capacity_contract import capacity_preflight_receipt_row_values
-
-    return capacity_preflight_receipt_row_values(request, receipt, issued_at=issued_at)
-
-
-async def _persist_or_replay_capacity_receipt(
-    schema: str,
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-    receipt: dict[str, Any],
-    existing: Mapping[str, Any] | None,
-    *,
-    issued_at: datetime.datetime,
-    observed_at: datetime.datetime,
-) -> dict[str, Any]:
-    """Insert once or return only a byte-identical still-open receipt."""
-
-    expected_values = _profile_capacity_preflight_receipt_values(
-        request,
-        receipt,
-        issued_at=issued_at,
-    )
-    if existing is not None:
-        existing_receipt = existing.get("receipt_json")
-        if isinstance(existing_receipt, str):
-            existing_receipt = json.loads(existing_receipt)
-        if (
-            existing.get("consumed_at") is not None
-            or existing.get("expires_at") != request.expires_at
-            or request.expires_at <= observed_at
-            or existing_receipt != receipt
-            or any(
-                existing.get(field_name) != expected_value
-                for field_name, expected_value in expected_values.items()
-                if field_name not in {"receipt_json"}
-            )
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_preflight_replay_changed")
-        return dict(existing_receipt)
-    inserted_count = _coerce_rowcount(
-        await db.status(
-            f"""
-            INSERT INTO {_profile_capacity_preflight_receipt_ref(schema)} (
-                {", ".join(_q(field_name) for field_name in expected_values)}
-            ) VALUES (
-                {
-                ", ".join(
-                    "CAST(:receipt_json AS jsonb)" if field_name == "receipt_json" else ":" + field_name
-                    for field_name in expected_values
-                )
-            }
-            );
-            """,
-            **expected_values,
-        )
-    )
-    if inserted_count != 1:
-        raise RuntimeError("provider_directory_profile_capacity_preflight_insert_failed")
-    return receipt
-
-
-async def _profile_capacity_preflight_fences(
-    execution: ProviderDirectoryProfileExecution,
-    source_ids: list[str],
-) -> tuple[
-    ProviderDirectoryArtifactDatasetFence,
-    ProviderDirectoryArtifactDatasetFence,
-    frozenset[str],
-]:
-    """Resolve exact selected and changed-source fences without mutation."""
-
-    if getattr(execution.attestation, "desired_cms_dataset", None) is not None:
-        from process.provider_directory_cms_desired_fence import resolve_desired_fence
-
-        fence = await resolve_desired_fence(sys.modules[__name__], execution)
-    else:
-        fence = await _resolve_provider_directory_artifact_datasets(
-            source_ids,
-            should_select_validated_candidates=False,
-        )
-    _assert_profile_selection_matches_artifact_fence(execution, fence)
-    if execution.attestation.operation == "publish":
-        await _assert_no_provider_directory_resource_id_npi_backfill_candidates(
-            _schema(),
-            source_ids,
-        )
-    resource_types = _provider_directory_artifact_resource_types(
-        {"profile"},
-        publish_corroboration=False,
-    )
-    resource_fence = await _provider_directory_profile_resource_scope_fence(
-        fence,
-        {"profile"},
-    )
-    return fence, resource_fence, resource_types
-
-
-async def _profile_capacity_preflight_geometry(
-    request: (ProviderDirectoryProfileCapacityPreflightRequest | ProfileCapacityAuthorityProjectionRequest),
-    source_ids: list[str],
-    serving: _ProfileCapacityPreflightServing,
-) -> tuple[_ProfileAdmissionWorkload, _ProfileAdmissionGeometry]:
-    fence, resource_fence, resource_types = await _profile_capacity_preflight_fences(request.execution, source_ids)
-    from process.provider_directory_profile_source_inputs import profile_source_input_scope
-
-    async with profile_source_input_scope(sys.modules[__name__], fence, resource_fence):
-        identity = await _profile_admission_identity(fence, serving_state=serving.state)
-        workload = await _profile_admission_workload(
-            identity,
-            fence,
-            resource_fence,
-            resource_types,
-            limits=request.limits,
-        )
-    if workload.limits_sha256 != request.limits_sha256:
-        raise RuntimeError("provider_directory_profile_capacity_preflight_limits_changed")
-    geometry_state = _profile_admission_geometry(
-        workload,
-        _profile_admission_inputs(request.execution, identity, workload),
-    )
-    _assert_admission_lock_projection(geometry_state.control_wal_projection)
-    return workload, geometry_state
-
-
-def _profile_capacity_authority_projection(
-    request: ProfileCapacityAuthorityProjectionRequest,
-    workload: _ProfileAdmissionWorkload,
-    geometry_state: _ProfileAdmissionGeometry,
-    runtime_observation: Mapping[str, Any],
-    serving: _ProfileCapacityPreflightServing,
-) -> dict[str, Any]:
-    """Return deterministic geometry without creating signing state."""
-
-    geometry = geometry_state.geometry
-    is_initial = profile_initial_contract.is_initial_request(request)
-    projection_by_field = {
-        "contract_id": profile_initial_contract.PROJECTION_CONTRACT
-        if is_initial
-        else CAPACITY_AUTHORITY_PROJECTION_CONTRACT_ID,
-        **({"profile_materialization": profile_initial_contract.MATERIALIZATION} if is_initial else {}),
-        "request_contract_id": request.request_payload["contract_id"],
-        "request_sha256": request.request_sha256,
-        "profile_execution_identity": profile_execution_identity_payload(request),
-        "capacity_limits": workload.limits_payload,
-        "capacity_limits_sha256": workload.limits_sha256,
-        "capacity_geometry_hash": profile_capacity.capacity_geometry_hash(geometry),
-        "capacity_geometry": profile_capacity.capacity_geometry_payload(geometry),
-        "required_reservation_bytes_by_storage_class": (geometry.reservation_bytes_by_storage_class),
-        "artifact_scope_projection": {
-            "projected_rows": workload.artifact_projection.projected_rows,
-            "projected_logical_bytes": (workload.artifact_projection.projected_logical_bytes),
-            "projection_hash": workload.artifact_projection.projection_hash,
-        },
-        "runtime_observation": dict(runtime_observation),
-        "serving_generation_preflight": serving.payload,
-        "serving_generation_preflight_sha256": serving.payload_sha256,
-    }
-    projection_by_field["authority_projection_sha256"] = preflight_domain_sha256(
-        projection_by_field["contract_id"],
-        projection_by_field,
-    )
-    return projection_by_field
-
-
-async def provider_directory_profile_capacity_authority_projection(
-    request: ProfileCapacityAuthorityProjectionRequest,
-) -> dict[str, Any]:
-    """Project exact capacity authority without writing or consuming state."""
-
-    if not isinstance(
-        request,
-        ProfileCapacityAuthorityProjectionRequest,
-    ):
-        raise ProviderDirectoryProfileCapacityPreflightError(
-            "provider_directory_profile_capacity_preflight_authority_projection_request_invalid"
-        )
-    if request.cms_nonprofile_admission is not None:
-        from process.provider_directory_cms_preflight import capacity_authority_projection
-
-        return await capacity_authority_projection(sys.modules[__name__], request)
-    from process.provider_directory_generic_source_policy import is_source_storage_required
-
-    execution = request.execution
-    catalog = _provider_directory_profile_selection_catalog()
-    source_ids = [pair["source_id"] for pair in execution.attestation.pairs]
-    execution_token = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.set(execution)
-    initial_token = profile_initial.REQUESTED.set(profile_initial_contract.is_initial_request(request))
-    try:
-        async with profile_scope_copy.preflight_transaction(
-            sys.modules[__name__], isolation="serializable", readonly=True
-        ):
-            if not is_source_storage_required():
-                await db.status("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE READ ONLY;")
-            await assert_profile_selection_current_in_transaction(
-                execution.attestation,
-                catalog,
-            )
-            serving = await _profile_capacity_preflight_serving(_schema())
-            workload, geometry_state = await _profile_capacity_preflight_geometry(
-                request,
-                source_ids,
-                serving,
-            )
-            runtime_observation = await observe_profile_runtime(db)
-            assert_runtime_observation_matches_geometry(
-                runtime_observation,
-                geometry_state.geometry,
-            )
-            return _profile_capacity_authority_projection(
-                request,
-                workload,
-                geometry_state,
-                runtime_observation,
-                serving,
-            )
-    finally:
-        profile_initial.REQUESTED.reset(initial_token)
-        _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.reset(execution_token)
-
-
-def _profile_capacity_receipt_issued_at(
-    existing_receipt_by_field: Mapping[str, Any] | None,
-    observed_at: datetime.datetime,
-) -> datetime.datetime:
-    if existing_receipt_by_field is None:
-        return observed_at
-    existing_issued_at = existing_receipt_by_field.get("issued_at")
-    if (
-        not isinstance(existing_issued_at, datetime.datetime)
-        or existing_issued_at.tzinfo is None
-        or existing_issued_at.utcoffset() is None
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_preflight_ledger_corrupt")
-    return existing_issued_at.astimezone(datetime.timezone.utc)
-
-
-async def _profile_capacity_receipt_context(
-    schema: str,
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-    existing_receipt_by_field: Mapping[str, Any] | None,
-    workload: _ProfileAdmissionWorkload,
-    geometry_state: _ProfileAdmissionGeometry,
-    serving: _ProfileCapacityPreflightServing,
-) -> _ProfileCapacityReceiptContext:
-    runtime_observation = await observe_profile_runtime(db)
-    assert_runtime_observation_matches_geometry(runtime_observation, geometry_state.geometry)
-    observed_at = await _profile_capacity_preflight_clock()
-    receipt_storage = await _profile_capacity_preflight_receipt_layout(schema)
-    quiescence_by_field, quiescence_sha256 = await _profile_capacity_quiescence(
-        schema,
-        observed_at=observed_at,
-        request_sha256=request.request_sha256,
-        verified_receipts=_profile_capacity_existing_receipt_exemption(existing_receipt_by_field, request),
-    )
-    issued_at = _profile_capacity_receipt_issued_at(existing_receipt_by_field, observed_at)
-    assert_preflight_expiry(request, issued_at=issued_at)
-    return _ProfileCapacityReceiptContext(
-        workload=workload,
-        geometry_state=geometry_state,
-        runtime_observation=runtime_observation,
-        serving=serving,
-        quiescence=quiescence_by_field,
-        quiescence_sha256=quiescence_sha256,
-        receipt_storage=receipt_storage,
-        issued_at=issued_at,
-        observed_at=observed_at,
-    )
-
-
-async def _profile_capacity_preflight_snapshot(
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-    source_ids: list[str],
-) -> dict[str, Any]:
-    """Compute, persist, or exactly replay one serialized signing receipt."""
-
-    schema = _schema()
-    existing = await _profile_capacity_preflight_existing_receipt(
-        schema,
-        request,
-    )
-    initial_clock = await _profile_capacity_preflight_clock()
-    await _profile_capacity_quiescence(
-        schema,
-        observed_at=initial_clock,
-        request_sha256=request.request_sha256,
-        verified_receipts=_profile_capacity_existing_receipt_exemption(existing, request),
-    )
-    serving = await _profile_capacity_preflight_serving(schema)
-    workload, geometry_state = await _profile_capacity_preflight_geometry(request, source_ids, serving)
-    context = await _profile_capacity_receipt_context(schema, request, existing, workload, geometry_state, serving)
-    receipt = _provider_directory_profile_capacity_preflight_receipt(request, context)
-    _checked_serialized_metadata_payload_bytes(
-        receipt,
-        fixed_row_overhead=4_096,
-    )
-    return await _persist_or_replay_capacity_receipt(
-        schema,
-        request,
-        receipt,
-        existing,
-        issued_at=context.issued_at,
-        observed_at=context.observed_at,
-    )
-
-
-async def provider_directory_profile_capacity_preflight(
-    request: ProviderDirectoryProfileCapacityPreflightRequest,
-) -> dict[str, Any]:
-    """Issue one authenticated, replay-fenced Profile signing receipt."""
-
-    if not isinstance(
-        request,
-        ProviderDirectoryProfileCapacityPreflightRequest,
-    ):
-        raise ProviderDirectoryProfileCapacityPreflightError(
-            "provider_directory_profile_capacity_preflight_request_invalid"
-        )
-    if request.cms_nonprofile_admission is not None:
-        from process.provider_directory_cms_preflight import capacity_preflight
-
-        return await capacity_preflight(sys.modules[__name__], request)
-    from process.provider_directory_generic_source_policy import is_source_storage_required
-
-    execution = request.execution
-    catalog = _provider_directory_profile_selection_catalog()
-    source_ids = [pair["source_id"] for pair in execution.attestation.pairs]
-    execution_token = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.set(execution)
-    initial_token = profile_initial.REQUESTED.set(profile_initial_contract.is_initial_request(request))
-    try:
-        async with profile_scope_copy.preflight_transaction(
-            sys.modules[__name__], isolation="serializable", readonly=False
-        ):
-            if not is_source_storage_required():
-                await db.status("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;")
-            await _lock_profile_capacity_preflight_state(_schema())
-            await assert_profile_selection_current_in_transaction(
-                execution.attestation,
-                catalog,
-            )
-            return await _profile_capacity_preflight_snapshot(
-                request,
-                source_ids,
-            )
-    finally:
-        profile_initial.REQUESTED.reset(initial_token)
-        _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.reset(execution_token)
-
-
-def _provider_directory_profile_capacity_admission() -> _ProviderDirectoryProfileCapacityAdmission | None:
-    admission = _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get()
-    if admission is None:
-        return None
-    if not isinstance(
-        admission,
-        _ProviderDirectoryProfileCapacityAdmission,
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_admission_invalid")
-    return admission
-
-
-async def _profile_capacity_observation_sample(
-    relation_refs_by_name: Mapping[str, str],
-    *,
-    wal_start_lsn: str | None = None,
-) -> dict[str, Any]:
-    """Read clone-local WAL, delayed temp, and relation counters once."""
-    wal_lsn = await _profile_delta_target_wal_start_lsn()
-    wal_bytes = int(
-        await db.scalar(
-            "SELECT pg_wal_lsn_diff(CAST(CAST(:wal_lsn AS text) AS pg_lsn), "
-            "CAST(CAST(:wal_start_lsn AS text) AS pg_lsn))::bigint;",
-            wal_lsn=wal_lsn,
-            wal_start_lsn=wal_start_lsn or wal_lsn,
-        )
-        or 0
-    )
-    temp_bytes = await _provider_directory_profile_temp_bytes()
-    if temp_bytes is None:
-        raise RuntimeError("provider_directory_profile_capacity_temp_observation_missing")
-    relation_bytes = await _provider_directory_profile_capacity_relation_bytes(relation_refs_by_name.values())
-    if wal_bytes < 0:
-        raise RuntimeError("provider_directory_profile_capacity_observation_invalid")
-    return {
-        "wal_lsn": wal_lsn,
-        "wal_bytes": wal_bytes,
-        "temp_bytes": temp_bytes,
-        "relation_bytes": {"total": relation_bytes},
-    }
-
-
-_PROFILE_CAPACITY_TARGET_ACTUAL_FIELDS = (
-    "cutover_actual_hash",
-    "cutover_wal_bytes",
-    "target_wal_start_lsn",
-    "wal_observed_lsn",
-    "evidence_target_bytes_before",
-    "evidence_target_bytes_after",
-    "evidence_target_growth_bytes",
-    "profile_target_bytes_before",
-    "profile_target_bytes_after",
-    "profile_target_growth_bytes",
-)
-
-
-def _profile_capacity_observation_measurement(
-    before: Mapping[str, Any] | None,
-    after: Mapping[str, Any] | None,
-    target_actuals_by_field: Mapping[str, Any] | None,
-) -> dict[str, Any] | None:
-    if target_actuals_by_field is not None:
-        if not set(_PROFILE_CAPACITY_TARGET_ACTUAL_FIELDS).issubset(target_actuals_by_field):
-            return None
-        return {
-            "measurement_status": "partial",
-            "temp_observation": {
-                "status": "unavailable_transaction_local_stats",
-                "before": None,
-                "after": None,
-                "observed_delta": None,
-            },
-            "cutover_actual": {name: target_actuals_by_field[name] for name in _PROFILE_CAPACITY_TARGET_ACTUAL_FIELDS},
-        }
-    if before is None or after is None:
-        return None
-    before_relations = before["relation_bytes"]
-    after_relations = after["relation_bytes"]
-    return {
-        "measurement_status": "partial",
-        "wal_observation": {
-            "before_lsn": before["wal_lsn"],
-            "after_lsn": after["wal_lsn"],
-            "bytes": after["wal_bytes"],
-        },
-        "temp_observation": {
-            "status": "delayed_database_aggregate",
-            "before": before["temp_bytes"],
-            "after": after["temp_bytes"],
-            "observed_delta": after["temp_bytes"] - before["temp_bytes"],
-        },
-        "relation_observation": {
-            "before": dict(before_relations),
-            "after": dict(after_relations),
-            "growth": {name: after_relations[name] - before_relations[name] for name in sorted(before_relations)},
-        },
-    }
-
-
-def _attach_profile_capacity_owned_captures(admission, phase, coordinate_by_field, observation_by_field):
-    """Attach the existing current-wave capture for either observed stage."""
-    tracker = admission.wal_tracker
-    wave_outcomes = tracker.owned_evidence_wave_outcomes if phase == "evidence" else tracker.owned_compact_wave_outcomes
-    preflight_outcomes = (
-        tracker.owned_evidence_preflight_outcomes if phase == "evidence" else tracker.owned_compact_preflight_outcomes
-    )
-    for wave_outcome in reversed(wave_outcomes):
-        if wave_outcome["coordinate"] == dict(coordinate_by_field):
-            observation_by_field["owned_worker_capture"] = wave_outcome
-            break
-    for preflight_outcome in preflight_outcomes:
-        if preflight_outcome["coordinate"] == dict(coordinate_by_field):
-            observation_by_field["owned_preflight_capture"] = preflight_outcome
-            break
-
-
-def _emit_profile_capacity_observation(
-    phase: str,
-    coordinate_by_field: Mapping[str, Any],
-    before: Mapping[str, Any] | None,
-    after: Mapping[str, Any] | None,
-    elapsed_seconds: float,
-    failure: BaseException | None,
-    observation_failure: BaseException | None,
-    target_actuals_by_field: Mapping[str, Any] | None,
-) -> None:
-    """Emit one canonical record without changing the observed operation."""
-    admission = _provider_directory_profile_capacity_admission()
-    observation_by_field: dict[str, Any] = {
-        "contract_id": ("healthporta.provider-directory-profile-clone-capacity-observation.v1"),
-        "phase": phase,
-        "coordinate": dict(coordinate_by_field),
-        "status": "failed" if failure is not None else "succeeded",
-        "elapsed_seconds": round(max(elapsed_seconds, 0.0), 6),
-        "identity": ({"build_id": admission.build_id, "run_id": admission.run_id} if admission is not None else {}),
-    }
-    if admission is not None and phase in ("evidence", "compact"):
-        _attach_profile_capacity_owned_captures(admission, phase, coordinate_by_field, observation_by_field)
-    measurement = (
-        None
-        if failure is not None
-        else _profile_capacity_observation_measurement(before, after, target_actuals_by_field)
-    )
-    if measurement is not None:
-        observation_by_field.update(measurement)
-    else:
-        observation_by_field["measurement_status"] = "incomplete"
-    if failure is not None:
-        observation_by_field["failure_type"] = type(failure).__name__
-    elif target_actuals_by_field is not None and measurement is None:
-        observation_failure = RuntimeError("provider_directory_profile_target_actual_missing")
-    if observation_failure is not None:
-        observation_by_field["observation_failure_type"] = type(observation_failure).__name__
-    LOGGER.info(
-        json.dumps(
-            observation_by_field,
-            sort_keys=True,
-            separators=(",", ":"),
-            ensure_ascii=True,
-            allow_nan=False,
-        )
-    )
-
-
-@contextlib.asynccontextmanager
-async def _observe_profile_capacity_wave(
-    phase: str,
-    relation_refs_by_name: Mapping[str, str],
-    *,
-    coordinate_by_field: Mapping[str, Any],
-    target_actuals_by_field: Mapping[str, Any] | None = None,
-) -> AsyncIterator[None]:
-    """Passively log one disposable-clone write wave."""
-    if not DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED:
-        yield
-        return
-    before = after = None
-    observation_failure: BaseException | None = None
-    if target_actuals_by_field is None:
-        try:
-            before = await _profile_capacity_observation_sample(relation_refs_by_name)
-        except Exception as exc:
-            observation_failure = exc
-            LOGGER.warning(
-                "Provider Directory Profile clone capacity observation failed",
-                exc_info=True,
-            )
-    started_at = time.monotonic()
-    failure: BaseException | None = None
-    try:
-        yield
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
-        elapsed_seconds = time.monotonic() - started_at
-        if failure is None and before is not None:
-            try:
-                after = await _profile_capacity_observation_sample(
-                    relation_refs_by_name,
-                    wal_start_lsn=str(before["wal_lsn"]),
-                )
-            except Exception as exc:
-                observation_failure = exc
-                LOGGER.warning(
-                    "Provider Directory Profile clone capacity observation failed",
-                    exc_info=True,
-                )
-        try:
-            _emit_profile_capacity_observation(
-                phase,
-                coordinate_by_field,
-                before,
-                after,
-                elapsed_seconds,
-                failure,
-                observation_failure,
-                target_actuals_by_field,
-            )
-        except Exception:
-            LOGGER.warning(
-                "Provider Directory Profile clone capacity record failed",
-                exc_info=True,
-            )
-
-
-async def _profile_capacity_remaining_ms(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> int:
-    """Return the signed build time remaining inside PostgreSQL."""
-    deadline_row = await db.first(
-        """
-        SELECT floor(
-                   EXTRACT(
-                       epoch FROM (
-                           CAST(:max_build_deadline AS timestamptz)
-                           - clock_timestamp()
-                       )
-                   ) * 1000
-               )::bigint AS remaining_ms;
-        """,
-        max_build_deadline=admission.lease.max_build_deadline,
-    )
-    remaining_ms = (
-        int(_pagination_checkpoint_row_mapping(deadline_row)["remaining_ms"]) if deadline_row is not None else 0
-    )
-    if remaining_ms <= (PROVIDER_DIRECTORY_PROFILE_DEADLINE_COMMIT_RESERVE_MS):
-        raise ProviderDirectoryCapacityLeaseError(
-            "deadline_reached",
-            "max_build_deadline",
-        )
-    return remaining_ms
-
-
-def _profile_capacity_timeouts(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    remaining_ms: int,
-) -> tuple[int, int, int]:
-    """Derive transaction, statement, and lock timeouts from the lease."""
-    statement_timeout_ms = min(
-        geometry.statement_timeout_ms,
-        remaining_ms - PROVIDER_DIRECTORY_PROFILE_DEADLINE_COMMIT_RESERVE_MS,
-    )
-    lock_timeout_ms = min(
-        geometry.lock_timeout_ms,
-        statement_timeout_ms - 1,
-    )
-    if lock_timeout_ms < 1:
-        raise ProviderDirectoryCapacityLeaseError(
-            "deadline_reached",
-            "max_build_deadline",
-        )
-    return remaining_ms, statement_timeout_ms, lock_timeout_ms
-
-
-async def _set_profile_capacity_limits(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    timeouts: tuple[int, int, int],
-) -> None:
-    """Apply exact memory, compression, and timeout settings."""
-    from process.provider_directory_profile_temp_limit import apply_temp_file_limit
-
-    transaction_timeout_ms, statement_timeout_ms, lock_timeout_ms = timeouts
-    for statement in (
-        "SET LOCAL max_parallel_workers_per_gather = 0;",
-        "SET LOCAL max_parallel_maintenance_workers = 0;",
-        f"SET LOCAL work_mem = '{geometry.work_mem_bytes // 1024}kB';",
-        f"SET LOCAL maintenance_work_mem = '{geometry.maintenance_work_mem_bytes // 1024}kB';",
-        f"SET LOCAL default_toast_compression = '{geometry.postgres_default_toast_compression}';",
-        f"SET LOCAL transaction_timeout = '{transaction_timeout_ms}ms';",
-        f"SET LOCAL statement_timeout = '{statement_timeout_ms}ms';",
-        f"SET LOCAL lock_timeout = '{lock_timeout_ms}ms';",
-    ):
-        await db.status(statement)
-    await apply_temp_file_limit(db, geometry.temp_file_limit_bytes)
-
-
-_PROFILE_CAPACITY_SETTINGS_SQL = """
-        SELECT current_setting(
-                   'max_parallel_workers_per_gather'
-               )::integer AS query_parallel_workers,
-               current_setting(
-                   'max_parallel_maintenance_workers'
-               )::integer AS maintenance_parallel_workers,
-               pg_size_bytes(current_setting('work_mem'))::bigint
-                   AS work_mem_bytes,
-               pg_size_bytes(
-                   current_setting('maintenance_work_mem')
-               )::bigint AS maintenance_work_mem_bytes,
-               pg_size_bytes(current_setting('temp_file_limit'))::bigint
-                   AS temp_file_limit_bytes,
-               current_setting('default_toast_compression')::text
-                   AS default_toast_compression,
-               (
-                   EXTRACT(
-                       epoch FROM current_setting(
-                           'transaction_timeout'
-                       )::interval
-                   ) * 1000
-               )::bigint AS transaction_timeout_ms,
-               (
-                   EXTRACT(
-                       epoch FROM current_setting(
-                           'statement_timeout'
-                       )::interval
-                   ) * 1000
-               )::bigint AS statement_timeout_ms,
-               (
-                   EXTRACT(
-                       epoch FROM current_setting(
-                           'lock_timeout'
-                       )::interval
-                   ) * 1000
-               )::bigint AS lock_timeout_ms;
-        """
-
-
-async def _profile_capacity_observed_settings() -> dict[str, Any]:
-    """Read back all capacity-sensitive PostgreSQL settings."""
-    settings_row = await db.first(_PROFILE_CAPACITY_SETTINGS_SQL)
-    if settings_row is None:
-        raise RuntimeError("provider_directory_profile_capacity_settings_missing")
-    settings_map = _pagination_checkpoint_row_mapping(settings_row)
-    observed_settings_by_name = {
-        field_name: int(settings_map[field_name])
-        for field_name in (
-            "query_parallel_workers",
-            "maintenance_parallel_workers",
-            "work_mem_bytes",
-            "maintenance_work_mem_bytes",
-            "temp_file_limit_bytes",
-            "transaction_timeout_ms",
-            "statement_timeout_ms",
-            "lock_timeout_ms",
-        )
-    }
-    observed_settings_by_name["default_toast_compression"] = str(settings_map["default_toast_compression"])
-    return observed_settings_by_name
-
-
-def _profile_capacity_expected_settings(
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    timeouts: tuple[int, int, int],
-) -> dict[str, Any]:
-    """Return the exact settings expected after applying the lease."""
-    transaction_timeout_ms, statement_timeout_ms, lock_timeout_ms = timeouts
-    return {
-        "query_parallel_workers": 0,
-        "maintenance_parallel_workers": 0,
-        "work_mem_bytes": geometry.work_mem_bytes,
-        "maintenance_work_mem_bytes": (geometry.maintenance_work_mem_bytes),
-        "temp_file_limit_bytes": geometry.temp_file_limit_bytes,
-        "default_toast_compression": (geometry.postgres_default_toast_compression),
-        "transaction_timeout_ms": transaction_timeout_ms,
-        "statement_timeout_ms": statement_timeout_ms,
-        "lock_timeout_ms": lock_timeout_ms,
-    }
-
-
-async def _apply_provider_directory_profile_capacity_settings(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> None:
-    """Apply and verify the exact finite limits in the current transaction."""
-    geometry = profile_capacity.revalidate_capacity_geometry(admission.geometry)
-    remaining_ms = await _profile_capacity_remaining_ms(admission)
-    timeouts = _profile_capacity_timeouts(geometry, remaining_ms)
-    await _set_profile_capacity_limits(geometry, timeouts)
-    observed_settings = await _profile_capacity_observed_settings()
-    expected_settings = _profile_capacity_expected_settings(
-        geometry,
-        timeouts,
-    )
-    if observed_settings != expected_settings:
-        raise RuntimeError("provider_directory_profile_capacity_settings_changed")
-
-
-@contextlib.asynccontextmanager
-async def _provider_directory_profile_capacity_transaction(
-    *,
-    reuse_borrowed: bool = False,
-    control_identity: object | None = None,
-    statement_custody: dict[str, Any] | None = None,
-) -> AsyncIterator[None]:
-    """Run one bounded statement group with its admitted PostgreSQL limits."""
-
-    binding = db._transaction_binding(borrowed_only=True) if reuse_borrowed else None
-    if binding is not None:
-        db._require_active_borrowed_transaction(binding.session)
-    transaction = contextlib.nullcontext() if binding is not None else db.transaction()
-    admission = _provider_directory_profile_capacity_admission()
-    gate = (
-        _profile_capacity_mutation_window(None)
-        if admission is not None
-        and admission.geometry.bounded_admission
-        and _PROFILE_CAPACITY_MUTATION_WINDOW.get() is None
-        and admission.wal_tracker.pending_control_wal_bytes.get(asyncio.current_task(), 0)
-        else contextlib.nullcontext()
-    )
-    async with gate:
-        async with profile_control_custody.transaction(
-            sys.modules[__name__],
-            transaction,
-            identity=control_identity,
-            statement_custody=statement_custody,
-            enabled=(admission is not None and admission.geometry.bounded_admission and control_identity is not None),
-        ):
-            admission = _provider_directory_profile_capacity_admission()
-            if admission is not None:
-                await _apply_provider_directory_profile_capacity_settings(admission)
-            yield
-            if binding is not None:
-                if db._transaction_binding(borrowed_only=True) is not binding:
-                    raise RuntimeError("provider_directory_profile_capacity_borrowed_binding_changed")
-                db._require_active_borrowed_transaction(binding.session)
-
-
-async def _provider_directory_profile_capacity_status(
-    statement: str,
-    **params: Any,
-) -> Any:
-    """Execute one mutating statement under the admitted finite limits."""
-
-    if _PROVIDER_DIRECTORY_PROFILE_CAPACITY_ADMISSION.get() is None:
-        from process.provider_directory_cms_preparation import execute_nonprofile_status
-
-        return await execute_nonprofile_status(sys.modules[__name__], statement, **params)
-    async with _provider_directory_profile_capacity_transaction(control_identity=(statement, params)):
-        return await db.status(statement, **params)
-
-
-def _provider_directory_profile_capacity_relation_cap(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    relation_name: str,
-) -> profile_capacity.ProviderDirectoryProfileRelationByteCaps:
-    matching_caps = [
-        relation_cap
-        for relation_cap in admission.geometry.relation_byte_caps
-        if relation_cap.relation_name == relation_name
-    ]
-    if len(matching_caps) != 1:
-        raise RuntimeError("provider_directory_profile_capacity_relation_cap_missing:" + relation_name)
-    return matching_caps[0]
-
-
-def _provider_directory_profile_control_operation_count(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    operation_name: str,
-) -> int:
-    matching_operations = [
-        operation
-        for operation in admission.control_wal_projection.operations
-        if operation.operation_name == operation_name
-    ]
-    if len(matching_operations) != 1:
-        raise RuntimeError("provider_directory_profile_capacity_control_operation_missing:" + operation_name)
-    return matching_operations[0].operation_count
-
-
-def _profile_wal_reservation_inputs(
-    control_operation_counts: Mapping[str, int] | None,
-    relation_wal_bytes: Mapping[str, int] | None,
-    metadata_wal_bytes: int,
-) -> tuple[dict[str, int], dict[str, int]]:
-    """Validate and normalize one preventive WAL reservation request."""
-    control_increments_by_name = dict(control_operation_counts or {})
-    relation_increments_by_name = dict(relation_wal_bytes or {})
-    if any(
-        not isinstance(increment_value, int) or isinstance(increment_value, bool) or increment_value < 0
-        for increment_value in (
-            *control_increments_by_name.values(),
-            *relation_increments_by_name.values(),
-            metadata_wal_bytes,
-        )
-    ) or not (control_increments_by_name or relation_increments_by_name or metadata_wal_bytes):
-        raise RuntimeError("provider_directory_profile_capacity_wal_reservation_invalid")
-    return control_increments_by_name, relation_increments_by_name
-
-
-def _profile_control_wal_candidate(
-    tracker: _ProviderDirectoryProfileWalTracker,
-    projection: (profile_capacity.ProviderDirectoryProfileControlWalProjection),
-    increments_by_name: Mapping[str, int],
-) -> tuple[dict[str, int], int, int]:
-    """Return candidate control counts, next WAL, and remaining WAL."""
-    operations_by_name = {operation.operation_name: operation for operation in projection.operations}
-    candidate_counts_by_name = dict(tracker.accounted_control_operation_counts)
-    next_wal_bytes = 0
-    for operation_name, increment in increments_by_name.items():
-        operation = operations_by_name.get(operation_name)
-        if operation is None:
-            raise RuntimeError("provider_directory_profile_capacity_control_operation_unknown:" + operation_name)
-        candidate_counts_by_name[operation_name] = candidate_counts_by_name.get(operation_name, 0) + increment
-        next_wal_bytes += increment * operation.wal_bytes_per_operation
-    remaining_wal_bytes = profile_capacity.remaining_profile_control_wal_bytes(
-        projection,
-        candidate_counts_by_name,
-    )
-    return candidate_counts_by_name, next_wal_bytes, remaining_wal_bytes
-
-
-def _profile_relation_wal_candidate(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    increments_by_name: Mapping[str, int],
-) -> tuple[dict[str, int], int, int]:
-    """Return candidate relation WAL, next WAL, and remaining WAL."""
-    tracker = admission.wal_tracker
-    caps_by_name = {relation_cap.relation_name: relation_cap for relation_cap in admission.geometry.relation_byte_caps}
-    candidate_by_name = dict(tracker.accounted_relation_wal_bytes)
-    if admission.geometry.bounded_admission:
-        if tracker.completed_relation_classes - set(caps_by_name):
-            raise RuntimeError("provider_directory_profile_capacity_relation_completion_invalid")
-        if set(increments_by_name) & tracker.completed_relation_classes:
-            raise RuntimeError("provider_directory_profile_capacity_relation_completed")
-        for name, pending in tracker.pending_relation_wal_bytes.items():
-            candidate_by_name[name] = candidate_by_name.get(name, 0) + pending
-    next_wal_bytes = 0
-    for relation_name, increment in increments_by_name.items():
-        relation_cap = caps_by_name.get(relation_name)
-        if relation_cap is None:
-            raise RuntimeError("provider_directory_profile_capacity_relation_cap_missing:" + relation_name)
-        candidate_value = candidate_by_name.get(relation_name, 0) + increment
-        if candidate_value > relation_cap.max_wal_bytes:
-            raise RuntimeError(
-                "provider_directory_profile_capacity_relation_wal_projected:"
-                f"{relation_name}:projected={candidate_value}:"
-                f"maximum={relation_cap.max_wal_bytes}"
-            )
-        candidate_by_name[relation_name] = candidate_value
-        next_wal_bytes += increment
-    remaining_wal_bytes = sum(
-        relation_cap.max_wal_bytes
-        if admission.geometry.bounded_admission
-        else relation_cap.max_wal_bytes - candidate_by_name.get(relation_name, 0)
-        for relation_name, relation_cap in caps_by_name.items()
-        if not admission.geometry.bounded_admission or relation_name not in tracker.completed_relation_classes
-    )
-    return candidate_by_name, next_wal_bytes, remaining_wal_bytes
-
-
-def _profile_metadata_wal_candidate(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    metadata_wal_bytes: int,
-) -> tuple[int, int]:
-    """Return candidate and remaining metadata WAL."""
-    candidate = admission.wal_tracker.accounted_metadata_wal_bytes + metadata_wal_bytes
-    maximum = admission.geometry.metadata_wal_upper_bound_bytes
-    if candidate > maximum:
-        raise RuntimeError("provider_directory_profile_capacity_metadata_wal_projected")
-    return candidate, maximum - candidate
-
-
-async def _validate_profile_total_wal_budget(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    next_wal_bytes: int,
-    remaining_wal_bytes: int,
-) -> None:
-    """Require observed, imminent, and reserved WAL to fit the lease."""
-    observed_wal_bytes = await _provider_directory_profile_current_wal_bytes(admission)
-    maximum_wal_bytes = admission.geometry.reservation_bytes_by_storage_class["wal"]
-    if observed_wal_bytes + next_wal_bytes + remaining_wal_bytes > (maximum_wal_bytes):
-        raise RuntimeError(
-            "provider_directory_profile_capacity_total_wal_projected:"
-            f"observed={observed_wal_bytes}:next={next_wal_bytes}:"
-            f"remaining={remaining_wal_bytes}:"
-            f"maximum={maximum_wal_bytes}"
-        )
-
-
-async def _reserve_provider_directory_profile_wal_budget(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    *,
-    control_operation_counts: Mapping[str, int] | None = None,
-    relation_wal_bytes: Mapping[str, int] | None = None,
-    metadata_wal_bytes: int = 0,
-) -> None:
-    """Atomically account a preventive WAL bound before its mutation starts."""
-    await profile_capacity_projection.reserve_wal_budget(
-        sys.modules[__name__],
-        admission,
-        control_operation_counts=control_operation_counts,
-        relation_wal_bytes=relation_wal_bytes,
-        metadata_wal_bytes=metadata_wal_bytes,
-    )
-
-
-async def _assert_provider_directory_profile_wal_budget(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> None:
-    """Require observed WAL plus every unspent bound to fit the lease."""
-    await profile_capacity_projection.assert_wal_budget(sys.modules[__name__], admission)
-
-
-async def _provider_directory_profile_capacity_relation_bytes(
-    relation_refs: Iterable[str],
-) -> int:
-    """Measure every distinct admitted relation and require it to remain present."""
-    return await profile_capacity_projection.relation_bytes(sys.modules[__name__], relation_refs)
-
-
-@contextlib.asynccontextmanager
-async def _profile_capacity_mutation_window(
-    relation_name: str | None,
-    relation_refs: Iterable[str] = (),
-) -> AsyncIterator[None]:
-    """Settle successful quiescent windows and retain uncertain exposure.
-
-    The estimate is an admission limit with overrun detection, not a guarantee
-    that every PostgreSQL event fits or the whole build finishes.
-    """
-    async with profile_capacity_projection.mutation_window(
-        sys.modules[__name__],
-        relation_name,
-        relation_refs,
-    ):
-        from process.provider_directory_profile_control_maintenance import assert_held
-
-        await assert_held(sys.modules[__name__])
-        yield
-
-
-async def _complete_profile_capacity_relation_class(relation_name: str) -> None:
-    """Release the future cap only after a successful terminal phase boundary."""
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None and admission.geometry.bounded_admission:
-        await profile_capacity_projection.complete_relation_class(sys.modules[__name__], admission, relation_name)
-
-
-async def _reserve_profile_capacity_growth(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    relation_name: str,
-    growth_bytes: int,
-) -> None:
-    """Include every relation and pending write in one signed data class."""
-    await profile_capacity_projection.reserve_growth(sys.modules[__name__], admission, relation_name, growth_bytes)
-
-
-async def _project_provider_directory_profile_scratch_window(
-    relation_name: str,
-    relation_ref: str,
-    relation_oid: int,
-    *,
-    inserted_rows: int,
-    inserted_logical_bytes: int,
-    expected_persistence: str,
-) -> profile_capacity.ProviderDirectoryProfileScratchProjection:
-    """Refuse a scratch write before its worst-case data or WAL is emitted."""
-    return await profile_capacity_projection.project_scratch_window(
-        sys.modules[__name__],
-        relation_name,
-        relation_ref,
-        relation_oid,
-        inserted_rows=inserted_rows,
-        inserted_logical_bytes=inserted_logical_bytes,
-        expected_persistence=expected_persistence,
-    )
-
-
-async def _assert_provider_directory_profile_capacity_scratch(
-    relation_name: str,
-    relation_refs: Iterable[str],
-    *,
-    observed_rows: int | None = None,
-    maximum_rows: int | None = None,
-) -> int:
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return 0
-    if observed_rows is not None and maximum_rows is not None and not 0 <= observed_rows <= maximum_rows:
-        raise RuntimeError(
-            "provider_directory_profile_capacity_row_limit_exceeded:"
-            f"{relation_name}:observed={observed_rows}:maximum={maximum_rows}"
-        )
-    if admission.geometry.bounded_admission:
-        relation_refs = admission.wal_tracker.relation_refs_by_class.get(relation_name, relation_refs)
-    relation_bytes = await _provider_directory_profile_capacity_relation_bytes(relation_refs)
-    relation_cap = _provider_directory_profile_capacity_relation_cap(
-        admission,
-        relation_name,
-    )
-    if relation_bytes > relation_cap.max_scratch_bytes:
-        raise RuntimeError(
-            "provider_directory_profile_capacity_scratch_bytes_exceeded:"
-            f"{relation_name}:observed={relation_bytes}:"
-            f"maximum={relation_cap.max_scratch_bytes}"
-        )
-    await _assert_provider_directory_profile_wal_budget(admission)
-    if datetime.datetime.now(datetime.timezone.utc) >= admission.lease.max_build_deadline:
-        raise ProviderDirectoryCapacityLeaseError(
-            "deadline_reached",
-            "max_build_deadline",
-        )
-    return relation_bytes
-
-
-async def _assert_provider_directory_profile_capacity_target(
-    relation_name: str,
-    relation_ref: str,
-    *,
-    bytes_before: int,
-    deleted_logical_bytes: int,
-    projected_growth_bytes: int,
-) -> int:
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is None:
-        return bytes_before
-    relation_cap = _provider_directory_profile_capacity_relation_cap(
-        admission,
-        relation_name,
-    )
-    if not (0 <= deleted_logical_bytes <= relation_cap.max_deleted_logical_bytes):
-        raise RuntimeError(
-            "provider_directory_profile_capacity_deleted_logical_bytes_"
-            "exceeded:"
-            f"{relation_name}:observed={deleted_logical_bytes}:"
-            f"maximum={relation_cap.max_deleted_logical_bytes}"
-        )
-    bytes_after = await _provider_directory_profile_capacity_relation_bytes((relation_ref,))
-    growth_bytes = max(bytes_after - bytes_before, 0)
-    if admission.geometry.bounded_admission:
-        projected_growth_bytes = relation_cap.max_target_growth_bytes
-    if (
-        projected_growth_bytes < 0
-        or projected_growth_bytes > relation_cap.max_target_growth_bytes
-        or growth_bytes > projected_growth_bytes
-    ):
-        raise RuntimeError(
-            "provider_directory_profile_capacity_target_growth_exceeded:"
-            f"{relation_name}:observed={growth_bytes}:"
-            f"projected={projected_growth_bytes}:"
-            f"maximum={relation_cap.max_target_growth_bytes}"
-        )
-    await _assert_provider_directory_profile_wal_budget(admission)
-    return bytes_after
-
-
-def _expected_profile_capacity_consumption(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-) -> dict[str, Any]:
-    """Return the exact capacity-consumption identity for this run."""
-    return {
-        "attestation_id": admission.lease.attestation_id,
-        "lease_digest": admission.lease.lease_digest,
-        "capacity_geometry_hash": (profile_capacity.capacity_geometry_hash(admission.geometry)),
-        "executable_plan_hash": admission.geometry.executable_plan_hash,
-        "selection_proof_id": admission.geometry.selection_proof_id,
-        "source_vector_hash": admission.geometry.desired_source_vector_hash,
-        "source_context_vector_hash": (admission.geometry.desired_context_vector_hash),
-        "run_id": admission.run_id,
-        "build_id": admission.build_id,
-        "profile_as_of": admission.geometry.profile_as_of,
-    }
-
-
-async def _assert_terminal_profile_capacity_owners(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    consumption_ref: str,
-    import_run_ref: str,
-) -> None:
-    """Reject a same-build capacity consumption owned by an active run."""
-    prior_owner_rows = await db.all(
-        f"""
-        SELECT consumption.run_id, control.status
-          FROM {consumption_ref} AS consumption
-          LEFT JOIN {import_run_ref} AS control
-            ON control.run_id = consumption.run_id
-         WHERE consumption.build_id = :build_id
-           AND consumption.admission_purpose = 'profile'
-           AND consumption.run_id <> :run_id
-         ORDER BY consumption.run_id;
-        """,
-        build_id=admission.build_id,
-        run_id=admission.run_id,
-    )
-    terminal_statuses = {
-        "succeeded",
-        "failed",
-        "canceled",
-        "cancelled",
-        "dead_letter",
-    }
-    for prior_owner_row in prior_owner_rows:
-        prior_owner_map = _pagination_checkpoint_row_mapping(prior_owner_row)
-        if (
-            _clean_text(prior_owner_map.get("run_id")) is None
-            or _clean_text(prior_owner_map.get("status")) not in terminal_statuses
-        ):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_competing_owner")
-
-
-async def _assert_provider_directory_profile_capacity_consumption(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    build: _ProviderDirectoryProfileBuild,
-) -> None:
-    """Bind this attempt while retaining terminal same-build lease history."""
-    consumption_ref = _unscoped_qt(
-        build.schema,
-        ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__,
-    )
-    import_run_ref = _unscoped_qt(build.schema, ImportRun.__tablename__)
-    current_rows = await db.all(
-        f"""
-        SELECT attestation_id, lease_digest, capacity_geometry_hash,
-               executable_plan_hash, selection_proof_id,
-               source_vector_hash, source_context_vector_hash,
-               run_id, build_id, profile_as_of
-          FROM {consumption_ref}
-         WHERE run_id = :run_id
-           AND admission_purpose = 'profile'
-         ORDER BY attestation_id;
-        """,
-        run_id=admission.run_id,
-    )
-    expected_by_field = _expected_profile_capacity_consumption(admission)
-    observed_rows = [
-        {field_name: row_map.get(field_name) for field_name in expected_by_field}
-        for row_map in (_pagination_checkpoint_row_mapping(consumption_row) for consumption_row in current_rows)
-    ]
-    if observed_rows != [expected_by_field]:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_consumption_changed")
-    await _assert_terminal_profile_capacity_owners(
-        admission,
-        consumption_ref,
-        import_run_ref,
-    )
-
-
-def _provider_directory_profile_replay_timestamp(
-    candidate: Any,
-    field_name: str,
-) -> datetime.datetime:
-    if not isinstance(candidate, datetime.datetime) or candidate.tzinfo is None or candidate.utcoffset() is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_timestamp_invalid:" + field_name)
-    return candidate.astimezone(datetime.timezone.utc)
-
-
-def _profile_receipt_targets(receipt: Mapping[str, Any]) -> dict[str, dict[str, str]]:
-    from process.provider_directory_profile_capacity_geometry_contract import validated_capacity_targets
-
-    return validated_capacity_targets(_json_object(receipt.get("targets_json")))
-
-
-def _provider_directory_profile_replay_geometry(
-    receipt: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    *,
-    relations: Mapping[str, Any] | None = None,
-) -> profile_capacity.ProviderDirectoryProfileCapacityGeometry:
-    """Bind current or authenticated retained geometry to the committed receipt."""
-    geometry_identity = _provider_directory_profile_capacity_geometry_identity(
-        status=receipt.get("capacity_geometry_status"),
-        geometry_hash=receipt.get("capacity_geometry_hash"),
-        geometry_json=receipt.get("capacity_geometry_json"),
-    )
-    if geometry_identity[0] != "verified" or geometry_identity[2] is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_geometry_unverified")
-    raw_geometry = json.loads(geometry_identity[2])
-    if raw_geometry.get("contract_id") == "healthporta.provider-directory-profile-capacity-geometry.v5":
-        geometry = _profile_legacy_replay_geometry(raw_geometry, geometry_identity[1], receipt, execution, relations)
-    else:
-        geometry = profile_capacity.validated_capacity_geometry(raw_geometry)
-    expected_identity_by_name = {
-        "selection_proof_id": execution.attestation.proof_id,
-        "profile_input_digest": execution.attestation.profile_input_digest,
-        "profile_schema_version": (execution.attestation.profile_schema_version),
-        "profile_strategy_version": (execution.attestation.profile_strategy_version),
-        "executable_plan_hash": receipt.get("executable_plan_hash"),
-        "profile_as_of": receipt.get("profile_as_of"),
-        "current_source_vector_hash": receipt.get("from_source_vector_hash"),
-        "desired_source_vector_hash": receipt.get("to_source_vector_hash"),
-        "current_context_vector_hash": receipt.get("from_source_context_vector_hash"),
-        "desired_context_vector_hash": receipt.get("to_source_context_vector_hash"),
-        "targets": _profile_receipt_targets(receipt),
-    }
-    observed_identity_by_name = {
-        field_name: (
-            {
-                role: {key: geometry.relations[role + "_target"][key] for key in ("schema", "name")}
-                for role in ("evidence", "profile")
-            }
-            if field_name == "targets"
-            else getattr(geometry, field_name)
-        )
-        for field_name in expected_identity_by_name
-    }
-    if (
-        observed_identity_by_name != expected_identity_by_name
-        or geometry.materialization_mode != "source_delta"
-        or (
-            geometry.legacy_payload is None
-            and geometry.sql_contract_digest != _provider_directory_profile_sql_contract_digest()
-        )
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_geometry_changed")
-    return geometry
-
-
-def _profile_legacy_replay_geometry(raw_geometry, geometry_hash, receipt, execution, relations):
-    from process.provider_directory_profile_capacity_geometry import project_legacy_capacity_geometry
-
-    if relations is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_legacy_semantic_evidence_required")
-    retained_by_field = {
-        "selection_proof_id": execution.attestation.proof_id,
-        "profile_input_digest": execution.attestation.profile_input_digest,
-        "executable_plan_hash": receipt.get("executable_plan_hash"),
-        "profile_as_of": receipt.get("profile_as_of"),
-        "source_vector_hash": receipt.get("to_source_vector_hash"),
-        "source_context_vector_hash": receipt.get("to_source_context_vector_hash"),
-        "evidence_rows": receipt.get("evidence_rows"),
-        "profile_rows": receipt.get("profile_rows"),
-    }
-    return project_legacy_capacity_geometry(
-        raw_geometry, geometry_hash, relations=relations, retained_evidence=retained_by_field
-    )
-
-
-def _profile_replay_lease_binding(
-    consumption: Mapping[str, Any],
-    receipt: Mapping[str, Any],
-) -> CapacityLeaseConsumptionBinding:
-    """Build the immutable receipt binding for replay lease verification."""
-    return CapacityLeaseConsumptionBinding(
-        run_id=str(consumption["run_id"]),
-        build_id=str(receipt["build_id"]),
-        executable_plan_hash=str(receipt["executable_plan_hash"]),
-        selection_proof_id=str(receipt["selection_proof_id"]),
-        source_vector_hash=str(receipt["to_source_vector_hash"]),
-        source_context_vector_hash=str(receipt["to_source_context_vector_hash"]),
-        profile_as_of=str(receipt["profile_as_of"]),
-    )
-
-
-def _verified_provider_directory_profile_replay_lease(
-    consumption: Mapping[str, Any],
-    receipt: Mapping[str, Any],
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-) -> VerifiedDatabaseCapacityLease:
-    """Verify the immutable lease consumed by the receipt's original owner."""
-
-    accepted_at = _provider_directory_profile_replay_timestamp(
-        consumption.get("accepted_at"),
-        "accepted_at",
-    )
-    try:
-        canonical_lease_json = consumption["canonical_lease_json"]
-        if not isinstance(canonical_lease_json, str):
-            raise TypeError("canonical_lease_json")
-        capacity_attestation_by_field = {
-            "lease": json.loads(canonical_lease_json),
-            "signature": consumption["signature"],
-        }
-        trust = profile_capacity_runtime.configured_capacity_lease_trust()
-        binding = _profile_replay_lease_binding(consumption, receipt)
-        if geometry.legacy_payload is not None:
-            from process.provider_directory_profile_capacity_attestation import authenticate_historical_capacity_lease
-            from process.provider_directory_profile_capacity_consumption import retained_capacity_consumption_values
-            from process.provider_directory_profile_capacity_signing_guard import validated_historical_replay_guard
-
-            lease = authenticate_historical_capacity_lease(capacity_attestation_by_field, trust=trust, now=accepted_at)
-            validated_historical_replay_guard(lease, geometry)
-            if lease.capacity_geometry_hash != profile_capacity.capacity_geometry_hash(geometry) or any(
-                lease.reservation_bytes_by_storage_class[name] < required
-                for name, required in geometry.reservation_bytes_by_storage_class.items()
-            ):
-                raise RuntimeError("provider_directory_profile_legacy_reservation_too_small")
-            expected_consumption = retained_capacity_consumption_values(lease, binding, accepted_at=accepted_at)
-        else:
-            lease = verify_database_capacity_lease(
-                capacity_attestation_by_field,
-                trust=trust,
-                now=accepted_at,
-                expected_capacity_geometry_hash=profile_capacity.capacity_geometry_hash(geometry),
-            )
-            expected_consumption = capacity_lease_consumption_values(lease, binding, accepted_at=accepted_at)
-            assert_database_capacity_lease_reservation(
-                lease,
-                required_bytes_by_storage_class=geometry.reservation_bytes_by_storage_class,
-                minimum_remaining_bytes=geometry.minimum_remaining_bytes,
-                required_build_seconds=geometry.max_build_seconds,
-            )
-    except (KeyError, TypeError, ValueError, RuntimeError) as exc:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_capacity_invalid") from exc
-    if _provider_directory_profile_capacity_consumption_identity(
-        consumption
-    ) != _provider_directory_profile_capacity_consumption_identity(expected_consumption):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_capacity_consumption_changed")
-    return lease
-
-
-def _assert_provider_directory_profile_replay_receipt(
-    consumption: Mapping[str, Any],
-    receipt: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-) -> None:
-    expected_generation_id = (
-        "pdprofile_"
-        + hashlib.sha256(f"{receipt.get('build_id')}:{receipt.get('profile_as_of')}".encode("utf-8")).hexdigest()[:32]
-    )
-    expected_by_field = {
-        "build_id": consumption.get("build_id"),
-        "executable_plan_hash": consumption.get("executable_plan_hash"),
-        "capacity_geometry_status": "verified",
-        "capacity_geometry_hash": consumption.get("capacity_geometry_hash"),
-        "to_source_vector_hash": consumption.get("source_vector_hash"),
-        "to_source_context_vector_hash": consumption.get("source_context_vector_hash"),
-        "generation_id": expected_generation_id,
-        "operation": execution.attestation.operation,
-        "profile_as_of": consumption.get("profile_as_of"),
-        "selection_proof_id": execution.attestation.proof_id,
-        "control_generation": execution.generation,
-        "authority_revision": execution.attestation.authority_revision,
-        "targets": {
-            role: {name: geometry.relations[role + "_target"][name] for name in ("schema", "name")}
-            for role in ("evidence", "profile")
-        },
-    }
-    observed_by_field = {
-        field_name: (
-            _profile_receipt_targets(receipt)
-            if field_name == "targets"
-            else int(receipt.get(field_name) or 0)
-            if isinstance(expected_value, int)
-            else receipt.get(field_name)
-        )
-        for field_name, expected_value in expected_by_field.items()
-    }
-    if observed_by_field != expected_by_field:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_receipt_changed")
-    _provider_directory_profile_replay_counts(receipt)
-    _provider_directory_profile_capacity_geometry_identity(
-        status=receipt.get("from_capacity_geometry_status"),
-        geometry_hash=receipt.get("from_capacity_geometry_hash"),
-        geometry_json=receipt.get("from_capacity_geometry_json"),
-    )
-    if (
-        _provider_directory_profile_cutover_receipt_identity(
-            receipt,
-            geometry=geometry,
-            expected_run_id=str(consumption.get("run_id") or ""),
-        )
-        is None
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_cutover_evidence_missing")
-
-
-def _provider_directory_profile_replay_counts(
-    receipt: Mapping[str, Any],
-) -> dict[str, int]:
-    field_names = (
-        "evidence_rows",
-        "profile_rows",
-        "evidence_inserted",
-        "evidence_deleted",
-        "profile_inserted",
-        "profile_deleted",
-    )
-    try:
-        counts_by_name = {field_name: int(receipt[field_name]) for field_name in field_names}
-    except (KeyError, TypeError, ValueError) as exc:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_counts_invalid") from exc
-    if any(value < 0 for value in counts_by_name.values()):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_counts_invalid")
-    return counts_by_name
-
-
-async def _provider_directory_profile_replay_source_context(
-    execution: ProviderDirectoryProfileExecution,
-) -> tuple[
-    tuple[tuple[str, str], ...],
-    tuple[tuple[str, str], ...],
-]:
-    source_vector = _provider_directory_profile_source_vector(
-        (
-            str(pair["source_id"]),
-            str(pair["dataset_id"]),
-        )
-        for pair in execution.attestation.pairs
-    )
-    selected_source_ids, _retained_source_ids, source_contexts = await _provider_directory_profile_scope_source_ids(
-        _schema(),
-        {source_id for source_id, _dataset_id in source_vector},
-        expected_source_context_digest=(execution.attestation.source_context_digest),
-    )
-    if tuple(selected_source_ids) != tuple(source_id for source_id, _dataset_id in source_vector):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_source_scope_changed")
-    return (
-        source_vector,
-        _provider_directory_profile_source_context_vector(source_contexts),
-    )
-
-
-def _profile_replay_serving_values(
-    receipt: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    source_vector: tuple[tuple[str, str], ...],
-    source_context_vector: tuple[tuple[str, str], ...],
-) -> dict[str, Any]:
-    """Return the serving fields bound into one committed replay."""
-    cutover_identity = _provider_directory_profile_cutover_receipt_identity(receipt)
-    if cutover_identity is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_cutover_evidence_missing")
-    return {
-        "status": ("published" if execution.attestation.operation == "publish" else "purged"),
-        "operation": execution.attestation.operation,
-        "control_generation": execution.generation,
-        "generation_id": receipt.get("generation_id"),
-        "selection_proof_id": execution.attestation.proof_id,
-        "authority_revision": execution.attestation.authority_revision,
-        "profile_schema_version": (execution.attestation.profile_schema_version),
-        "profile_strategy_version": (execution.attestation.profile_strategy_version),
-        "source_vector": source_vector,
-        "source_context_vector": source_context_vector,
-        "executable_plan_hash": receipt.get("executable_plan_hash"),
-        "capacity_geometry_status": "verified",
-        "capacity_geometry_hash": receipt.get("capacity_geometry_hash"),
-        "targets": _profile_receipt_targets(receipt),
-        "evidence_rows": int(receipt.get("evidence_rows") or 0),
-        "profile_rows": int(receipt.get("profile_rows") or 0),
-        "profile_as_of": receipt.get("profile_as_of"),
-        "cutover_forecast_hash": cutover_identity[0],
-    }
-
-
-def _assert_provider_directory_profile_replay_serving(
-    serving: _ProviderDirectoryProfileServingState,
-    serving_row: Mapping[str, Any],
-    receipt: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    source_vector: tuple[tuple[str, str], ...],
-    source_context_vector: tuple[tuple[str, str], ...],
-) -> None:
-    """Verify that replay evidence still names the exact serving state."""
-    expected_by_field = _profile_replay_serving_values(
-        receipt,
-        execution,
-        source_vector,
-        source_context_vector,
-    )
-    observed_by_field = {field_name: getattr(serving, field_name) for field_name in expected_by_field}
-    receipt_geometry = _provider_directory_profile_capacity_geometry_identity(
-        status=receipt.get("capacity_geometry_status"),
-        geometry_hash=receipt.get("capacity_geometry_hash"),
-        geometry_json=receipt.get("capacity_geometry_json"),
-    )
-    serving_geometry = (
-        serving.capacity_geometry_status,
-        serving.capacity_geometry_hash,
-        serving.capacity_geometry_json,
-    )
-    receipt_time = _provider_directory_profile_replay_timestamp(
-        receipt.get("committed_at"),
-        "committed_at",
-    )
-    published_time = _provider_directory_profile_replay_timestamp(
-        serving_row.get("published_at"),
-        "published_at",
-    )
-    updated_time = _provider_directory_profile_replay_timestamp(
-        serving_row.get("updated_at"),
-        "updated_at",
-    )
-    if (
-        observed_by_field != expected_by_field
-        or serving_geometry != receipt_geometry
-        or published_time != receipt_time
-        or updated_time != receipt_time
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_serving_generation_changed")
-
-
-def _provider_directory_profile_replay_metrics(
-    receipt: Mapping[str, Any],
-    serving: _ProviderDirectoryProfileServingState,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-    receipt_run_id: str,
-    requested_run_id: str,
-) -> dict[str, Any]:
-    metrics = _provider_directory_profile_replay_counts(receipt)
-    committed_replay_by_field = {
-        "run_id": receipt_run_id,
-        "build_id": receipt["build_id"],
-        "committed_at": _provider_directory_profile_replay_timestamp(
-            receipt["committed_at"],
-            "committed_at",
-        ).isoformat(),
-    }
-    if requested_run_id != receipt_run_id:
-        committed_replay_by_field["replayed_by_run_id"] = requested_run_id
-    metrics.update(
-        {
-            "selected_evidence_rows": metrics["evidence_rows"],
-            "generation_id": serving.generation_id,
-            "profile_as_of": serving.profile_as_of,
-            "dataset_ids": sorted({dataset_id for _source_id, dataset_id in serving.source_vector}),
-            "incremental": True,
-            "capacity": _provider_directory_profile_capacity_metric_map(
-                geometry,
-                lease,
-            ),
-            "committed_replay": committed_replay_by_field,
-        }
-    )
-    return metrics
-
-
-async def _provider_directory_profile_committed_receipt(
-    *,
-    schema: str,
-    execution: ProviderDirectoryProfileExecution,
-) -> dict[str, Any] | None:
-    """Resolve one proof-bound receipt and reject reused identities."""
-
-    receipt_rows = await db.all(
-        f"""
-        SELECT *
-          FROM {_provider_directory_profile_delta_receipt_ref(schema)}
-         WHERE control_generation = :control_generation
-            OR selection_proof_id = :selection_proof_id
-         ORDER BY control_generation, selection_proof_id, build_id
-         LIMIT 3;
-        """,
-        control_generation=execution.generation,
-        selection_proof_id=execution.attestation.proof_id,
-    )
-    exact_rows: list[dict[str, Any]] = []
-    has_conflict = False
-    for receipt_row in receipt_rows:
-        receipt = _pagination_checkpoint_row_mapping(receipt_row)
-        try:
-            control_generation = int(receipt.get("control_generation") or 0)
-        except TypeError, ValueError:
-            has_conflict = True
-            continue
-        is_generation_match = control_generation == execution.generation
-        is_proof_match = receipt.get("selection_proof_id") == execution.attestation.proof_id
-        if is_generation_match and is_proof_match:
-            exact_rows.append(receipt)
-        else:
-            has_conflict = True
-    if has_conflict:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_receipt_identity_conflict")
-    if len(exact_rows) > 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_receipt_ambiguous")
-    return exact_rows[0] if exact_rows else None
-
-
-def _profile_replay_owner_run_id(
-    receipt: Mapping[str, Any],
-) -> str:
-    """Return the exact run bound into the immutable cutover evidence."""
-
-    if _provider_directory_profile_cutover_receipt_identity(receipt) is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_cutover_evidence_missing")
-    forecast_by_field = receipt.get("cutover_forecast_json")
-    if isinstance(forecast_by_field, str):
-        try:
-            forecast_by_field = json.loads(forecast_by_field)
-        except (TypeError, ValueError) as exc:
-            raise ProviderDirectoryArtifactBuildStale(
-                "provider_directory_profile_replay_receipt_owner_invalid"
-            ) from exc
-    owner_run_id = _clean_text(forecast_by_field.get("run_id")) if isinstance(forecast_by_field, Mapping) else None
-    if owner_run_id is None or re.fullmatch(r"run_[0-9a-f]{32}", owner_run_id) is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_receipt_owner_invalid")
-    return owner_run_id
-
-
-async def _replay_control_run(schema: str, run_id: str) -> None:
-    """Verify the requesting control run remains the active importer owner."""
-    control_row = await db.first(
-        f"SELECT run_id, importer, status FROM {_unscoped_qt(schema, ImportRun.__tablename__)} WHERE run_id = :run_id;",
-        run_id=run_id,
-    )
-    control_by_field = _pagination_checkpoint_row_mapping(control_row) if control_row is not None else {}
-    if (
-        control_by_field.get("run_id") != run_id
-        or control_by_field.get("importer") != "provider-directory-fhir"
-        or control_by_field.get("status") != "running"
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_control_run_changed")
-
-
-async def _replay_current_consumption(
-    consumption_ref: str,
-    run_id: str,
-) -> Any | None:
-    """Resolve the requesting run's sole retained lease consumption."""
-    consumption_rows = await db.all(
-        f"SELECT * FROM {consumption_ref} "
-        "WHERE admission_purpose = 'profile' AND run_id = :run_id ORDER BY attestation_id LIMIT 2;",
-        run_id=run_id,
-    )
-    if len(consumption_rows) > 1:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_consumption_ambiguous")
-    if not consumption_rows:
-        return None
-    return consumption_rows[0]
-
-
-async def _replay_exact_receipt(
-    schema: str,
-    execution: ProviderDirectoryProfileExecution,
-    current_consumption_row: Any | None,
-) -> dict[str, Any] | None:
-    """Resolve the proof receipt or diagnose an incomplete prior admission."""
-    receipt = await _provider_directory_profile_committed_receipt(
-        schema=schema,
-        execution=execution,
-    )
-    if receipt is not None or current_consumption_row is None:
-        return receipt
-    current_consumption = _pagination_checkpoint_row_mapping(current_consumption_row)
-    receipt_row = await db.first(
-        f"SELECT * FROM {_provider_directory_profile_delta_receipt_ref(schema)} WHERE build_id = :build_id;",
-        build_id=current_consumption.get("build_id"),
-    )
-    if receipt_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_receipt_missing")
-    raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_receipt_identity_conflict")
-
-
-async def _replay_bound_consumption(
-    consumption_ref: str,
-    receipt_run_id: str,
-    build_id: Any,
-) -> dict[str, Any]:
-    """Resolve the sole immutable lease consumption bound to a receipt."""
-    consumption_rows = await db.all(
-        f"""
-        SELECT *
-          FROM {consumption_ref}
-         WHERE run_id = :receipt_run_id
-           AND admission_purpose = 'profile'
-           AND build_id = :build_id
-         ORDER BY attestation_id
-         LIMIT 2;
-        """,
-        receipt_run_id=receipt_run_id,
-        build_id=build_id,
-    )
-    if len(consumption_rows) != 1:
-        reason = "missing" if not consumption_rows else "ambiguous"
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_consumption_" + reason)
-    return _pagination_checkpoint_row_mapping(consumption_rows[0])
-
-
-async def _assert_replay_owner(
-    schema: str,
-    receipt_run_id: str,
-    requested_run_id: str,
-) -> None:
-    """Verify a cross-run replay names one terminal importer owner."""
-    if receipt_run_id == requested_run_id:
-        return
-    owner_row = await db.first(
-        f"SELECT run_id, importer, status FROM "
-        f"{_unscoped_qt(schema, ImportRun.__tablename__)} "
-        "WHERE run_id = :receipt_run_id;",
-        receipt_run_id=receipt_run_id,
-    )
-    owner_by_field = _pagination_checkpoint_row_mapping(owner_row) if owner_row is not None else {}
-    if (
-        owner_by_field.get("run_id") != receipt_run_id
-        or owner_by_field.get("importer") != "provider-directory-fhir"
-        or owner_by_field.get("status")
-        not in {
-            "succeeded",
-            "failed",
-            "canceled",
-            "cancelled",
-            "dead_letter",
-        }
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_competing_owner")
-
-
-def _replay_capacity_artifacts(
-    consumption: Mapping[str, Any],
-    receipt: Mapping[str, Any],
-    execution: ProviderDirectoryProfileExecution,
-    *,
-    relations: Mapping[str, Any] | None = None,
-) -> tuple[
-    profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    VerifiedDatabaseCapacityLease,
-]:
-    """Verify the immutable receipt geometry and its consumed lease."""
-    geometry = _provider_directory_profile_replay_geometry(receipt, execution, relations=relations)
-    _assert_provider_directory_profile_replay_receipt(
-        consumption,
-        receipt,
-        execution,
-        geometry,
-    )
-    lease = _verified_provider_directory_profile_replay_lease(
-        consumption,
-        receipt,
-        geometry,
-    )
-    return geometry, lease
-
-
-async def _replay_serving_state(
-    schema: str,
-    execution: ProviderDirectoryProfileExecution,
-    receipt: Mapping[str, Any],
-) -> _ProviderDirectoryProfileServingState:
-    """Verify and return the serving generation named by the receipt."""
-    serving_row_raw = await db.first(
-        f"SELECT * FROM {_provider_directory_profile_serving_generation_ref(schema)} WHERE singleton_key = 'global';"
-    )
-    if serving_row_raw is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_serving_missing")
-    serving_row = _pagination_checkpoint_row_mapping(serving_row_raw)
-    serving = _provider_directory_profile_serving_state_from_row(serving_row)
-    source_vector, source_context_vector = await _provider_directory_profile_replay_source_context(execution)
-    _assert_provider_directory_profile_replay_serving(
-        serving,
-        serving_row,
-        receipt,
-        execution,
-        source_vector,
-        source_context_vector,
-    )
-    return serving
-
-
-async def _assert_replay_database(
-    schema: str,
-    serving: _ProviderDirectoryProfileServingState,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-    lease: VerifiedDatabaseCapacityLease,
-) -> None:
-    """Verify retained replay still addresses the authorized logical targets."""
-    database_identity = await _provider_directory_profile_capacity_database_identity(
-        schema,
-        serving,
-    )
-    for role, retained in geometry.relations.items():
-        if role not in database_identity.relations:
-            continue
-        current = database_identity.relations[role]
-        if any(current[name] != retained[name] for name in ("schema", "name")):
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_target_changed")
-
-
-def _assert_replay_timeline(
-    consumption: Mapping[str, Any],
-    receipt: Mapping[str, Any],
-    lease: VerifiedDatabaseCapacityLease,
-) -> None:
-    """Verify acceptance, commit, deadline, and expiry remain ordered."""
-    committed_at = _provider_directory_profile_replay_timestamp(
-        receipt.get("committed_at"),
-        "committed_at",
-    )
-    accepted_at = _provider_directory_profile_replay_timestamp(
-        consumption.get("accepted_at"),
-        "accepted_at",
-    )
-    if not (accepted_at <= committed_at < lease.max_build_deadline <= lease.expires_at):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_timeline_invalid")
-
-
-async def _committed_replay_result(
-    schema: str,
-    consumption_ref: str,
-    run_id: str,
-    execution: ProviderDirectoryProfileExecution,
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> dict[str, Any] | None:
-    """Verify one committed replay within the caller's read transaction."""
-    await _replay_control_run(schema, run_id)
-    current_consumption_row = await _replay_current_consumption(
-        consumption_ref,
-        run_id,
-    )
-    receipt = await _replay_exact_receipt(
-        schema,
-        execution,
-        current_consumption_row,
-    )
-    if receipt is None:
-        return None
-    receipt_run_id = _provider_directory_profile_replay_receipt_owner_run_id(receipt)
-    if receipt_run_id != run_id and current_consumption_row is not None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_current_consumption_conflict")
-    consumption = await _replay_bound_consumption(
-        consumption_ref,
-        receipt_run_id,
-        receipt.get("build_id"),
-    )
-    await _assert_replay_owner(schema, receipt_run_id, run_id)
-    serving = await _replay_serving_state(schema, execution, receipt)
-    database = await _provider_directory_profile_capacity_database_identity(schema, serving)
-    geometry, lease = _replay_capacity_artifacts(consumption, receipt, execution, relations=database.relations)
-    await _assert_replay_database(schema, serving, geometry, lease)
-    _assert_replay_timeline(consumption, receipt, lease)
-    if not await _is_provider_directory_dataset_cutover_committed(fence):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_replay_dataset_pointer_changed")
-    return _provider_directory_profile_replay_metrics(
-        receipt,
-        serving,
-        geometry,
-        lease,
-        receipt_run_id,
-        run_id,
-    )
-
-
-async def _provider_directory_profile_committed_run_replay(
-    *,
-    run_id: str | None,
-    control_run_id: str | None,
-    execution: ProviderDirectoryProfileExecution,
-    fence: ProviderDirectoryArtifactDatasetFence,
-) -> dict[str, Any] | None:
-    """Return an exact committed generation result without new admission."""
-
-    if (
-        run_id is None
-        or control_run_id is None
-        or run_id != control_run_id
-        or re.fullmatch(r"run_[0-9a-f]{32}", run_id) is None
-    ):
-        return None
-    schema = _schema()
-    consumption_ref = _unscoped_qt(
-        schema,
-        ProviderDirectoryProfileCapacityLeaseConsumption.__tablename__,
-    )
-    async with db.transaction():
-        await db.status("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
-        replay = (
-            profile_initial.committed_replay
-            if profile_initial_contract.execution_initial_requested(execution)
-            else None
-        )
-        if replay is not None:
-            return await replay(sys.modules[__name__], schema, consumption_ref, run_id, execution, fence)
-        return await _committed_replay_result(
-            schema,
-            consumption_ref,
-            run_id,
-            execution,
-            fence,
-        )
-
-
-def _expected_profile_capacity_identity(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    geometry: profile_capacity.ProviderDirectoryProfileCapacityGeometry,
-) -> dict[str, Any]:
-    """Return identity fields signed by the admitted capacity geometry."""
-    return {
-        "run_id": admission.run_id,
-        "build_id": admission.build_id,
-        "selection_proof_id": geometry.selection_proof_id,
-        "profile_schema_version": geometry.profile_schema_version,
-        "profile_strategy_version": geometry.profile_strategy_version,
-        "executable_plan_hash": geometry.executable_plan_hash,
-        "profile_as_of": geometry.profile_as_of,
-        "materialization_mode": geometry.materialization_mode,
-        "current_source_vector_hash": (geometry.current_source_vector_hash),
-        "desired_source_vector_hash": (geometry.desired_source_vector_hash),
-        "current_context_vector_hash": (geometry.current_context_vector_hash),
-        "desired_context_vector_hash": (geometry.desired_context_vector_hash),
-        "targets": {
-            role: {name: geometry.relations[role + "_target"][name] for name in ("schema", "name")}
-            for role in ("evidence", "profile")
-        },
-        "evidence_wave_count": geometry.evidence_wave_count,
-        "compact_wave_count": geometry.compact_wave_count,
-        "evidence_worker_count": geometry.evidence_worker_count,
-        "compact_worker_count": geometry.compact_worker_count,
-    }
-
-
-def _observed_profile_capacity_identity(
-    build: _ProviderDirectoryProfileBuild,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-) -> dict[str, Any]:
-    """Return the resolved build fields that must match admission."""
-    batch_plan = build.batch_plan
-    return {
-        "run_id": build.owner_run_id,
-        "build_id": _provider_directory_profile_build_id(build),
-        "selection_proof_id": build.selection_proof_id,
-        "profile_schema_version": (profile_artifact.PROFILE_SCHEMA_VERSION),
-        "profile_strategy_version": (profile_artifact.PROFILE_BUILD_STRATEGY_VERSION),
-        "executable_plan_hash": (batch_plan.fingerprint if batch_plan is not None else None),
-        "profile_as_of": build.profile_as_of,
-        "materialization_mode": build.materialization_mode,
-        "current_source_vector_hash": build.current_source_vector_hash,
-        "desired_source_vector_hash": build.desired_source_vector_hash,
-        "current_context_vector_hash": (build.current_source_context_vector_hash),
-        "desired_context_vector_hash": (build.desired_source_context_vector_hash),
-        "targets": _profile_build_target_coordinates(build),
-        "evidence_wave_count": (len(batch_plan.evidence_waves) if batch_plan is not None else -1),
-        "compact_wave_count": (len(batch_plan.compact_waves) if batch_plan is not None else -1),
-        "evidence_worker_count": (
-            _provider_directory_profile_max_wave_width(batch_plan.evidence_waves) if batch_plan is not None else -1
-        ),
-        "compact_worker_count": (
-            _provider_directory_profile_max_wave_width(batch_plan.compact_waves) if batch_plan is not None else -1
-        ),
-    }
-
-
-def _assert_provider_directory_profile_capacity_build(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    build: _ProviderDirectoryProfileBuild,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-) -> None:
-    """Bind the resolved build and target locks to the admitted geometry."""
-    geometry = profile_capacity.revalidate_capacity_geometry(admission.geometry)
-    execution = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get()
-    expected_identity_by_name = _expected_profile_capacity_identity(
-        admission,
-        geometry,
-    )
-    observed_identity_by_name = _observed_profile_capacity_identity(
-        build,
-        evidence_build_fence,
-        profile_build_fence,
-    )
-    if expected_identity_by_name != observed_identity_by_name or (
-        execution is None or execution.attestation.profile_input_digest != geometry.profile_input_digest
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_build_identity_changed")
-    admitted_geometry_identity = (
-        "verified",
-        profile_capacity.capacity_geometry_hash(geometry),
-        profile_capacity.canonical_capacity_geometry_json(geometry),
-    )
-    if (
-        _provider_directory_profile_capacity_geometry_identity(
-            status=build.capacity_geometry_status,
-            geometry_hash=build.capacity_geometry_hash,
-            geometry_json=build.capacity_geometry_json,
-        )
-        != admitted_geometry_identity
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_capacity_build_geometry_changed")
-
-
-_PROFILE_EVIDENCE_PROGRESS_PHASE = "provider-directory profile evidence batches"
-_PROFILE_COMPACT_PROGRESS_PHASE = "provider-directory profile compact NPI batches"
-_PROFILE_PARENT_PROGRESS_DONE = 4
-_PROFILE_PARENT_PROGRESS_TOTAL = 7
-_PROFILE_ROLE_RESOURCE_BUCKET_SCHEME = "hashtextextended-role-resource-id-seed0-positive-mod-v1"
-_PROFILE_AFFILIATION_RESOURCE_BUCKET_SCHEME = "hashtextextended-affiliation-resource-id-seed0-positive-mod-v1"
-_PROVIDER_DIRECTORY_PROFILE_BUCKET_SCHEMES_BY_FACT_TYPE = {
-    "affiliation": (_PROFILE_ROLE_RESOURCE_BUCKET_SCHEME,),
-    "organization": (
-        _PROFILE_ROLE_RESOURCE_BUCKET_SCHEME,
-        _PROFILE_AFFILIATION_RESOURCE_BUCKET_SCHEME,
-    ),
-    "plan_membership": (_PROFILE_AFFILIATION_RESOURCE_BUCKET_SCHEME,),
-}
-_PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES = tuple(_PROVIDER_DIRECTORY_PROFILE_BUCKET_SCHEMES_BY_FACT_TYPE)
-_PROVIDER_DIRECTORY_PROFILE_DELTA_COMPATIBLE_STRATEGIES = frozenset(
-    {
-        "source-fact-role32-npi5m-v1",
-        "source-fact-role32-org32-npi5m-v3",
-        "source-fact-role32-org32-membership32-npi5m-v4",
-        "source-fact-role32-org32-member32-dataset-pract-auth-npi5m-v5",
-        profile_artifact.PROFILE_BUILD_STRATEGY_VERSION,
-    }
-)
-
-
-def _provider_directory_profile_window_size(
-    setting_label: str,
-    default_value: int,
-    *,
-    override: int | None = None,
-) -> int:
-    is_explicitly_configured = override is not None
-    requested_workers = default_value if override is None else override
-    if requested_workers < 1:
-        raise RuntimeError("provider_directory_positive_config_invalid:" + setting_label)
-    admitted_workers = min(
-        MAX_PROVIDER_DIRECTORY_PROFILE_WINDOW_SIZE,
-        _provider_directory_database_pool_capacity() - 4,
-    )
-    if admitted_workers < 1 or (is_explicitly_configured and requested_workers > admitted_workers):
-        raise RuntimeError("provider_directory_profile_worker_capacity_exceeded:" + setting_label)
-    return min(requested_workers, admitted_workers)
-
-
-def _provider_directory_profile_evidence_window_size() -> int:
-    return _provider_directory_profile_window_size(
-        "profile_evidence_workers",
-        DEFAULT_PROVIDER_DIRECTORY_PROFILE_EVIDENCE_WINDOW_SIZE,
-        override=PROFILE_EVIDENCE_WORKERS_OVERRIDE,
-    )
-
-
-def _provider_directory_profile_compact_window_size() -> int:
-    return _provider_directory_profile_window_size(
-        "profile_compact_workers",
-        DEFAULT_PROVIDER_DIRECTORY_PROFILE_COMPACT_WINDOW_SIZE,
-        override=PROFILE_COMPACT_WORKERS_OVERRIDE,
-    )
-
-
-def _profile_batch_detail_by_name(
-    batch: (_ProviderDirectoryProfileEvidenceBatch | _ProviderDirectoryProfileCompactBatch | None),
-) -> dict[str, Any]:
-    if isinstance(batch, _ProviderDirectoryProfileEvidenceBatch):
-        bucket_schemes = _PROVIDER_DIRECTORY_PROFILE_BUCKET_SCHEMES_BY_FACT_TYPE.get(
-            str(batch.fact_type or ""),
-            (),
-        )
-        return {
-            "batch_kind": batch.kind,
-            "source_id": batch.source_id,
-            "fact_type": batch.fact_type,
-            "role_bucket": batch.role_bucket,
-            "role_bucket_count": batch.role_bucket_count,
-            "resource_bucket": batch.role_bucket,
-            "resource_bucket_count": batch.role_bucket_count,
-            "bucket_schemes": list(bucket_schemes),
-        }
-    if isinstance(batch, _ProviderDirectoryProfileCompactBatch):
-        return {
-            "batch_kind": batch.kind,
-            "npi_start": batch.npi_start,
-            "npi_end": batch.npi_end,
-        }
-    return {}
-
-
-def _provider_directory_profile_build_id(
-    build: _ProviderDirectoryProfileBuild,
-) -> str:
-    return build.build_id or build.generation_id
-
-
-def _provider_directory_profile_overall_pct(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    phase: str,
-    completed_batches: int,
-    total_batches: int,
-) -> float:
-    """Map nested profile batches into publishing-artifact step four."""
-
-    if build.batch_plan is not None:
-        evidence_total = len(build.batch_plan.evidence_batches)
-        profile_total = len(build.batch_plan.compact_batches)
-    else:
-        evidence_total = total_batches
-        profile_total = total_batches
-    combined_total = max(evidence_total + profile_total, 1)
-    if phase == "evidence":
-        combined_done = min(completed_batches, evidence_total)
-    elif phase == "profile":
-        combined_done = evidence_total + min(
-            completed_batches,
-            profile_total,
-        )
-    else:
-        raise ValueError(f"unsupported profile progress phase: {phase}")
-    nested_fraction = combined_done / combined_total
-    overall_done = _PROFILE_PARENT_PROGRESS_DONE + nested_fraction
-    return round(
-        (overall_done / _PROFILE_PARENT_PROGRESS_TOTAL) * 100,
-        2,
-    )
-
-
-async def _mark_provider_directory_profile_batch_progress(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    phase: str,
-    completed_batches: int,
-    total_batches: int,
-    resumed_from_batch: int,
-    batch: (_ProviderDirectoryProfileEvidenceBatch | _ProviderDirectoryProfileCompactBatch | None) = None,
-) -> None:
-    """Project one checkpoint boundary through the existing run status path."""
-
-    phase_labels_by_name = {
-        "evidence": _PROFILE_EVIDENCE_PROGRESS_PHASE,
-        "profile": _PROFILE_COMPACT_PROGRESS_PHASE,
-    }
-    phase_label = phase_labels_by_name.get(phase)
-    if phase_label is None:
-        raise ValueError(f"unsupported profile progress phase: {phase}")
-    details_by_name: dict[str, Any] = {
-        "_progress_unit": "batches",
-        "profile_build_id": _provider_directory_profile_build_id(build),
-        "profile_generation_id": build.generation_id,
-        "profile_batch_phase": phase,
-        "completed_batches": completed_batches,
-        "total_batches": total_batches,
-        "resumed_from_batch": resumed_from_batch,
-        "stage_pct": round(
-            (completed_batches / max(total_batches, 1)) * 100,
-            2,
-        ),
-        "overall_parent_done": _PROFILE_PARENT_PROGRESS_DONE,
-        "overall_parent_total": _PROFILE_PARENT_PROGRESS_TOTAL,
-    }
-    details_by_name.update(_profile_batch_detail_by_name(batch))
-    await _mark_provider_directory_progress(
-        build.owner_run_id,
-        phase=phase_label,
-        details=_provider_directory_progress_details(
-            details_by_name, stage_ordinal=PROVIDER_DIRECTORY_PROGRESS_STAGE_PUBLISH
-        ),
-        done=completed_batches,
-        total=total_batches,
-        overall_pct=_provider_directory_profile_overall_pct(
-            build,
-            phase=phase,
-            completed_batches=completed_batches,
-            total_batches=total_batches,
-        ),
-        message=(f"{phase_label}; {completed_batches} of {total_batches} complete"),
-    )
-
-
-def _provider_directory_profile_evidence_batches(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    has_existing_artifacts: bool,
-) -> tuple[_ProviderDirectoryProfileEvidenceBatch, ...]:
-    return _provider_directory_profile_build_plan(
-        build,
-        has_existing_artifacts=has_existing_artifacts,
-    ).evidence_batches
-
-
-def _provider_directory_profile_compact_batches(
-    *,
-    source_ids: Iterable[str],
-    retained_source_ids: Iterable[str],
-    dataset_ids: Iterable[str],
-    has_existing_artifacts: bool,
-    npi_batch_size: int,
-) -> tuple[_ProviderDirectoryProfileCompactBatch, ...]:
-    return _provider_directory_profile_batch_plan(
-        source_ids,
-        retained_source_ids,
-        dataset_ids,
-        has_existing_artifacts=has_existing_artifacts,
-        npi_batch_size=npi_batch_size,
-    ).compact_batches
-
-
-def _provider_directory_profile_npi_ranges(
-    npi_batch_size: int,
-) -> tuple[tuple[int, int], ...]:
-    if npi_batch_size < 1:
-        raise ValueError("profile NPI batch size must be positive")
-    if npi_batch_size < profile_artifact.PROFILE_NPI_BATCH_SIZE:
-        raise ValueError("profile NPI batch size is below the bounded minimum")
-    return tuple(
-        (
-            npi_start,
-            min(npi_start + npi_batch_size, profile_artifact.NPI_MAX + 1),
-        )
-        for npi_start in range(
-            profile_artifact.NPI_MIN,
-            profile_artifact.NPI_MAX + 1,
-            npi_batch_size,
-        )
-    )
-
-
-def _is_profile_copy_batch_required(
-    *,
-    source_ids: Iterable[str],
-    retained_source_ids: Iterable[str],
-    has_existing_artifacts: bool,
-) -> bool:
-    return has_existing_artifacts and bool(set(retained_source_ids) - set(source_ids))
-
-
-def _provider_directory_profile_evidence_plan(
-    source_ids: tuple[str, ...],
-    dataset_ids: tuple[str, ...],
-    *,
-    include_copy_batch: bool,
-) -> tuple[_ProviderDirectoryProfileEvidenceBatch, ...]:
-    batches: list[_ProviderDirectoryProfileEvidenceBatch] = []
-    if include_copy_batch:
-        batches.append(_ProviderDirectoryProfileEvidenceBatch(kind="copy"))
-    for source_id, dataset_id in zip(source_ids, dataset_ids, strict=True):
-        for fact_type in profile_artifact.PROFILE_EVIDENCE_FACT_TYPES:
-            role_bucket_count = (
-                profile_artifact.PROFILE_AFFILIATION_ROLE_BUCKETS
-                if fact_type in _PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES
-                else 1
-            )
-            batches.extend(
-                _ProviderDirectoryProfileEvidenceBatch(
-                    kind="fact",
-                    source_id=source_id,
-                    dataset_id=dataset_id,
-                    fact_type=fact_type,
-                    role_bucket_count=role_bucket_count,
-                    role_bucket=role_bucket,
-                )
-                for role_bucket in range(role_bucket_count)
-            )
-    return tuple(batches)
-
-
-def _provider_directory_profile_compact_plan(
-    npi_batch_size: int,
-    *,
-    include_copy_batch: bool,
-    compact_ranges: tuple[tuple[int, int], ...] | None = None,
-) -> tuple[_ProviderDirectoryProfileCompactBatch, ...]:
-    return profile_batch_geometry.compact_plan(
-        sys.modules[__name__], npi_batch_size, include_copy_batch=include_copy_batch, compact_ranges=compact_ranges
-    )
-
-
-def _provider_directory_profile_plan_waves(
-    batches: tuple[_ProviderDirectoryProfileEvidenceBatch | _ProviderDirectoryProfileCompactBatch, ...],
-    *,
-    window_size: int,
-    source_bounded: bool,
-) -> tuple[tuple[int, int], ...]:
-    return profile_batch_geometry.plan_waves(
-        sys.modules[__name__], batches, window_size=window_size, source_bounded=source_bounded
-    )
-
-
-def _profile_evidence_sql_contracts() -> dict[str, str]:
-    """Return evidence insert and count SQL for every frozen fact type."""
-    evidence_refs_by_name = {
-        "target_ref": "profile_delta_target",
-        "source_ref": "profile_source",
-        "practitioner_ref": "profile_practitioner",
-        "role_ref": "profile_role",
-        "organization_ref": "profile_organization",
-        "affiliation_ref": "profile_affiliation",
-        "affiliation_organization_ref": "profile_affiliation_edge",
-        "service_ref": "profile_service",
-        "endpoint_ref": "profile_endpoint",
-    }
-    evidence_sql_by_name = {
-        "evidence_" + fact_type: (
-            _PROFILE_EVIDENCE_INSERT_SQL_CONTRACT(
-                **evidence_refs_by_name,
-                fact_type=fact_type,
-                role_bucket_count=(
-                    profile_artifact.PROFILE_AFFILIATION_ROLE_BUCKETS
-                    if fact_type in _PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES
-                    else 1
-                ),
-                role_bucket=0,
-            )
-        )
-        for fact_type in profile_artifact.PROFILE_EVIDENCE_FACT_TYPES
-    }
-    evidence_sql_by_name.update(
-        {
-            "evidence_count_" + fact_type: (
-                _PROFILE_EVIDENCE_COUNT_SQL_CONTRACT(
-                    **evidence_refs_by_name,
-                    fact_type=fact_type,
-                    role_bucket_count=(
-                        profile_artifact.PROFILE_AFFILIATION_ROLE_BUCKETS
-                        if fact_type in _PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES
-                        else 1
-                    ),
-                    role_bucket=0,
-                )
-            )
-            for fact_type in profile_artifact.PROFILE_EVIDENCE_FACT_TYPES
-        }
-    )
-    return evidence_sql_by_name
-
-
-def _profile_compact_sql_contracts() -> dict[str, str]:
-    """Return compact, copy, and affected-NPI SQL identity inputs."""
-    return {
-        "compact_delta": _PROFILE_INSERT_SQL_CONTRACT(
-            evidence_ref="profile_combined_evidence",
-            target_ref="profile_delta",
-            old_evidence_ref="profile_evidence",
-            rebuild_all=False,
-            npi_start=profile_artifact.NPI_MIN,
-            npi_end=(profile_artifact.NPI_MIN + profile_artifact.PROFILE_NPI_BATCH_SIZE),
-        ),
-        "compact_source_delta": _PROFILE_DELTA_INSERT_SQL_CONTRACT(
-            current_evidence_ref="profile_evidence",
-            delta_evidence_ref="profile_delta_evidence",
-            affected_npi_ref="profile_affected_npi",
-            target_ref="profile_delta",
-            npi_start=profile_artifact.NPI_MIN,
-            npi_end=(profile_artifact.NPI_MIN + profile_artifact.PROFILE_NPI_BATCH_SIZE),
-        ),
-        "copy_evidence": _PROFILE_COPY_EVIDENCE_SQL_CONTRACT(
-            source_ref="profile_evidence",
-            target_ref="profile_evidence_stage",
-        ),
-        "copy_profile": _PROFILE_COPY_PROFILES_SQL_CONTRACT(
-            profile_source_ref="profile",
-            evidence_source_ref="profile_evidence",
-            evidence_stage_ref="profile_evidence_stage",
-            profile_stage_ref="profile_stage",
-        ),
-        "affected_npi_source": (
-            _PROFILE_AFFECTED_NPI_SOURCE_SQL_CONTRACT(
-                evidence_ref="profile_evidence",
-                affected_npi_ref="profile_affected_npi",
-            )
-        ),
-        "affected_npi_delta": (
-            _PROFILE_AFFECTED_NPI_DELTA_SQL_CONTRACT(
-                evidence_stage_ref="profile_delta_evidence",
-                affected_npi_ref="profile_affected_npi",
-            )
-        ),
-    }
-
-
-def _provider_directory_profile_sql_contract_hashes() -> dict[str, str]:
-    """Return hashes for every SQL contract bound into profile identity."""
-    sql_by_name = _profile_evidence_sql_contracts()
-    sql_by_name.update(_profile_compact_sql_contracts())
-    sql_by_name.update(profile_compact_inventory.sql_contracts())
-    from process.provider_directory_profile_control_maintenance import SQL_CONTRACT
-
-    sql_by_name["control_maintenance_fence"] = SQL_CONTRACT
-    return {
-        sql_name: hashlib.sha256(sql_text.encode("utf-8")).hexdigest()
-        for sql_name, sql_text in sorted(sql_by_name.items())
-    }
-
-
-def _validate_provider_directory_profile_batch_scope(
-    selected_sources: tuple[str, ...],
-    retained_sources: tuple[str, ...],
-    selected_datasets: tuple[str, ...],
-) -> None:
-    if len(selected_sources) != len(selected_datasets):
-        raise RuntimeError("provider_directory_profile_source_dataset_cardinality_changed")
-    if len(set(selected_sources)) != len(selected_sources):
-        raise RuntimeError("provider_directory_profile_selected_source_ids_not_unique")
-    if len(set(retained_sources)) != len(retained_sources):
-        raise RuntimeError("provider_directory_profile_retained_source_ids_not_unique")
-    if len(set(selected_datasets)) != len(selected_datasets):
-        raise RuntimeError("provider_directory_profile_selected_dataset_ids_not_unique")
-    if not set(selected_sources).issubset(retained_sources):
-        raise RuntimeError("provider_directory_profile_selected_sources_not_retained")
-
-
-def _validate_profile_batch_plan_options(
-    options: _ProviderDirectoryProfileBatchPlanOptions,
-) -> None:
-    """Require a supported materialization mode and complete delta hashes."""
-    profile_batch_geometry.validate_compact_ranges(
-        sys.modules[__name__], options.npi_batch_size, options.compact_ranges
-    )
-    if options.materialization_mode not in {"full_swap", "source_delta"}:
-        raise ValueError("unsupported Provider Directory Profile materialization mode")
-    if options.materialization_mode == "source_delta" and (
-        options.current_source_vector_hash is None
-        or options.desired_source_vector_hash is None
-        or options.current_source_context_vector_hash is None
-        or options.desired_source_context_vector_hash is None
-    ):
-        raise ValueError("profile source delta requires source and context-vector hashes")
-
-
-def _profile_batch_window_sizes(
-    options: _ProviderDirectoryProfileBatchPlanOptions,
-) -> tuple[int, int]:
-    """Resolve and validate evidence and compact wave sizes."""
-    evidence_window_size = (
-        options.evidence_window_size
-        if options.evidence_window_size is not None
-        else _provider_directory_profile_evidence_window_size()
-    )
-    compact_window_size = (
-        options.compact_window_size
-        if options.compact_window_size is not None
-        else _provider_directory_profile_compact_window_size()
-    )
-    for phase_name, window_size in (
-        ("evidence", evidence_window_size),
-        ("compact", compact_window_size),
-    ):
-        if not 1 <= window_size <= (MAX_PROVIDER_DIRECTORY_PROFILE_WINDOW_SIZE):
-            raise ValueError(f"profile {phase_name} window size is outside the configured range")
-    return evidence_window_size, compact_window_size
-
-
-def _profile_batch_execution(
-    selected_sources: tuple[str, ...],
-    retained_sources: tuple[str, ...],
-    selected_datasets: tuple[str, ...],
-    has_existing_artifacts: bool,
-    options: _ProviderDirectoryProfileBatchPlanOptions,
-) -> _ProviderDirectoryProfileBatchExecution:
-    """Build bounded batch series and their immutable execution waves."""
-    _validate_profile_batch_plan_options(options)
-    normalized_removed_source_ids = tuple(sorted(set(options.removed_source_ids)))
-    include_copy_batch = options.materialization_mode == "full_swap" and _is_profile_copy_batch_required(
-        source_ids=selected_sources,
-        retained_source_ids=retained_sources,
-        has_existing_artifacts=has_existing_artifacts,
-    )
-    evidence_batches = _provider_directory_profile_evidence_plan(
-        selected_sources,
-        selected_datasets,
-        include_copy_batch=include_copy_batch,
-    )
-    compact_batches = (
-        ()
-        if (
-            options.materialization_mode == "source_delta"
-            and not selected_sources
-            and not normalized_removed_source_ids
-        )
-        else _provider_directory_profile_compact_plan(
-            options.npi_batch_size,
-            include_copy_batch=include_copy_batch,
-            compact_ranges=options.compact_ranges,
-        )
-    )
-    evidence_window_size, compact_window_size = _profile_batch_window_sizes(options)
-    return _ProviderDirectoryProfileBatchExecution(
-        include_copy_batch=include_copy_batch,
-        evidence_batches=evidence_batches,
-        compact_batches=compact_batches,
-        evidence_window_size=evidence_window_size,
-        compact_window_size=compact_window_size,
-        evidence_waves=_provider_directory_profile_plan_waves(
-            evidence_batches,
-            window_size=evidence_window_size,
-            source_bounded=True,
-        ),
-        compact_waves=_provider_directory_profile_plan_waves(
-            compact_batches,
-            window_size=compact_window_size,
-            source_bounded=False,
-        ),
-        removed_source_ids=normalized_removed_source_ids,
-    )
-
-
-def _profile_batch_plan_payload(
-    selected_sources: tuple[str, ...],
-    retained_sources: tuple[str, ...],
-    selected_datasets: tuple[str, ...],
-    has_existing_artifacts: bool,
-    options: _ProviderDirectoryProfileBatchPlanOptions,
-    execution: _ProviderDirectoryProfileBatchExecution,
-) -> dict[str, Any]:
-    """Return the canonical executable-plan identity payload."""
-    return {
-        "contract": "provider-directory-profile-executable-plan-v3",
-        "materialization_mode": options.materialization_mode,
-        "has_existing_artifacts": has_existing_artifacts,
-        "include_copy_batch": execution.include_copy_batch,
-        "evidence_window_size": execution.evidence_window_size,
-        "compact_window_size": execution.compact_window_size,
-        "evidence_waves": execution.evidence_waves,
-        "compact_waves": execution.compact_waves,
-        "current_source_vector_hash": options.current_source_vector_hash,
-        "desired_source_vector_hash": options.desired_source_vector_hash,
-        "current_source_context_vector_hash": (options.current_source_context_vector_hash),
-        "desired_source_context_vector_hash": (options.desired_source_context_vector_hash),
-        "removed_source_ids": execution.removed_source_ids,
-        "sql_contract_hashes": (_provider_directory_profile_sql_contract_hashes()),
-        "bucket_schemes_by_fact_type": (_PROVIDER_DIRECTORY_PROFILE_BUCKET_SCHEMES_BY_FACT_TYPE),
-        "role_bucket_fact_types": (_PROVIDER_DIRECTORY_PROFILE_ROLE_BUCKET_FACT_TYPES),
-        "selected_source_dataset_pairs": [
-            {"source_id": source_id, "dataset_id": dataset_id}
-            for source_id, dataset_id in zip(
-                selected_sources,
-                selected_datasets,
-                strict=True,
-            )
-        ],
-        "retained_source_ids": retained_sources,
-        "evidence_batches": [asdict(batch) for batch in execution.evidence_batches],
-        "compact_batches": [asdict(batch) for batch in execution.compact_batches],
-    }
-
-
-def _profile_batch_plan_result(
-    has_existing_artifacts: bool,
-    options: _ProviderDirectoryProfileBatchPlanOptions,
-    execution: _ProviderDirectoryProfileBatchExecution,
-    payload_by_name: Mapping[str, Any],
-) -> _ProviderDirectoryProfileBatchPlan:
-    """Return the immutable plan from its execution series and payload."""
-    return _ProviderDirectoryProfileBatchPlan(
-        has_existing_artifacts=has_existing_artifacts,
-        include_copy_batch=execution.include_copy_batch,
-        evidence_batches=execution.evidence_batches,
-        compact_batches=execution.compact_batches,
-        fingerprint=_identity_hash(payload_by_name),
-        evidence_window_size=execution.evidence_window_size,
-        compact_window_size=execution.compact_window_size,
-        evidence_waves=execution.evidence_waves,
-        compact_waves=execution.compact_waves,
-        materialization_mode=options.materialization_mode,
-        current_source_vector_hash=options.current_source_vector_hash,
-        desired_source_vector_hash=options.desired_source_vector_hash,
-        current_source_context_vector_hash=(options.current_source_context_vector_hash),
-        desired_source_context_vector_hash=(options.desired_source_context_vector_hash),
-        removed_source_ids=execution.removed_source_ids,
-    )
-
-
-def _provider_directory_profile_batch_plan(
-    source_ids: Iterable[str],
-    retained_source_ids: Iterable[str],
-    dataset_ids: Iterable[str],
-    *,
-    has_existing_artifacts: bool,
-    **plan_options: Any,
-) -> _ProviderDirectoryProfileBatchPlan:
-    """Build the immutable bounded evidence and compact execution plan."""
-    selected_sources = tuple(source_ids)
-    retained_sources = tuple(retained_source_ids)
-    selected_datasets = tuple(dataset_ids)
-    _validate_provider_directory_profile_batch_scope(
-        selected_sources,
-        retained_sources,
-        selected_datasets,
-    )
-    options = _ProviderDirectoryProfileBatchPlanOptions(**plan_options)
-    execution = _profile_batch_execution(
-        selected_sources,
-        retained_sources,
-        selected_datasets,
-        has_existing_artifacts,
-        options,
-    )
-    payload_by_name = _profile_batch_plan_payload(
-        selected_sources,
-        retained_sources,
-        selected_datasets,
-        has_existing_artifacts,
-        options,
-        execution,
-    )
-    return _profile_batch_plan_result(
-        has_existing_artifacts,
-        options,
-        execution,
-        payload_by_name,
-    )
-
-
-def _provider_directory_profile_build_plan(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    has_existing_artifacts: bool,
-    npi_batch_size: int = profile_artifact.PROFILE_NPI_BATCH_SIZE,
-) -> _ProviderDirectoryProfileBatchPlan:
-    if build.batch_plan is not None and npi_batch_size == profile_artifact.PROFILE_NPI_BATCH_SIZE:
-        if build.batch_plan.has_existing_artifacts is not has_existing_artifacts:
-            raise RuntimeError("provider_directory_profile_artifact_presence_changed")
-        return build.batch_plan
-    return _provider_directory_profile_batch_plan(
-        build.source_ids,
-        build.retained_source_ids,
-        build.dataset_ids,
-        has_existing_artifacts=has_existing_artifacts,
-        npi_batch_size=npi_batch_size,
-        materialization_mode=build.materialization_mode,
-        current_source_vector_hash=build.current_source_vector_hash,
-        desired_source_vector_hash=build.desired_source_vector_hash,
-        current_source_context_vector_hash=(build.current_source_context_vector_hash),
-        desired_source_context_vector_hash=(build.desired_source_context_vector_hash),
-        removed_source_ids=build.removed_source_ids,
-    )
-
-
-def _is_profile_checkpoint_geometry_matching(
-    checkpoint_map: Mapping[str, Any],
-    *,
-    build: _ProviderDirectoryProfileBuild,
-) -> bool:
-    """Require totals and executable geometry to match the frozen plan."""
-    batch_plan = build.batch_plan or _provider_directory_profile_build_plan(
-        build,
-        has_existing_artifacts=bool(checkpoint_map.get("has_existing_artifacts")),
-    )
-    try:
-        evidence_total_batches = int(checkpoint_map.get("evidence_total_batches"))
-        profile_total_batches = int(checkpoint_map.get("profile_total_batches"))
-        observed_capacity_geometry = _provider_directory_profile_capacity_geometry_identity(
-            status=checkpoint_map.get("capacity_geometry_status"),
-            geometry_hash=checkpoint_map.get("capacity_geometry_hash"),
-            geometry_json=checkpoint_map.get("capacity_geometry_json"),
-        )
-        expected_capacity_geometry = _provider_directory_profile_capacity_geometry_identity(
-            status=build.capacity_geometry_status,
-            geometry_hash=build.capacity_geometry_hash,
-            geometry_json=build.capacity_geometry_json,
-        )
-    except TypeError, ValueError, RuntimeError:
-        return False
-    return (
-        _clean_text(checkpoint_map.get("executable_plan_hash")) == batch_plan.fingerprint
-        and _clean_text(checkpoint_map.get("materialization_mode")) == build.materialization_mode
-        and evidence_total_batches == len(batch_plan.evidence_batches)
-        and profile_total_batches == len(batch_plan.compact_batches)
-        and observed_capacity_geometry == expected_capacity_geometry
-    )
-
-
-def _provider_directory_profile_build_ref(
-    build: _ProviderDirectoryProfileBuild,
-    table_name: str,
-) -> str:
-    return _unscoped_qt(build.schema, table_name)
-
-
-def _canonical_profile_datasets(
-    datasets: Iterable[ProviderDirectoryArtifactDataset],
-) -> list[dict[str, Any]]:
-    """Return full dataset records in deterministic identity order."""
-    return sorted(
-        (
-            {key: value for key, value in asdict(dataset).items() if key != "storage_schema" or value is not None}
-            for dataset in datasets
-        ),
-        key=_stable_identity_json,
-    )
-
-
-def _profile_selection_lineage(
-    selection_execution: ProviderDirectoryProfileExecution | None,
-) -> dict[str, Any] | None:
-    """Return the selection coordinates bound into resume lineage."""
-    if selection_execution is None:
-        return None
-    return {
-        "proof_id": selection_execution.attestation.proof_id,
-        "authority_revision": (selection_execution.attestation.authority_revision),
-        "operation": selection_execution.attestation.operation,
-        "control_generation": selection_execution.generation,
-    }
-
-
-def _provider_directory_profile_resume_lineage_hash(
-    dataset_fence: ProviderDirectoryArtifactDatasetFence,
-    source_ids: list[str],
-    retained_source_ids: list[str],
-    dataset_ids: list[str],
-    source_contexts: tuple[_ProviderDirectoryProfileSourceContext, ...],
-    *,
-    has_existing_artifacts: bool = False,
-    batch_plan: _ProviderDirectoryProfileBatchPlan | None = None,
-    selection_execution: ProviderDirectoryProfileExecution | None = None,
-) -> str:
-    """Hash every immutable input that can affect a resumed Profile build."""
-    if tuple(context.source_id for context in source_contexts) != tuple(source_ids):
-        raise RuntimeError("provider_directory_profile_source_context_scope_changed")
-    resolved_batch_plan = batch_plan or (
-        _provider_directory_profile_batch_plan(
-            source_ids,
-            retained_source_ids,
-            dataset_ids,
-            has_existing_artifacts=has_existing_artifacts,
-        )
-    )
-    return _identity_hash(
-        {
-            "contract": "provider-directory-profile-resume-lineage-v3",
-            "dataset_fence": {
-                "datasets": _canonical_profile_datasets(dataset_fence.datasets),
-                "promotion_aliases": _canonical_profile_datasets(dataset_fence.promotion_aliases),
-                "should_select_validated_candidates": (dataset_fence.should_select_validated_candidates),
-            },
-            "dataset_ids": dataset_ids,
-            "emitted_source_contexts": [asdict(source_context) for source_context in source_contexts],
-            "executable_plan_hash": resolved_batch_plan.fingerprint,
-            "profile_schema_version": profile_artifact.PROFILE_SCHEMA_VERSION,
-            "retained_source_ids": retained_source_ids,
-            "source_ids": source_ids,
-            "strategy_version": (profile_artifact.PROFILE_BUILD_STRATEGY_VERSION),
-            "selection_execution": _profile_selection_lineage(selection_execution),
-        }
-    )
-
-
-def _provider_directory_profile_checkpoint_oid(raw_value: Any) -> int | None:
-    if isinstance(raw_value, bool) or not isinstance(raw_value, int):
-        return None
-    return raw_value if raw_value > 0 else None
-
-
-async def _is_profile_stage_pair_matching(
-    schema: str,
-    checkpoint_map: dict[str, Any],
-    evidence_stage: str,
-    profile_stage: str,
-) -> bool:
-    for stage_table, field_name in (
-        (evidence_stage, "evidence_stage"),
-        (profile_stage, "profile_stage"),
-    ):
-        if _clean_text(checkpoint_map.get(field_name)) != stage_table:
-            return False
-        try:
-            await _provider_directory_profile_stage_layout(schema, stage_table, lock_relation=False)
-        except ProviderDirectoryArtifactBuildStale:
-            return False
-    return True
-
-
-async def _is_profile_build_stage_set_matching(
-    build: _ProviderDirectoryProfileBuild,
-    checkpoint_map: dict[str, Any],
-) -> bool:
-    """Verify the deterministic logged stages in the active build."""
-    if not await _is_profile_stage_pair_matching(
-        build.schema, checkpoint_map, build.evidence_stage, build.profile_stage
-    ):
-        return False
-    if build.materialization_mode != "source_delta":
-        return build.affected_npi_stage is None and checkpoint_map.get("affected_npi_stage") is None
-    stage = build.affected_npi_stage
-    if not stage or _clean_text(checkpoint_map.get("affected_npi_stage")) != stage:
-        return False
-    try:
-        await _provider_directory_profile_stage_layout(build.schema, stage, lock_relation=False)
-    except ProviderDirectoryArtifactBuildStale:
-        return False
-    return True
-
-
-async def _profile_build_resume_as_of(
-    checkpoint_map: dict[str, Any],
-    *,
-    is_checkpoint_lineage_matching: bool,
-    build: _ProviderDirectoryProfileBuild,
-) -> str:
-    """Return the original as-of date only for a valid logged stage pair."""
-    checkpoint_as_of = _clean_text(checkpoint_map.get("profile_as_of"))
-    if not is_checkpoint_lineage_matching or not checkpoint_as_of:
-        return build.profile_as_of
-    try:
-        checkpoint_date = datetime.date.fromisoformat(checkpoint_as_of)
-    except ValueError:
-        return build.profile_as_of
-    is_stage_pair_logged = await _is_profile_build_stage_set_matching(
-        build,
-        checkpoint_map,
-    )
-    return checkpoint_date.isoformat() if is_stage_pair_logged else build.profile_as_of
-
-
-def _profile_build_with_as_of(
-    build: _ProviderDirectoryProfileBuild,
-    profile_as_of: str,
-) -> _ProviderDirectoryProfileBuild:
-    """Attach the generation identifier derived from the selected as-of date."""
-    generation_identity = f"{build.build_id}:{profile_as_of}"
-    generation_id = "pdprofile_" + hashlib.sha256(generation_identity.encode("utf-8")).hexdigest()[:32]
-    return replace(
-        build,
-        generation_id=generation_id,
-        profile_as_of=profile_as_of,
-    )
-
-
-async def _provider_directory_profile_delta_serving_state(
-    schema: str,
-    *,
-    allow_adoption: bool = True,
-) -> _ProviderDirectoryProfileServingState:
-    if not allow_adoption:
-        serving_state = await _provider_directory_profile_serving_state(
-            schema,
-            for_update=False,
-        )
-        if serving_state is None:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_serving_generation_missing")
-        return serving_state
-    async with db.transaction():
-        serving_state = await _provider_directory_profile_serving_state(
-            schema,
-            for_update=True,
-        )
-        if serving_state is None:
-            serving_state = await _adopt_provider_directory_profile_serving_generation(schema)
-        return serving_state
-
-
-async def _bootstrap_provider_directory_profile_serving_generation(
-    schema: str,
-) -> _ProviderDirectoryProfileServingState:
-    """Adopt only a missing singleton before replay or capacity admission."""
-
-    serving_state = await _provider_directory_profile_serving_state(
-        schema,
-        for_update=False,
-    )
-    if serving_state is not None:
-        return serving_state
-    return await _provider_directory_profile_delta_serving_state(
-        schema,
-        allow_adoption=True,
-    )
-
-
-def _provider_directory_profile_delta_sources(
-    serving_state: _ProviderDirectoryProfileServingState,
-    desired_source_vector: tuple[tuple[str, str], ...],
-    desired_source_context_vector: tuple[tuple[str, str], ...],
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Return changed desired sources and sources removed from the vector."""
-
-    if (
-        serving_state.profile_schema_version != profile_artifact.PROFILE_SCHEMA_VERSION
-        or serving_state.profile_strategy_version not in _PROVIDER_DIRECTORY_PROFILE_DELTA_COMPATIBLE_STRATEGIES
-    ):
-        raise RuntimeError("provider_directory_profile_delta_strategy_incompatible")
-    current_dataset_by_source = dict(serving_state.source_vector)
-    desired_dataset_by_source = dict(desired_source_vector)
-    current_context_by_source = dict(serving_state.source_context_vector)
-    desired_context_by_source = dict(desired_source_context_vector)
-    if set(desired_context_by_source) != set(desired_dataset_by_source):
-        raise RuntimeError("provider_directory_profile_source_context_vector_invalid")
-    refresh_source_ids = {
-        source_id
-        for source_id, dataset_id in desired_source_vector
-        if (
-            current_dataset_by_source.get(source_id) != dataset_id
-            or current_context_by_source.get(source_id) != desired_context_by_source[source_id]
-        )
-    }
-    refresh_source_ids.update(
-        profile_snapshot.date_refresh_sources(
-            _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get(), serving_state, desired_source_vector
-        )
-    )
-    removed_source_ids = set(current_dataset_by_source) - set(desired_dataset_by_source)
-    if serving_state.profile_strategy_version != profile_artifact.PROFILE_BUILD_STRATEGY_VERSION:
-        refresh_source_ids.update(
-            set(desired_dataset_by_source).intersection(
-                {
-                    UHC_RETAINED_SOURCE_ID,
-                    *profile_artifact.configured_dataset_scoped_profile_source_ids(),
-                }
-            )
-        )
-    return (
-        tuple(sorted(refresh_source_ids)),
-        tuple(sorted(removed_source_ids)),
-    )
-
-
-def _profile_desired_identity(
-    dataset_fence: ProviderDirectoryArtifactDatasetFence,
-    selected_source_ids: list[str],
-    source_contexts: tuple[_ProviderDirectoryProfileSourceContext, ...],
-) -> _ProviderDirectoryProfileDesiredIdentity:
-    """Return the desired source, dataset, and context-vector identity."""
-    desired_source_ids, desired_dataset_ids = profile_artifact.profile_source_dataset_pairs(
-        dataset_fence.datasets,
-        selected_source_ids,
-    )
-    desired_source_vector = _provider_directory_profile_source_vector(
-        zip(desired_source_ids, desired_dataset_ids, strict=True)
-    )
-    desired_source_vector_hash = _provider_directory_profile_source_vector_hash(desired_source_vector)
-    desired_source_context_vector = _provider_directory_profile_source_context_vector(source_contexts)
-    return _ProviderDirectoryProfileDesiredIdentity(
-        source_ids=desired_source_ids,
-        dataset_ids=desired_dataset_ids,
-        source_vector=desired_source_vector,
-        source_vector_hash=desired_source_vector_hash,
-        source_context_vector=desired_source_context_vector,
-        source_context_vector_hash=(
-            _provider_directory_profile_source_context_vector_hash(desired_source_context_vector)
-        ),
-    )
-
-
-async def _profile_materialization_identity(
-    schema: str,
-    desired: _ProviderDirectoryProfileDesiredIdentity,
-    *,
-    has_existing_artifacts: bool,
-    allow_serving_generation_adoption: bool,
-    serving_state_override: _ProviderDirectoryProfileServingState | None = None,
-) -> _ProviderDirectoryProfileMaterializationIdentity:
-    """Resolve full-swap or exact source-delta materialization coordinates."""
-    serving_state: _ProviderDirectoryProfileServingState | None = None
-    current_source_vector: tuple[tuple[str, str], ...] = ()
-    current_source_vector_hash: str | None = None
-    current_source_context_vector: tuple[tuple[str, str], ...] = ()
-    current_source_context_vector_hash: str | None = None
-    removed_source_ids: tuple[str, ...] = ()
-    source_ids = desired.source_ids
-    dataset_ids = desired.dataset_ids
-    execution = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get()
-    is_delta = has_existing_artifacts and execution is not None
-    if is_delta:
-        serving_state = serving_state_override
-        if serving_state is None:
-            serving_state = await _provider_directory_profile_delta_serving_state(
-                schema,
-                allow_adoption=allow_serving_generation_adoption,
-            )
-        current_source_vector = serving_state.source_vector
-        current_source_vector_hash = serving_state.source_vector_hash
-        current_source_context_vector = serving_state.source_context_vector
-        current_source_context_vector_hash = serving_state.source_context_vector_hash
-        refresh_source_ids, removed_source_ids = _provider_directory_profile_delta_sources(
-            serving_state,
-            desired.source_vector,
-            desired.source_context_vector,
-        )
-        desired_dataset_by_source = dict(desired.source_vector)
-        source_ids = list(refresh_source_ids)
-        dataset_ids = [desired_dataset_by_source[source_id] for source_id in source_ids]
-    return _ProviderDirectoryProfileMaterializationIdentity(
-        materialization_mode="source_delta" if is_delta else "full_swap",
-        serving_state=serving_state,
-        current_source_vector=current_source_vector,
-        current_source_vector_hash=current_source_vector_hash,
-        current_source_context_vector=current_source_context_vector,
-        current_source_context_vector_hash=current_source_context_vector_hash,
-        removed_source_ids=removed_source_ids,
-        source_ids=source_ids,
-        dataset_ids=dataset_ids,
-        retained_source_ids=desired.source_ids,
-    )
-
-
-def _validate_profile_materialized_resource_scope(
-    materialization: _ProviderDirectoryProfileMaterializationIdentity,
-) -> None:
-    """Refuse a source-delta scope that differs from materialized resources."""
-    materialized_resource_source_ids = _PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_SCOPE_SOURCE_IDS.get()
-    if (
-        materialization.materialization_mode == "source_delta"
-        and materialized_resource_source_ids is not None
-        and tuple(materialization.source_ids) != materialized_resource_source_ids
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_resource_scope_changed")
-
-
-def _profile_identity_batch_plan(
-    materialization: _ProviderDirectoryProfileMaterializationIdentity,
-    desired: _ProviderDirectoryProfileDesiredIdentity,
-    *,
-    has_existing_artifacts: bool,
-    compact_ranges: tuple[tuple[int, int], ...] | None = None,
-) -> _ProviderDirectoryProfileBatchPlan:
-    """Build the exact plan for one resolved materialization identity."""
-    is_delta = materialization.materialization_mode == "source_delta"
-    has_vectors = is_delta or profile_initial.requested(sys.modules[__name__])
-    return _provider_directory_profile_batch_plan(
-        materialization.source_ids,
-        materialization.retained_source_ids,
-        materialization.dataset_ids,
-        has_existing_artifacts=has_existing_artifacts,
-        materialization_mode=materialization.materialization_mode,
-        compact_ranges=compact_ranges,
-        current_source_vector_hash=(materialization.current_source_vector_hash),
-        desired_source_vector_hash=(desired.source_vector_hash if has_vectors else None),
-        current_source_context_vector_hash=(materialization.current_source_context_vector_hash),
-        desired_source_context_vector_hash=(desired.source_context_vector_hash if has_vectors else None),
-        removed_source_ids=materialization.removed_source_ids,
-    )
-
-
-def _profile_identity_input_result(
-    materialization: _ProviderDirectoryProfileMaterializationIdentity,
-    desired: _ProviderDirectoryProfileDesiredIdentity,
-    batch_plan: _ProviderDirectoryProfileBatchPlan,
-    resume_lineage_hash: str,
-) -> _ProviderDirectoryProfileIdentityInputs:
-    """Return the immutable identity inputs consumed by build admission."""
-    is_delta = materialization.materialization_mode == "source_delta"
-    has_vectors = is_delta or profile_initial.requested(sys.modules[__name__])
-    return _ProviderDirectoryProfileIdentityInputs(
-        source_ids=materialization.source_ids,
-        retained_source_ids=materialization.retained_source_ids,
-        dataset_ids=materialization.dataset_ids,
-        resume_lineage_hash=resume_lineage_hash,
-        batch_plan=batch_plan,
-        materialization_mode=materialization.materialization_mode,
-        current_source_vector=materialization.current_source_vector,
-        desired_source_vector=desired.source_vector,
-        current_source_vector_hash=(materialization.current_source_vector_hash),
-        desired_source_vector_hash=(desired.source_vector_hash if has_vectors else None),
-        current_source_context_vector=(materialization.current_source_context_vector),
-        desired_source_context_vector=desired.source_context_vector,
-        current_source_context_vector_hash=(materialization.current_source_context_vector_hash),
-        desired_source_context_vector_hash=(desired.source_context_vector_hash if has_vectors else None),
-        removed_source_ids=materialization.removed_source_ids,
-        serving_state=materialization.serving_state,
-    )
-
-
-def _bind_initial_capacity_identity(identity):
-    """Attach the already admitted initial targets to the resolved identity."""
-    admission = _provider_directory_profile_capacity_admission()
-    if profile_initial.requested(sys.modules[__name__]) and admission is not None:
-        admitted = admission.admitted_identity
-        if admitted is None or admitted.initial_targets is None:
-            raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_initial_admission_missing")
-        return profile_initial.bind_identity(sys.modules[__name__], identity, admitted.initial_targets)
-    return identity
-
-
-async def _profile_build_identity_inputs(
-    schema: str,
-    dataset_fence: ProviderDirectoryArtifactDatasetFence,
-    *,
-    has_existing_artifacts: bool = False,
-    allow_serving_generation_adoption: bool = True,
-    serving_state_override: _ProviderDirectoryProfileServingState | None = None,
-) -> _ProviderDirectoryProfileIdentityInputs:
-    """Resolve the stable source and dataset identity for one Profile build."""
-    if profile_initial.requested(sys.modules[__name__]):
-        has_existing_artifacts = False
-    selected_source_ids, _retained_source_ids, source_contexts = await _provider_directory_profile_scope_source_ids(
-        schema,
-        {dataset.source_id for dataset in dataset_fence.datasets},
-    )
-    desired = _profile_desired_identity(
-        dataset_fence,
-        selected_source_ids,
-        source_contexts,
-    )
-    materialization = await _profile_materialization_identity(
-        schema,
-        desired,
-        has_existing_artifacts=has_existing_artifacts,
-        allow_serving_generation_adoption=(allow_serving_generation_adoption),
-        serving_state_override=serving_state_override,
-    )
-    _validate_profile_materialized_resource_scope(materialization)
-    source_context_by_id = {source_context.source_id: source_context for source_context in source_contexts}
-    selected_source_contexts = tuple(source_context_by_id[source_id] for source_id in materialization.source_ids)
-    compact_ranges = await profile_compact_inventory.compact_ranges(
-        sys.modules[__name__], schema, dataset_fence, materialization, has_existing_artifacts=has_existing_artifacts
-    )
-    batch_plan = _profile_identity_batch_plan(
-        materialization,
-        desired,
-        has_existing_artifacts=has_existing_artifacts,
-        compact_ranges=compact_ranges,
-    )
-    execution = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get()
-    resume_lineage_hash = _provider_directory_profile_resume_lineage_hash(
-        dataset_fence,
-        materialization.source_ids,
-        materialization.retained_source_ids,
-        materialization.dataset_ids,
-        selected_source_contexts,
-        has_existing_artifacts=has_existing_artifacts,
-        batch_plan=batch_plan,
-        selection_execution=execution,
-    )
-    identity = _profile_identity_input_result(
-        materialization,
-        desired,
-        batch_plan,
-        resume_lineage_hash,
-    )
-    return _bind_initial_capacity_identity(identity)
-
-
-def _is_checkpoint_core_lineage_matching(
-    checkpoint_map: dict[str, Any],
-    build: _ProviderDirectoryProfileBuild,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-) -> bool:
-    """Match schema, plan, stage, and target identity for one checkpoint."""
-    return (
-        _clean_text(checkpoint_map.get("strategy_version")) == profile_artifact.PROFILE_BUILD_STRATEGY_VERSION
-        and int(checkpoint_map.get("schema_version") or -1) == profile_artifact.PROFILE_SCHEMA_VERSION
-        and _clean_text(checkpoint_map.get("resume_lineage_hash")) == build.resume_lineage_hash
-        and _provider_directory_profile_checkpoint_array(checkpoint_map.get("source_ids")) == build.source_ids
-        and _provider_directory_profile_checkpoint_array(checkpoint_map.get("retained_source_ids"))
-        == build.retained_source_ids
-        and _provider_directory_profile_checkpoint_array(checkpoint_map.get("dataset_ids")) == build.dataset_ids
-        and _clean_text(checkpoint_map.get("evidence_stage")) == build.evidence_stage
-        and _clean_text(checkpoint_map.get("profile_stage")) == build.profile_stage
-        and _json_object(checkpoint_map.get("targets_json")) == _profile_build_target_coordinates(build)
-    )
-
-
-def _is_checkpoint_source_lineage_matching(
-    checkpoint_map: Mapping[str, Any],
-    build: _ProviderDirectoryProfileBuild,
-) -> bool:
-    """Match source vectors and delta scope for one build checkpoint."""
-    return (
-        _clean_text(checkpoint_map.get("current_source_vector_hash")) == build.current_source_vector_hash
-        and _clean_text(checkpoint_map.get("desired_source_vector_hash")) == build.desired_source_vector_hash
-        and _clean_text(checkpoint_map.get("current_source_context_vector_hash"))
-        == build.current_source_context_vector_hash
-        and _clean_text(checkpoint_map.get("desired_source_context_vector_hash"))
-        == build.desired_source_context_vector_hash
-        and _provider_directory_profile_checkpoint_array(checkpoint_map.get("refresh_source_ids"))
-        == (build.source_ids if build.materialization_mode == "source_delta" else ())
-        and _provider_directory_profile_checkpoint_array(checkpoint_map.get("removed_source_ids"))
-        == build.removed_source_ids
-        and _clean_text(checkpoint_map.get("affected_npi_stage")) == build.affected_npi_stage
-    )
-
-
-def _is_profile_build_checkpoint_lineage_matching(
-    checkpoint_map: dict[str, Any],
-    build: _ProviderDirectoryProfileBuild,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-) -> bool:
-    """Return whether a checkpoint preserves this build's immutable lineage."""
-    return (
-        bool(checkpoint_map)
-        and profile_snapshot.is_checkpoint_date_matching(
-            _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get(), checkpoint_map, build
-        )
-        and _is_checkpoint_core_lineage_matching(
-            checkpoint_map,
-            build,
-            evidence_build_fence,
-            profile_build_fence,
-        )
-        and _is_checkpoint_source_lineage_matching(checkpoint_map, build)
-        and _is_profile_checkpoint_geometry_matching(
-            checkpoint_map,
-            build=build,
-        )
-    )
-
-
-async def _profile_build_checkpoint_map(
-    schema: str,
-    build_id: str,
-) -> dict[str, Any]:
-    """Load one retry checkpoint as a normalized mapping."""
-    checkpoint_row = await db.first(
-        f"SELECT * FROM {_provider_directory_profile_checkpoint_ref(schema)} WHERE build_id = :build_id;",
-        build_id=build_id,
-    )
-    return _pagination_checkpoint_row_mapping(checkpoint_row) if checkpoint_row is not None else {}
-
-
-def _validate_profile_build_admission(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-    *,
-    schema: str,
-) -> None:
-    """Require the resolved build identity to match admission and named targets."""
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    if capacity_admission is not None and (
-        capacity_admission.admitted_identity is None or identity != capacity_admission.admitted_identity
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_admitted_identity_changed")
-    if identity.materialization_mode == "source_delta" and (
-        identity.serving_state is None
-        or identity.serving_state.targets != _provider_directory_profile_target_coordinates(schema)
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_serving_target_changed")
-
-
-def _profile_build_coordinates(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-) -> _ProviderDirectoryProfileBuildCoordinates:
-    """Derive deterministic scratch names, as-of date, and geometry."""
-    build_id = "pdpb_" + identity.resume_lineage_hash[:32]
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    (
-        capacity_geometry_status,
-        capacity_geometry_hash,
-        capacity_geometry_json,
-    ) = _provider_directory_profile_admitted_capacity_geometry()
-    if identity.materialization_mode == "source_delta" and (
-        capacity_admission is None
-        or capacity_admission.build_id != build_id
-        or capacity_geometry_status != "verified"
-        or capacity_geometry_hash is None
-        or capacity_geometry_json is None
-    ):
-        raise RuntimeError("provider_directory_profile_capacity_geometry_missing")
-    return _ProviderDirectoryProfileBuildCoordinates(
-        build_id=build_id,
-        evidence_stage=(profile_artifact.profile_evidence_stage_table_name(build_id)),
-        profile_stage=profile_artifact.profile_stage_table_name(build_id),
-        affected_npi_stage=(
-            _bounded_identifier(f"provider_directory_profile_affected_{build_id}")
-            if identity.materialization_mode == "source_delta"
-            else None
-        ),
-        profile_as_of=profile_snapshot.profile_as_of(
-            _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get(),
-            identity.serving_state if identity.materialization_mode == "source_delta" else None,
-            today=_now().date().isoformat(),
-        ),
-        capacity_geometry_status=capacity_geometry_status,
-        capacity_geometry_hash=capacity_geometry_hash,
-        capacity_geometry_json=capacity_geometry_json,
-    )
-
-
-def _profile_build_core_values(
-    schema: str,
-    run_id: str | None,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    coordinates: _ProviderDirectoryProfileBuildCoordinates,
-) -> dict[str, Any]:
-    """Return common immutable build fields."""
-    execution = _PROVIDER_DIRECTORY_PROFILE_SELECTION_EXECUTION.get()
-    return {
-        "schema": schema,
-        "generation_id": "",
-        "source_ids": tuple(identity.source_ids),
-        "retained_source_ids": tuple(identity.retained_source_ids),
-        "dataset_ids": tuple(identity.dataset_ids),
-        "profile_as_of": coordinates.profile_as_of,
-        "evidence_stage": coordinates.evidence_stage,
-        "profile_stage": coordinates.profile_stage,
-        "resume_lineage_hash": identity.resume_lineage_hash,
-        "build_id": coordinates.build_id,
-        "owner_run_id": _clean_text(run_id),
-        "batch_plan": identity.batch_plan,
-        "materialization_mode": identity.materialization_mode,
-        "selection_proof_id": (execution.attestation.proof_id if execution is not None else None),
-        "authority_revision": (execution.attestation.authority_revision if execution is not None else None),
-        "serving_state": identity.serving_state,
-    }
-
-
-def _profile_build_delta_values(
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    coordinates: _ProviderDirectoryProfileBuildCoordinates,
-) -> dict[str, Any]:
-    """Return vectors, affected scope, and capacity geometry fields."""
-    return {
-        "current_source_vector": identity.current_source_vector,
-        "desired_source_vector": identity.desired_source_vector,
-        "current_source_vector_hash": identity.current_source_vector_hash,
-        "desired_source_vector_hash": identity.desired_source_vector_hash,
-        "current_source_context_vector": (identity.current_source_context_vector),
-        "desired_source_context_vector": (identity.desired_source_context_vector),
-        "current_source_context_vector_hash": (identity.current_source_context_vector_hash),
-        "desired_source_context_vector_hash": (identity.desired_source_context_vector_hash),
-        "removed_source_ids": identity.removed_source_ids,
-        "affected_npi_stage": coordinates.affected_npi_stage,
-        "capacity_geometry_status": coordinates.capacity_geometry_status,
-        "capacity_geometry_hash": coordinates.capacity_geometry_hash,
-        "capacity_geometry_json": coordinates.capacity_geometry_json,
-    }
-
-
-def _profile_build_candidate(
-    schema: str,
-    run_id: str | None,
-    identity: _ProviderDirectoryProfileIdentityInputs,
-    coordinates: _ProviderDirectoryProfileBuildCoordinates,
-) -> _ProviderDirectoryProfileBuild:
-    """Return the deterministic candidate build before resume resolution."""
-    return _ProviderDirectoryProfileBuild(
-        **_profile_build_core_values(
-            schema,
-            run_id,
-            identity,
-            coordinates,
-        ),
-        **_profile_build_delta_values(identity, coordinates),
-    )
-
-
-async def _resolve_provider_directory_profile_build(
-    schema: str,
-    run_id: str | None,
-    dataset_fence: ProviderDirectoryArtifactDatasetFence,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-    *,
-    has_existing_artifacts: bool = False,
-) -> _ProviderDirectoryProfileBuild:
-    """Resolve a deterministic build and preserve a valid retry as-of date."""
-    identity = await _profile_build_identity_inputs(
-        schema,
-        dataset_fence,
-        has_existing_artifacts=has_existing_artifacts,
-        allow_serving_generation_adoption=(_provider_directory_profile_capacity_admission() is None),
-    )
-    _validate_profile_build_admission(
-        identity,
-        evidence_build_fence,
-        profile_build_fence,
-        schema=schema,
-    )
-    coordinates = _profile_build_coordinates(identity)
-    checkpoint_map = await _profile_build_checkpoint_map(
-        schema,
-        coordinates.build_id,
-    )
-    candidate_build = _profile_build_candidate(
-        schema,
-        run_id,
-        identity,
-        coordinates,
-    )
-    candidate_build = replace(
-        candidate_build,
-        named_datasets=tuple(dataset for dataset in dataset_fence.datasets if dataset.storage_schema is not None),
-    )
-    is_checkpoint_lineage_matching = _is_profile_build_checkpoint_lineage_matching(
-        checkpoint_map,
-        candidate_build,
-        evidence_build_fence,
-        profile_build_fence,
-    )
-    profile_as_of = await _profile_build_resume_as_of(
-        checkpoint_map,
-        is_checkpoint_lineage_matching=is_checkpoint_lineage_matching,
-        build=candidate_build,
-    )
-    return _profile_build_with_as_of(candidate_build, profile_as_of)
-
-
-def _provider_directory_profile_checkpoint_ref(schema: str) -> str:
-    return _unscoped_qt(
-        schema,
-        ProviderDirectoryProfileBuildCheckpoint.__tablename__,
-    )
-
-
-def _provider_directory_profile_serving_generation_ref(
-    schema: str,
-) -> str:
-    return _unscoped_qt(
-        schema,
-        ProviderDirectoryProfileServingGeneration.__tablename__,
-    )
-
-
-def _provider_directory_profile_delta_receipt_ref(schema: str) -> str:
-    return _unscoped_qt(
-        schema,
-        ProviderDirectoryProfileDeltaReceipt.__tablename__,
-    )
-
-
-def _provider_directory_profile_source_vector(
-    pairs: Iterable[tuple[str, str]],
-) -> tuple[tuple[str, str], ...]:
-    normalized_pairs = tuple(
-        sorted(
-            (
-                str(source_id),
-                str(dataset_id),
-            )
-            for source_id, dataset_id in pairs
-        )
-    )
-    if any(not source_id or not dataset_id for source_id, dataset_id in normalized_pairs) or len(
-        {source_id for source_id, _ in normalized_pairs}
-    ) != len(normalized_pairs):
-        raise RuntimeError("provider_directory_profile_source_vector_invalid")
-    return normalized_pairs
-
-
-def _provider_directory_profile_source_vector_hash(
-    source_vector: tuple[tuple[str, str], ...],
-) -> str:
-    return _identity_hash(
-        {
-            "contract": "provider-directory-profile-source-vector-v1",
-            "pairs": [
-                {
-                    "source_id": source_id,
-                    "dataset_id": dataset_id,
-                }
-                for source_id, dataset_id in source_vector
-            ],
-        }
-    )
-
-
-def _provider_directory_profile_source_vector_json(
-    source_vector: tuple[tuple[str, str], ...],
-) -> list[dict[str, str]]:
-    return [
-        {
-            "source_id": source_id,
-            "dataset_id": dataset_id,
-        }
-        for source_id, dataset_id in source_vector
-    ]
-
-
-def _provider_directory_profile_source_context_vector(
-    source_contexts: Iterable[_ProviderDirectoryProfileSourceContext],
-) -> tuple[tuple[str, str], ...]:
-    """Hash each emitted source context independently for delta selection."""
-
-    pairs = tuple(
-        sorted(
-            (
-                source_context.source_id,
-                _source_context_digest([asdict(source_context)]),
-            )
-            for source_context in source_contexts
-        )
-    )
-    if (
-        any(not source_id for source_id, _digest in pairs)
-        or len({source_id for source_id, _digest in pairs}) != len(pairs)
-        or any(re.fullmatch(r"[0-9a-f]{64}", digest) is None for _source_id, digest in pairs)
-    ):
-        raise RuntimeError("provider_directory_profile_source_context_vector_invalid")
-    return pairs
-
-
-def _profile_context_vector_hash(
-    source_context_vector: tuple[tuple[str, str], ...],
-) -> str:
-    return _identity_hash(
-        {
-            "contract": ("provider-directory-profile-source-context-vector-v1"),
-            "pairs": [
-                {
-                    "source_id": source_id,
-                    "context_digest": context_digest,
-                }
-                for source_id, context_digest in source_context_vector
-            ],
-        }
-    )
-
-
-def _profile_context_vector_json(
-    source_context_vector: tuple[tuple[str, str], ...],
-) -> list[dict[str, str]]:
-    return [
-        {
-            "source_id": source_id,
-            "context_digest": context_digest,
-        }
-        for source_id, context_digest in source_context_vector
-    ]
-
-
-def _profile_context_vector_from_json(
-    raw_value: Any,
-) -> tuple[tuple[str, str], ...]:
-    if isinstance(raw_value, str):
-        raw_value = json.loads(raw_value)
-    if not isinstance(raw_value, list):
-        raise RuntimeError("provider_directory_profile_source_context_vector_invalid")
-    contexts: list[tuple[str, str]] = []
-    for context_map in raw_value:
-        if not isinstance(context_map, Mapping) or set(context_map) != {
-            "source_id",
-            "context_digest",
-        }:
-            raise RuntimeError("provider_directory_profile_source_context_vector_invalid")
-        source_id = _clean_text(context_map.get("source_id"))
-        context_digest = _clean_text(context_map.get("context_digest"))
-        if source_id is None or context_digest is None or re.fullmatch(r"[0-9a-f]{64}", context_digest) is None:
-            raise RuntimeError("provider_directory_profile_source_context_vector_invalid")
-        contexts.append((source_id, context_digest))
-    normalized_contexts = tuple(sorted(contexts))
-    if len({source_id for source_id, _digest in normalized_contexts}) != len(normalized_contexts):
-        raise RuntimeError("provider_directory_profile_source_context_vector_invalid")
-    return normalized_contexts
-
-
-def _profile_source_vector_from_json(
-    raw_value: Any,
-) -> tuple[tuple[str, str], ...]:
-    if isinstance(raw_value, str):
-        raw_value = json.loads(raw_value)
-    if not isinstance(raw_value, list):
-        raise RuntimeError("provider_directory_profile_source_vector_invalid")
-    pairs: list[tuple[str, str]] = []
-    for pair_map in raw_value:
-        if not isinstance(pair_map, Mapping) or set(pair_map) != {
-            "source_id",
-            "dataset_id",
-        }:
-            raise RuntimeError("provider_directory_profile_source_vector_invalid")
-        source_id = _clean_text(pair_map.get("source_id"))
-        dataset_id = _clean_text(pair_map.get("dataset_id"))
-        if source_id is None or dataset_id is None:
-            raise RuntimeError("provider_directory_profile_source_vector_invalid")
-        pairs.append((source_id, dataset_id))
-    return _provider_directory_profile_source_vector(pairs)
-
-
-def _profile_serving_text_values(
-    serving_map: Mapping[str, Any],
-) -> dict[str, str | None]:
-    """Normalize all textual serving-generation fields."""
-    return {
-        field_name: _clean_text(serving_map.get(field_name))
-        for field_name in (
-            "status",
-            "operation",
-            "source_vector_hash",
-            "source_context_vector_hash",
-            "executable_plan_hash",
-            "generation_id",
-            "selection_proof_id",
-            "profile_strategy_version",
-            "profile_as_of",
-        )
-    }
-
-
-def _profile_serving_vectors(
-    serving_map: Mapping[str, Any],
-) -> dict[str, tuple[tuple[str, str], ...]]:
-    """Decode the signed source and source-context vectors."""
-    return {
-        "source_vector": (_provider_directory_profile_source_vector_from_json(serving_map.get("source_vector_json"))),
-        "source_context_vector": (
-            _provider_directory_profile_source_context_vector_from_json(serving_map.get("source_context_vector_json"))
-        ),
-    }
-
-
-def _is_canonical_profile_as_of(profile_as_of: str | None) -> bool:
-    """Return whether a Profile as-of value is canonical ISO date text."""
-    try:
-        parsed_profile_as_of = datetime.date.fromisoformat(profile_as_of) if profile_as_of is not None else None
-    except ValueError:
-        parsed_profile_as_of = None
-    return bool(parsed_profile_as_of is not None and parsed_profile_as_of.isoformat() == profile_as_of)
-
-
-def _is_profile_serving_lineage_valid(
-    text_values: Mapping[str, str | None],
-    vectors: Mapping[str, tuple[tuple[str, str], ...]],
-    published_at: Any,
-) -> bool:
-    """Return whether serving lineage fields form one canonical identity."""
-    source_vector = vectors["source_vector"]
-    source_context_vector = vectors["source_context_vector"]
-    return not (
-        (text_values["status"], text_values["operation"]) not in {("published", "publish"), ("purged", "purge")}
-        or text_values["generation_id"] is None
-        or re.fullmatch(
-            r"pdprofile_[0-9a-f]{32}",
-            text_values["generation_id"] or "",
-        )
-        is None
-        or re.fullmatch(
-            r"[0-9a-f]{64}",
-            text_values["selection_proof_id"] or "",
-        )
-        is None
-        or text_values["source_vector_hash"] != _provider_directory_profile_source_vector_hash(source_vector)
-        or text_values["source_context_vector_hash"]
-        != _provider_directory_profile_source_context_vector_hash(source_context_vector)
-        or {source_id for source_id, _dataset_id in source_vector}
-        != {source_id for source_id, _context_digest in source_context_vector}
-        or re.fullmatch(
-            r"[0-9a-f]{64}",
-            text_values["executable_plan_hash"] or "",
-        )
-        is None
-        or text_values["profile_strategy_version"] is None
-        or not _is_canonical_profile_as_of(text_values["profile_as_of"])
-        or published_at is None
-    )
-
-
-def _profile_serving_numeric_values(
-    serving_map: Mapping[str, Any],
-) -> dict[str, int]:
-    """Normalize all integral serving-generation coordinates."""
-    return {
-        field_name: int(serving_map.get(field_name) or 0)
-        for field_name in (
-            "authority_revision",
-            "control_generation",
-            "profile_schema_version",
-            "evidence_rows",
-            "profile_rows",
-        )
-    }
-
-
-def _is_profile_serving_numeric_valid(
-    numeric_values: Mapping[str, int],
-    cutover_forecast_hash: str | None,
-) -> bool:
-    """Return whether counts, revisions, and cutover hash are valid."""
-    return not (
-        numeric_values["control_generation"] < 1
-        or numeric_values["authority_revision"] < 1
-        or numeric_values["profile_schema_version"] < 1
-        or numeric_values["evidence_rows"] < 0
-        or numeric_values["profile_rows"] < 0
-        or (cutover_forecast_hash is not None and re.fullmatch(r"[0-9a-f]{64}", cutover_forecast_hash) is None)
-    )
-
-
-def _profile_serving_state_from_row(
-    serving_row: Any,
-) -> _ProviderDirectoryProfileServingState:
-    """Decode and validate the singleton serving-generation row."""
-    serving_map = _pagination_checkpoint_row_mapping(serving_row)
-    text_values = _profile_serving_text_values(serving_map)
-    vectors = _profile_serving_vectors(serving_map)
-    published_at = serving_map.get("published_at")
-    if not _is_profile_serving_lineage_valid(
-        text_values,
-        vectors,
-        published_at,
-    ):
-        raise RuntimeError("provider_directory_profile_serving_generation_invalid")
-    numeric_values = _profile_serving_numeric_values(serving_map)
-    cutover_forecast_hash = _clean_text(serving_map.get("cutover_forecast_hash"))
-    if not _is_profile_serving_numeric_valid(
-        numeric_values,
-        cutover_forecast_hash,
-    ):
-        raise RuntimeError("provider_directory_profile_serving_generation_invalid")
-    capacity_geometry_identity = _provider_directory_profile_capacity_geometry_identity(
-        status=serving_map.get("capacity_geometry_status"),
-        geometry_hash=serving_map.get("capacity_geometry_hash"),
-        geometry_json=serving_map.get("capacity_geometry_json"),
-    )
-    from process.provider_directory_profile_capacity_geometry_contract import validated_capacity_targets
-
-    try:
-        targets_by_role = validated_capacity_targets(_json_object(serving_map.get("targets_json")))
-    except profile_capacity.ProviderDirectoryProfileCapacityError as exc:
-        raise RuntimeError("provider_directory_profile_serving_generation_invalid") from exc
-    return _ProviderDirectoryProfileServingState(
-        **text_values,
-        **vectors,
-        **numeric_values,
-        targets=targets_by_role,
-        published_at=str(published_at),
-        capacity_geometry_status=capacity_geometry_identity[0],
-        capacity_geometry_hash=capacity_geometry_identity[1],
-        capacity_geometry_json=capacity_geometry_identity[2],
-        cutover_forecast_hash=cutover_forecast_hash,
-    )
-
-
-async def _provider_directory_profile_serving_state(
-    schema: str,
-    *,
-    for_update: bool = False,
-) -> _ProviderDirectoryProfileServingState | None:
-    row = await db.first(
-        f"SELECT * FROM "
-        f"{_provider_directory_profile_serving_generation_ref(schema)} "
-        "WHERE singleton_key = 'global'" + (" FOR UPDATE;" if for_update else ";")
-    )
-    return _provider_directory_profile_serving_state_from_row(row) if row is not None else None
-
-
-def _provider_directory_profile_adopted_plan_hash(
-    selection_result: Mapping[str, Any],
-) -> str:
-    return _identity_hash(
-        {
-            "contract": ("provider-directory-profile-serving-adoption-v1"),
-            "selection_result": selection_result,
-        }
-    )
-
-
-_PROFILE_ADOPTION_ATTESTATION_FIELDS = (
-    "proof_id",
-    "node_id",
-    "catalog_digest",
-    "selection_fingerprint",
-    "authority_revision",
-    "profile_schema_version",
-    "profile_strategy_version",
-    "source_context_digest",
-    "profile_input_digest",
-    "operation",
-    "pairs",
-)
-
-
-def _profile_adoption_attestation(
-    adoption_result_by_name: Mapping[str, Any],
-) -> Any:
-    """Revalidate the selection proof embedded in a terminal result."""
-    return validated_profile_selection_attestation(
-        {
-            "contract_id": PROFILE_SELECTION_ATTESTATION_CONTRACT_ID,
-            **{name: adoption_result_by_name.get(name) for name in _PROFILE_ADOPTION_ATTESTATION_FIELDS},
-        }
-    )
-
-
-def _canonical_profile_adoption_result(
-    adoption_result_by_name: Mapping[str, Any],
-    generation_id: str,
-) -> dict[str, Any]:
-    """Reconstruct the exact terminal result through its producer."""
-    row_counts = adoption_result_by_name.get("row_counts")
-    generation = adoption_result_by_name.get("generation")
-    if (
-        not isinstance(row_counts, Mapping)
-        or not isinstance(generation, int)
-        or isinstance(generation, bool)
-        or generation < 1
-    ):
-        raise ProviderDirectoryProfileSelectionError("Profile adoption result coordinates are invalid")
-    return profile_selection_result(
-        ProviderDirectoryProfileExecution(
-            attestation=_profile_adoption_attestation(adoption_result_by_name),
-            generation=generation,
-        ),
-        profile_generation_id=generation_id,
-        profile_as_of=adoption_result_by_name.get("profile_as_of"),
-        profile_rows=row_counts.get("profile_rows"),
-        profile_source_evidence_rows=row_counts.get("profile_source_evidence_rows"),
-    )
-
-
-def _provider_directory_profile_adoption_result(
-    raw_result: Any,
-    *,
-    generation_id: str,
-) -> dict[str, Any]:
-    """Validate one canonical producer result for legacy adoption."""
-    if isinstance(raw_result, str):
-        raw_result = json.loads(raw_result)
-    if not isinstance(raw_result, Mapping):
-        raise RuntimeError("provider_directory_profile_serving_adoption_missing")
-    adoption_result_by_name = dict(raw_result)
-    try:
-        canonical_result_by_field = _canonical_profile_adoption_result(
-            adoption_result_by_name,
-            generation_id,
-        )
-    except (ProviderDirectoryProfileSelectionError, TypeError) as exc:
-        raise RuntimeError("provider_directory_profile_serving_adoption_invalid") from exc
-    if (
-        adoption_result_by_name.get("contract_id") != PROFILE_SELECTION_RESULT_CONTRACT_ID
-        or adoption_result_by_name != canonical_result_by_field
-        or adoption_result_by_name.get("status") != "published"
-        or adoption_result_by_name.get("operation") != "publish"
-    ):
-        raise RuntimeError("provider_directory_profile_serving_adoption_invalid")
-    return adoption_result_by_name
-
-
-async def _locked_profile_adoption_target_oids(
-    schema: str,
-    profile_ref: str,
-    evidence_ref: str,
-) -> tuple[int, int]:
-    """Lock named targets, returning transient numeric measurement operands."""
-    await db.status(f"LOCK TABLE {profile_ref}, {evidence_ref} IN ACCESS SHARE MODE NOWAIT;")
-    return (
-        await _require_provider_directory_profile_stage_oid(schema, profile_artifact.PROFILE_TABLE),
-        await _require_provider_directory_profile_stage_oid(schema, profile_artifact.PROFILE_EVIDENCE_TABLE),
-    )
-
-
-async def _profile_adoption_target_presence(
-    profile_ref: str,
-    evidence_ref: str,
-    generation_id: str,
-) -> Mapping[str, Any]:
-    """Return bounded current-target and generation witnesses."""
-    presence_row = await db.first(
-        f"""
-        SELECT EXISTS (
-                   SELECT 1 FROM {profile_ref} LIMIT 1
-               ) AS has_profile_rows,
-               EXISTS (
-                   SELECT 1 FROM {profile_ref}
-                    WHERE generation_id = :generation_id
-                    LIMIT 1
-               ) AS has_profile_generation,
-               EXISTS (
-                   SELECT 1 FROM {evidence_ref} LIMIT 1
-               ) AS has_evidence_rows;
-        """,
-        generation_id=generation_id,
-    )
-    return _pagination_checkpoint_row_mapping(presence_row)
-
-
-async def _profile_adoption_targets(
-    schema: str,
-    *,
-    generation_id: str,
-    profile_rows: int,
-    evidence_rows: int,
-) -> _ProfileAdoptionTargets:
-    """Lock and bind exact serving targets to terminal publication lineage."""
-    profile_ref = _unscoped_qt(schema, profile_artifact.PROFILE_TABLE)
-    evidence_ref = _unscoped_qt(
-        schema,
-        profile_artifact.PROFILE_EVIDENCE_TABLE,
-    )
-    await _locked_profile_adoption_target_oids(
-        schema,
-        profile_ref,
-        evidence_ref,
-    )
-    presence_by_name = await _profile_adoption_target_presence(
-        profile_ref,
-        evidence_ref,
-        generation_id,
-    )
-    has_expected_profile_rows = profile_rows > 0
-    has_expected_evidence_rows = evidence_rows > 0
-    if (
-        bool(presence_by_name.get("has_profile_rows")) != has_expected_profile_rows
-        or bool(presence_by_name.get("has_profile_generation")) != has_expected_profile_rows
-        or bool(presence_by_name.get("has_evidence_rows")) != has_expected_evidence_rows
-    ):
-        raise RuntimeError("provider_directory_profile_serving_adoption_target_invalid")
-    return _ProfileAdoptionTargets(
-        profile_ref=profile_ref,
-        evidence_ref=evidence_ref,
-        targets=_provider_directory_profile_target_coordinates(schema),
-        generation_id=generation_id,
-    )
-
-
-async def _profile_adoption_result_row(
-    schema: str,
-) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
-    """Load and validate the newest terminal publication result."""
-    result_row = await db.first(
-        f"""
-        SELECT metrics::jsonb -> :result_key AS selection_result,
-               started_at, finished_at
-          FROM {_unscoped_qt(schema, ImportRun.__tablename__)}
-         WHERE importer = 'provider-directory-fhir'
-           AND status = 'succeeded'
-           AND metrics::jsonb -> :result_key IS NOT NULL
-         ORDER BY finished_at DESC NULLS LAST, run_id DESC
-         LIMIT 1;
-        """,
-        result_key=PROFILE_SELECTION_RESULT_METRIC,
-    )
-    if result_row is None:
-        raise RuntimeError("provider_directory_profile_serving_adoption_missing")
-    result_map = _pagination_checkpoint_row_mapping(result_row)
-    raw_selection_result = result_map.get("selection_result")
-    if isinstance(raw_selection_result, str):
-        raw_selection_result = json.loads(raw_selection_result)
-    generation_id = (
-        _clean_text(raw_selection_result.get("profile_generation_id"))
-        if isinstance(raw_selection_result, Mapping)
-        else None
-    )
-    if (
-        generation_id is None
-        or re.fullmatch(r"pdprofile_[0-9a-f]{32}", generation_id) is None
-        or result_map.get("finished_at") is None
-    ):
-        raise RuntimeError("provider_directory_profile_serving_adoption_invalid")
-    selection_result = _provider_directory_profile_adoption_result(
-        raw_selection_result,
-        generation_id=generation_id,
-    )
-    return result_map, selection_result
-
-
-async def _profile_adoption_vectors(
-    schema: str,
-    selection_result: Mapping[str, Any],
-) -> tuple[
-    tuple[tuple[str, str], ...],
-    tuple[tuple[str, str], ...],
-]:
-    """Resolve exact source and source-context vectors for adoption."""
-    source_vector = _provider_directory_profile_source_vector(
-        (
-            str(pair_map.get("source_id") or ""),
-            str(pair_map.get("dataset_id") or ""),
-        )
-        for pair_map in selection_result["pairs"]
-        if isinstance(pair_map, Mapping)
-    )
-    if len(source_vector) != len(selection_result["pairs"]):
-        raise RuntimeError("provider_directory_profile_serving_adoption_invalid")
-    source_context_digest = _clean_text(selection_result.get("source_context_digest"))
-    if source_context_digest is None or re.fullmatch(r"[0-9a-f]{64}", source_context_digest) is None:
-        raise RuntimeError("provider_directory_profile_serving_adoption_invalid")
-    (
-        _selected_source_ids,
-        _retained_source_ids,
-        source_contexts,
-    ) = await _provider_directory_profile_scope_source_ids(
-        schema,
-        {source_id for source_id, _dataset_id in source_vector},
-        expected_source_context_digest=source_context_digest,
-    )
-    source_context_vector = _provider_directory_profile_source_context_vector(source_contexts)
-    return source_vector, source_context_vector
-
-
-def _profile_adoption_as_of(
-    selection_result: Mapping[str, Any],
-) -> str:
-    """Return the canonical terminal publication as-of date."""
-    profile_as_of = _clean_text(selection_result.get("profile_as_of"))
-    try:
-        if profile_as_of is None:
-            raise ValueError
-        parsed_profile_as_of = datetime.date.fromisoformat(profile_as_of)
-        if parsed_profile_as_of.isoformat() != profile_as_of:
-            raise ValueError
-    except ValueError as exc:
-        raise RuntimeError("provider_directory_profile_serving_adoption_as_of_ambiguous") from exc
-    return profile_as_of
-
-
-def _profile_adoption_attested_row_counts(
-    selection_result: Mapping[str, Any],
-) -> tuple[int, int]:
-    """Return canonical row counts from the terminal selection result."""
-    row_counts = selection_result["row_counts"]
-    profile_row_count = row_counts.get("profile_rows")
-    evidence_row_count = row_counts.get("profile_source_evidence_rows")
-    if (
-        not isinstance(profile_row_count, int)
-        or isinstance(profile_row_count, bool)
-        or profile_row_count < 0
-        or not isinstance(evidence_row_count, int)
-        or isinstance(evidence_row_count, bool)
-        or evidence_row_count < 0
-        or int(selection_result.get("generation") or 0) < 1
-        or _clean_text(selection_result.get("proof_id")) is None
-        or int(selection_result.get("authority_revision") or 0) < 1
-        or int(selection_result.get("profile_schema_version") or 0) < 1
-        or _clean_text(selection_result.get("profile_strategy_version")) is None
-    ):
-        raise RuntimeError("provider_directory_profile_serving_adoption_invalid")
-    return int(profile_row_count), int(evidence_row_count)
-
-
-def _profile_adoption_candidate(
-    adoption_targets: _ProfileAdoptionTargets,
-    result_map: Mapping[str, Any],
-    selection_result: Mapping[str, Any],
-    source_vector: tuple[tuple[str, str], ...],
-    source_context_vector: tuple[tuple[str, str], ...],
-    profile_as_of: str,
-    row_counts: tuple[int, int],
-) -> _ProfileAdoptionCandidate:
-    """Return the complete legacy serving-generation adoption candidate."""
-    return _ProfileAdoptionCandidate(
-        generation_id=adoption_targets.generation_id,
-        selection_result=selection_result,
-        source_vector=source_vector,
-        source_context_vector=source_context_vector,
-        profile_as_of=profile_as_of,
-        targets=copy.deepcopy(adoption_targets.targets),
-        profile_rows=row_counts[0],
-        evidence_rows=row_counts[1],
-        published_at=result_map["finished_at"],
-        executable_plan_hash=(_provider_directory_profile_adopted_plan_hash(selection_result)),
-    )
-
-
-def _profile_adoption_candidate_serving_state(
-    candidate: _ProfileAdoptionCandidate,
-) -> _ProviderDirectoryProfileServingState:
-    """Project the exact row an atomic legacy adoption would insert."""
-
-    selection_result = candidate.selection_result
-    return _ProviderDirectoryProfileServingState(
-        status="published",
-        operation="publish",
-        control_generation=int(selection_result["generation"]),
-        generation_id=candidate.generation_id,
-        selection_proof_id=str(selection_result["proof_id"]),
-        authority_revision=int(selection_result["authority_revision"]),
-        profile_schema_version=int(selection_result["profile_schema_version"]),
-        profile_strategy_version=str(selection_result["profile_strategy_version"]),
-        source_vector=candidate.source_vector,
-        source_vector_hash=(_provider_directory_profile_source_vector_hash(candidate.source_vector)),
-        source_context_vector=candidate.source_context_vector,
-        source_context_vector_hash=(
-            _provider_directory_profile_source_context_vector_hash(candidate.source_context_vector)
-        ),
-        executable_plan_hash=candidate.executable_plan_hash,
-        capacity_geometry_status="legacy_unavailable",
-        capacity_geometry_hash=None,
-        capacity_geometry_json=None,
-        cutover_forecast_hash=None,
-        targets=copy.deepcopy(candidate.targets),
-        evidence_rows=candidate.evidence_rows,
-        profile_rows=candidate.profile_rows,
-        profile_as_of=candidate.profile_as_of,
-        published_at=str(candidate.published_at),
-    )
-
-
-async def _profile_adoption_candidate_from_legacy(
-    schema: str,
-) -> _ProfileAdoptionCandidate:
-    """Resolve the one successful legacy serving state without inserting it."""
-
-    result_map, selection_result = await _profile_adoption_result_row(schema)
-    row_counts = _profile_adoption_attested_row_counts(selection_result)
-    generation_id = str(selection_result["profile_generation_id"])
-    adoption_targets = await _profile_adoption_targets(
-        schema,
-        generation_id=generation_id,
-        profile_rows=row_counts[0],
-        evidence_rows=row_counts[1],
-    )
-    source_vector, source_context_vector = await _profile_adoption_vectors(
-        schema,
-        selection_result,
-    )
-    return _profile_adoption_candidate(
-        adoption_targets,
-        result_map,
-        selection_result,
-        source_vector,
-        source_context_vector,
-        _profile_adoption_as_of(selection_result),
-        row_counts,
-    )
-
-
-_INSERT_PROFILE_ADOPTION_SQL = """
-        INSERT INTO __SERVING_GENERATION__ (
-            singleton_key, status, operation, control_generation,
-            generation_id, selection_proof_id,
-            authority_revision, profile_schema_version,
-            profile_strategy_version, source_vector_hash,
-            source_vector_json, source_context_vector_hash,
-            source_context_vector_json, executable_plan_hash,
-            capacity_geometry_status, capacity_geometry_hash,
-            capacity_geometry_json,
-            targets_json,
-            evidence_rows, profile_rows, profile_as_of, published_at,
-            created_at, updated_at
-        ) VALUES (
-            'global', 'published', :operation, :control_generation,
-            :generation_id, :selection_proof_id,
-            :authority_revision, :profile_schema_version,
-            :profile_strategy_version, :source_vector_hash,
-            CAST(:source_vector_json AS jsonb),
-            :source_context_vector_hash,
-            CAST(:source_context_vector_json AS jsonb),
-            :executable_plan_hash,
-            'legacy_unavailable', NULL, NULL,
-            CAST(:targets_json AS jsonb),
-            :evidence_rows, :profile_rows, :profile_as_of, :published_at,
-            now(), now()
-        )
-        ON CONFLICT (singleton_key) DO NOTHING;
-        """
-
-
-async def _insert_profile_adoption(
-    schema: str,
-    candidate: _ProfileAdoptionCandidate,
-) -> None:
-    """Insert one legacy-unavailable serving generation if absent."""
-    selection_result = candidate.selection_result
-    await db.status(
-        _INSERT_PROFILE_ADOPTION_SQL.replace(
-            "__SERVING_GENERATION__",
-            _provider_directory_profile_serving_generation_ref(schema),
-        ),
-        generation_id=candidate.generation_id,
-        operation=selection_result["operation"],
-        control_generation=int(selection_result["generation"]),
-        selection_proof_id=selection_result["proof_id"],
-        authority_revision=int(selection_result["authority_revision"]),
-        profile_schema_version=int(selection_result["profile_schema_version"]),
-        profile_strategy_version=selection_result["profile_strategy_version"],
-        source_vector_hash=(_provider_directory_profile_source_vector_hash(candidate.source_vector)),
-        source_vector_json=json.dumps(_provider_directory_profile_source_vector_json(candidate.source_vector)),
-        source_context_vector_hash=(
-            _provider_directory_profile_source_context_vector_hash(candidate.source_context_vector)
-        ),
-        source_context_vector_json=json.dumps(
-            _provider_directory_profile_source_context_vector_json(candidate.source_context_vector)
-        ),
-        executable_plan_hash=candidate.executable_plan_hash,
-        targets_json=_stable_identity_json(candidate.targets),
-        evidence_rows=candidate.evidence_rows,
-        profile_rows=candidate.profile_rows,
-        profile_as_of=candidate.profile_as_of,
-        published_at=candidate.published_at,
-    )
-
-
-def _validate_profile_adoption_serving(
-    serving_state: _ProviderDirectoryProfileServingState | None,
-    candidate: _ProfileAdoptionCandidate,
-) -> _ProviderDirectoryProfileServingState:
-    """Require an inserted or incumbent serving row to match adoption."""
-    selection_result = candidate.selection_result
-    if (
-        serving_state is None
-        or serving_state.status != "published"
-        or serving_state.operation != "publish"
-        or serving_state.control_generation != int(selection_result["generation"])
-        or serving_state.generation_id != candidate.generation_id
-        or serving_state.selection_proof_id != selection_result["proof_id"]
-        or serving_state.authority_revision != int(selection_result["authority_revision"])
-        or serving_state.profile_schema_version != int(selection_result["profile_schema_version"])
-        or serving_state.profile_strategy_version != selection_result["profile_strategy_version"]
-        or serving_state.source_vector != candidate.source_vector
-        or serving_state.source_context_vector != candidate.source_context_vector
-        or serving_state.executable_plan_hash != candidate.executable_plan_hash
-        or serving_state.capacity_geometry_status != "legacy_unavailable"
-        or serving_state.capacity_geometry_hash is not None
-        or serving_state.capacity_geometry_json is not None
-        or serving_state.targets != candidate.targets
-        or serving_state.evidence_rows != candidate.evidence_rows
-        or serving_state.profile_rows != candidate.profile_rows
-        or serving_state.profile_as_of != candidate.profile_as_of
-    ):
-        raise RuntimeError("provider_directory_profile_serving_adoption_conflict")
-    return serving_state
-
-
-async def _adopt_provider_directory_profile_serving_generation(
-    schema: str,
-) -> _ProviderDirectoryProfileServingState:
-    """Adopt the exact last successful full-swap result without scanning it."""
-    candidate = await _profile_adoption_candidate_from_legacy(schema)
-    _validate_profile_adoption_serving(
-        _profile_adoption_candidate_serving_state(candidate),
-        candidate,
-    )
-    await _insert_profile_adoption(schema, candidate)
-    serving_state = await _provider_directory_profile_serving_state(
-        schema,
-        for_update=True,
-    )
-    return _validate_profile_adoption_serving(
-        serving_state,
-        candidate,
-    )
-
-
-def _provider_directory_profile_checkpoint_array(
-    raw_value: Any,
-) -> tuple[str, ...]:
-    if isinstance(raw_value, str):
-        raw_value = json.loads(raw_value)
-    if not isinstance(raw_value, list):
-        return ()
-    return tuple(str(value) for value in raw_value)
-
-
-def _provider_directory_profile_checkpoint_state(
-    checkpoint_map: dict[str, Any],
-) -> _ProviderDirectoryProfileBuildCheckpointState:
-    return _ProviderDirectoryProfileBuildCheckpointState(
-        evidence_next_batch=int(checkpoint_map.get("evidence_next_batch") or 0),
-        evidence_total_batches=int(checkpoint_map.get("evidence_total_batches") or 0),
-        profile_next_batch=int(checkpoint_map.get("profile_next_batch") or 0),
-        profile_total_batches=int(checkpoint_map.get("profile_total_batches") or 0),
-        state=_clean_text(checkpoint_map.get("state")) or "",
-    )
-
-
-async def _assert_provider_directory_profile_checkpoint_ready(
-    build: _ProviderDirectoryProfileBuild,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-) -> None:
-    checkpoint_row = await db.first(
-        f"SELECT * FROM {_provider_directory_profile_checkpoint_ref(build.schema)} WHERE build_id = :build_id;",
-        build_id=_provider_directory_profile_build_id(build),
-    )
-    if checkpoint_row is None:
-        raise RuntimeError("provider_directory_profile_ready_checkpoint_missing")
-    checkpoint_map = _pagination_checkpoint_row_mapping(checkpoint_row)
-    checkpoint_state = _provider_directory_profile_checkpoint_state(checkpoint_map)
-    is_ready = (
-        _clean_text(checkpoint_map.get("resume_lineage_hash")) == build.resume_lineage_hash
-        and _clean_text(checkpoint_map.get("evidence_stage")) == build.evidence_stage
-        and _clean_text(checkpoint_map.get("profile_stage")) == build.profile_stage
-        and _json_object(checkpoint_map.get("targets_json")) == _profile_build_target_coordinates(build)
-        and _is_checkpoint_source_lineage_matching(checkpoint_map, build)
-        and checkpoint_state.state == "ready"
-        and checkpoint_state.evidence_next_batch == checkpoint_state.evidence_total_batches
-        and checkpoint_state.profile_next_batch == checkpoint_state.profile_total_batches
-        and _is_profile_checkpoint_geometry_matching(
-            checkpoint_map,
-            build=build,
-        )
-    )
-    if not is_ready or not (await _is_profile_build_stage_set_matching(build, checkpoint_map)):
-        raise RuntimeError("provider_directory_profile_ready_checkpoint_stale")
-
-
-def _is_profile_checkpoint_state_progress_valid(
-    checkpoint_state: _ProviderDirectoryProfileBuildCheckpointState,
-) -> bool:
-    """Return whether logged Profile build phases advance in a safe order."""
-    is_phase_order_valid = (
-        checkpoint_state.profile_next_batch == 0
-        or checkpoint_state.evidence_next_batch == checkpoint_state.evidence_total_batches
-    )
-    is_state_progress_valid = (
-        checkpoint_state.state
-        in {
-            "building_evidence",
-            "evidence_complete",
-            "building_profile",
-            "ready",
-            "failed",
-        }
-        and (checkpoint_state.state != "building_evidence" or checkpoint_state.profile_next_batch == 0)
-        and (
-            checkpoint_state.state != "evidence_complete"
-            or (
-                checkpoint_state.evidence_next_batch == checkpoint_state.evidence_total_batches
-                and checkpoint_state.profile_next_batch == 0
-            )
-        )
-        and (
-            checkpoint_state.state != "building_profile"
-            or checkpoint_state.evidence_next_batch == checkpoint_state.evidence_total_batches
-        )
-        and (
-            checkpoint_state.state != "ready"
-            or (
-                checkpoint_state.evidence_next_batch == checkpoint_state.evidence_total_batches
-                and checkpoint_state.profile_next_batch == checkpoint_state.profile_total_batches
-            )
-        )
-    )
-    return is_phase_order_valid and is_state_progress_valid
-
-
-def _is_profile_checkpoint_reuse_identity_matching(
-    checkpoint_map: dict[str, Any],
-    checkpoint_state: _ProviderDirectoryProfileBuildCheckpointState,
-    build: _ProviderDirectoryProfileBuild,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-    *,
-    has_existing_artifacts: bool,
-    evidence_total_batches: int,
-    profile_total_batches: int,
-) -> bool:
-    """Return whether a checkpoint can resume the requested Profile build."""
-    return (
-        _is_profile_build_checkpoint_lineage_matching(
-            checkpoint_map,
-            build,
-            evidence_build_fence,
-            profile_build_fence,
-        )
-        and _clean_text(checkpoint_map.get("build_id")) == _provider_directory_profile_build_id(build)
-        and _clean_text(checkpoint_map.get("profile_as_of")) == build.profile_as_of
-        and bool(checkpoint_map.get("has_existing_artifacts")) is has_existing_artifacts
-        and checkpoint_state.evidence_total_batches == evidence_total_batches
-        and checkpoint_state.profile_total_batches == profile_total_batches
-        and 0 <= checkpoint_state.evidence_next_batch <= evidence_total_batches
-        and 0 <= checkpoint_state.profile_next_batch <= profile_total_batches
-        and _is_profile_checkpoint_state_progress_valid(checkpoint_state)
-    )
-
-
-async def _is_profile_build_checkpoint_reusable(
-    build: _ProviderDirectoryProfileBuild,
-    checkpoint_map: dict[str, Any],
-    *,
-    has_existing_artifacts: bool,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-    evidence_total_batches: int,
-    profile_total_batches: int,
-) -> bool:
-    """Accept only a lineage-fenced, phase-consistent logged build."""
-    checkpoint_state = _provider_directory_profile_checkpoint_state(checkpoint_map)
-    if not _is_profile_checkpoint_reuse_identity_matching(
-        checkpoint_map,
-        checkpoint_state,
-        build,
-        evidence_build_fence,
-        profile_build_fence,
-        has_existing_artifacts=has_existing_artifacts,
-        evidence_total_batches=evidence_total_batches,
-        profile_total_batches=profile_total_batches,
-    ):
-        return False
-    return await _is_profile_build_stage_set_matching(
-        build,
-        checkpoint_map,
-    )
-
-
-async def _validate_profile_checkpoint_layout(
-    admission: _ProviderDirectoryProfileCapacityAdmission,
-    checkpoint_ref: str,
-    build_id: str,
-) -> None:
-    """Require checkpoint layout and replaceable TOAST to match admission."""
-    checkpoint_layout = await _profile_capacity_named_layout(admission.geometry, "build_checkpoint")
-    deleted_toast_chunks = await _provider_directory_profile_toast_chunk_count(
-        source_sql=(f"SELECT * FROM {checkpoint_ref} WHERE build_id = :build_id"),
-        relation_oid=checkpoint_layout.relation_oid,
-        toast_oid=checkpoint_layout.toast_oid,
-        toastable_columns=checkpoint_layout.toastable_columns,
-        expected_compression=(admission.geometry.postgres_default_toast_compression),
-        params={"build_id": build_id},
-    )
-    if deleted_toast_chunks > (
-        admission.control_wal_projection.plan_input.build_checkpoint_update.deleted_toast_chunks
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_checkpoint_toast_changed")
-
-
-async def _claim_provider_directory_profile_build_checkpoint(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    has_existing_artifacts: bool,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-    batch_plan: _ProviderDirectoryProfileBatchPlan | None = None,
-) -> _ProviderDirectoryProfileBuildCheckpointState:
-    """Complete the bounded control group before releasing its exposure."""
-    async with _profile_capacity_mutation_window(None):
-        return await _claim_provider_directory_profile_build_checkpoint_rows(
-            build,
-            has_existing_artifacts=has_existing_artifacts,
-            evidence_build_fence=evidence_build_fence,
-            profile_build_fence=profile_build_fence,
-            batch_plan=batch_plan,
-        )
-
-
-async def _claim_profile_checkpoint_rows(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    has_existing_artifacts: bool,
-    evidence_build_fence: ProviderDirectoryArtifactBuildFence,
-    profile_build_fence: ProviderDirectoryArtifactBuildFence,
-    batch_plan: _ProviderDirectoryProfileBatchPlan | None = None,
-) -> _ProviderDirectoryProfileBuildCheckpointState:
-    """Claim through the capacity module while preserving importer helper seams."""
-    return await profile_capacity_operations.claim_checkpoint_rows(
-        sys.modules[__name__],
-        build,
-        has_existing_artifacts=has_existing_artifacts,
-        evidence_build_fence=evidence_build_fence,
-        profile_build_fence=profile_build_fence,
-        batch_plan=batch_plan,
-    )
-
-
-_claim_provider_directory_profile_build_checkpoint_rows = _claim_profile_checkpoint_rows
-
-
-def _profile_build_target_coordinates(build: _ProviderDirectoryProfileBuild) -> dict[str, dict[str, str]]:
-    if build.serving_state is not None:
-        return copy.deepcopy(build.serving_state.targets)
-    return _provider_directory_profile_target_coordinates(build.schema)
-
-
-def _profile_checkpoint_relation_params(
-    build: _ProviderDirectoryProfileBuild,
-) -> dict[str, Any]:
-    """Return immutable build lineage and named targets for checkpoint CAS."""
-    if build.batch_plan is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_checkpoint_plan_missing")
-    return {
-        "build_id": _provider_directory_profile_build_id(build),
-        "owner_run_id": build.owner_run_id,
-        "capacity_geometry_status": build.capacity_geometry_status,
-        "capacity_geometry_hash": build.capacity_geometry_hash,
-        "capacity_geometry_json": build.capacity_geometry_json,
-        "resume_lineage_hash": build.resume_lineage_hash,
-        "executable_plan_hash": build.batch_plan.fingerprint,
-        "evidence_stage": build.evidence_stage,
-        "profile_stage": build.profile_stage,
-        "affected_npi_stage": build.affected_npi_stage,
-        "targets_json": _stable_identity_json(_profile_build_target_coordinates(build)),
-    }
-
-
-async def _advance_provider_directory_profile_build_checkpoint(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    phase: str,
-    expected_batch: int,
-    total_batches: int,
-) -> None:
-    """Advance one exact durable phase cursor under its expected value."""
-
-    if phase not in {"evidence", "profile"}:
-        raise ValueError(f"unsupported profile checkpoint phase: {phase}")
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    if capacity_admission is not None:
-        await _reserve_provider_directory_profile_wal_budget(
-            capacity_admission,
-            control_operation_counts={
-                f"{phase}_checkpoint_advance": 1,
-            },
-        )
-    next_column = f"{phase}_next_batch"
-    total_column = f"{phase}_total_batches"
-    state = "building_evidence" if phase == "evidence" else "building_profile"
-    updated_count = await _provider_directory_profile_capacity_status(
-        f"""
-        UPDATE {_provider_directory_profile_checkpoint_ref(build.schema)}
-           SET {next_column} = :next_batch,
-               state = :state,
-               last_error = NULL,
-               updated_at = now()
-         WHERE build_id = :build_id
-           AND owner_run_id IS NOT DISTINCT FROM :owner_run_id
-           AND capacity_geometry_status = :capacity_geometry_status
-           AND capacity_geometry_hash IS NOT DISTINCT FROM
-               :capacity_geometry_hash
-           AND capacity_geometry_json::jsonb IS NOT DISTINCT FROM
-               CAST(:capacity_geometry_json AS jsonb)
-           AND {next_column} = :expected_batch
-           AND {total_column} = :total_batches
-           AND resume_lineage_hash = :resume_lineage_hash
-           AND executable_plan_hash = :executable_plan_hash
-           AND evidence_stage = :evidence_stage
-           AND profile_stage = :profile_stage
-           AND affected_npi_stage IS NOT DISTINCT FROM :affected_npi_stage
-           AND targets_json::jsonb = CAST(:targets_json AS jsonb);
-        """,
-        next_batch=expected_batch + 1,
-        state=state,
-        expected_batch=expected_batch,
-        total_batches=total_batches,
-        **_profile_checkpoint_relation_params(build),
-    )
-    if _coerce_rowcount(updated_count) != 1:
-        raise RuntimeError("provider_directory_profile_build_checkpoint_ownership_lost")
-
-
-async def _mark_profile_build_checkpoint_state(
-    build: _ProviderDirectoryProfileBuild,
-    state: str,
-) -> None:
-    """Transition a build checkpoint to one explicitly supported state."""
-
-    capacity_operation_by_state = {
-        "evidence_complete": "evidence_checkpoint_complete",
-        "ready": "profile_checkpoint_ready",
-    }
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    if capacity_admission is not None:
-        operation_name = capacity_operation_by_state.get(state)
-        if operation_name is None:
-            raise RuntimeError("provider_directory_profile_capacity_checkpoint_state_unplanned:" + state)
-        await _reserve_provider_directory_profile_wal_budget(
-            capacity_admission,
-            control_operation_counts={operation_name: 1},
-        )
-    updated_count = await _provider_directory_profile_capacity_status(
-        f"""
-        UPDATE {_provider_directory_profile_checkpoint_ref(build.schema)}
-           SET state = CAST(:state AS varchar),
-               completed_at = CASE
-                   WHEN CAST(:state AS varchar) = 'ready' THEN now()
-                   ELSE NULL
-               END,
-               updated_at = now()
-         WHERE build_id = :build_id
-           AND owner_run_id IS NOT DISTINCT FROM :owner_run_id
-           AND capacity_geometry_status = :capacity_geometry_status
-           AND capacity_geometry_hash IS NOT DISTINCT FROM
-               :capacity_geometry_hash
-           AND capacity_geometry_json::jsonb IS NOT DISTINCT FROM
-               CAST(:capacity_geometry_json AS jsonb)
-           AND resume_lineage_hash = :resume_lineage_hash
-           AND executable_plan_hash = :executable_plan_hash
-           AND evidence_stage = :evidence_stage
-           AND profile_stage = :profile_stage
-           AND affected_npi_stage IS NOT DISTINCT FROM :affected_npi_stage
-           AND targets_json::jsonb = CAST(:targets_json AS jsonb);
-        """,
-        state=state,
-        **_profile_checkpoint_relation_params(build),
-    )
-    if _coerce_rowcount(updated_count) != 1:
-        raise RuntimeError("provider_directory_profile_build_checkpoint_ownership_lost")
-
-
-async def _mark_profile_build_checkpoint_failed(
-    build: _ProviderDirectoryProfileBuild,
-    exc: BaseException,
-) -> None:
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    try:
-        if capacity_admission is not None:
-            await _reserve_provider_directory_profile_wal_budget(
-                capacity_admission,
-                control_operation_counts={
-                    "profile_checkpoint_failure_reserve": 1,
-                },
-            )
-        updated_count = await _provider_directory_profile_capacity_status(
-            f"""
-            UPDATE {_provider_directory_profile_checkpoint_ref(build.schema)}
-               SET state = 'failed',
-                   last_error = :last_error
-                       || ' [checkpoint_state=' || state || ']',
-                   updated_at = now()
-             WHERE build_id = :build_id
-               AND owner_run_id IS NOT DISTINCT FROM :owner_run_id
-               AND capacity_geometry_status = :capacity_geometry_status
-               AND capacity_geometry_hash IS NOT DISTINCT FROM
-                   :capacity_geometry_hash
-               AND capacity_geometry_json::jsonb IS NOT DISTINCT FROM
-                   CAST(:capacity_geometry_json AS jsonb);
-            """,
-            last_error=f"{type(exc).__name__}: {exc}"[:2000],
-            build_id=_provider_directory_profile_build_id(build),
-            owner_run_id=build.owner_run_id,
-            capacity_geometry_status=build.capacity_geometry_status,
-            capacity_geometry_hash=build.capacity_geometry_hash,
-            capacity_geometry_json=build.capacity_geometry_json,
-        )
-        if capacity_admission is not None and _coerce_rowcount(updated_count) != 1:
-            raise RuntimeError("provider_directory_profile_failure_checkpoint_ownership_lost")
-    except Exception:
-        if capacity_admission is not None:
-            raise
-        LOGGER.warning(
-            "Failed to mark Provider Directory Profile checkpoint failed",
-            exc_info=True,
-        )
-
-
-async def _delete_provider_directory_profile_build_checkpoint(
-    schema: str,
-    build_id: str,
-) -> None:
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    try:
-        if capacity_admission is not None:
-            await _reserve_provider_directory_profile_wal_budget(
-                capacity_admission,
-                control_operation_counts={
-                    "profile_checkpoint_retire": 1,
-                },
-            )
-        deleted_count = await _provider_directory_profile_capacity_status(
-            f"DELETE FROM {_provider_directory_profile_checkpoint_ref(schema)} WHERE build_id = :build_id;",
-            build_id=build_id,
-        )
-        if capacity_admission is not None and _coerce_rowcount(deleted_count) != 1:
-            raise RuntimeError("provider_directory_profile_checkpoint_retire_ownership_lost")
-    except Exception:
-        if capacity_admission is not None:
-            raise
-        LOGGER.warning(
-            "Failed to delete completed Provider Directory Profile checkpoint",
-            exc_info=True,
-        )
-
-
-async def _provider_directory_profile_stage_relation_identity(
-    schema: str,
-    stage_table: str,
-) -> tuple[int, str, str] | None:
-    row = await db.first(
-        """
-        SELECT cls.oid::bigint AS relation_oid,
-               cls.relkind::text AS relation_kind,
-               cls.relpersistence::text AS relation_persistence
-          FROM pg_class cls
-          JOIN pg_namespace ns ON ns.oid = cls.relnamespace
-         WHERE ns.nspname = :schema_name
-           AND cls.relname = :relation_name;
-        """,
-        schema_name=schema,
-        relation_name=stage_table,
-    )
-    if row is None:
-        return None
-    row_map = _pagination_checkpoint_row_mapping(row)
-    return (
-        int(row_map["relation_oid"]),
-        str(row_map["relation_kind"]),
-        str(row_map["relation_persistence"]),
-    )
-
-
-async def _require_provider_directory_profile_stage_oid(
-    schema: str,
-    stage_table: str,
-) -> int:
-    identity = await _provider_directory_profile_stage_relation_identity(
-        schema,
-        stage_table,
-    )
-    if identity is None or identity[0] <= 0 or identity[1:] != ("r", "p"):
-        raise RuntimeError("provider_directory_profile_stage_identity_invalid:" + stage_table)
-    return identity[0]
-
-
-async def _provider_directory_profile_stage_layout(
-    schema: str,
-    stage_table: str,
-    *,
-    lock_relation: bool,
-) -> _ProviderDirectoryProfileCapacityLayout:
-    """Measure a named logged stage under the payload DDL lock when needed."""
-    if lock_relation:
-        await db.status(f"LOCK TABLE {_unscoped_qt(schema, stage_table)} IN ACCESS SHARE MODE;")
-    identity = await _provider_directory_profile_stage_relation_identity(schema, stage_table)
-    if identity is None or identity[1:] != ("r", "p"):
-        raise ProviderDirectoryArtifactBuildStale(
-            "provider_directory_profile_stage_storage_shape_invalid:" + stage_table
-        )
-    return await _provider_directory_profile_capacity_relation_layout(identity[0], expected_persistence="p")
-
-
-async def _assert_profile_stage_storage(
-    build: _ProviderDirectoryProfileBuild,
-    *,
-    stage_table: str,
-    stage_field: str,
-) -> None:
-    """Keep payload writes inside the named stage and immutable checkpoint."""
-    expected_by_field = dict(_profile_reinitialize_stage_fields(build))
-    if expected_by_field.get(stage_table) != stage_field:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_stage_storage_scope_invalid")
-    checkpoint_row = await db.first(
-        f"SELECT * FROM {_provider_directory_profile_checkpoint_ref(build.schema)} "
-        "WHERE build_id = :build_id AND owner_run_id IS NOT DISTINCT FROM :owner_run_id FOR SHARE;",
-        build_id=_provider_directory_profile_build_id(build),
-        owner_run_id=build.owner_run_id,
-    )
-    if checkpoint_row is None:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_stage_storage_checkpoint_missing")
-    checkpoint = _pagination_checkpoint_row_mapping(checkpoint_row)
-    if type(checkpoint.get("has_existing_artifacts")) is not bool:
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_stage_storage_checkpoint_invalid")
-    plan = _provider_directory_profile_build_plan(build, has_existing_artifacts=checkpoint["has_existing_artifacts"])
-    if (
-        _clean_text(checkpoint.get(stage_field)) != stage_table
-        or _clean_text(checkpoint.get("resume_lineage_hash")) != build.resume_lineage_hash
-        or _clean_text(checkpoint.get("executable_plan_hash")) != plan.fingerprint
-        or not _is_checkpoint_source_lineage_matching(checkpoint, build)
-        or not _is_profile_checkpoint_geometry_matching(checkpoint, build=build)
-        or _json_object(checkpoint.get("targets_json")) != _profile_build_target_coordinates(build)
-    ):
-        raise ProviderDirectoryArtifactBuildStale("provider_directory_profile_stage_storage_checkpoint_invalid")
-    await _provider_directory_profile_stage_layout(build.schema, stage_table, lock_relation=True)
-
-
-def _profile_reinitialize_stage_fields(
-    build: _ProviderDirectoryProfileBuild,
-) -> list[tuple[str, str]]:
-    """Return the deterministic stage names owned by one checkpoint."""
-    stage_fields = [
-        (build.profile_stage, "profile_stage"),
-        (build.evidence_stage, "evidence_stage"),
-    ]
-    if build.affected_npi_stage is not None:
-        stage_fields.append((build.affected_npi_stage, "affected_npi_stage"))
-    return stage_fields
-
-
-async def _is_reinit_stage_locked(
-    build: _ProviderDirectoryProfileBuild,
-    checkpoint_map: Mapping[str, Any],
-    stage_table: str,
-    stage_field: str,
-) -> bool:
-    """Lock only a logged stage named by the checkpoint being replaced."""
-    identity = await _provider_directory_profile_stage_relation_identity(build.schema, stage_table)
-    if identity is None:
-        return False
-    if not checkpoint_map:
-        raise RuntimeError("provider_directory_profile_unowned_stage_exists:" + stage_table)
-    if _clean_text(checkpoint_map.get(stage_field)) != stage_table or identity[1:] != ("r", "p"):
-        raise RuntimeError("provider_directory_profile_reinitialize_stage_scope_mismatch:" + stage_table)
-    await db.status(f"LOCK TABLE {_unscoped_qt(build.schema, stage_table)} IN ACCESS EXCLUSIVE MODE;")
-    await _provider_directory_profile_stage_layout(build.schema, stage_table, lock_relation=False)
-    return True
-
-
-async def _drop_profile_stages_for_reinitialize(
-    build: _ProviderDirectoryProfileBuild,
-    checkpoint_map: dict[str, Any],
-) -> None:
-    """Drop only deterministic stages owned by the checkpoint being reinitialized."""
-    if checkpoint_map and (
-        _clean_text(checkpoint_map.get("evidence_stage")) != build.evidence_stage
-        or _clean_text(checkpoint_map.get("profile_stage")) != build.profile_stage
-        or _clean_text(checkpoint_map.get("affected_npi_stage")) != build.affected_npi_stage
-    ):
-        raise RuntimeError("provider_directory_profile_reinitialize_stage_name_mismatch")
-    locked_stages = [
-        stage_table
-        for stage_table, stage_field in _profile_reinitialize_stage_fields(build)
-        if await _is_reinit_stage_locked(
-            build,
-            checkpoint_map,
-            stage_table,
-            stage_field,
-        )
-    ]
-    for stage_table in locked_stages:
-        await db.status(f"DROP TABLE {_unscoped_qt(build.schema, stage_table)} RESTRICT;")
-
-
-def _validated_profile_checkpoint_stage_names(
-    checkpoint_map: dict[str, Any],
-) -> tuple[str, str, str | None]:
-    build_id = _clean_text(checkpoint_map.get("build_id"))
-    if not build_id or re.fullmatch(r"pdpb_[0-9a-f]{32}", build_id) is None:
-        raise RuntimeError("provider_directory_profile_stale_checkpoint_identity_invalid")
-    evidence_stage = _clean_text(checkpoint_map.get("evidence_stage"))
-    profile_stage = _clean_text(checkpoint_map.get("profile_stage"))
-    affected_npi_stage = _clean_text(checkpoint_map.get("affected_npi_stage"))
-    expected_evidence_stage = profile_artifact.profile_evidence_stage_table_name(build_id)
-    expected_profile_stage = profile_artifact.profile_stage_table_name(build_id)
-    expected_affected_npi_stage = _bounded_identifier(f"provider_directory_profile_affected_{build_id}")
-    materialization_mode = _clean_text(checkpoint_map.get("materialization_mode")) or "full_swap"
-    if (
-        evidence_stage != expected_evidence_stage
-        or profile_stage != expected_profile_stage
-        or not evidence_stage.startswith(f"{profile_artifact.PROFILE_EVIDENCE_STAGE_PREFIX}_")
-        or not profile_stage.startswith(f"{profile_artifact.PROFILE_STAGE_PREFIX}_")
-        or (materialization_mode == "source_delta" and affected_npi_stage != expected_affected_npi_stage)
-        or (materialization_mode != "source_delta" and affected_npi_stage is not None)
-    ):
-        raise RuntimeError("provider_directory_profile_stale_checkpoint_stage_invalid")
-    return evidence_stage, profile_stage, affected_npi_stage
 
 
 async def _reap_stale_provider_directory_profile_builds(
