@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from db.models import (
     EntityAddressEvidence,
@@ -243,19 +243,23 @@ class _SupportStagePlan:
 class _SupportStageContext:
     db_schema: str
     stage_table: str
-    stage_table_map: dict[type, str]
+    stage_table_map: dict[Any, str]
     plan: _SupportStagePlan
     available: Mapping[str, bool]
     is_partial_bridge_reuse: bool
     is_partial_support_patch: bool
 
 
+class _SupportTableModel(Protocol):
+    __main_table__: str
+
+
 @dataclass(frozen=True)
 class _SupportBridgeSpec:
-    model: type
+    model: _SupportTableModel
     label: str
     columns: tuple[str, ...]
-    builder: object
+    builder: Callable[..., str]
     supports_sharding: bool = False
     default_shards: int = 1
 

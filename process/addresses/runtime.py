@@ -467,16 +467,22 @@ async def invoke_sql_phase(
     if override is not None:
         call_kwargs: dict[str, Any] = {"context": context, "phase": phase}
         if progress is not None:
-            call_kwargs.update(
-                run_id=progress.run_id,
-                unit=progress.unit,
-                done=progress.done,
-                total=progress.total,
-                pct=progress.pct,
-                message=progress.message,
-                emit_start=progress.emit_start,
-                emit_done=progress.emit_done,
-            )
+            if progress.run_id is not None:
+                call_kwargs["run_id"] = progress.run_id
+            if progress.unit != "run" or progress.run_id is not None:
+                call_kwargs["unit"] = progress.unit
+            if progress.done is not None:
+                call_kwargs["done"] = progress.done
+            if progress.total is not None:
+                call_kwargs["total"] = progress.total
+            if progress.pct is not None:
+                call_kwargs["pct"] = progress.pct
+            if progress.message is not None:
+                call_kwargs["message"] = progress.message
+            if progress.emit_start:
+                call_kwargs["emit_start"] = True
+            if progress.emit_done:
+                call_kwargs["emit_done"] = True
         if execute is not None:
             call_kwargs["execute"] = execute
         return await override(statement, **call_kwargs)
