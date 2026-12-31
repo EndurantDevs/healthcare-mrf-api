@@ -31,6 +31,7 @@ class _FakeConnection:
         self.snapshots_by_control = dict(overrides.get("snapshots_by_control") or {})
         self.existing_relations = set(overrides.get("existing_relations") or ())
         self.has_active_request = overrides.get("has_active_request", False)
+        self.has_active_transfer = overrides.get("has_active_transfer", False)
         self.head_generation = overrides.get("head_generation", 9)
         self.head_metadata = overrides.get("head_metadata", "meta_head")
         self.expired_request_ids = list(overrides.get("expired_request_ids") or ())
@@ -71,16 +72,27 @@ class _FakeConnection:
     async def fetchval(self, sql: str, *args):
         self.statements.append(sql)
         if "pg_try_advisory_lock" in sql:
+            if args and str(args[0]) == sweep.ACTIVE_TRANSFER_LOCK_KEY:
+                return not self.has_active_transfer
             if args and str(args[0]).startswith("registry-fhir-catalog:"):
                 schema_name = str(args[0]).removeprefix("registry-fhir-catalog:")
                 if schema_name in self.busy_catalog_locks:
                     return False
                 return self.is_catalog_locked
             return self.is_sweep_locked
+        if "pg_try_advisory_xact_lock" in sql:
+            if args and str(args[0]) == sweep.ACTIVE_TRANSFER_LOCK_KEY:
+                return not self.has_active_transfer
+            return True
         if "to_regclass" in sql:
             return args[0] in self.existing_relations
         if "registry_publication_request" in sql:
             return self.has_active_request
+        if "provider_directory_editions.current_edition" in sql and args:
+            return any(
+                entry.get("schema_name") == args[0] or entry.get("previous_schema_name") == args[0]
+                for entry in self.edition_pointers
+            )
         if "network_serving_control" in sql:
             return self.head_metadata if "metadata_generation" in sql else self.head_generation
         if sweep._OPENADDRESSES_RECOVERY_REGEX in args:
@@ -963,3 +975,75 @@ async def test_unreadable_directory_edition_deferred_without_aborting_sweep(capl
     else:
         assert step == {"state": "listed", "schemas": [stale_edition], "deferred": [blocked_edition]}
     assert blocked_edition in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_active_snapshot_transfer_defers_all_transfer_sensitive_sweeps(monkeypatch):
+    """Holding the shared active-transfer advisory lock defers all transfer-sensitive retention sweeps."""
+    pricing_mock = AsyncMock(return_value={"state": "listed", "schemas": [], "retired_only": []})
+    monkeypatch.setattr(sweep, "retire_superseded_pricing_factor_generations", pricing_mock)
+    monkeypatch.setattr(
+        sweep, "retire_unpublished_fhir_catalog_candidates", AsyncMock(return_value={"state": "retired", "schemas": []})
+    )
+    transfer_relations = _full_relations() | {"formulary_editions.current_edition"}
+    connection = _FakeConnection(existing_relations=transfer_relations, has_active_transfer=True)
+    report_by_field = await sweep.run_storage_retention_sweep(
+        connection, data_schema="mrf", control_schema="registry", should_execute=True
+    )
+    steps = report_by_field["steps"]
+    assert steps["network_generations"] == {"state": "deferred", "reason": "snapshot_transfer_active"}
+    assert steps["superseded_published_catalogs"] == {
+        "state": "deferred",
+        "reason": "snapshot_transfer_active",
+        "schemas": [],
+    }
+    assert steps["provider_geo_search_generations"] == {
+        "state": "deferred",
+        "reason": "snapshot_transfer_active",
+        "tables": [],
+    }
+    assert steps["superseded_formulary_editions"] == {
+        "state": "deferred",
+        "reason": "snapshot_transfer_active",
+        "schemas": [],
+    }
+    for step_name, key in (
+        ("orphaned_fhir_catalogs", "schemas"),
+        ("retained_address_tables", "tables"),
+        ("superseded_directory_editions", "schemas"),
+        ("orphaned_capture_schemas", "schemas"),
+    ):
+        assert steps[step_name] == {"state": "deferred", "reason": "snapshot_transfer_active", key: []}
+
+    direct_dir = await sweep._sweep_directory_editions(
+        connection, '"registry"', frozenset(), timedelta(hours=48), should_execute=True
+    )
+    assert direct_dir == {"state": "deferred", "reason": "snapshot_transfer_active", "schemas": []}
+
+
+@pytest.mark.asyncio
+async def test_atomic_edition_drop_rechecks_transfer_and_pointer_activation():
+    """In-transaction re-checks defer on concurrent transfer or lock and skip newly activated editions."""
+    dir_schema = "directory_edition_" + "d" * 32
+    form_schema = "formulary_edition_" + "e" * 32
+    transfer_relations = _full_relations()
+
+    active_transfer_conn = _FakeConnection(existing_relations=transfer_relations, has_active_transfer=True)
+    assert await sweep._drop_directory_edition_atomically(active_transfer_conn, dir_schema) == "deferred"
+
+    activated_ptr_conn = _FakeConnection(
+        existing_relations=transfer_relations,
+        edition_pointers=[{"schema_name": dir_schema, "previous_schema_name": None}],
+    )
+    assert await sweep._drop_directory_edition_atomically(activated_ptr_conn, dir_schema) == "skipped"
+
+    locked_dir_conn = _FakeConnection(existing_relations=transfer_relations, drop_fail_tokens={dir_schema})
+    assert await sweep._drop_directory_edition_atomically(locked_dir_conn, dir_schema) == "deferred"
+
+    form_transfer_conn = _FakeConnection(existing_relations=transfer_relations, has_active_transfer=True)
+    assert (
+        await sweep._drop_formulary_edition_atomically(
+            form_transfer_conn, form_schema, timedelta(hours=48), has_build_table=False
+        )
+        == "deferred"
+    )

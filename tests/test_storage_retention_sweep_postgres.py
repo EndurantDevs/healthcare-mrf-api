@@ -703,3 +703,82 @@ async def test_active_publication_keeps_only_the_address_edition_it_chose(addres
     assert (await sweep_with(current["descriptor_sha256"]))["tables"] == sorted([chosen, superseded])
     assert await connection.fetchval("SELECT to_regclass($1)", f'"{data_schema}"."{chosen}"') is None
     assert await connection.fetchval("SELECT to_regclass($1)", f'"{data_schema}".entity_address_unified')
+
+
+async def _seed_directory_transfer_fixture(
+    connection: asyncpg.Connection,
+    data_schema: str,
+    copied_schema: str,
+    live_schema: str,
+) -> None:
+    """Create two stale-timestamp directory editions with only one referenced by current_edition."""
+    await connection.execute("CREATE SCHEMA IF NOT EXISTS provider_directory_editions")
+    await connection.execute(
+        "CREATE TABLE IF NOT EXISTS provider_directory_editions.current_edition "
+        "(catalog_schema text NOT NULL, endpoint_id text NOT NULL, dataset_id text NOT NULL, "
+        "schema_name text NOT NULL, previous_dataset_id text, previous_schema_name text, "
+        "PRIMARY KEY (catalog_schema, endpoint_id))"
+    )
+    for edition_schema in (copied_schema, live_schema):
+        await connection.execute(f'CREATE SCHEMA "{edition_schema}"')
+        await connection.execute(
+            f'CREATE TABLE "{edition_schema}".provider_directory_endpoint_dataset '
+            "(dataset_id text PRIMARY KEY, status text NOT NULL, published_at timestamptz)"
+        )
+        await connection.execute(
+            f'INSERT INTO "{edition_schema}".provider_directory_endpoint_dataset '
+            "VALUES ($1, 'published', now() - interval '5 days')",
+            edition_schema,
+        )
+    await connection.execute(
+        "INSERT INTO provider_directory_editions.current_edition "
+        "(catalog_schema, endpoint_id, dataset_id, schema_name) VALUES ($1, $2, $3, $3)",
+        data_schema,
+        "ep-" + uuid4().hex[:8],
+        live_schema,
+    )
+
+
+@pytest.mark.asyncio
+async def test_active_snapshot_transfer_protects_copied_directory_edition_postgres(address_db):
+    """Holding the shared active-transfer advisory lock prevents sweeping copied directory editions."""
+    connection, data_schema, control = address_db.admin, address_db.schema, "retention_ctrl_" + uuid4().hex
+    copied_schema = "directory_edition_" + uuid4().hex
+    live_schema = "directory_edition_" + uuid4().hex
+    await _seed_control_tables(connection, control)
+    transfer_dsn = address_db.url.render_as_string(hide_password=False).replace(
+        "postgresql+asyncpg://", "postgresql://"
+    )
+    transfer_conn = await asyncpg.connect(transfer_dsn)
+    try:
+        await _seed_directory_transfer_fixture(connection, data_schema, copied_schema, live_schema)
+        await transfer_conn.execute(
+            "SELECT pg_advisory_lock_shared(hashtextextended($1, 0))", sweep.ACTIVE_TRANSFER_LOCK_KEY
+        )
+        deferred_report = await run_storage_retention_sweep(
+            connection, data_schema=data_schema, control_schema=control, should_execute=True
+        )
+        assert deferred_report["steps"]["superseded_directory_editions"] == {
+            "state": "deferred",
+            "reason": "snapshot_transfer_active",
+            "schemas": [],
+        }
+        assert await connection.fetchval("SELECT to_regnamespace($1)", f'"{copied_schema}"') is not None
+
+        await transfer_conn.execute(
+            "SELECT pg_advisory_unlock_shared(hashtextextended($1, 0))", sweep.ACTIVE_TRANSFER_LOCK_KEY
+        )
+        retired_report = await run_storage_retention_sweep(
+            connection, data_schema=data_schema, control_schema=control, should_execute=True
+        )
+        assert copied_schema in retired_report["steps"]["superseded_directory_editions"]["schemas"]
+        assert await connection.fetchval("SELECT to_regnamespace($1)", f'"{copied_schema}"') is None
+        assert await connection.fetchval("SELECT to_regnamespace($1)", f'"{live_schema}"') is not None
+    finally:
+        await transfer_conn.close()
+        await connection.execute(
+            "DELETE FROM provider_directory_editions.current_edition WHERE schema_name = $1", live_schema
+        )
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{copied_schema}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{live_schema}" CASCADE')
+        await connection.execute(f'DROP SCHEMA IF EXISTS "{control}" CASCADE')

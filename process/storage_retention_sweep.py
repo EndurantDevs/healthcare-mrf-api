@@ -70,6 +70,31 @@ async def _has_relation(connection: Any, qualified_name: str) -> bool:
 
 
 _ACTIVE_REQUEST_PREDICATE = "state='queued' OR (state='running' AND lease_expires_at>clock_timestamp())"
+ACTIVE_TRANSFER_LOCK_KEY = "storage-retention-sweep:active-transfer"
+
+
+async def _has_active_snapshot_transfer(connection: Any) -> bool:
+    """Return True when another session holds the shared active-transfer advisory lock."""
+    is_idle = bool(
+        await connection.fetchval(
+            "SELECT pg_try_advisory_lock(hashtextextended($1,0))",
+            ACTIVE_TRANSFER_LOCK_KEY,
+        )
+    )
+    if not is_idle:
+        return True
+    await connection.execute("SELECT pg_advisory_unlock(hashtextextended($1,0))", ACTIVE_TRANSFER_LOCK_KEY)
+    return False
+
+
+async def _has_transfer_xact_lock(connection: Any) -> bool:
+    """Acquire the exclusive active-transfer xact advisory lock without blocking."""
+    return bool(
+        await connection.fetchval(
+            "SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))",
+            ACTIVE_TRANSFER_LOCK_KEY,
+        )
+    )
 
 
 async def _has_active_publication_request(connection: Any, control_ident: str) -> bool:
@@ -413,6 +438,8 @@ async def _sweep_network_generations(
     head_generation = await connection.fetchval(f"SELECT generation_id FROM {control_table} WHERE id=1")
     if head_generation is None:
         return {"state": "skipped", "reason": "head_missing"}
+    if await _has_active_snapshot_transfer(connection):
+        return {"state": "deferred", "reason": "snapshot_transfer_active"}
     try:
         return await retire_superseded_network_generations(
             connection,
@@ -534,6 +561,8 @@ async def _sweep_superseded_published_catalogs(
         return {"state": "deferred", "reason": "publication_request_unreadable", "schemas": []}
     if has_active_request:
         return {"state": "deferred", "reason": "publication_request_active", "schemas": []}
+    if await _has_active_snapshot_transfer(connection):
+        return {"state": "deferred", "reason": "snapshot_transfer_active", "schemas": []}
     eligible_entries = await _superseded_catalog_entries(connection, control_ident)
     eligible_schemas = [entry["schema_name"] for entry in eligible_entries]
     if not should_execute:
@@ -734,6 +763,8 @@ async def _drop_formulary_edition_atomically(
             )
             if not (has_lifecycle_lock and has_build_lock):
                 return "deferred"
+            if not await _has_transfer_xact_lock(connection):
+                return "deferred"
             is_pointer_active = bool(
                 await connection.fetchval(
                     "SELECT EXISTS ("
@@ -770,6 +801,8 @@ async def _sweep_formulary_editions(
     try:
         if not await _has_relation(connection, pointer_ref):
             return {"state": "skipped", "reason": "pointer_table_missing", "schemas": []}
+        if await _has_active_snapshot_transfer(connection):
+            return {"state": "deferred", "reason": "snapshot_transfer_active", "schemas": []}
         pointer_entries = await connection.fetch(f"SELECT schema_name,previous_schema_name FROM {pointer_ref}")
         active_editions = {
             str(name)
@@ -806,6 +839,31 @@ async def _sweep_formulary_editions(
     return {"state": "retired", "schemas": dropped_schemas, "deferred": deferred_schemas}
 
 
+async def _drop_directory_edition_atomically(connection: Any, schema_name: str) -> str:
+    """Acquire the transfer xact lock and re-verify pointer membership before dropping an edition."""
+    try:
+        async with connection.transaction():
+            await connection.execute(f"SET LOCAL lock_timeout='{LOCK_TIMEOUT}'")
+            if not await _has_transfer_xact_lock(connection):
+                return "deferred"
+            is_pointer_active = bool(
+                await connection.fetchval(
+                    "SELECT EXISTS ("
+                    "  SELECT 1 FROM provider_directory_editions.current_edition "
+                    "  WHERE schema_name = $1 OR previous_schema_name = $1"
+                    ")",
+                    schema_name,
+                )
+            )
+            if is_pointer_active:
+                return "skipped"
+            await _drop_schema_objects_in_tx(connection, schema_name)
+    except _DEFERRED_ERRORS as error:
+        _log_deferred_drop("directory edition", schema_name, error)
+        return "deferred"
+    return "dropped"
+
+
 async def _sweep_directory_editions(
     connection: Any,
     control_ident: str,
@@ -819,6 +877,8 @@ async def _sweep_directory_editions(
         return {"state": "skipped", "reason": "pointer_table_missing", "schemas": []}
     if await _has_active_publication_request(connection, control_ident):
         return {"state": "deferred", "reason": "publication_request_active", "schemas": []}
+    if await _has_active_snapshot_transfer(connection):
+        return {"state": "deferred", "reason": "snapshot_transfer_active", "schemas": []}
     pointer_entries = await connection.fetch(f"SELECT schema_name,previous_schema_name FROM {pointer_ref}")
     active_editions = {
         name for entry in pointer_entries for name in (entry["schema_name"], entry["previous_schema_name"]) if name
@@ -856,8 +916,11 @@ async def _sweep_directory_editions(
         if schema_name in locked_schemas:
             deferred_schemas.append(schema_name)
             continue
-        is_dropped = await _has_dropped_schema_restrict(connection, schema_name)
-        (dropped_schemas if is_dropped else deferred_schemas).append(schema_name)
+        outcome = await _drop_directory_edition_atomically(connection, schema_name)
+        if outcome == "dropped":
+            dropped_schemas.append(schema_name)
+        elif outcome == "deferred":
+            deferred_schemas.append(schema_name)
     return {"state": "retired", "schemas": dropped_schemas, "deferred": deferred_schemas}
 
 
@@ -1022,6 +1085,8 @@ async def _sweep_reference_steps(
     While a publication is active only retained address tables that no unfinished request chose may go.
     """
     try:
+        if await _has_active_snapshot_transfer(connection):
+            return _deferred_reference_steps("snapshot_transfer_active")
         # Listed before the requests are read: a cutover after this point cannot add a table to the list.
         retained_tables = await _retained_address_tables(connection, data_schema)
         has_active_request = await _has_active_publication_request(connection, control_ident)
@@ -1074,8 +1139,10 @@ async def _sweep_data_schema_steps(
 ) -> dict[str, Any]:
     """Sweep openaddresses, geo search, pricing factor, and retired formulary editions."""
     openaddresses_report = await _sweep_openaddresses_old(connection, data_schema, should_execute=should_execute)
-    geo_search_report = await retire_provider_geo_search_generations(
-        connection, schema=data_schema, should_execute=should_execute
+    geo_search_report = (
+        {"state": "deferred", "reason": "snapshot_transfer_active", "tables": []}
+        if await _has_active_snapshot_transfer(connection)
+        else await retire_provider_geo_search_generations(connection, schema=data_schema, should_execute=should_execute)
     )
     if pricing_limit is not None:
         pricing_report = await retire_superseded_pricing_factor_generations(
