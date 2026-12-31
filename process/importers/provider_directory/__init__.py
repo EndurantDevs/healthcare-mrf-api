@@ -3,6 +3,7 @@
 
 from process.importers.provider_directory import acquisition as acquisition
 from process.importers.provider_directory import artifact_sql as artifact_sql
+from process.importers.provider_directory import capacity as capacity
 from process.importers.provider_directory import compat as compat
 from process.importers.provider_directory import ingestion as ingestion
 from process.importers.provider_directory import options as options
@@ -20,6 +21,7 @@ __all__ = (
     "acquisition",
     "artifact_sql",
     "bind_command_signature",
+    "capacity",
     "compat",
     "ingestion",
     "options",
