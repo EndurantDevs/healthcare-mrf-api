@@ -25,6 +25,60 @@ fn encode_office_stream(rows: &[(&str, [u8; 16], [u8; 16], &str)]) -> Vec<u8> {
 }
 
 #[test]
+fn strip_typed_ref_resolves_humana_legacy_prefix_for_gateway_base_only() {
+    let gateway = b"https://apis.humana.com/v1/provider-directory-fhir/";
+    let other = b"https://example.org/fhir/";
+    assert_eq!(
+        pair_producer::strip_typed_ref(
+            b"https://fhir.humana.com/api/Organization/net-1",
+            gateway,
+            b"Organization/",
+        ),
+        Some(b"net-1".as_slice())
+    );
+    assert_eq!(
+        pair_producer::strip_typed_ref(
+            b"https://fhir.humana.com/api/Practitioner/prac-1",
+            gateway,
+            b"Practitioner/",
+        ),
+        Some(b"prac-1".as_slice())
+    );
+    assert_eq!(
+        pair_producer::strip_typed_ref(
+            b"https://fhir.humana.com/api/Location/loc-1",
+            gateway,
+            b"Location/",
+        ),
+        Some(b"loc-1".as_slice())
+    );
+    assert_eq!(
+        pair_producer::strip_typed_ref(
+            b"https://apis.humana.com/v1/provider-directory-fhir/Organization/net-2",
+            gateway,
+            b"Organization/",
+        ),
+        Some(b"net-2".as_slice())
+    );
+    assert_eq!(
+        pair_producer::strip_typed_ref(
+            b"https://foreign.example/api/Organization/net-1",
+            gateway,
+            b"Organization/",
+        ),
+        None
+    );
+    assert_eq!(
+        pair_producer::strip_typed_ref(
+            b"https://fhir.humana.com/api/Organization/net-1",
+            other,
+            b"Organization/",
+        ),
+        None
+    );
+}
+
+#[test]
 fn jsonb_text_array_escapes_control_chars_and_preserves_utf8() {
     let mut out = Vec::new();
     write_pg_jsonb_text_array(

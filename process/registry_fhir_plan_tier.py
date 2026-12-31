@@ -6,6 +6,8 @@ import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 
+from process.provider_directory_humana import SOURCE_ID as HUMANA_SOURCE_ID
+from process.registry_fhir_catalog_extraction import fhir_equivalent_reference_source_uris
 from process.uhc_provider_file_identity import UHCSourceFileDescriptor, logical_scope_for_file
 from process.uhc_provider_file_semantic_identity import (
     UHCNetworkKey,
@@ -17,6 +19,7 @@ from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_I
 
 KIND = "uhc_plan_tier_v1"
 TRANSFORM_VERSION = "fhir-catalog/plan-tier-v2"
+EQUIVALENT_REFERENCE_BASE_TRANSFORM = "fhir-catalog/equivalent-reference-base-v1"
 SUPPORTED_TRANSFORMS = ("fhir-catalog/v1", TRANSFORM_VERSION)
 _TRANSFORM = ContextVar("fhir_catalog_extraction_transform", default=TRANSFORM_VERSION)
 _PLAN_FIELDS = {
@@ -94,6 +97,25 @@ def supports_plan_tiers(descriptor):
     )
 
 
+def supports_equivalent_reference_base(descriptor):
+    """Return True when a published normalized source resolves a paired retired reference base."""
+    return (
+        _TRANSFORM.get() == TRANSFORM_VERSION
+        and descriptor["profile"] == "published_normalized"
+        and descriptor["coordinates"]["source_id"] == HUMANA_SOURCE_ID
+        and bool(fhir_equivalent_reference_source_uris(descriptor["source_uri"]))
+    )
+
+
+def source_extraction_transform(descriptor):
+    """Return the active per-source extraction transform label, or None when unmodified."""
+    if supports_plan_tiers(descriptor):
+        return TRANSFORM_VERSION
+    if supports_equivalent_reference_base(descriptor):
+        return EQUIVALENT_REFERENCE_BASE_TRANSFORM
+    return None
+
+
 @contextmanager
 def extraction_transform(version):
     """Pin the original extractor while independently verifying an older sealed snapshot."""
@@ -106,8 +128,11 @@ def extraction_transform(version):
 
 
 def needs_plan_tier_refresh(previous, snapshot, descriptor):
-    """Refresh only a current typed source whose prior observations used the old extractor."""
-    if previous is None or snapshot["projector_version"] != TRANSFORM_VERSION or not supports_plan_tiers(descriptor):
+    """Refresh only a current typed source whose prior observations used an older extractor."""
+    if previous is None or snapshot["projector_version"] != TRANSFORM_VERSION:
+        return False
+    expected = source_extraction_transform(descriptor)
+    if expected is None:
         return False
     from process.registry_fhir_catalog_sources import fhir_catalog_source_generation
 
@@ -124,8 +149,8 @@ def needs_plan_tier_refresh(previous, snapshot, descriptor):
         current is not None
         and current["status"] == "current"
         and prior is not None
-        and current.get("extraction_transform") == TRANSFORM_VERSION
-        and prior.get("extraction_transform") != TRANSFORM_VERSION
+        and current.get("extraction_transform") == expected
+        and prior.get("extraction_transform") != expected
     )
 
 

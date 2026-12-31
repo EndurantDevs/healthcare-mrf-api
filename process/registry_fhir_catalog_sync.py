@@ -135,7 +135,12 @@ from process.registry_fhir_catalog_validation_parallel import (
     current_catalog_validation_pool_factory,
     url_worker_pool_factory,
 )
-from process.registry_fhir_plan_tier import extraction_transform, needs_plan_tier_refresh, supports_plan_tiers
+from process.registry_fhir_plan_tier import (
+    extraction_transform,
+    needs_plan_tier_refresh,
+    source_extraction_transform,
+    supports_plan_tiers,
+)
 from process.registry_imported_effective_date import (
     _coerce_catalog_date,
     _has_stable_catalog_periods,
@@ -948,8 +953,8 @@ async def _catalog_source_vector(loader, previous, accepted, source_companies, s
                 if preserved in prior:
                     vector_by_generation[generation][preserved] = prior[preserved]
         else:
-            if supports_plan_tiers(disposition.descriptor):
-                vector_by_generation[generation]["extraction_transform"] = PROJECTOR_VERSION
+            if (transform := source_extraction_transform(disposition.descriptor)) is not None:
+                vector_by_generation[generation]["extraction_transform"] = transform
             if (hygiene_policy := automatic_network_hygiene_policy(disposition.descriptor)) is not None:
                 vector_by_generation[generation]["network_hygiene"] = hygiene_policy
     return vector_by_generation, current_by_generation

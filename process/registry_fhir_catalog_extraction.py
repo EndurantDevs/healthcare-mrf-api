@@ -8,6 +8,13 @@ import re
 from dataclasses import asdict, dataclass
 from urllib.parse import urlsplit
 
+from process.provider_directory_humana import API_BASE as _HUMANA_API_BASE
+from process.provider_directory_humana import LEGACY_BASE as _HUMANA_LEGACY_BASE
+
+_EQUIVALENT_REFERENCE_SOURCE_URIS = {
+    _HUMANA_API_BASE.rstrip("/") + "/": (_HUMANA_LEGACY_BASE.rstrip("/") + "/",),
+}
+
 MAX_ROWS = 1000
 MAX_BYTES = 32 * 1024 * 1024
 MAX_EDGES = 10_000
@@ -231,11 +238,35 @@ def fhir_source_uri(source_uri):
 _source_uri = fhir_source_uri
 
 
+def fhir_equivalent_reference_source_uris(source_uri):
+    """Return paired retired reference prefixes accepted alongside a canonical source URI."""
+    normalized = fhir_source_uri(source_uri)
+    if normalized is None:
+        return ()
+    return _EQUIVALENT_REFERENCE_SOURCE_URIS.get(normalized, ())
+
+
+def fhir_reference_source_uris(source_uri):
+    """Return the canonical source URI followed by any paired retired reference prefixes."""
+    normalized = fhir_source_uri(source_uri)
+    if normalized is None:
+        return ()
+    return (normalized, *_EQUIVALENT_REFERENCE_SOURCE_URIS.get(normalized, ()))
+
+
 def fhir_network_reference_target(reference, source_uri):
     """Resolve a local Organization reference or return its explicit unresolved reason."""
     if reference is None:
         return None, "reference_missing"
-    local = reference[len(source_uri) :] if source_uri is not None and reference.startswith(source_uri) else reference
+    local = reference
+    if source_uri is not None:
+        if reference.startswith(source_uri):
+            local = reference[len(source_uri) :]
+        else:
+            for legacy_prefix in _EQUIVALENT_REFERENCE_SOURCE_URIS.get(source_uri, ()):
+                if reference.startswith(legacy_prefix):
+                    local = reference[len(legacy_prefix) :]
+                    break
     if local.startswith("Organization/") and _FHIR_ID.fullmatch(local[len("Organization/") :]):
         return local[len("Organization/") :], None
     return None, "reference_outside_source" if "://" in reference else "reference_invalid"

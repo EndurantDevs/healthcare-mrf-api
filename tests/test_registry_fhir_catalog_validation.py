@@ -512,3 +512,63 @@ async def test_parallel_catalog_validation_rejects_self_cancellation_and_flatten
         "outer", [ValueError("refused"), BaseExceptionGroup("inner", [asyncio.CancelledError()])]
     )
     assert isinstance(_unwrap_validation_error(nested_cancel), asyncio.CancelledError)
+
+
+def test_source_vector_and_refresh_allow_humana_equivalent_reference_base_transform():
+    from process.provider_directory_humana import API_BASE as HUMANA_API_BASE
+    from process.provider_directory_humana import SOURCE_ID as HUMANA_SOURCE_ID
+    from process.registry_fhir_catalog_extraction import RESOURCE_TYPES
+    from process.registry_fhir_catalog_observed_source import build_fhir_catalog_observation_descriptor
+    from process.registry_fhir_plan_tier import (
+        EQUIVALENT_REFERENCE_BASE_TRANSFORM,
+        TRANSFORM_VERSION,
+        extraction_transform,
+        needs_plan_tier_refresh,
+        source_extraction_transform,
+    )
+    from tests.test_registry_fhir_catalog_sources import published_row, read_profile
+
+    humana_entry = {
+        "source_generation": "a" * 64,
+        "source_id": HUMANA_SOURCE_ID,
+        "status": "current",
+        "extraction_transform": EQUIVALENT_REFERENCE_BASE_TRANSFORM,
+    }
+    validation.validate_fhir_catalog_source_vector([humana_entry])
+    with pytest.raises(ValueError, match="registry_fhir_catalog_inputs_invalid"):
+        validation.validate_fhir_catalog_source_vector([{**humana_entry, "source_id": "source-other"}])
+    with pytest.raises(ValueError, match="registry_fhir_catalog_inputs_invalid"):
+        validation.validate_fhir_catalog_source_vector([{**humana_entry, "extraction_transform": TRANSFORM_VERSION}])
+
+    humana_descriptor = build_fhir_catalog_observation_descriptor(
+        read_profile(),
+        published_row(source_aliases=[HUMANA_SOURCE_ID], alias_count=1),
+        {
+            "header": {"schema": "source_catalog", "name": "provider_directory_endpoint_dataset"},
+            "resource": {"schema": "source_payload", "name": "dataset_resources"},
+        },
+        (HUMANA_API_BASE, [HUMANA_SOURCE_ID]),
+        {resource_type: {"rows": 0} for resource_type in RESOURCE_TYPES},
+    )
+    assert source_extraction_transform(humana_descriptor) == EQUIVALENT_REFERENCE_BASE_TRANSFORM
+    with extraction_transform("fhir-catalog/v1"):
+        assert source_extraction_transform(humana_descriptor) is None
+
+    generation = fhir_catalog_source_digest(humana_descriptor)
+    prior_snapshot = {
+        "projector_version": TRANSFORM_VERSION,
+        "source_vector_json": [{"source_generation": generation, "source_id": HUMANA_SOURCE_ID, "status": "current"}],
+    }
+    next_snapshot = {
+        "projector_version": TRANSFORM_VERSION,
+        "source_vector_json": [
+            {
+                "source_generation": generation,
+                "source_id": HUMANA_SOURCE_ID,
+                "status": "current",
+                "extraction_transform": EQUIVALENT_REFERENCE_BASE_TRANSFORM,
+            }
+        ],
+    }
+    assert needs_plan_tier_refresh(prior_snapshot, next_snapshot, humana_descriptor) is True
+    assert needs_plan_tier_refresh(next_snapshot, next_snapshot, humana_descriptor) is False

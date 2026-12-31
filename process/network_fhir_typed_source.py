@@ -87,7 +87,10 @@ from process.network_fhir_typed_sql import (
     SUBJECT_STREAM_SQL,
 )
 from process.provider_directory_projection_fhir_values import is_valid_npi
-from process.registry_fhir_catalog_extraction import is_source_resource_id_for_kind
+from process.registry_fhir_catalog_extraction import (
+    _EQUIVALENT_REFERENCE_SOURCE_URIS,
+    is_source_resource_id_for_kind,
+)
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 _RESOURCE_FIELDS = {
@@ -450,7 +453,14 @@ def _target(value, kind, base):
     if value is None:
         return None
     prefix = base + "/"
-    relative = value[len(prefix) :] if value.startswith(prefix) else value
+    relative = value
+    if value.startswith(prefix):
+        relative = value[len(prefix) :]
+    else:
+        for legacy_prefix in _EQUIVALENT_REFERENCE_SOURCE_URIS.get(prefix, ()):
+            if value.startswith(legacy_prefix):
+                relative = value[len(legacy_prefix) :]
+                break
     kind_prefix = kind + "/"
     if not relative.startswith(kind_prefix):
         return None
