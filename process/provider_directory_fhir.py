@@ -6,26 +6,26 @@ import asyncio
 import base64
 import contextlib
 import contextvars
-import copy
-import csv
+import copy as copy
+import csv as csv
 import datetime
 import email as email
 import hashlib
 import hmac as hmac
 import inspect as inspect
-import io
+import io as io
 import ipaddress as ipaddress
 import json
 import logging
 import math
 import os
 import re
-import shutil
-import sqlite3
+import shutil as shutil
+import sqlite3 as sqlite3
 import ssl
 import string
 import sys
-import tempfile
+import tempfile as tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -34,23 +34,26 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterat
 from collections.abc import Sequence as Sequence
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
-from html.parser import HTMLParser
+from html.parser import HTMLParser as HTMLParser
 from pathlib import Path
 from typing import Any
 
 import aiohttp
 import asyncpg as asyncpg
 from cryptography.fernet import Fernet as Fernet
-from sqlalchemy import and_, case, func, literal, or_
+from sqlalchemy import and_ as and_
+from sqlalchemy import case as case
+from sqlalchemy import func as func
+from sqlalchemy import literal as literal
+from sqlalchemy import or_ as or_
 from sqlalchemy.dialects import postgresql as postgresql
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError as SQLAlchemyError
 from sqlalchemy.schema import CreateColumn as CreateColumn
 from sqlalchemy.sql.sqltypes import JSON as SQLAlchemyJSON
 from yarl import URL
 
-from db.connection import ConnectionProxy
+from db.connection import ConnectionProxy as ConnectionProxy
 from db.models import ImportRun as ImportRun
 from db.models import (
     ProviderDirectoryAPIEndpoint,
@@ -94,7 +97,6 @@ from process import provider_directory_anthem_partition as anthem_partition
 from process import provider_directory_capped_partition as capped_partition
 from process import provider_directory_christus as christus
 from process import provider_directory_cigna as cigna
-from process import provider_directory_compact_v2 as compact_v2
 from process import provider_directory_fhir_response as fhir_response
 from process import provider_directory_generic_source_adapters as source_adapters
 from process import provider_directory_highmark as highmark
@@ -3015,6 +3017,311 @@ from process.importers.provider_directory.bulk_export import (
     _wait_for_bulk_export_poll_boundary as _wait_for_bulk_export_poll_boundary,
 )
 from process.importers.provider_directory.bulk_export import _write_owned_bulk_batch as _write_owned_bulk_batch
+from process.importers.provider_directory.candidate_seeds import (
+    _PROFILE_BUCKET_INDEX_IDENTITY_SQL as _PROFILE_BUCKET_INDEX_IDENTITY_SQL,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    PROVIDER_DIRECTORY_LOCATION_ADDRESS_KEY_INPUT_COLUMNS as PROVIDER_DIRECTORY_LOCATION_ADDRESS_KEY_INPUT_COLUMNS,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    PROVIDER_DIRECTORY_RUN_METADATA_COLUMNS as PROVIDER_DIRECTORY_RUN_METADATA_COLUMNS,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    PROVIDER_DIRECTORY_SOURCE_PROBE_STATE_COLUMNS as PROVIDER_DIRECTORY_SOURCE_PROBE_STATE_COLUMNS,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _amerihealth_seed_rows_from_catalog_html as _amerihealth_seed_rows_from_catalog_html,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _AmeriHealthCaritasCatalogParser as _AmeriHealthCaritasCatalogParser,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _append_unique_metadata_value as _append_unique_metadata_value,
+)
+from process.importers.provider_directory.candidate_seeds import _base_path as _base_path
+from process.importers.provider_directory.candidate_seeds import _bound_upsert_session as _bound_upsert_session
+from process.importers.provider_directory.candidate_seeds import (
+    _canonical_backfill_resource_sql as _canonical_backfill_resource_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _canonical_compatibility_resource_row as _canonical_compatibility_resource_row,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _canonical_resource_payload as _canonical_resource_payload,
+)
+from process.importers.provider_directory.candidate_seeds import _canonical_resource_rows as _canonical_resource_rows
+from process.importers.provider_directory.candidate_seeds import (
+    _capital_blue_cross_product_seed_rows as _capital_blue_cross_product_seed_rows,
+)
+from process.importers.provider_directory.candidate_seeds import _clear_resource_rows_seen as _clear_resource_rows_seen
+from process.importers.provider_directory.candidate_seeds import _cms_sma_catalog_record as _cms_sma_catalog_record
+from process.importers.provider_directory.candidate_seeds import _cms_sma_cell as _cms_sma_cell
+from process.importers.provider_directory.candidate_seeds import _cms_sma_column_index as _cms_sma_column_index
+from process.importers.provider_directory.candidate_seeds import _cms_sma_columns as _cms_sma_columns
+from process.importers.provider_directory.candidate_seeds import _cms_sma_endpoint_groups as _cms_sma_endpoint_groups
+from process.importers.provider_directory.candidate_seeds import _cms_sma_group_for as _cms_sma_group_for
+from process.importers.provider_directory.candidate_seeds import _cms_sma_header_key as _cms_sma_header_key
+from process.importers.provider_directory.candidate_seeds import _cms_sma_row_context as _cms_sma_row_context
+from process.importers.provider_directory.candidate_seeds import _cms_sma_seed_rows as _cms_sma_seed_rows
+from process.importers.provider_directory.candidate_seeds import (
+    _cms_sma_seed_rows_from_csv as _cms_sma_seed_rows_from_csv,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _cms_sma_selected_api_base as _cms_sma_selected_api_base,
+)
+from process.importers.provider_directory.candidate_seeds import _CmsSmaColumnIndex as _CmsSmaColumnIndex
+from process.importers.provider_directory.candidate_seeds import _CmsSmaRowContext as _CmsSmaRowContext
+from process.importers.provider_directory.candidate_seeds import (
+    _contra_costa_fallback_seed_rows as _contra_costa_fallback_seed_rows,
+)
+from process.importers.provider_directory.candidate_seeds import _contra_costa_seed_row as _contra_costa_seed_row
+from process.importers.provider_directory.candidate_seeds import (
+    _contra_costa_seed_rows_from_html as _contra_costa_seed_rows_from_html,
+)
+from process.importers.provider_directory.candidate_seeds import _copy_record as _copy_record
+from process.importers.provider_directory.candidate_seeds import (
+    _copy_stage_changed_where_sql as _copy_stage_changed_where_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _copy_stage_primary_key_join_sql as _copy_stage_primary_key_join_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _copy_upsert_changed_where_sql as _copy_upsert_changed_where_sql,
+)
+from process.importers.provider_directory.candidate_seeds import _copy_upsert_conflict_sql as _copy_upsert_conflict_sql
+from process.importers.provider_directory.candidate_seeds import _copy_upsert_connection as _copy_upsert_connection
+from process.importers.provider_directory.candidate_seeds import _copy_upsert_min_rows as _copy_upsert_min_rows
+from process.importers.provider_directory.candidate_seeds import _copy_upsert_rows as _copy_upsert_rows
+from process.importers.provider_directory.candidate_seeds import _copy_upsert_select_sql as _copy_upsert_select_sql
+from process.importers.provider_directory.candidate_seeds import (
+    _dataset_payloads_by_resource_id as _dataset_payloads_by_resource_id,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _dedupe_rows_by_primary_key as _dedupe_rows_by_primary_key,
+)
+from process.importers.provider_directory.candidate_seeds import _dedupe_source_rows as _dedupe_source_rows
+from process.importers.provider_directory.candidate_seeds import _download_retest_results as _download_retest_results
+from process.importers.provider_directory.candidate_seeds import _download_seed_db as _download_seed_db
+from process.importers.provider_directory.candidate_seeds import (
+    _effective_update_expression as _effective_update_expression,
+)
+from process.importers.provider_directory.candidate_seeds import _effective_update_sql as _effective_update_sql
+from process.importers.provider_directory.candidate_seeds import (
+    _endpoint_dataset_resource_rows as _endpoint_dataset_resource_rows,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _endpoint_dataset_statuses_by_id as _endpoint_dataset_statuses_by_id,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _external_splash_target_url as _external_splash_target_url,
+)
+from process.importers.provider_directory.candidate_seeds import _extract_urls_from_text as _extract_urls_from_text
+from process.importers.provider_directory.candidate_seeds import (
+    _has_importable_seed_override as _has_importable_seed_override,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _has_recoverable_seed_base as _has_recoverable_seed_base,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _health_partners_plans_seed_rows as _health_partners_plans_seed_rows,
+)
+from process.importers.provider_directory.candidate_seeds import _HtmlLinkParser as _HtmlLinkParser
+from process.importers.provider_directory.candidate_seeds import (
+    _import_seen_stage_table_name as _import_seen_stage_table_name,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _is_cms_sma_base_pair_related as _is_cms_sma_base_pair_related,
+)
+from process.importers.provider_directory.candidate_seeds import _is_copy_upsert_enabled as _is_copy_upsert_enabled
+from process.importers.provider_directory.candidate_seeds import _is_seed_row_query_match as _is_seed_row_query_match
+from process.importers.provider_directory.candidate_seeds import _is_seen_stage_enabled as _is_seen_stage_enabled
+from process.importers.provider_directory.candidate_seeds import _json_columns as _json_columns
+from process.importers.provider_directory.candidate_seeds import (
+    _loaded_supplemental_catalog as _loaded_supplemental_catalog,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _location_address_key_batch_size as _location_address_key_batch_size,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _location_address_key_update_expression as _location_address_key_update_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _location_address_key_update_sql as _location_address_key_update_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _location_coordinate_batch_size as _location_coordinate_batch_size,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _lock_mutable_endpoint_dataset_resource_parents as _lock_mutable_endpoint_dataset_resource_parents,
+)
+from process.importers.provider_directory.candidate_seeds import _max_rows_per_statement as _max_rows_per_statement
+from process.importers.provider_directory.candidate_seeds import (
+    _merge_resource_payload_for_contract as _merge_resource_payload_for_contract,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _merge_skipped_source_row_metadata as _merge_skipped_source_row_metadata,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _mutable_endpoint_dataset_resource_mutation as _mutable_endpoint_dataset_resource_mutation,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _normalized_endpoint_dataset_ids as _normalized_endpoint_dataset_ids,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _ordinary_partition_generation_reset_expression as _ordinary_partition_generation_reset_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _ordinary_partition_generation_reset_sql as _ordinary_partition_generation_reset_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _pending_policy_generation_reset_expression as _pending_policy_generation_reset_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _pending_policy_generation_reset_sql as _pending_policy_generation_reset_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _prepare_provider_directory_profile_bucket_index as _prepare_provider_directory_profile_bucket_index,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _preserved_source_activation_expression as _preserved_source_activation_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _preserved_source_activation_sql as _preserved_source_activation_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _preserved_source_reviewed_root_policy_expression as _preserved_source_reviewed_root_policy_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _preserved_source_reviewed_root_policy_sql as _preserved_source_reviewed_root_policy_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_api_base_from_url as _provider_api_base_from_url,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_base_from_catalog_url as _provider_directory_base_from_catalog_url,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_base_from_metadata_url as _provider_directory_base_from_metadata_url,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_blocker_seed_rows as _provider_directory_blocker_seed_rows,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_profile_bucket_expression as _provider_directory_profile_bucket_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_profile_bucket_index_sql as _provider_directory_profile_bucket_index_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_profile_bucket_relations as _provider_directory_profile_bucket_relations,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _provider_directory_profile_temp_bytes as _provider_directory_profile_temp_bytes,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _read_provider_directory_retest_results as _read_provider_directory_retest_results,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _read_text_from_path_or_url as _read_text_from_path_or_url,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _reap_stale_provider_directory_profile_builds as _reap_stale_provider_directory_profile_builds,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _remote_supplemental_catalogs as _remote_supplemental_catalogs,
+)
+from process.importers.provider_directory.candidate_seeds import _resolve_retest_results as _resolve_retest_results
+from process.importers.provider_directory.candidate_seeds import _resolve_seed_db as _resolve_seed_db
+from process.importers.provider_directory.candidate_seeds import (
+    _resource_payload_for_contract as _resource_payload_for_contract,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _resource_type_from_provider_directory_url as _resource_type_from_provider_directory_url,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _retained_dataset_resource_record as _retained_dataset_resource_record,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _reviewed_candidate_metadata as _reviewed_candidate_metadata,
+)
+from process.importers.provider_directory.candidate_seeds import _reviewed_candidate_row as _reviewed_candidate_row
+from process.importers.provider_directory.candidate_seeds import (
+    _reviewed_provider_directory_candidate_seed_rows as _reviewed_provider_directory_candidate_seed_rows,
+)
+from process.importers.provider_directory.candidate_seeds import _ReviewedCandidateSeed as _ReviewedCandidateSeed
+from process.importers.provider_directory.candidate_seeds import (
+    _seed_rows_from_amerihealth_caritas_catalog as _seed_rows_from_amerihealth_caritas_catalog,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _seed_rows_from_contra_costa_catalog as _seed_rows_from_contra_costa_catalog,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _seed_rows_from_retest_results as _seed_rows_from_retest_results,
+)
+from process.importers.provider_directory.candidate_seeds import _seed_rows_from_sqlite as _seed_rows_from_sqlite
+from process.importers.provider_directory.candidate_seeds import (
+    _seed_rows_from_supplemental_catalogs as _seed_rows_from_supplemental_catalogs,
+)
+from process.importers.provider_directory.candidate_seeds import _short_error as _short_error
+from process.importers.provider_directory.candidate_seeds import (
+    _should_preserve_null_location_address_key as _should_preserve_null_location_address_key,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _source_generation_metadata_without_state_expression as _source_generation_metadata_without_state_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _source_generation_metadata_without_state_sql as _source_generation_metadata_without_state_sql,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _source_metadata_update_expression as _source_metadata_update_expression,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _source_metadata_update_sql as _source_metadata_update_sql,
+)
+from process.importers.provider_directory.candidate_seeds import _stage_table_name as _stage_table_name
+from process.importers.provider_directory.candidate_seeds import _status_row_count as _status_row_count
+from process.importers.provider_directory.candidate_seeds import _strip_postgres_nuls as _strip_postgres_nuls
+from process.importers.provider_directory.candidate_seeds import (
+    _transaction_session_options as _transaction_session_options,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    _upsert_changed_row_predicate as _upsert_changed_row_predicate,
+)
+from process.importers.provider_directory.candidate_seeds import _upsert_normalized_rows as _upsert_normalized_rows
+from process.importers.provider_directory.candidate_seeds import _upsert_rows as _upsert_rows
+from process.importers.provider_directory.candidate_seeds import _upsert_rows_values as _upsert_rows_values
+from process.importers.provider_directory.candidate_seeds import (
+    _validated_acquired_resource_sha256 as _validated_acquired_resource_sha256,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    backfill_provider_directory_canonical_resources as backfill_provider_directory_canonical_resources,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    backfill_provider_directory_location_contacts as backfill_provider_directory_location_contacts,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    materialize_provider_directory_dataset_fhir_resource as materialize_provider_directory_dataset_fhir_resource,
+)
+from process.importers.provider_directory.candidate_seeds import (
+    provider_directory_location_contact_backfill_sql as provider_directory_location_contact_backfill_sql,
+)
+from process.importers.provider_directory.candidate_seeds.copy_upsert import (
+    _require_source_native_connection as _require_source_native_connection,
+)
+from process.importers.provider_directory.candidate_seeds.copy_upsert import pg_insert as pg_insert
+from process.importers.provider_directory.candidate_seeds.resource_rows import compact_v2 as compact_v2
+from process.importers.provider_directory.candidate_seeds.resource_rows import (
+    subset_payload_sha256 as subset_payload_sha256,
+)
+from process.importers.provider_directory.candidate_seeds.upsert_expressions import (
+    REVIEWED_SUBSET_ACTIVATION_METADATA_KEY as REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
+)
+from process.importers.provider_directory.candidate_seeds.upsert_expressions import (
+    REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2 as REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
+)
+from process.importers.provider_directory.candidate_seeds.upsert_expressions import (
+    REVIEWED_SUBSET_VERIFIED_STATUS as REVIEWED_SUBSET_VERIFIED_STATUS,
+)
 from process.importers.provider_directory.capacity import _INSERT_PROFILE_ADOPTION_SQL as _INSERT_PROFILE_ADOPTION_SQL
 from process.importers.provider_directory.capacity import _PROFILE_ACTIVE_RUN_STATUSES as _PROFILE_ACTIVE_RUN_STATUSES
 from process.importers.provider_directory.capacity import (
@@ -6155,23 +6462,20 @@ from process.provider_directory_fhir_root_policy import (
 )
 from process.provider_directory_fhir_root_policy import (
     REVIEWED_ROOT_POLICY_METADATA_KEY,
-    REVIEWED_ROOT_POLICY_VERSION,
     ReviewedRootPolicy,
-    ordinary_reviewed_generation_reset_expression,
-    ordinary_reviewed_generation_reset_sql,
     reviewed_root_policy_for_status,
 )
 from process.provider_directory_fhir_root_policy import (
+    REVIEWED_ROOT_POLICY_VERSION as REVIEWED_ROOT_POLICY_VERSION,
+)
+from process.provider_directory_fhir_root_policy import (
+    ordinary_reviewed_generation_reset_expression as ordinary_reviewed_generation_reset_expression,
+)
+from process.provider_directory_fhir_root_policy import (
+    ordinary_reviewed_generation_reset_sql as ordinary_reviewed_generation_reset_sql,
+)
+from process.provider_directory_fhir_root_policy import (
     reviewed_root_policy_from_document as reviewed_root_policy_from_document,
-)
-from process.provider_directory_fhir_subset_activation_contract import (
-    ACTIVATION_METADATA_KEY as REVIEWED_SUBSET_ACTIVATION_METADATA_KEY,
-)
-from process.provider_directory_fhir_subset_activation_contract import (
-    ACTIVATION_METADATA_KEY_V2 as REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2,
-)
-from process.provider_directory_fhir_subset_activation_contract import (
-    VERIFIED_STATUS as REVIEWED_SUBSET_VERIFIED_STATUS,
 )
 from process.provider_directory_fhir_subset_completion import (
     SERVER_ISSUED_SUBSET_REQUIRED_VERSION as SERVER_ISSUED_SUBSET_REQUIRED_VERSION,
@@ -6181,9 +6485,6 @@ from process.provider_directory_fhir_subset_completion import (
 )
 from process.provider_directory_fhir_subset_completion import (
     build_subset_replay_evidence as build_subset_replay_evidence,
-)
-from process.provider_directory_fhir_subset_completion import (
-    canonical_payload_sha256 as subset_payload_sha256,
 )
 from process.provider_directory_fhir_subset_completion import (
     validate_subset_completion_proof_pair as validate_subset_completion_proof_pair,
@@ -6202,9 +6503,6 @@ from process.provider_directory_generic_source_adapters import resource_scan_typ
 from process.provider_directory_generic_source_policy import is_source_storage_required
 from process.provider_directory_generic_source_policy import require_source_selection as require_source_selection
 from process.provider_directory_generic_source_policy import source_copy_executor as source_copy_executor
-from process.provider_directory_generic_source_policy import (
-    source_native_executor as _require_source_native_connection,
-)
 from process.provider_directory_identifier_policy import (
     CMS_NPD_PSEUDO_EIN_SYSTEM,
     CMS_NPD_SOURCE_ID,
@@ -6226,8 +6524,10 @@ from process.provider_directory_identifier_policy import (
 )
 from process.provider_directory_location_fallback import overlay_location_ref_context as overlay_location_ref_context
 from process.provider_directory_organization_hash import (
-    canonical_organization_payload,
-    merge_organization_semantic_payloads,
+    canonical_organization_payload as canonical_organization_payload,
+)
+from process.provider_directory_organization_hash import (
+    merge_organization_semantic_payloads as merge_organization_semantic_payloads,
 )
 from process.provider_directory_profile_capacity_attestation import (
     CapacityLeaseConsumptionBinding as CapacityLeaseConsumptionBinding,
@@ -6406,28 +6706,47 @@ from process.provider_directory_registry_network_metadata import (
     configured_fhir_network_metadata as configured_fhir_network_metadata,
 )
 from process.provider_directory_resource_hash import (
-    DEFAULT_RESOURCE_HASH_CONTRACT,
-    RESOURCE_HASH_CONTRACT_METADATA_KEY,
-    RESOURCE_HASH_CONTRACTS,
-    SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT,
-    SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
-    canonical_practitioner_payload,
-    is_semantic_resource_hash_contract,
-    merge_practitioner_semantic_payloads,
-    resource_content_hash_payload,
-    resource_payload_sha256_for_contract,
+    DEFAULT_RESOURCE_HASH_CONTRACT as DEFAULT_RESOURCE_HASH_CONTRACT,
 )
 from process.provider_directory_resource_hash import (
     LEGACY_RESOURCE_HASH_CONTRACT as LEGACY_RESOURCE_HASH_CONTRACT,
 )
+from process.provider_directory_resource_hash import RESOURCE_HASH_CONTRACT_METADATA_KEY
+from process.provider_directory_resource_hash import (
+    RESOURCE_HASH_CONTRACTS as RESOURCE_HASH_CONTRACTS,
+)
+from process.provider_directory_resource_hash import (
+    SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT as SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT,
+)
+from process.provider_directory_resource_hash import (
+    SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT as SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT,
+)
 from process.provider_directory_resource_hash import (
     TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT as TRANSPORT_NEUTRAL_RESOURCE_HASH_CONTRACT,
 )
+from process.provider_directory_resource_hash import (
+    canonical_practitioner_payload as canonical_practitioner_payload,
+)
 from process.provider_directory_resource_hash import is_resource_payload_hash_match as is_resource_payload_hash_match
+from process.provider_directory_resource_hash import (
+    is_semantic_resource_hash_contract as is_semantic_resource_hash_contract,
+)
+from process.provider_directory_resource_hash import (
+    merge_practitioner_semantic_payloads as merge_practitioner_semantic_payloads,
+)
 from process.provider_directory_resource_hash import (
     persisted_resource_hash_contract as persisted_resource_hash_contract,
 )
-from process.provider_directory_role_merge import merge_semantic_resource_payloads, merged_role_rows
+from process.provider_directory_resource_hash import (
+    resource_content_hash_payload as resource_content_hash_payload,
+)
+from process.provider_directory_resource_hash import (
+    resource_payload_sha256_for_contract as resource_payload_sha256_for_contract,
+)
+from process.provider_directory_role_merge import (
+    merge_semantic_resource_payloads as merge_semantic_resource_payloads,
+)
+from process.provider_directory_role_merge import merged_role_rows as merged_role_rows
 from process.provider_directory_source_checkpoint_control import (
     RELEASE_BULK_CHECKPOINT_SQL as RELEASE_BULK_CHECKPOINT_SQL,
 )
@@ -6566,8 +6885,10 @@ from process.uhc_retained_summary_contract import (
 from process.uhc_retained_summary_contract import UhcRetainedDatasetError as UhcRetainedDatasetError
 from process.uhc_retained_summary_contract import validate_uhc_summary_input as validate_uhc_summary_input
 from scripts.provider_directory_support_contract import (
-    SupportDocumentationError,
-    validate_blocker_registry,
+    SupportDocumentationError as SupportDocumentationError,
+)
+from scripts.provider_directory_support_contract import (
+    validate_blocker_registry as validate_blocker_registry,
 )
 
 
@@ -13360,2855 +13681,6 @@ _PROFILE_CAPACITY_NUMERIC_RELATION_SQL = """SELECT c.oid::bigint AS relation_oid
              FROM pg_class AS c JOIN pg_namespace AS n ON n.oid=c.relnamespace
              LEFT JOIN pg_am AS am ON am.oid=c.relam LEFT JOIN pg_class t ON t.oid=c.reltoastrelid
              LEFT JOIN pg_am tam ON tam.oid=t.relam WHERE c.oid=CAST(:relation_oid AS oid)"""
-
-
-async def _reap_stale_provider_directory_profile_builds(
-    schema: str,
-    *,
-    current_build_id: str,
-) -> int:
-    """Remove exact logged stages for superseded Profile build lineages."""
-    checkpoint_ref = _provider_directory_profile_checkpoint_ref(schema)
-    capacity_admission = _provider_directory_profile_capacity_admission()
-    checkpoint_rows = await db.all(
-        f"SELECT * FROM {checkpoint_ref} WHERE build_id <> :current_build_id ORDER BY created_at, build_id;",
-        current_build_id=current_build_id,
-    )
-    if capacity_admission is not None:
-        for checkpoint_summary in checkpoint_rows:
-            checkpoint_map = _pagination_checkpoint_row_mapping(checkpoint_summary)
-            stale_build_id = _clean_text(checkpoint_map.get("build_id"))
-            if not stale_build_id or stale_build_id == current_build_id:
-                continue
-            has_cleanup_marker = "[provider_directory_failed_profile_cleanup_v1" in (
-                _clean_text(checkpoint_map.get("last_error")) or ""
-            )
-            if not has_cleanup_marker:
-                raise RuntimeError("provider_directory_profile_stale_build_present_during_capacity_admission")
-            from process.provider_directory_profile_failed_cleanup import validate_disposed_checkpoint
-
-            await validate_disposed_checkpoint(sys.modules[__name__], schema, checkpoint_map)
-            evidence_stage, profile_stage, affected_npi_stage = _validated_profile_checkpoint_stage_names(
-                checkpoint_map
-            )
-            stage_tables = [profile_stage, evidence_stage]
-            if affected_npi_stage is not None:
-                stage_tables.append(affected_npi_stage)
-            present_stages = [
-                await _provider_directory_profile_stage_relation_identity(
-                    schema,
-                    stage_table,
-                )
-                for stage_table in stage_tables
-            ]
-            if any(present_stages):
-                raise RuntimeError("provider_directory_profile_disposed_checkpoint_stage_present")
-        return 0
-    reaped_count = 0
-    for checkpoint_summary in checkpoint_rows:
-        stale_build_id = _clean_text(_pagination_checkpoint_row_mapping(checkpoint_summary).get("build_id"))
-        if not stale_build_id or stale_build_id == current_build_id:
-            continue
-        async with db.transaction():
-            checkpoint_row = await db.first(
-                f"SELECT * FROM {checkpoint_ref} WHERE build_id = :build_id FOR UPDATE;",
-                build_id=stale_build_id,
-            )
-            if checkpoint_row is None:
-                continue
-            checkpoint_map = _pagination_checkpoint_row_mapping(checkpoint_row)
-            evidence_stage, profile_stage, affected_npi_stage = _validated_profile_checkpoint_stage_names(
-                checkpoint_map
-            )
-            stage_tables = [profile_stage, evidence_stage]
-            if affected_npi_stage is not None:
-                stage_tables.append(affected_npi_stage)
-            has_cleanup_marker = "[provider_directory_failed_profile_cleanup_v1" in (
-                _clean_text(checkpoint_map.get("last_error")) or ""
-            )
-            if has_cleanup_marker:
-                present_stages = [
-                    await _provider_directory_profile_stage_relation_identity(
-                        schema,
-                        stage_table,
-                    )
-                    for stage_table in stage_tables
-                ]
-                if not any(present_stages):
-                    continue
-                raise RuntimeError("provider_directory_profile_disposed_checkpoint_stage_present")
-            await _assert_profile_capacity_build_unconsumed(stale_build_id)
-            locked_stages: list[str] = []
-            for stage_table in stage_tables:
-                identity = await _provider_directory_profile_stage_relation_identity(schema, stage_table)
-                if identity is None:
-                    continue
-                if identity[1:] != ("r", "p"):
-                    raise RuntimeError("provider_directory_profile_stale_stage_shape_invalid")
-                await db.status(f"LOCK TABLE {_unscoped_qt(schema, stage_table)} IN ACCESS EXCLUSIVE MODE;")
-                await _provider_directory_profile_stage_layout(schema, stage_table, lock_relation=False)
-                locked_stages.append(stage_table)
-            for stage_table in locked_stages:
-                await db.status(f"DROP TABLE {_unscoped_qt(schema, stage_table)} RESTRICT;")
-            deleted_count = await db.status(
-                f"DELETE FROM {checkpoint_ref} "
-                "WHERE build_id = :build_id "
-                "AND evidence_stage = :evidence_stage "
-                "AND profile_stage = :profile_stage "
-                "AND affected_npi_stage IS NOT DISTINCT FROM :affected_npi_stage "
-                "AND resume_lineage_hash = :resume_lineage_hash "
-                "AND owner_run_id IS NOT DISTINCT FROM :owner_run_id;",
-                build_id=stale_build_id,
-                evidence_stage=evidence_stage,
-                profile_stage=profile_stage,
-                affected_npi_stage=affected_npi_stage,
-                resume_lineage_hash=checkpoint_map["resume_lineage_hash"],
-                owner_run_id=checkpoint_map.get("owner_run_id"),
-            )
-            if _coerce_rowcount(deleted_count) != 1:
-                raise RuntimeError("provider_directory_profile_stale_checkpoint_delete_lost")
-            reaped_count += 1
-    return reaped_count
-
-
-def _provider_directory_profile_bucket_relations(
-    fact_type: str | None,
-) -> tuple[str, ...]:
-    role_relation = ProviderDirectoryPractitionerRole.__tablename__
-    affiliation_relation = ProviderDirectoryOrganizationAffiliation.__tablename__
-    if fact_type == "affiliation":
-        return (role_relation,)
-    if fact_type == "organization":
-        return (role_relation, affiliation_relation)
-    if fact_type == "plan_membership":
-        return (affiliation_relation,)
-    return ()
-
-
-def _provider_directory_profile_bucket_expression() -> str:
-    return (
-        "MOD(hashtextextended("
-        f"{_q('resource_id')}, 0) & 9223372036854775807, "
-        f"{profile_artifact.PROFILE_AFFILIATION_ROLE_BUCKETS})"
-    )
-
-
-def _provider_directory_profile_bucket_index_sql(
-    schema: str,
-    scope_table: str,
-) -> tuple[str, str]:
-    index_name = profile_artifact.profile_index_name(
-        scope_table,
-        "profile_bucket_idx",
-    )
-    return (
-        index_name,
-        f"CREATE INDEX {_q(index_name)} "
-        f"ON {_unscoped_qt(schema, scope_table)} "
-        f"({_q('source_id')}, "
-        f"({_provider_directory_profile_bucket_expression()}));",
-    )
-
-
-async def _provider_directory_profile_temp_bytes() -> int | None:
-    try:
-        raw_value = await db.scalar(
-            "SELECT temp_bytes::bigint FROM pg_stat_database WHERE datname = current_database();"
-        )
-        return int(raw_value) if raw_value is not None else None
-    except Exception:
-        LOGGER.debug(
-            "Provider Directory Profile temp-byte stats unavailable",
-            exc_info=True,
-        )
-        return None
-
-
-async def _prepare_provider_directory_profile_bucket_index(
-    schema: str,
-    relation_name: str,
-) -> dict[str, Any] | None:
-    """Verify the bucket index built on the empty artifact layout."""
-
-    admission = _provider_directory_profile_capacity_admission()
-    if admission is not None:
-        async with _provider_directory_profile_capacity_transaction():
-            return await _assert_provider_directory_profile_bucket_index(
-                schema,
-                relation_name,
-                lock_relation=True,
-            )
-    return await _assert_provider_directory_profile_bucket_index(
-        schema,
-        relation_name,
-        lock_relation=False,
-    )
-
-
-_PROFILE_BUCKET_INDEX_IDENTITY_SQL = """
-        SELECT table_relation.oid::bigint AS table_oid,
-               table_relation.relkind::text AS table_kind,
-               table_relation.relpersistence::text
-                   AS table_persistence,
-               index_relation.oid::bigint AS index_oid,
-               index_am.amname::text AS index_am,
-               index_row.indnatts,
-               index_row.indnkeyatts,
-               index_row.indisunique,
-               index_row.indnullsnotdistinct,
-               index_row.indisprimary,
-               index_row.indisexclusion,
-               index_row.indimmediate,
-               index_row.indisclustered,
-               index_row.indisvalid,
-               index_row.indcheckxmin,
-               index_row.indisready,
-               index_row.indislive,
-               index_row.indisreplident,
-               pg_get_indexdef(
-                   index_row.indexrelid,
-                   1,
-                   true
-               ) AS first_key,
-               pg_get_indexdef(
-                   index_row.indexrelid,
-                   2,
-                   true
-               ) AS second_key,
-               COALESCE(
-                   pg_get_expr(
-                       index_row.indpred,
-                       index_row.indrelid,
-                       true
-                   ),
-                   ''
-               ) AS index_predicate,
-               pg_relation_size(index_relation.oid)::bigint
-                   AS index_bytes
-          FROM pg_class AS table_relation
-          JOIN pg_namespace AS table_namespace
-            ON table_namespace.oid = table_relation.relnamespace
-          JOIN pg_index AS index_row
-            ON index_row.indrelid = table_relation.oid
-          JOIN pg_class AS index_relation
-            ON index_relation.oid = index_row.indexrelid
-          JOIN pg_am AS index_am ON index_am.oid = index_relation.relam
-         WHERE table_namespace.nspname = :schema_name
-           AND table_relation.relname = :table_name
-           AND index_relation.relname = :index_name;
-        """
-
-
-def _dedupe_rows_by_primary_key(primary_keys: list[str], rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    rows_by_primary_key: dict[tuple[Any, ...], dict[str, Any]] = {}
-    for row in rows:
-        primary_key_values = tuple(row.get(primary_key) for primary_key in primary_keys)
-        if any(value is None for value in primary_key_values):
-            continue
-        rows_by_primary_key[primary_key_values] = row
-    return list(rows_by_primary_key.values())
-
-
-def _max_rows_per_statement(column_count: int) -> int:
-    return max(1, min(500, 30000 // max(column_count, 1)))
-
-
-def _is_copy_upsert_enabled() -> bool:
-    return bool(DEFAULT_COPY_UPSERT_ENABLED)
-
-
-def _is_seen_stage_enabled() -> bool:
-    return bool(DEFAULT_SEEN_STAGE_ENABLED)
-
-
-def _copy_upsert_min_rows() -> int:
-    return max(int(DEFAULT_COPY_UPSERT_MIN_ROWS), 1)
-
-
-def _transaction_session_options(
-    transaction_session: Any | None,
-) -> dict[str, Any]:
-    """Return optional transaction binding without changing normal call shape."""
-    if transaction_session is None:
-        return {}
-    return {"transaction_session": transaction_session}
-
-
-def _bound_upsert_session() -> Any | None:
-    """Return the task-local transaction session when one is active."""
-    transaction_binding = db._transaction_binding()
-    return transaction_binding.session if transaction_binding is not None else None
-
-
-def _normalized_endpoint_dataset_ids(
-    dataset_ids: Iterable[str],
-) -> list[str]:
-    return sorted({cleaned_dataset_id for dataset_id in dataset_ids if (cleaned_dataset_id := _clean_text(dataset_id))})
-
-
-def _endpoint_dataset_statuses_by_id(
-    parent_rows: Iterable[Any],
-) -> dict[str, str | None]:
-    status_by_dataset_id: dict[str, str | None] = {}
-    for parent_row in parent_rows:
-        row_mapping = parent_row._mapping if hasattr(parent_row, "_mapping") else parent_row
-        dataset_id = _clean_text(row_mapping.get("dataset_id"))
-        if dataset_id:
-            status_by_dataset_id[dataset_id] = _clean_text(row_mapping.get("status"))
-    return status_by_dataset_id
-
-
-async def _lock_mutable_endpoint_dataset_resource_parents(
-    database_executor: Any,
-    dataset_ids: Iterable[str],
-) -> list[str]:
-    """Share-lock exact dataset parents and reject sealed or missing rows."""
-    selected_dataset_ids = _normalized_endpoint_dataset_ids(dataset_ids)
-    if not selected_dataset_ids:
-        return []
-    parent_rows = await database_executor.all(
-        f"""
-        SELECT dataset_id, status
-          FROM {_qt(_schema(), ProviderDirectoryEndpointDataset.__tablename__)}
-         WHERE dataset_id = ANY(CAST(:dataset_ids AS varchar[]))
-         ORDER BY dataset_id
-         FOR SHARE;
-        """,
-        dataset_ids=selected_dataset_ids,
-    )
-    status_by_dataset_id = _endpoint_dataset_statuses_by_id(parent_rows)
-    missing_dataset_ids = [dataset_id for dataset_id in selected_dataset_ids if dataset_id not in status_by_dataset_id]
-    if missing_dataset_ids:
-        raise RuntimeError(
-            "provider_directory_endpoint_dataset_resource_parent_missing:" + ",".join(missing_dataset_ids)
-        )
-    immutable_parents = [
-        (dataset_id, status_by_dataset_id[dataset_id])
-        for dataset_id in selected_dataset_ids
-        if status_by_dataset_id[dataset_id] in IMMUTABLE_ENDPOINT_DATASET_STATUSES
-    ]
-    if immutable_parents:
-        immutable_details = ",".join(f"{dataset_id}={status}" for dataset_id, status in immutable_parents)
-        raise RuntimeError("provider_directory_endpoint_dataset_resource_parent_immutable:" + immutable_details)
-    return selected_dataset_ids
-
-
-@contextlib.asynccontextmanager
-async def _mutable_endpoint_dataset_resource_mutation(
-    dataset_ids: Iterable[str],
-    *,
-    database_connection: Any | None = None,
-) -> AsyncIterator[Any]:
-    """Fence one child mutation in its caller's or a new transaction."""
-    from process.provider_directory_generic_source_policy import source_transaction
-
-    async with source_transaction(db):
-        selected_dataset_ids = _normalized_endpoint_dataset_ids(dataset_ids)
-        if database_connection is not None:
-            database_connection = await _require_source_native_connection(database_connection)
-            await _lock_mutable_endpoint_dataset_resource_parents(
-                database_connection,
-                selected_dataset_ids,
-            )
-            yield database_connection
-            return
-        await _lock_mutable_endpoint_dataset_resource_parents(
-            db,
-            selected_dataset_ids,
-        )
-        yield db
-
-
-def _location_address_key_batch_size() -> int:
-    return max(int(DEFAULT_LOCATION_ADDRESS_KEY_BATCH_SIZE), 1)
-
-
-def _location_coordinate_batch_size() -> int:
-    return max(int(DEFAULT_LOCATION_COORDINATE_BATCH_SIZE), 1)
-
-
-def _short_error(err: BaseException) -> str:
-    message = str(getattr(err, "orig", err)).replace("\n", " ").strip()
-    if len(message) > 240:
-        return f"{message[:240]}..."
-    return message
-
-
-def _stage_table_name() -> str:
-    return f"pd_stage_{os.getpid()}_{time.time_ns()}"
-
-
-def _import_seen_stage_table_name(run_id: str) -> str:
-    digest = hashlib.sha1(run_id.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    return f"{PROVIDER_DIRECTORY_IMPORT_SEEN_STAGE_PREFIX}_{digest}"
-
-
-def _json_columns(table) -> set[str]:
-    json_column_names: set[str] = set()
-    for column in table.columns:
-        type_name = column.type.__class__.__name__.upper()
-        if "JSON" in type_name:
-            json_column_names.add(column.name)
-    return json_column_names
-
-
-def _strip_postgres_nuls(value: Any) -> Any:
-    if isinstance(value, str):
-        return value.replace("\x00", "") if "\x00" in value else value
-    if isinstance(value, list):
-        return [_strip_postgres_nuls(item) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_strip_postgres_nuls(item) for item in value)
-    if isinstance(value, dict):
-        return {_strip_postgres_nuls(key): _strip_postgres_nuls(item) for key, item in value.items()}
-    return value
-
-
-def _copy_record(row: dict[str, Any], columns: list[str], json_columns: set[str]) -> tuple[Any, ...]:
-    values: list[Any] = []
-    for column in columns:
-        value = _strip_postgres_nuls(row.get(column))
-        if value is not None and column in json_columns:
-            value = json.dumps(value, sort_keys=True, default=_json_default)
-        values.append(value)
-    return tuple(values)
-
-
-PROVIDER_DIRECTORY_RUN_METADATA_COLUMNS = frozenset({"last_seen_run_id", "observed_at", "updated_at"})
-PROVIDER_DIRECTORY_SOURCE_PROBE_STATE_COLUMNS = frozenset(
-    {
-        "last_probe_status",
-        "last_probe_status_code",
-        "last_probe_error",
-        "last_probe_run_id",
-        "last_probed_at",
-    }
-)
-PROVIDER_DIRECTORY_LOCATION_ADDRESS_KEY_INPUT_COLUMNS = (
-    "first_line",
-    "second_line",
-    "city_name",
-    "state_name",
-    "state_code",
-    "postal_code",
-    "country_code",
-)
-
-
-def _should_preserve_null_location_address_key(table) -> bool:
-    return table.name == ProviderDirectoryLocation.__tablename__
-
-
-def _location_address_key_update_expression(table, excluded):
-    raw_address_changed = or_(
-        *(
-            getattr(table.c, column).is_distinct_from(getattr(excluded, column))
-            for column in PROVIDER_DIRECTORY_LOCATION_ADDRESS_KEY_INPUT_COLUMNS
-        )
-    )
-    return case(
-        (excluded.address_key.isnot(None), excluded.address_key),
-        (raw_address_changed, None),
-        else_=table.c.address_key,
-    )
-
-
-def _location_address_key_update_sql(
-    *,
-    target_prefix: str,
-    incoming_prefix: str,
-) -> str:
-    raw_address_changed = " OR ".join(
-        f"{target_prefix}.{_q(column)} IS DISTINCT FROM {incoming_prefix}.{_q(column)}"
-        for column in PROVIDER_DIRECTORY_LOCATION_ADDRESS_KEY_INPUT_COLUMNS
-    )
-    address_key = _q("address_key")
-    return (
-        f"CASE "
-        f"WHEN {incoming_prefix}.{address_key} IS NOT NULL THEN {incoming_prefix}.{address_key} "
-        f"WHEN {raw_address_changed} THEN NULL "
-        f"ELSE {target_prefix}.{address_key} "
-        f"END"
-    )
-
-
-def _preserved_source_activation_expression(
-    target_metadata: Any,
-    merged_metadata: Any,
-) -> Any:
-    """Keep an existing sealed activation marker across catalog upserts."""
-
-    activation_marker = target_metadata.op("->")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY))
-    activation_marker_v2 = target_metadata.op("->")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2))
-    root_policy = target_metadata.op("->")(literal(REVIEWED_ROOT_POLICY_METADATA_KEY))
-    preserved_activation = func.jsonb_build_object(
-        literal("provider_directory_candidate_status"),
-        literal(REVIEWED_SUBSET_VERIFIED_STATUS),
-        literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY),
-        activation_marker,
-    )
-    preserved_activation_v2 = func.jsonb_build_object(
-        literal("provider_directory_candidate_status"),
-        literal(PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED),
-        literal(REVIEWED_ROOT_POLICY_METADATA_KEY),
-        root_policy,
-        literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2),
-        activation_marker_v2,
-    )
-    return case(
-        (
-            func.jsonb_typeof(activation_marker) == literal("object"),
-            merged_metadata.op("-")(literal(REVIEWED_ROOT_POLICY_METADATA_KEY))
-            .op("-")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2))
-            .op("||")(preserved_activation),
-        ),
-        (
-            func.jsonb_typeof(activation_marker_v2) == literal("object"),
-            merged_metadata.op("-")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY)).op("||")(preserved_activation_v2),
-        ),
-        else_=merged_metadata,
-    )
-
-
-def _preserved_source_activation_sql(
-    target_metadata: str,
-    merged_metadata: str,
-) -> str:
-    """Render COPY-upsert parity for sealed activation preservation."""
-
-    activation_key = REVIEWED_SUBSET_ACTIVATION_METADATA_KEY
-    activation_key_v2 = REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2
-    root_policy_key = REVIEWED_ROOT_POLICY_METADATA_KEY
-    return (
-        "CASE WHEN pg_catalog.jsonb_typeof("
-        f"{target_metadata} -> '{activation_key}') = 'object' "
-        f"THEN (({merged_metadata}) - "
-        f"'{root_policy_key}' - '{activation_key_v2}') || "
-        "pg_catalog.jsonb_build_object("
-        "'provider_directory_candidate_status', "
-        f"'{REVIEWED_SUBSET_VERIFIED_STATUS}', "
-        f"'{activation_key}', {target_metadata} -> '{activation_key}') "
-        "WHEN pg_catalog.jsonb_typeof("
-        f"{target_metadata} -> '{activation_key_v2}') = 'object' "
-        f"THEN (({merged_metadata}) - '{activation_key}') || "
-        "pg_catalog.jsonb_build_object("
-        "'provider_directory_candidate_status', "
-        f"'{PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED}', "
-        f"'{root_policy_key}', {target_metadata} -> '{root_policy_key}', "
-        f"'{activation_key_v2}', {target_metadata} -> '{activation_key_v2}') "
-        f"ELSE {merged_metadata} END"
-    )
-
-
-def _preserved_source_reviewed_root_policy_expression(
-    target_metadata: Any,
-    merged_metadata: Any,
-) -> Any:
-    """Keep the audited campaign policy across catalog upserts."""
-
-    policy = target_metadata.op("->")(literal(REVIEWED_ROOT_POLICY_METADATA_KEY))
-    candidate_status = target_metadata.op("->>")(literal("provider_directory_candidate_status"))
-    preserved_policy = func.jsonb_build_object(
-        literal(REVIEWED_ROOT_POLICY_METADATA_KEY),
-        policy,
-    )
-    preserved_policy_and_status = func.jsonb_build_object(
-        literal(REVIEWED_ROOT_POLICY_METADATA_KEY),
-        policy,
-        literal("provider_directory_candidate_status"),
-        candidate_status,
-    )
-    has_policy = func.jsonb_typeof(policy) == literal("object")
-    return case(
-        (
-            and_(
-                has_policy,
-                candidate_status.in_(
-                    (
-                        literal(PROVIDER_DIRECTORY_ROOT_POLICY_PENDING),
-                        literal(PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED),
-                    )
-                ),
-            ),
-            merged_metadata.op("||")(preserved_policy_and_status),
-        ),
-        (
-            has_policy,
-            merged_metadata.op("||")(preserved_policy),
-        ),
-        else_=merged_metadata,
-    )
-
-
-def _preserved_source_reviewed_root_policy_sql(
-    target_metadata: str,
-    merged_metadata: str,
-) -> str:
-    """Render COPY-upsert parity for campaign-policy preservation."""
-
-    policy_key = REVIEWED_ROOT_POLICY_METADATA_KEY
-    status_key = "provider_directory_candidate_status"
-    policy = f"{target_metadata} -> '{policy_key}'"
-    status = f"{target_metadata} ->> '{status_key}'"
-    preserved_policy = f"pg_catalog.jsonb_build_object('{policy_key}', {policy})"
-    preserved_policy_and_status = f"pg_catalog.jsonb_build_object('{policy_key}', {policy}, '{status_key}', {status})"
-    return (
-        "CASE WHEN pg_catalog.jsonb_typeof("
-        f"{policy}) = 'object' AND {status} IN ("
-        f"'{PROVIDER_DIRECTORY_ROOT_POLICY_PENDING}', "
-        f"'{PROVIDER_DIRECTORY_ROOT_POLICY_VERIFIED}') "
-        f"THEN ({merged_metadata}) || {preserved_policy_and_status} "
-        "WHEN pg_catalog.jsonb_typeof("
-        f"{policy}) = 'object' "
-        f"THEN ({merged_metadata}) || {preserved_policy} "
-        f"ELSE {merged_metadata} END"
-    )
-
-
-def _pending_policy_generation_reset_expression(
-    target_metadata: Any,
-    incoming_metadata: Any,
-) -> Any:
-    """Recognize one explicit unactivated policy-two to policy-one reset."""
-
-    campaign_key = literal(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY)
-    status_key = literal("provider_directory_candidate_status")
-    policy_key = literal(REVIEWED_ROOT_POLICY_METADATA_KEY)
-    target_campaign = target_metadata.op("->>")(campaign_key)
-    incoming_campaign = incoming_metadata.op("->>")(campaign_key)
-
-    def _policy(required_root_count: int) -> Any:
-        return func.jsonb_build_object(
-            literal("policy_version"),
-            literal(REVIEWED_ROOT_POLICY_VERSION),
-            literal("required_root_count"),
-            literal(required_root_count),
-        )
-
-    return and_(
-        func.nullif(target_campaign, literal("")).isnot(None),
-        func.nullif(incoming_campaign, literal("")).isnot(None),
-        incoming_campaign.is_distinct_from(target_campaign),
-        target_metadata.op("->>")(status_key) == literal(PROVIDER_DIRECTORY_ROOT_POLICY_PENDING),
-        target_metadata.op("->")(policy_key) == _policy(2),
-        incoming_metadata.op("->>")(status_key) == literal(PROVIDER_DIRECTORY_ROOT_POLICY_PENDING),
-        incoming_metadata.op("->")(policy_key) == _policy(1),
-        target_metadata.op("?")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY)) == literal(False),
-        target_metadata.op("?")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2)) == literal(False),
-        incoming_metadata.op("?")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY)) == literal(False),
-        incoming_metadata.op("?")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2)) == literal(False),
-    )
-
-
-def _pending_policy_generation_reset_sql(
-    target_metadata: str,
-    incoming_metadata: str,
-) -> str:
-    """Render COPY-upsert parity for the closed pending reset."""
-
-    campaign_key = PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY
-    status_key = "provider_directory_candidate_status"
-    policy_key = REVIEWED_ROOT_POLICY_METADATA_KEY
-    activation_key = REVIEWED_SUBSET_ACTIVATION_METADATA_KEY
-    activation_key_v2 = REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2
-
-    def _policy(required_root_count: int) -> str:
-        return (
-            "pg_catalog.jsonb_build_object("
-            f"'policy_version', '{REVIEWED_ROOT_POLICY_VERSION}', "
-            f"'required_root_count', {required_root_count})"
-        )
-
-    return (
-        f"NULLIF({target_metadata} ->> '{campaign_key}', '') IS NOT NULL "
-        f"AND NULLIF({incoming_metadata} ->> '{campaign_key}', '') "
-        "IS NOT NULL "
-        f"AND {incoming_metadata} ->> '{campaign_key}' IS DISTINCT FROM "
-        f"{target_metadata} ->> '{campaign_key}' "
-        f"AND {target_metadata} ->> '{status_key}' = "
-        f"'{PROVIDER_DIRECTORY_ROOT_POLICY_PENDING}' "
-        f"AND {target_metadata} -> '{policy_key}' = {_policy(2)} "
-        f"AND {incoming_metadata} ->> '{status_key}' = "
-        f"'{PROVIDER_DIRECTORY_ROOT_POLICY_PENDING}' "
-        f"AND {incoming_metadata} -> '{policy_key}' = {_policy(1)} "
-        f"AND NOT ({target_metadata} ? '{activation_key}') "
-        f"AND NOT ({target_metadata} ? '{activation_key_v2}') "
-        f"AND NOT ({incoming_metadata} ? '{activation_key}') "
-        f"AND NOT ({incoming_metadata} ? '{activation_key_v2}')"
-    )
-
-
-def _ordinary_partition_generation_reset_expression(
-    target_metadata: Any,
-    incoming_metadata: Any,
-) -> Any:
-    """Retire legacy reviewed twin-root profiles without changing transport."""
-
-    return ordinary_reviewed_generation_reset_expression(sys.modules[__name__], target_metadata, incoming_metadata)
-
-
-def _ordinary_partition_generation_reset_sql(
-    target_metadata: str,
-    incoming_metadata: str,
-) -> str:
-    """Render COPY-upsert parity for legacy reviewed twin-root resets."""
-
-    return ordinary_reviewed_generation_reset_sql(sys.modules[__name__], target_metadata, incoming_metadata)
-
-
-def _source_generation_metadata_without_state_expression(metadata: Any) -> Any:
-    """Remove only mutable reviewed-generation state before a closed reset."""
-
-    return (
-        metadata.op("-")(literal("provider_directory_candidate_status"))
-        .op("-")(literal(PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY))
-        .op("-")(literal(REVIEWED_ROOT_POLICY_METADATA_KEY))
-        .op("-")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY))
-        .op("-")(literal(REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2))
-    )
-
-
-def _source_generation_metadata_without_state_sql(metadata: str) -> str:
-    """Render the reviewed-generation state scrub for COPY upserts."""
-
-    return (
-        f"(({metadata}) - 'provider_directory_candidate_status' "
-        f"- '{PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY}' "
-        f"- '{REVIEWED_ROOT_POLICY_METADATA_KEY}' "
-        f"- '{REVIEWED_SUBSET_ACTIVATION_METADATA_KEY}' "
-        f"- '{REVIEWED_SUBSET_ACTIVATION_METADATA_KEY_V2}')"
-    )
-
-
-def _source_metadata_update_expression(table, excluded_value):
-    target_metadata = func.coalesce(table.c.metadata_json.cast(JSONB), func.jsonb_build_object())
-    incoming_metadata = func.coalesce(excluded_value.cast(JSONB), func.jsonb_build_object())
-    generation_reset = or_(
-        _pending_policy_generation_reset_expression(
-            target_metadata,
-            incoming_metadata,
-        ),
-        _ordinary_partition_generation_reset_expression(
-            target_metadata,
-            incoming_metadata,
-        ),
-    )
-    retired_replay = _ordinary_partition_generation_reset_expression(incoming_metadata, target_metadata)
-    policy_preserved_metadata = _preserved_source_reviewed_root_policy_expression(
-        target_metadata,
-        target_metadata.op("||")(incoming_metadata),
-    )
-    preserved_metadata = _preserved_source_activation_expression(
-        target_metadata,
-        policy_preserved_metadata,
-    )
-    effective_metadata = case(
-        (
-            generation_reset,
-            _source_generation_metadata_without_state_expression(target_metadata).op("||")(incoming_metadata),
-        ),
-        else_=preserved_metadata,
-    )
-    update = case(
-        (
-            func.coalesce(
-                incoming_metadata.op("->>")(literal("provider_directory_acquisition_enabled")),
-                literal("false"),
-            )
-            == literal("true"),
-            effective_metadata.op("-")(literal("provider_directory_acquisition_blocked_reason")),
-        ),
-        else_=effective_metadata,
-    )
-    return kaiser.retired_metadata_expression(
-        target_metadata, incoming_metadata, case((retired_replay, target_metadata), else_=update)
-    )
-
-
-def _effective_update_expression(table, statement, column: str):
-    excluded_value = getattr(statement.excluded, column)
-    if table.name == ProviderDirectoryCanonicalResource.__tablename__ and column == "payload_json":
-        return case(
-            (excluded_value.isnot(None), excluded_value),
-            (
-                table.c.payload_hash.is_distinct_from(statement.excluded.payload_hash),
-                None,
-            ),
-            else_=table.c.payload_json,
-        )
-    if table.name == ProviderDirectoryCanonicalResource.__tablename__ and column == "first_seen_run_id":
-        return func.coalesce(table.c.first_seen_run_id, excluded_value)
-    if table.name == ProviderDirectoryAPIEndpoint.__tablename__ and column in {"first_seen_at", "created_at"}:
-        return func.coalesce(getattr(table.c, column), excluded_value)
-    if table.name == ProviderDirectorySource.__tablename__ and column == "endpoint_id":
-        return kaiser.retired_endpoint_expression(table, statement.excluded)
-    if table.name == ProviderDirectorySource.__tablename__ and column == "metadata_json":
-        return _source_metadata_update_expression(table, excluded_value)
-    if table.name == ProviderDirectorySource.__tablename__ and column in PROVIDER_DIRECTORY_SOURCE_PROBE_STATE_COLUMNS:
-        return case(
-            (statement.excluded.last_probe_status.is_(None), getattr(table.c, column)),
-            else_=excluded_value,
-        )
-    if column == "address_key" and _should_preserve_null_location_address_key(table):
-        return _location_address_key_update_expression(table, statement.excluded)
-    return excluded_value
-
-
-def _source_metadata_update_sql(
-    column: str,
-    *,
-    target_prefix: str,
-    incoming_prefix: str,
-) -> str:
-    quoted = _q(column)
-    target_metadata = f"COALESCE({target_prefix}.{quoted}::jsonb, '{{}}'::jsonb)"
-    incoming_metadata = f"COALESCE({incoming_prefix}.{quoted}::jsonb, '{{}}'::jsonb)"
-    merged_metadata = f"{target_metadata} || {incoming_metadata}"
-    policy_preserved_metadata = _preserved_source_reviewed_root_policy_sql(
-        target_metadata,
-        merged_metadata,
-    )
-    preserved_metadata = _preserved_source_activation_sql(
-        target_metadata,
-        policy_preserved_metadata,
-    )
-    retired_replay = _ordinary_partition_generation_reset_sql(incoming_metadata, target_metadata)
-    generation_reset = (
-        f"({_pending_policy_generation_reset_sql(target_metadata, incoming_metadata)}) "
-        "OR ("
-        f"{_ordinary_partition_generation_reset_sql(target_metadata, incoming_metadata)})"
-    )
-    effective_metadata = (
-        f"CASE WHEN {generation_reset} "
-        f"THEN {_source_generation_metadata_without_state_sql(target_metadata)} "
-        f"|| {incoming_metadata} ELSE {preserved_metadata} END"
-    )
-    return kaiser.retired_metadata_sql(
-        target_metadata,
-        incoming_metadata,
-        (
-            f"CASE WHEN ({retired_replay}) THEN {target_metadata} "
-            "ELSE CASE WHEN COALESCE("
-            f"{incoming_prefix}.{quoted}::jsonb ->> "
-            "'provider_directory_acquisition_enabled', 'false') = 'true' "
-            f"THEN ({effective_metadata}) - "
-            "'provider_directory_acquisition_blocked_reason' "
-            f"ELSE {effective_metadata} END END"
-        ),
-    )
-
-
-def _effective_update_sql(table, column: str, *, target_prefix: str, incoming_prefix: str) -> str:
-    if table.name == ProviderDirectoryCanonicalResource.__tablename__ and column == "payload_json":
-        payload_json = _q("payload_json")
-        payload_hash = _q("payload_hash")
-        return (
-            "CASE "
-            f"WHEN {incoming_prefix}.{payload_json} IS NOT NULL "
-            f"THEN {incoming_prefix}.{payload_json} "
-            f"WHEN {target_prefix}.{payload_hash} IS DISTINCT FROM "
-            f"{incoming_prefix}.{payload_hash} THEN NULL "
-            f"ELSE {target_prefix}.{payload_json} END"
-        )
-    if table.name == ProviderDirectoryCanonicalResource.__tablename__ and column == "first_seen_run_id":
-        return f"COALESCE({target_prefix}.{_q(column)}, {incoming_prefix}.{_q(column)})"
-    if table.name == ProviderDirectoryAPIEndpoint.__tablename__ and column in {"first_seen_at", "created_at"}:
-        return f"COALESCE({target_prefix}.{_q(column)}, {incoming_prefix}.{_q(column)})"
-    if table.name == ProviderDirectorySource.__tablename__ and column == "endpoint_id":
-        return kaiser.retired_endpoint_sql(target_prefix, incoming_prefix)
-    if table.name == ProviderDirectorySource.__tablename__ and column == "metadata_json":
-        return _source_metadata_update_sql(
-            column,
-            target_prefix=target_prefix,
-            incoming_prefix=incoming_prefix,
-        )
-    if table.name == ProviderDirectorySource.__tablename__ and column in PROVIDER_DIRECTORY_SOURCE_PROBE_STATE_COLUMNS:
-        quoted = _q(column)
-        probe_status = _q("last_probe_status")
-        return (
-            f"CASE WHEN {incoming_prefix}.{probe_status} IS NULL "
-            f"THEN {target_prefix}.{quoted} "
-            f"ELSE {incoming_prefix}.{quoted} "
-            f"END"
-        )
-    if column == "address_key" and _should_preserve_null_location_address_key(table):
-        return _location_address_key_update_sql(
-            target_prefix=target_prefix,
-            incoming_prefix=incoming_prefix,
-        )
-    return f"{incoming_prefix}.{_q(column)}"
-
-
-async def _clear_resource_rows_seen(run_id: str | None) -> int:
-    """Retire legacy seen rows; detached snapshots never write that shared ledger."""
-    if not run_id:
-        return 0
-    from process.provider_directory_generic_source_policy import _FACTORY
-
-    factory = _FACTORY.get()
-    if getattr(factory, "storage_binding", None) is not None:
-        factory._require_current_policy()
-        return 0
-    return int(
-        await db.status(
-            f"""
-            DELETE FROM {_qt(_schema(), PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE)}
-             WHERE run_id = CAST(:run_id AS varchar);
-            """,
-            run_id=run_id,
-        )
-        or 0
-    )
-
-
-def _canonical_resource_payload(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value if key == "resource_id" else compact_v2.strip_payload_value_nuls(value)
-        for key, value in row.items()
-        if key not in {"source_id", "last_seen_run_id", "observed_at", "updated_at", "_acquired_resource_sha256"}
-    }
-
-
-def _resource_payload_for_contract(
-    model: type,
-    resource_row_by_field: dict[str, Any],
-    resource_hash_contract: str,
-) -> dict[str, Any]:
-    payload_by_field = _canonical_resource_payload(resource_row_by_field)
-    if model is ProviderDirectoryPractitioner and is_semantic_resource_hash_contract(resource_hash_contract):
-        return canonical_practitioner_payload(payload_by_field)
-    if model is ProviderDirectoryOrganization and resource_hash_contract == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT:
-        return canonical_organization_payload(payload_by_field)
-    return payload_by_field
-
-
-def _merge_resource_payload_for_contract(
-    model: type,
-    first_payload: dict[str, Any],
-    second_payload: dict[str, Any],
-    resource_hash_contract: str,
-) -> dict[str, Any]:
-    if is_semantic_resource_hash_contract(resource_hash_contract):
-        resource_type = RESOURCE_TYPES_BY_MODEL.get(model)
-        if resource_type is not None:
-            first_payload = uhc_scan.align_replayed_resource_id_tag(
-                sys.modules[__name__], resource_type, first_payload, second_payload
-            )
-        if model is ProviderDirectoryPractitioner:
-            return merge_practitioner_semantic_payloads(first_payload, second_payload)
-        if (
-            model is ProviderDirectoryOrganization
-            and resource_hash_contract == SEMANTIC_CONTENT_V4_RESOURCE_HASH_CONTRACT
-        ):
-            return merge_organization_semantic_payloads(first_payload, second_payload)
-        return merge_semantic_resource_payloads(first_payload, second_payload)
-    return second_payload
-
-
-def _canonical_compatibility_resource_row(
-    api_base: str,
-    resource_type: str,
-    resource_id: str,
-    payload_by_field: dict[str, Any],
-    observation_by_field: dict[str, Any],
-    run_id: str | None,
-    store_payload: bool,
-    resource_hash_contract: str,
-) -> dict[str, Any]:
-    """Build one compatibility row from its selected observation."""
-
-    observed_at = observation_by_field.get("observed_at") or _now()
-    return {
-        "canonical_api_base": api_base,
-        "resource_type": resource_type,
-        "resource_id": resource_id,
-        "resource_url": payload_by_field.get("resource_url"),
-        "fhir_meta": payload_by_field.get("fhir_meta"),
-        "fhir_self_url": payload_by_field.get("fhir_self_url"),
-        "fhir_fetch_url": payload_by_field.get("fhir_fetch_url"),
-        "fhir_fetch_mode": payload_by_field.get("fhir_fetch_mode"),
-        "payload_hash": resource_payload_sha256_for_contract(
-            payload_by_field,
-            resource_hash_contract,
-            resource_type=resource_type,
-        ),
-        "payload_json": payload_by_field if store_payload else None,
-        "first_seen_run_id": run_id,
-        "last_seen_run_id": run_id,
-        "observed_at": observed_at,
-        "updated_at": observation_by_field.get("updated_at") or observed_at,
-    }
-
-
-def _canonical_resource_rows(
-    model,
-    resource_rows: list[dict[str, Any]],
-    *,
-    canonical_api_base: str | None,
-    run_id: str | None,
-    store_payload: bool = True,
-    resource_hash_contract: str = DEFAULT_RESOURCE_HASH_CONTRACT,
-) -> list[dict[str, Any]]:
-    """Build deterministic compatibility rows under one hash contract."""
-
-    resource_type = RESOURCE_TYPES_BY_MODEL.get(model)
-    api_base = _canonical_base(canonical_api_base)
-    if not resource_type or not api_base:
-        return []
-    payload_by_resource_id: dict[str, dict[str, Any]] = {}
-    observation_by_resource_id: dict[str, dict[str, Any]] = {}
-    for resource_row_by_field in resource_rows:
-        resource_id = _clean_text(resource_row_by_field.get("resource_id"))
-        if not resource_id:
-            continue
-        incoming_payload = _resource_payload_for_contract(
-            model,
-            resource_row_by_field,
-            resource_hash_contract,
-        )
-        existing_payload = payload_by_resource_id.get(resource_id)
-        payload_by_resource_id[resource_id] = (
-            _merge_resource_payload_for_contract(
-                model,
-                existing_payload,
-                incoming_payload,
-                resource_hash_contract,
-            )
-            if existing_payload is not None
-            else incoming_payload
-        )
-        observation_by_resource_id[resource_id] = resource_row_by_field
-    resource_rows_by_id: dict[str, dict[str, Any]] = {}
-    for resource_id, payload_by_field in payload_by_resource_id.items():
-        resource_rows_by_id[resource_id] = _canonical_compatibility_resource_row(
-            api_base,
-            resource_type,
-            resource_id,
-            payload_by_field,
-            observation_by_resource_id[resource_id],
-            run_id,
-            store_payload,
-            resource_hash_contract,
-        )
-    return list(resource_rows_by_id.values())
-
-
-def _validated_acquired_resource_sha256(
-    resource_row_by_field: dict[str, Any],
-    resource_hash_contract: str,
-) -> str | None:
-    """Validate one optional raw-resource commitment."""
-
-    acquired_resource_sha256 = resource_row_by_field.get("_acquired_resource_sha256")
-    if acquired_resource_sha256 is not None and (
-        type(acquired_resource_sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", acquired_resource_sha256) is None
-    ):
-        raise ValueError("provider_directory_subset_acquired_content_invalid")
-    if acquired_resource_sha256 is not None and is_semantic_resource_hash_contract(resource_hash_contract):
-        raise ValueError("provider_directory_subset_resource_hash_contract_invalid")
-    return acquired_resource_sha256
-
-
-def _dataset_payloads_by_resource_id(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    resource_hash_contract: str,
-) -> tuple[dict[str, dict[str, Any]], dict[str, str | None]]:
-    """Merge repeated identities and bind their raw-resource commitments."""
-
-    payload_by_resource_id: dict[str, dict[str, Any]] = {}
-    acquired_hash_by_resource_id: dict[str, str | None] = {}
-    for resource_row_by_field in resource_rows:
-        resource_id = _clean_text(resource_row_by_field.get("resource_id"))
-        if not resource_id:
-            continue
-        acquired_sha256 = _validated_acquired_resource_sha256(
-            resource_row_by_field,
-            resource_hash_contract,
-        )
-        incoming_payload = _resource_payload_for_contract(
-            model,
-            resource_row_by_field,
-            resource_hash_contract,
-        )
-        existing_payload = payload_by_resource_id.get(resource_id)
-        payload_by_resource_id[resource_id] = (
-            _merge_resource_payload_for_contract(
-                model,
-                existing_payload,
-                incoming_payload,
-                resource_hash_contract,
-            )
-            if existing_payload is not None
-            else incoming_payload
-        )
-        if resource_id in acquired_hash_by_resource_id:
-            if acquired_hash_by_resource_id[resource_id] != acquired_sha256:
-                raise ValueError("provider_directory_subset_acquired_content_conflict")
-        else:
-            acquired_hash_by_resource_id[resource_id] = acquired_sha256
-    return payload_by_resource_id, acquired_hash_by_resource_id
-
-
-def _retained_dataset_resource_record(
-    dataset_id: str,
-    resource_type: str,
-    resource_id: str,
-    payload_by_field: dict[str, Any],
-    acquired_resource_sha256: str | None,
-    resource_hash_contract: str,
-) -> dict[str, Any]:
-    """Build one retained row under its exact persisted hash contract."""
-
-    payload_hash = (
-        subset_payload_sha256(resource_content_hash_payload(payload_by_field))
-        if acquired_resource_sha256 is not None
-        else resource_payload_sha256_for_contract(
-            payload_by_field,
-            resource_hash_contract,
-            resource_type=resource_type,
-        )
-    )
-    return {
-        "dataset_id": dataset_id,
-        "resource_type": resource_type,
-        "resource_id": resource_id,
-        "payload_hash": payload_hash,
-        "payload_json": payload_by_field,
-        "acquired_resource_sha256": acquired_resource_sha256,
-    }
-
-
-def _endpoint_dataset_resource_rows(
-    model: type,
-    resource_rows: list[dict[str, Any]],
-    *,
-    dataset_id: str | None,
-    resource_hash_contract: str,
-) -> list[dict[str, Any]]:
-    """Build deduplicated retained rows with exact contract hashes."""
-
-    resource_type = RESOURCE_TYPES_BY_MODEL.get(model)
-    if not dataset_id or not resource_type:
-        return []
-    if resource_hash_contract not in RESOURCE_HASH_CONTRACTS:
-        raise ValueError("provider_directory_resource_hash_contract_invalid")
-    payload_by_resource_id, acquired_hash_by_resource_id = _dataset_payloads_by_resource_id(
-        model, resource_rows, resource_hash_contract
-    )
-    resource_by_id: dict[str, dict[str, Any]] = {}
-    for resource_id, payload_by_field in payload_by_resource_id.items():
-        resource_by_id[resource_id] = _retained_dataset_resource_record(
-            dataset_id,
-            resource_type,
-            resource_id,
-            payload_by_field,
-            acquired_hash_by_resource_id[resource_id],
-            resource_hash_contract,
-        )
-    return [resource_by_id[resource_id] for resource_id in sorted(resource_by_id)]
-
-
-def materialize_provider_directory_dataset_fhir_resource(
-    *,
-    source_id: str,
-    dataset_id: str,
-    resource: dict[str, Any],
-    run_id: str,
-    semantic_projection_as_of: str,
-    resource_hash_contract: str = SEMANTIC_CONTENT_RESOURCE_HASH_CONTRACT,
-) -> dict[str, Any]:
-    """Normalize one raw FHIR witness into one source-neutral dataset row."""
-
-    projection_date = datetime.date.fromisoformat(_validated_semantic_projection_as_of(semantic_projection_as_of))
-    parsed = parse_fhir_resource(
-        source_id,
-        resource,
-        acquisition=FHIRAcquisitionContext(
-            semantic_projection_as_of=projection_date,
-        ),
-        run_id=run_id,
-    )
-    if parsed is None:
-        raise ValueError("provider_directory_dataset_fhir_resource_unsupported")
-    model, parsed_row = parsed
-    retained_rows = _endpoint_dataset_resource_rows(
-        model,
-        [parsed_row],
-        dataset_id=dataset_id,
-        resource_hash_contract=resource_hash_contract,
-    )
-    if len(retained_rows) != 1:
-        raise ValueError("provider_directory_dataset_fhir_resource_invalid")
-    return retained_rows[0]
-
-
-def _upsert_changed_row_predicate(table, statement, columns: list[str], primary_keys: list[str]):
-    payload_columns = [
-        column
-        for column in columns
-        if column not in primary_keys and column not in PROVIDER_DIRECTORY_RUN_METADATA_COLUMNS
-    ]
-    if not payload_columns:
-        return None
-    predicates = []
-    for column in payload_columns:
-        current_value = getattr(table.c, column)
-        excluded_value = _effective_update_expression(table, statement, column)
-        if isinstance(current_value.type, SQLAlchemyJSON):
-            current_value = current_value.cast(JSONB)
-            excluded_value = excluded_value.cast(JSONB)
-        predicates.append(current_value.is_distinct_from(excluded_value))
-    return or_(*predicates)
-
-
-def _copy_upsert_changed_where_sql(table, columns: list[str], primary_keys: list[str]) -> str:
-    payload_columns = [
-        column
-        for column in columns
-        if column not in primary_keys and column not in PROVIDER_DIRECTORY_RUN_METADATA_COLUMNS
-    ]
-    predicates: list[str] = []
-    json_columns = _json_columns(table)
-    target_table = _q(table.name)
-    for column in payload_columns:
-        quoted = _q(column)
-        excluded_sql = _effective_update_sql(
-            table,
-            column,
-            target_prefix=target_table,
-            incoming_prefix="EXCLUDED",
-        )
-        if column in json_columns:
-            predicates.append(f"{target_table}.{quoted}::jsonb IS DISTINCT FROM {excluded_sql}::jsonb")
-        else:
-            predicates.append(f"{target_table}.{quoted} IS DISTINCT FROM {excluded_sql}")
-    return " OR ".join(predicates)
-
-
-def _copy_stage_primary_key_join_sql(
-    primary_keys: list[str],
-    *,
-    target_alias: str = "target_row",
-    stage_alias: str = "stage_row",
-) -> str:
-    return " AND ".join(f"{target_alias}.{_q(column)} = {stage_alias}.{_q(column)}" for column in primary_keys)
-
-
-def _copy_stage_changed_where_sql(
-    table,
-    columns: list[str],
-    primary_keys: list[str],
-    *,
-    target_alias: str = "target_row",
-    stage_alias: str = "stage_row",
-) -> str:
-    payload_columns = [
-        column
-        for column in columns
-        if column not in primary_keys and column not in PROVIDER_DIRECTORY_RUN_METADATA_COLUMNS
-    ]
-    missing_predicate = f"{target_alias}.{_q(primary_keys[0])} IS NULL"
-    predicates = [missing_predicate]
-    json_columns = _json_columns(table)
-    for column in payload_columns:
-        quoted = _q(column)
-        incoming_sql = _effective_update_sql(
-            table,
-            column,
-            target_prefix=target_alias,
-            incoming_prefix=stage_alias,
-        )
-        if column in json_columns:
-            predicates.append(f"{target_alias}.{quoted}::jsonb IS DISTINCT FROM {incoming_sql}::jsonb")
-        else:
-            predicates.append(f"{target_alias}.{quoted} IS DISTINCT FROM {incoming_sql}")
-    return " OR ".join(predicates)
-
-
-async def _upsert_rows_values(
-    model,
-    normalized: list[dict[str, Any]],
-    columns: list[str],
-    primary_keys: list[str],
-    *,
-    skip_unchanged: bool,
-    transaction_session: Any | None = None,
-) -> int:
-    if model.__table__.info.get("managed_immutable_storage"):
-        raise RuntimeError("provider_directory_generic_source_isolated_copy_required")
-    if not normalized:
-        return 0
-    max_rows_per_statement = _max_rows_per_statement(len(columns))
-    if len(normalized) > max_rows_per_statement:
-        total = 0
-        transaction_options = _transaction_session_options(transaction_session)
-        for offset in range(0, len(normalized), max_rows_per_statement):
-            total += await _upsert_rows_values(
-                model,
-                normalized[offset : offset + max_rows_per_statement],
-                columns,
-                primary_keys,
-                skip_unchanged=skip_unchanged,
-                **transaction_options,
-            )
-        return total
-    table = model.__table__
-    statement = pg_insert(table).values(normalized)
-    updates_by_column = {
-        column.name: _effective_update_expression(table, statement, column.name)
-        for column in table.columns
-        if column.name not in primary_keys
-    }
-    update_where = _upsert_changed_row_predicate(table, statement, columns, primary_keys) if skip_unchanged else None
-    statement = statement.on_conflict_do_update(
-        index_elements=primary_keys,
-        set_=updates_by_column,
-        where=update_where,
-    )
-    if transaction_session is not None:
-        await transaction_session.execute(statement)
-    else:
-        async with db.session() as session:
-            await session.execute(statement)
-    return len(normalized)
-
-
-@contextlib.asynccontextmanager
-async def _copy_upsert_connection(transaction_session: Any | None):
-    """Yield a COPY-capable connection inside the requested transaction."""
-    if transaction_session is None:
-        async with db.acquire() as acquired_connection:
-            yield acquired_connection
-        return
-    transaction_connection = await transaction_session.connection()
-    raw_connection = await transaction_connection.get_raw_connection()
-    yield ConnectionProxy(db, transaction_connection, raw_connection)
-
-
-def _copy_upsert_conflict_sql(
-    table: Any,
-    columns: list[str],
-    primary_keys: list[str],
-    *,
-    skip_unchanged: bool,
-) -> str:
-    update_columns = [column for column in columns if column not in primary_keys]
-    if update_columns:
-        target_table = _q(table.name)
-        conflict_sql = "DO UPDATE SET " + ", ".join(
-            f"{_q(column)} = "
-            f"{_effective_update_sql(table, column, target_prefix=target_table, incoming_prefix='EXCLUDED')}"
-            for column in update_columns
-        )
-        update_where = _copy_upsert_changed_where_sql(table, columns, primary_keys) if skip_unchanged else ""
-        if update_where:
-            conflict_sql = f"{conflict_sql} WHERE {update_where}"
-        return conflict_sql
-    return "DO NOTHING"
-
-
-def _copy_upsert_select_sql(
-    table: Any,
-    columns: list[str],
-    primary_keys: list[str],
-    *,
-    quoted_stage: str,
-    target_ref: str,
-    skip_unchanged: bool,
-) -> str:
-    quoted_columns = ", ".join(_q(column) for column in columns)
-    select_sql = f"SELECT {quoted_columns}\n            FROM {quoted_stage}"
-    if not skip_unchanged:
-        return select_sql
-    stage_alias = "stage_row"
-    target_alias = "target_row"
-    changed_where = _copy_stage_changed_where_sql(
-        table,
-        columns,
-        primary_keys,
-        target_alias=target_alias,
-        stage_alias=stage_alias,
-    )
-    primary_key_join = _copy_stage_primary_key_join_sql(
-        primary_keys,
-        target_alias=target_alias,
-        stage_alias=stage_alias,
-    )
-    select_columns = ", ".join(f"{stage_alias}.{_q(column)}" for column in columns)
-    return f"""
-        SELECT {select_columns}
-        FROM {quoted_stage} AS {stage_alias}
-        LEFT JOIN {target_ref} AS {target_alias}
-          ON {primary_key_join}
-        WHERE {changed_where}
-        """
-
-
-async def _copy_upsert_rows(
-    model,
-    normalized_rows: list[dict[str, Any]],
-    columns: list[str],
-    primary_keys: list[str],
-    *,
-    skip_unchanged: bool,
-    transaction_session: Any | None = None,
-    ignore_conflicts: bool = False,
-) -> int:
-    """Copy upsert rows into the destination tables."""
-    if model.__table__.info.get("managed_immutable_storage"):
-        raise RuntimeError("provider_directory_generic_source_isolated_copy_required")
-    table = model.__table__
-    schema = table.schema or _schema()
-    stage_table = _stage_table_name()
-    target_ref = _qt(schema, table.name)
-    quoted_stage = _q(stage_table)
-    quoted_columns = ", ".join(_q(column) for column in columns)
-    quoted_conflict = ", ".join(_q(column) for column in primary_keys)
-    conflict_sql = (
-        "DO NOTHING"
-        if ignore_conflicts
-        else _copy_upsert_conflict_sql(table, columns, primary_keys, skip_unchanged=skip_unchanged)
-    )
-    select_sql = _copy_upsert_select_sql(
-        table, columns, primary_keys, quoted_stage=quoted_stage, target_ref=target_ref, skip_unchanged=skip_unchanged
-    )
-    json_columns = _json_columns(table)
-    copy_records = [_copy_record(normalized_row, columns, json_columns) for normalized_row in normalized_rows]
-    async with _copy_upsert_connection(transaction_session) as conn:
-        await conn.status(
-            f"""
-            CREATE TEMP TABLE {quoted_stage}
-            (LIKE {target_ref} INCLUDING DEFAULTS) ON COMMIT DROP;
-            """
-        )
-        raw_conn = conn.raw_connection
-        driver_conn = getattr(raw_conn, "driver_connection", raw_conn)
-        copy_method = getattr(driver_conn, "copy_records_to_table", None)
-        if copy_method is None:
-            raise NotImplementedError("active database driver lacks copy_records_to_table")
-        await copy_method(stage_table, columns=columns, records=copy_records)
-        if skip_unchanged:
-            await conn.status(f"ANALYZE {quoted_stage};")
-        await conn.status(
-            f"""
-            INSERT INTO {target_ref} ({quoted_columns})
-            {select_sql}
-            ON CONFLICT ({quoted_conflict}) {conflict_sql};
-            """
-        )
-    return len(normalized_rows)
-
-
-async def _upsert_rows(
-    model,
-    resource_rows: list[dict[str, Any]],
-    *,
-    skip_unchanged: bool = False,
-) -> int:
-    if not resource_rows:
-        return 0
-    if model is ProviderDirectoryLocation and _has_missing_location_contact_fields(resource_rows):
-        resource_rows = _attach_location_contact_fields(resource_rows)
-    table = model.__table__
-    columns = [column.name for column in table.columns]
-    primary_keys = [column.name for column in table.primary_key.columns]
-    resource_rows = _dedupe_rows_by_primary_key(primary_keys, resource_rows)
-    if not resource_rows:
-        return 0
-    normalized_rows = [{key: resource_row.get(key) for key in columns} for resource_row in resource_rows]
-    if model is ProviderDirectoryDatasetResource and _bound_upsert_session() is None:
-        async with db.transaction():
-            return await _upsert_normalized_rows(
-                model,
-                normalized_rows,
-                columns,
-                primary_keys,
-                skip_unchanged=skip_unchanged,
-            )
-    return await _upsert_normalized_rows(
-        model,
-        normalized_rows,
-        columns,
-        primary_keys,
-        skip_unchanged=skip_unchanged,
-    )
-
-
-async def _upsert_normalized_rows(
-    model,
-    normalized_rows: list[dict[str, Any]],
-    columns: list[str],
-    primary_keys: list[str],
-    *,
-    skip_unchanged: bool,
-) -> int:
-    """Apply one normalized upsert inside its already selected boundary."""
-    if model.__table__.info.get("managed_immutable_storage"):
-        raise RuntimeError("provider_directory_generic_source_isolated_copy_required")
-    transaction_session = _bound_upsert_session()
-    transaction_options = _transaction_session_options(transaction_session)
-    if _is_copy_upsert_enabled() and len(normalized_rows) >= _copy_upsert_min_rows():
-        try:
-            return await _copy_upsert_rows(
-                model,
-                normalized_rows,
-                columns,
-                primary_keys,
-                skip_unchanged=skip_unchanged,
-                **transaction_options,
-            )
-        except Exception as exc:  # pragma: no cover - exercised on driver-specific fallback paths
-            print(f"Provider Directory COPY upsert fallback for {model.__tablename__}: {_short_error(exc)}")
-    return await _upsert_rows_values(
-        model,
-        normalized_rows,
-        columns,
-        primary_keys,
-        skip_unchanged=skip_unchanged,
-        **transaction_options,
-    )
-
-
-def _status_row_count(status: Any) -> int:
-    if isinstance(status, int):
-        return status
-    if not status:
-        return 0
-    match = re.search(r"(\d+)(?!.*\d)", str(status))
-    return int(match.group(1)) if match else 0
-
-
-def provider_directory_location_contact_backfill_sql(schema: str) -> str:
-    """Build SQL for provider directory location contact backfill."""
-    table_ref = _qt(schema, ProviderDirectoryLocation.__tablename__)
-    phone_number = _canonical_contact_number_expr("loc.telephone_number", "loc.country_code")
-    phone_extension = _contact_extension_expr("loc.telephone_number")
-    fax_number_digits = _canonical_contact_number_expr("loc.fax_number", "loc.country_code")
-    fax_extension = _contact_extension_expr("loc.fax_number")
-    return f"""
-        WITH computed AS (
-            SELECT loc.source_id,
-                   loc.resource_id,
-                   {phone_number}::varchar AS phone_number,
-                   {phone_extension}::varchar AS phone_extension,
-                   {fax_number_digits}::varchar AS fax_number_digits,
-                   {fax_extension}::varchar AS fax_extension
-              FROM {table_ref} AS loc
-             WHERE NULLIF(BTRIM(COALESCE(loc.telephone_number, '')), '') IS NOT NULL
-                OR NULLIF(BTRIM(COALESCE(loc.fax_number, '')), '') IS NOT NULL
-        )
-        UPDATE {table_ref} AS target
-           SET phone_number = computed.phone_number,
-               phone_extension = computed.phone_extension,
-               fax_number_digits = computed.fax_number_digits,
-               fax_extension = computed.fax_extension,
-               updated_at = now()
-          FROM computed
-         WHERE target.source_id = computed.source_id
-           AND target.resource_id = computed.resource_id
-           AND (
-                target.phone_number IS DISTINCT FROM computed.phone_number
-             OR target.phone_extension IS DISTINCT FROM computed.phone_extension
-             OR target.fax_number_digits IS DISTINCT FROM computed.fax_number_digits
-             OR target.fax_extension IS DISTINCT FROM computed.fax_extension
-           );
-    """
-
-
-async def backfill_provider_directory_location_contacts(*, run_id: str | None = None) -> dict[str, Any]:
-    """Backfill provider directory location contacts for existing provider-directory rows."""
-    from process.provider_directory_artifact_scratch_inputs import active_scratch_inputs
-    from process.provider_directory_cms_preparation import active_nonprofile_sql_transaction
-
-    if (
-        active_scratch_inputs(sys.modules[__name__]) is not None
-        or ProviderDirectoryLocation.__tablename__ not in _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.get()
-    ):
-        from process.provider_directory_output_contact_backfill import backfill_location_contacts
-
-        summary_by_name = await backfill_location_contacts(sys.modules[__name__], run_id=run_id)
-    else:
-        async with active_nonprofile_sql_transaction(sys.modules[__name__]):
-            await _ensure_provider_directory_tables()
-            updated = _status_row_count(await db.status(provider_directory_location_contact_backfill_sql(_schema())))
-        summary_by_name = {"location_contact_rows_updated": updated}
-    print("PROVIDER_DIRECTORY_CONTACT_BACKFILL_DONE\t" + json.dumps(summary_by_name, sort_keys=True, default=str))
-    return summary_by_name
-
-
-def _canonical_backfill_resource_sql(resource_type: str, table_name: str) -> tuple[str, str]:
-    """Build SQL for canonical backfill resource."""
-    schema = _schema()
-    source_ref = _qt(schema, "provider_directory_source")
-    resource_ref = _qt(schema, table_name)
-    canonical_ref = _qt(schema, ProviderDirectoryCanonicalResource.__tablename__)
-    edge_ref = _qt(schema, ProviderDirectorySourceResource.__tablename__)
-    canonical_target = _q(ProviderDirectoryCanonicalResource.__tablename__)
-    edge_target = _q(ProviderDirectorySourceResource.__tablename__)
-    resource_type_literal = _sql_string_literal(resource_type)
-    payload_sql = "(to_jsonb(r) - 'source_id' - 'last_seen_run_id' - 'observed_at' - 'updated_at')"
-    base_sql = "COALESCE(NULLIF(src.canonical_api_base, ''), NULLIF(src.api_base, ''))"
-    rows_where = (
-        f"{base_sql} IS NOT NULL AND NULLIF(r.source_id, '') IS NOT NULL AND NULLIF(r.resource_id, '') IS NOT NULL"
-    )
-    canonical_sql = _render_provider_directory_sql(
-        "provider_directory_canonical_resource_backfill.sql",
-        {
-            "CANONICAL_REF": canonical_ref,
-            "BASE_SQL": base_sql,
-            "RESOURCE_TYPE_SQL": resource_type_literal,
-            "PAYLOAD_SQL": payload_sql,
-            "RESOURCE_REF": resource_ref,
-            "SOURCE_REF": source_ref,
-            "ROWS_WHERE_SQL": rows_where,
-            "CANONICAL_TARGET": canonical_target,
-        },
-    )
-    edge_sql = _render_provider_directory_sql(
-        "provider_directory_source_resource_backfill.sql",
-        {
-            "EDGE_REF": edge_ref,
-            "BASE_SQL": base_sql,
-            "RESOURCE_TYPE_SQL": resource_type_literal,
-            "RESOURCE_REF": resource_ref,
-            "SOURCE_REF": source_ref,
-            "ROWS_WHERE_SQL": rows_where,
-        },
-    )
-    return canonical_sql, edge_sql
-
-
-async def backfill_provider_directory_canonical_resources(
-    *,
-    resources: Any = None,
-) -> dict[str, Any]:
-    """Backfill both canonical snapshots through one bounded native publication."""
-    from process.provider_directory_output_canonical_backfill import backfill_canonical_resources
-
-    summary_by_name = await backfill_canonical_resources(sys.modules[__name__], resources=resources)
-    print("PROVIDER_DIRECTORY_CANONICAL_BACKFILL_DONE\t" + json.dumps(summary_by_name, sort_keys=True, default=str))
-    return summary_by_name
-
-
-def _seed_rows_from_sqlite(
-    path: Path, *, limit: int | None = None, source_query: str | None = None
-) -> list[dict[str, Any]]:
-    conn = sqlite3.connect(str(path))
-    conn.row_factory = sqlite3.Row
-    try:
-        sql = "SELECT * FROM payers"
-        params: list[Any] = []
-        if source_query:
-            sql += " WHERE lower(org_name) LIKE ? OR lower(plan_name) LIKE ?"
-            needle = f"%{source_query.lower()}%"
-            params.extend([needle, needle])
-        sql += " ORDER BY id"
-        if limit and limit > 0:
-            sql += " LIMIT ?"
-            params.append(limit)
-        return [dict(row) for row in conn.execute(sql, params).fetchall()]
-    finally:
-        conn.close()
-
-
-def _is_seed_row_query_match(row: dict[str, Any], source_query: str | None) -> bool:
-    query = _clean_text(source_query)
-    if not query:
-        return True
-    needle = query.lower()
-    return any(needle in (_clean_text(row.get(field)) or "").lower() for field in ("org_name", "plan_name"))
-
-
-def _has_importable_seed_override(row: dict[str, Any]) -> bool:
-    source_row = _source_row_from_seed(row)
-    metadata = source_row.get("metadata_json") or {}
-    if not metadata.get("provider_directory_override"):
-        return False
-    validation = (_clean_text(source_row.get("last_validated_status")) or "").lower()
-    return validation in {"", "valid", "auth_required"}
-
-
-def _has_recoverable_seed_base(row: dict[str, Any]) -> bool:
-    if _has_importable_seed_override(row):
-        return True
-    source_row = _source_row_from_seed(row)
-    metadata = source_row.get("metadata_json") or {}
-    return metadata.get("provider_directory_base_normalization") == "resource_or_metadata_parent_base"
-
-
-class _AmeriHealthCaritasCatalogParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self._in_cell = False
-        self._cell_text: list[str] = []
-        self._row: list[str] = []
-        self._row_links: list[str] = []
-        self.rows: list[tuple[list[str], list[str]]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Capture catalog link metadata from an opening HTML tag."""
-        if tag in {"td", "th"}:
-            self._in_cell = True
-            self._cell_text = []
-        if tag == "a" and self._in_cell:
-            href = dict(attrs).get("href")
-            if href:
-                self._row_links.append(href)
-
-    def handle_data(self, data: str) -> None:
-        """Accumulate visible catalog text for the active link."""
-        if self._in_cell:
-            self._cell_text.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        """Finalize the active catalog link when its HTML tag closes."""
-        if tag in {"td", "th"} and self._in_cell:
-            self._row.append(" ".join(" ".join(self._cell_text).split()))
-            self._cell_text = []
-            self._in_cell = False
-        if tag == "tr" and self._row:
-            self.rows.append((self._row, self._row_links))
-            self._row = []
-            self._row_links = []
-
-
-class _HtmlLinkParser(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self._href: str | None = None
-        self._text: list[str] = []
-        self.links: list[tuple[str, str]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Capture candidate URLs from an opening HTML tag."""
-        if tag != "a" or self._href is not None:
-            return
-        href = dict(attrs).get("href")
-        if not href:
-            return
-        self._href = href
-        self._text = []
-
-    def handle_data(self, data: str) -> None:
-        """Accumulate visible text for the active HTML link."""
-        if self._href is not None:
-            self._text.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        """Finalize the active HTML link when its tag closes."""
-        if tag != "a" or self._href is None:
-            return
-        self.links.append((" ".join(" ".join(self._text).split()), self._href))
-        self._href = None
-        self._text = []
-
-
-def _provider_api_base_from_url(url: str | None) -> str | None:
-    text = _clean_text(url)
-    if not text or "/provider-api" not in text:
-        return None
-    prefix = text.split("/provider-api", 1)[0]
-    return _canonical_base(f"{prefix}/provider-api")
-
-
-def _provider_directory_base_from_metadata_url(url: str | None) -> str | None:
-    text = _clean_text(url)
-    if not text:
-        return None
-    parsed = urllib.parse.urlsplit(text)
-    if not parsed.scheme or not parsed.netloc:
-        return None
-    path = parsed.path.rstrip("/")
-    if not path.lower().endswith("/metadata"):
-        return None
-    base_path = path[: -len("/metadata")].rstrip("/")
-    if not base_path:
-        return None
-    return _canonical_base(urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, base_path, "", "")))
-
-
-def _extract_urls_from_text(value: str | None) -> list[str]:
-    text = (_clean_text(value) or "").replace("\xa0", " ")
-    urls: list[str] = []
-    for match in URL_IN_TEXT_RE.finditer(text):
-        url = match.group(0).strip().rstrip(".,;")
-        if url and url not in urls:
-            urls.append(url)
-    return urls
-
-
-def _resource_type_from_provider_directory_url(url: str | None) -> str | None:
-    canonical = _canonical_base(url)
-    if not canonical:
-        return None
-    parsed = urllib.parse.urlsplit(canonical)
-    segments = [segment for segment in parsed.path.strip("/").split("/") if segment]
-    if not segments:
-        return None
-    resource_type_by_key = {resource_type.lower(): resource_type for resource_type in DEFAULT_RESOURCES}
-    return resource_type_by_key.get(segments[-1].lower())
-
-
-def _provider_directory_base_from_catalog_url(url: str | None) -> str | None:
-    canonical = _canonical_base(url)
-    if not canonical:
-        return None
-    return _resource_or_metadata_parent_base(canonical) or canonical
-
-
-def _base_path(value: str | None) -> str:
-    parsed = urllib.parse.urlsplit(value or "")
-    return parsed.path.rstrip("/").lower()
-
-
-def _is_cms_sma_base_pair_related(left: str | None, right: str | None) -> bool:
-    left_base = _canonical_base(left)
-    right_base = _canonical_base(right)
-    if not left_base or not right_base:
-        return False
-    left_parts = urllib.parse.urlsplit(left_base)
-    right_parts = urllib.parse.urlsplit(right_base)
-    if left_parts.netloc.lower() != right_parts.netloc.lower():
-        return False
-    left_path = _base_path(left_base)
-    right_path = _base_path(right_base)
-    return (
-        left_path == right_path
-        or not left_path
-        or not right_path
-        or left_path.startswith(f"{right_path}/")
-        or right_path.startswith(f"{left_path}/")
-    )
-
-
-def _cms_sma_selected_api_base(production_base: str, capability_bases: list[str]) -> str:
-    for capability_base in capability_bases:
-        if _is_cms_sma_base_pair_related(production_base, capability_base):
-            return capability_base
-    return production_base
-
-
-def _cms_sma_header_key(value: str | None) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", (_clean_text(value) or "").lower()).strip()
-
-
-def _cms_sma_column_index(
-    headers: list[str],
-    keys: set[str],
-    *,
-    start: int = 0,
-) -> int | None:
-    for index, value in enumerate(headers[start:], start=start):
-        if _cms_sma_header_key(value) in keys:
-            return index
-    return None
-
-
-def _cms_sma_cell(row: list[str], index: int | None) -> str | None:
-    if index is None or index >= len(row):
-        return None
-    return _clean_text(row[index])
-
-
-@dataclass(frozen=True)
-class _CmsSmaColumnIndex:
-    state: int
-    source_date: int | None
-    production: int
-    status: int
-    capability: int | None
-    public: int
-    refresh: int | None
-    version: int | None
-
-
-@dataclass(frozen=True)
-class _CmsSmaRowContext:
-    state: str
-    status: str | None
-    public_value: str | None
-    validation_status: str
-    source_date: str | None
-    refresh: str | None
-    fhir_version: str | None
-
-
-def _cms_sma_columns(csv_rows: list[list[str]]) -> _CmsSmaColumnIndex | None:
-    section_headers, field_headers = csv_rows[:2]
-    provider_start = next(
-        (
-            index
-            for index, cell_value in enumerate(section_headers)
-            if _cms_sma_header_key(cell_value) == "provider directory endpoint information"
-        ),
-        0,
-    )
-    indices = _CmsSmaColumnIndex(
-        state=_cms_sma_column_index(field_headers, {"state"}) or 0,
-        source_date=_cms_sma_column_index(
-            field_headers,
-            {"information as of date date completing the survey"},
-        ),
-        production=_cms_sma_column_index(
-            field_headers,
-            {"provider directory production base url"},
-            start=provider_start,
-        )
-        or 0,
-        status=_cms_sma_column_index(field_headers, {"status drop down list"}, start=provider_start) or 0,
-        capability=_cms_sma_column_index(field_headers, {"fhir capability statement link"}, start=provider_start),
-        public=_cms_sma_column_index(
-            field_headers,
-            {"is the api public y n drop down list"},
-            start=provider_start,
-        )
-        or 0,
-        refresh=_cms_sma_column_index(
-            field_headers,
-            {"data refresh frequency e g real time hourly daily weekly monthly"},
-            start=provider_start,
-        ),
-        version=_cms_sma_column_index(field_headers, {"fhir version drop down list"}, start=provider_start),
-    )
-    required_indices = (
-        _cms_sma_column_index(field_headers, {"state"}),
-        _cms_sma_column_index(
-            field_headers,
-            {"provider directory production base url"},
-            start=provider_start,
-        ),
-        _cms_sma_column_index(field_headers, {"status drop down list"}, start=provider_start),
-        _cms_sma_column_index(
-            field_headers,
-            {"is the api public y n drop down list"},
-            start=provider_start,
-        ),
-    )
-    return indices if all(index is not None for index in required_indices) else None
-
-
-def _cms_sma_row_context(csv_row: list[str], columns: _CmsSmaColumnIndex) -> _CmsSmaRowContext | None:
-    state = _cms_sma_cell(csv_row, columns.state)
-    status = _cms_sma_cell(csv_row, columns.status)
-    public_value = _cms_sma_cell(csv_row, columns.public)
-    status_key = (status or "").strip().lower()
-    if not state or status_key not in CMS_SMA_TRACKED_PROVIDER_DIRECTORY_STATUSES:
-        return None
-    if not (public_value or "").strip().lower().startswith("y"):
-        return None
-    validation_status = (
-        CMS_SMA_CATALOG_VALIDATION_STATUS if status_key == "active" else CMS_SMA_CATALOG_IN_DEVELOPMENT_STATUS
-    )
-    return _CmsSmaRowContext(
-        state=state,
-        status=status,
-        public_value=public_value,
-        validation_status=validation_status,
-        source_date=_cms_sma_cell(csv_row, columns.source_date),
-        refresh=_cms_sma_cell(csv_row, columns.refresh),
-        fhir_version=_cms_sma_cell(csv_row, columns.version),
-    )
-
-
-def _cms_sma_group_for(
-    groups_by_base: dict[str, dict[str, Any]],
-    api_base: str,
-    capability_url_by_base: dict[str, str],
-) -> dict[str, Any]:
-    group = groups_by_base.setdefault(
-        api_base,
-        {
-            "api_base": api_base,
-            "endpoints": {},
-            "equivalent_api_bases": [],
-            "metadata_url": None,
-        },
-    )
-    for capability_base, capability_url in capability_url_by_base.items():
-        if _is_cms_sma_base_pair_related(api_base, capability_base):
-            group["metadata_url"] = group["metadata_url"] or capability_url
-            _append_unique(group["equivalent_api_bases"], capability_base)
-    return group
-
-
-def _cms_sma_endpoint_groups(csv_row: list[str], columns: _CmsSmaColumnIndex) -> dict[str, dict[str, Any]]:
-    production_urls = _extract_urls_from_text(_cms_sma_cell(csv_row, columns.production))
-    capability_urls = _extract_urls_from_text(_cms_sma_cell(csv_row, columns.capability))
-    capability_bases: list[str] = []
-    capability_url_by_base: dict[str, str] = {}
-    for capability_url in capability_urls:
-        capability_base = _provider_directory_base_from_metadata_url(capability_url)
-        if capability_base:
-            _append_unique(capability_bases, capability_base)
-            capability_url_by_base.setdefault(capability_base, capability_url)
-    groups_by_base: dict[str, dict[str, Any]] = {}
-    for production_url in production_urls:
-        production_base = _provider_directory_base_from_catalog_url(production_url)
-        if not production_base:
-            continue
-        api_base = _cms_sma_selected_api_base(production_base, capability_bases)
-        group = _cms_sma_group_for(groups_by_base, api_base, capability_url_by_base)
-        _append_unique(group["equivalent_api_bases"], production_base)
-        _append_unique(group["equivalent_api_bases"], production_url)
-        resource_type = _resource_type_from_provider_directory_url(production_url)
-        endpoint_field = RESOURCE_ENDPOINT_FIELDS.get(resource_type or "")
-        if endpoint_field and endpoint_field not in group["endpoints"]:
-            group["endpoints"][endpoint_field] = production_url
-    if groups_by_base:
-        return groups_by_base
-    for capability_base in capability_bases:
-        group = _cms_sma_group_for(groups_by_base, capability_base, capability_url_by_base)
-        group["metadata_url"] = group["metadata_url"] or capability_url_by_base.get(capability_base)
-    return groups_by_base
-
-
-def _cms_sma_catalog_record(
-    context: _CmsSmaRowContext,
-    group: dict[str, Any],
-    source_url: str,
-) -> dict[str, Any]:
-    api_base = group["api_base"]
-    state_key = re.sub(r"[^a-z0-9]+", "-", context.state.lower()).strip("-")
-    digest = hashlib.sha1(f"{context.state}|{api_base}".encode("utf-8")).hexdigest()[:8]
-    metadata = {
-        "provider_directory_source_catalog": CMS_SMA_ENDPOINT_DIRECTORY_SOURCE,
-        "provider_directory_confirmed_catalog_url": source_url,
-        "provider_directory_catalog_status": context.status,
-        "provider_directory_catalog_public": context.public_value,
-        "provider_directory_equivalent_api_bases": group["equivalent_api_bases"],
-    }
-    if group["metadata_url"]:
-        metadata["provider_directory_confirmed_metadata_url"] = group["metadata_url"]
-    seed_row_by_field = {
-        "id": f"cms-sma-{state_key}-{digest}",
-        "org_name": f"State of {context.state}",
-        "plan_name": f"{context.state} Medicaid Provider Directory",
-        "api_base": api_base,
-        "auth_type": "none",
-        "last_validated_status": context.validation_status,
-        "requires_registration": False,
-        "fhir_version": context.fhir_version,
-        "source": CMS_SMA_ENDPOINT_DIRECTORY_SOURCE,
-        "source_detail": (f"CMS SMA Endpoint Directory public Provider Directory row state={context.state}"),
-        "source_url": source_url,
-        "source_date": context.source_date,
-        "note": (
-            "Catalog-discovered public Provider Directory endpoint from the CMS State "
-            "Medicaid Agency Endpoint Directory; live probe validation controls "
-            "resource import."
-        ),
-        "metadata_json": metadata,
-        **group["endpoints"],
-    }
-    if context.refresh:
-        seed_row_by_field["data_quality_checked"] = context.refresh
-    return seed_row_by_field
-
-
-def _cms_sma_seed_rows_from_csv(
-    csv_text: str,
-    *,
-    source_query: str | None = None,
-    source_url: str = CMS_SMA_ENDPOINT_DIRECTORY_URL,
-) -> list[dict[str, Any]]:
-    """Run the cms sma endpoint directory seed rows from csv step within provider-directory ingestion."""
-    csv_rows = list(csv.reader(io.StringIO(csv_text)))
-    if len(csv_rows) < 2 or not (columns := _cms_sma_columns(csv_rows)):
-        return []
-    seed_rows: list[dict[str, Any]] = []
-    for csv_row in csv_rows[2:]:
-        context = _cms_sma_row_context(csv_row, columns)
-        if not context:
-            continue
-        for group in _cms_sma_endpoint_groups(csv_row, columns).values():
-            seed_row_by_field = _cms_sma_catalog_record(context, group, source_url)
-            if _is_seed_row_query_match(seed_row_by_field, source_query):
-                seed_rows.append(seed_row_by_field)
-    return seed_rows
-
-
-def _external_splash_target_url(href: str | None, *, source_url: str) -> str | None:
-    text = _clean_text(href)
-    if not text:
-        return None
-    absolute = urllib.parse.urljoin(source_url, text)
-    parsed = urllib.parse.urlsplit(absolute)
-    params = urllib.parse.parse_qs(parsed.query)
-    for key in ("splash", "url"):
-        values = params.get(key)
-        if values:
-            return values[0]
-    return absolute
-
-
-def _amerihealth_seed_rows_from_catalog_html(
-    html_text: str,
-    *,
-    source_query: str | None = None,
-    source_url: str = AMERIHEALTH_CARITAS_DOC_URL,
-    source_date: str | None = None,
-) -> list[dict[str, Any]]:
-    parser = _AmeriHealthCaritasCatalogParser()
-    parser.feed(html_text)
-    seed_rows: list[dict[str, Any]] = []
-    seen_plan_keys: set[tuple[str, str, str]] = set()
-    for cells, links in parser.rows:
-        if len(cells) < 2 or cells[0].strip().lower() == "planid":
-            continue
-        plan_code = _clean_text(cells[0])
-        plan_name = _clean_text(cells[1])
-        provider_base = next(
-            (base for href in links if (base := _provider_api_base_from_url(href))),
-            None,
-        )
-        if not plan_code or not plan_name or not provider_base:
-            continue
-        key = (plan_code.lower(), _payer_alias_key(plan_name), provider_base)
-        if key in seen_plan_keys:
-            continue
-        seen_plan_keys.add(key)
-        seed_row_by_field = {
-            "id": f"amerihealth-caritas-{plan_code.lower()}-{hashlib.sha1(plan_name.encode('utf-8')).hexdigest()[:8]}",
-            "org_name": "AmeriHealth Caritas",
-            "plan_name": plan_name,
-            "api_base": provider_base,
-            "auth_type": "none",
-            "last_validated_status": "valid",
-            "requires_registration": False,
-            "source": "amerihealth-caritas-developer-portal",
-            "source_detail": f"official AmeriHealth Caritas Provider Directory API plan_code={plan_code}",
-            "source_url": source_url,
-            "source_date": source_date,
-            "note": "Supplemental Provider Directory source from AmeriHealth Caritas developer portal.",
-            "metadata_json": {
-                "provider_directory_confirmed_base": provider_base,
-                "provider_directory_confirmed_catalog_url": source_url,
-                "provider_directory_confirmed_metadata_url": f"{provider_base}/metadata",
-                "provider_directory_plan_code": plan_code,
-                "provider_directory_supported_resources": list(AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES),
-            },
-        }
-        if _is_seed_row_query_match(seed_row_by_field, source_query):
-            seed_rows.append(seed_row_by_field)
-    return seed_rows
-
-
-def _read_text_from_path_or_url(path: str | None, url: str, *, timeout: int) -> tuple[str, str]:
-    clean_path = _clean_text(path)
-    if clean_path:
-        return Path(clean_path).read_text(encoding="utf-8"), clean_path
-    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read().decode("utf-8", errors="replace"), url
-
-
-def _seed_rows_from_amerihealth_caritas_catalog(
-    *,
-    source_query: str | None = None,
-    timeout: int = 30,
-    catalog_path: str | None = None,
-    catalog_url: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    url = (
-        _clean_text(catalog_url)
-        or _clean_text(os.getenv(AMERIHEALTH_CARITAS_DOC_URL_ENV))
-        or AMERIHEALTH_CARITAS_DOC_URL
-    )
-    text, source = _read_text_from_path_or_url(catalog_path, url, timeout=timeout)
-    rows = _amerihealth_seed_rows_from_catalog_html(
-        text,
-        source_query=source_query,
-        source_url=source,
-    )
-    return rows, {"source": source, "rows": len(rows)}
-
-
-def _contra_costa_seed_row(
-    provider_base: str,
-    *,
-    source_url: str,
-    source_date: str | None = None,
-    note_suffix: str | None = None,
-) -> dict[str, Any]:
-    note = "Supplemental Provider Directory source from Contra Costa Health APIs for Developers page."
-    if note_suffix:
-        note = f"{note} {note_suffix}"
-    return {
-        "id": f"contra-costa-health-plan-{hashlib.sha1(provider_base.encode('utf-8')).hexdigest()[:8]}",
-        "org_name": "Contra Costa Health Plan",
-        "plan_name": "Contra Costa Health Plan Provider Directory",
-        "api_base": provider_base,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "requires_registration": False,
-        "is_medicaid_mco": True,
-        "source": "contra-costa-health-developer-page",
-        "source_detail": "official Contra Costa Health Provider Directory API base URL",
-        "source_url": source_url,
-        "source_date": source_date,
-        "note": note,
-        "metadata_json": {
-            "provider_directory_confirmed_base": provider_base,
-            "provider_directory_supported_resources": list(PUBLIC_DIRECTORY_SEVEN_RESOURCES),
-            "provider_directory_expected_nonempty_resources": sorted(STATE_EXPECTED_NONEMPTY_RESOURCES),
-            "provider_directory_pagination_mode": "opaque_next_link_token",
-        },
-    }
-
-
-def _contra_costa_seed_rows_from_html(
-    html_text: str,
-    *,
-    source_query: str | None = None,
-    source_url: str = CONTRA_COSTA_PROVIDER_DIRECTORY_DOC_URL,
-    source_date: str | None = None,
-) -> list[dict[str, Any]]:
-    parser = _HtmlLinkParser()
-    parser.feed(html_text)
-    rows: list[dict[str, Any]] = []
-    seen_plan_keys: set[str] = set()
-    for label, href in parser.links:
-        label_key = re.sub(r"[^a-z0-9]+", "", (_clean_text(label) or "").lower())
-        if "providerdirectoryapibaseurl" not in label_key:
-            continue
-        target_url = _external_splash_target_url(href, source_url=source_url)
-        provider_base = _provider_directory_base_from_metadata_url(target_url)
-        if not provider_base or provider_base in seen_plan_keys:
-            continue
-        seen_plan_keys.add(provider_base)
-        row = _contra_costa_seed_row(provider_base, source_url=source_url, source_date=source_date)
-        if _is_seed_row_query_match(row, source_query):
-            rows.append(row)
-    return rows
-
-
-def _contra_costa_fallback_seed_rows(
-    *,
-    source_query: str | None = None,
-    source_url: str = CONTRA_COSTA_PROVIDER_DIRECTORY_DOC_URL,
-) -> list[dict[str, Any]]:
-    row = _contra_costa_seed_row(
-        CONTRA_COSTA_PROVIDER_DIRECTORY_BASE,
-        source_url=source_url,
-        note_suffix=(
-            "The official page can block automated fetches, so the importer retains the "
-            "confirmed public metadata base as a fallback."
-        ),
-    )
-    return [row] if _is_seed_row_query_match(row, source_query) else []
-
-
-def _seed_rows_from_contra_costa_catalog(
-    *,
-    source_query: str | None = None,
-    timeout: int = 30,
-    catalog_path: str | None = None,
-    catalog_url: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    url = (
-        _clean_text(catalog_url)
-        or _clean_text(os.getenv(CONTRA_COSTA_PROVIDER_DIRECTORY_DOC_URL_ENV))
-        or CONTRA_COSTA_PROVIDER_DIRECTORY_DOC_URL
-    )
-    try:
-        text, catalog_source = _read_text_from_path_or_url(
-            catalog_path,
-            url,
-            timeout=timeout,
-        )
-    except Exception as exc:
-        seed_rows = _contra_costa_fallback_seed_rows(
-            source_query=source_query,
-            source_url=url,
-        )
-        return seed_rows, {
-            "source": url,
-            "rows": len(seed_rows),
-            "fallback": True,
-            "error": _short_error(exc),
-        }
-    seed_rows = _contra_costa_seed_rows_from_html(
-        text,
-        source_query=source_query,
-        source_url=catalog_source,
-    )
-    if seed_rows:
-        return seed_rows, {"source": catalog_source, "rows": len(seed_rows)}
-    seed_rows = _contra_costa_fallback_seed_rows(
-        source_query=source_query,
-        source_url=catalog_source,
-    )
-    return seed_rows, {
-        "source": catalog_source,
-        "rows": len(seed_rows),
-        "fallback": True,
-    }
-
-
-def _cms_sma_seed_rows(
-    *,
-    source_query: str | None = None,
-    timeout: int = 30,
-    catalog_path: str | None = None,
-    catalog_url: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    url = (
-        _clean_text(catalog_url)
-        or _clean_text(os.getenv(CMS_SMA_ENDPOINT_DIRECTORY_URL_ENV))
-        or CMS_SMA_ENDPOINT_DIRECTORY_URL
-    )
-    text, source = _read_text_from_path_or_url(catalog_path, url, timeout=timeout)
-    rows = _cms_sma_seed_rows_from_csv(
-        text,
-        source_query=source_query,
-        source_url=source,
-    )
-    return rows, {"source": source, "rows": len(rows)}
-
-
-def _provider_directory_blocker_seed_rows(*, source_query: str | None = None) -> list[dict[str, Any]]:
-    try:
-        registry = json.loads(PROVIDER_DIRECTORY_BLOCKER_REGISTRY_PATH.read_text(encoding="utf-8"))
-        registry_entries = validate_blocker_registry(registry)
-    except (OSError, json.JSONDecodeError, SupportDocumentationError) as exc:
-        raise RuntimeError("Provider Directory blocker registry is invalid") from exc
-    blocker_rows = []
-    for registry_entry in registry_entries:
-        source_url = _clean_text(registry_entry.get("source_url"))
-        blocked_reason = _clean_text(registry_entry.get("reason"))
-        access_requirement = _clean_text(registry_entry.get("access_requirement"))
-        row_id = _clean_text(registry_entry.get("id"))
-        org_name = _clean_text(registry_entry.get("display_name"))
-        plan_name = _clean_text(registry_entry.get("plan_name"))
-        blocker_rows.append(
-            {
-                "id": row_id,
-                "org_name": org_name,
-                "plan_name": plan_name,
-                "api_base": None,
-                "auth_type": access_requirement.replace("-", " "),
-                "last_validated_status": PROVIDER_DIRECTORY_CATALOG_BLOCKED_STATUS,
-                "requires_registration": registry_entry.get("requires_registration") is True,
-                "source": PROVIDER_DIRECTORY_BLOCKER_REGISTRY_SOURCE,
-                "source_detail": _clean_text(registry_entry.get("source_detail")),
-                "source_url": source_url,
-                "note": _clean_text(registry_entry.get("note")),
-                "metadata_json": {
-                    "provider_directory_blocked": True,
-                    "provider_directory_blocked_reason": blocked_reason,
-                    "provider_directory_blocked_operational_status": registry_entry["operational_status"],
-                    "provider_directory_blocked_acquisition_method": registry_entry["acquisition_method"],
-                    "provider_directory_documented_resources": registry_entry["documented_resources"],
-                    "provider_directory_live_verification": registry_entry["live_verification"],
-                    "provider_directory_reviewed_at": registry_entry["reviewed_at"],
-                    "provider_directory_confirmed_catalog_url": source_url,
-                },
-            }
-        )
-    return [blocker_record for blocker_record in blocker_rows if _is_seed_row_query_match(blocker_record, source_query)]
-
-
-def _health_partners_plans_seed_rows(*, source_query: str | None = None) -> list[dict[str, Any]]:
-    seed_row_by_field = {
-        "id": "health-partners-plans-provider-directory",
-        "org_name": "Health Partners Plans",
-        "plan_name": "Health Partners Plans Provider Directory",
-        "api_base": HEALTH_PARTNERS_PLANS_PROVIDER_DIRECTORY_BASE,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "requires_registration": False,
-        "source": "health-partners-plans-fhir-root",
-        "source_detail": "official Health Partners Plans public Provider Directory FHIR server",
-        "source_url": HEALTH_PARTNERS_PLANS_PROVIDER_DIRECTORY_BASE,
-        "note": "Supplemental Provider Directory source from the Health Partners Plans public FHIR server.",
-    }
-    return [seed_row_by_field] if _is_seed_row_query_match(seed_row_by_field, source_query) else []
-
-
-def _capital_blue_cross_product_seed_rows() -> list[dict[str, Any]]:
-    """Use the product metadata through the existing supplemental catalog loader."""
-    return source_selection.capital_blue_cross_product_seed_rows(sys.modules[__name__])
-
-
-@dataclass(frozen=True)
-class _ReviewedCandidateSeed:
-    row_id: str
-    org_name: str
-    plan_name: str
-    api_base: str
-    source_url: str
-    resources: tuple[str, ...]
-    expected_nonempty_resources: tuple[str, ...]
-    seed_source: str = REVIEWED_PROVIDER_DIRECTORY_CANDIDATE_SOURCE
-    requires_registration: bool = False
-    acquisition_enabled: bool = True
-    acquisition_blocked_reason: str | None = None
-    candidate_status: str | None = None
-    last_updated_partition_resources: dict[str, Any] | None = None
-
-
-def _reviewed_candidate_metadata(candidate: _ReviewedCandidateSeed) -> dict[str, Any]:
-    """Build one reviewed seed profile and reject ambiguous enabled states."""
-    metadata = {
-        "provider_directory_override": "reviewed_candidate_acquisition",
-        "provider_directory_confirmed_base": candidate.api_base,
-        "provider_directory_confirmed_metadata_url": f"{candidate.api_base}/metadata",
-        "provider_directory_confirmed_catalog_url": candidate.source_url,
-        "provider_directory_supported_resources": list(candidate.resources),
-        "provider_directory_resource_page_count_caps": {resource_type: 100 for resource_type in candidate.resources},
-        "provider_directory_expected_nonempty_resources": list(candidate.expected_nonempty_resources),
-    }
-    if candidate.last_updated_partition_resources is not None:
-        metadata[LAST_UPDATED_PARTITION_METADATA_KEY] = {
-            "enabled": True,
-            "resources": copy.deepcopy(candidate.last_updated_partition_resources),
-        }
-    if candidate.acquisition_enabled:
-        metadata.update(
-            {
-                "provider_directory_fully_enumerable_resources": list(candidate.resources),
-                "provider_directory_coverage_mode": "full",
-                "provider_directory_acquisition_enabled": True,
-            }
-        )
-        if candidate.candidate_status is None:
-            if (
-                candidate.last_updated_partition_resources != REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES
-                and candidate.row_id not in REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID
-            ):
-                raise RuntimeError("provider_directory_reviewed_candidate_campaign_missing")
-            return metadata
-        campaign_id = REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID.get(candidate.row_id)
-        if not campaign_id:
-            raise RuntimeError("provider_directory_reviewed_candidate_campaign_missing")
-        metadata[PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY] = campaign_id
-        metadata["provider_directory_candidate_status"] = candidate.candidate_status
-        return metadata
-    metadata.update(
-        {
-            "provider_directory_fully_enumerable_resources": [],
-            "provider_directory_coverage_mode": "probe_only",
-            "provider_directory_acquisition_enabled": False,
-            "provider_directory_blocked_reason": PROVIDER_DIRECTORY_PROBE_ONLY_BLOCKED_REASON,
-            "provider_directory_acquisition_blocked_reason": (
-                candidate.acquisition_blocked_reason
-                or (
-                    "Exact broad census requests return OperationOutcome, so the "
-                    "strict ranged-only completeness contract is not implemented."
-                )
-            ),
-        }
-    )
-    return metadata
-
-
-def _reviewed_candidate_row(candidate: _ReviewedCandidateSeed) -> dict[str, Any]:
-    acquisition_summary = (
-        "with historical review evidence"
-        if candidate.acquisition_enabled
-        else "with acquisition blocked by an incomplete census contract"
-    )
-    note_prefix = (
-        "Acquisition controls are configured for candidate verification only; "
-        if candidate.acquisition_enabled
-        else "Acquisition remains disabled and fail-closed; "
-    )
-    return {
-        "id": candidate.row_id,
-        "org_name": candidate.org_name,
-        "plan_name": candidate.plan_name,
-        "api_base": candidate.api_base,
-        "auth_type": "none",
-        "last_validated_status": "valid",
-        "requires_registration": candidate.requires_registration,
-        "source": candidate.seed_source,
-        "source_detail": (f"HealthPorta-reviewed public Provider Directory candidate {acquisition_summary}"),
-        "source_url": candidate.source_url,
-        "note": (note_prefix + "the source is not runnable in the public manifest or published to Profile."),
-        "metadata_json": _reviewed_candidate_metadata(candidate),
-    }
-
-
-def _reviewed_provider_directory_candidate_seed_rows(
-    *,
-    source_query: str | None = None,
-) -> list[dict[str, Any]]:
-    """Return reviewed seeds that remain unpublished Provider Directory candidates."""
-
-    state_resources = tuple(DEFAULT_RESOURCES)
-    county_expected_resources = (
-        "PractitionerRole",
-        "Practitioner",
-        "Organization",
-        "Location",
-        "HealthcareService",
-    )
-    reviewed_rows = [
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="cms-sma-iowa-reviewed-candidate",
-                org_name="State of Iowa",
-                plan_name="Iowa Medicaid Provider Directory",
-                api_base=IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
-                source_url=CMS_SMA_ENDPOINT_DIRECTORY_URL,
-                seed_source=CMS_SMA_ENDPOINT_DIRECTORY_SOURCE,
-                resources=state_resources,
-                expected_nonempty_resources=tuple(sorted(IOWA_MEDICAID_EXPECTED_NONEMPTY_RESOURCES)),
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="cms-sma-pennsylvania-reviewed-candidate",
-                org_name="State of Pennsylvania",
-                plan_name="Pennsylvania Medicaid Provider Directory",
-                api_base=PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE,
-                source_url=CMS_SMA_ENDPOINT_DIRECTORY_URL,
-                seed_source=CMS_SMA_ENDPOINT_DIRECTORY_SOURCE,
-                resources=state_resources,
-                expected_nonempty_resources=tuple(sorted(STATE_EXPECTED_NONEMPTY_RESOURCES)),
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="san-bernardino-county-dbh-reviewed-candidate",
-                org_name="San Bernardino County Department of Behavioral Health",
-                plan_name="San Bernardino County Behavioral Health Provider Directory",
-                api_base=SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE,
-                source_url="https://wp.sbcounty.gov/dbh/developersapis/",
-                resources=state_resources,
-                expected_nonempty_resources=county_expected_resources,
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="san-mateo-county-bhrs-reviewed-candidate",
-                org_name=("San Mateo County Behavioral Health and Recovery Services"),
-                plan_name="San Mateo County Behavioral Health Provider Directory",
-                api_base=SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
-                source_url="https://www.smchealth.org/node/6722",
-                resources=state_resources,
-                expected_nonempty_resources=county_expected_resources,
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="el-dorado-county-behavioral-health-reviewed-candidate",
-                org_name="El Dorado County Behavioral Health",
-                plan_name="El Dorado County Behavioral Health Provider Directory",
-                api_base=EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
-                source_url=EL_DORADO_COUNTY_DEVELOPER_RESOURCES_URL,
-                resources=state_resources,
-                expected_nonempty_resources=county_expected_resources,
-                requires_registration=True,
-                acquisition_enabled=False,
-                acquisition_blocked_reason=(
-                    "The April 2026 county documentation requires organization registration "
-                    "and approval, and the documented resource endpoint returns HTTP 401 "
-                    "without that access. Exhaustive acquisition is disabled until approved "
-                    "credentials are configured."
-                ),
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="devoted-health-reviewed-candidate",
-                org_name="Devoted Health",
-                plan_name="Devoted Health Provider Directory",
-                api_base=DEVOTED_PROVIDER_DIRECTORY_BASE,
-                source_url="https://www.devoted.com/developers/",
-                resources=PUBLIC_DIRECTORY_SEVEN_RESOURCES,
-                expected_nonempty_resources=PUBLIC_DIRECTORY_SEVEN_RESOURCES,
-                last_updated_partition_resources=(REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES),
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="simpra-advantage-reviewed-candidate",
-                org_name="Simpra Advantage",
-                plan_name="Simpra Advantage Provider Directory",
-                api_base=SIMPRA_PROVIDER_DIRECTORY_BASE,
-                source_url="https://simpra.healthlx.com/developers",
-                resources=AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES,
-                expected_nonempty_resources=AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES,
-            )
-        ),
-        _reviewed_candidate_row(
-            _ReviewedCandidateSeed(
-                row_id="capital-blue-cross-reviewed-candidate",
-                org_name="Capital Blue Cross",
-                plan_name="Capital Blue Cross Provider Directory",
-                api_base=CAPITAL_BLUE_CROSS_PROVIDER_DIRECTORY_BASE,
-                source_url=(
-                    "https://www.capbluecross.com/wps/portal/cap/about/developer/provider-directory-api-access-guide"
-                ),
-                resources=tuple(DEFAULT_RESOURCES),
-                expected_nonempty_resources=PUBLIC_DIRECTORY_SEVEN_RESOURCES,
-                acquisition_enabled=False,
-            )
-        ),
-    ]
-    return [
-        candidate_record
-        for candidate_record in reviewed_rows
-        if _is_seed_row_query_match(candidate_record, source_query)
-    ]
-
-
-def _loaded_supplemental_catalog(
-    loader: Callable[[], tuple[list[dict[str, Any]], dict[str, Any]]],
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    try:
-        return loader()
-    except Exception as failure:
-        return [], {"rows": 0, "error": _short_error(failure)}
-
-
-def _remote_supplemental_catalogs(
-    *,
-    source_query: str | None,
-    timeout: int,
-    amerihealth_catalog_path: str | None,
-    amerihealth_catalog_url: str | None,
-    contra_costa_catalog_path: str | None,
-    contra_costa_catalog_url: str | None,
-    cms_catalog_path: str | None,
-    cms_catalog_url: str | None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    remote_rows: list[dict[str, Any]] = []
-    metrics_by_catalog: dict[str, Any] = {}
-    loaders_by_catalog = {
-        "amerihealth_caritas": lambda: _seed_rows_from_amerihealth_caritas_catalog(
-            source_query=source_query,
-            timeout=timeout,
-            catalog_path=amerihealth_catalog_path,
-            catalog_url=amerihealth_catalog_url,
-        ),
-        "contra_costa": lambda: _seed_rows_from_contra_costa_catalog(
-            source_query=source_query,
-            timeout=timeout,
-            catalog_path=contra_costa_catalog_path,
-            catalog_url=contra_costa_catalog_url,
-        ),
-        "cms_sma_endpoint_directory": lambda: _cms_sma_seed_rows(
-            source_query=source_query,
-            timeout=timeout,
-            catalog_path=cms_catalog_path,
-            catalog_url=cms_catalog_url,
-        ),
-    }
-    for catalog_name, loader in loaders_by_catalog.items():
-        catalog_rows, catalog_metrics = _loaded_supplemental_catalog(loader)
-        remote_rows.extend(catalog_rows)
-        metrics_by_catalog[catalog_name] = catalog_metrics
-    return remote_rows, metrics_by_catalog
-
-
-def _seed_rows_from_supplemental_catalogs(
-    *,
-    source_query: str | None = None,
-    timeout: int = 30,
-    amerihealth_caritas_catalog_path: str | None = None,
-    amerihealth_caritas_catalog_url: str | None = None,
-    contra_costa_catalog_path: str | None = None,
-    contra_costa_catalog_url: str | None = None,
-    cms_sma_endpoint_directory_path: str | None = None,
-    cms_sma_endpoint_directory_url: str | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build rows from supplemental catalogs used to seed provider-directory discovery."""
-    supplemental_rows: list[dict[str, Any]] = []
-    metrics_by_name: dict[str, Any] = {"catalogs": {}}
-    candidate_rows = _reviewed_provider_directory_candidate_seed_rows(source_query=source_query)
-    supplemental_rows.extend(candidate_rows)
-    metrics_by_name["catalogs"]["reviewed_provider_directory_candidates"] = {
-        "source": REVIEWED_PROVIDER_DIRECTORY_CANDIDATE_SOURCE,
-        "rows": len(candidate_rows),
-    }
-    remote_rows, remote_metrics_by_catalog = _remote_supplemental_catalogs(
-        source_query=source_query,
-        timeout=timeout,
-        amerihealth_catalog_path=amerihealth_caritas_catalog_path,
-        amerihealth_catalog_url=amerihealth_caritas_catalog_url,
-        contra_costa_catalog_path=contra_costa_catalog_path,
-        contra_costa_catalog_url=contra_costa_catalog_url,
-        cms_catalog_path=cms_sma_endpoint_directory_path,
-        cms_catalog_url=cms_sma_endpoint_directory_url,
-    )
-    supplemental_rows.extend(remote_rows)
-    metrics_by_name["catalogs"].update(remote_metrics_by_catalog)
-    baked_rows, baked_metrics = source_selection.baked_seed_rows(sys.modules[__name__], source_query=source_query)
-    supplemental_rows.extend(baked_rows)
-    metrics_by_name["catalogs"].update(baked_metrics)
-    metrics_by_name["rows"] = len(supplemental_rows)
-    return supplemental_rows, metrics_by_name
-
-
-def _read_provider_directory_retest_results(path: Path) -> tuple[Any, list[Any]]:
-    return source_selection.read_retest_results(path)
-
-
-def _seed_rows_from_retest_results(path: Path, *, source_query: str | None = None) -> list[dict[str, Any]]:
-    """Load normalized Provider Directory seed rows from a retest report."""
-    retest_document, retest_results = _read_provider_directory_retest_results(path)
-    seed_rows: list[dict[str, Any]] = []
-    allowed_classifications = {"valid", "valid_non_fhir", "auth_required"}
-    for index, result_record in enumerate(retest_results):
-        if not isinstance(result_record, dict):
-            continue
-        classification = (_clean_text(result_record.get("classification")) or "").lower()
-        api_base = _clean_text(result_record.get("api_base"))
-        org_name = _clean_text(result_record.get("org_name"))
-        if not api_base or not org_name:
-            continue
-        is_auth_required = classification == "auth_required"
-        seed_by_field = {
-            "id": _clean_text(result_record.get("payer_id")) or f"retest-{index}",
-            "org_name": org_name,
-            "plan_name": _clean_text(result_record.get("plan_name")) or "Provider Directory Retest",
-            "api_base": api_base,
-            "auth_type": (
-                "open"
-                if classification == "valid"
-                else _clean_text(result_record.get("auth_type"))
-                or ("OAuth2 Client Credentials" if is_auth_required else "none")
-            ),
-            "last_validated_status": classification,
-            "requires_registration": is_auth_required,
-            "fhir_version": _clean_text(result_record.get("fhir_version")),
-            "source": "provider-directory-db-retest",
-            "note": "Supplemental source from provider-directory-db retest_results.json",
-            "source_detail": (
-                f"retest classification={classification}; status_code={result_record.get('status_code')}"
-            ),
-            "source_url": _clean_text(result_record.get("url")),
-            "source_date": (
-                _clean_text(retest_document.get("tested_at")) if isinstance(retest_document, dict) else None
-            ),
-        }
-        if classification not in allowed_classifications and not _has_recoverable_seed_base(seed_by_field):
-            continue
-        if _is_seed_row_query_match(seed_by_field, source_query):
-            seed_rows.append(seed_by_field)
-    return seed_rows
-
-
-def _append_unique_metadata_value(metadata: dict[str, Any], key: str, value: str | None) -> None:
-    clean_value = _clean_text(value)
-    if not clean_value:
-        return
-    values = metadata.get(key)
-    if not isinstance(values, list):
-        values = []
-    if clean_value not in values:
-        values.append(clean_value)
-    metadata[key] = values
-
-
-def _merge_skipped_source_row_metadata(target: dict[str, Any], skipped: dict[str, Any]) -> None:
-    target_metadata_by_name = target.setdefault("metadata_json", {})
-    if not isinstance(target_metadata_by_name, dict):
-        target_metadata_by_name = {}
-        target["metadata_json"] = target_metadata_by_name
-    skipped_metadata = skipped.get("metadata_json") if isinstance(skipped.get("metadata_json"), dict) else {}
-    target_base = _canonical_base(target.get("canonical_api_base") or target.get("api_base"))
-    for raw_base in (
-        skipped.get("api_base"),
-        skipped.get("canonical_api_base"),
-        skipped_metadata.get("provider_directory_previous_api_base"),
-        skipped_metadata.get("provider_directory_confirmed_base"),
-    ):
-        base = _canonical_base(raw_base)
-        if base and base != target_base:
-            _append_unique_metadata_value(target_metadata_by_name, "provider_directory_equivalent_api_bases", base)
-    skipped_override = _clean_text(skipped_metadata.get("provider_directory_override"))
-    if skipped_override:
-        _append_unique_metadata_value(target_metadata_by_name, "provider_directory_merged_overrides", skipped_override)
-
-
-def _dedupe_source_rows(source_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    deduped_source_rows: list[dict[str, Any]] = []
-    seen_source_ids: set[str] = set()
-    seen_source_keys: set[tuple[str, str, str]] = set()
-    seen_org_base_keys: set[tuple[str, str]] = set()
-    rows_by_source_id: dict[str, dict[str, Any]] = {}
-    rows_by_source_key: dict[tuple[str, str, str], dict[str, Any]] = {}
-    rows_by_org_base_key: dict[tuple[str, str], dict[str, Any]] = {}
-    for source_row_by_field in source_rows:
-        source_id = _clean_text(source_row_by_field.get("source_id"))
-        org_name_key = (_clean_text(source_row_by_field.get("org_name")) or "").lower()
-        plan_name_key = (_clean_text(source_row_by_field.get("plan_name")) or "").lower()
-        api_base_key = (
-            _canonical_base(source_row_by_field.get("canonical_api_base") or source_row_by_field.get("api_base")) or ""
-        )
-        source_key = (org_name_key, plan_name_key, api_base_key)
-        org_base_key = (org_name_key, api_base_key)
-        is_retest = source_row_by_field.get("seed_source") == "provider-directory-db-retest"
-        if source_id and source_id in seen_source_ids:
-            _merge_skipped_source_row_metadata(rows_by_source_id[source_id], source_row_by_field)
-            continue
-        if is_retest and (source_key in seen_source_keys or org_base_key in seen_org_base_keys):
-            # The duplicate-key guard guarantees one retained row.
-            retained = rows_by_source_key.get(source_key) or rows_by_org_base_key[org_base_key]
-            _merge_skipped_source_row_metadata(retained, source_row_by_field)
-            continue
-        if source_id:
-            seen_source_ids.add(source_id)
-            rows_by_source_id[source_id] = source_row_by_field
-        if is_retest:
-            seen_source_keys.add(source_key)
-            rows_by_source_key[source_key] = source_row_by_field
-        if org_name_key and api_base_key:
-            seen_org_base_keys.add(org_base_key)
-            rows_by_org_base_key[org_base_key] = source_row_by_field
-        deduped_source_rows.append(source_row_by_field)
-    return deduped_source_rows
-
-
-def _download_seed_db(seed_db_url: str, destination: Path) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(seed_db_url, headers={"User-Agent": USER_AGENT})
-    tmp = destination.with_suffix(destination.suffix + ".tmp")
-    with urllib.request.urlopen(request, timeout=120) as response, tmp.open("wb") as handle:
-        shutil.copyfileobj(response, handle)
-    tmp.replace(destination)
-    return destination
-
-
-def _resolve_seed_db(
-    seed_db_path: str | None, seed_db_url: str | None
-) -> tuple[Path | None, tempfile.TemporaryDirectory | None]:
-    if seed_db_path:
-        return Path(seed_db_path), None
-    if not seed_db_url:
-        seed_db_url = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_SEED_DB_URL", DEFAULT_SEED_DB_URL)
-    tmpdir = tempfile.TemporaryDirectory()
-    path = Path(tmpdir.name) / "provider_directory.db"
-    return _download_seed_db(seed_db_url, path), tmpdir
-
-
-def _download_retest_results(retest_results_url: str, destination: Path) -> Path:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(retest_results_url, headers={"User-Agent": USER_AGENT})
-    tmp = destination.with_suffix(destination.suffix + ".tmp")
-    with urllib.request.urlopen(request, timeout=120) as response, tmp.open("wb") as handle:
-        shutil.copyfileobj(response, handle)
-    tmp.replace(destination)
-    return destination
-
-
-def _resolve_retest_results(
-    retest_results_path: str | None,
-    retest_results_url: str | None,
-) -> tuple[Path | None, tempfile.TemporaryDirectory | None]:
-    if retest_results_path:
-        return Path(retest_results_path), None
-    if not retest_results_url:
-        retest_results_url = os.getenv("HLTHPRT_PROVIDER_DIRECTORY_RETEST_RESULTS_URL")
-    if not retest_results_url:
-        return None, None
-    tmpdir = tempfile.TemporaryDirectory()
-    path = Path(tmpdir.name) / "retest_results.json"
-    return _download_retest_results(retest_results_url, path), tmpdir
 
 
 def _ssl_context(*, require_verified: bool = False) -> ssl.SSLContext:

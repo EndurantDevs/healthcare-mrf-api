@@ -5,6 +5,7 @@ from process.importers.provider_directory import acquisition as acquisition
 from process.importers.provider_directory import artifact_sql as artifact_sql
 from process.importers.provider_directory import artifacts as artifacts
 from process.importers.provider_directory import bulk_export as bulk_export
+from process.importers.provider_directory import candidate_seeds as candidate_seeds
 from process.importers.provider_directory import capacity as capacity
 from process.importers.provider_directory import compat as compat
 from process.importers.provider_directory import endpoint_verification as endpoint_verification
@@ -26,6 +27,7 @@ __all__ = (
     "artifacts",
     "bind_command_signature",
     "bulk_export",
+    "candidate_seeds",
     "capacity",
     "compat",
     "endpoint_verification",
