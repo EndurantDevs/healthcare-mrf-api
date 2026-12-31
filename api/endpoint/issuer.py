@@ -6,6 +6,7 @@ from sqlalchemy import and_, func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from api.endpoint.pagination import parse_pagination
+from api.http.openapi_contract import openapi_query_params
 from api.tier_utils import normalize_drug_tier_slug
 from db.connection import db as sa_db
 from db.models import (
@@ -218,12 +219,6 @@ def _parse_issuer_list_args(args, state):
     if state_filter and len(state_filter) != 2:
         raise sanic.exceptions.BadRequest("state must be a 2-letter code")
     query_text = str(args.get("q") or "").strip().lower()
-    # Explicit access keeps route/query introspection in sync with OpenAPI.
-    args.get("page")
-    args.get("limit")
-    args.get("offset")
-    args.get("start")
-    args.get("page_size")
     pagination = None
     if any(args.get(name) not in (None, "", "null") for name in ("page", "limit", "offset", "start", "page_size")):
         pagination = parse_pagination(
@@ -335,20 +330,13 @@ async def get_issuer_data(request, issuer_id):
 
 @blueprint.get("/", name="issuer_list")
 @blueprint.get("/state/<state>")
+@openapi_query_params("state", "q", "page", "limit", "offset", "start", "page_size")
 async def get_issuers(request, state=None):
     """List issuers, optionally restricted to one state."""
     session = getattr(request.ctx, "sa_session", None)
     if session is None:
         raise RuntimeError("SQLAlchemy session not available on request context")
 
-    # Explicit access keeps route/query introspection in sync with OpenAPI.
-    request.args.get("state")
-    request.args.get("q")
-    request.args.get("page")
-    request.args.get("limit")
-    request.args.get("offset")
-    request.args.get("start")
-    request.args.get("page_size")
     state_filter, query_text, pagination = _parse_issuer_list_args(request.args, state)
 
     issuer_stmt = select(issuer_table)

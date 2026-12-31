@@ -832,25 +832,206 @@ async def test_empty_candidate_batch_avoids_storage(monkeypatch):
     execute.assert_not_awaited()
 
 
+class _FirstRowResult:
+    def __init__(self, first_row):
+        self._first_row = first_row
+
+    def first(self):
+        return self._first_row
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("relation_oid", "has_identity"),
-    [(None, False), (False, False), (True, False), (0, False), (-1, False), ("7", False), (7.0, False), (7, True)],
+    ("generation_row", "expected_suffix"),
+    [
+        (None, None),
+        (SimpleNamespace(unified_lineage_id=None, unified_generation=None), None),
+        (SimpleNamespace(unified_lineage_id="", unified_generation=1), None),
+        (SimpleNamespace(unified_lineage_id="  ", unified_generation=1), None),
+        (SimpleNamespace(unified_lineage_id="lin-a", unified_generation=None), None),
+        (SimpleNamespace(unified_lineage_id="lin-a", unified_generation=False), None),
+        (SimpleNamespace(unified_lineage_id="lin-a", unified_generation=True), None),
+        (SimpleNamespace(unified_lineage_id="lin-a", unified_generation=-1), None),
+        (SimpleNamespace(unified_lineage_id="lin-a", unified_generation="7"), None),
+        (SimpleNamespace(unified_lineage_id="lin-a", unified_generation=7.0), None),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=0,
+                unified_origin_lineage_id=None,
+                unified_origin_generation=None,
+                unified_published_at=None,
+            ),
+            None,
+        ),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=1,
+                unified_origin_lineage_id=None,
+                unified_origin_generation=None,
+                unified_published_at=None,
+            ),
+            "address:unified:lin:lin-a:gen:1",
+        ),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=0,
+                unified_origin_lineage_id="orig-b",
+                unified_origin_generation=1,
+                unified_published_at="2026-12-30T00:00:00.000000Z",
+            ),
+            "address:unified:lin:lin-a:gen:0:orig:orig-b:ogen:1:pub:2026-12-30T00:00:00.000000Z",
+        ),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=3,
+                unified_origin_lineage_id="orig-b",
+                unified_origin_generation=None,
+                unified_published_at="2026-12-30T00:00:00.000000Z",
+            ),
+            None,
+        ),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=3,
+                unified_origin_lineage_id="orig-b",
+                unified_origin_generation=0,
+                unified_published_at="2026-12-30T00:00:00.000000Z",
+            ),
+            None,
+        ),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=3,
+                unified_origin_lineage_id="orig-b",
+                unified_origin_generation=True,
+                unified_published_at="2026-12-30T00:00:00.000000Z",
+            ),
+            None,
+        ),
+        (
+            SimpleNamespace(
+                unified_lineage_id="lin-a",
+                unified_generation=3,
+                unified_origin_lineage_id="orig-b",
+                unified_origin_generation=5,
+                unified_published_at="2026-12-30T00:00:00.000000Z",
+            ),
+            "address:unified:lin:lin-a:gen:3:orig:orig-b:ogen:5:pub:2026-12-30T00:00:00.000000Z",
+        ),
+    ],
 )
-async def test_count_cache_requires_real_relation(monkeypatch, relation_oid, has_identity):
+async def test_count_cache_requires_logical_address_generation(monkeypatch, generation_row, expected_suffix):
     publication_identity = "1:nppub1_" + "a" * 43
     monkeypatch.setattr(
         npi_module,
         "_npi_canonical_publication_identity",
         AsyncMock(return_value=publication_identity),
     )
-    execute = AsyncMock(return_value=_ScalarResult(relation_oid))
+    execute = AsyncMock(return_value=_FirstRowResult(generation_row))
     monkeypatch.setattr(npi_module, "_execute_stmt", execute)
 
     identity = await npi_module._npi_count_cache_identity(npi_module.EntityAddressUnified)
 
-    assert identity == (f"{publication_identity}|address:oid:7" if has_identity else None)
-    assert "to_regclass" in str(execute.await_args.args[0])
+    expected_identity = f"{publication_identity}|{expected_suffix}" if expected_suffix is not None else None
+    assert identity == expected_identity
+    assert execute.await_args is not None
+    query_sql = str(execute.await_args.args[0])
+    assert '"entity_address_result_generation"' in query_sql
+    assert "to_regclass" not in query_sql
+    assert "::oid" not in query_sql
+
+
+@pytest.mark.asyncio
+async def test_count_cache_skips_when_generation_table_absent_in_snapshot(monkeypatch):
+    from api import provider_profile_snapshot
+
+    monkeypatch.setattr(
+        npi_module,
+        "_npi_canonical_publication_identity",
+        AsyncMock(return_value="1:nppub1_" + "a" * 43),
+    )
+    monkeypatch.setattr(provider_profile_snapshot, "snapshot_relation_available", lambda _ref: False)
+    execute = AsyncMock(side_effect=AssertionError("absent generation table must not be queried"))
+    monkeypatch.setattr(npi_module, "_execute_stmt", execute)
+
+    assert await npi_module._npi_count_cache_identity(npi_module.EntityAddressUnified) is None
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_count_cache_skips_when_pinned_reader_marks_generation_unavailable(monkeypatch):
+    monkeypatch.setattr(
+        npi_module,
+        "_npi_canonical_publication_identity",
+        AsyncMock(return_value="1:nppub1_" + "a" * 43),
+    )
+    execute = AsyncMock(side_effect=AssertionError("unavailable pinned generation table must not be queried"))
+    monkeypatch.setattr(npi_module, "_execute_stmt", execute)
+    session = SimpleNamespace(
+        info={"provider_profile_relations": {npi_module._schema_cache_key("entity_address_result_generation"): None}}
+    )
+
+    assert await npi_module._npi_count_cache_identity(npi_module.EntityAddressUnified, session=session) is None
+    execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_count_cache_isolates_missing_generation_table_in_savepoint_and_propagates_timeout(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    from sqlalchemy.exc import DBAPIError
+
+    from api import provider_list_sql
+
+    monkeypatch.setattr(
+        npi_module,
+        "_npi_canonical_publication_identity",
+        AsyncMock(return_value="1:nppub1_" + "a" * 43),
+    )
+    savepoint_events: list[str] = []
+
+    @asynccontextmanager
+    async def begin_nested():
+        savepoint_events.append("enter")
+        try:
+            yield
+        except BaseException:
+            savepoint_events.append("rollback")
+            raise
+
+    class _SqlStateError(RuntimeError):
+        def __init__(self, message: str, sqlstate: str) -> None:
+            super().__init__(message)
+            self.sqlstate = sqlstate
+
+    session = SimpleNamespace(begin_nested=begin_nested, info={})
+    missing_table_orig = _SqlStateError("relation does not exist", "42P01")
+    monkeypatch.setattr(
+        npi_module,
+        "_execute_stmt",
+        AsyncMock(side_effect=DBAPIError(None, None, missing_table_orig)),
+    )
+    token = provider_list_sql._NPI_COUNT_READ_SCOPE.set((session, 9999999999.0))
+    try:
+        assert await npi_module._npi_count_cache_identity(npi_module.EntityAddressUnified, session=session) is None
+    finally:
+        provider_list_sql._NPI_COUNT_READ_SCOPE.reset(token)
+    assert savepoint_events == ["enter", "rollback"]
+
+    timeout_orig = _SqlStateError("statement timeout", "57014")
+    monkeypatch.setattr(
+        npi_module,
+        "_execute_stmt",
+        AsyncMock(side_effect=DBAPIError(None, None, timeout_orig)),
+    )
+    with pytest.raises(DBAPIError):
+        await npi_module._npi_count_cache_identity(npi_module.EntityAddressUnified, session=session)
 
 
 @pytest.mark.asyncio

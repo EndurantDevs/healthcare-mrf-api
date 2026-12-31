@@ -62,6 +62,7 @@ from api.endpoint.npi_match_candidates_sql import (
     build_matched_npis_address_from_sql,
 )
 from api.endpoint.pagination import parse_pagination
+from api.http.openapi_contract import openapi_query_params
 from api.match_candidate_deadline import cap_statement_at_deadline, match_candidate_deadline
 from api.match_candidate_names import clinician_name_page_query, matching_clinician_npis, name_rule_priority
 from api.match_candidate_parameters import (
@@ -5795,11 +5796,10 @@ async def active_pharmacists(request):
 
 
 @blueprint.get("/pharmacists_in_pharmacies")
+@openapi_query_params("name_like")
 async def pharmacists_in_pharmacies(request):
     """Count pharmacists linked to pharmacies matching requested names."""
     request_session = _request_session(request)
-    # Explicit access helps route collectors pick up query params.
-    request.args.get("name_like")
     names = _extract_name_filters(request)
     if not names:
         return response.json({"count": 0})
@@ -5841,6 +5841,7 @@ async def pharmacists_in_pharmacies(request):
 
 
 @blueprint.get("/pharmacists_per_pharmacy")
+@openapi_query_params("name_like")
 async def pharmacists_per_pharmacy(request):
     """Return pharmacist staffing counts grouped by pharmacy."""
     request_session = _request_session(request)
@@ -5850,8 +5851,6 @@ async def pharmacists_per_pharmacy(request):
     else:
         state = None
 
-    # Explicit access helps route collectors pick up query params.
-    request.args.get("name_like")
     names = _extract_name_filters(request)
     is_detailed = str(request.args.get("detailed", "")).lower() in ("1", "true", "yes")
     query_param_map = {}
@@ -6029,23 +6028,6 @@ async def _normalize_match_candidate_params(request, *, request_session=None) ->
     unknown_params = sorted(set(args.keys()) - MATCH_CANDIDATE_QUERY_PARAMS)
     if unknown_params:
         raise sanic.exceptions.InvalidUsage(f"unknown query parameter(s): {', '.join(unknown_params)}")
-
-    args.get("address_site_key")
-    args.get("address_key")
-    args.get("lat")
-    args.get("long")
-    args.get("radius_miles")
-    args.get("phone")
-    args.get("entity_type_code")
-    args.get("entity_kind")
-    args.get("taxonomy_scope")
-    args.get("provider_type")
-    args.get("specialty")
-    args.get("include_subspecialties")
-    args.get("limit")
-    args.get("include_sources")
-    args.get("include_evidence")
-    args.get("debug")
 
     address_site_key = _normalize_uuid_key(args.get("address_site_key"), "address_site_key")
     address_key = _normalize_address_key(args.get("address_key"))
@@ -7253,27 +7235,29 @@ async def _fetch_enriched_match_candidate_rows_bounded(
 
 
 @blueprint.get("/match-candidates")
+@openapi_query_params(
+    "clinician_name",
+    "address_site_key",
+    "address_key",
+    "lat",
+    "long",
+    "radius_miles",
+    "phone",
+    "entity_type_code",
+    "entity_kind",
+    "taxonomy_scope",
+    "provider_type",
+    "specialty",
+    "include_subspecialties",
+    "limit",
+    "include_sources",
+    "include_evidence",
+    "debug",
+)
 @provider_directory_snapshot_read
 async def match_candidates(request, *, session=None):
     """Return bounded provider candidates for an address or identity query."""
     started = time.monotonic()
-    request.args.get("clinician_name")
-    request.args.get("address_site_key")
-    request.args.get("address_key")
-    request.args.get("lat")
-    request.args.get("long")
-    request.args.get("radius_miles")
-    request.args.get("phone")
-    request.args.get("entity_type_code")
-    request.args.get("entity_kind")
-    request.args.get("taxonomy_scope")
-    request.args.get("provider_type")
-    request.args.get("specialty")
-    request.args.get("include_subspecialties")
-    request.args.get("limit")
-    request.args.get("include_sources")
-    request.args.get("include_evidence")
-    request.args.get("debug")
     params = await _normalize_match_candidate_params(request, request_session=session)
     request_session = session if session is not None else _request_session(request)
     candidate_rows, enrichment_map = await _fetch_enriched_match_candidate_rows_bounded(
@@ -7374,6 +7358,16 @@ def _merge_search_provider_mapping(
 
 
 @blueprint.get("/all")
+@openapi_query_params(
+    "address_site_key",
+    "healthporta_plan_id",
+    "healthporta_plan_ids",
+    "min_address_score",
+    "name_like",
+    "plan_release_id",
+    "plan_release_ids",
+    "strict_address_score",
+)
 @canonical_network_read
 @provider_directory_snapshot_read
 async def list_providers(
@@ -7394,10 +7388,7 @@ async def list_providers(
     args = request.args if native_args is None else native_args
     is_count_only = str(args.get("count_only", "0")).strip() == "1"
     minimum = parse_min_address_sources(args)
-    request.args.get("min_address_sources")
     min_score, score_explicit = parse_min_address_score_with_flag(args)
-    request.args.get("min_address_score")
-    request.args.get("strict_address_score")
     include_chain_enrichment = _include_chain_provider_enrichment(args.get("show"))
     response_format = args.get("format") or args.get("response_format")
     response_format = str(response_format).strip().lower() if response_format else None
@@ -7411,52 +7402,6 @@ async def list_providers(
         and network_scope is None
     )
     legacy_name_like = _extract_name_filters(request, args=args)
-    # Explicit access for route collectors / OpenAPI parity.
-    # Imported calls use ``native_args`` but must retain the real request object.
-    request.args.get("count_only")
-    request.args.get("show")
-    request.args.get("format")
-    request.args.get("response_format")
-    request.args.get("q")
-    request.args.get("name_like")
-    request.args.get("page")
-    request.args.get("page_size")
-    request.args.get("start")
-    request.args.get("offset")
-    request.args.get("limit")
-    request.args.get("include_total")
-    request.args.get("include_sources")
-    request.args.get("include_evidence")
-    request.args.get("debug")
-    request.args.get("view")
-    request.args.get("order_by")
-    request.args.get("classification")
-    request.args.get("specialization")
-    request.args.get("section")
-    request.args.get("display_name")
-    request.args.get("first_name")
-    request.args.get("last_name")
-    request.args.get("organization_name")
-    request.args.get("npi")
-    request.args.get("phone")
-    request.args.get("address_key")
-    request.args.get("address_site_key")
-    request.args.get("zip_code")
-    request.args.get("postal_code")
-    request.args.get("entity_type_code")
-    request.args.get("provider_sex_code")
-    request.args.get("plan_network")
-    request.args.get("has_insurance")
-    request.args.get("city")
-    request.args.get("state")
-    request.args.get("codes")
-    request.args.get("primary_only")
-    request.args.get("plan_release_id")
-    request.args.get("procedure_codes")
-    request.args.get("procedure_code_system")
-    request.args.get("medication_codes")
-    request.args.get("medication_code_system")
-    request.args.get("year")
     include_sources = _is_truthy_arg(args.get("include_sources"), default=False)
     include_evidence = _is_truthy_arg(args.get("include_evidence"), default=False)
     if _is_truthy_arg(args.get("debug"), default=False):
@@ -7529,8 +7474,6 @@ async def list_providers(
     medication_codes_raw = args.get("medication_codes")
     medication_code_system_raw = args.get("medication_code_system")
     year_raw = args.get("year")
-    (args.get("plan_release_id"), args.get("plan_release_ids"))
-    (args.get("healthporta_plan_id"), args.get("healthporta_plan_ids"))
     plan_release_id_raw = plan_scope_selection.canonical_plan_scope_arg(args)
     is_primary_only = _is_boolean_query_arg(args.get("primary_only"), "primary_only", default=True)
 
@@ -9872,6 +9815,13 @@ def _populate_near_provider_mapping(
 
 
 @blueprint.get("/near/")
+@openapi_query_params(
+    "healthporta_plan_id",
+    "healthporta_plan_ids",
+    "min_address_score",
+    "plan_release_id",
+    "plan_release_ids",
+)
 @canonical_network_read
 async def get_near_npi(
     request, *, native_args=None, import_context=None, prepare_cursor=None, native_scope_preparer=None
@@ -9889,42 +9839,10 @@ async def get_near_npi(
         raise sanic.exceptions.InvalidUsage("custom-import geo scope is invalid")
     args = request.args if native_args is None else native_args
     minimum = parse_min_address_sources(args)
-    request.args.get("min_address_sources")
     min_score, score_explicit = parse_min_address_score_with_flag(args)
-    request.args.get("min_address_score")
     request_session = _request_session(request)
     if import_context is not None and request_session is None:
         raise RuntimeError("custom-import geo query requires a request session")
-    # Explicit access for route collectors / OpenAPI parity. Imported calls use
-    # native_args but must retain the real request object.
-    request.args.get("view")
-    request.args.get("long")
-    request.args.get("lat")
-    request.args.get("state")
-    request.args.get("codes")
-    request.args.get("plan_network")
-    request.args.get("classification")
-    request.args.get("specialization")
-    request.args.get("section")
-    request.args.get("display_name")
-    request.args.get("procedure_codes")
-    request.args.get("procedure_code_system")
-    request.args.get("medication_codes")
-    request.args.get("medication_code_system")
-    request.args.get("year")
-    request.args.get("plan_release_id")
-    request.args.get("primary_only")
-    request.args.get("entity_type_code")
-    request.args.get("provider_sex_code")
-    request.args.get("q")
-    request.args.get("exclude_npi")
-    request.args.get("limit")
-    request.args.get("count_only")
-    request.args.get("include_total")
-    request.args.get("paginate")
-    request.args.get("cursor")
-    request.args.get("zip_codes")
-    request.args.get("radius")
     view_mode = str(args.get("view") or "").strip().lower()
     if view_mode not in {"", "card"}:
         raise sanic.exceptions.InvalidUsage("view must be: card")
@@ -9957,8 +9875,6 @@ async def get_near_npi(
     medication_codes_raw = args.get("medication_codes")
     medication_code_system_raw = args.get("medication_code_system")
     year_raw = args.get("year")
-    (args.get("plan_release_id"), args.get("plan_release_ids"))
-    (args.get("healthporta_plan_id"), args.get("healthporta_plan_ids"))
     plan_release_id_raw = plan_scope_selection.canonical_plan_scope_arg(args)
     is_primary_only = _is_boolean_query_arg(args.get("primary_only"), "primary_only", default=True)
     entity_type_code = _normalize_match_candidate_entity_type(args.get("entity_type_code"), None)
@@ -11050,17 +10966,20 @@ async def get_npi(request, npi):
     return await provider_detail_network_metadata.read_direct_detail_response(request, npi)
 
 
+@openapi_query_params(
+    "healthporta_plan_id",
+    "healthporta_plan_ids",
+    "min_address_score",
+    "plan_release_id",
+    "plan_release_ids",
+    "strict_address_score",
+)
 async def read_npi_detail(request, npi, *, native_args=None):
     """Assemble provider detail on the real request with optional normalized arguments."""
     args = request.args if native_args is None else native_args
     minimum = parse_min_address_sources(args)
-    request.args.get("min_address_sources")
     min_score, score_explicit = parse_min_address_score_with_flag(args)
     is_strict_score = is_strict_address_score(args)
-    request.args.get("min_address_score")
-    request.args.get("strict_address_score")
-    (request.args.get("plan_release_id"), request.args.get("plan_release_ids"))
-    (request.args.get("healthporta_plan_id"), request.args.get("healthporta_plan_ids"))
     network_scope = current_network_address_scope()
     should_force_address_update = _is_truthy_arg(args.get("force_address_update"), default=False)
     include_sources = _is_truthy_arg(args.get("include_sources"), default=False)
@@ -12570,8 +12489,64 @@ async def _npi_canonical_publication_identity(*, session: Any = None) -> str | N
     )
 
 
+def _format_unified_address_count_identity(generation_row: Any) -> str | None:
+    """Format a validated logical unified-address generation for count cache keys."""
+    if generation_row is None:
+        return None
+    mapping = getattr(generation_row, "_mapping", generation_row)
+    if isinstance(mapping, Mapping):
+        raw_lineage = mapping.get("unified_lineage_id")
+        raw_generation = mapping.get("unified_generation")
+        raw_origin_lineage = mapping.get("unified_origin_lineage_id")
+        raw_origin_generation = mapping.get("unified_origin_generation")
+        raw_published_at = mapping.get("unified_published_at")
+    else:
+        raw_lineage = getattr(generation_row, "unified_lineage_id", None)
+        raw_generation = getattr(generation_row, "unified_generation", None)
+        raw_origin_lineage = getattr(generation_row, "unified_origin_lineage_id", None)
+        raw_origin_generation = getattr(generation_row, "unified_origin_generation", None)
+        raw_published_at = getattr(generation_row, "unified_published_at", None)
+    if not isinstance(raw_lineage, str) or not raw_lineage.strip():
+        return None
+    if type(raw_generation) is not int or raw_generation < 0:
+        return None
+    local_identity = f"lin:{raw_lineage.strip()}:gen:{raw_generation}"
+    origin_fields = (raw_origin_lineage, raw_origin_generation, raw_published_at)
+    if all(field is None for field in origin_fields):
+        # Generation 0 with NULL origin is the unsealed migration placeholder.
+        return local_identity if raw_generation >= 1 else None
+    if (
+        not isinstance(raw_origin_lineage, str)
+        or not raw_origin_lineage.strip()
+        or type(raw_origin_generation) is not int
+        or raw_origin_generation < 1
+        or not isinstance(raw_published_at, str)
+        or not raw_published_at.strip()
+    ):
+        return None
+    return (
+        f"{local_identity}:orig:{raw_origin_lineage.strip()}"
+        f":ogen:{raw_origin_generation}:pub:{raw_published_at.strip()}"
+    )
+
+
+def _is_unified_generation_unavailable(unified_state_ref: str, active_session: Any) -> bool:
+    """Return True when the active snapshot or reader pin recorded the generation table absent/denied."""
+    from api.provider_profile_snapshot import snapshot_relation_available
+
+    if snapshot_relation_available(unified_state_ref) is False:
+        return True
+    session_info = getattr(active_session, "info", None)
+    pinned_relations = session_info.get("provider_profile_relations") if isinstance(session_info, Mapping) else None
+    return (
+        isinstance(pinned_relations, Mapping)
+        and unified_state_ref in pinned_relations
+        and not pinned_relations[unified_state_ref]
+    )
+
+
 async def _npi_count_cache_identity(address_model: Any, *, session=None) -> str | None:
-    """Bind count caches to both canonical NPI and address-serving generations."""
+    """Bind count caches to both canonical NPI and logical address-serving generations."""
 
     metadata_options = {"session": session} if session is not None else {}
     publication_identity = await _npi_canonical_publication_identity(**metadata_options)
@@ -12583,22 +12558,43 @@ async def _npi_count_cache_identity(address_model: Any, *, session=None) -> str 
         return f"{publication_identity}|address:npi-publication"
     if address_model is not EntityAddressUnified:
         return None
+    from db.connection import current_session
+
+    schema_name = _runtime_db_schema()
+    unified_state_ref = _schema_cache_key("entity_address_result_generation")
+    active_session = session if session is not None else (current_session() if has_reader_session(db) else None)
+    if _is_unified_generation_unavailable(unified_state_ref, active_session):
+        return None
+    savepoint_session = active_session if callable(getattr(active_session, "begin_nested", None)) else None
     try:
-        relation_result = await _execute_stmt(
-            text("SELECT to_regclass(:table_ref)::oid::bigint"),
-            session=session,
-            params={"table_ref": _schema_cache_key(address_model.__tablename__)},
-        )
-        relation_oid = relation_result.scalar()
-    except sanic.exceptions.ServiceUnavailable:
+        async with provider_read_savepoint(savepoint_session):
+            generation_query = await _execute_stmt(
+                text(
+                    "SELECT "
+                    "unified_state.local_lineage_id::text AS unified_lineage_id, "
+                    "unified_state.local_generation AS unified_generation, "
+                    "unified_state.origin_lineage_id::text AS unified_origin_lineage_id, "
+                    "unified_state.origin_generation AS unified_origin_generation, "
+                    "to_char(unified_state.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') "
+                    "AS unified_published_at "
+                    f'FROM "{schema_name}"."entity_address_result_generation" AS unified_state '
+                    "WHERE unified_state.singleton IS TRUE;"
+                ),
+                session=session,
+            )
+            generation_row = generation_query.first()
+    except sanic.exceptions.ServiceUnavailable, TimeoutError:
         raise
-    except Exception:
-        if _NPI_COUNT_READ_SCOPE.get() is not None:
+    except Exception as exc:
+        if isinstance(exc, DBAPIError) and _is_statement_timeout(exc):
+            raise
+        if savepoint_session is None and _NPI_COUNT_READ_SCOPE.get() is not None:
             raise
         return None
-    if type(relation_oid) is not int or relation_oid < 1:
+    unified_identity = _format_unified_address_count_identity(generation_row)
+    if unified_identity is None:
         return None
-    return f"{publication_identity}|address:oid:{relation_oid}"
+    return f"{publication_identity}|address:unified:{unified_identity}"
 
 
 async def _provider_directory_address_overlay_serving_identity(*, session: Any = None) -> str | None:

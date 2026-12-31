@@ -194,6 +194,14 @@ async def test_primary_count_cache_misses_after_publication_change(monkeypatch, 
     assert scalar.await_count == 2
 
 
+class _FirstRowResult:
+    def __init__(self, first_row):
+        self._first_row = first_row
+
+    def first(self):
+        return self._first_row
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bounded", [False, True])
 async def test_primary_count_cache_misses_after_unified_address_swap(monkeypatch, bounded):
@@ -213,10 +221,30 @@ async def test_primary_count_cache_misses_after_unified_address_swap(monkeypatch
         "_address_serving_model",
         AsyncMock(return_value=npi_module.EntityAddressUnified),
     )
+    gen_one = SimpleNamespace(
+        unified_lineage_id="11111111-1111-1111-1111-111111111111",
+        unified_generation=1,
+        unified_origin_lineage_id="11111111-1111-1111-1111-111111111111",
+        unified_origin_generation=1,
+        unified_published_at="2026-12-30T00:00:00.000000Z",
+    )
+    gen_two_adopted = SimpleNamespace(
+        unified_lineage_id="11111111-1111-1111-1111-111111111111",
+        unified_generation=1,
+        unified_origin_lineage_id="22222222-2222-2222-2222-222222222222",
+        unified_origin_generation=2,
+        unified_published_at="2026-12-31T00:00:00.000000Z",
+    )
     monkeypatch.setattr(
         npi_module,
         "_execute_stmt",
-        AsyncMock(side_effect=[_ScalarResult(101), _ScalarResult(101), _ScalarResult(202)]),
+        AsyncMock(
+            side_effect=[
+                _FirstRowResult(gen_one),
+                _FirstRowResult(gen_one),
+                _FirstRowResult(gen_two_adopted),
+            ]
+        ),
     )
     scalar = AsyncMock(side_effect=[11, 22])
     monkeypatch.setattr(npi_module.db, "scalar", scalar)

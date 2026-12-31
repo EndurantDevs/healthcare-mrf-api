@@ -507,3 +507,68 @@ def test_delegated_market_queries_follow_the_actual_parser():
     collector.aliases.add("args")
     collector.visit(parser)
     assert collector.params == openapi_support.ROUTE_QUERY_PARAM_ADDITIONS[("get", "/reports/pharmacies/markets")]
+
+
+def test_openapi_query_params_decorator_attaches_metadata_without_wrapping():
+    import pytest
+
+    from api.http.openapi_contract import openapi_query_params
+
+    async def sample_handler(request):
+        return request
+
+    decorated = openapi_query_params("state", "limit")(sample_handler)
+    assert decorated is sample_handler
+    assert getattr(decorated, "__openapi_query_params__") == ("state", "limit")
+
+    stacked = openapi_query_params("limit", "page")(decorated)
+    assert stacked is sample_handler
+    assert getattr(stacked, "__openapi_query_params__") == ("state", "limit", "page")
+
+    with pytest.raises(ValueError, match="at least one"):
+        openapi_query_params()
+    with pytest.raises(ValueError, match="non-empty trimmed string"):
+        openapi_query_params(" state")
+    with pytest.raises(ValueError, match="Duplicate"):
+        openapi_query_params("state", "state")
+
+
+def test_query_param_collector_reads_openapi_query_params_decorators():
+    import pytest
+
+    from tests.test_openapi_spec import _extract_query_param_decorator_aliases
+
+    module_tree = ast.parse(
+        """
+from api.http.openapi_contract import openapi_query_params as qp
+
+@blueprint.get("/example")
+@openapi_query_params("min_address_score", "strict_address_score")
+@openapi_contract.openapi_query_params("plan_release_id")
+@qp("healthporta_plan_id")
+async def example_endpoint(request):
+    @openapi_query_params("nested_only")
+    def nested_helper():
+        return None
+    return request.args.get("state")
+"""
+    )
+    aliases = _extract_query_param_decorator_aliases(module_tree)
+    assert _collect_query_params(module_tree.body[1], decorator_aliases=aliases) == {
+        "healthporta_plan_id",
+        "min_address_score",
+        "plan_release_id",
+        "state",
+        "strict_address_score",
+    }
+    # Non-function roots must not promote an inner function's decorators to the root.
+    assert _collect_query_params(module_tree, decorator_aliases=aliases) == {"state"}
+
+    for bad_source, expected_match in (
+        ("@openapi_query_params(DYNAMIC_NAME)\nasync def ep(request):\n    return None\n", "non-empty trimmed string"),
+        ("@openapi_query_params(name='state')\nasync def ep(request):\n    return None\n", "positional string literal"),
+        ("@openapi_query_params('state', 'state')\nasync def ep(request):\n    return None\n", "Duplicate"),
+        ("@openapi_query_params\nasync def ep(request):\n    return None\n", "must be called"),
+    ):
+        with pytest.raises(AssertionError, match=expected_match):
+            _collect_query_params(ast.parse(bad_source).body[0])
