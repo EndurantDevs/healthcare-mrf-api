@@ -372,9 +372,27 @@ def test_po_bbox_hits_and_spatial_reuse_builders():
         network_ids_expr_sql="CAST(:_po_pure_network_ids AS integer[]) || CAST(:_po_mixed_network_ids AS integer[])",
     )
     hits_sql = _po_bbox_keys_cte(bbox_pref, use_combined_name_probe=True)
+    assert "_po_bbox_scan AS MATERIALIZED (" in hits_sql
+    assert "_po_bbox_ev AS MATERIALIZED (" in hits_sql
+    assert "WHEN _po.provider_id ~ '^[0-9]{10}$' THEN _po.provider_id::bigint" in hits_sql
+    assert "END AS npi" in hits_sql
+    assert "_po.provider_id ~ '^[0-9]{10}$'" in hits_sql
     assert "_po_bbox_hits AS MATERIALIZED (" in hits_sql
+    assert "JOIN _po_bbox_ev AS _pe ON _pe.npi = b.npi" in hits_sql
+    assert "lpad(" not in hits_sql
     assert "SELECT DISTINCT npi, address_key FROM _po_bbox_hits" in hits_sql
     assert COMBINED_NAME_PROBE_GATE_SQL in hits_sql
+
+    probe_only_sql = _po_bbox_keys_cte(
+        PoBboxPrefilter(
+            physical_base_sql='ONLY "mrf"."entity_address_unified_retained_1"',
+            evidence_probe_sql="EXISTS (SELECT 1)",
+            confidence_predicate_sql="b.confidence_score >= 45",
+        )
+    )
+    assert "_po_bbox_scan AS MATERIALIZED (" in probe_only_sql
+    assert "FROM _po_bbox_scan AS b" in probe_only_sql
+    assert "WHERE EXISTS (SELECT 1)" in probe_only_sql
 
     spatial_sql = spatial_eligible_po_npis_ctes_sql(
         po_scope, spatial_cte_name="native_eligible_geo", hits_cte_name="_po_bbox_hits"

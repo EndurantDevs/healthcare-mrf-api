@@ -1671,7 +1671,7 @@ async def test_near_continuation_reads_bounded_disc(monkeypatch, empty_edges):
     assert following_page["has_more"] is False
     nearest_first_statements = [("bitmapscan", "read"), ("bitmapscan", "off")]
     restored = ("bitmapscan", "on")
-    served_statements = [("edge", (100.0, 1112223334), 16, 0.4), ("bounded", (100.0, 1112223334)), restored]
+    served_statements = [("edge", (100.0, 1112223334), 16, 0.4), restored, ("bounded", (100.0, 1112223334))]
     # Every row up to an empty edge repeated a served identity, so the read resumes just past that edge.
     past_edge = (150.0, 9999999999)
     resumed_statements = [*nearest_first_statements, ("edge", past_edge, 16, 0.4), restored, ("radius", past_edge)]

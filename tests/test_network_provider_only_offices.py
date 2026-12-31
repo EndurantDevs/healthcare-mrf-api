@@ -1632,6 +1632,34 @@ async def test_fetch_bounded_combined_po_batch_pages_and_retries(monkeypatch):
     edge_limits = [call.kwargs["limit"] for call in conn_retry.all.await_args_list if "page_edge_share" in call.kwargs]
     assert edge_limits == [2, 8, 32]
 
+    # Verify nearest_first_pages (enable_bitmapscan=off) wraps only edge_sql, never bounded_sql.
+    from contextlib import asynccontextmanager
+
+    bitmap_state = {"in_nearest": False}
+    query_states: list[tuple[bool, bool]] = []
+
+    @asynccontextmanager
+    async def _track_nearest(*_args, **_kwargs):
+        bitmap_state["in_nearest"] = True
+        try:
+            yield
+        finally:
+            bitmap_state["in_nearest"] = False
+
+    monkeypatch.setattr(geo_sql_module, "nearest_first_pages", _track_nearest)
+
+    async def _record_all(_stmt, **kwargs):
+        is_edge = "page_edge_share" in kwargs
+        query_states.append((is_edge, bitmap_state["in_nearest"]))
+        return [(250.0,)] if is_edge else [row_a, row_b]
+
+    conn_track = SimpleNamespace(all=AsyncMock(side_effect=_record_all))
+    tracked_rows = await geo_sql_module.fetch_nearby_batch(
+        conn_track, combined_query, "", base_params_by_name, opts_by_name, is_requested_continuation=False
+    )
+    assert list(tracked_rows) == [row_a, row_b]
+    assert query_states == [(True, True), (False, False)]
+
 
 @pytest.mark.asyncio
 async def test_fetch_bounded_combined_po_batch_fallbacks_and_gates(monkeypatch):
