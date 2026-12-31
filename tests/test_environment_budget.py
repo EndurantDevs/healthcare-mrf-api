@@ -69,6 +69,24 @@ def test_environment_budget_enforces_ceilings_and_rust_scanner_detection(tmp_pat
         "use crate::testing::{HLTHPRT_TEST_IMPORT_ONLY};\n"
         'fn load() { let _ = std::env::var("HLTHPRT_RUST_ONLY_VAR"); }\n'
         "#[cfg(test)]\n"
+        "fn ignore_open_byte_brace<'a>(value: &'a str) {\n"
+        "    let _ = (value, b'{', b'\\'', '\\u{7b}');\n"
+        '    let _ = std::env::var("HLTHPRT_TEST_OPEN_BRACE_VAR");\n'
+        "}\n"
+        'fn load_after_open_brace() { let _ = std::env::var("HLTHPRT_RUST_AFTER_OPEN_BRACE"); }\n'
+        "#[cfg(test)]\n"
+        "fn ignore_close_char_brace() {\n"
+        "    let _ = '}';\n"
+        '    let _ = std::env::var("HLTHPRT_TEST_CLOSE_BRACE_VAR");\n'
+        "}\n"
+        'fn load_after_close_brace() { let _ = std::env::var("HLTHPRT_RUST_AFTER_CLOSE_BRACE"); }\n'
+        "#[cfg(test)]\n"
+        "fn ignore_byte_quote() {\n"
+        "    let _ = b'\"';\n"
+        '    let _ = std::env::var("HLTHPRT_TEST_BYTE_QUOTE_VAR");\n'
+        "}\n"
+        'fn load_after_byte_quote() { let _ = std::env::var("HLTHPRT_RUST_AFTER_BYTE_QUOTE"); }\n'
+        "#[cfg(test)]\n"
         'mod tests { fn ignore() { let _ = std::env::var("HLTHPRT_TEST_ONLY_VAR"); let brace = "}"; } }\n'
         'fn load_after_mod() { let _ = std::env::var("HLTHPRT_RUST_AFTER_TEST_MOD"); }\n',
         encoding="utf-8",
@@ -78,8 +96,17 @@ def test_environment_budget_enforces_ceilings_and_rust_scanner_detection(tmp_pat
         source_roots=("rust",),
         exclude_globs=(),
     )
-    assert budget_by_field["external_settings"] == ["HLTHPRT_RUST_AFTER_TEST_MOD", "HLTHPRT_RUST_ONLY_VAR"]
+    assert budget_by_field["external_settings"] == [
+        "HLTHPRT_RUST_AFTER_BYTE_QUOTE",
+        "HLTHPRT_RUST_AFTER_CLOSE_BRACE",
+        "HLTHPRT_RUST_AFTER_OPEN_BRACE",
+        "HLTHPRT_RUST_AFTER_TEST_MOD",
+        "HLTHPRT_RUST_ONLY_VAR",
+    ]
     assert "HLTHPRT_TEST_ONLY_VAR" not in budget_by_field["external_settings"]
+    assert "HLTHPRT_TEST_OPEN_BRACE_VAR" not in budget_by_field["external_settings"]
+    assert "HLTHPRT_TEST_CLOSE_BRACE_VAR" not in budget_by_field["external_settings"]
+    assert "HLTHPRT_TEST_BYTE_QUOTE_VAR" not in budget_by_field["external_settings"]
     assert "HLTHPRT_TEST_IMPORT_ONLY" not in budget_by_field["external_settings"]
 
     tight_budget_by_field = {

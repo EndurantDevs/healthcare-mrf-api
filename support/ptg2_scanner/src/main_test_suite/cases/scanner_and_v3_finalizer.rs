@@ -3335,17 +3335,51 @@ fn direct_v3_finalizer_matches_reference_on_randomized_duplicate_heavy_rows() {
 }
 #[test]
 fn strict_v3_source_has_no_global_assignment_cascade_artifacts() {
-    let source = include_str!("../../main.rs");
-    for obsolete in [
+    fn collect_production_rust_sources(directory: &Path, paths: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if path.is_dir() {
+                if file_name == "main_test_suite" || file_name == "tests" {
+                    continue;
+                }
+                collect_production_rust_sources(&path, paths);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                && file_name != "main_test_suite.rs"
+                && file_name != "tests.rs"
+                && !file_name.ends_with("_tests.rs")
+            {
+                paths.push(path);
+            }
+        }
+    }
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut source_paths = Vec::new();
+    collect_production_rust_sources(&src_root, &mut source_paths);
+    assert!(
+        source_paths
+            .iter()
+            .any(|path| path.ends_with("v3_finalizer/run.rs")),
+        "expected v3_finalizer/run.rs in scanned scanner sources"
+    );
+    let obsolete_artifacts = [
         ["assigned", "-provider.unsorted"].concat(),
         ["assigned", "-price.unsorted"].concat(),
         ["join_v3_", "provider_keys"].concat(),
         ["join_v3_", "price_keys"].concat(),
-    ] {
-        assert!(
-            !source.contains(&obsolete),
-            "obsolete V3 cascade artifact: {obsolete}"
-        );
+    ];
+    for path in source_paths {
+        let source = std::fs::read_to_string(&path).unwrap();
+        for obsolete in &obsolete_artifacts {
+            assert!(
+                !source.contains(obsolete),
+                "obsolete V3 cascade artifact {obsolete} in {}",
+                path.display()
+            );
+        }
     }
 }
 #[test]
