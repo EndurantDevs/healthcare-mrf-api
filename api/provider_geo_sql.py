@@ -1685,23 +1685,17 @@ def _po_bbox_keys_cte(prefilter: PoBboxPrefilter, *, use_combined_name_probe: bo
     probe_gate = ""
     inner_probe_gate = ""
     if use_combined_name_probe:
-        inner_probe_gate = f"\n                 AND {COMBINED_NAME_PROBE_GATE_SQL}"
+        inner_probe_gate = f"\n         AND {COMBINED_NAME_PROBE_GATE_SQL}"
         probe_gate = (
             f"\n       AND {COMBINED_NAME_PROBE_GATE_SQL}"
             f"\n       AND ((SELECT n FROM _combined_name_probe_count) > {_MAX_NETWORK_NAME_PROBE_NPIS}"
             " OR b.npi = ANY(ARRAY(SELECT npi FROM _combined_name_probe)))"
         )
-    if prefilter.evidence_relation_sql and prefilter.network_ids_expr_sql:
-        return f"""_po_bbox_hits AS MATERIALIZED (
-    SELECT DISTINCT b.npi, b.address_key, _pe.network_id
+    # Materializing the covering (lat, long) bbox scan separately prevents PG from abandoning the
+    # Index Only Scan for a lossy Parallel Bitmap Heap Scan when joining against PO evidence.
+    scan_cte = f"""_po_bbox_scan AS MATERIALIZED (
+    SELECT b.npi, b.address_key
       FROM {prefilter.physical_base_sql} AS b
-      JOIN (
-          SELECT DISTINCT _po.network_id, _po.provider_id
-            FROM {prefilter.evidence_relation_sql} AS _po
-           WHERE _po.network_id = ANY({prefilter.network_ids_expr_sql})
-             AND _po.provider_system = 'npi'{inner_probe_gate}
-      ) AS _pe
-        ON _pe.provider_id = lpad(b.npi::text, 10, '0') COLLATE "C"
      WHERE b.lat BETWEEN :_po_bbox_min_lat AND :_po_bbox_max_lat
        AND b.long BETWEEN :_po_bbox_min_long AND :_po_bbox_max_long
        AND b.lat IS NOT NULL
@@ -1710,25 +1704,41 @@ def _po_bbox_keys_cte(prefilter: PoBboxPrefilter, *, use_combined_name_probe: bo
        AND b.address_key IS NOT NULL
        AND COALESCE(b.address_precision, '') <> 'city_zip'
        AND b.type IN ('primary', 'secondary', 'practice', 'site'){confidence_line}{probe_gate}
+),
+"""
+    if prefilter.evidence_relation_sql and prefilter.network_ids_expr_sql:
+        return (
+            f"{scan_cte}"
+            f"""_po_bbox_ev AS MATERIALIZED (
+    SELECT DISTINCT
+        _po.network_id,
+        CASE
+            WHEN _po.provider_id ~ '^[0-9]{{10}}$' THEN _po.provider_id::bigint
+        END AS npi
+      FROM {prefilter.evidence_relation_sql} AS _po
+     WHERE _po.network_id = ANY({prefilter.network_ids_expr_sql})
+       AND _po.provider_system = 'npi'{inner_probe_gate}
+       AND _po.provider_id ~ '^[0-9]{{10}}$'
+),
+_po_bbox_hits AS MATERIALIZED (
+    SELECT DISTINCT b.npi, b.address_key, _pe.network_id
+      FROM _po_bbox_scan AS b
+      JOIN _po_bbox_ev AS _pe ON _pe.npi = b.npi
 ),
 _po_bbox_keys AS MATERIALIZED (
     SELECT DISTINCT npi, address_key FROM _po_bbox_hits
 ),
 """
-    return f"""_po_bbox_keys AS MATERIALIZED (
+        )
+    return (
+        f"{scan_cte}"
+        f"""_po_bbox_keys AS MATERIALIZED (
     SELECT DISTINCT b.npi, b.address_key
-      FROM {prefilter.physical_base_sql} AS b
-     WHERE b.lat BETWEEN :_po_bbox_min_lat AND :_po_bbox_max_lat
-       AND b.long BETWEEN :_po_bbox_min_long AND :_po_bbox_max_long
-       AND b.lat IS NOT NULL
-       AND b.long IS NOT NULL
-       AND b.npi IS NOT NULL
-       AND b.address_key IS NOT NULL
-       AND COALESCE(b.address_precision, '') <> 'city_zip'
-       AND b.type IN ('primary', 'secondary', 'practice', 'site'){confidence_line}{probe_gate}
-       AND {prefilter.evidence_probe_sql}
+      FROM _po_bbox_scan AS b
+     WHERE {prefilter.evidence_probe_sql}
 ),
 """
+    )
 
 
 def _po_bbox_eligible_geo_cte(
@@ -2584,15 +2594,15 @@ async def _fetch_bounded_combined_po_batch(
             edge_rows = await connection.all(
                 text(edge_sql), page_edge_share=2 * BOUNDED_CONTINUATION_RADIUS_SHARE, **edge_params_by_name
             )
-            if not edge_rows or edge_rows[0][0] is None:
-                return None
-            page_edge_meters = min(max(float(edge_rows[0][0]), 1.0), radius_meters)
-            if prev_edge_meters is not None and page_edge_meters <= prev_edge_meters:
-                continue
-            prev_edge_meters = page_edge_meters
-            batch_rows = await connection.all(
-                text(bounded_sql), page_edge_meters=page_edge_meters, **batch_parameters_by_name
-            )
+        if not edge_rows or edge_rows[0][0] is None:
+            return None
+        page_edge_meters = min(max(float(edge_rows[0][0]), 1.0), radius_meters)
+        if prev_edge_meters is not None and page_edge_meters <= prev_edge_meters:
+            continue
+        prev_edge_meters = page_edge_meters
+        batch_rows = await connection.all(
+            text(bounded_sql), page_edge_meters=page_edge_meters, **batch_parameters_by_name
+        )
         identities, _ = nearby_batch_identities(batch_rows, use_office_identity=nearby.use_office_identity)
         if len(identities) >= target_limit:
             return batch_rows
@@ -2617,15 +2627,15 @@ async def _fetch_bounded_continuation_batch(
             edge_rows = await connection.all(
                 text(edge_sql), page_edge_share=2 * BOUNDED_CONTINUATION_RADIUS_SHARE, **batch_parameters_by_name
             )
-            if not edge_rows:
-                return None
-            page_edge_meters = float(edge_rows[0][0])
-            bounded_sql = build_native_nearby_sql(
-                nearby, cursor_clause=cursor_clause, cursor_bounded=True, **page_options_by_name
-            )
-            batch_rows = await connection.all(
-                text(bounded_sql), page_edge_meters=page_edge_meters, **batch_parameters_by_name
-            )
+        if not edge_rows:
+            return None
+        page_edge_meters = float(edge_rows[0][0])
+        bounded_sql = build_native_nearby_sql(
+            nearby, cursor_clause=cursor_clause, cursor_bounded=True, **page_options_by_name
+        )
+        batch_rows = await connection.all(
+            text(bounded_sql), page_edge_meters=page_edge_meters, **batch_parameters_by_name
+        )
         if batch_rows:
             return batch_rows
         batch_parameters_by_name.update(_PAST_EVERY_IDENTITY, cursor_distance_meters=page_edge_meters)
