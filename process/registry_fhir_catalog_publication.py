@@ -21,6 +21,7 @@ from process.registry_fhir_catalog_registry_reader import (
     resolve_fhir_catalog_network_manifest as resolve_network_serving_manifest,
 )
 from process.registry_fhir_catalog_store import admit_catalog_preparation, catalog_snapshot_preparation
+from process.registry_fhir_catalog_validation import has_imported_source_inventory
 from process.registry_publication_execution import (
     locked_publication_request_transaction,
     publication_request,
@@ -202,6 +203,7 @@ async def _snapshot(connection, namespace, command):
         row is None
         or type(row["metadata_approved_revision"]) is not int
         or not (0 <= row["metadata_approved_revision"] <= command["expected_approved_revision"])
+        or has_imported_source_inventory(row)
         or any(
             row[field] != command[expected]
             for field, expected in (

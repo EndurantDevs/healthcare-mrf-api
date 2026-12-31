@@ -1197,3 +1197,29 @@ async def test_summary_hash_prefilter_handles_numeric_equivalence_manual_sharing
     await _summarize(fixture)
     assert await fixture.connection.fetchval(f"SELECT count(*) FROM {namespace}.{NETWORK_COMPANY_TABLE}") == 0
     assert await fixture.connection.fetchval(f"SELECT count(*) FROM {namespace}.{NETWORK_COMPANY_ROLLUP_TABLE}") == 0
+
+
+@pytest.mark.asyncio
+async def test_standalone_metadata_snapshot_serves_against_native_manifest_pin(catalog_database, monkeypatch):
+    """A standalone published catalog serves over a native-paired manifest, while imported snapshots do not."""
+    fixture = catalog_database
+    _verifier, namespace = await _prepare_metadata_pin_fixture(fixture, monkeypatch)
+    await fixture.connection.execute(
+        f"UPDATE {namespace}.registry_fhir_catalog_snapshot "
+        "SET published_at=clock_timestamp(),accounting_json='{}'::jsonb"
+    )
+    monkeypatch.setattr(catalog, "_metadata_pin", fixture.original_metadata_pin)
+    native_manifest = SimpleNamespace(**vars(fixture.manifest) | {"source_generations": {"fhir_catalog": "b" * 64}})
+    monkeypatch.setattr(catalog, "read_published_api_pin", AsyncMock(return_value=(native_manifest, None, None)))
+
+    page = await _read(fixture, control_schema=fixture.metadata)
+    assert page["generation"] == "9"
+    assert page["metadata_generation"] == GENERATION
+
+    await fixture.connection.execute(
+        f"UPDATE {namespace}.registry_fhir_catalog_snapshot "
+        "SET accounting_json=jsonb_build_object('imported_source_inventory',jsonb_build_object('token',$1::text))",
+        "c" * 64,
+    )
+    with pytest.raises(catalog.RegistryNetworkCatalogError, match="source_changed"):
+        await _read(fixture, control_schema=fixture.metadata)

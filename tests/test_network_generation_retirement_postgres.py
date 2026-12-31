@@ -21,8 +21,8 @@ from tests.test_network_compact_publication_postgres import (
     _reader,
     _scoped_rows,
     _seal,
-    compact_publication_db,
 )
+from tests.test_network_compact_publication_postgres import compact_publication_db as compact_publication_db
 
 
 async def _generation(fixture, expected_head, *, source=None, networks=(42, 88)):
@@ -636,3 +636,130 @@ async def test_retire_network_generations_drops_unreferenced_bootstrap_schemas(c
     )
     assert retired_final["bootstrap_schemas"] == [bootstrap_shared]
     assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", bootstrap_shared)
+
+
+async def _setup_standalone_over_native_head(fixture):
+    """Publish a native-paired head generation with a standalone catalog snapshot layered on top."""
+    first = await _generation(fixture, 0)
+    control = f'"{fixture.control_schema}"'
+    native_gen, standalone_gen = "b" * 64, "c" * 64
+    candidate = await _candidate(fixture, (88, 42), first.generation_id)
+    await fixture.connection.execute(
+        f"""UPDATE {control}.network_membership_candidate
+        SET source_generations=source_generations||jsonb_build_object('fhir_catalog',$1::text)
+        WHERE candidate_id=$2""",
+        native_gen,
+        UUID(candidate.candidate_id),
+    )
+    await _prepare(fixture, candidate)
+    await _seal(fixture, candidate)
+    published = await _publish(fixture, candidate)
+    async with fixture.connection.transaction():
+        current = await resolve_network_serving_manifest(
+            fixture.connection, generation_id=published["generation_id"], control_schema=fixture.control_schema
+        )
+    retired_catalog = await _catalog(fixture, first, "a" * 64)
+    native_catalog = await _catalog(fixture, current, native_gen)
+    standalone_catalog = await _catalog(fixture, current, standalone_gen)
+    await fixture.connection.execute(
+        f"UPDATE {control}.network_serving_control SET metadata_generation=$1 WHERE id=1",
+        standalone_gen,
+    )
+    return first, current, control, native_gen, standalone_gen, retired_catalog, native_catalog, standalone_catalog
+
+
+async def test_retirement_enforces_native_guards_for_standalone_head_metadata(compact_publication_db):
+    """Reject divergent head retirement when imported-inventory or native catalog invariants fail."""
+    fixture = compact_publication_db
+    first, current, control, native_gen, standalone_gen, *_ = await _setup_standalone_over_native_head(fixture)
+
+    async def assert_rejected():
+        with pytest.raises(NetworkGenerationRetirementError, match="active_catalog_changed"):
+            await retire_network_generations(
+                fixture.connection,
+                generation_ids=(first.generation_id,),
+                expected_head=current.generation_id,
+                control_schema=fixture.control_schema,
+                execute=False,
+            )
+
+    mutations = [
+        (
+            f"UPDATE {control}.registry_fhir_catalog_snapshot "
+            "SET accounting_json=jsonb_build_object('imported_source_inventory',jsonb_build_object('token',$2::text)) "
+            "WHERE metadata_generation=$1",
+            (standalone_gen, "d" * 64),
+            f"UPDATE {control}.registry_fhir_catalog_snapshot SET accounting_json='{{}}'::jsonb WHERE metadata_generation=$1",
+            (standalone_gen,),
+        ),
+        (
+            f"UPDATE {control}.registry_fhir_catalog_snapshot SET published_at=NULL WHERE metadata_generation=$1",
+            (native_gen,),
+            f"UPDATE {control}.registry_fhir_catalog_snapshot SET published_at=now() WHERE metadata_generation=$1",
+            (native_gen,),
+        ),
+        (
+            f"UPDATE {control}.registry_fhir_catalog_snapshot SET metadata_approved_revision=$2 WHERE metadata_generation=$1",
+            (native_gen, current.approved_custom_revision + 1),
+            f"UPDATE {control}.registry_fhir_catalog_snapshot SET metadata_approved_revision=0 WHERE metadata_generation=$1",
+            (native_gen,),
+        ),
+        (
+            f"UPDATE {control}.network_membership_candidate "
+            "SET source_generations=source_generations||jsonb_build_object('fhir_catalog',$1::text) WHERE candidate_id=$2",
+            ("e" * 64, UUID(current.candidate_id)),
+            f"UPDATE {control}.network_membership_candidate "
+            "SET source_generations=source_generations||jsonb_build_object('fhir_catalog',$1::text) WHERE candidate_id=$2",
+            (native_gen, UUID(current.candidate_id)),
+        ),
+    ]
+    for break_sql, break_args, restore_sql, restore_args in mutations:
+        await fixture.connection.execute(break_sql, *break_args)
+        await assert_rejected()
+        await fixture.connection.execute(restore_sql, *restore_args)
+
+
+async def test_retirement_preserves_and_later_drops_native_and_standalone_head_catalogs(compact_publication_db):
+    """Preserve both native and standalone head catalogs during older retirement, then drop both once superseded."""
+    fixture = compact_publication_db
+    (
+        first,
+        current,
+        control,
+        _native,
+        _standalone,
+        retired_cat,
+        native_cat,
+        standalone_cat,
+    ) = await _setup_standalone_over_native_head(fixture)
+    retired = await retire_network_generations(
+        fixture.connection,
+        generation_ids=(first.generation_id,),
+        expected_head=current.generation_id,
+        control_schema=fixture.control_schema,
+        execute=True,
+    )
+    assert retired["state"] == "retired"
+    assert retired["catalog_schemas"] == [retired_cat]
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", retired_cat)
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NOT NULL", native_cat)
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NOT NULL", standalone_cat)
+
+    successor = await _generation(fixture, current.generation_id, networks=(42, 88))
+    successor_cat = await _catalog(fixture, successor, "f" * 64)
+    await fixture.connection.execute(
+        f"UPDATE {control}.network_serving_control SET metadata_generation=$1 WHERE id=1",
+        "f" * 64,
+    )
+    retired_prev = await retire_network_generations(
+        fixture.connection,
+        generation_ids=(current.generation_id,),
+        expected_head=successor.generation_id,
+        control_schema=fixture.control_schema,
+        execute=True,
+    )
+    assert retired_prev["state"] == "retired"
+    assert sorted(retired_prev["catalog_schemas"]) == sorted([native_cat, standalone_cat])
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", native_cat)
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NULL", standalone_cat)
+    assert await fixture.connection.fetchval("SELECT to_regnamespace($1) IS NOT NULL", successor_cat)

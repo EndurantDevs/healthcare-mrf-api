@@ -832,3 +832,75 @@ async def test_control_row_validates_once(monkeypatch):
     connection.is_in_transaction = lambda: False
     await catalog._validated_snapshot(connection, snapshot_by_field | {"source_vector_json": "[{}]"})
     assert validate.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("metadata_approved_revision", [6, 9])
+async def test_standalone_catalog_serves_with_native_manifest_when_generation_and_digest_match(
+    page_boundary, metadata_approved_revision
+):
+    connection, manifest, snapshot = page_boundary
+    native_manifest = SimpleNamespace(**{**vars(manifest), "source_generations": {"fhir_catalog": "b" * 64}})
+    catalog.read_published_api_pin.return_value = (native_manifest, None, None)
+    snapshot.update(
+        metadata_generation="a" * 64,
+        metadata_approved_revision=metadata_approved_revision,
+        accounting_json={"registry_fhir_catalog_network": {"rows": 1}},
+    )
+    page = await catalog.read_fhir_catalog(
+        connection, catalog.FHIRCatalogQuery(), excluded_network_ids=(), control_schema="sample_control"
+    )
+    assert page["generation"] == "9"
+    assert page["metadata_generation"] == "a" * 64
+    assert page["metadata_approved_revision"] == str(metadata_approved_revision)
+    detail = await catalog.read_fhir_catalog(
+        connection,
+        catalog.FHIRCatalogQuery(
+            generation_id=9,
+            metadata_generation="a" * 64,
+            continuation_scope_sha256=page["continuation_scope_sha256"],
+        ),
+        excluded_network_ids=(),
+        network_id=7,
+        control_schema="sample_control",
+    )
+    assert detail["generation"] == "9"
+    assert detail["metadata_generation"] == "a" * 64
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "imported_accounting_dict",
+        "imported_accounting_str",
+        "imported_custody_inputs",
+        "wrong_digest",
+        "native_revision_exceeds_manifest",
+    ],
+)
+async def test_directory_manifest_rejects_repointed_imported_or_mismatched_catalog(page_boundary, damage):
+    """Reject imported-inventory, mismatched-digest, and over-revision snapshots against native manifests."""
+    connection, manifest, snapshot = page_boundary
+    native_manifest = SimpleNamespace(**{**vars(manifest), "source_generations": {"fhir_catalog": "b" * 64}})
+    catalog.read_published_api_pin.return_value = (native_manifest, None, None)
+    inventory = {"contract": "registry-imported-catalog-inputs-v1", "token": "c" * 64, "native_sources": []}
+    if damage == "imported_accounting_dict":
+        snapshot["accounting_json"] = {"imported_source_inventory": inventory}
+    if damage == "imported_accounting_str":
+        snapshot["accounting_json"] = json.dumps({"imported_source_inventory": inventory})
+    if damage == "imported_custody_inputs":
+        snapshot["custody_json"] = {"inputs": {"imported_source_inventory": inventory}}
+    if damage == "wrong_digest":
+        catalog.read_published_api_pin.return_value = (
+            SimpleNamespace(**{**vars(native_manifest), "manifest_sha256": "e" * 64}),
+            None,
+            None,
+        )
+    if damage == "native_revision_exceeds_manifest":
+        snapshot.update(metadata_generation="b" * 64, metadata_approved_revision=7)
+    with pytest.raises(catalog.RegistryNetworkCatalogError, match="source_changed"):
+        await catalog.read_fhir_catalog(
+            connection, catalog.FHIRCatalogQuery(), excluded_network_ids=(), control_schema="sample_control"
+        )
+    connection.fetchrow.assert_not_awaited()
