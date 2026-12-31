@@ -97,6 +97,9 @@ from api.network_address_scope import (
     has_scoped_geo_search_address_scores as has_scoped_geo_search_address_scores,
 )
 from api.network_address_scope import has_scoped_geo_search_source_count as has_scoped_geo_search_source_count
+from api.network_address_scope import (
+    has_scoped_geo_search_telehealth_only as has_scoped_geo_search_telehealth_only,
+)
 from api.network_address_scope import is_scoped_address_relation as is_scoped_address_relation
 from api.network_address_scope import scoped_address_cache_key as scoped_address_cache_key
 from api.network_address_scope import scoped_address_insurance_predicate as scoped_address_insurance_predicate
@@ -108,6 +111,14 @@ from api.network_address_scope import scoped_geo_search_relation_sql as scoped_g
 from api.network_provider_only_location_policy import PO_FALLBACK_ROW_FLAG
 from api.network_read_execution import qualified_relation_sql
 from api.npi_address_alias_hydration import group_provider_locations_by_premise as group_provider_locations_by_premise
+from api.telehealth_filter import (
+    apply_detail_telehealth_and_score_filter as apply_detail_telehealth_and_score_filter,
+)
+from api.telehealth_filter import is_telehealth_included as is_telehealth_included
+from api.telehealth_filter import parse_include_telehealth_with_flag as parse_include_telehealth_with_flag
+from api.telehealth_filter import reject_include_telehealth_param as reject_include_telehealth_param
+from api.telehealth_filter import spatial_telehealth_exclusion_sql as spatial_telehealth_exclusion_sql
+from api.telehealth_filter import telehealth_modality_sql as telehealth_modality_sql
 
 _group_provider_locations_by_premise = group_provider_locations_by_premise
 from api.npi_address_alias_hydration import premise_group_identity as _premise_group_identity_compat
@@ -362,6 +373,7 @@ from api.provider_office_status import (
 )
 from api.provider_office_status import read_office_statuses as read_office_statuses
 from api.provider_profile import _without_uncounted_postal_addresses as _without_uncounted_postal_addresses
+from api.provider_profile import compose_modality_filtered_profile as compose_modality_filtered_profile
 from api.provider_profile import compose_provider_profile as compose_provider_profile
 from api.provider_profile import compose_provider_profile_evidence as compose_provider_profile_evidence
 from api.provider_profile import compose_source_filtered_profile as compose_source_filtered_profile
@@ -575,6 +587,7 @@ PUBLIC_ADDRESS_ATTRIBUTION_COLUMNS = {
     "distinct_fhir_payer_count",
     "distinct_mrf_only_payer_count",
     "is_hospital_facility",
+    "is_telehealth_only",
     "confidence_score",
     "confidence_tier",
     "aca_plan_array",
@@ -2860,6 +2873,7 @@ from api.npi.list_providers_handler import run_list_providers
     "healthporta_plan_ids",
     "include_evidence",
     "include_sources",
+    "include_telehealth",
     "include_total",
     "last_name",
     "limit",
@@ -2950,7 +2964,13 @@ def _should_bypass_provider_geo_search(
     unified_cols: set[str],
     min_score: int,
 ) -> bool:
-    return (
+    needs_telehealth_bypass = (
+        provider_search is not None
+        and not getattr(provider_search, "has_telehealth_only", False)
+        and is_unified_geo
+        and (not unified_cols or "is_telehealth_only" in unified_cols)
+    )
+    return needs_telehealth_bypass or (
         provider_search is not None
         and not provider_search.has_facility_ownership
         and is_unified_geo
@@ -3103,6 +3123,7 @@ from api.npi.detail_handler import run_read_npi_detail
     "include_evidence",
     "include_profile",
     "include_sources",
+    "include_telehealth",
     "lookup_stored_geocode",
     "min_address_score",
     "min_address_sources",

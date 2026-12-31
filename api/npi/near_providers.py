@@ -482,6 +482,7 @@ async def run_near_npi(
         request, native_args, import_context, prepare_cursor, native_scope_preparer
     )
     args = request.args if native_args is None else native_args
+    ep.reject_include_telehealth_param(args, request=None if native_args is not None else request)
     inputs = _parse_near_request_args(request, args, import_context=import_context)
     snapshot_ctx = (
         ep.provider_geo_read_snapshot(ep.db, ep._runtime_db_schema())

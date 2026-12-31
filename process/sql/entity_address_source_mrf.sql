@@ -34,7 +34,8 @@
                 {{ADDRESS_KEY_SQL}} AS address_key,
                 {{SEMANTIC_NOW_SQL}}::timestamp AS updated_at,
                 'mrf'::varchar AS address_source,
-                ('mrf:' || a.npi::varchar || ':' || COALESCE(a.type, '') || ':' || COALESCE(a.checksum::varchar, '0'))::varchar AS source_record_id
+                ('mrf:' || a.npi::varchar || ':' || COALESCE(a.type, '') || ':' || COALESCE(a.checksum::varchar, '0'))::varchar AS source_record_id,
+                ({{IS_TELEHEALTH_ONLY_SQL}})::boolean AS is_telehealth_only
               FROM {{DB_SCHEMA}}.mrf_address AS a
               {{NPI_JOIN_SQL}}
               {{PA_FROM_SQL}}

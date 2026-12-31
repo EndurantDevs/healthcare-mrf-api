@@ -152,11 +152,10 @@ def _site_collapse_identity(
     include_facility: bool = False,
     known_site_key: str | None = None,
 ) -> tuple[str, str] | None:
-    if not isinstance(row, dict):
+    if not isinstance(row, dict) or str(row.get("type") or "").strip().lower() == "mail":
         return None
-    if str(row.get("type") or "").strip().lower() == "mail":
-        return None
-    if row.get("is_pmb") or (not include_facility and _is_facility_completeness_row(row)):
+    is_excluded = row.get("is_telehealth_only") or row.get("is_pmb")
+    if is_excluded or (not include_facility and _is_facility_completeness_row(row)):
         return None
     if not _is_public_street_level_address(row):
         return None

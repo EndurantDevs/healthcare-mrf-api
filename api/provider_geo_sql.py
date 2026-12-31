@@ -197,6 +197,7 @@ class NearbySqlQuery:
     search_has_primary_taxonomy_array: bool = False
     search_has_npi_exists: bool = False
     search_has_office_key: bool = False
+    search_has_telehealth_only: bool = False
     use_office_identity: bool = False
     use_resolved_taxonomy_arrays: bool = False
     plan_member_sql: str | None = None
@@ -228,6 +229,8 @@ class NearbySqlQuery:
             clause = rewrite_projected_claims_clause(clause, self.claims_scope)
         if self.search_has_entity_type_code:
             clause = clause.replace(GEO_ENTITY_TYPE_PREDICATE, "a.entity_type_code = :entity_type_code")
+        if self.search_has_telehealth_only and "is_telehealth_only" not in clause:
+            clause = f"{clause}\n       AND NOT COALESCE(a.is_telehealth_only, false)"
         if self.search_has_address_score:
             clause = clause.replace("a.confidence_score >=", "a.address_score >=")
         return clause

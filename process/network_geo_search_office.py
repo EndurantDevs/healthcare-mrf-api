@@ -399,6 +399,19 @@ def _inline_loo_visible_serving_cte_sql(
     )
 
 
+def _visible_serving_base_where(has_staged_telehealth_only: bool) -> str:
+    telehealth_clause = " AND NOT COALESCE(g.is_telehealth_only, false)" if has_staged_telehealth_only else ""
+    return (
+        "g.npi IS NOT NULL "
+        "AND g.address_key IS NOT NULL "
+        f"AND g.{OFFICE_STAGED_PREMISE_COLUMN} IS NOT NULL "
+        "AND g.lat IS NOT NULL AND g.long IS NOT NULL "
+        "AND g.type IN ('primary','secondary','practice','site') "
+        "AND (g.address_precision IS NULL OR g.address_precision = 'street' "
+        f"OR LOWER(BTRIM(g.address_precision)) = 'street'){telehealth_clause}"
+    )
+
+
 def _visible_serving_cte_sql(
     staged_table: str,
     *,
@@ -407,17 +420,10 @@ def _visible_serving_cte_sql(
     layout: CompactNetworkLayout,
     has_carried_loo: bool,
     has_staged_confidence: bool,
+    has_staged_telehealth_only: bool = False,
 ) -> tuple[str, str]:
     """Build CTEs producing visible >=45 network_geo_search rows with exact effective LOO max_network_score."""
-    base_where = (
-        "g.npi IS NOT NULL "
-        "AND g.address_key IS NOT NULL "
-        f"AND g.{OFFICE_STAGED_PREMISE_COLUMN} IS NOT NULL "
-        "AND g.lat IS NOT NULL AND g.long IS NOT NULL "
-        "AND g.type IN ('primary','secondary','practice','site') "
-        "AND (g.address_precision IS NULL OR g.address_precision = 'street' "
-        "OR LOWER(BTRIM(g.address_precision)) = 'street')"
-    )
+    base_where = _visible_serving_base_where(has_staged_telehealth_only)
     score_pushdown_sql = (
         f" AND (g.max_network_score >= {OFFICE_KEY_MIN_SCORE} "
         f"OR g.confidence_score IS NULL OR g.confidence_score >= {OFFICE_KEY_MIN_SCORE})"
@@ -512,6 +518,7 @@ class _CandidatePlanContext:
     loo_plan: Any
     has_carried_loo: bool
     has_staged_confidence: bool
+    has_staged_telehealth_only: bool = False
 
 
 def _stage_rel(schema_name: str, table_name: str) -> str:
@@ -581,6 +588,7 @@ async def _materialize_office_visible_and_sites(
         layout=ctx.layout,
         has_carried_loo=ctx.has_carried_loo,
         has_staged_confidence=ctx.has_staged_confidence,
+        has_staged_telehealth_only=ctx.has_staged_telehealth_only,
     )
     visible_rel = relation_by_stage[_OFFICE_VISIBLE_TABLE]
     raw_sites_rel = relation_by_stage[_OFFICE_RAW_SITES_TABLE]
@@ -981,7 +989,7 @@ async def _stage_office_candidates_if_eligible(
         if layout.custom is not None
         else frozenset()
     )
-    staged_cols = await _relation_columns(connection, staged_table, ("confidence_score",))
+    staged_cols = await _relation_columns(connection, staged_table, ("confidence_score", "is_telehealth_only"))
     plan_ctx = _CandidatePlanContext(
         schema_name,
         staged_table,
@@ -993,6 +1001,7 @@ async def _stage_office_candidates_if_eligible(
         loo_plan,
         has_carried_loo,
         has_staged_confidence=("confidence_score" in staged_cols),
+        has_staged_telehealth_only=("is_telehealth_only" in staged_cols),
     )
     return await _stage_and_plan_office_candidates(connection, plan_ctx)
 

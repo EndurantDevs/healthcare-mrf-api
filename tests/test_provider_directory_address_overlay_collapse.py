@@ -223,7 +223,7 @@ def test_overlay_schema_and_rekey_include_member_record_ids():
         archive_refs=None,
     )
 
-    assert storage_columns[-1] == "member_record_ids"
+    assert storage_columns[-2:] == ("member_record_ids", "is_telehealth_only")
     assert "member_record_ids" not in source_columns
     assert "member_record_ids varchar[]" in table_sql
     assert "ADD COLUMN IF NOT EXISTS member_record_ids varchar[]" in alter_sql

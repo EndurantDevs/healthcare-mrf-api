@@ -135,9 +135,54 @@ fn accepting_patient_entry(extension: &Value) -> Result<Option<Value>, Unsupport
     Ok(Some(Value::Object(entry)))
 }
 
+const PHYSICAL_DELIVERY_METHOD_TOKENS: [&str; 5] =
+    ["physical", "in-person", "in person", "onsite", "on-site"];
+
+fn is_physical_delivery_token(code: &str) -> bool {
+    PHYSICAL_DELIVERY_METHOD_TOKENS.contains(&code)
+}
+
+fn parse_delivery_method(
+    extension: &Fields,
+) -> Result<(bool, bool, Vec<Value>, Vec<Value>), Unsupported> {
+    let mut type_codes = Vec::new();
+    let mut virtual_modalities = Vec::new();
+    for nested in loop_items(get(extension, "extension"))? {
+        let Value::Object(nested) = nested else {
+            continue;
+        };
+        match get(nested, "url") {
+            Value::Str(url) if url == "type" => {
+                type_codes.extend(codings(get(nested, "valueCodeableConcept"))?)
+            }
+            Value::Str(url) if url == "virtualModalities" => {
+                virtual_modalities.extend(codings(get(nested, "valueCodeableConcept"))?)
+            }
+            _ => {}
+        }
+    }
+    let mut is_virtual = false;
+    let mut is_physical = false;
+    for coding in &type_codes {
+        let code = clean_text(coding.get("code"))?.unwrap_or_default();
+        if let Some(lower) = ascii_lower(&code)? {
+            is_virtual |= lower == "virtual";
+            is_physical |= is_physical_delivery_token(&lower);
+        }
+    }
+    Ok((
+        is_virtual || !virtual_modalities.is_empty(),
+        is_physical,
+        type_codes,
+        virtual_modalities,
+    ))
+}
+
 /// `_reviewed_telehealth`.
 fn telehealth(resource: &Fields) -> Result<Vec<Value>, Unsupported> {
     let mut entries = Vec::new();
+    let mut virtual_indices = Vec::new();
+    let mut has_physical = false;
     for extension in loop_items(get(resource, "extension"))? {
         let Value::Object(extension) = extension else {
             continue;
@@ -155,28 +200,11 @@ fn telehealth(resource: &Fields) -> Result<Vec<Value>, Unsupported> {
         if !url_in(&url, &DELIVERY_METHOD_EXTENSION_URLS) {
             continue;
         }
-        let mut type_codes = Vec::new();
-        let mut virtual_modalities = Vec::new();
-        for nested in loop_items(get(extension, "extension"))? {
-            let Value::Object(nested) = nested else {
-                continue;
-            };
-            match get(nested, "url") {
-                Value::Str(url) if url == "type" => {
-                    type_codes.extend(codings(get(nested, "valueCodeableConcept"))?)
-                }
-                Value::Str(url) if url == "virtualModalities" => {
-                    virtual_modalities.extend(codings(get(nested, "valueCodeableConcept"))?)
-                }
-                _ => {}
-            }
-        }
-        let mut is_virtual = false;
-        for coding in &type_codes {
-            let code = clean_text(coding.get("code"))?.unwrap_or_default();
-            is_virtual |= ascii_lower(&code)?.as_deref() == Some("virtual");
-        }
-        if is_virtual || !virtual_modalities.is_empty() {
+        let (is_virtual, is_physical, type_codes, virtual_modalities) =
+            parse_delivery_method(extension)?;
+        has_physical |= is_physical;
+        if is_virtual {
+            virtual_indices.push(entries.len());
             entries.push(Value::Object(vec![
                 ("supported".to_owned(), Value::Bool(true)),
                 ("type_codes".to_owned(), Value::List(type_codes)),
@@ -185,6 +213,13 @@ fn telehealth(resource: &Fields) -> Result<Vec<Value>, Unsupported> {
                     Value::List(virtual_modalities),
                 ),
             ]));
+        }
+    }
+    if !has_physical {
+        for index in virtual_indices {
+            if let Value::Object(fields) = &mut entries[index] {
+                fields.push(("virtual_only".to_owned(), Value::Bool(true)));
+            }
         }
     }
     Ok(entries)
@@ -310,5 +345,56 @@ fn contains_float(value: &Value) -> bool {
         Value::List(items) => items.iter().any(contains_float),
         Value::Object(fields) => fields.iter().any(|(_, value)| contains_float(value)),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delivery_method_ext(code: &str) -> Value {
+        let coding = Value::Object(vec![("code".to_owned(), Value::Str(code.to_owned()))]);
+        let cc = Value::Object(vec![("coding".to_owned(), Value::List(vec![coding]))]);
+        let sub = Value::Object(vec![
+            ("url".to_owned(), Value::Str("type".to_owned())),
+            ("valueCodeableConcept".to_owned(), cc),
+        ]);
+        Value::Object(vec![
+            (
+                "url".to_owned(),
+                Value::Str(DELIVERY_METHOD_EXTENSION_URLS[0].to_owned()),
+            ),
+            ("extension".to_owned(), Value::List(vec![sub])),
+        ])
+    }
+
+    #[test]
+    fn telehealth_marks_virtual_only_only_without_physical_delivery_method() {
+        let virtual_resource = vec![(
+            "extension".to_owned(),
+            Value::List(vec![delivery_method_ext("virtual")]),
+        )];
+        let virtual_entries = telehealth(&virtual_resource).expect("virtual telehealth");
+        assert_eq!(virtual_entries.len(), 1);
+        let Value::Object(virtual_fields) = &virtual_entries[0] else {
+            panic!("expected telehealth entry object");
+        };
+        assert_eq!(get(virtual_fields, "supported"), &Value::Bool(true));
+        assert_eq!(get(virtual_fields, "virtual_only"), &Value::Bool(true));
+
+        let hybrid_resource = vec![(
+            "extension".to_owned(),
+            Value::List(vec![
+                delivery_method_ext("physical"),
+                delivery_method_ext("virtual"),
+            ]),
+        )];
+        let hybrid_entries = telehealth(&hybrid_resource).expect("hybrid telehealth");
+        assert_eq!(hybrid_entries.len(), 1);
+        let Value::Object(hybrid_fields) = &hybrid_entries[0] else {
+            panic!("expected hybrid telehealth entry object");
+        };
+        assert_eq!(get(hybrid_fields, "supported"), &Value::Bool(true));
+        assert_eq!(get(hybrid_fields, "virtual_only"), &Value::Null);
     }
 }

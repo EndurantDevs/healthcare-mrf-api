@@ -134,7 +134,12 @@ def _with_optional_score_defaults(inner_sql: str, *, include_display_optionals: 
     """Provide typed fallback values for optional address and score columns on older heaps."""
     pairs = list(_LOO_CARRY_DEFAULTS)
     if include_display_optionals:
-        pairs = [("county_fips", "NULL::text"), ("source_count", "NULL::integer"), *pairs]
+        pairs = [
+            ("county_fips", "NULL::text"),
+            ("source_count", "NULL::integer"),
+            ("is_telehealth_only", "FALSE::boolean"),
+            *pairs,
+        ]
     values_sql = ",".join(default_sql for _col, default_sql in pairs)
     names_sql = ",".join(compact_identifier(col) for col, _default in pairs)
     return (
@@ -151,6 +156,7 @@ def _scoped_address_arm_sql(relation_sql: str, required_cols_sql: str, where_sql
     )
     inner = (
         f"SELECT {required_cols_sql},county_fips::text AS county_fips,source_count::integer AS source_count,"
+        f"COALESCE(is_telehealth_only,false)::boolean AS is_telehealth_only,"
         f"{loo_selects},premise_key::uuid AS {compact_identifier('_office_premise_key')} "
         f"FROM ONLY {relation_sql} a WHERE {where_sql}"
     )

@@ -522,7 +522,8 @@ WITH overlay_scope(source_id, dataset_id, run_id) AS (
         overlay.address_key,
         overlay.source_updated_at,
         overlay.published_at,
-        overlay.source_record_id
+        overlay.source_record_id,
+        {telehealth_outer_col}
       FROM (
             SELECT
                 overlay.source_id,
@@ -545,7 +546,7 @@ WITH overlay_scope(source_id, dataset_id, run_id) AS (
                 overlay.address_key,
                 overlay.source_updated_at,
                 overlay.published_at,
-                overlay.source_record_id{member_col}
+                overlay.source_record_id{member_col}{telehealth_inner_col}
               FROM {overlay_ref} AS overlay
              WHERE overlay.npi BETWEEN 1000000000 AND 9999999999{ctid_line}            OFFSET 0
       ) AS overlay
@@ -837,8 +838,12 @@ def _scoped_overlay_projection_sql(
     entity_subtype_expr: str,
     array_exprs: tuple[str, str, str, str],
     where_sql: str = "",
+    has_telehealth_only: bool = True,
 ) -> str:
     """Render the unified overlay SELECT column list for both empty and populated scopes."""
+    telehealth_expr = (
+        "COALESCE(overlay.is_telehealth_only, false)::boolean" if has_telehealth_only else "false::boolean"
+    )
     return f"""SELECT
     'npi'::varchar AS entity_type,
     overlay.npi::varchar AS entity_id,
@@ -875,7 +880,8 @@ def _scoped_overlay_projection_sql(
     overlay.address_key::uuid AS address_key,
     {overlay_updated_at_sql()} AS updated_at,
     'provider_directory_fhir'::varchar AS address_source,
-    overlay.source_record_id::varchar AS source_record_id
+    overlay.source_record_id::varchar AS source_record_id,
+    {telehealth_expr} AS is_telehealth_only
   {source_from_sql}{where_sql}
 """
 
@@ -890,6 +896,75 @@ def _format_overlay_scope_values(active_scope: tuple[ActiveOverlayScopeRow, ...]
     )
 
 
+def _overlay_telehealth_sql_fragments(has_telehealth_only: bool) -> tuple[str, str]:
+    if has_telehealth_only:
+        return (
+            "COALESCE(overlay.is_telehealth_only, false)::boolean AS is_telehealth_only",
+            ", overlay.is_telehealth_only",
+        )
+    return "false::boolean AS is_telehealth_only", ""
+
+
+def render_partial_overlay_source_sql(
+    native: Any,
+    db_schema: str,
+    available: dict[str, bool],
+    *,
+    source_ids: list[str] | tuple[str, ...] | None,
+    run_id: str | None,
+    affected_group_table: str | None,
+    has_telehealth: bool,
+) -> str:
+    """Render the partial Provider Directory overlay source SELECT SQL."""
+    npi_join, primary_npi_address_join, array_expressions = native._partial_overlay_npi_context_sql(
+        db_schema, available
+    )
+    entity_name = native._npi_entity_name_expr("n") if npi_join else "NULL::varchar"
+    entity_subtype = native._npi_entity_subtype_expr("n") if npi_join else "NULL::varchar"
+    address_predicate = native._address_source_keyable_predicate(
+        first_line="overlay.first_line",
+        city="overlay.city_name",
+        state="COALESCE(overlay.state_name, overlay.state_code)",
+        zip_code="overlay.postal_code",
+        country="COALESCE(NULLIF(overlay.country_code, ''), 'US')",
+    )
+    overlay_telehealth = "COALESCE(overlay.is_telehealth_only, false)::boolean" if has_telehealth else "false::boolean"
+    return _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE.format(
+        current_overlay_ctes=native._provider_directory_current_overlay_ctes_sql(
+            db_schema,
+            source_ids=source_ids,
+            run_id=run_id,
+            affected_group_table=affected_group_table,
+            has_member_record_ids=bool(available.get("provider_directory_address_overlay.member_record_ids", True)),
+        ),
+        entity_name=entity_name,
+        entity_subtype=entity_subtype,
+        taxonomy_array=array_expressions[0],
+        plans_network_array=array_expressions[1],
+        procedures_array=array_expressions[2],
+        medications_array=array_expressions[3],
+        base_address_version=native.BASE_ADDRESS_VERSION,
+        overlay_updated_at=overlay_updated_at_sql(),
+        overlay_telehealth_only=overlay_telehealth,
+        npi_join=npi_join,
+        primary_npi_address_join=primary_npi_address_join,
+        address_predicate=address_predicate,
+    )
+
+
+def _empty_scoped_overlay_source_sql(native: Any, overlay_ref: str, *, has_telehealth_only: bool) -> str:
+    empty_projection = _scoped_overlay_projection_sql(
+        native,
+        f"FROM {overlay_ref} AS overlay",
+        entity_name_expr="NULL::varchar",
+        entity_subtype_expr="NULL::varchar",
+        array_exprs=("ARRAY[0]::int[]",) * 4,
+        where_sql="\n WHERE FALSE",
+        has_telehealth_only=has_telehealth_only,
+    )
+    return f"{FULL_OVERLAY_SCOPED_PREFIX}\n{empty_projection}"
+
+
 def scoped_full_overlay_source_sql(
     native: Any,
     db_schema: str,
@@ -897,19 +972,12 @@ def scoped_full_overlay_source_sql(
     active_scope: tuple[ActiveOverlayScopeRow, ...],
     *,
     has_member_record_ids: bool = True,
+    has_telehealth_only: bool = True,
 ) -> str:
     """Build a full-refresh overlay query with inline scope, fenced ctid scan, and per-shard NPI context."""
     overlay_ref = f"{db_schema}.provider_directory_address_overlay"
     if not active_scope:
-        empty_projection = _scoped_overlay_projection_sql(
-            native,
-            f"FROM {overlay_ref} AS overlay",
-            entity_name_expr="NULL::varchar",
-            entity_subtype_expr="NULL::varchar",
-            array_exprs=("ARRAY[0]::int[]",) * 4,
-            where_sql="\n WHERE FALSE",
-        )
-        return f"{FULL_OVERLAY_SCOPED_PREFIX}\n{empty_projection}"
+        return _empty_scoped_overlay_source_sql(native, overlay_ref, has_telehealth_only=has_telehealth_only)
     membership_exists = _scoped_membership_exists_sql(
         db_schema, active_scope, has_member_record_ids=has_member_record_ids
     )
@@ -929,11 +997,15 @@ def scoped_full_overlay_source_sql(
         entity_name_expr="ctx.entity_name",
         entity_subtype_expr="ctx.entity_subtype",
         array_exprs=("ctx.taxonomy_array", "ctx.plans_network_array", "ctx.procedures_array", "ctx.medications_array"),
+        has_telehealth_only=True,
     )
+    telehealth_outer, telehealth_inner = _overlay_telehealth_sql_fragments(has_telehealth_only)
     return _SCOPED_OVERLAY_MEMBER_CTES_TEMPLATE.format(
         prefix=FULL_OVERLAY_SCOPED_PREFIX,
         scope_values=_format_overlay_scope_values(active_scope),
         member_col=", overlay.member_record_ids" if has_member_record_ids else "",
+        telehealth_outer_col=telehealth_outer,
+        telehealth_inner_col=telehealth_inner,
         overlay_ref=overlay_ref,
         ctid_line=_FULL_OVERLAY_CTID_LINE,
         address_predicate=address_predicate,
@@ -1002,6 +1074,11 @@ async def populate_optional_relation_columns(
     overlay_table = table_name("provider_directory_address_overlay")
     available_relation_map["provider_directory_address_overlay.member_record_ids"] = (
         await has_column(db_schema, overlay_table, "member_record_ids")
+        if available_relation_map.get("provider_directory_address_overlay")
+        else False
+    )
+    available_relation_map["provider_directory_address_overlay.is_telehealth_only"] = (
+        await has_column(db_schema, overlay_table, "is_telehealth_only")
         if available_relation_map.get("provider_directory_address_overlay")
         else False
     )
@@ -1732,7 +1809,8 @@ SELECT
     overlay.address_key::uuid AS address_key,
     {overlay_updated_at} AS updated_at,
     'provider_directory_fhir'::varchar AS address_source,
-    overlay.source_record_id::varchar AS source_record_id
+    overlay.source_record_id::varchar AS source_record_id,
+    {overlay_telehealth_only} AS is_telehealth_only
   FROM current_overlay AS overlay
   {npi_join}
   {primary_npi_address_join}

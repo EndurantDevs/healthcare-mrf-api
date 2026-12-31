@@ -7,6 +7,7 @@ from typing import Any
 
 from process import address_corroboration_phase as payer_corroboration_phase
 from process import entity_address_batch as address_batches
+from process import telehealth_location_modality as telehealth_modality
 from process.addresses.compat import unified_module
 from process.addresses.pipeline.provider_directory_partial import (
     entity_address_row_npi_expr,
@@ -33,11 +34,12 @@ LOAD_MULTI_SOURCE_EVIDENCE_SQL = """
             END::varchar AS zip_key,
             CASE WHEN t.address_key IS NULL THEN {country_norm} END::varchar AS country_key,
             COALESCE(t.address_sources, ARRAY[]::varchar[])::varchar[] AS address_sources,
-            COALESCE(t.source_record_ids, ARRAY[]::varchar[])::varchar[] AS source_record_ids
+            COALESCE(t.source_record_ids, ARRAY[]::varchar[])::varchar[] AS source_record_ids,
+            (COALESCE(LOWER(t.type), '') = 'mail')::boolean AS is_mail_type,
+            {telehealth_vote}::boolean AS telehealth_vote
           FROM {db_schema}.{stage_table} AS t
           {batch_join}
          WHERE t.location_key IS NOT NULL
-           AND COALESCE(LOWER(t.type), '') <> 'mail'
            {affected_filter}
     )
     INSERT INTO {db_schema}.{evidence_table} (
@@ -52,7 +54,9 @@ LOAD_MULTI_SOURCE_EVIDENCE_SQL = """
         zip_key,
         country_key,
         address_sources,
-        source_record_ids
+        source_record_ids,
+        is_mail_type,
+        telehealth_vote
     )
     SELECT
         location_key,
@@ -66,7 +70,9 @@ LOAD_MULTI_SOURCE_EVIDENCE_SQL = """
         zip_key,
         country_key,
         address_sources,
-        source_record_ids
+        source_record_ids,
+        is_mail_type,
+        telehealth_vote
       FROM normalized;
 """
 
@@ -117,61 +123,14 @@ def evidence_group_hash_expr_for_alias(alias: str, evidence_shards: int) -> str:
 
 
 def inline_source_evidence_sql(sql: str) -> str:
-    """Rewrite materialization SQL to fold multi-source evidence inline via CTE."""
-    marker = "\n    SELECT\n        entity_type,"
-    idx = sql.rindex(marker)
-    evidence_keys = evidence_group_key_exprs("agg")
-    evidence_cte = f"""
-    , evidence AS (
-        SELECT
-            agg.entity_type AS e_entity_type,
-            agg.entity_id AS e_entity_id,
-            agg.address_key AS e_address_key,
-            ({evidence_keys["street"]})::varchar AS e_street_key,
-            ({evidence_keys["city"]})::varchar AS e_city_key,
-            ({evidence_keys["state"]})::varchar AS e_state_key,
-            ({evidence_keys["zip"]})::varchar AS e_zip_key,
-            ({evidence_keys["country"]})::varchar AS e_country_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT src.src ORDER BY src.src), NULL)::varchar[] AS evidence_sources,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT rid.rid ORDER BY rid.rid), NULL)::varchar[] AS evidence_record_ids
-          FROM aggregated AS agg
-          {address_batches.join_sql("agg")}
-          LEFT JOIN LATERAL unnest(COALESCE(agg.address_sources, ARRAY[]::varchar[])) AS src(src) ON TRUE
-          LEFT JOIN LATERAL unnest(COALESCE(agg.source_record_ids, ARRAY[]::varchar[])) AS rid(rid) ON TRUE
-         WHERE COALESCE(LOWER(agg.type), '') <> 'mail'
-         GROUP BY 1,2,3,4,5,6,7,8
-    )"""
-    sql = sql[:idx] + evidence_cte + sql[idx:]
-    sql = sql.replace(
-        "COALESCE(CARDINALITY(address_sources), 0)::int AS source_count,\n"
-        "        COALESCE(CARDINALITY(address_sources), 0)::int AS independent_source_count,\n"
-        "        (COALESCE(CARDINALITY(address_sources), 0) > 1) AS multi_source_confirmed,",
-        "COALESCE(CARDINALITY(COALESCE(e.evidence_sources, address_sources)), 0)::int AS source_count,\n"
-        "        COALESCE(CARDINALITY(COALESCE(e.evidence_sources, address_sources)), 0)::int AS independent_source_count,\n"
-        "        (COALESCE(CARDINALITY(COALESCE(e.evidence_sources, address_sources)), 0) > 1) AS multi_source_confirmed,",
+    """Attach inline cross-type source-evidence and 3-valued modality CTEs to aggregated SQL."""
+    return telehealth_modality.inline_source_evidence_modality_sql(
+        sql,
+        agg_keys=evidence_group_key_exprs("agg"),
+        joined_keys=evidence_group_key_exprs("aggregated"),
+        agg_batch_join=address_batches.join_sql("agg"),
+        final_batch_join=address_batches.join_sql("aggregated"),
     )
-    sql = sql.replace(
-        "COALESCE(address_sources, ARRAY[]::varchar[]) AS address_sources,\n"
-        "        COALESCE(source_record_ids, ARRAY[]::varchar[]) AS source_record_ids,",
-        "COALESCE(e.evidence_sources, address_sources, ARRAY[]::varchar[]) AS address_sources,\n"
-        "        COALESCE(e.evidence_record_ids, source_record_ids, ARRAY[]::varchar[]) AS source_record_ids,",
-    )
-    joined_keys = evidence_group_key_exprs("aggregated")
-    join_sql = f"""FROM aggregated{address_batches.join_sql("aggregated")}
-      LEFT JOIN evidence e
-        ON COALESCE(LOWER(aggregated.type), '') <> 'mail'
-       AND e.e_entity_type = aggregated.entity_type
-       AND e.e_entity_id = aggregated.entity_id
-       AND e.e_address_key IS NOT DISTINCT FROM aggregated.address_key
-       AND e.e_street_key IS NOT DISTINCT FROM ({joined_keys["street"]})::varchar
-       AND e.e_city_key IS NOT DISTINCT FROM ({joined_keys["city"]})::varchar
-       AND e.e_state_key IS NOT DISTINCT FROM ({joined_keys["state"]})::varchar
-       AND e.e_zip_key IS NOT DISTINCT FROM ({joined_keys["zip"]})::varchar
-       AND e.e_country_key IS NOT DISTINCT FROM ({joined_keys["country"]})::varchar"""
-    final_from = "\n      FROM aggregated"
-    final_idx = sql.rindex(final_from)
-    suffix = sql[final_idx + len(final_from) :].replace(address_batches.join_sql("aggregated"), "", 1)
-    return sql[:final_idx] + "\n      " + join_sql + suffix
 
 
 def prepare_multi_source_evidence_table_sql(
@@ -197,7 +156,10 @@ def prepare_multi_source_evidence_table_sql(
         address_sources varchar[] NOT NULL DEFAULT '{{}}',
         source_record_ids varchar[] NOT NULL DEFAULT '{{}}',
         evidence_sources varchar[] NOT NULL DEFAULT '{{}}',
-        evidence_record_ids varchar[] NOT NULL DEFAULT '{{}}'
+        evidence_record_ids varchar[] NOT NULL DEFAULT '{{}}',
+        is_mail_type boolean NOT NULL DEFAULT false,
+        telehealth_vote boolean,
+        evidence_telehealth_only boolean NOT NULL DEFAULT false
     );
     """
 
@@ -236,6 +198,7 @@ def load_multi_source_evidence_base_sql(
     evidence_shards: int,
     affected_group_table: str | None = None,
     affected_scope: str = "group",
+    is_address_canon_available: bool = True,
 ) -> str:
     """Build SQL that seeds normalized multi-source evidence groups."""
     native_mod = unified_module()
@@ -250,6 +213,9 @@ def load_multi_source_evidence_base_sql(
             db_schema,
             affected_group_table,
             affected_scope,
+        ),
+        telehealth_vote=telehealth_modality.stage_telehealth_vote_sql(
+            "t", db_schema=db_schema, has_addr_canon_fn=is_address_canon_available
         ),
         street_norm=group_keys["street"],
         city_norm=group_keys["city"],
@@ -290,22 +256,37 @@ def apply_multi_source_evidence_sql(
     """Build SQL applying one multi-source evidence shard onto the stage table."""
     return f"""
     UPDATE {db_schema}.{stage_table} AS t
-       SET address_sources = e.evidence_sources,
-           source_record_ids = e.evidence_record_ids,
-           source_count = COALESCE(CARDINALITY(e.evidence_sources), 0)::int,
-           independent_source_count = COALESCE(CARDINALITY(e.evidence_sources), 0)::int,
-           multi_source_confirmed = COALESCE(CARDINALITY(e.evidence_sources), 0) > 1
+       SET address_sources = CASE WHEN e.is_mail_type THEN t.address_sources ELSE e.evidence_sources END,
+           source_record_ids = CASE WHEN e.is_mail_type THEN t.source_record_ids ELSE e.evidence_record_ids END,
+           source_count = CASE
+               WHEN e.is_mail_type THEN t.source_count
+               ELSE COALESCE(CARDINALITY(e.evidence_sources), 0)::int
+           END,
+           independent_source_count = CASE
+               WHEN e.is_mail_type THEN t.independent_source_count
+               ELSE COALESCE(CARDINALITY(e.evidence_sources), 0)::int
+           END,
+           multi_source_confirmed = CASE
+               WHEN e.is_mail_type THEN t.multi_source_confirmed
+               ELSE COALESCE(CARDINALITY(e.evidence_sources), 0) > 1
+           END,
+           is_telehealth_only = e.evidence_telehealth_only,
+           confidence_score = CASE WHEN e.evidence_telehealth_only THEN 0::smallint ELSE t.confidence_score END
       FROM {db_schema}.{evidence_table} AS e
      WHERE e.evidence_shard = {int(evidence_shard)}
        AND t.location_key = e.location_key
        AND (
-            COALESCE(t.address_sources, ARRAY[]::varchar[]) IS DISTINCT FROM e.evidence_sources
-            OR COALESCE(t.source_record_ids, ARRAY[]::varchar[]) IS DISTINCT FROM e.evidence_record_ids
-            OR COALESCE(t.source_count, 0) IS DISTINCT FROM COALESCE(CARDINALITY(e.evidence_sources), 0)
-            OR COALESCE(t.independent_source_count, 0)
-                IS DISTINCT FROM COALESCE(CARDINALITY(e.evidence_sources), 0)
-            OR COALESCE(t.multi_source_confirmed, FALSE)
-                IS DISTINCT FROM (COALESCE(CARDINALITY(e.evidence_sources), 0) > 1)
+            (NOT e.is_mail_type AND (
+                COALESCE(t.address_sources, ARRAY[]::varchar[]) IS DISTINCT FROM e.evidence_sources
+                OR COALESCE(t.source_record_ids, ARRAY[]::varchar[]) IS DISTINCT FROM e.evidence_record_ids
+                OR COALESCE(t.source_count, 0) IS DISTINCT FROM COALESCE(CARDINALITY(e.evidence_sources), 0)
+                OR COALESCE(t.independent_source_count, 0)
+                    IS DISTINCT FROM COALESCE(CARDINALITY(e.evidence_sources), 0)
+                OR COALESCE(t.multi_source_confirmed, FALSE)
+                    IS DISTINCT FROM (COALESCE(CARDINALITY(e.evidence_sources), 0) > 1)
+            ))
+            OR COALESCE(t.is_telehealth_only, FALSE) IS DISTINCT FROM e.evidence_telehealth_only
+            OR (e.evidence_telehealth_only AND t.confidence_score IS DISTINCT FROM 0::smallint)
        );
     """
 

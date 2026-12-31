@@ -85,6 +85,7 @@ _OVERLAY_QUERY_TEMPLATE = """
             address_key,
             {premise_select},
             address_precision,
+            {telehealth_only_select},
             ARRAY['provider_directory_fhir']::varchar[] AS address_sources,
             ARRAY_AGG(DISTINCT overlay.{record_id_column} ORDER BY overlay.{record_id_column})
                 FILTER (WHERE overlay.is_visible)::varchar[] AS source_record_ids,
@@ -162,6 +163,12 @@ def build_provider_directory_overlay_query_sql(
         member_unnest_join = ""
         member_resource_id_expr = "overlay.resource_id"
         record_id_column = "source_record_id"
+    telehealth_only_select = (
+        "COALESCE(BOOL_AND(COALESCE(overlay.is_telehealth_only, false)) "
+        "FILTER (WHERE overlay.is_visible), false)::boolean AS is_telehealth_only"
+        if "is_telehealth_only" in overlay_columns
+        else "false::boolean AS is_telehealth_only"
+    )
     rendered_sql = _OVERLAY_QUERY_TEMPLATE.format(
         schema=query_spec.schema,
         current_dataset_ctes_sql=directory_current_dataset_ctes_sql(query_spec.schema),
@@ -176,6 +183,7 @@ def build_provider_directory_overlay_query_sql(
         lat_select=query_spec.lat_select,
         long_select=query_spec.long_select,
         premise_select=query_spec.premise_select,
+        telehealth_only_select=telehealth_only_select,
         location_status_select=directory_location_status_sql(
             "overlay.payload_json", resource_type_sql="overlay.resource_type"
         ),
@@ -185,8 +193,11 @@ def build_provider_directory_overlay_query_sql(
     return named_source_data_sql(rendered_sql, query_spec.schema, query_spec.editions, plan_scalars=False)
 
 
-def is_undefined_member_column_error(error: Exception) -> bool:
-    """Return true when PostgreSQL reports that member_record_ids does not exist yet."""
+OVERLAY_TELEHEALTH_COLUMN = "is_telehealth_only"
+
+
+def _is_undefined_overlay_column_error(error: Exception, column_name: str) -> bool:
+    """Return true when PostgreSQL reports that an optional overlay column does not exist yet."""
     has_pgcode = False
     for candidate in (error, getattr(error, "orig", None), getattr(error, "__cause__", None)):
         if candidate is None:
@@ -197,13 +208,23 @@ def is_undefined_member_column_error(error: Exception) -> bool:
         has_pgcode = True
         driver_error = getattr(candidate, "orig", None) or candidate
         driver_message = str(driver_error).split("[SQL:", 1)[0].lower()
-        if pgcode == "42703" and OVERLAY_MEMBER_COLUMN in driver_message:
+        if pgcode == "42703" and column_name in driver_message:
             return True
     if has_pgcode:
         return False
     original = getattr(error, "orig", None) or getattr(error, "__cause__", None) or error
     message = str(original).split("[SQL:", 1)[0].lower()
-    return OVERLAY_MEMBER_COLUMN in message and "does not exist" in message
+    return column_name in message and "does not exist" in message
+
+
+def is_undefined_member_column_error(error: Exception) -> bool:
+    """Return true when PostgreSQL reports that member_record_ids does not exist yet."""
+    return _is_undefined_overlay_column_error(error, OVERLAY_MEMBER_COLUMN)
+
+
+def is_undefined_telehealth_column_error(error: Exception) -> bool:
+    """Return true when PostgreSQL reports that is_telehealth_only does not exist yet."""
+    return _is_undefined_overlay_column_error(error, OVERLAY_TELEHEALTH_COLUMN)
 
 
 def collect_fhir_record_ids(addresses: Sequence[Any]) -> list[str]:
@@ -313,6 +334,18 @@ def has_cached_overlay_member_column(
     return True
 
 
+def has_cached_overlay_telehealth_column(
+    overlay_cache_key: str,
+    session: Any = None,
+) -> bool:
+    """Return False when this pinned reader session already observed 42703 for is_telehealth_only."""
+    if _is_verified_reader_session(session):
+        hit_flag, reader_has_column = reader_metadata_get(session, "npi_overlay_has_telehealth_only", overlay_cache_key)
+        if hit_flag:
+            return bool(reader_has_column)
+    return True
+
+
 @dataclass(frozen=True)
 class MatchCandidateRunner:
     """Query builder and database callbacks for match-candidate phone fallback."""
@@ -338,6 +371,19 @@ def is_cached_overlay_member_column_present(
     return (not overlay_columns) or (OVERLAY_MEMBER_COLUMN in overlay_columns)
 
 
+def is_cached_overlay_telehealth_column_present(
+    overlay_cache_key: str,
+    session: Any,
+    fallback_columns: Any,
+    resolve_columns: Any,
+) -> bool:
+    """Fail closed on cold cache so overlay phone queries exclude telehealth-only rows unless absent."""
+    if not has_cached_overlay_telehealth_column(overlay_cache_key, session):
+        return False
+    overlay_columns = resolve_columns(overlay_cache_key, session, reader_metadata_get, fallback_columns)
+    return (not overlay_columns) or (OVERLAY_TELEHEALTH_COLUMN in overlay_columns)
+
+
 def make_list_phone_filter(
     base_filter_by_name: dict[str, Any],
     *,
@@ -356,12 +402,19 @@ def make_list_phone_filter(
             fallback_columns,
             resolve_columns,
         ),
+        "has_overlay_telehealth_only": is_cached_overlay_telehealth_column_present(
+            overlay_cache_key,
+            session,
+            fallback_columns,
+            resolve_columns,
+        ),
     }
     runner = make_phone_query_runner(
         is_phone_query=is_phone_query,
         overlay_cache_key=overlay_cache_key,
         state_by_name=phone_filter_by_name,
         flag_key="has_member_record_ids",
+        telehealth_flag_key="has_overlay_telehealth_only",
         session=session,
     )
     return phone_filter_by_name, runner
@@ -373,9 +426,10 @@ def make_phone_query_runner(
     overlay_cache_key: str,
     state_by_name: dict[str, Any],
     flag_key: str,
+    telehealth_flag_key: str | None = None,
     session: Any = None,
 ) -> Callable[[Callable[[], Any]], Any]:
-    """Return an async runner that retries phone-filter SQL without member_record_ids on 42703."""
+    """Return an async runner that retries phone-filter SQL without missing optional overlay columns."""
 
     async def _run(run_attempt: Callable[[], Any]) -> Any:
         if not is_phone_query:
@@ -385,6 +439,7 @@ def make_phone_query_runner(
             overlay_cache_key=overlay_cache_key,
             state_by_name=state_by_name,
             flag_key=flag_key,
+            telehealth_flag_key=telehealth_flag_key,
             session=session,
         )
 
@@ -402,6 +457,13 @@ async def execute_match_candidates_with_overlay_fallback(
     has_phone = bool(active_param_by_name.get("phone_digits"))
     if has_phone and "_has_overlay_member_record_ids" not in active_param_by_name:
         active_param_by_name["_has_overlay_member_record_ids"] = is_cached_overlay_member_column_present(
+            runner.overlay_cache_key,
+            session,
+            runner.fallback_columns,
+            runner.resolve_columns,
+        )
+    if has_phone and "_has_overlay_telehealth_only" not in active_param_by_name:
+        active_param_by_name["_has_overlay_telehealth_only"] = is_cached_overlay_telehealth_column_present(
             runner.overlay_cache_key,
             session,
             runner.fallback_columns,
@@ -426,6 +488,7 @@ async def execute_match_candidates_with_overlay_fallback(
         overlay_cache_key=runner.overlay_cache_key,
         state_by_name=active_param_by_name,
         flag_key="_has_overlay_member_record_ids",
+        telehealth_flag_key="_has_overlay_telehealth_only",
         session=session,
     )
     return await run_attempt(_attempt)
@@ -437,27 +500,42 @@ async def retry_without_overlay_member_column(
     overlay_cache_key: str,
     state_by_name: dict[str, Any],
     flag_key: str,
+    telehealth_flag_key: str | None = None,
     session: Any = None,
 ) -> Any:
-    """Retry a phone-filter query once without member_record_ids on SQLSTATE 42703."""
-    attempted_with_members = bool(state_by_name.get(flag_key, True))
+    """Retry a phone-filter query without missing optional overlay columns on SQLSTATE 42703."""
     use_savepoint = session is not None and callable(getattr(session, "begin_nested", None))
-    try:
-        async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
-            return await run_attempt()
-    except Exception as exc:
-        if not attempted_with_members or not is_undefined_member_column_error(exc):
+    for _ in range(3):
+        try:
+            async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
+                return await run_attempt()
+        except Exception as exc:
+            if bool(state_by_name.get(flag_key, True)) and is_undefined_member_column_error(exc):
+                mark_overlay_member_column_absent(overlay_cache_key, session)
+                state_by_name[flag_key] = False
+                continue
+            if (
+                telehealth_flag_key is not None
+                and bool(state_by_name.get(telehealth_flag_key, True))
+                and is_undefined_telehealth_column_error(exc)
+            ):
+                mark_overlay_telehealth_column_absent(overlay_cache_key, session)
+                state_by_name[telehealth_flag_key] = False
+                continue
             raise
-        mark_overlay_member_column_absent(overlay_cache_key, session)
-        state_by_name[flag_key] = False
-        async with provider_read_savepoint(session) if use_savepoint else contextlib.nullcontext():
-            return await run_attempt()
+    raise RuntimeError("Overlay phone retry loop exhausted")
 
 
 def mark_overlay_member_column_absent(overlay_cache_key: str, session: Any = None) -> None:
     """Cache missing member_record_ids strictly within a verified reader snapshot."""
     if _is_verified_reader_session(session):
         reader_metadata_set(session, "npi_overlay_has_member_ids", overlay_cache_key, False)
+
+
+def mark_overlay_telehealth_column_absent(overlay_cache_key: str, session: Any = None) -> None:
+    """Cache missing is_telehealth_only strictly within a verified reader snapshot."""
+    if _is_verified_reader_session(session):
+        reader_metadata_set(session, "npi_overlay_has_telehealth_only", overlay_cache_key, False)
 
 
 async def execute_overlay_query_with_fallback(

@@ -57,7 +57,7 @@ _OVERLAY_COLUMNS = (
     "state_name, state_code, postal_code, country_code, telephone_number, "
     "fax_number, phone_number, fax_number_digits, lat, long, formatted_address, "
     "formatted_address_version, formatted_address_source, address_precision, "
-    "source_updated_at, published_at, member_record_ids"
+    "source_updated_at, published_at, member_record_ids, is_telehealth_only"
 )
 
 
@@ -325,7 +325,8 @@ def _typed_overlay_select_sql(
         "COALESCE(stage_row.address_precision, 'street')::varchar(32) AS address_precision, "
         "stage_row.source_updated_at::timestamp AS source_updated_at, "
         f"COALESCE(stage_row.published_at, {published_at_fallback_sql})::timestamp AS published_at, "
-        f"stage_row.{OVERLAY_MEMBER_COLUMN}::varchar[] AS {OVERLAY_MEMBER_COLUMN} "
+        f"stage_row.{OVERLAY_MEMBER_COLUMN}::varchar[] AS {OVERLAY_MEMBER_COLUMN}, "
+        "COALESCE(stage_row.is_telehealth_only, false)::boolean AS is_telehealth_only "
         f"FROM ({collapsed_select_sql}) AS stage_row {archive_join_sql}"
         f"{where_clause}"
     )
@@ -338,10 +339,10 @@ def _rekey_source_subquery_sql(
     country_input: str,
     has_existing_members: bool,
 ) -> str:
-    """Recompute address keys, state codes, and formatted labels from incumbent overlay fields."""
+    """Recompute address keys, logical modality, state codes, and formatted labels from incumbent overlay fields."""
     inner_member_col = f", overlay.{OVERLAY_MEMBER_COLUMN}" if has_existing_members else ""
-    return (
-        "("
+    outer_member_col = f", rekeyed.{OVERLAY_MEMBER_COLUMN}" if has_existing_members else ""
+    inner_sql = (
         "SELECT overlay.source_record_id, overlay.source_id, overlay.last_seen_run_id, "
         "overlay.resource_type, overlay.resource_id, overlay.npi, "
         f"{batch_exprs.address_key_expr} AS address_key, "
@@ -353,9 +354,23 @@ def _rekey_source_subquery_sql(
         f"{batch_exprs.formatted_address_expr} AS formatted_address, "
         f"{ADDRESS_FORMAT_VERSION}::smallint AS formatted_address_version, "
         f"'{ADDRESS_FORMAT_SOURCE}'::varchar AS formatted_address_source, "
-        f"overlay.address_precision, overlay.source_updated_at, overlay.published_at{inner_member_col} "
+        f"overlay.address_precision, COALESCE(overlay.is_telehealth_only, false) AS is_telehealth_only, "
+        f"overlay.source_updated_at, overlay.published_at{inner_member_col} "
         f"FROM {target_ref} AS overlay {batch_exprs.batch_join_sql}"
-        ") AS src"
+    )
+    return (
+        "(SELECT rekeyed.source_record_id, rekeyed.source_id, rekeyed.last_seen_run_id, "
+        "rekeyed.resource_type, rekeyed.resource_id, rekeyed.npi, rekeyed.address_key, "
+        "rekeyed.first_line, rekeyed.second_line, rekeyed.city_name, rekeyed.state_name, "
+        "rekeyed.state_code, rekeyed.postal_code, rekeyed.country_code, "
+        "rekeyed.telephone_number, rekeyed.fax_number, rekeyed.phone_number, "
+        "rekeyed.fax_number_digits, rekeyed.lat, rekeyed.long, rekeyed.formatted_address, "
+        "rekeyed.formatted_address_version, rekeyed.formatted_address_source, rekeyed.address_precision, "
+        "BOOL_AND(rekeyed.is_telehealth_only) OVER ("
+        "PARTITION BY rekeyed.source_id, rekeyed.npi, rekeyed.address_key"
+        ") AS is_telehealth_only, "
+        f"rekeyed.source_updated_at, rekeyed.published_at{outer_member_col} "
+        f"FROM ({inner_sql}) AS rekeyed) AS src"
     )
 
 
@@ -486,7 +501,9 @@ def rekey_stage_constraints_sql(stage_ref: str) -> str:
         "ALTER COLUMN address_precision SET DEFAULT 'street', "
         "ALTER COLUMN address_precision SET NOT NULL, "
         "ALTER COLUMN published_at SET DEFAULT now(), "
-        "ALTER COLUMN published_at SET NOT NULL;"
+        "ALTER COLUMN published_at SET NOT NULL, "
+        "ALTER COLUMN is_telehealth_only SET DEFAULT false, "
+        "ALTER COLUMN is_telehealth_only SET NOT NULL;"
     )
 
 
@@ -800,6 +817,7 @@ async def _build_rekey_stage_rows(
                 await cancel_check()
             countries_normalized = await fhir._normalize_address_overlay_stage_countries(stage_ref)
             alias_metrics = await fhir._materialize_address_overlay_aliases(schema, stage_ref)
+            await overlay_batch._normalize_stage_telehealth_modality(fhir, stage_ref)
             archive_missing = await overlay_archive.archive_missing(fhir, schema, stage_ref)
             hydrate_metrics = await fhir._hydrate_address_overlay_stage_from_archive(schema, stage_ref, source_ids=None)
     except BaseException:

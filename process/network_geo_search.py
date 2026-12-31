@@ -84,12 +84,17 @@ PROVIDER_FACT_COLUMNS = (
 )
 ZIP5_VALID_COLUMN = "zip5_valid"
 SOURCE_COUNT_COLUMN = "source_count"
+TELEHEALTH_ONLY_COLUMN = "is_telehealth_only"
 SEARCH_COLUMNS = (*LEGACY_SEARCH_COLUMNS, "confidence_score")
 _REQUIRED_LOCATION_COLUMNS = (*SEARCH_COLUMNS, "city_name", "inferred_npi")
-_OPTIONAL_LOCATION_COLUMNS = ("county_fips", SOURCE_COUNT_COLUMN)
+_OPTIONAL_LOCATION_COLUMNS = ("county_fips", SOURCE_COUNT_COLUMN, TELEHEALTH_ONLY_COLUMN)
 _LOCATION_COLUMNS = (*_REQUIRED_LOCATION_COLUMNS, *_OPTIONAL_LOCATION_COLUMNS)
 _REQUIRED_ADDRESS_COLUMNS = ",".join("a." + compact_identifier(name) for name in _REQUIRED_LOCATION_COLUMNS)
-_ADDRESS_COLUMNS = _REQUIRED_ADDRESS_COLUMNS + ",county_fips::text AS county_fips,source_count::integer AS source_count"
+_ADDRESS_COLUMNS = (
+    _REQUIRED_ADDRESS_COLUMNS
+    + ",county_fips::text AS county_fips,source_count::integer AS source_count,"
+    + "COALESCE(is_telehealth_only,false)::boolean AS is_telehealth_only"
+)
 _PUBLIC_STAGED_COLUMNS = (*_LOCATION_COLUMNS, "geo", "canonical_network_ids", "max_network_score", "network_scores")
 _STAGED_COLUMNS = (*_PUBLIC_STAGED_COLUMNS, *LOO_CARRY_COLUMNS, *OFFICE_STAGED_CARRY_COLUMNS)
 _COLUMNS = (*_PUBLIC_STAGED_COLUMNS, *PROVIDER_FACT_COLUMNS, ZIP5_VALID_COLUMN, *OFFICE_KEY_COLUMNS)
@@ -145,6 +150,7 @@ def _descriptor(receipt):
         "zip5_valid_populated",
         "provider_facts_populated",
         "source_count_populated",
+        "telehealth_only_populated",
         "npi_input",
     }
     _require(
@@ -154,6 +160,7 @@ def _descriptor(receipt):
         and type(receipt.get("zip5_valid_populated", False)) is bool
         and type(receipt.get("provider_facts_populated", False)) is bool
         and type(receipt.get("source_count_populated", False)) is bool
+        and type(receipt.get("telehealth_only_populated", False)) is bool
         and ("npi_input" not in receipt or _is_valid_npi_input(receipt["npi_input"]))
         and receipt["contract"] in (CONTRACT, V2_CONTRACT, LEGACY_CONTRACT)
     )
@@ -390,6 +397,20 @@ async def _has_source_count_column(connection, layout) -> bool:
     return True
 
 
+async def _has_telehealth_only_column(connection, layout) -> bool:
+    """Return True when any compact address source relation exposes a boolean is_telehealth_only column."""
+    for relation in (layout.base, *((layout.custom,) if layout.custom is not None else ())):
+        present = await connection.fetchval(
+            "SELECT EXISTS(SELECT FROM pg_attribute WHERE attrelid=to_regclass($1::text) "
+            "AND attname=$2 AND attnum>0 AND NOT attisdropped AND atttypid='bool'::regtype)",
+            _qualified(relation),
+            TELEHEALTH_ONLY_COLUMN,
+        )
+        if present:
+            return True
+    return False
+
+
 def _artifact_batch_arms(layout, keyset_predicate, range_predicate, *, is_single_artifact):
     key_pages, memberships = [], []
     for index, artifact in enumerate(layout.artifacts, 2):
@@ -455,10 +476,10 @@ def _v2_single_artifact_batch_ctes(layout, columns, keyset_predicate, office_arm
 
 
 def _with_optional_geo_search_columns(rows: str) -> str:
-    """Use each source heap's own county_fips and source_count, or typed NULLs on older heaps."""
+    """Use each source heap's own county_fips, source_count, and is_telehealth_only, or typed defaults."""
     return (
-        "SELECT office.* FROM (VALUES (NULL::text,NULL::integer)) AS legacy(county_fips,source_count) "
-        f"CROSS JOIN LATERAL ({rows}) office"
+        "SELECT office.* FROM (VALUES (NULL::text,NULL::integer,FALSE::boolean)) "
+        f"AS legacy(county_fips,source_count,is_telehealth_only) CROSS JOIN LATERAL ({rows}) office"
     )
 
 
@@ -830,20 +851,79 @@ def _has_verified_full_ref_generations(
     return all(obs == ref_gens_before for obs in ref_observations)
 
 
-async def _build_or_carry_projection(
-    connection, copy_target, layout, *, has_source_count, predecessor_context, readiness_extras, projection_options
-):
+def _record_projection_readiness_extras(
+    readiness_extras: dict | None,
+    delta_chain_depth: int,
+    enrichment: dict,
+    *,
+    has_verified_ref_generations: bool,
+    ref_generations_by_importer,
+) -> None:
+    if readiness_extras is None:
+        return
+    readiness_extras["geo_search_delta_chain_depth"] = delta_chain_depth
+    if enrichment.get("loo_plan_summary") is not None:
+        readiness_extras["geo_search_loo_plan"] = enrichment["loo_plan_summary"]
+    if has_verified_ref_generations:
+        readiness_extras["geo_search_ref_generations_verified"] = True
+    if ref_generations_by_importer:
+        readiness_extras["geo_search_ref_generations"] = ref_generations_by_importer
+
+
+async def _build_full_geo_projection_with_refs(connection, copy_target, layout, readiness_extras, projection_options):
     from contextlib import nullcontext
 
     from process import network_phase_transactions as phases
-    from process.network_geo_search_delta import read_geo_ref_generations, try_build_incremental_geo_projection
+    from process.network_geo_search_delta import read_geo_ref_generations
     from process.network_geo_search_parallel import ref_generation_observation_scope
 
+    ref_gens_before, obs_scope = None, nullcontext([])
+    if readiness_extras is not None:
+        pinned_base_before = await phases.phase_address_heap(connection, layout.base)
+        ref_gens_before = await read_geo_ref_generations(connection, pinned_base_before.schema_name)
+        obs_scope = ref_generation_observation_scope(pinned_base_before.schema_name)
+    with obs_scope as ref_observations:
+        count, enrichment, has_populated_scores = await _build_projection(
+            connection, copy_target, layout, **projection_options
+        )
+    ref_generations_by_importer, has_verified_ref_generations = None, False
+    if readiness_extras is not None:
+        pinned_base_after = await phases.phase_address_heap(connection, layout.base)
+        ref_gens_after = await read_geo_ref_generations(connection, pinned_base_after.schema_name)
+        has_verified_ref_generations = _has_verified_full_ref_generations(
+            ref_gens_before, ref_gens_after, ref_observations, enrichment
+        )
+        if has_verified_ref_generations and ref_gens_after:
+            ref_generations_by_importer = ref_gens_after
+    return count, enrichment, has_populated_scores, ref_generations_by_importer, has_verified_ref_generations
+
+
+async def _build_or_carry_projection(
+    connection,
+    copy_target,
+    layout,
+    *,
+    has_source_count,
+    has_telehealth_only=False,
+    predecessor_context,
+    readiness_extras,
+    projection_options,
+):
+    """Build or incrementally carry the network geo search projection and record ref-generation provenance."""
+    from dataclasses import replace
+
+    from process.network_geo_search_delta import try_build_incremental_geo_projection
+
+    delta_context = (
+        replace(predecessor_context, has_telehealth_only=has_telehealth_only)
+        if predecessor_context is not None
+        else None
+    )
     delta_result = await try_build_incremental_geo_projection(
         connection,
         copy_target,
         layout,
-        predecessor_context=predecessor_context,
+        predecessor_context=delta_context,
         has_source_count=has_source_count,
         **projection_options,
     )
@@ -852,37 +932,37 @@ async def _build_or_carry_projection(
         ref_generations_by_importer = enrichment.get("ref_generations")
         has_verified_ref_generations = True
     else:
-        ref_gens_before = None
-        obs_scope = nullcontext([])
-        if readiness_extras is not None:
-            pinned_base_before = await phases.phase_address_heap(connection, layout.base)
-            ref_gens_before = await read_geo_ref_generations(connection, pinned_base_before.schema_name)
-            obs_scope = ref_generation_observation_scope(pinned_base_before.schema_name)
-        with obs_scope as ref_observations:
-            count, enrichment, has_populated_scores = await _build_projection(
-                connection, copy_target, layout, **projection_options
-            )
-        delta_chain_depth, ref_generations_by_importer, has_verified_ref_generations = 0, None, False
-        if readiness_extras is not None:
-            pinned_base_after = await phases.phase_address_heap(connection, layout.base)
-            ref_gens_after = await read_geo_ref_generations(connection, pinned_base_after.schema_name)
-            has_verified_ref_generations = _has_verified_full_ref_generations(
-                ref_gens_before, ref_gens_after, ref_observations, enrichment
-            )
-            if has_verified_ref_generations and ref_gens_after:
-                ref_generations_by_importer = ref_gens_after
-    if readiness_extras is not None:
-        readiness_extras["geo_search_delta_chain_depth"] = delta_chain_depth
-        if enrichment.get("loo_plan_summary") is not None:
-            readiness_extras["geo_search_loo_plan"] = enrichment["loo_plan_summary"]
-        if has_verified_ref_generations:
-            readiness_extras["geo_search_ref_generations_verified"] = True
-        if ref_generations_by_importer:
-            readiness_extras["geo_search_ref_generations"] = ref_generations_by_importer
+        delta_chain_depth = 0
+        (
+            count,
+            enrichment,
+            has_populated_scores,
+            ref_generations_by_importer,
+            has_verified_ref_generations,
+        ) = await _build_full_geo_projection_with_refs(
+            connection, copy_target, layout, readiness_extras, projection_options
+        )
+    _record_projection_readiness_extras(
+        readiness_extras,
+        delta_chain_depth,
+        enrichment,
+        has_verified_ref_generations=has_verified_ref_generations,
+        ref_generations_by_importer=ref_generations_by_importer,
+    )
     return count, enrichment, has_populated_scores
 
 
-def _build_geo_descriptor(copy_target, layout, indexes, *, count, has_populated_scores, has_source_count, enrichment):
+def _build_geo_descriptor(
+    copy_target,
+    layout,
+    indexes,
+    *,
+    count,
+    has_populated_scores,
+    has_source_count,
+    has_telehealth_only=False,
+    enrichment,
+):
     descriptor_by_field = {
         "contract": CONTRACT,
         "scope": {field: getattr(copy_target, field) for field in _SCOPE_FIELDS},
@@ -900,6 +980,8 @@ def _build_geo_descriptor(copy_target, layout, indexes, *, count, has_populated_
         descriptor_by_field["scores_populated"] = False
     if has_source_count:
         descriptor_by_field["source_count_populated"] = True
+    if has_telehealth_only:
+        descriptor_by_field["telehealth_only_populated"] = True
     if enrichment["zip5_valid_populated"]:
         descriptor_by_field["zip5_valid_populated"] = True
     if enrichment["provider_facts_populated"] and enrichment["npi_input"] is not None:
@@ -936,7 +1018,9 @@ async def prepare_network_geo_search(
         from process import network_phase_transactions as phases
 
         current_base = await phases.phase_address_heap(connection, layout.base)
-        has_source_count = await _has_source_count_column(connection, replace_compact_layout_base(layout, current_base))
+        pinned_layout = replace_compact_layout_base(layout, current_base)
+        has_source_count = await _has_source_count_column(connection, pinned_layout)
+        has_telehealth_only = await _has_telehealth_only_column(connection, pinned_layout)
         projection_options_by_name = {"index_pool": index_pool, "control_schema": control_schema}
         if concurrent_index_work is not None:
             projection_options_by_name["concurrent_index_work"] = concurrent_index_work
@@ -945,6 +1029,7 @@ async def prepare_network_geo_search(
             copy_target,
             layout,
             has_source_count=has_source_count,
+            has_telehealth_only=has_telehealth_only,
             predecessor_context=predecessor_context,
             readiness_extras=readiness_extras,
             projection_options=projection_options_by_name,
@@ -958,6 +1043,7 @@ async def prepare_network_geo_search(
             count=count,
             has_populated_scores=has_populated_scores,
             has_source_count=has_source_count,
+            has_telehealth_only=has_telehealth_only,
             enrichment=enrichment,
         )
         require_geo_search_index_records(indexes, descriptor_by_field)

@@ -60,8 +60,9 @@ def _parse_batch_request(body):
         type(native_batch) is not dict
         or not _BATCH_KEYS
         <= set(native_batch)
-        <= _BATCH_KEYS | {"min_address_sources", "min_address_score", "strict_address_score"}
+        <= _BATCH_KEYS | {"min_address_sources", "min_address_score", "strict_address_score", "include_telehealth"}
         or type(native_batch.get("address_limit")) is not int
+        or ("include_telehealth" in native_batch and type(native_batch["include_telehealth"]) is not bool)
     ):
         raise CustomImportReadRequestError("native batch is invalid")
     canonical_npis = native_batch.get("npis")

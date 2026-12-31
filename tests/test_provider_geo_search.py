@@ -414,6 +414,28 @@ async def test_projection_is_looked_up_only_for_unscoped_unified_reads(monkeypat
     @asynccontextmanager
     async def connection_scope():
         opened_scopes.append(True)
+        yield _Rows(
+            [(True,)],
+            [
+                (
+                    "provider_geo_search_g2",
+                    provider_geo_search.LAYOUT,
+                    True,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    False,
+                    True,
+                )
+            ],
+        )
+
+    @asynccontextmanager
+    async def legacy_connection_scope():
         yield _Rows([(True,)], [("provider_geo_search_g2", provider_geo_search.LAYOUT, True, False)])
 
     lookup_by_name = {"schema": "mrf", "include_service_locations": True}
@@ -423,8 +445,9 @@ async def test_projection_is_looked_up_only_for_unscoped_unified_reads(monkeypat
     assert opened_scopes == []
     monkeypatch.setattr(network_scope, "current_network_address_scope", lambda: None)
     assert await request_geo_search(connection_scope(), "mrf.entity_address_unified", **lookup_by_name) == (
-        ProviderGeoSearch('"mrf".provider_geo_search_g2')
+        ProviderGeoSearch('"mrf".provider_geo_search_g2', has_telehealth_only=True)
     )
+    assert await request_geo_search(legacy_connection_scope(), "mrf.entity_address_unified", **lookup_by_name) is None
 
 
 def test_bounded_continuation_reads_only_the_disc_up_to_the_batch_edge():
@@ -654,7 +677,12 @@ def _install_claims_projection_fakes(
         "pricing_provider_prescription_available": has_tables,
     }
     monkeypatch.setattr(npi, "_resolve_npi_filter_capabilities", AsyncMock(return_value=capabilities_by_name))
-    projection = ProviderGeoSearch('"mrf".provider_geo_search_g7', has_entity_type_code=True, has_address_score=True)
+    projection = ProviderGeoSearch(
+        '"mrf".provider_geo_search_g7',
+        has_entity_type_code=True,
+        has_address_score=True,
+        has_telehealth_only=True,
+    )
     monkeypatch.setattr(npi, "request_geo_search", AsyncMock(return_value=projection))
     return recorded_statements, bitmap_flags
 
@@ -863,7 +891,13 @@ def _install_paginate_geo_stub(monkeypatch):
     monkeypatch.setattr(
         npi,
         "request_geo_search",
-        AsyncMock(return_value=ProviderGeoSearch('"mrf".provider_geo_search_g7', has_zip5_valid=True)),
+        AsyncMock(
+            return_value=ProviderGeoSearch(
+                '"mrf".provider_geo_search_g7',
+                has_zip5_valid=True,
+                has_telehealth_only=True,
+            )
+        ),
     )
     return statements
 

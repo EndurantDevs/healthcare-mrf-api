@@ -32,6 +32,7 @@ from process.provider_geo_search import (
     STATE_INDEX_SUFFIX,
     STATE_TABLE,
     TABLE_NAME_PATTERN,
+    TELEHEALTH_ONLY_COLUMN,
     ZIP5_VALID_COLUMN,
     ZIP_INDEX_SUFFIX,
     geo_address_score_column_available,
@@ -39,6 +40,7 @@ from process.provider_geo_search import (
     geo_npi_index_available,
     geo_office_key_columns_available,
     geo_source_count_column_available,
+    geo_telehealth_only_column_available,
     geo_zip5_valid_column_available,
     input_keys_sql,
 )
@@ -71,6 +73,7 @@ class ProviderGeoSearch:
     has_zip_index: bool = False
     has_state_index: bool = False
     has_office_key: bool = False
+    has_telehealth_only: bool = False
 
     @property
     def has_facility_ownership(self) -> bool:
@@ -110,6 +113,7 @@ def _provider_geo_search_from_record(schema: str, state_record) -> ProviderGeoSe
         has_zip_index=is_available(8, LAYOUT_WITH_PRICING_INDEXES),
         has_state_index=is_available(9, LAYOUT_WITH_PRICING_INDEXES),
         has_office_key=is_available(10, LAYOUT_WITH_PUBLIC_ORIGIN),
+        has_telehealth_only=is_available(11, LAYOUT_WITH_PUBLIC_ORIGIN),
     )
 
 
@@ -154,7 +158,8 @@ async def current_provider_geo_search(
                        {geo_npi_index_available(relation, ZIP_INDEX_SUFFIX)} AS has_zip_index,
                        {geo_npi_index_available(relation, STATE_INDEX_SUFFIX)} AS has_state_index,
                        ((s.address_input = ({address_sql}) AND s.npi_input = ({npi_sql}))
-                        AND {geo_office_key_columns_available(relation)}) AS has_office_key
+                        AND {geo_office_key_columns_available(relation)}) AS has_office_key,
+                       {geo_telehealth_only_column_available(relation)} AS has_telehealth_only
                   FROM {state} AS s
                  WHERE s.is_current"""
         ),
@@ -165,6 +170,18 @@ async def current_provider_geo_search(
         legacy_layout=LEGACY_LAYOUT,
     )
     return _provider_geo_search_from_record(schema, current_rows[0]) if current_rows else None
+
+
+def usable_provider_geo_search_for_modality(
+    search: ProviderGeoSearch | None,
+    unified_cols: set[str] | frozenset[str] | None = None,
+) -> ProviderGeoSearch | None:
+    """Decline pre-modality geo projections lacking is_telehealth_only when physical filtering applies."""
+    if search is None or search.has_telehealth_only:
+        return search
+    if not unified_cols or TELEHEALTH_ONLY_COLUMN in unified_cols:
+        return None
+    return search
 
 
 def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> str | None:
@@ -184,6 +201,8 @@ def provider_geo_search_sql(search: ProviderGeoSearch | None, *clauses: str) -> 
         available_columns.add(ZIP5_VALID_COLUMN)
     if search.has_source_count:
         available_columns.add(SOURCE_COUNT_COLUMN)
+    if search.has_telehealth_only:
+        available_columns.add(TELEHEALTH_ONLY_COLUMN)
     return search.table_sql if used_columns <= available_columns else None
 
 
@@ -300,7 +319,9 @@ async def request_geo_search(connection_scope, address_table_sql: str, **lookup_
         return None
     async with connection_scope as connection:
         search = await current_provider_geo_search(connection, **lookup_by_name)
-    if scope is not None and (search is None or not search.has_public_origin):
+    if search is None or not search.has_telehealth_only:
+        return None
+    if scope is not None and not search.has_public_origin:
         return None
     return search
 
@@ -467,6 +488,7 @@ def nearby_search_fields(
         "search_has_npi_index": search.has_npi_index,
         "search_has_zip5_valid": search.has_zip5_valid,
         "search_has_office_key": search.has_office_key,
+        **({"search_has_telehealth_only": True} if search.has_telehealth_only else {}),
     }
 
 

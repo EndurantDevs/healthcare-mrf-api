@@ -592,6 +592,7 @@ async def test_resolve_scope_unfiltered_and_index_flags(monkeypatch):
         False,
         False,
         False,
+        False,
     )
 
 

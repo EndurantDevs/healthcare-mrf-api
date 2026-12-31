@@ -185,6 +185,7 @@ class _TestScoreCtx:
     has_provider_projection: bool
     has_provider_scores: bool
     has_facility_ownership: bool
+    has_telehealth_only: bool = False
 
 
 async def _noop_append_scores(*_args, **_kwargs):

@@ -112,6 +112,7 @@ def _base_count_address_clauses(
     include_service_locations: bool,
     has_etype: bool,
     has_inferred: bool,
+    has_telehealth_only: bool = False,
 ) -> list[str]:
     ep = npi_endpoint()
     address_clauses = [
@@ -127,18 +128,26 @@ def _base_count_address_clauses(
         ownership_table_sql = ep.po_npi.list_po_ownership_table(
             ctx.network_scope, address_table_sql, include_service_locations=include_service_locations
         )
+        score_sql = ep._list_address_score_filter_sql(
+            "c",
+            ctx.active_min_score,
+            filters_by_name,
+            has_score_column=include_service_locations,
+            explicit=ctx.score_explicit,
+            address_table_sql=ownership_table_sql,
+            has_entity_type=has_etype,
+            has_inferred_npi=has_inferred,
+        )
         address_clauses.append(
-            ep._list_address_score_filter_sql(
+            ep.telehealth_modality_sql(
                 "c",
-                ctx.active_min_score,
-                filters_by_name,
-                has_score_column=include_service_locations,
-                explicit=ctx.score_explicit,
-                address_table_sql=ownership_table_sql,
-                has_entity_type=has_etype,
-                has_inferred_npi=has_inferred,
+                include_telehealth=ctx.include_telehealth,
+                physical_score_sql=score_sql,
+                has_telehealth_column=has_telehealth_only,
             )
         )
+    elif has_telehealth_only and not ctx.include_telehealth:
+        address_clauses.append(ep.telehealth_modality_sql("c", include_telehealth=False, has_telehealth_column=True))
     if (ctx.import_context is not None or ctx.native_npis is not None) and (
         ctx.procedure_filter_unresolved or ctx.medication_filter_unresolved
     ):
@@ -200,6 +209,7 @@ async def _build_count_clause_state(
         include_service_locations=is_unified_search,
         has_etype=has_etype,
         has_inferred=has_inferred,
+        has_telehealth_only=bool(is_unified_search and ("is_telehealth_only" in available_cols)),
     )
     if taxonomy_filters and not use_loc_first:
         address_clauses.insert(0, "c.taxonomy_array && q.int_codes")
@@ -439,7 +449,13 @@ async def get_count(
             filters_by_name,
             state.address_clauses,
             len(state.taxonomy_filters),
-            bool(ctx.minimum or ctx.active_min_score or ctx.plan_member_sql),
+            bool(
+                ctx.minimum
+                or ctx.active_min_score
+                or ctx.plan_member_sql
+                or ctx.include_telehealth
+                or ctx.include_telehealth_explicit
+            ),
         )
         stats_count, updated_address_table_sql = await ep._resolve_network_count_or_address(
             ep.db, ctx.request_session, ctx.network_scope, state.address_table_sql, count_inputs, deadline=deadline
@@ -509,6 +525,7 @@ async def _build_classification_clause_state(
         include_service_locations=include_service_locations,
         has_etype=has_npi_etype,
         has_inferred=has_npi_inferred,
+        has_telehealth_only=bool(include_service_locations and ("is_telehealth_only" in available_cols)),
     )
     phone_cte, phone_join, dynamic_params = append_common_address_predicates(
         ctx,
@@ -599,6 +616,22 @@ async def get_classification_count_map(
     }
 
 
+async def _is_modality_sensitive_taxonomy_count(ctx: ListProvidersContext) -> bool:
+    ep = npi_endpoint()
+    if (
+        ctx.minimum
+        or ctx.active_min_score
+        or ctx.score_explicit
+        or ctx.include_telehealth
+        or "include_telehealth" in ctx.filters_by_name
+        or ctx.network_scope is not None
+    ):
+        return True
+    is_unified = ep._is_unified_address_table(ctx.ordinary_address_sql)
+    available_cols = await list_unified_cols(ctx, is_unified)
+    return bool(is_unified and "is_telehealth_only" in available_cols)
+
+
 async def count_rows(ctx: ListProvidersContext, *, deadline: Any = None) -> Any:
     """Dispatch exact, fast-path, or grouped taxonomy provider counts."""
     ep = npi_endpoint()
@@ -613,8 +646,8 @@ async def count_rows(ctx: ListProvidersContext, *, deadline: Any = None) -> Any:
         if not has_po_scope and has_insurance and not ctx.has_simple_filter:
             return await ep._fast_has_insurance_count(city, state, **count_options)
         if ctx.response_format == "all" or (
-            (ctx.minimum or ctx.active_min_score or ctx.network_scope is not None)
-            and ctx.response_format in {"full_taxonomy", "classification"}
+            ctx.response_format in {"full_taxonomy", "classification"}
+            and await _is_modality_sensitive_taxonomy_count(ctx)
         ):
             return await ctx.run_phone_query(lambda: get_classification_count_map(ctx, ctx.filters_by_name))
         if ctx.response_format in {"full_taxonomy", "classification"}:

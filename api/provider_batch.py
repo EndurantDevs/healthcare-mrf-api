@@ -16,7 +16,6 @@ from sqlalchemy import String, column, func, select, text, values
 
 from api.address_score_filter import (
     apply_score_fallback_meta,
-    filter_address_score_rows,
     is_strict_address_score,
     parse_min_address_score_with_flag,
     with_score_fallback_header,
@@ -48,6 +47,13 @@ from api.plan_scope_selection import (
     extract_batch_plan_scope,
 )
 from api.provider_profile_snapshot import provider_directory_snapshot_read
+from api.telehealth_filter import (
+    filter_telehealth_and_score_rows,
+    is_batch_json_telehealth_included,
+    is_batch_telehealth_included,
+    is_telehealth_included,
+    merge_batch_address_filter_args,
+)
 from process.custom_import.read_contracts import CustomImportReadUnavailableError
 
 _PAGE_KEYS = {"page", "page_size", "limit", "start", "offset"}
@@ -65,6 +71,7 @@ _CONTROL_KEYS = (
         "min_address_sources",
         "min_address_score",
         "strict_address_score",
+        "include_telehealth",
     }
 )
 
@@ -105,6 +112,7 @@ class BatchAddressFilterOptions:
     address_key: str | None = None
     address_site_key: str | None = None
     score_filter: AddressScoreFilterOptions | None = None
+    include_telehealth: bool = False
 
 
 def _build_batch_filter_options(
@@ -116,9 +124,8 @@ def _build_batch_filter_options(
     is_strict_score: bool = False,
     address_key: str | None = None,
     address_site_key: str | None = None,
+    include_telehealth: bool = False,
 ) -> BatchAddressFilterOptions | None:
-    if not minimum and not min_score and not address_key and not address_site_key:
-        return None
     score_filter = (
         AddressScoreFilterOptions(min_address_score=min_score, is_explicit=is_score_explicit, is_strict=is_strict_score)
         if min_score
@@ -130,6 +137,7 @@ def _build_batch_filter_options(
         address_key=address_key,
         address_site_key=address_site_key,
         score_filter=score_filter,
+        include_telehealth=include_telehealth,
     )
 
 
@@ -208,12 +216,14 @@ async def rank_batch_addresses(
         pre_score_sink.update(
             {identity: list(deduped_rows) for identity, deduped_rows in deduped_addresses_by_npi.items()}
         )
-    if score_filter is not None and score_filter.min_address_score is not None and score_filter.min_address_score > 0:
-        deduped_addresses_by_npi = filter_address_score_rows(
+    effective_min_score = score_filter.min_address_score if (score_filter and score_filter.min_address_score) else 0
+    if effective_min_score > 0 or not options.include_telehealth:
+        deduped_addresses_by_npi = filter_telehealth_and_score_rows(
             deduped_addresses_by_npi,
-            score_filter.min_address_score,
-            explicit=score_filter.is_explicit,
-            strict=score_filter.is_strict,
+            effective_min_score,
+            include_telehealth=options.include_telehealth,
+            explicit=bool(score_filter and score_filter.is_explicit),
+            strict=bool(score_filter and score_filter.is_strict),
             member_npis=source_members,
             fallback_floors_by_npi=_BATCH_SCORE_FALLBACK_FLOORS.get(),
         )
@@ -384,6 +394,8 @@ def _batch_shape_params(batch_params, native_args):
         if "strict_address_score" in batch_params and is_strict_score != bool(batch_params["strict_address_score"]):
             raise InvalidUsage("native batch address score options must agree")
         options_by_field["strict_address_score"] = is_strict_score
+    if "include_telehealth" in native_args:
+        options_by_field["include_telehealth"] = is_batch_telehealth_included(batch_params, native_args)
     npi._normalize_exact_npi(native_args.get("npi"))
     if npi._is_truthy_arg(native_args.get("debug"), default=False):
         options_by_field.update(include_sources=True, include_evidence=True)
@@ -402,14 +414,7 @@ async def read_native_batch(
     """Match every requested identity before paging successful native providers."""
 
     params = _batch_shape_params(batch_params, native_args)
-    if "min_address_sources" in params and "min_address_sources" not in native_args:
-        native_args = RequestParameters({**native_args, "min_address_sources": [str(params["min_address_sources"])]})
-    if "min_address_score" in params and "min_address_score" not in native_args:
-        native_args = RequestParameters({**native_args, "min_address_score": [str(params["min_address_score"])]})
-    if "strict_address_score" in params and "strict_address_score" not in native_args:
-        native_args = RequestParameters(
-            {**native_args, "strict_address_score": ["true" if params["strict_address_score"] else "false"]}
-        )
+    native_args = merge_batch_address_filter_args(params, native_args, RequestParameters)
     state = await _prepare_native_batch(params["npis"], native_args, session, import_context=import_context)
     state = _filter_batch_address_state(state, native_args)
     state = _qualify_native_batch_po_state(state, native_args)
@@ -506,12 +511,14 @@ def _apply_extra_info_score_filter(
     is_score_explicit: bool,
     is_strict_score: bool,
     member_npis: set[int],
+    include_telehealth: bool = False,
 ) -> tuple[dict[int, list[dict[str, Any]]], dict[int, int]]:
     fallback_floors_by_npi: dict[int, int] = {}
-    if min_score:
-        deduped_by_npi = filter_address_score_rows(
+    if min_score or not include_telehealth:
+        deduped_by_npi = filter_telehealth_and_score_rows(
             deduped_by_npi,
             min_score,
+            include_telehealth=include_telehealth,
             explicit=is_score_explicit,
             strict=is_strict_score,
             member_npis=member_npis,
@@ -533,6 +540,7 @@ async def _prepare_extra_info_batch(
     minimum = parse_min_address_sources(native_args)
     min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
     is_strict_score = is_strict_address_score(native_args)
+    include_telehealth = is_telehealth_included(native_args)
     base = await npi._fetch_npi_location_candidates_map(npis, session=session)
     if minimum or native_args.get("address_key") or native_args.get("address_site_key"):
         base = _select_batch_address_rows(base, native_args.get("address_key"), native_args.get("address_site_key"))
@@ -564,6 +572,7 @@ async def _prepare_extra_info_batch(
         is_score_explicit=is_score_explicit,
         is_strict_score=is_strict_score,
         member_npis=member_npis,
+        include_telehealth=include_telehealth,
     )
     return _NativeBatchState(
         details, addresses_by_npi, frozenset(member_npis), pre_score_by_npi, fallback_floors_by_npi
@@ -583,6 +592,7 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
     minimum = parse_min_address_sources(native_args)
     min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
     is_strict_score = is_strict_address_score(native_args)
+    include_telehealth = is_telehealth_included(native_args)
     filter_options = _build_batch_filter_options(
         minimum,
         min_score,
@@ -591,6 +601,7 @@ async def _prepare_native_batch(npis, native_args, session, *, import_context=No
         is_strict_score=is_strict_score,
         address_key=native_args.get("address_key"),
         address_site_key=native_args.get("address_site_key"),
+        include_telehealth=include_telehealth,
     )
     batch_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
     ranked, pre_score_by_npi, fallback_floors_by_npi = await _rank_batch_capturing_pre_score(
@@ -622,11 +633,13 @@ def _filter_batch_address_state(state, native_args):
     minimum = parse_min_address_sources(native_args)
     min_score, is_score_explicit = parse_min_address_score_with_flag(native_args)
     is_strict_score = is_strict_address_score(native_args)
+    include_telehealth = is_telehealth_included(native_args)
+    has_any_addresses = any(state.addresses.values())
     if (
         not address_key
         and not site_key
         and not minimum
-        and (not min_score or (not is_score_explicit and not any(state.addresses.values())))
+        and (not has_any_addresses or (include_telehealth and not min_score))
     ):
         return state
     selected = _select_batch_address_rows(
@@ -638,10 +651,11 @@ def _filter_batch_address_state(state, native_args):
     filtered = filter_address_source_rows(selected, minimum)
     dropped_score_npis: set[int] = set()
     pass_fallback_floors_by_npi: dict[int, int] = {}
-    if min_score:
-        filtered = filter_address_score_rows(
+    if min_score or not include_telehealth:
+        filtered = filter_telehealth_and_score_rows(
             filtered,
             min_score,
+            include_telehealth=include_telehealth,
             explicit=is_score_explicit,
             strict=is_strict_score,
             member_npis=dropped_score_npis,
@@ -1199,6 +1213,8 @@ def _optional_batch_filter_fields(raw_body: Mapping[str, Any]) -> dict[str, Any]
         )
     if "strict_address_score" in raw_body:
         fields_by_name["strict_address_score"] = is_strict_address_score(raw_body)
+    if "include_telehealth" in raw_body:
+        fields_by_name["include_telehealth"] = is_batch_json_telehealth_included(raw_body)
     return fields_by_name
 
 
@@ -1210,6 +1226,7 @@ def normalize_native_batch_request(raw_body: Any) -> dict[str, Any]:
         "min_address_sources",
         "min_address_score",
         "strict_address_score",
+        "include_telehealth",
         "npis",
         "address_limit",
         "address_offset",
@@ -1325,12 +1342,14 @@ async def _rank_and_promote_batch_addresses(
     """Rank, collapse, and canonically promote candidate addresses for a native batch request."""
     minimum = batch_params.get("min_address_sources", 0)
     min_score, is_score_explicit = parse_min_address_score_with_flag(batch_params)
+    include_telehealth = is_telehealth_included(batch_params)
     filter_options = _build_batch_filter_options(
         minimum,
         min_score,
         member_npis,
         is_score_explicit=is_score_explicit,
         is_strict_score=bool(batch_params.get("strict_address_score", False)),
+        include_telehealth=include_telehealth,
     )
     rank_kwargs_by_name: dict[str, Any] = {"filter_options": filter_options} if filter_options is not None else {}
     ranked_raw_by_npi, pre_score_by_npi, fallback_floors_by_npi = await _rank_batch_capturing_pre_score(

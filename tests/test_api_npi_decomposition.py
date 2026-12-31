@@ -82,11 +82,13 @@ def test_npi_subpackage_modules_import_cleanly() -> None:
 
 def test_should_bypass_provider_geo_search_contract() -> None:
     """Layout 8 projections bypass geo search for unified tables without facility ownership."""
-    legacy_search = SimpleNamespace(has_facility_ownership=False)
-    ownership_search = SimpleNamespace(has_facility_ownership=True)
+    legacy_search = SimpleNamespace(has_facility_ownership=False, has_telehealth_only=True)
+    ownership_search = SimpleNamespace(has_facility_ownership=True, has_telehealth_only=True)
+    pre_modality_search = SimpleNamespace(has_facility_ownership=True, has_telehealth_only=False)
 
     assert npi_endpoint._should_bypass_provider_geo_search(None, True, set(), 0) is False
     assert npi_endpoint._should_bypass_provider_geo_search(ownership_search, True, set(), 0) is False
+    assert npi_endpoint._should_bypass_provider_geo_search(pre_modality_search, True, set(), 0) is True
     assert npi_endpoint._should_bypass_provider_geo_search(legacy_search, False, set(), 0) is False
     assert npi_endpoint._should_bypass_provider_geo_search(legacy_search, True, {"npi"}, 0) is True
     assert npi_endpoint._should_bypass_provider_geo_search(legacy_search, True, {"npi"}, 45) is False

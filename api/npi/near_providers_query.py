@@ -20,6 +20,7 @@ from api.custom_import_provider_sql import ProviderImportQuery
 from api.match_candidate_parameters import _normalize_match_candidate_entity_type, _normalize_match_candidate_float
 from api.network_address_scope import (
     has_scoped_geo_search_address_scores,
+    has_scoped_geo_search_telehealth_only,
     scoped_address_parameters,
 )
 from api.npi import npi_endpoint
@@ -29,12 +30,17 @@ from api.npi_address_score_helpers import (
 )
 from api.provider_demographic_filters import normalize_provider_sex_code
 from api.provider_geo_cursor import decode_nearby_cursor as _decode_nearby_cursor
-from api.provider_geo_search import prepare_nearby_projection_filters, resolve_nearby_taxonomy_arrays
+from api.provider_geo_search import (
+    prepare_nearby_projection_filters,
+    resolve_nearby_taxonomy_arrays,
+    usable_provider_geo_search_for_modality,
+)
 from api.provider_geo_sql import canonical_zip_anchor_statement, nearby_extra_clauses
 from api.provider_geo_sql import normalize_state_filter as _normalize_state_filter
 from api.provider_list_sql import _address_zip5_filter, _extract_name_filters, _is_unified_address_table
 from api.provider_name_search_sql import nearby_name_filter_clause as _nearby_name_filter_clause
 from api.provider_name_search_sql import parse_provider_query as _parse_provider_query
+from api.telehealth_filter import reject_include_telehealth_param
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,6 +315,7 @@ def _parse_near_demographic_filters(args: Any) -> tuple[int | None, str | None]:
 
 def _parse_near_request_args(request: Any, args: Any, *, import_context: Any) -> _NearQueryInputs:
     ep = npi_endpoint()
+    reject_include_telehealth_param(args, request=request if args is getattr(request, "args", None) else None)
     minimum_sources = parse_min_address_sources(args)
     min_score, is_score_explicit = parse_min_address_score_with_flag(args)
     view_mode = str(args.get("view") or "").strip().lower()
@@ -655,6 +662,56 @@ async def _resolve_near_source_state(
     )
 
 
+def _has_near_telehealth_column(
+    state: _NearSourceState,
+    office_provider_search: Any,
+    *,
+    has_net_proj: bool,
+    has_prov_proj: bool,
+) -> bool:
+    if has_net_proj:
+        return has_scoped_geo_search_telehealth_only()
+    if has_prov_proj:
+        return bool(
+            office_provider_search is not None and getattr(office_provider_search, "has_telehealth_only", False)
+        )
+    if state.active_network_scope is not None:
+        manifest = getattr(state.active_network_scope, "manifest", None)
+        if getattr(manifest, "compact_layout", None) is not None:
+            return True
+        address_cols = getattr(manifest, "address_columns", None)
+        if address_cols is not None:
+            return "is_telehealth_only" in address_cols
+    return bool(state.is_unified_geo and ("is_telehealth_only" in state.unified_cols))
+
+
+def _build_near_score_filter_context(
+    inputs: _NearQueryInputs,
+    state: _NearSourceState,
+    office_provider_search: Any,
+    *,
+    has_net_proj: bool,
+    has_prov_proj: bool,
+) -> _NearbyScoreFilterContext:
+    return _NearbyScoreFilterContext(
+        min_score=inputs.min_score,
+        is_score_explicit=inputs.is_score_explicit,
+        address_table_sql=state.address_table_sql,
+        is_unified_geo=state.is_unified_geo,
+        has_network_projection=has_net_proj,
+        has_scoped_scores=has_scoped_geo_search_address_scores() if has_net_proj else False,
+        active_network_scope=state.active_network_scope if has_net_proj else None,
+        has_provider_projection=has_prov_proj,
+        has_provider_scores=bool(office_provider_search is not None and office_provider_search.has_address_score),
+        has_facility_ownership=bool(
+            office_provider_search is not None and office_provider_search.has_facility_ownership
+        ),
+        has_telehealth_only=_has_near_telehealth_column(
+            state, office_provider_search, has_net_proj=has_net_proj, has_prov_proj=has_prov_proj
+        ),
+    )
+
+
 async def _apply_near_projection_and_score_filters(
     inputs: _NearQueryInputs,
     state: _NearSourceState,
@@ -671,6 +728,9 @@ async def _apply_near_projection_and_score_filters(
     )
     plan_member_sql, office_provider_search = po_npi.prepare_nearby_po_filters(
         state.po_scope, state.extra_filters, state.plan_member_sql, state.provider_search, score_filter=po_geo_filter
+    )
+    office_provider_search = usable_provider_geo_search_for_modality(
+        office_provider_search, state.unified_cols if state.is_unified_geo else None
     )
     pre_extra = nearby_extra_clauses(state.extra_filters, plan_member_sql, state.plan_filter_position)[0]
     has_net_proj, has_prov_proj, source_shift = prepare_nearby_projection_filters(
@@ -691,24 +751,10 @@ async def _apply_near_projection_and_score_filters(
         },
     )
     plan_pos = state.plan_filter_position + source_shift
-    await _append_nearby_score_and_ownership_filters(
-        state.extra_filters,
-        _NearbyScoreFilterContext(
-            min_score=inputs.min_score,
-            is_score_explicit=inputs.is_score_explicit,
-            address_table_sql=state.address_table_sql,
-            is_unified_geo=state.is_unified_geo,
-            has_network_projection=has_net_proj,
-            has_scoped_scores=has_scoped_geo_search_address_scores() if has_net_proj else False,
-            active_network_scope=state.active_network_scope if has_net_proj else None,
-            has_provider_projection=has_prov_proj,
-            has_provider_scores=bool(office_provider_search is not None and office_provider_search.has_address_score),
-            has_facility_ownership=bool(
-                office_provider_search is not None and office_provider_search.has_facility_ownership
-            ),
-        ),
-        state.unified_cols,
+    score_ctx = _build_near_score_filter_context(
+        inputs, state, office_provider_search, has_net_proj=has_net_proj, has_prov_proj=has_prov_proj
     )
+    await _append_nearby_score_and_ownership_filters(state.extra_filters, score_ctx, state.unified_cols)
     extra_clause, legacy_page_clauses = nearby_extra_clauses(state.extra_filters, plan_member_sql, plan_pos)
     return plan_member_sql, office_provider_search, extra_clause, legacy_page_clauses, po_geo_filter, plan_pos
 

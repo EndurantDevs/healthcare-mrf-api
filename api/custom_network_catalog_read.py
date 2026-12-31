@@ -13,6 +13,8 @@ from uuid import UUID
 
 from sanic.exceptions import Forbidden, NotFound, SanicException, ServiceUnavailable
 
+from api.telehealth_filter import telehealth_modality_sql
+
 if TYPE_CHECKING:
     from api.custom_network_read_scope import CustomNetworkReadScope, PinnedCustomNetwork
 
@@ -36,6 +38,7 @@ class CustomProvidersQuery:
     limit: int = 50
     offset: int = 0
     membership_level: str = "office"
+    include_telehealth: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -631,28 +634,7 @@ def _format_provider_level_member(member_row: Mapping[str, Any]) -> dict[str, An
     }
 
 
-def _custom_db_office_branch_sql(
-    custom_scope: CustomNetworkReadScope,
-    db_nets: Sequence[PinnedCustomNetwork],
-    min_address_sources: int,
-    query_params: list[Any],
-) -> str:
-    db_ids_pos = len(query_params) + 1
-    query_params.append([n.network_id for n in db_nets])
-    db_vers_pos = len(query_params) + 1
-    query_params.append([n.version for n in db_nets])
-    min_src_clause = ""
-    if int(min_address_sources or 0) > 0:
-        min_src_pos = len(query_params) + 1
-        query_params.append(int(min_address_sources))
-        min_src_clause = f"\n               AND COALESCE(b.source_count, 0) >= ${min_src_pos}::integer"
-    shadow_rel = custom_scope.custom_shadow_relation_sql
-    shadow_clause = (
-        f"\n               AND NOT EXISTS (SELECT 1 FROM {shadow_rel} AS _sh WHERE _sh.location_key = b.location_key)"
-        if shadow_rel is not None
-        else ""
-    )
-    return f"""
+_CUSTOM_DB_OFFICE_BRANCH_SQL = """
             SELECT b.npi::bigint AS npi,
                    b.address_key::uuid AS address_key,
                    b.address_key::uuid AS location_id,
@@ -666,10 +648,10 @@ def _custom_db_office_branch_sql(
                    CASE WHEN b.lat BETWEEN -90 AND 90 AND b.long BETWEEN -180 AND 180 THEN b.lat::double precision END AS lat,
                    CASE WHEN b.lat BETWEEN -90 AND 90 AND b.long BETWEEN -180 AND 180 THEN b.long::double precision END AS long,
                    0 AS _arm
-              FROM {custom_scope.base_relation_sql} AS b
-             WHERE b.row_origin IN {_scope_module()._PUBLIC_ROW_ORIGINS_SQL}
+              FROM {base_relation_sql} AS b
+             WHERE b.row_origin IN {public_origins_sql}
                AND b.type IN ('primary', 'secondary', 'practice', 'site')
-               AND (b.confidence_score IS NULL OR b.confidence_score >= 45)
+               AND ({modality_clause})
                AND b.npi IS NOT NULL
                AND b.address_key IS NOT NULL
                AND b.address_key <> '00000000-0000-0000-0000-000000000000'::uuid
@@ -690,6 +672,47 @@ def _custom_db_office_branch_sql(
                    WHERE m.npi = b.npi
                )
             """
+
+
+def _custom_db_office_branch_sql(
+    custom_scope: CustomNetworkReadScope,
+    db_nets: Sequence[PinnedCustomNetwork],
+    min_address_sources: int,
+    query_params: list[Any],
+    *,
+    include_telehealth: bool = False,
+) -> str:
+    """Build the DB-backed custom-network office branch SQL with modality filtering."""
+    db_ids_pos = len(query_params) + 1
+    query_params.append([n.network_id for n in db_nets])
+    db_vers_pos = len(query_params) + 1
+    query_params.append([n.version for n in db_nets])
+    min_src_clause = ""
+    if int(min_address_sources or 0) > 0:
+        min_src_pos = len(query_params) + 1
+        query_params.append(int(min_address_sources))
+        min_src_clause = f"\n               AND COALESCE(b.source_count, 0) >= ${min_src_pos}::integer"
+    shadow_rel = custom_scope.custom_shadow_relation_sql
+    shadow_clause = (
+        f"\n               AND NOT EXISTS (SELECT 1 FROM {shadow_rel} AS _sh WHERE _sh.location_key = b.location_key)"
+        if shadow_rel is not None
+        else ""
+    )
+    modality_clause = telehealth_modality_sql(
+        "b",
+        include_telehealth=include_telehealth,
+        physical_score_sql="b.confidence_score IS NULL OR b.confidence_score >= 45",
+        has_telehealth_column=custom_scope.has_telehealth_only,
+    )
+    return _CUSTOM_DB_OFFICE_BRANCH_SQL.format(
+        base_relation_sql=custom_scope.base_relation_sql,
+        public_origins_sql=_scope_module()._PUBLIC_ROW_ORIGINS_SQL,
+        modality_clause=modality_clause,
+        min_src_clause=min_src_clause,
+        shadow_clause=shadow_clause,
+        db_ids_pos=db_ids_pos,
+        db_vers_pos=db_vers_pos,
+    )
 
 
 def _custom_csv_office_branch_sql(
@@ -832,7 +855,15 @@ async def _read_office_level_custom_members(
     ]
     branch_sqls: list[str] = []
     if db_nets:
-        branch_sqls.append(_custom_db_office_branch_sql(custom_scope, db_nets, query.min_address_sources, query_params))
+        branch_sqls.append(
+            _custom_db_office_branch_sql(
+                custom_scope,
+                db_nets,
+                query.min_address_sources,
+                query_params,
+                include_telehealth=query.include_telehealth,
+            )
+        )
     if loc_nets:
         branch_sqls.append(_custom_csv_office_branch_sql(loc_nets, query_params))
     if not branch_sqls:
@@ -864,7 +895,15 @@ def build_custom_identities_cte(
     query_params: list[Any] = [None, loc_uuid_filter, query.lat, query.long, query.radius_miles]
     branch_sqls: list[str] = []
     if db_nets:
-        branch_sqls.append(_custom_db_office_branch_sql(custom_scope, db_nets, query.min_address_sources, query_params))
+        branch_sqls.append(
+            _custom_db_office_branch_sql(
+                custom_scope,
+                db_nets,
+                query.min_address_sources,
+                query_params,
+                include_telehealth=query.include_telehealth,
+            )
+        )
     if loc_nets:
         branch_sqls.append(_custom_csv_office_branch_sql(loc_nets, query_params))
     if not branch_sqls:

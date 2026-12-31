@@ -109,6 +109,8 @@ class _CorroborationAvailability:
     has_source_stats_avg_other_col: bool = False
     captive_buildings_exists: bool = False
     has_captive_buildings_table: bool = False
+    has_overlay_telehealth_only_col: bool = False
+    has_stage_telehealth_only_col: bool = False
     named_dataset_headers: tuple[payer_corroboration.EndpointDatasetHeader, ...] = ()
 
 
@@ -135,7 +137,9 @@ def _evidence_keyed_cte_sql(db_schema: str, evidence_table: str, evidence_shard:
             zip_key,
             country_key,
             address_sources,
-            source_record_ids
+            source_record_ids,
+            is_mail_type,
+            telehealth_vote
           FROM {db_schema}.{evidence_table}
          WHERE evidence_shard = {int(evidence_shard)}
     ),"""
@@ -153,7 +157,8 @@ def _evidence_sources_cte_sql() -> str:
             k.state_key,
             k.zip_key,
             k.country_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT src.src ORDER BY src.src), NULL)::varchar[] AS evidence_sources
+            ARRAY_REMOVE(ARRAY_AGG(DISTINCT src.src ORDER BY src.src) FILTER (WHERE NOT k.is_mail_type), NULL)::varchar[] AS evidence_sources,
+            COALESCE(BOOL_AND(k.telehealth_vote), false)::boolean AS evidence_telehealth_only
           FROM keyed AS k
           LEFT JOIN LATERAL unnest(COALESCE(k.address_sources, ARRAY[]::varchar[])) AS src(src) ON TRUE
          GROUP BY
@@ -180,7 +185,7 @@ def _evidence_records_cte_sql() -> str:
             k.state_key,
             k.zip_key,
             k.country_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT rid.rid ORDER BY rid.rid), NULL)::varchar[] AS evidence_record_ids
+            ARRAY_REMOVE(ARRAY_AGG(DISTINCT rid.rid ORDER BY rid.rid) FILTER (WHERE NOT k.is_mail_type), NULL)::varchar[] AS evidence_record_ids
           FROM keyed AS k
           LEFT JOIN LATERAL unnest(COALESCE(k.source_record_ids, ARRAY[]::varchar[])) AS rid(rid) ON TRUE
          GROUP BY
@@ -199,7 +204,8 @@ def _evidence_update_sql(db_schema: str, evidence_table: str) -> str:
     return f"""
     UPDATE {db_schema}.{evidence_table} AS e
        SET evidence_sources = COALESCE(se.evidence_sources, ARRAY[]::varchar[]),
-           evidence_record_ids = COALESCE(re.evidence_record_ids, ARRAY[]::varchar[])
+           evidence_record_ids = COALESCE(re.evidence_record_ids, ARRAY[]::varchar[]),
+           evidence_telehealth_only = COALESCE(se.evidence_telehealth_only, false)
       FROM source_evidence AS se
       LEFT JOIN record_evidence AS re
         ON re.entity_type = se.entity_type
@@ -1078,6 +1084,36 @@ async def _resolve_named_headers(
     return await _discover_named_headers(request.db_schema, callbacks)
 
 
+async def _optional_corroboration_column_flags(
+    db_schema: str,
+    stage_table: str,
+    *,
+    has_overlay: bool,
+    has_source: bool,
+    has_dataset: bool,
+    callbacks: PayerCorroborationCallbacks,
+) -> dict[str, bool]:
+    has_col = callbacks.has_table_column
+    return {
+        "has_overlay_premise": has_overlay
+        and await has_col(db_schema, "provider_directory_address_overlay", "premise_key"),
+        "has_overlay_published_at": has_overlay
+        and await has_col(db_schema, "provider_directory_address_overlay", "published_at"),
+        "has_overlay_telehealth_only_col": has_overlay
+        and await has_col(db_schema, "provider_directory_address_overlay", "is_telehealth_only"),
+        "has_dataset_acquisition_root": has_dataset
+        and await has_col(db_schema, "provider_directory_endpoint_dataset", "acquisition_root_run_id"),
+        "has_eligible_col": has_source
+        and await has_col(db_schema, "provider_directory_source", "corroboration_eligible"),
+        "has_first_party_operator_col": has_source
+        and await has_col(db_schema, "provider_directory_source", "is_first_party_operator"),
+        "has_global_logit_col": await has_col(db_schema, stage_table, "global_logit"),
+        "has_building_key_col": await has_col(db_schema, stage_table, "building_key"),
+        "has_entity_subtype_col": await has_col(db_schema, stage_table, "entity_subtype"),
+        "has_stage_telehealth_only_col": await has_col(db_schema, stage_table, "is_telehealth_only"),
+    }
+
+
 async def _resolve_corroboration_availability(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
@@ -1097,27 +1133,25 @@ async def _resolve_corroboration_availability(
     stage_l2, overlay_l2, mrf_l2, hospital_l2 = await _second_line_column_flags(
         db_schema, request.stage_table, has_overlay, has_mrf, has_hospital, callbacks
     )
-    has_col = callbacks.has_table_column
+    optional_cols = await _optional_corroboration_column_flags(
+        db_schema,
+        request.stage_table,
+        has_overlay=has_overlay,
+        has_source=has_source,
+        has_dataset=has_dataset,
+        callbacks=callbacks,
+    )
     return _CorroborationAvailability(
         has_overlay=has_overlay,
         has_source=has_source,
         has_dataset=has_dataset,
         has_archive=has_archive,
         has_mrf_evidence=has_mrf,
-        has_mrf_year=has_mrf and await has_col(db_schema, "mrf_address_evidence", "year"),
+        has_mrf_year=has_mrf and await callbacks.has_table_column(db_schema, "mrf_address_evidence", "year"),
         has_registry=await _has_registry_tables(has_mrf, db_schema, callbacks),
         has_hospital=has_hospital,
         overlay_physical=overlay_physical,
         archive_physical=archive_physical,
-        has_overlay_premise=has_overlay
-        and await has_col(db_schema, "provider_directory_address_overlay", "premise_key"),
-        has_overlay_published_at=has_overlay
-        and await has_col(db_schema, "provider_directory_address_overlay", "published_at"),
-        has_dataset_acquisition_root=has_dataset
-        and await has_col(db_schema, "provider_directory_endpoint_dataset", "acquisition_root_run_id"),
-        has_eligible_col=has_source and await has_col(db_schema, "provider_directory_source", "corroboration_eligible"),
-        has_first_party_operator_col=has_source
-        and await has_col(db_schema, "provider_directory_source", "is_first_party_operator"),
         source_stats_exists=stats_exists,
         has_source_stats_table=has_stats,
         has_source_stats_v8_cols=has_v8_cols,
@@ -1126,9 +1160,6 @@ async def _resolve_corroboration_availability(
         has_source_stats_avg_other_col=has_avg_other_col,
         captive_buildings_exists=captive_exists,
         has_captive_buildings_table=has_captive,
-        has_global_logit_col=await has_col(db_schema, request.stage_table, "global_logit"),
-        has_building_key_col=await has_col(db_schema, request.stage_table, "building_key"),
-        has_entity_subtype_col=await has_col(db_schema, request.stage_table, "entity_subtype"),
         has_stage_second_line_col=stage_l2,
         has_overlay_second_line_col=overlay_l2,
         has_mrf_second_line_col=mrf_l2,
@@ -1137,6 +1168,7 @@ async def _resolve_corroboration_availability(
         has_npi_taxonomy_table=await _has_npi_taxonomy_table(db_schema, callbacks),
         has_addr_canon_function=await _has_addr_canon_function(db_schema, callbacks),
         named_dataset_headers=await _resolve_named_headers(request, has_source, callbacks),
+        **optional_cols,
     )
 
 
@@ -1194,6 +1226,8 @@ def _office_alias_query(request: PayerCorroborationRequest, availability: _Corro
         has_stage_second_line=getattr(availability, "has_stage_second_line_col", False),
         has_overlay_second_line=getattr(availability, "has_overlay_second_line_col", False),
         has_mrf_second_line=getattr(availability, "has_mrf_second_line_col", False),
+        has_stage_telehealth_only=getattr(availability, "has_stage_telehealth_only_col", False),
+        has_overlay_telehealth_only=getattr(availability, "has_overlay_telehealth_only_col", False),
     )
     return payer_corroboration.score_aliases_sql(request.db_schema, request.stage_table, config=config)
 
@@ -1291,6 +1325,8 @@ def _build_rust_corroboration_config(
         has_hospital_second_line=getattr(availability, "has_hospital_second_line_col", False),
         has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
         has_npi_taxonomy=getattr(availability, "has_npi_taxonomy_table", False),
+        has_overlay_telehealth_only=getattr(availability, "has_overlay_telehealth_only_col", False),
+        has_stage_telehealth_only=getattr(availability, "has_stage_telehealth_only_col", False),
         named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         shards=runtime.shards,
         is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
@@ -1392,6 +1428,7 @@ async def _load_corroboration_pairs(
             overlay_table=availability.overlay_physical,
             alias_table=runtime.alias_table,
             has_second_line_column=getattr(availability, "has_overlay_second_line_col", False),
+            has_overlay_telehealth_only=getattr(availability, "has_overlay_telehealth_only_col", False),
             named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         )
         fhir_source = payer_corroboration.fhir_observations(request.db_schema, fhir_config)
@@ -1548,6 +1585,7 @@ def _build_shard_sql_config(
         has_second_line_column=getattr(availability, "has_stage_second_line_col", False),
         has_npi_registry_dates=getattr(availability, "has_npi_registry_dates", False),
         has_npi_taxonomy_table=getattr(availability, "has_npi_taxonomy_table", False),
+        has_telehealth_only_column=getattr(availability, "has_stage_telehealth_only_col", False),
         recent_cutoff_iso=date_cutoffs.recent_cutoff_iso,
         stale_primary_cutoff_iso=date_cutoffs.stale_primary_cutoff_iso,
         recent_12m_cutoff_iso=date_cutoffs.recent_12m_cutoff_iso,
@@ -1732,6 +1770,38 @@ async def _load_phase_snapshots(
     return stats_snapshot_json, captive_snapshot_json
 
 
+async def _enforce_virtual_only_stage_scores(
+    request: PayerCorroborationRequest,
+    availability: _CorroborationAvailability,
+) -> None:
+    """Force zero physical score and credits on every virtual-only stage row across all entity types."""
+    if not getattr(availability, "has_stage_telehealth_only_col", False):
+        return
+    assignments = [
+        "confidence_score = 0",
+        "confidence_tier = 1",
+        "distinct_payer_count = 0",
+        "distinct_fhir_payer_count = 0",
+        "distinct_mrf_only_payer_count = 0",
+        "fhir_payer_credit = 0.0",
+        "mrf_only_payer_credit = 0.0",
+    ]
+    diffs = [
+        "confidence_score IS DISTINCT FROM 0",
+        "confidence_tier IS DISTINCT FROM 1",
+        "distinct_payer_count IS DISTINCT FROM 0",
+    ]
+    if getattr(availability, "has_global_logit_col", False):
+        assignments.append("global_logit = -15.0")
+        diffs.append("global_logit IS DISTINCT FROM -15.0")
+    if getattr(availability, "has_payer_logits_col", False):
+        assignments.append("payer_positive_logits = '{}'::jsonb")
+    await preparation_admission.tuned_status(
+        f"UPDATE {request.db_schema}.{request.stage_table} SET {', '.join(assignments)} "
+        f"WHERE COALESCE(is_telehealth_only, false) AND ({' OR '.join(diffs)});"
+    )
+
+
 async def run_payer_corroboration_phase(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
@@ -1771,6 +1841,7 @@ async def run_payer_corroboration_phase(
             source_stats_snapshot_json=stats_snapshot_json,
             captive_buildings_snapshot_json=captive_snapshot_json,
         )
+        await _enforce_virtual_only_stage_scores(request, availability)
         return
 
     async with _office_alias_table(request, availability, runtime):
@@ -1782,6 +1853,7 @@ async def run_payer_corroboration_phase(
             source_stats_snapshot_json=stats_snapshot_json,
             captive_buildings_snapshot_json=captive_snapshot_json,
         )
+    await _enforce_virtual_only_stage_scores(request, availability)
 
 
 async def _run_sql_corroboration(

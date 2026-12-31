@@ -58,6 +58,7 @@ _RAW_STAGE_COLUMNS_SQL = f"""
         source_record_id varchar,
         address_key uuid,
         address_is_aliased boolean NOT NULL DEFAULT false,
+        is_telehealth_only boolean,
         premise_key uuid,
         archive_identity_version varchar(16) NOT NULL DEFAULT '{ARCHIVE_IDENTITY_VERSION}',
         address_precision varchar(32) NOT NULL DEFAULT 'unknown',
@@ -139,6 +140,7 @@ def insert_raw_header_sql(
         address_source,
         source_record_id,
         address_key,
+        is_telehealth_only,
         checksum
     )"""
 
@@ -200,7 +202,8 @@ def insert_raw_sanitized_sql(*, native_prepared: bool = False) -> str:
             address_source::varchar AS address_source,
             source_record_id::varchar AS source_record_id,
             updated_at::timestamp AS updated_at,
-            address_key::uuid AS address_key{prepared_columns}
+            address_key::uuid AS address_key,
+            is_telehealth_only::boolean AS is_telehealth_only{prepared_columns}
           FROM base_rows
     ),"""
 
@@ -257,6 +260,7 @@ def insert_raw_normalized_sql(*, native_prepared: bool = False) -> str:
             source_record_id,
             updated_at,
             address_key,
+            is_telehealth_only,
             {checksum} AS checksum
           FROM sanitized
     )"""
@@ -309,6 +313,7 @@ def insert_raw_select_sql() -> str:
         address_source,
         source_record_id,
         address_key,
+        is_telehealth_only,
         checksum
       FROM normalized;
     """

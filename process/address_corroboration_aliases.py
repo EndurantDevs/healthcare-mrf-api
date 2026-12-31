@@ -19,6 +19,8 @@ class AliasSqlConfig:
     has_stage_second_line: bool = False
     has_overlay_second_line: bool = False
     has_mrf_second_line: bool = False
+    has_stage_telehealth_only: bool = False
+    has_overlay_telehealth_only: bool = False
 
 
 def _spelling_keys(source: str) -> str:
@@ -32,9 +34,10 @@ def _stage_candidates(schema: str, stage: str, scope: str, config: AliasSqlConfi
     npi = "COALESCE(t.npi, t.inferred_npi)"
     second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
     not_mailbox = v9.payer_not_mailbox_sql(schema, "t.first_line", second_line)
+    not_telehealth = " AND NOT COALESCE(t.is_telehealth_only, false)" if config.has_stage_telehealth_only else ""
     eligible = f"""t.entity_type = 'npi' AND {npi} IS NOT NULL AND t.address_key IS NOT NULL
               AND t.address_precision = 'street' AND LOWER(COALESCE(t.type, '')) <> 'mail'
-              AND {not_mailbox}"""
+              AND {not_mailbox}{not_telehealth}"""
     return f"""
     variant_offices AS MATERIALIZED (
         SELECT {npi} AS npi, t.address_key,
@@ -70,6 +73,7 @@ def _clinician_inputs(schema: str, stage: str, scope: str, config: AliasSqlConfi
     # IS TRUE keeps membership as a hashed subquery even when the planner estimates only one office.
     second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
     not_mailbox = v9.payer_not_mailbox_sql(schema, "t.first_line", second_line)
+    not_telehealth = " AND NOT COALESCE(t.is_telehealth_only, false)" if config.has_stage_telehealth_only else ""
     return f"""
     grouped_offices AS MATERIALIZED (
         SELECT npi, ARRAY_AGG(ROW(address_key, premise_key, members)) AS offices
@@ -81,7 +85,7 @@ def _clinician_inputs(schema: str, stage: str, scope: str, config: AliasSqlConfi
                              COALESCE(NULLIF(t.zip5, ''), t.postal_code)::text)) AS spellings
         FROM {schema}.{stage} AS t {scope}
         WHERE t.entity_type = 'npi' AND LOWER(COALESCE(t.type, '')) <> 'mail'
-          AND {not_mailbox}
+          AND {not_mailbox}{not_telehealth}
           AND (COALESCE(t.npi, t.inferred_npi) IN (SELECT npi FROM grouped_offices)) IS TRUE
         GROUP BY COALESCE(t.npi, t.inferred_npi) ORDER BY 1
     )"""
@@ -97,10 +101,13 @@ def _observation_rows(schema: str, config: AliasSqlConfig) -> str:
         premise = "f.premise_key" if config.has_overlay_premise_key else "NULL::uuid"
         ov_l2 = "f.second_line::text" if config.has_overlay_second_line else "NULL::text"
         ov_not_mailbox = v9.payer_not_mailbox_sql(schema, "f.first_line", ov_l2)
+        ov_not_telehealth = (
+            " AND NOT COALESCE(f.is_telehealth_only, false)" if config.has_overlay_telehealth_only else ""
+        )
         rows.append(f"""
             SELECT n.npi, f.address_key, {premise}, f.first_line, {ov_l2}, f.postal_code
             FROM clinicians AS n JOIN {schema}.{config.overlay_table} AS f ON f.npi = n.npi
-            WHERE {ov_not_mailbox}""")
+            WHERE {ov_not_mailbox}{ov_not_telehealth}""")
     if config.has_mrf_evidence:
         mrf_l2 = "m.second_line::text" if config.has_mrf_second_line else "NULL::text"
         mrf_not_mailbox = v9.payer_not_mailbox_sql(schema, "m.first_line", mrf_l2)

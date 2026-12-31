@@ -4,6 +4,7 @@
 from process import entity_address_candidate_preparation as preparation
 from process.network_cms_provider_identity import cms_provider_sql_fields
 from process.provider_directory_named_edition import address_source_relations
+from process.telehealth_location_modality import location_json_telehealth_only_sql
 
 CMS_OFFICE_READ_TABLES = (
     "provider_directory_cms_npd_resource_witness",
@@ -96,7 +97,8 @@ SELECT 'provider_directory'::varchar AS entity_type,provider_id::varchar AS enti
  NULL::varchar AS place_id,{address_key} AS address_key,{updated_at} AS updated_at,
  'provider_directory_fhir'::varchar AS address_source,
  ('provider_directory_fhir:cms_typed:cms-npd:'||encode(sha256(convert_to(jsonb_build_array(dataset_id,release_id,resource_type,resource_id,
- payload_hash,provider_id,site_id)::text,'UTF8')),'hex'))::varchar AS source_record_id
+ payload_hash,provider_id,site_id)::text,'UTF8')),'hex'))::varchar AS source_record_id,
+ ({telehealth_only})::boolean AS is_telehealth_only
 FROM checked OFFSET (SELECT accepted FROM complete)
 """
 
@@ -177,5 +179,6 @@ def cms_typed_office_source(native, schema, available, *, source_ids=None, run_i
             updated_at=preparation.semantic_now_sql()
             if preparation.current() or is_virtual
             else "published_at::timestamp",
+            telehealth_only=location_json_telehealth_only_sql("office", payload_expr="payload"),
         )
     )

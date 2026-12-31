@@ -245,6 +245,46 @@ def _apply_relative_score_band(
     return [address_row for address_row, score in scored_pairs if score is not None and score >= cutoff]
 
 
+def _qualify_physical_po_rows(
+    physical_rows: list[dict[str, Any]],
+    *,
+    pre_score_fallback_rows: Sequence[dict[str, Any]] | None,
+    policy: ProviderOnlyLocationPolicy,
+    min_score: int,
+    score_explicit: bool,
+    npi: int | None,
+    allow_premise_collapse: bool,
+) -> list[dict[str, Any]]:
+    # Rule 2: Same-payer FHIR corroboration + moved-provider guard (physical rows only).
+    if policy.corroboration_payer_keys:
+        payer_matched_rows = [
+            address_row
+            for address_row in physical_rows
+            if has_payer_corroboration(address_row, policy.corroboration_payer_keys)
+        ]
+        if payer_matched_rows:
+            physical_rows = payer_matched_rows
+        elif policy.moved_provider_guard and pre_score_fallback_rows:
+            has_payer_on_any_row = any(
+                not address_row.get("is_telehealth_only")
+                and has_payer_corroboration(address_row, policy.corroboration_payer_keys)
+                for address_row in pre_score_fallback_rows
+            )
+            if has_payer_on_any_row:
+                return []
+
+    # Rule 4: Relative-to-best score band in default (non-explicit) score mode.
+    if not score_explicit and min_score > 0 and policy.relative_score_band > 0:
+        physical_rows = _apply_relative_score_band(physical_rows, min_score=min_score, band=policy.relative_score_band)
+        if not physical_rows:
+            return []
+
+    # Rule 5: Premise-level collapse removing same-building duplicate variants.
+    if allow_premise_collapse and policy.collapse_by_premise:
+        physical_rows = collapse_po_addresses_by_premise(physical_rows, npi=npi)
+    return physical_rows
+
+
 def _qualify_po_fallback_subset(
     fallback_rows: Sequence[dict[str, Any]],
     *,
@@ -269,35 +309,21 @@ def _qualify_po_fallback_subset(
         if not qualified_rows:
             return []
 
-    # Rule 2: Same-payer FHIR corroboration + moved-provider guard.
-    if policy.corroboration_payer_keys:
-        payer_matched_rows = [
-            address_row
-            for address_row in qualified_rows
-            if has_payer_corroboration(address_row, policy.corroboration_payer_keys)
-        ]
-        if payer_matched_rows:
-            qualified_rows = payer_matched_rows
-        elif policy.moved_provider_guard and pre_score_fallback_rows:
-            has_payer_on_any_row = any(
-                has_payer_corroboration(address_row, policy.corroboration_payer_keys)
-                for address_row in pre_score_fallback_rows
-            )
-            if has_payer_on_any_row:
-                return []
+    physical_rows = [address_row for address_row in qualified_rows if not address_row.get("is_telehealth_only")]
+    telehealth_rows = [address_row for address_row in qualified_rows if address_row.get("is_telehealth_only")]
+    if not physical_rows:
+        return telehealth_rows
 
-    # Rule 4: Relative-to-best score band in default (non-explicit) score mode.
-    if not score_explicit and min_score > 0 and policy.relative_score_band > 0:
-        qualified_rows = _apply_relative_score_band(
-            qualified_rows, min_score=min_score, band=policy.relative_score_band
-        )
-        if not qualified_rows:
-            return []
-
-    # Rule 5: Premise-level collapse removing same-building duplicate variants.
-    if allow_premise_collapse and policy.collapse_by_premise:
-        qualified_rows = collapse_po_addresses_by_premise(qualified_rows, npi=npi)
-    return qualified_rows
+    qualified_physical = _qualify_physical_po_rows(
+        physical_rows,
+        pre_score_fallback_rows=pre_score_fallback_rows,
+        policy=policy,
+        min_score=min_score,
+        score_explicit=score_explicit,
+        npi=npi,
+        allow_premise_collapse=allow_premise_collapse,
+    )
+    return [*qualified_physical, *telehealth_rows]
 
 
 def qualify_provider_only_addresses(

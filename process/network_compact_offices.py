@@ -50,8 +50,9 @@ def compact_office_relation_sql(office_sources, *, columns=()):
     if office_sources.custom is not None:
         custom = office_sources.custom
         query += f" UNION ALL SELECT {names} FROM {_identifier(custom.schema_name)}.{_identifier(custom.table_name)}"
-    if "payer_positive_logits" in columns:
-        query = with_optional_address_columns(query, ("payer_positive_logits",))
+    optional_cols = tuple(name for name in ("is_telehealth_only", "payer_positive_logits") if name in columns)
+    if optional_cols:
+        query = with_optional_address_columns(query, optional_cols)
     return "(" + query + ")"
 
 
@@ -113,10 +114,14 @@ async def _pin_custom(connection, copy_target, custom, base_table, base_shape, c
     base_shape_by_name = {row["attname"]: row for row in base_shape}
     custom_shape_by_name = {row["attname"]: row for row in custom_shape}
     has_payer_weights = "payer_positive_logits" in base_shape_by_name or "payer_positive_logits" in custom_shape_by_name
+    has_telehealth = "is_telehealth_only" in base_shape_by_name or "is_telehealth_only" in custom_shape_by_name
     for shape in (base_shape_by_name, custom_shape_by_name):
         weight = shape.pop("payer_positive_logits", None)
         if weight and (weight["type_name"] != "jsonb" or weight["attnotnull"] or weight["attgenerated"]):
             raise CompactOfficeSourceError("Custom office payer weights require a nullable jsonb column")
+        telehealth_col = shape.pop("is_telehealth_only", None)
+        if telehealth_col and (telehealth_col["type_name"] != "boolean" or telehealth_col["attgenerated"]):
+            raise CompactOfficeSourceError("Custom office telehealth flag requires an ordinary boolean column")
     if base_shape_by_name != custom_shape_by_name:
         raise CompactOfficeSourceError("Custom office column shape differs")
     has_carriers = False
@@ -130,7 +135,11 @@ async def _pin_custom(connection, copy_target, custom, base_table, base_shape, c
         has_carriers,
     ):
         raise CompactOfficeSourceError("Custom contribution contains a public row or key collision")
-    return (*base_shape_by_name, "payer_positive_logits") if has_payer_weights else tuple(base_shape_by_name)
+    extras = (
+        *(("is_telehealth_only",) if has_telehealth else ()),
+        *(("payer_positive_logits",) if has_payer_weights else ()),
+    )
+    return (*base_shape_by_name, *extras)
 
 
 class OfficeRepin:

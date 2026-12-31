@@ -54,6 +54,7 @@ from api.provider_list_sql import (
     _provider_list_address_type_clause,
     _sql_with_prefix_ctes,
 )
+from api.telehealth_filter import reject_include_telehealth_param, spatial_telehealth_exclusion_sql
 from db.models import NPIData, NPIDataTaxonomy, NUCCTaxonomy
 
 
@@ -209,6 +210,7 @@ async def _normalize_match_candidate_params(request: Any, *, request_session: An
     """Validate and normalize provider candidate-match query parameters."""
     ep = npi_endpoint()
     args = request.args
+    reject_include_telehealth_param(args, request=request)
     unknown_params = sorted(set(args.keys()) - ep.MATCH_CANDIDATE_QUERY_PARAMS)
     if unknown_params:
         raise sanic.exceptions.InvalidUsage(f"unknown query parameter(s): {', '.join(unknown_params)}")
@@ -285,6 +287,7 @@ def _match_address_predicates(
     is_unified_table = _is_unified_address_table(address_table_sql)
     has_inferred_npi = bool(params.get("_has_inferred_npi", True))
     has_entity_type = bool(params.get("_has_entity_type", True))
+    has_telehealth_only = bool(params.get("_has_telehealth_only", is_unified_table))
     address_predicates = [
         _provider_list_address_type_clause(
             "a",
@@ -293,6 +296,8 @@ def _match_address_predicates(
         ),
         f"{columns['provider_npi']} IS NOT NULL",
     ]
+    if is_unified_table and has_telehealth_only:
+        address_predicates.append(spatial_telehealth_exclusion_sql("a"))
     minimum_sources = int(params.get("min_address_sources", 0) or 0)
     if minimum_sources:
         address_predicates.append(address_source_filter_sql("a", minimum_sources, has_source_count=is_unified_table))
@@ -332,6 +337,8 @@ def _build_phone_locator_context(
     minimum_sources, active_min_score, is_score_explicit = score_settings
     has_entity_type = bool(params.get("_has_entity_type", True))
     has_inferred_npi = bool(params.get("_has_inferred_npi", True))
+    has_telehealth_only = bool(params.get("_has_telehealth_only", _is_unified_address_table(address_table_sql)))
+    has_overlay_telehealth_only = bool(params.get("_has_overlay_telehealth_only", False))
     phone_candidates_cte = _build_address_phone_candidates_cte(
         address_table_sql,
         _PhoneCandidatesOptions(
@@ -344,6 +351,9 @@ def _build_phone_locator_context(
             schema=ep._runtime_db_schema(),
             has_entity_type=has_entity_type,
             has_inferred_npi=has_inferred_npi,
+            include_telehealth=False,
+            has_telehealth_only=has_telehealth_only,
+            has_overlay_telehealth_only=has_overlay_telehealth_only,
         ),
     )
     bound_parameter_map["candidate_limit"] = min(
@@ -358,6 +368,7 @@ def _build_phone_locator_context(
         is_score_explicit,
         has_entity_type=has_entity_type,
         has_inferred_npi=has_inferred_npi,
+        has_telehealth_only=has_telehealth_only,
     )
     return _MatchLocatorContext(
         selected_locator="true",
@@ -770,6 +781,7 @@ async def _fetch_match_candidate_rows(params: dict[str, Any], *, session: Any = 
             "_has_v5_address_scores": params_by_name.get("_has_v5_address_scores", "global_logit" in unified_columns),
             "_has_entity_type": not unified_columns or "entity_type" in unified_columns,
             "_has_inferred_npi": not unified_columns or "inferred_npi" in unified_columns,
+            "_has_telehealth_only": not unified_columns or "is_telehealth_only" in unified_columns,
         }
     editions = (
         await ep._named_directory_editions(session, ep._runtime_db_schema())

@@ -42,6 +42,7 @@ from api.npi_address_alias_hydration import (
     record_deduped_line_variants,
     verify_list_hydrated_rows,
 )
+from api.telehealth_filter import is_telehealth_included, spatial_telehealth_exclusion_sql
 from process.address_corroboration_scoring import confidence_tier_for_score
 
 _NPI_LOGGER = logging.getLogger("api.endpoint.npi")
@@ -95,6 +96,7 @@ UNIFIED_HYDRATION_EXTRA_COLUMNS = frozenset(
         "fhir_payer_credit",
         "mrf_only_payer_credit",
         "is_hospital_facility",
+        "is_telehealth_only",
         "min_payer_npi_location_count",
         "global_logit",
         "building_key",
@@ -170,6 +172,10 @@ def _attach_public_address_score(target: dict[str, Any], source: Mapping[str, An
     if _is_facility_completeness_row(source):
         target.pop(PUBLIC_ADDRESS_SCORE_TIER_KEY, None)
         target.pop("confidence_tier", None)
+        return
+    if bool(source.get("is_telehealth_only")):
+        target[PUBLIC_ADDRESS_SCORE_KEY] = 0
+        target[PUBLIC_ADDRESS_SCORE_TIER_KEY] = 1
         return
     tier = source.get(PUBLIC_ADDRESS_SCORE_TIER_KEY)
     if tier is None:
@@ -352,6 +358,8 @@ def _merge_address_score_fields(base: dict[str, Any], duplicate: Mapping[str, An
                 base[int_field] = max(int(base_val or 0), int(dup_val or 0))
     if base.get("is_hospital_facility") is not None or duplicate.get("is_hospital_facility") is not None:
         base["is_hospital_facility"] = bool(base.get("is_hospital_facility") or duplicate.get("is_hospital_facility"))
+    if "is_telehealth_only" in base or "is_telehealth_only" in duplicate:
+        base["is_telehealth_only"] = bool(base.get("is_telehealth_only")) and bool(duplicate.get("is_telehealth_only"))
 
 
 def _merge_positive_logit_value(existing: Any, incoming: Any) -> Any:
@@ -649,6 +657,7 @@ class _NearbyScoreFilterContext:
     has_provider_projection: bool
     has_provider_scores: bool
     has_facility_ownership: bool = True
+    has_telehealth_only: bool = False
 
 
 def _non_overlapping_facility_ownership_sql(
@@ -862,6 +871,8 @@ def _provider_profile_query_args(request_args: Mapping[str, Any]) -> dict[str, A
         query_args_by_name["min_address_score"] = parse_min_address_score_with_flag(request_args)[0]
     if "strict_address_score" in request_args:
         query_args_by_name["strict_address_score"] = is_strict_address_score(request_args)
+    if "include_telehealth" in request_args:
+        query_args_by_name["include_telehealth"] = is_telehealth_included(request_args)
     return query_args_by_name
 
 
@@ -1110,6 +1121,7 @@ _ROOT_WINNER_SYNC_FIELDS = (
     "distinct_mrf_only_payer_count",
     "confidence_score",
     "confidence_tier",
+    "is_telehealth_only",
     PUBLIC_ADDRESS_SITE_KEY,
     PUBLIC_MERGED_ADDRESS_KEYS_FIELD,
     PUBLIC_ADDRESS_SCORE_KEY,
@@ -1138,6 +1150,7 @@ _ROOT_EMPTY_CLEAR_EXTRA_FIELDS = (
     "telephone_number",
     "fax_number",
     "address_status",
+    "is_telehealth_only",
     "payer_positive_logits",
 )
 
@@ -1545,6 +1558,8 @@ async def _append_nearby_score_and_ownership_filters(
     ownership_guard = _resolve_nearby_ownership_guard_sql(context, score_predicate, unified_columns)
     if ownership_guard:
         extra_filters.append(ownership_guard)
+    if context.has_telehealth_only:
+        extra_filters.append(spatial_telehealth_exclusion_sql("a", has_telehealth_column=True))
 
 
 def _project_sitemap_provider_rows(rows: Sequence[Any]) -> list[dict[str, Any]]:

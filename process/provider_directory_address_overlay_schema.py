@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+from typing import Any
 
 from sqlalchemy import text
 
@@ -52,6 +53,14 @@ def member_record_ids_column_sql(schema: str, table_name: str) -> str:
     return f"""
     ALTER TABLE {_quote_table(schema, table_name)}
         ADD COLUMN IF NOT EXISTS member_record_ids varchar[];
+    """
+
+
+def telehealth_only_column_sql(schema: str, table_name: str) -> str:
+    """Add non-null is_telehealth_only modality flag to older overlay tables."""
+    return f"""
+    ALTER TABLE {_quote_table(schema, table_name)}
+        ADD COLUMN IF NOT EXISTS is_telehealth_only boolean NOT NULL DEFAULT false;
     """
 
 
@@ -178,13 +187,28 @@ async def _fetch_overlay_catalog_state(directory, relation_ref: str):
     )
 
 
+def _required_overlay_columns(directory) -> list[tuple[set[str], Any]]:
+    required_columns: list[tuple[set[str], Any]] = [
+        ({"lat", "long"}, directory.address_overlay_coordinate_columns_sql),
+        (
+            {"formatted_address", "formatted_address_version", "formatted_address_source"},
+            directory.address_overlay_formatted_address_columns_sql,
+        ),
+        ({"premise_key"}, directory.address_overlay_premise_key_column_sql),
+        ({"member_record_ids"}, directory.address_overlay_member_column_sql),
+    ]
+    telehealth_ddl = getattr(directory, "address_overlay_telehealth_column_sql", None)
+    if telehealth_ddl is not None:
+        required_columns.append(({"is_telehealth_only"}, telehealth_ddl))
+    return required_columns
+
+
 async def ensure_address_overlay_table(directory, schema):
     """Emit only missing compatibility DDL, failing closed on partitioned schema/index drift."""
     table = directory.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE
     relation_ref = directory._qt(schema, table)
     catalog_row = await _fetch_overlay_catalog_state(directory, relation_ref)
-    columns = catalog_row[0]
-    indexes = catalog_row[1]
+    columns, indexes = catalog_row[0], catalog_row[1]
     relkind = catalog_row[2] if len(catalog_row) > 2 else "r"
     partkey_def = catalog_row[3] if len(catalog_row) > 3 else None
     has_valid_leaves = catalog_row[4] if len(catalog_row) > 4 else None
@@ -204,15 +228,7 @@ async def ensure_address_overlay_table(directory, schema):
         for suffix in directory.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_INDEX_SUFFIXES
         if suffix not in {"npi_premise_key_idx", "source_run_resource_idx"}
     }
-    for required, statement in (
-        ({"lat", "long"}, directory.address_overlay_coordinate_columns_sql),
-        (
-            {"formatted_address", "formatted_address_version", "formatted_address_source"},
-            directory.address_overlay_formatted_address_columns_sql,
-        ),
-        ({"premise_key"}, directory.address_overlay_premise_key_column_sql),
-        ({"member_record_ids"}, directory.address_overlay_member_column_sql),
-    ):
+    for required, statement in _required_overlay_columns(directory):
         if not required <= column_names:
             if is_partitioned:
                 raise RuntimeError(

@@ -48,6 +48,7 @@ OVERLAY_USED_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
             "location_refs",
             "healthcare_service_refs",
             "telecom",
+            "telehealth",
             "updated_at",
         }
     ),
@@ -81,6 +82,10 @@ OVERLAY_USED_COLUMNS_BY_TABLE: dict[str, frozenset[str]] = {
             "last_seen_run_id",
             "status",
             "mode",
+            "name",
+            "description",
+            "physical_type_codes",
+            "type_codes",
             "first_line",
             "second_line",
             "city_name",

@@ -7,6 +7,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from process.addresses.sql_templates import render_entity_address_sql
+from process.telehealth_location_modality import (
+    location_telehealth_only_sql,
+    modality_blind_telehealth_sql,
+    virtual_placeholder_line_sql,
+)
 
 __all__ = (
     "SourceSelectContext",
@@ -285,6 +290,12 @@ def _npi_address_source_select(context: SourceSelectContext) -> str:
             **_common_npi_tokens(context),
             "ADDRESS_KEY_SQL": _source_address_key(context.available, "npi_address", "a"),
             "NPI_JOIN_SQL": f"LEFT JOIN {context.db_schema}.npi AS n ON n.npi = a.npi" if has_npi else "",
+            "IS_TELEHEALTH_ONLY_SQL": modality_blind_telehealth_sql(
+                "a.first_line",
+                "a.second_line",
+                db_schema=context.db_schema,
+                has_addr_canon_fn=context.is_address_canon_available,
+            ),
         },
     )
 
@@ -300,6 +311,12 @@ def _doctors_source_select(context: SourceSelectContext) -> str:
             "ADDRESS_KEY_SQL": _source_address_key(context.available, "doctor_clinician_address", "d"),
             "NPI_JOIN_SQL": f"LEFT JOIN {context.db_schema}.npi AS n ON n.npi = d.npi" if has_npi else "",
             "PA_FROM_SQL": _lateral_primary_npi_join(context.db_schema, "d.npi", has_npi_address=has_npi_address),
+            "IS_TELEHEALTH_ONLY_SQL": modality_blind_telehealth_sql(
+                "d.address_line1",
+                "d.address_line2",
+                db_schema=context.db_schema,
+                has_addr_canon_fn=context.is_address_canon_available,
+            ),
         },
     )
 
@@ -339,6 +356,12 @@ def _mrf_source_select(context: SourceSelectContext) -> str:
                 state="a.state_name",
                 zip_code="a.postal_code",
                 country="a.country_code",
+            ),
+            "IS_TELEHEALTH_ONLY_SQL": modality_blind_telehealth_sql(
+                "a.first_line",
+                "a.second_line",
+                db_schema=context.db_schema,
+                has_addr_canon_fn=context.is_address_canon_available,
             ),
         },
     )
@@ -403,6 +426,7 @@ def _provider_directory_organization_select(context: SourceSelectContext) -> str
                 zip_code="pd.postal_code",
                 country="pd.country_code",
             ),
+            "IS_TELEHEALTH_ONLY_SQL": virtual_placeholder_line_sql("pd.first_line"),
         },
     )
 
@@ -432,6 +456,7 @@ def build_source_selects(context: SourceSelectContext) -> list[str]:
                 {
                     **_provider_directory_location_tokens(context, "role", "provider_directory_practitioner_locations"),
                     "PLAN_NETWORK_JOIN_SQL": context.provider_directory_plan_network_join_sql("role", True),
+                    "IS_TELEHEALTH_ONLY_SQL": location_telehealth_only_sql("loc", role_alias="role"),
                 },
             )
         )
@@ -448,6 +473,7 @@ def build_source_selects(context: SourceSelectContext) -> list[str]:
                         context, "affiliation", "provider_directory_organization_locations"
                     ),
                     "PLAN_NETWORK_JOIN_SQL": context.provider_directory_plan_network_join_sql("affiliation", False),
+                    "IS_TELEHEALTH_ONLY_SQL": location_telehealth_only_sql("loc"),
                 },
             )
         )

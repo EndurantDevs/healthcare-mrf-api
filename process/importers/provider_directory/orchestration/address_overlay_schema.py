@@ -52,6 +52,7 @@ __all__ = (
     "address_overlay_formatted_address_columns_sql",
     "address_overlay_member_column_sql",
     "address_overlay_premise_key_column_sql",
+    "address_overlay_telehealth_column_sql",
     "provider_directory_address_overlay_table_sql",
 )
 
@@ -204,7 +205,8 @@ def provider_directory_address_overlay_table_sql(db_schema: str | None = None, t
         address_precision varchar(32) NOT NULL DEFAULT 'street',
         source_updated_at timestamp,
         published_at timestamp NOT NULL DEFAULT now(),
-        member_record_ids varchar[]
+        member_record_ids varchar[],
+        is_telehealth_only boolean NOT NULL DEFAULT false
     );
     """
 
@@ -239,6 +241,15 @@ def address_overlay_premise_key_column_sql(db_schema: str | None = None, table_n
 def address_overlay_member_column_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
     """Add nullable member_record_ids to older Provider Directory overlay tables."""
     return monolith_override("overlay_schema", overlay_schema).member_record_ids_column_sql(
+        monolith_attr("_schema")() if db_schema is None else db_schema,
+        table_name
+        or monolith_override("PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE", PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
+    )
+
+
+def address_overlay_telehealth_column_sql(db_schema: str | None = None, table_name: str | None = None) -> str:
+    """Add is_telehealth_only to older Provider Directory overlay tables."""
+    return monolith_override("overlay_schema", overlay_schema).telehealth_only_column_sql(
         monolith_attr("_schema")() if db_schema is None else db_schema,
         table_name
         or monolith_override("PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE", PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),

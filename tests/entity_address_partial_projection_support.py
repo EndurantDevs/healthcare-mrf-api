@@ -42,6 +42,7 @@ async def _create_tables(database, schema):
         long="numeric",
         source_updated_at="timestamp",
         published_at="timestamp",
+        is_telehealth_only="boolean",
     )
     columns = ",".join(f"{field} {types_by_field.get(field, 'varchar')}" for field in projection._FIELDS)
     await database.status(

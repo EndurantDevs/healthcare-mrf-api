@@ -82,7 +82,8 @@
                 (
                     'provider_directory_fhir:organization_address:'
                     || pd.source_id || ':' || pd.organization_resource_id || ':' || pd.address_ordinal::varchar
-                )::varchar AS source_record_id
+                )::varchar AS source_record_id,
+                ({{IS_TELEHEALTH_ONLY_SQL}})::boolean AS is_telehealth_only
               FROM provider_directory_organization_addresses AS pd
               {{PA_FROM_SQL}}
              WHERE {{ADDRESS_PREDICATE_SQL}}

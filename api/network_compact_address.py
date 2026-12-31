@@ -235,17 +235,25 @@ def compact_selected_offices(layout, network_ids):
     return keys, offices
 
 
-def compact_city_page(layout, network_ids, address_type, provider_probe=""):
+def compact_city_page(layout, network_ids, address_type, provider_probe="", *, exclude_telehealth_only=False):
     """Intersect selected offices and state before fetching each matching city's first providers."""
-    search = compact_city_search_relation(layout, network_ids)
+    modality_clause = " AND NOT COALESCE(c.is_telehealth_only, false)" if exclude_telehealth_only else ""
+    search = compact_city_search_relation(layout, network_ids, exclude_telehealth_only=exclude_telehealth_only)
     if search is not None:
         # A provider-level probe filters in index order, so the page still stops at its limit.
         page = f"""SELECT DISTINCT coalesce(c.npi,c.inferred_npi) AS npi FROM {search} c {provider_probe}
-          WHERE c.state_name=:state AND c.city_name=:city AND {address_type}
+          WHERE c.state_name=:state AND c.city_name=:city AND {address_type}{modality_clause}
           ORDER BY npi LIMIT :limit OFFSET :start"""
         return None, page, "FALSE"
     selected = _membership_arms(layout, selected=True) or "SELECT NULL::text AS location_key WHERE FALSE"
-    offices = _office_rows(layout, "location_key,npi,inferred_npi,state_name,type")
+    offices = (
+        with_optional_address_columns(
+            _office_rows(layout, "location_key,npi,inferred_npi,state_name,type,is_telehealth_only"),
+            ("is_telehealth_only",),
+        )
+        if exclude_telehealth_only
+        else _office_rows(layout, "location_key,npi,inferred_npi,state_name,type")
+    )
     cities = _office_rows(layout, "location_key,city_name")
     refs = _relation(layout.ref_map)
     # Cap nationwide key enumeration. The ordinary provider page handles larger selections.
@@ -258,7 +266,7 @@ def compact_city_page(layout, network_ids, address_type, provider_probe=""):
     ), selected_state_offices AS MATERIALIZED (
       SELECT c.location_key,coalesce(c.npi,c.inferred_npi) AS npi
       FROM selected_city_keys k JOIN ({offices}) c USING(location_key)
-      WHERE c.state_name=:state AND {address_type} ORDER BY npi
+      WHERE c.state_name=:state AND {address_type}{modality_clause} ORDER BY npi
     )"""
     page = f"""SELECT DISTINCT ON (office.npi) office.npi FROM selected_state_offices office
       JOIN LATERAL (SELECT FROM ({cities}) address WHERE address.location_key=office.location_key
@@ -274,12 +282,13 @@ SEARCH_PAGE_MEMBERSHIPS = 1_000_000
 def compact_network_search_page(layout, network_ids, clauses, taxonomy_join=""):
     """Read a small network selection once through its network id index, then filter and order providers."""
     _validate_address_selection(layout, network_ids, None, False)
+    telehealth_col = ",is_telehealth_only" if any("is_telehealth_only" in clause for clause in clauses) else ""
     small_selection = f"(SELECT total <= {SEARCH_PAGE_MEMBERSHIPS} FROM selected_search_bound)"
     keys = f"""selected_search_bound AS MATERIALIZED (
       SELECT coalesce(sum(row_count),0) AS total FROM ONLY {_relation(layout.ref_map)}
       WHERE network_id=ANY(CAST(:_canonical_network_ids AS integer[]))
     ), selected_search_offices AS MATERIALIZED (
-      SELECT npi,inferred_npi,state_name,type,taxonomy_array FROM ONLY {_relation(layout.network_search)}
+      SELECT npi,inferred_npi,state_name,type,taxonomy_array{telehealth_col} FROM ONLY {_relation(layout.network_search)}
       WHERE canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[])
         AND {small_selection}
     )"""
@@ -289,24 +298,30 @@ def compact_network_search_page(layout, network_ids, clauses, taxonomy_join=""):
     return keys, page, f"NOT {small_selection}"
 
 
-def compact_city_search_relation(layout, network_ids):
+def compact_city_search_relation(layout, network_ids, *, exclude_telehealth_only=False):
     """Read the complete effective office projection for the pinned network selection."""
     _validate_address_selection(layout, network_ids, None, False)
     if layout.city_search is None or network_ids is None:
         return None
+    if exclude_telehealth_only and not getattr(layout, "has_geo_search_telehealth_only", False):
+        return None
+    telehealth_col = ",is_telehealth_only" if exclude_telehealth_only else ""
     return (
-        f"(SELECT npi,inferred_npi,state_name,city_name,type FROM ONLY {_relation(layout.city_search)} "
+        f"(SELECT npi,inferred_npi,state_name,city_name,type{telehealth_col} FROM ONLY {_relation(layout.city_search)} "
         "WHERE canonical_network_ids && CAST(:_canonical_network_ids AS integer[]))"
     )
 
 
-def compact_network_count_relation(layout, network_ids):
+def compact_network_count_relation(layout, network_ids, *, exclude_telehealth_only=False):
     """Read the complete effective office projection for compact network count queries."""
     _validate_address_selection(layout, network_ids, None, False)
     if layout.network_search is None or network_ids is None:
         return None
+    if exclude_telehealth_only and not getattr(layout, "has_geo_search_telehealth_only", False):
+        return None
+    telehealth_col = ",is_telehealth_only" if exclude_telehealth_only else ""
     return (
-        f"(SELECT npi,inferred_npi,state_name,city_name,type,taxonomy_array "
+        f"(SELECT npi,inferred_npi,state_name,city_name,type,taxonomy_array{telehealth_col} "
         f"FROM ONLY {_relation(layout.network_search)} "
         "WHERE canonical_network_ids OPERATOR(public.&&) CAST(:_canonical_network_ids AS integer[]))"
     )
@@ -360,10 +375,18 @@ def _prefix_office_membership(layout):
     return _selected_office_predicate(layout, location_lookup=True)
 
 
-def compact_npi_page(layout, network_ids, address_type, full_page, *, gate=None):
+def compact_npi_page(layout, network_ids, address_type, full_page, *, gate=None, exclude_telehealth_only=False):
     """Fill a small page from the indexed office prefix, or run the full selection."""
     _validate_address_selection(layout, network_ids, None, True)
-    offices = _office_rows(layout, "location_key,npi,inferred_npi,type")
+    offices = (
+        with_optional_address_columns(
+            _office_rows(layout, "location_key,npi,inferred_npi,type,is_telehealth_only"),
+            ("is_telehealth_only",),
+        )
+        if exclude_telehealth_only
+        else _office_rows(layout, "location_key,npi,inferred_npi,type")
+    )
+    modality_clause = " AND NOT COALESCE(c.is_telehealth_only, false)" if exclude_telehealth_only else ""
     if layout.geo_search is not None and layout.artifacts:
         membership = (
             f"EXISTS (SELECT FROM ONLY {_relation(layout.geo_search)} projected "
@@ -382,7 +405,7 @@ def compact_npi_page(layout, network_ids, address_type, full_page, *, gate=None)
           FROM (
               SELECT c.location_key, COALESCE(c.npi, c.inferred_npi) AS effective_npi
                 FROM ({offices}) c
-               WHERE {address_type} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL{inner_gate}
+               WHERE {address_type}{modality_clause} AND COALESCE(c.npi, c.inferred_npi) IS NOT NULL{inner_gate}
                ORDER BY effective_npi
                LIMIT 32768
           ) office
@@ -421,7 +444,15 @@ def compact_taxonomy_npi_page(
 ):
     """Fill a small single-taxonomy page from the ordered taxonomy NPI prefix, else scan the network projection."""
     _validate_address_selection(layout, network_ids, None, True)
-    offices = _office_rows(layout, "location_key,npi,inferred_npi,state_name,type")
+    needs_telehealth_col = any("is_telehealth_only" in clause for clause in clauses)
+    offices = (
+        with_optional_address_columns(
+            _office_rows(layout, "location_key,npi,inferred_npi,state_name,type,is_telehealth_only"),
+            ("is_telehealth_only",),
+        )
+        if needs_telehealth_col
+        else _office_rows(layout, "location_key,npi,inferred_npi,state_name,type")
+    )
     membership = _prefix_office_membership(layout)
     primary_check = (
         "EXISTS (SELECT 1 FROM mrf.npi_taxonomy pt WHERE pt.npi = m.npi "

@@ -237,6 +237,122 @@ def _fallback_formatted_sql(fhir, schema, stage_ref, relation, scope):
     )
 
 
+def _restore_retained_component_sql(
+    fhir,
+    schema: str,
+    target_ref: str,
+    *,
+    resource_type: str,
+    has_scoped_sources: bool,
+    has_member_ids: bool,
+) -> str:
+    """Build SQL restoring original virtual-only modality for retained overlay rows on partial refresh."""
+    from process.telehealth_location_modality import location_telehealth_only_sql, virtual_placeholder_line_sql
+
+    source_filter = "s.source_id = ANY(CAST(:scoped_sources AS varchar[]))" if has_scoped_sources else "TRUE"
+    if resource_type in ("Practitioner", "Organization"):
+        line_vote_expr = virtual_placeholder_line_sql("s.first_line")
+        return (
+            f"UPDATE {target_ref} AS s SET is_telehealth_only = true "
+            f"WHERE {source_filter} AND s.resource_type = '{resource_type}' "
+            f"AND NOT COALESCE(s.is_telehealth_only, false) AND ({line_vote_expr});"
+        )
+    loc_ref = fhir._qt(schema, "provider_directory_location")
+    member_expr = (
+        "COALESCE(s.member_record_ids, ARRAY[s.source_record_id])" if has_member_ids else "ARRAY[s.source_record_id]"
+    )
+    prefix_expr = (
+        "split_part(raw_member.member_id, ':', 1) || ':' "
+        "|| split_part(raw_member.member_id, ':', 2) || ':' "
+        "|| s.source_id || ':'"
+    )
+    if resource_type == "PractitionerRole":
+        role_ref = fhir._qt(schema, "provider_directory_practitioner_role")
+        role_join = (
+            f"LEFT JOIN {role_ref} AS role ON role.source_id = s.source_id AND role.resource_id = parsed.owner_id"
+        )
+        vote_case = f"CASE WHEN loc.resource_id IS NOT NULL THEN ({location_telehealth_only_sql('loc', role_alias='role')}) ELSE false END"
+    else:
+        role_join = ""
+        org_line_expr = virtual_placeholder_line_sql("s.first_line")
+        vote_case = (
+            f"CASE WHEN loc.resource_id IS NOT NULL THEN ({location_telehealth_only_sql('loc')}) "
+            f"WHEN parsed.loc_id LIKE 'organization-%' THEN ({org_line_expr}) ELSE false END"
+        )
+    return (
+        f"UPDATE {target_ref} AS s SET is_telehealth_only = true "
+        f"WHERE {source_filter} AND s.resource_type = '{resource_type}' "
+        "AND NOT COALESCE(s.is_telehealth_only, false) "
+        f"AND COALESCE((SELECT BOOL_AND({vote_case}) "
+        f"FROM unnest({member_expr}) AS raw_member(member_id) "
+        f"CROSS JOIN LATERAL (SELECT substr(raw_member.member_id, length({prefix_expr}) + 1) AS tail) AS stripped "
+        "CROSS JOIN LATERAL ("
+        "SELECT CASE WHEN s.resource_id IS NOT NULL AND starts_with(stripped.tail, s.resource_id || ':') "
+        "THEN s.resource_id ELSE split_part(stripped.tail, ':', 1) END AS owner_id, "
+        "CASE WHEN s.resource_id IS NOT NULL AND starts_with(stripped.tail, s.resource_id || ':') "
+        "THEN substr(stripped.tail, length(s.resource_id) + 2) "
+        "ELSE substr(stripped.tail, length(split_part(stripped.tail, ':', 1)) + 2) END AS loc_id"
+        ") AS parsed "
+        f"LEFT JOIN {loc_ref} AS loc ON loc.source_id = s.source_id AND loc.resource_id = parsed.loc_id "
+        f"{role_join}), false);"
+    )
+
+
+async def _restore_retained_component_telehealth_modality(
+    fhir,
+    schema: str,
+    target_ref: str,
+    *,
+    scoped_sources: list[str] | tuple[str, ...] | None,
+    refresh_types: list[str] | tuple[str, ...] | None,
+    columns_sql: str | None = None,
+) -> int:
+    """Recompute raw virtual-only votes for retained overlay rows before cross-component BOOL_AND."""
+    if not refresh_types:
+        return 0
+    if columns_sql is not None and "is_telehealth_only" not in columns_sql:
+        return 0
+    refreshed_set = set(refresh_types)
+    retained_types = [
+        rt
+        for rt in ("Organization", "Practitioner", "PractitionerRole", "OrganizationAffiliation")
+        if rt not in refreshed_set
+    ]
+    if not retained_types:
+        return 0
+    has_member_ids = (
+        "member_record_ids" in columns_sql
+        if columns_sql is not None
+        else "member_record_ids" in fhir._provider_directory_address_overlay_columns()
+    )
+    scoped_list = list(scoped_sources) if scoped_sources else []
+    query_kwargs = {"scoped_sources": scoped_list} if scoped_list else {}
+    restored = 0
+    for resource_type in retained_types:
+        stmt = _restore_retained_component_sql(
+            fhir,
+            schema,
+            target_ref,
+            resource_type=resource_type,
+            has_scoped_sources=bool(scoped_list),
+            has_member_ids=has_member_ids,
+        )
+        restored += fhir._coerce_rowcount(await fhir.db.status(stmt, **query_kwargs))
+    return restored
+
+
+async def _normalize_stage_telehealth_modality(fhir, stage_ref: str) -> int:
+    """Propagate physical sightings across components for the same (source_id, npi, address_key)."""
+    status = await fhir.db.status(
+        f"UPDATE {stage_ref} AS s SET is_telehealth_only = false "
+        "WHERE s.is_telehealth_only IS TRUE AND EXISTS ("
+        f"SELECT 1 FROM {stage_ref} AS p "
+        "WHERE p.source_id = s.source_id AND p.npi = s.npi AND p.address_key = s.address_key "
+        "AND NOT COALESCE(p.is_telehealth_only, false));"
+    )
+    return fhir._coerce_rowcount(status)
+
+
 async def _finish_stage(fhir, schema, stage_table, stage_ref, source_ids, metrics):
     metrics["countries_normalized"] = await fhir._normalize_address_overlay_stage_countries(stage_ref)
     metrics.update(await fhir._materialize_address_overlay_aliases(schema, stage_ref))
@@ -253,6 +369,11 @@ async def _finish_stage(fhir, schema, stage_table, stage_ref, source_ids, metric
     )
     metrics["stage_rows"] = int(await fhir.db.scalar(f"SELECT COUNT(*) FROM {stage_ref};") or 0)
     await fhir._create_address_overlay_stage_indexes(schema, stage_table)
+    if resources and metrics.get("copied_existing"):
+        metrics["telehealth_modality_restored"] = await _restore_retained_component_telehealth_modality(
+            fhir, schema, stage_ref, scoped_sources=source_ids, refresh_types=resources
+        )
+    metrics["telehealth_modality_normalized"] = await _normalize_stage_telehealth_modality(fhir, stage_ref)
     await fhir.db.status(f"ANALYZE {stage_ref};")
     return metrics
 

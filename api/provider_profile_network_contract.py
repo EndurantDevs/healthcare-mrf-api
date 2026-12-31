@@ -25,6 +25,7 @@ _FIELDS = {
     "min_address_sources",
     "min_address_score",
     "strict_address_score",
+    "include_telehealth",
 }
 
 
@@ -39,7 +40,14 @@ def parse_managed_profile_query(document):
         or not is_valid_npi(document["npi"])
     ):
         raise ValueError("managed_profile_query_invalid")
-    for name in ("include_evidence", "include_sources", "debug", "include_sensitive", "strict_address_score"):
+    for name in (
+        "include_evidence",
+        "include_sources",
+        "debug",
+        "include_sensitive",
+        "strict_address_score",
+        "include_telehealth",
+    ):
         if name in document and document[name] not in {"true", "false"}:
             raise ValueError("managed_profile_query_invalid")
     for name in ("limit", "offset"):

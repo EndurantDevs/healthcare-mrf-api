@@ -405,19 +405,22 @@ def test_network_address_scope_parameters_relations_cache_key_and_plural_plan_gu
             scope_module.scoped_address_parameters({"_po_pure_network_ids": [10]})
 
 
+class _DummyConnScope:
+    async def __aenter__(self):
+        return object()
+
+    async def __aexit__(self, *_args):
+        return False
+
+
 @pytest.mark.asyncio
 async def test_request_geo_search_gating_for_po_scopes(monkeypatch):
     manifest = _compact_manifest()
-    fake_search = geo_search_module.ProviderGeoSearch("mrf.provider_geo_search_g50", has_address_score=True)
+    fake_search = geo_search_module.ProviderGeoSearch(
+        "mrf.provider_geo_search_g50", has_address_score=True, has_telehealth_only=True
+    )
     geo_search_mock = AsyncMock(return_value=fake_search)
     monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
-
-    class _DummyConnScope:
-        async def __aenter__(self):
-            return object()
-
-        async def __aexit__(self, *_args):
-            return False
 
     # Pure office -> disabled (None).
     with scope_module.network_address_read_scope(manifest, (10,)):
@@ -433,10 +436,18 @@ async def test_request_geo_search_gating_for_po_scopes(monkeypatch):
         assert geo_search_mock.await_args.kwargs["require_current_inputs"] is True
         # Pre-layout-10 projections lacking public-origin filtering are rejected for PO scopes.
         stale_layout_search = geo_search_module.ProviderGeoSearch(
-            "mrf.provider_geo_search_g49", layout=9, has_address_score=True
+            "mrf.provider_geo_search_g49", layout=9, has_address_score=True, has_telehealth_only=True
         )
         monkeypatch.setattr(
             geo_search_module, "current_provider_geo_search", AsyncMock(return_value=stale_layout_search)
+        )
+        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_rel, schema="mrf") is None
+        # Layout-10 projections lacking is_telehealth_only are also rejected.
+        legacy_modality_search = geo_search_module.ProviderGeoSearch(
+            "mrf.provider_geo_search_g48", layout=10, has_address_score=True, has_telehealth_only=False
+        )
+        monkeypatch.setattr(
+            geo_search_module, "current_provider_geo_search", AsyncMock(return_value=legacy_modality_search)
         )
         assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_rel, schema="mrf") is None
         monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
@@ -452,16 +463,11 @@ async def test_request_geo_search_gating_for_po_scopes(monkeypatch):
 @pytest.mark.asyncio
 async def test_request_geo_search_gating_for_unfiltered_managed_scopes(monkeypatch):
     """Unfiltered custom-free live-base managed scopes use provider_geo_search; retained/custom/legacy do not."""
-    fake_search = geo_search_module.ProviderGeoSearch("mrf.provider_geo_search_g50", has_address_score=True)
+    fake_search = geo_search_module.ProviderGeoSearch(
+        "mrf.provider_geo_search_g50", has_address_score=True, has_telehealth_only=True
+    )
     geo_search_mock = AsyncMock(return_value=fake_search)
     monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
-
-    class _DummyConnScope:
-        async def __aenter__(self):
-            return object()
-
-        async def __aexit__(self, *_args):
-            return False
 
     live_no_custom = _compact_manifest(with_custom=False)
     with scope_module.network_address_read_scope(
@@ -472,12 +478,18 @@ async def test_request_geo_search_gating_for_unfiltered_managed_scopes(monkeypat
         assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_geo_rel, schema="mrf") is fake_search
         assert geo_search_mock.await_args is not None
         assert geo_search_mock.await_args.kwargs["require_current_inputs"] is True
-        # Pre-layout-10 projections lacking public-origin filtering are rejected.
-        stale_search = geo_search_module.ProviderGeoSearch(
-            "mrf.provider_geo_search_g49", layout=9, has_address_score=True
-        )
-        monkeypatch.setattr(geo_search_module, "current_provider_geo_search", AsyncMock(return_value=stale_search))
-        assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_geo_rel, schema="mrf") is None
+        for rejected_search in (
+            geo_search_module.ProviderGeoSearch(
+                "mrf.provider_geo_search_g49", layout=9, has_address_score=True, has_telehealth_only=True
+            ),
+            geo_search_module.ProviderGeoSearch(
+                "mrf.provider_geo_search_g48", layout=10, has_address_score=True, has_telehealth_only=False
+            ),
+        ):
+            monkeypatch.setattr(
+                geo_search_module, "current_provider_geo_search", AsyncMock(return_value=rejected_search)
+            )
+            assert await geo_search_module.request_geo_search(_DummyConnScope(), pub_geo_rel, schema="mrf") is None
         monkeypatch.setattr(geo_search_module, "current_provider_geo_search", geo_search_mock)
 
     # Retained-base unfiltered managed scope -> disabled (None; must not cross generations).

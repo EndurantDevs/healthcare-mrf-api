@@ -19,6 +19,7 @@ from api.npi import npi_endpoint
 from api.npi_address_score_helpers import _provider_profile_query_args
 from api.provider_profile import _without_uncounted_postal_addresses
 from api.provider_profile_composer_parts import profile_query_flags
+from api.telehealth_filter import is_telehealth_included, parse_include_telehealth_with_flag
 from db.models import Issuer, NPIDataTaxonomy, NUCCTaxonomy, PlanNPIRaw
 from process.florida_mqa_profile import STANDARD_CATEGORIES
 
@@ -53,6 +54,7 @@ class _ProviderProfileQuery:
     min_address_sources: int = 0
     min_address_score: int = 0
     strict_address_score: bool = False
+    include_telehealth: bool = False
     include_sources: bool = False
     debug: bool = False
     has_explicit_category_filter: bool = False
@@ -170,6 +172,7 @@ def _provider_profile_query_from_args(request_args: Any) -> _ProviderProfileQuer
         min_address_sources=parse_min_address_sources(request_args),
         min_address_score=parse_min_address_score_with_flag(request_args)[0],
         strict_address_score=is_strict_address_score(request_args),
+        include_telehealth=is_telehealth_included(request_args),
         include_evidence=include_evidence,
         include_sources=include_sources,
         debug=is_debug,
@@ -194,18 +197,26 @@ def _compose_requested_provider_profile(
     query: _ProviderProfileQuery,
 ) -> dict[str, Any] | None:
     ep = npi_endpoint()
-    profile_composer = ep.compose_source_filtered_profile if query.min_address_sources else ep.compose_provider_profile
-    profile_by_key = profile_composer(
-        normalized_npi,
-        state_projection=state_projection,
-        fhir_profile=(fhir_record_by_key.get("profile") if fhir_record_by_key else None),
-        requested_categories=list(query.requested_categories),
-        include_sensitive=query.include_sensitive,
-        page_category=query.page_category,
-        page_limit=query.page_limit,
-        page_offset=query.page_offset,
-        **({"min_address_sources": query.min_address_sources} if query.min_address_sources else {}),
-    )
+    compose_kwargs: dict[str, Any] = {
+        "state_projection": state_projection,
+        "fhir_profile": (fhir_record_by_key.get("profile") if fhir_record_by_key else None),
+        "requested_categories": list(query.requested_categories),
+        "include_sensitive": query.include_sensitive,
+        "page_category": query.page_category,
+        "page_limit": query.page_limit,
+        "page_offset": query.page_offset,
+    }
+    if query.min_address_sources:
+        profile_by_key = ep.compose_source_filtered_profile(
+            normalized_npi,
+            min_address_sources=query.min_address_sources,
+            include_telehealth=query.include_telehealth,
+            **compose_kwargs,
+        )
+    elif query.include_telehealth:
+        profile_by_key = ep.compose_modality_filtered_profile(normalized_npi, include_telehealth=True, **compose_kwargs)
+    else:
+        profile_by_key = ep.compose_provider_profile(normalized_npi, **compose_kwargs)
     if profile_by_key is None:
         return None
     fhir_profile_by_key = (
@@ -280,6 +291,7 @@ async def run_provider_profile(request: Any, npi: Any) -> Any:
             "invalid_npi",
             "npi must be a valid 10-digit National Provider Identifier",
         )
+    parse_include_telehealth_with_flag(request.args, request=request)
     query_args_by_name = _provider_profile_query_args(request.args)
     try:
         query = ep._provider_profile_query_from_args(query_args_by_name)

@@ -2306,6 +2306,9 @@ from process.importers.provider_directory.orchestration import (
     address_overlay_premise_key_column_sql as address_overlay_premise_key_column_sql,
 )
 from process.importers.provider_directory.orchestration import (
+    address_overlay_telehealth_column_sql as address_overlay_telehealth_column_sql,
+)
+from process.importers.provider_directory.orchestration import (
     provider_directory_address_overlay_insert_sql as provider_directory_address_overlay_insert_sql,
 )
 from process.importers.provider_directory.orchestration import (
@@ -8539,36 +8542,16 @@ def _extension_url(extension: dict[str, Any]) -> str:
 
 
 def _reviewed_telehealth(resource: dict[str, Any]) -> list[dict[str, Any]]:
-    telehealth_entries: list[dict[str, Any]] = []
-    for extension in resource.get("extension") or []:
-        if not isinstance(extension, dict):
-            continue
-        extension_url = _extension_url(extension)
-        if extension_url in REVIEWED_TELEHEALTH_EXTENSION_URLS:
-            if isinstance(extension.get("valueBoolean"), bool):
-                telehealth_entries.append({"supported": extension["valueBoolean"]})
-            continue
-        if extension_url not in PLAN_NET_DELIVERY_METHOD_EXTENSION_URLS:
-            continue
-        type_codes: list[dict[str, Any]] = []
-        virtual_modalities: list[dict[str, Any]] = []
-        for nested in extension.get("extension") or []:
-            if not isinstance(nested, dict):
-                continue
-            if nested.get("url") == "type":
-                type_codes.extend(_codings(nested.get("valueCodeableConcept")))
-            elif nested.get("url") == "virtualModalities":
-                virtual_modalities.extend(_codings(nested.get("valueCodeableConcept")))
-        type_tokens = {(_clean_text(coding.get("code")) or "").lower() for coding in type_codes}
-        if "virtual" in type_tokens or virtual_modalities:
-            telehealth_entries.append(
-                {
-                    "supported": True,
-                    "type_codes": type_codes,
-                    "virtual_modalities": virtual_modalities,
-                }
-            )
-    return telehealth_entries
+    from process.telehealth_location_modality import reviewed_telehealth_entries
+
+    return reviewed_telehealth_entries(
+        resource,
+        extension_url_fn=_extension_url,
+        codings_fn=_codings,
+        clean_text_fn=_clean_text,
+        telehealth_urls=REVIEWED_TELEHEALTH_EXTENSION_URLS,
+        delivery_method_urls=PLAN_NET_DELIVERY_METHOD_EXTENSION_URLS,
+    )
 
 
 def _reviewed_boolean_extension(

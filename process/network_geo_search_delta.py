@@ -69,6 +69,7 @@ class GeoDeltaPredecessorContext:
     source_generations_by_key: Mapping[str, object]
     address_artifact_by_field: Mapping[str, object]
     control_schema: str
+    has_telehealth_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -488,6 +489,7 @@ def _validate_predecessor_metadata(
     ctx: GeoDeltaPredecessorContext,
     *,
     has_source_count: bool,
+    has_telehealth_only: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, list[object]], int]:
     from process.network_geo_search import geo_search_receipt
 
@@ -525,6 +527,7 @@ def _validate_predecessor_metadata(
     if (
         pred_geo_by_field is None
         or bool(pred_geo_by_field.get("source_count_populated", False)) != bool(has_source_count)
+        or bool(pred_geo_by_field.get("telehealth_only_populated", False)) != bool(has_telehealth_only)
         or pred_geo_by_field["sources"]["artifacts"] != expected_artifacts
     ):
         raise _GeoDeltaFallback("predecessor_geo_receipt_incompatible")
@@ -555,6 +558,17 @@ def _require_matching_address_and_sources(
         raise _GeoDeltaFallback("em_provider_inputs_changed")
 
 
+def _assert_predecessor_scope(pred_candidate_by_field: Mapping[str, Any], copy_target: Any) -> None:
+    if (
+        str(pred_candidate_by_field["dataset_id"]) != copy_target.dataset_id
+        or str(pred_candidate_by_field["schema_id"]) != copy_target.schema_id
+        or str(pred_candidate_by_field["producer_id"]) != copy_target.producer_id
+        or str(pred_candidate_by_field["candidate_id"]) == str(copy_target.candidate_id)
+        or str(pred_candidate_by_field["schema_name"]) == copy_target.schema_name
+    ):
+        raise _GeoDeltaFallback("predecessor_scope_mismatch")
+
+
 async def _resolve_verified_predecessor(
     connection: Any,
     copy_target: Any,
@@ -562,6 +576,7 @@ async def _resolve_verified_predecessor(
     ctx: GeoDeltaPredecessorContext,
     *,
     has_source_count: bool,
+    has_telehealth_only: bool = False,
 ) -> _VerifiedGeoPredecessor:
     """Authenticate and validate predecessor serving metadata for incremental geo carry-forward."""
     from process.network_geo_search import TABLE
@@ -585,16 +600,9 @@ async def _resolve_verified_predecessor(
     if pred_row is None or pred_row["schema_name"] != pred_manifest.schema_name:
         raise _GeoDeltaFallback("predecessor_candidate_missing")
     pred_candidate_by_field = dict(pred_row)
-    if (
-        str(pred_candidate_by_field["dataset_id"]) != copy_target.dataset_id
-        or str(pred_candidate_by_field["schema_id"]) != copy_target.schema_id
-        or str(pred_candidate_by_field["producer_id"]) != copy_target.producer_id
-        or str(pred_candidate_by_field["candidate_id"]) == str(copy_target.candidate_id)
-        or str(pred_candidate_by_field["schema_name"]) == copy_target.schema_name
-    ):
-        raise _GeoDeltaFallback("predecessor_scope_mismatch")
+    _assert_predecessor_scope(pred_candidate_by_field, copy_target)
     pred_geo_by_field, pred_loo_by_field, pred_refs_by_importer, pred_depth = _validate_predecessor_metadata(
-        pred_candidate_by_field, ctx, has_source_count=has_source_count
+        pred_candidate_by_field, ctx, has_source_count=has_source_count, has_telehealth_only=has_telehealth_only
     )
     pred_schema = str(pred_candidate_by_field["schema_name"])
     pred_schema_sql = compact_identifier(pred_schema)
@@ -1591,6 +1599,7 @@ async def _execute_delta_build(
     ctx: GeoDeltaPredecessorContext,
     *,
     has_source_count: bool,
+    has_telehealth_only: bool = False,
     control_schema: str | None,
 ) -> tuple[int, dict[str, object], bool, int]:
     """Execute verified predecessor carry-forward + recomputed delta merge prior to index creation."""
@@ -1601,7 +1610,14 @@ async def _execute_delta_build(
         await disable_coordinator_timeouts(connection)
     schema_name = copy_target.schema_name
     table = compact_identifier(schema_name) + "." + compact_identifier(TABLE)
-    pred = await _resolve_verified_predecessor(connection, copy_target, layout, ctx, has_source_count=has_source_count)
+    pred = await _resolve_verified_predecessor(
+        connection,
+        copy_target,
+        layout,
+        ctx,
+        has_source_count=has_source_count,
+        has_telehealth_only=has_telehealth_only,
+    )
     current_base = await phase_address_heap(connection, layout.base)
     pinned_layout = replace_compact_layout_base(layout, current_base)
     verified = await _verify_enrichment_and_loo_compatibility(
@@ -1664,6 +1680,7 @@ async def try_build_incremental_geo_projection(
             layout,
             predecessor_context,
             has_source_count=has_source_count,
+            has_telehealth_only=predecessor_context.has_telehealth_only,
             control_schema=control_schema,
         )
     except _GeoDeltaFallback as fallback:

@@ -69,6 +69,8 @@ class _Connection:
             return self.answers.get("has_entity_type", True)
         if "attname = 'row_origin'" in sql:
             return self.answers.get("has_row_origin", True)
+        if "attname = 'is_telehealth_only'" in sql and "provider_geo_search_state" not in sql:
+            return self.answers.get("has_telehealth_only", True)
         if "to_regclass('tiger.zcta5')" in sql:
             return self.answers.get("has_zcta", True)
         if "_office_raw_sites" in sql:

@@ -285,6 +285,7 @@ def direct_normalized_cte_sql(sql: Any, *, native_prepared: bool = False) -> str
             source_record_id,
             updated_at,
             address_key,
+            is_telehealth_only,
             {sql._direct_materialize_location_key_sql(native_prepared=native_prepared)} AS location_key,
             {sql._direct_materialize_checksum_sql(native_prepared=native_prepared)} AS checksum
           FROM sanitized

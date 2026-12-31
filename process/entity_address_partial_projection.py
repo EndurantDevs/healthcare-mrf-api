@@ -39,6 +39,7 @@ _FIELDS = (
     "long",
     "source_updated_at",
     "published_at",
+    "is_telehealth_only",
 )
 _RAW_FIELDS = ("first_line", "second_line", "city_name", "state_name", "postal_code", "country_code")
 
@@ -51,6 +52,7 @@ class _Projection:
     source_ids: tuple[str, ...]
     run_id: str | None
     has_member_record_ids: bool = True
+    has_telehealth_only: bool = True
     context_relation: str | None = None
     context_group_table: str | None = None
     created_relations: list[str] = field(default_factory=list)
@@ -115,11 +117,14 @@ def _scope_sql(native, schema, source_ids=None, run_id=None):
         AND COALESCE(dataset.acquisition_root_run_id,dataset.import_run_id) IS NOT NULL {run_filter}"""
 
 
-def _projected_fields(alias):
+def _projected_fields(alias, *, has_telehealth_only: bool = True):
     projection_by_field = {
         "city_name": f"COALESCE({alias}.city_name,'')::varchar",
         "state_name": f"COALESCE({alias}.state_name,{alias}.state_code,'')::varchar",
         "country_code": f"COALESCE(NULLIF({alias}.country_code,''),'US')::varchar",
+        "is_telehealth_only": (
+            f"COALESCE({alias}.is_telehealth_only,false)::boolean" if has_telehealth_only else "false::boolean"
+        ),
     }
     return ",".join(f"{projection_by_field.get(field, alias + '.' + field)} AS {field}" for field in _FIELDS)
 
@@ -179,12 +184,13 @@ def _scope_ctes(native, selected, exclude):
     ]
 
 
-def _overlay_join(overlay, affected, *, has_member_record_ids: bool = True):
+def _overlay_join(overlay, affected, *, has_member_record_ids: bool = True, has_telehealth_only: bool = True):
     """Let one scope hash serve the shard while preserving the parameterized index lookup."""
     scope_match = "overlay.source_id=scope.source_id AND overlay.last_seen_run_id=scope.run_id"
     driving = "affected_npis affected" if affected else "dataset_scope scope"
     lookup = "overlay.npi=affected.entity_npi" if affected else scope_match
-    selected_fields = (*_FIELDS, OVERLAY_MEMBER_COLUMN) if has_member_record_ids else _FIELDS
+    base_fields = _FIELDS if has_telehealth_only else tuple(f for f in _FIELDS if f != "is_telehealth_only")
+    selected_fields = (*base_fields, OVERLAY_MEMBER_COLUMN) if has_member_record_ids else base_fields
     rows = f"""{driving} JOIN LATERAL (
         SELECT {",".join("overlay." + field for field in selected_fields)} FROM {overlay} overlay
         WHERE {lookup} AND overlay.npi BETWEEN 1000000000 AND 9999999999 OFFSET 0
@@ -231,6 +237,7 @@ def _raw_sql(
     editions = preparation._NAMED_EDITIONS.get() if preparation.current() is not None else None
     active = _ACTIVE.get()
     has_members = active.has_member_record_ids if active is not None else True
+    has_telehealth = active.has_telehealth_only if active is not None else True
     selected = (
         _selected_scope(native, active.scope_relation, source_ids, run_id)
         if active
@@ -249,8 +256,12 @@ def _raw_sql(
         keyable_filter = f"AND ({keyable})"
     if affected_group_table:
         ctes.append(_affected_npis_cte(schema, affected_group_table))
-    statement = f"""WITH {",".join(ctes)} SELECT {_projected_fields("overlay")},scope.dataset_id,scope.run_id AS dataset_run_id
-        FROM {_overlay_join(overlay, affected_group_table, has_member_record_ids=has_members)}"""
+    projected = _projected_fields("overlay", has_telehealth_only=has_telehealth)
+    joined = _overlay_join(
+        overlay, affected_group_table, has_member_record_ids=has_members, has_telehealth_only=has_telehealth
+    )
+    statement = f"""WITH {",".join(ctes)} SELECT {projected},scope.dataset_id,scope.run_id AS dataset_run_id
+        FROM {joined}"""
     if initial_dataset_ids is not None and not affected_group_table and exclude is None and not include_keyable_filter:
         members = _initial_membership(native, schema, editions, initial_dataset_ids)
     else:
@@ -299,8 +310,8 @@ async def _drop(database, relations):
         await database.status("DROP TABLE IF EXISTS " + ",".join(reversed(relations)))
 
 
-async def _has_overlay_member_column(native, schema) -> bool:
-    """Return True when the active overlay table has the collapsed member_record_ids column."""
+async def _has_overlay_column(native, schema, column_name: str) -> bool:
+    """Return True when the active overlay table has ``column_name``."""
     return bool(
         await native.db.scalar(
             """SELECT EXISTS(SELECT 1 FROM pg_attribute a
@@ -310,9 +321,14 @@ async def _has_overlay_member_column(native, schema) -> bool:
           AND a.attname=:column AND a.attnum>0 AND NOT a.attisdropped)""",
             schema=schema,
             table=native.candidate_preparation.table_name("provider_directory_address_overlay"),
-            column=OVERLAY_MEMBER_COLUMN,
+            column=column_name,
         )
     )
+
+
+async def _has_overlay_member_column(native, schema) -> bool:
+    """Return True when the active overlay table has the collapsed member_record_ids column."""
+    return await _has_overlay_column(native, schema, OVERLAY_MEMBER_COLUMN)
 
 
 @asynccontextmanager
@@ -324,6 +340,9 @@ async def scoped_projection(native, schema, stage_table, available, *, source_id
     has_members = available.get("provider_directory_address_overlay.member_record_ids")
     if has_members is None:
         has_members = await _has_overlay_member_column(native, schema)
+    has_telehealth = available.get("provider_directory_address_overlay.is_telehealth_only")
+    if has_telehealth is None:
+        has_telehealth = await _has_overlay_column(native, schema, "is_telehealth_only")
     relation = storage_relation(schema, native.address_batches.scratch_name(native, stage_table, "_pd_projection"))
     scope_relation = storage_relation(schema, native.address_batches.scratch_name(native, stage_table, "_pd_scope"))
     context_target = storage_relation(schema, native.address_batches.scratch_name(native, stage_table, "_pd_npi"))
@@ -334,6 +353,7 @@ async def scoped_projection(native, schema, stage_table, available, *, source_id
         tuple(source_ids or ()),
         run_id,
         has_member_record_ids=bool(has_members),
+        has_telehealth_only=bool(has_telehealth),
     )
     token = _ACTIVE.set(projection)
     try:
@@ -604,6 +624,7 @@ def cached_overlay_source(native, schema, available, *, source_ids=None, run_id=
         medications_array=arrays[3],
         base_address_version=native.BASE_ADDRESS_VERSION,
         overlay_updated_at=native.candidate_preparation.overlay_updated_at_sql(),
+        overlay_telehealth_only="COALESCE(overlay.is_telehealth_only, false)::boolean",
         npi_join=npi_join,
         primary_npi_address_join=primary_join,
         address_predicate="TRUE",

@@ -134,7 +134,8 @@ OVERLAY_COLUMN_DDL = """
     address_precision varchar(32) NOT NULL DEFAULT 'street',
     source_updated_at timestamp,
     published_at timestamp NOT NULL DEFAULT now(),
-    member_record_ids varchar[]
+    member_record_ids varchar[],
+    is_telehealth_only boolean NOT NULL DEFAULT false
 """
 
 
@@ -1134,6 +1135,9 @@ async def _populate_delta_heap(
         metrics_by_name["duplicates_removed"] = await fhir._dedupe_address_overlay_stage(
             delta_ref, source_ids=source_ids, resource_types=resources
         )
+        metrics_by_name["telehealth_modality_normalized"] = await overlay_batch._normalize_stage_telehealth_modality(
+            fhir, delta_ref
+        )
     await assert_stage_source_record_id_grammar(fhir, delta_ref)
     return metrics_by_name
 
@@ -1180,6 +1184,8 @@ async def _populate_replacement_leaf(
     refresh_types: Sequence[str] | None,
 ) -> tuple[int, int]:
     """Copy retained rows from the single incumbent leaf and insert scoped delta rows."""
+    from process import provider_directory_address_batch as overlay_batch
+
     copied_existing = 0
     is_fully_replaced = (
         refresh_types is None
@@ -1217,6 +1223,12 @@ async def _populate_replacement_leaf(
                 delta_sources=delta_sources,
             )
         )
+    if copied_existing and refresh_types:
+        await overlay_batch._restore_retained_component_telehealth_modality(
+            fhir, schema, leaf_ref, scoped_sources=scoped_sources, refresh_types=refresh_types, columns_sql=columns_sql
+        )
+    if copied_existing or inserted_delta:
+        await overlay_batch._normalize_stage_telehealth_modality(fhir, leaf_ref)
     return copied_existing, inserted_delta
 
 

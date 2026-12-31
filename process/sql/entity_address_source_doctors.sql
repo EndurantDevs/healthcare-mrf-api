@@ -34,7 +34,8 @@
                 {{ADDRESS_KEY_SQL}} AS address_key,
                 COALESCE(d.updated_at, {{SEMANTIC_NOW_SQL}})::timestamp AS updated_at,
                 'cms_doctors'::varchar AS address_source,
-                ('cms_doctors:' || d.npi::varchar || ':' || COALESCE(d.address_checksum::varchar, '0'))::varchar AS source_record_id
+                ('cms_doctors:' || d.npi::varchar || ':' || COALESCE(d.address_checksum::varchar, '0'))::varchar AS source_record_id,
+                ({{IS_TELEHEALTH_ONLY_SQL}})::boolean AS is_telehealth_only
               FROM {{DB_SCHEMA}}.doctor_clinician_address AS d
               {{NPI_JOIN_SQL}}
               {{PA_FROM_SQL}}

@@ -59,7 +59,7 @@ _PROVIDER_QUERY_FIELDS = frozenset(
     "entity_type_code provider_sex_code plan_network has_insurance plan_release_id procedure_codes "
     "procedure_code_system medication_codes medication_code_system year page page_size limit start offset "
     "order_by include_total include_sources include_evidence debug show view min_address_sources "
-    "min_address_score strict_address_score".split()
+    "min_address_score strict_address_score include_telehealth".split()
 )
 _PLAN_SCOPE_QUERY_FIELDS = frozenset({"plan_release_id"})
 

@@ -281,6 +281,7 @@ def raw_insert_tail_sql() -> str:
         date_added,
         place_id,
         address_key,
+        is_telehealth_only,
         updated_at,
         last_seen_at
     )"""
@@ -344,6 +345,8 @@ def raw_aggregate_address_sql(
             CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
             MAX(place_id)::varchar AS place_id,
             (ARRAY_AGG(address_key ORDER BY source_priority ASC, (address_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS address_key,
+            BOOL_AND(is_telehealth_only)::boolean AS is_telehealth_only_raw,
+            COALESCE(BOOL_AND(is_telehealth_only), false)::boolean AS is_telehealth_only,
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT address_source ORDER BY address_source), NULL)::varchar[] AS address_sources,
             {source_record_ids_select},
 {aggregated_array_columns}
@@ -384,7 +387,7 @@ def raw_select_assurance_sql(array_selects: str) -> str:
         COALESCE(CARDINALITY(address_sources), 0)::int AS independent_source_count,
         (COALESCE(CARDINALITY(address_sources), 0) > 1) AS multi_source_confirmed,
         COALESCE(location_confidence_id, 0)::smallint AS location_confidence_id,
-        LEAST(
+        (CASE WHEN COALESCE(is_telehealth_only, false) THEN 0 ELSE LEAST(
             100,
             GREATEST(
                 0,
@@ -394,7 +397,7 @@ def raw_select_assurance_sql(array_selects: str) -> str:
                 + (CASE WHEN lat IS NOT NULL AND long IS NOT NULL THEN 10 ELSE 0 END)
                 - (CASE WHEN address_precision = 'city_zip' THEN 25 ELSE 0 END)
             )
-        )::smallint AS confidence_score,
+        ) END)::smallint AS confidence_score,
         (CASE WHEN updated_at >= {cand_prep.semantic_now_sql()} - INTERVAL '12 months' THEN 10 ELSE 0 END)::smallint AS freshness_score,
         COALESCE(address_sources, ARRAY[]::varchar[]) AS address_sources,
         COALESCE(source_record_ids, ARRAY[]::varchar[]) AS source_record_ids,
@@ -491,6 +494,7 @@ def direct_header_sql(
         date_added,
         place_id,
         address_key,
+        is_telehealth_only,
         updated_at
     )
     WITH base_rows AS (
@@ -541,7 +545,8 @@ def direct_sanitized_cte_sql(*, native_prepared: bool = False) -> str:
             address_source::varchar AS address_source,
             source_record_id::varchar AS source_record_id,
             updated_at::timestamp AS updated_at,
-            address_key::uuid AS address_key{prepared_columns}
+            address_key::uuid AS address_key,
+            is_telehealth_only::boolean AS is_telehealth_only{prepared_columns}
           FROM base_rows
     ),"""
 
@@ -586,6 +591,7 @@ def direct_aggregated_cte_sql(
             CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
             MAX(place_id)::varchar AS place_id,
             (ARRAY_AGG(address_key ORDER BY source_priority ASC, (address_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS address_key,
+            COALESCE(BOOL_AND(is_telehealth_only), false)::boolean AS is_telehealth_only,
             ARRAY_REMOVE(ARRAY_AGG(DISTINCT address_source ORDER BY address_source), NULL)::varchar[] AS address_sources,
             {source_record_ids_select},
             MAX(updated_at)::timestamp AS updated_at

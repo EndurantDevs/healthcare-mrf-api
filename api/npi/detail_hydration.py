@@ -47,6 +47,7 @@ NPI_LOCATION_CANDIDATE_COLUMNS = (
     "fhir_payer_credit",
     "mrf_only_payer_credit",
     "is_hospital_facility",
+    "is_telehealth_only",
     "min_payer_npi_location_count",
     "independent_source_count",
     "multi_source_confirmed",

@@ -7,6 +7,11 @@ from __future__ import annotations
 from typing import Any
 
 from process import provider_directory_address_overlay_collapse as overlay_collapse
+from process.telehealth_location_modality import (
+    contradictory_text_sql,
+    location_telehealth_only_sql,
+    role_virtual_only_sql,
+)
 
 _EMPTY_KEYED_PARTITION_SQL = (
     "(SELECT NULL::varchar AS source_id, NULL::varchar AS resource_id, "
@@ -34,7 +39,9 @@ LOCATION_SCRATCH_COLUMNS_SQL = """
     fax_number_digits varchar,
     lat numeric,
     long numeric,
-    loc_updated_at timestamp without time zone
+    loc_updated_at timestamp without time zone,
+    is_telehealth_only boolean NOT NULL,
+    is_contradictory boolean NOT NULL
 """.strip()
 
 KEYED_SCRATCH_COLUMNS_SQL = """
@@ -59,7 +66,8 @@ ROLE_SCRATCH_COLUMNS_SQL = """
     role_ids varchar[] NOT NULL,
     max_role_updated_at timestamp without time zone,
     has_null_role_updated_at boolean NOT NULL,
-    max_prac_updated_at timestamp without time zone
+    max_prac_updated_at timestamp without time zone,
+    role_is_virtual_only boolean NOT NULL
 """.strip()
 
 FINAL_SCRATCH_COLUMNS_SQL = """
@@ -84,7 +92,8 @@ FINAL_SCRATCH_COLUMNS_SQL = """
     fax_number_digits varchar,
     lat numeric,
     long numeric,
-    source_updated_at timestamp without time zone
+    source_updated_at timestamp without time zone,
+    is_telehealth_only boolean NOT NULL
 """.strip()
 
 _LOCATION_FILTER_CLAUSES_SQL = """
@@ -126,7 +135,9 @@ _LOCATION_SELECT_COLUMNS_SQL = """
     loc.fax_number_digits::varchar AS fax_number_digits,
     {location_lat_expr} AS lat,
     {location_long_expr} AS long,
-    loc.updated_at AS loc_updated_at
+    loc.updated_at AS loc_updated_at,
+    ({location_telehealth_only_expr})::boolean AS is_telehealth_only,
+    ({location_contradictory_expr})::boolean AS is_contradictory
 """.strip()
 
 _LOCATION_PARTITION_INSERT_SQL_TEMPLATE = (
@@ -150,7 +161,9 @@ INSERT INTO {partition_table_ref} (
     fax_number_digits,
     lat,
     long,
-    loc_updated_at
+    loc_updated_at,
+    is_telehealth_only,
+    is_contradictory
 )
 SELECT
     {loc_part_expr} AS part_id,
@@ -185,7 +198,9 @@ INSERT INTO {loc_child_ref} (
     fax_number_digits,
     lat,
     long,
-    loc_updated_at
+    loc_updated_at,
+    is_telehealth_only,
+    is_contradictory
 )
 WITH needed_locs AS MATERIALIZED (
     SELECT DISTINCT source_id, loc_res_id
@@ -266,7 +281,8 @@ INSERT INTO {partition_table_ref} (
     role_ids,
     max_role_updated_at,
     has_null_role_updated_at,
-    max_prac_updated_at
+    max_prac_updated_at,
+    role_is_virtual_only
 )
 WITH raw_slice AS MATERIALIZED (
     SELECT
@@ -280,7 +296,8 @@ WITH raw_slice AS MATERIALIZED (
         {role_telecom_pair_expr} AS role_telecom_pair,
         NULLIF(split_part(role.source_id || ':' || role.resource_id, ':', 2), '')
             IS DISTINCT FROM role.resource_id AS needs_singleton_guard,
-        role.updated_at AS role_updated_at
+        role.updated_at AS role_updated_at,
+        ({role_virtual_only_expr})::boolean AS role_is_virtual_only
       FROM {practitioner_role_table} AS role
       CROSS JOIN LATERAL (
           SELECT NULLIF(split_part(role.practitioner_ref, '/', -1), '') AS prac_res_id
@@ -324,7 +341,8 @@ expanded AS (
         END AS singleton_guard,
         role.resource_id,
         role.role_updated_at,
-        prac.prac_updated_at
+        prac.prac_updated_at,
+        role.role_is_virtual_only
       FROM raw_slice AS role
       JOIN prac_lookup AS prac
         ON prac.source_id = role.source_id
@@ -349,7 +367,8 @@ SELECT
     array_agg(DISTINCT resource_id)::varchar[] AS role_ids,
     max(role_updated_at) AS max_role_updated_at,
     bool_or(role_updated_at IS NULL) AS has_null_role_updated_at,
-    max(CASE WHEN role_updated_at IS NULL THEN prac_updated_at END) AS max_prac_updated_at
+    max(CASE WHEN role_updated_at IS NULL THEN prac_updated_at END) AS max_prac_updated_at,
+    bool_and(role_is_virtual_only)::boolean AS role_is_virtual_only
   FROM expanded
  GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10;
 """.strip()
@@ -377,7 +396,8 @@ INSERT INTO {final_parent_ref} (
     fax_number_digits,
     lat,
     long,
-    source_updated_at
+    source_updated_at,
+    is_telehealth_only
 )
 SELECT
     {final_part_expr} AS part_id,
@@ -423,7 +443,9 @@ SELECT
             WHEN part_row.has_null_role_updated_at
             THEN COALESCE(loc.loc_updated_at, part_row.max_prac_updated_at)
         END
-    ) AS source_updated_at
+    ) AS source_updated_at,
+    (loc.is_telehealth_only OR (NOT loc.is_contradictory AND part_row.role_is_virtual_only))::boolean
+        AS is_telehealth_only
   FROM {role_child_ref} AS part_row
   JOIN (
       SELECT
@@ -454,7 +476,9 @@ SELECT
           loc_part.fax_number_digits,
           loc_part.lat,
           loc_part.long,
-          loc_part.loc_updated_at
+          loc_part.loc_updated_at,
+          loc_part.is_telehealth_only,
+          loc_part.is_contradictory
         FROM {loc_child_ref} AS loc_part
         LEFT JOIN {keyed_child_ref} AS keyed
           ON keyed.source_id = loc_part.source_id
@@ -468,7 +492,35 @@ SELECT
 """.strip()
 
 _STAGE2B_SELECT_SQL_TEMPLATE = """
-WITH sorted_in AS NOT MATERIALIZED (
+WITH normalized_in AS NOT MATERIALIZED (
+    SELECT
+        raw_joined.source_id,
+        raw_joined.last_seen_run_id,
+        raw_joined.npi,
+        raw_joined.address_key,
+        raw_joined.first_line,
+        raw_joined.second_line,
+        raw_joined.city_name,
+        raw_joined.state_name,
+        raw_joined.state_code,
+        raw_joined.postal_code,
+        raw_joined.country_code,
+        raw_joined.telephone_number,
+        raw_joined.fax_number,
+        raw_joined.phone_number,
+        raw_joined.fax_number_digits,
+        raw_joined.lat,
+        raw_joined.long,
+        BOOL_AND(COALESCE(raw_joined.is_telehealth_only, false)) OVER (
+            PARTITION BY raw_joined.source_id, raw_joined.npi, raw_joined.address_key
+        ) AS is_telehealth_only,
+        raw_joined.singleton_guard,
+        raw_joined.loc_res_id,
+        raw_joined.role_ids,
+        raw_joined.source_updated_at
+      FROM {final_child_ref} AS raw_joined
+),
+sorted_in AS NOT MATERIALIZED (
     SELECT
         loc_joined.source_id,
         loc_joined.last_seen_run_id,
@@ -487,11 +539,12 @@ WITH sorted_in AS NOT MATERIALIZED (
         loc_joined.fax_number_digits,
         loc_joined.lat,
         loc_joined.long,
+        loc_joined.is_telehealth_only,
         loc_joined.singleton_guard,
         loc_joined.loc_res_id,
         loc_joined.role_ids,
         loc_joined.source_updated_at
-      FROM {final_child_ref} AS loc_joined
+      FROM normalized_in AS loc_joined
      ORDER BY {group_by_columns}
     OFFSET 0
 ),
@@ -514,6 +567,7 @@ collapsed AS (
         s.fax_number_digits,
         s.lat,
         s.long,
+        s.is_telehealth_only,
         s.singleton_guard,
         MAX(s.source_updated_at) AS source_updated_at,
         ARRAY_AGG(DISTINCT m.member_id ORDER BY m.member_id) AS all_members,
@@ -559,6 +613,7 @@ SELECT
     'street'::varchar AS address_precision,
     collapsed.source_updated_at,
     {published_at_expr} AS published_at,
+    COALESCE(collapsed.is_telehealth_only, false)::boolean AS is_telehealth_only,
     CASE
         WHEN cardinality(collapsed.all_members) > 1
         THEN collapsed.all_members::varchar[]
@@ -688,6 +743,8 @@ def build_location_partition_insert_sql(
         loc_xmin_expr=loc_xmin_expr,
         ctid_clause=ctid_clause,
         source_scope=source_scope,
+        location_telehealth_only_expr=location_telehealth_only_sql("loc"),
+        location_contradictory_expr=contradictory_text_sql("loc.name", "loc.description", "loc.first_line"),
     )
 
 
@@ -731,6 +788,8 @@ def build_selective_location_insert_sql(
         role_child_ref=role_child_ref,
         loc_child_ref=loc_child_ref,
         loc_xmin_expr=loc_xmin_expr,
+        location_telehealth_only_expr=location_telehealth_only_sql("loc"),
+        location_contradictory_expr=contradictory_text_sql("loc.name", "loc.description", "loc.first_line"),
     )
 
 
@@ -772,6 +831,7 @@ def build_stage1_insert_sql(
         prac_telecom_pair_expr=telecom_pair_sql("practitioner.telecom"),
         stage1_location_refs_sql=stage1_location_refs_sql(context_by_name["healthcare_service_table"]),
         member_id_expr=member_id_expr,
+        role_virtual_only_expr=role_virtual_only_sql("role.telehealth"),
     )
 
 

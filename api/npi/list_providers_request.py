@@ -82,6 +82,8 @@ class ListProvidersContext:
     min_score: int
     score_explicit: bool
     active_min_score: int
+    include_telehealth: bool
+    include_telehealth_explicit: bool
     include_chain_enrichment: bool
     response_format: str | None
     include_sources: bool
@@ -583,17 +585,37 @@ def _is_pharmacy_sitemap_request(
     )
 
 
-async def _prepare_list_address_scope(
-    request_session: Any,
-    network_scope: Any,
-    parsed_fields: Mapping[str, Any],
-    query_opts: Mapping[str, Any],
-    *,
+def _list_phone_filter_base(
     score_args: tuple[int, int, bool],
     editions: Any,
+    schema_name: str,
+    list_unified_cols: set[str],
+    *,
+    is_list_unified: bool,
+    include_telehealth: bool,
 ) -> dict[str, Any]:
-    ep = npi_endpoint()
-    minimum, min_score, score_explicit = score_args
+    minimum, active_min_score, score_explicit = score_args
+    return {
+        "min_address_sources": minimum,
+        "min_address_score": active_min_score,
+        "min_address_score_explicit": score_explicit,
+        "editions": editions,
+        "schema": schema_name,
+        "has_entity_type": not list_unified_cols or "entity_type" in list_unified_cols,
+        "has_inferred_npi": not list_unified_cols or "inferred_npi" in list_unified_cols,
+        "include_telehealth": include_telehealth,
+        "has_telehealth_only": is_list_unified and ("is_telehealth_only" in list_unified_cols),
+    }
+
+
+async def _resolve_list_address_table_and_score(
+    ep: Any,
+    request_session: Any,
+    network_scope: Any,
+    query_opts: Mapping[str, Any],
+    score_args: tuple[int, int, bool],
+) -> tuple[str, bool, set[str], int]:
+    _minimum, min_score, score_explicit = score_args
     address_table_sql = await ep._address_serving_table_sql(
         ep._public_address_serving_column_keys(), session=request_session
     )
@@ -606,17 +628,39 @@ async def _prepare_list_address_scope(
     active_min_score = (
         min_score if (min_score and (score_explicit or (has_v5_scores and not query_opts["is_npi_in_q"]))) else 0
     )
+    return address_table_sql, is_list_unified, list_unified_cols, active_min_score
+
+
+async def _prepare_list_address_scope(
+    request_session: Any,
+    network_scope: Any,
+    parsed_fields: Mapping[str, Any],
+    query_opts: Mapping[str, Any],
+    *,
+    score_args: tuple[int, int, bool],
+    editions: Any,
+    include_telehealth: bool = False,
+) -> dict[str, Any]:
+    """Resolve unified address table, score threshold, phone filter, and plan scope."""
+    ep = npi_endpoint()
+    minimum, _min_score, score_explicit = score_args
+    (
+        address_table_sql,
+        is_list_unified,
+        list_unified_cols,
+        active_min_score,
+    ) = await _resolve_list_address_table_and_score(ep, request_session, network_scope, query_opts, score_args)
     overlay_cache_key = ep._schema_cache_key(ep.PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
+    phone_base = _list_phone_filter_base(
+        (minimum, active_min_score, score_explicit),
+        editions,
+        ep._runtime_db_schema(),
+        list_unified_cols,
+        is_list_unified=is_list_unified,
+        include_telehealth=include_telehealth,
+    )
     phone_filter_by_name, run_phone_query = ep.make_list_phone_filter(
-        {
-            "min_address_sources": minimum,
-            "min_address_score": active_min_score,
-            "min_address_score_explicit": score_explicit,
-            "editions": editions,
-            "schema": ep._runtime_db_schema(),
-            "has_entity_type": not list_unified_cols or "entity_type" in list_unified_cols,
-            "has_inferred_npi": not list_unified_cols or "inferred_npi" in list_unified_cols,
-        },
+        phone_base,
         is_phone_query=bool(parsed_fields["phone_digits"]),
         overlay_cache_key=overlay_cache_key,
         fallback_columns=ep._cache_get(ep._TABLE_COLUMNS_CACHE, overlay_cache_key),
@@ -714,7 +758,12 @@ def _assemble_list_providers_context(
         **address_scope,
         **_clinical_context_fields(parsed_fields),
         is_pharmacy_sitemap_request=is_pharmacy_sitemap,
-        use_sitemap_fast_path=is_pharmacy_sitemap and not address_scope["active_min_score"],
+        use_sitemap_fast_path=(
+            is_pharmacy_sitemap
+            and not address_scope["active_min_score"]
+            and not base_state["include_telehealth"]
+            and not base_state["include_telehealth_explicit"]
+        ),
     )
 
 
@@ -735,6 +784,9 @@ def _extract_list_entry_state(
     is_count_only = str(args.get("count_only", "0")).strip() == "1"
     minimum = ep.parse_min_address_sources(args)
     min_score, score_explicit = ep.parse_min_address_score_with_flag(args)
+    include_telehealth, include_telehealth_explicit = ep.parse_include_telehealth_with_flag(
+        args, request=None if native_args is not None else request
+    )
     include_chain_enrichment = ep._include_chain_provider_enrichment(args.get("show"))
     response_format_raw = args.get("format") or args.get("response_format")
     response_format = str(response_format_raw).strip().lower() if response_format_raw else None
@@ -758,6 +810,8 @@ def _extract_list_entry_state(
         "minimum": minimum,
         "min_score": min_score,
         "score_explicit": score_explicit,
+        "include_telehealth": include_telehealth,
+        "include_telehealth_explicit": include_telehealth_explicit,
         "include_chain_enrichment": include_chain_enrichment,
         "response_format": response_format,
     }
@@ -806,11 +860,15 @@ async def parse_list_providers_context(
         query_opts,
         score_args=(base_state["minimum"], base_state["min_score"], base_state["score_explicit"]),
         editions=editions,
+        include_telehealth=base_state["include_telehealth"],
     )
     has_simple_filter = mode_flags["has_simple_filter"]
     active_min_score = address_scope["active_min_score"]
     if active_min_score or (base_state["score_explicit"] and base_state["min_score"] == 0):
         filters_by_name["min_address_score"] = active_min_score
+        has_simple_filter = True
+    if base_state["include_telehealth"] or base_state["include_telehealth_explicit"]:
+        filters_by_name["include_telehealth"] = base_state["include_telehealth"]
         has_simple_filter = True
     base_state["is_primary_only"] = is_primary_only
     base_state["filters_by_name"] = filters_by_name

@@ -40,6 +40,8 @@ _PAGE_ADDRESS_COLUMNS = (
     "long",
 )
 _QUALIFYING_ADDRESS_COLUMNS = ("location_key", "entity_type", "entity_id", "source_count")
+_PAGE_ADDRESS_TELEHEALTH_COLUMNS = (*_PAGE_ADDRESS_COLUMNS, "is_telehealth_only")
+_QUALIFYING_ADDRESS_TELEHEALTH_COLUMNS = (*_QUALIFYING_ADDRESS_COLUMNS, "is_telehealth_only")
 _DISPLAY_LIMITS = {
     "first_line": 512,
     "second_line": 512,
@@ -865,6 +867,7 @@ class NetworkOfficeSelection:
     radius_miles: float | None = None
     min_address_sources: int = 0
     min_address_score: int = 0
+    include_telehealth: bool = False
 
     def arguments(self):
         """Validate typed callers before converting UUID and spatial SQL parameters."""
@@ -875,6 +878,7 @@ class NetworkOfficeSelection:
             self.radius_miles,
             self.min_address_sources,
             self.min_address_score,
+            self.include_telehealth,
         )
 
 
@@ -885,12 +889,15 @@ def office_selection(
     radius_miles=None,
     min_address_sources=0,
     min_address_score=0,
+    include_telehealth=False,
 ):
     """Validate exact office and bounded spatial selectors before any database read."""
     if type(min_address_sources) is not int or not 0 <= min_address_sources <= 2147483647:
         raise NetworkProviderReadError("Office source threshold is invalid")
     if type(min_address_score) is not int or not 0 <= min_address_score <= 100:
         raise NetworkProviderReadError("Office score threshold is invalid")
+    if type(include_telehealth) is not bool:
+        raise NetworkProviderReadError("Office telehealth selector is invalid")
     if location_id is not None:
         try:
             if type(location_id) is not str or str(UUID(location_id)) != location_id or UUID(location_id).int == 0:
@@ -905,6 +912,8 @@ def office_selection(
         or not 0.01 <= radius_miles <= 100
     ):
         raise NetworkProviderReadError("Office spatial selection is invalid")
+    if include_telehealth and any(value is not None for value in coordinates):
+        raise NetworkProviderReadError("Office telehealth selector cannot be combined with spatial selection")
     return (UUID(location_id) if location_id is not None else None, *coordinates)
 
 
@@ -923,9 +932,37 @@ async def _require_provider_read_transaction(connection):
         raise NetworkProviderReadError("Canonical providers require a caller-owned repeatable transaction")
 
 
-async def _read(connection, scope, selector, limit, offset, control_schema, office_filters, *, min_address_sources=0):
+def _has_manifest_telehealth_only(manifest) -> bool:
+    """Return True when the pinned manifest exposes ``is_telehealth_only``."""
+    compact_layout = getattr(manifest, "compact_layout", None)
+    if compact_layout is not None and getattr(compact_layout, "has_geo_search_telehealth_only", False):
+        return True
+    address_columns = getattr(manifest, "address_columns", None)
+    return bool(address_columns and "is_telehealth_only" in address_columns)
+
+
+def _can_use_factored_fast_page(current, scope, selector, office_filters, office_options, page_end) -> bool:
+    min_address_sources, include_telehealth = office_options
+    is_excluding_telehealth = _has_manifest_telehealth_only(current) and not include_telehealth
+    return (
+        current.is_factored_membership
+        and current.supports_membership_pages
+        and getattr(current.compact_layout, "network_stats_schema", None) is not None
+        and len(scope.network_ids) == 1
+        and selector == (None, None)
+        and all(filter_value is None for filter_value in office_filters)
+        and not min_address_sources
+        and not is_excluding_telehealth
+        and page_end <= _LARGE_PREFIX_PAGE_END
+    )
+
+
+async def _read(
+    connection, scope, selector, limit, offset, control_schema, office_filters, *, office_options=(0, False)
+):
     """Read one exact provider page before shaping its bounded public response."""
     _arguments(scope, limit, offset)
+    min_address_sources, include_telehealth = office_options
     try:
         await _require_provider_read_transaction(connection)
         from process.network_published_api_pin import active_published_api_pin
@@ -937,15 +974,8 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
             )
         if current != scope.manifest:
             raise NetworkProviderReadUnavailable("Canonical provider generation differs from the pinned scope")
-        can_use_fast_page = (
-            current.is_factored_membership
-            and current.supports_membership_pages
-            and getattr(current.compact_layout, "network_stats_schema", None) is not None
-            and len(scope.network_ids) == 1
-            and selector == (None, None)
-            and all(filter_value is None for filter_value in office_filters)
-            and not min_address_sources
-            and (limit + offset) <= _LARGE_PREFIX_PAGE_END
+        can_use_fast_page = _can_use_factored_fast_page(
+            current, scope, selector, office_filters, office_options, limit + offset
         )
         prefix_mode = await _factored_large_page_prefix_mode(connection, current, can_use_fast_page=can_use_fast_page)
         query, address_arguments = _provider_query(
@@ -955,6 +985,7 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
             office_filters,
             min_address_sources,
             use_large_prefix=prefix_mode,
+            include_telehealth=include_telehealth,
         )
         receipt = await connection.fetchrow(
             query,
@@ -971,13 +1002,7 @@ async def _read(connection, scope, selector, limit, offset, control_schema, offi
         return _result(receipt)
     except NetworkProviderReadError:
         raise
-    except (
-        NetworkServingReadUnavailable,
-        asyncpg.PostgresError,
-        ValueError,
-        TypeError,
-        KeyError,
-    ):
+    except NetworkServingReadUnavailable, asyncpg.PostgresError, ValueError, TypeError, KeyError:
         raise NetworkProviderReadUnavailable("Canonical providers are unavailable") from None
 
 
@@ -996,6 +1021,8 @@ def _resolve_provider_query_mode(manifest, selector, office_filters, minimum):
         and office_filters[0] is not None
     )
     network_search = getattr(manifest.compact_layout, "network_search", None)
+    has_telehealth = _has_manifest_telehealth_only(manifest)
+    has_geo_telehealth = bool(getattr(manifest.compact_layout, "has_geo_search_telehealth_only", False))
     is_geo_page = (
         manifest.supports_membership_pages
         and manifest.supports_location_lookup
@@ -1004,6 +1031,7 @@ def _resolve_provider_query_mode(manifest, selector, office_filters, minimum):
         and office_filters[0] is None
         and office_filters[1] is not None
         and network_search is not None
+        and (not has_telehealth or has_geo_telehealth)
     )
     is_detail_lookup = (
         manifest.compact_layout is not None and manifest.supports_location_lookup and selector != (None, None)
@@ -1011,72 +1039,171 @@ def _resolve_provider_query_mode(manifest, selector, office_filters, minimum):
     return is_membership_page, is_location_page, is_geo_page, is_detail_lookup, network_search
 
 
-def _provider_query(manifest, network_ids, selector, office_filters, minimum, *, use_large_prefix=False):
+def _inject_telehealth_projection_column(query: str) -> str:
+    """Expose ``is_telehealth_only`` through provider-read CTEs when the manifest carries it."""
+    updated = query.replace(
+        "postal_code,country_code,lat,long,source_count FROM {addresses}",
+        "postal_code,country_code,lat,long,source_count,is_telehealth_only FROM {addresses}",
+        1,
+    ).replace(
+        "address.lat,address.long,address.source_count",
+        "address.lat,address.long,address.source_count,address.is_telehealth_only",
+        1,
+    )
+    if "address.is_telehealth_only" not in updated:
+        updated = updated.replace(
+            "address.country_code,address.lat,address.long\n",
+            "address.country_code,address.lat,address.long,address.is_telehealth_only\n",
+            1,
+        )
+    return updated
+
+
+def _validated_selected_network_ids(network_ids) -> tuple[int, ...]:
+    if type(network_ids) is not tuple or any(type(network_id) is not int for network_id in network_ids):
+        raise NetworkProviderReadError("Canonical provider selection is invalid")
+    selected_network_ids = parse_canonical_network_ids(",".join(str(network_id) for network_id in network_ids))
+    if selected_network_ids != network_ids:
+        raise NetworkProviderReadError("Canonical provider selection is invalid")
+    return selected_network_ids
+
+
+def _apply_membership_qualification(
+    manifest,
+    network_ids,
+    arguments,
+    sql_fields_by_name,
+    *,
+    minimum: int,
+    exclude_telehealth: bool,
+):
+    selected_network_ids = _validated_selected_network_ids(network_ids)
+    qualifying_cols = _QUALIFYING_ADDRESS_TELEHEALTH_COLUMNS if exclude_telehealth else _QUALIFYING_ADDRESS_COLUMNS
+    qualifying, qualification_arguments = _provider_addresses(
+        manifest,
+        None,
+        first_parameter=13 + len(arguments),
+        visible_membership_sql="TRUE",
+        columns=qualifying_cols,
+    )
+    predicates: list[str] = []
+    if minimum:
+        predicates.append(address_source_filter_sql("address", minimum))
+    if exclude_telehealth:
+        predicates.append("NOT COALESCE(address.is_telehealth_only, false)")
+    sql_fields_by_name.update(
+        qualifying_addresses=qualifying,
+        source_predicate=" AND ".join(predicates),
+        selected_network_ids="ARRAY[" + ",".join(map(str, selected_network_ids)) + "]::integer[]",
+    )
+    return _SOURCE_MEMBERSHIP_PROVIDERS_SQL, arguments + qualification_arguments
+
+
+def _select_provider_template(is_membership_page, is_location_page, is_geo_page, is_detail_lookup):
+    if is_membership_page:
+        return _MEMBERSHIP_PROVIDERS_SQL
+    if is_location_page:
+        return _LOCATION_MEMBERSHIP_PROVIDERS_SQL
+    if is_geo_page:
+        return _GEO_MEMBERSHIP_PROVIDERS_SQL
+    if is_detail_lookup:
+        return _PROVIDER_DETAIL_SQL
+    return _PROVIDERS_SQL
+
+
+def _apply_geo_telehealth_filter(query: str, manifest) -> str:
+    if not getattr(manifest.compact_layout, "has_geo_search_telehealth_only", False):
+        return query
+    return query.replace(
+        "AND g.canonical_network_ids OPERATOR(public.&&) $1::text::integer[]",
+        "AND g.canonical_network_ids OPERATOR(public.&&) $1::text::integer[]\n"
+        "    AND NOT COALESCE(g.is_telehealth_only, false)",
+    )
+
+
+def _apply_factored_provider_query(query: str, manifest, use_large_prefix) -> str:
+    if not manifest.is_factored_membership:
+        return query
+    query = _factored_query(query)
+    stats_schema = getattr(manifest.compact_layout, "network_stats_schema", None)
+    if use_large_prefix and stats_schema is not None:
+        resolved_mode = use_large_prefix if isinstance(use_large_prefix, str) else "c_index"
+        query = _factored_large_page_query(query, stats_schema, prefix_mode=resolved_mode)
+    return query
+
+
+def _provider_query(
+    manifest,
+    network_ids,
+    selector,
+    office_filters,
+    minimum,
+    *,
+    use_large_prefix=False,
+    include_telehealth=False,
+):
     """Compile independently bound discovery and page projections under the published capability."""
     is_membership_page, is_location_page, is_geo_page, is_detail_lookup, network_search = _resolve_provider_query_mode(
         manifest, selector, office_filters, minimum
     )
-    if minimum and is_membership_page:
-        if type(network_ids) is not tuple or any(type(network_id) is not int for network_id in network_ids):
-            raise NetworkProviderReadError("Canonical provider selection is invalid")
-        selected_network_ids = parse_canonical_network_ids(",".join(str(network_id) for network_id in network_ids))
-        if selected_network_ids != network_ids:
-            raise NetworkProviderReadError("Canonical provider selection is invalid")
+    has_telehealth = _has_manifest_telehealth_only(manifest)
+    is_excluding_telehealth = has_telehealth and not include_telehealth
+    needs_membership_qual = is_membership_page and (bool(minimum) or is_excluding_telehealth)
+    if needs_membership_qual:
+        _validated_selected_network_ids(network_ids)
     uses_bounded_lookup = is_membership_page or is_location_page or is_geo_page or is_detail_lookup
-    uses_page_columns = is_detail_lookup or is_location_page or is_geo_page or (minimum and is_membership_page)
-    addresses, arguments = _provider_addresses(
-        manifest,
-        network_ids,
-        location_lookup=uses_bounded_lookup,
-        columns=_PAGE_ADDRESS_COLUMNS if uses_page_columns else None,
+    uses_page_columns = (
+        is_detail_lookup or is_location_page or is_geo_page or needs_membership_qual or is_excluding_telehealth
     )
-    query = _PROVIDERS_SQL
-    if is_membership_page:
-        query = _MEMBERSHIP_PROVIDERS_SQL
-    elif is_location_page:
-        query = _LOCATION_MEMBERSHIP_PROVIDERS_SQL
-    elif is_geo_page:
-        query = _GEO_MEMBERSHIP_PROVIDERS_SQL
-    elif is_detail_lookup:
-        query = _PROVIDER_DETAIL_SQL
+    page_columns = (
+        (_PAGE_ADDRESS_TELEHEALTH_COLUMNS if has_telehealth else _PAGE_ADDRESS_COLUMNS) if uses_page_columns else None
+    )
+    addresses, arguments = _provider_addresses(
+        manifest, network_ids, location_lookup=uses_bounded_lookup, columns=page_columns
+    )
+    query = _select_provider_template(is_membership_page, is_location_page, is_geo_page, is_detail_lookup)
     sql_fields_by_name = {"namespace": _identifier(manifest.schema_name), "addresses": addresses}
     if is_geo_page:
         sql_fields_by_name["network_search"] = (
             _identifier(network_search.schema_name) + "." + _identifier(network_search.table_name)
         )
-    if minimum and is_membership_page:
-        qualifying, qualification_arguments = _provider_addresses(
+        query = _apply_geo_telehealth_filter(query, manifest)
+    if needs_membership_qual:
+        query, arguments = _apply_membership_qualification(
             manifest,
-            None,
-            first_parameter=13 + len(arguments),
-            visible_membership_sql="TRUE",
-            columns=_QUALIFYING_ADDRESS_COLUMNS,
+            network_ids,
+            arguments,
+            sql_fields_by_name,
+            minimum=minimum,
+            exclude_telehealth=is_excluding_telehealth,
         )
-        sql_fields_by_name.update(
-            qualifying_addresses=qualifying,
-            source_predicate=address_source_filter_sql("address", minimum),
-            selected_network_ids="ARRAY[" + ",".join(map(str, selected_network_ids)) + "]::integer[]",
+    elif minimum or (is_excluding_telehealth and not is_geo_page):
+        if is_excluding_telehealth:
+            query = _inject_telehealth_projection_column(query)
+        query = _source_filtered_provider_sql(
+            query, minimum, selector != (None, None), exclude_telehealth=is_excluding_telehealth
         )
-        arguments += qualification_arguments
-        query = _SOURCE_MEMBERSHIP_PROVIDERS_SQL
-    elif minimum:
-        query = _source_filtered_provider_sql(query, minimum, selector != (None, None))
     sql_fields_by_name["address_membership"] = (
         "TRUE" if manifest.compact_layout is not None else "canonical_network_ids && $1::text::integer[]"
     )
-    if manifest.is_factored_membership:
-        query = _factored_query(query)
-        stats_schema = getattr(manifest.compact_layout, "network_stats_schema", None)
-        if use_large_prefix and stats_schema is not None:
-            resolved_mode = use_large_prefix if isinstance(use_large_prefix, str) else "c_index"
-            query = _factored_large_page_query(query, stats_schema, prefix_mode=resolved_mode)
+    query = _apply_factored_provider_query(query, manifest, use_large_prefix)
     return query.format(**sql_fields_by_name), arguments
 
 
-def _source_filtered_provider_sql(query, minimum, detail):
+def _inject_eligible_where_predicate(query: str, predicate: str) -> str:
+    if "WHERE ($9::uuid" in query:
+        return query.replace("WHERE ($9::uuid", f"WHERE {predicate} AND ($9::uuid", 1)
+    return query.replace("WHERE ($10::double precision", f"WHERE {predicate} AND ($10::double precision", 1)
+
+
+def _source_filtered_provider_sql(query, minimum, detail, *, exclude_telehealth=False):
     """Keep integrity and authorized detail identity independent of address eligibility."""
+    if exclude_telehealth:
+        query = _inject_eligible_where_predicate(query, "NOT COALESCE(selected.is_telehealth_only, false)")
+    if not minimum:
+        return query
+    predicate = address_source_filter_sql("eligible" if detail else "selected", minimum)
     if detail:
-        predicate = address_source_filter_sql("eligible", minimum)
         query = query.replace("* FROM eligible\n", f"* FROM eligible WHERE {predicate}\n", 1)
         query = query.replace(
             "count(*) AS location_count,count(DISTINCT entity_name)<=1 AND count(DISTINCT npi)<=1 AS consistent\n"
@@ -1088,8 +1215,7 @@ def _source_filtered_provider_sql(query, minimum, detail):
             1,
         )
     else:
-        predicate = address_source_filter_sql("selected", minimum)
-        query = query.replace("WHERE ($9::uuid", f"WHERE {predicate} AND ($9::uuid", 1)
+        query = _inject_eligible_where_predicate(query, predicate)
     return query
 
 
@@ -1101,7 +1227,10 @@ def _provider_addresses(
     from api.network_compact_address import compact_address_native_sql
 
     use_key_scope = network_ids is not None and not location_lookup
-    effective_columns = _PAGE_ADDRESS_COLUMNS if (columns is None and use_key_scope) else columns
+    default_cols = (
+        _PAGE_ADDRESS_TELEHEALTH_COLUMNS if _has_manifest_telehealth_only(manifest) else _PAGE_ADDRESS_COLUMNS
+    )
+    effective_columns = default_cols if (columns is None and use_key_scope) else columns
     return compact_address_native_sql(
         manifest.compact_layout,
         first_parameter=first_parameter,
@@ -1130,6 +1259,11 @@ async def read_network_provider_page(
     offices are never silently truncated, inferred, enriched or merged by NPI.
     """
     filters = _office_arguments(office_filters)
+    office_options = (
+        (office_filters.min_address_sources, office_filters.include_telehealth)
+        if office_filters is not None
+        else (0, False)
+    )
     return await _read(
         connection,
         scope,
@@ -1138,7 +1272,7 @@ async def read_network_provider_page(
         offset,
         control_schema,
         filters,
-        min_address_sources=office_filters.min_address_sources if office_filters is not None else 0,
+        office_options=office_options,
     )
 
 
@@ -1154,7 +1288,12 @@ async def read_network_provider_detail(
     """Retain an authorized identity when its offices fail the optional source minimum."""
     _selector(provider_system, provider_id)
     filters = _office_arguments(office_filters)
-    result = await _read(
+    office_options = (
+        (office_filters.min_address_sources, office_filters.include_telehealth)
+        if office_filters is not None
+        else (0, False)
+    )
+    detail_payload = await _read(
         connection,
         scope,
         (provider_system, provider_id),
@@ -1162,8 +1301,8 @@ async def read_network_provider_detail(
         0,
         control_schema,
         filters,
-        min_address_sources=office_filters.min_address_sources if office_filters is not None else 0,
+        office_options=office_options,
     )
-    if not result["providers"]:
+    if not detail_payload["providers"]:
         raise NetworkProviderNotFound("Provider has no office in this canonical network")
-    return {"generation_id": result["generation_id"], "provider": result["providers"][0]}
+    return {"generation_id": detail_payload["generation_id"], "provider": detail_payload["providers"][0]}
