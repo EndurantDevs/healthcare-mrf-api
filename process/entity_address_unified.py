@@ -4,33 +4,41 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import hashlib
 import importlib
-import json
 import logging
 import os
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import partial
-from typing import Any, Iterable, Mapping
 
 from arq import create_pool
-from sqlalchemy.dialects import postgresql
-from sqlalchemy.schema import CreateColumn
 
 from db.models import (
-    EntityAddressEvidence,
-    EntityAddressMedicationBridge,
-    EntityAddressNetworkBridge,
-    EntityAddressPlanBridge,
-    EntityAddressProcedureBridge,
-    EntityAddressUnified,
-    FacilityAnchorNPICandidate,
-    db,
+    EntityAddressEvidence as EntityAddressEvidence,
 )
-from db.models import entity_address_unified as address_model
+from db.models import (
+    EntityAddressMedicationBridge as EntityAddressMedicationBridge,
+)
+from db.models import (
+    EntityAddressNetworkBridge as EntityAddressNetworkBridge,
+)
+from db.models import (
+    EntityAddressPlanBridge as EntityAddressPlanBridge,
+)
+from db.models import (
+    EntityAddressProcedureBridge as EntityAddressProcedureBridge,
+)
+from db.models import (
+    EntityAddressUnified as EntityAddressUnified,
+)
+from db.models import (
+    FacilityAnchorNPICandidate as FacilityAnchorNPICandidate,
+)
+from db.models import (
+    db as db,
+)
+from db.models import entity_address_unified as address_model_mod
 from process import address_corroboration_phase as payer_corroboration_phase
 from process import addresses as address_sql
 from process import cms_npd_typed_address_source as cms_npd_source
@@ -38,58 +46,346 @@ from process import entity_address_aggregation_batch as aggregate_batches
 from process import entity_address_archive_fill as archive_fill
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
-from process import entity_address_cutover_blockers as cutover_blockers
+from process import entity_address_cutover_blockers as cutover_blockers_mod
 from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_partial_projection as partial_projection
 from process import entity_address_phone_consensus as phone_consensus
 from process import entity_address_post_stage_fast as post_stage_fast
-from process import entity_address_pre_cutover as pre_cutover
+from process import entity_address_pre_cutover as pre_cutover_mod
 from process import entity_address_preparation_admission as preparation_admission
-from process import entity_address_prepared_doctors as prepared_doctors
+from process import entity_address_prepared_doctors as prepared_doctors_mod
 from process import entity_address_publish_validation as _publish_guard
-from process import entity_address_publish_validation as publish_validation
-from process import entity_address_result_generation as result_generation
-from process import entity_address_rows_native as row_preparation
-from process import entity_address_rows_preparation as prepared_rows
+from process import entity_address_result_generation as result_generation_mod
+from process import entity_address_rows_native as row_preparation_mod
+from process import entity_address_rows_preparation as prepared_rows_mod
 from process import entity_address_scratch_cleanup as scratch_cleanup
 from process import entity_address_source_sharding as source_sharding
 from process import provider_directory_named_edition as named_source_editions
 from process import provider_directory_profile as profile_artifact
-from process import provider_directory_serving_recovery as serving_recovery
-from process import provider_geo_search
-from process.address_corroboration_rust_runner import publish_context_source_stats
-from process.control_lifecycle import mark_control_run
+from process import provider_directory_serving_recovery as serving_recovery_mod
+from process import provider_geo_search as provider_geo_search
+from process.address_corroboration_rust_runner import (
+    publish_context_source_stats as publish_context_source_stats,
+)
+from process.addresses import normalization as _addr_normalization
+from process.addresses import publish as _addr_publish
+from process.addresses import runtime as _addr_runtime
+from process.addresses import staging as _addr_staging
+from process.addresses.constants import (
+    ALIAS_BASE_ADDRESS_VERSION_PREFIX as ALIAS_BASE_ADDRESS_VERSION_PREFIX,
+)
+from process.addresses.constants import (
+    ARCHIVE_COORDINATE_EPSILON_DEGREES as ARCHIVE_COORDINATE_EPSILON_DEGREES,
+)
+from process.addresses.constants import (
+    ARCHIVE_IDENTITY_VERSION as ARCHIVE_IDENTITY_VERSION,
+)
+from process.addresses.constants import (
+    BASE_ADDRESS_VERSION as BASE_ADDRESS_VERSION,
+)
+from process.addresses.constants import (
+    DEFAULT_AGGREGATE_CONCURRENCY as DEFAULT_AGGREGATE_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_AGGREGATE_SHARDS as DEFAULT_AGGREGATE_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_AGGREGATE_SOURCE_RECORD_IDS as DEFAULT_AGGREGATE_SOURCE_RECORD_IDS,
+)
+from process.addresses.constants import (
+    DEFAULT_BUILD_CODE_BRIDGES as DEFAULT_BUILD_CODE_BRIDGES,
+)
+from process.addresses.constants import (
+    DEFAULT_BUILD_FACILITY_CANDIDATES as DEFAULT_BUILD_FACILITY_CANDIDATES,
+)
+from process.addresses.constants import (
+    DEFAULT_BUILD_NETWORK_BRIDGE as DEFAULT_BUILD_NETWORK_BRIDGE,
+)
+from process.addresses.constants import (
+    DEFAULT_COMPACT_SOURCE_RECORD_IDS as DEFAULT_COMPACT_SOURCE_RECORD_IDS,
+)
+from process.addresses.constants import (
+    DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE as DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE,
+)
+from process.addresses.constants import (
+    DEFAULT_CUTOVER_LOCK_TIMEOUT as DEFAULT_CUTOVER_LOCK_TIMEOUT,
+)
+from process.addresses.constants import (
+    DEFAULT_CUTOVER_RETRY_ATTEMPTS as DEFAULT_CUTOVER_RETRY_ATTEMPTS,
+)
+from process.addresses.constants import (
+    DEFAULT_CUTOVER_RETRY_BACKOFF_MS as DEFAULT_CUTOVER_RETRY_BACKOFF_MS,
+)
+from process.addresses.constants import (
+    DEFAULT_CUTOVER_RETRY_MAX_BACKOFF_MS as DEFAULT_CUTOVER_RETRY_MAX_BACKOFF_MS,
+)
+from process.addresses.constants import (
+    DEFAULT_DEFER_PUBLISH_VALIDATION as DEFAULT_DEFER_PUBLISH_VALIDATION,
+)
+from process.addresses.constants import (
+    DEFAULT_ENABLE_INFERENCE as DEFAULT_ENABLE_INFERENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_ENABLE_NAME_FALLBACK_INFERENCE as DEFAULT_ENABLE_NAME_FALLBACK_INFERENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE as DEFAULT_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_ENABLE_NPPES_BROAD_INFERENCE as DEFAULT_ENABLE_NPPES_BROAD_INFERENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_ENABLE_NPPES_NAME_INFERENCE as DEFAULT_ENABLE_NPPES_NAME_INFERENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_ENRICH_CONCURRENCY as DEFAULT_ENRICH_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_ENRICH_SHARDS as DEFAULT_ENRICH_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_EVIDENCE_CONCURRENCY as DEFAULT_EVIDENCE_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_EVIDENCE_SHARDS as DEFAULT_EVIDENCE_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES as DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES,
+)
+from process.addresses.constants import (
+    DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER as DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER,
+)
+from process.addresses.constants import (
+    DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT as DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT,
+)
+from process.addresses.constants import (
+    DEFAULT_FACILITY_CANDIDATE_SHARDS as DEFAULT_FACILITY_CANDIDATE_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_FINAL_SUMMARY_COUNTS as DEFAULT_FINAL_SUMMARY_COUNTS,
+)
+from process.addresses.constants import (
+    DEFAULT_INLINE_SOURCE_EVIDENCE as DEFAULT_INLINE_SOURCE_EVIDENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_KEEP_RAW_STAGE as DEFAULT_KEEP_RAW_STAGE,
+)
+from process.addresses.constants import (
+    DEFAULT_MEDICATION_BRIDGE_SHARDS as DEFAULT_MEDICATION_BRIDGE_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_MIN_ROWS as DEFAULT_MIN_ROWS,
+)
+from process.addresses.constants import (
+    DEFAULT_POST_PUBLISH_INDEX_CONCURRENTLY as DEFAULT_POST_PUBLISH_INDEX_CONCURRENTLY,
+)
+from process.addresses.constants import (
+    DEFAULT_POST_PUBLISH_INDEX_PROFILE as DEFAULT_POST_PUBLISH_INDEX_PROFILE,
+)
+from process.addresses.constants import (
+    DEFAULT_PROCEDURE_BRIDGE_SHARDS as DEFAULT_PROCEDURE_BRIDGE_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE as DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE,
+)
+from process.addresses.constants import (
+    DEFAULT_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE as DEFAULT_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE,
+)
+from process.addresses.constants import (
+    DEFAULT_RAW_GROUP_INDEX_PROFILE as DEFAULT_RAW_GROUP_INDEX_PROFILE,
+)
+from process.addresses.constants import (
+    DEFAULT_REQUIRE_INLINE_SOURCE_EVIDENCE as DEFAULT_REQUIRE_INLINE_SOURCE_EVIDENCE,
+)
+from process.addresses.constants import (
+    DEFAULT_SERVING_ONLY_REFRESH as DEFAULT_SERVING_ONLY_REFRESH,
+)
+from process.addresses.constants import (
+    DEFAULT_SOURCE_CONCURRENCY as DEFAULT_SOURCE_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_SOURCE_TABLE_SHARDS as DEFAULT_SOURCE_TABLE_SHARDS,
+)
+from process.addresses.constants import (
+    DEFAULT_SPLIT_ARRAY_AGGREGATES as DEFAULT_SPLIT_ARRAY_AGGREGATES,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_JIT as DEFAULT_SQL_JIT,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_LOCK_TIMEOUT as DEFAULT_SQL_LOCK_TIMEOUT,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_MAINTENANCE_WORK_MEM as DEFAULT_SQL_MAINTENANCE_WORK_MEM,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_STATEMENT_TIMEOUT as DEFAULT_SQL_STATEMENT_TIMEOUT,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_SYNCHRONOUS_COMMIT as DEFAULT_SQL_SYNCHRONOUS_COMMIT,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_TEMP_FILE_LIMIT as DEFAULT_SQL_TEMP_FILE_LIMIT,
+)
+from process.addresses.constants import (
+    DEFAULT_SQL_WORK_MEM as DEFAULT_SQL_WORK_MEM,
+)
+from process.addresses.constants import (
+    DEFAULT_STAGE_INDEX_CONCURRENCY as DEFAULT_STAGE_INDEX_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_STAGE_INDEX_PROFILE as DEFAULT_STAGE_INDEX_PROFILE,
+)
+from process.addresses.constants import (
+    DEFAULT_SUPPORT_CODE_LOCATION_INDEXES as DEFAULT_SUPPORT_CODE_LOCATION_INDEXES,
+)
+from process.addresses.constants import (
+    DEFAULT_SUPPORT_HEAP_LOAD as DEFAULT_SUPPORT_HEAP_LOAD,
+)
+from process.addresses.constants import (
+    DEFAULT_SUPPORT_INDEX_CONCURRENCY as DEFAULT_SUPPORT_INDEX_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_SUPPORT_STAGE_CONCURRENCY as DEFAULT_SUPPORT_STAGE_CONCURRENCY,
+)
+from process.addresses.constants import (
+    DEFAULT_TEST_LIMIT_PER_SOURCE as DEFAULT_TEST_LIMIT_PER_SOURCE,
+)
+from process.addresses.constants import (
+    DEFAULT_UNLOGGED_STAGE as DEFAULT_UNLOGGED_STAGE,
+)
+from process.addresses.constants import (
+    ENTITY_ADDRESS_REFRESH_MODE_FULL as ENTITY_ADDRESS_REFRESH_MODE_FULL,
+)
+from process.addresses.constants import (
+    ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL as ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL,
+)
+from process.addresses.constants import (
+    ENTITY_ADDRESS_REFRESH_MODES as ENTITY_ADDRESS_REFRESH_MODES,
+)
+from process.addresses.constants import (
+    ENTITY_ADDRESS_UNIFIED_QUEUE_NAME as ENTITY_ADDRESS_UNIFIED_QUEUE_NAME,
+)
+from process.addresses.constants import (
+    GEO_ASSURANCE_CHANGES_TABLE as GEO_ASSURANCE_CHANGES_TABLE,
+)
+from process.addresses.constants import (
+    HOSPITAL_FACILITY_TAXONOMY_CODES as HOSPITAL_FACILITY_TAXONOMY_CODES,
+)
+from process.addresses.constants import (
+    POST_PUBLISH_INDEX_PROFILES as POST_PUBLISH_INDEX_PROFILES,
+)
+from process.addresses.constants import (
+    POSTGRES_IDENTIFIER_MAX_LENGTH as POSTGRES_IDENTIFIER_MAX_LENGTH,
+)
+from process.addresses.constants import (
+    PROVIDER_DIRECTORY_COMPATIBILITY_ADDRESS_TABLES as PROVIDER_DIRECTORY_COMPATIBILITY_ADDRESS_TABLES,
+)
+from process.addresses.constants import (
+    PROVIDER_DIRECTORY_DATASET_FENCE_TABLES as PROVIDER_DIRECTORY_DATASET_FENCE_TABLES,
+)
+from process.addresses.constants import (
+    PROVIDER_DIRECTORY_PARTIAL_SCOPE_INDEX as PROVIDER_DIRECTORY_PARTIAL_SCOPE_INDEX,
+)
+from process.addresses.constants import (
+    RAW_GROUP_INDEX_PROFILES as RAW_GROUP_INDEX_PROFILES,
+)
+from process.addresses.constants import (
+    STAGE_INDEX_PROFILES as STAGE_INDEX_PROFILES,
+)
+from process.addresses.constants import (
+    SUPPORT_TABLE_MODELS as SUPPORT_TABLE_MODELS,
+)
+from process.addresses.constants import (
+    _CutoverLockUnavailable as _CutoverLockUnavailable,
+)
+from process.addresses.constants import (
+    _PostPublishIndexBuild as _PostPublishIndexBuild,
+)
+from process.addresses.constants import (
+    _StageTableSwap as _StageTableSwap,
+)
+from process.addresses.constants import (
+    _SupportBridgeSpec as _SupportBridgeSpec,
+)
+from process.addresses.constants import (
+    _SupportStageContext as _SupportStageContext,
+)
+from process.addresses.constants import (
+    _SupportStagePlan as _SupportStagePlan,
+)
+from process.addresses.constants import (
+    _SupportStageStatement as _SupportStageStatement,
+)
+from process.addresses.publish import (
+    publish_entity_address_unified_generation as publish_entity_address_unified_generation,
+)
+from process.control_lifecycle import mark_control_run as mark_control_run
 from process.entity_address_candidate_preparation import (
-    _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE,
-    PreparedEntityAddressGeneration,
-    ProviderDirectoryAddressDatasetPin,
-    ProviderDirectoryAddressPreparationInput,
-    cleanup_prepared_entity_address_generation,
-    prepare_provider_directory_entity_address,
-    publish_prepared_entity_address_generation,
+    _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE as _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE,
+)
+from process.entity_address_candidate_preparation import (
+    PreparedEntityAddressGeneration as PreparedEntityAddressGeneration,
+)
+from process.entity_address_candidate_preparation import (
+    ProviderDirectoryAddressDatasetPin as ProviderDirectoryAddressDatasetPin,
+)
+from process.entity_address_candidate_preparation import (
+    ProviderDirectoryAddressPreparationInput as ProviderDirectoryAddressPreparationInput,
+)
+from process.entity_address_candidate_preparation import (
+    cleanup_prepared_entity_address_generation as cleanup_prepared_entity_address_generation,
+)
+from process.entity_address_candidate_preparation import (
+    prepare_provider_directory_entity_address as prepare_provider_directory_entity_address,
+)
+from process.entity_address_candidate_preparation import (
+    publish_prepared_entity_address_generation as publish_prepared_entity_address_generation,
 )
 from process.entity_address_cutover_contract import (
-    EntityAddressCutoverCallbacks,
-    apply_transaction_sql_settings,
-    entity_address_tuned_transaction,
-    postgres_sqlstate,
-    preserve_transaction_sql_settings,
-    require_caller_owned_cutover_transaction,
-    run_publish_validation_operations,
+    EntityAddressCutoverCallbacks as EntityAddressCutoverCallbacks,
 )
-from process.entity_address_cutover_contract import activate_named_geo_candidate as _activate_named_geo_candidate
-from process.entity_address_cutover_contract import apply_cutover_support_patches as _apply_cutover_support_patches
-from process.entity_address_cutover_contract import require_geo_candidate_stage as _require_geo_candidate_stage
-from process.entity_address_dependency_bindings import (
-    activate_geo_assurance_candidate_sql as _activate_geo_assurance_candidate_sql,
+from process.entity_address_cutover_contract import (
+    activate_named_geo_candidate as _activate_named_geo_candidate_impl,
+)
+from process.entity_address_cutover_contract import (
+    apply_cutover_support_patches as _apply_cutover_support_patches_impl,
+)
+from process.entity_address_cutover_contract import (
+    apply_transaction_sql_settings as apply_transaction_sql_settings,
+)
+from process.entity_address_cutover_contract import (
+    entity_address_tuned_transaction as entity_address_tuned_transaction,
+)
+from process.entity_address_cutover_contract import (
+    postgres_sqlstate as postgres_sqlstate,
+)
+from process.entity_address_cutover_contract import (
+    preserve_transaction_sql_settings as preserve_transaction_sql_settings,
+)
+from process.entity_address_cutover_contract import (
+    require_caller_owned_cutover_transaction as require_caller_owned_cutover_transaction,
+)
+from process.entity_address_cutover_contract import (
+    require_geo_candidate_stage as _require_geo_candidate_stage_impl,
+)
+from process.entity_address_cutover_contract import (
+    run_publish_validation_operations as run_publish_validation_operations,
 )
 from process.entity_address_dependency_bindings import (
-    lock_selected_publication_dependencies,
-    preflight_publication_dependencies,
-    selected_publication_dependencies,
+    activate_geo_assurance_candidate_sql as _activate_geo_assurance_candidate_sql_impl,
 )
 from process.entity_address_dependency_bindings import (
-    record_geo_assurance_candidate_sql as _record_geo_assurance_candidate_sql,
+    lock_selected_publication_dependencies as lock_selected_publication_dependencies,
+)
+from process.entity_address_dependency_bindings import (
+    preflight_publication_dependencies as preflight_publication_dependencies,
+)
+from process.entity_address_dependency_bindings import (
+    record_geo_assurance_candidate_sql as _record_geo_assurance_candidate_sql_impl,
+)
+from process.entity_address_dependency_bindings import (
+    selected_publication_dependencies as selected_publication_dependencies,
 )
 from process.entity_address_dependency_bindings import (
     validate_schema_name as _validate_schema_name,
@@ -99,9 +395,11 @@ from process.entity_address_replacement import address_copy_columns as _entity_a
 from process.entity_address_replacement import (
     compose_replacement_stage_rows as _compose_provider_directory_replacement_stage_rows,
 )
-from process.entity_address_replacement import copy_stage_entity_rows_sql as _copy_stage_entity_rows_sql
 from process.entity_address_replacement import (
-    copy_unaffected_rows_by_location_sql as _copy_unaffected_rows_by_location_sql,
+    copy_stage_entity_rows_sql as _copy_stage_entity_rows_sql_impl,
+)
+from process.entity_address_replacement import (
+    copy_unaffected_rows_by_location_sql as _copy_unaffected_rows_by_location_sql_impl,
 )
 from process.entity_address_replacement import (
     create_replacement_stage_sql as _create_provider_directory_replacement_stage_sql,
@@ -111,22 +409,40 @@ from process.entity_address_replacement import (
     should_use_logged_replacement_stage as _should_use_logged_replacement_stage,
 )
 from process.entity_address_search_index_sql import partial_scope_index_sql
-from process.entity_address_serving_receipt import ordinary_address_receipt_callbacks
-from process.ext import address_alias_sql
-from process.ext.address_canon_v7 import CURRENT_ADDRESS_CANON_RULESET_VERSION
-from process.ext.address_format import (
-    ADDRESS_FORMAT_FUNCTION,
-    ADDRESS_FORMAT_SOURCE,
-    ADDRESS_FORMAT_VERSION,
+from process.entity_address_serving_receipt import (
+    ordinary_address_receipt_callbacks as ordinary_address_receipt_callbacks,
 )
-from process.ext.utils import ensure_database, make_class, my_init_db, print_time_info
-from process.import_free_space import _require_free_space, free_space_floor, run_above_free_space_floor
-from process.live_progress import enqueue_live_progress, write_live_progress
-from process.live_progress import write_phase_progress as _emit_phase_progress
+from process.ext import address_alias_sql as address_alias_sql
+from process.ext.address_canon_v7 import (
+    CURRENT_ADDRESS_CANON_RULESET_VERSION as CURRENT_ADDRESS_CANON_RULESET_VERSION,
+)
+from process.ext.address_format import (
+    ADDRESS_FORMAT_FUNCTION as ADDRESS_FORMAT_FUNCTION,
+)
+from process.ext.address_format import (
+    ADDRESS_FORMAT_SOURCE as ADDRESS_FORMAT_SOURCE,
+)
+from process.ext.address_format import (
+    ADDRESS_FORMAT_VERSION as ADDRESS_FORMAT_VERSION,
+)
+from process.ext.utils import ensure_database as ensure_database
+from process.ext.utils import make_class as make_class
+from process.ext.utils import my_init_db as my_init_db
+from process.ext.utils import print_time_info as print_time_info
+from process.import_free_space import _require_free_space as _require_free_space
+from process.import_free_space import free_space_floor as free_space_floor
+from process.import_free_space import run_above_free_space_floor as run_above_free_space_floor
+from process.live_progress import enqueue_live_progress as enqueue_live_progress
+from process.live_progress import write_live_progress as write_live_progress
+from process.live_progress import write_phase_progress as _emit_phase_progress_impl
 from process.provider_directory_generic_source_artifacts import (
-    address_batch_publications,
-    assert_address_batch_current,
-    lock_address_source_fence,
+    address_batch_publications as address_batch_publications,
+)
+from process.provider_directory_generic_source_artifacts import (
+    assert_address_batch_current as assert_address_batch_current,
+)
+from process.provider_directory_generic_source_artifacts import (
+    lock_address_source_fence as lock_address_source_fence,
 )
 from process.provider_directory_generic_source_artifacts import (
     validate_dataset_fence_scope as _validate_provider_directory_dataset_fence_scope,
@@ -139,236 +455,219 @@ logger = logging.getLogger(__name__)
 
 geo_projection = lazy_module_proxy("api.ptg2_geo_projection")
 
-ENTITY_ADDRESS_UNIFIED_QUEUE_NAME = "arq:EntityAddressUnified"
-POSTGRES_IDENTIFIER_MAX_LENGTH = 63
-DEFAULT_MIN_ROWS = 1_000_000
-DEFAULT_TEST_LIMIT_PER_SOURCE = 20_000
-DEFAULT_SOURCE_CONCURRENCY = 3
-DEFAULT_AGGREGATE_SHARDS = 16
-DEFAULT_AGGREGATE_CONCURRENCY = 4
-DEFAULT_SOURCE_TABLE_SHARDS = 1
-DEFAULT_ENRICH_SHARDS = 1
-DEFAULT_ENRICH_CONCURRENCY = 1
-DEFAULT_EVIDENCE_SHARDS = 16
-DEFAULT_EVIDENCE_CONCURRENCY = 4
-DEFAULT_INLINE_SOURCE_EVIDENCE = True
-DEFAULT_SUPPORT_STAGE_CONCURRENCY = 4
-DEFAULT_STAGE_INDEX_CONCURRENCY = 4
-DEFAULT_SUPPORT_INDEX_CONCURRENCY = 2
-DEFAULT_FACILITY_CANDIDATE_SHARDS = 4
-DEFAULT_PROCEDURE_BRIDGE_SHARDS = 1
-DEFAULT_MEDICATION_BRIDGE_SHARDS = 1
-DEFAULT_SUPPORT_CODE_LOCATION_INDEXES = False
-DEFAULT_SUPPORT_HEAP_LOAD = True
-DEFAULT_BUILD_NETWORK_BRIDGE = False
-DEFAULT_BUILD_CODE_BRIDGES = True
-DEFAULT_BUILD_FACILITY_CANDIDATES = True
-DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_LIMIT = 25
-DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_NPPES = False
-DEFAULT_FACILITY_ANCHOR_NPI_CANDIDATE_INCLUDE_OTHER_IDENTIFIER = False
-DEFAULT_ENABLE_INFERENCE = False
-DEFAULT_ENABLE_NPI_OTHER_IDENTIFIER_INFERENCE = False
-DEFAULT_ENABLE_NAME_FALLBACK_INFERENCE = False
-DEFAULT_ENABLE_NPPES_NAME_INFERENCE = False
-DEFAULT_ENABLE_NPPES_BROAD_INFERENCE = False
-DEFAULT_SERVING_ONLY_REFRESH = False
-DEFAULT_SPLIT_ARRAY_AGGREGATES = False
-DEFAULT_REQUIRE_INLINE_SOURCE_EVIDENCE = False
-DEFAULT_UNLOGGED_STAGE = False
-GEO_ASSURANCE_CHANGES_TABLE = "geo_assurance_changes"
-DEFAULT_STAGE_INDEX_PROFILE = "all"
-DEFAULT_POST_PUBLISH_INDEX_PROFILE = "none"
-DEFAULT_POST_PUBLISH_INDEX_CONCURRENTLY = True
-DEFAULT_DEFER_PUBLISH_VALIDATION = False
-DEFAULT_RAW_GROUP_INDEX_PROFILE = "group"
-DEFAULT_AGGREGATE_SOURCE_RECORD_IDS = True
-DEFAULT_COMPACT_SOURCE_RECORD_IDS = True
-DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE = False
-DEFAULT_FINAL_SUMMARY_COUNTS = True
-DEFAULT_KEEP_RAW_STAGE = False
-DEFAULT_SQL_WORK_MEM = "256MB"
-DEFAULT_SQL_MAINTENANCE_WORK_MEM = "2GB"
-DEFAULT_SQL_TEMP_FILE_LIMIT = "128GB"
-DEFAULT_SQL_LOCK_TIMEOUT = "30s"
-DEFAULT_SQL_STATEMENT_TIMEOUT = "0"
-DEFAULT_SQL_SYNCHRONOUS_COMMIT = "off"
-DEFAULT_SQL_JIT = "off"
-DEFAULT_CUTOVER_LOCK_TIMEOUT = "50ms"
-DEFAULT_CUTOVER_RETRY_ATTEMPTS = 4
-DEFAULT_CUTOVER_RETRY_BACKOFF_MS = 25
-DEFAULT_CUTOVER_RETRY_MAX_BACKOFF_MS = 100
-DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE = "latest-run"
-PROVIDER_DIRECTORY_PARTIAL_SCOPE_INDEX = "provider_directory_address_overlay_source_run_resource_idx"
-DEFAULT_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE = 100
-ENTITY_ADDRESS_REFRESH_MODE_FULL = "full"
-ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL = "provider-directory-partial"
-ENTITY_ADDRESS_REFRESH_MODES = {
-    ENTITY_ADDRESS_REFRESH_MODE_FULL,
-    ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL,
-}
-ARCHIVE_IDENTITY_VERSION = "v2"
-BASE_ADDRESS_VERSION = (
-    f"address_archive_v2:v2+canon-v{CURRENT_ADDRESS_CANON_RULESET_VERSION}+fmt-v{ADDRESS_FORMAT_VERSION}"
-)
-ALIAS_BASE_ADDRESS_VERSION_PREFIX = f"{BASE_ADDRESS_VERSION}+alias-v1:g"
-ARCHIVE_COORDINATE_EPSILON_DEGREES = "0.0000001"
-SUPPORT_TABLE_MODELS = (
-    EntityAddressEvidence,
-    EntityAddressPlanBridge,
-    EntityAddressNetworkBridge,
-    EntityAddressProcedureBridge,
-    EntityAddressMedicationBridge,
-    FacilityAnchorNPICandidate,
-)
-PROVIDER_DIRECTORY_DATASET_FENCE_TABLES = (
-    "provider_directory_source",
-    "provider_directory_address_overlay",
-    "provider_directory_endpoint_dataset",
-    "provider_directory_dataset_resource",
-)
-PROVIDER_DIRECTORY_COMPATIBILITY_ADDRESS_TABLES = (
-    "provider_directory_practitioner",
-    "provider_directory_organization",
-    "provider_directory_location",
-    "provider_directory_practitioner_role",
-    "provider_directory_organization_affiliation",
-)
+# Re-exported module/helper seams preserved for runtime monkeypatching and sibling callers.
+address_model = address_model_mod
+cutover_blockers = cutover_blockers_mod
+pre_cutover = pre_cutover_mod
+prepared_doctors = prepared_doctors_mod
+prepared_rows = prepared_rows_mod
+publish_validation = _publish_guard
+result_generation = result_generation_mod
+row_preparation = row_preparation_mod
+serving_recovery = serving_recovery_mod
+_activate_named_geo_candidate = _activate_named_geo_candidate_impl
+_apply_cutover_support_patches = _apply_cutover_support_patches_impl
+_require_geo_candidate_stage = _require_geo_candidate_stage_impl
+_activate_geo_assurance_candidate_sql = _activate_geo_assurance_candidate_sql_impl
+_record_geo_assurance_candidate_sql = _record_geo_assurance_candidate_sql_impl
+_copy_stage_entity_rows_sql = _copy_stage_entity_rows_sql_impl
+_copy_unaffected_rows_by_location_sql = _copy_unaffected_rows_by_location_sql_impl
+_emit_phase_progress = _emit_phase_progress_impl
 
-STAGE_INDEX_PROFILES = {"all", "serving", "none"}
-POST_PUBLISH_INDEX_PROFILES = {"all", "serving", "none"}
-RAW_GROUP_INDEX_PROFILES = {"group", "shard"}
-HOSPITAL_FACILITY_TAXONOMY_CODES = (
-    "281P00000X",
-    "281PC2000X",
-    "282E00000X",
-    "282J00000X",
-    "282N00000X",
-    "282NC0060X",
-    "282NC2000X",
-    "282NR1301X",
-    "282NW0100X",
-    "283Q00000X",
-    "283X00000X",
-    "283XC2000X",
-    "284300000X",
-    "286500000X",
-    "2865M2000X",
-    "2865X1600X",
-)
+# Extracted runtime helpers (process/addresses/runtime.py).
+_SqlPhaseProgress = _addr_runtime.SqlPhaseProgress
+_archived_identifier = _addr_runtime.archived_identifier
+_clean_optional = _addr_runtime.clean_optional
+_coerce_rowcount = _addr_runtime.coerce_rowcount
+_coerce_str_list = _addr_runtime.coerce_str_list
+_emit_sql_progress = _addr_runtime.emit_sql_progress
+_ensure_schema_exists = _addr_runtime.ensure_schema_exists
+_entity_address_sql_settings = _addr_runtime.entity_address_sql_settings
+_env_int = _addr_runtime.env_int
+_env_sql_setting = _addr_runtime.env_sql_setting
+_execute_sql_phase = _addr_runtime.execute_sql_phase
+_fallback_summary_counts = _addr_runtime.fallback_summary_counts
+_format_seconds = _addr_runtime.format_seconds
+_has_positive_source_limit = _addr_runtime.has_positive_source_limit
+_hospital_facility_taxonomy_codes_sql = _addr_runtime.hospital_facility_taxonomy_codes_sql
+_int_context_metric = _addr_runtime.int_context_metric
+_is_env_enabled = _addr_runtime.is_env_enabled
+_is_publish_requested = _addr_runtime.is_publish_requested
+_is_task_flag_enabled = _addr_runtime.is_task_flag_enabled
+_is_truthy = _addr_runtime.is_truthy
+_location_key_shard_filter_sql = _addr_runtime.location_key_shard_filter_sql
+_normalize_import_id = _addr_runtime.normalize_import_id
+_phase_timing_rows = _addr_runtime.phase_timing_rows
+_provider_directory_source_batch_size = _addr_runtime.provider_directory_source_batch_size
+_provider_directory_source_id_batches = _addr_runtime.provider_directory_source_id_batches
+_record_phase_timing = _addr_runtime.record_phase_timing
+_row_mapping = _addr_runtime.row_mapping
+_run_prepared_source_phase = _addr_runtime.run_prepared_source_phase
+_runtime_config_metrics = _addr_runtime.runtime_config_metrics
+_sql_literal = _addr_runtime.sql_literal
+_stage_summary_counts = _addr_runtime.stage_summary_counts
+_status_with_entity_address_tuning = _addr_runtime.status_with_entity_address_tuning
+_string_array_literal = _addr_runtime.string_array_literal
 
+# Extracted address normalization expressions (process/addresses/normalization/).
+_ADDRESS_CHECKSUM_EXPRESSIONS_BY_FIELD = _addr_normalization._ADDRESS_CHECKSUM_EXPRESSIONS_BY_FIELD
+_LOCATION_KEY_EXPRESSIONS_BY_FIELD = _addr_normalization._LOCATION_KEY_EXPRESSIONS_BY_FIELD
+_address_checksum_expr = _addr_normalization.address_checksum_expr
+_address_key_expr = _addr_normalization.address_key_expr
+_address_role_id_expr = _addr_normalization.address_role_id_expr
+_aggregate_shard_expr = _addr_normalization.aggregate_shard_expr
+_alnum_norm_expr = _addr_normalization.alnum_norm_expr
+_canonical_contact_number_expr = _addr_normalization.canonical_contact_number_expr
+_contact_country_key_expr = _addr_normalization.contact_country_key_expr
+_contact_digits_expr = _addr_normalization.contact_digits_expr
+_contact_extension_expr = _addr_normalization.contact_extension_expr
+_contact_main_expr = _addr_normalization.contact_main_expr
+_coordinate_country_key_expr = _addr_normalization.coordinate_country_key_expr
+_coordinate_from_text_pair_sql = _addr_normalization.coordinate_from_text_pair_sql
+_coordinate_pair_plausible_sql = _addr_normalization.coordinate_pair_plausible_sql
+_dedupe_key_expr = _addr_normalization.dedupe_key_expr
+_is_address_canon_available = _addr_normalization.is_address_canon_available
+_is_key_v2_enabled = _addr_normalization.is_key_v2_enabled
+_location_key_expr = _addr_normalization.location_key_expr
+_npi_entity_name_expr = _addr_normalization.npi_entity_name_expr
+_npi_entity_subtype_expr = _addr_normalization.npi_entity_subtype_expr
+_nullish_text_expr = _addr_normalization.nullish_text_expr
+_phone_norm_expr = _addr_normalization.phone_norm_expr
+_source_id_expr = _addr_normalization.source_id_expr
+_address_source_keyable_predicate = _addr_normalization.source_keyable_predicate
+_source_mask_expr = _addr_normalization.source_mask_expr
+_source_priority_expr = _addr_normalization.source_priority_expr
+_address_source_state_present_predicate = _addr_normalization.source_state_present_predicate
+_address_source_text_present_predicate = _addr_normalization.source_text_present_predicate
+_address_source_us_country_predicate = _addr_normalization.source_us_country_predicate
+_address_source_zip5_present_predicate = _addr_normalization.source_zip5_present_predicate
+_state_norm_expr = _addr_normalization.state_norm_expr
+_street_soft_norm_expr = _addr_normalization.street_soft_norm_expr
+_zip5_norm_expr = _addr_normalization.zip5_norm_expr
 
-@dataclass(frozen=True)
-class _SupportStageStatement:
-    label: str
-    statement: str
-    parallel: bool = True
+# Extracted staging DDL, indexing, compaction, sharding, and materialization SQL (process/addresses/staging/).
+_ENSURE_STAGE_PRIMARY_KEY_SQL = _addr_staging._ENSURE_STAGE_PRIMARY_KEY_SQL
+_RAW_STAGE_COLUMNS_SQL = _addr_staging._RAW_STAGE_COLUMNS_SQL
+_StageIndexProgress = _addr_staging._StageIndexProgress
+_SupportIndexProgress = _addr_staging._SupportIndexProgress
+_analyze_post_publish_table = _addr_staging.analyze_post_publish_table
+_build_guarded_stage_index = _addr_staging.build_guarded_stage_index
+_build_post_publish_index = _addr_staging.build_post_publish_index
+_build_stage_index = _addr_staging.build_stage_index
+_compact_hot_row_source_record_ids = _addr_staging.compact_hot_row_record_ids
+_compact_record_ids_by_metadata_reset = _addr_staging.compact_record_ids_metadata_reset
+_compact_stage_table_name = _addr_staging.compact_stage_table_name
+_compacted_source_record_ids_expr = _addr_staging.compacted_source_record_ids_expr
+_create_post_publish_indexes = _addr_staging.create_post_publish_indexes
+_create_stage_indexes = _addr_staging.create_stage_indexes
+_create_support_stage_indexes = _addr_staging.create_support_stage_indexes
+_direct_materialize_aggregated_cte_sql = _addr_staging.direct_aggregated_cte_sql
+_direct_materialize_checksum_sql = _addr_staging.direct_checksum_sql
+_direct_materialize_header_sql = _addr_staging.direct_header_sql
+_direct_materialize_location_key_sql = _addr_staging.direct_location_key_sql
+_direct_materialize_normalized_cte_sql = _addr_staging.direct_normalized_cte_sql
+_direct_materialize_sanitized_cte_sql = _addr_staging.direct_sanitized_cte_sql
+_direct_materialize_select_sql = _addr_staging.direct_select_sql
+_disable_autovacuum_sql = _addr_staging.disable_autovacuum_sql
+_drop_invalid_post_publish_index = _addr_staging.drop_invalid_post_publish_index
+_drop_stage_primary_key_sql = _addr_staging.drop_stage_primary_key_sql
+_ensure_post_publish_extensions = _addr_staging.ensure_post_publish_extensions
+_ensure_stage_primary_key = _addr_staging.ensure_stage_primary_key
+_ensure_stage_primary_key_sql = _addr_staging.ensure_stage_primary_key_sql
+_entity_address_unified_columns = _addr_staging.entity_address_unified_columns
+_evidence_stage_table_name = _addr_staging.evidence_stage_table_name
+_expand_source_shards = _addr_staging.expand_source_shards
+_guarded_post_publish_index = _addr_staging.guarded_post_publish_index
+_index_support_stage = _addr_staging.index_support_stage
+_insert_raw_base_rows_cte_sql = _addr_staging.insert_raw_base_rows_sql
+_insert_raw_from_source_sql = _addr_staging.insert_raw_from_source_sql
+_insert_raw_header_sql = _addr_staging.insert_raw_header_sql
+_insert_raw_normalized_cte_sql = _addr_staging.insert_raw_normalized_sql
+_insert_raw_sanitized_cte_sql = _addr_staging.insert_raw_sanitized_sql
+_insert_raw_select_sql = _addr_staging.insert_raw_select_sql
+_integer_ranges = _addr_staging.integer_ranges
+_is_main_index_enabled = _addr_staging.is_main_index_enabled
+_is_post_publish_index_invalid = _addr_staging.is_post_publish_index_invalid
+_is_postgis_unavailable_error = _addr_staging.is_postgis_unavailable_error
+_is_stage_index_enabled = _addr_staging.is_stage_index_enabled
+_is_support_code_location_index = _addr_staging.is_support_code_location_index
+_materialize_from_raw_sql = _addr_staging.materialize_from_raw_sql
+_materialize_sql = _addr_staging.materialize_sql
+_npi_table_ranges = _addr_staging.npi_table_ranges
+_post_publish_index_plan = _addr_staging.post_publish_index_plan
+_post_publish_index_profile = _addr_staging.post_publish_index_profile
+_prepare_inference_stage_indexes = _addr_staging.prepare_inference_stage_indexes
+_prepare_raw_stage_sql = _addr_staging.prepare_raw_stage_sql
+_prepare_support_stage_tables = _addr_staging.prepare_support_stage_tables
+_raw_materialize_aggregate_address_sql = _addr_staging.raw_aggregate_address_sql
+_raw_aggregate_group_index_sql = _addr_staging.raw_aggregate_group_index_sql
+_raw_materialize_aggregate_identity_sql = _addr_staging.raw_aggregate_identity_sql
+_raw_array_aggregation_sql = _addr_staging.raw_array_aggregation_sql
+_raw_group_index_profile = _addr_staging.raw_group_index_profile
+_raw_inline_array_aggregation_sql = _addr_staging.raw_inline_array_agg_sql
+_raw_materialize_insert_header_sql = _addr_staging.raw_insert_header_sql
+_raw_materialize_insert_tail_sql = _addr_staging.raw_insert_tail_sql
+_raw_materialize_select_address_sql = _addr_staging.raw_select_address_sql
+_raw_materialize_select_assurance_sql = _addr_staging.raw_select_assurance_sql
+_raw_materialize_shard_filter_sql = _addr_staging.raw_shard_filter_sql
+_raw_split_array_cte_sql = _addr_staging.raw_split_array_cte_sql
+_raw_split_array_filter_sql = _addr_staging.raw_split_array_filter_sql
+_raw_split_array_join_sql = _addr_staging.raw_split_array_join_sql
+_raw_split_array_selects_sql = _addr_staging.raw_split_array_selects_sql
+_raw_stage_table_name = _addr_staging.raw_stage_table_name
+_record_post_publish_index_result = _addr_staging.record_post_publish_index_result
+_replace_source_record_ids_metadata_column = _addr_staging.replace_record_ids_metadata_column
+_provider_directory_replacement_stage_table_name = _addr_staging.replacement_stage_table_name
+_report_stage_index_progress = _addr_staging.report_stage_index_progress
+_report_support_index_progress = _addr_staging.report_support_index_progress
+_require_geo_taxonomy_stage_index = _addr_staging.require_geo_taxonomy_index
+_required_geo_taxonomy_stage_index_sql = _addr_staging.required_geo_taxonomy_index_sql
+_rewrite_compacted_source_record_ids_stage = _addr_staging.rewrite_compacted_record_ids_stage
+_run_concurrent_support_indexes = _addr_staging.run_concurrent_support_indexes
+_run_post_publish_ddl = _addr_staging.run_post_publish_ddl
+_run_post_publish_indexes = _addr_staging.run_post_publish_indexes
+_run_stage_index_statements = _addr_staging.run_stage_index_statements
+_set_logged_table_sql = _addr_staging.set_logged_table_sql
+_set_unlogged_table_sql = _addr_staging.set_unlogged_table_sql
+_shard_source_selects = _addr_staging.shard_source_selects
+_should_aggregate_source_record_ids = _addr_staging.should_aggregate_source_record_ids
+_should_build_post_publish_concurrently = _addr_staging.should_build_post_publish_concurrently
+_should_compute_final_summary_counts = _addr_staging.should_compute_final_summary_counts
+_should_defer_publish_validation = _addr_staging.should_defer_publish_validation
+_should_keep_raw_stage = _addr_staging.should_keep_raw_stage
+_should_require_inline_evidence = _addr_staging.should_require_inline_evidence
+_source_record_ids_select_sql = _addr_staging.source_record_ids_select_sql
+_source_shard_specs = _addr_staging.source_shard_specs
+_stage_index_name = _addr_staging.stage_index_name
+_stage_index_profile = _addr_staging.stage_index_profile
+_stage_index_statements = _addr_staging.stage_index_statements
+_support_stage_classes = _addr_staging.support_stage_classes
 
-
-@dataclass(frozen=True)
-class _SupportStagePlan:
-    source_run_id: str
-    node_id: str | None
-    raw_table: str | None = None
-    build_network_bridge: bool = True
-    available: Mapping[str, bool] | None = None
-    affected_group_table: str | None = None
-    copy_unaffected_bridges: bool = True
-
-
-@dataclass(frozen=True)
-class _SupportStageContext:
-    db_schema: str
-    stage_table: str
-    stage_table_map: dict[type, str]
-    plan: _SupportStagePlan
-    available: Mapping[str, bool]
-    is_partial_bridge_reuse: bool
-    is_partial_support_patch: bool
-
-
-@dataclass(frozen=True)
-class _SupportBridgeSpec:
-    model: type
-    label: str
-    columns: tuple[str, ...]
-    builder: object
-    supports_sharding: bool = False
-    default_shards: int = 1
-
-
-@dataclass(frozen=True)
-class _PostPublishIndexBuild:
-    db_schema: str
-    table_name: str
-    phase_context: dict
-    should_build_concurrently: bool
-
-
-@dataclass(frozen=True)
-class _StageTableSwap:
-    live_cls: object
-    stage_cls: object
-
-
-class _CutoverLockUnavailable(RuntimeError):
-    pass
-
-
-def _normalize_import_id(raw: str | None) -> str:
-    if raw:
-        cleaned = "".join(ch for ch in str(raw) if ch.isalnum())
-        if cleaned:
-            return cleaned[:32]
-    return datetime.datetime.now().strftime("%Y%m%d")
-
-
-def _archived_identifier(name: str, suffix: str = "_old") -> str:
-    candidate = f"{name}{suffix}"
-    if len(candidate) <= POSTGRES_IDENTIFIER_MAX_LENGTH:
-        return candidate
-    digest = hashlib.sha1(name.encode("utf-8")).hexdigest()[:8]
-    trim_to = max(1, POSTGRES_IDENTIFIER_MAX_LENGTH - len(suffix) - len(digest) - 1)
-    return f"{name[:trim_to]}_{digest}{suffix}"
-
-
-def _is_env_enabled(name: str, default: bool) -> bool:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _is_truthy(value) -> bool:
-    if isinstance(value, bool):
-        return value
-    if value is None:
-        return False
-    return str(value).strip().lower() in {"1", "true", "yes", "on"}
-
-
-def _clean_optional(value) -> str | None:
-    cleaned = str(value or "").strip()
-    return cleaned or None
-
-
-def _coerce_str_list(value) -> list[str]:
-    if value is None:
-        return []
-    if isinstance(value, str):
-        candidates = value.split(",")
-    elif isinstance(value, (list, tuple, set)):
-        candidates = list(value)
-    else:
-        candidates = [value]
-    cleaned_values: list[str] = []
-    seen_values: set[str] = set()
-    for item in candidates:
-        text = _clean_optional(item)
-        if not text or text in seen_values:
-            continue
-        seen_values.add(text)
-        cleaned_values.append(text)
-    return cleaned_values
+# Extracted publish, cutover, validation, and schema operations (process/addresses/publish/).
+_acquire_cutover_locks = _addr_publish.acquire_cutover_locks
+_cutover_relation_sets = _addr_publish.cutover_relation_sets
+_cutover_retry_settings = _addr_publish.cutover_retry_settings
+_drop_stage_artifacts = _addr_publish.drop_stage_artifacts
+_ensure_promoted_stage_logged = _addr_publish.ensure_promoted_stage_logged
+_ensure_entity_address_unified_live_columns = _addr_publish.ensure_unified_live_columns
+_entity_address_cutover_plan = _addr_publish.entity_address_cutover_plan
+_existing_cutover_relations = _addr_publish.existing_cutover_relations
+_finish_cutover_after_swap = _addr_publish.finish_cutover_after_swap
+_has_table = _addr_publish.has_table
+_has_table_column = _addr_publish.has_table_column
+_is_location_primary_key_validated = _addr_publish.is_location_pk_validated
+_is_retryable_cutover_lock_error = _addr_publish.is_retryable_cutover_lock_error
+_is_support_bridge_reuse_available = _addr_publish.is_support_bridge_reuse_available
+_promote_approved_facility_anchor_npi_candidates = _addr_publish.promote_approved_facility_candidates
+_promote_facility_npi_candidates_sql = _addr_publish.promote_facility_candidates_sql
+_publish_staged_entity_address_tables = _addr_publish.publish_staged_address_tables
+_run_entity_address_cutover = _addr_publish.run_entity_address_cutover
+_run_publish_validation = _addr_publish.run_publish_validation
+_stage_table_persistence = _addr_publish.stage_table_persistence
+_swap_stage_table = _addr_publish.swap_stage_table
+_validate_publish_integrity = _addr_publish.validate_publish_integrity
+_validate_publish_row_count = _addr_publish.validate_publish_row_count
+_verify_logged_replacement_stage = _addr_publish.verify_logged_replacement_stage
 
 
 def _entity_address_refresh_mode(task: dict) -> str:
@@ -465,25 +764,6 @@ async def _assert_current_provider_directory_dataset(
         raise RuntimeError("entity-address-unified Provider Directory dataset fence changed") from exc
 
 
-def _provider_directory_source_batch_size(task: dict) -> int:
-    raw = task.get("provider_directory_source_batch_size")
-    if raw in (None, ""):
-        raw = task.get("provider_directory_batch_size")
-    if raw in (None, ""):
-        return DEFAULT_PROVIDER_DIRECTORY_SOURCE_BATCH_SIZE
-    return max(int(raw), 0)
-
-
-def _provider_directory_source_id_batches(
-    source_ids: list[str] | tuple[str, ...] | None,
-    batch_size: int,
-) -> list[list[str]]:
-    ids = list(source_ids or [])
-    if not ids or batch_size <= 0 or len(ids) <= batch_size:
-        return [ids]
-    return [ids[index : index + batch_size] for index in range(0, len(ids), batch_size)]
-
-
 def _entity_address_provider_directory_partial_scope(task: dict) -> str:
     raw = task.get("provider_directory_partial_scope") or DEFAULT_PROVIDER_DIRECTORY_PARTIAL_SCOPE
     value = str(raw).strip().lower().replace("_", "-")
@@ -492,212 +772,6 @@ def _entity_address_provider_directory_partial_scope(task: dict) -> str:
     if value in {"all", "full", "unscoped"}:
         return "all"
     raise ValueError(f"Unsupported provider_directory_partial_scope {raw!r}; expected latest-run or all")
-
-
-def _has_positive_source_limit(task: Mapping[str, Any] | None = None, limit_per_source: int | None = None) -> bool:
-    raw_limit = limit_per_source
-    if raw_limit is None and task:
-        raw_limit = task.get("limit_per_source")
-        if raw_limit in (None, ""):
-            raw_limit = task.get("source_limit")
-    return raw_limit not in (None, "") and int(raw_limit) > 0
-
-
-def _is_task_flag_enabled(task: Mapping[str, Any] | None, key: str, default: bool = False) -> bool:
-    if task and task.get(key) not in (None, ""):
-        return _is_truthy(task.get(key))
-    return default
-
-
-def _is_publish_requested(task: dict, *, test_mode: bool, limit_per_source: int | None = None) -> bool:
-    """Return whether this run should publish staged entity-address tables.
-
-    Bounded/test pilots are stage-only by default so they can prove runtime
-    behavior without replacing the live serving table with a small sample.
-    """
-
-    if task.get("skip_publish") not in (None, ""):
-        return not _is_truthy(task.get("skip_publish"))
-    if task.get("publish") not in (None, ""):
-        return _is_truthy(task.get("publish"))
-    return not (test_mode or _has_positive_source_limit(task, limit_per_source))
-
-
-def _env_int(name: str, default: int, minimum: int = 0) -> int:
-    raw = os.getenv(name)
-    if raw is None or str(raw).strip() == "":
-        return default
-    return max(int(raw), minimum)
-
-
-def _env_sql_setting(name: str, default: str | None) -> str | None:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    value = str(raw).strip()
-    return value or None
-
-
-def _sql_literal(value: str | None) -> str:
-    if value is None:
-        return "NULL"
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def _location_key_shard_filter_sql(
-    expression: str,
-    *,
-    shards: int = 1,
-    shard: int | None = None,
-) -> str:
-    shard_count = max(int(shards or 1), 1)
-    if shard_count <= 1:
-        return ""
-    shard_index = 0 if shard is None else int(shard)
-    return f"""
-       AND (((hashtext({expression}) % {shard_count}) + {shard_count}) % {shard_count}) = {shard_index}
-    """
-
-
-def _entity_address_sql_settings() -> list[tuple[str, str]]:
-    """Postgres settings for each heavy entity-address SQL statement.
-
-    These are intentionally scoped with SET LOCAL inside the statement
-    transaction so the importer can use PTG-style tuned bulk execution without
-    leaking settings into unrelated DB work.
-    """
-
-    return preparation_admission.native_sql_settings()
-
-
-def _format_seconds(seconds: float) -> str:
-    if seconds >= 3600:
-        return f"{seconds / 3600:.1f}h"
-    if seconds >= 60:
-        return f"{seconds / 60:.1f}m"
-    return f"{seconds:.1f}s"
-
-
-def _record_phase_timing(
-    context: dict,
-    phase: str,
-    elapsed_seconds: float,
-    rowcount: int | None,
-) -> None:
-    timings = context.setdefault("phase_timings", {})
-    entry = timings.setdefault(
-        phase,
-        {
-            "count": 0,
-            "seconds": 0.0,
-            "max_seconds": 0.0,
-            "first_started_at": None,
-            "last_finished_at": None,
-            "wall_seconds": 0.0,
-            "rows": 0,
-        },
-    )
-    finished_at = time.time()
-    started_at = finished_at - float(elapsed_seconds or 0.0)
-    entry["count"] = int(entry.get("count") or 0) + 1
-    entry["seconds"] = round(float(entry.get("seconds") or 0.0) + elapsed_seconds, 3)
-    entry["max_seconds"] = round(max(float(entry.get("max_seconds") or 0.0), elapsed_seconds), 3)
-    first_started_at = entry.get("first_started_at")
-    last_finished_at = entry.get("last_finished_at")
-    if first_started_at is None or started_at < float(first_started_at):
-        entry["first_started_at"] = round(started_at, 6)
-    if last_finished_at is None or finished_at > float(last_finished_at):
-        entry["last_finished_at"] = round(finished_at, 6)
-    if entry.get("first_started_at") is not None and entry.get("last_finished_at") is not None:
-        entry["wall_seconds"] = round(
-            float(entry["last_finished_at"]) - float(entry["first_started_at"]),
-            3,
-        )
-    if rowcount is not None and rowcount >= 0:
-        entry["rows"] = int(entry.get("rows") or 0) + int(rowcount)
-
-
-def _coerce_rowcount(value) -> int | None:
-    if isinstance(value, int):
-        return value
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except TypeError, ValueError:
-        return None
-
-
-def _int_context_metric(context: dict, name: str) -> int:
-    try:
-        return int(context.get(name) or 0)
-    except TypeError, ValueError:
-        return 0
-
-
-def _runtime_config_metrics(context: dict) -> dict:
-    return {
-        "inline_source_evidence": bool(context.get("inline_source_evidence")),
-        "split_array_aggregates": bool(context.get("split_array_aggregates")),
-        "source_table_shards": _int_context_metric(context, "source_table_shards"),
-        "source_select_count": _int_context_metric(context, "source_select_count"),
-        "source_concurrency": _int_context_metric(context, "source_concurrency"),
-        "raw_location_key_index_skipped": bool(context.get("raw_location_key_index_skipped")),
-        "enrich_shards": _int_context_metric(context, "enrich_shards"),
-        "enrich_concurrency": _int_context_metric(context, "enrich_concurrency"),
-        "aggregate_shards": _int_context_metric(context, "aggregate_shards"),
-        "aggregate_concurrency": _int_context_metric(context, "aggregate_concurrency"),
-        "stage_index_concurrency": _int_context_metric(context, "stage_index_concurrency"),
-        "stage_index_profile": str(context.get("stage_index_profile") or DEFAULT_STAGE_INDEX_PROFILE),
-        "post_publish_index_profile": str(
-            context.get("post_publish_index_profile") or DEFAULT_POST_PUBLISH_INDEX_PROFILE
-        ),
-        "post_publish_index_concurrency": _int_context_metric(context, "post_publish_index_concurrency"),
-        "post_publish_index_concurrently": bool(
-            context.get("post_publish_index_concurrently", DEFAULT_POST_PUBLISH_INDEX_CONCURRENTLY)
-        ),
-        "post_publish_index_pending": bool(context.get("post_publish_index_pending")),
-        "post_publish_index_total": _int_context_metric(context, "post_publish_index_total"),
-        "post_publish_index_completed": _int_context_metric(context, "post_publish_index_completed"),
-        "post_publish_index_timings": list(context.get("post_publish_index_timings") or []),
-        "post_publish_index_error": context.get("post_publish_index_error"),
-        "post_publish_skipped_indexes": list(context.get("post_publish_skipped_indexes") or []),
-        "raw_group_index_profile": str(context.get("raw_group_index_profile") or DEFAULT_RAW_GROUP_INDEX_PROFILE),
-        "stage_index_timings": list(context.get("stage_index_timings") or []),
-        "aggregate_source_record_ids": bool(
-            context.get("aggregate_source_record_ids", DEFAULT_AGGREGATE_SOURCE_RECORD_IDS)
-        ),
-        "final_summary_counts": bool(context.get("final_summary_counts", DEFAULT_FINAL_SUMMARY_COUNTS)),
-        "raw_stage_kept": bool(context.get("raw_stage_kept")),
-        "unlogged_stage": bool(context.get("unlogged_stage")),
-        "partial_replacement_logged": bool(context.get("partial_replacement_logged")),
-        "geo_assurance_compaction": context.get("geo_assurance_compaction"),
-        "stage_persistence": context.get("stage_persistence"),
-        "cutover_attempts": _int_context_metric(context, "cutover_attempts"),
-        "published_elapsed_seconds": (
-            round(float(context.get("published_elapsed_seconds")), 3)
-            if context.get("published_elapsed_seconds") is not None
-            else None
-        ),
-    }
-
-
-async def _status_with_entity_address_tuning(statement: str) -> int | None:
-    return await preparation_admission.tuned_status(statement)
-
-
-async def _emit_sql_progress(context: dict, **payload) -> None:
-    if context.get("finalizing_phase_progress"):
-        await _emit_phase_progress(
-            payload["run_id"],
-            payload["phase"],
-            unit="operations",
-            done=int(payload["done"] or 0),
-            total=int(payload["total"] or 1),
-            message=payload["message"],
-        )
-    else:
-        enqueue_live_progress(**payload)
 
 
 async def _run_sql_phase(
@@ -715,1398 +789,22 @@ async def _run_sql_phase(
     emit_done: bool = False,
     execute: Callable[[str], Awaitable[int | None]] | None = None,
 ) -> int | None:
-    started = time.monotonic()
-    progress_by_field = dict(
-        run_id=run_id,
-        importer="entity-address-unified",
-        status="running",
-        phase=phase,
-        unit=unit,
-        done=done,
-        total=total,
-        pct=pct,
-        message=message or phase,
-        source="entity-address-unified-sql-progress",
-    )
-    if run_id and emit_start:
-        await _emit_sql_progress(context, **progress_by_field)
-    rowcount = await (execute or _status_with_entity_address_tuning)(statement)
-    elapsed = time.monotonic() - started
-    _record_phase_timing(context, phase, elapsed, rowcount)
-    if run_id and emit_done:
-        count_message = f"{rowcount:,} row(s), " if rowcount is not None and rowcount >= 0 else ""
-        progress_by_field["message"] = f"{message or phase}: {count_message}{_format_seconds(elapsed)}"
-        if context.get("finalizing_phase_progress"):
-            progress_by_field["done"] = total or 1
-        await _emit_sql_progress(context, **progress_by_field)
-    return rowcount
-
-
-async def _run_prepared_source_phase(
-    db_schema, source_select, build_sql, phase_options, *, include_base_address_version=True, stage_table=None
-):
-    """Share the preparation transaction and progress adapter across both SQL builders."""
-    return await prepared_rows.run_prepared_source_phase(
-        importlib.import_module(__name__),
-        db_schema,
-        source_select,
-        build_sql,
-        phase_options,
-        include_base_address_version=include_base_address_version,
-        **({} if stage_table is None else {"stage_table": stage_table}),
-    )
-
-
-def _row_mapping(row) -> dict:
-    mapping = getattr(row, "_mapping", None)
-    if mapping is not None:
-        return dict(mapping)
-    if isinstance(row, dict):
-        return row
-    return dict(row)
-
-
-async def _stage_summary_counts(db_schema: str, stage_table: str) -> dict[str, int]:
-    rows = await preparation_admission.read_all(
-        db,
-        f"""
-        SELECT
-            COUNT(*)::bigint AS staged_rows,
-            COUNT(*) FILTER (WHERE entity_type = 'npi')::bigint AS npi_rows,
-            COUNT(*) FILTER (WHERE inferred_npi IS NOT NULL)::bigint AS inferred_rows,
-            COUNT(*) FILTER (WHERE multi_source_confirmed IS TRUE)::bigint AS multi_source_rows
-          FROM {db_schema}.{stage_table};
-        """,
-    )
-    if not rows:
-        return {
-            "staged_rows": 0,
-            "npi_rows": 0,
-            "inferred_rows": 0,
-            "multi_source_rows": 0,
-        }
-    row = _row_mapping(rows[0])
-    return {
-        "staged_rows": int(row.get("staged_rows") or 0),
-        "npi_rows": int(row.get("npi_rows") or 0),
-        "inferred_rows": int(row.get("inferred_rows") or 0),
-        "multi_source_rows": int(row.get("multi_source_rows") or 0),
-    }
-
-
-def _phase_timing_rows(context: dict, phase: str) -> int:
-    timings = context.get("phase_timings") if isinstance(context, dict) else None
-    if not isinstance(timings, dict):
-        return 0
-    timing = timings.get(phase)
-    if not isinstance(timing, dict):
-        return 0
-    try:
-        return int(timing.get("rows") or 0)
-    except TypeError, ValueError:
-        return 0
-
-
-def _fallback_summary_counts(context: dict) -> dict[str, int] | None:
-    replacement_rows = _int_context_metric(context, "partial_provider_directory_replacement_rows")
-    if replacement_rows > 0:
-        return {
-            "staged_rows": replacement_rows,
-            "npi_rows": 0,
-            "inferred_rows": 0,
-            "multi_source_rows": 0,
-        }
-    aggregated_rows = _phase_timing_rows(context, "entity-address-unified aggregating")
-    if aggregated_rows > 0:
-        return {
-            "staged_rows": aggregated_rows,
-            "npi_rows": 0,
-            "inferred_rows": 0,
-            "multi_source_rows": 0,
-        }
-    return None
-
-
-def _hospital_facility_taxonomy_codes_sql(indent: str = "                ") -> str:
-    return (",\n" + indent).join(_sql_literal(code) for code in HOSPITAL_FACILITY_TAXONOMY_CODES)
-
-
-async def _ensure_schema_exists(db_schema: str) -> None:
-    db_schema = _validate_schema_name(db_schema)
-    try:
-        await db.status(f"CREATE SCHEMA IF NOT EXISTS {db_schema};")
-    except Exception as exc:
-        exists = bool(
-            await preparation_admission.read_scalar(db, f"SELECT to_regnamespace('{db_schema}') IS NOT NULL;")
-        )
-        if exists:
-            logger.warning(
-                "Schema %s already exists but CREATE SCHEMA failed (%s); continuing",
-                db_schema,
-                exc,
-            )
-            return
-        raise
-
-
-def _stage_index_name(stage_table: str, index_name: str) -> str:
-    return _archived_identifier(f"{stage_table}_idx", f"_{index_name}")
-
-
-def _disable_autovacuum_sql(db_schema: str, table_name: str) -> str:
-    return f"""
-    ALTER TABLE {db_schema}.{table_name}
-      SET (autovacuum_enabled = false, toast.autovacuum_enabled = false);
-    """
-
-
-def _set_unlogged_table_sql(db_schema: str, table_name: str) -> str:
-    return f"ALTER TABLE {db_schema}.{table_name} SET UNLOGGED;"
-
-
-def _set_logged_table_sql(db_schema: str, table_name: str) -> str:
-    return f"ALTER TABLE {db_schema}.{table_name} SET LOGGED;"
-
-
-def _is_support_code_location_index(stage_cls, index: dict) -> bool:
-    index_name = index.get("name", "_".join(index.get("index_elements") or ()))
-    if index_name != "code_location":
-        return False
-    table_name = getattr(stage_cls, "__tablename__", "") or ""
-    main_table = getattr(stage_cls, "__main_table__", "") or ""
-    code_bridge_tables = {
-        EntityAddressProcedureBridge.__main_table__,
-        EntityAddressMedicationBridge.__main_table__,
-    }
-    if main_table in code_bridge_tables:
-        return True
-    return any(table_name.startswith(f"{bridge_table}_") for bridge_table in code_bridge_tables)
-
-
-def _stage_index_profile() -> str:
-    if candidate_preparation.current() is not None:
-        return "all"
-    raw = (
-        (os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE") or DEFAULT_STAGE_INDEX_PROFILE).strip().lower()
-    )
-    if raw in STAGE_INDEX_PROFILES:
-        return raw
-    logger.warning(
-        "Unsupported HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_PROFILE=%r; using %s",
-        raw,
-        DEFAULT_STAGE_INDEX_PROFILE,
-    )
-    return DEFAULT_STAGE_INDEX_PROFILE
-
-
-def _post_publish_index_profile() -> str:
-    raw = (
-        (os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE") or DEFAULT_POST_PUBLISH_INDEX_PROFILE)
-        .strip()
-        .lower()
-    )
-    if raw in POST_PUBLISH_INDEX_PROFILES:
-        return raw
-    logger.warning(
-        "Unsupported HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_PROFILE=%r; using %s",
-        raw,
-        DEFAULT_POST_PUBLISH_INDEX_PROFILE,
-    )
-    return DEFAULT_POST_PUBLISH_INDEX_PROFILE
-
-
-def _should_build_post_publish_concurrently() -> bool:
-    return _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_CONCURRENTLY",
-        DEFAULT_POST_PUBLISH_INDEX_CONCURRENTLY,
-    )
-
-
-def _should_defer_publish_validation() -> bool:
-    return _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_DEFER_PUBLISH_VALIDATION",
-        DEFAULT_DEFER_PUBLISH_VALIDATION,
-    )
-
-
-def _should_aggregate_source_record_ids() -> bool:
-    return _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SOURCE_RECORD_IDS",
-        DEFAULT_AGGREGATE_SOURCE_RECORD_IDS,
-    )
-
-
-def _source_record_ids_select_sql() -> str:
-    if _should_aggregate_source_record_ids():
-        return (
-            "ARRAY_REMOVE(ARRAY_AGG(DISTINCT source_record_id ORDER BY source_record_id), NULL)"
-            "::varchar[] AS source_record_ids"
-        )
-    return (
-        "COALESCE(ARRAY_REMOVE("
-        "ARRAY_AGG(DISTINCT source_record_id ORDER BY source_record_id) "
-        "FILTER (WHERE source_record_id LIKE 'provider_directory_fhir:%'), "
-        "NULL), ARRAY[]::varchar[])::varchar[] AS source_record_ids"
-    )
-
-
-def _should_require_inline_evidence() -> bool:
-    return _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_REQUIRE_INLINE_SOURCE_EVIDENCE",
-        DEFAULT_REQUIRE_INLINE_SOURCE_EVIDENCE,
-    )
-
-
-def _should_compute_final_summary_counts() -> bool:
-    return _is_env_enabled(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_FINAL_SUMMARY_COUNTS",
-        DEFAULT_FINAL_SUMMARY_COUNTS,
-    )
-
-
-def _should_keep_raw_stage(task: Mapping[str, Any] | None = None, context: Mapping[str, Any] | None = None) -> bool:
-    if task and task.get("keep_raw_stage") not in (None, ""):
-        return _is_truthy(task.get("keep_raw_stage"))
-    return _is_task_flag_enabled(context, "keep_raw_stage", DEFAULT_KEEP_RAW_STAGE)
-
-
-def _raw_group_index_profile() -> str:
-    raw = (
-        (os.getenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_RAW_GROUP_INDEX_PROFILE") or DEFAULT_RAW_GROUP_INDEX_PROFILE)
-        .strip()
-        .lower()
-    )
-    if raw in RAW_GROUP_INDEX_PROFILES:
-        return raw
-    logger.warning(
-        "Unsupported HLTHPRT_ENTITY_ADDRESS_UNIFIED_RAW_GROUP_INDEX_PROFILE=%r; using %s",
-        raw,
-        DEFAULT_RAW_GROUP_INDEX_PROFILE,
-    )
-    return DEFAULT_RAW_GROUP_INDEX_PROFILE
-
-
-def _is_main_index_enabled(index_name: str, profile: str) -> bool:
-    if profile == "all":
-        return True
-    if profile == "none":
-        return False
-    if profile == "serving":
-        return index_name in address_model.ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES
-    return True
-
-
-def _post_publish_index_plan(
-    db_schema: str,
-    profile: str,
-    *,
-    build_concurrently: bool,
-) -> tuple[list[tuple[str, str]], list[str]]:
-    table_name = EntityAddressUnified.__main_table__
-    statements: list[tuple[str, str]] = []
-    skipped_indexes: list[str] = []
-    for index in getattr(EntityAddressUnified, "__my_additional_indexes__", []) or []:
-        index_name = index.get("name", "_".join(index.get("index_elements") or ()))
-        if index_name == address_model.ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX:
-            continue
-        if not _is_main_index_enabled(index_name, profile):
-            skipped_indexes.append(f"{table_name}.{index_name}")
-            continue
-        using = f"USING {index.get('using')} " if index.get("using") else ""
-        include = f" INCLUDE ({', '.join(index.get('include') or ())})" if index.get("include") else ""
-        where = f" WHERE {index.get('where')}" if index.get("where") else ""
-        live_index_name = f"{table_name}_idx_{index_name}"
-        concurrently = "CONCURRENTLY " if build_concurrently else ""
-        stmt = (
-            f"CREATE INDEX {concurrently}IF NOT EXISTS {live_index_name} "
-            f"ON {db_schema}.{table_name} {using}"
-            f"({', '.join(index.get('index_elements'))}){include}{where};"
-        )
-        statements.append((index_name, stmt))
-    return statements, skipped_indexes
-
-
-def _is_stage_index_enabled(stage_cls, index: dict) -> bool:
-    if _is_support_code_location_index(stage_cls, index):
-        return DEFAULT_SUPPORT_CODE_LOCATION_INDEXES
-    if getattr(stage_cls, "__main_table__", "") != EntityAddressUnified.__main_table__:
-        return True
-    index_name = index.get("name", "_".join(index.get("index_elements") or ()))
-    return _is_main_index_enabled(index_name, _stage_index_profile())
-
-
-def _support_stage_classes(import_date: str, db_schema: str | None = None) -> dict[type, type]:
-    return {
-        model: _publish_guard.stage_model_class(make_class, model, import_date, db_schema)
-        for model in SUPPORT_TABLE_MODELS
-    }
-
-
-def _compact_stage_table_name(stage_table: str) -> str:
-    return _archived_identifier(stage_table, "_compact")
-
-
-def _entity_address_unified_columns() -> list[str]:
-    return [column.name for column in EntityAddressUnified.__table__.columns]
-
-
-def _compacted_source_record_ids_expr(source_record_ids: str = "source_record_ids") -> str:
-    return (
-        "CASE "
-        "WHEN address_sources @> ARRAY['provider_directory_fhir']::varchar[] THEN "
-        "COALESCE(("
-        "SELECT ARRAY_REMOVE(ARRAY_AGG(DISTINCT rid.rid ORDER BY rid.rid), NULL)::varchar[] "
-        f"FROM unnest(COALESCE({source_record_ids}, ARRAY[]::varchar[])) AS rid(rid) "
-        "WHERE rid.rid LIKE 'provider_directory_fhir:%'"
-        "), ARRAY[]::varchar[]) "
-        "ELSE ARRAY[]::varchar[] END"
-    )
-
-
-async def _replace_source_record_ids_metadata_column(
-    db_schema: str,
-    stage_table: str,
-    phase_context: dict,
-) -> None:
-    """Replace the hot identifier column without rewriting the stage table."""
-
-    compact_column = "source_record_ids_compact"
-    phase = "entity-address-unified compacting hot rows metadata"
-    statements = (
-        f"""
-        ALTER TABLE {db_schema}.{stage_table}
-            DROP COLUMN IF EXISTS {compact_column};
-        """,
-        f"""
-        ALTER TABLE {db_schema}.{stage_table}
-            ADD COLUMN {compact_column} varchar[] NOT NULL DEFAULT '{{}}'::varchar[];
-        """,
-        f"""
-        UPDATE {db_schema}.{stage_table}
-           SET {compact_column} = {_compacted_source_record_ids_expr()}
-         WHERE address_sources @> ARRAY['provider_directory_fhir']::varchar[];
-        """,
-        f"ALTER TABLE {db_schema}.{stage_table} DROP COLUMN source_record_ids;",
-        f"""
-        ALTER TABLE {db_schema}.{stage_table}
-            RENAME COLUMN {compact_column} TO source_record_ids;
-        """,
-    )
-    for statement in statements:
-        await _run_sql_phase(statement, context=phase_context, phase=phase)
-
-
-async def _compact_record_ids_by_metadata_reset(
-    db_schema: str,
-    stage_table: str,
-    phase_context: dict,
-) -> int:
-    """Compact identifiers in place and return the stage row estimate."""
-
-    row_estimate = int(
-        await preparation_admission.read_scalar(
-            db,
-            f"""
-            SELECT GREATEST(COALESCE(c.reltuples, 0), 0)::bigint
-              FROM pg_class c
-              JOIN pg_namespace n
-                ON n.oid = c.relnamespace
-             WHERE n.nspname = {_sql_literal(db_schema)}
-               AND c.relname = {_sql_literal(stage_table)};
-            """,
-        )
-        or 0
-    )
-    await _replace_source_record_ids_metadata_column(
-        db_schema,
-        stage_table,
-        phase_context,
-    )
-    return row_estimate
-
-
-async def _rewrite_compacted_source_record_ids_stage(
-    db_schema: str,
-    stage_table: str,
-    phase_context: dict,
-) -> int:
-    """Rewrite the stage with compact identifiers and swap it into place."""
-
-    compact_table = _compact_stage_table_name(stage_table)
-    columns = _entity_address_unified_columns()
-    if await _has_table_column(db_schema, stage_table, "payer_positive_logits"):
-        columns.append("payer_positive_logits")
-    columns_sql = ", ".join(columns)
-    select_sql = ", ".join(
-        f"{_compacted_source_record_ids_expr()} AS source_record_ids" if column == "source_record_ids" else column
-        for column in columns
-    )
-    await preparation_admission.create_stage_sql(
-        db_schema,
-        compact_table,
-        f"CREATE TABLE {db_schema}.{compact_table} (LIKE {db_schema}.{stage_table} INCLUDING ALL);",
-        context=phase_context,
-        phase="entity-address-unified compacting hot rows setup",
-    )
-    rowcount = await _run_sql_phase(
-        f"""
-        INSERT INTO {db_schema}.{compact_table} ({columns_sql})
-        SELECT {select_sql}
-          FROM {db_schema}.{stage_table};
-        """,
-        context=phase_context,
-        phase="entity-address-unified compacting hot rows",
-    )
-    await preparation_admission.replace_compacted_stage(db_schema, stage_table, compact_table, phase_context)
-    return int(rowcount or 0)
-
-
-async def _compact_hot_row_source_record_ids(
-    db_schema: str,
-    stage_table: str,
-    *,
-    context: dict | None = None,
-) -> int:
-    """Compact source-record identifiers while preserving stage row identity."""
-
-    phase_context = context if context is not None else {}
-    if DEFAULT_COMPACT_SOURCE_RECORD_IDS_BY_REWRITE:
-        return await _rewrite_compacted_source_record_ids_stage(
-            db_schema,
-            stage_table,
-            phase_context,
-        )
-    return await _compact_record_ids_by_metadata_reset(
-        db_schema,
-        stage_table,
-        phase_context,
-    )
-
-
-def _stage_index_statements(
-    stage_cls,
-    db_schema: str,
-    indexes: list[dict],
-    phase_context: dict,
-) -> list[tuple[str, str]]:
-    """Build enabled stage-index statements and record skipped indexes."""
-
-    statements: list[tuple[str, str]] = []
-    for index in indexes:
-        index_name = index.get("name", "_".join(index.get("index_elements")))
-        if not phase_context.get("complete_stage_indexes") and not _is_stage_index_enabled(stage_cls, index):
-            skipped_indexes = phase_context.setdefault("skipped_stage_indexes", [])
-            skipped_indexes.append(f"{stage_cls.__tablename__}.{index_name}")
-            continue
-        using = f"USING {index.get('using')} " if index.get("using") else ""
-        include = f" INCLUDE ({', '.join(index.get('include') or ())})" if index.get("include") else ""
-        where = f" WHERE {index.get('where')}" if index.get("where") else ""
-        stmt = (
-            f"CREATE INDEX IF NOT EXISTS "
-            f"{_stage_index_name(stage_cls.__tablename__, index_name)} "
-            f"ON {db_schema}.{stage_cls.__tablename__} {using}"
-            f"({', '.join(index.get('index_elements'))}){include}{where};"
-        )
-        statements.append((index_name, stmt))
-    # The spatial builds take longest; a late start would leave them running alone at the end.
-    return sorted(statements, key=lambda item: " USING gist " not in item[1])
-
-
-def _is_postgis_unavailable_error(exc: Exception) -> bool:
-    root_error = getattr(exc, "orig", None) or getattr(exc, "__cause__", None) or exc
-    message = str(root_error).lower()
-    sqlstate = postgres_sqlstate(exc)
-    mentions_postgis = any(term in message for term in ("st_makepoint", "geography", "postgis"))
-    explicitly_missing = any(
-        term in message
-        for term in (
-            "does not exist",
-            "no such function",
-            "no such type",
-            "postgis is unavailable",
-            "postgis unavailable",
-        )
-    )
-    return mentions_postgis and (sqlstate in {"42704", "42883"} or explicitly_missing)
-
-
-@dataclass
-class _StageIndexProgress:
-    run_id: str
-    total: int
-    lock: asyncio.Lock
-    completed: int = 0
-
-
-async def _report_stage_index_progress(
-    progress: _StageIndexProgress | None, index_name: str, *, completed: bool
-) -> None:
-    if progress is None:
-        return
-    async with progress.lock:
-        progress.completed += int(completed)
-        await _emit_phase_progress(
-            progress.run_id,
-            "entity-address-unified indexing stage",
-            unit="indexes",
-            done=progress.completed,
-            total=progress.total,
-            message=f"{'finished' if completed else 'building'} {index_name}; "
-            f"{progress.completed}/{progress.total} indexes finished",
-        )
-
-
-async def _build_stage_index(
-    index_name: str,
-    statement: str,
-    phase_context: dict,
-    postgis_skipped_indexes: list[str],
-    progress: _StageIndexProgress | None = None,
-) -> None:
-    """Build one stage index while retaining timing and PostGIS fallback."""
-
-    await _report_stage_index_progress(progress, index_name, completed=False)
-    started_at = time.time()
-    is_completed = False
-    try:
-        await _run_sql_phase(
-            statement,
-            context=phase_context,
-            phase="entity-address-unified indexing stage",
-        )
-        is_completed = True
-    except Exception as exc:
-        if candidate_preparation.current() is None and _is_postgis_unavailable_error(exc):
-            logger.warning(
-                "Skipping geo index %s because PostGIS is unavailable in current DB: %s",
-                index_name,
-                exc,
-            )
-            postgis_skipped_indexes.append(index_name)
-            is_completed = True
-            return
-        raise
-    finally:
-        finished_at = time.time()
-        timings = phase_context.setdefault("stage_index_timings", [])
-        timings.append(
-            {
-                "index": index_name,
-                "seconds": round(finished_at - started_at, 3),
-                "started_at": round(started_at, 6),
-                "finished_at": round(finished_at, 6),
-            }
-        )
-        if is_completed:
-            await _report_stage_index_progress(progress, index_name, completed=True)
-
-
-async def _build_guarded_stage_index(
-    index_statement: tuple[str, str],
-    phase_context: dict,
-    postgis_skipped_indexes: list[str],
-    semaphore: asyncio.Semaphore,
-    progress: _StageIndexProgress | None = None,
-) -> None:
-    """Build one stage index inside the configured concurrency bound."""
-
-    async with semaphore:
-        await _build_stage_index(
-            *index_statement,
-            phase_context,
-            postgis_skipped_indexes,
-            progress,
-        )
-
-
-async def _run_stage_index_statements(
-    statements: list[tuple[str, str]],
-    phase_context: dict,
-    index_concurrency: int,
-    postgis_skipped_indexes: list[str],
-) -> None:
-    """Run stage-index statements with the original ordering and failures."""
-
-    run_id = str(phase_context.get("control_run_id") or "")
-    progress = (
-        _StageIndexProgress(run_id, len(statements), asyncio.Lock())
-        if run_id and phase_context.get("finalizing_phase_progress")
-        else None
-    )
-    has_bound_session = (
-        getattr(db, "_transaction_binding", lambda: None)() is not None
-        or getattr(db, "_reader_binding", lambda: None)() is not None
-    )
-    if has_bound_session or index_concurrency <= 1 or len(statements) == 1:
-        for index_name, statement in statements:
-            await _build_stage_index(
-                index_name,
-                statement,
-                phase_context,
-                postgis_skipped_indexes,
-                progress,
-            )
-        return
-    semaphore = asyncio.Semaphore(index_concurrency)
-    index_results = await preparation_admission.gather(
-        *(
-            _build_guarded_stage_index(
-                (index_name, statement),
-                phase_context,
-                postgis_skipped_indexes,
-                semaphore,
-                progress,
-            )
-            for index_name, statement in statements
-        ),
-        return_exceptions=True,
-    )
-    for index_result in index_results:
-        if isinstance(index_result, BaseException):
-            raise index_result
-
-
-def _required_geo_taxonomy_stage_index_sql(db_schema: str, stage_table: str, *, table_oid: int | None = None) -> str:
-    from process.entity_address_search_index_sql import required_geo_taxonomy_index_sql
-
-    return required_geo_taxonomy_index_sql(
-        _sql_literal(db_schema),
-        _sql_literal(stage_table),
-        _sql_literal(_stage_index_name(stage_table, "geo_taxonomy")),
-        _sql_literal(_stage_index_name(stage_table, "geo_idx")),
-        table_oid=table_oid,
-    )
-
-
-async def _require_geo_taxonomy_stage_index(
-    stage_cls,
-    db_schema: str,
-    phase_context: dict,
-    postgis_skipped_indexes: tuple[str, ...] | list[str] = (),
-) -> None:
-    if phase_context.get("stage_index_profile") == "none":
-        return
-    if {"geo_idx", "geo_taxonomy"}.issubset(postgis_skipped_indexes):
-        return
-    if not await preparation_admission.read_scalar(
-        db, _required_geo_taxonomy_stage_index_sql(db_schema, stage_cls.__tablename__)
-    ):
-        raise RuntimeError("entity-address-unified stage requires a valid geo_taxonomy GiST index")
-    phase_context["geo_taxonomy_stage_index_valid"] = True
-
-
-async def _create_stage_indexes(
-    stage_cls,
-    db_schema: str,
-    *,
-    context: dict | None = None,
-) -> None:
-    """Build configured indexes for one staged entity-address table."""
-
-    phase_context = context if context is not None else {}
-    if getattr(stage_cls, "__main_table__", "") == EntityAddressUnified.__main_table__:
-        phase_context["stage_index_profile"] = _stage_index_profile()
-    indexes = preparation_admission.stage_indexes(stage_cls)
-    if not indexes:
-        return
-    statements = _stage_index_statements(
-        stage_cls,
-        db_schema,
-        indexes,
-        phase_context,
-    )
-
-    if not statements:
-        return
-
-    index_concurrency = min(
-        _env_int(
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_CONCURRENCY",
-            DEFAULT_STAGE_INDEX_CONCURRENCY,
-            minimum=1,
-        ),
-        len(statements),
-    )
-    phase_context["stage_index_concurrency"] = index_concurrency
-    postgis_skipped_indexes: list[str] = []
-    phase_context.setdefault("postgis_skipped_stage_indexes", {})[stage_cls.__tablename__] = postgis_skipped_indexes
-    await _run_stage_index_statements(
-        statements,
-        phase_context,
-        index_concurrency,
-        postgis_skipped_indexes,
-    )
-    if getattr(stage_cls, "__main_table__", "") == EntityAddressUnified.__main_table__:
-        await _require_geo_taxonomy_stage_index(
-            stage_cls,
-            db_schema,
-            phase_context,
-            postgis_skipped_indexes,
-        )
-
-
-async def _run_post_publish_ddl(
-    build: _PostPublishIndexBuild,
-    statement: str,
-    phase: str,
-) -> None:
-    if build.should_build_concurrently and hasattr(db, "execute_ddl"):
-        await db.execute_ddl(statement)
-        return
-    await _run_sql_phase(statement, context=build.phase_context, phase=phase)
-
-
-async def _analyze_post_publish_table(build: _PostPublishIndexBuild) -> None:
-    started_at = time.time()
-    await _run_post_publish_ddl(
-        build,
-        f"ANALYZE {build.db_schema}.{build.table_name};",
-        "entity-address-unified post-publish analyze",
-    )
-    build.phase_context["post_publish_analyze_seconds"] = round(time.time() - started_at, 3)
-    build.phase_context["post_publish_analyzed"] = True
-
-
-async def _ensure_post_publish_extensions(
-    build: _PostPublishIndexBuild,
-    statements: list[tuple[str, str]],
-) -> None:
-    if not any(" USING gin " in statement for _name, statement in statements):
-        return
-    await _run_post_publish_ddl(
-        build,
-        "CREATE EXTENSION IF NOT EXISTS btree_gin",
-        "entity-address-unified post-publish extension",
-    )
-
-
-async def _is_post_publish_index_invalid(
-    build: _PostPublishIndexBuild,
-    live_index_name: str,
-) -> bool:
-    invalid = await preparation_admission.read_scalar(
-        db,
-        f"""
-        SELECT 1
-          FROM pg_class i
-          JOIN pg_namespace n
-            ON n.oid = i.relnamespace
-          JOIN pg_index ix
-            ON ix.indexrelid = i.oid
-         WHERE n.nspname = {_sql_literal(build.db_schema)}
-           AND i.relname = {_sql_literal(live_index_name)}
-           AND ix.indisvalid IS FALSE
-         LIMIT 1;
-        """,
-    )
-    return bool(invalid)
-
-
-async def _drop_invalid_post_publish_index(
-    build: _PostPublishIndexBuild,
-    live_index_name: str,
-) -> None:
-    if not await _is_post_publish_index_invalid(build, live_index_name):
-        return
-    concurrent = "CONCURRENTLY " if build.should_build_concurrently else ""
-    await _run_post_publish_ddl(
-        build,
-        f"DROP INDEX {concurrent}IF EXISTS {build.db_schema}.{live_index_name};",
-        "entity-address-unified post-publish invalid index cleanup",
-    )
-
-
-def _record_post_publish_index_result(
-    build: _PostPublishIndexBuild,
-    index_name: str,
-    started_at: float,
-    is_completed: bool,
-) -> None:
-    finished_at = time.time()
-    build.phase_context.setdefault("post_publish_index_timings", []).append(
-        {
-            "index": index_name,
-            "seconds": round(finished_at - started_at, 3),
-            "started_at": round(started_at, 6),
-            "finished_at": round(finished_at, 6),
-        }
-    )
-    if not is_completed:
-        return
-    completed = int(build.phase_context.get("post_publish_index_completed") or 0) + 1
-    build.phase_context["post_publish_index_completed"] = completed
-    build.phase_context["post_publish_index_pending"] = completed < int(
-        build.phase_context.get("post_publish_index_total") or 0
-    )
-
-
-async def _build_post_publish_index(
-    build: _PostPublishIndexBuild,
-    index_name: str,
-    statement: str,
-) -> None:
-    started_at = time.time()
-    is_completed = False
-    try:
-        await _drop_invalid_post_publish_index(build, f"{build.table_name}_idx_{index_name}")
-        if build.should_build_concurrently and hasattr(db, "execute_ddl"):
-            await db.execute_ddl(statement)
-            _record_phase_timing(
-                build.phase_context,
-                "entity-address-unified post-publish indexing",
-                time.time() - started_at,
-                None,
-            )
-        else:
-            await _run_sql_phase(
-                statement,
-                context=build.phase_context,
-                phase="entity-address-unified post-publish indexing",
-            )
-        is_completed = True
-    except Exception as exc:
-        if not _is_postgis_unavailable_error(exc):
-            raise
-        logger.warning(
-            "Skipping post-publish geo index %s because PostGIS is unavailable in current DB: %s",
-            index_name,
-            exc,
-        )
-        is_completed = True
-    finally:
-        _record_post_publish_index_result(build, index_name, started_at, is_completed)
-
-
-async def _guarded_post_publish_index(
-    semaphore: asyncio.Semaphore,
-    build: _PostPublishIndexBuild,
-    index_name: str,
-    statement: str,
-) -> None:
-    async with semaphore:
-        await _build_post_publish_index(build, index_name, statement)
-
-
-async def _run_post_publish_indexes(
-    build: _PostPublishIndexBuild,
-    statements: list[tuple[str, str]],
-    concurrency: int,
-) -> None:
-    if concurrency <= 1 or len(statements) == 1:
-        for index_name, statement in statements:
-            await _build_post_publish_index(build, index_name, statement)
-        return
-    semaphore = asyncio.Semaphore(concurrency)
-    index_results = await preparation_admission.gather(
-        *(_guarded_post_publish_index(semaphore, build, index_name, statement) for index_name, statement in statements),
-        return_exceptions=True,
-    )
-    for index_result in index_results:
-        if isinstance(index_result, BaseException):
-            raise index_result
-
-
-async def _create_post_publish_indexes(
-    db_schema: str,
-    *,
-    context: dict | None = None,
-) -> None:
-    """Build and analyze configured indexes on the published address table."""
-    phase_context = context if context is not None else {}
-    profile = _post_publish_index_profile()
-    should_build_concurrently = _should_build_post_publish_concurrently()
-    phase_context["post_publish_index_profile"] = profile
-    phase_context["post_publish_index_concurrently"] = should_build_concurrently
-    if profile == "none":
-        phase_context.update(
-            post_publish_index_pending=False,
-            post_publish_index_total=0,
-            post_publish_index_completed=0,
-            post_publish_skipped_indexes=[],
-        )
-        return
-    build = _PostPublishIndexBuild(
-        db_schema,
-        EntityAddressUnified.__main_table__,
-        phase_context,
-        should_build_concurrently,
-    )
-    statements, skipped_indexes = _post_publish_index_plan(
-        db_schema, profile, build_concurrently=should_build_concurrently
-    )
-    phase_context["post_publish_skipped_indexes"] = skipped_indexes
-    if not statements:
-        phase_context.update(
-            post_publish_index_pending=False,
-            post_publish_index_total=0,
-            post_publish_index_completed=0,
-        )
-        await _analyze_post_publish_table(build)
-        return
-    phase_context.update(
-        post_publish_index_pending=True,
-        post_publish_index_total=len(statements),
-        post_publish_index_completed=0,
-    )
-    await _ensure_post_publish_extensions(build, statements)
-    configured_concurrency = _env_int(
-        "HLTHPRT_ENTITY_ADDRESS_UNIFIED_POST_PUBLISH_INDEX_CONCURRENCY",
-        _env_int(
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_STAGE_INDEX_CONCURRENCY",
-            DEFAULT_STAGE_INDEX_CONCURRENCY,
-            minimum=1,
-        ),
-        minimum=1,
-    )
-    index_concurrency = 1 if should_build_concurrently else min(configured_concurrency, len(statements))
-    phase_context["post_publish_index_concurrency"] = index_concurrency
-    await _run_post_publish_indexes(build, statements, index_concurrency)
-    await _analyze_post_publish_table(build)
-
-
-async def _prepare_inference_stage_indexes(
-    db_schema: str,
-    stage_table: str,
-    *,
-    context: dict | None = None,
-) -> None:
-    phase_context = context if context is not None else {}
-    await _run_sql_phase(
-        f"""
-        CREATE INDEX IF NOT EXISTS {_stage_index_name(stage_table, "facility_unresolved_identity")}
-        ON {db_schema}.{stage_table} (entity_subtype, entity_id, type, checksum)
-        WHERE entity_type = 'facility_anchor'
-          AND npi IS NULL
-          AND inferred_npi IS NULL;
-        """,
-        context=phase_context,
-        phase="entity-address-unified preparing inference indexes",
-    )
-    await _run_sql_phase(
-        f"""
-        CREATE INDEX IF NOT EXISTS {_stage_index_name(stage_table, "facility_unresolved_address")}
-        ON {db_schema}.{stage_table} (address_key, entity_subtype)
-        WHERE entity_type = 'facility_anchor'
-          AND npi IS NULL
-          AND inferred_npi IS NULL
-          AND address_key IS NOT NULL;
-        """,
-        context=phase_context,
-        phase="entity-address-unified preparing inference indexes",
-    )
-    await _run_sql_phase(
-        f"ANALYZE {db_schema}.{stage_table};",
-        context=phase_context,
-        phase="entity-address-unified preparing inference indexes",
-    )
-
-
-def _drop_stage_primary_key_sql(db_schema: str, table_name: str) -> str:
-    return f"""
-    DO $$
-    DECLARE
-        existing_constraint text;
-    BEGIN
-        SELECT c.conname
-          INTO existing_constraint
-          FROM pg_constraint c
-          JOIN pg_class t
-            ON t.oid = c.conrelid
-          JOIN pg_namespace n
-            ON n.oid = t.relnamespace
-         WHERE n.nspname = {_sql_literal(db_schema)}
-           AND t.relname = {_sql_literal(table_name)}
-           AND c.contype = 'p'
-         LIMIT 1;
-
-        IF existing_constraint IS NOT NULL THEN
-            EXECUTE format(
-                'ALTER TABLE %I.%I DROP CONSTRAINT %I',
-                {_sql_literal(db_schema)},
-                {_sql_literal(table_name)},
-                existing_constraint
-            );
-        END IF;
-    END $$;
-    """
-
-
-_ENSURE_STAGE_PRIMARY_KEY_SQL = """
-    DO $$
-    DECLARE
-        target_table_oid oid;
-        conflicting_relation text;
-        conflicting_table_oid oid;
-        conflicting_constraint text;
-        orphan_index text;
-        resolved_constraint_name text := {constraint_name_literal};
-    BEGIN
-        SELECT t.oid
-          INTO target_table_oid
-          FROM pg_class t
-          JOIN pg_namespace n
-            ON n.oid = t.relnamespace
-         WHERE n.nspname = {schema_literal}
-           AND t.relname = {table_literal}
-         LIMIT 1;
-
-        IF NOT EXISTS (
-            SELECT 1
-              FROM pg_constraint c
-             WHERE c.conrelid = target_table_oid
-               AND c.contype = 'p'
-        ) THEN
-            SELECT i.relname, ix.indrelid, c.conname
-              INTO conflicting_relation, conflicting_table_oid, conflicting_constraint
-              FROM pg_class i
-              JOIN pg_namespace n
-                ON n.oid = i.relnamespace
-              LEFT JOIN pg_index ix
-                ON ix.indexrelid = i.oid
-              LEFT JOIN pg_constraint c
-                ON c.conindid = i.oid
-             WHERE n.nspname = {schema_literal}
-               AND i.relname = {constraint_name_literal}
-             LIMIT 1;
-
-            IF conflicting_relation IS NOT NULL
-               AND conflicting_table_oid = target_table_oid
-               AND conflicting_constraint IS NULL THEN
-                orphan_index := conflicting_relation;
-            ELSIF conflicting_relation IS NOT NULL
-                  AND conflicting_table_oid = target_table_oid
-                  AND conflicting_constraint IS NOT NULL THEN
-                EXECUTE format(
-                    'ALTER TABLE %I.%I DROP CONSTRAINT %I',
-                    {schema_literal},
-                    {table_literal},
-                    conflicting_constraint
-                );
-            ELSIF conflicting_relation IS NOT NULL THEN
-                resolved_constraint_name := LEFT({constraint_name_literal}, 54)
-                    || '_'
-                    || SUBSTRING(MD5(target_table_oid::text), 1, 8);
-            END IF;
-
-            IF orphan_index IS NOT NULL THEN
-                EXECUTE format(
-                    'DROP INDEX IF EXISTS %I.%I',
-                    {schema_literal},
-                    orphan_index
-                );
-            END IF;
-
-            EXECUTE format(
-                'ALTER TABLE %I.%I ADD CONSTRAINT %I PRIMARY KEY ({column_sql})',
-                {schema_literal},
-                {table_literal},
-                resolved_constraint_name
-            );
-        END IF;
-    END $$;
-"""
-
-
-def _ensure_stage_primary_key_sql(
-    db_schema: str,
-    table_name: str,
-    primary_key_columns: Iterable[str],
-) -> str:
-    """Build SQL that restores the requested stage-table primary key."""
-    columns = list(primary_key_columns)
-    if not columns:
-        return ""
-    constraint_name = _archived_identifier(table_name, "_pkey")
-    column_sql = ", ".join(columns)
-    return _ENSURE_STAGE_PRIMARY_KEY_SQL.format(
-        schema_literal=_sql_literal(db_schema),
-        table_literal=_sql_literal(table_name),
-        constraint_name_literal=_sql_literal(constraint_name),
-        column_sql=column_sql,
-    )
-
-
-async def _ensure_stage_primary_key(
-    stage_cls,
-    db_schema: str,
-    *,
-    context: dict | None = None,
-    synchronous_commit: bool = False,
-) -> None:
-    if not hasattr(stage_cls, "__table__"):
-        return
-    primary_key_columns = [column.name for column in stage_cls.__table__.primary_key.columns]
-    if not primary_key_columns:
-        return
-    execute = (
-        partial(preparation_admission.tuned_status, statement_settings=(("synchronous_commit", "on"),))
-        if synchronous_commit
-        else None
-    )
-    await _run_sql_phase(
-        _ensure_stage_primary_key_sql(
-            db_schema,
-            stage_cls.__tablename__,
-            primary_key_columns,
-        ),
+    return await _execute_sql_phase(
+        statement,
         context=context,
-        phase="entity-address-unified indexing support primary key",
-        **({"execute": execute} if execute is not None else {}),
-    )
-
-
-async def _verify_logged_replacement_stage(db_schema: str, table_name: str, context: dict) -> None:
-    """Confirm a direct-logged partial replacement heap is permanent immediately after swap."""
-    persistence = await _stage_table_persistence(db_schema, table_name)
-    if persistence != "p":
-        raise RuntimeError(
-            f"Direct-logged replacement stage {db_schema}.{table_name} is not permanent: relpersistence={persistence!r}"
-        )
-    context["unlogged_stage"] = False
-
-
-async def _prepare_support_stage_tables(db_schema: str, import_date: str) -> dict[type, type]:
-    stage_classes = _publish_guard.support_stage_classes_for_schema(
-        _support_stage_classes, EntityAddressUnified, import_date, db_schema
-    )
-    should_use_heap_load = DEFAULT_SUPPORT_HEAP_LOAD
-    for stage_cls in stage_classes.values():
-        await preparation_admission.create_stage_table(db_schema, stage_cls)
-        if should_use_heap_load:
-            await preparation_admission.stage_status(_drop_stage_primary_key_sql(db_schema, stage_cls.__tablename__))
-    return stage_classes
-
-
-@dataclass
-class _SupportIndexProgress:
-    context: dict
-    db_schema: str
-    run_id: str | None
-    concurrency: int
-    total: int
-    lock: asyncio.Lock
-    completed: int = 0
-
-
-async def _report_support_index_progress(
-    progress: _SupportIndexProgress,
-    index: int,
-    table_name: str,
-    *,
-    is_completed: bool,
-) -> None:
-    """Emit serialized start or completion progress for one support table."""
-    if not progress.run_id:
-        return
-    async with progress.lock:
-        if is_completed:
-            progress.completed += 1
-        done = progress.completed
-        message = (
-            f"indexed support table {index}/{progress.total}: {table_name}"
-            if is_completed
-            else (f"indexing support table {index}/{progress.total}: {table_name} (concurrency {progress.concurrency})")
-        )
-        enqueue_live_progress(
-            run_id=progress.run_id,
-            importer="entity-address-unified",
-            status="running",
-            phase="entity-address-unified indexing support tables",
-            unit="tables",
+        phase=phase,
+        progress=_SqlPhaseProgress(
+            run_id=run_id,
+            unit=unit,
             done=done,
-            total=progress.total,
-            pct=99,
+            total=total,
+            pct=pct,
             message=message,
-        )
-
-
-async def _index_support_stage(
-    progress: _SupportIndexProgress,
-    index: int,
-    stage_cls,
-) -> None:
-    """Restore a support table primary key and build its additional indexes."""
-    table_name = stage_cls.__tablename__
-    await _report_support_index_progress(
-        progress,
-        index,
-        table_name,
-        is_completed=False,
-    )
-    await _ensure_stage_primary_key(
-        stage_cls,
-        progress.db_schema,
-        context=progress.context,
-    )
-    await _create_stage_indexes(
-        stage_cls,
-        progress.db_schema,
-        context=progress.context,
-    )
-    await _report_support_index_progress(
-        progress,
-        index,
-        table_name,
-        is_completed=True,
-    )
-
-
-async def _run_concurrent_support_indexes(
-    progress: _SupportIndexProgress,
-    stage_table_classes: list[type],
-) -> None:
-    """Run support indexing with bounded concurrency and propagate cancellation."""
-    semaphore = asyncio.Semaphore(progress.concurrency)
-
-    async def _guarded(index: int, stage_cls) -> None:
-        async with semaphore:
-            await _index_support_stage(progress, index, stage_cls)
-
-    index_results = await preparation_admission.gather(
-        *(_guarded(index, stage_cls) for index, stage_cls in enumerate(stage_table_classes, start=1)),
-        return_exceptions=True,
-    )
-    for index_result in index_results:
-        if isinstance(index_result, BaseException):
-            raise index_result
-
-
-async def _create_support_stage_indexes(
-    stage_classes: dict[type, type],
-    db_schema: str,
-    *,
-    context: dict | None = None,
-    run_id: str | None = None,
-) -> None:
-    """Build support-table primary keys and indexes with bounded concurrency."""
-    phase_context = context if context is not None else {}
-    stage_table_classes = list(stage_classes.values())
-    if not stage_table_classes:
-        return
-    index_concurrency = min(
-        _env_int(
-            "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_INDEX_CONCURRENCY",
-            DEFAULT_SUPPORT_INDEX_CONCURRENCY,
-            minimum=1,
+            emit_start=emit_start,
+            emit_done=emit_done,
         ),
-        len(stage_table_classes),
+        execute=execute,
     )
-    if preparation_admission._ADMISSION.get() is not None:
-        index_concurrency = 1  # Primary-key DDL must not compete with sibling ownership locks.
-    phase_context["support_stage_index_concurrency"] = index_concurrency
-    progress = _SupportIndexProgress(
-        context=phase_context,
-        db_schema=db_schema,
-        run_id=run_id,
-        concurrency=index_concurrency,
-        total=len(stage_table_classes),
-        lock=asyncio.Lock(),
-    )
-    if index_concurrency <= 1 or len(stage_table_classes) == 1:
-        for index, stage_cls in enumerate(stage_table_classes, start=1):
-            await _index_support_stage(progress, index, stage_cls)
-        return
-    await _run_concurrent_support_indexes(progress, stage_table_classes)
-
-
-async def _swap_stage_table(db_schema: str, live_cls, stage_cls) -> None:
-    table = live_cls.__main_table__
-    await db.status(f"DROP TABLE IF EXISTS {db_schema}.{table}_old;")
-    await db.status(f"ALTER TABLE IF EXISTS {db_schema}.{table} RENAME TO {table}_old;")
-    await db.status(f"ALTER TABLE {db_schema}.{stage_cls.__tablename__} RENAME TO {table};")
-
-    archived = _archived_identifier(f"{table}_idx_primary")
-    await db.status(f"DROP INDEX IF EXISTS {db_schema}.{archived};")
-    await db.status(f"ALTER INDEX IF EXISTS {db_schema}.{table}_idx_primary RENAME TO {archived};")
-    await db.status(
-        f"ALTER INDEX IF EXISTS {db_schema}.{stage_cls.__tablename__}_idx_primary RENAME TO {table}_idx_primary;"
-    )
-
-    for index in getattr(stage_cls, "__my_additional_indexes__", []) or []:
-        index_name = index.get("name", "_".join(index.get("index_elements")))
-        old_live_name = f"{table}_idx_{index_name}"
-        archived_live_name = _archived_identifier(old_live_name)
-        await db.status(f"DROP INDEX IF EXISTS {db_schema}.{archived_live_name};")
-        await db.status(f"ALTER INDEX IF EXISTS {db_schema}.{old_live_name} RENAME TO {archived_live_name};")
-        await db.status(
-            f"ALTER INDEX IF EXISTS {db_schema}.{_stage_index_name(stage_cls.__tablename__, index_name)} "
-            f"RENAME TO {old_live_name};"
-        )
-
-
-async def _stage_table_persistence(db_schema: str, table_name: str) -> str | None:
-    value = await preparation_admission.read_scalar(
-        db,
-        """
-        SELECT c.relpersistence::text
-          FROM pg_class AS c
-          JOIN pg_namespace AS n ON n.oid = c.relnamespace
-         WHERE n.nspname = :db_schema
-           AND c.relname = :table_name
-           AND c.relkind IN ('r', 'p');
-        """,
-        db_schema=db_schema,
-        table_name=table_name,
-    )
-    return str(value) if value is not None else None
-
-
-async def _ensure_promoted_stage_logged(db_schema: str, table_name: str) -> None:
-    async with preparation_admission.stage_logging_scope(db_schema, table_name):
-        persistence = await _stage_table_persistence(db_schema, table_name)
-        if persistence is None:
-            raise RuntimeError(f"Entity-address cutover stage {db_schema}.{table_name} does not exist")
-        if persistence != "p":
-            logger.info("Converting entity-address stage %s.%s to LOGGED before cutover", db_schema, table_name)
-            await db.status(_set_logged_table_sql(db_schema, table_name))
-            persistence = await _stage_table_persistence(db_schema, table_name)
-        if persistence != "p":
-            raise RuntimeError(
-                f"Entity-address cutover stage {db_schema}.{table_name} is not permanent: "
-                f"relpersistence={persistence!r}"
-            )
-
-
-def _cutover_relation_sets(
-    swaps: list[_StageTableSwap],
-    support_stage_class_map: dict[type, type],
-    *,
-    partial_support_patch: bool,
-    affected_group_table: str,
-) -> tuple[list[str], list[str]]:
-    relation_names: set[str] = set()
-    required_names: set[str] = set()
-    for swap in swaps:
-        live_table = swap.live_cls.__main_table__
-        stage_table = swap.stage_cls.__tablename__
-        relation_names.update((live_table, f"{live_table}_old", stage_table))
-        required_names.add(stage_table)
-    if partial_support_patch:
-        for live_cls, stage_cls in support_stage_class_map.items():
-            relation_names.update((live_cls.__main_table__, stage_cls.__tablename__))
-            required_names.add(stage_cls.__tablename__)
-        if affected_group_table:
-            relation_names.add(affected_group_table)
-            required_names.add(affected_group_table)
-    return sorted(relation_names), sorted(required_names)
-
-
-async def _existing_cutover_relations(db_schema: str, relation_names: list[str]) -> list[str]:
-    rows = await preparation_admission.read_all(
-        db,
-        """
-        SELECT c.relname
-          FROM pg_class AS c
-          JOIN pg_namespace AS n ON n.oid = c.relnamespace
-         WHERE n.nspname = :db_schema
-           AND c.relkind IN ('r', 'p')
-           AND c.relname = ANY(CAST(:relation_names AS text[]))
-         ORDER BY c.relname;
-        """,
-        db_schema=db_schema,
-        relation_names=relation_names,
-    )
-    return [str(row[0]) for row in rows]
 
 
 async def _assert_cutover_has_no_dependent_views(
@@ -2152,707 +850,6 @@ async def _assert_cutover_has_no_dependent_views(
     dependencies = [f"{dependency_record[0]} -> {dependency_record[1]}" for dependency_record in dependency_records]
     if dependencies:
         raise RuntimeError("entity-address-unified cutover has dependent views: " + ", ".join(dependencies))
-
-
-async def _acquire_cutover_locks(
-    db_schema: str,
-    relation_names: list[str],
-    required_names: list[str],
-    *,
-    read_only: bool = False,
-) -> None:
-    """Pin the complete family; immutable adoption obtains exclusive locks through its bounded native DDL."""
-    publisher_lock = await preparation_admission.read_scalar(
-        db,
-        "SELECT pg_try_advisory_xact_lock(hashtextextended(:lock_name, 0));",
-        lock_name=f"entity-address-unified:{db_schema}",
-    )
-    if not publisher_lock:
-        raise _CutoverLockUnavailable("another entity-address publisher owns the cutover lock")
-
-    existing_names = await _existing_cutover_relations(db_schema, relation_names)
-    missing_names = sorted(set(required_names) - set(existing_names))
-    if missing_names:
-        raise RuntimeError("Entity-address cutover is missing required staged relations: " + ", ".join(missing_names))
-    if not existing_names:
-        raise RuntimeError("Entity-address cutover found no relations to lock")
-
-    schema = _validate_schema_name(db_schema)
-    qualified_names = [f"{schema}.{_validate_schema_name(name)}" for name in existing_names]
-    mode = "ACCESS SHARE" if read_only else "ACCESS EXCLUSIVE"
-    await db.status(f"LOCK TABLE {', '.join(qualified_names)} IN {mode} MODE NOWAIT;")
-
-
-def _is_retryable_cutover_lock_error(error: BaseException) -> bool:
-    return isinstance(error, _CutoverLockUnavailable) or postgres_sqlstate(error) == "55P03"
-
-
-async def _finish_cutover_after_swap(
-    db_schema: str,
-    patch_statements: list[tuple[str, str]],
-    context: dict,
-    callbacks: EntityAddressCutoverCallbacks | None,
-) -> None:
-    """Apply support patches, activate receipts, and flush WAL before cutover commit."""
-    native_mod = importlib.import_module(__name__)
-    await _apply_cutover_support_patches(native_mod, patch_statements, context)
-    await _activate_named_geo_candidate(native_mod, db_schema, context)
-    generation_authority = await result_generation.publish_cutover_entity_address_generation(
-        db, schema_name=db_schema, context=context
-    )
-    if generation_authority is not None:
-        context["result_generation"] = generation_authority.as_dict()
-    if callbacks is not None and callbacks.after_publish is not None:
-        await callbacks.after_publish()
-    await serving_recovery.after_address(db, db_schema, context)
-    await db.status("SET LOCAL synchronous_commit = on;")
-
-
-async def _run_entity_address_cutover(
-    db_schema: str,
-    swaps: list[_StageTableSwap],
-    patch_statements: list[tuple[str, str]],
-    relation_names: list[str],
-    required_names: list[str],
-    context: dict,
-    *,
-    callbacks: EntityAddressCutoverCallbacks | None = None,
-    require_caller_owned_transaction: bool = False,
-) -> None:
-    """Atomically publish an address stage with local semantic fences."""
-
-    _require_geo_candidate_stage(importlib.import_module(__name__), db_schema, swaps, context)
-    lock_timeout = DEFAULT_CUTOVER_LOCK_TIMEOUT
-    if require_caller_owned_transaction:
-        require_caller_owned_cutover_transaction(db)
-    has_outer_transaction = (
-        callable(getattr(db, "_transaction_binding", None)) and db._transaction_binding() is not None
-    )
-    async with serving_recovery.address_transaction(db, lock_timeout, _sql_literal, context):
-        await lock_selected_publication_dependencies(db, db_schema)
-        directory = importlib.import_module("process.provider_directory_fhir")
-        await lock_address_source_fence(directory, db, db_schema, context)
-        await preparation_admission.read_scalar(db, address_alias_sql.alias_advisory_xact_lock_sql())
-        expected_alias_generation = int(context.get("address_alias_generation") or 0)
-        if await _address_alias_generation(db_schema) != expected_alias_generation:
-            raise RuntimeError("address alias generation changed during entity-address-unified build")
-        await _assert_provider_directory_overlay_alias_fence(db_schema, context)
-        await serving_recovery.prepare_address(db, db_schema, swaps, context)
-        await publish_context_source_stats(db, db_schema, context)
-        await _acquire_cutover_locks(
-            db_schema,
-            relation_names,
-            required_names,
-            **({"read_only": True} if require_caller_owned_transaction else {}),
-        )
-        from process import entity_address_snapshot_adoption as adoption
-
-        serving_generation = await adoption._prepare_protected_ordinary_rotation(
-            db_schema, swaps, bool(patch_statements), context
-        )
-        await adoption._require_protected_cutover(db_schema, swaps, context)
-        await _assert_cutover_has_no_dependent_views(db_schema, [swap.live_cls.__main_table__ for swap in swaps])
-        if callbacks is not None and callbacks.before_cutover is not None:
-            await callbacks.before_cutover()
-        await serving_recovery.before_address(db, db_schema, swaps, context)
-        scratch_cleanup.mark_cutover_committing(context)
-        await adoption._publish_result_swaps(db_schema, swaps, context, serving_generation=serving_generation)
-        await _finish_cutover_after_swap(db_schema, patch_statements, context, callbacks)
-    scratch_cleanup.mark_cutover_committed(
-        context,
-        is_caller_owned_transaction=require_caller_owned_transaction or has_outer_transaction,
-    )
-
-
-def _entity_address_cutover_plan(*args, **kwargs):
-    """Keep the existing native planning seam in the snapshot adoption module."""
-    from process.entity_address_snapshot_adoption import _entity_address_cutover_plan as plan
-
-    return plan(*args, **kwargs)
-
-
-def _cutover_retry_settings() -> tuple[int, int, int]:
-    return (
-        _env_int("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_ATTEMPTS", DEFAULT_CUTOVER_RETRY_ATTEMPTS, minimum=1),
-        _env_int("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_BACKOFF_MS", DEFAULT_CUTOVER_RETRY_BACKOFF_MS),
-        _env_int("HLTHPRT_ENTITY_ADDRESS_UNIFIED_CUTOVER_RETRY_MAX_BACKOFF_MS", DEFAULT_CUTOVER_RETRY_MAX_BACKOFF_MS),
-    )
-
-
-async def _publish_staged_entity_address_tables(
-    db_schema: str,
-    stage_cls,
-    support_stage_class_map: dict[type, type],
-    *,
-    partial_support_patch: bool,
-    affected_group_table: str,
-    context: dict,
-) -> None:
-    swaps, patch_statements, relation_names, required_names = _entity_address_cutover_plan(
-        db_schema,
-        stage_cls,
-        support_stage_class_map,
-        partial_support_patch=partial_support_patch,
-        affected_group_table=affected_group_table,
-        context=context,
-    )
-    for swap in swaps:
-        await _ensure_promoted_stage_logged(db_schema, swap.stage_cls.__tablename__)
-    await candidate_preparation.analyze_staged_address_table(
-        db_schema, stage_cls, context=context, phase="entity-address-unified analyzing staged main table"
-    )
-    context.update(stage_persistence="p", result_generation_mode="ordinary")
-    callbacks = ordinary_address_receipt_callbacks(db, db_schema, _sql_literal)
-    max_attempts, base_backoff_ms, max_backoff_ms = _cutover_retry_settings()
-    held_since_by_pid: dict[int, float] = {}
-    for attempt in range(1, max_attempts + 1):
-        context["cutover_attempts"] = attempt
-        try:
-            await _run_entity_address_cutover(
-                db_schema,
-                swaps,
-                patch_statements,
-                relation_names,
-                required_names,
-                context,
-                callbacks=callbacks,
-            )
-            return
-        except Exception as exc:
-            if attempt >= max_attempts or not _is_retryable_cutover_lock_error(exc):
-                raise
-            delay_ms = min(base_backoff_ms * (2 ** (attempt - 1)), max_backoff_ms)
-            await cutover_blockers.wait_before_retry(
-                db, db_schema, relation_names, held_since_by_pid, attempt, max_attempts, delay_ms
-            )
-
-
-async def _drop_stage_artifacts(
-    db_schema: str,
-    stage_cls,
-    support_stage_class_map: dict[type, type],
-    *,
-    extra_tables: Iterable[str] = (),
-) -> None:
-    await preparation_admission.drop_stage(db_schema, stage_cls.__tablename__)
-    for stage_model in support_stage_class_map.values():
-        await preparation_admission.drop_stage(db_schema, stage_model.__tablename__)
-    for table_name in extra_tables:
-        if table_name:
-            await preparation_admission.drop_stage(db_schema, table_name)
-
-
-async def _has_table(db_schema: str, table_name: str) -> bool:
-    table_name = candidate_preparation.table_name(table_name)
-    return bool(
-        await preparation_admission.read_scalar(db, f"SELECT to_regclass('{db_schema}.{table_name}') IS NOT NULL;")
-    )
-
-
-async def _has_table_column(db_schema: str, table_name: str, column_name: str) -> bool:
-    table_name = candidate_preparation.table_name(table_name)
-    return bool(
-        await preparation_admission.read_scalar(
-            db,
-            """
-            SELECT EXISTS (
-                SELECT 1
-                  FROM information_schema.columns
-                 WHERE table_schema = :db_schema
-                   AND table_name = :table_name
-                   AND column_name = :column_name
-            );
-            """,
-            db_schema=db_schema,
-            table_name=table_name,
-            column_name=column_name,
-        )
-    )
-
-
-async def _ensure_entity_address_unified_live_columns(
-    db_schema: str,
-    table_name: str = EntityAddressUnified.__main_table__,
-) -> None:
-    if not await _has_table(db_schema, table_name):
-        return
-    existing_rows = await preparation_admission.read_all(
-        db,
-        """
-        SELECT column_name
-          FROM information_schema.columns
-         WHERE table_schema = :db_schema
-           AND table_name = :table_name
-        """,
-        db_schema=db_schema,
-        table_name=table_name,
-    )
-    existing_columns = {
-        str((row._mapping if hasattr(row, "_mapping") else row).get("column_name")) for row in existing_rows
-    }
-    dialect = postgresql.dialect()
-    for column in EntityAddressUnified.__table__.columns:
-        if column.name in existing_columns:
-            continue
-        column_ddl = str(CreateColumn(column).compile(dialect=dialect)).strip()
-        await db.status(f"ALTER TABLE {db_schema}.{table_name} ADD COLUMN IF NOT EXISTS {column_ddl};")
-
-
-async def _is_support_bridge_reuse_available(db_schema: str, *, build_network_bridge: bool) -> bool:
-    bridge_models: list[type] = [
-        EntityAddressPlanBridge,
-        EntityAddressProcedureBridge,
-        EntityAddressMedicationBridge,
-    ]
-    if build_network_bridge:
-        bridge_models.append(EntityAddressNetworkBridge)
-    for model in bridge_models:
-        if not await _has_table(db_schema, model.__main_table__):
-            return False
-    return True
-
-
-def _promote_facility_npi_candidates_sql(db_schema: str) -> str:
-    return f"""
-    INSERT INTO {db_schema}.facility_anchor_npi_override (
-        facility_anchor_id,
-        npi,
-        status,
-        confidence,
-        method,
-        source,
-        evidence,
-        reviewed_by,
-        reviewed_at,
-        updated_at
-    )
-    SELECT
-        c.facility_anchor_id,
-        c.candidate_npi,
-        'approved'::varchar AS status,
-        c.match_confidence AS confidence,
-        COALESCE(c.candidate_method, 'facility_anchor_npi_candidate')::varchar AS method,
-        'facility_anchor_npi_candidate'::varchar AS source,
-        json_build_object(
-            'candidate_id', c.candidate_id,
-            'location_key', c.location_key,
-            'candidate_status', c.candidate_status,
-            'review_status', c.review_status,
-            'reviewed_by', c.reviewed_by,
-            'reviewed_at', c.reviewed_at,
-            'candidate_evidence', c.evidence
-        )::json AS evidence,
-        c.reviewed_by,
-        COALESCE(c.reviewed_at, NOW())::timestamp AS reviewed_at,
-        NOW()::timestamp AS updated_at
-      FROM {db_schema}.facility_anchor_npi_candidate AS c
-     WHERE c.review_status = 'approved'
-       AND c.candidate_npi IS NOT NULL
-       AND c.facility_anchor_id IS NOT NULL
-    ON CONFLICT (facility_anchor_id, npi) DO UPDATE
-       SET status = 'approved',
-           confidence = EXCLUDED.confidence,
-           method = EXCLUDED.method,
-           source = EXCLUDED.source,
-           evidence = EXCLUDED.evidence,
-           reviewed_by = EXCLUDED.reviewed_by,
-           reviewed_at = EXCLUDED.reviewed_at,
-           updated_at = EXCLUDED.updated_at;
-    """
-
-
-async def _promote_approved_facility_anchor_npi_candidates(db_schema: str) -> int:
-    if not (
-        await _has_table(db_schema, "facility_anchor_npi_candidate")
-        and await _has_table(db_schema, "facility_anchor_npi_override")
-    ):
-        return 0
-    return int(await db.status(_promote_facility_npi_candidates_sql(db_schema)) or 0)
-
-
-async def _is_address_canon_available(db_schema: str) -> bool:
-    value = await preparation_admission.read_scalar(
-        db,
-        "SELECT to_regprocedure(:signature);",
-        signature=f"{db_schema}.addr_key_v1(text,text,text,text,text,text)",
-    )
-    if not (isinstance(value, str) and bool(value)):
-        return False
-    is_v9_ready = await preparation_admission.read_scalar(
-        db,
-        f"SELECT {db_schema}.addr_key_v1('100 Main St', 'Ste 10\u201112', 'Austin', 'TX', '78701', 'US') "
-        f"IS DISTINCT FROM {db_schema}.addr_key_v1('100 Main St', 'Ste 1012', 'Austin', 'TX', '78701', 'US') "
-        f"AND COALESCE({db_schema}.addr_unit_norm_v1('100 Main St', 'Room 405'), '') = 'rm405';",
-    )
-    if not bool(is_v9_ready):
-        raise RuntimeError(f"Canonical address SQL functions in schema {db_schema} failed V9 verification probe")
-    return True
-
-
-def _npi_entity_name_expr(alias: str = "n") -> str:
-    return (
-        "NULLIF(TRIM("
-        f"COALESCE({alias}.provider_organization_name, '') || ' ' || "
-        f"COALESCE({alias}.provider_other_organization_name, '') || ' ' || "
-        f"COALESCE({alias}.provider_first_name, '') || ' ' || "
-        f"COALESCE({alias}.provider_last_name, '')"
-        "), '')"
-    )
-
-
-def _npi_entity_subtype_expr(alias: str = "n") -> str:
-    return (
-        f"CASE WHEN {alias}.entity_type_code = 1 THEN 'individual' "
-        f"WHEN {alias}.entity_type_code = 2 THEN 'organization' ELSE NULL END"
-    )
-
-
-_ADDRESS_CHECKSUM_EXPRESSIONS_BY_FIELD = {
-    "entity_type": "entity_type",
-    "entity_id": "entity_id",
-    "type": "type",
-    "first_line": "first_line",
-    "second_line": "second_line",
-    "city_name": "city_name",
-    "state_name": "state_name",
-    "postal_code": "postal_code",
-    "country_code": "country_code",
-    "telephone_number": "telephone_number",
-}
-
-
-def _address_checksum_expr(
-    expressions_by_field: Mapping[str, str] | None = None,
-) -> str:
-    expression_by_field = {
-        **_ADDRESS_CHECKSUM_EXPRESSIONS_BY_FIELD,
-        **dict(expressions_by_field or {}),
-    }
-    return (
-        "(('x' || substr(md5(lower(concat_ws('|', "
-        f"COALESCE({expression_by_field['entity_type']}, ''), "
-        f"COALESCE({expression_by_field['entity_id']}, ''), "
-        f"COALESCE({expression_by_field['type']}, ''), "
-        f"COALESCE({expression_by_field['first_line']}, ''), "
-        f"COALESCE({expression_by_field['second_line']}, ''), "
-        f"COALESCE({expression_by_field['city_name']}, ''), "
-        f"COALESCE({expression_by_field['state_name']}, ''), "
-        f"COALESCE({expression_by_field['postal_code']}, ''), "
-        f"COALESCE({expression_by_field['country_code']}, ''), "
-        f"COALESCE({expression_by_field['telephone_number']}, '')"
-        "))), 1, 8))::bit(32)::int)"
-    )
-
-
-def _alnum_norm_expr(expr: str) -> str:
-    return f"NULLIF(regexp_replace(lower(COALESCE({expr}, '')), '[^a-z0-9]', '', 'g'), '')"
-
-
-def _state_norm_expr(expr: str) -> str:
-    return f"NULLIF(upper(trim(COALESCE({expr}, ''))), '')"
-
-
-def _zip5_norm_expr(expr: str) -> str:
-    return f"NULLIF(LEFT(regexp_replace(COALESCE({expr}, ''), '[^0-9]', '', 'g'), 5), '')"
-
-
-def _address_source_text_present_predicate(expr: str) -> str:
-    cleaned = f"NULLIF(BTRIM(COALESCE({expr}, '')), '')"
-    token = f"UPPER(REGEXP_REPLACE(BTRIM(COALESCE({expr}, '')), '[^A-Za-z0-9]+', '', 'g'))"
-    return f"{cleaned} IS NOT NULL AND {token} NOT IN ('NULL', 'NONE', 'NA', 'NAN', 'UNKNOWN', 'UNSPECIFIED')"
-
-
-def _address_source_state_present_predicate(expr: str) -> str:
-    cleaned = f"NULLIF(BTRIM(COALESCE({expr}, '')), '')"
-    token = f"UPPER(REGEXP_REPLACE(BTRIM(COALESCE({expr}, '')), '[^A-Za-z]+', '', 'g'))"
-    return (
-        f"{cleaned} IS NOT NULL "
-        f"AND {token} NOT IN ('NULL', 'NONE', 'NA', 'NAN', 'UN', 'UNKNOWN', 'UNSPECIFIED', 'XX', 'ZZ')"
-    )
-
-
-def _address_source_zip5_present_predicate(expr: str) -> str:
-    zip5 = _zip5_norm_expr(expr)
-    return f"{zip5} IS NOT NULL AND {zip5} NOT IN ('00000', '99999')"
-
-
-def _address_source_us_country_predicate(expr: str) -> str:
-    token = f"UPPER(REGEXP_REPLACE(BTRIM(COALESCE({expr}, '')), '[^A-Za-z]+', '', 'g'))"
-    return f"({token} = '' OR {token} IN ('US', 'USA', 'UNITEDSTATES', 'UNITEDSTATESOFAMERICA'))"
-
-
-def _address_source_keyable_predicate(
-    *,
-    first_line: str,
-    city: str,
-    state: str,
-    zip_code: str,
-    country: str = "'US'",
-) -> str:
-    return (
-        f"{_address_source_state_present_predicate(state)}\n"
-        f"               AND {_address_source_zip5_present_predicate(zip_code)}\n"
-        f"               AND {_address_source_us_country_predicate(country)}\n"
-        "               AND (\n"
-        f"                    {_address_source_text_present_predicate(first_line)}\n"
-        f"                    OR {_address_source_text_present_predicate(city)}\n"
-        "               )"
-    )
-
-
-def _phone_norm_expr(expr: str) -> str:
-    return f"NULLIF(regexp_replace(COALESCE({expr}, ''), '[^0-9]', '', 'g'), '')"
-
-
-def _contact_main_expr(expr: str) -> str:
-    extension_pattern = "'[[:space:]]*(extension|ext\\.?|;ext=|#|x)[[:space:]]*[0-9]{1,16}[[:space:]]*$'"
-    return f"regexp_replace(COALESCE({expr}, ''), {extension_pattern}, '', 'i')"
-
-
-def _contact_digits_expr(expr: str) -> str:
-    return f"regexp_replace({_contact_main_expr(expr)}, '[^0-9]', '', 'g')"
-
-
-def _contact_country_key_expr(expr: str) -> str:
-    return f"regexp_replace(upper(COALESCE({expr}, '')), '[^A-Z]', '', 'g')"
-
-
-def _canonical_contact_number_expr(expr: str, country_expr: str = "country_code") -> str:
-    digits = _contact_digits_expr(expr)
-    country_key = _contact_country_key_expr(country_expr)
-    default_us = f"({country_key} = '' OR {country_key} IN ('US', 'USA', 'UNITEDSTATES', 'UNITEDSTATESOFAMERICA'))"
-    main = _contact_main_expr(expr)
-    return (
-        "CASE "
-        f"WHEN {default_us} AND length({digits}) = 10 THEN {digits} "
-        f"WHEN {default_us} AND length({digits}) = 11 AND left({digits}, 1) = '1' "
-        f"THEN substring({digits} from 2) "
-        f"WHEN BTRIM({main}) LIKE '+%' AND length({digits}) BETWEEN 8 AND 15 THEN {digits} "
-        "ELSE NULL::varchar END"
-    )
-
-
-def _nullish_text_expr(expr: str) -> str:
-    """Normalize empty and source-system null sentinel strings to SQL NULL."""
-
-    return (
-        f"CASE WHEN LOWER(TRIM(COALESCE(({expr})::text, ''))) "
-        "IN ('', 'null', 'none', 'undefined') THEN NULL "
-        f"ELSE NULLIF(TRIM(({expr})::text), '') END"
-    )
-
-
-def _coordinate_country_key_expr(expr: str) -> str:
-    return f"regexp_replace(upper(COALESCE(({expr})::varchar, '')), '[^A-Z0-9]', '', 'g')"
-
-
-def _coordinate_pair_plausible_sql(latitude_expr: str, longitude_expr: str, country_expr: str) -> str:
-    country_key = _coordinate_country_key_expr(country_expr)
-    default_us = f"{country_key} IN ('', 'US', 'USA', 'UNITEDSTATES', 'UNITEDSTATESOFAMERICA', '840', '001')"
-    return f"""
-        ({latitude_expr}) BETWEEN -90 AND 90
-        AND ({longitude_expr}) BETWEEN -180 AND 180
-        AND NOT (ABS({latitude_expr}) < 0.0000001 AND ABS({longitude_expr}) < 0.0000001)
-        AND (
-            NOT ({default_us})
-            OR (({latitude_expr}) BETWEEN 24 AND 50 AND ({longitude_expr}) BETWEEN -125 AND -66)
-            OR (({latitude_expr}) BETWEEN 51 AND 72 AND ({longitude_expr}) BETWEEN -180 AND -129)
-            OR (({latitude_expr}) BETWEEN 18 AND 23 AND ({longitude_expr}) BETWEEN -161 AND -154)
-            OR (({latitude_expr}) BETWEEN 17 AND 19 AND ({longitude_expr}) BETWEEN -68 AND -64)
-            OR (({latitude_expr}) BETWEEN 13 AND 16 AND ({longitude_expr}) BETWEEN 144 AND 146)
-            OR (({latitude_expr}) BETWEEN -15 AND -10 AND ({longitude_expr}) BETWEEN -171 AND -168)
-        )
-    """
-
-
-def _coordinate_from_text_pair_sql(
-    latitude_expr: str,
-    longitude_expr: str,
-    country_expr: str,
-    *,
-    axis: str,
-) -> str:
-    if axis not in {"lat", "long"}:
-        raise ValueError(f"unsupported coordinate axis: {axis}")
-    numeric_re = r"^-?[0-9]+(\.[0-9]+)?$"
-    raw_lat = f"({latitude_expr})::numeric"
-    raw_long = f"({longitude_expr})::numeric"
-    scaled_1m_lat = f"(({latitude_expr})::numeric / 1000000)"
-    scaled_1m_long = f"(({longitude_expr})::numeric / 1000000)"
-    scaled_10m_lat = f"(({latitude_expr})::numeric / 10000000)"
-    scaled_10m_long = f"(({longitude_expr})::numeric / 10000000)"
-    raw_value = raw_lat if axis == "lat" else raw_long
-    scaled_1m_value = scaled_1m_lat if axis == "lat" else scaled_1m_long
-    scaled_10m_value = scaled_10m_lat if axis == "lat" else scaled_10m_long
-    numeric_guard = f"({latitude_expr}) ~ '{numeric_re}' AND ({longitude_expr}) ~ '{numeric_re}'"
-    return f"""
-        CASE
-            WHEN {numeric_guard}
-             AND {_coordinate_pair_plausible_sql(raw_lat, raw_long, country_expr)}
-                THEN {raw_value}
-            WHEN {numeric_guard}
-             AND {_coordinate_pair_plausible_sql(scaled_1m_lat, scaled_1m_long, country_expr)}
-                THEN {scaled_1m_value}
-            WHEN {numeric_guard}
-             AND {_coordinate_pair_plausible_sql(scaled_10m_lat, scaled_10m_long, country_expr)}
-                THEN {scaled_10m_value}
-            ELSE NULL::numeric
-        END
-    """
-
-
-def _contact_extension_expr(expr: str) -> str:
-    extension_pattern = "'(extension|ext\\.?|;ext=|#|x)[[:space:]]*[0-9]{1,16}[[:space:]]*$'"
-    extract_pattern = "'^.*(extension|ext\\.?|;ext=|#|x)[[:space:]]*([0-9]{1,16})[[:space:]]*$'"
-    return (
-        "CASE "
-        f"WHEN COALESCE({expr}, '') ~* {extension_pattern} "
-        f"THEN NULLIF(regexp_replace(COALESCE({expr}, ''), {extract_pattern}, '\\2', 'i'), '')::varchar "
-        "ELSE NULL::varchar END"
-    )
-
-
-def _source_priority_expr(expr: str) -> str:
-    return (
-        "CASE "
-        f"WHEN {expr} = 'nppes' THEN 0 "
-        f"WHEN {expr} = 'cms_doctors' THEN 1 "
-        f"WHEN {expr} = 'provider_enrollment_ffs' THEN 2 "
-        f"WHEN {expr} = 'provider_enrollment_ffs_address' THEN 3 "
-        f"WHEN {expr} LIKE 'facility_anchor:%' THEN 4 "
-        f"WHEN {expr} = 'mrf' THEN 5 "
-        f"WHEN {expr} = 'provider_directory_fhir' THEN 6 WHEN {expr} = 'cms_npd' THEN 7 "
-        "ELSE 9 END"
-    )
-
-
-def _source_id_expr(expr: str) -> str:
-    return (
-        "CASE "
-        f"WHEN {expr} = 'nppes' THEN 1 "
-        f"WHEN {expr} = 'mrf' THEN 2 "
-        f"WHEN {expr} = 'cms_doctors' THEN 3 "
-        f"WHEN {expr} = 'provider_enrollment_ffs' THEN 4 "
-        f"WHEN {expr} = 'provider_enrollment_ffs_address' THEN 5 "
-        f"WHEN {expr} LIKE 'facility_anchor:%' THEN 6 "
-        f"WHEN {expr} = 'ptg' THEN 7 "
-        f"WHEN {expr} = 'provider_directory_fhir' THEN 8 WHEN {expr} = 'cms_npd' THEN 9 "
-        "ELSE 0 END"
-    )
-
-
-def _source_mask_expr(expr: str) -> str:
-    return (
-        "CASE "
-        f"WHEN {expr} = 'nppes' THEN 1::bigint "
-        f"WHEN {expr} = 'mrf' THEN 2::bigint "
-        f"WHEN {expr} = 'cms_doctors' THEN 4::bigint "
-        f"WHEN {expr} = 'provider_enrollment_ffs' THEN 8::bigint "
-        f"WHEN {expr} = 'provider_enrollment_ffs_address' THEN 16::bigint "
-        f"WHEN {expr} LIKE 'facility_anchor:%' THEN 32::bigint "
-        f"WHEN {expr} = 'ptg' THEN 64::bigint "
-        f"WHEN {expr} = 'provider_directory_fhir' THEN 128::bigint WHEN {expr} = 'cms_npd' THEN 256::bigint "
-        "ELSE 0::bigint END"
-    )
-
-
-def _address_role_id_expr(expr: str) -> str:
-    return (
-        "CASE "
-        f"WHEN {expr} = 'primary' THEN 1 "
-        f"WHEN {expr} = 'mail' THEN 2 "
-        f"WHEN {expr} = 'secondary' THEN 3 "
-        f"WHEN {expr} = 'practice' THEN 4 "
-        f"WHEN {expr} = 'site' THEN 5 "
-        f"WHEN {expr} = 'billing' THEN 6 "
-        f"WHEN {expr} = 'inferred' THEN 7 "
-        "ELSE 0 END"
-    )
-
-
-_LOCATION_KEY_EXPRESSIONS_BY_FIELD = {
-    "entity_type": "entity_type",
-    "entity_id": "entity_id",
-    "npi": "npi",
-    "inferred_npi": "inferred_npi",
-    "address_role_id": "address_role_id",
-    "row_origin": "row_origin",
-    "address_key": "address_key",
-    "source_id": "source_id",
-    "source_record_id": "source_record_id",
-    "zip5": "zip5",
-    "state_code": "state_code",
-    "city_norm": "city_norm",
-}
-
-
-def _location_key_expr(
-    expressions_by_field: Mapping[str, str] | None = None,
-) -> str:
-    expression_by_field = {
-        **_LOCATION_KEY_EXPRESSIONS_BY_FIELD,
-        **dict(expressions_by_field or {}),
-    }
-    identity = (
-        "CASE WHEN "
-        f"{expression_by_field['address_key']} IS NOT NULL THEN concat_ws('|', "
-        "'v1', "
-        f"COALESCE({expression_by_field['entity_type']}, ''), "
-        f"COALESCE({expression_by_field['entity_id']}, ''), "
-        f"COALESCE({expression_by_field['npi']}::text, ''), "
-        f"COALESCE({expression_by_field['inferred_npi']}::text, ''), "
-        "''::text, "
-        f"COALESCE({expression_by_field['address_role_id']}::text, ''), "
-        f"COALESCE({expression_by_field['row_origin']}, ''), "
-        f"COALESCE({expression_by_field['address_key']}::text, '')) "
-        "ELSE concat_ws('|', "
-        "'v1', 'fallback', "
-        f"COALESCE({expression_by_field['entity_type']}, ''), "
-        f"COALESCE({expression_by_field['entity_id']}, ''), "
-        f"COALESCE({expression_by_field['npi']}::text, ''), "
-        f"COALESCE({expression_by_field['inferred_npi']}::text, ''), "
-        "''::text, "
-        f"COALESCE({expression_by_field['address_role_id']}::text, ''), "
-        f"COALESCE({expression_by_field['row_origin']}, ''), "
-        f"COALESCE({expression_by_field['source_id']}::text, ''), "
-        f"COALESCE({expression_by_field['source_record_id']}, ''), "
-        f"COALESCE({expression_by_field['zip5']}, ''), "
-        f"COALESCE({expression_by_field['state_code']}, ''), "
-        f"COALESCE({expression_by_field['city_norm']}, '')) END"
-    )
-    return f"encode(sha256(convert_to(({identity}), 'UTF8')), 'hex')"
-
-
-def _street_soft_norm_expr(expr: str) -> str:
-    # Canonicalize common street word variants so cross-source evidence can converge.
-    return (
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace("
-        "regexp_replace(' ' || lower(COALESCE("
-        f"{expr}"
-        ", '')) || ' ', "
-        "'\\mwest\\M', ' w ', 'g'), "
-        "'\\meast\\M', ' e ', 'g'), "
-        "'\\mnorth\\M', ' n ', 'g'), "
-        "'\\msouth\\M', ' s ', 'g'), "
-        "'\\mstreet\\M', ' st ', 'g'), "
-        "'\\mavenue\\M', ' ave ', 'g'), "
-        "'\\mroad\\M', ' rd ', 'g'), "
-        "'\\mboulevard\\M', ' blvd ', 'g'), "
-        "'\\mdrive\\M', ' dr ', 'g'), "
-        "'\\mlane\\M', ' ln ', 'g'), "
-        "'\\mhighway\\M', ' hwy ', 'g'), "
-        "'[^a-z0-9]', '', 'g')"
-    )
 
 
 def _provider_directory_scope_filter_sql(
@@ -3268,12 +1265,6 @@ def _current_provider_directory_source_selects(
     return [candidate_preparation.source_sql(db_schema, sql) for sql in current_source_selects]
 
 
-def _string_array_literal(values: list[str]) -> str:
-    if not values:
-        raise ValueError("values must be non-empty")
-    return "ARRAY[" + ", ".join(_sql_literal(value) for value in values) + "]::varchar[]"
-
-
 def _entity_address_evidence_group_match_sql(group_alias: str, row_alias: str) -> str:
     return address_batches.group_match_sql(importlib.import_module(__name__), group_alias, row_alias)
 
@@ -3552,207 +1543,6 @@ def _index_affected_live_locations_sql(
     CREATE UNIQUE INDEX {index_name}
         ON {db_schema}.{affected_location_table} (location_key);
     """
-
-
-def _provider_directory_replacement_stage_table_name(stage_table: str) -> str:
-    return _archived_identifier(stage_table, "_pd_replacement")
-
-
-def _integer_ranges(min_value: int | None, max_value: int | None, shards: int) -> list[tuple[int, int]]:
-    if min_value is None or max_value is None or shards <= 1 or min_value > max_value:
-        return []
-    span = max_value - min_value + 1
-    step = max(1, (span + shards - 1) // shards)
-    ranges: list[tuple[int, int]] = []
-    start = min_value
-    while start <= max_value:
-        stop = min(start + step, max_value + 1)
-        ranges.append((start, stop))
-        start = stop
-    return ranges
-
-
-def _source_shard_specs(
-    db_schema: str,
-    npi_address_ranges: list[tuple[int, int]],
-    mrf_address_ranges: list[tuple[int, int]],
-    doctor_address_ranges: list[tuple[int, int]],
-    enrollment_ranges: list[tuple[int, int]],
-    cms_npd_ranges: list[tuple[int, int]] | None = None,
-) -> list[tuple[str, str, str, str, list[tuple[int, int]]]]:
-    """Return table, provenance, predicate, alias, and range shard specs."""
-    return source_sharding.source_shard_specs(
-        importlib.import_module(__name__),
-        db_schema,
-        npi_address_ranges,
-        mrf_address_ranges,
-        doctor_address_ranges,
-        enrollment_ranges,
-        cms_npd_ranges,
-    )
-
-
-def _expand_source_shards(
-    select_sql: str,
-    shard_specs: list[tuple[str, str, str, str, list[tuple[int, int]]]],
-    overlay_ranges: list[tuple[int, int]] | None = None,
-) -> list[str]:
-    """Expand one eligible source query into its bounded NPI ranges."""
-    return source_sharding.expand_source_shards(select_sql, shard_specs, overlay_ranges)
-
-
-def _shard_source_selects(
-    db_schema: str,
-    source_selects: list[str],
-    *,
-    npi_address_ranges: list[tuple[int, int]] | None = None,
-    mrf_address_ranges: list[tuple[int, int]] | None = None,
-    doctor_clinician_address_ranges: list[tuple[int, int]] | None = None,
-    provider_enrollment_ffs_ranges: list[tuple[int, int]] | None = None,
-    cms_npd_address_ranges: list[tuple[int, int]] | None = None,
-    provider_directory_overlay_ranges: list[tuple[int, int]] | None = None,
-) -> list[str]:
-    """Split eligible NPI-backed source queries into bounded ranges."""
-    shard_specs = _source_shard_specs(
-        db_schema,
-        npi_address_ranges or [],
-        mrf_address_ranges or [],
-        doctor_clinician_address_ranges or [],
-        provider_enrollment_ffs_ranges or [],
-        cms_npd_address_ranges or [],
-    )
-    return [
-        sharded_select
-        for select_sql in source_selects
-        for sharded_select in _expand_source_shards(select_sql, shard_specs, provider_directory_overlay_ranges)
-    ]
-
-
-async def _npi_table_ranges(
-    db_schema: str,
-    table_name: str,
-    shards: int,
-    *,
-    column_name: str = "npi",
-    use_override: bool = True,
-) -> list[tuple[int, int]]:
-    """Query minimum and maximum NPI bounds for range sharding."""
-    if shards <= 1:
-        return []
-    resolved_table = candidate_preparation.table_name(table_name) if use_override else table_name
-    bounds_row = await preparation_admission.read_first(
-        db,
-        f"SELECT MIN({column_name})::bigint AS min_npi, MAX({column_name})::bigint AS max_npi "
-        f"FROM {db_schema}.{resolved_table} WHERE {column_name} IS NOT NULL;",
-    )
-    if not bounds_row:
-        return []
-    bounds_by_name = bounds_row._mapping
-    return _integer_ranges(bounds_by_name.get("min_npi"), bounds_by_name.get("max_npi"), shards)
-
-
-def _raw_stage_table_name(stage_table: str) -> str:
-    return f"{stage_table}_raw"
-
-
-def _evidence_stage_table_name(stage_table: str) -> str:
-    return _archived_identifier(stage_table, "_evidence")
-
-
-_RAW_STAGE_COLUMNS_SQL = f"""
-        entity_type varchar(64) NOT NULL,
-        entity_id varchar(128) NOT NULL,
-        npi bigint,
-        inferred_npi bigint,
-        inference_confidence float8,
-        inference_method varchar(64),
-        entity_name varchar(256),
-        entity_subtype varchar(64),
-        type varchar(32) NOT NULL,
-        taxonomy_array int[] NOT NULL,
-        plans_network_array int[] NOT NULL,
-        procedures_array int[] NOT NULL,
-        medications_array int[] NOT NULL,
-        first_line varchar,
-        second_line varchar,
-        city_name varchar,
-        state_name varchar,
-        postal_code varchar,
-        country_code varchar,
-        telephone_number varchar,
-        fax_number varchar,
-        phone_number varchar(15),
-        phone_extension varchar(16),
-        fax_number_digits varchar(15),
-        fax_extension varchar(16),
-        formatted_address varchar,
-        formatted_address_version smallint,
-        formatted_address_source varchar(32),
-        lat numeric(11,8),
-        long numeric(11,8),
-        date_added date,
-        place_id varchar,
-        updated_at timestamp,
-        source_priority int NOT NULL,
-        address_source varchar,
-        source_record_id varchar,
-        address_key uuid,
-        address_is_aliased boolean NOT NULL DEFAULT false,
-        premise_key uuid,
-        archive_identity_version varchar(16) NOT NULL DEFAULT '{ARCHIVE_IDENTITY_VERSION}',
-        address_precision varchar(32) NOT NULL DEFAULT 'unknown',
-        zip5 varchar(5),
-        state_code varchar(2),
-        city_norm varchar,
-        county_fips varchar(5),
-        source_id smallint NOT NULL DEFAULT 0,
-        source_mask bigint NOT NULL DEFAULT 0,
-        address_source_mask bigint NOT NULL DEFAULT 0,
-        address_role_id smallint NOT NULL DEFAULT 0,
-        location_confidence_id smallint NOT NULL DEFAULT 0,
-        row_origin varchar(32) NOT NULL DEFAULT 'base',
-        location_key varchar(64),
-        evidence_shard int,
-        aca_plan_array varchar[] NOT NULL DEFAULT '{{}}',
-        aca_network_array varchar[] NOT NULL DEFAULT '{{}}',
-        ptg_plan_array varchar[] NOT NULL DEFAULT '{{}}',
-        ptg_source_array varchar[] NOT NULL DEFAULT '{{}}',
-        group_plan_array varchar[] NOT NULL DEFAULT '{{}}',
-        base_address_version varchar(64),
-        checksum bigint NOT NULL
-"""
-
-
-def _prepare_raw_stage_sql(db_schema: str, raw_table: str, *, unlogged: bool = True) -> str:
-    """Build SQL for the normalized raw entity-address staging table."""
-    storage_mode = "UNLOGGED " if unlogged else ""
-    return f"CREATE {storage_mode}TABLE {db_schema}.{raw_table} ({_RAW_STAGE_COLUMNS_SQL});"
-
-
-def _address_key_expr(
-    db_schema: str,
-    available: bool,
-    *,
-    address_source: str | None = None,
-    table_alias: str | None = None,
-) -> str:
-    def col(name: str) -> str:
-        """Qualify one address column for generated SQL."""
-        return f"{table_alias}.{name}" if table_alias else name
-
-    if available:
-        # Intentional in-DB fallback: this expression runs inside SQL materialization pipelines.
-        fallback = (
-            f"{db_schema}.addr_key_v1("
-            f"{col('first_line')}, {col('second_line')}, {col('city_name')}, "
-            f"{col('state_name')}, {col('postal_code')}, {col('country_code')}"
-            ")"
-        )
-    else:
-        fallback = "NULL::uuid"
-    if address_source:
-        return f"CASE WHEN {address_source} = 'ptg' THEN NULL::uuid ELSE {fallback} END"
-    return fallback
 
 
 async def _address_alias_generation(db_schema: str) -> int:
@@ -4200,75 +1990,6 @@ def _enrich_raw_stage_sql(
             ),
         )
     )
-
-
-def _is_key_v2_enabled() -> bool:
-    return _is_env_enabled("HLTHPRT_ENTITY_ADDRESS_UNIFIED_KEY_V2", False)
-
-
-def _dedupe_key_expr(is_address_canon_available: bool) -> str:
-    return "location_key"
-
-
-def _aggregate_shard_expr(dedupe_key_expr: str, aggregate_shards: int) -> str:
-    shards = max(int(aggregate_shards), 1)
-    return f"((hashtext({dedupe_key_expr}) % {shards} + {shards}) % {shards})"
-
-
-def _raw_aggregate_group_index_sql(
-    db_schema: str,
-    raw_table: str,
-    *,
-    aggregate_shards: int,
-    is_address_canon_available: bool = True,
-    inline_source_evidence: bool = False,
-) -> str:
-    dedupe_key_expr = _dedupe_key_expr(is_address_canon_available)
-    if aggregate_shards > 1:
-        profile = _raw_group_index_profile()
-        shard_expr = (
-            "evidence_shard" if inline_source_evidence else _aggregate_shard_expr(dedupe_key_expr, aggregate_shards)
-        )
-        index_name = (
-            _stage_index_name(raw_table, "evidence_shard_group")
-            if inline_source_evidence
-            else _stage_index_name(raw_table, "aggregate_shard_group")
-        )
-        if inline_source_evidence and profile == "shard":
-            return f"""
-            CREATE INDEX IF NOT EXISTS {_stage_index_name(raw_table, "evidence_shard")}
-            ON {db_schema}.{raw_table} (evidence_shard);
-            """
-        return f"""
-        CREATE INDEX {index_name}
-        ON {db_schema}.{raw_table}
-        (({shard_expr}), entity_type, entity_id, type, {dedupe_key_expr});
-        """
-    return f"""
-    CREATE INDEX {_stage_index_name(raw_table, "group_key")}
-    ON {db_schema}.{raw_table} (entity_type, entity_id, type, {dedupe_key_expr});
-    """
-
-
-def _validate_publish_row_count(
-    *,
-    stage_rows: int,
-    previous_rows: int,
-    test_mode: bool,
-    min_rows_required: int,
-) -> None:
-    if test_mode:
-        return
-    if stage_rows < min_rows_required:
-        raise RuntimeError(
-            f"EntityAddressUnified stage row count {stage_rows} below minimum {min_rows_required}; aborting publish."
-        )
-    min_delta_rows = int(previous_rows * 0.8)
-    if previous_rows > 0 and stage_rows < min_delta_rows:
-        raise RuntimeError(
-            "EntityAddressUnified stage row count "
-            f"{stage_rows} below 80% of previous publish {previous_rows}; aborting publish."
-        )
 
 
 def _coordinate_invalid_sql(alias: str) -> str:
@@ -4975,905 +2696,6 @@ def _backfill_same_provider_address_fields_sql(
        AND ({_same_provider_update_needed_sql(target_coordinate_missing)}
        );
     """
-
-
-async def _is_location_primary_key_validated(db_schema: str, table_name: str) -> bool:
-    """A valid PK on location_key proves both non-null and uniqueness."""
-    return bool(
-        await preparation_admission.read_scalar(
-            db,
-            f"""
-            SELECT 1
-              FROM pg_constraint con
-              JOIN pg_class tbl
-                ON tbl.oid = con.conrelid
-              JOIN pg_namespace ns
-                ON ns.oid = tbl.relnamespace
-              JOIN LATERAL unnest(con.conkey) WITH ORDINALITY cols(attnum, ord)
-                ON TRUE
-              JOIN pg_attribute att
-                ON att.attrelid = tbl.oid
-               AND att.attnum = cols.attnum
-             WHERE ns.nspname = {_sql_literal(db_schema)}
-               AND tbl.relname = {_sql_literal(table_name)}
-               AND con.contype = 'p'
-               AND con.convalidated IS TRUE
-          GROUP BY con.oid
-            HAVING array_agg(att.attname::text ORDER BY cols.ord) = ARRAY['location_key']::text[]
-               AND bool_and(att.attnotnull)
-             LIMIT 1;
-            """,
-        )
-    )
-
-
-async def _run_publish_validation(
-    db_schema, stage_table, support_classes, context, run_id, *, phase="entity-address-unified validating publication"
-):
-    await _emit_phase_progress(
-        run_id, phase, unit="operations", done=0, total=1, message="validating finalized publication"
-    )
-    started = time.monotonic()
-    result = await _validate_publish_integrity(
-        db_schema, stage_table, support_classes, test_mode=bool(context.get("test_mode"))
-    )
-    _record_phase_timing(context, phase, time.monotonic() - started, context.get("staged_rows"))
-    await _emit_phase_progress(
-        run_id, phase, unit="operations", done=1, total=1, message="publication validation complete"
-    )
-    return result
-
-
-async def _validate_publish_integrity(
-    db_schema: str,
-    stage_table: str,
-    support_stage_class_map: dict[type, type],
-    *,
-    test_mode: bool,
-    archive_relation: tuple[str, str] | None = None,
-) -> dict[str, int | dict[str, int]]:
-    """Validate staged address and support-table publish invariants."""
-    return await publish_validation.validate_publish_integrity(
-        importlib.import_module(__name__),
-        db_schema,
-        stage_table,
-        support_stage_class_map,
-        test_mode=test_mode,
-        archive_relation=archive_relation,
-    )
-
-
-def _insert_raw_header_sql(
-    db_schema: str,
-    raw_table: str,
-) -> str:
-    """Build the raw-source insert column header."""
-
-    return f"""
-    INSERT INTO {db_schema}.{raw_table} (
-        entity_type,
-        entity_id,
-        npi,
-        inferred_npi,
-        inference_confidence,
-        inference_method,
-        entity_name,
-        entity_subtype,
-        type,
-        taxonomy_array,
-        plans_network_array,
-        procedures_array,
-        medications_array,
-        aca_plan_array,
-        aca_network_array,
-        ptg_plan_array,
-        ptg_source_array,
-        group_plan_array,
-        base_address_version,
-        first_line,
-        second_line,
-        city_name,
-        state_name,
-        postal_code,
-        country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        phone_extension,
-        fax_number_digits,
-        fax_extension,
-        formatted_address,
-        formatted_address_version,
-        formatted_address_source,
-        lat,
-        long,
-        date_added,
-        place_id,
-        updated_at,
-        source_priority,
-        address_source,
-        source_record_id,
-        address_key,
-        checksum
-    )"""
-
-
-def _insert_raw_base_rows_cte_sql(source_select: str) -> str:
-    """Build the caller-supplied raw base-row CTE."""
-
-    return f"""
-    WITH base_rows AS (
-        {source_select.strip()}
-    ),"""
-
-
-def _insert_raw_sanitized_cte_sql(*, native_prepared: bool = False) -> str:
-    """Build the raw value-sanitization CTE."""
-
-    expression_by_field = row_preparation.sanitized_value_expressions(
-        importlib.import_module(__name__), native_prepared=native_prepared
-    )
-    prepared_columns = row_preparation.prepared_component_projection_sql() if native_prepared else ""
-    return f"""
-    sanitized AS (
-        SELECT
-            entity_type,
-            entity_id,
-            npi,
-            inferred_npi,
-            inference_confidence,
-            inference_method,
-            {expression_by_field["entity_name"]}::varchar AS entity_name,
-            {expression_by_field["entity_subtype"]}::varchar AS entity_subtype,
-            {expression_by_field["type"]}::varchar AS type,
-            COALESCE(taxonomy_array, ARRAY[0]::int[])::int[] AS taxonomy_array,
-            COALESCE(plans_network_array, ARRAY[0]::int[])::int[] AS plans_network_array,
-            COALESCE(procedures_array, ARRAY[0]::int[])::int[] AS procedures_array,
-            COALESCE(medications_array, ARRAY[0]::int[])::int[] AS medications_array,
-            COALESCE(aca_plan_array, ARRAY[]::varchar[])::varchar[] AS aca_plan_array,
-            COALESCE(aca_network_array, ARRAY[]::varchar[])::varchar[] AS aca_network_array,
-            COALESCE(ptg_plan_array, ARRAY[]::varchar[])::varchar[] AS ptg_plan_array,
-            COALESCE(ptg_source_array, ARRAY[]::varchar[])::varchar[] AS ptg_source_array,
-            COALESCE(group_plan_array, ARRAY[]::varchar[])::varchar[] AS group_plan_array,
-            {expression_by_field["base_address_version"]}::varchar AS base_address_version,
-            {expression_by_field["first_line"]}::varchar AS first_line,
-            {expression_by_field["second_line"]}::varchar AS second_line,
-            {expression_by_field["city_name"]}::varchar AS city_name,
-            {expression_by_field["state_name"]}::varchar AS state_name,
-            {expression_by_field["postal_code"]}::varchar AS postal_code,
-            {expression_by_field["country_code"]}::varchar AS country_code,
-            {expression_by_field["telephone_number"]}::varchar AS telephone_number,
-            {expression_by_field["fax_number"]}::varchar AS fax_number,
-            {expression_by_field["phone_number"]}::varchar AS phone_number,
-            {expression_by_field["phone_extension"]}::varchar AS phone_extension,
-            {expression_by_field["fax_number_digits"]}::varchar AS fax_number_digits,
-            {expression_by_field["fax_extension"]}::varchar AS fax_extension,
-            lat::numeric AS lat,
-            long::numeric AS long,
-            date_added::date AS date_added,
-            {expression_by_field["place_id"]}::varchar AS place_id,
-            {_source_priority_expr("address_source")}::int AS source_priority,
-            address_source::varchar AS address_source,
-            source_record_id::varchar AS source_record_id,
-            updated_at::timestamp AS updated_at,
-            address_key::uuid AS address_key{prepared_columns}
-          FROM base_rows
-    ),"""
-
-
-def _insert_raw_normalized_cte_sql(*, native_prepared: bool = False) -> str:
-    """Build the normalized raw row and checksum CTE."""
-
-    checksum = _direct_materialize_checksum_sql(native_prepared=native_prepared)
-    return f"""
-    normalized AS (
-        SELECT
-            entity_type,
-            entity_id,
-            npi,
-            inferred_npi,
-            inference_confidence,
-            inference_method,
-            entity_name,
-            entity_subtype,
-            type,
-            taxonomy_array,
-            plans_network_array,
-            procedures_array,
-            medications_array,
-            aca_plan_array,
-            aca_network_array,
-            ptg_plan_array,
-            ptg_source_array,
-            group_plan_array,
-            base_address_version,
-            first_line,
-            second_line,
-            city_name,
-            state_name,
-            postal_code,
-            country_code,
-            telephone_number,
-            fax_number,
-            phone_number,
-            phone_extension,
-            fax_number_digits,
-            fax_extension,
-            lat,
-            long,
-            date_added,
-            place_id,
-            source_priority,
-            address_source,
-            source_record_id,
-            updated_at,
-            address_key,
-            {checksum} AS checksum
-          FROM sanitized
-    )"""
-
-
-def _insert_raw_select_sql() -> str:
-    """Build the normalized raw-row projection."""
-
-    return """
-    SELECT
-        entity_type,
-        entity_id,
-        npi,
-        inferred_npi,
-        inference_confidence,
-        inference_method,
-        entity_name,
-        entity_subtype,
-        type,
-        taxonomy_array,
-        plans_network_array,
-        procedures_array,
-        medications_array,
-        aca_plan_array,
-        aca_network_array,
-        ptg_plan_array,
-        ptg_source_array,
-        group_plan_array,
-        base_address_version,
-        first_line,
-        second_line,
-        city_name,
-        state_name,
-        postal_code,
-        country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        phone_extension,
-        fax_number_digits,
-        fax_extension,
-        NULL::varchar AS formatted_address,
-        NULL::smallint AS formatted_address_version,
-        NULL::varchar AS formatted_address_source,
-        lat,
-        long,
-        date_added,
-        place_id,
-        updated_at,
-        source_priority,
-        address_source,
-        source_record_id,
-        address_key,
-        checksum
-      FROM normalized;
-    """
-
-
-def _insert_raw_from_source_sql(
-    db_schema: str,
-    raw_table: str,
-    source_select: str,
-    *,
-    is_address_canon_available: bool = True,
-    native_prepared: bool = False,
-) -> str:
-    """Build SQL that normalizes one source query into the raw stage."""
-
-    del is_address_canon_available
-    return "".join(
-        (
-            _insert_raw_header_sql(db_schema, raw_table),
-            _insert_raw_base_rows_cte_sql(source_select),
-            _insert_raw_sanitized_cte_sql(native_prepared=native_prepared),
-            _insert_raw_normalized_cte_sql(native_prepared=native_prepared),
-            _insert_raw_select_sql(),
-        )
-    )
-
-
-def _raw_materialize_shard_filter_sql(
-    dedupe_key_expr: str,
-    checksum_modulo: int | None,
-    checksum_remainder: int | None,
-    *,
-    inline_source_evidence: bool,
-) -> str:
-    """Build the optional raw aggregation shard predicate."""
-
-    if not checksum_modulo or checksum_modulo <= 1 or checksum_remainder is None:
-        return ""
-    shard_expr = (
-        "evidence_shard" if inline_source_evidence else _aggregate_shard_expr(dedupe_key_expr, int(checksum_modulo))
-    )
-    return f" WHERE {shard_expr} = {int(checksum_remainder)}"
-
-
-def _raw_split_array_filter_sql(shard_filter: str) -> str:
-    """Build the split-array scan predicate."""
-
-    filter_clauses = []
-    if shard_filter:
-        filter_clauses.append(shard_filter.replace(" WHERE ", "", 1))
-    filter_clauses.append(
-        "("
-        "COALESCE(CARDINALITY(aca_plan_array), 0) > 0 OR "
-        "COALESCE(CARDINALITY(aca_network_array), 0) > 0 OR "
-        "COALESCE(CARDINALITY(ptg_plan_array), 0) > 0 OR "
-        "COALESCE(CARDINALITY(ptg_source_array), 0) > 0 OR "
-        "COALESCE(CARDINALITY(group_plan_array), 0) > 0"
-        ")"
-    )
-    return " WHERE " + " AND ".join(filter_clauses)
-
-
-def _raw_split_array_cte_sql(
-    db_schema: str,
-    raw_table: str,
-    dedupe_key_expr: str,
-    array_filter: str,
-) -> str:
-    """Build the split array-aggregation CTE."""
-    return f"""
-    ),
-    array_aggregates AS (
-        SELECT
-            entity_type AS aggregate_entity_type,
-            entity_id AS aggregate_entity_id,
-            type AS aggregate_type,
-            {dedupe_key_expr} AS aggregate_key,
-            ARRAY_REMOVE(
-                ARRAY_AGG(DISTINCT array_value.value ORDER BY array_value.value)
-                    FILTER (WHERE array_value.kind = 'aca_plan'),
-                NULL
-            )::varchar[] AS aca_plan_array,
-            ARRAY_REMOVE(
-                ARRAY_AGG(DISTINCT array_value.value ORDER BY array_value.value)
-                    FILTER (WHERE array_value.kind = 'aca_network'),
-                NULL
-            )::varchar[] AS aca_network_array,
-            ARRAY_REMOVE(
-                ARRAY_AGG(DISTINCT array_value.value ORDER BY array_value.value)
-                    FILTER (WHERE array_value.kind = 'ptg_plan'),
-                NULL
-            )::varchar[] AS ptg_plan_array,
-            ARRAY_REMOVE(
-                ARRAY_AGG(DISTINCT array_value.value ORDER BY array_value.value)
-                    FILTER (WHERE array_value.kind = 'ptg_source'),
-                NULL
-            )::varchar[] AS ptg_source_array,
-            ARRAY_REMOVE(
-                ARRAY_AGG(DISTINCT array_value.value ORDER BY array_value.value)
-                    FILTER (WHERE array_value.kind = 'group_plan'),
-                NULL
-            )::varchar[] AS group_plan_array
-          FROM {db_schema}.{raw_table}
-          CROSS JOIN LATERAL (
-              SELECT 'aca_plan'::varchar AS kind, u.value::varchar AS value
-                FROM unnest(COALESCE(aca_plan_array, ARRAY[]::varchar[])) AS u(value)
-              UNION ALL
-              SELECT 'aca_network'::varchar AS kind, u.value::varchar AS value
-                FROM unnest(COALESCE(aca_network_array, ARRAY[]::varchar[])) AS u(value)
-              UNION ALL
-              SELECT 'ptg_plan'::varchar AS kind, u.value::varchar AS value
-                FROM unnest(COALESCE(ptg_plan_array, ARRAY[]::varchar[])) AS u(value)
-              UNION ALL
-              SELECT 'ptg_source'::varchar AS kind, u.value::varchar AS value
-                FROM unnest(COALESCE(ptg_source_array, ARRAY[]::varchar[])) AS u(value)
-              UNION ALL
-              SELECT 'group_plan'::varchar AS kind, u.value::varchar AS value
-                FROM unnest(COALESCE(group_plan_array, ARRAY[]::varchar[])) AS u(value)
-          ) AS array_value
-         {array_filter}
-         GROUP BY entity_type, entity_id, type, {dedupe_key_expr}
-    """
-
-
-def _raw_split_array_join_sql(dedupe_key_expr: str) -> str:
-    """Build the split array-aggregation join."""
-
-    return f"""
-      LEFT JOIN array_aggregates arr
-        ON arr.aggregate_entity_type = aggregated.entity_type
-       AND arr.aggregate_entity_id = aggregated.entity_id
-       AND arr.aggregate_type = aggregated.type
-       AND arr.aggregate_key IS NOT DISTINCT FROM aggregated.{dedupe_key_expr}"""
-
-
-def _raw_split_array_selects_sql() -> str:
-    """Build split array projections."""
-
-    return (
-        "COALESCE(arr.aca_plan_array, ARRAY[]::varchar[]) AS aca_plan_array,\n"
-        "        COALESCE(arr.aca_network_array, ARRAY[]::varchar[]) AS aca_network_array,\n"
-        "        COALESCE(arr.ptg_plan_array, ARRAY[]::varchar[]) AS ptg_plan_array,\n"
-        "        COALESCE(arr.ptg_source_array, ARRAY[]::varchar[]) AS ptg_source_array,\n"
-        "        COALESCE(arr.group_plan_array, ARRAY[]::varchar[]) AS group_plan_array"
-    )
-
-
-def _raw_inline_array_aggregation_sql() -> tuple[str, str, str]:
-    """Build the legacy lateral array aggregation fragments."""
-
-    raw_array_joins = """
-          LEFT JOIN LATERAL unnest(COALESCE(aca_plan_array, ARRAY[]::varchar[])) AS aca_plan(value) ON TRUE
-          LEFT JOIN LATERAL unnest(COALESCE(aca_network_array, ARRAY[]::varchar[])) AS aca_network(value) ON TRUE
-          LEFT JOIN LATERAL unnest(COALESCE(ptg_plan_array, ARRAY[]::varchar[])) AS ptg_plan(value) ON TRUE
-          LEFT JOIN LATERAL unnest(COALESCE(ptg_source_array, ARRAY[]::varchar[])) AS ptg_source(value) ON TRUE
-          LEFT JOIN LATERAL unnest(COALESCE(group_plan_array, ARRAY[]::varchar[])) AS group_plan(value) ON TRUE"""
-    aggregated_array_columns = """
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT aca_plan.value ORDER BY aca_plan.value), NULL)::varchar[] AS aca_plan_array,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT aca_network.value ORDER BY aca_network.value), NULL)::varchar[] AS aca_network_array,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT ptg_plan.value ORDER BY ptg_plan.value), NULL)::varchar[] AS ptg_plan_array,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT ptg_source.value ORDER BY ptg_source.value), NULL)::varchar[] AS ptg_source_array,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT group_plan.value ORDER BY group_plan.value), NULL)::varchar[] AS group_plan_array,"""
-    array_selects = (
-        "COALESCE(aca_plan_array, ARRAY[]::varchar[]) AS aca_plan_array,\n"
-        "        COALESCE(aca_network_array, ARRAY[]::varchar[]) AS aca_network_array,\n"
-        "        COALESCE(ptg_plan_array, ARRAY[]::varchar[]) AS ptg_plan_array,\n"
-        "        COALESCE(ptg_source_array, ARRAY[]::varchar[]) AS ptg_source_array,\n"
-        "        COALESCE(group_plan_array, ARRAY[]::varchar[]) AS group_plan_array"
-    )
-    return raw_array_joins, aggregated_array_columns, array_selects
-
-
-def _raw_array_aggregation_sql(
-    db_schema: str,
-    raw_table: str,
-    dedupe_key_expr: str,
-    shard_filter: str,
-    *,
-    should_split: bool,
-) -> tuple[str, str, str, str, str]:
-    """Return raw array join, column, CTE, join, and select fragments."""
-
-    if should_split:
-        return (
-            "",
-            "",
-            _raw_split_array_cte_sql(
-                db_schema,
-                raw_table,
-                dedupe_key_expr,
-                _raw_split_array_filter_sql(shard_filter),
-            ),
-            _raw_split_array_join_sql(dedupe_key_expr),
-            _raw_split_array_selects_sql(),
-        )
-    raw_array_joins, aggregated_array_columns, array_selects = _raw_inline_array_aggregation_sql()
-    return raw_array_joins, aggregated_array_columns, "", "", array_selects
-
-
-def _raw_materialize_insert_header_sql(db_schema: str, stage_table: str) -> str:
-    """Build the first half of the raw materialization insert columns."""
-
-    return f"""
-    INSERT INTO {db_schema}.{stage_table} (
-        entity_type,
-        entity_id,
-        npi,
-        inferred_npi,
-        inference_confidence,
-        inference_method,
-        entity_name,
-        entity_subtype,
-        location_key,
-        row_origin,
-        archive_identity_version,
-        address_precision,
-        premise_key,
-        zip5,
-        state_code,
-        city_norm,
-        county_fips,
-        source_mask,
-        address_source_mask,
-        source_count,
-        independent_source_count,
-        multi_source_confirmed,
-        location_confidence_id,
-        confidence_score,
-        freshness_score,
-        address_sources,
-        source_record_ids,"""
-
-
-def _raw_materialize_insert_tail_sql() -> str:
-    """Build the remaining raw materialization insert columns."""
-
-    return """
-        aca_plan_array,
-        aca_network_array,
-        ptg_plan_array,
-        ptg_source_array,
-        group_plan_array,
-        base_address_version,
-        checksum,
-        type,
-        taxonomy_array,
-        plans_network_array,
-        procedures_array,
-        medications_array,
-        first_line,
-        second_line,
-        city_name,
-        state_name,
-        postal_code,
-        country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        phone_extension,
-        fax_number_digits,
-        fax_extension,
-        formatted_address,
-        formatted_address_version,
-        formatted_address_source,
-        lat,
-        long,
-        date_added,
-        place_id,
-        address_key,
-        updated_at,
-        last_seen_at
-    )"""
-
-
-def _raw_materialize_aggregate_identity_sql() -> str:
-    """Build the identity half of raw aggregation."""
-
-    return """
-    WITH aggregated AS (
-        SELECT
-            entity_type,
-            entity_id,
-            type,
-            (ARRAY_AGG(location_key ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS location_key,
-            (ARRAY_AGG(row_origin ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS row_origin,
-            (ARRAY_AGG(archive_identity_version ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS archive_identity_version,
-            (ARRAY_AGG(address_precision ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS address_precision,
-            (ARRAY_AGG(premise_key ORDER BY source_priority ASC, (premise_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS premise_key,
-            (ARRAY_AGG(zip5 ORDER BY source_priority ASC, (zip5 IS NULL), updated_at DESC NULLS LAST))[1]::varchar AS zip5,
-            (ARRAY_AGG(state_code ORDER BY source_priority ASC, (state_code IS NULL), updated_at DESC NULLS LAST))[1]::varchar AS state_code,
-            (ARRAY_AGG(city_norm ORDER BY source_priority ASC, (city_norm IS NULL), updated_at DESC NULLS LAST))[1]::varchar AS city_norm,
-            (ARRAY_AGG(county_fips ORDER BY source_priority ASC, (county_fips IS NULL), updated_at DESC NULLS LAST))[1]::varchar AS county_fips,
-            bit_or(COALESCE(source_mask, 0))::bigint AS source_mask,
-            bit_or(COALESCE(address_source_mask, 0))::bigint AS address_source_mask,
-            MIN(COALESCE(location_confidence_id, 0))::smallint AS location_confidence_id,
-            (ARRAY_AGG(base_address_version ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS base_address_version,
-            (ARRAY_AGG(checksum ORDER BY address_is_aliased ASC, source_priority ASC, updated_at DESC NULLS LAST, LENGTH(COALESCE(first_line, '')) DESC, source_record_id ASC))[1]::bigint AS checksum,
-            MAX(npi)::bigint AS npi,
-            MAX(inferred_npi)::bigint AS inferred_npi,
-            MAX(inference_confidence)::float8 AS inference_confidence,
-            MAX(inference_method)::varchar AS inference_method,
-            (ARRAY_AGG(entity_name ORDER BY source_priority ASC, (entity_name IS NULL), LENGTH(COALESCE(entity_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS entity_name,
-            MAX(entity_subtype)::varchar AS entity_subtype,"""
-
-
-def _raw_materialize_aggregate_address_sql(
-    db_schema: str,
-    raw_table: str,
-    dedupe_key_expr: str,
-    source_record_ids_select: str,
-    aggregated_array_columns: str,
-    raw_array_joins: str,
-    shard_filter: str,
-    array_cte: str,
-) -> str:
-    """Build address fields and grouping for raw aggregation."""
-
-    return f"""
-            COALESCE(MAX(taxonomy_array), ARRAY[0]::int[])::int[] AS taxonomy_array,
-            COALESCE(MAX(plans_network_array), ARRAY[0]::int[])::int[] AS plans_network_array,
-            COALESCE(MAX(procedures_array), ARRAY[0]::int[])::int[] AS procedures_array,
-            COALESCE(MAX(medications_array), ARRAY[0]::int[])::int[] AS medications_array,
-            (ARRAY_AGG(first_line ORDER BY address_is_aliased ASC, source_priority ASC, (first_line IS NULL), LENGTH(COALESCE(first_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS first_line,
-            (ARRAY_AGG(second_line ORDER BY address_is_aliased ASC, source_priority ASC, (second_line IS NULL), LENGTH(COALESCE(second_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS second_line,
-            (ARRAY_AGG(city_name ORDER BY address_is_aliased ASC, source_priority ASC, (city_name IS NULL), LENGTH(COALESCE(city_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS city_name,
-            (ARRAY_AGG(state_name ORDER BY address_is_aliased ASC, source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
-            (ARRAY_AGG(postal_code ORDER BY address_is_aliased ASC, source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
-            (ARRAY_AGG(country_code ORDER BY address_is_aliased ASC, source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
-{phone_consensus.aggregated_contact_columns_sql()}
-            (ARRAY_AGG(lat ORDER BY (lat IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS lat,
-            (ARRAY_AGG(long ORDER BY (long IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS long,
-            CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
-            MAX(place_id)::varchar AS place_id,
-            (ARRAY_AGG(address_key ORDER BY source_priority ASC, (address_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS address_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT address_source ORDER BY address_source), NULL)::varchar[] AS address_sources,
-            {source_record_ids_select},
-{aggregated_array_columns}
-            MAX(updated_at)::timestamp AS updated_at
-          FROM {db_schema}.{raw_table}
-{raw_array_joins}
-         {shard_filter}
-         GROUP BY entity_type, entity_id, type, {dedupe_key_expr}
-{array_cte}
-    )"""
-
-
-def _raw_materialize_select_assurance_sql(array_selects: str) -> str:
-    """Build the assurance half of the raw materialization projection."""
-
-    return f"""
-    SELECT
-        entity_type,
-        entity_id,
-        npi,
-        inferred_npi,
-        inference_confidence,
-        inference_method,
-        entity_name,
-        entity_subtype,
-        location_key,
-        COALESCE(row_origin, 'base') AS row_origin,
-        COALESCE(archive_identity_version, '{ARCHIVE_IDENTITY_VERSION}') AS archive_identity_version,
-        COALESCE(address_precision, 'unknown') AS address_precision,
-        premise_key,
-        zip5,
-        state_code,
-        city_norm,
-        county_fips,
-        COALESCE(source_mask, 0)::bigint AS source_mask,
-        COALESCE(address_source_mask, 0)::bigint AS address_source_mask,
-        COALESCE(CARDINALITY(address_sources), 0)::int AS source_count,
-        COALESCE(CARDINALITY(address_sources), 0)::int AS independent_source_count,
-        (COALESCE(CARDINALITY(address_sources), 0) > 1) AS multi_source_confirmed,
-        COALESCE(location_confidence_id, 0)::smallint AS location_confidence_id,
-        LEAST(
-            100,
-            GREATEST(
-                0,
-                (CASE WHEN address_precision = 'city_zip' THEN 5 WHEN address_precision = 'unknown' THEN 0 ELSE 35 END)
-                + (CASE WHEN address_key IS NOT NULL THEN 25 ELSE 3 END)
-                + LEAST(COALESCE(CARDINALITY(address_sources), 0) * 5, 20)
-                + (CASE WHEN lat IS NOT NULL AND long IS NOT NULL THEN 10 ELSE 0 END)
-                - (CASE WHEN address_precision = 'city_zip' THEN 25 ELSE 0 END)
-            )
-        )::smallint AS confidence_score,
-        (CASE WHEN updated_at >= {candidate_preparation.semantic_now_sql()} - INTERVAL '12 months' THEN 10 ELSE 0 END)::smallint AS freshness_score,
-        COALESCE(address_sources, ARRAY[]::varchar[]) AS address_sources,
-        COALESCE(source_record_ids, ARRAY[]::varchar[]) AS source_record_ids,
-        {array_selects},"""
-
-
-def _raw_materialize_select_address_sql(db_schema, array_join, *, defer_labels=False):
-    """Build the final projection with the ordinary distinct address cache."""
-    return address_batches.raw_materialize_select_address_sql(db_schema, array_join, defer_labels=defer_labels)
-
-
-def _materialize_from_raw_sql(
-    db_schema: str,
-    stage_table: str,
-    raw_table: str,
-    *,
-    checksum_modulo: int | None = None,
-    checksum_remainder: int | None = None,
-    is_address_canon_available: bool = True,
-    inline_source_evidence: bool = False,
-    defer_labels: bool = False,
-) -> str:
-    """Build SQL that deduplicates raw evidence into unified locations."""
-    return aggregate_batches.materialize_sql(
-        importlib.import_module(__name__),
-        db_schema,
-        stage_table,
-        raw_table,
-        dict(
-            checksum_modulo=checksum_modulo,
-            checksum_remainder=checksum_remainder,
-            is_address_canon_available=is_address_canon_available,
-            inline_source_evidence=inline_source_evidence,
-            defer_labels=defer_labels,
-        ),
-    )
-
-
-def _direct_materialize_location_key_sql(*, native_prepared: bool = False) -> str:
-    """Build the shared SQL identity using prepared components when available."""
-    return row_preparation.direct_location_key_sql(importlib.import_module(__name__), native_prepared=native_prepared)
-
-
-def _direct_materialize_checksum_sql(*, native_prepared: bool = False) -> str:
-    """Build the shared SQL identity using prepared components when available."""
-    return row_preparation.address_checksum_sql(importlib.import_module(__name__), native_prepared=native_prepared)
-
-
-def _direct_materialize_header_sql(
-    db_schema: str,
-    stage_table: str,
-    selects_sql: str,
-) -> str:
-    """Build the direct materialization insert header and base CTE."""
-
-    return f"""
-    INSERT INTO {db_schema}.{stage_table} (
-        entity_type,
-        entity_id,
-        npi,
-        inferred_npi,
-        inference_confidence,
-        inference_method,
-        entity_name,
-        entity_subtype,
-        location_key,
-        source_count,
-        multi_source_confirmed,
-        address_sources,
-        source_record_ids,
-        checksum,
-        type,
-        taxonomy_array,
-        plans_network_array,
-        procedures_array,
-        medications_array,
-        first_line,
-        second_line,
-        city_name,
-        state_name,
-        postal_code,
-        country_code,
-        telephone_number,
-        fax_number,
-        phone_number,
-        phone_extension,
-        fax_number_digits,
-        fax_extension,
-        formatted_address,
-        formatted_address_version,
-        formatted_address_source,
-        lat,
-        long,
-        date_added,
-        place_id,
-        address_key,
-        updated_at
-    )
-    WITH base_rows AS (
-        {selects_sql}
-    ),"""
-
-
-def _direct_materialize_sanitized_cte_sql(*, native_prepared: bool = False) -> str:
-    """Build direct source value sanitization."""
-    expression_by_field = row_preparation.sanitized_value_expressions(
-        importlib.import_module(__name__), native_prepared=native_prepared
-    )
-    prepared_columns = row_preparation.prepared_component_projection_sql() if native_prepared else ""
-    return f"""
-    sanitized AS (
-        SELECT
-            entity_type,
-            entity_id,
-            npi,
-            inferred_npi,
-            inference_confidence,
-            inference_method,
-            {expression_by_field["entity_name"]}::varchar AS entity_name,
-            {expression_by_field["entity_subtype"]}::varchar AS entity_subtype,
-            {expression_by_field["type"]}::varchar AS type,
-            COALESCE(taxonomy_array, ARRAY[0]::int[])::int[] AS taxonomy_array,
-            COALESCE(plans_network_array, ARRAY[0]::int[])::int[] AS plans_network_array,
-            COALESCE(procedures_array, ARRAY[0]::int[])::int[] AS procedures_array,
-            COALESCE(medications_array, ARRAY[0]::int[])::int[] AS medications_array,
-            {expression_by_field["first_line"]}::varchar AS first_line,
-            {expression_by_field["second_line"]}::varchar AS second_line,
-            {expression_by_field["city_name"]}::varchar AS city_name,
-            {expression_by_field["state_name"]}::varchar AS state_name,
-            {expression_by_field["postal_code"]}::varchar AS postal_code,
-            {expression_by_field["country_code"]}::varchar AS country_code,
-            {expression_by_field["telephone_number"]}::varchar AS telephone_number,
-            {expression_by_field["fax_number"]}::varchar AS fax_number,
-            {expression_by_field["phone_number"]}::varchar AS phone_number,
-            {expression_by_field["phone_extension"]}::varchar AS phone_extension,
-            {expression_by_field["fax_number_digits"]}::varchar AS fax_number_digits,
-            {expression_by_field["fax_extension"]}::varchar AS fax_extension,
-            lat::numeric AS lat,
-            long::numeric AS long,
-            date_added::date AS date_added,
-            {expression_by_field["place_id"]}::varchar AS place_id,
-            {_source_priority_expr("address_source")}::int AS source_priority,
-            address_source::varchar AS address_source,
-            source_record_id::varchar AS source_record_id,
-            updated_at::timestamp AS updated_at,
-            address_key::uuid AS address_key{prepared_columns}
-          FROM base_rows
-    ),"""
-
-
-def _direct_materialize_normalized_cte_sql(*, native_prepared: bool = False) -> str:
-    """Build direct identity fields from the shared prepared components."""
-    return row_preparation.direct_normalized_cte_sql(importlib.import_module(__name__), native_prepared=native_prepared)
-
-
-def _direct_materialize_aggregated_cte_sql(
-    dedupe_key_expr: str,
-    source_record_ids_select: str,
-) -> str:
-    """Build direct address aggregation."""
-
-    return f"""
-    aggregated AS (
-        SELECT
-            entity_type,
-            entity_id,
-            type,
-            (ARRAY_AGG(location_key ORDER BY source_priority ASC, updated_at DESC NULLS LAST))[1]::varchar AS location_key,
-            (ARRAY_AGG(checksum ORDER BY source_priority ASC, updated_at DESC NULLS LAST, LENGTH(COALESCE(first_line, '')) DESC, source_record_id ASC))[1]::bigint AS checksum,
-            MAX(npi)::bigint AS npi,
-            MAX(inferred_npi)::bigint AS inferred_npi,
-            MAX(inference_confidence)::float8 AS inference_confidence,
-            MAX(inference_method)::varchar AS inference_method,
-            (ARRAY_AGG(entity_name ORDER BY source_priority ASC, (entity_name IS NULL), LENGTH(COALESCE(entity_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS entity_name,
-            MAX(entity_subtype)::varchar AS entity_subtype,
-            COALESCE(MAX(taxonomy_array), ARRAY[0]::int[])::int[] AS taxonomy_array,
-            COALESCE(MAX(plans_network_array), ARRAY[0]::int[])::int[] AS plans_network_array,
-            COALESCE(MAX(procedures_array), ARRAY[0]::int[])::int[] AS procedures_array,
-            COALESCE(MAX(medications_array), ARRAY[0]::int[])::int[] AS medications_array,
-            (ARRAY_AGG(first_line ORDER BY source_priority ASC, (first_line IS NULL), LENGTH(COALESCE(first_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS first_line,
-            (ARRAY_AGG(second_line ORDER BY source_priority ASC, (second_line IS NULL), LENGTH(COALESCE(second_line, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS second_line,
-            (ARRAY_AGG(city_name ORDER BY source_priority ASC, (city_name IS NULL), LENGTH(COALESCE(city_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS city_name,
-            (ARRAY_AGG(state_name ORDER BY source_priority ASC, (state_name IS NULL), LENGTH(COALESCE(state_name, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS state_name,
-            (ARRAY_AGG(postal_code ORDER BY source_priority ASC, (postal_code IS NULL), LENGTH(COALESCE(postal_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS postal_code,
-            (ARRAY_AGG(country_code ORDER BY source_priority ASC, (country_code IS NULL), LENGTH(COALESCE(country_code, '')) DESC, updated_at DESC NULLS LAST))[1]::varchar AS country_code,
-{phone_consensus.aggregated_contact_columns_sql()}
-            (ARRAY_AGG(lat ORDER BY (lat IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS lat,
-            (ARRAY_AGG(long ORDER BY (long IS NULL), source_priority ASC, updated_at DESC NULLS LAST))[1]::numeric AS long,
-            CASE WHEN bool_or(address_source = 'nppes') THEN MIN(date_added) FILTER (WHERE address_source = 'nppes') ELSE MAX(date_added) END::date AS date_added,
-            MAX(place_id)::varchar AS place_id,
-            (ARRAY_AGG(address_key ORDER BY source_priority ASC, (address_key IS NULL), updated_at DESC NULLS LAST))[1]::uuid AS address_key,
-            ARRAY_REMOVE(ARRAY_AGG(DISTINCT address_source ORDER BY address_source), NULL)::varchar[] AS address_sources,
-            {source_record_ids_select},
-            MAX(updated_at)::timestamp AS updated_at
-          FROM normalized
-      GROUP BY entity_type, entity_id, type, {dedupe_key_expr}
-    )"""
-
-
-def _direct_materialize_select_sql(db_schema, *, defer_labels=False):
-    """Build the final projection with the ordinary distinct address cache."""
-    return address_batches.direct_materialize_select_sql(db_schema, defer_labels=defer_labels)
-
-
-def _materialize_sql(
-    db_schema: str,
-    stage_table: str,
-    source_selects: Iterable[str],
-    *,
-    is_address_canon_available: bool = True,
-    native_prepared: bool = False,
-    defer_labels: bool = False,
-) -> str:
-    """Build direct source-to-stage materialization SQL."""
-
-    selects_sql = "\nUNION ALL\n".join(select.strip() for select in source_selects)
-    return "".join(
-        (
-            _direct_materialize_header_sql(db_schema, stage_table, selects_sql),
-            _direct_materialize_sanitized_cte_sql(native_prepared=native_prepared),
-            _direct_materialize_normalized_cte_sql(native_prepared=native_prepared),
-            _direct_materialize_aggregated_cte_sql(
-                _dedupe_key_expr(is_address_canon_available),
-                _source_record_ids_select_sql(),
-            ),
-            _direct_materialize_select_sql(db_schema, defer_labels=defer_labels),
-        )
-    )
 
 
 def _evidence_group_hash_expr(evidence_shards: int) -> str:
@@ -8617,476 +5439,6 @@ async def startup(ctx):
         "EntityAddressUnified startup ready: import_date=%s (stage will be prepared in active DB during process_data)",
         ctx["import_date"],
     )
-
-
-@scratch_cleanup.publish_scope
-async def publish_entity_address_unified_generation(
-    ctx, *, prepare_only: bool = False, dependency_bindings=None, _defer_serving_refresh: bool = False
-):
-    """Finalize, validate, and publish one entity-address-unified import."""
-    if prepare_only and candidate_preparation.current() is None:
-        raise RuntimeError("entity-address preparation requires internal desired inputs")
-    import_date = scratch_cleanup.effective_import_date(ctx)
-    context = ctx.get("context") or {}
-    run_id = str(context.get("control_run_id") or ctx.get("control_run_id") or "").strip()
-    from process import entity_address_native_publication as native_publication
-
-    protected_publication = not prepare_only and native_publication.controlled_publication_enabled(ctx)
-
-    if not context.get("run"):
-        logger.info("No EntityAddressUnified jobs ran; skipping shutdown.")
-        return
-
-    await ensure_database(bool(context.get("test_mode")))
-
-    live_schema = os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
-    db_schema = _validate_schema_name(context.get("target_schema") or live_schema)
-    geo_dependency_options_dict = candidate_preparation.geo_dependency_options()
-    if dependency_bindings is not None:
-        selected = prepared_doctors._named_prepared_geo_bindings(db_schema, dependency_bindings)
-        if selected is None:
-            selected = geo_projection.validate_projection_dependency_bindings(db_schema, dependency_bindings)
-        if geo_dependency_options_dict and geo_dependency_options_dict["dependency_bindings"] != selected:
-            raise RuntimeError("entity-address desired dependency bindings differ")
-        geo_dependency_options_dict = {"dependency_bindings": selected}
-    elif not geo_dependency_options_dict and context.get("publish_requested", True):
-        async with selected_publication_dependencies(
-            db, db_schema, **({"control_context": ctx} if protected_publication else {})
-        ) as selected:
-            if selected is not None:
-                publication_result = await publish_entity_address_unified_generation(
-                    ctx, prepare_only=prepare_only, dependency_bindings=selected, _defer_serving_refresh=True
-                )
-        if selected is not None:
-            # The dependency transaction's older snapshot prevents visibility during staged vacuum.
-            if not prepare_only and not protected_publication:
-                await candidate_preparation.refresh_published_address_serving(db_schema, context)
-                print_time_info(context.get("start"))
-            return publication_result
-    named_prepared_bindings = prepared_doctors._named_prepared_geo_bindings(
-        db_schema, geo_dependency_options_dict.get("dependency_bindings")
-    )
-    has_named_preparation = named_prepared_bindings is not None and candidate_preparation.current() is not None
-    if has_named_preparation and not prepare_only:
-        raise RuntimeError("entity_address_named_geo_requires_prepare_only")
-    stage_cls = _publish_guard.stage_model_class(make_class, EntityAddressUnified, import_date, db_schema)
-    serving_only_refresh = bool(context.get("serving_only_refresh"))
-    support_stage_class_map = (
-        {}
-        if serving_only_refresh
-        else _publish_guard.support_stage_classes_for_schema(
-            _support_stage_classes, EntityAddressUnified, import_date, db_schema
-        )
-    )
-    affected_group_table = str(
-        context.get("partial_affected_group_table")
-        or context.get("partial_provider_directory_affected_group_table")
-        or ""
-    ).strip()
-    affected_live_location_table = str(
-        context.get("partial_provider_directory_affected_live_location_table") or ""
-    ).strip()
-    coordinate_scope_table = (
-        str(context.get("partial_provider_directory_coordinate_scope_table") or "").strip()
-        if context.get("refresh_mode") == ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL
-        else ""
-    )
-    partial_support_patch = bool(context.get("partial_support_patch_publish"))
-    if protected_publication and (serving_only_refresh or partial_support_patch):
-        raise RuntimeError("protected address publication requires a complete isolated seven-table generation")
-    is_partial_provider_directory_refresh = (
-        context.get("refresh_mode") == ENTITY_ADDRESS_REFRESH_MODE_PROVIDER_DIRECTORY_PARTIAL
-    )
-    partial_main_patch = bool(
-        context.get("partial_main_patch_publish") or context.get("partial_provider_directory_main_patch_publish")
-    )
-    if partial_main_patch:
-        raise RuntimeError(
-            "entity-address-unified live main-table patch publishing is disabled; "
-            "build a replacement stage table and publish through the table swap."
-        )
-    if is_partial_provider_directory_refresh and partial_support_patch:
-        raise RuntimeError(
-            "entity-address-unified provider-directory-partial refresh must publish "
-            "through replacement-stage table swap; live support patch publishing is disabled."
-        )
-    if is_partial_provider_directory_refresh and context.get("partial_provider_directory_replacement_publish"):
-        if not coordinate_scope_table or not await _has_table(db_schema, coordinate_scope_table):
-            raise RuntimeError(
-                "entity-address-unified provider-directory-partial replacement publish requires "
-                "the affected location scope through staged coordinate backfill."
-            )
-
-    cached_stage_rows = _int_context_metric(context, "staged_rows")
-    stage_rows = cached_stage_rows
-    if stage_rows <= 0:
-        stage_rows = int(
-            await preparation_admission.read_scalar(db, f"SELECT COUNT(*) FROM {db_schema}.{stage_cls.__tablename__};")
-            or 0
-        )
-    context["staged_rows"] = stage_rows
-    min_rows_required = DEFAULT_MIN_ROWS
-    previous_rows = 0
-    live_table_exists = await _has_table(db_schema, EntityAddressUnified.__main_table__)
-    if live_table_exists:
-        previous_rows = int(
-            await preparation_admission.read_scalar(
-                db, f"SELECT COUNT(*) FROM {db_schema}.{EntityAddressUnified.__main_table__};"
-            )
-            or 0
-        )
-    if context.get("test_mode"):
-        logger.info("EntityAddressUnified test mode: staged rows=%d", stage_rows)
-
-    if not bool(context.get("publish_requested", True)):
-        context["publish_validation"] = {}
-        logger.info("EntityAddressUnified publish skipped: staged rows=%d", stage_rows)
-        await _drop_stage_artifacts(
-            db_schema,
-            stage_cls,
-            support_stage_class_map,
-            extra_tables=[affected_group_table, affected_live_location_table],
-        )
-        await mark_control_run(
-            run_id,
-            status="succeeded",
-            phase_detail="entity-address-unified staged; publish skipped",
-            progress_message="staged; publish skipped",
-            progress={
-                "unit": "rows",
-                "done": stage_rows,
-                "total": stage_rows,
-                "pct": 100,
-                "message": "staged; publish skipped",
-                "phase": "entity-address-unified staged",
-            },
-            metrics={
-                "rows": stage_rows,
-                "publish_skipped": True,
-                "refresh_mode": context.get("refresh_mode") or ENTITY_ADDRESS_REFRESH_MODE_FULL,
-                "partial_provider_directory_affected_groups": int(
-                    context.get("partial_provider_directory_affected_groups") or 0
-                ),
-                "partial_provider_directory_patched_rows": int(
-                    context.get("partial_provider_directory_patched_rows") or 0
-                ),
-                "partial_provider_directory_replacement_publish": bool(
-                    context.get("partial_provider_directory_replacement_publish")
-                ),
-                "partial_provider_directory_unaffected_live_rows_copied": int(
-                    context.get("partial_provider_directory_unaffected_live_rows_copied") or 0
-                ),
-                "partial_provider_directory_affected_stage_rows_copied": int(
-                    context.get("partial_provider_directory_affected_stage_rows_copied") or 0
-                ),
-                "partial_provider_directory_affected_live_locations": int(
-                    context.get("partial_provider_directory_affected_live_locations") or 0
-                ),
-                "npi_rows": int(context.get("npi_rows") or 0),
-                "inferred_rows": int(context.get("inferred_rows") or 0),
-                "multi_source_rows": int(context.get("multi_source_rows") or 0),
-                "support_counts": context.get("support_counts") or {},
-                "serving_only_refresh": serving_only_refresh,
-                "support_stage_skipped": bool(context.get("support_stage_skipped")),
-                **_runtime_config_metrics(context),
-                "publish_validation": {},
-                "phase_timings": context.get("phase_timings") or {},
-                "skipped_stage_indexes": context.get("skipped_stage_indexes") or [],
-            },
-        )
-        print_time_info(context.get("start"))
-        return
-
-    _publish_guard.require_safe_publish_target(
-        db_schema=db_schema, live_schema=live_schema, context=context, prepare_only=prepare_only
-    )
-    _validate_publish_row_count(
-        stage_rows=stage_rows,
-        previous_rows=previous_rows,
-        test_mode=bool(context.get("test_mode")),
-        min_rows_required=min_rows_required,
-    )
-    context.update(finalizing_phase_progress=True, control_run_id=run_id)
-    defer_publish_validation = (
-        not prepare_only
-        and serving_only_refresh
-        and not partial_support_patch
-        and not is_partial_provider_directory_refresh
-        and _should_defer_publish_validation()
-    )
-    finalization_plan = pre_cutover.PreCutoverFinalizationPlan(
-        db_schema=db_schema,
-        stage_cls=stage_cls,
-        support_stage_class_map=support_stage_class_map,
-        coordinate_scope_table=coordinate_scope_table,
-        geo_dependency_options_dict=geo_dependency_options_dict,
-        stage_rows=stage_rows,
-        context=context,
-        run_id=run_id,
-        prepare_only=prepare_only,
-        protected_publication=protected_publication,
-        has_named_preparation=has_named_preparation,
-        defer_publish_validation=defer_publish_validation,
-    )
-    has_bound_session = (
-        getattr(db, "_transaction_binding", lambda: None)() is not None
-        or getattr(db, "_reader_binding", lambda: None)() is not None
-    )
-    if has_bound_session:
-        if (floor := free_space_floor("entity-address-unified")) is not None:
-            await _require_free_space(*floor)
-        await pre_cutover.finalize_stage_before_cutover(importlib.import_module(__name__), finalization_plan)
-    else:
-        await run_above_free_space_floor(
-            "entity-address-unified",
-            lambda: pre_cutover.finalize_stage_before_cutover(importlib.import_module(__name__), finalization_plan),
-        )
-
-    if partial_support_patch and (not affected_group_table or not await _has_table(db_schema, affected_group_table)):
-        raise RuntimeError(
-            "entity-address-unified support patch publish requires "
-            "the affected group table to remain available through shutdown."
-        )
-    from process.provider_directory_generic_source_artifacts import assert_address_source_current
-
-    await assert_address_source_current(importlib.import_module(__name__), db_schema, context)
-    current_alias_generation = await _address_alias_generation(db_schema)
-    if current_alias_generation != int(context.get("address_alias_generation") or 0):
-        raise RuntimeError("address alias generation changed during entity-address-unified build")
-    if context.get("canonical_v9_verified") is False:
-        raise RuntimeError("entity-address-unified publication requires chunked V9 canonical verification")
-    async with candidate_preparation.snapshot_publication_progress(context, run_id):
-        if prepare_only:
-            scratch_cleanup.disarm_stage_and_support(context, "prepare_only_handoff")
-            return await candidate_preparation.prepare_finalized_generation(
-                db_schema, stage_cls, support_stage_class_map, context=context
-            )
-        if protected_publication:
-            scratch_cleanup.disarm_stage_and_support(context, "protected_publication_handoff")
-            return await native_publication.handoff_entity_address_generation(
-                ctx,
-                schema_name=db_schema,
-                import_date=import_date,
-                dependency_bindings=geo_dependency_options_dict.get("dependency_bindings"),
-                row_count=stage_rows,
-            )
-        await _publish_staged_entity_address_tables(
-            db_schema,
-            stage_cls,
-            support_stage_class_map,
-            partial_support_patch=partial_support_patch,
-            affected_group_table=affected_group_table,
-            context=context,
-        )
-
-    if partial_support_patch:
-        await _drop_stage_artifacts(
-            db_schema,
-            stage_cls,
-            support_stage_class_map,
-            extra_tables=[affected_group_table, affected_live_location_table],
-        )
-
-    published_rows = stage_rows
-    started_at = context.get("start")
-    if isinstance(started_at, datetime.datetime):
-        context["published_elapsed_seconds"] = round((datetime.datetime.utcnow() - started_at).total_seconds(), 3)
-    post_publish_profile = "none" if is_partial_provider_directory_refresh else _post_publish_index_profile()
-    should_build_post_publish_concurrently = _should_build_post_publish_concurrently()
-    context["post_publish_index_profile"] = post_publish_profile
-    context["post_publish_index_concurrently"] = should_build_post_publish_concurrently
-    context["post_publish_index_completed"] = int(context.get("post_publish_index_completed") or 0)
-    context["post_publish_index_total"] = int(context.get("post_publish_index_total") or 0)
-    context["post_publish_skipped_indexes"] = list(context.get("post_publish_skipped_indexes") or [])
-    if post_publish_profile != "none":
-        planned_statements, skipped_indexes = _post_publish_index_plan(
-            db_schema,
-            post_publish_profile,
-            build_concurrently=should_build_post_publish_concurrently,
-        )
-        context["post_publish_index_total"] = len(planned_statements)
-        context["post_publish_index_completed"] = 0
-        context["post_publish_skipped_indexes"] = skipped_indexes
-        context["post_publish_index_pending"] = bool(planned_statements)
-    else:
-        context["post_publish_index_pending"] = False
-        context["post_publish_index_total"] = 0
-        context["post_publish_index_completed"] = 0
-
-    logger.info("EntityAddressUnified publish complete: rows=%d", published_rows)
-
-    def _published_metrics() -> dict:
-        """Return the stable control-run metrics emitted after stage publication."""
-        return {
-            "rows": published_rows,
-            **serving_recovery.reported_metrics(context),
-            "refresh_mode": context.get("refresh_mode") or ENTITY_ADDRESS_REFRESH_MODE_FULL,
-            "partial_patched_rows": int(context.get("partial_patched_rows") or 0),
-            "partial_provider_directory_affected_groups": int(
-                context.get("partial_provider_directory_affected_groups") or 0
-            ),
-            "partial_provider_directory_patched_rows": int(context.get("partial_provider_directory_patched_rows") or 0),
-            "partial_provider_directory_replacement_publish": bool(
-                context.get("partial_provider_directory_replacement_publish")
-            ),
-            "partial_provider_directory_unaffected_live_rows_copied": int(
-                context.get("partial_provider_directory_unaffected_live_rows_copied") or 0
-            ),
-            "partial_provider_directory_affected_stage_rows_copied": int(
-                context.get("partial_provider_directory_affected_stage_rows_copied") or 0
-            ),
-            "partial_provider_directory_affected_live_locations": int(
-                context.get("partial_provider_directory_affected_live_locations") or 0
-            ),
-            "partial_provider_directory_scope": context.get("partial_provider_directory_scope"),
-            "partial_provider_directory_run_id": context.get("partial_provider_directory_run_id"),
-            "partial_provider_directory_dataset_id": context.get("partial_provider_directory_dataset_id"),
-            "partial_provider_directory_source_count": int(context.get("partial_provider_directory_source_count") or 0),
-            "partial_provider_directory_publications": context.get("partial_provider_directory_publications") or [],
-            "partial_provider_directory_scope_sources": (context.get("partial_provider_directory_scope_sources") or []),
-            "npi_rows": int(context.get("npi_rows") or 0),
-            "inferred_rows": int(context.get("inferred_rows") or 0),
-            "multi_source_rows": int(context.get("multi_source_rows") or 0),
-            "support_counts": context.get("support_counts") or {},
-            "serving_only_refresh": serving_only_refresh,
-            "support_stage_skipped": bool(context.get("support_stage_skipped")),
-            **archive_fill.publish_metrics(context),
-            "same_provider_address_backfill_rows": int(context.get("same_provider_address_backfill_rows") or 0),
-            "invalid_coordinate_clear_rows": int(context.get("invalid_coordinate_clear_rows") or 0),
-            "geo_assurance_projected_rows": int(context.get("geo_assurance_projected_rows") or 0),
-            "geo_assurance_changed_rows": int(context.get("geo_assurance_changed_rows") or 0),
-            "invalid_geo_assurance_rows": int(context.get("invalid_geo_assurance_rows") or 0),
-            **_runtime_config_metrics(context),
-            "publish_validation": context.get("publish_validation") or {},
-            "phase_timings": context.get("phase_timings") or {},
-            "skipped_stage_indexes": context.get("skipped_stage_indexes") or [],
-        }
-
-    if defer_publish_validation:
-        await mark_control_run(
-            run_id,
-            status="running",
-            phase_detail="entity-address-unified published; post-publish validation pending",
-            progress_message="published; validating",
-            progress={
-                "unit": "operations",
-                "done": 0,
-                "total": 1,
-                "basis": "phase",
-                "phase_pct": 0,
-                "message": "published; validating",
-                "phase": "entity-address-unified post-publish validation",
-            },
-            metrics=_published_metrics(),
-        )
-        try:
-            publish_validation = await _run_publish_validation(
-                db_schema,
-                EntityAddressUnified.__main_table__,
-                {},
-                context,
-                run_id,
-                phase="entity-address-unified post-publish validation",
-            )
-            publish_validation["deferred"] = True
-            publish_validation["status"] = "complete"
-            context["publish_validation"] = publish_validation
-
-        except Exception as exc:
-            context["publish_validation"] = {
-                "deferred": True,
-                "status": "failed",
-                "error": str(exc),
-            }
-            await mark_control_run(
-                run_id,
-                status="failed",
-                phase_detail="entity-address-unified post-publish validation failed",
-                progress_message="post-publish validation failed",
-                error={"code": "post_publish_validation_failed", "message": str(exc)},
-                progress={
-                    "unit": "rows",
-                    "done": published_rows,
-                    "total": published_rows,
-                    "pct": 100,
-                    "message": "post-publish validation failed",
-                    "phase": "entity-address-unified post-publish validation failed",
-                },
-                metrics=_published_metrics(),
-            )
-            raise
-        await mark_control_run(
-            run_id,
-            status="succeeded",
-            phase_detail="entity-address-unified post-publish validation complete",
-            progress_message="post-publish validation complete",
-            progress={
-                "unit": "rows",
-                "done": published_rows,
-                "total": published_rows,
-                "pct": 100,
-                "message": "post-publish validation complete",
-                "phase": "entity-address-unified post-publish validation complete",
-            },
-            metrics=_published_metrics(),
-            committed_context=context,
-        )
-        context["preserve_control_run_finished_at"] = True
-    else:
-        await mark_control_run(
-            run_id,
-            status="succeeded",
-            phase_detail="entity-address-unified published",
-            progress_message="succeeded",
-            progress={
-                "unit": "rows",
-                "done": published_rows,
-                "total": published_rows,
-                "pct": 100,
-                "message": "succeeded",
-                "phase": "entity-address-unified published",
-            },
-            metrics=_published_metrics(),
-            committed_context=context,
-        )
-        context["preserve_control_run_finished_at"] = True
-    if context["post_publish_index_profile"] != "none":
-        try:
-            await _create_post_publish_indexes(db_schema, context=context)
-            logger.info(
-                "EntityAddressUnified post-publish index warmup complete: profile=%s",
-                context["post_publish_index_profile"],
-            )
-        except Exception as exc:  # pragma: no cover - defensive; publish already succeeded
-            context["post_publish_index_error"] = str(exc)
-            logger.exception("EntityAddressUnified post-publish index warmup failed: %s", exc)
-        warmup_failed = bool(context.get("post_publish_index_error"))
-        warmup_phase = "entity-address-unified post-publish " + (
-            "index warmup failed" if warmup_failed else "indexes warmed"
-        )
-        warmup_message = (
-            "published; post-publish index warmup failed" if warmup_failed else "post-publish indexes warmed"
-        )
-        await mark_control_run(
-            run_id,
-            status="succeeded",
-            phase_detail=warmup_phase,
-            progress_message=warmup_message,
-            progress={
-                "unit": "rows",
-                "done": published_rows,
-                "total": published_rows,
-                "pct": 100,
-                "message": warmup_message,
-                "phase": warmup_phase,
-            },
-            metrics=_published_metrics(),
-            preserve_finished_at=True,
-            committed_context=context if context.get("control_run_terminal_committed") else None,
-        )
-    if not _defer_serving_refresh:
-        await provider_geo_search.refresh_after_publication("address", test_mode=bool(context.get("test_mode")))
-        print_time_info(context.get("start"))
 
 
 shutdown = publish_entity_address_unified_generation
