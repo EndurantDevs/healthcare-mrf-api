@@ -4390,6 +4390,11 @@ paths:
           required: false
           description: Accepted for address-score query contract parity; list searches apply min_address_score directly without hybrid fallback.
           schema: {type: boolean, default: false}
+        - name: include_telehealth
+          in: query
+          required: false
+          description: Opt in to telehealth-only locations alongside qualifying physical locations; defaults to false (physical locations only).
+          schema: {type: boolean, default: false}
         - name: q
           in: query
           schema:
@@ -5001,6 +5006,11 @@ paths:
           required: false
           description: Disable the omitted-default hybrid fallback floor when true.
           schema: {type: boolean, default: false}
+        - name: include_telehealth
+          in: query
+          required: false
+          description: Opt in to telehealth-only location facts in provider profile composition; defaults to false.
+          schema: {type: boolean, default: false}
         - name: npi
           in: path
           required: true
@@ -5205,6 +5215,7 @@ paths:
                 min_address_sources: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
                 min_address_score: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
                 strict_address_score: {type: boolean, default: false}
+                include_telehealth: {type: boolean, default: false}
                 npis:
                   type: array
                   description: Values must be unique after string/integer normalization.
@@ -5359,6 +5370,11 @@ paths:
           in: query
           required: false
           description: Disable the omitted-default hybrid fallback floor when true.
+          schema: {type: boolean, default: false}
+        - name: include_telehealth
+          in: query
+          required: false
+          description: Opt in to telehealth-only locations alongside qualifying physical locations; defaults to false (physical locations only).
           schema: {type: boolean, default: false}
         - name: plan_release_id
           in: query
@@ -10701,6 +10717,11 @@ paths:
         required: false
         description: Inclusive minimum calibrated address quality score (0..100) for plan-scoped member reads.
         schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 0}
+      - name: include_telehealth
+        in: query
+        required: false
+        description: Opt in to telehealth-only offices for non-spatial office-level reads; rejected when combined with lat/long/radius_miles or membership_level=provider.
+        schema: {type: boolean, default: false}
       - name: network_ids
         in: query
         required: false
@@ -10792,6 +10813,11 @@ paths:
         required: false
         description: Inclusive minimum calibrated address quality score (0..100) for plan-scoped member reads.
         schema: {type: integer, format: int32, minimum: 0, maximum: 100, default: 0}
+      - name: include_telehealth
+        in: query
+        required: false
+        description: Opt in to telehealth-only offices for non-spatial office-level reads; rejected when combined with lat/long/radius_miles or membership_level=provider.
+        schema: {type: boolean, default: false}
       - name: network_ids
         in: query
         required: false
@@ -12117,6 +12143,9 @@ components:
         extra_info:
           type: string
           enum: ['true', 'false']
+        include_telehealth:
+          type: string
+          enum: ['true', 'false']
         address_key: {type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
         address_site_key: {type: string, format: uuid, pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'}
         address_grouping:
@@ -12159,6 +12188,7 @@ components:
         include_address_total: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         include_evidence: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         include_sources: {$ref: '#/components/schemas/RegistryManagedNativeString'}
+        include_telehealth: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         include_total: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         last_name: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         limit: {$ref: '#/components/schemas/RegistryManagedNativeString'}
@@ -12252,6 +12282,7 @@ components:
         has_insurance: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         include_evidence: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         include_sources: {$ref: '#/components/schemas/RegistryManagedNativeString'}
+        include_telehealth: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         include_total: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         last_name: {$ref: '#/components/schemas/RegistryManagedNativeString'}
         limit: {$ref: '#/components/schemas/RegistryManagedNativeString'}
@@ -12642,6 +12673,7 @@ components:
         min_address_sources: {type: integer, format: int32, minimum: 0, maximum: 2147483647, default: 0}
         min_address_score: {type: integer, format: int32, minimum: 0, maximum: 100, default: 45}
         strict_address_score: {type: boolean, default: false}
+        include_telehealth: {type: boolean, default: false}
         npis:
           type: array
           minItems: 1
@@ -12866,6 +12898,9 @@ components:
           type: string
           enum: ['true', 'false']
         include_sensitive:
+          type: string
+          enum: ['true', 'false']
+        include_telehealth:
           type: string
           enum: ['true', 'false']
         categories:
@@ -13664,6 +13699,7 @@ components:
           required: [npis, address_limit, address_offset, include_sources, include_evidence]
           properties:
             min_address_sources: {type: integer, format: int32, minimum: 0, maximum: 2147483647}
+            include_telehealth: {type: boolean}
             npis:
               type: array
               minItems: 1

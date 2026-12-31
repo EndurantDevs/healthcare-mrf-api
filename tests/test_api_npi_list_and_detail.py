@@ -73,12 +73,27 @@ def test_list_and_detail_modules_import_and_match_reexports() -> None:
 def test_list_providers_and_read_npi_detail_openapi_metadata() -> None:
     list_params = getattr(npi_endpoint.list_providers, "__openapi_query_params__", ())
     detail_params = getattr(npi_endpoint.read_npi_detail, "__openapi_query_params__", ())
-    assert len(list_params) == 50
-    assert {"q", "order_by", "codes", "plan_network", "procedure_codes", "medication_codes", "view"} <= set(list_params)
-    assert len(detail_params) == 23
-    assert {"address_grouping", "address_limit", "address_offset", "sync_geocode", "extra_info", "view"} <= set(
-        detail_params
-    )
+    assert len(list_params) == 51
+    assert {
+        "q",
+        "order_by",
+        "codes",
+        "plan_network",
+        "procedure_codes",
+        "medication_codes",
+        "view",
+        "include_telehealth",
+    } <= set(list_params)
+    assert len(detail_params) == 24
+    assert {
+        "address_grouping",
+        "address_limit",
+        "address_offset",
+        "sync_geocode",
+        "extra_info",
+        "view",
+        "include_telehealth",
+    } <= set(detail_params)
     get_all_handler: Any = npi_endpoint.get_all
     assert get_all_handler is npi_endpoint.list_providers
     assert get_all_handler.__name__ == "get_all"

@@ -186,6 +186,7 @@ async def _projection_columns(connection, address_table):
 _PG_FLOAT4 = ("pg_catalog", "float4")
 _PG_FLOAT8 = ("pg_catalog", "float8")
 _PG_JSONB = ("pg_catalog", "jsonb")
+_PG_BOOL = ("pg_catalog", "bool")
 
 
 def _field_type_key(field):
@@ -213,18 +214,29 @@ async def retained_address_copy_columns(connection, source_query, target_relatio
     expected_type_by_name = {name: field.type.oid for name, field in target_by_name.items()}
     if "payer_positive_logits" not in source_type_by_name:
         expected_type_by_name.pop("payer_positive_logits", None)
+    if "is_telehealth_only" not in source_type_by_name:
+        expected_type_by_name.pop("is_telehealth_only", None)
     is_widened_logit = _is_widened_global_logit(source_by_name, target_by_name)
     if is_widened_logit:
         expected_type_by_name["global_logit"] = source_type_by_name["global_logit"]
-    if source_type_by_name != expected_type_by_name or (
-        "payer_positive_logits" in target_by_name
-        and _field_type_key(target_by_name["payer_positive_logits"]) != _PG_JSONB
+    if (
+        source_type_by_name != expected_type_by_name
+        or (
+            "payer_positive_logits" in target_by_name
+            and _field_type_key(target_by_name["payer_positive_logits"]) != _PG_JSONB
+        )
+        or (
+            "is_telehealth_only" in target_by_name and _field_type_key(target_by_name["is_telehealth_only"]) != _PG_BOOL
+        )
     ):
         raise NetworkAddressProjectionError("Retained address column types differ")
     expressions = []
     for field in target_fields:
         if field.name not in source_type_by_name:
-            expressions.append("NULL::jsonb AS payer_positive_logits")
+            if field.name == "is_telehealth_only":
+                expressions.append('FALSE::boolean AS "is_telehealth_only"')
+            else:
+                expressions.append("NULL::jsonb AS payer_positive_logits")
         elif field.name == "global_logit" and is_widened_logit:
             expressions.append('a."global_logit"::text::double precision AS "global_logit"')
         else:
@@ -233,10 +245,8 @@ async def retained_address_copy_columns(connection, source_query, target_relatio
 
 
 def retained_address_payload(alias):
-    """Compare every field except the projected network array, treating absent historical weights as NULL."""
-    return (
-        f"""(('{{"payer_positive_logits":null}}'::jsonb || to_jsonb({_identifier(alias)}))-'canonical_network_ids')"""
-    )
+    """Compare every field except the projected network array, defaulting absent additive columns."""
+    return f"""(('{{"payer_positive_logits":null,"is_telehealth_only":false}}'::jsonb || to_jsonb({_identifier(alias)}))-'canonical_network_ids')"""
 
 
 async def copy_network_address_projection_rows(connection, schema_name, projected_query):

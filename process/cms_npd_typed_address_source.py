@@ -6,6 +6,7 @@ already supplies for the NPI merges with it (same type) or corroborates it throu
 """
 
 from process.cms_npd_typed_addresses import ADDRESS_TABLE
+from process.telehealth_location_modality import modality_blind_telehealth_sql
 
 ADDRESS_SOURCE = "cms_npd"
 
@@ -46,7 +47,8 @@ _SELECT = """
                 c.address_key::uuid AS address_key,
                 COALESCE(c.updated_at, {now})::timestamp AS updated_at,
                 '{address_source}'::varchar AS address_source,
-                c.source_record_id::varchar AS source_record_id
+                c.source_record_id::varchar AS source_record_id,
+                ({telehealth_only})::boolean AS is_telehealth_only
               FROM {schema}.{table} AS c
               {npi_join}
               {pa_from}
@@ -59,7 +61,7 @@ _PRIMARY_ARRAYS = """LEFT JOIN LATERAL (SELECT pa.taxonomy_array, pa.plans_netwo
 _ARRAYS = ("taxonomy_array", "plans_network_array", "procedures_array", "medications_array")
 
 
-def eau_source_selects(native, db_schema, available):
+def eau_source_selects(native, db_schema, available, *, is_address_canon_available=False):
     """The source select, or none while the table does not exist yet."""
     if not available.get(ADDRESS_TABLE, False):
         return []
@@ -77,6 +79,12 @@ def eau_source_selects(native, db_schema, available):
             base_address_version=native.BASE_ADDRESS_VERSION,
             now=native.candidate_preparation.semantic_now_sql(),
             address_source=ADDRESS_SOURCE,
+            telehealth_only=modality_blind_telehealth_sql(
+                "c.first_line",
+                "c.second_line",
+                db_schema=db_schema,
+                has_addr_canon_fn=is_address_canon_available,
+            ),
             npi_join=f"LEFT JOIN {db_schema}.npi AS n ON n.npi = c.npi" if has_npi else "",
             pa_from=_PRIMARY_ARRAYS.format(schema=db_schema) if has_npi_address else "",
             **array_by_name,

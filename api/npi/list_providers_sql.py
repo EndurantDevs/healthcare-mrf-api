@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -98,21 +98,30 @@ def _initial_page_address_clauses(
     ]
     if ctx.minimum:
         address_clauses.append(ep.address_source_filter_sql("c", ctx.minimum, has_source_count=is_unified_search))
+    has_telehealth_only = bool(address_spec["has_page_telehealth_only"])
     if ctx.active_min_score:
+        score_sql = ep._list_address_score_filter_sql(
+            "c",
+            ctx.active_min_score,
+            filters_by_name,
+            has_score_column=is_unified_search,
+            explicit=ctx.score_explicit,
+            address_table_sql=ep.po_npi.list_po_ownership_table(
+                ctx.network_scope, address_table_sql, include_service_locations=is_unified_search
+            ),
+            has_entity_type=address_spec["has_page_etype"],
+            has_inferred_npi=address_spec["has_page_inferred"],
+        )
         address_clauses.append(
-            ep._list_address_score_filter_sql(
+            ep.telehealth_modality_sql(
                 "c",
-                ctx.active_min_score,
-                filters_by_name,
-                has_score_column=is_unified_search,
-                explicit=ctx.score_explicit,
-                address_table_sql=ep.po_npi.list_po_ownership_table(
-                    ctx.network_scope, address_table_sql, include_service_locations=is_unified_search
-                ),
-                has_entity_type=address_spec["has_page_etype"],
-                has_inferred_npi=address_spec["has_page_inferred"],
+                include_telehealth=ctx.include_telehealth,
+                physical_score_sql=score_sql,
+                has_telehealth_column=has_telehealth_only,
             )
         )
+    elif has_telehealth_only and not ctx.include_telehealth:
+        address_clauses.append(ep.telehealth_modality_sql("c", include_telehealth=False, has_telehealth_column=True))
     if (ctx.import_context is not None or ctx.native_npis is not None) and (
         ctx.procedure_filter_unresolved or ctx.medication_filter_unresolved
     ):
@@ -228,6 +237,7 @@ async def _prepare_page_address_table_spec(
         "available_unified_columns": available_cols,
         "has_page_inferred": has_inferred,
         "has_page_etype": has_etype,
+        "has_page_telehealth_only": bool(is_unified_search and ("is_telehealth_only" in available_cols)),
         "provider_npi_sql": "COALESCE(c.npi, c.inferred_npi)" if (is_unified_search and has_inferred) else "c.npi",
     }
 
@@ -283,6 +293,7 @@ async def build_page_query_state(
     )
     address_clauses = _initial_page_address_clauses(ctx, filters_by_name, address_spec, tax_spec)
     address_spec.pop("has_page_etype")
+    address_spec.pop("has_page_telehealth_only")
     phone_cte, phone_join, dynamic_params = append_common_address_predicates(
         ctx,
         filters_by_name,
@@ -462,6 +473,12 @@ def _resolve_hydration_from_network_page(
     return selected_keys, wrap_page, hydration_source
 
 
+def _is_bare_location_clauses(ctx: ListProvidersContext, clauses: Sequence[str]) -> bool:
+    ep = npi_endpoint()
+    has_standalone = ep.telehealth_modality_sql("c", include_telehealth=False, has_telehealth_column=True) in clauses
+    return len(clauses) == 2 + int(bool(ctx.minimum)) + int(bool(ctx.active_min_score)) + int(has_standalone)
+
+
 def _resolve_address_and_hydration_sources(
     ctx: ListProvidersContext,
     filters_by_name: Mapping[str, Any],
@@ -472,6 +489,7 @@ def _resolve_address_and_hydration_sources(
     mode_flags: tuple[bool, bool, bool],
     page_end: int,
 ) -> dict[str, Any]:
+    """Resolve page-discovery and hydration SQL sources for a provider list request."""
     ep = npi_endpoint()
     address_source, name_page_spec, use_combined_point_rel = _resolve_page_address_source(
         ctx, filters_by_name, state, taxonomy_source, mode_flags
@@ -479,9 +497,7 @@ def _resolve_address_and_hydration_sources(
     is_npi_order = not state.npi_where and ctx.order_by == "npi"
     is_native_only = state.is_unified_search and ctx.native_npis is None and ctx.native_scope_preparer is None
     taxonomy_text = taxonomy_source if state.use_taxonomy_filter else ""
-    is_bare_location = len(state.eligible_address_clauses) == 2 + int(bool(ctx.minimum)) + int(
-        bool(ctx.active_min_score)
-    )
+    is_bare_location = _is_bare_location_clauses(ctx, state.eligible_address_clauses)
     use_computed_order, selected_keys, page_source = ep._provider_page_access(
         ctx.network_scope if state.page_import_context is None else None,
         filters_by_name,

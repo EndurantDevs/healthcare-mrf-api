@@ -189,6 +189,7 @@ def _provider_directory_address_overlay_columns() -> tuple[str, ...]:
         "source_updated_at",
         "published_at",
         "member_record_ids",
+        "is_telehealth_only",
     )
 
 

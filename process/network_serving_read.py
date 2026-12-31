@@ -111,6 +111,15 @@ def _object(value):
     return value
 
 
+def _pinned_custom_address_ref_sql() -> str:
+    return (
+        "CASE WHEN candidate.validation_json#>>'{serving_readiness,geo_search,sources,custom,table_name}' IS NOT NULL "
+        "THEN format('%I.%I',"
+        "candidate.validation_json#>>'{serving_readiness,geo_search,sources,custom,schema_name}',"
+        "candidate.validation_json#>>'{serving_readiness,geo_search,sources,custom,table_name}') END"
+    )
+
+
 def _pinned_address_columns_sql() -> str:
     """Read physical address column names once while pinning a published generation."""
     artifact_schema = (
@@ -124,16 +133,8 @@ def _pinned_address_columns_sql() -> str:
         "candidate.validation_json#>>'{serving_readiness,address_artifact,table,name}',"
         "candidate.validation_json#>>'{address_source,table_name}')"
     )
-    base_schema = (
-        "coalesce("
-        "candidate.validation_json#>>'{serving_readiness,geo_search,sources,base,schema_name}',"
-        f"{artifact_schema})"
-    )
-    base_table = (
-        "coalesce("
-        "candidate.validation_json#>>'{serving_readiness,geo_search,sources,base,table_name}',"
-        f"{artifact_table})"
-    )
+    base_schema = f"coalesce(candidate.validation_json#>>'{{serving_readiness,geo_search,sources,base,schema_name}}',{artifact_schema})"
+    base_table = f"coalesce(candidate.validation_json#>>'{{serving_readiness,geo_search,sources,base,table_name}}',{artifact_table})"
     uses_artifact_base = (
         f"({base_schema} IS NOT DISTINCT FROM {artifact_schema} AND {base_table} IS NOT DISTINCT FROM {artifact_table})"
     )
@@ -144,17 +145,16 @@ def _pinned_address_columns_sql() -> str:
     )
     oid_retained_ref = (
         f"format('%I.%I',{artifact_schema},"
-        "coalesce("
-        "candidate.validation_json#>>'{serving_readiness,address_artifact,table,name}',"
+        "coalesce(candidate.validation_json#>>'{serving_readiness,address_artifact,table,name}',"
         "candidate.validation_json#>>'{address_source,table_name}') || '_retained_' || "
         "to_hex((candidate.validation_json#>>'{serving_readiness,address_artifact,table,oid}')::bigint))"
     )
     live_ref = f"format('%I.%I',{base_schema},{base_table})"
+    custom_ref = _pinned_custom_address_ref_sql()
     return (
-        "(SELECT array_agg(att.attname::text) FROM pg_catalog.pg_attribute att "
-        "WHERE att.attrelid=to_regclass(CASE "
-        "WHEN candidate.validation_json#>>'{serving_readiness,component}'='compact_network_serving' THEN "
-        "coalesce("
+        "(SELECT array_agg(DISTINCT att.attname::text) FROM pg_catalog.pg_attribute att "
+        "WHERE att.attrelid = ANY(ARRAY[to_regclass(CASE "
+        "WHEN candidate.validation_json#>>'{serving_readiness,component}'='compact_network_serving' THEN coalesce("
         f"CASE WHEN {uses_artifact_base} "
         "AND candidate.validation_json#>>'{serving_readiness,address_artifact,contract}'="
         "'network_address_artifact.postgres.v1' "
@@ -164,9 +164,8 @@ def _pinned_address_columns_sql() -> str:
         f"CASE WHEN {uses_artifact_base} "
         "AND coalesce(candidate.validation_json#>>'{serving_readiness,address_artifact,table,oid}','') ~ '^[0-9]+$' "
         f"THEN CASE WHEN to_regclass({oid_retained_ref}) IS NOT NULL THEN {oid_retained_ref} END END,"
-        f"{live_ref}) "
-        "ELSE format('%I.entity_address_unified',candidate.schema_name) END) "
-        "AND att.attnum>0 AND NOT att.attisdropped)"
+        f"{live_ref}) ELSE format('%I.entity_address_unified',candidate.schema_name) END), "
+        f"to_regclass({custom_ref})]) AND att.attnum>0 AND NOT att.attisdropped)"
     )
 
 

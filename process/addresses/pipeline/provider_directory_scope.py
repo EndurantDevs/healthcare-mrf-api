@@ -438,5 +438,7 @@ def source_selects(
         ),
     )
     select_queries = address_sql.build_source_selects(select_context)
-    select_queries += cms_npd_source.eau_source_selects(unified_module(), db_schema, available)
+    select_queries += cms_npd_source.eau_source_selects(
+        unified_module(), db_schema, available, is_address_canon_available=is_address_canon_available
+    )
     return [bounded_source_select_sql(select_sql, test_limit_per_source) for select_sql in select_queries]

@@ -139,6 +139,9 @@ from process.importers.provider_directory.orchestration.address_overlay_schema i
     address_overlay_premise_key_column_sql as address_overlay_premise_key_column_sql,
 )
 from process.importers.provider_directory.orchestration.address_overlay_schema import (
+    address_overlay_telehealth_column_sql as address_overlay_telehealth_column_sql,
+)
+from process.importers.provider_directory.orchestration.address_overlay_schema import (
     provider_directory_address_overlay_table_sql as provider_directory_address_overlay_table_sql,
 )
 from process.importers.provider_directory.orchestration.address_overlay_sql import (
@@ -441,6 +444,7 @@ __all__ = (
     "address_overlay_formatted_address_columns_sql",
     "address_overlay_member_column_sql",
     "address_overlay_premise_key_column_sql",
+    "address_overlay_telehealth_column_sql",
     "provider_directory_address_overlay_insert_sql",
     "provider_directory_address_overlay_table_sql",
     "provider_directory_location_archive_stage_sql",

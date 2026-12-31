@@ -30,6 +30,7 @@ from tests.test_address_numeric_grid_alias_db import (
     suppress,
 )
 
+
 async def _prepare_materializer_alias() -> tuple[str, str, str]:
     """Apply one reviewed alias and return its schema and endpoint keys."""
     schema = os.getenv("HLTHPRT_DB_SCHEMA", "mrf")
@@ -64,14 +65,11 @@ async def _assert_overlay_premise_matches_archive(
 ) -> None:
     """Require alias materialization to carry the target archive premise."""
     target_premise_key = await db.scalar(
-        f"SELECT premise_key::text FROM {schema}.address_archive_v2 "
-        "WHERE address_key = CAST(:target_key AS uuid);",
+        f"SELECT premise_key::text FROM {schema}.address_archive_v2 WHERE address_key = CAST(:target_key AS uuid);",
         target_key=target_key,
     )
     assert target_premise_key is not None
-    assert await db.scalar(
-        f"SELECT premise_key::text FROM {schema}.{overlay_stage};"
-    ) == target_premise_key
+    assert await db.scalar(f"SELECT premise_key::text FROM {schema}.{overlay_stage};") == target_premise_key
 
 
 async def _assert_overlay_alias_materialization(
@@ -129,9 +127,7 @@ async def _assert_overlay_alias_materialization(
     assert overlay_metrics["alias_candidates"] == 1
     assert overlay_metrics["aliases_materialized"] == 1
     assert overlay_metrics["alias_residual_source_keys"] == 0
-    assert await db.scalar(
-        f"SELECT address_key::text FROM {schema}.{overlay_stage};"
-    ) == target_key
+    assert await db.scalar(f"SELECT address_key::text FROM {schema}.{overlay_stage};") == target_key
     await _assert_overlay_premise_matches_archive(schema, overlay_stage, target_key)
 
 
@@ -172,7 +168,8 @@ _UNIFIED_ALIAS_SOURCE_SQL = """
         CAST('{source_key}' AS uuid) AS address_key,
         NOW()::timestamp AS updated_at,
         'synthetic'::varchar AS address_source,
-        'synthetic:1'::varchar AS source_record_id
+        'synthetic:1'::varchar AS source_record_id,
+        false::boolean AS is_telehealth_only
 """
 
 
@@ -184,9 +181,7 @@ async def _assert_unified_alias_materialization(
     """Enrich a unified raw stage and prove its key and receipt are rewritten."""
     raw_table = "numeric_grid_alias_unified_raw"
     await db.status(f"DROP TABLE IF EXISTS {schema}.{raw_table};")
-    await db.status(
-        entity_address_unified._prepare_raw_stage_sql(schema, raw_table)
-    )
+    await db.status(entity_address_unified._prepare_raw_stage_sql(schema, raw_table))
     await db.status(
         entity_address_unified._insert_raw_from_source_sql(
             schema,
@@ -227,7 +222,6 @@ async def test_offline_serving_materializers_rewrite_aliases():
     await _assert_unified_alias_materialization(schema, source_key, target_key)
 
 
-
 def _migration_modules():
     """Load foundation and numeric-grid migrations without Alembic globals."""
     foundation = _load_module(
@@ -263,14 +257,9 @@ async def _upgrade_migration_probe(
     await connection.execute(f'CREATE SCHEMA "{probe_schema}";')
     await connection.execute(foundation._create_functions_sql(probe_schema))
     await connection.execute(foundation._create_archive_sql(probe_schema))
-    await connection.execute(
-        f'CREATE TABLE "{probe_schema}".partd_pharmacy_activity_stage_v2 '
-        "(id bigint PRIMARY KEY);"
-    )
+    await connection.execute(f'CREATE TABLE "{probe_schema}".partd_pharmacy_activity_stage_v2 (id bigint PRIMARY KEY);')
     await connection.execute(migration._numeric_grid_function_sql(probe_schema))
-    for statement in migration._split_sql_statements(
-        migration._alias_schema_sql(probe_schema)
-    ):
+    for statement in migration._split_sql_statements(migration._alias_schema_sql(probe_schema)):
         await connection.execute(statement)
 
 
@@ -287,10 +276,7 @@ async def _assert_migration_upgrade(connection, probe_schema: str) -> None:
         ORDER BY artifact_name;
         """
     )
-    assert [
-        (artifact_row["artifact_name"], artifact_row["generation"])
-        for artifact_row in artifact_rows
-    ] == [
+    assert [(artifact_row["artifact_name"], artifact_row["generation"]) for artifact_row in artifact_rows] == [
         ("provider_directory_address_corroboration", 0),
         ("provider_directory_address_overlay", 0),
     ]

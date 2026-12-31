@@ -34,7 +34,8 @@
                 {{ADDRESS_KEY_SQL}} AS address_key,
                 COALESCE(f.imported_at, {{SEMANTIC_NOW_SQL}})::timestamp AS updated_at,
                 'provider_enrollment_ffs_address'::varchar AS address_source,
-                ('provider_enrollment_ffs_address:' || COALESCE(fa.enrollment_id, fa.record_hash::varchar))::varchar AS source_record_id
+                ('provider_enrollment_ffs_address:' || COALESCE(fa.enrollment_id, fa.record_hash::varchar))::varchar AS source_record_id,
+                false::boolean AS is_telehealth_only
               FROM {{DB_SCHEMA}}.provider_enrollment_ffs_address AS fa
               JOIN {{DB_SCHEMA}}.provider_enrollment_ffs AS f
                 ON f.enrollment_id = fa.enrollment_id

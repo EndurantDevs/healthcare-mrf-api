@@ -1488,6 +1488,11 @@ def _po_score_filter_context(
 ) -> Any:
     """Create the score-filter context for the public-office geo branch."""
     min_score, is_score_explicit = int(context.score_and_geo[0]), bool(context.score_and_geo[1])
+    has_telehealth_only = (
+        bool(context.provider_search is not None and getattr(context.provider_search, "has_telehealth_only", False))
+        if po_has_provider_proj
+        else ("is_telehealth_only" in context.unified_cols)
+    )
     return score_ctx_cls(
         min_score=min_score,
         is_score_explicit=is_score_explicit,
@@ -1501,6 +1506,7 @@ def _po_score_filter_context(
         has_facility_ownership=bool(
             context.provider_search is not None and context.provider_search.has_facility_ownership
         ),
+        has_telehealth_only=has_telehealth_only,
     )
 
 
@@ -1702,6 +1708,10 @@ async def build_combined_po_branch(
         po_scope, min_score=min_score, score_explicit=is_score_explicit, geo_bounds=geo_bounds
     ):
         return None
+    from api.provider_geo_search import usable_provider_geo_search_for_modality
+
+    po_provider_search = usable_provider_geo_search_for_modality(context.provider_search, context.unified_cols)
+    context = replace(context, provider_search=po_provider_search)
     po_address_table_sql = scoped_public_base_address_relation_sql()
     po_filters, po_member_sql = _initial_po_geo_filters(
         po_scope,

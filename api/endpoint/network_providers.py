@@ -27,6 +27,7 @@ from api.network_provider_read import (
 from api.network_serving_read_context import bind_network_request_reader, network_serving_read_context
 from api.plan_member_read import serve_plan_member_detail, serve_plan_member_page
 from api.plan_scope_selection import ALL_PLAN_SCOPE_PARAM_NAMES
+from api.telehealth_filter import parse_include_telehealth_with_flag
 from db.registry_schema import registry_schema
 from process import registry_effective_network_catalog as catalog
 from process.network_serving_read import (
@@ -60,6 +61,44 @@ def _validate_provider_network_ids(network_ids, membership_level):
         raise ValueError("network_provider_request_invalid")
 
 
+def _is_network_telehealth_included(query_by_name) -> bool:
+    if "include_telehealth" not in query_by_name:
+        return False
+    try:
+        return parse_include_telehealth_with_flag({"include_telehealth": query_by_name["include_telehealth"][0]})[0]
+    except Exception as exc:
+        raise ValueError("network_provider_request_invalid") from exc
+
+
+def _build_network_office_filters(query_by_name, min_address_sources: int, include_telehealth: bool) -> dict:
+    filters_by_name: dict = {
+        field: float(query_by_name[field][0]) for field in ("lat", "long", "radius_miles") if field in query_by_name
+    }
+    if "location_id" in query_by_name:
+        filters_by_name["location_id"] = query_by_name["location_id"][0]
+    if min_address_sources:
+        filters_by_name["min_address_sources"] = min_address_sources
+    if include_telehealth:
+        filters_by_name["include_telehealth"] = True
+    office_selection(**filters_by_name)
+    return filters_by_name
+
+
+def _validate_network_membership_params(
+    query_by_name, *, is_detail, membership_level, min_address_sources, include_telehealth
+):
+    has_spatial_params = bool(set(query_by_name) & {"lat", "long", "radius_miles"})
+    has_office_only_params = bool(
+        min_address_sources or include_telehealth or set(query_by_name) & {"location_id", "lat", "long", "radius_miles"}
+    )
+    if (
+        membership_level not in ({"office", "all"} if is_detail else {"office", "provider"})
+        or (membership_level in {"provider", "all"} and has_office_only_params)
+        or (include_telehealth and has_spatial_params)
+    ):
+        raise ValueError("network_provider_request_invalid")
+
+
 def _parameters(request, *, is_detail):
     """Validate the complete unique selector boundary before database access."""
     if request.body or len(request.query_string.encode("utf-8")) > 2048:
@@ -73,6 +112,7 @@ def _parameters(request, *, is_detail):
         "radius_miles",
         "membership_level",
         "min_address_sources",
+        "include_telehealth",
     }
     if not is_detail:
         allowed_names.update(("limit", "offset"))
@@ -87,11 +127,14 @@ def _parameters(request, *, is_detail):
         raise ValueError("network_provider_request_invalid")
     membership_level = query_by_name.get("membership_level", ["office"])[0]
     min_address_sources = _decimal(query_by_name.get("min_address_sources", ["0"])[0], 0, 2147483647)
-    if membership_level not in ({"office", "all"} if is_detail else {"office", "provider"}) or (
-        membership_level in {"provider", "all"}
-        and (min_address_sources or set(query_by_name) & {"location_id", "lat", "long", "radius_miles"})
-    ):
-        raise ValueError("network_provider_request_invalid")
+    include_telehealth = _is_network_telehealth_included(query_by_name)
+    _validate_network_membership_params(
+        query_by_name,
+        is_detail=is_detail,
+        membership_level=membership_level,
+        min_address_sources=min_address_sources,
+        include_telehealth=include_telehealth,
+    )
     network_ids = parse_canonical_network_ids(query_by_name["network_ids"][0])
     _validate_provider_network_ids(network_ids, membership_level)
     access_scope_sha256 = request.headers.get("X-Network-Access-Scope")
@@ -102,14 +145,7 @@ def _parameters(request, *, is_detail):
         if "network_generation" in query_by_name
         else None
     )
-    office_filters_by_name = {
-        field: float(query_by_name[field][0]) for field in ("lat", "long", "radius_miles") if field in query_by_name
-    }
-    if "location_id" in query_by_name:
-        office_filters_by_name["location_id"] = query_by_name["location_id"][0]
-    if min_address_sources:
-        office_filters_by_name["min_address_sources"] = min_address_sources
-    office_selection(**office_filters_by_name)
+    office_filters_by_name = _build_network_office_filters(query_by_name, min_address_sources, include_telehealth)
     return {
         "network_ids": network_ids,
         "membership_level": membership_level,
@@ -381,6 +417,7 @@ def _custom_providers_query(office_filters, *, provider_id=None, limit=50, offse
         limit=limit,
         offset=offset,
         membership_level=membership_level,
+        include_telehealth=bool(office_filters.get("include_telehealth", False)),
     )
 
 
@@ -580,6 +617,7 @@ async def _build_std_identities_sql(driver, manifest, parameters_by_name, standa
                 office_args,
                 office_sel.min_address_sources,
                 use_large_prefix=False,
+                include_telehealth=office_sel.include_telehealth,
             )
             all_params = [
                 "{" + ",".join(str(nid) for nid in standard_ids) + "}",

@@ -152,6 +152,7 @@ def _base_wave_shard_insert_sql(spec: _StagedProjectionSpec, resolved_base_sql: 
     )
     inner = (
         f"SELECT {spec.required_cols_sql},county_fips::text AS county_fips,source_count::integer AS source_count,"
+        f"COALESCE(is_telehealth_only,false)::boolean AS is_telehealth_only,"
         f"{loo_selects}{office_inner},n.{spec.networks_col} AS canonical_network_ids "
         f"FROM ONLY {resolved_base_sql} a "
         f"CROSS JOIN LATERAL ("

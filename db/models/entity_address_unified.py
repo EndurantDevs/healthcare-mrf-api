@@ -71,11 +71,13 @@ ENTITY_ADDRESS_UNIFIED_SERVING_STAGE_INDEXES = {
 
 
 def has_supported_address_storage_columns(names) -> bool:
-    """A scored snapshot can carry build-only weights alongside the public address columns."""
+    """A scored snapshot can carry build-only weights or the pre-modality storage layout."""
     columns = tuple(names)
     expected_columns = set(EntityAddressUnified.__table__.columns.keys())
     if "payer_positive_logits" in columns:
         expected_columns.add("payer_positive_logits")
+    if "is_telehealth_only" not in columns:
+        expected_columns.discard("is_telehealth_only")
     return len(columns) == len(expected_columns) and set(columns) == expected_columns
 
 
@@ -341,6 +343,7 @@ class EntityAddressUnified(Base, JSONOutputMixin):
         server_default="0",
     )
     is_hospital_facility = Column(Boolean, nullable=False, server_default="false")
+    is_telehealth_only = Column(Boolean, nullable=False, server_default="false")
     min_payer_npi_location_count = Column(Integer)
     location_confidence_id = Column(SMALLINT, nullable=False, server_default="0")
     confidence_score = Column(SMALLINT)

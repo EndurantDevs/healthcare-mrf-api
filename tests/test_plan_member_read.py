@@ -203,7 +203,9 @@ async def test_read_plan_member_page_spatial_uses_geo_search_full_join(monkeypat
         AsyncMock(return_value=("SELECT npi FROM mrf.ptg2_v4_npi_scope WHERE snapshot_key = ANY(:k)", {"k": [1]})),
     )
     session = _FakeSession([[{"total_count": 0, "page_npis": []}]])
-    geo_search = SimpleNamespace(table_sql="mrf.provider_geo_search_g33", has_address_score=True)
+    geo_search = SimpleNamespace(
+        table_sql="mrf.provider_geo_search_g33", has_address_score=True, has_telehealth_only=True
+    )
     query = plan_members.PlanMemberQuery(
         plan_release_id=_RELEASE_ID,
         membership_level="office",
@@ -215,9 +217,9 @@ async def test_read_plan_member_page_spatial_uses_geo_search_full_join(monkeypat
         min_address_score=45,
     )
 
-    payload = await plan_members.read_plan_member_page(session, query, geo_search=geo_search)
+    page_document = await plan_members.read_plan_member_page(session, query, geo_search=geo_search)
 
-    assert payload["total_count"] == 0 and payload["providers"] == []
+    assert page_document["total_count"] == 0 and page_document["providers"] == []
     sql, params = session.calls[0]
     assert "mrf.provider_geo_search_g33" in sql
     assert "FULL JOIN plan_members AS pm" in sql

@@ -254,7 +254,9 @@ def _clone_session(events, equality_probes, failure):
     async def has_exact_set(statement, *_args):
         query = str(statement)
         events.append(query)
-        if query.startswith("SELECT a.atttypid=") and "payer_positive_logits" in query:
+        if query.startswith("SELECT a.atttypid=") and (
+            "payer_positive_logits" in query or "is_telehealth_only" in query
+        ):
             return True if failure is None else None
         if "FULL JOIN" in query:
             return failure != "alias"

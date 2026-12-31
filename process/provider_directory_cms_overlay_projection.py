@@ -232,13 +232,26 @@ def desired_overlay_statement_sql(fhir, schema, fence, *, has_evidence_alias_mat
         PARTITION BY source_record_id ORDER BY {ADDRESS_OVERLAY_DUPLICATE_ORDER}) AS duplicate_rank
         FROM overlay_hydrated WHERE {source_filter})""")
     columns = ", ".join(fhir._provider_directory_address_overlay_columns())
+    ctes.append(
+        f"overlay_deduped AS (SELECT {columns} FROM overlay_ranked WHERE duplicate_rank=1 "
+        f"UNION ALL SELECT {columns} FROM overlay_hydrated WHERE NOT ({source_filter}))"
+    )
+    normalized_cols = _columns(
+        fhir,
+        "overlay_deduped",
+        {
+            "is_telehealth_only": (
+                "BOOL_AND(COALESCE(overlay_deduped.is_telehealth_only, false)) "
+                "OVER (PARTITION BY overlay_deduped.source_id, overlay_deduped.npi, overlay_deduped.address_key)"
+            )
+        },
+    )
     # OFFSET validates aliases before a downstream filter can produce zero rows.
     return (
         "WITH "
         + ",\n".join(ctes)
         + f"""
-        SELECT {columns} FROM overlay_ranked WHERE duplicate_rank=1
-        UNION ALL SELECT {columns} FROM overlay_hydrated WHERE NOT ({source_filter})
+        SELECT {normalized_cols} FROM overlay_deduped
         OFFSET (SELECT accepted - 1 FROM overlay_alias_valid)"""
     )
 

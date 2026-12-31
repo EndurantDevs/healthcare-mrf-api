@@ -105,6 +105,8 @@ class RustCorroborationConfig:
     has_npi_registry_dates: bool = False
     has_npi_taxonomy: bool = False
     has_first_party_operator_column: bool = False
+    has_overlay_telehealth_only: bool = False
+    has_stage_telehealth_only: bool = False
     shards: int = 64
     threads: int | None = None
     named_dataset_headers: tuple[scoring.EndpointDatasetHeader, ...] = ()
@@ -541,6 +543,7 @@ def _fhir_overlay_export_config(config: RustCorroborationConfig) -> scoring.Fhir
         has_overlay_published_at=config.has_overlay_published_at,
         has_dataset_acquisition_root=config.has_dataset_acquisition_root,
         has_second_line_column=config.has_overlay_second_line,
+        has_overlay_telehealth_only=config.has_overlay_telehealth_only,
         named_dataset_headers=config.named_dataset_headers,
     )
 

@@ -21,6 +21,7 @@ from process.provider_directory_address_overlay_components import (
     address_overlay_component_select_sql,
 )
 from process.provider_directory_location_fallback import overlay_location_ref_context
+from process.telehealth_location_modality import telehealth_overlay_sql_context
 
 __all__ = (
     "ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES",
@@ -66,7 +67,8 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             NULL::numeric AS long,
             'street'::varchar AS address_precision,
             organization.updated_at AS source_updated_at,
-            now() AS published_at
+            now() AS published_at,
+            ({org_addr_telehealth_expr})::boolean AS is_telehealth_only
           FROM {organization_table} AS organization
           JOIN LATERAL jsonb_array_elements(
                 COALESCE(organization.address_json::jsonb, '[]'::jsonb)
@@ -144,7 +146,8 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             {location_long_expr} AS long,
             'street'::varchar AS address_precision,
             COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at,
-            now() AS published_at
+            now() AS published_at,
+            ({role_loc_telehealth_expr})::boolean AS is_telehealth_only
           FROM {practitioner_role_table} AS role
           JOIN {practitioner_table} AS practitioner
             ON practitioner.source_id = role.source_id
@@ -242,7 +245,8 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
             {location_long_expr} AS long,
             'street'::varchar AS address_precision,
             COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at,
-            now() AS published_at
+            now() AS published_at,
+            ({affiliation_loc_telehealth_expr})::boolean AS is_telehealth_only
           FROM {affiliation_table} AS affiliation
           JOIN LATERAL (
               SELECT DISTINCT normalized_ref AS resource_id
@@ -322,7 +326,10 @@ ADDRESS_OVERLAY_INSERT_SQL_TEMPLATE = """
         long,
         address_precision,
         source_updated_at,
-        published_at
+        published_at,
+        BOOL_AND(COALESCE(is_telehealth_only, false)) OVER (
+            PARTITION BY source_id, npi, address_key
+        ) AS is_telehealth_only
       FROM (
             SELECT * FROM organization_address_rows
             UNION ALL
@@ -404,6 +411,7 @@ def _address_overlay_common_context(
         **monolith_override("overlay_location_ref_context", overlay_location_ref_context)(
             qt(schema, "provider_directory_healthcare_service")
         ),
+        **telehealth_overlay_sql_context(),
     }
 
 
@@ -549,7 +557,8 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
             NULL::numeric AS long,
             'street'::varchar AS address_precision,
             raw.source_updated_at,
-            now() AS published_at
+            now() AS published_at,
+            ({raw_addr_telehealth_expr})::boolean AS is_telehealth_only
           FROM raw_org_addresses AS raw
           JOIN org_address_keys AS keys
             ON keys.address_lookup_key = raw.address_lookup_key
@@ -662,7 +671,8 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
             NULL::numeric AS long,
             'street'::varchar AS address_precision,
             raw.source_updated_at,
-            now() AS published_at
+            now() AS published_at,
+            ({raw_addr_telehealth_expr})::boolean AS is_telehealth_only
           FROM raw_practitioner_addresses AS raw
           JOIN practitioner_address_keys AS keys
             ON keys.address_lookup_key = raw.address_lookup_key
@@ -725,7 +735,8 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                 {location_long_expr} AS long,
                 'street'::varchar AS address_precision,
                 COALESCE(role.updated_at, loc.updated_at, practitioner.updated_at) AS source_updated_at,
-                now() AS published_at
+                now() AS published_at,
+                ({role_loc_telehealth_expr})::boolean AS is_telehealth_only
               FROM {practitioner_role_table} AS role
               JOIN {practitioner_table} AS practitioner
                 ON practitioner.source_id = role.source_id
@@ -840,7 +851,8 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                 {location_long_expr} AS long,
                 'street'::varchar AS address_precision,
                 COALESCE(affiliation.updated_at, loc.updated_at, organization.updated_at) AS source_updated_at,
-                now() AS published_at
+                now() AS published_at,
+                COALESCE(loc.is_telehealth_only, false)::boolean AS is_telehealth_only
               FROM {affiliation_table} AS affiliation
               JOIN LATERAL (
                   SELECT DISTINCT NULLIF(regexp_replace(COALESCE(refs.raw_ref, ''), '^.*/', ''), '') AS resource_id
@@ -874,7 +886,8 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                           location.fax_number_digits::varchar AS fax_number_digits,
                           location.latitude::varchar AS latitude,
                           location.longitude::varchar AS longitude,
-                          location.updated_at AS updated_at
+                          location.updated_at AS updated_at,
+                          ({direct_loc_telehealth_expr})::boolean AS is_telehealth_only
                         FROM (
                             {component_affiliation_location_refs_sql}
                         ) AS location_ref
@@ -916,7 +929,8 @@ ADDRESS_OVERLAY_COMPONENT_INSERT_TEMPLATES = {
                           NULL::varchar AS fax_number_digits,
                           NULL::varchar AS latitude,
                           NULL::varchar AS longitude,
-                          organization.updated_at AS updated_at
+                          organization.updated_at AS updated_at,
+                          ({org_addr_telehealth_expr})::boolean AS is_telehealth_only
                         FROM jsonb_array_elements(
                             COALESCE(organization.address_json::jsonb, '[]'::jsonb)
                         ) WITH ORDINALITY AS addr(value, ordinal)

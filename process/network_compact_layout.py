@@ -37,6 +37,7 @@ OPTIONAL_ADDRESS_COLUMN_DEFAULTS: tuple[tuple[str, str], ...] = (
     ("fhir_payer_credit", "0::numeric(6,2)"),
     ("mrf_only_payer_credit", "0::numeric(6,2)"),
     ("is_hospital_facility", "FALSE::boolean"),
+    ("is_telehealth_only", "FALSE::boolean"),
     ("min_payer_npi_location_count", "NULL::integer"),
 )
 
@@ -123,6 +124,11 @@ class CompactNetworkLayout:
     def has_geo_search_source_count(self) -> bool:
         """Report whether the bound network_geo_search v3 receipt populates source_count."""
         return bool(self.geo_search is not None and getattr(self, "_geo_search_has_source_count", False))
+
+    @property
+    def has_geo_search_telehealth_only(self) -> bool:
+        """Report whether the bound network_geo_search v3 receipt populates is_telehealth_only."""
+        return bool(self.geo_search is not None and getattr(self, "_geo_search_has_telehealth_only", False))
 
     @property
     def has_geo_search_office_key(self) -> bool:
@@ -265,6 +271,7 @@ def replace_compact_layout_base(layout, base):
         "_geo_search_has_zip5_valid",
         "_geo_search_has_provider_facts",
         "_geo_search_has_source_count",
+        "_geo_search_has_telehealth_only",
         "_geo_search_has_office_key",
         "_city_search",
         "_network_search",
@@ -274,6 +281,34 @@ def replace_compact_layout_base(layout, base):
         if hasattr(layout, attr):
             object.__setattr__(updated, attr, getattr(layout, attr))
     return updated
+
+
+def _bind_geo_search_receipt_flags(
+    bound: CompactNetworkLayout,
+    search: dict,
+    validation: dict,
+    *,
+    v2_contract: str,
+    v3_contract: str,
+    geo_search_npi_current: bool,
+) -> None:
+    is_v3 = search.get("contract") == v3_contract
+    readiness = validation["serving_readiness"]
+    flags_by_attr = {
+        "_city_search": readiness.get("city_search") is True,
+        "_network_search": readiness.get("network_search") is True,
+        "_geo_search_has_office_key": readiness.get("geo_search_office_key") is True,
+        "_geo_search_has_address_scores": search.get("contract") in (v2_contract, v3_contract)
+        and search.get("scores_populated", True) is True,
+        "_geo_search_has_zip5_valid": is_v3 and search.get("zip5_valid_populated") is True,
+        "_geo_search_has_provider_facts": is_v3
+        and search.get("provider_facts_populated") is True
+        and bool(geo_search_npi_current),
+        "_geo_search_has_source_count": is_v3 and search.get("source_count_populated") is True,
+        "_geo_search_has_telehealth_only": is_v3 and search.get("telehealth_only_populated") is True,
+    }
+    for attr_name, flag_value in flags_by_attr.items():
+        object.__setattr__(bound, attr_name, flag_value)
 
 
 def bind_compact_geo_search_candidate(layout, candidate, *, geo_search_npi_current: bool = False):
@@ -290,43 +325,19 @@ def bind_compact_geo_search_candidate(layout, candidate, *, geo_search_npi_curre
     has_dict_nets = isinstance(serving_obj, dict) and serving_obj.get("office_dict_network_ids") is True
     bind_compact_slice_contract(layout, slice_contract_version(candidate), has_dict_network_ids=has_dict_nets)
     search = geo_search_receipt(candidate)
-    search_sources = None
-    if search is not None:
-        search_sources = _rotated_search_sources(search["sources"], layout, candidate)
+    search_sources = _rotated_search_sources(search["sources"], layout, candidate) if search is not None else None
     bound = bind_compact_geo_search(layout, geo_search_relation(candidate), sources=search_sources)
     if search is not None:
         validation = candidate["validation_json"]
         if isinstance(validation, str):
             validation = json.loads(validation)
-        object.__setattr__(bound, "_city_search", validation["serving_readiness"].get("city_search") is True)
-        object.__setattr__(bound, "_network_search", validation["serving_readiness"].get("network_search") is True)
-        object.__setattr__(
+        _bind_geo_search_receipt_flags(
             bound,
-            "_geo_search_has_office_key",
-            validation["serving_readiness"].get("geo_search_office_key") is True,
-        )
-        object.__setattr__(
-            bound,
-            "_geo_search_has_address_scores",
-            search.get("contract") in (GEO_SEARCH_V2_CONTRACT, GEO_SEARCH_V3_CONTRACT)
-            and search.get("scores_populated", True) is True,
-        )
-        object.__setattr__(
-            bound,
-            "_geo_search_has_zip5_valid",
-            search.get("contract") == GEO_SEARCH_V3_CONTRACT and search.get("zip5_valid_populated") is True,
-        )
-        object.__setattr__(
-            bound,
-            "_geo_search_has_provider_facts",
-            search.get("contract") == GEO_SEARCH_V3_CONTRACT
-            and search.get("provider_facts_populated") is True
-            and bool(geo_search_npi_current),
-        )
-        object.__setattr__(
-            bound,
-            "_geo_search_has_source_count",
-            search.get("contract") == GEO_SEARCH_V3_CONTRACT and search.get("source_count_populated") is True,
+            search,
+            validation,
+            v2_contract=GEO_SEARCH_V2_CONTRACT,
+            v3_contract=GEO_SEARCH_V3_CONTRACT,
+            geo_search_npi_current=geo_search_npi_current,
         )
     stats_descriptor = network_stats_receipt(candidate)
     return bind_compact_network_stats(

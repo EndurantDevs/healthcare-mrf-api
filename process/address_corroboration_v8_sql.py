@@ -197,6 +197,7 @@ def _stage_rows_keyed_cte_sql(
     *,
     has_entity_subtype_column: bool,
     has_second_line_column: bool,
+    has_telehealth_only_column: bool = False,
 ) -> str:
     """Build every building key before ``stage_rows_raw`` starts parsing units.
 
@@ -212,8 +213,10 @@ def _stage_rows_keyed_cte_sql(
         lateral_joins=bldg_joins,
         alias_prefix="stgbk",
     )
-    optional_columns = (", t.entity_subtype" if has_entity_subtype_column else "") + (
-        ", t.second_line" if has_second_line_column else ""
+    optional_columns = (
+        (", t.entity_subtype" if has_entity_subtype_column else "")
+        + (", t.second_line" if has_second_line_column else "")
+        + (", t.is_telehealth_only" if has_telehealth_only_column else "")
     )
     bldg_joins_sql = "\n          ".join(bldg_joins)
     return f"""
@@ -237,6 +240,7 @@ def stage_rows_cte_sql(
     *,
     has_entity_subtype_column: bool,
     has_second_line_column: bool = False,
+    has_telehealth_only_column: bool = False,
 ) -> str:
     """Build the V9 ``stage_rows_raw`` CTE with V4 building keys, compat_sig, and unit_norm."""
     entity_npi = "COALESCE(t.npi, t.inferred_npi)"
@@ -246,11 +250,13 @@ def stage_rows_cte_sql(
         f"t.entity_type = 'npi' AND {entity_npi} IS NOT NULL AND {shard_predicate}",
         has_entity_subtype_column=has_entity_subtype_column,
         has_second_line_column=has_second_line_column,
+        has_telehealth_only_column=has_telehealth_only_column,
     )
     canon_lateral, unit_norm_expr, is_mailbox_expr = v9.stage_canon_lateral_sql(
         db_schema, "t.first_line", "t.second_line" if has_second_line_column else "NULL::text"
     )
-    is_mail_expr = f"(COALESCE(LOWER(t.type), '') = 'mail' OR ({is_mailbox_expr}))"
+    telehealth_mail_clause = " OR COALESCE(t.is_telehealth_only, false)" if has_telehealth_only_column else ""
+    is_mail_expr = f"(COALESCE(LOWER(t.type), '') = 'mail' OR ({is_mailbox_expr}){telehealth_mail_clause})"
     compat_after_alias = alias_compat_sig_sql("computed.compat_sig", "computed.building_key", alias_key)
     state_expr = "NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '')"
     org_expr = (
@@ -277,7 +283,7 @@ def stage_rows_cte_sql(
           CROSS JOIN LATERAL (SELECT t.building_key, t.compat_sig) AS computed
           {canon_lateral}
           {alias_join}
-         WHERE computed.building_key IS NOT NULL OR LOWER(COALESCE(t.type, '')) = 'mail' OR ({is_mailbox_expr})
+         WHERE computed.building_key IS NOT NULL OR LOWER(COALESCE(t.type, '')) = 'mail' OR ({is_mailbox_expr}){telehealth_mail_clause}
     ),"""
 
 

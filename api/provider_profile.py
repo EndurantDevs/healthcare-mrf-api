@@ -188,6 +188,113 @@ def _canonicalize_profile_categories(
     )
 
 
+def _first_nonempty_line(raw_lines: Any) -> str | None:
+    if not isinstance(raw_lines, list):
+        return None
+    for line_entry in raw_lines:
+        if isinstance(line_entry, str) and line_entry.strip():
+            return line_entry
+    return None
+
+
+def _extract_profile_first_line(fact_body: Mapping[str, Any]) -> str | None:
+    addr = fact_body.get("address") if isinstance(fact_body.get("address"), Mapping) else fact_body
+    for field_name in ("first_line", "line1", "address_line_1", "street", "street_1"):
+        raw_line = addr.get(field_name)
+        if isinstance(raw_line, str) and raw_line.strip():
+            return raw_line
+    for container in (addr, fact_body):
+        first_line = _first_nonempty_line(container.get("address_lines")) or _first_nonempty_line(container.get("line"))
+        if first_line is not None:
+            return first_line
+    return None
+
+
+def _is_telehealth_profile_item(profile_item: Any) -> bool:
+    """Return True when a profile location/contact item is flagged or classified as telehealth-only."""
+    from process.telehealth_location_modality import is_telehealth_only_location
+
+    if not isinstance(profile_item, Mapping):
+        return False
+    if profile_item.get("is_telehealth_only") is True:
+        return True
+    fact_body = profile_item.get("value")
+    if not isinstance(fact_body, Mapping):
+        return False
+    if fact_body.get("is_telehealth_only") is True:
+        return True
+    first_line = _extract_profile_first_line(fact_body)
+    has_location_fields = (
+        any(fact_body.get(key) is not None for key in ("address", "address_lines", "physical_type_codes", "type_codes"))
+        or first_line is not None
+    )
+    if not has_location_fields:
+        return False
+    return is_telehealth_only_location(
+        physical_type_codes=fact_body.get("physical_type_codes"),
+        type_codes=fact_body.get("type_codes"),
+        name=fact_body.get("name"),
+        description=fact_body.get("description"),
+        first_line=first_line,
+    )
+
+
+def _filter_telehealth_profile_categories(categories: MutableMapping[str, Any]) -> None:
+    """Remove telehealth-only location facts from profile categories before canonicalization and pagination."""
+    for category_name in ("locations", "contact"):
+        group = categories.get(category_name)
+        if not isinstance(group, MutableMapping) or not isinstance(group.get("items"), list):
+            continue
+        group["items"] = [entry for entry in group["items"] if not _is_telehealth_profile_item(entry)]
+        if not group["items"] and group.get("availability") == "available":
+            group["availability"] = "unavailable"
+
+
+def _compose_profile_body(
+    npi: int,
+    state_projection: Mapping[str, Any] | None,
+    fhir_profile: Mapping[str, Any] | None,
+    options_by_name: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Compose profile categories with modality filtering, overview, pagination, and generation hash."""
+    if state_projection is None and fhir_profile is None:
+        return None
+    include_telehealth = bool(options_by_name.get("include_telehealth", False))
+    page_category = options_by_name.get("page_category")
+    profile, categories, language_availability = _initialize_composed_profile(npi, state_projection, fhir_profile)
+    _merge_fhir_profile_facts(categories, fhir_profile)
+    _append_fhir_sources(profile, fhir_profile)
+    if not include_telehealth:
+        _filter_telehealth_profile_categories(categories)
+    _canonicalize_profile_categories(categories, fhir_profile, language_availability)
+    _finalize_profile_categories(
+        profile,
+        npi,
+        categories,
+        options_by_name.get("requested_categories"),
+        bool(options_by_name.get("include_sensitive", False)),
+    )
+    profile.pop("overview", None)
+    overview = build_provider_profile_overview(profile, page_category)
+    if overview is not None:
+        profile["overview"] = overview
+    profile.pop("professional_summary", None)
+    professional_summary = _professional_summary(profile, page_category)
+    if professional_summary is not None:
+        profile["professional_summary"] = professional_summary
+    _paginate_profile_category(
+        profile,
+        page_category,
+        int(options_by_name.get("page_limit", 25)),
+        int(options_by_name.get("page_offset", 0)),
+    )
+    _deduplicate_profile_sources(profile)
+    if profile.get("generation_id"):
+        modality_tag = "include_telehealth=1" if include_telehealth else "include_telehealth=0"
+        profile["generation_id"] = hashlib.sha256(f"{profile['generation_id']}:{modality_tag}".encode()).hexdigest()
+    return profile
+
+
 def compose_provider_profile(
     npi: int,
     *,
@@ -199,39 +306,44 @@ def compose_provider_profile(
     page_limit: int = 25,
     page_offset: int = 0,
 ) -> dict[str, Any] | None:
-    """Merge FHIR and independently published assertions into one provider profile."""
-    if state_projection is None and fhir_profile is None:
-        return None
-    profile, categories, language_availability = _initialize_composed_profile(
+    """Merge FHIR and independently published assertions into one physical-default provider profile."""
+    return _compose_profile_body(
         npi,
         state_projection,
         fhir_profile,
+        {
+            "requested_categories": requested_categories,
+            "include_sensitive": include_sensitive,
+            "include_telehealth": False,
+            "page_category": page_category,
+            "page_limit": page_limit,
+            "page_offset": page_offset,
+        },
     )
-    _merge_fhir_profile_facts(categories, fhir_profile)
-    _append_fhir_sources(profile, fhir_profile)
-    _canonicalize_profile_categories(categories, fhir_profile, language_availability)
-    _finalize_profile_categories(
-        profile,
+
+
+def compose_modality_filtered_profile(
+    npi: int,
+    *,
+    include_telehealth: bool = False,
+    **profile_options_by_name: Any,
+) -> dict[str, Any] | None:
+    """Compose a provider profile honoring explicit include_telehealth modality opt-in."""
+    if not include_telehealth:
+        return compose_provider_profile(npi, **profile_options_by_name)
+    state_projection = profile_options_by_name.get("state_projection")
+    fhir_profile = profile_options_by_name.get("fhir_profile")
+    return _compose_profile_body(
         npi,
-        categories,
-        requested_categories,
-        include_sensitive,
+        state_projection,
+        fhir_profile,
+        {**profile_options_by_name, "include_telehealth": True},
     )
-    profile.pop("overview", None)
-    overview = build_provider_profile_overview(profile, page_category)
-    if overview is not None:
-        profile["overview"] = overview
-    profile.pop("professional_summary", None)
-    professional_summary = _professional_summary(profile, page_category)
-    if professional_summary is not None:
-        profile["professional_summary"] = professional_summary
-    _paginate_profile_category(profile, page_category, page_limit, page_offset)
-    _deduplicate_profile_sources(profile)
-    return profile
 
 
 def compose_source_filtered_profile(npi, min_address_sources, **profile_options_by_name):
     """Remove uncounted postal facts before the existing profile pagination."""
+    include_telehealth = bool(profile_options_by_name.pop("include_telehealth", False))
     state_projection = profile_options_by_name.get("state_projection")
     if state_projection is not None:
         state_projection = _without_uncounted_postal_addresses(state_projection)
@@ -243,7 +355,11 @@ def compose_source_filtered_profile(npi, min_address_sources, **profile_options_
     fhir_profile = profile_options_by_name.get("fhir_profile")
     if fhir_profile is not None:
         profile_options_by_name["fhir_profile"] = _without_uncounted_postal_addresses(fhir_profile)
-    profile = compose_provider_profile(npi, **profile_options_by_name)
+    profile = (
+        compose_modality_filtered_profile(npi, include_telehealth=True, **profile_options_by_name)
+        if include_telehealth
+        else compose_provider_profile(npi, **profile_options_by_name)
+    )
     if profile is not None:
         profile["generation_id"] = hashlib.sha256(
             f"{profile['generation_id']}:min_address_sources:{min_address_sources}".encode()

@@ -146,6 +146,7 @@ class CustomNetworkReadScope:
     has_bbox_indexes: bool = False
     has_npi_score_index: bool = False
     has_npi_index: bool = False
+    has_telehealth_only: bool = False
 
     def __post_init__(self) -> None:
         compact_identifier(self.base_schema)
@@ -476,25 +477,27 @@ async def _resolve_custom_index_flags(
     base_table: str,
     *,
     has_selected: bool,
-) -> tuple[bool, bool, bool, bool]:
+) -> tuple[bool, bool, bool, bool, bool]:
     if not (has_selected and callable(getattr(driver, "fetchrow", None))):
-        return True, False, False, False
+        return True, False, False, False, False
     from api.network_provider_only_scope import _resolve_po_base_index_capabilities
 
     has_bbox, has_npi_score, has_npi = await _resolve_po_base_index_capabilities(driver, base_schema, base_table)
+    col_sql = (
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = $1 AND table_name = $2 AND column_name = $3)"
+    )
     try:
-        has_inferred_npi = bool(
-            await driver.fetchval(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
-                "WHERE table_schema = $1 AND table_name = $2 AND column_name = 'inferred_npi')",
-                base_schema,
-                base_table,
-            )
-        )
+        has_inferred_npi = bool(await driver.fetchval(col_sql, base_schema, base_table, "inferred_npi"))
     except Exception:
         logger.debug("Falling back to inferred_npi enabled after column probe error.", exc_info=True)
         has_inferred_npi = True
-    return has_inferred_npi, has_bbox, has_npi_score, has_npi
+    try:
+        has_telehealth_only = bool(await driver.fetchval(col_sql, base_schema, base_table, "is_telehealth_only"))
+    except Exception:
+        logger.debug("Falling back to is_telehealth_only disabled after column probe error.", exc_info=True)
+        has_telehealth_only = False
+    return has_inferred_npi, has_bbox, has_npi_score, has_npi, has_telehealth_only
 
 
 async def resolve_custom_network_read_scope(
@@ -539,7 +542,7 @@ async def resolve_custom_network_read_scope(
             return None
 
     base_schema, base_table, custom_schema, custom_table = _manifest_base_relation(manifest)
-    has_inferred_npi, has_bbox, has_npi_score, has_npi = await _resolve_custom_index_flags(
+    has_inferred_npi, has_bbox, has_npi_score, has_npi, has_telehealth_only = await _resolve_custom_index_flags(
         driver, base_schema, base_table, has_selected=bool(selected_networks)
     )
     return CustomNetworkReadScope(
@@ -555,6 +558,7 @@ async def resolve_custom_network_read_scope(
         has_bbox_indexes=has_bbox,
         has_npi_score_index=has_npi_score,
         has_npi_index=has_npi,
+        has_telehealth_only=has_telehealth_only,
     )
 
 
@@ -902,6 +906,11 @@ def _custom_db_score_context(
     has_provider_proj: bool,
     score_ctx_cls: Any,
 ) -> Any:
+    has_telehealth_only = (
+        bool(context.provider_search is not None and getattr(context.provider_search, "has_telehealth_only", False))
+        if has_provider_proj
+        else ("is_telehealth_only" in context.unified_cols)
+    )
     return score_ctx_cls(
         min_score=context.min_score,
         is_score_explicit=context.score_explicit,
@@ -915,6 +924,7 @@ def _custom_db_score_context(
         has_facility_ownership=bool(
             context.provider_search is not None and context.provider_search.has_facility_ownership
         ),
+        has_telehealth_only=has_telehealth_only,
     )
 
 
@@ -924,9 +934,11 @@ async def _build_custom_db_geo_branch(
     hooks: CustomGeoBranchHooks,
 ) -> Any:
     from api.provider_geo_claims_sql import attach_claims_scope_to_nearby
-    from api.provider_geo_search import prepare_nearby_projection_filters
+    from api.provider_geo_search import prepare_nearby_projection_filters, usable_provider_geo_search_for_modality
     from api.provider_geo_sql import nearby_extra_clauses
 
+    db_provider_search = usable_provider_geo_search_for_modality(context.provider_search, context.unified_cols)
+    context = replace(context, provider_search=db_provider_search)
     pub_rel = custom_public_base_address_relation_sql(custom_scope)
     db_filters = list(context.base_extra_filters)
     npi_expr = custom_scope.effective_npi_expr("a")

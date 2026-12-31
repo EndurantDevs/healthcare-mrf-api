@@ -99,11 +99,12 @@ def _parse_detail_grouping_and_keys(args: Any) -> tuple[str, int | None, int, bo
     )
 
 
-def _parse_detail_flags_and_view(args: Any) -> dict[str, Any]:
+def _parse_detail_flags_and_view(args: Any, *, request: Any = None) -> dict[str, Any]:
     ep = npi_endpoint()
     minimum = ep.parse_min_address_sources(args)
     min_score, score_explicit = ep.parse_min_address_score_with_flag(args)
     is_strict_score = ep.is_strict_address_score(args)
+    include_telehealth = ep.is_telehealth_included(args, request=request)
     network_scope = ep.current_network_address_scope()
     should_force_address_update = ep._is_truthy_arg(args.get("force_address_update"), default=False)
     include_sources = ep._is_truthy_arg(args.get("include_sources"), default=False)
@@ -133,6 +134,7 @@ def _parse_detail_flags_and_view(args: Any) -> dict[str, Any]:
         "min_score": min_score,
         "score_explicit": score_explicit,
         "is_strict_score": is_strict_score,
+        "include_telehealth": include_telehealth,
         "network_scope": network_scope,
         "should_force_address_update": should_force_address_update,
         "include_sources": include_sources,
@@ -149,7 +151,7 @@ def _parse_detail_flags_and_view(args: Any) -> dict[str, Any]:
 
 def _parse_detail_request(request: Any, npi: Any, *, native_args: Any = None) -> DetailRequestOptions:
     args = request.args if native_args is None else native_args
-    flag_values = _parse_detail_flags_and_view(args)
+    flag_values = _parse_detail_flags_and_view(args, request=None if native_args is not None else request)
     address_grouping, address_limit, address_offset, include_address_total, address_key, address_site_key = (
         _parse_detail_grouping_and_keys(args)
     )
@@ -248,6 +250,7 @@ async def _resolve_detail_cache_state(
         cache_key += f":min_address_score={options.min_score}"
     if options.is_strict_score:
         cache_key += ":strict_address_score=1"
+    cache_key += f":include_telehealth={int(bool(options.include_telehealth))}"
     return is_enabled, cache_key
 
 
@@ -332,8 +335,12 @@ def _filter_and_score_detail_addresses(
     addresses = ep._rank_provider_locations(ep._dedupe_addresses_by_key(addresses))
     pre_score_addresses = addresses
     had_pre_score_addresses = bool(addresses)
-    addresses, score_fallback_floor = ep.apply_detail_score_filter(
-        addresses, options.min_score, explicit=options.score_explicit, strict=options.is_strict_score
+    addresses, score_fallback_floor = ep.apply_detail_telehealth_and_score_filter(
+        addresses,
+        options.min_score,
+        include_telehealth=options.include_telehealth,
+        explicit=options.score_explicit,
+        strict=options.is_strict_score,
     )
     po_detail_flags = (
         options.address_grouping == ep.ADDRESS_GROUPING_FLAT
@@ -400,7 +407,9 @@ async def _ensure_detail_authorized(
     has_provider_identity: bool,
 ) -> None:
     ep = npi_endpoint()
-    has_authorized_address = had_pre_score_addresses and bool(options.min_score) and not addresses
+    has_authorized_address = (
+        had_pre_score_addresses and (bool(options.min_score) or not options.include_telehealth) and not addresses
+    )
     if (
         options.minimum
         and not addresses

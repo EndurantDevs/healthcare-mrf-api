@@ -161,6 +161,7 @@ def _full_content_payload_sql(alias: str, member_id_expr: str, resource_id_expr:
         _text_or_null(f"{alias}.formatted_address_version"),
         _text_or_null(f"{alias}.formatted_address_source"),
         _text_or_null(f"{alias}.address_precision"),
+        _text_or_null(f"{alias}.is_telehealth_only"),
     )
     return f"concat_ws(chr(31), {', '.join(fields)})"
 
@@ -211,6 +212,7 @@ def _seeded_content_row_record_sql(alias: str) -> str:
         f"{alias}.formatted_address_version",
         f"{alias}.formatted_address_source",
         f"{alias}.address_precision",
+        f"({alias}.is_telehealth_only)::text",
         tag_kind,
         tag_res,
     )
@@ -1554,6 +1556,7 @@ def _full_sample_row_record_sql(alias: str) -> str:
         f"({alias}.published_at)::text",
         f"array_dims({alias}.{OVERLAY_MEMBER_COLUMN})",
         f"{alias}.{OVERLAY_MEMBER_COLUMN}",
+        f"({alias}.is_telehealth_only)::text",
     )
     return f"ROW({', '.join(fields)})"
 

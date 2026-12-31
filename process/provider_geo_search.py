@@ -68,6 +68,7 @@ ENTITY_TYPE_COLUMN = "entity_type_code"
 ADDRESS_SCORE_COLUMN = "address_score"
 ZIP5_VALID_COLUMN = "zip5_valid"
 SOURCE_COUNT_COLUMN = "source_count"
+TELEHEALTH_ONLY_COLUMN = "is_telehealth_only"
 DEFAULT_MIN_ADDRESS_SCORE = 45
 NPI_INDEX_SUFFIX = "_npi_def45"
 # Price pages read plan members by ZIP or state without a per-plan copy of provider addresses, at any score floor.
@@ -190,6 +191,15 @@ def geo_source_count_column_available(relation: str) -> str:
         "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
         f"WHERE attrelid = {relation} AND attname = '{SOURCE_COUNT_COLUMN}' "
         "AND attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.int4'::pg_catalog.regtype)"
+    )
+
+
+def geo_telehealth_only_column_available(relation: str) -> str:
+    """Check for the optional boolean is_telehealth_only column on a trusted regclass expression."""
+    return (
+        "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute "
+        f"WHERE attrelid = {relation} AND attname = '{TELEHEALTH_ONLY_COLUMN}' "
+        "AND attnum > 0 AND NOT attisdropped AND atttypid = 'pg_catalog.bool'::pg_catalog.regtype)"
     )
 
 
@@ -325,6 +335,7 @@ def _addresses_copy_plan_sql(
     uses_service_locations: bool,
     has_entity_type: bool,
     has_row_origin: bool,
+    has_telehealth_only: bool = False,
     available_office_cols: frozenset[str] | None,
 ) -> str:
     type_predicate = _address_type_predicate(uses_service_locations, has_entity_type)
@@ -342,6 +353,7 @@ def _addresses_copy_plan_sql(
     public_origin_clause = (
         "\n   AND COALESCE(a.row_origin, 'base') IN ('base', 'ptg_overlay')" if has_row_origin else ""
     )
+    telehealth_clause = "\n   AND NOT COALESCE(a.is_telehealth_only, false)" if has_telehealth_only else ""
     office_exprs = _optional_office_select_sql(available_office_cols)
     return f"""INSERT INTO {target_relation}
 SELECT {npi_select}, a.address_key, a.location_key, {entity_type_expr}, a.lat, a.long, a.state_name, a.state_code, a.type,
@@ -351,7 +363,7 @@ SELECT {npi_select}, a.address_key, a.location_key, {entity_type_expr}, a.lat, a
  WHERE {{block_range}}
    AND {npi_predicate}
    AND a.address_key IS NOT NULL
-   AND a.location_key IS NOT NULL{public_origin_clause}
+   AND a.location_key IS NOT NULL{public_origin_clause}{telehealth_clause}
    AND ((a.lat IS NOT NULL AND a.long IS NOT NULL AND COALESCE(a.address_precision, '') <> 'city_zip')
         OR COALESCE(a.zip5, LEFT(COALESCE(a.postal_code, ''), 5)) ~ '^[0-9]{{{{5}}}}$'{direct_npi_override})
    AND {type_predicate}"""
@@ -364,6 +376,7 @@ def _copy_plans(
     uses_service_locations: bool,
     has_entity_type: bool = True,
     has_row_origin: bool = False,
+    has_telehealth_only: bool = False,
     available_office_cols: frozenset[str] | None = None,
 ) -> list[tuple[str, str, str, CopyPace]]:
     """Return (live relation, alias, INSERT with a {block_range} placeholder, pace) for each copied input."""
@@ -374,6 +387,7 @@ def _copy_plans(
         uses_service_locations=uses_service_locations,
         has_entity_type=has_entity_type,
         has_row_origin=has_row_origin,
+        has_telehealth_only=has_telehealth_only,
         available_office_cols=available_office_cols,
     )
     return [
@@ -500,7 +514,8 @@ WITH {eligible_cte_prefix}primary_taxonomy AS (
            COALESCE(om.{OFFICE_KEY_COLUMN}, e.address_key) AS {OFFICE_KEY_COLUMN},
            (om.npi IS NOT NULL OR count(*) OVER (PARTITION BY e.npi, e.address_key) > 1)
                AS {SHARES_OFFICE_COLUMN},
-           om.{OFFICE_LOCATION_KEYS_COLUMN}
+           om.{OFFICE_LOCATION_KEYS_COLUMN},
+           false::boolean AS {TELEHEALTH_ONLY_COLUMN}
       FROM {eligible_source}
       CROSS JOIN zcta_flag
       LEFT JOIN primary_taxonomy ON primary_taxonomy.npi = e.npi
@@ -588,6 +603,7 @@ async def _is_current(connection, schema: str, *, uses_service_locations: bool) 
                    AND {geo_entity_type_column_available(current_relation)}
                    AND {geo_zip5_valid_column_available(current_relation)}
                    AND {geo_source_count_column_available(current_relation)}
+                   AND {geo_telehealth_only_column_available(current_relation)}
                    AND {geo_office_key_columns_available(current_relation)}
                    AND {geo_npi_index_available(current_relation, ZIP_INDEX_SUFFIX)}
                    AND {geo_npi_index_available(current_relation, STATE_INDEX_SUFFIX)})""",
@@ -665,6 +681,7 @@ async def _copy_in_block_ranges(connection, template: str, alias: str, blocks: i
 _ADDRESS_COLUMN_PROBES = {
     "entity_type": "attname = 'entity_type'",
     "row_origin": "attname = 'row_origin'",
+    TELEHEALTH_ONLY_COLUMN: f"attname = '{TELEHEALTH_ONLY_COLUMN}'",
 }
 
 
@@ -703,6 +720,7 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
     await connection.execute(create_office_map_table_sql(office_map))
     has_entity_type = await _has_address_column(connection, schema, "entity_type")
     has_row_origin = await _has_address_column(connection, schema, "row_origin")
+    has_telehealth_only = await _has_address_column(connection, schema, TELEHEALTH_ONLY_COLUMN)
     available_office_cols = await _available_optional_office_columns(connection, schema)
     for source_table, alias, template, pace in _copy_plans(
         schema,
@@ -710,6 +728,7 @@ async def _load_rows(connection, schema: str, load_table: str, *, uses_service_l
         uses_service_locations=uses_service_locations,
         has_entity_type=has_entity_type,
         has_row_origin=has_row_origin,
+        has_telehealth_only=has_telehealth_only,
         available_office_cols=available_office_cols,
     ):
         blocks = await connection.fetchval(
@@ -1164,6 +1183,7 @@ async def _finish_generation(
     await connection.execute(
         f"ALTER TABLE {relation} ALTER COLUMN {ZIP5_VALID_COLUMN} SET NOT NULL, "
         f"ALTER COLUMN {SOURCE_COUNT_COLUMN} SET NOT NULL, "
+        f"ALTER COLUMN {TELEHEALTH_ONLY_COLUMN} SET NOT NULL, "
         f"ALTER COLUMN {OFFICE_KEY_COLUMN} SET NOT NULL, "
         f"ALTER COLUMN {SHARES_OFFICE_COLUMN} SET NOT NULL"
     )

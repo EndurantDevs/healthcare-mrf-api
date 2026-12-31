@@ -482,6 +482,7 @@ def raw_materialize_select_address_sql(db_schema: str, array_join: str, *, defer
         date_added,
         place_id,
         address_key,
+        COALESCE(is_telehealth_only, false)::boolean AS is_telehealth_only,
         updated_at,
         updated_at AS last_seen_at
       FROM aggregated{array_join}{joined}{consensus_join};
@@ -529,6 +530,7 @@ def direct_materialize_select_sql(db_schema: str, *, defer_labels=False) -> str:
         date_added,
         place_id,
         address_key,
+        COALESCE(is_telehealth_only, false)::boolean AS is_telehealth_only,
         updated_at
       FROM aggregated{join_sql("aggregated")}{consensus_join};
     """

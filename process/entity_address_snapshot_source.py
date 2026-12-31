@@ -21,7 +21,7 @@ from types import SimpleNamespace
 from typing import Any, Mapping
 from uuid import UUID
 
-from sqlalchemy import Column, MetaData, select, text
+from sqlalchemy import Column, MetaData, Table, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 
 from db.models import AddressAliasV1
@@ -420,11 +420,20 @@ _LEGACY_SOURCE_CATALOG_SQL = text(
 )
 
 
-def _copy_model(model, has_payer_logits):
-    if not has_payer_logits:
+def _copy_model(model, has_payer_logits, *, has_telehealth_only=True):
+    if not has_payer_logits and has_telehealth_only:
         return model
-    table = model.__table__.to_metadata(MetaData())
-    table.append_column(Column("payer_positive_logits", JSONB))
+    if has_telehealth_only:
+        table = model.__table__.to_metadata(MetaData())
+    else:
+        table = Table(
+            model.__tablename__,
+            MetaData(),
+            *(col._copy() for col in model.__table__.columns if col.name != "is_telehealth_only"),
+            schema=model.__table__.schema,
+        )
+    if has_payer_logits:
+        table.append_column(Column("payer_positive_logits", JSONB))
     return SimpleNamespace(__table__=table, __tablename__=model.__tablename__)
 
 
@@ -440,6 +449,20 @@ async def _has_source_payer_logits(session, source_ref):
     if is_ordinary_jsonb is False:
         raise RuntimeError("entity-address source payer weights require ordinary jsonb")
     return is_ordinary_jsonb is True
+
+
+async def _has_source_telehealth_only(session, source_ref):
+    is_ordinary_bool = await session.scalar(
+        text(
+            "SELECT a.atttypid='pg_catalog.bool'::regtype AND a.attgenerated='' AND a.attidentity='' "
+            "FROM pg_attribute a WHERE a.attrelid=to_regclass(:relation) AND a.attnum>0 AND NOT a.attisdropped "
+            "AND a.attname='is_telehealth_only'"
+        ),
+        {"relation": source_ref},
+    )
+    if is_ordinary_bool is False:
+        raise RuntimeError("entity-address source telehealth flag requires ordinary boolean")
+    return is_ordinary_bool is True
 
 
 async def _legacy_source_catalog(session, capture):
@@ -475,8 +498,22 @@ async def _legacy_source_catalog(session, capture):
         has_payer_logits = "payer_positive_logits" in relation_record["columns"]
         if has_payer_logits and not await _has_source_payer_logits(session, source_ref):
             raise RuntimeError("entity-address source payer weights are unavailable")
+        has_telehealth_only = (
+            model is not entity_address_unified.EntityAddressUnified
+            or "is_telehealth_only" in relation_record["columns"]
+        )
+        if (
+            model is entity_address_unified.EntityAddressUnified
+            and has_telehealth_only
+            and not await _has_source_telehealth_only(session, source_ref)
+        ):
+            raise RuntimeError("entity-address source telehealth flag is unavailable")
         relation_records.append(
-            {"model": _copy_model(model, has_payer_logits), "source_ref": source_ref, **dict(relation_record)}
+            {
+                "model": _copy_model(model, has_payer_logits, has_telehealth_only=has_telehealth_only),
+                "source_ref": source_ref,
+                **dict(relation_record),
+            }
         )
     await _require_named_execution_catalog(
         session, tuple((capture.schema_name, model.__tablename__) for model in models)
@@ -796,6 +833,7 @@ async def _prepare_score_copy_models(session, models, source_schema, schema):
     """Match the candidate heap and copy projection to its pinned source layout."""
     source_ref = f'{_quoted_identifier(source_schema)}."entity_address_unified"'
     has_payer_logits = await _has_source_payer_logits(session, source_ref)
+    has_telehealth_only = await _has_source_telehealth_only(session, source_ref)
     if has_payer_logits:
         await session.execute(
             text(
@@ -803,7 +841,7 @@ async def _prepare_score_copy_models(session, models, source_schema, schema):
                 "ADD COLUMN payer_positive_logits jsonb"
             )
         )
-    return (_copy_model(models[0], has_payer_logits), *models[1:])
+    return (_copy_model(models[0], has_payer_logits, has_telehealth_only=has_telehealth_only), *models[1:])
 
 
 async def _clone_set_validated_source(session, capture, schema, *, source_copy, copy_deadline, on_precreated):

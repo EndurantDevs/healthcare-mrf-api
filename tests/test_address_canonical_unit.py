@@ -1714,7 +1714,7 @@ def test_entity_address_unified_can_inline_source_evidence():
 
 
 def test_entity_address_unified_excludes_mail_rows_from_multi_source_evidence():
-    """Mailing rows must not donate or inherit cross-type source corroboration."""
+    """Mailing rows participate in modality voting without donating or inheriting source corroboration."""
     evidence_table = entity_address_unified._evidence_stage_table_name("entity_address_unified_stage")
     load_sql = entity_address_unified._load_multi_source_evidence_base_sql(
         "mrf",
@@ -1722,7 +1722,23 @@ def test_entity_address_unified_excludes_mail_rows_from_multi_source_evidence():
         evidence_table,
         evidence_shards=8,
     )
-    assert "AND COALESCE(LOWER(t.type), '') <> 'mail'" in load_sql
+    insert_sql = entity_address_unified._insert_multi_source_evidence_shard_sql(
+        "mrf",
+        "entity_address_unified_stage",
+        evidence_table,
+        evidence_shards=8,
+        evidence_shard=0,
+    )
+    apply_sql = entity_address_unified._apply_multi_source_evidence_sql(
+        "mrf",
+        "entity_address_unified_stage",
+        evidence_table,
+        evidence_shard=0,
+    )
+    assert "(COALESCE(LOWER(t.type), '') = 'mail')::boolean AS is_mail_type" in load_sql
+    assert "FILTER (WHERE NOT k.is_mail_type)" in insert_sql
+    assert "WHEN e.is_mail_type THEN t.address_sources" in apply_sql
+    assert "WHEN e.is_mail_type THEN t.source_record_ids" in apply_sql
 
 
 def test_entity_address_unified_retains_provider_directory_record_ids_when_aggregation_disabled(monkeypatch):
@@ -2456,9 +2472,12 @@ def _assert_evidence_stage_location_key_contract(apply_sql, evidence_table, inde
     assert "t.checksum =" not in apply_sql
     assert "IS DISTINCT FROM e.evidence_sources" in apply_sql
     assert "IS DISTINCT FROM e.evidence_record_ids" in apply_sql
-    assert "source_count = COALESCE(CARDINALITY(e.evidence_sources), 0)::int" in apply_sql
-    assert "independent_source_count = COALESCE(CARDINALITY(e.evidence_sources), 0)::int" in apply_sql
-    assert "multi_source_confirmed = COALESCE(CARDINALITY(e.evidence_sources), 0) > 1" in apply_sql
+    assert "WHEN e.is_mail_type THEN t.source_count" in apply_sql
+    assert "WHEN e.is_mail_type THEN t.independent_source_count" in apply_sql
+    assert "WHEN e.is_mail_type THEN t.multi_source_confirmed" in apply_sql
+    assert "ELSE COALESCE(CARDINALITY(e.evidence_sources), 0)::int" in apply_sql
+    assert "ELSE COALESCE(CARDINALITY(e.evidence_sources), 0) > 1" in apply_sql
+    assert "is_telehealth_only = e.evidence_telehealth_only" in apply_sql
 
 
 def test_entity_address_unified_evidence_stage_updates_by_location_key():

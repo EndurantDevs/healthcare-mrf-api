@@ -57,6 +57,7 @@ def source_records():
             address_source="nppes" if ordinal == 1 else "provider_directory_fhir",
             source_record_id=f"provider_directory_fhir:practitioner_role:source-example:role-{ordinal}",
             address_key="00000000-0000-4000-8000-000000000001" if ordinal < 3 else None,
+            is_telehealth_only=False,
         )
         if ordinal == 3:
             values_by_field.update(first_line=" K Street ", city_name="İstanbul", telephone_number="3125550102\u2003x7")
@@ -97,6 +98,7 @@ def source_columns_sql():
             "address_source varchar",
             "source_record_id varchar",
             "address_key uuid",
+            "is_telehealth_only boolean",
         ]
     )
 

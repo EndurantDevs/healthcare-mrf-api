@@ -492,6 +492,7 @@ class FhirOverlayExportConfig:
     has_overlay_published_at: bool = False
     has_dataset_acquisition_root: bool = False
     has_second_line_column: bool = False
+    has_overlay_telehealth_only: bool = False
     named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
     ctid_predicate: str | None = None
     precomputed_superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
@@ -513,6 +514,7 @@ class FhirCorroborationSqlConfig:
     has_overlay_published_at: bool = False
     has_dataset_acquisition_root: bool = False
     has_second_line_column: bool = False
+    has_overlay_telehealth_only: bool = False
     named_dataset_headers: tuple[EndpointDatasetHeader, ...] = ()
     ctid_predicate: str | None = None
     precomputed_superseded_sources: tuple[tuple[str, str, Any], ...] | None = None
@@ -557,6 +559,7 @@ class ShardCorroborationSqlConfig:
     has_second_line_column: bool = False
     has_npi_registry_dates: bool = False
     has_npi_taxonomy_table: bool = False
+    has_telehealth_only_column: bool = False
     recent_cutoff_iso: str | None = None
     stale_primary_cutoff_iso: str | None = None
     recent_12m_cutoff_iso: str | None = None
@@ -1436,6 +1439,7 @@ def copy_stage_export_sql(
     has_entity_subtype_column: bool = False,
     has_second_line_column: bool = False,
     has_npi_registry_dates: bool = False,
+    has_telehealth_only_column: bool = False,
     ctid_predicate: str | None = None,
 ) -> str:
     """SELECT used with PostgreSQL COPY TO STDOUT for the Rust V10 binary ``--stage`` input."""
@@ -1445,6 +1449,11 @@ def copy_stage_export_sql(
     aff = _affected_npi_join_sql(db_schema, affected_group_table, "aff", entity_npi)
     second_line_col = "t.second_line" if has_second_line_column else "NULL::text AS second_line"
     subtype_col = "t.entity_subtype" if has_entity_subtype_column else "NULL::text AS entity_subtype"
+    type_col = (
+        "CASE WHEN COALESCE(t.is_telehealth_only, false) THEN 'mail'::varchar ELSE t.type END AS type"
+        if has_telehealth_only_column
+        else "t.type"
+    )
     npi_join = (
         f"\n      LEFT JOIN {db_schema}.npi AS n ON n.npi = {entity_npi}::bigint" if has_npi_registry_dates else ""
     )
@@ -1463,7 +1472,7 @@ def copy_stage_export_sql(
         COALESCE(NULLIF(t.zip5, ''), t.postal_code) AS postal_code,
         t.premise_key,
         t.address_key,
-        t.type,
+        {type_col},
         COALESCE(t.address_source_mask, 0) AS address_source_mask,
         to_char(t.date_added::date, 'YYYY-MM-DD') AS date_added,
         NULLIF(UPPER(LEFT(BTRIM(COALESCE(NULLIF(t.state_code, ''), t.state_name, '')), 2)), '') AS state_code,
@@ -1843,6 +1852,9 @@ def fhir_overlay_export_sql(db_schema: str, config: FhirOverlayExportConfig) -> 
         superseded = _superseded_sources_not_exists_sql(has_overlay_published_at=config.has_overlay_published_at)
     cte_prefix = ("\n    WITH " + ",\n    ".join(cte_parts)) if cte_parts else ""
     ctid_clause = f"\n       AND ({config.ctid_predicate})" if config.ctid_predicate else ""
+    telehealth_clause = (
+        "\n       AND NOT COALESCE(overlay.is_telehealth_only, false)" if config.has_overlay_telehealth_only else ""
+    )
     return f"""{cte_prefix}
     SELECT
         overlay.npi::bigint,
@@ -1853,7 +1865,7 @@ def fhir_overlay_export_sql(db_schema: str, config: FhirOverlayExportConfig) -> 
         overlay.address_key,
         overlay.source_id
       FROM {db_schema}.{config.overlay_table} AS overlay{aff}
-     WHERE overlay.npi IS NOT NULL{ctid_clause}{superseded}
+     WHERE overlay.npi IS NOT NULL{telehealth_clause}{ctid_clause}{superseded}
     """
 
 
@@ -2134,12 +2146,15 @@ def fhir_observations(db_schema: str, config: FhirCorroborationSqlConfig) -> Pay
         else "overlay.address_key"
     )
     has_fp_col = config.has_source_table and config.has_first_party_operator_column
+    telehealth_filter = (
+        "\n       AND NOT COALESCE(overlay.is_telehealth_only, false)" if config.has_overlay_telehealth_only else ""
+    )
     return PayerObservations(
         "f",
         "overlay",
         src_cte,
         f"{db_schema}.{config.overlay_table} AS overlay {affected_join} {source_join}",
-        stale_endpoint_filter + superseded_run_filter,
+        stale_endpoint_filter + superseded_run_filter + telehealth_filter,
         fallback_uuid,
         parent_fields,
         address_key_expr="overlay.address_key",
@@ -2536,6 +2551,7 @@ def _shard_stage_rows_cte_sql(db_schema: str, stage_table: str, config: ShardCor
         alias_clause,
         has_entity_subtype_column=config.has_entity_subtype_column,
         has_second_line_column=config.has_second_line_column,
+        has_telehealth_only_column=config.has_telehealth_only_column,
     )
 
 
@@ -2699,6 +2715,7 @@ def apply_payer_corroboration_shard_sql(
             _alias_lookup_sql(db_schema, config.alias_table, entity_npi),
             has_entity_subtype_column=config.has_entity_subtype_column,
             has_second_line_column=config.has_second_line_column,
+            has_telehealth_only_column=config.has_telehealth_only_column,
         ),
         *_shard_scoring_ctes_sql(db_schema, corrob_table, config, consts, stats_by_key),
         v11.gls_scoring_and_loo_ctes_sql(geo_logit_sql, consts),

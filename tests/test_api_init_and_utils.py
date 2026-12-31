@@ -41,47 +41,44 @@ EXPECTED_PUBLIC_BLUEPRINT_NAMES = {
 }
 
 
+class _FakeSanicApp:
+    def __init__(self):
+        self.config = {}
+        self.ctx = types.SimpleNamespace()
+        self.registered = None
+        self.registered_blueprints = []
+        self.registered_middleware = []
+        self.listeners = {}
+
+    def listener(self, event):
+        def decorator(func):
+            self.listeners[event] = func
+            return func
+
+        return decorator
+
+    signal = listener
+
+    def middleware(self, _phase):
+        return lambda func: func
+
+    def register_middleware(self, middleware, phase):
+        self.registered_middleware.append((middleware, phase))
+
+    def blueprint(self, group, **_options):
+        self.registered = group
+        self.registered_blueprints.append(group)
+
+
 def test_init_api_registers_group(monkeypatch):
     """Register the grouped public API blueprint once."""
     calls_by_name = {}
-
     fake_db = types.SimpleNamespace(init_app=lambda app: calls_by_name.setdefault("init", True))
     api_module = importlib.import_module("api.__init__")
     monkeypatch.setattr(api_module, "db", fake_db)
     monkeypatch.setitem(init_api.__globals__, "db", fake_db)
 
-    class FakeApp:
-        def __init__(self):
-            self.config = {}
-            self.ctx = types.SimpleNamespace()
-            self.registered = None
-            self.registered_blueprints = []
-            self.registered_middleware = []
-            self.listeners = {}
-
-        def listener(self, event):
-            def decorator(func):
-                self.listeners[event] = func
-                return func
-
-            return decorator
-
-        signal = listener
-
-        def middleware(self, _phase):
-            def decorator(func):
-                return func
-
-            return decorator
-
-        def register_middleware(self, middleware, phase):
-            self.registered_middleware.append((middleware, phase))
-
-        def blueprint(self, group, **_options):
-            self.registered = group
-            self.registered_blueprints.append(group)
-
-    app = FakeApp()
+    app = _FakeSanicApp()
     init_api(app)
     assert calls_by_name["init"] is True
     assert {"http.lifecycle.handle", "http.lifecycle.response"} <= app.listeners.keys()
@@ -92,6 +89,7 @@ def test_init_api_registers_group(monkeypatch):
         (init_api.__globals__["add_runtime_identity_headers"], "response"),
         (init_api.__globals__["acknowledge_address_source_filter"], "response"),
         (init_api.__globals__["acknowledge_address_score_filter"], "response"),
+        (init_api.__globals__["acknowledge_telehealth_filter"], "response"),
         (private_catalog_response, "response"),
     ]
     assert hasattr(app.registered, "blueprints")

@@ -105,6 +105,7 @@ _PROMOTED_SELECT_COLUMNS: tuple[str, ...] = (
     "fhir_payer_credit",
     "mrf_only_payer_credit",
     "is_hospital_facility",
+    "is_telehealth_only",
     "min_payer_npi_location_count",
     "address_sources",
     "source_record_ids",
@@ -275,11 +276,19 @@ def _base_origin_predicate_sql(scope: Any, alias: str = "a") -> str:
     return f" AND COALESCE({alias}.row_origin, 'base') IN ('base', 'ptg_overlay')"
 
 
+def _base_telehealth_exclusion_sql(scope: Any, alias: str = "a") -> str:
+    if "is_telehealth_only" not in _available_base_columns(scope):
+        return ""
+    return f" AND NOT COALESCE({alias}.is_telehealth_only, false)"
+
+
 def _is_custom_origin(address: Mapping[str, Any]) -> bool:
     return str(address.get("row_origin") or "").strip().lower() == "network_custom"
 
 
 def _is_public_base_street_row(address: Mapping[str, Any]) -> bool:
+    if address.get("is_telehealth_only"):
+        return False
     origin = str(address.get("row_origin") or "base").strip().lower()
     if origin not in _PUBLIC_ORIGINS:
         return False
@@ -467,11 +476,12 @@ async def _fetch_public_base_by_keys(
         return {}
     select_cols = _model_select_columns_sql(scope, "a")
     origin_pred = _base_origin_predicate_sql(scope, "a")
+    telehealth_excl = _base_telehealth_exclusion_sql(scope, "a")
     shadow_excl = _custom_shadow_exclusion_sql(scope, "a")
     common_tail = (
         " AND a.type IN ('primary', 'secondary', 'practice', 'site')"
         " AND (a.address_precision IS NULL OR LOWER(BTRIM(a.address_precision)) = 'street')"
-        f"{origin_pred}{shadow_excl}"
+        f"{origin_pred}{telehealth_excl}{shadow_excl}"
     )
     branches = [
         f"SELECT {select_cols} FROM {base_rel_sql} AS a"
@@ -502,7 +512,9 @@ def _public_site_lookup_query_sql(scope: Any, base_rel_sql: str) -> str:
     common_tail = (
         " AND a.type IN ('primary', 'secondary', 'practice', 'site')"
         " AND (a.address_precision IS NULL OR LOWER(BTRIM(a.address_precision)) = 'street')"
-        f"{_base_origin_predicate_sql(scope, 'a')}{_custom_shadow_exclusion_sql(scope, 'a')}"
+        f"{_base_origin_predicate_sql(scope, 'a')}"
+        f"{_base_telehealth_exclusion_sql(scope, 'a')}"
+        f"{_custom_shadow_exclusion_sql(scope, 'a')}"
     )
     branches = [
         f"SELECT {select_cols} FROM {base_rel_sql} AS a"

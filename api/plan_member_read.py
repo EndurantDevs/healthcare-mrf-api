@@ -37,6 +37,7 @@ from api.plan_scope_selection import (
 from api.provider_geo_search import request_geo_search
 from api.provider_profile_snapshot import provider_directory_read_snapshot, provider_geo_read_snapshot
 from api.provider_search_sql import plan_release_npi_scope, session_bind_cache_id
+from api.telehealth_filter import parse_include_telehealth_with_flag, telehealth_modality_sql
 from db.connection import has_reader_session
 
 _HEADERS = {"Cache-Control": "private, no-store"}
@@ -114,13 +115,8 @@ def detail_cache_hit_response(
 
 
 def _is_unfiltered_plan_page(query: PlanMemberQuery) -> bool:
-    """Return whether a member page needs no office-level filter predicates."""
-    return query.membership_level == "provider" or (
-        query.location_id is None
-        and not query.is_spatial
-        and query.min_address_sources == 0
-        and query.min_address_score == 0
-    )
+    """Return whether a member page needs no office-level eligibility predicates."""
+    return query.membership_level == "provider"
 
 
 _TEXT_LIMITS = {
@@ -160,6 +156,7 @@ class PlanMemberQuery:
     radius_miles: float | None = None
     min_address_sources: int = 0
     min_address_score: int = 0
+    include_telehealth: bool = False
     healthporta_plan_ids: tuple[str, ...] = ()
 
     @property
@@ -264,12 +261,45 @@ def _extract_member_plan_selectors(raw_by_name: dict[str, list[str]]) -> tuple[s
     return ",".join(release_ids), plan_ids
 
 
+def _is_plan_telehealth_included(raw_by_name: dict[str, list[str]]) -> bool:
+    if "include_telehealth" not in raw_by_name:
+        return False
+    try:
+        return parse_include_telehealth_with_flag({"include_telehealth": raw_by_name["include_telehealth"][0]})[0]
+    except sanic.exceptions.InvalidUsage as error:
+        raise PlanMemberRequestError("plan_member_request_invalid") from error
+
+
+def _validate_plan_membership_filters(
+    raw_by_name: dict[str, list[str]],
+    *,
+    is_detail: bool,
+    membership_level: str,
+    min_sources: int,
+    min_score: int,
+    include_telehealth: bool,
+) -> None:
+    has_spatial = bool(set(raw_by_name) & {"lat", "long", "radius_miles"})
+    has_office_only = bool(
+        is_detail
+        or min_sources
+        or min_score
+        or include_telehealth
+        or set(raw_by_name) & {"location_id", "lat", "long", "radius_miles"}
+    )
+    if (
+        membership_level not in {"office", "provider"}
+        or (membership_level == "provider" and has_office_only)
+        or (include_telehealth and has_spatial)
+    ):
+        raise PlanMemberRequestError("plan_member_request_invalid")
+
+
 def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
     """Validate strict query boundaries before opening a database snapshot."""
     query_string = getattr(request, "query_string", "") or ""
     if getattr(request, "body", b"") or len(query_string.encode("utf-8")) > 4096:
         raise PlanMemberRequestError("plan_member_request_invalid")
-    plan_selector_names = set(ALL_PLAN_SCOPE_PARAM_NAMES)
     scalar_param_names = {
         "membership_level",
         "location_id",
@@ -278,10 +308,11 @@ def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
         "radius_miles",
         "min_address_sources",
         "min_address_score",
+        "include_telehealth",
     }
     if not is_detail:
         scalar_param_names.update(("limit", "offset"))
-    allowed_param_names = plan_selector_names | scalar_param_names
+    allowed_param_names = set(ALL_PLAN_SCOPE_PARAM_NAMES) | scalar_param_names
     try:
         raw_by_name = parse_qs(
             query_string,
@@ -299,11 +330,15 @@ def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
     membership_level = raw_by_name.get("membership_level", ["office"])[0]
     min_sources = _decimal(raw_by_name.get("min_address_sources", ["0"])[0], 0, 2147483647)
     min_score = _decimal(raw_by_name.get("min_address_score", ["0"])[0], 0, 100)
-    if membership_level not in {"office", "provider"} or (
-        membership_level == "provider"
-        and (is_detail or min_sources or min_score or set(raw_by_name) & {"location_id", "lat", "long", "radius_miles"})
-    ):
-        raise PlanMemberRequestError("plan_member_request_invalid")
+    include_telehealth = _is_plan_telehealth_included(raw_by_name)
+    _validate_plan_membership_filters(
+        raw_by_name,
+        is_detail=is_detail,
+        membership_level=membership_level,
+        min_sources=min_sources,
+        min_score=min_score,
+        include_telehealth=include_telehealth,
+    )
     location_id, lat, long, radius_miles = _parse_office_filters(raw_by_name, min_sources, min_score)
     return PlanMemberQuery(
         plan_release_id=plan_release_id,
@@ -316,6 +351,7 @@ def _parse_query(request: Any, *, is_detail: bool) -> PlanMemberQuery:
         radius_miles=radius_miles,
         min_address_sources=min_sources,
         min_address_score=min_score,
+        include_telehealth=include_telehealth,
         healthporta_plan_ids=healthporta_plan_ids,
     )
 
@@ -366,7 +402,13 @@ def _hex64_location_key_sql(alias: str) -> str:
     )
 
 
-def _office_where_sql(query: PlanMemberQuery, *, alias: str = "c", include_spatial: bool = True) -> str:
+def _office_where_sql(
+    query: PlanMemberQuery,
+    *,
+    alias: str = "c",
+    include_spatial: bool = True,
+    has_telehealth_only: bool = True,
+) -> str:
     clauses = [
         f"{alias}.type IN {_SERVICE_TYPES_SQL}",
         f"{alias}.address_key IS NOT NULL",
@@ -383,8 +425,15 @@ def _office_where_sql(query: PlanMemberQuery, *, alias: str = "c", include_spati
         )
     if query.min_address_sources > 0:
         clauses.append(f"{alias}.source_count >= :min_address_sources")
-    if query.min_address_score > 0:
-        clauses.append(f"{alias}.confidence_score >= :min_address_score")
+    physical_score_sql = f"{alias}.confidence_score >= :min_address_score" if query.min_address_score > 0 else "TRUE"
+    modality_sql = telehealth_modality_sql(
+        alias,
+        include_telehealth=not query.is_spatial and query.include_telehealth,
+        physical_score_sql=physical_score_sql,
+        has_telehealth_column=has_telehealth_only,
+    )
+    if modality_sql != "TRUE":
+        clauses.append(modality_sql)
     return " AND ".join(clauses)
 
 
@@ -412,14 +461,19 @@ def _spatial_page_npis_sql(
     plan_cte: str,
     address_table: str,
     geo_search: Any | None,
+    *,
+    has_address_telehealth_only: bool = True,
 ) -> str:
     """Build hash-forced spatial intersection against plan members."""
+    geo_has_telehealth = bool(getattr(geo_search, "has_telehealth_only", False))
     if (
         geo_search is not None
         and query.min_address_sources == 0
         and (query.min_address_score == 0 or geo_search.has_address_score)
+        and (not has_address_telehealth_only or geo_has_telehealth)
     ):
         score_clause = "AND a.address_score >= :min_address_score" if query.min_address_score > 0 else ""
+        telehealth_clause = "AND NOT COALESCE(a.is_telehealth_only, false)" if geo_has_telehealth else ""
         spatial_hits = f"""SELECT DISTINCT a.npi
               FROM {geo_search.table_sql} AS a
              WHERE ST_DWithin(a.geo, {_GEO_CENTER}, {_GEO_RADIUS})
@@ -427,9 +481,10 @@ def _spatial_page_npis_sql(
                AND a.address_key <> '{_ZERO_UUID}'::uuid
                AND {_hex64_location_key_sql("a")}
                {score_clause}
+               {telehealth_clause}
                AND EXISTS (SELECT 1 FROM plan_members)"""
     else:
-        office_where = _office_where_sql(query, alias="c")
+        office_where = _office_where_sql(query, alias="c", has_telehealth_only=has_address_telehealth_only)
         spatial_hits = f"""SELECT DISTINCT COALESCE(c.npi, c.inferred_npi) AS npi
               FROM {address_table} AS c
              WHERE {office_where}
@@ -453,58 +508,53 @@ def _spatial_page_npis_sql(
     """
 
 
+def _page_summary_select_sql(cte_name: str) -> str:
+    return (
+        f"SELECT (SELECT COUNT(*) FROM {cte_name}) AS total_count, "
+        f"ARRAY(SELECT npi FROM {cte_name} ORDER BY npi LIMIT :limit OFFSET :offset) AS page_npis"
+    )
+
+
 def _page_npis_sql(
     query: PlanMemberQuery,
     plan_member_sql: str,
     address_table: str,
     geo_search: Any | None,
+    *,
+    has_address_telehealth_only: bool = True,
 ) -> str:
     """Choose the fastest exact count + page-NPI statement for the requested filters."""
     is_unfiltered = _is_unfiltered_plan_page(query)
     order_clause = "\n         ORDER BY npi" if is_unfiltered else ""
-    plan_cte = f"""plan_members AS MATERIALIZED (
-        SELECT DISTINCT npi
-          FROM ({plan_member_sql}) AS _plan_scope
-         WHERE npi IS NOT NULL{order_clause}
-    )"""
+    plan_cte = (
+        f"plan_members AS MATERIALIZED (\n"
+        f"        SELECT DISTINCT npi FROM ({plan_member_sql}) AS _plan_scope WHERE npi IS NOT NULL{order_clause}\n    )"
+    )
     if is_unfiltered:
-        return f"""
-        WITH {plan_cte}
-        SELECT (SELECT COUNT(*) FROM plan_members) AS total_count,
-               ARRAY(SELECT npi FROM plan_members ORDER BY npi LIMIT :limit OFFSET :offset) AS page_npis
-        """
+        return f"WITH {plan_cte}\n        {_page_summary_select_sql('plan_members')}"
+    if query.is_spatial:
+        return _spatial_page_npis_sql(
+            query, plan_cte, address_table, geo_search, has_address_telehealth_only=has_address_telehealth_only
+        )
     provider_npi = "COALESCE(c.npi, c.inferred_npi)"
     if query.location_id is not None:
-        office_where = _office_where_sql(query, alias="c")
-        return f"""
-        WITH {plan_cte},
-        matched_npis AS MATERIALIZED (
-            SELECT DISTINCT {provider_npi} AS npi
-              FROM {address_table} AS c
-             WHERE {office_where}
-               AND {provider_npi} IN (SELECT npi FROM plan_members)
+        office_where = _office_where_sql(query, alias="c", has_telehealth_only=has_address_telehealth_only)
+        matched_body = (
+            f"SELECT DISTINCT {provider_npi} AS npi FROM {address_table} AS c "
+            f"WHERE {office_where} AND {provider_npi} IN (SELECT npi FROM plan_members)"
         )
-        SELECT (SELECT COUNT(*) FROM matched_npis) AS total_count,
-               ARRAY(SELECT npi FROM matched_npis ORDER BY npi LIMIT :limit OFFSET :offset) AS page_npis
-        """
-    if query.is_spatial:
-        return _spatial_page_npis_sql(query, plan_cte, address_table, geo_search)
-    office_where = _office_where_sql(query, alias="c", include_spatial=False)
-    return f"""
-    WITH {plan_cte},
-    matched_npis AS MATERIALIZED (
-        SELECT pm.npi
-          FROM plan_members AS pm
-         WHERE EXISTS (
-             SELECT 1
-               FROM {address_table} AS c
-              WHERE {provider_npi} = pm.npi
-                AND {office_where}
-         )
+    else:
+        office_where = _office_where_sql(
+            query, alias="c", include_spatial=False, has_telehealth_only=has_address_telehealth_only
+        )
+        matched_body = (
+            f"SELECT pm.npi FROM plan_members AS pm WHERE EXISTS ("
+            f"SELECT 1 FROM {address_table} AS c WHERE {provider_npi} = pm.npi AND {office_where})"
+        )
+    return (
+        f"WITH {plan_cte}, matched_npis AS MATERIALIZED ({matched_body})\n"
+        f"        {_page_summary_select_sql('matched_npis')}"
     )
-    SELECT (SELECT COUNT(*) FROM matched_npis) AS total_count,
-           ARRAY(SELECT npi FROM matched_npis ORDER BY npi LIMIT :limit OFFSET :offset) AS page_npis
-    """
 
 
 def _build_office_entry(office_record: Any, location_id: str, location_key: str) -> dict[str, Any]:
@@ -545,11 +595,13 @@ async def _hydrate_offices_by_npi(
     npis: list[int],
     query: PlanMemberQuery,
     params_by_name: dict[str, Any],
+    *,
+    has_address_telehealth_only: bool = True,
 ) -> tuple[dict[int, list[dict[str, Any]]], dict[int, str | None]]:
     """Fetch bounded, deduplicated offices for one page of plan-member NPIs."""
     if not npis:
         return {}, {}
-    office_where = _office_where_sql(query, alias="c")
+    office_where = _office_where_sql(query, alias="c", has_telehealth_only=has_address_telehealth_only)
     sql = _hydrate_offices_sql(address_table, office_where)
     office_records = (await session.execute(text(sql), {**params_by_name, "page_npis": npis})).mappings().all()
     offices_by_npi: dict[int, list[dict[str, Any]]] = {npi: [] for npi in npis}
@@ -641,12 +693,33 @@ async def _read_single_snapshot_page_summary(
     return total_count, [int(npi_value) for npi_value in (summary["page_npis"] or ())]
 
 
+def _provider_level_page_document(query: PlanMemberQuery, total_count: int, page_npis: list[int]) -> dict[str, Any]:
+    return {
+        "membership_level": "provider",
+        **_release_metadata_fields(query.plan_release_id),
+        "total_count": total_count,
+        "limit": query.limit,
+        "offset": query.offset,
+        "has_more": total_count > query.offset + query.limit,
+        "providers": [
+            {
+                "provider_system": "npi",
+                "provider_id": f"{npi_value:010d}",
+                "display_name": None,
+                "npi": npi_value,
+            }
+            for npi_value in page_npis
+        ],
+    }
+
+
 async def read_plan_member_page(
     session: Any,
     query: PlanMemberQuery,
     *,
     address_table: str = "mrf.entity_address_unified",
     geo_search: Any | None = None,
+    has_address_telehealth_only: bool = True,
 ) -> dict[str, Any]:
     """Read one bounded page of plan-scoped provider identities and optional offices."""
     plan_member_sql, plan_params = await plan_release_npi_scope(session, query.plan_release_id)
@@ -659,30 +732,21 @@ async def read_plan_member_page(
             session, query, single_scope[0], single_scope[1]
         )
     else:
-        page_sql = _page_npis_sql(query, plan_member_sql, address_table, geo_search)
+        page_sql = _page_npis_sql(
+            query, plan_member_sql, address_table, geo_search, has_address_telehealth_only=has_address_telehealth_only
+        )
         summary = (await session.execute(text(page_sql), params_by_name)).mappings().one()
         total_count = int(summary["total_count"] or 0)
         page_npis = [int(npi_value) for npi_value in (summary["page_npis"] or ())]
     if query.membership_level == "provider":
-        return {
-            "membership_level": "provider",
-            **_release_metadata_fields(query.plan_release_id),
-            "total_count": total_count,
-            "limit": query.limit,
-            "offset": query.offset,
-            "has_more": total_count > query.offset + query.limit,
-            "providers": [
-                {
-                    "provider_system": "npi",
-                    "provider_id": f"{npi_value:010d}",
-                    "display_name": None,
-                    "npi": npi_value,
-                }
-                for npi_value in page_npis
-            ],
-        }
+        return _provider_level_page_document(query, total_count, page_npis)
     offices_by_npi, names_by_npi = await _hydrate_offices_by_npi(
-        session, address_table, page_npis, query, params_by_name
+        session,
+        address_table,
+        page_npis,
+        query,
+        params_by_name,
+        has_address_telehealth_only=has_address_telehealth_only,
     )
     return {
         **_release_metadata_fields(query.plan_release_id),
@@ -710,6 +774,7 @@ async def read_plan_member_detail(
     provider_system: str,
     provider_id: str,
     address_table: str = "mrf.entity_address_unified",
+    has_address_telehealth_only: bool = True,
 ) -> dict[str, Any]:
     """Read one plan-scoped provider identity and its bounded offices."""
     if provider_system != "npi":
@@ -732,7 +797,12 @@ async def read_plan_member_detail(
         raise PlanMemberNotFound("plan_member_not_found")
     params_by_name = _office_query_params(query, plan_params)
     offices_by_npi, names_by_npi = await _hydrate_offices_by_npi(
-        session, address_table, [npi_value], query, params_by_name
+        session,
+        address_table,
+        [npi_value],
+        query,
+        params_by_name,
+        has_address_telehealth_only=has_address_telehealth_only,
     )
     locations = offices_by_npi.get(npi_value, [])
     if not locations and (query.location_id is not None or query.is_spatial):
@@ -782,6 +852,8 @@ async def _serve_plan_member(request: Any, *, provider_system: str | None = None
             query = await _resolve_query_release_scope(session, query)
             resolved_header_release_id = query.plan_release_id or None
             address_table = f"{provider._runtime_db_schema()}.entity_address_unified"
+            unified_columns = await provider._warm_unified_table_columns(True, session)
+            has_address_telehealth_only = not unified_columns or "is_telehealth_only" in unified_columns
             if provider_system is not None and provider_id is not None:
                 member_document = await read_plan_member_detail(
                     session,
@@ -789,6 +861,7 @@ async def _serve_plan_member(request: Any, *, provider_system: str | None = None
                     provider_system=provider_system,
                     provider_id=provider_id,
                     address_table=address_table,
+                    has_address_telehealth_only=has_address_telehealth_only,
                 )
             else:
                 member_document = await read_plan_member_page(
@@ -796,6 +869,7 @@ async def _serve_plan_member(request: Any, *, provider_system: str | None = None
                     query,
                     address_table=address_table,
                     geo_search=geo_search,
+                    has_address_telehealth_only=has_address_telehealth_only,
                 )
         return _encode_bounded_json(member_document, query.plan_release_id)
     except PlanMemberNotFound:

@@ -41,6 +41,7 @@ OVERLAY_CONTENT_KEY_COLUMNS = (
     "lat",
     "long",
     "address_precision",
+    "is_telehealth_only",
 )
 
 OVERLAY_RAW_SOURCE_COLUMNS = (
@@ -67,6 +68,7 @@ OVERLAY_RAW_SOURCE_COLUMNS = (
     "address_precision",
     "source_updated_at",
     "published_at",
+    "is_telehealth_only",
 )
 
 REKEY_CONTENT_KEY_COLUMNS = (
@@ -145,8 +147,16 @@ def member_dataset_exists_sql(
 
 
 def collapse_component_select_sql(raw_select_sql: str, duplicate_order: str) -> str:
-    """Deduplicate by source_record_id first, then collapse identical content rows losslessly."""
+    """Deduplicate by source_record_id, normalize logical modality, then collapse identical rows."""
     raw_columns_sql = ", ".join(OVERLAY_RAW_SOURCE_COLUMNS)
+    normalized_cols_sql = ", ".join(
+        "BOOL_AND(COALESCE(deduped_raw.is_telehealth_only, false)) "
+        "OVER (PARTITION BY deduped_raw.source_id, deduped_raw.npi, deduped_raw.address_key) "
+        "AS is_telehealth_only"
+        if col == "is_telehealth_only"
+        else f"deduped_raw.{col}"
+        for col in OVERLAY_RAW_SOURCE_COLUMNS
+    )
     group_by_sql = ", ".join((*OVERLAY_CONTENT_KEY_COLUMNS, singleton_resource_guard_sql("deduped_overlay")))
     return (
         "SELECT "
@@ -173,13 +183,16 @@ def collapse_component_select_sql(raw_select_sql: str, duplicate_order: str) -> 
         "deduped_overlay.address_precision, "
         "MAX(deduped_overlay.source_updated_at) AS source_updated_at, "
         "MAX(deduped_overlay.published_at) AS published_at, "
+        "COALESCE(deduped_overlay.is_telehealth_only, false)::boolean AS is_telehealth_only, "
         "CASE WHEN COUNT(*) > 1 "
         "THEN ARRAY_AGG(deduped_overlay.source_record_id ORDER BY deduped_overlay.source_record_id)::varchar[] "
         f"ELSE NULL::varchar[] END AS {OVERLAY_MEMBER_COLUMN} "
         "FROM ("
+        f"SELECT {normalized_cols_sql} FROM ("
         f"SELECT DISTINCT ON (source_record_id) {raw_columns_sql} "
         f"FROM ({raw_select_sql}) AS raw_overlay "
         f"ORDER BY source_record_id, {duplicate_order}"
+        ") AS deduped_raw"
         ") AS deduped_overlay "
         f"GROUP BY {group_by_sql}"
     )

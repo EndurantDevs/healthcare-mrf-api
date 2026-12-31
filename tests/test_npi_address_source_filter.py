@@ -29,7 +29,9 @@ async def test_geo_threshold_keeps_projection_and_qualifies_before_page(monkeypa
     monkeypatch.setattr(npi, "_provider_list_connection", lambda *_args: FakeAcquire(connection))
     monkeypatch.setattr(npi, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
     monkeypatch.setattr(npi, "_plan_release_npi_scope", AsyncMock(return_value=(None, {})))
-    monkeypatch.setattr(npi, "request_geo_search", AsyncMock(return_value=ProviderGeoSearch(search_table)))
+    monkeypatch.setattr(
+        npi, "request_geo_search", AsyncMock(return_value=ProviderGeoSearch(search_table, has_telehealth_only=True))
+    )
     monkeypatch.setattr(npi, "nearest_first_pages", lambda *_args: nullcontext())
     monkeypatch.setattr(
         npi, "scoped_geo_search_relation_sql", lambda *_args: search_table if is_network_projection else None
@@ -59,7 +61,11 @@ async def test_geo_threshold_uses_inline_source_count_when_projection_exposes_it
     monkeypatch.setattr(
         npi,
         "request_geo_search",
-        AsyncMock(return_value=ProviderGeoSearch(search_table, has_zip5_valid=True, has_source_count=True)),
+        AsyncMock(
+            return_value=ProviderGeoSearch(
+                search_table, has_zip5_valid=True, has_source_count=True, has_telehealth_only=True
+            )
+        ),
     )
     monkeypatch.setattr(npi, "nearest_first_pages", lambda *_args: nullcontext())
     monkeypatch.setattr(

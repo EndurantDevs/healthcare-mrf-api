@@ -173,23 +173,29 @@ async def _run_facility_npi_inference(state: PipelineRunState) -> None:
     )
 
 
+def _emit_evidence_work_table_progress(state: PipelineRunState, evidence_shards: int) -> None:
+    if not state.run_id:
+        return
+    unified_override("enqueue_live_progress", default_enqueue_live_progress)(
+        run_id=state.run_id,
+        importer="entity-address-unified",
+        status="running",
+        phase="entity-address-unified preparing source evidence",
+        unit="tables",
+        done=0,
+        total=1,
+        message=f"building {evidence_shards}-shard evidence work table",
+    )
+
+
 async def _prepare_evidence_work_table(
     state: PipelineRunState,
     evidence_table: str,
     evidence_shards: int,
     use_unlogged_evidence: bool,
 ) -> None:
-    if state.run_id:
-        unified_override("enqueue_live_progress", default_enqueue_live_progress)(
-            run_id=state.run_id,
-            importer="entity-address-unified",
-            status="running",
-            phase="entity-address-unified preparing source evidence",
-            unit="tables",
-            done=0,
-            total=1,
-            message=f"building {evidence_shards}-shard evidence work table",
-        )
+    """Create, populate, index, and analyze the multi-source evidence work table."""
+    _emit_evidence_work_table_progress(state, evidence_shards)
     await preparation_admission.create_stage_sql(
         state.db_schema,
         evidence_table,
@@ -213,6 +219,7 @@ async def _prepare_evidence_work_table(
             evidence_shards=evidence_shards,
             affected_group_table=state.affected_group_table,
             affected_scope="npi" if state.is_partial_provider_directory_refresh else "group",
+            is_address_canon_available=state.is_address_canon_available,
         ),
         "entity-address-unified loading source evidence base",
         "rows",

@@ -54,7 +54,8 @@
                 {{ADDRESS_KEY_SQL}} AS address_key,
                 COALESCE(fa.updated_at, {{SEMANTIC_NOW_SQL}})::timestamp AS updated_at,
                 ('facility_anchor:' || LOWER(COALESCE(fa.source_dataset, 'unknown')))::varchar AS address_source,
-                ('facility_anchor:' || COALESCE(fa.id, 'unknown'))::varchar AS source_record_id
+                ('facility_anchor:' || COALESCE(fa.id, 'unknown'))::varchar AS source_record_id,
+                false::boolean AS is_telehealth_only
               FROM {{DB_SCHEMA}}.facility_anchor AS fa
               LEFT JOIN {{FACILITY_CCN_RELATION}} AS ccn_npi
                 ON ccn_npi.facility_type = fa.facility_type

@@ -20,7 +20,8 @@
                     loc.latitude::varchar AS latitude,
                     loc.longitude::varchar AS longitude,
                     loc.updated_at AS location_updated_at,
-                    {{ADDRESS_KEY_SQL}} AS address_key
+                    {{ADDRESS_KEY_SQL}} AS address_key,
+                    ({{IS_TELEHEALTH_ONLY_SQL}})::boolean AS is_telehealth_only
                   FROM {{DB_SCHEMA}}.provider_directory_organization_affiliation AS affiliation
                   JOIN LATERAL (
                       SELECT DISTINCT normalized_ref AS resource_id
@@ -90,6 +91,7 @@
                 (
                     'provider_directory_fhir:organization_affiliation:'
                     || pd.source_id || ':' || pd.affiliation_resource_id || ':' || pd.location_resource_id
-                )::varchar AS source_record_id
+                )::varchar AS source_record_id,
+                pd.is_telehealth_only::boolean AS is_telehealth_only
               FROM provider_directory_organization_locations AS pd
               {{PA_FROM_SQL}}

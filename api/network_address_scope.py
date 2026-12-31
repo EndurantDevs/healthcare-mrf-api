@@ -844,6 +844,27 @@ def has_scoped_geo_search_source_count() -> bool:
     )
 
 
+def has_scoped_geo_search_telehealth_only() -> bool:
+    """Return True when the active network scope publishes is_telehealth_only on network_geo_search."""
+    scope = _SCOPE.get()
+    return bool(
+        scope is not None
+        and bool(_effective_standard_network_ids(scope))
+        and scope.legacy_checksums is None
+        and scope.manifest.compact_layout is not None
+        and scope.manifest.compact_layout.has_geo_search_telehealth_only
+    )
+
+
+def _has_incompatible_legacy_geo_telehealth(scope) -> bool:
+    """Return True when the address edition carries is_telehealth_only but geo_search lacks it."""
+    layout = getattr(scope.manifest, "compact_layout", None)
+    if layout is None or getattr(layout, "has_geo_search_telehealth_only", False):
+        return False
+    address_columns = getattr(scope.manifest, "address_columns", None)
+    return bool(address_columns and "is_telehealth_only" in address_columns)
+
+
 def scoped_geo_search_capabilities() -> dict[str, object]:
     """Return optional v3 column capabilities published by the active network_geo_search projection."""
     scope = _SCOPE.get()
@@ -853,6 +874,7 @@ def scoped_geo_search_capabilities() -> dict[str, object]:
         or scope.legacy_checksums is not None
         or scope.manifest.compact_layout is None
         or scope.manifest.compact_layout.geo_search is None
+        or _has_incompatible_legacy_geo_telehealth(scope)
     ):
         return {}
     layout = scope.manifest.compact_layout
@@ -875,6 +897,8 @@ def scoped_geo_search_capabilities() -> dict[str, object]:
         capability_by_name["search_has_npi_exists"] = True
     if layout.has_geo_search_office_key and layout.has_geo_search_address_scores:
         capability_by_name["search_has_office_key"] = True
+    if layout.has_geo_search_telehealth_only:
+        capability_by_name["search_has_telehealth_only"] = True
     return capability_by_name
 
 
@@ -887,6 +911,7 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         or scope.legacy_checksums is not None
         or scope.manifest.compact_layout is None
         or scope.manifest.compact_layout.geo_search is None
+        or _has_incompatible_legacy_geo_telehealth(scope)
         or not _is_office_scoped_address_relation(table_ref)
     ):
         return None
@@ -896,6 +921,7 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         PROVIDER_FACT_COLUMNS,
         SCORE_SEARCH_COLUMNS,
         SOURCE_COUNT_COLUMN,
+        TELEHEALTH_ONLY_COLUMN,
         ZIP5_VALID_COLUMN,
     )
 
@@ -914,6 +940,8 @@ def scoped_geo_search_relation_sql(table_ref, *clauses):
         allowed_columns.update(PROVIDER_FACT_COLUMNS)
     if scope.manifest.compact_layout.has_geo_search_source_count:
         allowed_columns.add(SOURCE_COUNT_COLUMN)
+    if scope.manifest.compact_layout.has_geo_search_telehealth_only:
+        allowed_columns.add(TELEHEALTH_ONLY_COLUMN)
     if scope.manifest.compact_layout.has_geo_search_office_key:
         allowed_columns.update(OFFICE_KEY_COLUMNS)
     if not used_columns <= allowed_columns:

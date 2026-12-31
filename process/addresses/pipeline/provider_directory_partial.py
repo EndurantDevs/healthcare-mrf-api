@@ -9,19 +9,12 @@ from process import entity_address_partial_projection as partial_projection
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_source_sharding as source_sharding
 from process.addresses.compat import unified_module, unified_override
-from process.addresses.constants import BASE_ADDRESS_VERSION, PROVIDER_DIRECTORY_PARTIAL_SCOPE_INDEX
-from process.addresses.normalization.sql_exprs import (
-    npi_entity_name_expr,
-    npi_entity_subtype_expr,
-    source_keyable_predicate,
-)
+from process.addresses.constants import PROVIDER_DIRECTORY_PARTIAL_SCOPE_INDEX
 from process.addresses.pipeline.provider_directory_scope import (
     missing_provider_directory_fence_relations,
-    provider_directory_current_overlay_ctes_sql,
     validate_provider_directory_fence,
 )
 from process.addresses.runtime import archived_identifier, sql_literal
-from process.entity_address_candidate_preparation import _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE
 from process.entity_address_replacement import address_copy_columns
 from process.entity_address_search_index_sql import partial_scope_index_sql
 
@@ -70,10 +63,16 @@ def partial_overlay_source_select(
     """Project only current, dataset-member Provider Directory overlay rows."""
     native_mod = unified_module()
     scoped = candidate_preparation.active_overlay_scope()
+    has_telehealth = bool(available.get("provider_directory_address_overlay.is_telehealth_only", True))
     if scoped is not None and not source_ids and not run_id and not affected_group_table:
         has_members = bool(available.get("provider_directory_address_overlay.member_record_ids", True))
         return candidate_preparation.scoped_full_overlay_source_sql(
-            native_mod, db_schema, available, scoped, has_member_record_ids=has_members
+            native_mod,
+            db_schema,
+            available,
+            scoped,
+            has_member_record_ids=has_members,
+            has_telehealth_only=has_telehealth,
         )
     cached = partial_projection.cached_overlay_source(
         native_mod,
@@ -85,39 +84,14 @@ def partial_overlay_source_select(
     )
     if cached is not None:
         return cached
-    npi_join, primary_npi_address_join, array_expressions = partial_overlay_npi_context_sql(db_schema, available)
-    entity_name = npi_entity_name_expr("n") if npi_join else "NULL::varchar"
-    entity_subtype = npi_entity_subtype_expr("n") if npi_join else "NULL::varchar"
-    address_predicate = source_keyable_predicate(
-        first_line="overlay.first_line",
-        city="overlay.city_name",
-        state="COALESCE(overlay.state_name, overlay.state_code)",
-        zip_code="overlay.postal_code",
-        country="COALESCE(NULLIF(overlay.country_code, ''), 'US')",
-    )
-    overlay_ctes_fn = unified_override(
-        "_provider_directory_current_overlay_ctes_sql",
-        provider_directory_current_overlay_ctes_sql,
-    )
-    return _PROVIDER_DIRECTORY_PARTIAL_OVERLAY_SOURCE_TEMPLATE.format(
-        current_overlay_ctes=overlay_ctes_fn(
-            db_schema,
-            source_ids=source_ids,
-            run_id=run_id,
-            affected_group_table=affected_group_table,
-            has_member_record_ids=bool(available.get("provider_directory_address_overlay.member_record_ids", True)),
-        ),
-        entity_name=entity_name,
-        entity_subtype=entity_subtype,
-        taxonomy_array=array_expressions[0],
-        plans_network_array=array_expressions[1],
-        procedures_array=array_expressions[2],
-        medications_array=array_expressions[3],
-        base_address_version=BASE_ADDRESS_VERSION,
-        overlay_updated_at=candidate_preparation.overlay_updated_at_sql(),
-        npi_join=npi_join,
-        primary_npi_address_join=primary_npi_address_join,
-        address_predicate=address_predicate,
+    return candidate_preparation.render_partial_overlay_source_sql(
+        native_mod,
+        db_schema,
+        available,
+        source_ids=source_ids,
+        run_id=run_id,
+        affected_group_table=affected_group_table,
+        has_telehealth=has_telehealth,
     )
 
 

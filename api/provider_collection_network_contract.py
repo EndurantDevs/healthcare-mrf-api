@@ -56,6 +56,7 @@ class ProviderCollectionNativeBatch:
     min_address_sources: int | None = None
     min_address_score: int | None = None
     strict_address_score: bool | None = None
+    include_telehealth: bool | None = None
 
     def document(self):
         """Restore the bounded native batch wire without exposing mutable DTO state."""
@@ -63,6 +64,7 @@ class ProviderCollectionNativeBatch:
             **({"min_address_sources": self.min_address_sources} if self.min_address_sources is not None else {}),
             **({"min_address_score": self.min_address_score} if self.min_address_score is not None else {}),
             **({"strict_address_score": self.strict_address_score} if self.strict_address_score is not None else {}),
+            **({"include_telehealth": self.include_telehealth} if self.include_telehealth is not None else {}),
             "npis": list(self.npis),
             "address_limit": self.address_limit,
             "address_offset": self.address_offset,
@@ -196,6 +198,7 @@ def _native_batch(document):
         params_by_name.get("min_address_sources"),
         params_by_name.get("min_address_score"),
         params_by_name.get("strict_address_score"),
+        params_by_name.get("include_telehealth"),
     )
 
 

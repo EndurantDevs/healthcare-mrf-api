@@ -149,10 +149,12 @@ def _rekey_projected_source_sql(
         fhir, fhir._q(schema), state_input, country_input, options.batch_relation
     )
     physical_cols = "overlay.tableoid AS input_tableoid, overlay.ctid AS input_ctid, " if include_physical_ids else ""
+    outer_physical_cols = "rekeyed.input_tableoid, rekeyed.input_ctid, " if include_physical_ids else ""
     member_col = f", overlay.{OVERLAY_MEMBER_COLUMN}" if include_members else ""
+    outer_member_col = f", rekeyed.{OVERLAY_MEMBER_COLUMN}" if include_members else ""
     where_sql = _overlay_filter_clause(options.source_bound_values, include_tableoid=options.include_tableoid)
-    return (
-        f"(SELECT {physical_cols}"
+    inner_sql = (
+        f"SELECT {physical_cols}"
         "overlay.source_record_id, overlay.source_id, overlay.last_seen_run_id, "
         "overlay.resource_type, overlay.resource_id, overlay.npi, "
         f"{batch_exprs.address_key_expr} AS address_key, "
@@ -164,8 +166,24 @@ def _rekey_projected_source_sql(
         f"{batch_exprs.formatted_address_expr} AS formatted_address, "
         f"{overlay_rekey.ADDRESS_FORMAT_VERSION}::smallint AS formatted_address_version, "
         f"'{overlay_rekey.ADDRESS_FORMAT_SOURCE}'::varchar AS formatted_address_source, "
-        f"overlay.address_precision, overlay.source_updated_at, overlay.published_at{member_col} "
-        f"FROM {source_rel_ref} AS overlay {batch_exprs.batch_join_sql}{where_sql}) AS src"
+        f"overlay.address_precision, COALESCE(overlay.is_telehealth_only, false) AS is_telehealth_only, "
+        f"overlay.source_updated_at, overlay.published_at{member_col} "
+        f"FROM {source_rel_ref} AS overlay {batch_exprs.batch_join_sql}{where_sql}"
+    )
+    return (
+        f"(SELECT {outer_physical_cols}"
+        "rekeyed.source_record_id, rekeyed.source_id, rekeyed.last_seen_run_id, "
+        "rekeyed.resource_type, rekeyed.resource_id, rekeyed.npi, rekeyed.address_key, "
+        "rekeyed.first_line, rekeyed.second_line, rekeyed.city_name, rekeyed.state_name, "
+        "rekeyed.state_code, rekeyed.postal_code, rekeyed.country_code, "
+        "rekeyed.telephone_number, rekeyed.fax_number, rekeyed.phone_number, "
+        "rekeyed.fax_number_digits, rekeyed.lat, rekeyed.long, rekeyed.formatted_address, "
+        "rekeyed.formatted_address_version, rekeyed.formatted_address_source, rekeyed.address_precision, "
+        "BOOL_AND(rekeyed.is_telehealth_only) OVER ("
+        "PARTITION BY rekeyed.source_id, rekeyed.npi, rekeyed.address_key"
+        ") AS is_telehealth_only, "
+        f"rekeyed.source_updated_at, rekeyed.published_at{outer_member_col} "
+        f"FROM ({inner_sql}) AS rekeyed) AS src"
     )
 
 
@@ -901,6 +919,7 @@ async def _run_phase3_mutations(
         expected_generation=ctx.build_fence.alias_generation,
         is_sequential=is_sequential,
     )
+    await overlay_rekey.overlay_batch._normalize_stage_telehealth_modality(fhir, state.stage_ref)
     if ctx.cancel_check is not None:
         await ctx.cancel_check()
     archive_missing = await overlay_archive.archive_missing(fhir, ctx.schema, state.stage_ref)

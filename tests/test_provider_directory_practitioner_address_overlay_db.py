@@ -540,7 +540,7 @@ async def _seed_cms_role_location_rows(database: Database, schema_name: str) -> 
         f'CREATE TABLE "{schema_name}"."provider_directory_practitioner_role" ('
         "source_id varchar, resource_id varchar, npi bigint, active boolean, "
         "practitioner_ref varchar, location_refs jsonb, healthcare_service_refs jsonb, "
-        "telecom jsonb, last_seen_run_id varchar, updated_at timestamp)"
+        "telecom jsonb, telehealth jsonb, last_seen_run_id varchar, updated_at timestamp)"
     )
     await database.status(
         f'CREATE TABLE "{schema_name}"."provider_directory_healthcare_service" ('
@@ -549,6 +549,7 @@ async def _seed_cms_role_location_rows(database: Database, schema_name: str) -> 
     await database.status(
         f'CREATE TABLE "{schema_name}"."provider_directory_location" ('
         "source_id varchar, resource_id varchar, mode varchar, status varchar, "
+        "name varchar, description varchar, physical_type_codes jsonb, type_codes jsonb, "
         "addresses jsonb, address_key varchar, first_line varchar, second_line varchar, "
         "city_name varchar, state_name varchar, state_code varchar, postal_code varchar, "
         "country_code varchar, telephone_number varchar, fax_number varchar, "
@@ -1162,10 +1163,12 @@ async def _seed_affiliation_parity_rows(database: Database, schema_name: str) ->
     return "loc_keys_tmp", key_table
 
 
-def _collect_plan_nodes(node: dict) -> list[dict]:
+def _collect_plan_nodes(node: dict, *, include_subplans: bool = True) -> list[dict]:
     nodes = [node]
     for child in node.get("Plans") or ():
-        nodes.extend(_collect_plan_nodes(child))
+        if not include_subplans and child.get("Parent Relationship") == "SubPlan":
+            continue
+        nodes.extend(_collect_plan_nodes(child, include_subplans=include_subplans))
     return nodes
 
 
@@ -1262,7 +1265,9 @@ async def _assert_affiliation_key_subplan(database: Database, schema_name: str, 
     assert all("Index" in str(node.get("Node Type", "")) for node in key_rel_nodes)
     hash_nodes = [node for node in nodes if node.get("Node Type") in {"Hash", "Hash Join", "Hash Right Join"}]
     assert all(
-        desc.get("Relation Name") != key_name for hash_node in hash_nodes for desc in _collect_plan_nodes(hash_node)
+        desc.get("Relation Name") != key_name
+        for hash_node in hash_nodes
+        for desc in _collect_plan_nodes(hash_node, include_subplans=False)
     )
     subplan_nodes = [node for node in nodes if node.get("Parent Relationship") == "SubPlan"]
     assert any(

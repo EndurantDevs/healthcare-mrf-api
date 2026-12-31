@@ -31,6 +31,7 @@ from api.npi_address_score_helpers import _non_overlapping_facility_ownership_sq
 from api.provider_directory_dataset_sql import named_source_data_sql
 from api.provider_profile_snapshot import provider_read_savepoint
 from api.provider_search_sql import ProviderPageSource
+from api.telehealth_filter import split_telehealth_exclude_clause, telehealth_modality_sql
 from db.connection import ConnectionProxy
 from db.models import EntityAddressUnified, NPIAddress
 from process.custom_import.read_core import _local_statement_timeout
@@ -54,8 +55,12 @@ def _current_provider_directory_phone_ctes_sql(
     schema: str = "mrf",
     *,
     has_member_record_ids: bool = True,
+    exclude_telehealth_only: bool = False,
 ) -> str:
     member_column_sql = f",\n           overlay.{OVERLAY_MEMBER_COLUMN}" if has_member_record_ids else ""
+    telehealth_clause = (
+        "\n       AND NOT COALESCE(overlay.is_telehealth_only, false)" if exclude_telehealth_only else ""
+    )
     return f"""
 current_provider_directory_runs AS MATERIALIZED (
     SELECT source.source_id, dataset.dataset_id,
@@ -77,7 +82,7 @@ current_provider_directory_runs AS MATERIALIZED (
        AND overlay.phone_number IS NOT NULL
        AND overlay.phone_number <> ''
        AND overlay.npi IS NOT NULL
-       AND overlay.address_key IS NOT NULL
+       AND overlay.address_key IS NOT NULL{telehealth_clause}
 )
 """
 
@@ -240,19 +245,31 @@ def _phone_address_qualifier_sql(
     address_table_sql: str | None = None,
     has_entity_type: bool = True,
     has_inferred_npi: bool = True,
+    modality: tuple[bool, bool] = (False, False),
 ) -> str:
-    """Return combined source-count, address-score, and facility-ownership predicates for phone lookups."""
+    """Return combined source-count, modality, address-score, and facility-ownership predicates for phone lookups."""
+    include_telehealth, has_telehealth_only = modality
     parts = [address_source_filter_sql(alias, min_address_sources)] if min_address_sources else []
+    physical_parts: list[str] = []
     if min_address_score:
-        parts.append(
+        physical_parts.append(
             address_score_filter_sql(
                 alias, min_address_score, explicit=is_score_explicit, allow_null=not is_score_explicit
             )
         )
     if address_table_sql and _is_unified_address_table(address_table_sql) and has_entity_type:
-        parts.append(
+        physical_parts.append(
             _non_overlapping_facility_ownership_sql(alias, address_table_sql, has_inferred_npi=has_inferred_npi)
         )
+    physical_sql = " AND ".join(physical_parts) if physical_parts else "TRUE"
+    modality_sql = telehealth_modality_sql(
+        alias,
+        include_telehealth=include_telehealth,
+        physical_score_sql=physical_sql,
+        has_telehealth_column=has_telehealth_only,
+    )
+    if modality_sql != "TRUE":
+        parts.append(modality_sql)
     return " AND ".join(parts)
 
 
@@ -326,6 +343,9 @@ class _PhoneCandidatesOptions:
     schema: str = "mrf"
     has_entity_type: bool = True
     has_inferred_npi: bool = True
+    include_telehealth: bool = False
+    has_telehealth_only: bool = False
+    has_overlay_telehealth_only: bool = False
 
 
 def _phone_overlay_eligibility_clauses(
@@ -368,6 +388,7 @@ def _build_address_phone_candidates_cte(
         "address_table_sql": address_table_sql,
         "has_entity_type": options.has_entity_type,
         "has_inferred_npi": options.has_inferred_npi,
+        "modality": (options.include_telehealth, options.has_telehealth_only),
     }
     direct_qualifier = _phone_address_qualifier_sql("phone_address", *qualifier_args, **qualifier_options_map)
     service_types = ", ".join(f"'{location_type}'" for location_type in GEO_SERVICE_LOCATION_TYPES)
@@ -382,7 +403,11 @@ def _build_address_phone_candidates_cte(
         service_types,
         qual_npi_expr,
         qualifying_sql,
-        has_threshold=bool(options.min_address_sources or options.min_address_score),
+        has_threshold=bool(
+            options.min_address_sources
+            or options.min_address_score
+            or (options.has_telehealth_only and not options.include_telehealth)
+        ),
     )
     phone_candidate_rows_cte = _split_unified_phone_candidate_rows_sql(
         address_table_sql,
@@ -394,7 +419,9 @@ def _build_address_phone_candidates_cte(
         has_inferred_npi=options.has_inferred_npi,
     )
     directory_ctes = _current_provider_directory_phone_ctes_sql(
-        options.schema, has_member_record_ids=options.has_member_record_ids
+        options.schema,
+        has_member_record_ids=options.has_member_record_ids,
+        exclude_telehealth_only=not options.include_telehealth and options.has_overlay_telehealth_only,
     ).strip()
     ranked_ctes = _RANKED_PHONE_CANDIDATE_CTES.format(
         candidate_filter_clause=candidate_filter_clause,
@@ -482,6 +509,7 @@ def _address_phone_candidates_lateral_from(
     *,
     has_entity_type: bool = True,
     has_inferred_npi: bool = True,
+    has_telehealth_only: bool = False,
 ) -> str:
     exact_phone = _address_phone_digits_filter("candidate_address", address_table_sql)
     service_location = _provider_list_address_type_clause(
@@ -497,6 +525,7 @@ def _address_phone_candidates_lateral_from(
         address_table_sql=address_table_sql,
         has_entity_type=has_entity_type,
         has_inferred_npi=has_inferred_npi,
+        modality=(False, has_telehealth_only),
     )
     source_filter = f" AND {qualifier_sql}" if qualifier_sql else ""
     cand_npi_expr = (
@@ -652,6 +681,7 @@ _OTHER_ZIP_PAGE_FILTERS = (
     "codes",
     "min_address_sources",
     "min_address_score",
+    "include_telehealth",
     "plan_network",
     "has_insurance",
     "phone_digits",
@@ -676,13 +706,14 @@ def _provider_indexed_location_address(scope, address_sql, schema, zip_code, cit
     return False, address_sql
 
 
-def _provider_city_count_address(scope, address_sql, *, city, state, address_clauses):
+def _provider_city_count_address(scope, address_sql, *, city, state, address_clauses, exclude_telehealth_only=False):
     """Reuse the city page projection for the same complete native count scope."""
     if not city or not state or len(address_clauses) != 3:
         return address_sql
     from api.network_compact_address import compact_city_search_relation
 
-    return compact_city_search_relation(scope.manifest.compact_layout, scope.network_ids) or address_sql
+    modality = {"exclude_telehealth_only": True} if exclude_telehealth_only else {}
+    return compact_city_search_relation(scope.manifest.compact_layout, scope.network_ids, **modality) or address_sql
 
 
 _SEARCH_PAGE_CLAUSE = re.compile(
@@ -714,6 +745,7 @@ _UNSUPPORTED_COUNT_FILTER_KEYS = (
     "provider_sex_code",
     "procedure_internal_codes",
     "medication_internal_codes",
+    "include_telehealth",
 )
 
 
@@ -761,27 +793,33 @@ def _provider_network_count_plan(
         or getattr(scope, "has_custom_networks", False)
     ):
         return None, address_sql, {}
-    if not all(_COUNT_PROJECTION_CLAUSE.fullmatch(clause) for clause in address_clauses):
+    core_clauses, exclude_telehealth_only = split_telehealth_exclude_clause(address_clauses)
+    if not all(_COUNT_PROJECTION_CLAUSE.fullmatch(clause) for clause in core_clauses):
         return None, address_sql, {}
     from api.network_compact_address import compact_network_count_relation
 
     layout = scope.manifest.compact_layout
     city, state = filters_by_name.get("city"), filters_by_name.get("state")
-    if _is_unified_address_table(address_sql) and "c.type = 'primary'" not in address_clauses and not city:
+    if (
+        not exclude_telehealth_only
+        and _is_unified_address_table(address_sql)
+        and "c.type = 'primary'" not in core_clauses
+        and not city
+    ):
         stats_sql, stats_params_by_name = _single_network_stats_count(
             layout, scope.network_ids, filters_by_name, taxonomy_filter_count=taxonomy_filter_count
         )
         if stats_sql is not None:
             return stats_sql, address_sql, stats_params_by_name
-    count_relation = compact_network_count_relation(layout, scope.network_ids)
+    modality = {"exclude_telehealth_only": True} if exclude_telehealth_only else {}
+    count_relation = compact_network_count_relation(layout, scope.network_ids, **modality)
     if count_relation is not None:
         return None, count_relation, {}
     if taxonomy_filter_count == 0:
-        return (
-            None,
-            _provider_city_count_address(scope, address_sql, city=city, state=state, address_clauses=address_clauses),
-            {},
+        city_addr = _provider_city_count_address(
+            scope, address_sql, city=city, state=state, address_clauses=core_clauses, **modality
         )
+        return None, city_addr, {}
     return None, address_sql, {}
 
 
@@ -815,9 +853,11 @@ async def _resolve_network_count_or_address(
 def _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_page, page_end=None):
     """Plan a page over a small network selection when its filters only need the search projection."""
     layout = scope.manifest.compact_layout
-    if layout.network_search is None or filters.get("city") or filters.get("zip_code"):
+    core_clauses, exclude_telehealth_only = split_telehealth_exclude_clause(clauses)
+    geo_ready = not exclude_telehealth_only or getattr(layout, "has_geo_search_telehealth_only", False)
+    if layout.network_search is None or filters.get("city") or filters.get("zip_code") or not geo_ready:
         return None
-    if not all(_SEARCH_PAGE_CLAUSE.fullmatch(clause) for clause in clauses):
+    if not all(_SEARCH_PAGE_CLAUSE.fullmatch(clause) for clause in core_clauses):
         return None
     from api.network_compact_address import compact_network_search_page, compact_taxonomy_npi_page
 
@@ -837,7 +877,7 @@ def _provider_network_search_page(scope, filters, clauses, indexed, taxonomy_pag
         taxonomy_code_placeholder is not None
         and page_end is not None
         and page_end <= 64
-        and all(_TAXONOMY_PREFIX_CLAUSE.fullmatch(clause) for clause in clauses)
+        and all(_TAXONOMY_PREFIX_CLAUSE.fullmatch(clause) for clause in core_clauses)
     )
     if use_tax_prefix:
         prefix_clauses = tuple(clauses)
@@ -985,24 +1025,39 @@ def _provider_compact_page(scope, filters, clauses, indexed, page_end, taxonomy_
     from api.network_compact_address import compact_city_page, compact_network_search_page, compact_npi_page
 
     layout = scope.manifest.compact_layout
-    is_city_page = len(clauses) == 3 and filters.get("city") and filters.get("state") and not filters.get("zip_code")
-    if not is_city_page and (len(clauses) != 1 or page_end > 64):
+    core_clauses, exclude_telehealth_only = split_telehealth_exclude_clause(clauses)
+    is_city_page = (
+        len(core_clauses) == 3 and filters.get("city") and filters.get("state") and not filters.get("zip_code")
+    )
+    if not is_city_page and (len(core_clauses) != 1 or page_end > 64):
         return None
-    # Only the indexed city projection can keep a per-provider taxonomy probe.
-    if taxonomy_join and not (is_city_page and layout.city_search is not None and "CROSS JOIN" not in taxonomy_join):
+    geo_ready = not exclude_telehealth_only or bool(getattr(layout, "has_geo_search_telehealth_only", False))
+    if taxonomy_join and not (
+        is_city_page and layout.city_search is not None and geo_ready and "CROSS JOIN" not in taxonomy_join
+    ):
         return None
+    modality = {"exclude_telehealth_only": True} if exclude_telehealth_only else {}
     if is_city_page:
-        keys, city_page, fallback = compact_city_page(layout, scope.network_ids, clauses[0], taxonomy_join)
+        keys, city_page, fallback = compact_city_page(
+            layout, scope.network_ids, core_clauses[0], taxonomy_join, **modality
+        )
         return keys, fallback, lambda page_sql: f"({city_page}) UNION ALL ({page_sql})", f"{indexed} as c"
-    if layout.network_search is not None and _SEARCH_PAGE_CLAUSE.fullmatch(clauses[0]):
+    if layout.network_search is not None and geo_ready and _SEARCH_PAGE_CLAUSE.fullmatch(core_clauses[0]):
         keys, search_page, fallback = compact_network_search_page(layout, scope.network_ids, clauses, "")
 
         def _wrap_unfiltered_page(page_sql):
-            large_page = compact_npi_page(layout, scope.network_ids, clauses[0], page_sql, gate=fallback)
+            large_page = compact_npi_page(
+                layout, scope.network_ids, core_clauses[0], page_sql, gate=fallback, **modality
+            )
             return f"({search_page}) UNION ALL ({large_page})"
 
         return keys, fallback, _wrap_unfiltered_page, f"{indexed} as c"
-    return None, None, partial(compact_npi_page, layout, scope.network_ids, clauses[0]), f"{indexed} as c"
+    return (
+        None,
+        None,
+        partial(compact_npi_page, layout, scope.network_ids, core_clauses[0], **modality),
+        f"{indexed} as c",
+    )
 
 
 def _provider_page_access(
@@ -1050,6 +1105,7 @@ def _provider_page_access(
         "npi",
         "min_address_sources",
         "min_address_score",
+        "include_telehealth",
         "procedure_codes_input",
         "medication_codes_input",
     )

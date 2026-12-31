@@ -38,6 +38,7 @@ class DetailRequestOptions:
     include_address_total: bool
     address_key: str | None
     address_site_key: str | None
+    include_telehealth: bool = False
 
 
 @dataclass

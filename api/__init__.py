@@ -59,6 +59,7 @@ from api.ptg2_capacity_evidence import (
 )
 from api.runtime_identity import add_runtime_identity_headers
 from api.server_timing import register_server_timing
+from api.telehealth_filter import acknowledge_telehealth_filter
 from api.worker_memory import register_worker_memory_lifecycle
 from db.connection import db
 from process.registry_benefit_plan_runtime import register_registry_benefit_plan_runtime
@@ -129,6 +130,7 @@ def init_api(api):
     api.register_middleware(add_runtime_identity_headers, "response")
     api.register_middleware(acknowledge_address_source_filter, "response")
     api.register_middleware(acknowledge_address_score_filter, "response")
+    api.register_middleware(acknowledge_telehealth_filter, "response")
     register_network_catalog_private_responses(api)
     register_rejection_private_responses(api)
     api.blueprint(control_blueprint)

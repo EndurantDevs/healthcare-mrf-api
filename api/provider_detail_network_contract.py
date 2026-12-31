@@ -11,7 +11,7 @@ from uuid import UUID
 if TYPE_CHECKING:
     from process.registry_network_catalog_read import RegistryNetworkCatalogLegacyBatchSelector
 
-_BOOLEAN_FIELDS = ("include_sources", "include_evidence", "debug", "extra_info")
+_BOOLEAN_FIELDS = ("include_sources", "include_evidence", "debug", "extra_info", "include_telehealth")
 _UUID_FIELDS = ("address_key", "address_site_key")
 _NATIVE_FIELDS = {
     *_BOOLEAN_FIELDS,

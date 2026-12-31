@@ -164,6 +164,8 @@ async def _address_copy_columns(connection, source_namespace, target_namespace, 
         # Legacy sources carry no weights. Leave the nullable destination field
         # empty, as with a data-only restore of the same original row.
         target_shape.pop("payer_positive_logits", None)
+    if "is_telehealth_only" not in source_shape:
+        target_shape.pop("is_telehealth_only", None)
     if not source_shape or source_shape != target_shape:
         raise RetainedSiteAdoptionError("Retained address copy columns or types differ")
     if source_relation is not None:
@@ -206,8 +208,8 @@ async def _copy_source_context(connection, receipt, target_namespace, control_sc
         custom_columns = await _address_copy_columns(
             connection, source_namespace, target_namespace, source_relation=layout.custom
         )
-        if '"payer_positive_logits"' in custom_columns:
-            columns = custom_columns
+        base_column_set = set(columns)
+        columns = (*columns, *(col for col in custom_columns if col not in base_column_set))
     addresses, arguments = compact_address_native_sql(
         layout, first_parameter=2, visible_membership_sql="TRUE", columns=tuple(name[1:-1] for name in columns)
     )
