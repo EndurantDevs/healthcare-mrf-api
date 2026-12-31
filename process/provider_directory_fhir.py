@@ -10,7 +10,7 @@ import copy as copy
 import csv as csv
 import datetime as datetime
 import email as email
-import hashlib
+import hashlib as hashlib
 import hmac as hmac
 import inspect as inspect
 import io as io
@@ -28,7 +28,8 @@ import sys
 import tempfile as tempfile
 import time
 import urllib as urllib
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import Iterable as Iterable
 from collections.abc import Iterator as Iterator
 from collections.abc import Sequence as Sequence
 from dataclasses import asdict
@@ -37,7 +38,7 @@ from dataclasses import field as field
 from dataclasses import replace as replace
 from functools import partial
 from html.parser import HTMLParser as HTMLParser
-from pathlib import Path
+from pathlib import Path as Path
 from typing import Any
 
 import aiohttp
@@ -49,41 +50,34 @@ from sqlalchemy import func as func
 from sqlalchemy import literal as literal
 from sqlalchemy import or_ as or_
 from sqlalchemy.dialects import postgresql as postgresql
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB as JSONB
 from sqlalchemy.exc import SQLAlchemyError as SQLAlchemyError
 from sqlalchemy.schema import CreateColumn as CreateColumn
-from sqlalchemy.sql.sqltypes import JSON as SQLAlchemyJSON
 from yarl import URL
 
 from db.connection import ConnectionProxy as ConnectionProxy
 from db.models import ImportRun as ImportRun
-from db.models import (
-    ProviderDirectoryAPIEndpoint,
-    ProviderDirectoryBulkAcquisitionCheckpoint,
-    ProviderDirectoryBulkOutputCheckpoint,
-    ProviderDirectoryCanonicalResource,
-    ProviderDirectoryCapability,
-    ProviderDirectoryDatasetAffiliationOrganization,
-    ProviderDirectoryDatasetInsurancePlan,
-    ProviderDirectoryDatasetNetworkPlan,
-    ProviderDirectoryDatasetRehydrationCheckpoint,
-    ProviderDirectoryDatasetResource,
-    ProviderDirectoryEndpoint,
-    ProviderDirectoryEndpointDataset,
-    ProviderDirectoryHealthcareService,
-    ProviderDirectoryInsurancePlan,
-    ProviderDirectoryLocation,
-    ProviderDirectoryOrganization,
-    ProviderDirectoryOrganizationAffiliation,
-    ProviderDirectoryPaginationCheckpoint,
-    ProviderDirectoryPractitioner,
-    ProviderDirectoryPractitionerRole,
-    ProviderDirectoryProfileBuildCheckpoint,
-    ProviderDirectoryReverseLookupCheckpoint,
-    ProviderDirectorySource,
-    ProviderDirectorySourceResource,
-    db,
-)
+from db.models import ProviderDirectoryAPIEndpoint as ProviderDirectoryAPIEndpoint
+from db.models import ProviderDirectoryBulkAcquisitionCheckpoint as ProviderDirectoryBulkAcquisitionCheckpoint
+from db.models import ProviderDirectoryBulkOutputCheckpoint as ProviderDirectoryBulkOutputCheckpoint
+from db.models import ProviderDirectoryCanonicalResource as ProviderDirectoryCanonicalResource
+from db.models import ProviderDirectoryCapability as ProviderDirectoryCapability
+from db.models import ProviderDirectoryDatasetAffiliationOrganization as ProviderDirectoryDatasetAffiliationOrganization
+from db.models import ProviderDirectoryDatasetInsurancePlan as ProviderDirectoryDatasetInsurancePlan
+from db.models import ProviderDirectoryDatasetNetworkPlan as ProviderDirectoryDatasetNetworkPlan
+from db.models import ProviderDirectoryDatasetRehydrationCheckpoint as ProviderDirectoryDatasetRehydrationCheckpoint
+from db.models import ProviderDirectoryDatasetResource as ProviderDirectoryDatasetResource
+from db.models import ProviderDirectoryEndpoint as ProviderDirectoryEndpoint
+from db.models import ProviderDirectoryEndpointDataset as ProviderDirectoryEndpointDataset
+from db.models import ProviderDirectoryHealthcareService as ProviderDirectoryHealthcareService
+from db.models import ProviderDirectoryInsurancePlan as ProviderDirectoryInsurancePlan
+from db.models import ProviderDirectoryLocation as ProviderDirectoryLocation
+from db.models import ProviderDirectoryOrganization as ProviderDirectoryOrganization
+from db.models import ProviderDirectoryOrganizationAffiliation as ProviderDirectoryOrganizationAffiliation
+from db.models import ProviderDirectoryPaginationCheckpoint as ProviderDirectoryPaginationCheckpoint
+from db.models import ProviderDirectoryPractitioner as ProviderDirectoryPractitioner
+from db.models import ProviderDirectoryPractitionerRole as ProviderDirectoryPractitionerRole
+from db.models import ProviderDirectoryProfileBuildCheckpoint as ProviderDirectoryProfileBuildCheckpoint
 from db.models import (
     ProviderDirectoryProfileCapacityLeaseConsumption as ProviderDirectoryProfileCapacityLeaseConsumption,
 )
@@ -92,21 +86,17 @@ from db.models import (
 )
 from db.models import ProviderDirectoryProfileDeltaReceipt as ProviderDirectoryProfileDeltaReceipt
 from db.models import ProviderDirectoryProfileServingGeneration as ProviderDirectoryProfileServingGeneration
+from db.models import ProviderDirectoryReverseLookupCheckpoint as ProviderDirectoryReverseLookupCheckpoint
+from db.models import ProviderDirectorySource, db
+from db.models import ProviderDirectorySourceResource as ProviderDirectorySourceResource
 from db.plan_release_storage import storage_relation as storage_relation
 from process import provider_directory_address_overlay_keys as overlay_keys
-from process import provider_directory_anthem as anthem
 from process import provider_directory_anthem_partition as anthem_partition
 from process import provider_directory_christus as christus
 from process import provider_directory_fhir_response as fhir_response
-from process import provider_directory_generic_source_adapters as source_adapters
-from process import provider_directory_highmark as highmark
-from process import provider_directory_humana as humana
-from process import provider_directory_kaiser as kaiser
 from process import provider_directory_molina as molina
 from process import provider_directory_mvp as mvp
-from process import provider_directory_pacificsource as pacificsource
 from process import provider_directory_profile as profile_artifact
-from process import provider_directory_selecthealth as selecthealth
 from process import provider_directory_source_selection as source_selection
 from process.control_cancel import ImportCancelledError as ImportCancelledError
 from process.control_cancel import raise_if_cancelled as raise_if_cancelled
@@ -859,6 +849,7 @@ from process.importers.provider_directory.acquisition.partition_fetch import opt
 from process.importers.provider_directory.acquisition.probing import (
     _is_access_denied_outcome as _is_access_denied_outcome,
 )
+from process.importers.provider_directory.acquisition.probing import anthem as anthem
 from process.importers.provider_directory.acquisition.resource_fetch_setup import cigna_partition as cigna_partition
 from process.importers.provider_directory.artifact_sql import (
     _PUBLISH_VALIDATED_ARTIFACT_DATASET_SQL as _PUBLISH_VALIDATED_ARTIFACT_DATASET_SQL,
@@ -6827,6 +6818,337 @@ from process.importers.provider_directory.reverse_lookup import (
 from process.importers.provider_directory.reverse_lookup.partition_config import capped_partition as capped_partition
 from process.importers.provider_directory.reverse_lookup.partition_config import leaf_census as leaf_census
 from process.importers.provider_directory.reverse_lookup.partitions import postal_checkpoint as postal_checkpoint
+from process.importers.provider_directory.sql_templates import (
+    _ARTIFACT_SELECTION_RECEIPT_METADATA_KEYS as _ARTIFACT_SELECTION_RECEIPT_METADATA_KEYS,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_AFFECTED_NPI_DELTA_SQL_CONTRACT as _PROFILE_AFFECTED_NPI_DELTA_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_AFFECTED_NPI_SOURCE_SQL_CONTRACT as _PROFILE_AFFECTED_NPI_SOURCE_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_COPY_EVIDENCE_SQL_CONTRACT as _PROFILE_COPY_EVIDENCE_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_COPY_PROFILES_SQL_CONTRACT as _PROFILE_COPY_PROFILES_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_DELTA_INSERT_SQL_CONTRACT as _PROFILE_DELTA_INSERT_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_EVIDENCE_COUNT_SQL_CONTRACT as _PROFILE_EVIDENCE_COUNT_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_EVIDENCE_INSERT_SQL_CONTRACT as _PROFILE_EVIDENCE_INSERT_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    _PROFILE_INSERT_SQL_CONTRACT as _PROFILE_INSERT_SQL_CONTRACT,
+)
+from process.importers.provider_directory.sql_templates import (
+    AETNA_PROVIDER_DIRECTORY_DATA_BASE as AETNA_PROVIDER_DIRECTORY_DATA_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    ALOHR_FHIR_PROVIDER_DIRECTORY_BASE as ALOHR_FHIR_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    ALOHR_GRAPHQL_RESOURCE_TYPES as ALOHR_GRAPHQL_RESOURCE_TYPES,
+)
+from process.importers.provider_directory.sql_templates import ALOHR_ORGANIZATION_QUERY as ALOHR_ORGANIZATION_QUERY
+from process.importers.provider_directory.sql_templates import ALOHR_PROBE_QUERY as ALOHR_PROBE_QUERY
+from process.importers.provider_directory.sql_templates import ALOHR_PROVIDER_QUERY as ALOHR_PROVIDER_QUERY
+from process.importers.provider_directory.sql_templates import (
+    ALOHR_PUBLIC_PROVIDER_DIRECTORY_BASE as ALOHR_PUBLIC_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS as AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS,
+)
+from process.importers.provider_directory.sql_templates import (
+    AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES as AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES,
+)
+from process.importers.provider_directory.sql_templates import (
+    ARKANSAS_PROVIDER_DIRECTORY_BASE as ARKANSAS_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    ARTIFACT_SOURCE_CONTRACT_METADATA_KEYS as ARTIFACT_SOURCE_CONTRACT_METADATA_KEYS,
+)
+from process.importers.provider_directory.sql_templates import (
+    BULK_EXPORT_CAPABILITY_REFRESH_ERRORS as BULK_EXPORT_CAPABILITY_REFRESH_ERRORS,
+)
+from process.importers.provider_directory.sql_templates import BULK_EXPORT_FENCING_ERRORS as BULK_EXPORT_FENCING_ERRORS
+from process.importers.provider_directory.sql_templates import CANONICAL_RESOURCE_MODELS as CANONICAL_RESOURCE_MODELS
+from process.importers.provider_directory.sql_templates import (
+    CARESOURCE_PROVIDER_DIRECTORY_BASE as CARESOURCE_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    CENTENE_PROVIDER_DIRECTORY_DOC_URL as CENTENE_PROVIDER_DIRECTORY_DOC_URL,
+)
+from process.importers.provider_directory.sql_templates import (
+    CIGNA_PROVIDER_DIRECTORY_BASE as CIGNA_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    CONTRA_COSTA_PROVIDER_DIRECTORY_BASE as CONTRA_COSTA_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    DEVOTED_PROVIDER_DIRECTORY_BASE as DEVOTED_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE as EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE as EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    EL_DORADO_COUNTY_PROVIDER_DIRECTORY_DOCUMENT_URL as EL_DORADO_COUNTY_PROVIDER_DIRECTORY_DOCUMENT_URL,
+)
+from process.importers.provider_directory.sql_templates import (
+    ENDPOINT_DATASET_ACQUISITION_ABANDONED as ENDPOINT_DATASET_ACQUISITION_ABANDONED,
+)
+from process.importers.provider_directory.sql_templates import (
+    ENDPOINT_DATASET_ACQUISITION_RETIRED as ENDPOINT_DATASET_ACQUISITION_RETIRED,
+)
+from process.importers.provider_directory.sql_templates import (
+    ENDPOINT_DATASET_SUPERSEDED as ENDPOINT_DATASET_SUPERSEDED,
+)
+from process.importers.provider_directory.sql_templates import ENDPOINT_DATASET_VALIDATED as ENDPOINT_DATASET_VALIDATED
+from process.importers.provider_directory.sql_templates import (
+    ENDPOINT_DATASET_VERIFICATION_BASELINE as ENDPOINT_DATASET_VERIFICATION_BASELINE,
+)
+from process.importers.provider_directory.sql_templates import (
+    ENDPOINT_DATASET_VERIFICATION_MISMATCH as ENDPOINT_DATASET_VERIFICATION_MISMATCH,
+)
+from process.importers.provider_directory.sql_templates import (
+    EXPECTED_NONEMPTY_RESOURCES_BY_BASE as EXPECTED_NONEMPTY_RESOURCES_BY_BASE,
+)
+from process.importers.provider_directory.sql_templates import FHIR_FETCH_MODES as FHIR_FETCH_MODES
+from process.importers.provider_directory.sql_templates import (
+    FHIR_OFFSET_PAGINATION_BASES as FHIR_OFFSET_PAGINATION_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    FHIR_ONBOARDING_GATEWAY_HOSTS as FHIR_ONBOARDING_GATEWAY_HOSTS,
+)
+from process.importers.provider_directory.sql_templates import (
+    FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES as FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES as FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    FHIR_SYNTHETIC_SKIP_PAGINATION_BASES as FHIR_SYNTHETIC_SKIP_PAGINATION_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE as FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    HAP_PROVIDER_DIRECTORY_BASE as HAP_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    HUMANA_PROVIDER_DIRECTORY_BASE as HUMANA_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    IEHP_PROVIDER_DIRECTORY_BASE as IEHP_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    IMMUTABLE_ENDPOINT_DATASET_STATUSES as IMMUTABLE_ENDPOINT_DATASET_STATUSES,
+)
+from process.importers.provider_directory.sql_templates import (
+    INDEPENDENCE_PROVIDER_DIRECTORY_BASE as INDEPENDENCE_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE as IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    LAST_UPDATED_PARTITION_METADATA_KEY as LAST_UPDATED_PARTITION_METADATA_KEY,
+)
+from process.importers.provider_directory.sql_templates import LINKED_REFERENCE_FIELDS as LINKED_REFERENCE_FIELDS
+from process.importers.provider_directory.sql_templates import LINKED_RESOURCE_TYPES as LINKED_RESOURCE_TYPES
+from process.importers.provider_directory.sql_templates import (
+    MAINE_PROVIDER_DIRECTORY_BASE as MAINE_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import MAINE_SUPPORTED_RESOURCES as MAINE_SUPPORTED_RESOURCES
+from process.importers.provider_directory.sql_templates import (
+    MISSOURI_PROVIDER_DIRECTORY_BASE as MISSOURI_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    MOLINA_PROVIDER_DIRECTORY_BASE as MOLINA_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    MOLINA_QUOTA_DURATION_PATTERN as MOLINA_QUOTA_DURATION_PATTERN,
+)
+from process.importers.provider_directory.sql_templates import (
+    NETSMART_PROVIDER_DIRECTORY_BASES as NETSMART_PROVIDER_DIRECTORY_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PAGINATION_CHECKPOINT_API_BASES as PAGINATION_CHECKPOINT_API_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE as PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    PLAN_NET_ACCEPTING_PATIENTS_CODES as PLAN_NET_ACCEPTING_PATIENTS_CODES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PLAN_NET_DELIVERY_METHOD_EXTENSION_URLS as PLAN_NET_DELIVERY_METHOD_EXTENSION_URLS,
+)
+from process.importers.provider_directory.sql_templates import (
+    PLAN_NET_NETWORK_REFERENCE_EXTENSION_URLS as PLAN_NET_NETWORK_REFERENCE_EXTENSION_URLS,
+)
+from process.importers.provider_directory.sql_templates import (
+    PLAN_NET_NEW_PATIENTS_EXTENSION_URLS as PLAN_NET_NEW_PATIENTS_EXTENSION_URLS,
+)
+from process.importers.provider_directory.sql_templates import (
+    POSTGRES_IDENTIFIER_MAX_LENGTH as POSTGRES_IDENTIFIER_MAX_LENGTH,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_INDEXES as PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_INDEXES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ADMISSION_MUTABLE_METADATA_KEYS as PROVIDER_DIRECTORY_ADMISSION_MUTABLE_METADATA_KEYS,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_TYPES as PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_TYPES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ARTIFACT_TARGET_PREREQUISITES as PROVIDER_DIRECTORY_ARTIFACT_TARGET_PREREQUISITES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_ALTERNATIVES as PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_ALTERNATIVES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_TYPES as PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_TYPES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_BLOCKER_REGISTRY_PATH as PROVIDER_DIRECTORY_BLOCKER_REGISTRY_PATH,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY as PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY as PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_ENDPOINT_ACQUISITION_MANIFEST_PATH as PROVIDER_DIRECTORY_ENDPOINT_ACQUISITION_MANIFEST_PATH,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_NETWORK_CATALOG_INDEX_SUFFIXES as PROVIDER_DIRECTORY_NETWORK_CATALOG_INDEX_SUFFIXES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGET_ALIASES as PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGET_ALIASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS as PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS,
+)
+from process.importers.provider_directory.sql_templates import RESOURCE_ENDPOINT_FIELDS as RESOURCE_ENDPOINT_FIELDS
+from process.importers.provider_directory.sql_templates import RESOURCE_MODELS as RESOURCE_MODELS
+from process.importers.provider_directory.sql_templates import RESOURCE_MODELS_BY_TYPE as RESOURCE_MODELS_BY_TYPE
+from process.importers.provider_directory.sql_templates import RESOURCE_TYPES_BY_MODEL as RESOURCE_TYPES_BY_MODEL
+from process.importers.provider_directory.sql_templates import (
+    REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES as REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES,
+)
+from process.importers.provider_directory.sql_templates import (
+    REVIEWED_ACCEPTING_MEDICAID_EXTENSION_URLS as REVIEWED_ACCEPTING_MEDICAID_EXTENSION_URLS,
+)
+from process.importers.provider_directory.sql_templates import (
+    REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES as REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES,
+)
+from process.importers.provider_directory.sql_templates import (
+    REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID as REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID,
+)
+from process.importers.provider_directory.sql_templates import (
+    REVIEWED_TELEHEALTH_EXTENSION_URLS as REVIEWED_TELEHEALTH_EXTENSION_URLS,
+)
+from process.importers.provider_directory.sql_templates import (
+    SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE as SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE as SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    SCAN_EXPECTED_NONEMPTY_RESOURCES as SCAN_EXPECTED_NONEMPTY_RESOURCES,
+)
+from process.importers.provider_directory.sql_templates import (
+    SCAN_LAST_UPDATED_PARTITION_RESOURCES as SCAN_LAST_UPDATED_PARTITION_RESOURCES,
+)
+from process.importers.provider_directory.sql_templates import (
+    SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS as SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS,
+)
+from process.importers.provider_directory.sql_templates import (
+    SEMANTIC_PROJECTION_AS_OF_METADATA_KEY as SEMANTIC_PROJECTION_AS_OF_METADATA_KEY,
+)
+from process.importers.provider_directory.sql_templates import (
+    SERVER_ISSUED_SUBSET_ACQUISITION_METADATA_KEYS as SERVER_ISSUED_SUBSET_ACQUISITION_METADATA_KEYS,
+)
+from process.importers.provider_directory.sql_templates import (
+    SERVER_ISSUED_SUBSET_ARTIFACT_METADATA_KEYS as SERVER_ISSUED_SUBSET_ARTIFACT_METADATA_KEYS,
+)
+from process.importers.provider_directory.sql_templates import (
+    SIMPRA_PROVIDER_DIRECTORY_BASE as SIMPRA_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import SOURCE_MODELS as SOURCE_MODELS
+from process.importers.provider_directory.sql_templates import (
+    STATE_EXPECTED_NONEMPTY_RESOURCES as STATE_EXPECTED_NONEMPTY_RESOURCES,
+)
+from process.importers.provider_directory.sql_templates import (
+    TMHP_PROVIDER_DIRECTORY_BASE as TMHP_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    TWIN_ROOT_ACQUISITION_METADATA_KEYS as TWIN_ROOT_ACQUISITION_METADATA_KEYS,
+)
+from process.importers.provider_directory.sql_templates import (
+    UHC_PLAN_GRAPH_RESOURCE_TYPES as UHC_PLAN_GRAPH_RESOURCE_TYPES,
+)
+from process.importers.provider_directory.sql_templates import (
+    UHC_PROVIDER_DIRECTORY_BASE as UHC_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import UHC_SUPPORTED_RESOURCES as UHC_SUPPORTED_RESOURCES
+from process.importers.provider_directory.sql_templates import US_STATE_ABBRS as US_STATE_ABBRS
+from process.importers.provider_directory.sql_templates import US_STATE_FIPS_TO_ABBR as US_STATE_FIPS_TO_ABBR
+from process.importers.provider_directory.sql_templates import (
+    WASHINGTON_PROVIDER_DIRECTORY_BASE as WASHINGTON_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import (
+    WYOMING_PROVIDER_DIRECTORY_BASE as WYOMING_PROVIDER_DIRECTORY_BASE,
+)
+from process.importers.provider_directory.sql_templates import _bounded_identifier as _bounded_identifier
+from process.importers.provider_directory.sql_templates import (
+    _canonical_contact_number_expr as _canonical_contact_number_expr,
+)
+from process.importers.provider_directory.sql_templates import _contact_country_key_expr as _contact_country_key_expr
+from process.importers.provider_directory.sql_templates import _contact_digits_expr as _contact_digits_expr
+from process.importers.provider_directory.sql_templates import _contact_extension_expr as _contact_extension_expr
+from process.importers.provider_directory.sql_templates import _contact_main_expr as _contact_main_expr
+from process.importers.provider_directory.sql_templates import _contact_pair_sql_context as _contact_pair_sql_context
+from process.importers.provider_directory.sql_templates import (
+    _country_restore_default_us_sql as _country_restore_default_us_sql,
+)
+from process.importers.provider_directory.sql_templates import _country_restore_sql as _country_restore_sql
+from process.importers.provider_directory.sql_templates import (
+    _provider_directory_index_elements_sql as _provider_directory_index_elements_sql,
+)
+from process.importers.provider_directory.sql_templates import (
+    _provider_directory_profile_target_coordinates as _provider_directory_profile_target_coordinates,
+)
+from process.importers.provider_directory.sql_templates import (
+    _provider_directory_proof_resource_scope as _provider_directory_proof_resource_scope,
+)
+from process.importers.provider_directory.sql_templates import _q as _q
+from process.importers.provider_directory.sql_templates import _qt as _qt
+from process.importers.provider_directory.sql_templates import (
+    _render_provider_directory_sql as _render_provider_directory_sql,
+)
+from process.importers.provider_directory.sql_templates import _schema as _schema
+from process.importers.provider_directory.sql_templates import _sql_ref_matches_resource as _sql_ref_matches_resource
+from process.importers.provider_directory.sql_templates import _sql_reference_resource_id as _sql_reference_resource_id
+from process.importers.provider_directory.sql_templates import _sql_string_literal as _sql_string_literal
+from process.importers.provider_directory.sql_templates import _state_fips_restore_sql as _state_fips_restore_sql
+from process.importers.provider_directory.sql_templates import _unscoped_qt as _unscoped_qt
+from process.importers.provider_directory.sql_templates.expressions import SQLAlchemyJSON as SQLAlchemyJSON
+from process.importers.provider_directory.sql_templates.expressions import source_adapters as source_adapters
+from process.importers.provider_directory.sql_templates.payer_constants import highmark as highmark
+from process.importers.provider_directory.sql_templates.payer_constants import humana as humana
+from process.importers.provider_directory.sql_templates.payer_constants import kaiser as kaiser
+from process.importers.provider_directory.sql_templates.payer_constants import pacificsource as pacificsource
+from process.importers.provider_directory.sql_templates.payer_constants import selecthealth as selecthealth
 from process.provider_directory_address_overlay_components import (
     ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES as ADDRESS_OVERLAY_COMPONENT_RESOURCE_TYPES,
 )
@@ -6930,18 +7252,34 @@ from process.provider_directory_fhir_census_binding import (
     validated_current_version_census_count_map as validated_current_version_census_count_map,
 )
 from process.provider_directory_fhir_census_contract import (
-    CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD,
-    CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD,
-    CURRENT_VERSION_CENSUS_START_URLS_FIELD,
-    CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD,
+    CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD as CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD as CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD as CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD,
 )
 from process.provider_directory_fhir_census_contract import (
     CURRENT_VERSION_CENSUS_CONTRACT_FIELD as CURRENT_VERSION_CENSUS_CONTRACT_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD as CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD as CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD as CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_START_URLS_FIELD as CURRENT_VERSION_CENSUS_START_URLS_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD as CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD,
+)
+from process.provider_directory_fhir_census_contract import (
+    CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD as CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD,
 )
 from process.provider_directory_fhir_census_contract import (
     SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION as SERVER_ISSUED_SUBSET_CANONICALIZATION_VERSION,
@@ -7017,7 +7355,9 @@ from process.provider_directory_fhir_response import SOURCE_HTTP_REQUEST_SLOTS
 from process.provider_directory_fhir_response import (
     has_operation_outcome_error as _has_operation_outcome_error,
 )
-from process.provider_directory_fhir_root_policy import REVIEWED_ROOT_POLICY_METADATA_KEY
+from process.provider_directory_fhir_root_policy import (
+    REVIEWED_ROOT_POLICY_METADATA_KEY as REVIEWED_ROOT_POLICY_METADATA_KEY,
+)
 from process.provider_directory_fhir_root_policy import (
     REVIEWED_ROOT_POLICY_VERSION as REVIEWED_ROOT_POLICY_VERSION,
 )
@@ -7211,7 +7551,9 @@ from process.provider_directory_proof_store import (
 from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY as PROVIDER_DIRECTORY_CONTENT_PROOF_METADATA_KEY,
 )
-from process.provider_directory_proof_store import PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY
+from process.provider_directory_proof_store import (
+    PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY as PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
+)
 from process.provider_directory_proof_store import (
     PROVIDER_DIRECTORY_PROOF_SHARD_TABLE as PROVIDER_DIRECTORY_PROOF_SHARD_TABLE,
 )
@@ -7259,7 +7601,9 @@ from process.provider_directory_resource_hash import (
 from process.provider_directory_resource_hash import (
     LEGACY_RESOURCE_HASH_CONTRACT as LEGACY_RESOURCE_HASH_CONTRACT,
 )
-from process.provider_directory_resource_hash import RESOURCE_HASH_CONTRACT_METADATA_KEY
+from process.provider_directory_resource_hash import (
+    RESOURCE_HASH_CONTRACT_METADATA_KEY as RESOURCE_HASH_CONTRACT_METADATA_KEY,
+)
 from process.provider_directory_resource_hash import (
     RESOURCE_HASH_CONTRACTS as RESOURCE_HASH_CONTRACTS,
 )
@@ -7315,8 +7659,10 @@ from process.provider_directory_source_coverage import (
     INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE as INTEROPSTATION_MDHHS_PROVIDER_DIRECTORY_BASE,
 )
 from process.provider_directory_source_coverage import (
-    MICHIGAN_PROVIDER_DIRECTORY_BASE,
-    MICHIGAN_SUPPORTED_RESOURCES,
+    MICHIGAN_PROVIDER_DIRECTORY_BASE as MICHIGAN_PROVIDER_DIRECTORY_BASE,
+)
+from process.provider_directory_source_coverage import (
+    MICHIGAN_SUPPORTED_RESOURCES as MICHIGAN_SUPPORTED_RESOURCES,
 )
 from process.provider_directory_source_coverage import (
     acquisition_coverage_blocked_reason as acquisition_coverage_blocked_reason,
@@ -7330,10 +7676,8 @@ from process.provider_directory_source_summary import (
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_CONTRACT_VERSION as SOURCE_SUMMARY_CONTRACT_VERSION,
 )
-from process.provider_directory_source_summary import (
-    SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID,
-    SOURCE_SUMMARY_METADATA_KEY,
-)
+from process.provider_directory_source_summary import SOURCE_SUMMARY_FHIR_SEMANTIC_CONTRACT_ID
+from process.provider_directory_source_summary import SOURCE_SUMMARY_METADATA_KEY as SOURCE_SUMMARY_METADATA_KEY
 from process.provider_directory_source_summary import (
     SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS as SOURCE_SUMMARY_UHC_RETAINED_ONLY_DROP_FIELDS,
 )
@@ -7404,7 +7748,9 @@ from process.uhc_canonical_proof import UhcCanonicalProofError as UhcCanonicalPr
 from process.uhc_canonical_proof import bind_uhc_canonical_content_proof as bind_uhc_canonical_content_proof
 from process.uhc_canonical_proof import validate_uhc_canonical_content_proof as validate_uhc_canonical_content_proof
 from process.uhc_final_publication_contract import (
-    PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
+    PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY as PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
+)
+from process.uhc_final_publication_contract import (
     UhcFinalPublicationError,
     UhcFinalPublicationExpectation,
     validate_uhc_final_publication,
@@ -7438,26 +7784,6 @@ from scripts.provider_directory_support_contract import (
     validate_blocker_registry as validate_blocker_registry,
 )
 
-
-def _render_provider_directory_sql(
-    filename: str,
-    replacements_by_token: dict[str, Any],
-) -> str:
-    """Render one Provider Directory SQL template with legacy framing."""
-
-    return "\n" + profile_artifact._render_sql_template(filename, replacements_by_token) + "    "
-
-
-_PROFILE_EVIDENCE_INSERT_SQL_CONTRACT = profile_artifact.profile_evidence_insert_sql
-_PROFILE_EVIDENCE_COUNT_SQL_CONTRACT = profile_artifact.profile_evidence_count_sql
-_PROFILE_INSERT_SQL_CONTRACT = profile_artifact.profile_insert_sql
-_PROFILE_DELTA_INSERT_SQL_CONTRACT = profile_artifact.profile_delta_insert_sql
-_PROFILE_COPY_EVIDENCE_SQL_CONTRACT = profile_artifact.copy_existing_evidence_sql
-_PROFILE_COPY_PROFILES_SQL_CONTRACT = profile_artifact.copy_unaffected_profiles_sql
-_PROFILE_AFFECTED_NPI_SOURCE_SQL_CONTRACT = profile_artifact.affected_npi_source_insert_sql
-_PROFILE_AFFECTED_NPI_DELTA_SQL_CONTRACT = profile_artifact.affected_npi_delta_insert_sql
-
-
 DEFAULT_SEED_DB_URL = "https://raw.githubusercontent.com/hltiunn/provider-directory-db/main/data/provider_directory.db"
 LOGGER = logging.getLogger(__name__)
 MAX_FHIR_JSON_BODY_BYTES = 20 * 1024 * 1024
@@ -7466,142 +7792,21 @@ DEFAULT_MAX_PAGE_COUNT = 1000
 INDEPENDENCE_TIMESTAMP_RECOVERY_RESOURCES = frozenset({"HealthcareService", "Organization", "PractitionerRole"})
 MIN_CREDIBLE_PROVIDER_AGE_YEARS = 18
 MAX_CREDIBLE_PROVIDER_AGE_YEARS = 100
-PLAN_NET_NETWORK_REFERENCE_EXTENSION_URLS = frozenset(
-    {
-        ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/network-reference"),
-        ("https://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/network-reference"),
-        ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/plannet-ParticipatingNetwork-extension"),
-    }
-)
-PLAN_NET_NEW_PATIENTS_EXTENSION_URLS = frozenset(
-    url.lower()
-    for url in {
-        ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/newpatients"),
-        ("https://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/newpatients"),
-        ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/plannet-NewPatients-extension"),
-        ("https://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/plannet-NewPatients-extension"),
-    }
-)
-PLAN_NET_ACCEPTING_PATIENTS_CODES = frozenset(
-    {
-        "nopt",
-        "newpt",
-        "existptonly",
-        "existptfam",
-    }
-)
-PLAN_NET_DELIVERY_METHOD_EXTENSION_URLS = frozenset(
-    url.lower()
-    for url in {
-        ("http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/delivery-method"),
-        ("https://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/delivery-method"),
-    }
-)
-REVIEWED_TELEHEALTH_EXTENSION_URLS = frozenset(
-    {
-        "https://healthporta.com/fhir/provider-directory/telehealth",
-    }
-)
-REVIEWED_ACCEPTING_MEDICAID_EXTENSION_URLS = frozenset(
-    {
-        "https://healthporta.com/fhir/provider-directory/accepting-medicaid",
-    }
-)
-FHIR_FETCH_MODES = (
-    frozenset({"rest_bundle", "rest_read", "bulk_ndjson", "graphql"}) | source_selection.DIRECTORY_FETCH_MODES
-)
 FHIR_RESOURCE_PATH_SEGMENTS = frozenset(resource_type.lower() for resource_type in DEFAULT_RESOURCES)
 FHIR_RESOURCE_TEMPLATE_PATH_SEGMENTS = frozenset(("{resource}", "%7bresource%7d", "[parameters]", "%5bparameters%5d"))
 FHIR_BASE_TRAILING_PATH_SEGMENTS = frozenset({"provider-directory", "providerdirectory"})
-LINKED_RESOURCE_TYPES = frozenset(
-    {
-        "InsurancePlan",
-        "Practitioner",
-        "Organization",
-        "Location",
-        "HealthcareService",
-        "Endpoint",
-    }
-)
-LINKED_REFERENCE_FIELDS = {
-    "InsurancePlan": {
-        "Organization": ("owned_by_ref", "administered_by_ref", "network_refs"),
-        "Location": ("coverage_area_refs",),
-    },
-    "PractitionerRole": {
-        "Practitioner": ("practitioner_ref",),
-        "Organization": ("organization_ref", "network_refs"),
-        "Location": ("location_refs",),
-        "HealthcareService": ("healthcare_service_refs",),
-        "InsurancePlan": ("insurance_plan_refs",),
-        "Endpoint": ("endpoint_refs",),
-    },
-    "Organization": {
-        "Endpoint": ("endpoint_refs",),
-    },
-    "HealthcareService": {
-        "Location": ("location_refs",),
-        "Endpoint": ("endpoint_refs",),
-    },
-    "OrganizationAffiliation": {
-        "Organization": ("organization_ref", "participating_organization_ref", "network_refs"),
-        "Location": ("location_refs",),
-        "HealthcareService": ("healthcare_service_refs",),
-        "Endpoint": ("endpoint_refs",),
-    },
-}
 
 
-def _provider_directory_proof_resource_scope(
-    selected_resources: Iterable[str],
-) -> tuple[str, ...]:
-    """Return crawl roots plus the one-hop linked families they may retain."""
-
-    proof_resources = set(selected_resources)
-    for resource_type in tuple(proof_resources):
-        proof_resources.update(LINKED_REFERENCE_FIELDS.get(resource_type, {}))
-    return tuple(sorted(proof_resources))
-
-
-RESOURCE_ENDPOINT_FIELDS = {
-    "InsurancePlan": "endpoint_insurance_plan",
-    "Practitioner": "endpoint_practitioner",
-    "Organization": "endpoint_organization",
-    "Location": "endpoint_location",
-    "PractitionerRole": "endpoint_practitioner_role",
-    "HealthcareService": "endpoint_healthcare_service",
-    "OrganizationAffiliation": "endpoint_organization_affiliation",
-    "Endpoint": "endpoint_endpoint",
-}
 PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_VIEW = "provider_directory_address_corroboration"
 PROVIDER_DIRECTORY_NETWORK_CATALOG_TABLE = "provider_directory_network_catalog"
 PROVIDER_DIRECTORY_NETWORK_CATALOG_STAGE_PREFIX = "provider_directory_network_catalog_stage"
 PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_TABLE = "provider_directory_dataset_network_plan"
 PROVIDER_DIRECTORY_DATASET_INSURANCE_PLAN_TABLE = "provider_directory_dataset_insurance_plan"
-PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY = "dataset_network_plan"
 PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_TABLE = "provider_directory_dataset_affiliation_organization"
-PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY = "dataset_affiliation_organization"
-PROVIDER_DIRECTORY_ADMISSION_MUTABLE_METADATA_KEYS = frozenset(
-    {
-        PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_METADATA_KEY,
-        PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_METADATA_KEY,
-        PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
-        SOURCE_SUMMARY_METADATA_KEY,
-    }
-)
 PROVIDER_DIRECTORY_DATASET_NETWORK_PLAN_VERSION = 1
 PROVIDER_DIRECTORY_DATASET_AFFILIATION_ORGANIZATION_VERSION = 1
 PROVIDER_DIRECTORY_IMPORT_SEEN_TABLE = "provider_directory_import_seen"
 PROVIDER_DIRECTORY_IMPORT_SEEN_STAGE_PREFIX = "provider_directory_import_seen_stage"
-SEMANTIC_PROJECTION_AS_OF_METADATA_KEY = "semantic_projection_as_of"
-PROVIDER_DIRECTORY_ADDRESS_CORROBORATION_INDEXES = (
-    "pd_price_addr_corrob_lookup_idx",
-    "pd_price_addr_corrob_active_lookup_idx",
-    "pd_price_addr_corrob_source_snapshot_idx",
-    "pd_price_addr_corrob_plan_pair_idx",
-    "pd_price_addr_corrob_pd_source_idx",
-    "pd_price_addr_corrob_network_names_gin",
-)
 PROVIDER_DIRECTORY_ARTIFACT_CUTOVER_ATTEMPTS = 3
 PROVIDER_DIRECTORY_ARTIFACT_BUILD_LOCK_ATTEMPTS = 3
 PROVIDER_DIRECTORY_ARTIFACT_BUILD_LOCK_BACKOFF_SECONDS = 0.5
@@ -7627,265 +7832,13 @@ PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_LOCK_TIMEOUT = "5s"
 PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_STATEMENT_TIMEOUT = "15min"
 PROVIDER_DIRECTORY_PROFILE_DELTA_PROMOTION_TIMEOUT_SECONDS = 16 * 60
 PROVIDER_DIRECTORY_PROFILE_DEADLINE_COMMIT_RESERVE_MS = 1_000
-PROVIDER_DIRECTORY_NETWORK_CATALOG_INDEX_SUFFIXES = (
-    "source_network_idx",
-    "source_idx",
-    "network_key_idx",
-    "issuer_network_key_idx",
-    "name_idx",
-)
-PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS = (
-    "dataset_network_plan",
-    "dataset_affiliation_organization",
-    "location_contacts",
-    "location_coordinates",
-    "resource_id_npis",
-    "location_address_keys",
-    "location_archive",
-    "address_overlay",
-    "profile",
-    "network_catalog",
-    "corroboration",
-)
-PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGET_ALIASES = {
-    "all": PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS,
-    "*": PROVIDER_DIRECTORY_PUBLISH_ARTIFACT_TARGETS,
-    "addresses": (
-        "location_contacts",
-        "location_coordinates",
-        "resource_id_npis",
-        "location_address_keys",
-        "location_archive",
-        "address_overlay",
-        "network_catalog",
-        "corroboration",
-    ),
-    "address_artifacts": (
-        "location_contacts",
-        "location_coordinates",
-        "location_address_keys",
-        "location_archive",
-        "address_overlay",
-    ),
-    "dataset_serving_relations": (
-        "dataset_network_plan",
-        "dataset_affiliation_organization",
-    ),
-    "location": (
-        "location_contacts",
-        "location_coordinates",
-        "location_address_keys",
-        "location_archive",
-    ),
-    "locations": (
-        "location_contacts",
-        "location_coordinates",
-        "location_address_keys",
-        "location_archive",
-    ),
-    "network": (
-        "dataset_network_plan",
-        "dataset_affiliation_organization",
-        "network_catalog",
-    ),
-    "networks": (
-        "dataset_network_plan",
-        "dataset_affiliation_organization",
-        "network_catalog",
-    ),
-    "profile_data": ("profile",),
-    "profiles": ("profile",),
-    "ptg_corroboration": ("corroboration",),
-}
-PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_ALTERNATIVES = {
-    "dataset_network_plan": (frozenset({"InsurancePlan"}),),
-    "dataset_affiliation_organization": (frozenset({"OrganizationAffiliation"}),),
-    "location_contacts": (frozenset({"Location"}),),
-    "location_coordinates": (frozenset({"Location"}),),
-    "resource_id_npis": (
-        frozenset({"Practitioner"}),
-        frozenset({"Organization"}),
-    ),
-    "location_address_keys": (frozenset({"Location"}),),
-    "location_archive": (
-        frozenset({"Location"}),
-        frozenset({"Organization"}),
-    ),
-    "address_overlay": (
-        frozenset({"Location", "Practitioner", "PractitionerRole"}),
-        frozenset({"Location", "Organization", "OrganizationAffiliation"}),
-        frozenset({"Organization"}),
-    ),
-    "profile": (frozenset({"Practitioner"}),),
-    "network_catalog": (
-        frozenset({"InsurancePlan"}),
-        frozenset({"PractitionerRole"}),
-        frozenset({"OrganizationAffiliation"}),
-    ),
-    "corroboration": (
-        frozenset({"InsurancePlan", "Location", "PractitionerRole"}),
-        frozenset({"InsurancePlan", "Organization"}),
-    ),
-}
-PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_TYPES = {
-    "dataset_network_plan": frozenset({"InsurancePlan"}),
-    "dataset_affiliation_organization": frozenset({"OrganizationAffiliation"}),
-    "location_contacts": frozenset({"Location"}),
-    "location_coordinates": frozenset({"Location"}),
-    "resource_id_npis": frozenset({"Organization", "Practitioner"}),
-    "location_address_keys": frozenset({"Location"}),
-    "location_archive": frozenset({"Location", "Organization", "Practitioner"}),
-    "address_overlay": frozenset(
-        {
-            "HealthcareService",
-            "Location",
-            "Organization",
-            "OrganizationAffiliation",
-            "Practitioner",
-            "PractitionerRole",
-        }
-    ),
-    "profile": frozenset(
-        {
-            "Endpoint",
-            "HealthcareService",
-            "Organization",
-            "OrganizationAffiliation",
-            "Practitioner",
-            "PractitionerRole",
-        }
-    ),
-    "network_catalog": frozenset(
-        {
-            "InsurancePlan",
-            "Organization",
-            "OrganizationAffiliation",
-            "PractitionerRole",
-        }
-    ),
-    "corroboration": frozenset(
-        {
-            "InsurancePlan",
-            "Location",
-            "Organization",
-            "OrganizationAffiliation",
-            "Practitioner",
-            "PractitionerRole",
-        }
-    ),
-}
-PROVIDER_DIRECTORY_ARTIFACT_RESOURCE_TYPES = frozenset().union(
-    *PROVIDER_DIRECTORY_ARTIFACT_TARGET_RESOURCE_TYPES.values()
-)
-PROVIDER_DIRECTORY_ARTIFACT_TARGET_PREREQUISITES = {
-    "corroboration": ("address_overlay", "network_catalog"),
-}
 PROVIDER_DIRECTORY_ADDRESS_ARCHIVE_SOURCE_BIT = 128
 PROVIDER_DIRECTORY_ADDRESS_ARCHIVE_PRIORITY = 6
 PROVIDER_DIRECTORY_ADDRESS_ARCHIVE_STAGE_PREFIX = "provider_directory_location_archive_stage"
 PROVIDER_DIRECTORY_OPENADDRESSES_TABLE = "openaddresses_geocode"
 DEFAULT_PROVIDER_DIRECTORY_OPENADDRESSES_COORD_TOLERANCE = 0.0005
-RESOURCE_MODELS_BY_TYPE = {
-    "InsurancePlan": ProviderDirectoryInsurancePlan,
-    "Practitioner": ProviderDirectoryPractitioner,
-    "Organization": ProviderDirectoryOrganization,
-    "Location": ProviderDirectoryLocation,
-    "PractitionerRole": ProviderDirectoryPractitionerRole,
-    "HealthcareService": ProviderDirectoryHealthcareService,
-    "OrganizationAffiliation": ProviderDirectoryOrganizationAffiliation,
-    "Endpoint": ProviderDirectoryEndpoint,
-}
-RESOURCE_MODELS = tuple(RESOURCE_MODELS_BY_TYPE.values())
-RESOURCE_TYPES_BY_MODEL = {model: resource_type for resource_type, model in RESOURCE_MODELS_BY_TYPE.items()}
-SOURCE_MODELS = (
-    ProviderDirectoryAPIEndpoint,
-    ProviderDirectorySource,
-    ProviderDirectoryCapability,
-    ProviderDirectoryInsurancePlan,
-    ProviderDirectoryPractitioner,
-    ProviderDirectoryOrganization,
-    ProviderDirectoryLocation,
-    ProviderDirectoryPractitionerRole,
-    ProviderDirectoryHealthcareService,
-    ProviderDirectoryOrganizationAffiliation,
-    ProviderDirectoryEndpoint,
-)
-CANONICAL_RESOURCE_MODELS = (
-    ProviderDirectoryEndpointDataset,
-    ProviderDirectoryDatasetResource,
-    ProviderDirectoryDatasetInsurancePlan,
-    ProviderDirectoryDatasetNetworkPlan,
-    ProviderDirectoryDatasetAffiliationOrganization,
-    ProviderDirectoryCanonicalResource,
-    ProviderDirectorySourceResource,
-    ProviderDirectoryDatasetRehydrationCheckpoint,
-    ProviderDirectoryBulkAcquisitionCheckpoint,
-    ProviderDirectoryBulkOutputCheckpoint,
-    ProviderDirectoryPaginationCheckpoint,
-    ProviderDirectoryProfileBuildCheckpoint,
-    ProviderDirectoryReverseLookupCheckpoint,
-)
 USER_AGENT = "HealthPortaProviderDirectoryImporter/0.1 (+https://app.healthporta.com)"
 ZIP5_RE = re.compile(r"(?<!\d)(\d{5})(?:-\d{4})?(?!\d)")
-US_STATE_FIPS_TO_ABBR = {
-    "01": "AL",
-    "02": "AK",
-    "04": "AZ",
-    "05": "AR",
-    "06": "CA",
-    "08": "CO",
-    "09": "CT",
-    "10": "DE",
-    "11": "DC",
-    "12": "FL",
-    "13": "GA",
-    "15": "HI",
-    "16": "ID",
-    "17": "IL",
-    "18": "IN",
-    "19": "IA",
-    "20": "KS",
-    "21": "KY",
-    "22": "LA",
-    "23": "ME",
-    "24": "MD",
-    "25": "MA",
-    "26": "MI",
-    "27": "MN",
-    "28": "MS",
-    "29": "MO",
-    "30": "MT",
-    "31": "NE",
-    "32": "NV",
-    "33": "NH",
-    "34": "NJ",
-    "35": "NM",
-    "36": "NY",
-    "37": "NC",
-    "38": "ND",
-    "39": "OH",
-    "40": "OK",
-    "41": "OR",
-    "42": "PA",
-    "44": "RI",
-    "45": "SC",
-    "46": "SD",
-    "47": "TN",
-    "48": "TX",
-    "49": "UT",
-    "50": "VT",
-    "51": "VA",
-    "53": "WA",
-    "54": "WV",
-    "55": "WI",
-    "56": "WY",
-    "60": "AS",
-    "66": "GU",
-    "69": "MP",
-    "72": "PR",
-    "78": "VI",
-}
-US_STATE_ABBRS = tuple(US_STATE_FIPS_TO_ABBR[fips] for fips in sorted(US_STATE_FIPS_TO_ABBR))
 PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV = "HLTHPRT_PROVIDER_DIRECTORY_CREDENTIALS_JSON"
 PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV = "HLTHPRT_PROVIDER_DIRECTORY_CREDENTIALS_FILE"
 DEFAULT_PROFILE_CLONE_CAPACITY_OBSERVATION_ENABLED = False
@@ -7961,10 +7914,6 @@ DEFAULT_RESOURCE_DEADLINE_SECONDS = 0
 DEFAULT_SOURCE_CONCURRENCY = 1
 OAUTH_TOKEN_EXPIRY_SKEW_SECONDS = 60
 _OAUTH_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
-FHIR_ONBOARDING_GATEWAY_HOSTS = {
-    "apps.availity.com",
-    "partners.centene.com",
-}
 CMS_NON_PUBLIC_PROVIDER_DIRECTORY_RE = re.compile(r"\bpublic\s*=\s*no\b", re.IGNORECASE)
 CMS_SMA_ENDPOINT_DIRECTORY_URL = (
     "https://raw.githubusercontent.com/CMSgov/SMA-Endpoint-Directory/main/SMAEndpointDirectory.csv"
@@ -7976,19 +7925,11 @@ CMS_SMA_CATALOG_IN_DEVELOPMENT_STATUS = "catalog_in_development"
 CMS_SMA_TRACKED_PROVIDER_DIRECTORY_STATUSES = {"active", "in development"}
 PROVIDER_DIRECTORY_CATALOG_BLOCKED_STATUS = "catalog_blocked"
 PROVIDER_DIRECTORY_BLOCKER_REGISTRY_SOURCE = "provider-directory-blocker-registry"
-PROVIDER_DIRECTORY_BLOCKER_REGISTRY_PATH = (
-    Path(__file__).resolve().parents[1] / "specs/provider_directory_blocker_registry.json"
-)
-PROVIDER_DIRECTORY_ENDPOINT_ACQUISITION_MANIFEST_PATH = (
-    Path(__file__).resolve().parents[1] / "specs/provider_directory_endpoint_acquisition_manifest.json"
-)
 PROVIDER_DIRECTORY_ACQUISITION_CLASSIFICATIONS = frozenset({"acquisition", "bulk_acquisition"})
 PROVIDER_DIRECTORY_CATALOG_RETENTION_CLASSIFICATIONS = frozenset(
     {*PROVIDER_DIRECTORY_ACQUISITION_CLASSIFICATIONS, "manual_acquisition"}
 )
 URL_IN_TEXT_RE = re.compile(r"https?://[^\s<>\"')]+", re.IGNORECASE)
-ALOHR_PUBLIC_PROVIDER_DIRECTORY_BASE = "https://alohr.esante.us/public/providers"
-ALOHR_FHIR_PROVIDER_DIRECTORY_BASE = "https://fhir.alabamaonehealthrecord.com/csp/healthshare/hsods/fhir/r4"
 ALOHR_GRAPHQL_URL = "https://api.esante.us/graphql"
 ALOHR_TENANT_ID = "alohr"
 ALOHR_PROVIDER_CHECKPOINT_RESOURCE = "ALOHRGraphQLProvider"
@@ -7997,57 +7938,7 @@ ALOHR_PROVIDER_GRAPHQL_ROOT = "providers"
 ALOHR_PROVIDER_GRAPHQL_ITEM_ROOT = "providers"
 ALOHR_ORGANIZATION_GRAPHQL_ROOT = "providerOrgs"
 ALOHR_ORGANIZATION_GRAPHQL_ITEM_ROOT = "providerOrganizations"
-ALOHR_GRAPHQL_RESOURCE_TYPES = (
-    "Location",
-    "Organization",
-    "Practitioner",
-    "PractitionerRole",
-)
-ALOHR_PROVIDER_QUERY = """
-query ALOHR_PROVIDER_FIND($criteria: ProviderSearchCriteria, $nextToken: String) {
-  providers(criteria: $criteria, nextToken: $nextToken) {
-    providers {
-      providerId
-      firstName
-      lastName
-      npi
-      phone
-      email
-      specialty
-      specialtyDescription
-      telehealth
-      acceptingMedicaid
-      languages
-      address { street1 street2 city state zip county }
-      addresses { type street1 street2 city state zip county }
-    }
-    nextToken
-  }
-}
-"""
-ALOHR_ORGANIZATION_QUERY = """
-query ALOHR_ORG_FIND($criteria: ProviderOrgSearchCriteria, $nextToken: String) {
-  providerOrgs(criteria: $criteria, nextToken: $nextToken) {
-    providerOrganizations {
-      orgId
-      name
-      npi
-      specialty
-      specialtyDescription
-      addresses { type street1 street2 city state zip county }
-      contacts { contacts { system value use } }
-    }
-    nextToken
-  }
-}
-"""
-ALOHR_PROBE_QUERY = """
-query ALOHR_HEALTH {
-  providers(criteria: {}) { nextToken }
-}
-"""
 AETNA_PROVIDER_DIRECTORY_BASE = "https://apif1.aetna.com/fhir/v1/providerdirectory"
-AETNA_PROVIDER_DIRECTORY_DATA_BASE = "https://apif1.aetna.com/fhir/v1/providerdirectorydata"
 AETNA_PROVIDER_DIRECTORY_TOKEN_URL = "https://apif1.aetna.com/fhir/v1/fhirserver_auth/oauth2/token"
 AETNA_PROVIDER_DIRECTORY_BASES = frozenset({AETNA_PROVIDER_DIRECTORY_BASE, AETNA_PROVIDER_DIRECTORY_DATA_BASE})
 PROVIDER_DIRECTORY_BULK_EXPORT_ELIGIBLE_METADATA_KEY = "provider_directory_bulk_export_eligible"
@@ -8071,16 +7962,12 @@ AETNA_MEDICAID_TARGETED_QUERY_REQUIRED_ERROR = "aetna_medicaid_targeted_query_re
 AETNA_RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR = "aetna_resource_search_returned_operation_outcome"
 RESOURCE_SEARCH_OPERATION_OUTCOME_ERROR = "provider_directory_resource_search_returned_operation_outcome"
 CIGNA_AMBIGUOUS_EMPTY_CONTINUATION_ERROR = "provider_directory_ambiguous_empty_continuation"
-CIGNA_PROVIDER_DIRECTORY_BASE = "https://fhir.cigna.com/ProviderDirectory/v1"
 CIGNA_EXPECTED_NONEMPTY_RESOURCES = frozenset(
     resource_type for resource_type in DEFAULT_RESOURCES if resource_type != "Endpoint"
 )
 REST_PAGE_PREFETCH_PILOT_API_BASES = frozenset({CIGNA_PROVIDER_DIRECTORY_BASE, christus.API_BASE})
 CIGNA_UNEXPECTED_EMPTY_RESOURCE_ERROR = "cigna_expected_nonempty_resource_returned_zero_rows"
 CIGNA_EMPTY_COLLECTION_RETRY_DELAYS_SECONDS = (15.0, 30.0, 60.0, 120.0)
-CARESOURCE_PROVIDER_DIRECTORY_BASE = (
-    "https://orchestrateserver.caresource.careevolution.com/api/fhir/provider-directory"
-)
 CARESOURCE_PROVIDER_DIRECTORY_METADATA_URL = f"{CARESOURCE_PROVIDER_DIRECTORY_BASE}/metadata"
 CARESOURCE_EXPECTED_NONEMPTY_RESOURCES = frozenset(
     {"InsurancePlan", "PractitionerRole", "Practitioner", "Organization", "Location"}
@@ -8094,10 +7981,6 @@ CENTENE_PARTNER_PORTAL_APIS_URL = "https://partners.centene.com/apis"
 CENTENE_PROVIDER_DIRECTORY_BASE = "https://iopc-pd.api.centene.com/iopc/pd/fhir/providerdirectory"
 CENTENE_PROVIDER_DIRECTORY_CALIFORNIA_BASE = "https://iopc-provider.api.centene.com/iopc/provider/ca"
 CENTENE_STALE_GENERIC_BASE = "https://fhir.centene.com/provider-directory"
-CENTENE_PROVIDER_DIRECTORY_DOC_URL = (
-    "https://external-api.my.centene.com/partner-portal/files?"
-    "url=OASFiles/docs/FHIR-ProviderDirectory-GettingStartedV7-PP-2026-06-25_20:40:13.md"
-)
 AMERIHEALTH_CARITAS_DOC_URL = "https://developer.amerihealthcaritas.com/dvp/v1/apidocumentation"
 AMERIHEALTH_CARITAS_DOC_URL_ENV = "HLTHPRT_PROVIDER_DIRECTORY_AMERIHEALTH_CARITAS_CATALOG_URL"
 AMERIHEALTH_CARITAS_PROVIDER_API_PREFIX = "https://api-ext.amerihealthcaritas.com"
@@ -8111,177 +7994,36 @@ CONTRA_COSTA_PROVIDER_DIRECTORY_DOC_URL = (
     "https://www.cchealth.org/health-insurance/about-cchp-managed-care/apis-for-developers"
 )
 CONTRA_COSTA_PROVIDER_DIRECTORY_DOC_URL_ENV = "HLTHPRT_PROVIDER_DIRECTORY_CONTRA_COSTA_CATALOG_URL"
-CONTRA_COSTA_PROVIDER_DIRECTORY_BASE = "https://ihyml0v6d9.execute-api.us-east-1.amazonaws.com/hxprod"
 CONTRA_COSTA_PROVIDER_DIRECTORY_METADATA_URL = f"{CONTRA_COSTA_PROVIDER_DIRECTORY_BASE}/metadata"
 HEALTH_PARTNERS_PLANS_PROVIDER_DIRECTORY_BASE = "https://providerfhirapi.healthpartnersplans.com"
 HEALTH_PARTNERS_PLANS_PROVIDER_DIRECTORY_METADATA_URL = f"{HEALTH_PARTNERS_PLANS_PROVIDER_DIRECTORY_BASE}/metadata"
 HAP_PROVIDER_DIRECTORY_DOC_URL = "https://api.hap.org/providerdirectoryapi"
-HAP_PROVIDER_DIRECTORY_BASE = "https://provider-directory-r4.api.hap.org"
 HAP_PROVIDER_DIRECTORY_METADATA_URL = f"{HAP_PROVIDER_DIRECTORY_BASE}/metadata"
 HAP_BLOCKED_PAGINATION_HOST = "fhir-prov-dir-r4.api.hap.org"
-AMERIHEALTH_CARITAS_PLAN_CODES_BY_ALIAS = {
-    "amerihealth caritas dc": "5400",
-    "amerihealth caritas district of columbia": "5400",
-    "amerihealth caritas de": "7100",
-    "amerihealth caritas delaware": "7100",
-    "amerihealth caritas la": "2100",
-    "amerihealth caritas louisiana": "2100",
-    "amerihealth caritas nc": "1200",
-    "amerihealth caritas north carolina": "1200",
-    "amerihealth caritas nh": "0900",
-    "amerihealth caritas new hampshire": "0900",
-    "amerihealth caritas oh": "7700",
-    "amerihealth caritas ohio": "7700",
-    "amerihealth caritas pa": "0500",
-    "amerihealth caritas pennsylvania": "0500",
-}
-AMERIHEALTH_CARITAS_SUPPORTED_RESOURCES = (
-    "InsurancePlan",
-    "Location",
-    "Organization",
-    "OrganizationAffiliation",
-    "Practitioner",
-    "PractitionerRole",
-)
 UHC_INTEROPERABILITY_APIS_URL = "https://www.uhc.com/legal/interoperability-apis"
-UHC_PROVIDER_DIRECTORY_BASE = "https://flex.optum.com/fhirpublic/R4"
 UHC_PROVIDER_DIRECTORY_METADATA_URL = f"{UHC_PROVIDER_DIRECTORY_BASE}/metadata"
-HUMANA_PROVIDER_DIRECTORY_BASE = humana.API_BASE
 HUMANA_PROVIDER_DIRECTORY_METADATA_URL = f"{HUMANA_PROVIDER_DIRECTORY_BASE}/metadata"
-IEHP_PROVIDER_DIRECTORY_BASE = "https://fhir.iehp.org/provider-directory"
 IEHP_PROVIDER_DIRECTORY_METADATA_URL = f"{IEHP_PROVIDER_DIRECTORY_BASE}/metadata"
 MOLINA_DEVELOPER_PORTAL_URL = "https://developer.interop.molinahealthcare.com"
-MOLINA_PROVIDER_DIRECTORY_BASE = molina.API_BASE
 MOLINA_PROVIDER_DIRECTORY_METADATA_URL = f"{MOLINA_PROVIDER_DIRECTORY_BASE}/metadata"
 MOLINA_PAGINATION_HOST = molina.PAGINATION_HOST
-TMHP_PROVIDER_DIRECTORY_BASE = "https://cmsinterop.tmhp.com/tmhp/fhir/pd/R4"
 TMHP_PROVIDER_DIRECTORY_METADATA_URL = f"{TMHP_PROVIDER_DIRECTORY_BASE}/metadata"
 NEBRASKA_DHHS_PROVIDER_DIRECTORY_METADATA_URL = f"{NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE}/metadata"
-ARKANSAS_PROVIDER_DIRECTORY_BASE = "https://fite.ar-prd.gw02.abacusinsights.ai/provider-directory"
-IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://fite.ia-prd.gw03.abacusinsights.ai/provider-directory"
-PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE = "https://fite.pa-prd.gw03.abacusinsights.ai/provider-directory"
-SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE = (
-    "https://fhir.netsmartcloud.com/payer/provider-directory/v2/eb7b73e0-836a-4041-9c0c-753079b3518f"
-)
-SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE = (
-    "https://fhir.netsmartcloud.com/payer/provider-directory/v2/1639ac79-9144-4699-a38b-eb956f258677"
-)
-EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE = (
-    "https://fhir.netsmartcloud.com/payer/provider-directory/v2/e8c254e2-72ed-4654-8258-02a395017a2a"
-)
-EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE = (
-    "https://fhir.netsmartcloud.com/provider/system-access/v2/e8c254e2-72ed-4654-8258-02a395017a2a"
-)
 EL_DORADO_COUNTY_DEVELOPER_RESOURCES_URL = (
     "https://www.eldoradocounty.ca.gov/Health-Well-Being/Behavioral-Health/Behavioral-Health-Resources"
 )
-EL_DORADO_COUNTY_PROVIDER_DIRECTORY_DOCUMENT_URL = (
-    "https://www.eldoradocounty.ca.gov/files/assets/county/v/1/"
-    "documents/health-amp-wellbeing/mental-health/"
-    "el-dorado-patient-access_provider-directory-api-documentation_30april2026_1.pdf"
-)
-NETSMART_PROVIDER_DIRECTORY_BASES = frozenset(
-    {
-        SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        EL_DORADO_COUNTY_LEGACY_PROVIDER_DIRECTORY_BASE,
-    }
-)
-DEVOTED_PROVIDER_DIRECTORY_BASE = "https://fhir.devoted.com/fhir"
 REVIEWED_PRACTITIONER_ROLE_TIMEOUT_BASE = DEVOTED_PROVIDER_DIRECTORY_BASE
 REVIEWED_PRACTITIONER_ROLE_TIMEOUT_MIN_SECONDS = 300
-REVIEWED_PRACTITIONER_ROLE_PARTITION_RESOURCES = {
-    "PractitionerRole": {
-        "start": "1900-01-01T00:00:00Z",
-        "end": "resolved_now",
-        "ceiling": 3000,
-        "minimum_width_seconds": 0.001,
-        "boundary_precision_seconds": 0.001,
-        "page_count": 1000,
-        "maximum_pages_per_window": 4,
-        "volatile_metadata_paths": [],
-    }
-}
-SIMPRA_PROVIDER_DIRECTORY_BASE = "https://data.healthlx.com:8004/SIMPRA"
 CAPITAL_BLUE_CROSS_PROVIDER_DIRECTORY_BASE = "https://providerdirectory-api.capbluecross.com/r4"
-FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE = "https://apigw.bcbsfl.com/interop/interop-developer-portal/emr/api/v1/fhir"
-INDEPENDENCE_PROVIDER_DIRECTORY_BASE = "https://eapics.ibx.com/provider/v1/fhir"
 REVIEWED_PROVIDER_DIRECTORY_CANDIDATE_SOURCE = "healthporta-reviewed-provider-directory-candidate"
-FHIR_OFFSET_PAGINATION_BASES = frozenset(
-    {TMHP_PROVIDER_DIRECTORY_BASE, NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE, kaiser.API_BASE}
-)
-FHIR_SYNTHETIC_SKIP_PAGINATION_BASES = frozenset(
-    {
-        ARKANSAS_PROVIDER_DIRECTORY_BASE,
-        IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
-        PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE,
-    }
-)
-FHIR_SYNTHETIC_OFFSET_PAGINATION_BASES = NETSMART_PROVIDER_DIRECTORY_BASES
-FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES = frozenset({source_selection.summacare.API_BASE})
-REST_PAGE_PREFETCH_DETERMINISTIC_API_BASES = frozenset(
-    FHIR_OFFSET_PAGINATION_BASES
-    | FHIR_SYNTHETIC_SKIP_PAGINATION_BASES
-    | FHIR_SYNTHETIC_ROW_OFFSET_PAGINATION_BASES
-    | {
-        SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
-    }
-)
-WASHINGTON_PROVIDER_DIRECTORY_BASE = "https://wa.fhir.mhbapp.com/pd/api/v1"
-WYOMING_PROVIDER_DIRECTORY_BASE = "https://wy.fhir.mhbapp.com/pd/api/v1"
-MAINE_PROVIDER_DIRECTORY_BASE = "https://maineproviderdirectory.verityanalytics.org/fhir"
-MISSOURI_PROVIDER_DIRECTORY_BASE = "https://iox.mohealthnet.conduent.com/providerDirectory/api/R4"
 PUBLIC_DIRECTORY_SEVEN_RESOURCES = tuple(
     resource_type for resource_type in DEFAULT_RESOURCES if resource_type != "Endpoint"
-)
-UHC_SUPPORTED_RESOURCES = (
-    "InsurancePlan",
-    "Location",
-    "Organization",
-    "OrganizationAffiliation",
-    "Practitioner",
-    "PractitionerRole",
-)
-UHC_PLAN_GRAPH_RESOURCE_TYPES = frozenset(UHC_SUPPORTED_RESOURCES)
-MAINE_SUPPORTED_RESOURCES = (
-    "Location",
-    "Organization",
-    "OrganizationAffiliation",
-    "Practitioner",
-    "PractitionerRole",
 )
 SCAN_DEVELOPER_PORTAL_URL = "https://developer.scanhealthplan.com"
 SCAN_PROVIDER_DIRECTORY_BASE = "https://providerdirectory.scanhealthplan.com"
 SCAN_PROVIDER_DIRECTORY_DOC_URL = "https://developer.scanhealthplan.com/default/documentation/providerdirectory"
-SCAN_LAST_UPDATED_PARTITION_RESOURCES = {
-    resource_type: {
-        "start": "1900-01-01T00:00:00Z",
-        "end": "resolved_now",
-        "ceiling": 1000,
-        "minimum_width_seconds": 1,
-        "boundary_precision_seconds": 1,
-        "page_count": 100,
-        "volatile_metadata_paths": [],
-    }
-    for resource_type in DEFAULT_RESOURCES
-}
-SCAN_EXPECTED_NONEMPTY_RESOURCES = (
-    "InsurancePlan",
-    "PractitionerRole",
-    "Practitioner",
-    "Organization",
-    "Location",
-    "OrganizationAffiliation",
-)
 SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_ERROR = "scan_practitioner_role_requires_reverse_lookup"
 SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_RESOURCES = ("Practitioner", "Organization", "Location")
-SCAN_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS = {
-    "Practitioner": "practitioner",
-    "Organization": "organization",
-    "Location": "location",
-}
 UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_RESOURCES = ("Practitioner",)
 UHC_PRACTITIONER_ROLE_REVERSE_LOOKUP_PARAMS = {
     "Practitioner": "practitioner",
@@ -8309,10 +8051,6 @@ CURRENT_VERSION_CENSUS_RETRY_AFTER_MAX_SECONDS = 3.0
 REST_PAGINATION_COOLDOWN_RETRY_CAP = 2
 REST_PAGINATION_COOLDOWN_FALLBACK_SECONDS = 1.0
 MOLINA_QUOTA_RESET_GRACE_SECONDS = 60
-MOLINA_QUOTA_DURATION_PATTERN = re.compile(
-    r"\breplenished\s+in\s+(\d{1,3}):(\d{2}):(\d{2})\b",
-    re.IGNORECASE,
-)
 _SOURCE_HTTP_SESSION: contextvars.ContextVar[aiohttp.ClientSession | None] = contextvars.ContextVar(
     "provider_directory_source_http_session", default=None
 )
@@ -8324,64 +8062,9 @@ _REST_PAGE_PREFETCH_OVERRIDE: contextvars.ContextVar[bool | None] = contextvars.
     "provider_directory_rest_page_prefetch_override", default=None
 )
 
-STATE_EXPECTED_NONEMPTY_RESOURCES = frozenset({"Location", "Organization", "Practitioner", "PractitionerRole"})
 IOWA_MEDICAID_EXPECTED_NONEMPTY_RESOURCES = frozenset({"Organization", "Practitioner", "PractitionerRole"})
-EXPECTED_NONEMPTY_RESOURCES_BY_BASE = {
-    ARKANSAS_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    CONTRA_COSTA_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    MAINE_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    MISSOURI_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    TMHP_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    UHC_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    WASHINGTON_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-    WYOMING_PROVIDER_DIRECTORY_BASE: STATE_EXPECTED_NONEMPTY_RESOURCES,
-}
 PRACTITIONER_ROLE_ZERO_RETRY_REASON = "zero_practitioner_role_with_practitioner_and_location_rows"
 PRACTITIONER_ROLE_ZERO_RETRY_EMPTY_ERROR = "suspicious_zero_practitioner_role_rows_after_retry"
-PAGINATION_CHECKPOINT_API_BASES = frozenset(
-    {
-        *highmark.API_BASES,
-        anthem.API_BASE,
-        AETNA_PROVIDER_DIRECTORY_DATA_BASE,
-        ALOHR_FHIR_PROVIDER_DIRECTORY_BASE,
-        ALOHR_PUBLIC_PROVIDER_DIRECTORY_BASE,
-        ARKANSAS_PROVIDER_DIRECTORY_BASE,
-        CARESOURCE_PROVIDER_DIRECTORY_BASE,
-        CIGNA_PROVIDER_DIRECTORY_BASE,
-        christus.API_BASE,
-        kaiser.API_BASE,
-        "https://api-bcbsal-prd.safhir.io/v1/api/provider-directory",
-        *source_selection.BCBS_CHECKPOINT_API_BASES,
-        "https://api.capitalbluecrossfhir.com/r4/public-ma",
-        "https://api.capitalbluecrossfhir.com/r4/public-chip",
-        FLORIDA_BLUE_PROVIDER_DIRECTORY_BASE,
-        INDEPENDENCE_PROVIDER_DIRECTORY_BASE,
-        HAP_PROVIDER_DIRECTORY_BASE,
-        HUMANA_PROVIDER_DIRECTORY_BASE,
-        IDAHO_MEDICAID_PROVIDER_DIRECTORY_BASE,
-        IEHP_PROVIDER_DIRECTORY_BASE,
-        IOWA_MEDICAID_PROVIDER_DIRECTORY_BASE,
-        MAINE_PROVIDER_DIRECTORY_BASE,
-        MICHIGAN_PROVIDER_DIRECTORY_BASE,
-        MISSOURI_PROVIDER_DIRECTORY_BASE,
-        MOLINA_PROVIDER_DIRECTORY_BASE,
-        pacificsource.API_BASE,
-        NEBRASKA_DHHS_PROVIDER_DIRECTORY_BASE,
-        PENNSYLVANIA_MEDICAID_PROVIDER_DIRECTORY_BASE,
-        SAN_BERNARDINO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        SAN_MATEO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        EL_DORADO_COUNTY_PROVIDER_DIRECTORY_BASE,
-        DEVOTED_PROVIDER_DIRECTORY_BASE,
-        selecthealth.API_BASE,
-        SIMPRA_PROVIDER_DIRECTORY_BASE,
-        CONTRA_COSTA_PROVIDER_DIRECTORY_BASE,
-        TMHP_PROVIDER_DIRECTORY_BASE,
-        UHC_PROVIDER_DIRECTORY_BASE,
-        WASHINGTON_PROVIDER_DIRECTORY_BASE,
-        WYOMING_PROVIDER_DIRECTORY_BASE,
-    }
-)
 PAGINATION_CHECKPOINT_ACTIVE = "active"
 PAGINATION_CHECKPOINT_COMPLETE = "complete"
 PAGINATION_CHECKPOINT_ACQUISITION_ABANDONED = "acquisition_abandoned"
@@ -8395,7 +8078,6 @@ NETSMART_PAGE_INDEX_PAGINATION_STRATEGY_VERSION = (
 )
 SYNTHETIC_ROW_OFFSET_PAGINATION_STRATEGY_VERSION = f"{SYNTHETIC_POSITION_PAGINATION_STRATEGY_VERSION}+row-offset-v1"
 V4_ORGANIZATION_PARTITION_VOLATILE_PATHS = ("/meta/lastUpdated",)
-LAST_UPDATED_PARTITION_METADATA_KEY = "provider_directory_last_updated_partition_acquisition"
 LAST_UPDATED_PARTITION_CHECKPOINT_SUFFIX = "LastUpdatedPartition"
 LAST_UPDATED_PARTITION_FETCH_MODE = "last_updated_partition"
 LAST_UPDATED_PARTITION_BLOCKED_ERROR = "provider_directory_last_updated_partition_acquisition_blocked"
@@ -8412,13 +8094,6 @@ BULK_EXPORT_CHECKPOINT_RETRYABLE = "retryable"
 BULK_EXPORT_CHECKPOINT_COMPLETE = "complete"
 BULK_EXPORT_CHECKPOINT_FAILED = "failed"
 BULK_EXPORT_STATUS_DEADLINE_EXCEEDED = "bulk_export_status_deadline_exceeded"
-BULK_EXPORT_FENCING_ERRORS = frozenset(
-    {
-        "bulk_export_checkpoint_worker_guard_lost",
-        "bulk_export_checkpoint_ownership_lost",
-        "bulk_export_output_ownership_lost",
-    }
-)
 BULK_EXPORT_CAPABILITY_CIPHER_PREFIX = "fernet:v1:"
 BULK_EXPORT_DEFAULT_MAX_AGE_SECONDS = 45 * 24 * 60 * 60
 BULK_EXPORT_DEFAULT_FUTURE_SKEW_SECONDS = 15 * 60
@@ -8429,37 +8104,16 @@ BULK_EXPORT_OUTPUT_FAILED = "failed"
 BULK_EXPORT_MAX_OUTPUT_CONCURRENCY = 8
 BULK_EXPORT_DEFAULT_CAPABILITY_REFRESH_ATTEMPTS = 64
 BULK_EXPORT_MAX_CAPABILITY_REFRESH_ATTEMPTS = 256
-BULK_EXPORT_CAPABILITY_REFRESH_ERRORS = frozenset(
-    {
-        "bulk_export_output_http_403",
-        "bulk_export_output_http_404",
-        "bulk_export_output_http_410",
-        "bulk_export_output_url_expired",
-    }
-)
 REQUESTED_SOURCE_IMPORT_EMPTY_ERROR = "provider_directory_requested_sources_not_selected_for_resource_import"
 ENDPOINT_DATASET_ACQUIRING = "acquiring"
 ENDPOINT_DATASET_INCOMPLETE = "incomplete"
 ENDPOINT_DATASET_FAILED = "failed"
-ENDPOINT_DATASET_ACQUISITION_ABANDONED = "acquisition_abandoned"
-ENDPOINT_DATASET_ACQUISITION_RETIRED = "acquisition_retired"
-ENDPOINT_DATASET_VALIDATED = "validated"
-ENDPOINT_DATASET_SUPERSEDED = "superseded"
-ENDPOINT_DATASET_VERIFICATION_BASELINE = "verification_baseline"
-ENDPOINT_DATASET_VERIFICATION_MISMATCH = "verification_mismatch"
 PROVIDER_DIRECTORY_TWIN_ROOT_PENDING = "pending_two_matching_exhaustive_acquisitions"
 PROVIDER_DIRECTORY_TWIN_ROOT_VERIFIED = "verified_two_matching_exhaustive_acquisitions"
 PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_PENDING = "pending_two_matching_reviewed_subset_acquisitions"
 PROVIDER_DIRECTORY_SUBSET_TWIN_ROOT_VERIFIED = "verified_two_matching_reviewed_subset_acquisitions"
 PROVIDER_DIRECTORY_VERIFICATION_CAMPAIGN_METADATA_KEY = "provider_directory_verification_campaign_id"
 PROVIDER_DIRECTORY_CONFIGURED_ENDPOINT_METADATA_KEY = "provider_directory_configured_endpoint_id"
-REVIEWED_PROVIDER_DIRECTORY_CAMPAIGN_BY_SEED_ID = {
-    "cms-sma-iowa-reviewed-candidate": "provider-directory-iowa-2026-07-19-v1",
-    "cms-sma-pennsylvania-reviewed-candidate": ("provider-directory-pennsylvania-2026-07-19-v1"),
-    "san-bernardino-county-dbh-reviewed-candidate": ("provider-directory-san-bernardino-2026-07-19-v1"),
-    "san-mateo-county-bhrs-reviewed-candidate": ("provider-directory-san-mateo-2026-07-19-v1"),
-    "simpra-advantage-reviewed-candidate": ("provider-directory-simpra-2026-07-19-v1"),
-}
 LEGACY_REVIEWED_PARTITION_CAMPAIGN_ID = "provider-directory-reviewed-practitioner-role-partition-2026-08-17-v3"
 TWIN_ROOT_VERIFICATION_METADATA_KEY = "twin_root_verification_v1"
 SERVER_ISSUED_SUBSET_REPLAY_EVIDENCE_KEY = "server_issued_subset_replay_evidence"
@@ -8472,49 +8126,6 @@ PROVIDER_DIRECTORY_ARTIFACT_SELECTION_RECEIPT_CONTRACT_ID = (
     "healthporta.provider-directory.artifact-selection-receipt.v1"
 )
 PROVIDER_DIRECTORY_ARTIFACT_SELECTION_RECEIPT_MAX_BYTES = 64 * 1024
-_ARTIFACT_SELECTION_RECEIPT_METADATA_KEYS = (
-    "source_ids",
-    "selected_resources",
-    "expected_resources",
-    RESOURCE_HASH_CONTRACT_METADATA_KEY,
-    SEMANTIC_PROJECTION_AS_OF_METADATA_KEY,
-    PROVIDER_DIRECTORY_PROOF_RESOURCE_SCOPE_METADATA_KEY,
-    PROVIDER_DIRECTORY_OUTCOME_RESOURCE_COUNTS_METADATA_KEY,
-    SOURCE_SUMMARY_METADATA_KEY,
-    "verification_campaign_id",
-    "verification_source_scope_hash",
-    REVIEWED_ROOT_POLICY_METADATA_KEY,
-    "source_id",
-    "dataset_id",
-    "endpoint_id",
-    "acquisition_root_run_id",
-    "source_authority_id",
-    "cohort_complete",
-    "endpoint_collection_complete",
-    "endpoint_complete",
-    "admission_id",
-    "admission_contract_id",
-    "publication_acquisition_id",
-    "attempt_id",
-    "comparison_acquisition_id",
-    "acquisition_operation_key",
-    "retry_exhausted_count",
-    "request_failure_coverage",
-    "baseline_acquisition_id",
-    "baseline_run_id",
-    "operation_key",
-    "publication_contract_id",
-    "publication_kind",
-    "rooted_graph_complete",
-    "resource_counts",
-    "root_variant",
-    "root_source_id",
-    "root_endpoint_id",
-    "acquisition_source_id",
-    "acquisition_endpoint_id",
-    "practitioner_origin_source_id",
-    "practitioner_origin_endpoint_id",
-)
 TWIN_ROOT_VERIFICATION_CAMPAIGN_KEY = "verification_campaign_id"
 TWIN_ROOT_VERIFICATION_SOURCE_SCOPE_KEY = "verification_source_scope_hash"
 TWIN_ROOT_VERIFICATION_ROLE_KEY = "verification_role"
@@ -8522,234 +8133,7 @@ TWIN_ROOT_VERIFICATION_BASELINE_DATASET_KEY = "verification_baseline_dataset_id"
 TWIN_ROOT_BASELINE_CANDIDATE_ROLE = "baseline_candidate"
 TWIN_ROOT_VERIFICATION_CANDIDATE_ROLE = "verification_candidate"
 TWIN_ROOT_VERIFICATION_SCOPE_VERSION = "provider-directory-twin-root-acquisition-contract-v2"
-TWIN_ROOT_ACQUISITION_METADATA_KEYS = (
-    "provider_directory_supported_resources",
-    "provider_directory_fully_enumerable_resources",
-    "provider_directory_expected_nonempty_resources",
-    "provider_directory_resource_page_count_caps",
-    "provider_directory_page_count_caps",
-    "provider_directory_resource_page_count_cap",
-    LAST_UPDATED_PARTITION_METADATA_KEY,
-    "provider_directory_acquisition_enabled",
-    "provider_directory_coverage_mode",
-)
-SERVER_ISSUED_SUBSET_ACQUISITION_METADATA_KEYS = (
-    "provider_directory_manual_only",
-    "provider_directory_server_issued_subset_resources",
-    CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD,
-    CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD,
-    CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_START_URLS_FIELD,
-)
-ARTIFACT_SOURCE_CONTRACT_METADATA_KEYS = (
-    "provider_directory_supported_resources",
-    "provider_directory_fully_enumerable_resources",
-    "provider_directory_resource_page_count_caps",
-    LAST_UPDATED_PARTITION_METADATA_KEY,
-    "provider_directory_acquisition_enabled",
-    "provider_directory_coverage_mode",
-)
-SERVER_ISSUED_SUBSET_ARTIFACT_METADATA_KEYS = (
-    "provider_directory_manual_only",
-    "provider_directory_server_issued_subset_resources",
-    CURRENT_VERSION_CENSUS_METADATA_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_CONTRACT_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_PAGE_COUNT_FIELD,
-    CURRENT_VERSION_CENSUS_STRATEGY_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_TRAVERSAL_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_CANONICALIZATION_VERSION_FIELD,
-    CURRENT_VERSION_CENSUS_COMPLETION_SCOPES_FIELD,
-    CURRENT_VERSION_CENSUS_CONTINUATION_STRATEGY_FIELD,
-    CURRENT_VERSION_CENSUS_START_URLS_FIELD,
-)
-IMMUTABLE_ENDPOINT_DATASET_STATUSES = (
-    ENDPOINT_DATASET_ACQUISITION_ABANDONED,
-    ENDPOINT_DATASET_ACQUISITION_RETIRED,
-    ENDPOINT_DATASET_VALIDATED,
-    ENDPOINT_DATASET_PUBLISHED,
-    ENDPOINT_DATASET_SUPERSEDED,
-    ENDPOINT_DATASET_VERIFICATION_BASELINE,
-    ENDPOINT_DATASET_VERIFICATION_MISMATCH,
-)
 FHIR_CONTINUATION_QUERY_NAMES = source_selection.FHIR_CONTINUATION_QUERY_NAMES
-
-
-def _schema() -> str:
-    return os.getenv("HLTHPRT_DB_SCHEMA") or "mrf"
-
-
-def _q(identifier: str) -> str:
-    return '"' + str(identifier).replace('"', '""') + '"'
-
-
-def _unscoped_qt(schema: str, table: str) -> str:
-    """Return a qualified live relation without artifact scope routing."""
-    return f"{_q(schema)}.{_q(table)}"
-
-
-def _qt(schema: str, table: str) -> str:
-    from process.provider_directory_source_storage_binding import source_relation_coordinates
-
-    scoped_table = _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.get().get(table, table)
-    if not isinstance(scoped_table, str):
-        return source_adapters.named_artifact_input_relation(sys.modules[__name__], table, scoped_table)
-    return _unscoped_qt(*source_relation_coordinates(schema, table, scoped_table))
-
-
-def _provider_directory_profile_target_coordinates(schema: str) -> dict[str, dict[str, str]]:
-    """Resolve the existing logical Profile targets through normal source routing."""
-    from process.provider_directory_source_storage_binding import source_relation_coordinates
-
-    targets_by_role = {}
-    overrides = _PROVIDER_DIRECTORY_ARTIFACT_RELATION_OVERRIDES.get()
-    for role, table in (
-        ("evidence", profile_artifact.PROFILE_EVIDENCE_TABLE),
-        ("profile", profile_artifact.PROFILE_TABLE),
-    ):
-        target_schema, name = source_relation_coordinates(schema, table, overrides.get(table, table))
-        targets_by_role[role] = {"schema": target_schema, "name": name}
-    return targets_by_role
-
-
-def _provider_directory_index_elements_sql(model: Any, index: dict[str, Any]) -> str:
-    elements: list[str] = []
-    using = str(index.get("using") or "").strip().lower()
-    table = getattr(model, "__table__", None)
-    columns = getattr(table, "columns", {}) if table is not None else {}
-    for raw_element in index.get("index_elements", ()) or ():
-        element = str(raw_element)
-        column = columns.get(element) if hasattr(columns, "get") else None
-        column_type = getattr(column, "type", None)
-        if (
-            using == "gin"
-            and column is not None
-            and isinstance(column_type, SQLAlchemyJSON)
-            and not isinstance(column_type, JSONB)
-        ):
-            elements.append(f"({_q(element)}::jsonb)")
-        else:
-            elements.append(element)
-    return ", ".join(elements)
-
-
-POSTGRES_IDENTIFIER_MAX_LENGTH = 63
-
-
-def _bounded_identifier(name: str) -> str:
-    """Return a deterministic PostgreSQL-safe identifier no longer than 63 bytes."""
-    if len(name) <= POSTGRES_IDENTIFIER_MAX_LENGTH:
-        return name
-    digest = hashlib.sha1(name.encode("utf-8", errors="ignore")).hexdigest()[:8]
-    trim_to = max(1, POSTGRES_IDENTIFIER_MAX_LENGTH - len(digest) - 1)
-    return f"{name[:trim_to]}_{digest}"
-
-
-def _sql_string_literal(value: str) -> str:
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def _sql_ref_matches_resource(ref_expr: str, resource_type: str, resource_id_expr: str) -> str:
-    return f"({_sql_reference_resource_id(ref_expr, resource_type)} = {resource_id_expr})"
-
-
-def _sql_reference_resource_id(ref_expr: str, resource_type: str) -> str:
-    return profile_artifact.fhir_reference_resource_id_sql(ref_expr, resource_type)
-
-
-def _state_fips_restore_sql(value_sql: str) -> str:
-    cases = "\n".join(
-        f"                    WHEN '{fips}' THEN '{abbr}'" for fips, abbr in sorted(US_STATE_FIPS_TO_ABBR.items())
-    )
-    cleaned = f"NULLIF(BTRIM(({value_sql})::varchar), '')"
-    return f"""
-        CASE
-            WHEN {cleaned} ~ '^[0-9]{{1,2}}$' THEN
-                CASE LPAD({cleaned}, 2, '0')
-{cases}
-                    ELSE NULL
-                END
-            ELSE {value_sql}
-        END
-    """
-
-
-def _country_restore_sql(value_sql: str) -> str:
-    cleaned = f"NULLIF(BTRIM(({value_sql})::varchar), '')"
-    token = f"UPPER(REGEXP_REPLACE(COALESCE(({value_sql})::varchar, ''), '[^A-Za-z0-9]+', '', 'g'))"
-    return f"""
-        CASE
-            WHEN {cleaned} IS NULL THEN NULL::varchar
-            WHEN {token} IN ('US', 'USA', 'UNITEDSTATES', 'UNITEDSTATESOFAMERICA', '840', '001') THEN 'US'
-            ELSE UPPER({cleaned})
-        END
-    """
-
-
-def _country_restore_default_us_sql(value_sql: str) -> str:
-    return f"COALESCE(NULLIF(({_country_restore_sql(value_sql)}), ''), 'US')"
-
-
-def _contact_main_expr(expr: str) -> str:
-    extension_pattern = "'[[:space:]]*(extension|ext\\.?|;ext=|#|x)[[:space:]]*[0-9]{1,16}[[:space:]]*$'"
-    return f"regexp_replace(COALESCE({expr}, ''), {extension_pattern}, '', 'i')"
-
-
-def _contact_digits_expr(expr: str) -> str:
-    return f"regexp_replace({_contact_main_expr(expr)}, '[^0-9]', '', 'g')"
-
-
-def _contact_country_key_expr(expr: str) -> str:
-    return f"regexp_replace(upper(COALESCE({expr}, '')), '[^A-Z]', '', 'g')"
-
-
-def _canonical_contact_number_expr(expr: str, country_expr: str = "country_code") -> str:
-    digits = _contact_digits_expr(expr)
-    country_key = _contact_country_key_expr(country_expr)
-    default_us = f"({country_key} = '' OR {country_key} IN ('US', 'USA', 'UNITEDSTATES', 'UNITEDSTATESOFAMERICA'))"
-    main = _contact_main_expr(expr)
-    return (
-        "CASE "
-        f"WHEN {default_us} AND length({digits}) = 10 THEN {digits} "
-        f"WHEN {default_us} AND length({digits}) = 11 AND left({digits}, 1) = '1' "
-        f"THEN substring({digits} from 2) "
-        f"WHEN BTRIM({main}) LIKE '+%' AND length({digits}) BETWEEN 8 AND 15 THEN {digits} "
-        "ELSE NULL::varchar END"
-    )
-
-
-def _contact_pair_sql_context(
-    context_prefix: str,
-    telephone_expr: str,
-    fax_expr: str,
-    country_expr: str,
-) -> dict[str, str]:
-    """Build canonical phone and fax expressions for one SQL contact source."""
-    return {
-        f"{context_prefix}_phone_number_expr": _canonical_contact_number_expr(
-            telephone_expr,
-            country_expr,
-        ),
-        f"{context_prefix}_fax_number_expr": _canonical_contact_number_expr(
-            fax_expr,
-            country_expr,
-        ),
-    }
-
-
-def _contact_extension_expr(expr: str) -> str:
-    extension_pattern = "'(extension|ext\\.?|;ext=|#|x)[[:space:]]*[0-9]{1,16}[[:space:]]*$'"
-    extract_pattern = "'^.*(extension|ext\\.?|;ext=|#|x)[[:space:]]*([0-9]{1,16})[[:space:]]*$'"
-    return (
-        "CASE "
-        f"WHEN COALESCE({expr}, '') ~* {extension_pattern} "
-        f"THEN NULLIF(regexp_replace(COALESCE({expr}, ''), {extract_pattern}, '\\2', 'i'), '')::varchar "
-        "ELSE NULL::varchar END"
-    )
 
 
 def _profile_source_authority_from_row(

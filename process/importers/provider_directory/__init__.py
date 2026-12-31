@@ -17,6 +17,7 @@ from process.importers.provider_directory import pagination as pagination
 from process.importers.provider_directory import projection as projection
 from process.importers.provider_directory import publication as publication
 from process.importers.provider_directory import reverse_lookup as reverse_lookup
+from process.importers.provider_directory import sql_templates as sql_templates
 from process.importers.provider_directory.options import (
     ProviderDirectoryFhirCommandOptions as ProviderDirectoryFhirCommandOptions,
 )
@@ -41,4 +42,5 @@ __all__ = (
     "projection",
     "publication",
     "reverse_lookup",
+    "sql_templates",
 )
