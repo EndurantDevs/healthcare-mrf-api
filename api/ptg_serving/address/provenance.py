@@ -905,12 +905,17 @@ def _fenced_bbox_address_filter_sql(query_context: _MembershipLocationQuery) -> 
     return filter_sql
 
 
-def _sc_provider_filter_sql(query_context: _MembershipLocationQuery) -> str:
-    """Rebind NPI-only provider predicates onto the snapshot scope alias."""
+def _rebound_provider_filter_sql(query_context: _MembershipLocationQuery, alias: str) -> str:
+    """Rebind NPI-only provider predicates onto the chosen CTE alias."""
     provider_filter_sql = query_context.provider_filter_sql or "TRUE"
     if provider_filter_sql == "TRUE":
         return "TRUE"
-    return provider_filter_sql.replace("addr.npi", "sc.npi")
+    return provider_filter_sql.replace("addr.npi", f"{alias}.npi")
+
+
+def _sc_provider_filter_sql(query_context: _MembershipLocationQuery) -> str:
+    """Rebind NPI-only provider predicates onto the snapshot scope alias."""
+    return _rebound_provider_filter_sql(query_context, "sc")
 
 
 def _membership_candidate_npi_sql(query_context: _MembershipLocationQuery) -> str:
@@ -1023,7 +1028,7 @@ def _membership_zcta_npi_sql(query_context: _MembershipLocationQuery) -> str:
             eligible_zip_state_map_cte_sql=eligible_zip_state_map_cte_sql,
             address_table=query_context.address_table,
             npi_scope_table=query_context.npi_scope_table,
-            sc_provider_filter_sql=sc_provider_filter_sql,
+            zin_provider_filter_sql=_rebound_provider_filter_sql(query_context, "zin"),
             filtered_assurance_ctes_sql=_zcta_filtered_assurance_ctes_sql(query_context, fenced_filter_sql),
         )
     return _MEMBERSHIP_ZCTA_NPI_SQL.format(
