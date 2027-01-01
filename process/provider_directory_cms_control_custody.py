@@ -29,24 +29,6 @@ _INDEX_SQL = """SELECT c.relname AS name,m.amname AS method,i.indisunique AS "un
  JOIN pg_attribute a ON a.attrelid=i.indrelid AND a.attnum=k.number ORDER BY position) AS columns
  FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid JOIN pg_am m ON m.oid=c.relam
  WHERE i.indrelid=to_regclass(:relation) ORDER BY c.relname"""
-_FOREIGN_SQL = """SELECT to_jsonb(k) AS "constraint",
- jsonb_build_array(child.oid::bigint,cn.nspname,child.relname,child.relowner::bigint) AS child,
- jsonb_build_array(parent.oid::bigint,pn.nspname,parent.relname,parent.relowner::bigint) AS parent,
- (SELECT jsonb_agg(to_jsonb(t) ORDER BY t.oid) FROM pg_trigger t WHERE t.tgconstraint=k.oid) AS hooks
- FROM pg_constraint k JOIN pg_class child ON child.oid=k.conrelid
- JOIN pg_namespace cn ON cn.oid=child.relnamespace JOIN pg_class parent ON parent.oid=k.confrelid
- JOIN pg_namespace pn ON pn.oid=parent.relnamespace WHERE k.contype='f'
- AND (k.conrelid=ANY($1::oid[]) OR k.confrelid=ANY($1::oid[])) ORDER BY k.oid"""
-_TYPE_SQL = """SELECT to_jsonb(t) FROM pg_type t WHERE t.typrelid=$1::oid"""
-_NATIVE_DEPENDENCIES_SQL = """WITH objects(classid,objid) AS (
- SELECT 'pg_constraint'::regclass,oid FROM pg_constraint WHERE conrelid=$1::oid
- UNION SELECT 'pg_attrdef'::regclass,oid FROM pg_attrdef WHERE adrelid=$1::oid
- UNION SELECT 'pg_class'::regclass,indexrelid FROM pg_index WHERE indrelid=$1::oid)
- SELECT NOT EXISTS(SELECT FROM objects x JOIN pg_depend d ON (d.classid,d.objid)=(x.classid,x.objid)
- LEFT JOIN pg_proc p ON d.refclassid='pg_proc'::regclass AND p.oid=d.refobjid
- LEFT JOIN pg_operator o ON d.refclassid='pg_operator'::regclass AND o.oid=d.refobjid
- WHERE (p.oid IS NOT NULL AND p.pronamespace<>'pg_catalog'::regnamespace)
- OR (o.oid IS NOT NULL AND o.oprnamespace<>'pg_catalog'::regnamespace))"""
 
 
 def _require(condition, code):

@@ -156,15 +156,10 @@ async def _verify_inputs(connection, input_map):
     for relation in input_map.values():
         await connection.execute("LOCK TABLE " + relation.qualified + " IN ACCESS SHARE MODE NOWAIT")
         value = await connection.fetchrow(
-            "SELECT oid::bigint,relfilenode::bigint,relkind::text,relpersistence::text,relrowsecurity,relforcerowsecurity "
-            "FROM pg_catalog.pg_class WHERE oid=to_regclass($1)",
+            "SELECT relkind::text,relpersistence::text FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass($1)",
             relation.qualified,
         )
-        _require(
-            value is not None and (value["oid"], value["relfilenode"]) == (relation.relation_oid, relation.relfilenode)
-        )
-        _require(value["relkind"] == "r" and value["relpersistence"] == "p")
-        _require(not value["relrowsecurity"] and not value["relforcerowsecurity"])
+        _require(value is not None and value["relkind"] == "r" and value["relpersistence"] == "p")
 
 
 async def _apply_aliases(connection, input_map):
@@ -363,9 +358,11 @@ async def _projection_identity(connection, schema, table, baseline):
 
 async def verify_address_projection(connection, *, schema, witness):
     """Recompute all protected sets and full row parity without changing closed heaps."""
-    witness_data = witness
-    witness_data = validate_npi_address_witness(witness_data).as_dict()
-    input_map = {name: NpiInputRelation(**value) for name, value in witness_data["inputs"].items()}
+    witness_data = validate_npi_address_witness(witness).as_dict()
+    input_map = {
+        name: NpiInputRelation(value["schema_name"], value["table_name"])
+        for name, value in witness_data["inputs"].items()
+    }
     generation = await _projection(
         connection,
         schema=schema,

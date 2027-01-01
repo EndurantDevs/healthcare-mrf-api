@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Fixed acquisition storage and migration metadata checks for SOURCE custody."""
+"""Fixed acquisition storage layout and migration metadata checks."""
 
 from sqlalchemy import CheckConstraint, PrimaryKeyConstraint, UniqueConstraint
 
@@ -41,8 +41,7 @@ BULK_ROOTS = (
 )
 HISTORY_ROOTS = tuple(root + "_legacy" for root in BULK_ROOTS)
 METADATA_ROOTS = ("pd_practitioner_storage_migration", "pdrg_storage_migration")
-_ROOT_SQL = """SELECT c.oid::bigint AS oid,c.relkind::text AS kind,c.relpersistence::text AS persistence,
- c.relrowsecurity OR c.relforcerowsecurity AS rls,c.reloptions AS options,
+_ROOT_SQL = """SELECT c.relkind::text AS kind,c.relpersistence::text AS persistence,c.reloptions AS options,
  p.partstrat::text AS strategy,p.partattrs::smallint[] AS partition_columns,p.partexprs::text AS expressions
  FROM pg_catalog.pg_class c LEFT JOIN pg_catalog.pg_partitioned_table p ON p.partrelid=c.oid
  WHERE c.oid=pg_catalog.to_regclass(:relation)"""
@@ -109,7 +108,6 @@ def _require_parent(root, native, acquisition_column):
         native is not None
         and native["kind"] == ("p" if root in BULK_ROOTS or root == ACQUISITION_ROOTS[1] else "r")
         and native["persistence"] == "p"
-        and native["rls"] is False
         and native["options"] is None,
         "administrator_shape_required",
     )

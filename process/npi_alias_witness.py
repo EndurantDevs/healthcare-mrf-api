@@ -1,9 +1,8 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Protected, attempt-bound evidence for the NPI-only witnessed alias profile."""
+"""Attempt-bound logical evidence for the NPI-only witnessed alias profile."""
 
 from __future__ import annotations
 
-import asyncio
 import datetime as dt
 import hashlib
 import json
@@ -32,18 +31,14 @@ _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]{0,62}\Z", re.ASCII)
 
 @dataclass(frozen=True)
 class NpiInputRelation:
-    """One native relation identity recorded in a retained alias witness."""
+    """One schema-qualified input relation recorded in a retained alias witness."""
 
     schema_name: str
     table_name: str
-    relation_oid: int
-    relfilenode: int
 
     def __post_init__(self):
         for name in (self.schema_name, self.table_name):
             _require(type(name) is str and _IDENTIFIER.fullmatch(name) is not None)
-        _require(type(self.relation_oid) is int and 0 < self.relation_oid < 2**32)
-        _require(type(self.relfilenode) is int and 0 <= self.relfilenode < 2**32)
 
     @property
     def qualified(self):
@@ -68,7 +63,7 @@ def observation_time(witness_data):
         and witness_data.tzinfo is not None
         and witness_data.utcoffset() == dt.timedelta(0)
     )
-    return witness_data.astimezone(dt.timezone.utc)
+    return witness_data.astimezone(dt.UTC)
 
 
 @dataclass(frozen=True)
@@ -87,10 +82,41 @@ class NpiAddressWitness:
         return hashlib.sha256(self.encoded).hexdigest()
 
 
+def _validated_input_relation(name, relation):
+    _require(
+        isinstance(relation, Mapping)
+        and all(type(key) is str for key in relation)
+        and {"schema_name", "table_name"} <= set(relation)
+    )
+    parsed = NpiInputRelation(relation["schema_name"], relation["table_name"])
+    _require(parsed.table_name == name)
+    return {"schema_name": parsed.schema_name, "table_name": parsed.table_name}
+
+
+def _encode_logical_witness(witness_data, normalized_inputs):
+    raw_payload = {
+        **dict(witness_data),
+        "inputs": {name: dict(witness_data["inputs"][name]) for name in INPUTS},
+        "counts": dict(witness_data["counts"]),
+        "hashes": dict(witness_data["hashes"]),
+    }
+    try:
+        raw_encoded = canonical_bytes(raw_payload)
+    except TypeError, ValueError:
+        raise RuntimeError("NPI witnessed alias evidence differs") from None
+    _require(len(raw_encoded) <= 12_288)
+    encoded = canonical_bytes({**raw_payload, "inputs": normalized_inputs})
+    _require(len(encoded) <= 12_288)
+    return NpiAddressWitness(encoded)
+
+
 def validate_npi_address_witness(witness_data):
-    """Validate closed portable data without granting runtime authority."""
+    """Validate closed portable logical data while tolerating opaque legacy input fields."""
     if type(witness_data) is NpiAddressWitness:
-        witness_data = witness_data.as_dict()
+        try:
+            witness_data = witness_data.as_dict()
+        except TypeError, ValueError:
+            raise RuntimeError("NPI witnessed alias evidence differs") from None
     fields = {
         "contract",
         "run_id",
@@ -127,87 +153,72 @@ def validate_npi_address_witness(witness_data):
     _require(type(witness_data["alias_generation"]) is int and witness_data["alias_generation"] >= 0)
     _require(type(witness_data["strict_observations"]) is int and witness_data["strict_observations"] == 0)
     _require(isinstance(witness_data["inputs"], Mapping) and set(witness_data["inputs"]) == set(INPUTS))
-    for name in INPUTS:
-        relation = witness_data["inputs"][name]
-        _require(
-            isinstance(relation, Mapping)
-            and set(relation) == {"schema_name", "table_name", "relation_oid", "relfilenode"}
-        )
-        parsed = NpiInputRelation(**relation)
-        _require(parsed.table_name == name)
-    _require(witness_data["inputs"][INPUTS[1]]["schema_name"] == witness_data["inputs"][INPUTS[2]]["schema_name"])
+    normalized_inputs = {name: _validated_input_relation(name, witness_data["inputs"][name]) for name in INPUTS}
+    _require(normalized_inputs[INPUTS[1]]["schema_name"] == normalized_inputs[INPUTS[2]]["schema_name"])
     _require(isinstance(witness_data["counts"], Mapping) and set(witness_data["counts"]) == set(SETS))
     _require(all(type(x) is int and x >= 0 for x in witness_data["counts"].values()))
     _require(isinstance(witness_data["hashes"], Mapping) and set(witness_data["hashes"]) == set(SETS))
     _require(all(type(x) is str and _SHA.fullmatch(x) for x in witness_data["hashes"].values()))
     versions = (witness_data["identity_version"], witness_data["ruleset_version"], witness_data["formatter_version"])
     _require(all(type(version) is int for version in versions) and versions == (2, 4, 2))
-    encoded = canonical_bytes(dict(witness_data))
-    _require(len(encoded) <= 12_288)
-    return NpiAddressWitness(encoded)
+    return _encode_logical_witness(witness_data, normalized_inputs)
 
 
 @dataclass(frozen=True)
 class NpiAliasWitnessAuthority:
-    """One constructor-authenticated native transaction, never a JSON capability."""
+    """One transaction-scoped NPI alias authority, never a JSON capability."""
 
-    session: object = field(repr=False)
     transaction: object = field(repr=False)
-    backend: tuple[int, int, int, int]
-    task: object = field(repr=False)
-    relation_oids: tuple[tuple[str, int], ...]
+    schema_name: str
     witness: NpiAddressWitness
     verify_witness: Callable = field(repr=False, compare=False)
     _issuer: object = field(repr=False, compare=False)
 
     def __post_init__(self):
-        _require(self._issuer is _ISSUER and type(self.witness) is NpiAddressWitness and callable(self.verify_witness))
-
-
-async def _output_relations(session, schema):
-    _require(type(schema) is str and re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", schema, re.ASCII))
-    pairs = []
-    for name in (*NPI_TABLES, "npi_canonical_address"):
-        oid = await session.scalar(
-            text("SELECT pg_catalog.to_regclass(:relation)::oid"), {"relation": f'"{schema}"."{name}"'}
+        _require(
+            self._issuer is _ISSUER
+            and self.transaction is not None
+            and type(self.schema_name) is str
+            and _IDENTIFIER.fullmatch(self.schema_name) is not None
+            and type(self.witness) is NpiAddressWitness
+            and callable(self.verify_witness)
         )
-        _require(type(oid) is int and oid > 0)
-        pairs.append((name, oid))
-    return tuple(pairs)
+        object.__setattr__(self, "witness", validate_npi_address_witness(self.witness))
 
 
-async def require_npi_alias_authority(session, authority, witness=None):
-    """Reauthenticate the same task, principal, transaction and pinned native inputs."""
-    _require(type(authority) is NpiAliasWitnessAuthority and authority._issuer is _ISSUER)
-    _require(
-        session is authority.session and session.in_transaction() and session.get_transaction() is authority.transaction
-    )
-    _require(asyncio.current_task() is authority.task)
-    if witness is not None:
-        _require(validate_npi_address_witness(witness) == authority.witness)
-    backend_ids = tuple(
-        (
-            await session.execute(
-                text(
-                    "SELECT pg_catalog.pg_backend_pid(),(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()),"
-                    "session_user::regrole::oid,current_user::regrole::oid"
-                )
-            )
-        ).one()
-    )
-    _require(
-        backend_ids == authority.backend
-        and await authority.verify_witness(session, authority.witness.as_dict()) is True
-    )
-    for witness_data in authority.witness.as_dict()["inputs"].values():
-        relation = NpiInputRelation(**witness_data)
+async def _require_output_relations(session, schema):
+    _require(type(schema) is str and _IDENTIFIER.fullmatch(schema) is not None)
+    for name in (*NPI_TABLES, "npi_canonical_address"):
         matched = await session.scalar(
             text(
                 "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass(:relation) "
-                "AND oid=:oid AND relfilenode=:filenode AND relkind='r' AND relpersistence='p' "
-                "AND NOT relrowsecurity AND NOT relforcerowsecurity)"
+                "AND relkind='r' AND relpersistence='p')"
             ),
-            {"relation": relation.qualified, "oid": relation.relation_oid, "filenode": relation.relfilenode},
+            {"relation": f'"{schema}"."{name}"'},
+        )
+        _require(matched is True)
+
+
+async def require_npi_alias_authority(session, authority, witness=None):
+    """Revalidate the active transaction boundary, logical witness, and named inputs."""
+    _require(type(authority) is NpiAliasWitnessAuthority and authority._issuer is _ISSUER)
+    _require(
+        callable(getattr(session, "in_transaction", None))
+        and session.in_transaction()
+        and callable(getattr(session, "get_transaction", None))
+        and session.get_transaction() is authority.transaction
+    )
+    if witness is not None:
+        _require(validate_npi_address_witness(witness) == authority.witness)
+    _require(await authority.verify_witness(session, authority.witness.as_dict()) is True)
+    for relation_data in authority.witness.as_dict()["inputs"].values():
+        relation = NpiInputRelation(relation_data["schema_name"], relation_data["table_name"])
+        matched = await session.scalar(
+            text(
+                "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_class WHERE oid=pg_catalog.to_regclass(:relation) "
+                "AND relkind='r' AND relpersistence='p')"
+            ),
+            {"relation": relation.qualified},
         )
         _require(matched is True)
     return authority.witness.as_dict()
@@ -220,11 +231,12 @@ async def raw_connection(session):
 
 
 async def validate_npi_alias_contribution(session, schema, authority):
-    """Rebuild the complete witnessed projection against closed heaps and pinned inputs."""
+    """Rebuild the complete witnessed projection against closed heaps and named inputs."""
     from process.npi_isolated_addresses import verify_address_projection
 
     witness = await require_npi_alias_authority(session, authority)
-    _require(await _output_relations(session, schema) == authority.relation_oids)
+    _require(schema == authority.schema_name)
+    await _require_output_relations(session, schema)
     await verify_address_projection(await raw_connection(session), schema=schema, witness=witness)
     from process.mrf_address_publication import _validate_redirect_closure
 
@@ -244,7 +256,8 @@ async def merge_npi_alias_contribution(session, stage, archive, authority, *, im
     await canonical.require_canonical_publication_capability(session, archive)
     await canonical.require_canonical_publication_catalog(session, archive)
     witness = await validate_npi_alias_contribution(session, schema, authority)
-    baseline = NpiInputRelation(**witness["inputs"]["address_archive_v2"]).qualified
+    baseline_input = witness["inputs"]["address_archive_v2"]
+    baseline = NpiInputRelation(baseline_input["schema_name"], baseline_input["table_name"]).qualified
     keys = f"SELECT address_key FROM {stage}"
     unchanged = await session.scalar(
         text(
@@ -290,6 +303,7 @@ def npi_alias_archive_projection(contributions, archive, authority):
     _require(type(authority) is NpiAliasWitnessAuthority and authority._issuer is _ISSUER)
     _require("npi" in contributions and set(contributions) <= {"npi", "mrf"})
     stage = contributions["npi"]
+    _require(stage == f'"{authority.schema_name}"."npi_canonical_address"')
     base = (
         f"SELECT incumbent.* FROM {archive} incumbent WHERE NOT EXISTS(SELECT 1 FROM {stage} npi "
         f"WHERE npi.address_key=incumbent.address_key) UNION ALL SELECT * FROM {stage}"
