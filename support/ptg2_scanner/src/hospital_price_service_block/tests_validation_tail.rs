@@ -1,3 +1,6 @@
+use super::super::{encode_service_block, invalid};
+use super::{assert_error, services};
+
 #[test]
 fn reachable_validation_errors_fail_before_encoding() {
     let expected = services();

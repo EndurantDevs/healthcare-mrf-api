@@ -1,9 +1,16 @@
 //! Authenticated normalized blocks for final hospital-price fact rows.
 
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
-use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use encode::{put_optional_text, put_text, put_u16};
+use std::collections::HashMap;
+
+mod decode;
+mod decode_payer_plan;
+mod encode;
+#[cfg(test)]
+mod tests;
+
+pub use decode::decode_fact_block;
+pub use encode::encode_fact_block;
 
 pub const HOSPITAL_PRICE_FACT_BLOCK_MAGIC: &[u8; 8] = b"HPTFACT\0";
 const HOSPITAL_PRICE_FACT_BLOCK_LEGACY_VERSION: u32 = 1;
@@ -142,7 +149,3 @@ impl PayerPlanDictionary {
         Ok(lane)
     }
 }
-
-include!("hospital_price_block/encode.rs");
-include!("hospital_price_block/decode.rs");
-include!("hospital_price_block/tests.rs");

@@ -1,11 +1,25 @@
-fn put_u16(output: &mut Vec<u8>, value: u16) {
+use super::{
+    invalid, HospitalPriceBlockResult, HospitalPriceFactRow, PayerPlanDictionary, TextDictionary,
+    HOSPITAL_PRICE_FACT_BLOCK_HEADER_BYTES, HOSPITAL_PRICE_FACT_BLOCK_LEGACY_VERSION,
+    HOSPITAL_PRICE_FACT_BLOCK_MAGIC, HOSPITAL_PRICE_FACT_BLOCK_MAX_RAW_BYTES,
+    HOSPITAL_PRICE_FACT_BLOCK_MAX_ROWS, HOSPITAL_PRICE_FACT_BLOCK_PREVIOUS_VERSION,
+    HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION, HOSPITAL_PRICE_FACT_BLOCK_RAW_SIZE_ERROR,
+    HOSPITAL_PRICE_FACT_BLOCK_VERSION, LANE_COUNT, LEGACY_LANE_COUNT, NONE_LENGTH,
+    RAW_HEADER_BYTES,
+};
+use flate2::{write::ZlibEncoder, Compression};
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::Write;
+
+pub(super) fn put_u16(output: &mut Vec<u8>, value: u16) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 fn put_u32(output: &mut Vec<u8>, value: u32) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_text(output: &mut Vec<u8>, value: &str) -> HospitalPriceBlockResult<()> {
+pub(super) fn put_text(output: &mut Vec<u8>, value: &str) -> HospitalPriceBlockResult<()> {
     if value.len() > HOSPITAL_PRICE_FACT_BLOCK_MAX_RAW_BYTES {
         return Err(invalid("text value exceeds the raw byte limit"));
     }
@@ -14,7 +28,10 @@ fn put_text(output: &mut Vec<u8>, value: &str) -> HospitalPriceBlockResult<()> {
     Ok(())
 }
 
-fn put_optional_text(output: &mut Vec<u8>, value: Option<&str>) -> HospitalPriceBlockResult<()> {
+pub(super) fn put_optional_text(
+    output: &mut Vec<u8>,
+    value: Option<&str>,
+) -> HospitalPriceBlockResult<()> {
     match value {
         Some(value) => put_text(output, value),
         None => {
@@ -24,7 +41,7 @@ fn put_optional_text(output: &mut Vec<u8>, value: Option<&str>) -> HospitalPrice
     }
 }
 
-fn valid_decimal(value: &str) -> bool {
+pub(super) fn valid_decimal(value: &str) -> bool {
     let bytes = value.as_bytes();
     let digits = if bytes.first() == Some(&b'-') {
         &bytes[1..]
@@ -43,18 +60,18 @@ fn valid_decimal(value: &str) -> bool {
         && parts.next().is_none()
 }
 
-fn put_decimal(output: &mut Vec<u8>, value: &str) -> HospitalPriceBlockResult<()> {
+pub(super) fn put_decimal(output: &mut Vec<u8>, value: &str) -> HospitalPriceBlockResult<()> {
     if !valid_decimal(value) {
         return Err(invalid("decimal value is invalid"));
     }
     put_text(output, value)
 }
 
-fn bitmap_bytes(row_count: usize) -> usize {
+pub(super) fn bitmap_bytes(row_count: usize) -> usize {
     row_count.div_ceil(8)
 }
 
-fn encode_required_ids(ids: &[u16]) -> Vec<u8> {
+pub(super) fn encode_required_ids(ids: &[u16]) -> Vec<u8> {
     let mut lane = Vec::with_capacity(ids.len() * 2);
     for id in ids {
         put_u16(&mut lane, *id);
@@ -74,7 +91,7 @@ fn encode_optional_ids(ids: &[Option<u16>]) -> Vec<u8> {
     lane
 }
 
-fn encode_optional_decimals<'a>(
+pub(super) fn encode_optional_decimals<'a>(
     values: impl IntoIterator<Item = Option<&'a str>>,
     row_count: usize,
 ) -> HospitalPriceBlockResult<Vec<u8>> {
@@ -88,7 +105,7 @@ fn encode_optional_decimals<'a>(
     Ok(lane)
 }
 
-fn assemble_raw(lanes: &[Vec<u8>]) -> HospitalPriceBlockResult<Vec<u8>> {
+pub(super) fn assemble_raw(lanes: &[Vec<u8>]) -> HospitalPriceBlockResult<Vec<u8>> {
     if !matches!(lanes.len(), LEGACY_LANE_COUNT | LANE_COUNT) {
         return Err(invalid("lane count is invalid"));
     }
@@ -114,7 +131,7 @@ fn assemble_raw(lanes: &[Vec<u8>]) -> HospitalPriceBlockResult<Vec<u8>> {
     Ok(raw)
 }
 
-fn add_preflight_bytes(total: &mut usize, bytes: usize) {
+pub(super) fn add_preflight_bytes(total: &mut usize, bytes: usize) {
     *total = total.saturating_add(bytes);
 }
 
@@ -183,11 +200,11 @@ fn preflight_raw_bytes(rows: &[HospitalPriceFactRow]) -> HospitalPriceBlockResul
     Ok(())
 }
 
-fn frame_raw(raw: &[u8], row_count: usize) -> HospitalPriceBlockResult<Vec<u8>> {
+pub(super) fn frame_raw(raw: &[u8], row_count: usize) -> HospitalPriceBlockResult<Vec<u8>> {
     frame_raw_version(raw, row_count, HOSPITAL_PRICE_FACT_BLOCK_VERSION)
 }
 
-fn frame_raw_version(
+pub(super) fn frame_raw_version(
     raw: &[u8],
     row_count: usize,
     version: u32,

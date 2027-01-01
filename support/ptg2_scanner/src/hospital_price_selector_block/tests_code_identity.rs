@@ -1,3 +1,9 @@
+use super::super::{
+    decode_selector_page, encode_selector_page, HospitalPriceSelectorKey,
+    HospitalPriceSelectorKind, HOSPITAL_PRICE_SELECTOR_BLOCK_MAX_KEY_BYTES,
+};
+use super::typed_code;
+
 #[test]
 fn code_system_keeps_equal_code_values_distinct() {
     let block = encode_selector_page(

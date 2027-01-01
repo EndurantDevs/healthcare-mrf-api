@@ -1,6 +1,10 @@
-type PayerPlanRef<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+use super::decode::SliceCursor;
+use super::{invalid, HospitalPriceBlockResult, HOSPITAL_PRICE_FACT_BLOCK_MAX_ROWS};
+use std::collections::HashSet;
 
-fn decode_payer_plan_dictionary(
+pub(super) type PayerPlanRef<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
+
+pub(super) fn decode_payer_plan_dictionary(
     lane: &[u8],
     include_rate_term: bool,
     allow_missing_plan: bool,

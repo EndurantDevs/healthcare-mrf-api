@@ -3,10 +3,12 @@ use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs::File;
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 use struson::reader::{JsonReader, JsonStreamReader};
+
+#[path = "raw_claim_check/scan_and_report.rs"]
+mod scan_and_report;
 
 const READ_BUF_SIZE: usize = 8 * 1024 * 1024;
 
@@ -412,8 +414,6 @@ fn scan_in_network<R: Read>(
     Ok((item_count, rate_count))
 }
 
-include!("raw_claim_check/scan_and_report.rs");
-
 fn main() -> io::Result<()> {
     let mut args = env::args().skip(1);
     let target_path = PathBuf::from(args.next().ok_or_else(|| {
@@ -444,7 +444,7 @@ fn main() -> io::Result<()> {
     let mut provider_ref_npis: HashMap<i64, Vec<i64>> = HashMap::new();
     let mut evidence: HashMap<TargetKey, Evidence> = HashMap::new();
     for path in raw_paths {
-        scan_file(
+        scan_and_report::scan_file(
             &path,
             &target_keys_by_code,
             &target_npis,
@@ -455,6 +455,6 @@ fn main() -> io::Result<()> {
     }
     let stdout = io::stdout();
     let mut handle = stdout.lock();
-    write_report(&mut handle, &targets, &evidence)?;
+    scan_and_report::write_report(&mut handle, &targets, &evidence)?;
     Ok(())
 }
