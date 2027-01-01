@@ -450,6 +450,108 @@ async def test_projection_is_looked_up_only_for_unscoped_unified_reads(monkeypat
     assert await request_geo_search(legacy_connection_scope(), "mrf.entity_address_unified", **lookup_by_name) is None
 
 
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_request_geo_search_allows_pre_modality_projection(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import api.network_address_scope as network_scope
+
+    monkeypatch.setattr(network_scope, "current_network_address_scope", lambda: None)
+    legacy_row = ("provider_geo_search_g111", provider_geo_search.LAYOUT, True, False)
+
+    @asynccontextmanager
+    async def scope_with_rows(rows_stub):
+        yield rows_stub
+
+    lookup_by_name = {"schema": "mrf", "include_service_locations": True}
+
+    pre_modality_conn = _Rows([(True,)], [legacy_row], [(False,)])
+    projection = await request_geo_search(
+        scope_with_rows(pre_modality_conn), "mrf.entity_address_unified", **lookup_by_name
+    )
+    assert projection == ProviderGeoSearch('"mrf".provider_geo_search_g111', has_telehealth_only=False)
+    modality_sql, modality_params = pre_modality_conn.statements[2]
+    assert "entity_address_unified" in modality_sql
+    assert "IS NULL" in modality_sql
+    assert "is_telehealth_only" in modality_sql
+    assert modality_params == {"schema": "mrf"}
+
+    post_modality_conn = _Rows([(True,)], [legacy_row], [(True,)])
+    assert (
+        await request_geo_search(scope_with_rows(post_modality_conn), "mrf.entity_address_unified", **lookup_by_name)
+        is None
+    )
+
+    empty_modality_conn = _Rows([(True,)], [legacy_row], [])
+    assert (
+        await request_geo_search(scope_with_rows(empty_modality_conn), "mrf.entity_address_unified", **lookup_by_name)
+        is None
+    )
+
+
+@pytest.mark.provider_geo_search
+@pytest.mark.asyncio
+async def test_request_geo_search_fails_closed_for_scoped_and_unknown_bases(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import api.network_address_scope as network_scope
+    import api.provider_geo_search as api_geo_search
+
+    @asynccontextmanager
+    async def scope_with_conn(conn):
+        yield conn
+
+    legacy_projection = ProviderGeoSearch('"mrf".provider_geo_search_g111', layout=10, has_telehealth_only=False)
+    monkeypatch.setattr(api_geo_search, "current_provider_geo_search", AsyncMock(return_value=legacy_projection))
+    monkeypatch.setattr(network_scope, "current_network_address_scope", lambda: None)
+
+    lookup_by_name = {"schema": "mrf", "include_service_locations": True}
+    assert await request_geo_search(scope_with_conn(object()), "mrf.entity_address_unified", **lookup_by_name) is None
+
+    class FailingConn:
+        async def all(self, _statement, **_parameters):
+            raise RuntimeError("catalog query failed")
+
+    assert (
+        await request_geo_search(scope_with_conn(FailingConn()), "mrf.entity_address_unified", **lookup_by_name) is None
+    )
+    assert (
+        await request_geo_search(
+            scope_with_conn(_Rows([(False,)])),
+            "mrf.entity_address_unified",
+            schema="",
+            include_service_locations=True,
+        )
+        is None
+    )
+
+    po_scope = SimpleNamespace(has_provider_only=True, uses_live_base=True)
+    scope_with_telehealth = SimpleNamespace(
+        provider_only=po_scope,
+        manifest=SimpleNamespace(compact_layout=None, address_columns=("npi", "is_telehealth_only")),
+    )
+    monkeypatch.setattr(network_scope, "current_network_address_scope", lambda: scope_with_telehealth)
+    unused_conn = _Rows([(False,)])
+    assert (
+        await request_geo_search(scope_with_conn(unused_conn), "mrf.entity_address_unified", **lookup_by_name) is None
+    )
+    assert unused_conn.statements == []
+
+    scope_without_telehealth = SimpleNamespace(
+        provider_only=po_scope,
+        manifest=SimpleNamespace(compact_layout=None, address_columns=("npi", "address_key")),
+    )
+    monkeypatch.setattr(network_scope, "current_network_address_scope", lambda: scope_without_telehealth)
+    pre_po_conn = _Rows([(False,)])
+    assert (
+        await request_geo_search(scope_with_conn(pre_po_conn), "mrf.entity_address_unified", **lookup_by_name)
+        is legacy_projection
+    )
+
+
 def test_bounded_continuation_reads_only_the_disc_up_to_the_batch_edge():
     nearby = _nearby()
     cursor = "\n AND a.cursor_distance_meters > :cursor"
