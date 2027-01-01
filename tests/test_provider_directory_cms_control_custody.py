@@ -119,3 +119,12 @@ async def test_fhir_missing_managed_source_refuses_before_create_schema(monkeypa
     with pytest.raises(RuntimeError, match="administrator_cut_required"):
         await directory._ensure_provider_directory_tables()
     directory.db.status.assert_not_awaited()
+
+
+def test_cms_control_layout_omits_removed_custody_catalog_queries():
+    for removed in ("_FOREIGN_SQL", "_TYPE_SQL", "_NATIVE_DEPENDENCIES_SQL"):
+        assert not hasattr(custody, removed)
+    combined_sql = f"{custody._COLUMN_SQL}\n{custody._INDEX_SQL}".lower()
+    assert "to_regclass(:relation)" in combined_sql
+    for forbidden in ("relowner", "pg_trigger", "relrowsecurity", "relforcerowsecurity", "row_security_active"):
+        assert forbidden not in combined_sql

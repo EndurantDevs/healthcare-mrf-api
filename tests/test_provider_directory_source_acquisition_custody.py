@@ -18,10 +18,8 @@ def _native(root):
     columns = list(model.__table__.columns)
     is_partitioned = root in custody.BULK_ROOTS or root == custody.ACQUISITION_ROOTS[1]
     return dict(
-        oid=100,
         kind="p" if is_partitioned else "r",
         persistence="p",
-        rls=False,
         options=None,
         strategy="l" if is_partitioned else None,
         partition_columns=[
@@ -84,7 +82,6 @@ async def test_model_name_does_not_admit_an_untrusted_model():
     [
         ("kind", "r"),
         ("persistence", "u"),
-        ("rls", True),
         ("options", ["fillfactor=70"]),
         ("strategy", "h"),
         ("partition_columns", [2]),
@@ -97,6 +94,28 @@ def test_bulk_parent_shape_drift_requires_an_administrator(field, value):
     native[field] = value
     with pytest.raises(ValueError, match="administrator_"):
         custody._require_parent(root, native, 1)
+
+
+def test_root_layout_sql_checks_named_storage_structure_without_oid_or_rls():
+    sql = custody._ROOT_SQL.lower()
+    assert "to_regclass(:relation)" in sql
+    for required in ("relkind", "relpersistence", "reloptions", "partstrat", "partattrs", "partexprs"):
+        assert required in sql
+    for forbidden in ("as oid", "relrowsecurity", "relforcerowsecurity", "row_security_active"):
+        assert forbidden not in sql
+
+
+def test_parent_layout_ignores_legacy_physical_keys_and_enforces_non_partitioned_shape():
+    bulk_root = custody.BULK_ROOTS[0]
+    custody._require_parent(bulk_root, {**_native(bulk_root), "oid": 999, "rls": True}, 1)
+    plain_root = custody.ACQUISITION_ROOTS[0]
+    custody._require_parent(plain_root, _native(plain_root), None)
+    with pytest.raises(ValueError, match="administrator_shape_required"):
+        custody._require_parent(plain_root, None, None)
+    for field, value in (("strategy", "l"), ("partition_columns", [1]), ("expressions", "arbitrary")):
+        drifted = {**_native(plain_root), field: value}
+        with pytest.raises(ValueError, match="administrator_partition_required"):
+            custody._require_parent(plain_root, drifted, None)
 
 
 def test_rooted_parent_does_not_require_retired_live_claim_index():
@@ -117,29 +136,6 @@ def test_practitioner_parent_still_requires_the_native_claim_index():
     indexes = [index for index in _indexes(model) if index["unique"]]
     with pytest.raises(ValueError, match="administrator_index_required"):
         custody._require_parent_indexes(root, model, indexes, [])
-
-
-def _plans():
-    native_by_root = {
-        root: {"oid": position}
-        for position, root in enumerate(
-            (*custody.ACQUISITION_ROOTS, *custody.HISTORY_ROOTS, *custody.METADATA_ROOTS), 100
-        )
-    }
-    plans_by_root = {
-        custody.METADATA_ROOTS[0]: [
-            dict(
-                singleton=True,
-                acquisition_oid=native_by_root[custody.ACQUISITION_ROOTS[2]]["oid"],
-                work_oid=native_by_root[custody.HISTORY_ROOTS[0]]["oid"],
-                resource_oid=native_by_root[custody.HISTORY_ROOTS[1]]["oid"],
-                parent_oid=native_by_root[custody.BULK_ROOTS[1]]["oid"],
-                work_parent_oid=native_by_root[custody.BULK_ROOTS[0]]["oid"],
-            )
-        ],
-        custody.METADATA_ROOTS[1]: [dict(singleton=True, complete=True)],
-    }
-    return plans_by_root, native_by_root
 
 
 @pytest.mark.parametrize("root", custody.ACQUISITION_ROOTS)
