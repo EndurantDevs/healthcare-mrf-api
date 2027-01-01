@@ -312,4 +312,6 @@ pub fn with_buffered_json_reader_drained<R: Read, T>(
     Ok(outcome)
 }
 
-include!("input_tests.rs");
+#[cfg(test)]
+#[path = "input_tests.rs"]
+mod tests;

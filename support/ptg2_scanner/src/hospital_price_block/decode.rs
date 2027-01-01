@@ -1,4 +1,24 @@
-fn header_u32(block: &[u8], offset: usize) -> u32 {
+use super::decode_payer_plan::decode_payer_plan_dictionary;
+use super::encode::{bitmap_bytes, valid_decimal};
+use super::{
+    invalid, HospitalPriceBlockResult, HospitalPriceFactRow, ALGORITHM_DICTIONARY, ALGORITHM_IDS,
+    ALLOWED_COUNT_DICTIONARY, ALLOWED_COUNT_IDS, CHARGE_KEYS, COMPARISON_AMOUNTS,
+    ESTIMATED_AMOUNTS, HOSPITAL_PRICE_FACT_BLOCK_HEADER_BYTES,
+    HOSPITAL_PRICE_FACT_BLOCK_LEGACY_VERSION, HOSPITAL_PRICE_FACT_BLOCK_MAGIC,
+    HOSPITAL_PRICE_FACT_BLOCK_MAX_COMPRESSED_BYTES,
+    HOSPITAL_PRICE_FACT_BLOCK_MAX_DECODED_TEXT_BYTES, HOSPITAL_PRICE_FACT_BLOCK_MAX_RAW_BYTES,
+    HOSPITAL_PRICE_FACT_BLOCK_MAX_ROWS, HOSPITAL_PRICE_FACT_BLOCK_PREVIOUS_VERSION,
+    HOSPITAL_PRICE_FACT_BLOCK_RATE_TERM_VERSION, HOSPITAL_PRICE_FACT_BLOCK_VERSION, LANE_COUNT,
+    LEGACY_LANE_COUNT, MEDIAN_AMOUNTS, METHODOLOGY_DICTIONARY, METHODOLOGY_IDS, NEGOTIATED_DOLLARS,
+    NEGOTIATED_PERCENTAGES, NONE_LENGTH, PAYER_NOTE_DICTIONARY, PAYER_NOTE_IDS,
+    PAYER_PLAN_DICTIONARY, PAYER_PLAN_IDS, PERCENTILE_10_AMOUNTS, PERCENTILE_90_AMOUNTS,
+};
+use flate2::read::ZlibDecoder;
+use sha2::{Digest, Sha256};
+use std::collections::HashSet;
+use std::io::Read;
+
+pub(super) fn header_u32(block: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(
         block[offset..offset + 4]
             .try_into()
@@ -6,7 +26,7 @@ fn header_u32(block: &[u8], offset: usize) -> u32 {
     )
 }
 
-fn decode_frame(block: &[u8]) -> HospitalPriceBlockResult<(u32, usize, Vec<u8>)> {
+pub(super) fn decode_frame(block: &[u8]) -> HospitalPriceBlockResult<(u32, usize, Vec<u8>)> {
     if block.len() < HOSPITAL_PRICE_FACT_BLOCK_HEADER_BYTES {
         return Err(invalid("header is truncated"));
     }
@@ -63,13 +83,13 @@ fn decode_frame(block: &[u8]) -> HospitalPriceBlockResult<(u32, usize, Vec<u8>)>
     Ok((version, row_count, raw))
 }
 
-struct SliceCursor<'a> {
+pub(super) struct SliceCursor<'a> {
     bytes: &'a [u8],
     position: usize,
 }
 
 impl<'a> SliceCursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, position: 0 }
     }
 
@@ -83,17 +103,17 @@ impl<'a> SliceCursor<'a> {
         Ok(value)
     }
 
-    fn u16(&mut self) -> HospitalPriceBlockResult<u16> {
+    pub(super) fn u16(&mut self) -> HospitalPriceBlockResult<u16> {
         let bytes = self.take(2)?;
         Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
     }
 
-    fn u32(&mut self) -> HospitalPriceBlockResult<u32> {
+    pub(super) fn u32(&mut self) -> HospitalPriceBlockResult<u32> {
         let bytes = self.take(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn text(&mut self) -> HospitalPriceBlockResult<&'a str> {
+    pub(super) fn text(&mut self) -> HospitalPriceBlockResult<&'a str> {
         let length = self.u32()?;
         if length == NONE_LENGTH {
             return Err(invalid("required text uses the null sentinel"));
@@ -102,7 +122,7 @@ impl<'a> SliceCursor<'a> {
             .map_err(|_| invalid("text contains invalid UTF-8"))
     }
 
-    fn optional_text(&mut self) -> HospitalPriceBlockResult<Option<&'a str>> {
+    pub(super) fn optional_text(&mut self) -> HospitalPriceBlockResult<Option<&'a str>> {
         let length = self.u32()?;
         if length == NONE_LENGTH {
             return Ok(None);
@@ -112,7 +132,7 @@ impl<'a> SliceCursor<'a> {
             .map_err(|_| invalid("text contains invalid UTF-8"))
     }
 
-    fn decimal(&mut self) -> HospitalPriceBlockResult<&'a str> {
+    pub(super) fn decimal(&mut self) -> HospitalPriceBlockResult<&'a str> {
         let value = self.text()?;
         if !valid_decimal(value) {
             return Err(invalid("decimal value is invalid"));
@@ -120,7 +140,7 @@ impl<'a> SliceCursor<'a> {
         Ok(value)
     }
 
-    fn finish(&self) -> HospitalPriceBlockResult<()> {
+    pub(super) fn finish(&self) -> HospitalPriceBlockResult<()> {
         if self.position == self.bytes.len() {
             Ok(())
         } else {
@@ -129,7 +149,7 @@ impl<'a> SliceCursor<'a> {
     }
 }
 
-fn decode_lanes(raw: &[u8], version: u32) -> HospitalPriceBlockResult<Vec<&[u8]>> {
+pub(super) fn decode_lanes(raw: &[u8], version: u32) -> HospitalPriceBlockResult<Vec<&[u8]>> {
     let lane_count = match version {
         HOSPITAL_PRICE_FACT_BLOCK_LEGACY_VERSION => LEGACY_LANE_COUNT,
         HOSPITAL_PRICE_FACT_BLOCK_PREVIOUS_VERSION
@@ -184,8 +204,6 @@ fn decode_text_dictionary(lane: &[u8]) -> HospitalPriceBlockResult<Vec<&str>> {
     cursor.finish()?;
     Ok(entries)
 }
-
-include!("decode_payer_plan.rs");
 
 fn checked_bitmap<'a>(
     cursor: &mut SliceCursor<'a>,

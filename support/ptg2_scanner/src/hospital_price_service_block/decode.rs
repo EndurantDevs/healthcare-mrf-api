@@ -1,11 +1,25 @@
-fn header_u32(block: &[u8], offset: usize) -> u32 {
+use super::{
+    invalid, optional_decimal, required_text, validate_services, HospitalPriceChargeRow,
+    HospitalPriceServiceBlockResult, HospitalPriceServiceCode, HospitalPriceServiceRow,
+    HOSPITAL_PRICE_SERVICE_BLOCK_HEADER_BYTES, HOSPITAL_PRICE_SERVICE_BLOCK_MAGIC,
+    HOSPITAL_PRICE_SERVICE_BLOCK_MAX_CHARGES, HOSPITAL_PRICE_SERVICE_BLOCK_MAX_COMPRESSED_BYTES,
+    HOSPITAL_PRICE_SERVICE_BLOCK_MAX_DECODED_BYTES, HOSPITAL_PRICE_SERVICE_BLOCK_MAX_RAW_BYTES,
+    HOSPITAL_PRICE_SERVICE_BLOCK_VERSION,
+};
+use flate2::read::ZlibDecoder;
+use sha2::{Digest, Sha256};
+use std::io::Read;
+
+pub(super) fn header_u32(block: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(
         block[offset..offset + 4]
             .try_into()
             .expect("fixed header field"),
     )
 }
-fn decode_frame(block: &[u8]) -> HospitalPriceServiceBlockResult<(usize, usize, Vec<u8>)> {
+pub(super) fn decode_frame(
+    block: &[u8],
+) -> HospitalPriceServiceBlockResult<(usize, usize, Vec<u8>)> {
     if block.len() < HOSPITAL_PRICE_SERVICE_BLOCK_HEADER_BYTES {
         return Err(invalid("header is truncated"));
     }
@@ -59,14 +73,14 @@ fn decode_frame(block: &[u8]) -> HospitalPriceServiceBlockResult<(usize, usize, 
     Ok((service_count, charge_count, raw))
 }
 
-struct Cursor<'a> {
-    bytes: &'a [u8],
-    position: usize,
-    decoded_bytes: usize,
+pub(super) struct Cursor<'a> {
+    pub(super) bytes: &'a [u8],
+    pub(super) position: usize,
+    pub(super) decoded_bytes: usize,
 }
 
 impl<'a> Cursor<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    pub(super) fn new(bytes: &'a [u8]) -> Self {
         Self {
             bytes,
             position: 0,
@@ -74,7 +88,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    fn reserve_decoded(
+    pub(super) fn reserve_decoded(
         &mut self,
         count: usize,
         item_bytes: usize,
@@ -97,7 +111,7 @@ impl<'a> Cursor<'a> {
         self.bytes.len() - self.position
     }
 
-    fn take(&mut self, length: usize) -> HospitalPriceServiceBlockResult<&'a [u8]> {
+    pub(super) fn take(&mut self, length: usize) -> HospitalPriceServiceBlockResult<&'a [u8]> {
         let Some(end) = self.position.checked_add(length) else {
             return Err(invalid("raw field length overflows"));
         };
@@ -109,23 +123,23 @@ impl<'a> Cursor<'a> {
         Ok(value)
     }
 
-    fn u8(&mut self) -> HospitalPriceServiceBlockResult<u8> {
+    pub(super) fn u8(&mut self) -> HospitalPriceServiceBlockResult<u8> {
         Ok(self.take(1)?[0])
     }
 
-    fn u32(&mut self) -> HospitalPriceServiceBlockResult<u32> {
+    pub(super) fn u32(&mut self) -> HospitalPriceServiceBlockResult<u32> {
         let bytes = self.take(4)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn u64(&mut self) -> HospitalPriceServiceBlockResult<u64> {
+    pub(super) fn u64(&mut self) -> HospitalPriceServiceBlockResult<u64> {
         let bytes = self.take(8)?;
         Ok(u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
         ]))
     }
 
-    fn text(&mut self, field: &str) -> HospitalPriceServiceBlockResult<String> {
+    pub(super) fn text(&mut self, field: &str) -> HospitalPriceServiceBlockResult<String> {
         let length = self.u32()? as usize;
         let value = std::str::from_utf8(self.take(length)?)
             .map_err(|_| invalid(format!("{field} contains invalid UTF-8")))?;
@@ -134,7 +148,10 @@ impl<'a> Cursor<'a> {
         Ok(value.to_owned())
     }
 
-    fn optional_text(&mut self, field: &str) -> HospitalPriceServiceBlockResult<Option<String>> {
+    pub(super) fn optional_text(
+        &mut self,
+        field: &str,
+    ) -> HospitalPriceServiceBlockResult<Option<String>> {
         match self.u8()? {
             0 => Ok(None),
             1 => self.text(field).map(Some),
@@ -148,7 +165,7 @@ impl<'a> Cursor<'a> {
         Ok(value)
     }
 
-    fn bounded_count(
+    pub(super) fn bounded_count(
         &mut self,
         field: &str,
         minimum_item_bytes: usize,
@@ -160,7 +177,7 @@ impl<'a> Cursor<'a> {
         Ok(count)
     }
 
-    fn finish(&self) -> HospitalPriceServiceBlockResult<()> {
+    pub(super) fn finish(&self) -> HospitalPriceServiceBlockResult<()> {
         if self.position == self.bytes.len() {
             Ok(())
         } else {

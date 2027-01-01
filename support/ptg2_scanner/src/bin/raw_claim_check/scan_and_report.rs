@@ -1,4 +1,14 @@
-fn scan_file(
+use super::{
+    alternate_code_system, open_reader, scan_in_network, scan_provider_references, to_io_error,
+    Evidence, TargetKey, TargetRow, READ_BUF_SIZE,
+};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{self, BufReader, Write};
+use std::path::Path;
+use std::time::Instant;
+use struson::reader::{JsonReader, JsonStreamReader};
+
+pub(super) fn scan_file(
     path: &Path,
     target_keys_by_code: &HashMap<(String, String), Vec<TargetKey>>,
     target_npis: &HashSet<i64>,
@@ -61,7 +71,7 @@ fn csv_field(value: &str) -> String {
     }
 }
 
-fn write_report<W: Write>(
+pub(super) fn write_report<W: Write>(
     writer: &mut W,
     targets: &[TargetRow],
     evidence: &HashMap<TargetKey, Evidence>,

@@ -1,9 +1,15 @@
 //! Authenticated normalized blocks for hospital-price services and charges.
 
-use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use flate2::{write::ZlibEncoder, Compression};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::io::{Read, Write};
+use std::io::Write;
+
+mod decode;
+#[cfg(test)]
+mod tests;
+
+pub use decode::decode_service_block;
 
 pub const HOSPITAL_PRICE_SERVICE_BLOCK_MAGIC: &[u8; 8] = b"HPTSERV\0";
 pub const HOSPITAL_PRICE_SERVICE_BLOCK_VERSION: u32 = 1;
@@ -314,6 +320,3 @@ pub fn encode_service_block(
     let raw = encode_raw(services, first_fact_ordinal)?;
     frame_raw(&raw, services.len(), charge_count)
 }
-
-include!("hospital_price_service_block/decode.rs");
-include!("hospital_price_service_block/tests.rs");

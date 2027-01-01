@@ -381,4 +381,6 @@ pub fn emit_progress(
     );
 }
 
-include!("progress_tests.rs");
+#[cfg(test)]
+#[path = "progress_tests.rs"]
+mod tests;

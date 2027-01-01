@@ -506,4 +506,5 @@ pub fn decode_selector_page(
     })
 }
 
-include!("hospital_price_selector_block/tests.rs");
+#[cfg(test)]
+mod tests;
