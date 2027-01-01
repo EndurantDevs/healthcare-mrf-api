@@ -124,6 +124,8 @@ async def control_provider_directory_sources(request):
     _require_control_auth(request)
     try:
         async with db.transaction() as session:
+            if session is None:
+                raise SanicException("database transaction session is unavailable", status_code=503)
             await session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             editions = await named_editions_for_session(session, str(ProviderDirectorySource.__table__.schema))
             catalog_map = await provider_directory_control_catalog(editions=editions, allow_optional_fallback=False)
@@ -497,7 +499,8 @@ def _is_request_enabled(value) -> bool:
 
 
 def _is_ptg_snapshot_refresh_requested(payload: dict) -> bool:
-    refresh = payload.get("address_refresh") if isinstance(payload.get("address_refresh"), dict) else {}
+    raw_refresh = payload.get("address_refresh")
+    refresh = raw_refresh if isinstance(raw_refresh, dict) else {}
     return any(
         _is_request_enabled(value)
         for value in (
