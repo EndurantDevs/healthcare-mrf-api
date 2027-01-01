@@ -143,15 +143,19 @@ the original imported scalar values are identical.
 Child membership and scalar values are hydrated in batches for the returned page.
 Each selected family may contain at most 1,000 children; all families are
 preflighted before hydration, and each membership/scalar batch contains at most
-1,000 children. Each complete family projection is bounded by 256 KiB before
-further batches are retained. Complete ordinary provider list, geo, and service
-pages use the same finite response policy as grouped full-family pages: at most
-50 actual rows, at most 256 KiB per imported provider payload, and a final page
-envelope of `(actual_rows + 1) * 256 KiB`. Each repeated geo-address occurrence
-counts toward that envelope. Generic search and grouped query-projection pages
-retain their existing 256 KiB response limit. Complete-family pages require a
-compatible reader applying these bounds during transport, decoding, presentation,
-and final response serialization; a legacy reader's aggregate bound is insufficient.
+1,000 children. Each ordinary complete family projection is bounded by 256 KiB
+before further batches are retained; authorized grouped full-family sets allow
+up to 4 MiB per provider before further batches are retained. Complete ordinary
+provider list, geo, and service pages allow at most 50 actual rows, at most
+256 KiB per imported provider payload, and a final page envelope of
+`(actual_rows + 1) * 256 KiB`. Included grouped full-family provider pages
+allow at most 50 actual rows, up to 4 MiB per imported provider family set, and
+a final page wire envelope of `min((actual_rows + 1) * 4 MiB, 32 MiB)` (or
+`256 KiB` when empty). Each repeated geo-address occurrence counts toward that
+envelope. Generic search and grouped query-projection pages retain their
+existing 256 KiB response limit. Complete-family pages require a compatible
+reader applying these bounds during transport, decoding, presentation, and
+final response serialization; a legacy reader's aggregate bound is insufficient.
 
 Provider-page signatures must originate from a host-authorized full-family
 attachment. Generic summary/search reads retain their selected-context projection
@@ -178,16 +182,19 @@ Included ordinary complete-family pages and included grouped full-family pages a
 most 50 native rows. List pages accept `limit` or `page_size`; service pages accept
 `limit`. A value above 50 is rejected with HTTP 400 before storage reads, even if
 fewer providers would match. Each provider's complete
-selected family set, including both groups, retains the 1,000-child and 256 KiB limits. Child
+selected family set, including both groups, retains the 1,000-child limit and
+allows up to 4 MiB of pre-template hydrated wire bytes. Child
 hydration uses batches of at most 1,000 children and checks each provider's
-projected bytes before retaining further batches. The complete page is bounded
-by `(returned row count + 1) * 256 KiB`: one allowance per row plus one for the
-native envelope. Repeated geo addresses hydrate their shared provider once but
-each serialized occurrence counts toward the page bound. Neither children nor
-rows are truncated; exact totals, native ordering, and pagination are unchanged.
-Legacy and query-projection pages keep the 256 KiB bound. The signed single
-detail route allows 1 MiB for an authorized grouped full family and 256 KiB
-for ordinary detail. The child and public response limits are unchanged.
+projected bytes before retaining further batches. Complete ordinary pages are
+bounded by `(returned row count + 1) * 256 KiB`, while included grouped
+full-family pages are bounded by `min((returned row count + 1) * 4 MiB, 32 MiB)`
+(or `256 KiB` when empty). Repeated geo addresses hydrate their shared provider
+once but each serialized occurrence counts toward the page bound. Neither
+children nor rows are truncated; exact totals, native ordering, and pagination
+are unchanged. Legacy and query-projection pages keep the 256 KiB bound. The
+signed single detail route allows 4 MiB for an authorized grouped full family
+and 256 KiB for ordinary detail. The child and public response limits are
+unchanged.
 
 ## Exact native-page hydration
 
@@ -221,9 +228,10 @@ The response contains `target` and ordered `items`, each with the requested
 once, including absent families. Ordinary imports use the detail shape
 `target`, `root_fields`, and complete `children`, without `context_fields`.
 Grouped imports use the existing full-family set shape. Each ordinary family
-allows 256 KiB and each authorized grouped full-family set allows 1 MiB.
+allows 256 KiB and each authorized grouped full-family set allows 4 MiB.
 The batch envelope allows one additional family-sized allowance for its
-metadata, with an overall maximum of `51 * 256 KiB`. Reads use one bounded
+metadata, with an overall maximum of `51 * 256 KiB` for ordinary batches and
+`32 MiB` for grouped batches. Reads use one bounded
 read-only snapshot and fail closed without partial results when authorization,
 hydration, finality, or a limit fails.
 
@@ -242,7 +250,9 @@ One query is prepared for all requested identities. Native eligibility and
 imported membership/order cover that complete finite set before successful
 results are paged. Complete imported families are hydrated only when included,
 in chunks of at most 50 using the same prepared query and target. The final
-complete-family bound is `(successful returned rows + 1) * 256 KiB`.
+complete-family bound is `(requested count + 1) * 256 KiB` for ordinary batches
+and `min((requested count + 1) * 4 MiB, 32 MiB)` for included grouped
+full-family batches.
 
 The response retains native `items` with `npi`, `status`, and `provider` or
 `error`, plus `requested`, `found`, `not_found`, and `meta`. Counts describe

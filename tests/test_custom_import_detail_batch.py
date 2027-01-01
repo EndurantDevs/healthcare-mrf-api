@@ -147,8 +147,8 @@ async def test_batch_reuses_authorized_hydration_and_preserves_order_absence_and
     ("grouped_family", "size", "status"),
     [
         (False, 300 * 1024, 503),
-        (True, 600 * 1024, 200),
-        (True, 1024 * 1024, 503),
+        (True, 2 * 1024 * 1024, 200),
+        (True, 4 * 1024 * 1024, 503),
     ],
 )
 async def test_signed_detail_batch_wire_budget(monkeypatch, grouped_family, size, status):
@@ -173,6 +173,63 @@ async def test_signed_detail_batch_wire_budget(monkeypatch, grouped_family, size
         assert items[1]["custom_import"]["families"][0]["root_fields"][0]["value"] == "a" * size
     else:
         assert b'"items"' not in reply.body and "finality" not in session.events
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "status"), [(7, 200), (9, 503)])
+async def test_grouped_detail_batch_enforces_32_mib_envelope_ceiling(monkeypatch, count, status):
+    session = _Session()
+    npi_values = tuple(str(1000000000 + index) for index in range(count))
+    family = EntityFamilySet(
+        None,
+        "full_family",
+        "period",
+        2024,
+        (
+            (
+                "segment_a",
+                SimpleNamespace(
+                    root_fields=(ReadFieldValue("payload", "string", "value", "a" * (3_800_000)),), children=()
+                ),
+            ),
+        ),
+        ("segment_b",),
+        "b" * 64,
+        "c" * 64,
+    )
+    monkeypatch.setattr(batch, "_VALUES", npi_values, raising=False)
+    fixtures._install_keyring(monkeypatch, session)
+
+    @asynccontextmanager
+    async def bounded(same_session, *, timeout_ms):
+        assert same_session is session and timeout_ms > 0
+        yield
+
+    class GroupedCeilingService:
+        def __init__(self, *, authorizer, grouped_detail_batch):
+            assert grouped_detail_batch is True
+
+        async def prepare_npi_entity_relation(self, same_session, *, authorization, target, query):
+            return query
+
+        async def hydrate_npi_page(self, same_session, **arguments):
+            assert arguments["entity_values"] == npi_values
+            return {provider_npi: family for provider_npi in npi_values}
+
+    monkeypatch.setattr(batch, "_bounded_read_window", bounded)
+    monkeypatch.setattr(transport, "_resolve_pinned_target", fixtures._resolved_target)
+    monkeypatch.setattr(batch, "CustomImportReadService", GroupedCeilingService)
+    monkeypatch.setattr(batch, "verify_published_generation", AsyncMock())
+    body = _body(
+        entities={"adapter_id": "npi", "values": list(npi_values)},
+        grouped_entity_selection=grouped.selection_document(),
+    )
+    reply = await batch.serve_custom_import_detail_batch(_request(body), session)
+    assert reply.status == status
+    if status == 200:
+        assert len(json.loads(reply.body)["items"]) == count
+    else:
+        assert b'"items"' not in reply.body and session.rolled_back
 
 
 @pytest.mark.asyncio

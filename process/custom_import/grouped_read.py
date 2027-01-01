@@ -19,6 +19,7 @@ from process.custom_import.read_contracts import (
 )
 from process.custom_import.read_contracts import (
     MAX_FULL_FAMILY_PAGE_SIZE,
+    MAX_GROUPED_DETAIL_RESPONSE_BYTES,
     canonical_read_document,
 )
 
@@ -449,7 +450,14 @@ async def hydrate_page(session, context, query, prepared, entity_values, scope, 
     _validated_family_keys(context, selected_rows)
     if plan.projection == "full_family":
         projections = await _hydrate_complete_families(
-            session, context, selected_rows, scope, is_page=True, family_response_bytes=family_response_bytes
+            session,
+            context,
+            selected_rows,
+            scope,
+            is_page=True,
+            family_response_bytes=(
+                MAX_GROUPED_DETAIL_RESPONSE_BYTES if family_response_bytes is None else family_response_bytes
+            ),
         )
     else:
         projections = await core._hydrate_search_page_items(
@@ -474,7 +482,9 @@ async def _hydrate_complete_families(
         entity_values,
         core._scope_digest(scope),
         is_page=is_page,
-        family_response_bytes=family_response_bytes,
+        family_response_bytes=(
+            MAX_GROUPED_DETAIL_RESPONSE_BYTES if family_response_bytes is None else family_response_bytes
+        ),
     )
 
 
