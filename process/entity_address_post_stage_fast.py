@@ -108,21 +108,32 @@ async def _apply_ordered_tid_update(
     return updated_rows
 
 
-def _same_provider_candidate_ctes_sql(native: Any, db_schema: str, stage_table: str) -> str:
+def _same_provider_candidate_ctes_sql(
+    native: Any,
+    db_schema: str,
+    stage_table: str,
+    *,
+    cross_entity_only: bool = False,
+) -> str:
     provider_npi_sql = native._entity_address_provider_npi_expr()
     invalid_coord_sql = native._coordinate_invalid_sql("")
+    if cross_entity_only:
+        narrow_cols = f"entity_type, entity_id, {provider_npi_sql} AS provider_npi, address_key"
+        having_sql = "COUNT(*) > 1 AND BOOL_OR(entity_type <> 'npi' OR entity_id IS DISTINCT FROM provider_npi::text)"
+    else:
+        narrow_cols = f"{provider_npi_sql} AS provider_npi, address_key, lat, long"
+        having_sql = f"COUNT(*) > 1 OR BOOL_OR(lat IS NOT NULL AND long IS NOT NULL AND ({invalid_coord_sql}))"
     return f"""
     candidate_groups AS MATERIALIZED (
         SELECT provider_npi, address_key
           FROM (
-                SELECT {provider_npi_sql} AS provider_npi, address_key, lat, long
+                SELECT {narrow_cols}
                   FROM {db_schema}.{stage_table}
                  WHERE address_key IS NOT NULL
           ) AS narrow_rows
          WHERE provider_npi IS NOT NULL
          GROUP BY provider_npi, address_key
-        HAVING COUNT(*) > 1
-            OR BOOL_OR(lat IS NOT NULL AND long IS NOT NULL AND ({invalid_coord_sql}))
+        HAVING {having_sql}
     ),
     source_rows AS MATERIALIZED (
         SELECT src.target_ctid, src.location_key, src.provider_npi, src.address_key,
@@ -143,7 +154,14 @@ def _same_provider_candidate_ctes_sql(native: Any, db_schema: str, stage_table: 
     )"""
 
 
-def same_provider_delta_sql(native: Any, db_schema: str, stage_table: str, delta_table: str) -> str:
+def same_provider_delta_sql(
+    native: Any,
+    db_schema: str,
+    stage_table: str,
+    delta_table: str,
+    *,
+    cross_entity_only: bool = False,
+) -> str:
     """Compute same-provider contact/coordinate updates in parallel using one sort per group."""
     from process import entity_address_phone_consensus as phone_consensus
 
@@ -151,7 +169,9 @@ def same_provider_delta_sql(native: Any, db_schema: str, stage_table: str, delta
     scoring._validate_identifier(stage_table, "stage_table")
     scoring._validate_identifier(delta_table, "delta_table")
     target_coord_missing = native._coordinate_missing_or_invalid_sql("target_row")
-    candidate_ctes = _same_provider_candidate_ctes_sql(native, db_schema, stage_table)
+    candidate_ctes = _same_provider_candidate_ctes_sql(
+        native, db_schema, stage_table, cross_entity_only=cross_entity_only
+    )
     contact_exprs = phone_consensus.same_provider_atomic_contact_expressions()
     return f"""
     CREATE TEMP TABLE {delta_table} ON COMMIT DROP AS
@@ -180,6 +200,8 @@ async def run_same_provider_backfill_fast(
     db_schema: str,
     stage_table: str,
     fallback_sql: str,
+    *,
+    cross_entity_only: bool = False,
 ) -> int | None:
     """Run same-provider backfill via parallel delta materialization + ordered Tid Scan UPDATE."""
     if not _can_use_fast_post_stage(native):
@@ -190,7 +212,11 @@ async def run_same_provider_backfill_fast(
     async with native.db.acquire_driver() as raw_conn:
         async with raw_conn.transaction():
             await _prepare_parallel_ctas_tx(raw_conn, db_schema, stage_table)
-            await raw_conn.execute(same_provider_delta_sql(native, db_schema, stage_table, delta_table))
+            await raw_conn.execute(
+                same_provider_delta_sql(
+                    native, db_schema, stage_table, delta_table, cross_entity_only=cross_entity_only
+                )
+            )
             delta_rows = int(await raw_conn.fetchval(f"SELECT COUNT(*) FROM pg_temp.{delta_table}") or 0)
             if delta_rows == 0:
                 return 0

@@ -582,7 +582,9 @@ def fallback_summary_counts(context: Mapping[str, Any]) -> dict[str, int] | None
             "inferred_rows": 0,
             "multi_source_rows": 0,
         }
-    aggregated_rows = phase_timing_rows(context, "entity-address-unified aggregating")
+    aggregated_rows = phase_timing_rows(context, "entity-address-unified aggregating") or phase_timing_rows(
+        context, "entity-address-unified rust streaming materialize"
+    )
     if aggregated_rows > 0:
         return {
             "staged_rows": aggregated_rows,

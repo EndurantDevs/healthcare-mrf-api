@@ -28,7 +28,7 @@ struct ArchiveInput {
     stored_zip: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ArchiveRow {
     key: Option<String>,
     identity: Option<String>,

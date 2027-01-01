@@ -1792,7 +1792,7 @@ fn main() {
         return;
     }
     if raw_args.len() == 1 && raw_args[0] == "--capabilities" {
-        println!("resolve-aliases,unify");
+        println!("resolve-aliases,unify,unify-v2");
         return;
     }
     if raw_args.first().map(String::as_str) == Some("resolve-aliases") {

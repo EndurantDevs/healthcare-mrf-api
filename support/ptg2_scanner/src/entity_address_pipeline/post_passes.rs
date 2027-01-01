@@ -424,7 +424,9 @@ pub fn apply_post_passes_and_cluster_sort(
     };
 
     for entry in unified.iter_mut() {
-        if entry.entity_type != "npi" && entry_provider_npi(entry).is_some() {
+        if let Some(pnpi) = entry_provider_npi(entry)
+            && (entry.entity_type != "npi" || entry.entity_id.parse::<i64>().ok() != Some(pnpi))
+        {
             metrics.has_non_npi_provider_npi = true;
         }
         if !archive.is_available {

@@ -407,14 +407,11 @@ fn letters_upper(value: Option<&str>) -> String {
 }
 
 fn street_soft_norm(value: Option<&str>) -> String {
+    let lowered = value.unwrap_or_default().to_lowercase();
     let mut normalized = String::new();
-    // SQL word boundaries include underscores before its final non-alphanumeric removal.
-    for word in value
-        .unwrap_or_default()
-        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-    {
-        let word = word.to_ascii_lowercase();
-        let word = match word.as_str() {
+    // SQL word boundaries include Unicode alphanumerics and underscores before final ASCII stripping.
+    for word in lowered.split(|ch: char| !ch.is_alphanumeric() && ch != '_') {
+        let word = match word {
             "west" => "w",
             "east" => "e",
             "north" => "n",
@@ -426,7 +423,7 @@ fn street_soft_norm(value: Option<&str>) -> String {
             "drive" => "dr",
             "lane" => "ln",
             "highway" => "hwy",
-            _ => &word,
+            _ => word,
         };
         normalized.extend(word.chars().filter(char::is_ascii_alphanumeric));
     }
@@ -484,14 +481,22 @@ fn alnum_norm(value: Option<&str>) -> Option<String> {
     let normalized: String = value
         .unwrap_or_default()
         .chars()
+        .flat_map(char::to_lowercase)
         .filter(char::is_ascii_alphanumeric)
-        .map(|ch| ch.to_ascii_lowercase())
         .collect();
     (!normalized.is_empty()).then_some(normalized)
 }
 
 fn upper_norm(value: Option<&str>) -> Option<String> {
-    trim_text(value).map(|value| value.to_ascii_uppercase())
+    trim_slice(value).map(str::to_uppercase)
+}
+
+pub(crate) fn contact_is_portable(value: Option<&str>) -> bool {
+    value.is_none_or(|text| {
+        !text
+            .chars()
+            .any(|ch| !ch.is_ascii() && (ch.is_whitespace() || ch.is_alphabetic()))
+    })
 }
 
 fn digits(value: Option<&str>, limit: usize) -> Option<String> {
