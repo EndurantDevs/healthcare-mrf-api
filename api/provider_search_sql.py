@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from textwrap import dedent
-from typing import Any, Iterable, Mapping, NamedTuple, Sequence
-
-import sanic.exceptions
+from typing import Any, NamedTuple
 
 from api.plan_release_serving import resolve_plan_release_serving
 from api.plan_scope_selection import (
@@ -637,6 +636,30 @@ def is_location_first_taxonomy_filter(
     return use_taxonomy_filter and any(candidate not in (None, "", (), [], {}) for candidate in candidate_filters)
 
 
+def split_entity_type_only_npi_filter(
+    npi_where: str,
+    npi_params: Mapping[str, Any],
+    provider_npi_sql: str,
+) -> tuple[str, str | None]:
+    """Move a standalone entity_type_code filter to a correlated EXISTS predicate.
+
+    Without a selective provider-name filter, leaving entity_type_code in npi_where
+    causes list queries to materialize nationwide registry or taxonomy CTEs before
+    applying selective location filters such as zip_code.
+    """
+
+    if npi_where == "b.entity_type_code = :entity_type_code" and set(npi_params.keys()) == {"entity_type_code"}:
+        return (
+            "",
+            "EXISTS ("
+            "SELECT 1 FROM mrf.npi AS entity_type_provider "
+            f"WHERE entity_type_provider.npi = {provider_npi_sql} "
+            "AND entity_type_provider.entity_type_code = :entity_type_code"
+            ")",
+        )
+    return npi_where, None
+
+
 class LocationTaxonomyContext(NamedTuple):
     """Execution flags deciding plan-first, location-first, or taxonomy-first search."""
 
@@ -648,6 +671,7 @@ class LocationTaxonomyContext(NamedTuple):
     address_site_key: Any = None
     native_npis: Any = None
     order_by: str = "npi"
+    is_count_query: bool = False
 
 
 def location_taxonomy_strategy(
@@ -702,7 +726,7 @@ def location_taxonomy_strategy(
         and not context.npi_where
         and not use_location_first
         and not use_plan_first
-        and bool(city or state)
+        and (bool(city or state) or (not context.is_count_query and len(filters_by_name.get("codes") or ()) > 1))
         and context.order_by == "npi"
     )
     return use_plan_first, use_location_first, use_taxonomy_first
