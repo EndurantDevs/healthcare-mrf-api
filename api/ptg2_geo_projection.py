@@ -725,14 +725,14 @@ def projected_evidence_available_sql(alias: str, *, schema_name: str) -> str:
     return "FALSE"
 
 
-def projected_assured_address_sql(
+def projected_non_nppes_assurance_sql(
     alias: str,
     *,
     schema_name: str,
     unified_table_name: str = "entity_address_unified",
     dependency_bindings=None,
 ) -> str | None:
-    """Return short-circuiting assured-address SQL when NPPES logical generation is verified."""
+    """Return the non-NPPES-fast-path assurance branch when NPPES generation is verified."""
     alias = _sql_identifier(alias, field_name="unified address alias")
     schema_name = _sql_identifier(schema_name, field_name="address schema")
     unified_table_name = _sql_identifier(unified_table_name, field_name="unified address table")
@@ -748,13 +748,35 @@ def projected_assured_address_sql(
         dependency_bindings=dependency_bindings,
     )
     return (
-        f"(({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
-        f"AND {alias}.geo_evidence_source_id = {GEO_EVIDENCE_NPPES}) "
-        f"OR (NOT ({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
+        f"((NOT ({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
         f"AND {alias}.geo_evidence_source_id IN ({GEO_EVIDENCE_NONE}, {GEO_EVIDENCE_MRF}, {GEO_EVIDENCE_CMS})) "
         f"AND ({nppes_sql})) "
         f"OR ({mrf_sql}) "
         f"OR ({cms_sql}))"
+    )
+
+
+def projected_assured_address_sql(
+    alias: str,
+    *,
+    schema_name: str,
+    unified_table_name: str = "entity_address_unified",
+    dependency_bindings=None,
+) -> str | None:
+    """Return short-circuiting assured-address SQL when NPPES logical generation is verified."""
+    fallback_sql = projected_non_nppes_assurance_sql(
+        alias,
+        schema_name=schema_name,
+        unified_table_name=unified_table_name,
+        dependency_bindings=dependency_bindings,
+    )
+    if fallback_sql is None:
+        return None
+    alias = _sql_identifier(alias, field_name="unified address alias")
+    return (
+        f"(({alias}.geo_assurance_version = {GEO_ASSURANCE_VERSION} "
+        f"AND {alias}.geo_evidence_source_id = {GEO_EVIDENCE_NPPES}) "
+        f"OR {fallback_sql})"
     )
 
 
@@ -810,6 +832,7 @@ __all__ = [
     "projected_boolean_sql",
     "projected_evidence_available_sql",
     "projected_evidence_level_sql",
+    "projected_non_nppes_assurance_sql",
     "projection_dependency_lock_sql",
     "projection_dependency_bindings_match_sql",
     "projection_dependency_relation_sql",

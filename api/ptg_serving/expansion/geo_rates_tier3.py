@@ -44,6 +44,17 @@ _TIER3_V4_MAX_BYTES = 42 * 1024 * 1024
 _TIER3_V4_MAX_MEMBERS = 1_500_000
 _SMALL_GROUP_FORWARD_PAGE_THRESHOLD = 64.0
 _GROUP_STREAM_BATCH_SIZE = 256
+_SPECULATIVE_GROUP_STREAM_BATCH_SIZE = 64
+_DENSE_NPI_GROUPS_AVG_DEGREE = 16.0
+_DENSE_FORWARD_TIER3_MEMBER_CAP = 8_500
+_SPARSE_FORWARD_TIER3_MEMBER_CAP = 1_500
+_DENSE_FORWARD_HUGE_SET_MEMBERS = 8_000
+_DENSE_FORWARD_HUGE_SET_GROUPS = 2_048
+_DENSE_FORWARD_SPECULATIVE_CHUNKS = 2
+_SPARSE_FORWARD_HUGE_SET_MEMBERS = 1_500
+_SPARSE_FORWARD_HUGE_SET_GROUPS = 512
+_MITM_CHUNK_MEMBER_FRACTION = 0.25
+_MITM_TOTAL_MEMBER_FRACTION = 0.75
 
 
 @dataclass(frozen=True)
@@ -93,19 +104,22 @@ def _can_use_direct_tier3(session: Any, serving_tables: PTG2ServingTables) -> bo
     )
 
 
-def _tier3_v4_projection_scope(serving_tables: PTG2ServingTables):
-    """Bound per-request Tier-3 / Meet-in-the-Middle V4 I/O with an explicit circuit breaker."""
+def _tier3_v4_projection_limits(serving_tables: PTG2ServingTables) -> tuple[int, int, int, int]:
+    """Compute effective V4 projection limits for Tier-3 / Meet-in-the-Middle lookups."""
     if isinstance(serving_tables.provider_graph_v4_inferred_taxonomy_candidates, Mapping):
         forward_limits = _v4_geo_rate_forward_limits(serving_tables)
-        max_members = max(forward_limits.maximum_projection_members, _TIER3_V4_MAX_MEMBERS)
-        max_pages = max(forward_limits.scan_budget.maximum_fragments, _TIER3_V4_MAX_PAGES)
-        max_bytes = max(forward_limits.scan_budget.maximum_raw_payload_bytes, _TIER3_V4_MAX_BYTES)
-        max_batches = max(forward_limits.maximum_graph_batches, 64)
-    else:
-        max_members = _TIER3_V4_MAX_MEMBERS
-        max_pages = _TIER3_V4_MAX_PAGES
-        max_bytes = _TIER3_V4_MAX_BYTES
-        max_batches = 64
+        return (
+            max(forward_limits.maximum_projection_members, _TIER3_V4_MAX_MEMBERS),
+            max(forward_limits.scan_budget.maximum_fragments, _TIER3_V4_MAX_PAGES),
+            max(forward_limits.scan_budget.maximum_raw_payload_bytes, _TIER3_V4_MAX_BYTES),
+            max(forward_limits.maximum_graph_batches, 64),
+        )
+    return _TIER3_V4_MAX_MEMBERS, _TIER3_V4_MAX_PAGES, _TIER3_V4_MAX_BYTES, 64
+
+
+def _tier3_v4_projection_scope(serving_tables: PTG2ServingTables):
+    """Bound per-request Tier-3 / Meet-in-the-Middle V4 I/O with an explicit circuit breaker."""
+    max_members, max_pages, max_bytes, max_batches = _tier3_v4_projection_limits(serving_tables)
     return serving_override("v4_graph_taxonomy_projection_scope", v4_graph_taxonomy_projection_scope)(
         maximum_members=max_members,
         maximum_pages=max_pages,
@@ -185,7 +199,9 @@ def _remaining_tier3_members(
     """Count remaining unchecked candidate members across unresolved Tier-3 sets."""
     return sum(
         max(
-            state.budget.provider_counts_by_id[sid] - len(state.checked_prefix_by_set.get(sid, ())),
+            state.budget.provider_counts_by_id[sid]
+            - len(state.checked_prefix_by_set.get(sid, ()))
+            - state.speculative_charged_by_set.get(sid, 0),
             0,
         )
         for sid in set_ids
@@ -255,6 +271,7 @@ async def _load_tier3_reverse_geo_scope(
             ctx.session, ctx.args, candidate_npis, limit=max(len(candidate_npis), 1)
         )
     ctx.state.reverse_geo_scope = (candidate_npis, is_exhausted)
+    ctx.state.reverse_geo_limit = candidate_limit
     if is_exhausted:
         ctx.state.local_npi_set = frozenset(candidate_npis)
     return ctx.state.reverse_geo_scope
@@ -360,32 +377,95 @@ async def _has_small_group_batch_match(
     return True
 
 
-async def _resolve_via_meet_in_the_middle(
+def _mark_partial_mitm_hits(
+    local_groups: set[int],
+    remaining_by_sid: Mapping[str, tuple[int, ...]],
+    state: Any,
+) -> None:
+    """Record confirmed positive hits from completed MITM chunks without marking misses."""
+    if not local_groups:
+        return
+    state.eligible_group_keys.update(local_groups)
+    for sid, group_keys in remaining_by_sid.items():
+        if sid not in state.eligibility_by_set and not local_groups.isdisjoint(group_keys):
+            state.eligibility_by_set[sid] = True
+
+
+async def _has_mitm_tier3_matches(
     ctx: _Tier3GraphContext,
     local_npi_keys: tuple[int, ...],
     remaining_by_sid: Mapping[str, tuple[int, ...]],
-) -> None:
-    """Resolve every large set in O(1) by intersecting set_groups_direct with local NPI groups."""
+    npi_groups_manifest: V4RelationManifest,
+) -> bool:
+    """Resolve large sets via chunked npi_groups_exact MITM; return False to fall back safely."""
+    max_members = _tier3_v4_projection_limits(ctx.serving_tables)[0]
+    avg_degree = max(npi_groups_manifest.vector_member_count / max(npi_groups_manifest.owner_count, 1), 1.0)
+    if len(local_npi_keys) * avg_degree > max_members * _MITM_TOTAL_MEMBER_FRACTION:
+        return False
+    chunk_size = max(1, min(len(local_npi_keys), int((max_members * _MITM_CHUNK_MEMBER_FRACTION) / avg_degree)))
+    chunk_count = (len(local_npi_keys) + chunk_size - 1) // chunk_size
+    remaining_batches = ctx.state.effective_max_batches - ctx.state.budget.graph_batches
+    if remaining_batches < chunk_count + 1:
+        return False
+    local_groups: set[int] = set()
+    for start in range(0, len(local_npi_keys), chunk_size):
+        if ctx.state.budget.graph_batches >= ctx.state.effective_max_batches:
+            _mark_partial_mitm_hits(local_groups, remaining_by_sid, ctx.state)
+            return False
+        ctx.state.budget.graph_batches += 1
+        chunk = local_npi_keys[start : start + chunk_size]
+        try:
+            with _tier3_v4_projection_scope(ctx.serving_tables):
+                groups_by_npi_key = await lookup_v4_relation_members(
+                    ctx.session,
+                    snapshot_key=ctx.snapshot_key,
+                    relation="npi_groups_exact",
+                    owner_keys=chunk,
+                    schema_name=ctx.payload_schema,
+                )
+        except PTG2OnlineWorkBudgetExceeded:
+            _mark_partial_mitm_hits(local_groups, remaining_by_sid, ctx.state)
+            return False
+        except PTG2SharedBlockError as exc:
+            if not _is_v4_member_limit(exc):
+                raise
+            _mark_partial_mitm_hits(local_groups, remaining_by_sid, ctx.state)
+            return False
+        for group_keys in groups_by_npi_key.values():
+            local_groups.update(group_keys)
+    frozen_groups = frozenset(local_groups)
+    ctx.state.local_first_members = frozen_groups
+    ctx.state.eligible_group_keys.update(frozen_groups)
+    for sid, group_keys in remaining_by_sid.items():
+        ctx.state.eligibility_by_set[sid] = not frozen_groups.isdisjoint(group_keys)
+    return True
+
+
+async def _has_local_group_chunk_hit(
+    ctx: _Tier3GraphContext,
+    group_chunk_keys: tuple[int, ...],
+    local_npi_keys: tuple[int, ...],
+) -> bool:
+    """Intersect one group chunk against local_npi_keys and update group caches."""
+    if any(group_key in ctx.state.eligible_group_keys for group_key in group_chunk_keys):
+        return True
     if ctx.state.budget.graph_batches >= ctx.state.effective_max_batches:
         raise PTG2OnlineWorkBudgetExceeded("candidate_members")
     ctx.state.budget.graph_batches += 1
-    try:
-        with _tier3_v4_projection_scope(ctx.serving_tables):
-            groups_by_npi_key = await lookup_v4_relation_members(
-                ctx.session,
-                snapshot_key=ctx.snapshot_key,
-                relation="npi_groups_exact",
-                owner_keys=local_npi_keys,
-                schema_name=ctx.payload_schema,
-            )
-    except PTG2SharedBlockError as exc:
-        if not _is_v4_member_limit(exc):
-            raise
-        raise PTG2OnlineWorkBudgetExceeded("candidate_members") from exc
-    local_groups = frozenset(group_key for group_keys in groups_by_npi_key.values() for group_key in group_keys)
-    ctx.state.local_first_members = local_groups
-    for sid, group_keys in remaining_by_sid.items():
-        ctx.state.eligibility_by_set[sid] = not local_groups.isdisjoint(group_keys)
+    matches = await lookup_v4_relation_intersections(
+        ctx.session,
+        snapshot_key=ctx.snapshot_key,
+        relation="group_npis_exact",
+        owner_keys=group_chunk_keys,
+        allowed_member_keys=local_npi_keys,
+        schema_name=ctx.payload_schema,
+    )
+    for group_key, hit_npi_keys in matches.items():
+        if hit_npi_keys:
+            ctx.state.eligible_group_keys.add(group_key)
+        else:
+            ctx.state.ineligible_group_keys.add(group_key)
+    return any(matches.values())
 
 
 async def _is_set_intersecting_local_keys(
@@ -395,35 +475,20 @@ async def _is_set_intersecting_local_keys(
 ) -> bool:
     """Stream one large set's groups against known local_npi_keys with zero geo SQL."""
     ordered_groups = tuple(sorted(group_keys))
-    with _tier3_v4_projection_scope(ctx.serving_tables):
-        for start in range(0, len(ordered_groups), _GROUP_STREAM_BATCH_SIZE):
-            group_chunk_keys = tuple(
-                group_key
-                for group_key in ordered_groups[start : start + _GROUP_STREAM_BATCH_SIZE]
-                if group_key not in ctx.state.ineligible_group_keys
-            )
-            if not group_chunk_keys:
-                continue
-            if any(group_key in ctx.state.eligible_group_keys for group_key in group_chunk_keys):
-                return True
-            if ctx.state.budget.graph_batches >= ctx.state.effective_max_batches:
-                raise PTG2OnlineWorkBudgetExceeded("candidate_members")
-            ctx.state.budget.graph_batches += 1
-            matches = await lookup_v4_relation_intersections(
-                ctx.session,
-                snapshot_key=ctx.snapshot_key,
-                relation="group_npis_exact",
-                owner_keys=group_chunk_keys,
-                allowed_member_keys=local_npi_keys,
-                schema_name=ctx.payload_schema,
-            )
-            for group_key, hit_npi_keys in matches.items():
-                if hit_npi_keys:
-                    ctx.state.eligible_group_keys.add(group_key)
-                else:
-                    ctx.state.ineligible_group_keys.add(group_key)
-            if any(matches.values()):
-                return True
+    try:
+        with _tier3_v4_projection_scope(ctx.serving_tables):
+            for start in range(0, len(ordered_groups), _GROUP_STREAM_BATCH_SIZE):
+                group_chunk_keys = tuple(
+                    group_key
+                    for group_key in ordered_groups[start : start + _GROUP_STREAM_BATCH_SIZE]
+                    if group_key not in ctx.state.ineligible_group_keys
+                )
+                if group_chunk_keys and await _has_local_group_chunk_hit(ctx, group_chunk_keys, local_npi_keys):
+                    return True
+    except PTG2SharedBlockError as exc:
+        if not _is_v4_member_limit(exc):
+            raise
+        raise PTG2OnlineWorkBudgetExceeded("candidate_members") from exc
     return False
 
 
@@ -431,7 +496,9 @@ async def _probe_group_batch_forward_geo(
     ctx: _Tier3GraphContext,
     group_chunk_keys: tuple[int, ...],
     probe_chunks_fn: Any,
-) -> bool | None:
+    *,
+    max_probes: int | None = None,
+) -> tuple[bool | None, int]:
     """Evaluate one bounded group batch against cached and live geo probes."""
     if ctx.state.budget.graph_batches >= ctx.state.effective_max_batches:
         raise PTG2OnlineWorkBudgetExceeded("candidate_members")
@@ -448,31 +515,50 @@ async def _probe_group_batch_forward_geo(
         for group_key, npi_keys in npi_keys_by_group.items():
             if any(ctx.state.geo_match_by_npi_key.get(int(nk), False) for nk in npi_keys):
                 ctx.state.eligible_group_keys.add(group_key)
-        return True
+        return True, 0
     unseen_keys = tuple(nk for nk in batch_npi_keys if nk not in ctx.state.geo_match_by_npi_key)
     if not unseen_keys:
         ctx.state.ineligible_group_keys.update(group_chunk_keys)
-        return False
+        return False, 0
     npi_by_key = await v4_npi_values_for_keys(
         ctx.session, snapshot_key=ctx.snapshot_key, npi_keys=unseen_keys, schema_name=ctx.payload_schema
     )
     has_cached_hit = any(ctx.state.geo_match_by_npi.get(int(npi)) is True for npi in npi_by_key.values())
+    is_partial = False
+    probed_count = 0
     if not has_cached_hit:
         probe_npis = tuple(int(npi) for npi in npi_by_key.values() if int(npi) not in ctx.state.geo_match_by_npi)
+        if max_probes is not None and len(probe_npis) > max_probes:
+            probe_npis = probe_npis[:max_probes]
+            is_partial = True
         if probe_npis:
+            probed_count = len(probe_npis)
             hit = await probe_chunks_fn(
                 ctx.session, ctx.serving_tables, ctx.args, probe_npis, ctx.state.geo_match_by_npi
             )
             if hit is None:
-                return None
+                return None, probed_count
             has_cached_hit = bool(hit)
     for npi_key, npi in npi_by_key.items():
         if int(npi) in ctx.state.geo_match_by_npi:
             ctx.state.geo_match_by_npi_key[int(npi_key)] = bool(ctx.state.geo_match_by_npi[int(npi)])
     if has_cached_hit:
-        return True
-    ctx.state.ineligible_group_keys.update(group_chunk_keys)
-    return False
+        return True, probed_count
+    if not is_partial:
+        ctx.state.ineligible_group_keys.update(group_chunk_keys)
+    return False, probed_count
+
+
+def _next_unresolved_group_chunk(
+    ordered_groups: tuple[int, ...],
+    start: int,
+    chunk_width: int,
+    ineligible_group_keys: set[int],
+) -> tuple[int, ...]:
+    """Slice one chunk of groups not yet marked ineligible."""
+    return tuple(
+        group_key for group_key in ordered_groups[start : start + chunk_width] if group_key not in ineligible_group_keys
+    )
 
 
 async def _probe_set_forward_geo(
@@ -481,30 +567,161 @@ async def _probe_set_forward_geo(
     group_keys: tuple[int, ...],
     probe_chunks_fn: Any,
 ) -> bool | None:
-    """Stream one large set's groups in batches with early-exit geo probing."""
-    remaining_members = max(
-        ctx.state.budget.provider_counts_by_id[sid] - len(ctx.state.checked_prefix_by_set.get(sid, ())),
-        0,
-    )
+    """Stream one set's groups in bounded batches with early-exit geo probing."""
+    remaining_members = _remaining_tier3_members((sid,), ctx.state)
     if ctx.state.budget.candidate_members + remaining_members > ctx.state.budget.maximum_candidate_members:
         raise PTG2OnlineWorkBudgetExceeded("candidate_members")
     ctx.state.budget.candidate_members += remaining_members
     ordered_groups = tuple(sorted(group_keys))
-    with _tier3_v4_projection_scope(ctx.serving_tables):
-        for start in range(0, len(ordered_groups), _GROUP_STREAM_BATCH_SIZE):
-            group_chunk_keys = tuple(
-                group_key
-                for group_key in ordered_groups[start : start + _GROUP_STREAM_BATCH_SIZE]
-                if group_key not in ctx.state.ineligible_group_keys
-            )
-            if not group_chunk_keys:
-                continue
-            if any(group_key in ctx.state.eligible_group_keys for group_key in group_chunk_keys):
-                return True
-            batch_match = await _probe_group_batch_forward_geo(ctx, group_chunk_keys, probe_chunks_fn)
-            if batch_match is None or batch_match:
-                return batch_match
+    try:
+        with _tier3_v4_projection_scope(ctx.serving_tables):
+            for start in range(0, len(ordered_groups), _GROUP_STREAM_BATCH_SIZE):
+                group_chunk_keys = _next_unresolved_group_chunk(
+                    ordered_groups, start, _GROUP_STREAM_BATCH_SIZE, ctx.state.ineligible_group_keys
+                )
+                if not group_chunk_keys:
+                    continue
+                if any(group_key in ctx.state.eligible_group_keys for group_key in group_chunk_keys):
+                    return True
+                batch_match, _probed = await _probe_group_batch_forward_geo(ctx, group_chunk_keys, probe_chunks_fn)
+                if batch_match is None or batch_match:
+                    return batch_match
+    except PTG2SharedBlockError as exc:
+        if not _is_v4_member_limit(exc):
+            raise
+        raise PTG2OnlineWorkBudgetExceeded("candidate_members") from exc
     return False
+
+
+async def _probe_set_speculative_chunks(
+    ctx: _Tier3GraphContext,
+    sid: str,
+    group_keys: tuple[int, ...],
+    probe_chunks_fn: Any,
+    *,
+    remaining_probe_cap: int,
+) -> bool | None:
+    """Probe a bounded prefix of a huge dense set; return True only on a proven hit."""
+    ordered_groups = tuple(sorted(group_keys))
+    chunks_run = 0
+    probed_left = remaining_probe_cap
+    try:
+        with _tier3_v4_projection_scope(ctx.serving_tables):
+            for start in range(0, len(ordered_groups), _SPECULATIVE_GROUP_STREAM_BATCH_SIZE):
+                if chunks_run >= _DENSE_FORWARD_SPECULATIVE_CHUNKS or probed_left <= 0:
+                    return False
+                group_chunk_keys = _next_unresolved_group_chunk(
+                    ordered_groups, start, _SPECULATIVE_GROUP_STREAM_BATCH_SIZE, ctx.state.ineligible_group_keys
+                )
+                if not group_chunk_keys:
+                    continue
+                if any(group_key in ctx.state.eligible_group_keys for group_key in group_chunk_keys):
+                    return True
+                chunks_run += 1
+                budget_room = max(ctx.state.budget.maximum_candidate_members - ctx.state.budget.candidate_members, 0)
+                chunk_probe_cap = min(probed_left, budget_room)
+                if chunk_probe_cap <= 0:
+                    return False
+                batch_match, probed_count = await _probe_group_batch_forward_geo(
+                    ctx, group_chunk_keys, probe_chunks_fn, max_probes=chunk_probe_cap
+                )
+                if probed_count > 0:
+                    ctx.state.budget.candidate_members += probed_count
+                    ctx.state.tier3_forward_probed_members += probed_count
+                    ctx.state.speculative_charged_by_set[sid] = (
+                        ctx.state.speculative_charged_by_set.get(sid, 0) + probed_count
+                    )
+                    probed_left -= probed_count
+                if batch_match is None or batch_match:
+                    return batch_match
+    except PTG2OnlineWorkBudgetExceeded:
+        return False
+    except PTG2SharedBlockError as exc:
+        if not _is_v4_member_limit(exc):
+            raise
+        return False
+    return False
+
+
+async def _probe_one_forward_tier3_set(
+    ctx: _Tier3GraphContext,
+    sid: str,
+    group_keys: tuple[int, ...],
+    probe_chunks_fn: Any,
+    *,
+    is_dense_reverse: bool,
+) -> tuple[bool | None, bool]:
+    """Probe one medium or speculative huge set; return (hit_or_none, should_continue)."""
+    member_cap = _DENSE_FORWARD_TIER3_MEMBER_CAP if is_dense_reverse else _SPARSE_FORWARD_TIER3_MEMBER_CAP
+    huge_members = _DENSE_FORWARD_HUGE_SET_MEMBERS if is_dense_reverse else _SPARSE_FORWARD_HUGE_SET_MEMBERS
+    huge_groups = _DENSE_FORWARD_HUGE_SET_GROUPS if is_dense_reverse else _SPARSE_FORWARD_HUGE_SET_GROUPS
+    rem_members = _remaining_tier3_members((sid,), ctx.state)
+    if rem_members > huge_members or len(group_keys) > huge_groups:
+        if not is_dense_reverse or ctx.state.tier3_forward_probed_members >= member_cap:
+            return False, False
+        speculative = await _probe_set_speculative_chunks(
+            ctx,
+            sid,
+            group_keys,
+            probe_chunks_fn,
+            remaining_probe_cap=member_cap - ctx.state.tier3_forward_probed_members,
+        )
+        if speculative is True:
+            ctx.state.eligibility_by_set[sid] = True
+            return True, True
+        return speculative, False
+    if (
+        ctx.state.tier3_forward_probed_members + rem_members > member_cap
+        or ctx.state.budget.candidate_members + rem_members > ctx.state.budget.maximum_candidate_members
+    ):
+        return False, False
+    is_eligible = await _probe_set_forward_geo(ctx, sid, group_keys, probe_chunks_fn)
+    if is_eligible is None:
+        return None, False
+    ctx.state.eligibility_by_set[sid] = is_eligible
+    ctx.state.tier3_forward_probed_members += rem_members
+    return is_eligible, True
+
+
+async def _try_forward_tier3_prefix(
+    ctx: _Tier3GraphContext,
+    rate_rows: Sequence[Mapping[str, Any]],
+    remaining_by_sid: Mapping[str, tuple[int, ...]],
+    normalized_target: int,
+    *,
+    is_dense_reverse: bool,
+    probe_chunks_fn: Any,
+) -> bool | None:
+    """Resolve medium Tier-3 sets forward in cost order before paying for reverse-geo."""
+    if ctx.state.reverse_geo_scope is not None:
+        return True
+    manifest_id_fn = serving_override("_ptg2_manifest_id", _ptg2_manifest_id)
+    confirmed = len(ctx.state.selected_rows)
+    for rate_row in rate_rows:
+        sid = manifest_id_fn(rate_row.get("provider_set_global_id_128"))
+        if not sid:
+            raise PTG2ManifestArtifactError("PTG2 geo rate row lost its provider-set identity")
+        if sid in ctx.state.eligibility_by_set:
+            if ctx.state.eligibility_by_set[sid]:
+                confirmed += 1
+                if confirmed >= normalized_target:
+                    return True
+            continue
+        group_keys = remaining_by_sid.get(sid)
+        if group_keys is None:
+            continue
+        is_eligible, should_continue = await _probe_one_forward_tier3_set(
+            ctx, sid, group_keys, probe_chunks_fn, is_dense_reverse=is_dense_reverse
+        )
+        if is_eligible is None:
+            return None
+        if is_eligible:
+            confirmed += 1
+            if confirmed >= normalized_target:
+                return True
+        if not should_continue:
+            break
+    return True
 
 
 async def _has_sequential_tier3_matches(
@@ -546,6 +763,7 @@ async def _has_reverse_tier3_matches(
     remaining_by_sid: Mapping[str, tuple[int, ...]],
     normalized_target: int,
     est_fwd_all: float,
+    npi_groups_manifest: V4RelationManifest,
     callbacks: _Tier3PageCallbacks,
 ) -> bool:
     """Pick Meet-in-the-Middle or lazy streaming based on local reverse-geo scope exhaustion."""
@@ -557,6 +775,9 @@ async def _has_reverse_tier3_matches(
     if reverse_scope is None:
         return False
     local_npis, is_exhausted = reverse_scope
+    if is_exhausted and ctx.state.stop_on_exhausted_reverse_scope:
+        ctx.state.handover_to_oversized = True
+        return True
     local_npi_keys: tuple[int, ...] | None = None
     if is_exhausted:
         local_npi_keys = await _ensure_local_npi_keys(ctx, local_npis)
@@ -564,13 +785,14 @@ async def _has_reverse_tier3_matches(
             for sid in remaining_by_sid:
                 ctx.state.eligibility_by_set[sid] = False
             return True
-        npi_groups_manifest = await serving_override("load_v4_relation_manifest", load_v4_relation_manifest)(
-            ctx.session, snapshot_key=ctx.snapshot_key, relation="npi_groups_exact", schema_name=ctx.payload_schema
-        )
         est_rev = _est_relation_pages(npi_groups_manifest, len(local_npi_keys))
         if est_rev <= est_fwd_all and est_rev <= _TIER3_V4_MAX_PAGES:
-            await _resolve_via_meet_in_the_middle(ctx, local_npi_keys, remaining_by_sid)
-            return True
+            if await _has_mitm_tier3_matches(ctx, local_npi_keys, remaining_by_sid, npi_groups_manifest):
+                return True
+            still_needed = _unresolved_tier3_set_ids(rate_rows, ctx.state, normalized_target)
+            remaining_by_sid = {sid: remaining_by_sid[sid] for sid in still_needed if sid in remaining_by_sid}
+            if not remaining_by_sid:
+                return True
     return await _has_sequential_tier3_matches(
         ctx,
         rate_rows,
@@ -578,6 +800,40 @@ async def _has_reverse_tier3_matches(
         normalized_target,
         local_npi_keys=local_npi_keys,
         probe_chunks_fn=callbacks.probe_chunks_fn,
+    )
+
+
+async def _has_large_tier3_matches(
+    ctx: _Tier3GraphContext,
+    rate_rows: Sequence[Mapping[str, Any]],
+    remaining_by_sid: Mapping[str, tuple[int, ...]],
+    normalized_target: int,
+    est_fwd_all: float,
+    callbacks: _Tier3PageCallbacks,
+) -> bool:
+    """Resolve large Tier-3 sets via density-aware forward probing then reverse-geo MITM."""
+    npi_groups_manifest = await serving_override("load_v4_relation_manifest", load_v4_relation_manifest)(
+        ctx.session, snapshot_key=ctx.snapshot_key, relation="npi_groups_exact", schema_name=ctx.payload_schema
+    )
+    is_dense_reverse = (
+        npi_groups_manifest.vector_member_count / max(npi_groups_manifest.owner_count, 1)
+    ) > _DENSE_NPI_GROUPS_AVG_DEGREE
+    fwd_ok = await _try_forward_tier3_prefix(
+        ctx,
+        rate_rows,
+        remaining_by_sid,
+        normalized_target,
+        is_dense_reverse=is_dense_reverse,
+        probe_chunks_fn=callbacks.probe_chunks_fn,
+    )
+    if fwd_ok is None:
+        return False
+    still_needed = _unresolved_tier3_set_ids(rate_rows, ctx.state, normalized_target)
+    remaining_by_sid = {sid: remaining_by_sid[sid] for sid in still_needed if sid in remaining_by_sid}
+    if not remaining_by_sid:
+        return True
+    return await _has_reverse_tier3_matches(
+        ctx, rate_rows, remaining_by_sid, normalized_target, est_fwd_all, npi_groups_manifest, callbacks
     )
 
 
@@ -639,4 +895,4 @@ async def resolve_direct_tier3_page(
             local_npi_keys=None,
             probe_chunks_fn=callbacks.probe_chunks_fn,
         )
-    return await _has_reverse_tier3_matches(ctx, rate_rows, remaining_by_sid, normalized_target, est_fwd_all, callbacks)
+    return await _has_large_tier3_matches(ctx, rate_rows, remaining_by_sid, normalized_target, est_fwd_all, callbacks)

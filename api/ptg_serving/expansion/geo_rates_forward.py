@@ -34,6 +34,7 @@ class _ForwardSelectionState:
     checked_prefix_by_set: dict[str, tuple[int, ...]] = field(default_factory=dict)
     geo_match_by_npi: dict[int, bool] = field(default_factory=dict)
     reverse_geo_scope: tuple[tuple[int, ...], bool] | None = None
+    reverse_geo_limit: int = 0
     local_npi_set: frozenset[int] | None = None
     local_npi_keys: tuple[int, ...] | None = None
     local_first_members: frozenset[int] | None = None
@@ -41,6 +42,12 @@ class _ForwardSelectionState:
     ineligible_group_keys: set[int] = field(default_factory=set)
     geo_match_by_npi_key: dict[int, bool] = field(default_factory=dict)
     set_key_by_id: dict[str, int] = field(default_factory=dict)
+    speculative_charged_by_set: dict[str, int] = field(default_factory=dict)
+    tier3_forward_probed_members: int = 0
+    stop_on_exhausted_reverse_scope: bool = False
+    handover_to_oversized: bool = False
+    resume_rate_offset: int = 0
+    resume_buffered_rows: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -382,7 +389,28 @@ def _seed_forward_state_reverse_scope(
     """Carry over any reverse-geo probe result so forward fallback never repeats a failed ZCTA scan."""
     if oversized_budget.reverse_geo_scope is None or state.reverse_geo_scope is not None:
         return
-    candidate_npis, is_exhausted, _candidate_limit = oversized_budget.reverse_geo_scope
+    candidate_npis, is_exhausted, candidate_limit = oversized_budget.reverse_geo_scope
     state.reverse_geo_scope = (candidate_npis, is_exhausted)
+    state.reverse_geo_limit = candidate_limit
     if is_exhausted:
         state.local_npi_set = frozenset(candidate_npis)
+
+
+def _carry_reverse_geo_scope_to_budget(
+    state: _ForwardSelectionState,
+    budget: _GeoRateSelectionBudget,
+) -> None:
+    """Carry a complete forward reverse-geo scope onto a fallback budget without re-running SQL."""
+    if state.reverse_geo_scope is None or budget.reverse_geo_scope is not None:
+        return
+    candidate_npis, is_exhausted = state.reverse_geo_scope
+    match_limit = max(serving_override("_ptg2_manifest_location_match_limit", _ptg2_manifest_location_match_limit)(), 1)
+    effective_limit = min(match_limit, budget.maximum_candidate_members)
+    if not is_exhausted and state.reverse_geo_limit < effective_limit:
+        return
+    carried_limit = max(state.reverse_geo_limit, len(candidate_npis), 1)
+    budget.reverse_geo_scope = (candidate_npis, is_exhausted, carried_limit)
+    budget.candidate_members = min(
+        budget.candidate_members + len(candidate_npis),
+        budget.maximum_candidate_members,
+    )
