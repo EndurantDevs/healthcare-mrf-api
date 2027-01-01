@@ -291,6 +291,43 @@ def prepare_nearby_projection_filters(
     return has_network, has_provider, 1
 
 
+def _has_scope_telehealth_only(scope: Any) -> bool:
+    """Return True when an active network read scope manifest exposes is_telehealth_only."""
+    manifest = getattr(scope, "manifest", None)
+    address_columns = getattr(manifest, "address_columns", None)
+    return bool(address_columns and TELEHEALTH_ONLY_COLUMN in address_columns)
+
+
+async def _needs_telehealth_projection_column(connection: Any, schema: str) -> bool:
+    """Fail closed when the unified address base carries is_telehealth_only or cannot be verified."""
+    query_all = getattr(connection, "all", None)
+    if not callable(query_all) or not schema:
+        return True
+    unified_relation = "to_regclass(format('%I.entity_address_unified', CAST(:schema AS text)))"
+    try:
+        modality_rows = await query_all(
+            text(
+                f"SELECT {unified_relation} IS NULL "
+                f"OR {geo_telehealth_only_column_available(unified_relation)} "
+                "AS requires_telehealth"
+            ),
+            schema=schema,
+        )
+    except Exception:
+        logger.debug("Failing closed on pre-modality geo projection after base column probe error.", exc_info=True)
+        return True
+    return not modality_rows or modality_rows[0][0] is not False
+
+
+async def _supports_base_modality(connection: Any, search: ProviderGeoSearch, scope: Any, schema: str) -> bool:
+    """Allow pre-modality projections only while neither the scope nor unified base has is_telehealth_only."""
+    if search.has_telehealth_only:
+        return True
+    if _has_scope_telehealth_only(scope):
+        return False
+    return not await _needs_telehealth_projection_column(connection, schema)
+
+
 async def request_geo_search(connection_scope, address_table_sql: str, **lookup_by_name: Any):
     """Look up the projection for unscoped, live-base default managed, or live-base PO nearby reads."""
     from api.network_address_scope import current_network_address_scope
@@ -319,10 +356,11 @@ async def request_geo_search(connection_scope, address_table_sql: str, **lookup_
         return None
     async with connection_scope as connection:
         search = await current_provider_geo_search(connection, **lookup_by_name)
-    if search is None or not search.has_telehealth_only:
-        return None
-    if scope is not None and not search.has_public_origin:
-        return None
+        if search is None or (scope is not None and not search.has_public_origin):
+            return None
+        schema_name = str(lookup_by_name.get("schema") or "")
+        if not await _supports_base_modality(connection, search, scope, schema_name):
+            return None
     return search
 
 
