@@ -199,6 +199,22 @@ def _attach_search_taxonomies(
         ep._append_unique_search_taxonomy(provider_by_field, taxonomy_by_field)
 
 
+def _location_hydration_relation_sql(ctx: ListProvidersContext, state: PageQueryState) -> str:
+    """Use indexed location_key membership lookups when hydrating a bounded page of locations."""
+    scope = ctx.network_scope
+    if (
+        scope is not None
+        and not getattr(scope, "has_custom_networks", False)
+        and not getattr(scope, "is_pure_provider_only", False)
+        and getattr(scope, "is_compact_network_selection", False)
+        and scope.manifest.supports_location_lookup
+    ):
+        from api.network_address_scope import scoped_discovery_address_relation_sql
+
+        return scoped_discovery_address_relation_sql(location_lookup=True, has_inferred_npi=state.has_page_inferred)
+    return state.address_table_sql
+
+
 async def _hydrate_unified_page_locations(
     ctx: ListProvidersContext,
     state: PageQueryState,
@@ -209,12 +225,13 @@ async def _hydrate_unified_page_locations(
     hydrated_by_location_key: dict[str, dict[str, Any]] = {}
     if not (state.is_unified_search and selected_location_keys):
         return hydrated_by_location_key
+    hydration_table_sql = _location_hydration_relation_sql(ctx, state)
     try:
         async with ep._provider_list_connection(
             ep.db, state.page_import_context, ctx.request_session, native_npis=ctx.native_npis
         ) as hydration_conn:
             hydrated_rows = await hydration_conn.all(
-                ep.text(f"SELECT c.* FROM {state.address_table_sql} AS c WHERE c.location_key = ANY(:location_keys)"),
+                ep.text(f"SELECT c.* FROM {hydration_table_sql} AS c WHERE c.location_key = ANY(:location_keys)"),
                 **ep._provider_list_parameters({"location_keys": selected_location_keys}, state.page_import_context),
             )
         allowed_hydrated_fields = (
