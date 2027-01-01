@@ -186,7 +186,7 @@ native envelope. Repeated geo addresses hydrate their shared provider once but
 each serialized occurrence counts toward the page bound. Neither children nor
 rows are truncated; exact totals, native ordering, and pagination are unchanged.
 Legacy and query-projection pages keep the 256 KiB bound. The signed single
-detail route allows 512 KiB for an authorized grouped full family and 256 KiB
+detail route allows 1 MiB for an authorized grouped full family and 256 KiB
 for ordinary detail. The child and public response limits are unchanged.
 
 ## Exact native-page hydration
@@ -221,7 +221,7 @@ The response contains `target` and ordered `items`, each with the requested
 once, including absent families. Ordinary imports use the detail shape
 `target`, `root_fields`, and complete `children`, without `context_fields`.
 Grouped imports use the existing full-family set shape. Each ordinary family
-allows 256 KiB and each authorized grouped full-family set allows 512 KiB.
+allows 256 KiB and each authorized grouped full-family set allows 1 MiB.
 The batch envelope allows one additional family-sized allowance for its
 metadata, with an overall maximum of `51 * 256 KiB`. Reads use one bounded
 read-only snapshot and fail closed without partial results when authorization,

@@ -340,7 +340,7 @@ async def _page(session, target, query):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("extra_children", (0, 320))
+@pytest.mark.parametrize("extra_children", (0, 640))
 async def test_signed_exact_batch_hydrates_full_families_without_membership_filtering(monkeypatch, extra_children):
     http_fixture._install_keyring(monkeypatch, install_fake_reader=False)
     children = _children() + [
@@ -385,7 +385,7 @@ async def test_signed_exact_batch_hydrates_full_families_without_membership_filt
         assert sum(len(family["children"]) for family in imported["families"]) == extra_children + 2
         if extra_children:
             payload_bytes = len(transport._canonical_json_bytes(imported))
-            assert 256 * 1024 < payload_bytes < 512 * 1024
+            assert 512 * 1024 < payload_bytes < 1024 * 1024
             single_request_map = dict(json.loads(body), entity={"adapter_id": "npi", "value": _A})
             single_request_map.pop("entities")
             single_body = transport._canonical_json_bytes(single_request_map)

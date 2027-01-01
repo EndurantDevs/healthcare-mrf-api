@@ -147,8 +147,8 @@ async def test_batch_reuses_authorized_hydration_and_preserves_order_absence_and
     ("grouped_family", "size", "status"),
     [
         (False, 300 * 1024, 503),
-        (True, 300 * 1024, 200),
-        (True, 512 * 1024, 503),
+        (True, 600 * 1024, 200),
+        (True, 1024 * 1024, 503),
     ],
 )
 async def test_signed_detail_batch_wire_budget(monkeypatch, grouped_family, size, status):
