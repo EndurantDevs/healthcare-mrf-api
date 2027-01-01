@@ -248,9 +248,11 @@ async def _create_unify_parity_tables(database: Any, schema: str) -> None:
             CREATE TABLE {schema}.address_archive_v2 (
                 address_key uuid PRIMARY KEY, identity_key text, premise_key uuid,
                 identity_version smallint NOT NULL DEFAULT 2, precision varchar(32) NOT NULL DEFAULT 'street',
+                first_line varchar, second_line varchar, city_name varchar, state_name varchar, postal_code varchar,
                 line1_norm text, unit_norm text, city_norm text, state_code varchar(2), zip5 varchar(5),
                 country_code varchar(8) DEFAULT 'US', lat numeric(11,8), long numeric(11,8),
-                place_id varchar, merged_into uuid
+                place_id varchar, geo_source varchar, geocode_source varchar, geocode_quality varchar,
+                geocoded_at timestamptz, merged_into uuid
             );
             CREATE TABLE {schema}.address_alias_v1 (
                 source_address_key uuid PRIMARY KEY, source_identity_key text,
@@ -320,6 +322,16 @@ def _source_row_sql(spec: _SourceRowSpec) -> str:
     )
 
 
+async def _install_evidence_alias_match_function(database: Any, schema: str) -> None:
+    ev_path = Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20260816020000_address_evidence_alias.py"
+    spec = importlib.util.spec_from_file_location("wave3_ev_alias", ev_path)
+    assert spec is not None and spec.loader is not None
+    ev_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ev_mod)
+    async with database.acquire_driver() as raw_conn:
+        await raw_conn.execute(ev_mod._evidence_match_function_sql(schema, match_ruleset_version=2))
+
+
 async def _seed_archive_rows(database: Any, schema: str) -> None:
     await _install_unify_canon_and_format_functions(database, schema)
     await database.status(
@@ -333,6 +345,7 @@ async def _seed_archive_rows(database: Any, schema: str) -> None:
         )
         INSERT INTO {schema}.address_archive_v2 (
             address_key, identity_key, premise_key, identity_version, precision,
+            first_line, second_line, city_name, state_name, postal_code,
             line1_norm, unit_norm, city_norm, state_code, zip5, country_code, lat, long, place_id
         )
         SELECT
@@ -340,6 +353,7 @@ async def _seed_archive_rows(database: Any, schema: str) -> None:
             {schema}.addr_identity_key_v1(l1, l2, city, st, zip, 'US'),
             {schema}.addr_premise_key_v1(l1, l2, city, st, zip, 'US'),
             idv::smallint, 'street',
+            l1, l2, city, st, zip,
             {schema}.addr_street_norm_v1(l1, l2),
             COALESCE({schema}.addr_unit_norm_v1(l1, l2), ''),
             lower(regexp_replace(city, '[^A-Za-z0-9]', '', 'g')), st, zip, 'US', lat, lon, 'place_' || tag
@@ -560,7 +574,7 @@ async def test_rust_streaming_unified_materializer_exact_postgres_parity(monkeyp
         await _assert_evidence_exact_parity(database, schema)
         assert state.context["archive_coordinate_inherited_rows"] == 1
 
-        non_portable = _make_unify_state(schema, [selects[0].replace("'100 MAIN ST'", "'100 CAF\u00c9 ST'")])
+        non_portable = _make_unify_state(schema, [selects[0].replace("'1001'::varchar", "'1001\u00e9'::varchar")])
         assert await rust_unified_pipeline.has_materialized_via_rust_streaming(non_portable) is False
     finally:
         await database.status(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
@@ -741,7 +755,7 @@ async def test_capability_probe_and_corrob_shard_cleanup_preserves_evidence(tmp_
 
     rust_binary = _resolve_wave3_rust_binary()
     caps = await rust_runner.probe_rust_scorer_capabilities(rust_binary)
-    assert {"resolve-aliases", "unify"} <= caps
+    assert {"resolve-aliases", "unify", "unify-v2"} <= caps
 
     legacy_bin = tmp_path / "legacy_scorer"
     legacy_bin.write_text("#!/bin/sh\nexit 2\n", encoding="utf-8")
@@ -769,3 +783,284 @@ async def test_capability_probe_and_corrob_shard_cleanup_preserves_evidence(tmp_
     assert "rust_unified_parent_dir" in ctx
     rust_unified_pipeline.cleanup_rust_unified_artifacts(ctx)
     assert not parent_dir.exists()
+
+
+async def _seed_unicode_archive_and_aliases(database, schema: str) -> None:
+    """Seed Unicode archive rows and evidence-gated alias pairs into an isolated test schema."""
+    await _create_unify_parity_tables(database, schema)
+    await _seed_archive_rows(database, schema)
+    await _install_evidence_alias_match_function(database, schema)
+    await database.status(
+        f"""
+        WITH extra(tag, l1, l2, city, st, zip, lat, lon) AS (VALUES
+            ('ev_src',   '1160 E 3900 S G200',          NULL,      'SALT LAKE CITY', 'UT', '84124', NULL::numeric, NULL::numeric),
+            ('ev_tgt',   '1160 E 3900 S',               'STE G200','SALT LAKE CITY', 'UT', '84124', 40.68690000::numeric, -111.85800000::numeric),
+            ('ev_rej_s', '100 Main St 1 & 2',           NULL,      'AUSTIN',         'TX', '78701', NULL::numeric, NULL::numeric),
+            ('ev_rej_t', '100 Main St',                 'STE 12',  'AUSTIN',         'TX', '78701', 30.26800000::numeric, -97.74400000::numeric),
+            ('canada',   '1055 North La Ca\u00f1ada Drive', '129', 'GREEN VALLEY',   'AZ', '85614', 31.85420000::numeric, -110.99370000::numeric),
+            ('san_ant',  '1310 McCullough Ave',         NULL,      'SAN\u00a0ANTONIO','TX','78212', 29.43910000::numeric, -98.49360000::numeric)
+        )
+        INSERT INTO {schema}.address_archive_v2 (
+            address_key, identity_key, premise_key, identity_version, precision,
+            first_line, second_line, city_name, state_name, postal_code,
+            line1_norm, unit_norm, city_norm, state_code, zip5, country_code, lat, long, place_id
+        )
+        SELECT
+            {schema}.addr_key_v1(l1, l2, city, st, zip, 'US'),
+            {schema}.addr_identity_key_v1(l1, l2, city, st, zip, 'US'),
+            {schema}.addr_premise_key_v1(l1, l2, city, st, zip, 'US'),
+            2::smallint, 'street',
+            l1, l2, city, st, zip,
+            {schema}.addr_street_norm_v1(l1, l2),
+            COALESCE({schema}.addr_unit_norm_v1(l1, l2), ''),
+            lower(regexp_replace(city, '[^A-Za-z0-9]', '', 'g')), st, zip, 'US', lat, lon, 'place_' || tag
+        FROM extra;
+        """
+    )
+    await database.status(
+        f"""
+        INSERT INTO {schema}.address_alias_v1 (
+            source_address_key, source_identity_key, target_address_key, target_identity_key, alias_kind
+        )
+        SELECT s.address_key, s.identity_key, t.address_key, t.identity_key, 'evidence_gated_address_match_v1'
+          FROM {schema}.address_archive_v2 s
+          JOIN {schema}.address_archive_v2 t
+            ON (s.place_id = 'place_ev_src' AND t.place_id = 'place_ev_tgt')
+            OR (s.place_id = 'place_ev_rej_s' AND t.place_id = 'place_ev_rej_t');
+        """
+    )
+
+
+_UNICODE_SOURCE_SPECS = (
+    _SourceRowSpec(
+        npi=3001,
+        name="Dr Utah Evidence Match",
+        row_type="primary",
+        first_line="1160 E 3900 S G200",
+        city="Salt Lake City",
+        state="UT",
+        postal="84124",
+        phone="385327\u20133936\ufeff",
+        date_added="2026-01-05",
+        source_name="nppes",
+        record_id="nppes:3001:primary",
+        updated_at="2026-12-10 08:00:00",
+    ),
+    _SourceRowSpec(
+        npi=3002,
+        name="Dr Rejected Evidence Match",
+        row_type="primary",
+        first_line="100 Main St 1 & 2",
+        city="Austin",
+        state="TX",
+        postal="78701",
+        phone="512-555-8888",
+        date_added="2026-01-06",
+        source_name="provider_directory_fhir",
+        record_id="provider_directory_fhir:p1:3002",
+        updated_at="2026-12-11 08:00:00",
+    ),
+    _SourceRowSpec(
+        npi=3003,
+        name="Dr La Canada",
+        row_type="primary",
+        first_line="1055 North La Ca\u00f1ada Drive",
+        second_line="129",
+        city="Green Valley",
+        state="AZ",
+        postal="85614",
+        phone="520-648-1537",
+        date_added="2026-01-07",
+        source_name="nppes",
+        record_id="nppes:3003:primary",
+        updated_at="2026-12-12 08:00:00",
+    ),
+    _SourceRowSpec(
+        npi=3004,
+        name="Dr San Antonio",
+        row_type="primary",
+        first_line="1310 McCullough Ave",
+        city="SAN\u00a0ANTONIO",
+        state="TX",
+        postal="78212",
+        phone="210-358-4000",
+        date_added="2026-01-08",
+        source_name="nppes",
+        record_id="nppes:3004:primary",
+        updated_at="2026-12-13 08:00:00",
+    ),
+)
+
+
+def _build_unicode_source_selects() -> list[str]:
+    """Build SQL source selects covering Unicode text, non-ASCII phones, and evidence aliases."""
+    return [" UNION ALL ".join(_source_row_sql(spec) for spec in _UNICODE_SOURCE_SPECS)]
+
+
+async def _run_sql_evidence_baseline(database, schema: str, selects: list[str]) -> None:
+    """Materialize the reference SQL stage table with evidence-gated alias matching enabled."""
+    await database.status(prepare_raw_stage_sql(schema, "raw_sql", unlogged=True))
+    for select_sql in selects:
+        await database.status(insert_raw_from_source_sql(schema, "raw_sql", select_sql))
+    await database.status(
+        enrichment_sql.enrich_raw_stage_sql(
+            schema, "raw_sql", archive_available=True, is_address_canon_available=True, has_evidence_alias_match=True
+        )
+    )
+    await database.status(
+        materialize_from_raw_sql(
+            schema, "stage_sql", "raw_sql", is_address_canon_available=True, inline_source_evidence=True
+        )
+    )
+    await database.status(coordinates.backfill_archive_coordinates_sql(schema, "stage_sql"))
+    await database.status(coordinates.backfill_same_provider_address_fields_sql(schema, "stage_sql"))
+    await database.status(coordinates.clear_invalid_coordinates_sql(schema, "stage_sql"))
+
+
+async def _assert_cross_entity_backfill(database, schema: str) -> None:
+    """Verify cross-entity same-provider backfill narrows groups to non-npi rows and copies phone."""
+    from process import entity_address_post_stage_fast as post_stage_fast
+
+    await database.status(
+        f"""
+        INSERT INTO {schema}.stage_rust (
+            entity_type, entity_id, npi, location_key, row_origin, archive_identity_version,
+            address_precision, source_mask, address_source_mask, source_count, independent_source_count,
+            multi_source_confirmed, location_confidence_id, address_sources, source_record_ids,
+            aca_plan_array, aca_network_array, ptg_plan_array, ptg_source_array, group_plan_array,
+            checksum, type, taxonomy_array, plans_network_array, procedures_array, medications_array,
+            first_line, city_name, state_name, postal_code, country_code, address_key, is_telehealth_only
+        )
+        SELECT
+            'facility_anchor', 'fa_3001', 3001, 'fa_loc_3001', 'base', 'v2',
+            'street', 32, 32, 1, 1, false, 1, ARRAY['facility_anchor:h']::varchar[], ARRAY[]::varchar[],
+            ARRAY[]::varchar[], ARRAY[]::varchar[], ARRAY[]::varchar[], ARRAY[]::varchar[], ARRAY[]::varchar[],
+            0, 'site', ARRAY[0]::int[], ARRAY[0]::int[], ARRAY[0]::int[], ARRAY[0]::int[],
+            first_line, city_name, state_name, postal_code, country_code, address_key, false
+          FROM {schema}.stage_rust WHERE npi = 3001;
+        """
+    )
+    updated = await post_stage_fast.run_same_provider_backfill_fast(
+        native,
+        schema,
+        "stage_rust",
+        coordinates.backfill_same_provider_address_fields_sql(schema, "stage_rust"),
+        cross_entity_only=True,
+    )
+    assert updated == 1
+    fa_phone = await database.scalar(f"SELECT phone_number FROM {schema}.stage_rust WHERE location_key = 'fa_loc_3001'")
+    assert fa_phone == "3853273936"
+
+
+async def _insert_gap_archive_rows(database, db_schema: str, gaps_ref: str) -> None:
+    """Insert missing archive rows discovered in the Rust exit-43 gaps table."""
+    await database.status(
+        f"""
+        INSERT INTO {db_schema}.address_archive_v2 (
+            address_key, identity_key, premise_key, identity_version, precision,
+            first_line, second_line, city_name, state_name, postal_code,
+            line1_norm, unit_norm, city_norm, state_code, zip5, country_code, lat, long, place_id
+        )
+        SELECT
+            {db_schema}.addr_key_v1(first_line, second_line, city_name, state_name, postal_code, country_code),
+            {db_schema}.addr_identity_key_v1(first_line, second_line, city_name, state_name, postal_code, country_code),
+            {db_schema}.addr_premise_key_v1(first_line, second_line, city_name, state_name, postal_code, country_code),
+            2::smallint, 'street', first_line, second_line, city_name, state_name, postal_code,
+            {db_schema}.addr_street_norm_v1(first_line, second_line),
+            COALESCE({db_schema}.addr_unit_norm_v1(first_line, second_line), ''),
+            lower(regexp_replace(city_name, '[^A-Za-z0-9]', '', 'g')), state_name, left(postal_code, 5),
+            country_code, 30.30000000::numeric, -97.70000000::numeric, 'place_filled_gap'
+          FROM {gaps_ref};
+        """
+    )
+
+
+async def _assert_gap_fill_retry(monkeypatch, database, schema: str) -> None:
+    """Verify missing computed archive keys trigger exit-43 gap fill, archive re-export, and retry."""
+    gap_calls: list[str] = []
+
+    async def _fake_fill(sql, db_schema, gaps_ref, _take_scratch, *, phase_options):
+        del sql, _take_scratch, phase_options
+        gap_rows = await database.all(
+            f"SELECT address_source, first_line, city_name, state_name, postal_code, is_missing FROM {gaps_ref}"
+        )
+        gap_calls.append(str(gap_rows))
+        await _insert_gap_archive_rows(database, db_schema, gaps_ref)
+        return {
+            "missing": {"nppes": 1},
+            "inserted": {"nppes": 1},
+            "coordinates_copied": 0,
+            "still_missing": {},
+            "failed_sources": [],
+            "sql_keyed_sources": [],
+        }
+
+    monkeypatch.setattr(rust_unified_pipeline.archive_fill, "_fill", _fake_fill)
+    gap_spec = _SourceRowSpec(
+        npi=3099,
+        name="Dr Brand New",
+        row_type="primary",
+        first_line="999 BRAND NEW BLVD",
+        city="Austin",
+        state="TX",
+        postal="78701",
+        phone="512-555-0001",
+        date_added="2026-02-01",
+        source_name="nppes",
+        record_id="nppes:3099:primary",
+        updated_at="2026-12-15 09:00:00",
+    )
+    gap_state = _make_unify_state(schema, [_source_row_sql(gap_spec)], has_npi=False)
+    assert await rust_unified_pipeline.has_materialized_via_rust_streaming(gap_state) is True
+    await gap_state.context.pop("rust_unified_evidence_handle").task
+    rust_unified_pipeline.cleanup_rust_unified_artifacts(gap_state.context)
+    assert len(gap_calls) == 1
+    assert gap_state.context["address_archive_fill"]["inserted"] == {"nppes": 1}
+    assert await database.scalar(f"SELECT place_id FROM {schema}.stage_rust WHERE npi = 3099") == "place_filled_gap"
+
+
+@pytest.mark.asyncio
+async def test_rust_streaming_unicode_evidence_aliases_and_computed_key_parity(monkeypatch):
+    """Rust unify handles Unicode addresses/phones, evidence-gated aliases, prefer-computed-key, and FHIR-only IDs."""
+    from process.addresses.runtime import fallback_summary_counts
+
+    rust_binary = _resolve_wave3_rust_binary()
+    database, schema = await _connect_isolated_schema(monkeypatch)
+    monkeypatch.setattr(scoring, "resolve_rust_scorer_binary", lambda: rust_binary)
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_TRUST_SOURCE_ADDRESS_KEY", "false")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_AGGREGATE_SOURCE_RECORD_IDS", "false")
+    monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS", "true")
+    try:
+        await _seed_unicode_archive_and_aliases(database, schema)
+        selects = _build_unicode_source_selects()
+        await _run_sql_evidence_baseline(database, schema, selects)
+        state = _make_unify_state(schema, selects, has_npi=False)
+        state.should_aggregate_source_record_ids = False
+        assert await rust_unified_pipeline.has_materialized_via_rust_streaming(state) is True
+        await state.context.pop("rust_unified_evidence_handle").task
+        rust_unified_pipeline.cleanup_rust_unified_artifacts(state.context)
+
+        sql_rows = await _fetch_stage_json_rows(database, schema, "stage_sql")
+        rust_rows = await _fetch_stage_json_rows(database, schema, "stage_rust")
+        assert rust_rows == sql_rows
+        assert state.context["rust_unified_unformatted_rows"] == 1
+        assert "hot_row_source_record_ids_compacted" not in state.context
+        assert fallback_summary_counts(state.context) == {
+            "staged_rows": 4,
+            "npi_rows": 0,
+            "inferred_rows": 0,
+            "multi_source_rows": 0,
+        }
+        by_npi = {rec["npi"]: rec for rec in rust_rows}
+        assert by_npi[3001]["place_id"] == "place_ev_tgt"
+        assert by_npi[3001]["phone_number"] == "3853273936"
+        assert by_npi[3001]["source_record_ids"] == []
+        assert by_npi[3002]["place_id"] == "place_ev_rej_s"
+        assert by_npi[3002]["source_record_ids"] == ["provider_directory_fhir:p1:3002"]
+        assert by_npi[3003]["formatted_address_source"] == "canonical_v2"
+        assert "Ca\u00f1ada" in str(by_npi[3003]["formatted_address"])
+        await _assert_cross_entity_backfill(database, schema)
+        await _assert_gap_fill_retry(monkeypatch, database, schema)
+    finally:
+        await database.status(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await database.disconnect()

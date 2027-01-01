@@ -1,12 +1,15 @@
-//! Address archive index, active alias lookup/integrity validation, and
-//! exact legacy archive coordinate inheritance.
+//! Address archive index, active alias lookup/integrity validation, evidence-gated
+//! alias revalidation, archive-gap detection, and exact legacy coordinate inheritance.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
+use rayon::prelude::*;
+
 use crate::address_canon::decode_copy_field;
+use crate::address_evidence_alias::EvidenceAliasTarget;
 use crate::entity_address_pipeline::geohash::is_coord_missing_or_invalid;
 
 pub const EVIDENCE_ADDRESS_MATCH_ALIAS_KIND: &str = "evidence_gated_address_match_v1";
@@ -37,6 +40,7 @@ pub struct ActiveAliasEntry {
     pub target_address_key: String,
     pub target_identity_key: Option<String>,
     pub alias_kind: String,
+    pub evidence_target: Option<EvidenceAliasTarget>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
@@ -44,6 +48,20 @@ pub struct AliasViolation {
     pub violation_kind: String,
     pub source_address_key: String,
     pub target_address_key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ArchiveGapRecord {
+    pub address_source: String,
+    pub first_line: Option<String>,
+    pub second_line: Option<String>,
+    pub city_name: Option<String>,
+    pub state_name: Option<String>,
+    pub postal_code: Option<String>,
+    pub country_code: String,
+    pub stored_key: Option<String>,
+    pub computed_key: String,
+    pub is_missing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -56,13 +74,38 @@ pub struct LegacyCoordCandidate {
     pub lon_f64: f64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SourceAddressText<'a> {
+    pub first_line: Option<&'a str>,
+    pub second_line: Option<&'a str>,
+    pub city_name: Option<&'a str>,
+    pub state_name: Option<&'a str>,
+    pub postal_code: Option<&'a str>,
+    pub country_code: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ArchiveResolveOptions {
+    pub prefer_computed_key: bool,
+    pub enable_evidence_alias_match: bool,
+}
+
 type LegacyCoordKey = (String, String, String, String, String);
+pub type EvidenceMatchKey = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+);
 
 pub struct ArchiveIndex {
     pub by_key: HashMap<String, ArchiveEntry>,
+    pub merged_keys: HashSet<String>,
     pub active_aliases: HashMap<String, ActiveAliasEntry>,
     legacy_coords: HashMap<LegacyCoordKey, Vec<LegacyCoordCandidate>>,
-    pub has_evidence_gated_alias: bool,
     pub is_available: bool,
 }
 
@@ -83,13 +126,41 @@ fn non_blank_trimmed(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|text| !text.is_empty())
 }
 
+fn is_archive_fill_junk_state(state_name: Option<&str>) -> bool {
+    let trimmed = state_name.unwrap_or("").trim().to_ascii_uppercase();
+    matches!(trimmed.as_str(), "UN" | "XX" | "ZZ" | "NULL" | "N/A")
+}
+
+fn is_archive_fill_source(source_prefix: &str) -> bool {
+    matches!(
+        source_prefix,
+        "nppes"
+            | "cms_doctors"
+            | "provider_enrollment_ffs"
+            | "provider_enrollment_ffs_address"
+            | "facility_anchor"
+            | "mrf"
+            | "provider_directory_fhir"
+            | "cms_npd"
+    )
+}
+
+struct ParsedAliasLine {
+    source_address_key: String,
+    source_identity_key: Option<String>,
+    target_address_key: String,
+    target_identity_key: Option<String>,
+    alias_kind: String,
+    target_raw: Option<[Option<String>; 6]>,
+}
+
 impl ArchiveIndex {
     pub fn empty(is_available: bool) -> Self {
         Self {
             by_key: HashMap::new(),
+            merged_keys: HashSet::new(),
             active_aliases: HashMap::new(),
             legacy_coords: HashMap::new(),
-            has_evidence_gated_alias: false,
             is_available,
         }
     }
@@ -138,6 +209,14 @@ impl ArchiveIndex {
             let lat_text = cols.next().and_then(decode_opt);
             let lon_text = cols.next().and_then(decode_opt);
             let place_id = cols.next().and_then(decode_opt);
+            let is_merged = cols
+                .next()
+                .and_then(decode_opt)
+                .is_some_and(|flag| matches!(flag.as_str(), "t" | "true" | "1"));
+            if is_merged {
+                self.merged_keys.insert(address_key);
+                continue;
+            }
             let lat_f64 = lat_text.as_deref().and_then(|s| s.parse::<f64>().ok());
             let lon_f64 = lon_text.as_deref().and_then(|s| s.parse::<f64>().ok());
 
@@ -199,7 +278,8 @@ impl ArchiveIndex {
 
     fn load_aliases_file(&mut self, path: &Path) -> io::Result<()> {
         let file = File::open(path)?;
-        let reader = BufReader::with_capacity(128 * 1024, file);
+        let reader = BufReader::with_capacity(256 * 1024, file);
+        let mut parsed_lines = Vec::new();
         for line_res in reader.lines() {
             let line = line_res?;
             if line.is_empty() {
@@ -215,19 +295,59 @@ impl ArchiveIndex {
             };
             let target_identity_key = cols.next().and_then(decode_opt);
             let alias_kind = cols.next().and_then(decode_opt).unwrap_or_default();
-            if alias_kind == EVIDENCE_ADDRESS_MATCH_ALIAS_KIND {
-                self.has_evidence_gated_alias = true;
-            }
-            self.active_aliases.insert(
-                source_address_key.clone(),
+            let target_first = cols.next();
+            let target_raw = if target_first.is_some() {
+                let f1 = target_first.and_then(decode_opt);
+                let f2 = cols.next().and_then(decode_opt);
+                let ct = cols.next().and_then(decode_opt);
+                let st = cols.next().and_then(decode_opt);
+                let zp = cols.next().and_then(decode_opt);
+                let cc = cols.next().and_then(decode_opt);
+                Some([f1, f2, ct, st, zp, cc])
+            } else {
+                None
+            };
+            parsed_lines.push(ParsedAliasLine {
+                source_address_key,
+                source_identity_key,
+                target_address_key,
+                target_identity_key,
+                alias_kind,
+                target_raw,
+            });
+        }
+        let entries: Vec<ActiveAliasEntry> = parsed_lines
+            .into_par_iter()
+            .map(|parsed| {
+                let evidence_target = if parsed.alias_kind == EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
+                    && let Some([f1, f2, ct, st, zp, cc]) = parsed.target_raw
+                {
+                    Some(EvidenceAliasTarget::from_raw(
+                        parsed.target_address_key.clone(),
+                        f1,
+                        f2,
+                        ct,
+                        st,
+                        zp,
+                        cc.or_else(|| Some("US".to_owned())),
+                    ))
+                } else {
+                    None
+                };
                 ActiveAliasEntry {
-                    source_address_key,
-                    source_identity_key,
-                    target_address_key,
-                    target_identity_key,
-                    alias_kind,
-                },
-            );
+                    source_address_key: parsed.source_address_key,
+                    source_identity_key: parsed.source_identity_key,
+                    target_address_key: parsed.target_address_key,
+                    target_identity_key: parsed.target_identity_key,
+                    alias_kind: parsed.alias_kind,
+                    evidence_target,
+                }
+            })
+            .collect();
+        self.active_aliases.reserve(entries.len());
+        for entry in entries {
+            self.active_aliases
+                .insert(entry.source_address_key.clone(), entry);
         }
         Ok(())
     }
@@ -287,30 +407,81 @@ impl ArchiveIndex {
         best
     }
 
-    /// Resolve archive entry matching `unified_archive_alias_join_sql` (`should_trust_source_key=true`).
+    fn evidence_alias_matches(
+        active: &ActiveAliasEntry,
+        source_raw: SourceAddressText<'_>,
+        evidence_cache: &mut HashMap<EvidenceMatchKey, bool>,
+    ) -> bool {
+        let Some(ref target) = active.evidence_target else {
+            return false;
+        };
+        let cache_key: EvidenceMatchKey = (
+            source_raw.first_line.map(str::to_owned),
+            source_raw.second_line.map(str::to_owned),
+            source_raw.city_name.map(str::to_owned),
+            source_raw.state_name.map(str::to_owned),
+            source_raw.postal_code.map(str::to_owned),
+            source_raw.country_code.to_owned(),
+            active.target_address_key.clone(),
+        );
+        if let Some(&cached) = evidence_cache.get(&cache_key) {
+            return cached;
+        }
+        let matched = target.matches_source(
+            source_raw.first_line,
+            source_raw.second_line,
+            source_raw.city_name,
+            source_raw.state_name,
+            source_raw.postal_code,
+            Some(source_raw.country_code),
+        );
+        if evidence_cache.len() >= 32_768 {
+            evidence_cache.clear();
+        }
+        evidence_cache.insert(cache_key, matched);
+        matched
+    }
+
+    /// Resolve archive entry matching `unified_archive_alias_join_sql`.
     pub fn resolve_archive_match(
         &self,
         stored_key: Option<&str>,
         computed_key: Option<&str>,
         source_identity_key: Option<&str>,
+        source_raw: SourceAddressText<'_>,
+        options: ArchiveResolveOptions,
+        evidence_cache: &mut HashMap<EvidenceMatchKey, bool>,
     ) -> Option<(&ArchiveEntry, bool)> {
         if !self.is_available {
             return None;
         }
-        for cand_opt in [stored_key, computed_key] {
+        let src_id = source_identity_key?;
+        let candidates = if options.prefer_computed_key {
+            [computed_key, stored_key]
+        } else {
+            [stored_key, computed_key]
+        };
+        for cand_opt in candidates {
             let Some(cand_key) = cand_opt else {
                 continue;
             };
             if let Some(active) = self.active_aliases.get(cand_key)
-                && active.alias_kind != EVIDENCE_ADDRESS_MATCH_ALIAS_KIND
-                && active.source_identity_key.as_deref() == source_identity_key
+                && active.source_identity_key.as_deref() == Some(src_id)
                 && let Some(target_entry) = self.by_key.get(&active.target_address_key)
+                && target_entry.identity_key.is_some()
                 && target_entry.identity_key.as_deref() == active.target_identity_key.as_deref()
             {
-                return Some((target_entry, true));
+                let alias_valid = if active.alias_kind == EVIDENCE_ADDRESS_MATCH_ALIAS_KIND {
+                    options.enable_evidence_alias_match
+                        && Self::evidence_alias_matches(active, source_raw, evidence_cache)
+                } else {
+                    true
+                };
+                if alias_valid {
+                    return Some((target_entry, true));
+                }
             }
-            if let Some(src_id) = source_identity_key
-                && let Some(direct_entry) = self.by_key.get(cand_key)
+            if let Some(direct_entry) = self.by_key.get(cand_key)
                 && direct_entry.identity_key.as_deref() == Some(src_id)
             {
                 let is_aliased =
@@ -319,6 +490,65 @@ impl ArchiveIndex {
             }
         }
         None
+    }
+
+    /// Detect missing archive keys or copyable re-keyed coordinates matching `entity_address_archive_fill`.
+    pub fn detect_archive_gap(
+        &self,
+        address_source: &str,
+        source_raw: SourceAddressText<'_>,
+        stored_key: Option<&str>,
+        computed_key: Option<&str>,
+    ) -> Option<ArchiveGapRecord> {
+        if !self.is_available || address_source == "ptg" {
+            return None;
+        }
+        let ck = computed_key?;
+        if self.active_aliases.contains_key(ck) || self.merged_keys.contains(ck) {
+            return None;
+        }
+        if is_archive_fill_junk_state(source_raw.state_name) {
+            return None;
+        }
+        let source_prefix = address_source.split(':').next().unwrap_or("");
+        if !is_archive_fill_source(source_prefix) {
+            return None;
+        }
+        let is_missing = match self.by_key.get(ck) {
+            None => true,
+            Some(target_arch) => {
+                if target_arch.lat_text.is_some() || target_arch.lon_text.is_some() {
+                    return None;
+                }
+                let has_donor = stored_key.is_some_and(|sk| {
+                    sk != ck
+                        && self.by_key.get(sk).is_some_and(|donor| {
+                            donor.lat_text.is_some()
+                                && donor.lon_text.is_some()
+                                && donor.zip5.is_some()
+                                && donor.zip5 == target_arch.zip5
+                                && donor.state_code.is_some()
+                                && donor.state_code == target_arch.state_code
+                        })
+                });
+                if !has_donor {
+                    return None;
+                }
+                false
+            }
+        };
+        Some(ArchiveGapRecord {
+            address_source: source_prefix.to_owned(),
+            first_line: source_raw.first_line.map(str::to_owned),
+            second_line: source_raw.second_line.map(str::to_owned),
+            city_name: source_raw.city_name.map(str::to_owned),
+            state_name: source_raw.state_name.map(str::to_owned),
+            postal_code: source_raw.postal_code.map(str::to_owned),
+            country_code: source_raw.country_code.to_owned(),
+            stored_key: stored_key.map(str::to_owned),
+            computed_key: ck.to_owned(),
+            is_missing,
+        })
     }
 
     /// Exact legacy archive coordinate inheritance matching `inherit_archive_coordinates_sql`.

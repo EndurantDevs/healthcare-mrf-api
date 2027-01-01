@@ -78,12 +78,38 @@ async def _run_archive_coordinate_passes(
     )
 
 
+async def _backfill_cross_entity_providers(native: Any, plan: PreCutoverFinalizationPlan) -> None:
+    """Backfill only cross-entity same-provider groups after Rust has already finalized NPI rows."""
+    db_schema, stage_table = plan.db_schema, plan.stage_cls.__tablename__
+    same_provider_rows = await native._run_sql_phase(
+        native._backfill_same_provider_address_fields_sql(db_schema, stage_table, coordinate_scope_table=None),
+        context=plan.context,
+        run_id=plan.run_id,
+        phase="entity-address-unified backfilling same-provider address fields",
+        unit="rows",
+        done=0,
+        total=1,
+        pct=96,
+        message="backfilling cross-entity contact and coordinates across same-provider addresses",
+        emit_start=True,
+        emit_done=True,
+        execute=lambda statement: native.post_stage_fast.run_same_provider_backfill_fast(
+            native, db_schema, stage_table, statement, cross_entity_only=True
+        ),
+    )
+    plan.context["same_provider_address_backfill_rows"] = int(
+        plan.context.get("same_provider_address_backfill_rows") or 0
+    ) + int(same_provider_rows or 0)
+
+
 async def run_post_build_coordinate_passes(native: Any, plan: PreCutoverFinalizationPlan) -> None:
     """Backfill archive and sibling coordinates and clear invalid points before geo classification."""
     db_schema, stage_table = plan.db_schema, plan.stage_cls.__tablename__
     scope_table, context, run_id = plan.coordinate_scope_table, plan.context, plan.run_id
     is_rust_finalized = bool(context.get("rust_unified_coordinates_finalized")) and not scope_table
-    if is_rust_finalized and not context.get("rust_unified_needs_cross_entity_same_provider"):
+    if is_rust_finalized:
+        if context.get("rust_unified_needs_cross_entity_same_provider"):
+            await _backfill_cross_entity_providers(native, plan)
         return
     async with native.post_stage_fast.post_build_coordinate_scope(
         native,
@@ -91,8 +117,7 @@ async def run_post_build_coordinate_passes(native: Any, plan: PreCutoverFinaliza
         stage_table,
         coordinate_scope_table=scope_table,
     ) as post_build_exec:
-        if not is_rust_finalized:
-            await _run_archive_coordinate_passes(native, plan, post_build_exec)
+        await _run_archive_coordinate_passes(native, plan, post_build_exec)
         same_provider_rows = await native._run_sql_phase(
             native._backfill_same_provider_address_fields_sql(
                 db_schema, stage_table, coordinate_scope_table=scope_table or None

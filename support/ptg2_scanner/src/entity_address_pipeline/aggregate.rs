@@ -4,12 +4,14 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 
-use crate::address_canon::display::prepare_address;
+use crate::address_canon::display::format_address;
 use crate::entity_address_pipeline::geohash::{contact_priority, phone_voter_key};
 use crate::entity_address_pipeline::raw_codec::RawBucketEntry;
+use crate::entity_address_rows::prepare_address_group_fields;
 
 pub const ADDRESS_FORMAT_VERSION: i16 = 2;
 pub const ADDRESS_FORMAT_SOURCE: &str = "canonical_v2";
+pub const PENDING_LABEL_SOURCE: &str = "aggregate-label-pending";
 
 #[derive(Debug, Clone)]
 pub struct UnifiedStageEntry {
@@ -64,6 +66,7 @@ pub struct UnifiedStageEntry {
     pub fax_number_digits: Option<String>,
     pub fax_extension: Option<String>,
     pub formatted_address: Option<String>,
+    pub formatted_address_pending: bool,
     pub lat_text: Option<String>,
     pub lon_text: Option<String>,
     pub corrob_lat_text: Option<String>,
@@ -491,6 +494,7 @@ fn aggregate_one_group(group: &[&RawBucketEntry]) -> UnifiedStageEntry {
         fax_number_digits: fax_lead.fax_number_digits.clone(),
         fax_extension: fax_lead.fax_extension.clone(),
         formatted_address: None,
+        formatted_address_pending: false,
         corrob_lat_text: lat_text.clone(),
         corrob_lon_text: lon_text.clone(),
         lat_text,
@@ -554,11 +558,12 @@ fn compute_confidence_score(entry: &UnifiedStageEntry, raw_source_count: i32) ->
 
 /// Aggregate all raw entries in one bucket, apply inline source evidence + 3-valued
 /// telehealth modality + display formatting + optional source_record_ids compaction.
+/// Returns `(unified_rows, unformatted_rows_requiring_sql_completion)`.
 pub fn aggregate_bucket_entries(
     raw_entries: &[RawBucketEntry],
     freshness_cutoff_micros: i64,
     compact_record_ids: bool,
-) -> Result<Vec<UnifiedStageEntry>, &'static str> {
+) -> (Vec<UnifiedStageEntry>, usize) {
     let mut grouped: HashMap<(&str, &str, &str, &str), Vec<&RawBucketEntry>> = HashMap::new();
     for entry in raw_entries {
         grouped
@@ -574,19 +579,28 @@ pub fn aggregate_bucket_entries(
 
     let mut unified: Vec<UnifiedStageEntry> = Vec::with_capacity(grouped.len());
     let mut evidence_keys: Vec<EvidenceGroupKey> = Vec::with_capacity(grouped.len());
+    let mut unformatted_rows = 0usize;
     for group in grouped.into_values() {
         let mut agg = aggregate_one_group(&group);
-        let Some(prepared) = prepare_address([
+        let raw_fields = [
             agg.first_line.as_deref(),
             agg.second_line.as_deref(),
             agg.city_name.as_deref(),
             agg.state_name.as_deref(),
             agg.postal_code.as_deref(),
             Some(agg.country_code.as_str()),
-        ]) else {
-            return Err("non_portable_aggregate");
-        };
-        agg.formatted_address = prepared.formatted_address;
+        ];
+        match format_address(raw_fields) {
+            Some(rendered) => {
+                agg.formatted_address = rendered;
+                agg.formatted_address_pending = false;
+            }
+            None => {
+                agg.formatted_address = None;
+                agg.formatted_address_pending = true;
+                unformatted_rows += 1;
+            }
+        }
         let ev_key = if let Some(addr_key) = agg.address_key.as_ref() {
             EvidenceGroupKey::Keyed(
                 agg.entity_type.clone(),
@@ -594,14 +608,15 @@ pub fn aggregate_bucket_entries(
                 addr_key.clone(),
             )
         } else {
+            let entity = prepare_address_group_fields(raw_fields);
             EvidenceGroupKey::Unkeyed(
                 agg.entity_type.clone(),
                 agg.entity_id.clone(),
-                prepared.entity.street_key,
-                non_empty_opt(agg.city_norm.as_deref()).or(prepared.entity.city_norm),
-                non_empty_opt(agg.state_code.as_deref()).or(prepared.entity.state_code),
-                non_empty_opt(agg.zip5.as_deref()).or(prepared.entity.zip5),
-                prepared.entity.country_norm,
+                entity.street_key,
+                non_empty_opt(agg.city_norm.as_deref()).or(entity.city_norm),
+                non_empty_opt(agg.state_code.as_deref()).or(entity.state_code),
+                non_empty_opt(agg.zip5.as_deref()).or(entity.zip5),
+                entity.country_norm,
             )
         };
         unified.push(agg);
@@ -649,18 +664,10 @@ pub fn aggregate_bucket_entries(
             0
         };
         if compact_record_ids {
-            if entry
-                .address_sources
-                .iter()
-                .any(|src| src == "provider_directory_fhir")
-            {
-                entry
-                    .source_record_ids
-                    .retain(|rid| rid.starts_with("provider_directory_fhir:"));
-            } else {
-                entry.source_record_ids.clear();
-            }
+            entry
+                .source_record_ids
+                .retain(|rid| rid.starts_with("provider_directory_fhir:"));
         }
     }
-    Ok(unified)
+    (unified, unformatted_rows)
 }

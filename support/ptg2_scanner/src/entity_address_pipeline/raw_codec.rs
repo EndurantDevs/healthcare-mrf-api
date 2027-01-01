@@ -5,13 +5,18 @@ use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::address_canon::decode_copy_field;
-use crate::address_canon::display::{prepare_address, PreparedAddress};
-use crate::entity_address_pipeline::archive_index::{AliasViolation, ArchiveIndex};
+use crate::address_canon::{canonicalize_address, decode_copy_field, CanonicalAddress};
+use crate::entity_address_pipeline::archive_index::{
+    AliasViolation, ArchiveGapRecord, ArchiveIndex, ArchiveResolveOptions, EvidenceMatchKey,
+    SourceAddressText,
+};
 use crate::entity_address_pipeline::geohash::{
     md5_prefix_i32, parse_pg_int_array, parse_pg_text_array, parse_pg_timestamp_micros,
 };
-use crate::entity_address_rows::{nullish_slice, prepare_contact, trim_slice};
+use crate::entity_address_rows::{
+    contact_is_portable, nullish_slice, prepare_address_group_fields, prepare_contact, trim_slice,
+    AddressGroupFields,
+};
 
 pub const ALIAS_BASE_ADDRESS_VERSION_PREFIX: &str =
     "address_archive_v2:v2+canon-v9+fmt-v2+alias-v1:g";
@@ -105,18 +110,24 @@ pub struct CachedCanonFields {
 }
 
 impl CachedCanonFields {
-    fn from_prepared(prepared: PreparedAddress) -> Self {
+    fn from_parts(canonical: CanonicalAddress, entity: AddressGroupFields) -> Self {
         Self {
-            address_key: prepared.canonical.address_key,
-            identity_key: prepared.canonical.identity_key,
-            entity_zip5: prepared.entity.zip5,
-            entity_state_code: prepared.entity.state_code,
-            entity_city_norm: prepared.entity.city_norm,
-            entity_country_norm: prepared.entity.country_norm,
-            entity_line1_norm: prepared.entity.line1_norm,
-            entity_line2_norm: prepared.entity.line2_norm,
+            address_key: canonical.address_key,
+            identity_key: canonical.identity_key,
+            entity_zip5: entity.zip5,
+            entity_state_code: entity.state_code,
+            entity_city_norm: entity.city_norm,
+            entity_country_norm: entity.country_norm,
+            entity_line1_norm: entity.line1_norm,
+            entity_line2_norm: entity.line2_norm,
         }
     }
+}
+
+pub struct ParseLineCaches<'a> {
+    pub canon_cache: &'a mut HashMap<CanonTupleKey, CachedCanonFields>,
+    pub evidence_cache: &'a mut HashMap<EvidenceMatchKey, bool>,
+    pub archive_gaps: Option<&'a mut std::collections::HashSet<ArchiveGapRecord>>,
 }
 
 pub fn source_priority(address_source: &str) -> i32 {
@@ -305,11 +316,7 @@ fn compute_location_key(parts: &LocationKeyParts<'_>) -> String {
 }
 
 fn first_two_upper(text: Option<&str>) -> Option<String> {
-    let upper: String = text?
-        .chars()
-        .take(2)
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect();
+    let upper: String = text?.chars().take(2).flat_map(char::to_uppercase).collect();
     (!upper.is_empty()).then_some(upper)
 }
 
@@ -319,7 +326,8 @@ pub fn parse_and_enrich_source_line(
     line: &str,
     archive: &ArchiveIndex,
     base_address_version: &str,
-    canon_cache: &mut HashMap<CanonTupleKey, Option<CachedCanonFields>>,
+    options: ArchiveResolveOptions,
+    caches: &mut ParseLineCaches<'_>,
 ) -> ParseLineOutcome {
     let cols: Vec<&str> = line.split('\t').collect();
     if cols.len() < 36 {
@@ -341,13 +349,13 @@ pub fn parse_and_enrich_source_line(
     let raw_tel = decode_field(cols[25]);
     let raw_fax = decode_field(cols[26]);
 
-    let is_ascii_safe = entity_type.is_ascii()
+    let is_portable = entity_type.is_ascii()
         && entity_id.is_ascii()
         && raw_type.as_deref().is_none_or(str::is_ascii)
         && raw_country.as_deref().is_none_or(str::is_ascii)
-        && raw_tel.as_deref().is_none_or(str::is_ascii)
-        && raw_fax.as_deref().is_none_or(str::is_ascii);
-    if !is_ascii_safe {
+        && contact_is_portable(raw_tel.as_deref())
+        && contact_is_portable(raw_fax.as_deref());
+    if !is_portable {
         return ParseLineOutcome::NonPortable;
     }
 
@@ -377,25 +385,33 @@ pub fn parse_and_enrich_source_line(
         postal_code.clone(),
         Some(country_code.clone()),
     );
-    let canon_opt = if let Some(cached) = canon_cache.get(&tuple_key) {
-        cached
+    let canon = if caches.canon_cache.contains_key(&tuple_key) {
+        caches.canon_cache.get(&tuple_key).expect("checked present")
     } else {
-        if canon_cache.len() >= MAX_CANON_CACHE_ENTRIES {
-            canon_cache.clear();
+        if caches.canon_cache.len() >= MAX_CANON_CACHE_ENTRIES {
+            caches.canon_cache.clear();
         }
-        let computed = prepare_address([
+        let raw_fields = [
             first_line.as_deref(),
             second_line.as_deref(),
             city_name.as_deref(),
             state_name.as_deref(),
             postal_code.as_deref(),
             Some(country_code.as_str()),
-        ])
-        .map(CachedCanonFields::from_prepared);
-        canon_cache.entry(tuple_key).or_insert(computed)
-    };
-    let Some(canon) = canon_opt.as_ref() else {
-        return ParseLineOutcome::NonPortable;
+        ];
+        let canonical = canonicalize_address(
+            raw_fields[0],
+            raw_fields[1],
+            raw_fields[2],
+            raw_fields[3],
+            raw_fields[4],
+            raw_fields[5],
+        );
+        let entity = prepare_address_group_fields(raw_fields);
+        caches
+            .canon_cache
+            .entry(tuple_key)
+            .or_insert_with(|| CachedCanonFields::from_parts(canonical, entity))
     };
 
     let address_source = decode_field(cols[31]).unwrap_or_default();
@@ -408,6 +424,24 @@ pub fn parse_and_enrich_source_line(
     } else {
         canon.address_key.clone()
     };
+    let source_raw = SourceAddressText {
+        first_line: first_line.as_deref(),
+        second_line: second_line.as_deref(),
+        city_name: city_name.as_deref(),
+        state_name: state_name.as_deref(),
+        postal_code: postal_code.as_deref(),
+        country_code: country_code.as_str(),
+    };
+    if let Some(gaps_set) = caches.archive_gaps.as_deref_mut()
+        && let Some(gap) = archive.detect_archive_gap(
+            &address_source,
+            source_raw,
+            stored_key.as_deref(),
+            computed_key.as_deref(),
+        )
+    {
+        gaps_set.insert(gap);
+    }
     let violation = archive.check_alias_integrity(
         stored_key.as_deref(),
         computed_key.as_deref(),
@@ -417,6 +451,9 @@ pub fn parse_and_enrich_source_line(
         stored_key.as_deref(),
         computed_key.as_deref(),
         canon.identity_key.as_deref(),
+        source_raw,
+        options,
+        caches.evidence_cache,
     );
 
     let (

@@ -8,8 +8,9 @@ use std::path::Path;
 
 use crate::copy_format::pg_text_copy_field;
 use crate::entity_address_pipeline::aggregate::{
-    UnifiedStageEntry, ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION,
+    UnifiedStageEntry, ADDRESS_FORMAT_SOURCE, ADDRESS_FORMAT_VERSION, PENDING_LABEL_SOURCE,
 };
+use crate::entity_address_pipeline::archive_index::ArchiveGapRecord;
 use crate::entity_address_pipeline::geohash::{format_pg_int_array, format_pg_text_array_copy};
 use crate::entity_address_pipeline::raw_codec::RawBucketEntry;
 
@@ -90,8 +91,16 @@ pub fn write_stage_shard_tsv(path: &Path, entries: &[UnifiedStageEntry]) -> io::
             opt_str_field(entry.fax_number_digits.as_deref()),
             opt_str_field(entry.fax_extension.as_deref()),
             opt_str_field(entry.formatted_address.as_deref()),
-            ADDRESS_FORMAT_VERSION.to_string(),
-            pg_text_copy_field(Some(ADDRESS_FORMAT_SOURCE)),
+            if entry.formatted_address_pending {
+                r"\N".to_owned()
+            } else {
+                ADDRESS_FORMAT_VERSION.to_string()
+            },
+            pg_text_copy_field(Some(if entry.formatted_address_pending {
+                PENDING_LABEL_SOURCE
+            } else {
+                ADDRESS_FORMAT_SOURCE
+            })),
             opt_str_field(entry.lat_text.as_deref()),
             opt_str_field(entry.lon_text.as_deref()),
             opt_str_field(entry.date_added.as_deref()),
@@ -247,4 +256,27 @@ pub fn write_evidence_shard_tsv(
     }
     writer.flush()?;
     Ok(ordered.len())
+}
+
+/// Emit `archive_gaps.tsv` (10 columns matching `entity_address_archive_fill._gaps_sql`).
+pub fn write_archive_gaps_tsv(path: &Path, gaps: &[ArchiveGapRecord]) -> io::Result<usize> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    for gap in gaps {
+        let fields = [
+            pg_text_copy_field(Some(&gap.address_source)),
+            opt_str_field(gap.first_line.as_deref()),
+            opt_str_field(gap.second_line.as_deref()),
+            opt_str_field(gap.city_name.as_deref()),
+            opt_str_field(gap.state_name.as_deref()),
+            opt_str_field(gap.postal_code.as_deref()),
+            pg_text_copy_field(Some(&gap.country_code)),
+            opt_str_field(gap.stored_key.as_deref()),
+            pg_text_copy_field(Some(&gap.computed_key)),
+            bool_field(gap.is_missing).to_owned(),
+        ];
+        writeln!(writer, "{}", fields.join("\t"))?;
+    }
+    writer.flush()?;
+    Ok(gaps.len())
 }
