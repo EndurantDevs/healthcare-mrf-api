@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 
 from db.plan_release_storage import storage_identifier, storage_relation
 from process.ext import address_batch
+from process.ext import address_batch_copy as batch_copy
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 ADDRESS_FIELDS = ("first_line", "second_line", "city_name", "state_name", "postal_code", "country_code")
@@ -163,6 +164,10 @@ async def _fill_native_pages(database, table, cancel_check):
         cursor = headers[0][0] if end is None else end
 
 
+_DEFAULT_INSERT_INPUTS = _insert_inputs
+_DEFAULT_FILL_NATIVE_PAGES = _fill_native_pages
+
+
 async def populate_existing_stage(
     database,
     table,
@@ -173,8 +178,21 @@ async def populate_existing_stage(
     btree_lookup: bool = False,
 ) -> None:
     """Populate, index, and analyze an already-created native address cache."""
-    await _insert_inputs(database, table, source_sql, parameters)
-    await _fill_native_pages(database, table, cancel_check)
+    use_streaming = (
+        _insert_inputs is _DEFAULT_INSERT_INPUTS
+        and _fill_native_pages is _DEFAULT_FILL_NATIVE_PAGES
+        and await batch_copy.has_populated_stage_streaming(
+            database,
+            table,
+            source_sql,
+            parameters,
+            cancel_check,
+            lookup_key_expr=lookup_key_sql(ADDRESS_FIELDS),
+        )
+    )
+    if not use_streaming:
+        await _insert_inputs(database, table, source_sql, parameters)
+        await _fill_native_pages(database, table, cancel_check)
     if btree_lookup:
         max_rows = await database.all(f"SELECT COALESCE(max(octet_length(lookup_key)), 0) FROM {table}")
         max_lookup_bytes = int(max_rows[0][0] or 0) if max_rows else 0

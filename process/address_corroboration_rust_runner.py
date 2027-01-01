@@ -17,6 +17,7 @@ from typing import Any
 
 from db.connection import db
 from process import address_corroboration_aliases as office_aliases
+from process import address_corroboration_deferred_apply as deferred_apply
 from process import address_corroboration_parallel_io as parallel_io
 from process import address_corroboration_scoring as scoring
 from process import entity_address_candidate_preparation as candidate_preparation
@@ -116,6 +117,7 @@ class RustCorroborationConfig:
     captive_buildings_snapshot_json: str | None = None
     alias_config: office_aliases.AliasSqlConfig | None = None
     enforce_virtual_only_scores: bool = False
+    defer_stage_rewrite: bool = False
 
 
 def _coerce_semantic_date(raw_as_of: Any) -> date | None:
@@ -748,6 +750,38 @@ async def _write_pinned_calibration_files(
     return stats_in_path, captive_in_path
 
 
+async def _apply_rust_score_files(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    score_files: tuple[Path, ...],
+    *,
+    expected_rows: int,
+    config: RustCorroborationConfig,
+) -> parallel_io.ScoreApplyOutcome:
+    if config.defer_stage_rewrite and config.is_fresh_stage and config.affected_group_table is None:
+        deferred = await deferred_apply.prepare_deferred_scores_fast(
+            database,
+            db_schema,
+            stage_table,
+            score_files,
+            expected_rows=expected_rows,
+            enforce_virtual_only=config.enforce_virtual_only_scores,
+        )
+        if deferred is not None:
+            return deferred
+    return await parallel_io.apply_scores_to_stage_fast(
+        database,
+        db_schema,
+        stage_table,
+        score_files,
+        expected_rows=expected_rows,
+        is_fresh_stage=config.is_fresh_stage,
+        affected_group_table=config.affected_group_table,
+        enforce_virtual_only=config.enforce_virtual_only_scores,
+    )
+
+
 async def run_rust_payer_corroboration(
     binary: Path,
     db_schema: str,
@@ -788,16 +822,16 @@ async def run_rust_payer_corroboration(
         else:
             assert scores_out is not None
             score_files = (scores_out,)
-        apply_outcome = await parallel_io.apply_scores_to_stage_fast(
+        apply_outcome = await _apply_rust_score_files(
             database,
             db_schema,
             stage_table,
             score_files,
             expected_rows=int(report["total_stage_rows"]),
-            is_fresh_stage=config.is_fresh_stage,
-            affected_group_table=config.affected_group_table,
-            enforce_virtual_only=config.enforce_virtual_only_scores,
+            config=config,
         )
         if apply_outcome.virtual_only_scores_enforced:
             report["virtual_only_scores_enforced"] = True
+        if apply_outcome.deferred_score_table:
+            report["deferred_score_table"] = apply_outcome.deferred_score_table
         return report

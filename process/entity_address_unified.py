@@ -38,6 +38,7 @@ from db.models import (
     db as db,
 )
 from db.models import entity_address_unified as address_model_mod
+from process import address_corroboration_deferred_apply as deferred_apply
 from process import address_corroboration_phase as payer_corroboration_phase_mod
 from process import addresses as address_sql_mod
 from process import cms_npd_typed_address_source as cms_npd_source_mod
@@ -931,21 +932,25 @@ async def process_entity_address_unified_data(ctx, task=None):
     if (resumed := await serving_recovery.resume_address(db, ctx, task)) is not None:
         return resumed
     state = await _addr_pipeline.initialize_pipeline_run(ctx, task)
-    await _addr_pipeline.prepare_pipeline_sources(state)
-    await _addr_pipeline.run_materialization_phase(state)
-    await _addr_pipeline.run_post_materialize_phase(state)
-    replacement_plan = await _addr_pipeline.compose_replacement_stage(state)
-    if replacement_plan is not None:
-        await preparation_admission.replace_compacted_stage(
-            state.db_schema,
-            state.stage_table,
-            replacement_plan.replacement_stage_table,
-            context,
-        )
-        context["stage_indexes_prepared"] = False
-        context["partial_provider_directory_replacement_stage_indexes_invalidated"] = True
-        await _addr_pipeline.finalize_replacement_stage(state, replacement_plan)
-    await _addr_pipeline.finalize_pipeline_run(state)
+    try:
+        await _addr_pipeline.prepare_pipeline_sources(state)
+        await _addr_pipeline.run_materialization_phase(state)
+        await _addr_pipeline.run_post_materialize_phase(state)
+        replacement_plan = await _addr_pipeline.compose_replacement_stage(state)
+        if replacement_plan is not None:
+            await preparation_admission.replace_compacted_stage(
+                state.db_schema,
+                state.stage_table,
+                replacement_plan.replacement_stage_table,
+                context,
+            )
+            context["stage_indexes_prepared"] = False
+            context["partial_provider_directory_replacement_stage_indexes_invalidated"] = True
+            await _addr_pipeline.finalize_replacement_stage(state, replacement_plan)
+        await _addr_pipeline.finalize_pipeline_run(state)
+    except BaseException:
+        await deferred_apply.cleanup_deferred_score_table(db, state.db_schema, context)
+        raise
 
 
 process_data = process_entity_address_unified_data

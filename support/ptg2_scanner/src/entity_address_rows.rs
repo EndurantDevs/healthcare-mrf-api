@@ -1,5 +1,7 @@
 //! Bounded preparation of source address rows without changing database identity rules.
 
+use rayon::prelude::*;
+
 use crate::contact_canon::canonicalize_contact_number;
 use crate::network_membership_codec::COPY_HEADER;
 
@@ -10,6 +12,8 @@ pub const MAX_COPY_BYTES: usize = 32 * 1024 * 1024;
 const MAX_FIELD_BYTES: usize = 1024 * 1024;
 const INPUT_WIDTH: i16 = 14;
 const OUTPUT_WIDTH: i16 = 27;
+const PARALLEL_ROW_THRESHOLD: usize = 2_048;
+const PARALLEL_CHUNK_ROWS: usize = 1_024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct PreparedRows {
@@ -17,8 +21,9 @@ pub struct PreparedRows {
     pub row_count: usize,
 }
 
-/// The first field is a positive bigint ordinal; all remaining input fields are text.
-pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'static str> {
+type ParsedCopyRow<'a> = (&'a [u8], [Option<&'a str>; 13]);
+
+fn parse_copy_rows<'a>(input: &'a [u8]) -> Result<Vec<ParsedCopyRow<'a>>, &'static str> {
     if input.len() > MAX_INPUT_BYTES {
         return Err("Address row input exceeds byte limit");
     }
@@ -26,10 +31,8 @@ pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'stati
     if reader.take(COPY_HEADER.len())? != COPY_HEADER {
         return Err("Address row COPY header differs");
     }
-    let mut output = Vec::with_capacity(input.len().saturating_mul(2).clamp(64, MAX_COPY_BYTES));
-    output.extend_from_slice(COPY_HEADER);
-    let mut scratch = String::with_capacity(256);
-    let (mut row_count, mut previous_id) = (0, 0);
+    let mut parsed = Vec::with_capacity((input.len() / 128).clamp(16, MAX_ROWS));
+    let mut previous_id = 0i64;
     loop {
         let width = i16::from_be_bytes(reader.take(2)?.try_into().unwrap());
         if width == -1 {
@@ -38,7 +41,7 @@ pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'stati
             }
             break;
         }
-        if width != INPUT_WIDTH || row_count == MAX_ROWS {
+        if width != INPUT_WIDTH || parsed.len() == MAX_ROWS {
             return Err("Address row COPY width or row limit differs");
         }
         let ordinal = reader.field()?.ok_or("Address row ordinal is null")?;
@@ -65,10 +68,54 @@ pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'stati
                 })
                 .transpose()?;
         }
-        output.extend_from_slice(&OUTPUT_WIDTH.to_be_bytes());
-        append_field(&mut output, Some(ordinal))?;
-        encode_prepared_fields(&mut output, &mut scratch, fields)?;
-        row_count += 1;
+        parsed.push((ordinal, fields));
+    }
+    Ok(parsed)
+}
+
+fn encode_copy_chunk(rows: &[ParsedCopyRow<'_>]) -> Result<Vec<u8>, &'static str> {
+    let mut chunk = Vec::with_capacity(rows.len().saturating_mul(256).min(MAX_COPY_BYTES));
+    let mut scratch = String::with_capacity(256);
+    for &(ordinal, fields) in rows {
+        chunk.extend_from_slice(&OUTPUT_WIDTH.to_be_bytes());
+        append_field(&mut chunk, Some(ordinal))?;
+        encode_prepared_fields(&mut chunk, &mut scratch, fields)?;
+    }
+    Ok(chunk)
+}
+
+/// The first field is a positive bigint ordinal; all remaining input fields are text.
+pub fn prepare_entity_address_rows(input: &[u8]) -> Result<PreparedRows, &'static str> {
+    let parsed = parse_copy_rows(input)?;
+    let row_count = parsed.len();
+    if row_count < PARALLEL_ROW_THRESHOLD {
+        let mut output =
+            Vec::with_capacity(input.len().saturating_mul(2).clamp(64, MAX_COPY_BYTES));
+        output.extend_from_slice(COPY_HEADER);
+        let mut scratch = String::with_capacity(256);
+        for (ordinal, fields) in parsed {
+            output.extend_from_slice(&OUTPUT_WIDTH.to_be_bytes());
+            append_field(&mut output, Some(ordinal))?;
+            encode_prepared_fields(&mut output, &mut scratch, fields)?;
+        }
+        output.extend_from_slice(&(-1i16).to_be_bytes());
+        return Ok(PreparedRows {
+            copy_bytes: output,
+            row_count,
+        });
+    }
+    let chunks: Vec<Vec<u8>> = parsed
+        .par_chunks(PARALLEL_CHUNK_ROWS)
+        .map(encode_copy_chunk)
+        .collect::<Result<Vec<_>, _>>()?;
+    let total_bytes = COPY_HEADER.len() + chunks.iter().map(Vec::len).sum::<usize>() + 2;
+    if total_bytes > MAX_COPY_BYTES {
+        return Err("Prepared address rows exceed byte limit");
+    }
+    let mut output = Vec::with_capacity(total_bytes);
+    output.extend_from_slice(COPY_HEADER);
+    for chunk in chunks {
+        output.extend_from_slice(&chunk);
     }
     output.extend_from_slice(&(-1i16).to_be_bytes());
     Ok(PreparedRows {

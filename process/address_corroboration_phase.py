@@ -16,6 +16,7 @@ from functools import partial
 from typing import Any
 
 from db.plan_release_storage import storage_identifier, storage_relation
+from process import address_corroboration_deferred_apply as deferred_apply
 from process import address_corroboration_partial as partial_pairs
 from process import address_corroboration_rust_runner as payer_corroboration_rust
 from process import address_corroboration_scoring as payer_corroboration
@@ -1310,6 +1311,13 @@ def _build_rust_corroboration_config(
     captive_buildings_snapshot_json: str | None = None,
 ) -> payer_corroboration_rust.RustCorroborationConfig:
     """Build the Rust corroboration runner configuration from detected schema capabilities."""
+    is_fresh = geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key)
+    defer_stage_rewrite = (
+        is_fresh
+        and request.affected_group_table is None
+        and bool(request.context_by_key.get("publish_requested"))
+        and not bool(request.context_by_key.get("test_mode"))
+    )
     return payer_corroboration_rust.RustCorroborationConfig(
         has_overlay=availability.has_overlay,
         has_source=availability.has_source,
@@ -1338,11 +1346,12 @@ def _build_rust_corroboration_config(
         has_stage_telehealth_only=getattr(availability, "has_stage_telehealth_only_col", False),
         named_dataset_headers=getattr(availability, "named_dataset_headers", ()),
         shards=runtime.shards,
-        is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
+        is_fresh_stage=is_fresh,
         source_stats_snapshot_json=source_stats_snapshot_json,
         captive_buildings_snapshot_json=captive_buildings_snapshot_json,
         alias_config=_office_alias_config(request, availability),
         enforce_virtual_only_scores=getattr(availability, "has_stage_telehealth_only_col", False),
+        defer_stage_rewrite=defer_stage_rewrite,
     )
 
 
@@ -1815,6 +1824,20 @@ async def _enforce_virtual_only_stage_scores(
     )
 
 
+async def _ensure_payer_logits_column(
+    request: PayerCorroborationRequest,
+    callbacks: PayerCorroborationCallbacks,
+    availability: Any,
+) -> Any:
+    if not await callbacks.has_table_column(request.db_schema, request.stage_table, "payer_positive_logits"):
+        await preparation_admission.stage_status(
+            f"ALTER TABLE {request.db_schema}.{request.stage_table} ADD COLUMN payer_positive_logits jsonb"
+        )
+    if isinstance(availability, _CorroborationAvailability) and not availability.has_payer_logits_col:
+        return replace(availability, has_payer_logits_col=True)
+    return availability
+
+
 async def run_payer_corroboration_phase(
     request: PayerCorroborationRequest,
     callbacks: PayerCorroborationCallbacks,
@@ -1840,12 +1863,7 @@ async def run_payer_corroboration_phase(
         request, callbacks, availability, rust_binary
     )
     # The weights belong to this address snapshot, including after a partial refresh or rollback.
-    if not await callbacks.has_table_column(request.db_schema, request.stage_table, "payer_positive_logits"):
-        await preparation_admission.stage_status(
-            f"ALTER TABLE {request.db_schema}.{request.stage_table} ADD COLUMN payer_positive_logits jsonb"
-        )
-    if isinstance(availability, _CorroborationAvailability) and not availability.has_payer_logits_col:
-        availability = replace(availability, has_payer_logits_col=True)
+    availability = await _ensure_payer_logits_column(request, callbacks, availability)
     if rust_binary is not None:
         rust_report = await _run_rust_corroboration(
             rust_binary,
@@ -1856,6 +1874,14 @@ async def run_payer_corroboration_phase(
             source_stats_snapshot_json=stats_snapshot_json,
             captive_buildings_snapshot_json=captive_snapshot_json,
         )
+        if isinstance(rust_report, dict) and rust_report.get("deferred_score_table"):
+            deferred_apply.register_deferred_score_owner(
+                request.db_schema,
+                str(rust_report["deferred_score_table"]),
+                request.context_by_key,
+                enforce_virtual_only=bool(rust_report.get("virtual_only_scores_enforced")),
+            )
+            return
         if not (isinstance(rust_report, dict) and rust_report.get("virtual_only_scores_enforced") is True):
             await _enforce_virtual_only_stage_scores(request, availability)
         return

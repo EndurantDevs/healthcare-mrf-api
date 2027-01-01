@@ -386,6 +386,16 @@ async def post_build_coordinate_scope(
     )
 
 
+_MAX_ALIAS_PREFILTER_LOOKUPS = 50_000
+
+
+@dataclass(frozen=True)
+class _AliasPrefilterSet:
+    lookup_keys: tuple[str, ...]
+    first_lines: tuple[str, ...]
+    has_null_first_line: bool
+
+
 @dataclass(frozen=True)
 class _AliasShardSpec:
     db_schema: str
@@ -393,6 +403,91 @@ class _AliasShardSpec:
     computed_address_key: str
     snapshot_id: str
     is_address_canon_available: bool
+    prefilter: _AliasPrefilterSet | None = None
+
+
+async def _load_alias_prefilter_set(
+    coord_conn: Any,
+    native: Any,
+    db_schema: str,
+    *,
+    is_address_canon_available: bool,
+) -> _AliasPrefilterSet | None:
+    """Resolve the narrow subset of distinct batch tuples whose computed key can hit an active alias."""
+    if not is_address_canon_available:
+        return None
+    batch_table = native.address_batches._TABLE.get()
+    if not (isinstance(batch_table, str) and _SIMPLE_RELATION_RE.fullmatch(batch_table.strip())):
+        return None
+    alias_table = native.address_alias_sql.ADDRESS_ALIAS_TABLE
+    await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 8")
+    await coord_conn.execute("SET LOCAL work_mem = '512MB'")
+    matched_records = await coord_conn.fetch(
+        f"""
+        SELECT b.lookup_key, b.first_line
+          FROM {batch_table.strip()} AS b
+         WHERE b.native_fields IS NULL
+            OR (
+                (b.native_fields->>'address_key') IS NOT NULL
+                AND (b.native_fields->>'address_key')::uuid IN (
+                    SELECT source_address_key
+                      FROM {db_schema}.{alias_table}
+                     WHERE revoked_at IS NULL
+                )
+            )
+         LIMIT {_MAX_ALIAS_PREFILTER_LOOKUPS + 1}
+        """
+    )
+    if len(matched_records) > _MAX_ALIAS_PREFILTER_LOOKUPS:
+        return None
+    lookup_keys = tuple(str(matched_record["lookup_key"]) for matched_record in matched_records)
+    has_null = any(matched_record["first_line"] is None for matched_record in matched_records)
+    first_lines = tuple(
+        sorted(
+            {
+                str(matched_record["first_line"])
+                for matched_record in matched_records
+                if matched_record["first_line"] is not None
+            }
+        )
+    )
+    return _AliasPrefilterSet(lookup_keys=lookup_keys, first_lines=first_lines, has_null_first_line=has_null)
+
+
+def _alias_shard_where_and_params(
+    native: Any,
+    spec: _AliasShardSpec,
+    ctid_predicate: str | None,
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if ctid_predicate:
+        clauses.append(ctid_predicate)
+    if spec.prefilter is not None:
+        alias_table = native.address_alias_sql.ADDRESS_ALIAS_TABLE
+        direct_match = (
+            "(raw.address_key IS NOT NULL AND raw.address_key IN ("
+            f"SELECT source_address_key FROM {spec.db_schema}.{alias_table} WHERE revoked_at IS NULL))"
+        )
+        if not spec.prefilter.lookup_keys:
+            clauses.append(direct_match)
+        else:
+            params.append(list(spec.prefilter.lookup_keys))
+            lookup_param = f"${len(params)}::text[]"
+            line_guards: list[str] = []
+            if spec.prefilter.has_null_first_line:
+                line_guards.append("raw.first_line IS NULL")
+            if spec.prefilter.first_lines:
+                params.append(list(spec.prefilter.first_lines))
+                line_guards.append(f"raw.first_line::text = ANY(${len(params)}::text[])")
+            line_guard_sql = f"({' OR '.join(line_guards)}) AND " if line_guards else ""
+            raw_lookup_sql = (
+                "jsonb_build_array((raw.first_line)::text,(raw.second_line)::text,(raw.city_name)::text,"
+                "(raw.state_name)::text,(raw.postal_code)::text,(raw.country_code)::text)::text"
+            )
+            computed_match = f"(raw.address_source <> 'ptg' AND {line_guard_sql}{raw_lookup_sql} = ANY({lookup_param}))"
+            clauses.append(f"({direct_match} OR {computed_match})")
+    return (f"WHERE {' AND '.join(clauses)}" if clauses else ""), params
 
 
 async def _run_alias_ctid_shard(
@@ -403,7 +498,7 @@ async def _run_alias_ctid_shard(
     progress: Any,
 ) -> _AliasViolationRecord | None:
     predicate = parallel_io.ctid_predicate_sql("raw", page_range[0], page_range[1])
-    range_where = f"WHERE {predicate}" if predicate else ""
+    range_where, query_params = _alias_shard_where_and_params(native, spec, predicate)
     sql = native._RAW_ALIAS_INTEGRITY_SQL.format(
         db_schema=spec.db_schema,
         raw_table=spec.raw_table,
@@ -428,7 +523,7 @@ async def _run_alias_ctid_shard(
                 await raw_conn.execute("SET LOCAL work_mem = '512MB'")
                 await raw_conn.execute("SET LOCAL jit = off")
                 await raw_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
-                violation_row = await raw_conn.fetchrow(sql)
+                violation_row = await raw_conn.fetchrow(sql, *query_params)
     await native._report_raw_alias_integrity_progress(progress, is_completed=True)
     if violation_row is None:
         return None
@@ -503,6 +598,69 @@ def _record_alias_timing(native: Any, context: dict | None, started: float) -> N
         )
 
 
+@dataclass(frozen=True)
+class _AliasCoordOptions:
+    db_schema: str
+    raw_table: str
+    is_address_canon_available: bool
+    checksum_ranges: list[tuple[int, int]] | None
+    concurrency: int
+    started: float
+    run_id: str | None
+
+
+async def _run_alias_ctid_coordinator(
+    coord_conn: Any,
+    native: Any,
+    options: _AliasCoordOptions,
+) -> tuple[bool, Any]:
+    min_pages, worker_budget = _alias_ctid_budget_and_min_pages(native, options.concurrency)
+    alias_table = native.address_alias_sql.ADDRESS_ALIAS_TABLE
+    await coord_conn.execute(parallel_io._DISABLE_COORDINATOR_TIMEOUTS_SQL)
+    await coord_conn.execute(f"SET LOCAL lock_timeout = '{_POST_STAGE_LOCK_TIMEOUT}'")
+    await coord_conn.execute(
+        f"LOCK TABLE {', '.join(_alias_lock_relations(native, options.db_schema, options.raw_table))} IN ACCESS SHARE MODE"
+    )
+    has_active = bool(
+        await coord_conn.fetchval(
+            f"SELECT EXISTS (SELECT 1 FROM {options.db_schema}.{alias_table} WHERE revoked_at IS NULL)"
+        )
+    )
+    if not has_active:
+        return True, None
+    total_pages = await parallel_io._heap_page_count(coord_conn, options.db_schema, options.raw_table)
+    if total_pages < min_pages or worker_budget < 1:
+        return False, None
+    snapshot_id = await _export_alias_snapshot_id(coord_conn)
+    prefilter = await _load_alias_prefilter_set(
+        coord_conn,
+        native,
+        options.db_schema,
+        is_address_canon_available=options.is_address_canon_available,
+    )
+    requested_shards = len(options.checksum_ranges) if options.checksum_ranges else max(1, int(options.concurrency))
+    computed_address_key = native._address_key_expr(
+        options.db_schema, options.is_address_canon_available, address_source="raw.address_source", table_alias="raw"
+    )
+    spec = _AliasShardSpec(
+        options.db_schema,
+        options.raw_table,
+        computed_address_key,
+        snapshot_id,
+        options.is_address_canon_available,
+        prefilter=prefilter,
+    )
+    violation = await _execute_alias_ctid_shards(
+        native,
+        spec,
+        parallel_io.ctid_page_ranges(total_pages, requested_shards),
+        worker_budget=worker_budget,
+        started=options.started,
+        run_id=options.run_id,
+    )
+    return True, violation
+
+
 async def _has_validated_alias_ctid(
     native: Any,
     db_schema: str,
@@ -516,41 +674,14 @@ async def _has_validated_alias_ctid(
 ) -> bool:
     """Validate alias integrity under one shared MVCC snapshot using contiguous ctid ranges."""
     started = time.monotonic()
-    min_pages, worker_budget = _alias_ctid_budget_and_min_pages(native, concurrency)
-    alias_table = native.address_alias_sql.ADDRESS_ALIAS_TABLE
+    options = _AliasCoordOptions(
+        db_schema, raw_table, is_address_canon_available, checksum_ranges, concurrency, started, run_id
+    )
     async with native.db.acquire_driver() as coord_conn:
         async with coord_conn.transaction(isolation="repeatable_read", readonly=True):
-            # Keep the snapshot/lock coordinator alive while parallel ctid alias workers run.
-            await coord_conn.execute(parallel_io._DISABLE_COORDINATOR_TIMEOUTS_SQL)
-            await coord_conn.execute(f"SET LOCAL lock_timeout = '{_POST_STAGE_LOCK_TIMEOUT}'")
-            await coord_conn.execute(
-                f"LOCK TABLE {', '.join(_alias_lock_relations(native, db_schema, raw_table))} IN ACCESS SHARE MODE"
-            )
-            has_active = bool(
-                await coord_conn.fetchval(
-                    f"SELECT EXISTS (SELECT 1 FROM {db_schema}.{alias_table} WHERE revoked_at IS NULL)"
-                )
-            )
-            if not has_active:
-                _record_alias_timing(native, context, started)
-                return True
-            total_pages = await parallel_io._heap_page_count(coord_conn, db_schema, raw_table)
-            if total_pages < min_pages or worker_budget < 1:
-                return False
-            snapshot_id = await _export_alias_snapshot_id(coord_conn)
-            requested_shards = len(checksum_ranges) if checksum_ranges else max(1, int(concurrency))
-            computed_address_key = native._address_key_expr(
-                db_schema, is_address_canon_available, address_source="raw.address_source", table_alias="raw"
-            )
-            spec = _AliasShardSpec(db_schema, raw_table, computed_address_key, snapshot_id, is_address_canon_available)
-            violation = await _execute_alias_ctid_shards(
-                native,
-                spec,
-                parallel_io.ctid_page_ranges(total_pages, requested_shards),
-                worker_budget=worker_budget,
-                started=started,
-                run_id=run_id,
-            )
+            did_validate, violation = await _run_alias_ctid_coordinator(coord_conn, native, options)
+    if not did_validate:
+        return False
     _record_alias_timing(native, context, started)
     _raise_if_alias_violation(violation)
     return True

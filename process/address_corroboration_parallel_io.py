@@ -19,6 +19,9 @@ from process import address_corroboration_scoring as scoring
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_ordinary_preparation as ordinary_preparation
 from process import entity_address_preparation_admission as preparation_admission
+from process.address_corroboration_deferred_apply import (
+    VIRTUAL_ONLY_SCORE_DEFAULTS as _VIRTUAL_ONLY_SCORE_DEFAULTS,
+)
 from process.uhc_flex_practitioner_async_safety import drain_operation
 
 logger = logging.getLogger(__name__)
@@ -43,17 +46,6 @@ _SCORE_COLUMNS = (
     "payer_positive_logits",
 )
 _SCORED_UPDATE_COLUMN_SET = frozenset(_SCORE_COLUMNS[1:])
-_VIRTUAL_ONLY_SCORE_DEFAULTS: dict[str, str] = {
-    "confidence_score": "0::smallint",
-    "confidence_tier": "1::smallint",
-    "distinct_payer_count": "0::int",
-    "distinct_fhir_payer_count": "0::int",
-    "distinct_mrf_only_payer_count": "0::int",
-    "fhir_payer_credit": "0.0::numeric(6,2)",
-    "mrf_only_payer_credit": "0.0::numeric(6,2)",
-    "global_logit": "-15.0::double precision",
-    "payer_positive_logits": "'{}'::jsonb",
-}
 _DEFAULT_EXPORT_MIN_PAGES = 8_192
 _DEFAULT_MAX_EXPORT_WORKERS = 8
 _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS = 4
@@ -1224,24 +1216,27 @@ async def _copy_stage_into_compact(
     return stage_rows
 
 
-async def _finalize_and_swap_compact_score_stage(coord_conn: Any, tables: _ScoreRewriteTables) -> None:
-    await coord_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
-    await coord_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-    await coord_conn.execute(f"ALTER TABLE {tables.db_schema}.{tables.compact_table} ADD PRIMARY KEY (location_key)")
-    await coord_conn.execute(f"ANALYZE {tables.db_schema}.{tables.compact_table}")
+async def _has_orphan_score_rows(coord_conn: Any, db_schema: str, load_table: str, target_table: str) -> bool:
     await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 8")
     await coord_conn.execute("SET LOCAL work_mem = '2GB'")
     await coord_conn.execute("SET LOCAL hash_mem_multiplier = 4.0")
     await coord_conn.execute("SET LOCAL enable_mergejoin = off")
     await coord_conn.execute("SET LOCAL enable_nestloop = off")
-    has_orphan_score = bool(
+    return bool(
         await coord_conn.fetchval(
-            f"SELECT EXISTS (SELECT 1 FROM {tables.db_schema}.{tables.load_table} AS s "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {tables.db_schema}.{tables.compact_table} AS c "
+            f"SELECT EXISTS (SELECT 1 FROM {db_schema}.{load_table} AS s "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {db_schema}.{target_table} AS c "
             "WHERE c.location_key = s.location_key))"
         )
     )
-    if has_orphan_score:
+
+
+async def _finalize_and_swap_compact_score_stage(coord_conn: Any, tables: _ScoreRewriteTables) -> None:
+    await coord_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
+    await coord_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+    await coord_conn.execute(f"ALTER TABLE {tables.db_schema}.{tables.compact_table} ADD PRIMARY KEY (location_key)")
+    await coord_conn.execute(f"ANALYZE {tables.db_schema}.{tables.compact_table}")
+    if await _has_orphan_score_rows(coord_conn, tables.db_schema, tables.load_table, tables.compact_table):
         raise RuntimeError("Corroboration score apply found orphan location_key rows absent from stage.")
     await coord_conn.execute(f"LOCK TABLE {tables.db_schema}.{tables.stage_table} IN ACCESS EXCLUSIVE MODE NOWAIT")
     await coord_conn.execute(f"DROP TABLE {tables.db_schema}.{tables.stage_table} RESTRICT")
@@ -1452,6 +1447,7 @@ class ScoreApplyOutcome:
     """Result metadata from applying Rust corroboration score files."""
 
     virtual_only_scores_enforced: bool = False
+    deferred_score_table: str | None = None
 
 
 async def apply_scores_to_stage_fast(
@@ -1465,7 +1461,7 @@ async def apply_scores_to_stage_fast(
     affected_group_table: str | None = None,
     enforce_virtual_only: bool = False,
 ) -> ScoreApplyOutcome:
-    """Apply Rust corroboration score files via zero-bloat fresh-stage rewrite or tuned UPDATE."""
+    """Apply Rust corroboration score files via zero-bloat rewrite or tuned UPDATE."""
     requested_workers = max(1, min(16, _DEFAULT_MAX_APPLY_WORKERS))
     worker_budget = min(
         _pool_worker_budget(database, requested_workers), max(0, _available_pool_connections(database) - 1)
@@ -1474,6 +1470,7 @@ async def apply_scores_to_stage_fast(
         async with database.acquire_driver() as probe_conn:
             stage_columns = await _stage_rewrite_columns(probe_conn, db_schema, stage_table)
         if stage_columns is not None:
+            virtual_enforced = enforce_virtual_only and "is_telehealth_only" in stage_columns
             await _rewrite_fresh_stage_with_scores(
                 database,
                 db_schema,
@@ -1484,9 +1481,7 @@ async def apply_scores_to_stage_fast(
                 worker_budget=worker_budget,
                 enforce_virtual_only=enforce_virtual_only,
             )
-            return ScoreApplyOutcome(
-                virtual_only_scores_enforced=enforce_virtual_only and "is_telehealth_only" in stage_columns
-            )
+            return ScoreApplyOutcome(virtual_only_scores_enforced=virtual_enforced)
     await _apply_scores_via_temp_update(
         database,
         db_schema,

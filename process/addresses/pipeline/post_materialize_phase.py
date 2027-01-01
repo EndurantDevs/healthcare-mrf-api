@@ -7,7 +7,7 @@ import asyncio
 import os
 from typing import Any
 
-from db.models import EntityAddressUnified
+from db.models import EntityAddressEvidence, EntityAddressUnified
 from db.models import db as default_db
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
@@ -26,6 +26,7 @@ from process.addresses.constants import (
     DEFAULT_EVIDENCE_SHARDS,
     _SupportStagePlan,
 )
+from process.addresses.pipeline import evidence_fast
 from process.addresses.pipeline.enrichment_sql import inference_sql
 from process.addresses.pipeline.evidence_sql import (
     apply_multi_source_evidence_sql,
@@ -443,57 +444,134 @@ async def _cleanup_post_support_stages(state: PipelineRunState) -> None:
         await preparation_admission.drop_stage(state.db_schema, state.affected_group_table)
 
 
-async def _populate_support_stages_and_cleanup(state: PipelineRunState) -> None:
-    corroboration_fn = unified_override("_run_payer_corroboration_phase", run_payer_corroboration_phase)
-    with named_source_editions.address_editions(state.editions):
-        await corroboration_fn(
-            state.db_schema,
-            state.stage_table,
-            available=state.available_relation_map,
-            is_address_canon_available=state.is_address_canon_available,
-            affected_group_table=state.affected_group_table if state.is_partial_provider_directory_refresh else None,
-            context=state.context,
-            run_id=state.run_id,
-        )
-    await phone_consensus.reconcile_stage_cross_role_phones(
-        unified_module(),
+async def _finalize_overlapped_evidence_counts(
+    state: PipelineRunState,
+    overlapped_evidence: evidence_fast.OverlappedEvidenceHandle,
+    support_counts: dict[str, int],
+    *,
+    populate_fn: Any,
+    node_id: str | None,
+) -> None:
+    evidence_rows = await overlapped_evidence.task
+    if evidence_rows is not None:
+        support_counts[EntityAddressEvidence.__tablename__] = int(evidence_rows)
+        state.context["evidence_stage_indexed"] = True
+        return
+    state.context.pop("evidence_stage_prepopulated", None)
+    evidence_only_map = {EntityAddressEvidence: state.support_stage_class_map[EntityAddressEvidence]}
+    fallback_counts = await populate_fn(
         state.db_schema,
         state.stage_table,
-        raw_table=state.raw_table,
-        context=state.context,
+        evidence_only_map,
+        plan=_SupportStagePlan(
+            source_run_id=state.import_date,
+            node_id=node_id,
+            raw_table=state.raw_table,
+            build_network_bridge=False,
+            available=state.available_relation_map,
+            affected_group_table=None,
+            copy_unaffected_bridges=False,
+        ),
         run_id=state.run_id,
+        context=state.context,
     )
-    node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
+    support_counts.update(fallback_counts)
+
+
+async def _populate_support_stages(
+    state: PipelineRunState,
+    overlapped_evidence: evidence_fast.OverlappedEvidenceHandle | None,
+    *,
+    node_id: str | None,
+) -> dict[str, int]:
     cached_support_counts = state.context.get("support_counts")
     if state.serving_only_refresh:
-        support_counts: dict[str, int] = {}
         state.context["support_stage_populated"] = False
         state.context["support_stage_skipped"] = True
-        state.context["support_counts"] = support_counts
-    elif state.context.get("support_stage_populated") and isinstance(cached_support_counts, dict):
-        support_counts = {str(key): int(cached_count) for key, cached_count in cached_support_counts.items()}
-    else:
-        populate_fn = unified_override("_populate_support_stage_tables", populate_support_stage_tables)
-        support_counts = await populate_fn(
-            state.db_schema,
-            state.stage_table,
-            state.support_stage_class_map,
-            plan=_SupportStagePlan(
-                source_run_id=state.import_date,
-                node_id=node_id,
-                raw_table=None if state.partial_source_refresh else state.raw_table,
-                build_network_bridge=state.should_build_network_bridge,
-                available=state.available_relation_map,
-                affected_group_table=None,
-                copy_unaffected_bridges=True,
-            ),
-            run_id=state.run_id,
+        state.context["support_counts"] = {}
+        return {}
+    if state.context.get("support_stage_populated") and isinstance(cached_support_counts, dict):
+        return {str(key): int(cached_count) for key, cached_count in cached_support_counts.items()}
+    populate_fn = unified_override("_populate_support_stage_tables", populate_support_stage_tables)
+    support_counts = await populate_fn(
+        state.db_schema,
+        state.stage_table,
+        state.support_stage_class_map,
+        plan=_SupportStagePlan(
+            source_run_id=state.import_date,
+            node_id=node_id,
+            raw_table=None if state.partial_source_refresh else state.raw_table,
+            build_network_bridge=state.should_build_network_bridge,
+            available=state.available_relation_map,
+            affected_group_table=None,
+            copy_unaffected_bridges=True,
+        ),
+        run_id=state.run_id,
+        context=state.context,
+    )
+    if overlapped_evidence is not None:
+        await _finalize_overlapped_evidence_counts(
+            state, overlapped_evidence, support_counts, populate_fn=populate_fn, node_id=node_id
+        )
+    state.context["support_stage_populated"] = True
+    state.context["support_counts"] = support_counts
+    return support_counts
+
+
+async def _populate_support_stages_and_cleanup(state: PipelineRunState) -> None:
+    node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
+    cached_support_counts = state.context.get("support_counts")
+    should_overlap_evidence = (
+        not state.serving_only_refresh
+        and not state.partial_source_refresh
+        and not (state.context.get("support_stage_populated") and isinstance(cached_support_counts, dict))
+        and bool(state.raw_table)
+    )
+    overlapped_evidence = (
+        evidence_fast.start_overlapped_evidence_task(
+            unified_module(),
+            db_schema=state.db_schema,
+            raw_table=state.raw_table,
+            support_stage_class_map=state.support_stage_class_map,
+            source_run_id=state.import_date,
+            node_id=node_id,
             context=state.context,
         )
-        state.context["support_stage_populated"] = True
-        state.context["support_counts"] = support_counts
-    state.support_counts_by_kind = support_counts
-    await _cleanup_post_support_stages(state)
+        if should_overlap_evidence
+        else None
+    )
+    try:
+        corroboration_fn = unified_override("_run_payer_corroboration_phase", run_payer_corroboration_phase)
+        with named_source_editions.address_editions(state.editions):
+            await corroboration_fn(
+                state.db_schema,
+                state.stage_table,
+                available=state.available_relation_map,
+                is_address_canon_available=state.is_address_canon_available,
+                affected_group_table=(
+                    state.affected_group_table if state.is_partial_provider_directory_refresh else None
+                ),
+                context=state.context,
+                run_id=state.run_id,
+            )
+        await phone_consensus.reconcile_stage_cross_role_phones(
+            unified_module(),
+            state.db_schema,
+            state.stage_table,
+            raw_table=state.raw_table,
+            context=state.context,
+            run_id=state.run_id,
+        )
+        await evidence_fast.wait_for_raw_read_release(overlapped_evidence)
+        if overlapped_evidence is not None:
+            state.context["evidence_stage_prepopulated"] = True
+        state.support_counts_by_kind = await _populate_support_stages(state, overlapped_evidence, node_id=node_id)
+        await _cleanup_post_support_stages(state)
+    except BaseException:
+        await evidence_fast.cancel_overlapped_evidence(overlapped_evidence)
+        raise
+    finally:
+        state.context.pop("evidence_stage_prepopulated", None)
 
 
 async def _compact_hot_row_source_record_ids(state: PipelineRunState) -> None:
@@ -743,20 +821,35 @@ async def finalize_replacement_stage(state: PipelineRunState, replacement_plan: 
         )
 
 
+async def _prepare_remaining_support_indexes(state: PipelineRunState) -> None:
+    """Build support stage indexes for any tables not already indexed during overlapped evidence loading."""
+    if (
+        state.ctx["context"].get("support_stage_indexes_prepared")
+        or state.context.get("partial_support_patch_publish")
+        or state.serving_only_refresh
+    ):
+        return
+    remaining_support_classes = (
+        {
+            model: stage_cls
+            for model, stage_cls in state.support_stage_class_map.items()
+            if model is not EntityAddressEvidence
+        }
+        if state.context.get("evidence_stage_indexed")
+        else state.support_stage_class_map
+    )
+    await unified_override("_create_support_stage_indexes", create_support_stage_indexes)(
+        remaining_support_classes,
+        state.db_schema,
+        context=state.context,
+        run_id=state.run_id,
+    )
+    state.context["support_stage_indexes_prepared"] = True
+
+
 async def finalize_pipeline_run(state: PipelineRunState) -> None:
     """Build support stage indexes, record summary counts, emit progress, and log completion."""
-    if (
-        not state.ctx["context"].get("support_stage_indexes_prepared")
-        and not state.context.get("partial_support_patch_publish")
-        and not state.serving_only_refresh
-    ):
-        await unified_override("_create_support_stage_indexes", create_support_stage_indexes)(
-            state.support_stage_class_map,
-            state.db_schema,
-            context=state.context,
-            run_id=state.run_id,
-        )
-        state.context["support_stage_indexes_prepared"] = True
+    await _prepare_remaining_support_indexes(state)
 
     should_compute_counts = unified_override(
         "_should_compute_final_summary_counts", should_compute_final_summary_counts
