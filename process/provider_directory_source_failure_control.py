@@ -38,13 +38,13 @@ from process import trinity_health_michigan_directory_capture as trinity_health_
 from process import truassure_dental_directory_capture as truassure_dental
 from process import uha_directory_capture as uha
 from process import united_concordia_dental_directory_capture as united_concordia_dental
-from process import unum_vision_directory_capture as unum_vision
 from process import valenz_health_directory_capture as valenz_health
 from process import vba_vision_directory_capture as vba_vision
 from process import vision_care_direct_directory_capture as vision_care_direct
 from process import willamette_dental_directory_capture as willamette_dental
 from process import zelis_directory_capture as zelis
 from process.clover_health_directory_integration import CLOVER_ADAPTERS
+from process.importers.provider_directory.unum_vision import capture as unum_vision
 from process.provider_directory_fetch_types import empty_capture_retry_matches
 from process.provider_directory_generic_source_policy import bound_publisher, source_transaction
 from process.provider_directory_source_storage_binding import require_storage_schema

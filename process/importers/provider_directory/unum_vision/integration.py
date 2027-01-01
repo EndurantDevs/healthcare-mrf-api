@@ -4,7 +4,7 @@
 from functools import partial
 
 from process import provider_directory_locator_integration as shared
-from process import unum_vision_directory_capture as capture
+from process.importers.provider_directory.unum_vision import capture as capture
 
 SOURCE_ID = capture.SOURCE_ID
 ENDPOINT_SCOPE = capture.ENDPOINT_SCOPE

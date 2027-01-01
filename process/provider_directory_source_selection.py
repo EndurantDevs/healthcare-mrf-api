@@ -95,7 +95,6 @@ from process import trinity_health_michigan_directory_integration as trinity_hea
 from process import truassure_dental_directory_integration as truassure_dental_directory
 from process import uha_directory_integration as uha_directory
 from process import united_concordia_dental_directory_integration as united_concordia_dental_directory
-from process import unum_vision_directory_integration as unum_vision_directory
 from process import valenz_health_directory_integration as valenz_health_directory
 from process import vba_vision_directory_integration as vba_vision_directory
 from process import vision_care_direct_directory_integration as vision_care_direct_directory
@@ -103,6 +102,7 @@ from process import vsp_directory_integration as vsp_directory
 from process import willamette_dental_directory_integration as willamette_dental_directory
 from process import zelis_directory_integration as zelis_directory
 from process.clover_health_directory_integration import CLOVER_ADAPTERS
+from process.importers.provider_directory.unum_vision import integration as unum_vision_directory
 from process.provider_roster_directory_integration import ROSTER_ADAPTERS
 
 QUALIFICATION_API_BASE = contextvars.ContextVar("provider_directory_qualification_api_base", default=None)

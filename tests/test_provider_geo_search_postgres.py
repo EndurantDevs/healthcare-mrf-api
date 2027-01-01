@@ -1168,7 +1168,7 @@ async def test_shared_price_card_from_published_unplaced_office(geo_db, monkeypa
     """Read an unplaced service office through the real builder, factor membership and address evidence."""
     from api import plan_pricing_projection_contract as contract
     from api import ptg2_serving as serving
-    from api.plan_pricing_geographic_cards import geographic_cards
+    from api.plan_pricing.geographic.cards import geographic_cards
     from api.plan_pricing_shared_providers import shared_geo_search
     from api.plan_pricing_shared_state import _StateWalk
     from tests.plan_pricing_geographic_factors_postgres_cases import _install_factors

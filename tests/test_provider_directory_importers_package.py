@@ -522,3 +522,22 @@ def test_provider_directory_fhir_exposes_every_literal_monolith_compat_seam() ->
     missing_seams = sorted(name for name in seam_targets - builtin_seams if not hasattr(importer, name))
     assert not missing_seams, f"Missing monolith compat seams on facade: {missing_seams[:20]}"
     assert len(seam_targets) >= 2000
+
+
+def test_provider_directory_package_lazy_exports_and_dir_parity() -> None:
+    """Package root exposes all lazy exports via __getattr__ and __dir__."""
+    package_root = importlib.import_module("process.importers.provider_directory")
+    exported_names = set(dir(package_root))
+    assert set(package_root.__all__).issubset(exported_names)
+    assert "ProviderDirectoryFhirCommandOptions" in exported_names
+    assert "bind_command_signature" in exported_names
+
+    sql_templates = package_root.__getattr__("sql_templates")
+    assert sql_templates is importlib.import_module("process.importers.provider_directory.sql_templates")
+
+    bind_signature = package_root.__getattr__("bind_command_signature")
+    options_mod = importlib.import_module("process.importers.provider_directory.options")
+    assert bind_signature is options_mod.bind_command_signature
+
+    with pytest.raises(AttributeError, match="has no attribute '_nonexistent_provider_directory_export'"):
+        _ = package_root._nonexistent_provider_directory_export

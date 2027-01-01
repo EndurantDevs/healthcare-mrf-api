@@ -7,11 +7,11 @@ import pytest
 from sanic.exceptions import InvalidUsage
 from sanic.request.parameters import RequestParameters
 
-from api import plan_pricing_geographic_cards as cards
-from api import plan_pricing_geographic_factors as factors
 from api import plan_pricing_projection_read as reader
 from api import ptg2_serving as serving
 from api.endpoint import pricing
+from api.plan_pricing.geographic import cards as cards
+from api.plan_pricing.geographic import factors as factors
 from api.plan_pricing_projection_contract import FACTOR_CONTRACT, PlanPricingProjectionUnsupported
 from tests.ptg2_factorized_card_support import factorized_selection
 from tests.test_plan_pricing_state_scan import _args as state_args

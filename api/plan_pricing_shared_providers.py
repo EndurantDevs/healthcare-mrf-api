@@ -11,7 +11,7 @@ from api import plan_pricing_projection_contract as contract
 from api import provider_geo_search
 from api.address_score_filter import parse_min_address_score
 from api.network_address_scope import current_network_address_scope, scoped_address_parameters
-from api.plan_pricing_geographic_membership import check_bound, positions
+from api.plan_pricing.geographic.membership import check_bound, positions
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable, PlanPricingProjectionUnsupported
 from api.plan_pricing_projection_factor_storage import factor_schema
 from api.plan_pricing_projection_source import (
@@ -104,7 +104,7 @@ def _contains(members, values):
 
 async def shared_area_cells(session, search, projection_id, cells, ordinals, args):
     """Return {npi: requested-cell bitmask} for plan members with an eligible office in the requested ZIPs."""
-    from api.plan_pricing_geographic_factors import _MAX_PROVIDER_CELLS
+    from api.plan_pricing.geographic.factors import _MAX_PROVIDER_CELLS
 
     eligibility, parameter_by_name = shared_eligibility(args)
     npis, zips = (
@@ -261,7 +261,7 @@ async def _admit_priced_offices(session, offices, prices, selected, *, floor=0):
 
 async def _nearest_priced(session, prices, schema, statement, parameter_by_name, window, *, floor=0):
     """Keep the first eligible office per provider across batches until lookahead or radius exhaustion."""
-    from api.plan_pricing_geographic_factors import _MAX_PROVIDER_CELLS, _read_member_vectors
+    from api.plan_pricing.geographic.factors import _MAX_PROVIDER_CELLS, _read_member_vectors
 
     scan, scanned = _FIRST_SCAN, 0
     checked_npis, priced = set(), {}
@@ -317,7 +317,7 @@ async def _center_parameters(session, args):
 
 async def nearest_cards(session, selection, identity, ordinals, args, window):
     """Return (candidate selection, cards) for the nearest priced plan members, or None without a shared table."""
-    from api.plan_pricing_geographic_factors import priced_bindings
+    from api.plan_pricing.geographic.factors import priced_bindings
     from api.ptg2_serving import _FactorizedCardCandidateSelection
 
     search = await shared_geo_search(session)

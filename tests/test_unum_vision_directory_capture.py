@@ -10,9 +10,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from process.unum_vision_directory_capture import acquire_directory, load_plan, prepare_capture
-from process.unum_vision_directory_contract import UnumVisionDirectoryError
-from process.unum_vision_directory_planner import OffPlanPoint, build_cover_cell
+from process.importers.provider_directory.unum_vision.capture import acquire_directory, load_plan, prepare_capture
+from process.importers.provider_directory.unum_vision.contract import UnumVisionDirectoryError
+from process.importers.provider_directory.unum_vision.planner import OffPlanPoint, build_cover_cell
 
 
 class _FakeContent:
@@ -493,8 +493,8 @@ async def test_prepare_capture_rebuilds_when_telemetry_missing(tmp_path):
 async def test_proxy_deferral_uses_real_source_proxy_binding(monkeypatch):
     """Defer transient proxy failures using the exact SourceProxyBinding(proxy_id, iso_z) contract."""
     from process.ext import source_http_proxy as proxy
-    from process.unum_vision_directory_contract import ENDPOINT_SCOPE, SOURCE_ID
-    from process.unum_vision_directory_http import UnumVisionHTTP
+    from process.importers.provider_directory.unum_vision.contract import ENDPOINT_SCOPE, SOURCE_ID
+    from process.importers.provider_directory.unum_vision.http import UnumVisionHTTP
 
     policy_by_field = {
         "version": 1,
@@ -543,7 +543,7 @@ async def test_proxy_deferral_uses_real_source_proxy_binding(monkeypatch):
 @pytest.mark.asyncio
 async def test_401_invalidates_and_refreshes_access_token():
     """Invalidate the cached token on HTTP 401 so the retry uses a freshly minted token."""
-    from process.unum_vision_directory_http import UnumVisionHTTP
+    from process.importers.provider_directory.unum_vision.http import UnumVisionHTTP
 
     binding = _FakeProxyBinding()
     token_calls = [0]
@@ -575,8 +575,8 @@ async def test_401_invalidates_and_refreshes_access_token():
 @pytest.mark.asyncio
 async def test_http_records_healthy_and_throttle_aimd_outcomes_and_full_budget():
     """Report BeamAdaptiveSlots outcome names cleanly and size the default request budget for full sweeps."""
-    from process.unum_vision_directory_contract import MAX_ORIGIN_REQUESTS
-    from process.unum_vision_directory_http import UnumVisionHTTP
+    from process.importers.provider_directory.unum_vision.contract import MAX_ORIGIN_REQUESTS
+    from process.importers.provider_directory.unum_vision.http import UnumVisionHTTP
 
     binding = _FakeProxyBinding()
     member_attempts = [0]

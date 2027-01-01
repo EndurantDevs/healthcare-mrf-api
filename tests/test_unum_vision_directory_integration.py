@@ -15,7 +15,7 @@ from api import provider_directory_sources as catalog
 from process import provider_directory_source_failure_control as failure_control
 from process import provider_directory_source_proxy as proxy
 from process import provider_directory_source_selection as selection
-from process import unum_vision_directory_integration as unum_vision
+from process.importers.provider_directory.unum_vision import integration as unum_vision
 
 directory = import_module("process.provider_directory_fhir")
 
