@@ -511,3 +511,92 @@ def test_published_layout_binds_declared_network_search(published_entry, network
         serving["network_search"] = network_search
     layout = published.published_network_layout(candidate)
     assert layout.network_search == (layout.geo_search if network_search is True else None)
+
+
+def _rev2_address_artifact_doc(retained_name: str):
+    from process import network_address_artifact as artifact
+
+    authority = {
+        "local_lineage_id": "00000000-0000-0000-0000-000000000001",
+        "local_generation": 12,
+        "origin_lineage_id": "00000000-0000-0000-0000-000000000001",
+        "origin_generation": 12,
+        "published_at": "2026-01-01T00:00:00Z",
+    }
+    doc = {
+        "contract": artifact.CONTRACT,
+        "revision": 2,
+        "namespace": {"name": "mrf"},
+        "table": {"schema_name": "mrf", "table_name": "entity_address_unified"},
+        "retained_table": {"schema_name": "mrf", "table_name": retained_name},
+        "authority": authority,
+        "generation_id": artifact._digest(authority),
+        "alias_generation": 1,
+    }
+    doc["descriptor_sha256"] = artifact._digest(doc)
+    return doc
+
+
+def _retained_source_base_candidate(published_entry, retained_name: str):
+    from process.network_geo_search import TABLE, _digest
+
+    doc = _rev2_address_artifact_doc(retained_name)
+    candidate = _candidate(published_entry)
+    candidate["validation_json"]["address_source"] = {
+        "schema_name": "mrf",
+        "table_name": "entity_address_unified",
+        "generation_id": doc["generation_id"],
+    }
+    serving = candidate["validation_json"]["serving_readiness"]
+    serving["address_artifact"] = doc
+    geo_search = {
+        "contract": "network_geo_search.postgres.v1",
+        "scope": {
+            key: candidate[key] for key in ("dataset_id", "schema_id", "producer_id", "candidate_id", "schema_name")
+        },
+        "table_name": TABLE,
+        "row_count": 1,
+        "sources": {
+            "base": {"schema_name": "mrf", "table_name": retained_name},
+            "custom": None,
+            "ref_map": {"schema_name": candidate["schema_name"], "table_name": "network_slice_ref"},
+            "artifacts": [{"candidate_id": candidate["candidate_id"], "schema_name": candidate["schema_name"]}],
+        },
+        "indexes": [{"name": TABLE + suffix, "definition": "example definition"} for suffix in ("_pkey", "_gn")],
+    }
+    geo_search["sha256"] = _digest(geo_search)
+    serving["geo_search"] = geo_search
+    return candidate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_current_live", [True, False])
+async def test_retained_source_base_resolves_to_live_heap_when_current(published_entry, is_current_live):
+    """Resolve a rev-2 retained geo_search base back to the live heap when that edition is current."""
+    from process.network_compact_layout import CompactAddressRelation
+
+    retained_name = "entity_address_unified_retained_000000000000000000000001"
+    candidate = _retained_source_base_candidate(published_entry, retained_name)
+    assert published.published_network_layout(candidate).base == CompactAddressRelation("mrf", retained_name)
+
+    _store(published_entry, candidate)
+    published_entry["address_heap"] = json.dumps(
+        {"authority": True, "live": True, "current": is_current_live, "retained": not is_current_live}
+    )
+    connection = _connection(published_entry)
+    manifest, _approved, _relation = await published.read_published_api_pin(connection, 7, "example_control")
+    expected_table = "entity_address_unified" if is_current_live else retained_name
+    assert manifest.compact_layout.base == CompactAddressRelation("mrf", expected_table)
+    assert manifest.address_relation == CompactAddressRelation("mrf", expected_table)
+
+
+def test_pinned_address_columns_sql_handles_retained_to_live_fallback():
+    """Verify pinned address-column SQL falls back to the live table when a rev-2 retained table is absent."""
+    from process import network_serving_read
+
+    sql = network_serving_read._pinned_address_columns_sql()
+    assert (
+        "to_regclass(format('%I.%I',candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,schema_name}'"
+        in sql
+    )
+    assert "IS NULL AND to_regclass(" in sql

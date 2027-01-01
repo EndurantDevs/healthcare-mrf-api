@@ -192,7 +192,25 @@ def _bind_layout_extensions(layout, schema, serving, search, *, geo_search_npi_c
     return layout
 
 
-def published_network_layout(candidate, *, retained_base_name=None, geo_search_npi_current: bool = False):
+def _artifact_retained_base(artifact, default_schema: str):
+    """Return the declared rev-2 retained base table relation when present on the address artifact."""
+    retained_ref = artifact.get("retained_table")
+    if type(retained_ref) is not dict or not isinstance(retained_ref.get("table_name"), str):
+        return None
+    schema_name = retained_ref.get("schema_name")
+    return CompactAddressRelation(
+        schema_name if isinstance(schema_name, str) and schema_name else default_schema,
+        retained_ref["table_name"],
+    )
+
+
+def published_network_layout(
+    candidate,
+    *,
+    retained_base_name=None,
+    geo_search_npi_current: bool = False,
+    is_base_resolved: bool = False,
+):
     """Decode the published layout while accepting historical metadata's extra fields."""
     if candidate["validation_json"] is None:
         return None
@@ -210,6 +228,7 @@ def published_network_layout(candidate, *, retained_base_name=None, geo_search_n
     artifact_base = CompactAddressRelation(
         namespace.get("name", address["schema_name"]), table.get("table_name", table.get("name", address["table_name"]))
     )
+    artifact_retained = _artifact_retained_base(artifact, artifact_base.schema_name)
     if type(sources_by_kind) is dict:
         base = _named_relation(sources_by_kind["base"])
         custom = None if sources_by_kind.get("custom") is None else _named_relation(sources_by_kind["custom"])
@@ -219,9 +238,14 @@ def published_network_layout(candidate, *, retained_base_name=None, geo_search_n
         carriers = report.get("compact_address_carriers") or {}
         has_custom = direct.get("custom_pair_count", 0) > 0 or carriers.get("materialized_address_rows", 0) > 0
         custom = CompactAddressRelation(schema, "entity_address_unified") if has_custom else None
-    if retained_base_name is not None and base == artifact_base:
+    if retained_base_name is not None and (base == artifact_base or base == artifact_retained):
         # A pinned generation keeps reading the heap that rotation retained for it.
         base = CompactAddressRelation(base.schema_name, retained_base_name)
+    elif (
+        is_base_resolved and retained_base_name is None and artifact_retained is not None and base == artifact_retained
+    ):
+        # A generation built after source rotation reads the live heap on nodes where that edition is still current.
+        base = artifact_base
     edges = tuple(
         CompactEdgeArtifact(artifact["candidate_id"], artifact["schema_name"]) for artifact in serving["edge_artifacts"]
     )
@@ -283,10 +307,11 @@ async def pinned_candidate_layout(connection, candidate):
     return published_network_layout(
         candidate_by_field,
         retained_base_name=await _rotated_base_name(connection, {"candidate_json": candidate_by_field}),
+        is_base_resolved=True,
     )
 
 
-def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=None):
+def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=None, is_base_resolved: bool = False):
     if entry is None:
         raise NetworkServingReadUnavailable("Published network generation is unavailable")
     candidate = _object(entry["candidate_json"])
@@ -294,7 +319,10 @@ def _decode_published_pin(entry, schema, *, approved=True, retained_base_name=No
     manifest = _pinned_manifest(
         entry,
         layout=published_network_layout(
-            candidate, retained_base_name=retained_base_name, geo_search_npi_current=npi_current
+            candidate,
+            retained_base_name=retained_base_name,
+            geo_search_npi_current=npi_current,
+            is_base_resolved=is_base_resolved,
         ),
     )
     if not approved:
@@ -336,7 +364,11 @@ async def read_published_api_pin(connection, generation_id, schema, *, approved=
         raise
     # Publication refuses row filtered address heaps and they stay frozen, so reads need no re-check.
     return _decode_published_pin(
-        entry, schema, approved=approved, retained_base_name=await _rotated_base_name(connection, entry)
+        entry,
+        schema,
+        approved=approved,
+        retained_base_name=await _rotated_base_name(connection, entry),
+        is_base_resolved=True,
     )
 
 
