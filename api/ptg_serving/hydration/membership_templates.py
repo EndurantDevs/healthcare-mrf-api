@@ -200,7 +200,10 @@ _MEMBERSHIP_ZCTA_NPI_SQL = (
     ) hit
     LIMIT :probe_limit_plus_one
 ), ring1_stats AS MATERIALIZED (
-    SELECT COUNT(*)::bigint AS hit_count FROM ring1_assured
+    SELECT
+        COUNT(*)::bigint AS hit_count,
+        COALESCE(jsonb_object_agg(npi::text, true), '{{}}'::jsonb) AS npi_map
+    FROM ring1_assured
 ), ring2_distinct AS MATERIALIZED (
     SELECT zin.npi, ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips
     FROM (
@@ -221,7 +224,7 @@ _MEMBERSHIP_ZCTA_NPI_SQL = (
       ON sc.snapshot_key = :shared_snapshot_key
      AND sc.npi = d.npi
     WHERE ({sc_provider_filter_sql})
-      AND NOT EXISTS (SELECT 1 FROM ring1_assured r1 WHERE r1.npi = d.npi)
+      AND NOT ((SELECT npi_map FROM ring1_stats) ? d.npi::text)
 ), ring2_assured AS MATERIALIZED (
     SELECT c.npi
     FROM ring2_candidates c
@@ -295,7 +298,10 @@ _MEMBERSHIP_ZCTA_FILTERED_PROJECTED_ASSURANCE_CTES_SQL = """filtered_addrs AS MA
       AND geo_evidence_source_id = {geo_evidence_nppes}
     LIMIT :probe_limit_plus_one
 ), nppes_stats AS MATERIALIZED (
-    SELECT COUNT(*)::bigint AS hit_count FROM nppes_assured
+    SELECT
+        COUNT(*)::bigint AS hit_count,
+        COALESCE(jsonb_object_agg(npi::text, true), '{{}}'::jsonb) AS npi_map
+    FROM nppes_assured
 ), fallback_candidates AS MATERIALIZED (
     SELECT DISTINCT
         addr.npi,
@@ -310,7 +316,7 @@ _MEMBERSHIP_ZCTA_FILTERED_PROJECTED_ASSURANCE_CTES_SQL = """filtered_addrs AS MA
           addr.geo_assurance_version = {geo_assurance_version}
           AND addr.geo_evidence_source_id = {geo_evidence_nppes}
       )
-      AND NOT EXISTS (SELECT 1 FROM nppes_assured na WHERE na.npi = addr.npi)
+      AND NOT ((SELECT npi_map FROM nppes_stats) ? addr.npi::text)
 ), fallback_assured AS MATERIALIZED (
     SELECT DISTINCT addr.npi
     FROM fallback_candidates addr
@@ -326,24 +332,24 @@ _MEMBERSHIP_ZCTA_FILTERED_PROJECTED_ASSURANCE_CTES_SQL = """filtered_addrs AS MA
 _MEMBERSHIP_ZCTA_FILTERED_NPI_SQL = (
     "WITH "
     + _ELIGIBLE_ZIPS_CTE_SQL
-    + """, {eligible_zip_state_map_cte_sql}zip_candidates AS MATERIALIZED (
-    SELECT zin.npi, ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips
+    + """, {eligible_zip_state_map_cte_sql}scoped_candidates AS MATERIALIZED (
+    SELECT d.npi, d.matched_zips
     FROM (
-        SELECT addr.npi, addr.zip5
-        FROM eligible_zips ez
-        JOIN {address_table} addr ON addr.zip5 = ez.zip5
-        WHERE addr.npi IS NOT NULL
-          AND addr.type IN ('primary', 'secondary', 'practice', 'site')
-        OFFSET 0
-    ) zin
-    GROUP BY zin.npi
-), scoped_candidates AS MATERIALIZED (
-    SELECT zc.npi, zc.matched_zips
-    FROM zip_candidates zc
+        SELECT zin.npi, ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips
+        FROM (
+            SELECT addr.npi, addr.zip5
+            FROM eligible_zips ez
+            JOIN {address_table} addr ON addr.zip5 = ez.zip5
+            WHERE addr.npi IS NOT NULL
+              AND addr.type IN ('primary', 'secondary', 'practice', 'site')
+            OFFSET 0
+        ) zin
+        WHERE ({zin_provider_filter_sql})
+        GROUP BY zin.npi
+    ) d
     JOIN {npi_scope_table} sc
       ON sc.snapshot_key = :shared_snapshot_key
-     AND sc.npi = zc.npi
-    WHERE ({sc_provider_filter_sql})
+     AND sc.npi = d.npi
 ), {filtered_assurance_ctes_sql}combined_stats AS MATERIALIZED (
     SELECT COUNT(*)::bigint AS total_count FROM combined
 )

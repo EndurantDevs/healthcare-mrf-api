@@ -235,7 +235,8 @@ def test_candidate_and_zcta_sql_deduplicate_taxonomy_and_use_matched_zips():
     assert _can_use_zcta_reverse_npi_scan(query_ctx) is True
     zcta_sql = _membership_zcta_npi_sql(query_ctx)
     assert "ST_XMin" in zcta_sql and "ST_Centroid" not in zcta_sql
-    assert "zip_candidates AS MATERIALIZED" in zcta_sql
+    assert "scoped_candidates AS MATERIALIZED" in zcta_sql
+    assert "WHERE (zin.npi IN (SELECT npi FROM mrf.npi_taxonomy))" in zcta_sql
     assert "ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips" in zcta_sql
     assert "addr.zip5 = ANY(c.matched_zips)" in zcta_sql
     assert zcta_sql.count("mrf.npi_taxonomy") == 1  # single-ring filtered ZCTA scans taxonomy once
@@ -245,6 +246,7 @@ def test_candidate_and_zcta_sql_deduplicate_taxonomy_and_use_matched_zips():
     assert "zip_rank <= 12" in unfiltered_zcta_sql
     assert "ring1_distinct AS MATERIALIZED" in unfiltered_zcta_sql
     assert "ring2_distinct AS MATERIALIZED" in unfiltered_zcta_sql
+    assert "(SELECT npi_map FROM ring1_stats) ? d.npi::text" in unfiltered_zcta_sql
 
     cand_ctx = replace(query_ctx, parameter_map={"candidate_npis": [1001], "geo_min_lat": 41.5})
     cand_sql = _membership_candidate_npi_sql(cand_ctx)
@@ -978,6 +980,7 @@ def test_fenced_bbox_prepends_subplan_free_conjunct_and_filtered_zcta_splits_npp
         assert "filtered_addrs AS MATERIALIZED" in zcta_sql
         assert "nppes_assured AS MATERIALIZED" in zcta_sql
         assert "fallback_candidates AS MATERIALIZED" in zcta_sql
+        assert "(SELECT npi_map FROM nppes_stats) ? addr.npi::text" in zcta_sql
         assert "fallback_assured AS MATERIALIZED" in zcta_sql
         assert zcta_sql.count("mrf.npi_taxonomy") == 1
     finally:
