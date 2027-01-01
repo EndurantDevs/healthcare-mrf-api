@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from db.models.entity_address_unified import has_supported_address_storage_columns
 from process import address_corroboration_aliases as office_aliases
+from process import address_corroboration_rust_aliases as rust_aliases
 from process import address_corroboration_scoring as scoring
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_ordinary_preparation as ordinary_preparation
@@ -83,6 +84,7 @@ class _AliasPrefilterPlan:
     stage_table: str
     alias_config: office_aliases.AliasSqlConfig
     scope: str
+    rust_binary: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -113,6 +115,7 @@ class _ShardedJobContext:
     overlay_config: scoring.FhirOverlayExportConfig
     precompute: _CoordinatorPrecompute
     temp_dir: Path
+    rust_binary: Path | None = None
 
 
 def parse_copy_count(status: Any) -> int:
@@ -735,6 +738,25 @@ def _append_optional_export_jobs(
     return hospitals_path, npi_taxonomy_path
 
 
+def _build_alias_prefilter_plan(
+    ctx: _ShardedJobContext,
+    stage_range_count: int,
+) -> _AliasPrefilterPlan | None:
+    alias_config = getattr(ctx.config, "alias_config", None)
+    if alias_config is None or (stage_range_count <= 1 and ctx.rust_binary is None):
+        return None
+    scope = scoring._affected_npi_join_sql(
+        ctx.db_schema, alias_config.affected_group_table, "affected", "COALESCE(t.npi,t.inferred_npi)"
+    )
+    return _AliasPrefilterPlan(
+        db_schema=ctx.db_schema,
+        stage_table=ctx.stage_table,
+        alias_config=alias_config,
+        scope=scope,
+        rust_binary=ctx.rust_binary,
+    )
+
+
 def _build_sharded_jobs(
     ctx: _ShardedJobContext,
     ranges_by_stream: dict[str, list[tuple[int | None, int | None]]],
@@ -747,18 +769,7 @@ def _build_sharded_jobs(
     if alias_parallel_workers is None:
         alias_parallel_workers = max(0, min(8, _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS))
     resolved_alias_workers = alias_parallel_workers if len(ranges_by_stream["stage"]) > 1 else 0
-    alias_prefilter: _AliasPrefilterPlan | None = None
-    alias_config = getattr(ctx.config, "alias_config", None)
-    if alias_config is not None and len(ranges_by_stream["stage"]) > 1:
-        scope = scoring._affected_npi_join_sql(
-            ctx.db_schema, alias_config.affected_group_table, "affected", "COALESCE(t.npi,t.inferred_npi)"
-        )
-        alias_prefilter = _AliasPrefilterPlan(
-            db_schema=ctx.db_schema,
-            stage_table=ctx.stage_table,
-            alias_config=alias_config,
-            scope=scope,
-        )
+    alias_prefilter = _build_alias_prefilter_plan(ctx, len(ranges_by_stream["stage"]))
     jobs: list[_ExportJob] = [
         _ExportJob(
             "aliases",
@@ -768,7 +779,14 @@ def _build_sharded_jobs(
             alias_prefilter=alias_prefilter,
         )
     ]
-    stage_paths = _append_stage_export_jobs(ctx, ranges_by_stream["stage"], jobs)
+    preexported_stage_paths = tuple(getattr(ctx.config, "preexported_stage_paths", ()) or ())
+    preexported_rows = getattr(ctx.config, "preexported_stage_rows", None)
+    if preexported_stage_paths and ctx.config.affected_group_table is None:
+        stage_paths = preexported_stage_paths
+        initial_stage_rows = int(preexported_rows or 0)
+    else:
+        stage_paths = _append_stage_export_jobs(ctx, ranges_by_stream["stage"], jobs)
+        initial_stage_rows = 0
     fhir_sources_path, fhir_paths = _append_fhir_export_jobs(
         ctx, ranges_by_stream["fhir"], jobs, fhir_predicates=fhir_predicates
     )
@@ -782,7 +800,7 @@ def _build_sharded_jobs(
         issuer_parents_path=issuer_parents_path,
         hospitals_path=hospitals_path,
         aliases_path=aliases_path,
-        stage_rows=0,
+        stage_rows=initial_stage_rows,
         fhir_rows=0 if ctx.config.has_overlay else None,
         mrf_rows=0 if ctx.config.has_mrf_evidence else None,
         npi_taxonomy_path=npi_taxonomy_path,
@@ -806,41 +824,8 @@ async def _run_export_job(raw_conn: Any, job: _ExportJob) -> tuple[str, int]:
 
 
 async def _run_prefiltered_alias_export(worker_conn: Any, job: _ExportJob) -> tuple[str, int]:
-    """Run parallel-safe alias prefilter into temp tables before the recursive proof query."""
-    plan = job.alias_prefilter
-    assert plan is not None
-    suffix = uuid4().hex[:12]
-    cand_table = f"alias_cand_npis_{suffix}"
-    slice_table = f"alias_stage_slice_{suffix}"
-    parallel_workers = max(4, min(8, int(job.parallel_workers)))
-    await worker_conn.execute("SET LOCAL work_mem = '512MB'")
-    await worker_conn.execute("SET LOCAL jit = off")
-    await worker_conn.execute(f"SET LOCAL max_parallel_workers_per_gather = {parallel_workers}")
-    await worker_conn.execute(
-        office_aliases.prefilter_candidate_npis_sql(
-            plan.db_schema, plan.stage_table, plan.alias_config, plan.scope, cand_table
-        )
-    )
-    cand_count = int(await worker_conn.fetchval(f"SELECT COUNT(*) FROM pg_temp.{cand_table}") or 0)
-    if cand_count == 0:
-        job.output_path.write_bytes(b"")
-        return job.stream_name, 0
-    await worker_conn.execute(f"ANALYZE pg_temp.{cand_table}")
-    await worker_conn.execute(
-        office_aliases.prefilter_stage_slice_sql(
-            plan.db_schema, plan.stage_table, plan.alias_config, cand_table, slice_table
-        )
-    )
-    await worker_conn.execute(f"ANALYZE pg_temp.{slice_table}")
-    proof_query = office_aliases.select_aliases(
-        plan.db_schema,
-        plan.stage_table,
-        plan.alias_config,
-        "",
-        stage_relation=f"pg_temp.{slice_table}",
-    )
-    status = await worker_conn.copy_from_query(proof_query, output=str(job.output_path), format="text")
-    return job.stream_name, parse_copy_count(status)
+    """Delegate prefiltered alias export to the Rust-or-SQL prefilter runner."""
+    return await rust_aliases.run_prefiltered_alias_export(worker_conn, job)
 
 
 async def _run_snapshot_export_worker(
@@ -880,7 +865,7 @@ def _finalize_manifest_counts(
         issuer_parents_path=manifest.issuer_parents_path,
         hospitals_path=manifest.hospitals_path,
         aliases_path=manifest.aliases_path,
-        stage_rows=by_stream.get("stage", 0),
+        stage_rows=manifest.stage_rows if "stage" not in by_stream else by_stream["stage"],
         fhir_rows=by_stream.get("fhir", 0) if manifest.fhir_rows is not None else None,
         mrf_rows=by_stream.get("mrf", 0) if manifest.mrf_rows is not None else None,
         npi_taxonomy_path=manifest.npi_taxonomy_path,
@@ -976,10 +961,11 @@ async def _prepare_export_job_context(
     overlay_config: scoring.FhirOverlayExportConfig,
     temp_dir: Path,
     *,
-    min_pages: int,
-    shard_min_npis: int,
+    export_bounds: tuple[int, int],
+    rust_binary: Path | None = None,
 ) -> tuple[_ShardedJobContext, int]:
     """Precompute metadata and MRF sharding strategy under the active coordinator snapshot."""
+    min_pages, shard_min_npis = export_bounds
     base_precompute = await _precompute_coordinator_metadata(coord_conn, db_schema, config, overlay_config)
     mrf_pages, mrf_force_hash_join, mrf_prefer_index_scan = await _resolve_mrf_export_strategy(
         coord_conn, db_schema, config, min_pages=min_pages, shard_min_npis=shard_min_npis
@@ -991,7 +977,18 @@ async def _prepare_export_job_context(
         mrf_force_hash_join=mrf_force_hash_join,
         mrf_prefer_index_scan=mrf_prefer_index_scan,
     )
-    return _ShardedJobContext(db_schema, stage_table, config, overlay_config, precompute, temp_dir), mrf_pages
+    return (
+        _ShardedJobContext(
+            db_schema,
+            stage_table,
+            config,
+            overlay_config,
+            precompute,
+            temp_dir,
+            rust_binary=rust_binary,
+        ),
+        mrf_pages,
+    )
 
 
 def _export_settings(database: Any) -> tuple[int, int, int, int]:
@@ -1010,6 +1007,8 @@ async def export_corroboration_inputs_fast(
     config: Any,
     overlay_config: scoring.FhirOverlayExportConfig,
     temp_dir: Path,
+    *,
+    rust_binary: Path | None = None,
 ) -> CorroborationExportManifest:
     """Export all corroboration TSV inputs under one MVCC snapshot, sharding giant heaps in parallel."""
     min_pages, alias_parallel_workers, shard_min_npis, worker_budget = _export_settings(database)
@@ -1036,8 +1035,8 @@ async def export_corroboration_inputs_fast(
                 config,
                 overlay_config,
                 temp_dir,
-                min_pages=min_pages,
-                shard_min_npis=shard_min_npis,
+                export_bounds=(min_pages, shard_min_npis),
+                rust_binary=rust_binary,
             )
             if not use_parallel:
                 await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")

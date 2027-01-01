@@ -1302,6 +1302,25 @@ def _build_source_stats_entries(report_by_field: dict[str, Any]) -> list[dict[st
     return entries
 
 
+def _resolve_preexported_corrob_stage(
+    request: PayerCorroborationRequest,
+    availability: _CorroborationAvailability,
+) -> tuple[tuple[Any, ...], int | None]:
+    if not (
+        request.affected_group_table is None
+        and availability.has_entity_subtype_col
+        and getattr(availability, "has_stage_second_line_col", False)
+        and getattr(availability, "has_stage_telehealth_only_col", False)
+        and bool(getattr(availability, "has_npi_registry_dates", False))
+        == bool(request.context_by_key.get("rust_unified_corrob_has_npi_dates", False))
+    ):
+        return (), None
+    raw_paths = tuple(request.context_by_key.get("rust_unified_corrob_stage_paths") or ())
+    if raw_paths and all(path.exists() for path in raw_paths):
+        return raw_paths, request.context_by_key.get("rust_unified_corrob_stage_rows")
+    return (), None
+
+
 def _build_rust_corroboration_config(
     request: PayerCorroborationRequest,
     availability: _CorroborationAvailability,
@@ -1318,6 +1337,7 @@ def _build_rust_corroboration_config(
         and bool(request.context_by_key.get("publish_requested"))
         and not bool(request.context_by_key.get("test_mode"))
     )
+    preexported_paths, preexported_rows = _resolve_preexported_corrob_stage(request, availability)
     return payer_corroboration_rust.RustCorroborationConfig(
         has_overlay=availability.has_overlay,
         has_source=availability.has_source,
@@ -1352,6 +1372,8 @@ def _build_rust_corroboration_config(
         alias_config=_office_alias_config(request, availability),
         enforce_virtual_only_scores=getattr(availability, "has_stage_telehealth_only_col", False),
         defer_stage_rewrite=defer_stage_rewrite,
+        preexported_stage_paths=preexported_paths,
+        preexported_stage_rows=preexported_rows,
     )
 
 

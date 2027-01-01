@@ -1,0 +1,497 @@
+//! Native Rust streaming unified address materializer (`address_corroboration_score unify`).
+//!
+//! Eliminates `_raw` table writes, enrichment rewrites, `_raw` indexes, SQL aggregation,
+//! evidence scans, cross-role phone SQL, and coordinate backfill SQL in one streaming pass.
+
+pub mod aggregate;
+pub mod archive_index;
+pub mod bucket_codec;
+pub mod emitters;
+pub mod geohash;
+pub mod post_passes;
+pub mod raw_codec;
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::Mutex;
+
+use rayon::prelude::*;
+use serde::Serialize;
+use xxhash_rust::xxh3::xxh3_64;
+
+use crate::address_canon::decode_copy_field;
+use crate::address_corroboration_parallel_io::{
+    for_each_tsv_line, plan_tsv_chunks, LocalShardBuffers, ShardFilePool,
+};
+use crate::entity_address_pipeline::aggregate::aggregate_bucket_entries;
+use crate::entity_address_pipeline::archive_index::{AliasViolation, ArchiveIndex};
+use crate::entity_address_pipeline::bucket_codec::{read_bucket_entry, write_bucket_entry};
+use crate::entity_address_pipeline::emitters::{
+    write_corrob_stage_shard_tsv, write_evidence_shard_tsv, write_stage_shard_tsv,
+};
+use crate::entity_address_pipeline::geohash::parse_pg_timestamp_micros;
+use crate::entity_address_pipeline::post_passes::{
+    apply_post_passes_and_cluster_sort, BucketPassMetrics,
+};
+use crate::entity_address_pipeline::raw_codec::{
+    parse_and_enrich_source_line, CanonTupleKey, ParseLineOutcome, RawBucketEntry,
+    ALIAS_BASE_ADDRESS_VERSION_PREFIX,
+};
+
+pub const NON_PORTABLE_EXIT_CODE: i32 = 42;
+const MIN_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
+const LOCAL_FLUSH_BYTES: usize = 256 * 1024;
+
+struct UnifyCliArgs {
+    archive: Option<PathBuf>,
+    aliases: Option<PathBuf>,
+    alias_generation: i64,
+    sources: Vec<PathBuf>,
+    npi_dates: Option<PathBuf>,
+    work_dir: PathBuf,
+    stage_out_dir: PathBuf,
+    evidence_out_dir: Option<PathBuf>,
+    corrob_stage_out_dir: Option<PathBuf>,
+    stats_out: PathBuf,
+    source_run_id: String,
+    node_id: Option<String>,
+    freshness_cutoff: String,
+    compact_record_ids: bool,
+    buckets: usize,
+    threads: usize,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct UnifyStatsReport {
+    pub raw_rows: usize,
+    pub stage_rows: usize,
+    pub evidence_rows: usize,
+    pub corrob_stage_rows: usize,
+    pub cross_role_phone_rows: usize,
+    pub archive_same_key_coord_rows: usize,
+    pub archive_inherited_coord_rows: usize,
+    pub archive_ambiguous_coord_rows: usize,
+    pub same_provider_backfill_rows: usize,
+    pub invalid_coord_clear_rows: usize,
+    pub has_non_npi_provider_npi: bool,
+    pub alias_violation: Option<AliasViolation>,
+}
+
+fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
+    let mut archive = None;
+    let mut aliases = None;
+    let mut alias_generation = 0i64;
+    let mut sources = Vec::new();
+    let mut npi_dates = None;
+    let mut work_dir = None;
+    let mut stage_out_dir = None;
+    let mut evidence_out_dir = None;
+    let mut corrob_stage_out_dir = None;
+    let mut stats_out = None;
+    let mut source_run_id = String::new();
+    let mut node_id = None;
+    let mut freshness_cutoff = String::new();
+    let mut compact_record_ids = false;
+    let mut buckets = 32usize;
+    let mut threads = 8usize;
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let flag = args[idx].as_str();
+        let next_str = |pos: usize| -> Result<String, String> {
+            args.get(pos + 1)
+                .cloned()
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+        match flag {
+            "--archive" => {
+                archive = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--aliases" => {
+                aliases = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--alias-generation" => {
+                alias_generation = next_str(idx)?
+                    .parse()
+                    .map_err(|e| format!("bad generation: {e}"))?;
+                idx += 2;
+            }
+            "--source" => {
+                sources.push(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--npi-dates" => {
+                npi_dates = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--work-dir" => {
+                work_dir = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--stage-out-dir" => {
+                stage_out_dir = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--evidence-out-dir" => {
+                evidence_out_dir = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--corrob-stage-out-dir" => {
+                corrob_stage_out_dir = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--stats-out" => {
+                stats_out = Some(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--source-run-id" => {
+                source_run_id = next_str(idx)?;
+                idx += 2;
+            }
+            "--node-id" => {
+                node_id = Some(next_str(idx)?);
+                idx += 2;
+            }
+            "--freshness-cutoff" => {
+                freshness_cutoff = next_str(idx)?;
+                idx += 2;
+            }
+            "--compact-record-ids" => {
+                compact_record_ids = true;
+                idx += 1;
+            }
+            "--buckets" => {
+                buckets = next_str(idx)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad buckets: {e}"))?
+                    .clamp(1, 256);
+                idx += 2;
+            }
+            "--threads" => {
+                threads = next_str(idx)?
+                    .parse::<usize>()
+                    .map_err(|e| format!("bad threads: {e}"))?
+                    .clamp(1, 64);
+                idx += 2;
+            }
+            other => return Err(format!("unknown unify argument: {other}")),
+        }
+    }
+    Ok(UnifyCliArgs {
+        archive,
+        aliases,
+        alias_generation,
+        sources,
+        npi_dates,
+        work_dir: work_dir.ok_or("--work-dir is required")?,
+        stage_out_dir: stage_out_dir.ok_or("--stage-out-dir is required")?,
+        evidence_out_dir,
+        corrob_stage_out_dir,
+        stats_out: stats_out.ok_or("--stats-out is required")?,
+        source_run_id,
+        node_id,
+        freshness_cutoff,
+        compact_record_ids,
+        buckets,
+        threads,
+    })
+}
+
+fn load_npi_dates(path: Option<&Path>) -> io::Result<HashMap<i64, String>> {
+    let Some(file_path) = path else {
+        return Ok(HashMap::new());
+    };
+    let file = File::open(file_path)?;
+    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut map = HashMap::new();
+    for line_res in reader.lines() {
+        let line = line_res?;
+        if let Some((npi_s, date_s)) = line.split_once('\t')
+            && let Ok(npi) = npi_s.parse::<i64>()
+            && date_s != r"\N"
+            && let Some(decoded) = decode_copy_field(date_s)
+            && !decoded.is_empty()
+        {
+            map.insert(npi, decoded);
+        }
+    }
+    Ok(map)
+}
+
+fn bucket_for_entity(entity_type: &str, entity_id: &str, buckets: usize) -> usize {
+    let mut key = String::with_capacity(entity_type.len() + entity_id.len() + 1);
+    key.push_str(entity_type);
+    key.push('\x1f');
+    key.push_str(entity_id);
+    (xxh3_64(key.as_bytes()) as usize) % buckets
+}
+
+fn load_bucket_entries(path: &Path) -> io::Result<Vec<RawBucketEntry>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut entries = Vec::new();
+    while let Some(entry) = read_bucket_entry(&mut reader)? {
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+fn ingest_sources_into_buckets(
+    cli: &UnifyCliArgs,
+    archive: &ArchiveIndex,
+    bucket_paths: &[PathBuf],
+) -> Result<(Vec<usize>, Option<AliasViolation>, bool), String> {
+    let pool = ShardFilePool::create(bucket_paths).map_err(|e| format!("create buckets: {e}"))?;
+    let base_ver = format!(
+        "{ALIAS_BASE_ADDRESS_VERSION_PREFIX}{}",
+        cli.alias_generation
+    );
+    let chunks = plan_tsv_chunks(&cli.sources, cli.threads, MIN_CHUNK_BYTES)
+        .map_err(|e| format!("plan source chunks: {e}"))?;
+    let bucket_counts: Vec<AtomicUsize> = (0..cli.buckets).map(|_| AtomicUsize::new(0)).collect();
+    let non_portable = AtomicBool::new(false);
+    let best_violation: Mutex<Option<AliasViolation>> = Mutex::new(None);
+
+    let chunk_res: Result<(), String> = chunks.par_iter().try_for_each(|chunk| {
+        let mut local_bufs = LocalShardBuffers::new(cli.buckets, LOCAL_FLUSH_BYTES);
+        let mut canon_cache: HashMap<CanonTupleKey, Option<_>> = HashMap::new();
+        let mut local_counts = vec![0usize; cli.buckets];
+        let mut local_violation: Option<AliasViolation> = None;
+
+        for_each_tsv_line(chunk, |line| {
+            if non_portable.load(AtomicOrdering::Relaxed) {
+                return Ok(());
+            }
+            match parse_and_enrich_source_line(line, archive, &base_ver, &mut canon_cache) {
+                ParseLineOutcome::NonPortable => {
+                    non_portable.store(true, AtomicOrdering::Relaxed);
+                }
+                ParseLineOutcome::Skipped => {}
+                ParseLineOutcome::Enriched(entry, violation) => {
+                    if let Some(v) = violation
+                        && local_violation.as_ref().is_none_or(|cur| &v < cur)
+                    {
+                        local_violation = Some(v);
+                    }
+                    let bucket =
+                        bucket_for_entity(&entry.entity_type, &entry.entity_id, cli.buckets);
+                    let buf = local_bufs.buffer_mut(bucket);
+                    write_bucket_entry(buf, &entry)?;
+                    local_bufs.maybe_flush(bucket, &pool)?;
+                    local_counts[bucket] += 1;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("read source chunk: {e}"))?;
+
+        local_bufs
+            .flush_all(&pool)
+            .map_err(|e| format!("flush bucket buffers: {e}"))?;
+        for (bucket_idx, cnt) in local_counts.into_iter().enumerate() {
+            if cnt > 0 {
+                bucket_counts[bucket_idx].fetch_add(cnt, AtomicOrdering::Relaxed);
+            }
+        }
+        if let Some(v) = local_violation {
+            let mut guard = best_violation.lock().unwrap();
+            if guard.as_ref().is_none_or(|cur| &v < cur) {
+                *guard = Some(v);
+            }
+        }
+        Ok(())
+    });
+    chunk_res?;
+    pool.flush_all()
+        .map_err(|e| format!("flush bucket pool: {e}"))?;
+    let counts: Vec<usize> = bucket_counts
+        .into_iter()
+        .map(|c| c.load(AtomicOrdering::Relaxed))
+        .collect();
+    let violation = best_violation.into_inner().unwrap();
+    Ok((
+        counts,
+        violation,
+        non_portable.load(AtomicOrdering::Relaxed),
+    ))
+}
+
+struct BucketReduceOutcome {
+    stage_rows: usize,
+    evidence_rows: usize,
+    corrob_rows: usize,
+    metrics: BucketPassMetrics,
+}
+
+struct ReduceBucketCtx<'a> {
+    cli: &'a UnifyCliArgs,
+    archive: &'a ArchiveIndex,
+    npi_dates: &'a HashMap<i64, String>,
+    freshness_cutoff_micros: i64,
+    non_portable: &'a AtomicBool,
+}
+
+fn reduce_one_bucket(
+    bucket_idx: usize,
+    bucket_path: &Path,
+    ev_offset: i64,
+    ctx: &ReduceBucketCtx<'_>,
+) -> Result<BucketReduceOutcome, String> {
+    let raw_entries =
+        load_bucket_entries(bucket_path).map_err(|e| format!("read bucket {bucket_idx}: {e}"))?;
+    if raw_entries.is_empty() {
+        return Ok(BucketReduceOutcome {
+            stage_rows: 0,
+            evidence_rows: 0,
+            corrob_rows: 0,
+            metrics: BucketPassMetrics::default(),
+        });
+    }
+    let mut unified = match aggregate_bucket_entries(
+        &raw_entries,
+        ctx.freshness_cutoff_micros,
+        ctx.cli.compact_record_ids,
+    ) {
+        Ok(list) => list,
+        Err("non_portable_aggregate") => {
+            ctx.non_portable.store(true, AtomicOrdering::Relaxed);
+            return Ok(BucketReduceOutcome {
+                stage_rows: 0,
+                evidence_rows: 0,
+                corrob_rows: 0,
+                metrics: BucketPassMetrics::default(),
+            });
+        }
+        Err(other) => return Err(other.to_owned()),
+    };
+    let metrics = apply_post_passes_and_cluster_sort(&mut unified, &raw_entries, ctx.archive);
+    let stage_path = ctx
+        .cli
+        .stage_out_dir
+        .join(format!("stage_{bucket_idx:03}.tsv"));
+    let stage_rows = write_stage_shard_tsv(&stage_path, &unified)
+        .map_err(|e| format!("write stage shard {bucket_idx}: {e}"))?;
+    let corrob_rows = if let Some(ref corrob_dir) = ctx.cli.corrob_stage_out_dir {
+        let corrob_path = corrob_dir.join(format!("corrob_stage_{bucket_idx:03}.tsv"));
+        write_corrob_stage_shard_tsv(&corrob_path, &unified, ctx.npi_dates)
+            .map_err(|e| format!("write corrob shard {bucket_idx}: {e}"))?
+    } else {
+        0
+    };
+    let evidence_rows = if let Some(ref ev_dir) = ctx.cli.evidence_out_dir {
+        let ev_path = ev_dir.join(format!("evidence_{bucket_idx:03}.tsv"));
+        write_evidence_shard_tsv(
+            &ev_path,
+            &raw_entries,
+            ev_offset,
+            &ctx.cli.source_run_id,
+            ctx.cli.node_id.as_deref(),
+        )
+        .map_err(|e| format!("write evidence shard {bucket_idx}: {e}"))?
+    } else {
+        0
+    };
+    let _ = fs::remove_file(bucket_path);
+    Ok(BucketReduceOutcome {
+        stage_rows,
+        evidence_rows,
+        corrob_rows,
+        metrics,
+    })
+}
+
+/// CLI entry point for `address_corroboration_score unify`. Returns `Ok(exit_code)`.
+pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
+    let cli = parse_unify_args(args)?;
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(cli.threads)
+        .build_global()
+        .ok();
+    let archive = ArchiveIndex::load(cli.archive.as_deref(), cli.aliases.as_deref())
+        .map_err(|e| format!("load archive/aliases: {e}"))?;
+    if archive.has_evidence_gated_alias {
+        return Ok(NON_PORTABLE_EXIT_CODE);
+    }
+    let freshness_cutoff_micros = parse_pg_timestamp_micros(&cli.freshness_cutoff)
+        .ok_or_else(|| format!("invalid --freshness-cutoff: {}", cli.freshness_cutoff))?;
+    let npi_dates =
+        load_npi_dates(cli.npi_dates.as_deref()).map_err(|e| format!("load npi dates: {e}"))?;
+
+    fs::create_dir_all(&cli.work_dir).map_err(|e| format!("mkdir work_dir: {e}"))?;
+    fs::create_dir_all(&cli.stage_out_dir).map_err(|e| format!("mkdir stage_out_dir: {e}"))?;
+    if let Some(ref dir) = cli.evidence_out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir evidence_out_dir: {e}"))?;
+    }
+    if let Some(ref dir) = cli.corrob_stage_out_dir {
+        fs::create_dir_all(dir).map_err(|e| format!("mkdir corrob_stage_out_dir: {e}"))?;
+    }
+
+    let bucket_paths: Vec<PathBuf> = (0..cli.buckets)
+        .map(|idx| cli.work_dir.join(format!("bucket_{idx:03}.bin")))
+        .collect();
+    let (bucket_counts, alias_violation, is_non_portable) =
+        ingest_sources_into_buckets(&cli, &archive, &bucket_paths)?;
+    if is_non_portable {
+        return Ok(NON_PORTABLE_EXIT_CODE);
+    }
+    if let Some(violation) = alias_violation {
+        let report = UnifyStatsReport {
+            raw_rows: bucket_counts.iter().sum(),
+            alias_violation: Some(violation),
+            ..UnifyStatsReport::default()
+        };
+        let body = serde_json::to_string_pretty(&report).map_err(|e| format!("json: {e}"))?;
+        fs::write(&cli.stats_out, body).map_err(|e| format!("write stats: {e}"))?;
+        return Ok(0);
+    }
+
+    let mut ev_offsets: Vec<i64> = Vec::with_capacity(cli.buckets);
+    let mut running = 0i64;
+    for &cnt in &bucket_counts {
+        ev_offsets.push(running);
+        running += cnt as i64;
+    }
+    let reduce_non_portable = AtomicBool::new(false);
+    let reduce_ctx = ReduceBucketCtx {
+        cli: &cli,
+        archive: &archive,
+        npi_dates: &npi_dates,
+        freshness_cutoff_micros,
+        non_portable: &reduce_non_portable,
+    };
+    let outcomes: Vec<BucketReduceOutcome> = (0..cli.buckets)
+        .into_par_iter()
+        .map(|idx| reduce_one_bucket(idx, &bucket_paths[idx], ev_offsets[idx], &reduce_ctx))
+        .collect::<Result<Vec<_>, _>>()?;
+    if reduce_non_portable.load(AtomicOrdering::Relaxed) {
+        return Ok(NON_PORTABLE_EXIT_CODE);
+    }
+
+    let mut report = UnifyStatsReport {
+        raw_rows: bucket_counts.iter().sum(),
+        ..UnifyStatsReport::default()
+    };
+    for outcome in outcomes {
+        report.stage_rows += outcome.stage_rows;
+        report.evidence_rows += outcome.evidence_rows;
+        report.corrob_stage_rows += outcome.corrob_rows;
+        report.cross_role_phone_rows += outcome.metrics.cross_role_phone_rows;
+        report.archive_same_key_coord_rows += outcome.metrics.archive_same_key_coord_rows;
+        report.archive_inherited_coord_rows += outcome.metrics.archive_inherited_coord_rows;
+        report.archive_ambiguous_coord_rows += outcome.metrics.archive_ambiguous_coord_rows;
+        report.same_provider_backfill_rows += outcome.metrics.same_provider_backfill_rows;
+        report.invalid_coord_clear_rows += outcome.metrics.invalid_coord_clear_rows;
+        report.has_non_npi_provider_npi |= outcome.metrics.has_non_npi_provider_npi;
+    }
+    let body = serde_json::to_string_pretty(&report).map_err(|e| format!("json: {e}"))?;
+    fs::write(&cli.stats_out, body).map_err(|e| format!("write stats: {e}"))?;
+    Ok(0)
+}

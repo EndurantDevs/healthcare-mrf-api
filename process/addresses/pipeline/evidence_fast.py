@@ -370,6 +370,36 @@ def start_overlapped_evidence_task(
     return OverlappedEvidenceHandle(task=task, raw_read_done=raw_read_done, evidence_stage_cls=evidence_stage_cls)
 
 
+def resolve_overlapped_evidence_handle(
+    native: Any,
+    state: Any,
+    *,
+    node_id: str | None,
+) -> OverlappedEvidenceHandle | None:
+    """Return a pre-started Rust evidence handle or launch parallel SQL evidence overlap."""
+    rust_evidence_handle = state.context.pop("rust_unified_evidence_handle", None)
+    if rust_evidence_handle is not None:
+        return rust_evidence_handle
+    cached_support_counts = state.context.get("support_counts")
+    should_overlap = (
+        not state.serving_only_refresh
+        and not state.partial_source_refresh
+        and not (state.context.get("support_stage_populated") and isinstance(cached_support_counts, dict))
+        and bool(state.raw_table)
+    )
+    if not should_overlap:
+        return None
+    return start_overlapped_evidence_task(
+        native,
+        db_schema=state.db_schema,
+        raw_table=state.raw_table,
+        support_stage_class_map=state.support_stage_class_map,
+        source_run_id=state.import_date,
+        node_id=node_id,
+        context=state.context,
+    )
+
+
 async def wait_for_raw_read_release(handle: OverlappedEvidenceHandle | None) -> None:
     """Wait until background evidence loading has released its read snapshot on raw_table."""
     if handle is None:

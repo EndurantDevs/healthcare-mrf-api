@@ -41,6 +41,10 @@ from process.addresses.pipeline.provider_directory_partial import (
     index_affected_live_locations_sql,
     prepare_affected_live_locations_sql,
 )
+from process.addresses.pipeline.rust_unified_pipeline import (
+    cleanup_rust_unified_artifacts,
+    cleanup_rust_unified_corrob_shards,
+)
 from process.addresses.pipeline.state import PipelineRunState, ReplacementStagePlan
 from process.addresses.pipeline.support_stage import populate_support_stage_tables
 from process.addresses.publish import (
@@ -172,6 +176,10 @@ async def _run_facility_npi_inference(state: PipelineRunState) -> None:
         "run",
         "inferring facility-anchor NPIs",
     )
+    if state.context.get("rust_unified_streamed"):
+        state.context.pop("rust_unified_cross_role_phones_applied", None)
+        state.context.pop("rust_unified_coordinates_finalized", None)
+        cleanup_rust_unified_corrob_shards(state.context)
 
 
 def _emit_evidence_work_table_progress(state: PipelineRunState, evidence_shards: int) -> None:
@@ -520,26 +528,7 @@ async def _populate_support_stages(
 
 async def _populate_support_stages_and_cleanup(state: PipelineRunState) -> None:
     node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
-    cached_support_counts = state.context.get("support_counts")
-    should_overlap_evidence = (
-        not state.serving_only_refresh
-        and not state.partial_source_refresh
-        and not (state.context.get("support_stage_populated") and isinstance(cached_support_counts, dict))
-        and bool(state.raw_table)
-    )
-    overlapped_evidence = (
-        evidence_fast.start_overlapped_evidence_task(
-            unified_module(),
-            db_schema=state.db_schema,
-            raw_table=state.raw_table,
-            support_stage_class_map=state.support_stage_class_map,
-            source_run_id=state.import_date,
-            node_id=node_id,
-            context=state.context,
-        )
-        if should_overlap_evidence
-        else None
-    )
+    overlapped_evidence = evidence_fast.resolve_overlapped_evidence_handle(unified_module(), state, node_id=node_id)
     try:
         corroboration_fn = unified_override("_run_payer_corroboration_phase", run_payer_corroboration_phase)
         with named_source_editions.address_editions(state.editions):
@@ -554,14 +543,15 @@ async def _populate_support_stages_and_cleanup(state: PipelineRunState) -> None:
                 context=state.context,
                 run_id=state.run_id,
             )
-        await phone_consensus.reconcile_stage_cross_role_phones(
-            unified_module(),
-            state.db_schema,
-            state.stage_table,
-            raw_table=state.raw_table,
-            context=state.context,
-            run_id=state.run_id,
-        )
+        if not state.context.get("rust_unified_cross_role_phones_applied"):
+            await phone_consensus.reconcile_stage_cross_role_phones(
+                unified_module(),
+                state.db_schema,
+                state.stage_table,
+                raw_table=state.raw_table,
+                context=state.context,
+                run_id=state.run_id,
+            )
         await evidence_fast.wait_for_raw_read_release(overlapped_evidence)
         if overlapped_evidence is not None:
             state.context["evidence_stage_prepopulated"] = True
@@ -572,6 +562,7 @@ async def _populate_support_stages_and_cleanup(state: PipelineRunState) -> None:
         raise
     finally:
         state.context.pop("evidence_stage_prepopulated", None)
+        cleanup_rust_unified_artifacts(state.context)
 
 
 async def _compact_hot_row_source_record_ids(state: PipelineRunState) -> None:

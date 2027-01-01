@@ -82,13 +82,17 @@ async def run_post_build_coordinate_passes(native: Any, plan: PreCutoverFinaliza
     """Backfill archive and sibling coordinates and clear invalid points before geo classification."""
     db_schema, stage_table = plan.db_schema, plan.stage_cls.__tablename__
     scope_table, context, run_id = plan.coordinate_scope_table, plan.context, plan.run_id
+    is_rust_finalized = bool(context.get("rust_unified_coordinates_finalized")) and not scope_table
+    if is_rust_finalized and not context.get("rust_unified_needs_cross_entity_same_provider"):
+        return
     async with native.post_stage_fast.post_build_coordinate_scope(
         native,
         db_schema,
         stage_table,
         coordinate_scope_table=scope_table,
     ) as post_build_exec:
-        await _run_archive_coordinate_passes(native, plan, post_build_exec)
+        if not is_rust_finalized:
+            await _run_archive_coordinate_passes(native, plan, post_build_exec)
         same_provider_rows = await native._run_sql_phase(
             native._backfill_same_provider_address_fields_sql(
                 db_schema, stage_table, coordinate_scope_table=scope_table or None
