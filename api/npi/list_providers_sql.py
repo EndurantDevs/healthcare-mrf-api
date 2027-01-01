@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from api.npi import npi_endpoint
-from api.npi.list_providers_counts import append_common_address_predicates, list_unified_cols
+from api.npi.list_providers_counts import (
+    append_common_address_predicates,
+    list_unified_cols,
+    resolve_list_npi_filter,
+)
 from api.npi.list_providers_request import ListProvidersContext
 
 
@@ -279,19 +283,17 @@ async def build_page_query_state(
     """Resolve table, taxonomy, address clauses, and projection for one list page."""
     ep = npi_endpoint()
     address_spec = await _prepare_page_address_table_spec(ctx, filters_by_name)
-    npi_where, npi_params = ep._build_npi_where_clause(
-        "b",
-        filters_by_name.get("names_like") or [],
-        filters_by_name.get("first_name"),
-        filters_by_name.get("last_name"),
-        filters_by_name.get("organization_name"),
-        filters_by_name.get("entity_type_code"),
-        parsed_q=filters_by_name.get("parsed_q"),
+    npi_where, npi_params, entity_type_clause = resolve_list_npi_filter(
+        filters_by_name,
+        address_spec["provider_npi_sql"],
+        has_taxonomy_filter=bool(ep.provider_search_sql.provider_taxonomy_clauses(filters_by_name)),
     )
     tax_spec = _resolve_page_taxonomy_spec(
         ctx, filters_by_name, is_unified_search=address_spec["is_unified_search"], npi_where=npi_where
     )
     address_clauses = _initial_page_address_clauses(ctx, filters_by_name, address_spec, tax_spec)
+    if entity_type_clause is not None:
+        address_clauses.append(entity_type_clause)
     address_spec.pop("has_page_etype")
     address_spec.pop("has_page_telehealth_only")
     phone_cte, phone_join, dynamic_params = append_common_address_predicates(

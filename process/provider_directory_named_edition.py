@@ -23,7 +23,7 @@ _HEADER_BINDING_FIELDS_SUMMARY = (
     "endpoint_id,dataset_id,status,is_current,published_at,superseded_at,acquisition_root_run_id,dataset_hash,"
     "resource_count,jsonb_build_object('source_ids',"
     "coalesce(nullif(publication_metadata_summary_json->'source_ids','null'::jsonb),"
-    "publication_metadata_json::jsonb->'source_ids')) AS publication_metadata_json"
+    "(publication_metadata_json->'source_ids')::jsonb)) AS publication_metadata_json"
 )
 PAYLOAD_TABLES = frozenset(
     (
@@ -294,6 +294,31 @@ def source_registration_sql(catalog_schema, editions, *, only=False):
     return "(SELECT * FROM " + relation + " WHERE " + " OR ".join(predicates) + ")"
 
 
+def _legacy_header_select_sql(relation, projection, editions, base_predicate):
+    """Filter superseded current legacy headers with a single source_ids extraction per row."""
+    endpoints = ",".join(_literal(edition.endpoint_id) for edition in editions)
+    predicate = f"{base_predicate} AND NOT (is_current AND endpoint_id IN ({endpoints}))"
+    # A current legacy header whose every source now serves from a named edition was superseded by that edition.
+    edition_sources = _literal(
+        json.dumps(sorted({source_id for edition in editions for source_id in edition.source_ids}))
+    )
+    # The bounded summary first: a full publication document can be hundreds of megabytes.
+    # Extract source_ids once per surviving current legacy row without converting the entire document to jsonb.
+    legacy_sources = (
+        "coalesce(publication_metadata_summary_json->'source_ids',(publication_metadata_json->'source_ids')::jsonb)"
+    )
+    return (
+        f"SELECT {projection} FROM {relation} "
+        f"LEFT JOIN LATERAL ("
+        f"SELECT CASE WHEN is_current THEN {legacy_sources} END AS _legacy_source_ids OFFSET 0"
+        f") AS _legacy_src ON TRUE "
+        f"WHERE {predicate}"
+        " AND NOT coalesce(is_current AND jsonb_typeof(_legacy_src._legacy_source_ids)='array'"
+        f" AND _legacy_src._legacy_source_ids<>'[]'::jsonb"
+        f" AND _legacy_src._legacy_source_ids<@{edition_sources}::jsonb,false)"
+    )
+
+
 def source_relation_sql(
     catalog_schema, table_name, editions=(), *, columns, only=False, use_summary=False, parse_payload=False
 ):
@@ -320,21 +345,10 @@ def source_relation_sql(
     datasets = ",".join(_literal(edition.dataset_id) for edition in editions)
     predicate = f"dataset_id NOT IN ({datasets})"
     if table_name == HEADER:
-        endpoints = ",".join(_literal(edition.endpoint_id) for edition in editions)
-        predicate += f" AND NOT (is_current AND endpoint_id IN ({endpoints}))"
-        # A current legacy header whose every source now serves from a named edition was superseded by that edition.
-        edition_sources = _literal(
-            json.dumps(sorted({source_id for edition in editions for source_id in edition.source_ids}))
-        )
-        # The bounded summary first: a full publication document can be hundreds of megabytes.
-        legacy_sources = (
-            "coalesce(publication_metadata_summary_json->'source_ids',publication_metadata_json::jsonb->'source_ids')"
-        )
-        predicate += (
-            f" AND NOT coalesce(is_current AND jsonb_typeof({legacy_sources})='array'"
-            f" AND {legacy_sources}<>'[]'::jsonb AND {legacy_sources}<@{edition_sources}::jsonb,false)"
-        )
-    selects = [f"SELECT {projection} FROM {relation} WHERE {predicate}"]
+        legacy_projection = summary_projection if use_summary else projection
+        selects = [_legacy_header_select_sql(relation, legacy_projection, editions, predicate)]
+    else:
+        selects = [f"SELECT {projection} FROM {relation} WHERE {predicate}"]
     selects.extend(
         f"SELECT {summary_projection if use_summary and edition.has_metadata_summary else projection} "
         f"FROM {storage_relation(edition.schema_name, table_name)} "

@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Callable, Mapping
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from process.provider_directory_dataset_scoped_publication import (
     LEGACY_PRACTITIONER_VARIANT,
@@ -58,7 +59,7 @@ SELECT dataset.endpoint_id, dataset.dataset_id,
   LEFT JOIN {legacy_header_ref} AS legacy
     ON legacy.dataset_id = dataset.dataset_id
   LEFT JOIN {rooted_header_ref} AS rooted
-    ON rooted.dataset_id = dataset.dataset_id
+    ON rooted.dataset_id = dataset.dataset_id{publication_metadata_join}
  WHERE dataset.status = 'published'
    AND dataset.is_current = true
    AND dataset.published_at IS NOT NULL
@@ -79,17 +80,37 @@ def _profile_selection_dataset_sql(
     rooted_header_ref = f'{schema_ref}."provider_directory_rooted_graph_dataset"'
     rooted_ready_ref = f'{schema_ref}."provider_directory_rooted_graph_dataset_ready"'
     publication_metadata_projection = "dataset.publication_metadata_json"
+    publication_metadata_join = ""
     if not exact_readiness:
-        # Proposals only need the sealed summary for ordinary sources; dedicated readiness needs the full document.
+        # Proposals only need source_ids for ordinary sources; dedicated readiness needs the full document.
+        # Extract source_ids once when an unsummarized legacy row falls back from the sealed summary.
+        publication_metadata_join = """
+  LEFT JOIN LATERAL (
+      SELECT CASE
+                 WHEN legacy.dataset_id IS NULL
+                  AND rooted.dataset_id IS NULL
+                  AND COALESCE(
+                      json_typeof(CAST(dataset.publication_metadata_summary_json AS json)->'source_ids') = 'array',
+                      false
+                  ) IS NOT TRUE
+                 THEN CAST(dataset.publication_metadata_json AS json)->'source_ids'
+                 ELSE NULL::json
+             END AS source_ids
+      OFFSET 0
+  ) AS _metadata_fallback ON TRUE"""
         publication_metadata_projection = """CASE
             WHEN legacy.dataset_id IS NULL AND rooted.dataset_id IS NULL
                  AND json_typeof(CAST(dataset.publication_metadata_summary_json AS json)->'source_ids') = 'array'
             THEN CAST(dataset.publication_metadata_summary_json AS json)
+            WHEN legacy.dataset_id IS NULL AND rooted.dataset_id IS NULL
+                 AND json_typeof(_metadata_fallback.source_ids) = 'array'
+            THEN json_build_object('source_ids', _metadata_fallback.source_ids)
             ELSE CAST(dataset.publication_metadata_json AS json)
         END AS publication_metadata_json"""
     return _PROFILE_SELECTION_DATASET_SQL.format(
         endpoint_dataset_ref=endpoint_dataset_ref,
         publication_metadata_projection=publication_metadata_projection,
+        publication_metadata_join=publication_metadata_join,
         legacy_header_ref=legacy_header_ref,
         legacy_ready_expression=(
             f"{legacy_ready_ref}(dataset.dataset_id)"

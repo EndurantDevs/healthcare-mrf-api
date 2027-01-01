@@ -168,6 +168,23 @@ def _build_list_npi_where(filters_by_name: Mapping[str, Any]) -> tuple[str, dict
     )
 
 
+def resolve_list_npi_filter(
+    filters_by_name: Mapping[str, Any],
+    provider_npi_sql: str,
+    *,
+    has_taxonomy_filter: bool,
+) -> tuple[str, dict[str, Any], str | None]:
+    """Build provider-registry predicates and isolate standalone entity-type taxonomy filters."""
+    ep = npi_endpoint()
+    npi_where, npi_params = _build_list_npi_where(filters_by_name)
+    if not has_taxonomy_filter:
+        return npi_where, npi_params, None
+    npi_where, entity_type_clause = ep.provider_search_sql.split_entity_type_only_npi_filter(
+        npi_where, npi_params, provider_npi_sql
+    )
+    return npi_where, npi_params, entity_type_clause
+
+
 def _count_taxonomy_strategy(
     ctx: ListProvidersContext,
     filters_by_name: Mapping[str, Any],
@@ -184,6 +201,7 @@ def _count_taxonomy_strategy(
         npi_where,
         filters_by_name.get(ep.PUBLIC_ADDRESS_SITE_KEY),
         ctx.native_npis,
+        is_count_query=True,
     )
     return ep.provider_search_sql.location_taxonomy_strategy(filters_by_name, strategy_ctx)
 
@@ -198,7 +216,9 @@ async def _build_count_clause_state(
     available_cols = await list_unified_cols(ctx, is_unified_search)
     provider_npi_sql, has_inferred, has_etype = ep._unified_npi_column_flags(is_unified_search, available_cols)
     taxonomy_filters = ep.provider_search_sql.provider_taxonomy_clauses(filters_by_name)
-    npi_where, npi_params = _build_list_npi_where(filters_by_name)
+    npi_where, npi_params, entity_type_clause = resolve_list_npi_filter(
+        filters_by_name, provider_npi_sql, has_taxonomy_filter=bool(taxonomy_filters)
+    )
     use_plan_first, use_loc_first, use_tax_first = _count_taxonomy_strategy(
         ctx, filters_by_name, is_unified_search=is_unified_search, npi_where=npi_where
     )
@@ -211,6 +231,7 @@ async def _build_count_clause_state(
         has_inferred=has_inferred,
         has_telehealth_only=bool(is_unified_search and ("is_telehealth_only" in available_cols)),
     )
+    address_clauses.extend([entity_type_clause] if entity_type_clause is not None else ())
     if taxonomy_filters and not use_loc_first:
         address_clauses.insert(0, "c.taxonomy_array && q.int_codes")
     phone_cte, phone_join, dynamic_params = append_common_address_predicates(
@@ -226,8 +247,7 @@ async def _build_count_clause_state(
     import_membership = ep._provider_import_membership_clause(
         ctx.import_context, provider_npi_sql, native_npis=ctx.native_npis
     )
-    if import_membership is not None:
-        address_clauses.append(import_membership)
+    address_clauses.extend([import_membership] if import_membership is not None else ())
     return _CountClauseState(
         address_table_sql,
         is_unified_search,

@@ -759,6 +759,80 @@ async def test_get_all_classification_count_allows_non_primary_taxonomies(monkey
 
 
 @pytest.mark.asyncio
+async def test_get_all_multi_code_taxonomy_page_uses_taxonomy_first_without_location(monkeypatch):
+    """Drive unbounded multi-code taxonomy page queries from mrf.npi_taxonomy while keeping count unchanged."""
+    conn = RecordingConnection()
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+
+    await get_all(
+        types.SimpleNamespace(
+            args={
+                "codes": "2080P0006X,2080P0008X,2080C0008X",
+                "include_total": "true",
+                "limit": "25",
+                "start": "0",
+            }
+        )
+    )
+
+    page_sql = next(sql for sql, _params in conn.sql_calls if "page_npis AS" in sql)
+    count_sql = next(sql for sql, _params in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
+    assert "FROM mrf.npi_taxonomy AS provider_taxonomy" in page_sql
+    assert "AND EXISTS (" in page_sql
+    assert "c.taxonomy_array && q.int_codes" not in page_sql
+    assert "c.taxonomy_array && q.int_codes" in count_sql
+
+
+@pytest.mark.asyncio
+async def test_get_all_entity_type_with_zip_and_taxonomy_keeps_location_first(monkeypatch):
+    """Avoid nationwide taxonomy_matched_npi materialization when entity_type_code has no name filter."""
+    conn = RecordingConnection()
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(conn))
+    monkeypatch.setattr(npi_module, "_address_serving_table_sql", AsyncMock(return_value="mrf.entity_address_unified"))
+
+    await get_all(
+        types.SimpleNamespace(
+            args={
+                "zip_code": "48346",
+                "city": "CLARKSTON",
+                "state": "MI",
+                "codes": "103G00000X,2084N0400X",
+                "entity_type_code": "1",
+                "primary_only": "true",
+                "include_total": "true",
+                "limit": "50",
+            }
+        )
+    )
+
+    page_sql, page_params = next((sql, params) for sql, params in conn.sql_calls if "page_npis AS" in sql)
+    count_sql, count_params = next((sql, params) for sql, params in conn.sql_calls if "SELECT COUNT(DISTINCT" in sql)
+    for sql, params in ((page_sql, page_params), (count_sql, count_params)):
+        assert "taxonomy_matched_npi AS MATERIALIZED" not in sql
+        assert "AS provider_taxonomy_match ON TRUE" in sql
+        assert "entity_type_provider.entity_type_code = :entity_type_code" in sql
+        assert params["entity_type_code"] == 1
+
+    named_conn = RecordingConnection()
+    monkeypatch.setattr(npi_module.db, "acquire", lambda: FakeAcquire(named_conn))
+    await get_all(
+        types.SimpleNamespace(
+            args={
+                "zip_code": "48346",
+                "codes": "103G00000X,2084N0400X",
+                "entity_type_code": "1",
+                "q": "Smith",
+                "primary_only": "true",
+                "limit": "50",
+            }
+        )
+    )
+    named_page_sql = next(sql for sql, _params in named_conn.sql_calls if "page_npis AS" in sql)
+    assert "taxonomy_matched_npi AS MATERIALIZED" in named_page_sql
+
+
+@pytest.mark.asyncio
 async def test_get_all_rejects_invalid_primary_only():
     with pytest.raises(sanic.exceptions.InvalidUsage, match="primary_only.*boolean"):
         await get_all(types.SimpleNamespace(args={"codes": "207Q00000X", "primary_only": "sometimes"}))

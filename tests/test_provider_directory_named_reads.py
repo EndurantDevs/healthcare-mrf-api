@@ -270,6 +270,40 @@ async def test_edition_without_summary_column_reads_its_full_document():
     assert '"publication_metadata_json"::jsonb AS "publication_metadata_json"' in full_arm
 
 
+async def test_legacy_header_extracts_source_ids_once_and_bounds_proposal_fallback():
+    """Avoid triple full-document jsonb casts on legacy headers and bound proposal metadata fallback."""
+    from process.provider_directory_profile_uhc_flex_store import _profile_selection_dataset_sql
+
+    connection = _connection()
+    editions = await named.named_current_editions(connection, "mrf")
+    sql = named.source_relation_sql(
+        "mrf",
+        named.HEADER,
+        editions,
+        columns=("dataset_id", "is_current", "publication_metadata_json"),
+        use_summary=True,
+    )
+    catalog_arm, _edition_arm = sql.split(" UNION ALL ")
+    assert "LEFT JOIN LATERAL (" in catalog_arm
+    assert "OFFSET 0) AS _legacy_src ON TRUE" in catalog_arm
+    assert catalog_arm.count("(publication_metadata_json->'source_ids')::jsonb") == 1
+    assert "publication_metadata_json::jsonb->'source_ids'" not in catalog_arm
+    assert 'coalesce(publication_metadata_summary_json,"publication_metadata_json"::jsonb)' in catalog_arm
+
+    proposal_sql = _profile_selection_dataset_sql(
+        '"mrf"."provider_directory_endpoint_dataset"', '"mrf"', exact_readiness=False
+    )
+    assert "AS _metadata_fallback ON TRUE" in proposal_sql
+    assert "OFFSET 0" in proposal_sql
+    assert "json_build_object('source_ids', _metadata_fallback.source_ids)" in proposal_sql
+
+    exact_sql = _profile_selection_dataset_sql(
+        '"mrf"."provider_directory_endpoint_dataset"', '"mrf"', exact_readiness=True
+    )
+    assert "_metadata_fallback" not in exact_sql
+    assert "dataset.publication_metadata_json" in exact_sql
+
+
 @pytest.mark.parametrize("affiliation", [False, True])
 async def test_named_evidence_probes_every_relation_by_key(affiliation):
     """A plain join cannot push its keys into the edition arms, so it reads every resource of that type."""
