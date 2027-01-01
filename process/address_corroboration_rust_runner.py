@@ -118,6 +118,8 @@ class RustCorroborationConfig:
     alias_config: office_aliases.AliasSqlConfig | None = None
     enforce_virtual_only_scores: bool = False
     defer_stage_rewrite: bool = False
+    preexported_stage_paths: tuple[Path, ...] = ()
+    preexported_stage_rows: int | None = None
 
 
 def _coerce_semantic_date(raw_as_of: Any) -> date | None:
@@ -574,6 +576,31 @@ async def _execute_rust_scorer(command_args: list[str]) -> bytes:
     return stdout_bytes
 
 
+_SCORER_CAPABILITIES_CACHE: dict[tuple[str, int, int], frozenset[str]] = {}
+
+
+async def probe_rust_scorer_capabilities(binary: Path) -> frozenset[str]:
+    """Return optional subcommand capabilities advertised by ``binary --capabilities``."""
+    try:
+        stat = binary.stat()
+    except OSError:
+        return frozenset()
+    cache_key = (str(binary.resolve()), int(stat.st_mtime_ns), int(stat.st_size))
+    cached = _SCORER_CAPABILITIES_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
+        stdout = await asyncio.wait_for(_execute_rust_scorer([str(binary), "--capabilities"]), timeout=5)
+    except OSError, RuntimeError, TimeoutError:
+        caps: frozenset[str] = frozenset()
+    else:
+        caps = frozenset(
+            token.strip() for token in stdout.decode("utf-8", errors="replace").split(",") if token.strip()
+        )
+    _SCORER_CAPABILITIES_CACHE[cache_key] = caps
+    return caps
+
+
 async def _require_scorer_protocol(binary: Path) -> None:
     diagnostic = (
         f"{binary} must support address-corroboration/10. Rebuild the Rust scorer or set "
@@ -782,6 +809,13 @@ async def _apply_rust_score_files(
     )
 
 
+def _resolve_score_files(scores_shards_dir: Path | None, scores_out: Path | None) -> tuple[Path, ...]:
+    if scores_shards_dir is not None:
+        return tuple(sorted(scores_shards_dir.glob("scores_*.tsv")))
+    assert scores_out is not None
+    return (scores_out,)
+
+
 async def run_rust_payer_corroboration(
     binary: Path,
     db_schema: str,
@@ -797,11 +831,18 @@ async def run_rust_payer_corroboration(
     if config.affected_group_table is not None and config.source_stats_snapshot_json is None:
         raise RuntimeError("Partial Rust corroboration requires an explicit pinned source_stats_snapshot_json.")
     await _require_scorer_protocol(binary)
+    alias_rust_binary = binary if "resolve-aliases" in await probe_rust_scorer_capabilities(binary) else None
     with tempfile.TemporaryDirectory(prefix="v5-corrob-", dir=temp_dir) as temp_dir_str:
         work_dir = Path(temp_dir_str)
         stats_in_path, captive_in_path = await _write_pinned_calibration_files(work_dir, config)
         manifest = await parallel_io.export_corroboration_inputs_fast(
-            database, db_schema, stage_table, config, _fhir_overlay_export_config(config), work_dir
+            database,
+            db_schema,
+            stage_table,
+            config,
+            _fhir_overlay_export_config(config),
+            work_dir,
+            rust_binary=alias_rust_binary,
         )
         cmd_config, stats_out, scores_out, scores_shards_dir = _build_scorer_config_from_manifest(
             manifest,
@@ -817,11 +858,7 @@ async def run_rust_payer_corroboration(
         _require_scoring_version(report, binary, expected_mode=expected_mode)
         _require_export_accounting(report, manifest)
         _unlink_exported_inputs(manifest)
-        if scores_shards_dir is not None:
-            score_files: tuple[Path, ...] = tuple(sorted(scores_shards_dir.glob("scores_*.tsv")))
-        else:
-            assert scores_out is not None
-            score_files = (scores_out,)
+        score_files = _resolve_score_files(scores_shards_dir, scores_out)
         apply_outcome = await _apply_rust_score_files(
             database,
             db_schema,

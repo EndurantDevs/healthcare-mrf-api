@@ -173,13 +173,13 @@ struct PreparedFields {
     contact_safe: bool,
 }
 
-fn trim_slice(value: Option<&str>) -> Option<&str> {
+pub(crate) fn trim_slice(value: Option<&str>) -> Option<&str> {
     value
         .map(|value| value.trim_matches(' '))
         .filter(|value| !value.is_empty())
 }
 
-fn nullish_slice(value: Option<&str>) -> Option<&str> {
+pub(crate) fn nullish_slice(value: Option<&str>) -> Option<&str> {
     trim_slice(value).filter(|value| {
         !(value.eq_ignore_ascii_case("null")
             || value.eq_ignore_ascii_case("none")
@@ -504,8 +504,10 @@ fn digits(value: Option<&str>, limit: usize) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
-#[cfg(test)]
-fn prepare_contact(raw: Option<&str>, country: Option<&str>) -> (Option<String>, Option<String>) {
+pub(crate) fn prepare_contact(
+    raw: Option<&str>,
+    country: Option<&str>,
+) -> (Option<String>, Option<String>) {
     let raw = raw.unwrap_or_default();
     let (main, extension) = split_sql_extension(raw);
     let default_us = is_default_us_country(country);

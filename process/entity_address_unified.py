@@ -318,6 +318,7 @@ from process.addresses.constants import (
 from process.addresses.constants import (
     _SupportStageStatement as _SupportStageStatement,
 )
+from process.addresses.pipeline.rust_unified_pipeline import cleanup_rust_unified_on_abort
 from process.addresses.publish import (
     publish_entity_address_unified_generation as publish_entity_address_unified_generation,
 )
@@ -949,6 +950,7 @@ async def process_entity_address_unified_data(ctx, task=None):
             await _addr_pipeline.finalize_replacement_stage(state, replacement_plan)
         await _addr_pipeline.finalize_pipeline_run(state)
     except BaseException:
+        await cleanup_rust_unified_on_abort(context)
         await deferred_apply.cleanup_deferred_score_table(db, state.db_schema, context)
         raise
 

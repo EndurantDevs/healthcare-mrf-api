@@ -30,6 +30,7 @@ from process.addresses.pipeline.alias_integrity import (
 )
 from process.addresses.pipeline.enrichment_sql import enrich_raw_stage_sql
 from process.addresses.pipeline.raw_enrich_fast import has_enriched_raw_stage_append_only
+from process.addresses.pipeline.rust_unified_pipeline import has_materialized_via_rust_streaming
 from process.addresses.pipeline.state import PipelineRunState
 from process.addresses.publish.schema_ops import has_table
 from process.addresses.runtime import (
@@ -619,6 +620,8 @@ def _resolve_chunked_load_config(state: PipelineRunState) -> _ChunkedLoadConfig:
 
 async def _run_chunked_materialization(state: PipelineRunState) -> None:
     config = _resolve_chunked_load_config(state)
+    if await has_materialized_via_rust_streaming(state):
+        return
     raw_table = raw_stage_table_name(state.stage_table)
     state.raw_table = raw_table
     if state.should_reuse_raw_stage:

@@ -1786,9 +1786,33 @@ fn intern_parent_shared(lock: &RwLock<ParentInterner>, name: String) -> io::Resu
 }
 
 fn main() {
-    if env::args_os().skip(1).eq(["--protocol-version"]) {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
+    if raw_args.len() == 1 && raw_args[0] == "--protocol-version" {
         println!("{COPY_PROTOCOL}");
         return;
+    }
+    if raw_args.len() == 1 && raw_args[0] == "--capabilities" {
+        println!("resolve-aliases,unify");
+        return;
+    }
+    if raw_args.first().map(String::as_str) == Some("resolve-aliases") {
+        if let Err(err) =
+            ptg2_scanner::address_office_aliases::run_resolve_aliases_cli(&raw_args[1..])
+        {
+            eprintln!("address_corroboration_score resolve-aliases error: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if raw_args.first().map(String::as_str) == Some("unify") {
+        match ptg2_scanner::entity_address_pipeline::run_unify_cli(&raw_args[1..]) {
+            Ok(0) => return,
+            Ok(code) => std::process::exit(code),
+            Err(err) => {
+                eprintln!("address_corroboration_score unify error: {err}");
+                std::process::exit(1);
+            }
+        }
     }
     if let Err(err) = run() {
         eprintln!("address_corroboration_score error: {err}");
