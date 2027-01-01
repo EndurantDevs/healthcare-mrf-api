@@ -15,11 +15,11 @@ from pathlib import Path
 from shapely import box, prepared
 from shapely.geometry import shape
 
-from process.unum_vision_directory_contract import UNCAPPED_CERTIFIED_RADIUS_METERS, require
+from process.importers.provider_directory.unum_vision.contract import UNCAPPED_CERTIFIED_RADIUS_METERS, require
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_geometry import distance_miles
 
-_SUPPORT_ZIP_DIR = Path(__file__).resolve().parents[1] / "support" / "zip"
+_SUPPORT_ZIP_DIR = Path(__file__).resolve().parents[4] / "support" / "zip"
 _DEFAULT_BOUNDARIES_PATH = _SUPPORT_ZIP_DIR / "census-state-boundaries-2025.geojson.gz"
 _DEFAULT_ZCTA_PATH = _SUPPORT_ZIP_DIR / "census-zcta-2024.tsv.gz"
 _EXPECTED_JURISDICTIONS = frozenset(

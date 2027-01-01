@@ -647,7 +647,7 @@ async def _search_factorized_plan_release_cards(
         int(getattr(pagination, "offset", 0) or 0) + int(getattr(pagination, "limit", 25) or 25) + 1,
         1,
     )
-    from api.plan_pricing_geographic_cards import geographic_cards, legacy_factorized_cards
+    from api.plan_pricing.geographic.cards import geographic_cards, legacy_factorized_cards
 
     if release_selection.pricing_projection_contract == FACTOR_CONTRACT:
         candidate_selection, card_items = await geographic_cards(

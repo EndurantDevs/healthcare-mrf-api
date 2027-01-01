@@ -9,7 +9,7 @@ import zlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from process.unum_vision_directory_contract import RESOURCE_TYPES, require
+from process.importers.provider_directory.unum_vision.contract import RESOURCE_TYPES, require
 from process.vsp_directory_contract import canonical_json
 
 

@@ -3,7 +3,7 @@
 
 import pytest
 
-from process.unum_vision_directory_contract import (
+from process.importers.provider_directory.unum_vision.contract import (
     BOUNDARY_EPSILON_METERS,
     SERVER_MAX_ROWS,
     UNCAPPED_CERTIFIED_RADIUS_METERS,

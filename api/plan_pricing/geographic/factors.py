@@ -11,14 +11,14 @@ from sqlalchemy import text
 from api.address_score_filter import parse_min_address_score
 from api.address_source_filter import parse_min_address_sources
 from api.network_address_scope import scoped_address_parameters
-from api.plan_pricing_aggregate_pack import AggregateZipRecord
-from api.plan_pricing_geographic_membership import (
+from api.plan_pricing.geographic.membership import (
     MAX_CELL_WORD_BYTES,
     MAX_SET_EDGES,
     PricedMembership,
     check_bound,
     positions,
 )
+from api.plan_pricing_aggregate_pack import AggregateZipRecord
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnavailable, PlanPricingProjectionUnsupported
 from api.plan_pricing_projection_factor_storage import factor_schema, read_code_rates
 from api.plan_pricing_provider_factor_pack import unpack_provider_factors

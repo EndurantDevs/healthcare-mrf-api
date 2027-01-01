@@ -5,13 +5,17 @@ import sqlite3
 
 import pytest
 
-from process.unum_vision_directory_contract import NETWORK_ORG_ID, RESOURCE_TYPES
-from process.unum_vision_directory_normalization import (
+from process.importers.provider_directory.unum_vision.contract import NETWORK_ORG_ID, RESOURCE_TYPES
+from process.importers.provider_directory.unum_vision.normalization import (
     PAYER_ORG_ID,
     normalize_and_stage,
     parse_clinician_name,
 )
-from process.unum_vision_directory_store import MemberWindowRecord, UnumVisionCapture, is_initialized_capture
+from process.importers.provider_directory.unum_vision.store import (
+    MemberWindowRecord,
+    UnumVisionCapture,
+    is_initialized_capture,
+)
 
 _ORG_TYPE_CS = "http://hl7.org/fhir/us/davinci-pdex-plan-net/CodeSystem/OrgTypeCS"
 
@@ -280,7 +284,7 @@ def test_store_schema_initialization_rolls_back_atomically(monkeypatch):
     def _boom():
         raise RuntimeError("simulated_init_interrupt")
 
-    monkeypatch.setattr("process.unum_vision_directory_store._utc_now", _boom)
+    monkeypatch.setattr("process.importers.provider_directory.unum_vision.store._utc_now", _boom)
     with pytest.raises(RuntimeError, match="simulated_init_interrupt"):
         UnumVisionCapture(connection, "scope-v1", 1000, is_fresh=True)
     assert not is_initialized_capture(connection)

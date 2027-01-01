@@ -6,14 +6,15 @@ from __future__ import annotations
 import hashlib
 import re
 from collections import Counter
+from typing import Any
 
-from process.provider_directory_projection_fhir_values import is_valid_npi
-from process.unum_vision_directory_contract import (
+from process.importers.provider_directory.unum_vision.contract import (
     NETWORK_ID,
     NETWORK_NAME,
     NETWORK_ORG_ID,
     require,
 )
+from process.provider_directory_projection_fhir_values import is_valid_npi
 from process.vsp_directory_contract import canonical_json
 
 _PLAN_NET = "http://hl7.org/fhir/us/davinci-pdex-plan-net/StructureDefinition/"
@@ -267,7 +268,7 @@ def _build_practitioner(prac_id, valid_npi, prac_state):
     }
     if prac_state["gender"] in {"male", "female"}:
         person_by_field["gender"] = prac_state["gender"]
-    qualifications = [{"code": {"text": cred}} for cred in sorted(prac_state["credentials"])]
+    qualifications: list[dict[str, Any]] = [{"code": {"text": cred}} for cred in sorted(prac_state["credentials"])]
     for cert in sorted(prac_state["board_certs"]):
         qualifications.append({"code": {"text": cert}})
     for state_code, lic_num in sorted(prac_state["licenses"]):

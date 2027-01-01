@@ -4,7 +4,7 @@
 import numpy as np
 import pytest
 
-from api.plan_pricing_geographic_membership import MAX_CELL_WORD_BYTES, PricedMembership
+from api.plan_pricing.geographic.membership import MAX_CELL_WORD_BYTES, PricedMembership
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnsupported
 
 

@@ -15,7 +15,7 @@ import aiohttp
 
 from process.beam_directory_pacing import BeamAdaptiveSlots
 from process.ext.source_http_proxy import SourceProxyUnavailable
-from process.unum_vision_directory_contract import (
+from process.importers.provider_directory.unum_vision.contract import (
     BROWSER_USER_AGENT,
     ENDPOINT_SCOPE,
     INITIAL_PROXY_CONCURRENCY,

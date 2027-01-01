@@ -16,9 +16,7 @@ from tempfile import gettempdir
 import aiohttp
 
 from process.ext.source_http_proxy import SourceProxyError
-from process.provider_directory_generic_source_policy import source_transaction as candidate_write_scope
-from process.ptg_parts.artifacts import PTG2ArtifactStore
-from process.unum_vision_directory_contract import (
+from process.importers.provider_directory.unum_vision.contract import (
     ADAPTER_ID,
     COVERAGE_MODE,
     ENDPOINT_SCOPE,
@@ -39,16 +37,22 @@ from process.unum_vision_directory_contract import (
     require,
     window_key_for_center,
 )
-from process.unum_vision_directory_http import UnumVisionHTTP
-from process.unum_vision_directory_normalization import normalize_and_stage
-from process.unum_vision_directory_planner import (
+from process.importers.provider_directory.unum_vision.http import UnumVisionHTTP
+from process.importers.provider_directory.unum_vision.normalization import normalize_and_stage
+from process.importers.provider_directory.unum_vision.planner import (
     MAX_SUBDIVIDE_DEPTH,
     UnumVisionCoverPlanner,
     load_cover_cells,
     load_off_plan_centroids,
     universe_digest,
 )
-from process.unum_vision_directory_store import MemberWindowRecord, UnumVisionCapture, is_initialized_capture
+from process.importers.provider_directory.unum_vision.store import (
+    MemberWindowRecord,
+    UnumVisionCapture,
+    is_initialized_capture,
+)
+from process.provider_directory_generic_source_policy import source_transaction as candidate_write_scope
+from process.ptg_parts.artifacts import PTG2ArtifactStore
 from process.vsp_directory_contract import canonical_json
 from process.vsp_directory_store import _directory
 

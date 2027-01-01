@@ -3,8 +3,8 @@
 
 import pytest
 
-from process.unum_vision_directory_contract import UnumVisionDirectoryError
-from process.unum_vision_directory_planner import (
+from process.importers.provider_directory.unum_vision.contract import UnumVisionDirectoryError
+from process.importers.provider_directory.unum_vision.planner import (
     MAX_SUBDIVIDE_DEPTH,
     OffPlanPoint,
     UnumVisionCoverPlanner,

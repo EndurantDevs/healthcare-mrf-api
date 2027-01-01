@@ -3092,8 +3092,8 @@ async def test_pinned_scope_pricing_ownership_isolation_and_capabilities_postgre
 async def test_pinned_scope_rejects_distance_order_card_requests():
     """Verify scoped network reads reject unsupported distance-ordered card requests instead of sorting by price."""
     from api import network_address_scope as scope_mod
-    from api import plan_pricing_geographic_cards as geo_cards
     from api import plan_pricing_projection_read as proj_read
+    from api.plan_pricing.geographic import cards as geo_cards
     from api.plan_pricing_projection_contract import FACTOR_CONTRACT, PlanPricingProjectionUnsupported
     from process.network_compact_layout import CompactAddressRelation
     from process.network_serving_read import PinnedNetworkServingManifest

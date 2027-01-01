@@ -6,8 +6,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import re
+from collections.abc import Mapping
 from decimal import Decimal
-from typing import Any, Mapping
+from typing import Any
 
 import meteorjson as orjson
 from sqlalchemy import Integer, bindparam, text
@@ -441,7 +442,7 @@ async def read_geographic_aggregate_page(
     session, request, selected_geo_cells, args, pagination, selection, contributing_bindings, binding_ordinals
 ):
     """Read ZIP totals from the compact graph using the release contributor policy."""
-    from api.plan_pricing_geographic_factors import geographic_prices
+    from api.plan_pricing.geographic.factors import geographic_prices
 
     if len({cell[:2] for cell in selected_geo_cells}) > MAX_AGGREGATE_REQUEST_PREFIXES:
         raise PlanPricingProjectionUnsupported("aggregate projection spans too many ZIP prefixes")

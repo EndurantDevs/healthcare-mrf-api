@@ -12,8 +12,8 @@ from sqlalchemy import text
 from api import plan_pricing_projection_contract as contract
 from api import plan_pricing_shared_providers as shared
 from api import ptg2_serving as serving
-from api.plan_pricing_geographic_cards import geographic_cards
-from api.plan_pricing_geographic_factors import geographic_prices
+from api.plan_pricing.geographic.cards import geographic_cards
+from api.plan_pricing.geographic.factors import geographic_prices
 from api.plan_pricing_prewarm_selection import PrewarmShape, select_shapes
 from api.plan_pricing_projection_aggregate_read import _partial_aggregate_records
 from api.plan_pricing_projection_factor_prices import FactorCodePrices

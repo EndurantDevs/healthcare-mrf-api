@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from api import plan_pricing_geographic_factors as factors
 from api import plan_pricing_shared_providers as shared
+from api.plan_pricing.geographic import factors as factors
 from api.plan_pricing_projection_contract import PlanPricingProjectionUnsupported
 
 
