@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
-import re
 import time
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -14,7 +12,7 @@ from functools import cache
 from typing import Any
 
 import sanic.exceptions
-from sanic import Blueprint, response
+from sanic import Blueprint
 from sanic.exceptions import InvalidUsage
 from sqlalchemy import (
     Column,
@@ -24,13 +22,8 @@ from sqlalchemy import (
     String,
     Table,
     and_,
-    case,
-    cast,
     func,
-    literal,
-    or_,
     select,
-    text,
 )
 
 from api.address_source_filter import parse_min_address_sources
@@ -45,13 +38,13 @@ from api.billing_search_cursor_keys import (
 )
 from api.billing_search_http import serve_billing_search_get
 from api.code_systems import INTERNAL_PROCEDURE_CODE_SYSTEM as INTERNAL_PROCEDURE_CODE_SYSTEM
-from api.code_systems import INTERNAL_RX_CODE_SYSTEM, reported_procedure_code_system
-from api.control_auth import require_control_auth
+from api.code_systems import INTERNAL_RX_CODE_SYSTEM as INTERNAL_RX_CODE_SYSTEM
+from api.code_systems import reported_procedure_code_system
+from api.control_auth import require_control_auth as require_control_auth
 from api.custom_import_provider_service_sql import provider_service_native_args
 from api.endpoint.pagination import parse_pagination
 from api.http.openapi_contract import openapi_query_params
 from api.network_address_scope import canonical_network_read
-from api.network_read_execution import qualified_relation_sql
 from api.plan_pricing_em_distance import is_em_distance_projection_ready
 from api.plan_pricing_projection import (
     PlanPricingProjectionUnavailable as PlanPricingProjectionUnavailable,
@@ -82,13 +75,17 @@ from api.plan_release_serving_resolution import (
 from api.pricing import allowed_amount_sql as _pricing_allowed_sql
 from api.pricing import allowed_amounts as _pricing_allowed_amounts
 from api.pricing import autocomplete as _pricing_autocomplete
+from api.pricing import cost_peers as _pricing_cost_peers
 from api.pricing import parsing as _pricing_parsing
 from api.pricing import prescriptions as _pricing_prescriptions
+from api.pricing import provider_catalog as _pricing_provider_catalog
 from api.pricing import provider_procedures as _pricing_provider_procedures
 from api.pricing import quality_profiles as _pricing_quality_profiles
 from api.pricing import quality_scoring as _pricing_quality_scoring
 from api.pricing import responses as _pricing_responses
 from api.pricing import taxonomy_evidence as _pricing_taxonomy
+from api.pricing import terminology as _pricing_terminology
+from api.pricing import zip_radius as _pricing_zip_radius
 from api.pricing.allowed_amount_sql import (
     ALLOWED_AMOUNT_NETWORK_SEMANTICS_IN_NETWORK as ALLOWED_AMOUNT_NETWORK_SEMANTICS_IN_NETWORK,
 )
@@ -118,9 +115,9 @@ from api.pricing.allowed_amount_sql import (
 )
 from api.pricing.allowed_amounts import AllowedAmountSearchDeps
 from api.pricing.autocomplete import AutocompleteDeps, PrescriptionAutocompletePageQuery
+from api.pricing.cost_peers import CostPeersDeps
 from api.pricing.group_plans import GroupPlanDeps, execute_group_plan_providers
 from api.pricing.parsing import (
-    INT_PATTERN,
     INTERNAL_CODE_SYSTEM,
     MAX_LIMIT,
     PROCEDURE_COST_PROFILE_MIN_CLAIMS,
@@ -133,19 +130,10 @@ from api.pricing.parsing import (
     RELEASE_SELECTION_UNSET as _RELEASE_SELECTION_UNSET,
 )
 from api.pricing.parsing import (
-    apply_ordering as _apply_ordering,
-)
-from api.pricing.parsing import (
     as_float as _as_float,
 )
 from api.pricing.parsing import (
     as_int as _as_int,
-)
-from api.pricing.parsing import (
-    cost_level_from_thresholds as _cost_level_from_thresholds,
-)
-from api.pricing.parsing import (
-    dynamic_zip_peer_statistics as _dynamic_zip_peer_statistics,
 )
 from api.pricing.parsing import (
     geography_candidates as _geography_candidates,
@@ -157,40 +145,17 @@ from api.pricing.parsing import (
     is_boolean_arg_enabled as _is_boolean_arg_enabled,
 )
 from api.pricing.parsing import (
-    normalize_order as _normalize_order,
-)
-from api.pricing.parsing import (
-    normalize_provider_payload as _normalize_provider_payload,
-)
-from api.pricing.parsing import (
-    normalize_zip5 as _normalize_zip5,
-)
-from api.pricing.parsing import (
-    parse_benchmark_mode as _parse_benchmark_mode,
-)
-from api.pricing.parsing import (
-    parse_float as _parse_float,
-)
-from api.pricing.parsing import (
-    parse_int as _parse_int,
-)
-from api.pricing.parsing import (
     parse_specialty_key as _parse_specialty_key,
 )
 from api.pricing.parsing import (
-    raise_unresolved_specialty as _raise_unresolved_specialty,
-)
-from api.pricing.parsing import (
     row_to_dict as _row_to_dict,
-)
-from api.pricing.parsing import (
-    trim_charge_rows_log_iqr as _trim_charge_rows_log_iqr,
 )
 from api.pricing.prescriptions import (
     PrescriptionProviderFilters as _PrescriptionProviderFilters,
 )
 from api.pricing.prescriptions import PrescriptionsDeps
 from api.pricing.procedure_cost_level import ProcedureCostLevelDeps, execute_procedure_cost_level
+from api.pricing.provider_catalog import ProviderCatalogDeps
 from api.pricing.provider_procedures import ProviderProceduresDeps
 from api.pricing.provider_scores import ProviderScoreDeps, execute_pricing_provider_score
 from api.pricing.providers_by_procedure import (
@@ -234,9 +199,6 @@ from api.pricing.quality_scoring import (
 from api.pricing.quality_scoring import (
     build_live_variant_payload as _build_live_variant_payload,
 )
-from api.pricing.responses import (
-    json_response as _json_response,
-)
 from api.pricing.taxonomy_evidence import (
     TaxonomyEvidenceDeps,
 )
@@ -246,13 +208,10 @@ from api.pricing.taxonomy_evidence import (
 from api.pricing.taxonomy_evidence import (
     resolve_internal_rx_codes_for_request as _resolve_internal_rx_codes_for_request,
 )
+from api.pricing.terminology import TerminologyDeps
+from api.pricing.zip_radius import ZipRadiusDeps
 from api.pricing_response_aliases import (
     _add_legacy_provider_totals as _add_legacy_provider_totals,
-)
-from api.provider_detail_sql import (
-    any_string_filter,
-    build_provider_cost_profiles_query,
-    build_provider_geography_clauses,
 )
 from api.provider_group_plan_network_read import group_plan_arguments
 from api.provider_quality_split import (
@@ -284,7 +243,6 @@ from api.provider_quality_values import (
 from api.provider_quality_values import (
     provider_quality_unavailable_reasons as _quality_unavailable_reasons_helper,
 )
-from api.provider_service_code_coverage import add_provider_service_summary
 from api.provider_service_scope import (
     _canonical_network_procedure_clause,
     _canonical_procedure_locations,
@@ -292,21 +250,19 @@ from api.provider_service_scope import (
     _reject_resolver_only_procedure_search_params,
 )
 from api.provider_specialty_filters import (
-    DynamicSpecialtyResolutionError,
-    resolve_ptg_provider_specialty_filter,
-)
-from api.provider_specialty_filters import (
     provider_specialty_taxonomy_exists_sql as provider_specialty_taxonomy_exists_sql,
 )
 from api.provider_specialty_filters import (
     resolve_provider_specialty_filter as resolve_provider_specialty_filter,
+)
+from api.provider_specialty_filters import (
+    resolve_ptg_provider_specialty_filter,
 )
 from api.ptg2_address_policy import (
     PTG2_UNIFIED_ADDRESS_COLUMNS as PTG2_UNIFIED_ADDRESS_COLUMNS,
 )
 from api.ptg2_audit_occurrences import audit_occurrences_payload
 from api.ptg2_candidate_audit import (
-    PTG2_CANDIDATE_AUDIT_HEADER,
     attach_candidate_audit_access,
     candidate_audit_access_from_verified_request,
 )
@@ -315,10 +271,7 @@ from api.ptg2_candidate_audit_batch import (
 )
 from api.ptg2_candidate_audit_capacity import (
     PTG2_CANDIDATE_AUDIT_DEFAULT_PROCESS_BYTES,
-    PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES,
     CandidateAuditProcessAdmission,
-    CandidateAuditProcessAdmissionError,
-    CandidateAuditProcessConfigurationError,
 )
 from api.ptg2_candidate_audit_partition import audit_candidate_partition
 from api.ptg2_capacity_evidence import begin_capacity_evidence
@@ -342,7 +295,9 @@ from api.ptg2_serving import (
     search_ptg2_provider_procedures,
 )
 from api.ptg2_shared_blocks import (
-    PTG2SharedBlockError,
+    PTG2SharedBlockError as PTG2SharedBlockError,
+)
+from api.ptg2_shared_blocks import (
     shared_block_read_once_scope,
 )
 from api.ptg2_snapshot import current_network_snapshots_for_plan, current_source_snapshot_id_for_plan
@@ -389,17 +344,8 @@ from process.provider_quality_parts.scoring_math import resolve_configured_model
 from process.ptg_parts.allowed_amounts import (
     PTG2_ALLOWED_AMOUNT_CONTRACT as PTG2_ALLOWED_AMOUNT_CONTRACT,
 )
-from process.ptg_parts.ptg2_candidate_audit_batch_contract import (
-    PTG2_AUDIT_BATCH_RESPONSE_CONTRACT,
-    matched_audit_batch_digest,
-    parse_audit_batch_request,
-)
-from process.ptg_parts.ptg2_manifest_artifacts import PTG2ManifestArtifactError
-from process.ptg_parts.ptg2_partitioned_candidate_audit_contract import (
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES,
-    PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT,
-    build_partitioned_candidate_audit_result,
-    parse_partitioned_candidate_audit_request,
+from process.ptg_parts.ptg2_manifest_artifacts import (
+    PTG2ManifestArtifactError as PTG2ManifestArtifactError,
 )
 
 blueprint = Blueprint("pricing", url_prefix="/pricing", version=1)
@@ -492,6 +438,18 @@ async def _current_source_snapshot_pairs_for_plan(
     )
 
 
+_apply_ordering = _pricing_parsing.apply_ordering
+_cost_level_from_thresholds = _pricing_parsing.cost_level_from_thresholds
+_dynamic_zip_peer_statistics = _pricing_parsing.dynamic_zip_peer_statistics
+_json_response = _pricing_responses.json_response
+_normalize_order = _pricing_parsing.normalize_order
+_normalize_provider_payload = _pricing_parsing.normalize_provider_payload
+_normalize_zip5 = _pricing_parsing.normalize_zip5
+_parse_benchmark_mode = _pricing_parsing.parse_benchmark_mode
+_parse_float = _pricing_parsing.parse_float
+_parse_int = _pricing_parsing.parse_int
+_raise_unresolved_specialty = _pricing_parsing.raise_unresolved_specialty
+_trim_charge_rows_log_iqr = _pricing_parsing.trim_charge_rows_log_iqr
 _parse_code_list_query_param = _pricing_parsing.parse_code_list_query_param
 _parse_probability_clamped = _pricing_parsing.parse_probability_clamped
 _percentile_cont = _pricing_parsing.percentile_cont
@@ -721,152 +679,65 @@ PROCEDURE_COST_DYNAMIC_MIN_PEER_PROVIDERS = 10
 PROCEDURE_COST_DYNAMIC_IQR_FACTOR = 1.5
 
 
+def _zip_radius_deps() -> ZipRadiusDeps:
+    return ZipRadiusDeps(
+        geo_zip_table=geo_zip_table,
+        provider_procedure_cost_profile_table=provider_procedure_cost_profile_table,
+        radius_cache=_ZIP_RADIUS_ROWS_CACHE,
+        context_cache=_ZIP_CONTEXT_CACHE,
+        cache_ttl_seconds=_ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS,
+        cache_max_keys=_ZIP_RADIUS_ROWS_CACHE_MAX_KEYS,
+        min_peer_claims=PROCEDURE_COST_DYNAMIC_MIN_PEER_CLAIMS,
+        min_peer_providers=PROCEDURE_COST_DYNAMIC_MIN_PEER_PROVIDERS,
+        iqr_factor=PROCEDURE_COST_DYNAMIC_IQR_FACTOR,
+        distance_miles_expression=_distance_miles_expression,
+        zip_radius_cache_key=_zip_radius_cache_key,
+        zip_radius_rows_cache_get=_zip_radius_rows_cache_get,
+        zip_radius_rows_cache_put=_zip_radius_rows_cache_put,
+        zip_context_cache_key=_zip_context_cache_key,
+        zip_context_cache_get=_zip_context_cache_get,
+        zip_context_cache_put=_zip_context_cache_put,
+        lookup_zip_context=_lookup_zip_context,
+        zip_radius_entries=_zip_radius_entries,
+        query_zip_radius_rows=_query_zip_radius_rows,
+        uncached_zip_radius_rows=_uncached_zip_radius_rows,
+        normalize_zip5=_normalize_zip5,
+        trim_charge_rows_log_iqr=_trim_charge_rows_log_iqr,
+        dynamic_zip_peer_statistics=_dynamic_zip_peer_statistics,
+    )
+
+
 def _distance_miles_expression(anchor_lat: float, anchor_long: float):
-    return 69.0 * func.sqrt(
-        func.pow(geo_zip_table.c.latitude - anchor_lat, 2)
-        + func.pow(
-            (geo_zip_table.c.longitude - anchor_long)
-            * func.cos(func.radians((geo_zip_table.c.latitude + anchor_lat) / 2.0)),
-            2,
-        )
-    )
+    return _pricing_zip_radius.distance_miles_expression(anchor_lat, anchor_long, geo_zip_table=geo_zip_table)
 
 
-def _zip_radius_cache_key(
-    *,
-    zip5: str,
-    radius_miles: float,
-    state_filter: str | None,
-    limit: int,
-) -> tuple[str, float, str, int]:
-    return (
-        zip5,
-        round(max(float(radius_miles), 0.0), 3),
-        str(state_filter or "").strip().upper(),
-        max(int(limit), 1),
-    )
+_zip_radius_cache_key = _pricing_zip_radius.zip_radius_cache_key
 
 
 def _zip_radius_rows_cache_get(key: tuple[str, float, str, int]) -> list[dict[str, Any]] | None:
-    if _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS <= 0 or _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS <= 0:
-        return None
-    cached = _ZIP_RADIUS_ROWS_CACHE.get(key)
-    if cached is None:
-        return None
-    cached_at, cached_rows = cached
-    if (time.monotonic() - cached_at) > _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS:
-        _ZIP_RADIUS_ROWS_CACHE.pop(key, None)
-        return None
-    _ZIP_RADIUS_ROWS_CACHE.move_to_end(key)
-    return [dict(row) for row in cached_rows]
+    return _pricing_zip_radius.zip_radius_rows_cache_get(key, deps=_zip_radius_deps())
 
 
 def _zip_radius_rows_cache_put(key: tuple[str, float, str, int], rows: list[dict[str, Any]]) -> None:
-    if _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS <= 0 or _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS <= 0:
-        return
-    _ZIP_RADIUS_ROWS_CACHE[key] = (time.monotonic(), tuple(dict(row) for row in rows))
-    _ZIP_RADIUS_ROWS_CACHE.move_to_end(key)
-    while len(_ZIP_RADIUS_ROWS_CACHE) > _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS:
-        _ZIP_RADIUS_ROWS_CACHE.popitem(last=False)
+    _pricing_zip_radius.zip_radius_rows_cache_put(key, rows, deps=_zip_radius_deps())
 
 
-def _zip_context_cache_key(session: Any, normalized_zip: str) -> tuple[str, str] | None:
-    from process.ptg_parts.ptg2_candidate_audit_cache import _session_bind_identity
-
-    bind_token = _session_bind_identity(session)
-    if bind_token is None:
-        return None
-    return (bind_token, normalized_zip)
+_zip_context_cache_key = _pricing_zip_radius.zip_context_cache_key
 
 
 def _zip_context_cache_get(key: tuple[str, str]) -> dict[str, Any] | None:
-    if _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS <= 0 or _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS <= 0:
-        return None
-    cached = _ZIP_CONTEXT_CACHE.get(key)
-    if cached is None:
-        return None
-    cached_at, cached_payload = cached
-    if (time.monotonic() - cached_at) > _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS:
-        _ZIP_CONTEXT_CACHE.pop(key, None)
-        return None
-    _ZIP_CONTEXT_CACHE.move_to_end(key)
-    return dict(cached_payload)
+    return _pricing_zip_radius.zip_context_cache_get(key, deps=_zip_radius_deps())
 
 
 def _zip_context_cache_put(key: tuple[str, str], payload: dict[str, Any]) -> None:
-    if _ZIP_RADIUS_ROWS_CACHE_TTL_SECONDS <= 0 or _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS <= 0:
-        return
-    _ZIP_CONTEXT_CACHE[key] = (time.monotonic(), dict(payload))
-    _ZIP_CONTEXT_CACHE.move_to_end(key)
-    while len(_ZIP_CONTEXT_CACHE) > _ZIP_RADIUS_ROWS_CACHE_MAX_KEYS:
-        _ZIP_CONTEXT_CACHE.popitem(last=False)
+    _pricing_zip_radius.zip_context_cache_put(key, payload, deps=_zip_radius_deps())
 
 
 async def _lookup_zip_context(session, zip5: str | None) -> dict[str, Any] | None:
-    normalized_zip = _normalize_zip5(zip5)
-    if not normalized_zip:
-        return None
-    cache_key = _zip_context_cache_key(session, normalized_zip)
-    if cache_key is not None:
-        cached_payload = _zip_context_cache_get(cache_key)
-        if cached_payload is not None:
-            return cached_payload
-    lookup_result = await session.execute(
-        select(
-            geo_zip_table.c.zip_code.label("zip5"),
-            geo_zip_table.c.state.label("state"),
-            geo_zip_table.c.city_lower.label("city_lower"),
-            geo_zip_table.c.latitude.label("latitude"),
-            geo_zip_table.c.longitude.label("longitude"),
-        )
-        .where(geo_zip_table.c.zip_code == normalized_zip)
-        .limit(1),
-    )
-    zip_row = lookup_result.first()
-    if zip_row is None:
-        return None
-    zip_context = _row_to_dict(zip_row)
-    zip_context["zip5"] = _normalize_zip5(zip_context.get("zip5")) or normalized_zip
-    zip_context["state"] = str(zip_context.get("state") or "").strip().upper() or None
-    zip_context["city_lower"] = str(zip_context.get("city_lower") or "").strip().lower() or None
-    zip_context["latitude"] = _as_float(zip_context.get("latitude"))
-    zip_context["longitude"] = _as_float(zip_context.get("longitude"))
-    if cache_key is not None:
-        _zip_context_cache_put(cache_key, zip_context)
-    return zip_context
+    return await _pricing_zip_radius.lookup_zip_context(session, zip5, deps=_zip_radius_deps())
 
 
-def _zip_radius_entries(query_result, normalized_zip, state_filter, anchor):
-    """Shape ordered ZIP rows, retaining the requested anchor when it is absent."""
-    radius_zip_entries: list[dict[str, Any]] = []
-    seen_zip_codes: set[str] = set()
-    for zip_query_row in query_result:
-        zip_record = _row_to_dict(zip_query_row)
-        candidate_zip = _normalize_zip5(zip_record.get("zip5"))
-        if candidate_zip is None or candidate_zip in seen_zip_codes:
-            continue
-        seen_zip_codes.add(candidate_zip)
-        radius_zip_entries.append(
-            {
-                "zip5": candidate_zip,
-                "state": str(zip_record.get("state") or "").strip().upper() or None,
-                "city_lower": str(zip_record.get("city_lower") or "").strip().lower() or None,
-                "distance_miles": _as_float(zip_record.get("distance_miles")),
-                "is_anchor": candidate_zip == normalized_zip,
-            }
-        )
-    if normalized_zip not in seen_zip_codes:
-        radius_zip_entries.insert(
-            0,
-            {
-                "zip5": normalized_zip,
-                "state": state_filter,
-                "city_lower": anchor.get("city_lower"),
-                "distance_miles": 0.0,
-                "is_anchor": True,
-            },
-        )
-    return radius_zip_entries
+_zip_radius_entries = _pricing_zip_radius.zip_radius_entries
 
 
 async def _query_zip_radius_rows(
@@ -878,29 +749,15 @@ async def _query_zip_radius_rows(
     anchor: dict[str, Any],
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Read distance-ordered ZIPs without dropping the requested anchor."""
-    distance_expr = _distance_miles_expression(
-        _as_float(anchor.get("latitude")), _as_float(anchor.get("longitude"))
-    ).label("distance_miles")
-    filters = [
-        geo_zip_table.c.latitude.isnot(None),
-        geo_zip_table.c.longitude.isnot(None),
-        distance_expr <= max(radius_miles, 0.0),
-    ]
-    if state_filter:
-        filters.append(geo_zip_table.c.state == state_filter)
-    query_result = await session.execute(
-        select(
-            geo_zip_table.c.zip_code.label("zip5"),
-            geo_zip_table.c.state.label("state"),
-            geo_zip_table.c.city_lower.label("city_lower"),
-            distance_expr,
-        )
-        .where(and_(*filters))
-        .order_by(distance_expr.asc(), geo_zip_table.c.zip_code.asc())
-        .limit(limit),
+    return await _pricing_zip_radius.query_zip_radius_rows(
+        session,
+        normalized_zip=normalized_zip,
+        radius_miles=radius_miles,
+        state_filter=state_filter,
+        anchor=anchor,
+        limit=limit,
+        deps=_zip_radius_deps(),
     )
-    return _zip_radius_entries(query_result, normalized_zip, state_filter, anchor)
 
 
 async def _uncached_zip_radius_rows(
@@ -912,44 +769,14 @@ async def _uncached_zip_radius_rows(
     anchor_context: dict[str, Any] | None,
     limit: int,
 ) -> list[dict[str, Any]]:
-    anchor = (
-        anchor_context
-        if anchor_context is not None and _normalize_zip5(anchor_context.get("zip5")) == normalized_zip
-        else None
-    )
-    if anchor is None:
-        anchor = await _lookup_zip_context(session, normalized_zip)
-    if anchor is None:
-        return [
-            {
-                "zip5": normalized_zip,
-                "state": state_hint_normalized,
-                "city_lower": None,
-                "distance_miles": 0.0,
-                "is_anchor": True,
-            }
-        ]
-    anchor_lat = _as_float(anchor.get("latitude"))
-    anchor_long = _as_float(anchor.get("longitude"))
-    anchor_state = str(anchor.get("state") or "").strip().upper() or None
-    state_filter = state_hint_normalized or anchor_state
-    if anchor_lat is None or anchor_long is None:
-        return [
-            {
-                "zip5": normalized_zip,
-                "state": state_filter,
-                "city_lower": anchor.get("city_lower"),
-                "distance_miles": 0.0,
-                "is_anchor": True,
-            }
-        ]
-    return await _query_zip_radius_rows(
+    return await _pricing_zip_radius.uncached_zip_radius_rows(
         session,
         normalized_zip=normalized_zip,
         radius_miles=radius_miles,
-        state_filter=state_filter,
-        anchor=anchor,
+        state_hint_normalized=state_hint_normalized,
+        anchor_context=anchor_context,
         limit=limit,
+        deps=_zip_radius_deps(),
     )
 
 
@@ -962,44 +789,24 @@ async def _zip_radius_rows(
     anchor_context: dict[str, Any] | None = None,
     limit: int = 512,
 ) -> list[dict[str, Any]]:
-    """Return ZIP codes within the requested radius, using cached anchor data when available."""
-    normalized_zip = _normalize_zip5(zip5)
-    if not normalized_zip:
-        return []
-    state_hint_normalized = str(state_hint or "").strip().upper() or None
-    cache_key = None
-    cached_radius_entries = None
-    if anchor_context is None:
-        cache_key = _zip_radius_cache_key(
-            zip5=normalized_zip,
-            radius_miles=radius_miles,
-            state_filter=state_hint_normalized,
-            limit=limit,
-        )
-        cached_radius_entries = _zip_radius_rows_cache_get(cache_key)
-    if cached_radius_entries is not None:
-        return cached_radius_entries
-    radius_zip_entries = await _uncached_zip_radius_rows(
+    return await _pricing_zip_radius.zip_radius_rows(
         session,
-        normalized_zip=normalized_zip,
+        zip5=zip5,
         radius_miles=radius_miles,
-        state_hint_normalized=state_hint_normalized,
+        state_hint=state_hint,
         anchor_context=anchor_context,
         limit=limit,
+        deps=_zip_radius_deps(),
     )
-    if cache_key is not None:
-        _zip_radius_rows_cache_put(cache_key, radius_zip_entries)
-    return radius_zip_entries
 
 
 async def _resolve_ptg_specialty_or_raise(session, args: Mapping[str, Any]):
-    try:
-        specialty_filter = await resolve_ptg_provider_specialty_filter(session, args)
-    except DynamicSpecialtyResolutionError as exc:
-        raise InvalidUsage(str(exc)) from exc
-    if specialty_filter.unresolved_specialty:
-        _raise_unresolved_specialty(specialty_filter)
-    return specialty_filter
+    return await _pricing_zip_radius.resolve_ptg_specialty_or_raise(
+        session,
+        args,
+        resolve_specialty_filter=resolve_ptg_provider_specialty_filter,
+        raise_unresolved=_raise_unresolved_specialty,
+    )
 
 
 async def _build_dynamic_zip_peer_stats(
@@ -1011,56 +818,34 @@ async def _build_dynamic_zip_peer_stats(
     specialty_candidates: list[str],
     zip_candidates: list[str],
 ) -> tuple[dict[str, Any], str] | None:
-    """Build trimmed ZIP-based peer charge statistics for a procedure cohort."""
-    if not zip_candidates:
-        return None
-
-    for specialty_candidate in specialty_candidates:
-        filters = [
-            provider_procedure_cost_profile_table.c.year == year,
-            provider_procedure_cost_profile_table.c.procedure_code == procedure_code,
-            provider_procedure_cost_profile_table.c.setting_key == setting_key,
-            provider_procedure_cost_profile_table.c.geography_scope == "zip5",
-            any_string_filter(
-                provider_procedure_cost_profile_table.c.geography_value, zip_candidates, "geography_value"
-            ),
-            provider_procedure_cost_profile_table.c.claim_count >= PROCEDURE_COST_DYNAMIC_MIN_PEER_CLAIMS,
-            provider_procedure_cost_profile_table.c.avg_submitted_charge > 0,
-        ]
-        if specialty_candidate != "__all__":
-            filters.append(provider_procedure_cost_profile_table.c.specialty_key == specialty_candidate)
-
-        candidate_result = await session.execute(
-            select(
-                provider_procedure_cost_profile_table.c.npi,
-                provider_procedure_cost_profile_table.c.claim_count,
-                provider_procedure_cost_profile_table.c.avg_submitted_charge,
-                provider_procedure_cost_profile_table.c.geography_value,
-            ).where(and_(*filters)),
-        )
-        candidate_rows = [_row_to_dict(cost_profile_row) for cost_profile_row in candidate_result]
-        if len(candidate_rows) < PROCEDURE_COST_DYNAMIC_MIN_PEER_PROVIDERS:
-            continue
-
-        trimmed_rows = _trim_charge_rows_log_iqr(
-            candidate_rows,
-            iqr_factor=PROCEDURE_COST_DYNAMIC_IQR_FACTOR,
-        )
-        if len(trimmed_rows) < PROCEDURE_COST_DYNAMIC_MIN_PEER_PROVIDERS:
-            continue
-
-        peer_statistics_by_metric = _dynamic_zip_peer_statistics(
-            trimmed_rows,
-            specialty_candidate,
-            PROCEDURE_COST_DYNAMIC_MIN_PEER_PROVIDERS,
-        )
-        if peer_statistics_by_metric is None:
-            continue
-        return peer_statistics_by_metric, specialty_candidate
-    return None
+    return await _pricing_zip_radius.build_dynamic_zip_peer_stats(
+        session,
+        year=year,
+        procedure_code=procedure_code,
+        setting_key=setting_key,
+        specialty_candidates=specialty_candidates,
+        zip_candidates=zip_candidates,
+        deps=_zip_radius_deps(),
+    )
 
 
-_ProviderCostPeerKey = tuple[int, int, str, str, str, str]
+def _cost_peers_deps() -> CostPeersDeps:
+    return CostPeersDeps(
+        provider_procedure_cost_profile_table=provider_procedure_cost_profile_table,
+        procedure_peer_stats_table=procedure_peer_stats_table,
+        is_table_available=_is_table_available,
+        geography_scope=_provider_cost_geography_scope,
+        geography_clauses=_provider_cost_geography_clauses,
+        load_cost_profiles=_load_provider_cost_profiles,
+        select_cost_profiles=_select_provider_cost_profiles,
+        collect_peer_keys=_collect_provider_cost_peer_keys,
+        load_cost_peers=_load_provider_cost_peers,
+        peers_by_key=_provider_cost_peers_by_key,
+        apply_cost_indices=_apply_provider_service_cost_indices,
+    )
+
+
+_ProviderCostPeerKey = _pricing_cost_peers.ProviderCostPeerKey
 
 
 def _provider_cost_geography_scope(
@@ -1069,38 +854,20 @@ def _provider_cost_geography_scope(
     fallback_city: str | None,
     fallback_zip5: str | None,
 ) -> tuple[dict[int, list[tuple[str, str]]], dict[str, set[str]]]:
-    """Collect valid provider NPIs and their ordered geography fallbacks."""
-    geography_candidates_by_npi: dict[int, list[tuple[str, str]]] = {}
-    geography_values_by_scope: dict[str, set[str]] = {"national": {"US"}}
-    for provider_service_row in provider_service_rows:
-        npi_raw = provider_service_row.get("npi")
-        if npi_raw is None:
-            continue
-        try:
-            npi = int(str(npi_raw).strip())
-        except TypeError, ValueError:
-            continue
-        if npi <= 0:
-            continue
-
-        state = str(provider_service_row.get("state") or fallback_state or "").strip().upper()
-        city = str(provider_service_row.get("city") or fallback_city or "").strip().lower()
-        zip5 = str(provider_service_row.get("zip5") or fallback_zip5 or "").strip()
-        geography_candidates = _geography_candidates(state_raw=state, city_raw=city, zip5_raw=zip5)
-        if not geography_candidates:
-            continue
-
-        geography_candidates_by_npi[npi] = geography_candidates
-        for geography_scope, geography_value in geography_candidates:
-            geography_values_by_scope.setdefault(geography_scope, set()).add(geography_value)
-    return geography_candidates_by_npi, geography_values_by_scope
+    return _pricing_cost_peers.provider_cost_geography_scope(
+        provider_service_rows,
+        fallback_state,
+        fallback_city,
+        fallback_zip5,
+        geography_candidates_fn=_geography_candidates,
+    )
 
 
-def _provider_cost_geography_clauses(
-    geography_values_by_scope: Mapping[str, set[str]],
-) -> list[Any]:
-    """Build the bounded profile-geography predicates."""
-    return build_provider_geography_clauses(provider_procedure_cost_profile_table, geography_values_by_scope)
+def _provider_cost_geography_clauses(geography_values_by_scope: Mapping[str, set[str]]) -> list[Any]:
+    return _pricing_cost_peers.provider_cost_geography_clauses(
+        geography_values_by_scope,
+        profile_table=provider_procedure_cost_profile_table,
+    )
 
 
 async def _load_provider_cost_profiles(
@@ -1111,135 +878,44 @@ async def _load_provider_cost_profiles(
     geography_candidates_by_npi: Mapping[int, list[tuple[str, str]]],
     geography_clauses: list[Any],
 ) -> list[dict[str, Any]]:
-    """Load provider profiles admitted by the requested geography scope."""
-    profile_result = await session.execute(
-        build_provider_cost_profiles_query(
-            provider_procedure_cost_profile_table,
-            year=year,
-            npis=sorted(geography_candidates_by_npi.keys()),
-            internal_codes=internal_codes,
-            geography_clauses=geography_clauses,
-        ),
+    return await _pricing_cost_peers.load_provider_cost_profiles(
+        session,
+        year=year,
+        internal_codes=internal_codes,
+        geography_candidates_by_npi=geography_candidates_by_npi,
+        geography_clauses=geography_clauses,
+        profile_table=provider_procedure_cost_profile_table,
     )
-    return [_row_to_dict(profile_row) for profile_row in profile_result]
 
 
-def _select_provider_cost_profiles(
-    profile_rows: list[dict[str, Any]],
-    geography_candidates_by_npi: Mapping[int, list[tuple[str, str]]],
-) -> dict[int, dict[str, Any]]:
-    """Select the most specific, best-supported profile for each provider."""
-    profiles_by_npi_and_geo: dict[tuple[int, str, str], list[dict[str, Any]]] = {}
-    for profile_row in profile_rows:
-        npi_raw = profile_row.get("npi")
-        if npi_raw is None:
-            continue
-        try:
-            npi = int(npi_raw)
-        except TypeError, ValueError:
-            continue
-        geography_scope = str(profile_row.get("geography_scope") or "").strip()
-        geography_value = str(profile_row.get("geography_value") or "").strip()
-        if not geography_scope or not geography_value:
-            continue
-        profiles_by_npi_and_geo.setdefault((npi, geography_scope, geography_value), []).append(profile_row)
-
-    selected_profile_by_npi: dict[int, dict[str, Any]] = {}
-    for npi, geography_candidates in geography_candidates_by_npi.items():
-        selected: dict[str, Any] | None = None
-        for geography_scope, geography_value in geography_candidates:
-            candidates_for_geo = profiles_by_npi_and_geo.get((npi, geography_scope, geography_value), [])
-            if not candidates_for_geo:
-                continue
-            selected = max(
-                candidates_for_geo,
-                key=lambda payload: (
-                    _as_float(payload.get("claim_count")) or 0.0,
-                    _as_float(payload.get("avg_submitted_charge")) or 0.0,
-                ),
-            )
-            break
-        if selected is not None:
-            selected_profile_by_npi[npi] = selected
-    return selected_profile_by_npi
-
-
-def _provider_cost_peer_key(
-    profile: Mapping[str, Any],
-    *,
-    default_setting_key: str = "all",
-) -> _ProviderCostPeerKey | None:
-    """Normalize one profile or peer row into its lookup key."""
-    geography_scope = str(profile.get("geography_scope") or "").strip()
-    geography_value = str(profile.get("geography_value") or "").strip()
-    if not geography_scope or not geography_value:
-        return None
-    try:
-        procedure_code = int(profile.get("procedure_code"))
-        profile_year = int(profile.get("year"))
-    except TypeError, ValueError:
-        return None
-    normalized_specialty = str(profile.get("specialty_key") or "").strip().lower()
-    setting_key = str(profile.get("setting_key") or "").strip().lower() or default_setting_key
-    return (
-        procedure_code,
-        profile_year,
-        geography_scope,
-        geography_value,
-        normalized_specialty,
-        setting_key,
-    )
+_select_provider_cost_profiles = _pricing_cost_peers.select_provider_cost_profiles
+_provider_cost_peer_key = _pricing_cost_peers.provider_cost_peer_key
 
 
 def _collect_provider_cost_peer_keys(
     selected_profile_by_npi: Mapping[int, dict[str, Any]],
 ) -> set[_ProviderCostPeerKey]:
-    """Return specialty-specific and all-specialty peer lookup keys."""
-    peer_key_candidates: set[_ProviderCostPeerKey] = set()
-    for profile in selected_profile_by_npi.values():
-        peer_key = _provider_cost_peer_key(profile)
-        if peer_key is None:
-            continue
-        if peer_key[4]:
-            peer_key_candidates.add(peer_key)
-        peer_key_candidates.add((*peer_key[:4], "__all__", peer_key[5]))
-    return peer_key_candidates
+    return _pricing_cost_peers.collect_provider_cost_peer_keys(
+        selected_profile_by_npi,
+        peer_key_fn=_provider_cost_peer_key,
+    )
 
 
 async def _load_provider_cost_peers(session, peer_key_candidates: set[_ProviderCostPeerKey]) -> list[dict[str, Any]]:
-    """Load peer thresholds for the selected provider profiles."""
-    peer_clauses = [
-        and_(
-            procedure_peer_stats_table.c.procedure_code == procedure_code,
-            procedure_peer_stats_table.c.year == profile_year,
-            procedure_peer_stats_table.c.geography_scope == geography_scope,
-            procedure_peer_stats_table.c.geography_value == geography_value,
-            procedure_peer_stats_table.c.specialty_key == peer_specialty,
-            procedure_peer_stats_table.c.setting_key == setting_key,
-        )
-        for (
-            procedure_code,
-            profile_year,
-            geography_scope,
-            geography_value,
-            peer_specialty,
-            setting_key,
-        ) in peer_key_candidates
-    ]
-    peer_result = await session.execute(select(procedure_peer_stats_table).where(or_(*peer_clauses)))
-    return [_row_to_dict(peer_stats_row) for peer_stats_row in peer_result]
+    return await _pricing_cost_peers.load_provider_cost_peers(
+        session,
+        peer_key_candidates,
+        peer_stats_table=procedure_peer_stats_table,
+    )
 
 
 def _provider_cost_peers_by_key(
     peer_rows: list[dict[str, Any]],
 ) -> dict[_ProviderCostPeerKey, dict[str, Any]]:
-    """Index valid peer rows by their normalized lookup key."""
-    peers_by_key: dict[_ProviderCostPeerKey, dict[str, Any]] = {}
-    for peer_stats_row in peer_rows:
-        peer_key = _provider_cost_peer_key(peer_stats_row, default_setting_key="")
-        if peer_key is not None:
-            peers_by_key[peer_key] = peer_stats_row
-    return peers_by_key
+    return _pricing_cost_peers.provider_cost_peers_by_key(
+        peer_rows,
+        peer_key_fn=_provider_cost_peer_key,
+    )
 
 
 def _apply_provider_service_cost_indices(
@@ -1247,39 +923,13 @@ def _apply_provider_service_cost_indices(
     selected_profile_by_npi: Mapping[int, dict[str, Any]],
     peers_by_key: Mapping[_ProviderCostPeerKey, dict[str, Any]],
 ) -> None:
-    """Apply peer-derived cost levels to provider service response rows."""
-    for provider_service_row in provider_service_rows:
-        npi_raw = provider_service_row.get("npi")
-        if npi_raw is None:
-            continue
-        try:
-            npi = int(str(npi_raw).strip())
-        except TypeError, ValueError:
-            continue
-
-        profile = selected_profile_by_npi.get(npi)
-        if profile is None:
-            continue
-        peer_key = _provider_cost_peer_key(profile)
-        if peer_key is None:
-            continue
-        peer_row = peers_by_key.get(peer_key)
-        if peer_row is None:
-            peer_row = peers_by_key.get((*peer_key[:4], "__all__", peer_key[5]))
-        if peer_row is None:
-            continue
-
-        estimated_cost_level = _cost_level_from_thresholds(
-            _as_float(profile.get("avg_submitted_charge")),
-            _as_float(peer_row.get("p20")),
-            _as_float(peer_row.get("p40")),
-            _as_float(peer_row.get("p60")),
-            _as_float(peer_row.get("p80")),
-        )
-        if estimated_cost_level is None:
-            continue
-        provider_service_row["cost_index"] = estimated_cost_level
-        provider_service_row["estimated_cost_level"] = estimated_cost_level
+    _pricing_cost_peers.apply_provider_service_cost_indices(
+        provider_service_rows,
+        selected_profile_by_npi,
+        peers_by_key,
+        peer_key_fn=_provider_cost_peer_key,
+        cost_level_fn=_cost_level_from_thresholds,
+    )
 
 
 async def _enrich_provider_service_cost_indices(
@@ -1292,36 +942,15 @@ async def _enrich_provider_service_cost_indices(
     fallback_city: str | None = None,
     fallback_zip5: str | None = None,
 ) -> None:
-    """Populate provider service rows with peer-derived cost indices when available."""
-    if not provider_service_rows or not internal_codes:
-        return
-    if not await _is_table_available(session, provider_procedure_cost_profile_table.name):
-        return
-    if not await _is_table_available(session, procedure_peer_stats_table.name):
-        return
-    geography_scope = _provider_cost_geography_scope(
-        provider_service_rows, fallback_state, fallback_city, fallback_zip5
-    )
-    geography_candidates_by_npi, geography_values_by_scope = geography_scope
-    geography_clauses = _provider_cost_geography_clauses(geography_values_by_scope)
-    if not geography_candidates_by_npi or not geography_clauses:
-        return
-    profile_rows = await _load_provider_cost_profiles(
+    await _pricing_cost_peers.enrich_provider_service_cost_indices(
         session,
+        provider_service_rows,
         year=year,
         internal_codes=internal_codes,
-        geography_candidates_by_npi=geography_candidates_by_npi,
-        geography_clauses=geography_clauses,
-    )
-    selected_profile_by_npi = _select_provider_cost_profiles(profile_rows, geography_candidates_by_npi)
-    peer_key_candidates = _collect_provider_cost_peer_keys(selected_profile_by_npi)
-    if not peer_key_candidates:
-        return
-    peer_rows = await _load_provider_cost_peers(session, peer_key_candidates)
-    _apply_provider_service_cost_indices(
-        provider_service_rows,
-        selected_profile_by_npi,
-        _provider_cost_peers_by_key(peer_rows),
+        fallback_state=fallback_state,
+        fallback_city=fallback_city,
+        fallback_zip5=fallback_zip5,
+        deps=_cost_peers_deps(),
     )
 
 
@@ -1417,43 +1046,50 @@ def _group_plan_provider_address_type_sql(address_types: tuple[str, ...]) -> str
     return ", ".join(f"'{value}'" for value in address_types)
 
 
-def _normalize_term_key(value: Any) -> str:
-    text_value = str(value or "").strip().lower()
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", text_value)).strip()
+def _terminology_deps() -> TerminologyDeps:
+    return TerminologyDeps(
+        schema=PRICING_SCHEMA,
+        terminology_synonym_table=terminology_synonym_table,
+        procedure_autocomplete_stopwords=_PROCEDURE_AUTOCOMPLETE_STOPWORDS,
+        procedure_autocomplete_terminology_sql=_PROCEDURE_AUTOCOMPLETE_TERMINOLOGY_SQL,
+        procedure_autocomplete_catalog_template=_PROCEDURE_AUTOCOMPLETE_CATALOG_TEMPLATE,
+        procedure_autocomplete_catalog_sql=_PROCEDURE_AUTOCOMPLETE_CATALOG_SQL,
+        is_table_available=_is_table_available,
+        is_terminology_available=_is_terminology_available,
+        query_terminology=_query_terminology,
+        terminology_item=_terminology_item,
+        resolve_provider_type_terms=_resolve_provider_type_terms,
+        provider_type_search_terms=_provider_type_search_terms,
+        resolve_code_context=_resolve_code_context,
+        rx_terminology_candidates=_rx_terminology_candidates,
+        claims_dictionary_tables=claims_dictionary_tables,
+        logger=logger,
+        normalize_term_key=_normalize_term_key,
+    )
 
 
-def _parse_csv_terms(raw: Any) -> list[str]:
-    return [item.strip() for item in str(raw or "").split(",") if item.strip()]
+_normalize_term_key = _pricing_terminology.normalize_term_key
+_parse_csv_terms = _pricing_terminology.parse_csv_terms
+_terminology_item = _pricing_terminology.terminology_item
+_PROCEDURE_AUTOCOMPLETE_TERMINOLOGY_SQL = _pricing_terminology.PROCEDURE_AUTOCOMPLETE_TERMINOLOGY_SQL
+_PROCEDURE_AUTOCOMPLETE_CATALOG_TEMPLATE = _pricing_terminology.PROCEDURE_AUTOCOMPLETE_CATALOG_TEMPLATE
+_PROCEDURE_AUTOCOMPLETE_CATALOG_SQL = _pricing_terminology.PROCEDURE_AUTOCOMPLETE_CATALOG_SQL
 
 
-def _terminology_item(row: dict[str, Any]) -> dict[str, Any]:
-    metadata_raw = row.get("metadata_json")
-    metadata = {}
-    if metadata_raw:
-        try:
-            metadata = json.loads(metadata_raw)
-        except TypeError, ValueError:
-            metadata = {"raw": metadata_raw}
-    return {
-        "domain": row.get("domain"),
-        "term": row.get("synonym"),
-        "term_key": row.get("term_key"),
-        "term_type": row.get("term_type"),
-        "target_system": row.get("target_system"),
-        "target_code": row.get("target_code"),
-        "target_display": row.get("target_display"),
-        "canonical_term": row.get("canonical_term"),
-        "is_broad": bool(row.get("is_broad")),
-        "confidence": _as_float(row.get("confidence")),
-        "source": row.get("source"),
-        "source_attribution": row.get("source_attribution"),
-        "license_status": row.get("license_status"),
-        "metadata": metadata,
-    }
+def _provider_type_search_terms(args, specialty: str | None) -> list[str]:
+    return _pricing_terminology.provider_type_search_terms(
+        args,
+        specialty,
+        parse_csv_terms_fn=_parse_csv_terms,
+        normalize_term_key_fn=_normalize_term_key,
+    )
+
+
+_rx_terminology_candidates = _pricing_terminology.rx_terminology_candidates
 
 
 async def _is_terminology_available(session) -> bool:
-    return await _is_table_available(session, terminology_synonym_table.name)
+    return await _pricing_terminology.is_terminology_available(session, deps=_terminology_deps())
 
 
 async def _query_terminology(
@@ -1466,193 +1102,16 @@ async def _query_terminology(
     include_broad: bool = True,
     limit: int = 50,
 ) -> list[dict[str, Any]]:
-    """Find bounded terminology matches with exact and broad-match controls."""
-
-    term_text = str(term or "").strip()
-    term_key = _normalize_term_key(term_text)
-    if not term_key or not await _is_terminology_available(session):
-        return []
-
-    synonym_lower = func.lower(func.coalesce(terminology_synonym_table.c.synonym, ""))
-    target_code_lower = func.lower(func.coalesce(terminology_synonym_table.c.target_code, ""))
-    q_like = f"%{term_text.lower()}%"
-    key_like = f"%{term_key}%"
-    filters = [terminology_synonym_table.c.domain == domain]
-    if exact:
-        filters.append(terminology_synonym_table.c.term_key == term_key)
-    else:
-        filters.append(
-            or_(
-                terminology_synonym_table.c.term_key.like(key_like),
-                synonym_lower.like(q_like),
-                target_code_lower.like(q_like),
-            )
-        )
-    if target_systems:
-        systems = tuple(system.upper() for system in target_systems)
-        filters.append(any_string_filter(func.upper(terminology_synonym_table.c.target_system), systems, "systems"))
-    if not include_broad:
-        filters.append(terminology_synonym_table.c.is_broad.is_(False))
-
-    ranking = case(
-        (terminology_synonym_table.c.term_key == term_key, 0),
-        (terminology_synonym_table.c.term_key.like(f"{term_key}%"), 1),
-        (synonym_lower.like(f"{term_text.lower()}%"), 2),
-        else_=3,
+    return await _pricing_terminology.query_terminology(
+        session,
+        domain=domain,
+        term=term,
+        exact=exact,
+        target_systems=target_systems,
+        include_broad=include_broad,
+        limit=limit,
+        deps=_terminology_deps(),
     )
-    query = (
-        select(terminology_synonym_table)
-        .where(and_(*filters))
-        .order_by(
-            ranking.asc(),
-            terminology_synonym_table.c.confidence.desc().nullslast(),
-            terminology_synonym_table.c.is_broad.asc(),
-            terminology_synonym_table.c.synonym.asc(),
-            terminology_synonym_table.c.target_system.asc(),
-            terminology_synonym_table.c.target_code.asc(),
-        )
-        .limit(limit)
-    )
-    terminology_result = await session.execute(query)
-    return [_terminology_item(_row_to_dict(terminology_row)) for terminology_row in terminology_result]
-
-
-_PROCEDURE_AUTOCOMPLETE_TERMINOLOGY_SQL = text(
-    f"""
-    WITH hits AS MATERIALIZED (
-        SELECT t.domain, t.term_key, t.target_system, t.target_code,
-               search.search_index
-          FROM {terminology_synonym_table.fullname} AS t
-          CROSS JOIN jsonb_array_elements_text(CAST(:search_terms AS jsonb))
-                     WITH ORDINALITY AS search(search_term, search_index)
-         WHERE t.domain = 'procedure'
-           AND (CAST(:target_system AS text) IS NULL
-                OR upper(t.target_system) = CAST(:target_system AS text))
-           AND t.term_key LIKE '%' || search.search_term || '%'
-    ),
-    mode AS MATERIALIZED (
-        SELECT coalesce(bool_or(search_index = 1), false) AS has_full_match
-          FROM hits
-    ),
-    target_scores AS MATERIALIZED (
-        SELECT target_system, target_code,
-               count(DISTINCT search_index) FILTER (WHERE search_index > 1)
-                   AS matched_token_count,
-               max(search_index) FILTER (WHERE search_index > 1)
-                   AS rightmost_token
-          FROM hits
-         GROUP BY target_system, target_code
-    ),
-    chosen_keys AS (
-        SELECT DISTINCT ON (h.domain, h.term_key, h.target_system, h.target_code)
-               h.domain, h.term_key, h.target_system, h.target_code,
-               mode.has_full_match, scores.matched_token_count,
-               coalesce(scores.rightmost_token, 0) AS rightmost_token
-          FROM hits AS h
-          CROSS JOIN mode
-          JOIN target_scores AS scores USING (target_system, target_code)
-         WHERE (mode.has_full_match AND h.search_index = 1)
-            OR (NOT mode.has_full_match AND h.search_index > 1
-                AND scores.matched_token_count >= :minimum_token_matches)
-         ORDER BY h.domain, h.term_key, h.target_system, h.target_code,
-                  h.search_index DESC
-    )
-    SELECT t.*
-      FROM chosen_keys AS chosen
-      JOIN {terminology_synonym_table.fullname} AS t
-        USING (domain, term_key, target_system, target_code)
-     ORDER BY
-        CASE WHEN chosen.has_full_match THEN
-            CASE
-                WHEN t.term_key = :full_term THEN 0
-                WHEN t.term_key LIKE :full_term || '%' THEN 1
-                WHEN lower(coalesce(t.synonym, '')) LIKE :full_term || '%' THEN 2
-                ELSE 3
-            END
-            ELSE 0
-        END,
-        CASE WHEN NOT chosen.has_full_match
-                  AND t.term_key LIKE 'anesthesia %'
-             THEN 1 ELSE 0 END,
-        CASE WHEN NOT chosen.has_full_match
-             THEN chosen.matched_token_count ELSE 0 END DESC,
-        CASE WHEN NOT chosen.has_full_match
-             THEN chosen.rightmost_token ELSE 0 END DESC,
-        t.confidence DESC NULLS LAST, t.is_broad ASC, t.synonym ASC,
-        t.target_system ASC, t.target_code ASC
-     LIMIT :limit
-    """
-)
-
-
-_PROCEDURE_AUTOCOMPLETE_CATALOG_TEMPLATE = f"""
-    WITH matched_source AS MATERIALIZED (
-        SELECT p.procedure_code, p.reported_code, p.service_description
-          FROM {{procedure_relation}} AS p
-         WHERE (CAST(:year AS integer) IS NULL
-                OR p.source_year <= CAST(:year AS integer))
-           AND (lower(coalesce(nullif(p.service_description, ''),
-                               p.reported_code)) LIKE :q_like ESCAPE E'\\\\'
-                OR lower(p.reported_code) LIKE :q_like ESCAPE E'\\\\'
-                OR p.procedure_code::text LIKE :q_like ESCAPE E'\\\\')
-    ),
-    source AS MATERIALIZED (
-        SELECT matched.procedure_code,
-               upper(btrim(matched.reported_code)) AS service_code,
-               nullif(btrim(matched.service_description), '') AS service_desc,
-               coalesce(nullif(btrim(matched.service_description), ''),
-                        upper(btrim(matched.reported_code))) AS display_name
-          FROM matched_source AS matched
-         WHERE coalesce(btrim(matched.reported_code), '') <> ''
-           AND upper(btrim(matched.reported_code)) ~ '^[A-Z0-9]{{5}}$'
-           AND upper(btrim(matched.reported_code)) ~ '[0-9]'
-    ),
-    derived AS (
-        SELECT src.display_name, src.service_desc,
-               catalog.target_system, catalog.target_code
-          FROM source AS src
-          CROSS JOIN LATERAL (
-              VALUES
-                  (
-                      CASE
-                          WHEN src.service_code ~ '^[0-9]{{5}}$' THEN 'CPT'
-                          WHEN src.service_code ~ '^D[0-9]{{4}}$' THEN 'CDT'
-                          ELSE 'HCPCS'
-                      END::text,
-                      src.service_code::text
-                  ),
-                  ('{INTERNAL_CODE_SYSTEM}'::text, src.procedure_code::text),
-                  (
-                      'HCPCS'::text,
-                      CASE
-                          WHEN src.service_code ~ '^[0-9]{{5}}$'
-                            OR src.service_code ~ '^D[0-9]{{4}}$'
-                          THEN src.service_code::text
-                      END
-                  )
-          ) AS catalog(target_system, target_code)
-         WHERE catalog.target_code IS NOT NULL
-    )
-    SELECT target_system AS code_system, target_code AS code,
-           display_name, service_desc AS short_description,
-           'cms_physician_provider_service'::text AS source
-      FROM derived
-     WHERE (CAST(:target_system AS text) IS NULL
-            OR target_system = CAST(:target_system AS text))
-       AND (lower(display_name) LIKE :q_like ESCAPE E'\\\\'
-            OR lower(target_code) LIKE :q_like ESCAPE E'\\\\')
-     ORDER BY
-        CASE
-            WHEN lower(display_name) LIKE :q_prefix ESCAPE E'\\\\' THEN 0
-            WHEN lower(target_code) LIKE :q_prefix ESCAPE E'\\\\' THEN 2
-            ELSE 3
-        END,
-        display_name ASC NULLS LAST, target_system ASC, target_code ASC
-     LIMIT :limit
-    """
-_PROCEDURE_AUTOCOMPLETE_CATALOG_SQL = text(
-    _PROCEDURE_AUTOCOMPLETE_CATALOG_TEMPLATE.replace("{procedure_relation}", procedure_table.fullname)
-)
 
 
 async def _query_procedure_autocomplete_terminology(
@@ -1663,41 +1122,14 @@ async def _query_procedure_autocomplete_terminology(
     full_phrase_only: bool = False,
     limit: int,
 ) -> list[dict[str, Any]] | None:
-    normalized_tokens = _normalize_term_key(search_query).split()
-    # shortcut: Three tokens bound latency; add trigram indexes before raising this.
-    search_tokens = tuple(
-        dict.fromkeys(
-            token for token in normalized_tokens if len(token) > 1 and token not in _PROCEDURE_AUTOCOMPLETE_STOPWORDS
-        )
-    )[-3:]
-    full_term = " ".join(normalized_tokens)
-    if len(normalized_tokens) < 2 or full_phrase_only:
-        return await _query_terminology(
-            session,
-            domain="procedure",
-            term=full_term,
-            exact=False,
-            target_systems=target_systems,
-            include_broad=True,
-            limit=limit,
-        )
-    if not search_tokens:
-        return []
-    if not await _is_terminology_available(session):
-        return None
-
-    terminology_result = await session.execute(
-        _PROCEDURE_AUTOCOMPLETE_TERMINOLOGY_SQL,
-        {
-            "search_terms": json.dumps((full_term, *search_tokens)),
-            "full_term": full_term,
-            "target_system": target_systems[0] if target_systems else None,
-            # One-token OR surfaced unrelated tear-duct matches in dev.
-            "minimum_token_matches": min(2, len(search_tokens)),
-            "limit": limit,
-        },
+    return await _pricing_terminology.query_procedure_autocomplete_terminology(
+        session,
+        search_query=search_query,
+        target_systems=target_systems,
+        full_phrase_only=full_phrase_only,
+        limit=limit,
+        deps=_terminology_deps(),
     )
-    return [_terminology_item(_row_to_dict(terminology_row)) for terminology_row in terminology_result]
 
 
 async def _query_procedure_autocomplete_catalog(
@@ -1708,189 +1140,38 @@ async def _query_procedure_autocomplete_catalog(
     year: int | None,
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Query the live procedure catalog with literal substring semantics."""
-    escaped_query = search_query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    catalog_query = _PROCEDURE_AUTOCOMPLETE_CATALOG_SQL
-    if getattr(session, "info", {}).get("api_reader_verified") is True:
-        catalog_query = text(
-            _PROCEDURE_AUTOCOMPLETE_CATALOG_TEMPLATE.replace(
-                "{procedure_relation}",
-                qualified_relation_sql(PRICING_SCHEMA, PricingProcedure.__tablename__),
-            )
-        )
-    catalog_result = await session.execute(
-        catalog_query,
-        {
-            "q_like": f"%{escaped_query}%",
-            "q_prefix": f"{escaped_query}%",
-            "target_system": target_systems[0] if target_systems else None,
-            "year": year,
-            "limit": limit,
-        },
+    return await _pricing_terminology.query_procedure_autocomplete_catalog(
+        session,
+        search_query=search_query,
+        target_systems=target_systems,
+        year=year,
+        limit=limit,
+        deps=_terminology_deps(),
     )
-    return [_row_to_dict(catalog_row) for catalog_row in catalog_result]
 
 
-async def _resolve_provider_type_terms(
-    session,
-    terms: list[str],
-) -> dict[str, Any]:
-    matches: list[dict[str, Any]] = []
-    provider_types: list[str] = []
-    seen_provider_types: set[str] = set()
-    seen_match_keys: set[tuple[str, str, str]] = set()
-    for term in terms:
-        terminology_rows = await _query_terminology(
-            session,
-            domain="provider_type",
-            term=term,
-            exact=True,
-            include_broad=True,
-            limit=25,
-        )
-        for terminology_match in terminology_rows:
-            match_key = (
-                str(terminology_match.get("target_system") or ""),
-                str(terminology_match.get("target_code") or ""),
-                str(terminology_match.get("term_key") or ""),
-            )
-            if match_key not in seen_match_keys:
-                seen_match_keys.add(match_key)
-                matches.append(terminology_match)
-            if str(terminology_match.get("target_system") or "").upper() != "PROVIDER_TYPE":
-                if str(terminology_match.get("target_system") or "").upper() != "NUCC":
-                    continue
-                provider_type = str(
-                    terminology_match.get("canonical_term") or terminology_match.get("target_display") or ""
-                ).strip()
-            else:
-                provider_type = str(terminology_match.get("target_code") or "").strip()
-            provider_type_key = provider_type.lower()
-            if provider_type and provider_type_key not in seen_provider_types:
-                seen_provider_types.add(provider_type_key)
-                provider_types.append(provider_type)
-    return {
-        "input_terms": terms,
-        "provider_types": provider_types,
-        "matches": matches,
-        "matched": bool(matches),
-    }
-
-
-def _provider_type_search_terms(args, specialty: str | None) -> list[str]:
-    terms: list[str] = []
-    for value in (
-        specialty,
-        args.get("provider_type"),
-        args.get("classification"),
-        args.get("taxonomy_classification"),
-        args.get("taxonomy_specialization"),
-        args.get("taxonomy_code"),
-    ):
-        if value:
-            terms.append(str(value).strip())
-    terms.extend(_parse_csv_terms(args.get("taxonomy_codes")))
-    seen_term_keys: set[str] = set()
-    deduped_terms: list[str] = []
-    for term in terms:
-        key = _normalize_term_key(term)
-        if key and key not in seen_term_keys:
-            seen_term_keys.add(key)
-            deduped_terms.append(term)
-    return deduped_terms
+async def _resolve_provider_type_terms(session, terms: list[str]) -> dict[str, Any]:
+    return await _pricing_terminology.resolve_provider_type_terms(session, terms, deps=_terminology_deps())
 
 
 async def _provider_type_filter_clause(
     session, args, provider_type_column, specialty: str | None
 ) -> tuple[Any | None, dict[str, Any] | None]:
-    terms = _provider_type_search_terms(args, specialty)
-    if not terms:
-        return None, None
-    resolution = await _resolve_provider_type_terms(session, terms)
-    provider_types = resolution.get("provider_types") or []
-    if provider_types:
-        lowered_provider_types = [
-            str(provider_type).strip().lower() for provider_type in provider_types if str(provider_type).strip()
-        ]
-        return (
-            any_string_filter(func.lower(func.trim(provider_type_column)), lowered_provider_types, "provider_types"),
-            resolution,
-        )
-    if specialty:
-        return func.lower(provider_type_column).like(f"%{specialty}%"), resolution
-    return None, resolution
+    return await _pricing_terminology.provider_type_filter_clause(
+        session,
+        args,
+        provider_type_column,
+        specialty,
+        deps=_terminology_deps(),
+    )
 
 
 async def _internal_procedure_codes_from_terminology(session, rows: list[dict[str, Any]]) -> list[int]:
-    internal_codes: set[int] = set()
-    seen_pairs: set[tuple[str, str]] = set()
-    for row in rows[:40]:
-        system = str(row.get("target_system") or "").strip().upper()
-        code = str(row.get("target_code") or "").strip().upper()
-        if not system or not code:
-            continue
-        pair = (system, code)
-        if pair in seen_pairs:
-            continue
-        seen_pairs.add(pair)
-        if system == INTERNAL_CODE_SYSTEM and INT_PATTERN.fullmatch(code):
-            internal_codes.add(int(code))
-            continue
-        try:
-            context = await _resolve_code_context(session, system, code, expand_codes=False)
-        except sanic.exceptions.ServiceUnavailable:
-            raise
-        except Exception:  # pragma: no cover - defensive fallback for migrating code tables
-            continue
-        internal_codes.update(
-            int(value) for value in context.get("internal_codes", []) if INT_PATTERN.fullmatch(str(value))
-        )
-    return sorted(internal_codes)
-
-
-def _rx_terminology_candidates(terminology_rows, code_crosswalk_table):
-    """Build bounded internal codes and external crosswalk predicates."""
-    internal_codes: set[str] = set()
-    external_clauses = []
-    for terminology_row in terminology_rows[:60]:
-        system = str(terminology_row.get("target_system") or "").strip().upper()
-        code = str(terminology_row.get("target_code") or "").strip().upper()
-        if not system or not code:
-            continue
-        if system == INTERNAL_RX_CODE_SYSTEM:
-            internal_codes.add(code)
-        else:
-            external_clauses.append(
-                and_(
-                    func.upper(code_crosswalk_table.c.from_system) == system,
-                    func.upper(code_crosswalk_table.c.from_code) == code,
-                    func.upper(code_crosswalk_table.c.to_system) == INTERNAL_RX_CODE_SYSTEM,
-                )
-            )
-    return internal_codes, external_clauses
+    return await _pricing_terminology.internal_procedure_codes_from_terminology(session, rows, deps=_terminology_deps())
 
 
 async def _internal_rx_codes_from_terminology(session, rows: list[dict[str, Any]]) -> list[str]:
-    code_crosswalk_table = claims_dictionary_tables(session)[1]
-    internal_codes, external_clauses = _rx_terminology_candidates(rows, code_crosswalk_table)
-    if external_clauses:
-        try:
-            crosswalk_query = await session.execute(
-                select(code_crosswalk_table.c.to_code).where(or_(*external_clauses))
-            )
-            for crosswalk_row in crosswalk_query:
-                internal_code = (
-                    str(crosswalk_row[0] if not isinstance(crosswalk_row, dict) else crosswalk_row.get("to_code") or "")
-                    .strip()
-                    .upper()
-                )
-                if internal_code:
-                    internal_codes.add(internal_code)
-        except sanic.exceptions.ServiceUnavailable:
-            raise
-        except Exception as exc:  # pragma: no cover - defensive fallback for migrating code tables
-            logger.debug("Skipping rx terminology crosswalk expansion: %s", exc)
-    return sorted(internal_codes)
+    return await _pricing_terminology.internal_rx_codes_from_terminology(session, rows, deps=_terminology_deps())
 
 
 def _quality_scoring_deps() -> QualityScoringDeps:
@@ -2437,320 +1718,122 @@ async def group_plan_providers(request, *, native_args=None):
     )
 
 
+def _provider_catalog_deps() -> ProviderCatalogDeps:
+    return ProviderCatalogDeps(
+        db=db,
+        gather_reader_calls=gather_reader_calls,
+        provider_table=provider_table,
+        provider_procedure_table=provider_procedure_table,
+        location_table=location_table,
+        provider_enrichment_summary_table=provider_enrichment_summary_table,
+        npi_data_table=npi_data_table,
+        quality_score_table=quality_score_table,
+        quality_score_table_name=QUALITY_SCORE_TABLE_NAME,
+        is_table_available=_is_table_available,
+        resolve_year=_resolve_year,
+        resolve_quality_benchmark_mode=_resolve_quality_benchmark_mode,
+        provider_type_filter_clause=_provider_type_filter_clause,
+        pricing_provider_list_where=_pricing_provider_list_where,
+        pricing_provider_list_query=_pricing_provider_list_query,
+        pricing_provider_list_total=_pricing_provider_list_total,
+        pricing_provider_list_page=_pricing_provider_list_page,
+        pricing_provider_list_document=_pricing_provider_list_document,
+        split_enrichment_context=_split_enrichment_context,
+        enrich_provider_list_split_pillars=enrich_provider_list_split_pillars,
+        attach_candidate_audit_access=attach_candidate_audit_access,
+        audit_occurrences_payload=audit_occurrences_payload,
+        candidate_audit_batch_raw_limit=_candidate_audit_batch_raw_limit,
+        candidate_audit_process_admission=_candidate_audit_process_admission,
+        candidate_audit_partition_weight=_candidate_audit_partition_weight,
+        read_once_block_io_map=_read_once_block_io_map,
+        candidate_audit_batch_access=_candidate_audit_batch_access,
+        require_candidate_audit_batch_auth=_require_candidate_audit_batch_auth,
+        validate_candidate_audit_batch_counts=_validate_candidate_audit_batch_counts,
+        candidate_audit_batch_response_map=_candidate_audit_batch_response_map,
+        partitioned_candidate_audit_response=_partitioned_candidate_audit_response,
+        candidate_audit_access_from_verified_request=candidate_audit_access_from_verified_request,
+        require_control_auth=require_control_auth,
+        shared_block_read_once_scope=shared_block_read_once_scope,
+        audit_candidate_partition=audit_candidate_partition,
+        audit_candidate_source_witness_batch=audit_candidate_source_witness_batch,
+        get_session=_get_session,
+        json_response=_json_response,
+    )
+
+
 @blueprint.get("/statistics", name="pricing.statistics")
 async def pricing_statistics(request):
     """Return aggregate provider and pricing statistics for the selected dataset."""
-    session = _get_session(request)
-    medicare_individuals_stmt = (
-        select(func.count())
-        .select_from(
-            provider_enrichment_summary_table.join(
-                npi_data_table, npi_data_table.c.npi == provider_enrichment_summary_table.c.npi
-            )
-        )
-        .where(
-            provider_enrichment_summary_table.c.has_medicare_claims.is_(True),
-            npi_data_table.c.entity_type_code == 1,
-        )
-    )
-    providers_with_procedures_stmt = select(func.count(func.distinct(provider_procedure_table.c.npi)))
-    procedure_codes_stmt = select(func.count(func.distinct(provider_procedure_table.c.procedure_code)))
-    procedure_zip_codes_stmt = select(func.count(func.distinct(location_table.c.zip5))).where(
-        location_table.c.zip5.is_not(None),
-        func.length(func.trim(location_table.c.zip5)) > 0,
-    )
-
-    (
-        medicare_individuals_result,
-        providers_with_procedures_result,
-        procedure_codes_result,
-        procedure_zip_codes_result,
-    ) = await gather_reader_calls(
-        db,
-        session.execute(medicare_individuals_stmt),
-        session.execute(providers_with_procedures_stmt),
-        session.execute(procedure_codes_stmt),
-        session.execute(procedure_zip_codes_stmt),
-    )
-
-    medicare_individuals = medicare_individuals_result.scalar()
-    providers_with_procedures = providers_with_procedures_result.scalar()
-    procedure_codes = procedure_codes_result.scalar()
-    procedure_zip_codes = procedure_zip_codes_result.scalar()
-
-    return response.json(
-        {
-            "medicare_individual_providers": int(medicare_individuals or 0),
-            "providers_with_procedure_history": int(providers_with_procedures or 0),
-            "procedure_codes_tracked": int(procedure_codes or 0),
-            "procedure_zip_codes": int(procedure_zip_codes or 0),
-        }
-    )
+    return await _pricing_provider_catalog.execute_pricing_statistics(request, deps=_provider_catalog_deps())
 
 
 async def _pricing_provider_list_where(session, args, year, list_values_by_name):
-    filters = [provider_table.c.year == year]
-    if parse_min_address_sources(args):
-        filters.append(literal(False))
-    if list_values_by_name["npi"] is not None:
-        filters.append(provider_table.c.npi == list_values_by_name["npi"])
-    if list_values_by_name["state"]:
-        filters.append(func.upper(provider_table.c.state) == list_values_by_name["state"])
-    if list_values_by_name["city"]:
-        filters.append(func.lower(provider_table.c.city).like(f"%{list_values_by_name['city']}%"))
-    provider_type_clause, provider_type_resolution = await _provider_type_filter_clause(
+    return await _pricing_provider_catalog.pricing_provider_list_where(
         session,
         args,
-        provider_table.c.provider_type,
-        list_values_by_name["specialty"],
+        year,
+        list_values_by_name,
+        deps=_provider_catalog_deps(),
     )
-    if provider_type_clause is not None:
-        filters.append(provider_type_clause)
-    if list_values_by_name["query_text"]:
-        query_like = f"%{list_values_by_name['query_text'].lower()}%"
-        filters.append(
-            or_(
-                func.lower(provider_table.c.provider_name).like(query_like),
-                func.lower(provider_table.c.provider_type).like(query_like),
-                cast(provider_table.c.npi, String).like(f"%{list_values_by_name['query_text']}%"),
-            )
-        )
-    if list_values_by_name["min_claims"] is not None:
-        filters.append(provider_table.c.total_services >= list_values_by_name["min_claims"])
-    if list_values_by_name["min_total_cost"] is not None:
-        filters.append(provider_table.c.total_allowed_amount >= list_values_by_name["min_total_cost"])
-    return and_(*filters), provider_type_resolution
 
 
 async def _pricing_provider_list_query(session, year, where_clause, benchmark_mode, order_by, order):
-    benchmark_mode_used = benchmark_mode
-    benchmark_mode_source = "request" if benchmark_mode else None
-    quality_order_available = order_by == "tier_relevance" and await _is_table_available(
-        session, QUALITY_SCORE_TABLE_NAME
+    return await _pricing_provider_catalog.pricing_provider_list_query(
+        session,
+        year,
+        where_clause,
+        benchmark_mode,
+        order_by,
+        order,
+        deps=_provider_catalog_deps(),
     )
-    if quality_order_available:
-        benchmark_mode_used, benchmark_mode_source = await _resolve_quality_benchmark_mode(
-            session, year, benchmark_mode
-        )
-        provider_with_scores = provider_table.outerjoin(
-            quality_score_table,
-            and_(
-                quality_score_table.c.npi == provider_table.c.npi,
-                quality_score_table.c.year == provider_table.c.year,
-                quality_score_table.c.benchmark_mode == benchmark_mode_used,
-            ),
-        )
-        tier_rank = case(
-            (quality_score_table.c.tier == "high", 0),
-            (quality_score_table.c.tier == "acceptable", 1),
-            (quality_score_table.c.tier == "low", 2),
-            else_=3,
-        )
-        query = (
-            select(provider_table)
-            .select_from(provider_with_scores)
-            .where(where_clause)
-            .order_by(
-                tier_rank.asc(),
-                quality_score_table.c.score_0_100.desc().nulls_last(),
-                quality_score_table.c.confidence_0_100.desc().nulls_last(),
-                provider_table.c.npi.asc(),
-            )
-        )
-    else:
-        if order_by == "tier_relevance":
-            order_by = "total_allowed_amount"
-        query = _apply_ordering(
-            select(provider_table).where(where_clause),
-            order_by,
-            order,
-            {
-                "npi": provider_table.c.npi,
-                "provider_name": provider_table.c.provider_name,
-                "total_services": provider_table.c.total_services,
-                "total_allowed_amount": provider_table.c.total_allowed_amount,
-                "total_beneficiaries": provider_table.c.total_beneficiaries,
-                "total_claims": provider_table.c.total_services,
-                "total_30day_fills": provider_table.c.total_distinct_hcpcs_codes,
-                "total_day_supply": provider_table.c.total_submitted_charges,
-                "total_drug_cost": provider_table.c.total_allowed_amount,
-                "total_benes": provider_table.c.total_beneficiaries,
-            },
-        )
-    return query, order_by, order, benchmark_mode_used, benchmark_mode_source
 
 
 async def _pricing_provider_list_total(session, where_clause):
-    count_result = await session.execute(select(func.count()).select_from(provider_table).where(where_clause))
-    return int(count_result.scalar() or 0)
+    return await _pricing_provider_catalog.pricing_provider_list_total(
+        session,
+        where_clause,
+        provider_table=provider_table,
+    )
 
 
-async def _pricing_provider_list_page(session, query, total, pagination, include_legacy_fields):
-    query_result = await session.execute(query.limit(pagination.limit).offset(pagination.offset))
-    return {
-        "total": total,
-        "items": [
-            _normalize_provider_payload(
-                _row_to_dict(provider_record),
-                include_legacy=include_legacy_fields,
-            )
-            for provider_record in query_result
-        ],
-    }
-
-
-def _pricing_provider_list_document(
-    page,
-    pagination,
-    year,
-    year_source,
-    list_values_by_name,
-    provider_type_resolution,
-    query_details,
-):
-    _query, order_by, order, benchmark_mode_used, benchmark_mode_source = query_details
-    return {
-        "items": page["items"],
-        "pagination": {
-            "total": page["total"],
-            "limit": pagination.limit,
-            "offset": pagination.offset,
-            "page": pagination.page,
-        },
-        "query": {
-            "year": year,
-            "year_used": year,
-            "year_source": year_source,
-            "benchmark_mode": benchmark_mode_used,
-            "benchmark_mode_source": benchmark_mode_source,
-            "npi": list_values_by_name["npi"],
-            "state": list_values_by_name["state"] or None,
-            "city": list_values_by_name["city"] or None,
-            "specialty": list_values_by_name["specialty"] or None,
-            "provider_type_resolution": provider_type_resolution,
-            "q": list_values_by_name["query_text"] or None,
-            "min_claims": list_values_by_name["min_claims"],
-            "min_total_cost": list_values_by_name["min_total_cost"],
-            "include_legacy_fields": list_values_by_name["include_legacy_fields"],
-            "order_by": order_by,
-            "order": order,
-        },
-    }
+_pricing_provider_list_page = _pricing_provider_catalog.pricing_provider_list_page
+_pricing_provider_list_document = _pricing_provider_catalog.pricing_provider_list_document
 
 
 @blueprint.get("/providers", name="pricing.providers.list")
 @blueprint.get("/physicians", name="pricing.physicians.list")
+@openapi_query_params(
+    "benchmark_mode",
+    "city",
+    "include_legacy_fields",
+    "limit",
+    "min_address_sources",
+    "min_claims",
+    "min_total_cost",
+    "npi",
+    "offset",
+    "order",
+    "order_by",
+    "page",
+    "page_size",
+    "q",
+    "specialty",
+    "start",
+    "state",
+    "year",
+)
 async def list_pricing_providers(request):
     """List providers matching pricing filters and pagination parameters."""
-    session = _get_session(request)
-    args = request.args
-    parse_min_address_sources(args)
-    pagination = parse_pagination(args, default_limit=25, max_limit=MAX_LIMIT)
-    list_values_by_name = {
-        "npi": _parse_int(args.get("npi") or None, "npi", minimum=1),
-        "min_claims": _parse_float(args.get("min_claims"), "min_claims", minimum=0),
-        "min_total_cost": _parse_float(args.get("min_total_cost"), "min_total_cost", minimum=0),
-        "include_legacy_fields": _parse_bool(args.get("include_legacy_fields"), "include_legacy_fields", default=False),
-        "benchmark_mode": _parse_benchmark_mode(args.get("benchmark_mode"), "benchmark_mode"),
-        "query_text": str(args.get("q", "")).strip(),
-        "state": str(args.get("state", "")).strip().upper(),
-        "city": str(args.get("city", "")).strip().lower(),
-        "specialty": str(args.get("specialty", "")).strip().lower(),
-    }
-    order = _normalize_order(args.get("order"))
-    order_by = str(args.get("order_by") or "total_allowed_amount")
-    year, year_source = await _resolve_year(session, provider_table, _parse_int(args.get("year"), "year", minimum=2013))
-    where_clause, provider_type_resolution = await _pricing_provider_list_where(
-        session, args, year, list_values_by_name
-    )
-    total = await _pricing_provider_list_total(session, where_clause)
-    query_details = await _pricing_provider_list_query(
-        session,
-        year,
-        where_clause,
-        list_values_by_name["benchmark_mode"],
-        order_by,
-        order,
-    )
-    query = query_details[0]
-    page = await _pricing_provider_list_page(
-        session,
-        query,
-        total,
-        pagination,
-        list_values_by_name["include_legacy_fields"],
-    )
-    await enrich_provider_list_split_pillars(
-        session,
-        provider_items=page["items"],
-        year=year,
-        benchmark_mode=list_values_by_name["benchmark_mode"],
-        ctx=_split_enrichment_context(),
-    )
-    return response.json(
-        _pricing_provider_list_document(
-            page,
-            pagination,
-            year,
-            year_source,
-            list_values_by_name,
-            provider_type_resolution,
-            query_details,
-        )
-    )
+    return await _pricing_provider_catalog.execute_list_pricing_providers(request, deps=_provider_catalog_deps())
 
 
 @blueprint.get("/providers/<npi>", name="pricing.providers.get")
 @blueprint.get("/physicians/<npi>", name="pricing.physicians.get")
+@openapi_query_params("include_legacy_fields", "min_address_sources", "year")
 async def get_pricing_provider(request, npi: str):
     """Return one provider's pricing summary, service count, and location count."""
-    session = _get_session(request)
-    args = request.args
-    args.get("min_address_sources")
-    minimum_sources = parse_min_address_sources(args)
-
-    provider_npi = _parse_int(npi, "npi", minimum=1)
-    year = _parse_int(args.get("year"), "year", minimum=2013)
-    include_legacy_fields = _parse_bool(args.get("include_legacy_fields"), "include_legacy_fields", default=False)
-    if provider_npi is None:
-        raise InvalidUsage("Path parameter 'npi' must be provided")
-
-    year, year_source = await _resolve_year(session, provider_table, year)
-    provider_result = await session.execute(
-        select(provider_table).where(and_(provider_table.c.npi == provider_npi, provider_table.c.year == year))
-    )
-    provider_row = provider_result.first()
-    if provider_row is None:
-        raise sanic.exceptions.NotFound("Provider not found")
-
-    service_count_result = await session.execute(
-        select(func.count())
-        .select_from(provider_procedure_table)
-        .where(and_(provider_procedure_table.c.npi == provider_npi, provider_procedure_table.c.year == year)),
-    )
-    location_count_result = await session.execute(
-        select(func.count(func.distinct(location_table.c.location_key)))
-        .select_from(location_table)
-        .where(
-            and_(
-                location_table.c.npi == provider_npi,
-                location_table.c.year == year,
-                *([literal(False)] if minimum_sources else []),
-            )
-        ),
-    )
-    provider_payload = _normalize_provider_payload(
-        _row_to_dict(provider_row),
-        include_legacy=include_legacy_fields,
-    )
-    if minimum_sources:
-        for field in ("city", "state", "zip5", "country"):
-            provider_payload.pop(field, None)
-        provider_payload["locations"] = []
-    provider_payload["year_used"] = year
-    provider_payload["year_source"] = year_source
-    add_provider_service_summary(provider_payload, service_count_result.scalar(), location_count_result.scalar())
-    return response.json(provider_payload)
+    return await _pricing_provider_catalog.execute_get_pricing_provider(request, npi, deps=_provider_catalog_deps())
 
 
 def _split_enrichment_context() -> SplitEnrichmentContext:
@@ -3398,24 +2481,20 @@ async def autocomplete_prescriptions(request):
     "/providers/audit-occurrences",
     name="pricing.providers.audit_occurrences",
 )
+@openapi_query_params(
+    "limit",
+    "mode",
+    "offset",
+    "order",
+    "order_by",
+    "plan_id",
+    "plan_market_type",
+    "snapshot_id",
+    "source_key",
+)
 async def list_ptg2_audit_occurrences(request):
     """Page a persisted, deterministic exact-source audit sample."""
-
-    args = request.args
-    audit_arg_map = {
-        "plan_id": args.get("plan_id"),
-        "snapshot_id": args.get("snapshot_id"),
-        "mode": args.get("mode"),
-        "order_by": args.get("order_by"),
-        "order": args.get("order"),
-        "limit": args.get("limit"),
-        "offset": args.get("offset"),
-        "plan_market_type": args.get("plan_market_type"),
-        "source_key": args.get("source_key"),
-    }
-    attach_candidate_audit_access(request, audit_arg_map)
-    payload = await audit_occurrences_payload(_get_session(request), audit_arg_map)
-    return _json_response(payload)
+    return await _pricing_provider_catalog.execute_list_audit_occurrences(request, deps=_provider_catalog_deps())
 
 
 _CANDIDATE_AUDIT_BATCH_MAX_RAW_BYTES = 512 * 1024 * 1024
@@ -3423,21 +2502,11 @@ _CANDIDATE_AUDIT_PROCESS_MAX_BYTES = PTG2_CANDIDATE_AUDIT_DEFAULT_PROCESS_BYTES
 
 
 def _candidate_audit_batch_raw_limit() -> int:
-    configured_limit = _CANDIDATE_AUDIT_BATCH_MAX_RAW_BYTES
-    if configured_limit < 1:
-        raise PTG2SharedBlockError("candidate audit batch raw-byte limit must be positive")
-    return min(configured_limit, 2 * 1024 * 1024 * 1024)
+    return _pricing_provider_catalog.candidate_audit_batch_raw_limit(_CANDIDATE_AUDIT_BATCH_MAX_RAW_BYTES)
 
 
 def _candidate_audit_process_limit() -> int:
-    """Return the configured process-wide concurrent audit allowance."""
-
-    configured_limit = _CANDIDATE_AUDIT_PROCESS_MAX_BYTES
-    try:
-        CandidateAuditProcessAdmission(configured_limit)
-    except (TypeError, ValueError) as exc:
-        raise CandidateAuditProcessConfigurationError("candidate audit process-byte limit is invalid") from exc
-    return configured_limit
+    return _pricing_provider_catalog.candidate_audit_process_limit(_CANDIDATE_AUDIT_PROCESS_MAX_BYTES)
 
 
 @cache
@@ -3445,7 +2514,6 @@ def _candidate_audit_process_admission_for_limit(
     maximum_bytes: int,
 ) -> CandidateAuditProcessAdmission:
     """Share one weighted gate for each process configuration."""
-
     return CandidateAuditProcessAdmission(maximum_bytes)
 
 
@@ -3453,76 +2521,20 @@ def _candidate_audit_process_admission() -> CandidateAuditProcessAdmission:
     return _candidate_audit_process_admission_for_limit(_candidate_audit_process_limit())
 
 
-def _candidate_audit_partition_weight(raw_limit: int) -> int:
-    """Reserve both independent raw and decoded request allowances."""
-
-    return raw_limit + PTG2_CANDIDATE_AUDIT_PARTITION_MAX_RETAINED_DECODED_BYTES
-
-
-def _read_once_block_io_map(read_once_scope) -> dict[str, int]:
-    read_once_scope.assert_processed_once()
-    return read_once_scope.ledger
+_candidate_audit_partition_weight = _pricing_provider_catalog.candidate_audit_partition_weight
+_read_once_block_io_map = _pricing_provider_catalog.read_once_block_io_map
 
 
 def _candidate_audit_batch_access(request, raw_request: Any):
-    if not isinstance(raw_request, Mapping):
-        raise InvalidUsage("audit_batch_request_fields_invalid")
-    audit_arg_map = {
-        "snapshot_id": raw_request.get("snapshot_id"),
-        "source_key": raw_request.get("source_key"),
-        "plan_id": raw_request.get("plan_id"),
-        "plan_market_type": raw_request.get("plan_market_type"),
-    }
-    candidate_access = candidate_audit_access_from_verified_request(
-        request,
-        audit_arg_map,
-    )
-    if candidate_access is None:
-        raise sanic.exceptions.Forbidden("candidate audit access is required")
-    return candidate_access
+    return _pricing_provider_catalog.candidate_audit_batch_access(request, raw_request, deps=_provider_catalog_deps())
 
 
 def _require_candidate_audit_batch_auth(request) -> None:
-    headers = getattr(request, "headers", {}) or {}
-    if not str(headers.get(PTG2_CANDIDATE_AUDIT_HEADER) or "").strip():
-        raise sanic.exceptions.Forbidden("candidate audit access is required")
-    require_control_auth(request)
+    _pricing_provider_catalog.require_candidate_audit_batch_auth(request, deps=_provider_catalog_deps())
 
 
-def _validate_candidate_audit_batch_counts(batch_result, audit_request) -> None:
-    """Require complete witness and persisted-coordinate validation counts."""
-
-    if batch_result.matched_challenge_count != audit_request.challenge_count:
-        raise PTG2ManifestArtifactError("PTG2 candidate audit returned an incomplete match count")
-    if batch_result.validated_persisted_audit_occurrence_count != batch_result.persisted_audit_occurrence_count:
-        raise PTG2ManifestArtifactError("PTG2 candidate audit returned an incomplete persisted occurrence count")
-
-
-def _candidate_audit_batch_response_map(
-    audit_request,
-    batch_result,
-    block_io_map,
-    duration_ms: float,
-) -> dict[str, Any]:
-    """Build the redacted aggregate response for one completed candidate audit."""
-
-    return {
-        "contract": PTG2_AUDIT_BATCH_RESPONSE_CONTRACT,
-        "request_digest": audit_request.request_digest,
-        "challenge_count": audit_request.challenge_count,
-        "unique_challenge_count": batch_result.unique_challenge_count,
-        "matched_challenge_count": batch_result.matched_challenge_count,
-        "persisted_audit_occurrence_count": (batch_result.persisted_audit_occurrence_count),
-        "validated_persisted_audit_occurrence_count": (batch_result.validated_persisted_audit_occurrence_count),
-        "matched_challenge_digest": matched_audit_batch_digest(
-            audit_request.request_digest,
-            batch_result.matched_challenge_count,
-        ),
-        "duration_ms": duration_ms,
-        "block_io": block_io_map,
-        "witness_io": dict(batch_result.witness_io),
-        "candidate_processing_io": dict(batch_result.candidate_processing_io),
-    }
+_validate_candidate_audit_batch_counts = _pricing_provider_catalog.validate_candidate_audit_batch_counts
+_candidate_audit_batch_response_map = _pricing_provider_catalog.candidate_audit_batch_response_map
 
 
 async def _partitioned_candidate_audit_response(
@@ -3530,47 +2542,12 @@ async def _partitioned_candidate_audit_response(
     raw_request: Mapping[str, Any],
     candidate_access,
 ) -> dict[str, Any]:
-    """Evaluate one explicit max-100 partition and return its bound proof."""
-
-    try:
-        audit_request = parse_partitioned_candidate_audit_request(raw_request)
-    except ValueError as exc:
-        raise InvalidUsage(str(exc)) from exc
-    started_at = time.perf_counter()
-    admission_lease = None
-    try:
-        raw_limit = _candidate_audit_batch_raw_limit()
-        admission_lease = await _candidate_audit_process_admission().acquire(
-            _candidate_audit_partition_weight(raw_limit)
-        )
-        with shared_block_read_once_scope(
-            max_retained_raw_bytes=raw_limit,
-        ) as read_once_scope:
-            batch_result = await audit_candidate_partition(
-                _get_session(request),
-                audit_request,
-                candidate_access,
-            )
-            block_io_map = _read_once_block_io_map(read_once_scope)
-    except (
-        CandidateAuditProcessAdmissionError,
-        CandidateAuditProcessConfigurationError,
-    ) as exc:
-        raise sanic.exceptions.ServiceUnavailable(str(exc)) from exc
-    except (PTG2ManifestArtifactError, PTG2SharedBlockError) as exc:
-        raise InvalidUsage(str(exc)) from exc
-    finally:
-        if admission_lease is not None:
-            admission_lease.release()
-    partition_result = build_partitioned_candidate_audit_result(
-        request=audit_request,
-        matched_source_occurrence_count=(batch_result.matched_challenge_count),
-        validated_persisted_occurrence_count=(batch_result.validated_persisted_audit_occurrence_count),
-        duration_ms=round((time.perf_counter() - started_at) * 1_000, 3),
-        block_io=block_io_map,
-        candidate_processing_io=batch_result.candidate_processing_io,
+    return await _pricing_provider_catalog.partitioned_candidate_audit_response(
+        request,
+        raw_request,
+        candidate_access,
+        deps=_provider_catalog_deps(),
     )
-    return partition_result.payload
 
 
 @blueprint.post(
@@ -3579,54 +2556,7 @@ async def _partitioned_candidate_audit_response(
 )
 async def audit_ptg2_source_witness_batch(request):
     """Verify one legacy witness or one explicit bounded partition."""
-
-    request_body_bytes = len(request.body or b"")
-    if request_body_bytes > PTG2_PARTITIONED_CANDIDATE_AUDIT_MAX_REQUEST_BYTES:
-        raise InvalidUsage("candidate audit batch request is too large")
-    _require_candidate_audit_batch_auth(request)
-    raw_request = request.json
-    is_partitioned = (
-        isinstance(raw_request, Mapping)
-        and raw_request.get("contract") == PTG2_PARTITIONED_CANDIDATE_AUDIT_REQUEST_CONTRACT
-    )
-    if not is_partitioned and request_body_bytes > 64 * 1024:
-        raise InvalidUsage("candidate audit batch request is too large")
-    candidate_access = _candidate_audit_batch_access(request, raw_request)
-    if is_partitioned:
-        return _json_response(
-            await _partitioned_candidate_audit_response(
-                request,
-                raw_request,
-                candidate_access,
-            )
-        )
-    try:
-        audit_request = parse_audit_batch_request(raw_request)
-    except ValueError as exc:
-        raise InvalidUsage(str(exc)) from exc
-    started_at = time.perf_counter()
-    try:
-        with shared_block_read_once_scope(
-            max_retained_raw_bytes=_candidate_audit_batch_raw_limit(),
-        ) as read_once_scope:
-            batch_result = await audit_candidate_source_witness_batch(
-                _get_session(request),
-                audit_request,
-                candidate_access,
-            )
-            _validate_candidate_audit_batch_counts(batch_result, audit_request)
-            block_io_map = _read_once_block_io_map(read_once_scope)
-    except (PTG2ManifestArtifactError, PTG2SharedBlockError) as exc:
-        raise InvalidUsage(str(exc)) from exc
-    duration_ms = round((time.perf_counter() - started_at) * 1_000, 3)
-    return _json_response(
-        _candidate_audit_batch_response_map(
-            audit_request,
-            batch_result,
-            block_io_map,
-            duration_ms,
-        )
-    )
+    return await _pricing_provider_catalog.execute_audit_source_witness_batch(request, deps=_provider_catalog_deps())
 
 
 def _procedure_search_deps() -> ProcedureSearchDeps:
