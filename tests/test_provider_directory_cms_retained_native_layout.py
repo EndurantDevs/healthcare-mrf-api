@@ -68,7 +68,10 @@ def _declared_index_fixture(source_relation, model, attribute_number_by_name):
     for name, declaration in layout._declarations(source_relation.relation, model).items():
         keys, expressions, opclasses = [], [], []
         for element in (*declaration["index_elements"], *declaration.get("include", ())):
-            direct = re.fullmatch(r"([a-z_][a-z_0-9]*)(?: (?:public\.)?([a-z_][a-z_0-9]*))?", element)
+            direct = re.fullmatch(
+                r"([a-z_][a-z_0-9]*)(?: (?:public\.)?([a-z_][a-z_0-9]*)(?:\([a-z_][a-z_0-9]*=[a-z0-9_']+\))?)?",
+                element,
+            )
             keys.append(attribute_number_by_name[direct[1]] if direct else 0)
             opclasses.append(direct[2] if direct and direct[2] else "synthetic_ops")
             if not direct:

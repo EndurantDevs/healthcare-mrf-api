@@ -817,9 +817,8 @@ async def test_parallel_geo_rewrite_parity_and_rollback_with_postgis(monkeypatch
             f"INSERT INTO mrf.{_STAGE} (location_key, entity_type, entity_id, type, checksum, first_line) "
             "SELECT 'pad_' || i, 'provider', 'p_' || i, 'practice', i, repeat('x', 1500) FROM generate_series(1, 30) AS i"
         )
-        await database.status(
-            f"TRUNCATE mrf.entity_address_unified; INSERT INTO mrf.entity_address_unified SELECT * FROM mrf.{_STAGE}"
-        )
+        await database.status("TRUNCATE mrf.entity_address_unified")
+        await database.status(f"INSERT INTO mrf.entity_address_unified SELECT * FROM mrf.{_STAGE}")
         original = await _read_rows(database, _STAGE)
         await native._project_geo_assurance_transaction(
             "mrf", "entity_address_unified", force=True, dependency_bindings=bindings, context={}

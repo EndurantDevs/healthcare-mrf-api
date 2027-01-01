@@ -666,10 +666,10 @@ class EntityAddressEvidence(Base, JSONOutputMixin):
         {"index_elements": ("entity_type", "entity_id"), "name": "entity"},
         {"index_elements": ("source_id",), "name": "source_id"},
         {"index_elements": ("source_run_id",), "name": "source_run_id"},
-        {"index_elements": ("plan_id",), "name": "plan_id"},
-        {"index_elements": ("ptg_plan_id",), "name": "ptg_plan_id"},
-        {"index_elements": ("ptg_source_key",), "name": "ptg_source_key"},
-        {"index_elements": ("ptg_snapshot_id",), "name": "ptg_snapshot_id"},
+        {"index_elements": ("plan_id",), "name": "plan_id", "where": "plan_id IS NOT NULL"},
+        {"index_elements": ("ptg_plan_id",), "name": "ptg_plan_id", "where": "ptg_plan_id IS NOT NULL"},
+        {"index_elements": ("ptg_source_key",), "name": "ptg_source_key", "where": "ptg_source_key IS NOT NULL"},
+        {"index_elements": ("ptg_snapshot_id",), "name": "ptg_snapshot_id", "where": "ptg_snapshot_id IS NOT NULL"},
     ]
 
     evidence_id = Column(BigInteger, nullable=False)

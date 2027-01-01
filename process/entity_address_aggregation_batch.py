@@ -138,10 +138,32 @@ def _emit_packet_progress(sql, options, *, complete=False, inserted_rows=0):
     )
 
 
+_AGGREGATE_WORK_MEM_BUDGET_MB = 8_192
+_AGGREGATE_WORK_MEM_MAX_MB = 1_024
+_AGGREGATE_WORK_MEM_MIN_MB = 256
+
+
+def _ordinary_aggregate_work_mem(sql, concurrency: int) -> str | None:
+    """Scale default per-shard work_mem safely within a bounded memory budget on ordinary runs."""
+    if batch._is_admitted_scope() or sql.db._transaction_binding() is not None:
+        return None
+    env_reader = getattr(sql, "_env_sql_setting", None)
+    if callable(env_reader) and env_reader("HLTHPRT_ENTITY_ADDRESS_UNIFIED_WORK_MEM", None) is not None:
+        return None
+    if dict(sql._entity_address_sql_settings()).get("work_mem") != sql.DEFAULT_SQL_WORK_MEM:
+        return None
+    per_shard_mb = max(
+        _AGGREGATE_WORK_MEM_MIN_MB,
+        min(_AGGREGATE_WORK_MEM_MAX_MB, _AGGREGATE_WORK_MEM_BUDGET_MB // max(1, int(concurrency))),
+    )
+    return f"{per_shard_mb}MB" if per_shard_mb > _AGGREGATE_WORK_MEM_MIN_MB else None
+
+
 async def _run_counted_insert(sql, statement, phase_options):
     """Retain native tuning and input guards while reading the narrow result packet."""
     started = time.monotonic()
     _emit_packet_progress(sql, phase_options)
+    work_mem_override = phase_options.get("work_mem_override")
     if sql.db._transaction_binding() is not None:
         if batch._is_admitted_scope():
             async with sql.entity_address_tuned_transaction(
@@ -165,6 +187,8 @@ async def _run_counted_insert(sql, statement, phase_options):
     else:
         async with sql.db.transaction():
             await sql._apply_entity_address_transaction_settings()
+            if work_mem_override is not None:
+                await sql.db.status(f"SET LOCAL work_mem = {sql._sql_literal(work_mem_override)};")
             inserted_rows, pending_rows = await _insert_packet(sql, statement)
     sql._record_phase_timing(
         phase_options["context"], phase_options["phase"], time.monotonic() - started, inserted_rows
@@ -295,6 +319,9 @@ async def materialize(sql, schema, stage_table, raw_table, options, phase_option
         and batch.stage.address_batch.is_native_available()
         and all(getattr(sql.db, name, lambda: None)() is None for name in ("_transaction_binding", "_reader_binding"))
     )
+    work_mem_override = _ordinary_aggregate_work_mem(sql, options["aggregate_concurrency"]) if native else None
+    if work_mem_override is not None:
+        phase = {**phase, "work_mem_override": work_mem_override}
     execute = _run_counted_insert if native else _run_statement
     operations = [
         partial(

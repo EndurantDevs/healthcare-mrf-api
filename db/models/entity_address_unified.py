@@ -265,9 +265,10 @@ class EntityAddressUnified(Base, JSONOutputMixin):
             # one GiST scan instead of filtering every address in the radius.
             "index_elements": (
                 "public.Geography(public.ST_MakePoint((long)::double precision, (lat)::double precision))",
-                "taxonomy_array public.gist__intbig_ops",
+                "taxonomy_array public.gist__intbig_ops(siglen=56)",
             ),
             "using": "gist",
+            "with": ("buffering = off", "fillfactor = 100"),
             "name": "geo_taxonomy",
             "where": (
                 "type IN ('primary', 'secondary', 'practice', 'site') "

@@ -223,3 +223,15 @@ def test_required_predicate_normalization_keeps_literal_values():
     actual = "((type)::text = ANY ((ARRAY['primary'::character varying, 'secondary'::character varying, 'practice'::character varying, 'site'::character varying])::text[]))"
     assert serving._is_index_expression_equal(actual, expected)
     assert not serving._is_index_expression_equal(actual.replace("'primary'", "'PRIMARY'"), expected)
+
+
+def test_required_index_key_accepts_parameterized_opclass():
+    from process import network_membership_serving_indexes as serving
+
+    expected = "taxonomy_array public.gist__intbig_ops(siglen=56)"
+    assert serving._is_index_key_equal(
+        "taxonomy_array", {"name": "public.gist__intbig_ops", "default": False}, expected
+    )
+    assert not serving._is_index_key_equal(
+        "taxonomy_array", {"name": "public.gin__int_ops", "default": False}, expected
+    )

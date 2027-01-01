@@ -136,7 +136,10 @@ def _assert_index_keys(index, declaration, attributes):
         if element is None:
             continue
         # Direct column and explicit opclass declarations are unambiguous without SQL parsing.
-        direct = re.fullmatch(r"([a-z_][a-z_0-9]*)(?: (?:public\.)?([a-z_][a-z_0-9]*))?", element)
+        direct = re.fullmatch(
+            r"([a-z_][a-z_0-9]*)(?: (?:public\.)?([a-z_][a-z_0-9]*)(?:\([a-z_][a-z_0-9]*=[a-z0-9_']+\))?)?",
+            element,
+        )
         if direct:
             if attributes.get(keys[position]) != direct[1]:
                 _reject()

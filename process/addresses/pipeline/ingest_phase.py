@@ -28,6 +28,7 @@ from process.addresses.pipeline.alias_integrity import (
     validate_raw_alias_integrity,
 )
 from process.addresses.pipeline.enrichment_sql import enrich_raw_stage_sql
+from process.addresses.pipeline.raw_enrich_fast import has_enriched_raw_stage_append_only
 from process.addresses.pipeline.state import PipelineRunState
 from process.addresses.publish.schema_ops import has_table
 from process.addresses.runtime import (
@@ -231,6 +232,15 @@ async def _enrich_raw_stage(
         preparation_admission.read_scalar, database, state.db_schema
     )
     evidence_shards = aggregate_shards if state.include_inline_source_evidence and aggregate_shards > 1 else None
+    if await has_enriched_raw_stage_append_only(
+        state,
+        raw_table,
+        enrich_shards=enrich_shards,
+        enrich_concurrency=enrich_concurrency,
+        has_evidence_alias_match=has_evidence_alias_match,
+        evidence_shards=evidence_shards,
+    ):
+        return
     if enrich_shards <= 1:
         await _run_sql_step(
             state,
@@ -379,7 +389,7 @@ async def _index_and_materialize_raw_stage(
         state.db_schema,
         raw_table,
         checksum_ranges,
-        is_raw_stage_reused=state.should_reuse_raw_stage,
+        is_raw_stage_reused=(state.should_reuse_raw_stage or bool(state.context.get("raw_checksum_index_skipped"))),
     )
     await unified_override("_validate_raw_alias_integrity", validate_raw_alias_integrity)(
         state.db_schema,

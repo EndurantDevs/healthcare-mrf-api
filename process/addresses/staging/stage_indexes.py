@@ -6,15 +6,17 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Iterable
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
 from db.models import EntityAddressUnified, db
 from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_post_stage_fast as post_stage_fast
 from process import entity_address_preparation_admission as preparation_admission
 from process.addresses.compat import unified_logger, unified_override
-from process.addresses.constants import DEFAULT_STAGE_INDEX_CONCURRENCY
+from process.addresses.constants import DEFAULT_SQL_MAINTENANCE_WORK_MEM, DEFAULT_STAGE_INDEX_CONCURRENCY
 from process.addresses.runtime import archived_identifier, env_int, invoke_sql_phase, sql_literal
 from process.addresses.staging.profiles import (
     is_stage_index_enabled,
@@ -43,6 +45,79 @@ __all__ = (
 )
 
 
+_MAX_EVIDENCE_INDEX_SLOTS = 3
+_MAX_NON_GIST_INDEX_SLOTS = 5
+_HEAVY_STAGE_INDEX_ORDER = (
+    "location_key",
+    "serving_office_page",
+    "service_coalesced_npi",
+    "service_plans_network_array",
+    "service_phone_lookup_npi",
+    "service_phone_digits_npi",
+    "service_phone_number_npi",
+    "service_address_key_npi",
+    "service_premise_key_npi",
+    "serving_zip5_npi",
+    "serving_zip5_taxonomy",
+    "entity",
+    "address_key",
+    "premise_key",
+    "service_scored_npi",
+    "npi",
+    "coalesced_npi",
+    "address_sources",
+    "canonical_network_ids",
+    "taxonomy_plans_network",
+    "geo_bbox",
+    "geo_primary_bbox",
+    "source_run_id",
+    "source_id",
+)
+_HEAVY_STAGE_INDEX_RANK = {name: rank for rank, name in enumerate(_HEAVY_STAGE_INDEX_ORDER)}
+
+
+def _stage_index_lpt_sort_key(entry: tuple[str, str]) -> tuple[int, int]:
+    """Order stage indexes largest-first with GiST builds leading in declaration order."""
+    index_name, statement = entry
+    if " USING gist " in statement:
+        return (0, 0)
+    if index_name in _HEAVY_STAGE_INDEX_RANK:
+        return (1, _HEAVY_STAGE_INDEX_RANK[index_name])
+    return (2, 0)
+
+
+def _stage_index_statement_settings(
+    admission: Any,
+    active_db: Any,
+    *,
+    is_gist: bool,
+    non_gist_slots: int,
+) -> tuple[tuple[str, str], ...]:
+    """Return non-starving maintenance worker and sort-memory tuning for ordinary live builds."""
+    if (
+        admission._ADMISSION.get() is not None
+        or getattr(active_db, "engine", None) is None
+        or post_stage_fast._has_monkeypatched_db_methods(active_db)
+    ):
+        return ()
+    has_default_maint_mem = dict(admission.native_sql_settings()).get("maintenance_work_mem") == (
+        DEFAULT_SQL_MAINTENANCE_WORK_MEM
+    )
+    if is_gist:
+        return (
+            (("maintenance_work_mem", "4GB"), ("max_parallel_maintenance_workers", "0"))
+            if has_default_maint_mem
+            else (("max_parallel_maintenance_workers", "0"),)
+        )
+    if non_gist_slots <= _MAX_EVIDENCE_INDEX_SLOTS:
+        workers, target_mem = "4", "6GB"
+    else:
+        workers, target_mem = "3", "4GB"
+    if has_default_maint_mem:
+        return (("maintenance_work_mem", target_mem), ("max_parallel_maintenance_workers", workers))
+    return (("max_parallel_maintenance_workers", workers),)
+
+
 def stage_index_statements(
     stage_cls: Any,
     db_schema: str,
@@ -63,16 +138,17 @@ def stage_index_statements(
             continue
         using = f"USING {index.get('using')} " if index.get("using") else ""
         include = f" INCLUDE ({', '.join(index.get('include') or ())})" if index.get("include") else ""
+        with_clause = f" WITH ({', '.join(index.get('with') or ())})" if index.get("with") else ""
         where = f" WHERE {index.get('where')}" if index.get("where") else ""
         stmt = (
             f"CREATE INDEX IF NOT EXISTS "
             f"{stage_index_name(stage_cls.__tablename__, index_name)} "
             f"ON {db_schema}.{stage_cls.__tablename__} {using}"
-            f"({', '.join(raw_elements)}){include}{where};"
+            f"({', '.join(raw_elements)}){include}{with_clause}{where};"
         )
         statements.append((index_name, stmt))
-    # The spatial builds take longest; a late start would leave them running alone at the end.
-    return sorted(statements, key=lambda entry: " USING gist " not in entry[1])
+    # Start GiST and heaviest B-tree/GIN builds first so long tails do not finish alone.
+    return sorted(statements, key=_stage_index_lpt_sort_key)
 
 
 def is_postgis_unavailable_error(exc: Exception) -> bool:
@@ -132,18 +208,23 @@ async def build_stage_index(
     phase_context: dict[str, Any],
     postgis_skipped_indexes: list[str],
     progress: _StageIndexProgress | None = None,
+    *,
+    statement_settings: tuple[tuple[str, str], ...] = (),
 ) -> None:
     """Build one stage index while retaining timing and PostGIS fallback."""
     await report_stage_index_progress(progress, index_name, completed=False)
     started_at = time.time()
     is_completed = False
     cand_prep = unified_override("candidate_preparation", candidate_preparation)
+    admission = unified_override("preparation_admission", preparation_admission)
     postgis_check = unified_override("_is_postgis_unavailable_error", is_postgis_unavailable_error)
+    execute = partial(admission.tuned_status, statement_settings=statement_settings) if statement_settings else None
     try:
         await invoke_sql_phase(
             statement,
             context=phase_context,
             phase="entity-address-unified indexing stage",
+            execute=execute,
         )
         is_completed = True
     except Exception as exc:
@@ -178,10 +259,25 @@ async def build_guarded_stage_index(
     postgis_skipped_indexes: list[str],
     semaphore: asyncio.Semaphore,
     progress: _StageIndexProgress | None = None,
+    *,
+    statement_settings: tuple[tuple[str, str], ...] = (),
+    pool_semaphore: asyncio.Semaphore | None = None,
 ) -> None:
-    """Build one stage index inside the configured concurrency bound."""
+    """Build one stage index inside the configured total and optional pool bounds."""
     build_fn = unified_override("_build_stage_index", build_stage_index)
-    async with semaphore:
+    async with AsyncExitStack() as stack:
+        if pool_semaphore is not None:
+            await stack.enter_async_context(pool_semaphore)
+        await stack.enter_async_context(semaphore)
+        if statement_settings and build_fn is build_stage_index:
+            await build_fn(
+                *index_statement,
+                phase_context,
+                postgis_skipped_indexes,
+                progress,
+                statement_settings=statement_settings,
+            )
+            return
         await build_fn(
             *index_statement,
             phase_context,
@@ -196,7 +292,7 @@ async def run_stage_index_statements(
     index_concurrency: int,
     postgis_skipped_indexes: list[str],
 ) -> None:
-    """Run stage-index statements with the original ordering and failures."""
+    """Run stage-index statements under one total concurrency bound with non-GiST worker capping."""
     active_db = unified_override("db", db)
     admission = unified_override("preparation_admission", preparation_admission)
     build_fn = unified_override("_build_stage_index", build_stage_index)
@@ -220,20 +316,32 @@ async def run_stage_index_statements(
                 progress,
             )
         return
-    semaphore = asyncio.Semaphore(index_concurrency)
-    index_results = await admission.gather(
-        *(
+    is_evidence_stage = any("entity_address_evidence" in stmt for _, stmt in statements)
+    max_non_gist = _MAX_EVIDENCE_INDEX_SLOTS if is_evidence_stage else _MAX_NON_GIST_INDEX_SLOTS
+    non_gist_slots = max(1, min(index_concurrency, max_non_gist))
+    total_semaphore = asyncio.Semaphore(index_concurrency)
+    non_gist_semaphore = asyncio.Semaphore(non_gist_slots)
+    tasks = []
+    for index_name, statement in statements:
+        is_gist = " USING gist " in statement
+        settings = _stage_index_statement_settings(
+            admission,
+            active_db,
+            is_gist=is_gist,
+            non_gist_slots=non_gist_slots,
+        )
+        tasks.append(
             build_guarded_stage_index(
                 (index_name, statement),
                 phase_context,
                 postgis_skipped_indexes,
-                semaphore,
+                total_semaphore,
                 progress,
+                statement_settings=settings,
+                pool_semaphore=None if is_gist else non_gist_semaphore,
             )
-            for index_name, statement in statements
-        ),
-        return_exceptions=True,
-    )
+        )
+    index_results = await admission.gather(*tasks, return_exceptions=True)
     for index_result in index_results:
         if isinstance(index_result, BaseException):
             raise index_result

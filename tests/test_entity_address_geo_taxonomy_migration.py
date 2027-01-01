@@ -10,12 +10,8 @@ import pytest
 
 from db.models import EntityAddressUnified
 
-
 MIGRATION_PATH = (
-    Path(__file__).resolve().parents[1]
-    / "alembic"
-    / "versions"
-    / "20260827210000_entity_address_geo_taxonomy.py"
+    Path(__file__).resolve().parents[1] / "alembic" / "versions" / "20260827210000_entity_address_geo_taxonomy.py"
 )
 MIGRATION_SPEC = spec_from_file_location(
     "entity_address_geo_taxonomy_migration",
@@ -59,22 +55,22 @@ class _Operations:
 
 def test_migration_matches_model_contract():
     runtime_indexes = [
-        index
-        for index in EntityAddressUnified.__my_additional_indexes__
-        if index.get("name") == "geo_taxonomy"
+        index for index in EntityAddressUnified.__my_additional_indexes__ if index.get("name") == "geo_taxonomy"
     ]
 
     assert runtime_indexes == [
         {
-            "index_elements": migration.INDEX_EXPRESSIONS,
+            "index_elements": (
+                migration.INDEX_EXPRESSIONS[0],
+                f"{migration.INDEX_EXPRESSIONS[1]}(siglen=56)",
+            ),
             "using": "gist",
+            "with": ("buffering = off", "fillfactor = 100"),
             "name": "geo_taxonomy",
             "where": migration.INDEX_PREDICATE,
         }
     ]
-    assert migration.down_revision == (
-        "20260828090000_npi_search_taxonomy_projection"
-    )
+    assert migration.down_revision == ("20260828090000_npi_search_taxonomy_projection")
 
 
 def test_migration_uses_concurrent_gist_ddl_and_analyze():
@@ -88,12 +84,9 @@ def test_migration_uses_concurrent_gist_ddl_and_analyze():
     assert all(expression in create_sql for expression in migration.INDEX_EXPRESSIONS)
     assert create_sql.endswith(f"WHERE {migration.INDEX_PREDICATE}")
     assert migration._drop_index_sql("fixture") == (
-        "DROP INDEX CONCURRENTLY IF EXISTS "
-        '"fixture"."entity_address_unified_idx_geo_taxonomy"'
+        'DROP INDEX CONCURRENTLY IF EXISTS "fixture"."entity_address_unified_idx_geo_taxonomy"'
     )
-    assert migration._analyze_sql("fixture") == (
-        'ANALYZE "fixture"."entity_address_unified"'
-    )
+    assert migration._analyze_sql("fixture") == ('ANALYZE "fixture"."entity_address_unified"')
 
 
 @pytest.mark.parametrize(
