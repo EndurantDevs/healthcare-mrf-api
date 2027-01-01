@@ -11,15 +11,13 @@ import random as random
 import re
 import time
 import urllib.parse
-import uuid
 from collections import OrderedDict as OrderedDict
 from collections import defaultdict as defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from datetime import UTC, date, datetime
 from textwrap import dedent
 from types import SimpleNamespace as SimpleNamespace
-from typing import Any, Optional
+from typing import Any
 
 import sanic.exceptions
 from sanic import Blueprint as Blueprint
@@ -40,13 +38,13 @@ from sqlalchemy.sql import tuple_ as tuple_
 
 import api.plan_member_read as plan_member_read
 import api.plan_scope_selection as plan_scope_selection
-import api.provider_search_sql as provider_search_sql
 from api import network_canonical_office_promotion as office_promotion
 from api import network_provider_only_npi as po_npi
 from api import provider_autocomplete_sql as provider_autocomplete_sql
 from api import provider_detail_network_metadata
 from api import provider_geo_claims_sql as _provider_geo_claims_sql_compat
 from api import provider_geo_office as geo_office
+from api import provider_search_sql as provider_search_sql
 from api.address_score_filter import address_score_filter as address_score_filter
 from api.address_score_filter import address_score_filter_sql as address_score_filter_sql
 from api.address_score_filter import apply_detail_score_filter as apply_detail_score_filter
@@ -109,7 +107,6 @@ from api.network_address_scope import scoped_address_statement as scoped_address
 from api.network_address_scope import scoped_geo_search_capabilities as scoped_geo_search_capabilities
 from api.network_address_scope import scoped_geo_search_relation_sql as scoped_geo_search_relation_sql
 from api.network_provider_only_location_policy import PO_FALLBACK_ROW_FLAG
-from api.network_read_execution import qualified_relation_sql
 from api.npi_address_alias_hydration import group_provider_locations_by_premise as group_provider_locations_by_premise
 from api.telehealth_filter import (
     apply_detail_telehealth_and_score_filter as apply_detail_telehealth_and_score_filter,
@@ -243,18 +240,13 @@ from api.provider_directory_dataset_sql import (
 from api.provider_directory_dataset_sql import current_geo_evidence_sql as current_geo_evidence_sql
 from api.provider_directory_dataset_sql import current_resource_lookup_sql as current_resource_lookup_sql
 from api.provider_directory_dataset_sql import directory_current_dataset_ctes_sql as directory_current_dataset_ctes_sql
-from api.provider_directory_dataset_sql import (
-    directory_location_status_sql,
-    extract_overlay_rows_by_npi,
-    location_status_query,
-    prune_editions_for_fhir_ids,
-    prune_editions_for_overlay_npis,
-    prune_editions_for_record_ids,
-)
+from api.provider_directory_dataset_sql import directory_location_status_sql as directory_location_status_sql
+from api.provider_directory_dataset_sql import extract_overlay_rows_by_npi as extract_overlay_rows_by_npi
 from api.provider_directory_dataset_sql import geo_evidence_by_candidate as geo_evidence_by_candidate
 from api.provider_directory_dataset_sql import (
     legacy_affiliation_candidates_sql as _legacy_affiliation_candidates_sql_compat,
 )
+from api.provider_directory_dataset_sql import location_status_query as location_status_query
 from api.provider_directory_dataset_sql import named_source_data_sql as named_source_data_sql
 from api.provider_directory_dataset_sql import (
     provider_directory_current_resource_join_sql as _provider_directory_current_resource_join_sql_compat,
@@ -262,6 +254,9 @@ from api.provider_directory_dataset_sql import (
 from api.provider_directory_dataset_sql import (
     provider_directory_network_resolution_sql as _provider_directory_network_resolution_sql_compat,
 )
+from api.provider_directory_dataset_sql import prune_editions_for_fhir_ids as prune_editions_for_fhir_ids
+from api.provider_directory_dataset_sql import prune_editions_for_overlay_npis as prune_editions_for_overlay_npis
+from api.provider_directory_dataset_sql import prune_editions_for_record_ids as prune_editions_for_record_ids
 from api.provider_directory_overlay_members import MatchCandidateRunner as MatchCandidateRunner
 from api.provider_directory_overlay_members import OverlayQuerySpec as OverlayQuerySpec
 from api.provider_directory_overlay_members import StatusQueryRunner as StatusQueryRunner
@@ -297,14 +292,16 @@ from api.provider_geo_search import prepare_nearby_projection_filters as prepare
 from api.provider_geo_search import request_geo_search as request_geo_search
 from api.provider_geo_search import resolve_nearby_taxonomy_arrays as resolve_nearby_taxonomy_arrays
 from api.provider_geo_sql import (
-    EXACT_GEO_PRECISION_CLAUSE,
+    EXACT_GEO_PRECISION_CLAUSE as EXACT_GEO_PRECISION_CLAUSE,
+)
+from api.provider_geo_sql import ImportedGeoQuery as ImportedGeoQuery
+from api.provider_geo_sql import ImportedGeoStatements as ImportedGeoStatements
+from api.provider_geo_sql import (
     NearbySqlQuery,
     build_native_nearby_count_sql,
     build_native_nearby_sql,
     normalize_state_filter,
 )
-from api.provider_geo_sql import ImportedGeoQuery as ImportedGeoQuery
-from api.provider_geo_sql import ImportedGeoStatements as ImportedGeoStatements
 from api.provider_geo_sql import _fetch_imported_geo_page as _fetch_imported_geo_page
 from api.provider_geo_sql import build_imported_geo_statements as build_imported_geo_statements
 from api.provider_geo_sql import canonical_zip_anchor_statement as canonical_zip_anchor_statement
@@ -358,19 +355,19 @@ from api.provider_name_search_sql import NAME_LIKE_TEMPLATE as NAME_LIKE_TEMPLAT
 from api.provider_name_search_sql import ORGANIZATION_LIKE_TEMPLATE as ORGANIZATION_LIKE_TEMPLATE
 from api.provider_name_search_sql import name_like_clause as name_like_clause
 from api.provider_name_search_sql import name_search_tokens as _name_search_tokens_compat
-from api.provider_name_search_sql import names_like_filter_clause as _build_names_like_filter_clause
+from api.provider_name_search_sql import names_like_filter_clause as names_like_filter_clause
 from api.provider_name_search_sql import nearby_name_filter_clause as nearby_name_filter_clause
 from api.provider_name_search_sql import parse_provider_query as parse_provider_query
+from api.provider_name_search_sql import parsed_query_filter_clause as parsed_query_filter_clause
 
+_build_names_like_filter_clause = names_like_filter_clause
 _parse_provider_query = parse_provider_query
-from api.provider_name_search_sql import parsed_query_filter_clause as _parsed_query_filter_clause
+_parsed_query_filter_clause = parsed_query_filter_clause
 from api.provider_name_search_sql import validate_name_query_tokens as validate_name_query_tokens
 
 _validate_name_query_tokens = validate_name_query_tokens
-from api.provider_office_status import (
-    MIN_BATCH_ROLES,
-    collect_status_members,
-)
+from api.provider_office_status import MIN_BATCH_ROLES as MIN_BATCH_ROLES
+from api.provider_office_status import collect_status_members as collect_status_members
 from api.provider_office_status import read_office_statuses as read_office_statuses
 from api.provider_profile import _without_uncounted_postal_addresses as _without_uncounted_postal_addresses
 from api.provider_profile import compose_modality_filtered_profile as compose_modality_filtered_profile
@@ -436,7 +433,9 @@ from db.models import ProviderEnrollmentRHC as ProviderEnrollmentRHC
 from db.models import ProviderEnrollmentSNF as ProviderEnrollmentSNF
 from db.models import db as db
 from db.provider_directory_readiness import READINESS_INDEXES as READINESS_INDEXES
-from process import provider_directory_profile as profile_artifact
+from process import provider_directory_profile as provider_directory_profile
+
+profile_artifact = provider_directory_profile
 from process.custom_import.read_core import _is_statement_timeout
 from process.ext.address_format import ADDRESS_FORMAT_FUNCTION as ADDRESS_FORMAT_FUNCTION
 from process.ext.address_format import ADDRESS_FORMAT_SOURCE as ADDRESS_FORMAT_SOURCE
@@ -463,7 +462,7 @@ from process.openaddresses import fuzzy_lookup_sql as fuzzy_lookup_sql
 from process.openaddresses import lookup_params_from_address as lookup_params_from_address
 from process.openaddresses import relaxed_lookup_sql as relaxed_lookup_sql
 from process.provider_directory_named_edition import named_editions_for_session
-from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_ID
+from process.uhc_provider_file_source_identity import UHC_PROVIDER_FILE_SOURCE_ID as UHC_PROVIDER_FILE_SOURCE_ID
 
 _attach_selected_address_source_details = provider_detail_network_metadata.attach_provider_source_details
 _project_provider_network_metadata = provider_detail_network_metadata.project_provider_network_metadata
@@ -611,46 +610,99 @@ _PROVIDER_DIRECTORY_OBSERVED_DATASET_STATUSES = (
 )
 _PROVIDER_DIRECTORY_OBSERVED_RESOURCE_LIMIT = 32
 PROVIDER_DIRECTORY_PROFILE_SERVING_GENERATION_TABLE = "provider_directory_profile_serving_generation"
-PROVIDER_DIRECTORY_PROFILE_SERVING_QUERY_TEMPLATE = """
-    WITH serving_generation AS MATERIALIZED (
-        SELECT singleton_key, generation_id, published_at, profile_as_of,
-               status, operation, control_generation,
-               {serving_targets_select}
-          FROM {serving_generation_ref}
-         WHERE singleton_key = 'global'
-    )
-    SELECT profile.npi, profile.profile_json,
-           profile.generation_id AS materialization_generation_id,
-           profile.published_at AS materialized_at,
-           CAST(:profile_table_ref AS text) AS materialization_profile_relation,
-           serving_generation.singleton_key AS serving_generation_key,
-           serving_generation.control_generation AS serving_control_generation,
-           serving_generation.targets_json AS serving_targets,
-           COALESCE(
-               serving_generation.generation_id,
-               profile.generation_id
-           ) AS generation_id,
-           COALESCE(
-               serving_generation.published_at,
-               profile.published_at
-           ) AS published_at,
-           serving_generation.profile_as_of AS profile_as_of
-           {evidence_select}
-      FROM {profile_table_ref} AS profile
-      LEFT JOIN serving_generation
-        ON serving_generation.status = 'published'
-       AND serving_generation.operation = 'publish'
-       AND serving_generation.control_generation > 0
-       AND serving_generation.generation_id IS NOT NULL
-       AND serving_generation.published_at IS NOT NULL
-       AND serving_generation.profile_as_of IS NOT NULL
-       AND serving_generation.targets_json::jsonb = {canonical_targets_sql}
-     WHERE profile.npi = ANY(CAST(:npis AS bigint[]))
-       AND (
-           NOT EXISTS (SELECT 1 FROM serving_generation)
-           OR serving_generation.singleton_key = 'global'
-       );
-"""
+from api.npi.classification import (
+    _NPI_SEARCH_TAXONOMY_PROJECTION_READY_SQL as _NPI_SEARCH_TAXONOMY_PROJECTION_READY_SQL,
+)
+from api.npi.classification import (
+    _assert_npi_search_taxonomy_projection_ready as _assert_npi_search_taxonomy_projection_ready,
+)
+from api.npi.classification import _classification_npi_rows as _classification_npi_rows
+from api.npi.classification import _classification_npi_values as _classification_npi_values
+from api.npi.classification import _get_classification_npi_list as _get_classification_npi_list
+from api.npi.classification import _get_taxonomy_codes_for_classification as _get_taxonomy_codes_for_classification
+from api.npi.classification import _public_nested_taxonomy_rows as _public_nested_taxonomy_rows
+from api.npi.classification import _set_limited_classification_cache as _set_limited_classification_cache
+from api.npi.classification import _taxonomy_group_subquery as _taxonomy_group_subquery
+from api.npi.directory_profiles import (
+    PROVIDER_DIRECTORY_PROFILE_SERVING_QUERY_TEMPLATE as PROVIDER_DIRECTORY_PROFILE_SERVING_QUERY_TEMPLATE,
+)
+from api.npi.directory_profiles import (
+    _fetch_provider_directory_observations as _fetch_provider_directory_observations,
+)
+from api.npi.directory_profiles import (
+    _fetch_provider_directory_profile_map as _fetch_provider_directory_profile_map,
+)
+from api.npi.directory_profiles import (
+    _is_provider_directory_profile_table_available as _is_provider_directory_profile_table_available,
+)
+from api.npi.directory_profiles import (
+    _provider_directory_observations_sql as _provider_directory_observations_sql,
+)
+from api.npi.directory_profiles import (
+    _provider_directory_profile_payload as _provider_directory_profile_payload,
+)
+from api.npi.directory_profiles import (
+    _provider_directory_profile_serving_identity as _provider_directory_profile_serving_identity,
+)
+from api.npi.directory_profiles import (
+    _provider_directory_profiles_by_npi as _provider_directory_profiles_by_npi,
+)
+from api.npi.directory_profiles import (
+    _serialize_provider_directory_profile_as_of as _serialize_provider_directory_profile_as_of,
+)
+from api.npi.directory_profiles import _serialize_utc_rfc3339_datetime as _serialize_utc_rfc3339_datetime
+from api.npi.filter_values import _build_npi_where_clause as _build_npi_where_clause
+from api.npi.filter_values import _exact_geo_precision_clause as _exact_geo_precision_clause
+from api.npi.filter_values import _include_chain_provider_enrichment as _include_chain_provider_enrichment
+from api.npi.filter_values import _is_boolean_query_arg as _is_boolean_query_arg
+from api.npi.filter_values import _is_environment_flag_enabled as _is_environment_flag_enabled
+from api.npi.filter_values import _is_truthy_arg as _is_truthy_arg
+from api.npi.filter_values import _names_like_filter_clause as _names_like_filter_clause
+from api.npi.filter_values import _normalize_address_key as _normalize_address_key
+from api.npi.filter_values import _normalize_ccn_filter as _normalize_ccn_filter
+from api.npi.filter_values import _normalize_code_system as _normalize_code_system
+from api.npi.filter_values import _normalize_exact_npi as _normalize_exact_npi
+from api.npi.filter_values import _normalize_phone_digits as _normalize_phone_digits
+from api.npi.filter_values import (
+    _normalize_provider_enrichment_show_mode as _normalize_provider_enrichment_show_mode,
+)
+from api.npi.filter_values import _normalize_provider_enrichment_view as _normalize_provider_enrichment_view
+from api.npi.filter_values import _normalize_text_filter as _normalize_text_filter
+from api.npi.filter_values import _normalize_uuid_key as _normalize_uuid_key
+from api.npi.filter_values import _normalize_zip_code as _normalize_zip_code
+from api.npi.filter_values import _parse_bounded_int as _parse_bounded_int
+from api.npi.filter_values import _parse_code_tokens as _parse_code_tokens
+from api.npi.filter_values import _parse_optional_bounded_int as _parse_optional_bounded_int
+from api.npi.filter_values import _parse_optional_year as _parse_optional_year
+from api.npi.filter_values import _resolve_filter_year as _resolve_filter_year
+from api.npi.filter_values import _resolve_internal_filter_codes as _resolve_internal_filter_codes
+from api.npi.filter_values import _should_include_npi_all_total as _should_include_npi_all_total
+from api.npi.filter_values import _to_int_codes as _to_int_codes
+from api.npi.filter_values import _validate_section_filters as _validate_section_filters
+from api.npi.location_status import _apply_location_statuses as _apply_location_statuses
+from api.npi.location_status import _expand_overlay_member_record_ids as _expand_overlay_member_record_ids
+from api.npi.location_status import _fetch_location_status_by_record_id as _fetch_location_status_by_record_id
+from api.npi.location_status import (
+    _fetch_provider_directory_address_overlay as _fetch_provider_directory_address_overlay,
+)
+from api.npi.location_status import (
+    _fetch_provider_directory_address_overlay_map as _fetch_provider_directory_address_overlay_map,
+)
+from api.npi.location_status import _location_status_from_source_records as _location_status_from_source_records
+from api.npi.location_status import _location_status_query as _location_status_query
+from api.npi.location_status import _overlay_coordinate_sql as _overlay_coordinate_sql
+from api.npi.location_status import _overlay_formatted_address_sql as _overlay_formatted_address_sql
+from api.npi.location_status import _overlay_location_status_sql as _overlay_location_status_sql
+from api.npi.location_status import _overlay_premise_key_sql as _overlay_premise_key_sql
+from api.npi.location_status import (
+    _provider_directory_address_overlay_serving_identity as _provider_directory_address_overlay_serving_identity,
+)
+from api.npi.location_status import _provider_directory_location_status_sql as _provider_directory_location_status_sql
+from api.npi.location_status import _provider_directory_overlay_query_sql as _provider_directory_overlay_query_sql
+from api.npi.location_status import (
+    _should_exclude_superseded_overlay_datasets as _should_exclude_superseded_overlay_datasets,
+)
+
 PROVIDER_DIRECTORY_CATALOG_ALIAS_COLUMNS = (
     # Catalog labels describe ingestion aliases, not provider-verified products.
     "source_id",
@@ -658,25 +710,6 @@ PROVIDER_DIRECTORY_CATALOG_ALIAS_COLUMNS = (
     "plan_name",
 )
 PUBLIC_NESTED_TAXONOMY_EXCLUDED_COLUMNS = {"npi", "checksum"}
-
-
-def _public_nested_taxonomy_rows(rows: Sequence[Any]) -> list[dict[str, Any]]:
-    public_rows: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
-    for entry in rows or []:
-        if not isinstance(entry, Mapping):
-            continue
-        public_entry_map = {
-            str(key): value for key, value in entry.items() if str(key) not in PUBLIC_NESTED_TAXONOMY_EXCLUDED_COLUMNS
-        }
-        if not public_entry_map:
-            continue
-        dedupe_key = json.dumps(public_entry_map, default=str, sort_keys=True, separators=(",", ":"))
-        if dedupe_key in seen_keys:
-            continue
-        seen_keys.add(dedupe_key)
-        public_rows.append(public_entry_map)
-    return public_rows
 
 
 # When true, the geo radius search returns providers at ALL geocoded service
@@ -752,132 +785,8 @@ def _redact_internal_address_fields(value: Any, *, derive_scores: bool = True) -
     return value
 
 
-def _is_environment_flag_enabled(*names: str, default: bool = False) -> bool:
-    for name in names:
-        raw = os.getenv(name)
-        if raw is None:
-            continue
-        text_value = str(raw).strip()
-        if not text_value:
-            continue
-        return text_value.lower() in {"1", "true", "yes", "on"}
-    return default
-
-
-def _parse_bounded_int(
-    raw_value: Any,
-    *,
-    param_name: str,
-    default: int,
-    minimum: int,
-    maximum: int,
-) -> int:
-    if raw_value in (None, "", "null"):
-        return default
-    try:
-        parsed = int(str(raw_value).strip())
-    except ValueError as exc:
-        raise sanic.exceptions.InvalidUsage(f"Parameter '{param_name}' must be an integer") from exc
-    if parsed < minimum or parsed > maximum:
-        raise sanic.exceptions.InvalidUsage(f"Parameter '{param_name}' must be between {minimum} and {maximum}")
-    return parsed
-
-
-def _parse_optional_bounded_int(
-    raw_value: Any,
-    *,
-    param_name: str,
-    minimum: int,
-    maximum: int,
-) -> Optional[int]:
-    if raw_value in (None, "", "null"):
-        return None
-    try:
-        parsed = int(str(raw_value).strip())
-    except ValueError as exc:
-        raise sanic.exceptions.InvalidUsage(f"Parameter '{param_name}' must be an integer") from exc
-    if parsed < minimum or parsed > maximum:
-        raise sanic.exceptions.InvalidUsage(f"Parameter '{param_name}' must be between {minimum} and {maximum}")
-    return parsed
-
-
-def _is_truthy_arg(raw_value: Any, *, default: bool) -> bool:
-    if raw_value in (None, "", "null"):
-        return default
-    return str(raw_value).strip().lower() in {"1", "true", "yes", "on", "y"}
-
-
-def _is_boolean_query_arg(raw_value: Any, param_name: str, *, default: bool) -> bool:
-    if raw_value in (None, "", "null"):
-        return default
-    normalized = str(raw_value).strip().lower()
-    if normalized in {"1", "true", "yes", "on", "y"}:
-        return True
-    if normalized in {"0", "false", "no", "off", "n"}:
-        return False
-    raise sanic.exceptions.InvalidUsage(f"Parameter '{param_name}' must be boolean")
-
-
-def _normalize_text_filter(raw_value: Any, *, param_name: str, max_length: int = 128) -> Optional[str]:
-    if raw_value in (None, "", "null"):
-        return None
-    text_value = str(raw_value).strip()
-    if not text_value:
-        return None
-    if len(text_value) > max_length:
-        raise sanic.exceptions.InvalidUsage(f"Parameter '{param_name}' is too long (max {max_length} chars)")
-    return text_value
-
-
-def _normalize_ccn_filter(raw_value: Any) -> Optional[str]:
-    ccn_value = _normalize_text_filter(raw_value, param_name="ccn", max_length=32)
-    if ccn_value is None:
-        return None
-    normalized = re.sub(r"\s+", "", ccn_value.upper())
-    if not re.fullmatch(r"[A-Z0-9-]+", normalized):
-        raise sanic.exceptions.InvalidUsage("Parameter 'ccn' must be alphanumeric")
-    return normalized
-
-
 ENABLE_NPI_SCHEMA_CACHE = False
 ENABLE_NPI_SEARCH_TAXONOMY_PROJECTION = _is_environment_flag_enabled("HLTHPRT_NPI_SEARCH_TAXONOMY_PROJECTION_ENABLED")
-_NPI_SEARCH_TAXONOMY_PROJECTION_READY_SQL = """
-SELECT EXISTS (
-    SELECT 1
-      FROM pg_catalog.pg_index AS projection_index
-      JOIN pg_catalog.pg_class AS projection_index_relation
-        ON projection_index_relation.oid = projection_index.indexrelid
-      JOIN pg_catalog.pg_am AS projection_index_method
-        ON projection_index_method.oid = projection_index_relation.relam
-      JOIN pg_catalog.pg_attribute AS projection_column
-        ON projection_column.attrelid = projection_index.indrelid
-       AND projection_column.attname = 'search_taxonomy_codes'
-       AND NOT projection_column.attisdropped
-     WHERE projection_index.indrelid = 'mrf.npi'::regclass
-       AND projection_index_relation.relname = 'npi_idx_search_taxonomy_codes'
-       AND projection_index_method.amname = 'gin'
-       AND projection_index.indisvalid
-       AND projection_index.indisready
-       AND projection_index.indnkeyatts = 1
-       AND projection_index.indexprs IS NULL
-       AND projection_index.indpred IS NULL
-       AND projection_index.indkey[0] = projection_column.attnum
-       AND projection_column.attnotnull
-       AND pg_catalog.format_type(
-               projection_column.atttypid,
-               projection_column.atttypmod
-           ) = 'character varying[]'
-);
-"""
-
-
-async def _assert_npi_search_taxonomy_projection_ready() -> None:
-    """Fail startup when an enabled projection is not sealed and indexed."""
-
-    if not ENABLE_NPI_SEARCH_TAXONOMY_PROJECTION:
-        return
-    if await db.scalar(text(_NPI_SEARCH_TAXONOMY_PROJECTION_READY_SQL)) is not True:
-        raise RuntimeError("npi_search_taxonomy_projection_not_ready")
 
 
 @blueprint.listener("before_server_start")
@@ -889,8 +798,8 @@ async def _assert_npi_projection_before_start(_app, _loop):
 _NPI_SCHEMA_CACHE_TTL_SECONDS = 300.0
 _TABLE_EXISTS_CACHE: dict[str, tuple[float, bool]] = {}
 _TABLE_COLUMNS_CACHE: dict[str, tuple[float, set[str]]] = {}
-_NPI_FILTER_CAPABILITIES_CACHE_STATE: dict[str, Optional[tuple[float, str, dict[str, bool]]]] = {"entry": None}
-_NPI_PRIMARY_TOTAL_CACHE_STATE: dict[str, Optional[tuple[float, str, int]]] = {"entry": None}
+_NPI_FILTER_CAPABILITIES_CACHE_STATE: dict[str, tuple[float, str, dict[str, bool]] | None] = {"entry": None}
+_NPI_PRIMARY_TOTAL_CACHE_STATE: dict[str, tuple[float, str, int] | None] = {"entry": None}
 _NPI_HAS_INSURANCE_TOTAL_CACHE: dict[str, tuple[float, int]] = {}
 _NPI_ALL_TOTAL_TIMEOUT_SECONDS = 3.0
 _MATCH_CANDIDATES_TIMEOUT_SECONDS = float(os.getenv("HLTHPRT_MATCH_CANDIDATES_TIMEOUT_SECONDS", "8.0"))
@@ -908,152 +817,6 @@ _CLASSIFICATION_TAXONOMY_CODES_CACHE: dict[str, tuple[float, list[str]]] = {}
 _CLASSIFICATION_NPI_CACHE_TTL_SECONDS = 600.0
 _CLASSIFICATION_NPI_CACHE: dict[str, tuple[float, list[int]]] = {}
 _CLASSIFICATION_CACHE_MAX_KEYS = 4
-
-
-async def _get_taxonomy_codes_for_classification(classification: str, *, session=None) -> list[str]:
-    key = str(classification or "").strip().lower()
-    if not key:
-        return []
-    now = time.time()
-    cached = _CLASSIFICATION_TAXONOMY_CODES_CACHE.get(key)
-    if cached and (now - cached[0]) < _TAXONOMY_CODES_CACHE_TTL_SECONDS:
-        return list(cached[1])
-
-    query = select(NUCCTaxonomy.code).where(NUCCTaxonomy.classification == classification)
-    if session is not None:
-        rows = await session.execute(query)
-        values = [row[0] for row in rows if row and row[0]]
-    else:
-        async with db.acquire() as conn:
-            rows = await conn.all(query)
-        values = [row[0] for row in rows if row and row[0]]
-    _set_limited_classification_cache(
-        _CLASSIFICATION_TAXONOMY_CODES_CACHE,
-        key,
-        values,
-        now,
-    )
-    return list(values)
-
-
-async def _classification_npi_rows(query, taxonomy_codes, session):
-    """Read taxonomy-matched NPI rows through either supported DB seam."""
-
-    if session is not None:
-        query_result = await session.execute(
-            query,
-            {"taxonomy_codes": taxonomy_codes},
-        )
-        return query_result.all()
-    async with db.acquire() as connection:
-        return await connection.all(
-            query,
-            taxonomy_codes=taxonomy_codes,
-        )
-
-
-def _classification_npi_values(taxonomy_npi_rows) -> list[int]:
-    """Normalize mapping and positional query rows into integer NPIs."""
-
-    npi_values: list[int] = []
-    for taxonomy_npi_row in taxonomy_npi_rows:
-        mapping = getattr(taxonomy_npi_row, "_mapping", None)
-        npi_value = mapping.get("npi") if mapping is not None else (taxonomy_npi_row[0] if taxonomy_npi_row else None)
-        if npi_value is None:
-            continue
-        try:
-            npi_values.append(int(npi_value))
-        except TypeError, ValueError:
-            continue
-    return npi_values
-
-
-async def _get_classification_npi_list(
-    classification: str,
-    *,
-    primary_only: bool = True,
-    session=None,
-) -> list[int]:
-    """Return the publication-scoped NPI list for one taxonomy classification."""
-
-    classification_key = str(classification or "").strip().lower()
-    if not classification_key:
-        return []
-    publication_identity = await _npi_canonical_publication_identity(session=session)
-    cache_key = (
-        f"{publication_identity}|{classification_key}|{'primary' if primary_only else 'all'}"
-        if publication_identity is not None
-        else None
-    )
-    now = time.time()
-    cached = _CLASSIFICATION_NPI_CACHE.get(cache_key) if cache_key else None
-    if cached and (now - cached[0]) < _CLASSIFICATION_NPI_CACHE_TTL_SECONDS:
-        return list(cached[1])
-
-    taxonomy_codes = await _get_taxonomy_codes_for_classification(classification, session=session)
-    if not taxonomy_codes:
-        return []
-
-    schema = _runtime_db_schema()
-    query = text(
-        f"""
-        SELECT DISTINCT t.npi
-         FROM {schema}.npi_taxonomy AS t
-         WHERE t.healthcare_provider_taxonomy_code = ANY(:taxonomy_codes)
-           {"AND t.healthcare_provider_primary_taxonomy_switch = 'Y'" if primary_only else ""}
-         ORDER BY t.npi
-        """
-    )
-    taxonomy_npi_rows = await _classification_npi_rows(
-        query,
-        taxonomy_codes,
-        session,
-    )
-    npi_list = _classification_npi_values(taxonomy_npi_rows)
-
-    if cache_key is not None:
-        _set_limited_classification_cache(
-            _CLASSIFICATION_NPI_CACHE,
-            cache_key,
-            npi_list,
-            now,
-        )
-    return list(npi_list)
-
-
-def _set_limited_classification_cache(
-    cache: dict[str, tuple[float, Any]],
-    key: str,
-    value: Any,
-    now: float,
-) -> None:
-    cache[key] = (now, value)
-    while len(cache) > _CLASSIFICATION_CACHE_MAX_KEYS:
-        oldest_key = min(cache.items(), key=lambda item: item[1][0])[0]
-        if oldest_key == key and len(cache) > 1:
-            oldest_key = min(
-                (
-                    (candidate_key, candidate_value)
-                    for candidate_key, candidate_value in cache.items()
-                    if candidate_key != key
-                ),
-                key=lambda item: item[1][0],
-            )[0]
-        cache.pop(oldest_key, None)
-
-
-def _taxonomy_group_subquery() -> str:
-    return dedent(
-        """
-        (
-            SELECT ARRAY_AGG(code) AS codes,
-                   ARRAY_AGG(int_code) AS int_codes,
-                   classification
-              FROM mrf.nucc_taxonomy
-             GROUP BY classification
-        ) AS q
-        """
-    ).strip()
 
 
 def _request_session(request) -> Any:
@@ -1112,7 +875,7 @@ def _cache_set(cache: dict[str, tuple[float, Any]], key: str, value: Any) -> Any
     return value
 
 
-def _filter_cache_get() -> Optional[dict[str, bool]]:
+def _filter_cache_get() -> dict[str, bool] | None:
     if not ENABLE_NPI_SCHEMA_CACHE:
         return None
     cache_entry = _NPI_FILTER_CAPABILITIES_CACHE_STATE["entry"]
@@ -1138,7 +901,7 @@ def _filter_cache_set(value: dict[str, bool]) -> dict[str, bool]:
     return value
 
 
-def _primary_total_cache_get(publication_identity: str) -> Optional[int]:
+def _primary_total_cache_get(publication_identity: str) -> int | None:
     if not ENABLE_NPI_SCHEMA_CACHE:
         return None
     cache_entry = _NPI_PRIMARY_TOTAL_CACHE_STATE["entry"]
@@ -1166,8 +929,8 @@ def _primary_total_cache_set(publication_identity: str, value: int) -> int:
 
 def _has_insurance_total_cache_key(
     publication_identity: str,
-    city: Optional[str],
-    state: Optional[str],
+    city: str | None,
+    state: str | None,
 ) -> str:
     city_key = (city or "").strip().upper()
     state_key = (state or "").strip().upper()
@@ -1176,9 +939,9 @@ def _has_insurance_total_cache_key(
 
 def _has_insurance_total_cache_get(
     publication_identity: str,
-    city: Optional[str],
-    state: Optional[str],
-) -> Optional[int]:
+    city: str | None,
+    state: str | None,
+) -> int | None:
     cached = _cache_get(
         _NPI_HAS_INSURANCE_TOTAL_CACHE,
         _has_insurance_total_cache_key(publication_identity, city, state),
@@ -1190,8 +953,8 @@ def _has_insurance_total_cache_get(
 
 def _has_insurance_total_cache_set(
     publication_identity: str,
-    city: Optional[str],
-    state: Optional[str],
+    city: str | None,
+    state: str | None,
     value: int,
 ) -> int:
     return int(
@@ -1708,7 +1471,7 @@ async def _attach_mrf_source_details(
     _apply_mrf_source_details(addresses, details_by_pair)
 
 
-async def _execute_stmt(stmt: Any, *, session: Any = None, params: Optional[dict[str, Any]] = None):
+async def _execute_stmt(stmt: Any, *, session: Any = None, params: dict[str, Any] | None = None):
 
     stmt, params = scoped_address_statement(stmt), scoped_address_parameters(params or {})
     if session is None and current_network_address_scope() is None:
@@ -1724,23 +1487,6 @@ async def _execute_stmt(stmt: Any, *, session: Any = None, params: Optional[dict
     return await _npi_count_read(lambda: session.execute(stmt, params))
 
 
-def _normalize_provider_enrichment_show_mode(raw_value: Any) -> str:
-    return "chain" if str(raw_value or "").strip().lower() == "chain" else "default"
-
-
-def _include_chain_provider_enrichment(raw_value: Any) -> bool:
-    return _normalize_provider_enrichment_show_mode(raw_value) == "chain"
-
-
-def _normalize_provider_enrichment_view(raw_value: Any) -> str:
-    value = str(raw_value or "").strip().lower()
-    if not value:
-        return "full"
-    if value in {"full", "summary"}:
-        return value
-    raise sanic.exceptions.InvalidUsage("view must be one of: full, summary")
-
-
 from api.npi.enrichment import _apply_ffs_address_overrides as _apply_ffs_address_overrides
 from api.npi.enrichment import _apply_ffs_reassignment_overrides as _apply_ffs_reassignment_overrides
 from api.npi.enrichment import _apply_ffs_related_npi_overrides as _apply_ffs_related_npi_overrides
@@ -1754,7 +1500,7 @@ from api.npi.enrichment import _serialize_ffs_reassignment_row as _serialize_ffs
 from api.npi.enrichment import _unique_non_empty as _unique_non_empty
 
 
-async def _fast_has_insurance_count(city: Optional[str], state: Optional[str], *, session=None, deadline=None) -> int:
+async def _fast_has_insurance_count(city: str | None, state: str | None, *, session=None, deadline=None) -> int:
     required_columns = {"npi", "type", "plans_network_array"}
     if city:
         required_columns.add("city_name")
@@ -1978,121 +1724,6 @@ def _nearby_cursor_filter(
     }
 
 
-def _exact_geo_precision_clause(address_table_sql: str) -> str:
-    return EXACT_GEO_PRECISION_CLAUSE if _is_unified_address_table(address_table_sql) else ""
-
-
-def _names_like_filter_clause(alias: str, names: Sequence[str], base_param: str = "name_like") -> tuple[str, dict]:
-    return _build_names_like_filter_clause(
-        alias, names, base_param=base_param, enable_trgm_fuzzy=ENABLE_TRGM_FUZZY_NAME_SEARCH
-    )
-
-
-def _normalize_zip_code(raw: Optional[str], param_name: str) -> Optional[str]:
-    if raw is None:
-        return None
-    text_value = str(raw).strip()
-    if not text_value:
-        return None
-    digits = "".join(ch for ch in text_value if ch.isdigit())
-    if len(digits) < 5:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must contain at least 5 digits")
-    return digits[:5]
-
-
-def _normalize_phone_digits(raw: Optional[str]) -> Optional[str]:
-    if raw is None:
-        return None
-    text_value = str(raw).strip()
-    if not text_value:
-        return None
-    digits = "".join(ch for ch in text_value if ch.isdigit())
-    if len(digits) < 7 or len(digits) > 15:
-        raise sanic.exceptions.InvalidUsage("phone must contain between 7 and 15 digits")
-    return digits
-
-
-def _normalize_uuid_key(raw: Optional[str], param_name: str) -> Optional[str]:
-    if raw is None:
-        return None
-    text_value = str(raw).strip()
-    if not text_value:
-        return None
-    try:
-        return str(uuid.UUID(text_value))
-    except (TypeError, ValueError) as exc:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must be a valid UUID") from exc
-
-
-def _normalize_address_key(raw: Optional[str]) -> Optional[str]:
-    return _normalize_uuid_key(raw, "address_key")
-
-
-def _normalize_exact_npi(raw: Optional[str]) -> Optional[int]:
-    if raw is None:
-        return None
-    text_value = str(raw).strip()
-    if not text_value:
-        return None
-    if not re.fullmatch(r"[1-9][0-9]{9}", text_value):
-        raise sanic.exceptions.InvalidUsage("npi must be exactly 10 digits and cannot start with zero")
-    return int(text_value)
-
-
-def _normalize_code_system(raw: Optional[str], param_name: str, allowed: set[str]) -> str:
-    value = str(raw or "").strip().upper()
-    if not value:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} is required when codes are provided")
-    if value not in allowed:
-        allowed_values = ", ".join(sorted(allowed))
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must be one of: {allowed_values}")
-    return value
-
-
-def _parse_code_tokens(raw: Optional[str], param_name: str) -> list[str]:
-    if raw is None:
-        return []
-    tokens: list[str] = []
-    seen_tokens: set[str] = set()
-    for item in str(raw).split(","):
-        token = item.strip().upper()
-        if not token:
-            continue
-        if not CODE_TOKEN_PATTERN.fullmatch(token):
-            raise sanic.exceptions.InvalidUsage(f"{param_name} contains invalid code token: {item!r}")
-        if token in seen_tokens:
-            continue
-        seen_tokens.add(token)
-        tokens.append(token)
-    return tokens
-
-
-def _to_int_codes(values: Sequence[str], param_name: str) -> list[int]:
-    parsed_codes: list[int] = []
-    seen_codes: set[int] = set()
-    for value in values:
-        if not INT_CODE_PATTERN.fullmatch(str(value)):
-            raise sanic.exceptions.InvalidUsage(f"{param_name} must contain numeric codes for internal matching")
-        parsed = int(value)
-        if parsed in seen_codes:
-            continue
-        seen_codes.add(parsed)
-        parsed_codes.append(parsed)
-    return parsed_codes
-
-
-def _parse_optional_year(raw: Optional[str], param_name: str = "year") -> Optional[int]:
-    if raw in (None, ""):
-        return None
-    try:
-        year = int(str(raw).strip())
-    except (TypeError, ValueError) as exc:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must be an integer >= 2013") from exc
-    if year < 2013:
-        raise sanic.exceptions.InvalidUsage(f"{param_name} must be >= 2013")
-    return year
-
-
 async def _is_table_available(table_name: str, *, session: Any = None) -> bool:
     cache_key = _schema_cache_key(table_name)
     if (is_available := snapshot_relation_available(cache_key)) is not None:
@@ -2237,254 +1868,7 @@ async def _warm_unified_table_columns(is_unified: bool, session: Any = None) -> 
     return cached
 
 
-def _serialize_utc_rfc3339_datetime(
-    published_at: datetime | str | None,
-) -> str | None:
-    """Serialize UTC publication timestamps as OpenAPI date-time values."""
-    if published_at is None:
-        return None
-    if isinstance(published_at, str):
-        timestamp_text = published_at.strip()
-        if timestamp_text.endswith(("Z", "z")):
-            timestamp_text = f"{timestamp_text[:-1]}+00:00"
-        parsed_timestamp = datetime.fromisoformat(timestamp_text)
-    elif isinstance(published_at, datetime):
-        parsed_timestamp = published_at
-    else:
-        raise TypeError("published_at must be a datetime, ISO datetime string, or None")
-    if parsed_timestamp.tzinfo is None:
-        parsed_timestamp = parsed_timestamp.replace(tzinfo=UTC)
-    else:
-        parsed_timestamp = parsed_timestamp.astimezone(UTC)
-    return parsed_timestamp.isoformat().replace("+00:00", "Z")
-
-
-def _serialize_provider_directory_profile_as_of(
-    profile_as_of: date | str | None,
-) -> str | None:
-    """Return one exact calendar date or fail closed on invalid metadata."""
-    if profile_as_of is None:
-        return None
-    if isinstance(profile_as_of, datetime):
-        raise TypeError("profile_as_of must be a date without a time")
-    if isinstance(profile_as_of, date):
-        return profile_as_of.isoformat()
-    if not isinstance(profile_as_of, str):
-        raise TypeError("profile_as_of must be an ISO date string, date, or None")
-    try:
-        return date.fromisoformat(profile_as_of.strip()).isoformat()
-    except ValueError as exc:
-        raise ValueError("profile_as_of must be an ISO calendar date") from exc
-
-
 _PROVIDER_DIRECTORY_PROFILE_TABLES_SEEN: set[str] = set()
-
-
-async def _is_provider_directory_profile_table_available(
-    table_ref: str,
-    *,
-    session: Any = None,
-) -> bool:
-    if (is_available := snapshot_relation_available(table_ref)) is not None:
-        return is_available
-    if table_ref in _PROVIDER_DIRECTORY_PROFILE_TABLES_SEEN:
-        return True
-    relation_query_result = await _execute_stmt(
-        text("SELECT to_regclass(:table_ref);"),
-        session=session,
-        params={"table_ref": table_ref},
-    )
-    if relation_query_result.scalar() is None:
-        return False
-    _PROVIDER_DIRECTORY_PROFILE_TABLES_SEEN.add(table_ref)
-    return True
-
-
-def _provider_directory_profile_payload(
-    mapping: Mapping[str, Any],
-    *,
-    include_evidence: bool,
-) -> dict[str, Any] | None:
-    """Build one public profile artifact payload from an indexed query row."""
-    profile = _provider_directory_profile_json(mapping.get("profile_json"))
-    if profile is None:
-        return None
-    published_at = _serialize_utc_rfc3339_datetime(mapping.get("published_at"))
-    profile_as_of = _serialize_provider_directory_profile_as_of(mapping.get("profile_as_of"))
-    profile["generation_id"] = mapping.get("generation_id")
-    profile["published_at"] = published_at
-    profile["profile_as_of"] = profile_as_of
-    profile_payload_by_kind: dict[str, Any] = {"profile": profile}
-    if include_evidence:
-        evidence = _provider_directory_profile_json(mapping.get("evidence_json"))
-        if evidence is not None:
-            evidence["generation_id"] = mapping.get("generation_id")
-            evidence["published_at"] = published_at
-            evidence["profile_as_of"] = profile_as_of
-            profile_payload_by_kind["evidence"] = evidence
-    return profile_payload_by_kind
-
-
-def _provider_directory_profile_serving_identity(
-    mapping: Mapping[str, Any],
-) -> str:
-    """Bind response caching to fallback or validated singleton publication."""
-    generation_id = str(mapping.get("generation_id") or "none")
-    published_at = _serialize_utc_rfc3339_datetime(mapping.get("published_at")) or "none"
-    profile_as_of = _serialize_provider_directory_profile_as_of(mapping.get("profile_as_of")) or "none"
-    if mapping.get("serving_generation_key") == "global":
-        return (
-            f"singleton:{generation_id}:{published_at}:{profile_as_of}:"
-            f"{mapping.get('serving_control_generation')}:"
-            f"{json.dumps(mapping.get('serving_targets'), sort_keys=True, separators=(',', ':'))}"
-        )
-    return f"fallback:{generation_id}:{published_at}:{profile_as_of}:{mapping.get('materialization_profile_relation')}"
-
-
-def _provider_directory_profiles_by_npi(
-    profile_query_result: Any,
-    *,
-    include_evidence: bool,
-) -> dict[int, dict[str, Any]]:
-    """Convert one serving-generation query result into public profile payloads."""
-    profiles_by_npi: dict[int, dict[str, Any]] = {}
-    for profile_query_row in profile_query_result.all():
-        mapping = getattr(profile_query_row, "_mapping", profile_query_row)
-        profile_payload_by_kind = _provider_directory_profile_payload(
-            mapping,
-            include_evidence=include_evidence,
-        )
-        if profile_payload_by_kind is not None:
-            profile_payload_by_kind["_serving_identity"] = _provider_directory_profile_serving_identity(mapping)
-            profiles_by_npi[int(mapping["npi"])] = profile_payload_by_kind
-    return profiles_by_npi
-
-
-async def _fetch_provider_directory_profile_map(
-    npis: Sequence[Any],
-    *,
-    include_evidence: bool = False,
-    session: Any = None,
-) -> dict[int, dict[str, Any]]:
-    """Fetch indexed profile artifacts for valid NPIs, with optional evidence."""
-    normalized_npis = sorted({int(npi) for npi in npis if profile_artifact.is_valid_npi(npi)})
-    if not normalized_npis:
-        return {}
-    table_ref = _schema_cache_key(profile_artifact.PROFILE_TABLE)
-    evidence_table_ref = _schema_cache_key(profile_artifact.PROFILE_EVIDENCE_TABLE)
-    serving_generation_ref = _schema_cache_key(PROVIDER_DIRECTORY_PROFILE_SERVING_GENERATION_TABLE)
-    if not await _is_provider_directory_profile_table_available(
-        table_ref,
-        session=session,
-    ):
-        return {}
-    if not await _is_provider_directory_profile_table_available(
-        serving_generation_ref,
-        session=session,
-    ):
-        return {}
-    evidence_select = ", profile.evidence_json" if include_evidence else ""
-    serving_targets_select = await profile_serving_targets_sql(_execute_stmt, serving_generation_ref, session=session)
-    profile_query = PROVIDER_DIRECTORY_PROFILE_SERVING_QUERY_TEMPLATE.format(
-        serving_generation_ref=serving_generation_ref,
-        profile_table_ref=table_ref,
-        evidence_select=evidence_select,
-        serving_targets_select=serving_targets_select,
-        canonical_targets_sql=PROFILE_CANONICAL_TARGETS_SQL,
-    )
-    profile_query_result = await _execute_stmt(
-        text(profile_query),
-        session=session,
-        params={
-            "npis": normalized_npis,
-            "profile_table_ref": table_ref,
-            "evidence_table_ref": evidence_table_ref,
-        },
-    )
-    return _provider_directory_profiles_by_npi(
-        profile_query_result,
-        include_evidence=include_evidence,
-    )
-
-
-def _provider_directory_observations_sql(schema: str) -> str:
-    """Select the newest bounded, non-certified retained row per resource."""
-    statuses = ", ".join(f"'{status}'" for status in _PROVIDER_DIRECTORY_OBSERVED_DATASET_STATUSES)
-    resource_types = ", ".join(f"'{resource_type}'" for resource_type in _PROVIDER_DIRECTORY_OBSERVED_RESOURCE_TYPES)
-    return f"""
-        WITH observed_datasets AS MATERIALIZED (
-            SELECT source.source_id,
-                   COALESCE(source.canonical_api_base, source.api_base) AS api_base,
-                   dataset.dataset_id,
-                   dataset.acquisition_root_run_id,
-                   dataset.status AS dataset_status,
-                   dataset.created_at AS dataset_created_at
-              FROM {schema}.provider_directory_source AS source
-              JOIN {schema}.provider_directory_endpoint_dataset AS dataset
-                ON dataset.endpoint_id = source.endpoint_id
-             WHERE dataset.is_current IS FALSE
-               AND dataset.superseded_at IS NULL
-               AND dataset.status IN ({statuses})
-        ), matching_observations AS MATERIALIZED (
-            SELECT observed.source_id, observed.api_base, observed.dataset_id,
-                   observed.acquisition_root_run_id, observed.dataset_status,
-                   observed.dataset_created_at, resource.resource_type,
-                   resource.resource_id, resource.payload_json::jsonb AS payload_json,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY observed.source_id,
-                                    resource.resource_type,
-                                    resource.resource_id
-                       ORDER BY observed.dataset_created_at DESC NULLS LAST,
-                                observed.dataset_id DESC
-                   ) AS recency_rank
-              FROM observed_datasets AS observed
-              JOIN {schema}.provider_directory_dataset_resource AS resource
-                ON resource.dataset_id = observed.dataset_id
-             WHERE resource.resource_type IN ({resource_types})
-               AND resource.payload_json::jsonb ->> 'npi' = :npi
-        )
-        SELECT source_id, api_base, dataset_id, acquisition_root_run_id,
-               dataset_status, dataset_created_at, resource_type, resource_id,
-               payload_json
-          FROM matching_observations
-         WHERE recency_rank = 1
-         ORDER BY dataset_created_at DESC NULLS LAST,
-                  source_id, resource_type, resource_id
-         LIMIT {_PROVIDER_DIRECTORY_OBSERVED_RESOURCE_LIMIT};
-    """
-
-
-async def _fetch_provider_directory_observations(
-    npi: int,
-    *,
-    session: Any = None,
-) -> list[dict[str, Any]]:
-    """Return retained candidate rows without treating them as published facts."""
-    query_result = await _execute_stmt(
-        text(_provider_directory_observations_sql(_runtime_db_schema())),
-        session=session,
-        params={"npi": str(npi)},
-    )
-    observations: list[dict[str, Any]] = []
-    for observation_row in query_result.all():
-        mapping = getattr(observation_row, "_mapping", observation_row)
-        observation_payload = _provider_directory_profile_json(mapping.get("payload_json"))
-        if observation_payload is None:
-            continue
-        observations.append(
-            {
-                "source_id": mapping.get("source_id"),
-                "api_base": mapping.get("api_base"),
-                "dataset_id": mapping.get("dataset_id"),
-                "acquisition_root_run_id": mapping.get("acquisition_root_run_id"),
-                "dataset_status": mapping.get("dataset_status"),
-                "dataset_created_at": mapping.get("dataset_created_at"),
-                "resource_type": mapping.get("resource_type"),
-                "resource_id": mapping.get("resource_id"),
-                "resource": observation_payload,
-            }
-        )
-    return observations
 
 
 def _is_unified_address_serving_requested() -> bool:
@@ -2534,107 +1918,6 @@ from api.npi.enrichment import _public_provider_enrichment_summary as _public_pr
 from api.npi.enrichment import _visible_ffs_rows_by_npi as _visible_ffs_rows_by_npi
 
 
-async def _resolve_filter_year(
-    requested_year: Optional[int],
-    include_procedures: bool,
-    include_medications: bool,
-    *,
-    session: Any = None,
-) -> tuple[Optional[int], str]:
-    if requested_year is not None:
-        return requested_year, "request"
-
-    year_queries: list[str] = []
-    if include_procedures and await _is_table_available("pricing_provider_procedure", session=session):
-        relation = "mrf.pricing_provider_procedure"
-        if getattr(session, "info", {}).get("api_reader_verified") is True:
-            relation = qualified_relation_sql("mrf", "pricing_provider_procedure")
-        year_queries.append(f"SELECT MAX(year)::INTEGER AS y FROM {relation}")
-    if include_medications and await _is_table_available("pricing_provider_prescription", session=session):
-        relation = "mrf.pricing_provider_prescription"
-        if getattr(session, "info", {}).get("api_reader_verified") is True:
-            relation = qualified_relation_sql("mrf", "pricing_provider_prescription")
-        year_queries.append(f"SELECT MAX(year)::INTEGER AS y FROM {relation}")
-    if not year_queries:
-        return None, "none"
-
-    sql = "SELECT MAX(y) FROM (" + " UNION ALL ".join(year_queries) + ") AS years;"
-    year_result = await _execute_stmt(text(sql), session=session)
-    year_rows = year_result.all()
-    year = year_rows[0][0] if year_rows and year_rows[0] else None
-    return (int(year), "data") if year is not None else (None, "none")
-
-
-async def _resolve_internal_filter_codes(
-    codes: list[str],
-    input_system: str,
-    target_system: str,
-    param_name: str,
-    *,
-    session: Any = None,
-) -> tuple[list[int], str]:
-    if not codes:
-        return [], "none"
-
-    if input_system == target_system:
-        return _to_int_codes(codes, param_name), "direct"
-
-    if not await _is_table_available("code_crosswalk", session=session):
-        return [], "none"
-
-    from api.reference_family_reads import claims_filter_crosswalk_query
-
-    sql = claims_filter_crosswalk_query(session)
-    crosswalk_query_result = await _execute_stmt(
-        sql,
-        session=session,
-        params={
-            "from_system": input_system,
-            "target_system": target_system,
-            "input_codes": codes,
-        },
-    )
-    crosswalk_rows = crosswalk_query_result.all()
-    mapped_codes = [
-        str(crosswalk_row[0]) for crosswalk_row in crosswalk_rows if crosswalk_row and crosswalk_row[0] is not None
-    ]
-    return _to_int_codes(mapped_codes, param_name), ("crosswalk" if mapped_codes else "none")
-
-
-def _build_npi_where_clause(
-    alias: str,
-    names_like: Sequence[str],
-    first_name: Optional[str],
-    last_name: Optional[str],
-    organization_name: Optional[str],
-    entity_type_code: Optional[int],
-    *,
-    parsed_q: Any = None,
-) -> tuple[str, dict]:
-    prefix = alias if not alias or alias.endswith(".") else f"{alias}."
-    name_clauses: list[str] = []
-    name_params_by_name: dict[str, Any] = {}
-    if parsed_q is not None and parsed_q.exact_npi is None and parsed_q.tokens:
-        q_clause, q_params = _parsed_query_filter_clause(alias, parsed_q, "q")
-        name_clauses.append(q_clause)
-        name_params_by_name.update(q_params)
-    if names_like:
-        legacy_clause, legacy_params = _names_like_filter_clause(alias, names_like)
-        if legacy_clause:
-            name_clauses.append(legacy_clause)
-            name_params_by_name.update(legacy_params)
-    return provider_search_sql.build_provider_name_where(
-        prefix=prefix,
-        name_clause=" AND ".join(name_clauses),
-        name_parameters=name_params_by_name,
-        first_name=first_name,
-        last_name=last_name,
-        organization_name=organization_name,
-        organization_expression=ORGANIZATION_LIKE_TEMPLATE.format(alias=prefix),
-        entity_type_code=entity_type_code,
-    )
-
-
 async def _compute_npi_counts():
     async def get_npi_count():
         """Count imported NPI identity rows."""
@@ -2645,14 +1928,6 @@ async def _compute_npi_counts():
         return await db.scalar(select(func.count(tuple_(NPIAddress.npi, NPIAddress.checksum, NPIAddress.type))))
 
     return await gather_reader_calls(db, get_npi_count(), get_npi_address_count())
-
-
-def _validate_section_filters(
-    section: Optional[str], classification: Optional[str], codes: Optional[list[str]]
-) -> None:
-    """Disallow section-only lookups; they fan out to all NUCC codes and are not meaningful."""
-    if section and not classification and not codes:
-        raise sanic.exceptions.InvalidUsage("section requires classification or codes")
 
 
 from api.npi.facility_and_pharmacy import (
@@ -3281,335 +2556,3 @@ async def _npi_count_cache_identity(address_model: Any, *, session=None) -> str 
     if unified_identity is None:
         return None
     return f"{publication_identity}|address:unified:{unified_identity}"
-
-
-async def _provider_directory_address_overlay_serving_identity(*, session: Any = None) -> str | None:
-    """Return logical publication identities for both address-serving families used by caches."""
-    from api.provider_directory_overlay_identity import read_address_overlay_serving_identity
-    from api.provider_profile_snapshot import snapshot_relation_available
-
-    return await read_address_overlay_serving_identity(
-        execute_stmt=_execute_stmt,
-        schema_cache_key=_schema_cache_key,
-        overlay_artifact_name=PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE,
-        overlay_available=snapshot_relation_available(_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)),
-        unified_available=snapshot_relation_available(_schema_cache_key(EntityAddressUnified.__tablename__)),
-        overlay_state_available=snapshot_relation_available(_schema_cache_key("address_alias_artifact_state_v1")),
-        session=session,
-    )
-
-
-def _overlay_coordinate_sql(overlay_columns: set[str]) -> tuple[str, str, str]:
-    lat_select = "lat" if "lat" in overlay_columns else "NULL::numeric AS lat"
-    long_select = "long" if "long" in overlay_columns else "NULL::numeric AS long"
-    coordinate_group_by = ", lat, long" if {"lat", "long"}.issubset(overlay_columns) else ""
-    return lat_select, long_select, coordinate_group_by
-
-
-def _overlay_formatted_address_sql(overlay_columns: set[str]) -> str:
-    """Select a persisted overlay label without doing request-time rendering."""
-    if "formatted_address" not in overlay_columns:
-        return "NULL::varchar AS formatted_address"
-    return "MAX(NULLIF(BTRIM(formatted_address), ''))::varchar AS formatted_address"
-
-
-def _overlay_premise_key_sql(
-    overlay_columns: set[str],
-) -> tuple[str, str, str]:
-    """Return select, predicate, and grouping SQL for stored premise keys."""
-    if "premise_key" not in overlay_columns:
-        return (
-            "NULL::uuid AS premise_key",
-            "AND CAST(:address_site_key AS uuid) IS NULL",
-            "",
-        )
-    return (
-        "premise_key",
-        """AND (
-                   CAST(:address_site_key AS uuid) IS NULL
-                   OR overlay.premise_key = CAST(:address_site_key AS uuid)
-               )""",
-        ", premise_key",
-    )
-
-
-def _overlay_location_status_sql() -> str:
-    """Return the current-resource location-status aggregate."""
-    return _provider_directory_location_status_sql(
-        "overlay.payload_json",
-        resource_type_sql="overlay.resource_type",
-    )
-
-
-async def _should_exclude_superseded_overlay_datasets(*, session: Any = None) -> bool:
-    """Fence live overlay rows behind the unified address watermark when serving unified rows."""
-    if not _is_unified_address_serving_requested():
-        return False
-    if not await _is_table_available(EntityAddressUnified.__tablename__, session=session):
-        return False
-    if not await _is_table_available("entity_address_result_generation", session=session):
-        return False
-    generation_columns = await _table_columns("entity_address_result_generation", session=session)
-    return {"singleton", "published_at"} <= generation_columns
-
-
-def _provider_directory_overlay_query_sql(
-    overlay_columns: set[str],
-    editions=(),
-    *,
-    exclude_superseded_by_unified: bool = False,
-    has_member_record_ids: bool | None = None,
-) -> str:
-    """Build the current-resource provider-directory address overlay query."""
-    lat_select, long_select, coordinate_group_by = _overlay_coordinate_sql(overlay_columns)
-    premise_select, premise_filter, premise_group_by = _overlay_premise_key_sql(overlay_columns)
-    schema = _runtime_db_schema()
-    return build_provider_directory_overlay_query_sql(
-        OverlayQuerySpec(
-            schema=schema,
-            overlay_table_sql=_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
-            editions=editions,
-            premise_select=premise_select,
-            premise_filter=premise_filter,
-            premise_group_by=premise_group_by,
-            lat_select=lat_select,
-            long_select=long_select,
-            coordinate_group_by=coordinate_group_by,
-            formatted_address_select=_overlay_formatted_address_sql(overlay_columns),
-            unified_watermark_filter=_overlay_unified_watermark_filter_sql(
-                schema,
-                exclude_superseded_by_unified=exclude_superseded_by_unified,
-            ),
-        ),
-        overlay_columns,
-        has_member_record_ids=has_member_record_ids,
-    )
-
-
-async def _expand_overlay_member_record_ids(addresses: Sequence[Any], *, session: Any = None) -> None:
-    """Expand collapsed representative source_record_ids to current-dataset members."""
-    await expand_overlay_members_for_request(
-        addresses,
-        execute_stmt=_execute_stmt,
-        resolve_editions=_named_directory_editions,
-        prune_editions=prune_editions_for_fhir_ids,
-        overlay_cache_key=_schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
-        schema=_runtime_db_schema(),
-        session=session,
-    )
-
-
-def _provider_directory_location_status_sql(payload_sql: str, *, resource_type_sql: str) -> str:
-    return directory_location_status_sql(payload_sql, resource_type_sql=resource_type_sql)
-
-
-async def _fetch_provider_directory_address_overlay_map(
-    npis: Sequence[int], *, address_key: str | None = None, address_site_key: str | None = None, session: Any = None
-) -> dict[int, list[dict[str, Any]]]:
-    """Fetch current FHIR address evidence for many NPIs in one query."""
-    unique_npis = sorted({int(npi) for npi in npis})
-    if not unique_npis or not await _is_table_available(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session):
-        return {}
-    if not all(
-        [await _is_table_available(table_name, session=session) for table_name in PROVIDER_DIRECTORY_VISIBILITY_TABLES]
-    ):
-        return {}
-    overlay_columns = await _table_columns(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE, session=session)
-    exclude_superseded_by_unified = await _should_exclude_superseded_overlay_datasets(session=session)
-    schema = _runtime_db_schema()
-    editions = await _named_directory_editions(session, schema) if session is not None else ()
-    editions = await prune_editions_for_overlay_npis(
-        _execute_stmt,
-        _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE),
-        editions,
-        unique_npis,
-        session=session,
-        unified_schema=schema if exclude_superseded_by_unified else None,
-    )
-    if editions is None:
-        return {}
-    overlay_cache_key = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-    overlay_result = await execute_overlay_query_with_fallback(
-        execute_stmt=_execute_stmt,
-        build_overlay_sql=lambda *, has_member_record_ids=True: _provider_directory_overlay_query_sql(
-            overlay_columns,
-            editions=editions,
-            exclude_superseded_by_unified=exclude_superseded_by_unified,
-            has_member_record_ids=has_member_record_ids,
-        ),
-        overlay_cache_key=overlay_cache_key,
-        params_by_name={"npis": unique_npis, "address_key": address_key, "address_site_key": address_site_key},
-        session=session,
-    )
-    return extract_overlay_rows_by_npi(
-        overlay_result,
-        unique_npis,
-        uhc_source_id=UHC_PROVIDER_FILE_SOURCE_ID,
-        uhc_address_status=UHC_PROVIDER_FILE_ADDRESS_STATUS,
-        extract_source_ids=_directory_source_ids,
-    )
-
-
-async def _fetch_provider_directory_address_overlay(
-    npi: int,
-    *,
-    address_key: str | None = None,
-    address_site_key: str | None = None,
-    session: Any = None,
-) -> list[dict[str, Any]]:
-    """Fetch FHIR address evidence with endpoint-aware confirmation counts."""
-    return (
-        await _fetch_provider_directory_address_overlay_map(
-            [npi],
-            address_key=address_key,
-            address_site_key=address_site_key,
-            session=session,
-        )
-    ).get(int(npi), [])
-
-
-def _location_status_query(
-    schema: str,
-    overlay_table_sql: str,
-    editions=(),
-    *,
-    has_member_record_ids: bool = True,
-    prune_source_ids: bool = False,
-) -> Any:
-    return location_status_query(
-        schema,
-        overlay_table_sql,
-        editions,
-        has_member_record_ids=has_member_record_ids,
-        prune_source_ids=prune_source_ids,
-    )
-
-
-async def _fetch_location_status_by_record_id(
-    source_record_ids: Sequence[Any],
-    *,
-    offices: Sequence[Any] = (),
-    session: Any = None,
-    use_request_session: bool = False,
-    fail_closed: bool = False,
-) -> dict[str, str]:
-    """Resolve every role unless the caller only needs the supplied offices' final statuses."""
-    normalized_record_ids = sorted(
-        {
-            str(record_id).strip()
-            for record_id in source_record_ids
-            if str(record_id or "").strip().startswith("provider_directory_fhir:practitioner_role:")
-        }
-    )
-    if not normalized_record_ids:
-        return {}
-    try:
-        overlay_table_sql = _schema_cache_key(PROVIDER_DIRECTORY_ADDRESS_OVERLAY_TABLE)
-        runner = StatusQueryRunner(
-            database=db,
-            execute_stmt=_execute_stmt,
-            resolve_editions=_named_directory_editions,
-            prune_editions=prune_editions_for_record_ids,
-            build_status_query=_location_status_query,
-            read_snapshot=provider_directory_read_snapshot,
-            read_savepoint=provider_read_savepoint,
-        )
-        return await fetch_location_statuses_with_fallback(
-            runner,
-            schema=_runtime_db_schema(),
-            overlay_table_sql=overlay_table_sql,
-            normalized_record_ids=normalized_record_ids,
-            offices=offices,
-            session=session,
-            use_request_session=use_request_session,
-        )
-    except sanic.exceptions.ServiceUnavailable:
-        raise
-    except Exception as exc:
-        if fail_closed:
-            raise
-        logger.debug("Provider location status lookup failed: %s", exc)
-        return {}
-
-
-def _location_status_from_source_records(
-    source_record_ids: Any,
-    status_by_record_id: Mapping[str, str],
-) -> str:
-    candidates = source_record_ids if isinstance(source_record_ids, (list, tuple, set)) else [source_record_ids]
-    statuses = []
-    for record_id in candidates:
-        normalized_record_id = str(record_id or "").strip()
-        if not normalized_record_id:
-            continue
-        status = str(status_by_record_id.get(normalized_record_id) or "unknown").strip().lower()
-        statuses.append(status if status in {"active", "inactive"} else "unknown")
-    if "active" in statuses:
-        return "active"
-    if statuses and all(status == "inactive" for status in statuses):
-        return "inactive"
-    return "unknown"
-
-
-async def _apply_location_statuses(
-    addresses: Sequence[Any],
-    *,
-    session: Any = None,
-    use_request_session: bool = False,
-    fail_closed: bool = False,
-) -> None:
-    """Attach conservative per-location status without overriding unknown evidence."""
-    source_record_ids = [
-        record_id
-        for address in addresses
-        if isinstance(address, dict)
-        for record_id in _merge_unique_list_values(
-            address.get("source_record_ids"),
-            None,
-        )
-        if str(record_id or "").strip()
-    ]
-    can_group = (
-        len(source_record_ids) >= MIN_BATCH_ROLES and not fail_closed and current_network_address_scope() is None
-    )
-    members_by_representative: dict[str, list[str]] = {}
-    with collect_status_members(members_by_representative):
-        status_by_record_id = (
-            await _fetch_location_status_by_record_id(
-                source_record_ids,
-                session=session,
-                use_request_session=use_request_session,
-                fail_closed=fail_closed,
-                **({"offices": addresses} if can_group else {}),
-            )
-            if source_record_ids
-            else {}
-        )
-    for address in addresses:
-        if not isinstance(address, dict):
-            continue
-        effective_record_ids = expand_record_id_list(address.get("source_record_ids"), members_by_representative)
-        directory_status = _location_status_from_source_records(
-            effective_record_ids,
-            status_by_record_id,
-        )
-        raw_sources = address.get("address_sources") or []
-        address_sources = raw_sources if isinstance(raw_sources, (list, tuple, set)) else [raw_sources]
-        has_non_directory_source = any(
-            str(source_id or "").strip().lower() not in {"", "provider_directory_fhir"} for source_id in address_sources
-        )
-        address["location_status"] = (
-            "unknown"
-            if directory_status == "inactive"
-            and (has_non_directory_source or bool(address.get("_has_missing_collapsed_member")))
-            else directory_status
-        )
-
-
-def _should_include_npi_all_total(args: object, count_only: bool) -> bool:
-    if count_only:
-        return True
-    getter = getattr(args, "get", None)
-    if not callable(getter) or getter("include_total") is not None:
-        return True
-    return not any(str(getter(key) or "").strip() for key in ("phone", "address_key", PUBLIC_ADDRESS_SITE_KEY, "npi"))
