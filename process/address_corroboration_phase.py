@@ -11,7 +11,7 @@ import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -111,6 +111,7 @@ class _CorroborationAvailability:
     has_captive_buildings_table: bool = False
     has_overlay_telehealth_only_col: bool = False
     has_stage_telehealth_only_col: bool = False
+    has_payer_logits_col: bool = False
     named_dataset_headers: tuple[payer_corroboration.EndpointDatasetHeader, ...] = ()
 
 
@@ -1111,6 +1112,7 @@ async def _optional_corroboration_column_flags(
         "has_building_key_col": await has_col(db_schema, stage_table, "building_key"),
         "has_entity_subtype_col": await has_col(db_schema, stage_table, "entity_subtype"),
         "has_stage_telehealth_only_col": await has_col(db_schema, stage_table, "is_telehealth_only"),
+        "has_payer_logits_col": await has_col(db_schema, stage_table, "payer_positive_logits"),
     }
 
 
@@ -1216,8 +1218,10 @@ def _resolve_rust_binary(
     return binary
 
 
-def _office_alias_query(request: PayerCorroborationRequest, availability: _CorroborationAvailability) -> str:
-    config = payer_corroboration.AliasSqlConfig(
+def _office_alias_config(
+    request: PayerCorroborationRequest, availability: _CorroborationAvailability
+) -> payer_corroboration.AliasSqlConfig:
+    return payer_corroboration.AliasSqlConfig(
         overlay_table=availability.overlay_physical if availability.has_overlay else None,
         has_overlay_premise_key=availability.has_overlay_premise,
         has_mrf_evidence=availability.has_mrf_evidence,
@@ -1229,7 +1233,12 @@ def _office_alias_query(request: PayerCorroborationRequest, availability: _Corro
         has_stage_telehealth_only=getattr(availability, "has_stage_telehealth_only_col", False),
         has_overlay_telehealth_only=getattr(availability, "has_overlay_telehealth_only_col", False),
     )
-    return payer_corroboration.score_aliases_sql(request.db_schema, request.stage_table, config=config)
+
+
+def _office_alias_query(request: PayerCorroborationRequest, availability: _CorroborationAvailability) -> str:
+    return payer_corroboration.score_aliases_sql(
+        request.db_schema, request.stage_table, config=_office_alias_config(request, availability)
+    )
 
 
 @asynccontextmanager
@@ -1332,6 +1341,8 @@ def _build_rust_corroboration_config(
         is_fresh_stage=geo_rewrite.is_fresh_stage(request.stage_table, request.context_by_key),
         source_stats_snapshot_json=source_stats_snapshot_json,
         captive_buildings_snapshot_json=captive_buildings_snapshot_json,
+        alias_config=_office_alias_config(request, availability),
+        enforce_virtual_only_scores=getattr(availability, "has_stage_telehealth_only_col", False),
     )
 
 
@@ -1370,7 +1381,7 @@ async def _run_rust_corroboration(
     *,
     source_stats_snapshot_json: str | None = None,
     captive_buildings_snapshot_json: str | None = None,
-) -> None:
+) -> dict[str, Any]:
     """Analyze the stage table, invoke the Rust corroboration scorer, and record timings/stats."""
     started = time.monotonic()
     await callbacks.run_sql_phase(
@@ -1406,6 +1417,7 @@ async def _run_rust_corroboration(
         time.monotonic() - started,
         int(report_by_field.get("total_stage_rows") or 0),
     )
+    return report_by_field
 
 
 async def _load_corroboration_pairs(
@@ -1796,6 +1808,7 @@ async def _enforce_virtual_only_stage_scores(
         diffs.append("global_logit IS DISTINCT FROM -15.0")
     if getattr(availability, "has_payer_logits_col", False):
         assignments.append("payer_positive_logits = '{}'::jsonb")
+        diffs.append("payer_positive_logits IS DISTINCT FROM '{}'::jsonb")
     await preparation_admission.tuned_status(
         f"UPDATE {request.db_schema}.{request.stage_table} SET {', '.join(assignments)} "
         f"WHERE COALESCE(is_telehealth_only, false) AND ({' OR '.join(diffs)});"
@@ -1831,8 +1844,10 @@ async def run_payer_corroboration_phase(
         await preparation_admission.stage_status(
             f"ALTER TABLE {request.db_schema}.{request.stage_table} ADD COLUMN payer_positive_logits jsonb"
         )
+    if isinstance(availability, _CorroborationAvailability) and not availability.has_payer_logits_col:
+        availability = replace(availability, has_payer_logits_col=True)
     if rust_binary is not None:
-        await _run_rust_corroboration(
+        rust_report = await _run_rust_corroboration(
             rust_binary,
             request,
             callbacks,
@@ -1841,7 +1856,8 @@ async def run_payer_corroboration_phase(
             source_stats_snapshot_json=stats_snapshot_json,
             captive_buildings_snapshot_json=captive_snapshot_json,
         )
-        await _enforce_virtual_only_stage_scores(request, availability)
+        if not (isinstance(rust_report, dict) and rust_report.get("virtual_only_scores_enforced") is True):
+            await _enforce_virtual_only_stage_scores(request, availability)
         return
 
     async with _office_alias_table(request, availability, runtime):

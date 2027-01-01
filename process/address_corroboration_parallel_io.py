@@ -14,6 +14,7 @@ from typing import Any
 from uuid import uuid4
 
 from db.models.entity_address_unified import has_supported_address_storage_columns
+from process import address_corroboration_aliases as office_aliases
 from process import address_corroboration_scoring as scoring
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_ordinary_preparation as ordinary_preparation
@@ -42,6 +43,17 @@ _SCORE_COLUMNS = (
     "payer_positive_logits",
 )
 _SCORED_UPDATE_COLUMN_SET = frozenset(_SCORE_COLUMNS[1:])
+_VIRTUAL_ONLY_SCORE_DEFAULTS: dict[str, str] = {
+    "confidence_score": "0::smallint",
+    "confidence_tier": "1::smallint",
+    "distinct_payer_count": "0::int",
+    "distinct_fhir_payer_count": "0::int",
+    "distinct_mrf_only_payer_count": "0::int",
+    "fhir_payer_credit": "0.0::numeric(6,2)",
+    "mrf_only_payer_credit": "0.0::numeric(6,2)",
+    "global_logit": "-15.0::double precision",
+    "payer_positive_logits": "'{}'::jsonb",
+}
 _DEFAULT_EXPORT_MIN_PAGES = 8_192
 _DEFAULT_MAX_EXPORT_WORKERS = 8
 _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS = 4
@@ -74,6 +86,14 @@ class CorroborationExportManifest:
 
 
 @dataclass(frozen=True)
+class _AliasPrefilterPlan:
+    db_schema: str
+    stage_table: str
+    alias_config: office_aliases.AliasSqlConfig
+    scope: str
+
+
+@dataclass(frozen=True)
 class _ExportJob:
     stream_name: str
     output_path: Path
@@ -81,6 +101,7 @@ class _ExportJob:
     force_hash_join: bool = False
     prefer_index_scan: bool = False
     parallel_workers: int = 0
+    alias_prefilter: _AliasPrefilterPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -148,18 +169,33 @@ def ctid_predicate_sql(alias: str, start_page: int | None, end_page: int | None)
     return " AND ".join(clauses) if clauses else None
 
 
-def compact_score_select_sql(stage_columns: Sequence[str], *, stage_alias: str = "t", score_alias: str = "s") -> str:
+def compact_score_select_sql(
+    stage_columns: Sequence[str],
+    *,
+    stage_alias: str = "t",
+    score_alias: str = "s",
+    enforce_virtual_only: bool = False,
+) -> str:
     """Project compact stage columns using explicit match guards so scored NULLs are preserved."""
     scoring._validate_identifier(stage_alias, "stage_alias")
     scoring._validate_identifier(score_alias, "score_alias")
+    apply_virtual_defaults = enforce_virtual_only and "is_telehealth_only" in stage_columns
     projections: list[str] = []
     for col_name in stage_columns:
         scoring._validate_identifier(col_name, "column")
         if col_name in _SCORED_UPDATE_COLUMN_SET:
-            projections.append(
-                f"CASE WHEN {score_alias}.location_key IS NOT NULL "
-                f'THEN {score_alias}."{col_name}" ELSE {stage_alias}."{col_name}" END AS "{col_name}"'
-            )
+            if apply_virtual_defaults and col_name in _VIRTUAL_ONLY_SCORE_DEFAULTS:
+                projections.append(
+                    f"CASE WHEN COALESCE({stage_alias}.is_telehealth_only, false) "
+                    f"THEN {_VIRTUAL_ONLY_SCORE_DEFAULTS[col_name]} "
+                    f"WHEN {score_alias}.location_key IS NOT NULL "
+                    f'THEN {score_alias}."{col_name}" ELSE {stage_alias}."{col_name}" END AS "{col_name}"'
+                )
+            else:
+                projections.append(
+                    f"CASE WHEN {score_alias}.location_key IS NOT NULL "
+                    f'THEN {score_alias}."{col_name}" ELSE {stage_alias}."{col_name}" END AS "{col_name}"'
+                )
         else:
             projections.append(f'{stage_alias}."{col_name}"')
     return ", ".join(projections)
@@ -719,8 +755,26 @@ def _build_sharded_jobs(
     if alias_parallel_workers is None:
         alias_parallel_workers = max(0, min(8, _DEFAULT_ALIAS_EXPORT_PARALLEL_WORKERS))
     resolved_alias_workers = alias_parallel_workers if len(ranges_by_stream["stage"]) > 1 else 0
+    alias_prefilter: _AliasPrefilterPlan | None = None
+    alias_config = getattr(ctx.config, "alias_config", None)
+    if alias_config is not None and len(ranges_by_stream["stage"]) > 1:
+        scope = scoring._affected_npi_join_sql(
+            ctx.db_schema, alias_config.affected_group_table, "affected", "COALESCE(t.npi,t.inferred_npi)"
+        )
+        alias_prefilter = _AliasPrefilterPlan(
+            db_schema=ctx.db_schema,
+            stage_table=ctx.stage_table,
+            alias_config=alias_config,
+            scope=scope,
+        )
     jobs: list[_ExportJob] = [
-        _ExportJob("aliases", aliases_path, ctx.config.alias_query, parallel_workers=resolved_alias_workers)
+        _ExportJob(
+            "aliases",
+            aliases_path,
+            ctx.config.alias_query,
+            parallel_workers=resolved_alias_workers,
+            alias_prefilter=alias_prefilter,
+        )
     ]
     stage_paths = _append_stage_export_jobs(ctx, ranges_by_stream["stage"], jobs)
     fhir_sources_path, fhir_paths = _append_fhir_export_jobs(
@@ -759,18 +813,59 @@ async def _run_export_job(raw_conn: Any, job: _ExportJob) -> tuple[str, int]:
     return job.stream_name, parse_copy_count(status)
 
 
+async def _run_prefiltered_alias_export(worker_conn: Any, job: _ExportJob) -> tuple[str, int]:
+    """Run parallel-safe alias prefilter into temp tables before the recursive proof query."""
+    plan = job.alias_prefilter
+    assert plan is not None
+    suffix = uuid4().hex[:12]
+    cand_table = f"alias_cand_npis_{suffix}"
+    slice_table = f"alias_stage_slice_{suffix}"
+    parallel_workers = max(4, min(8, int(job.parallel_workers)))
+    await worker_conn.execute("SET LOCAL work_mem = '512MB'")
+    await worker_conn.execute("SET LOCAL jit = off")
+    await worker_conn.execute(f"SET LOCAL max_parallel_workers_per_gather = {parallel_workers}")
+    await worker_conn.execute(
+        office_aliases.prefilter_candidate_npis_sql(
+            plan.db_schema, plan.stage_table, plan.alias_config, plan.scope, cand_table
+        )
+    )
+    cand_count = int(await worker_conn.fetchval(f"SELECT COUNT(*) FROM pg_temp.{cand_table}") or 0)
+    if cand_count == 0:
+        job.output_path.write_bytes(b"")
+        return job.stream_name, 0
+    await worker_conn.execute(f"ANALYZE pg_temp.{cand_table}")
+    await worker_conn.execute(
+        office_aliases.prefilter_stage_slice_sql(
+            plan.db_schema, plan.stage_table, plan.alias_config, cand_table, slice_table
+        )
+    )
+    await worker_conn.execute(f"ANALYZE pg_temp.{slice_table}")
+    proof_query = office_aliases.select_aliases(
+        plan.db_schema,
+        plan.stage_table,
+        plan.alias_config,
+        "",
+        stage_relation=f"pg_temp.{slice_table}",
+    )
+    status = await worker_conn.copy_from_query(proof_query, output=str(job.output_path), format="text")
+    return job.stream_name, parse_copy_count(status)
+
+
 async def _run_snapshot_export_worker(
     database: Any,
     semaphore: asyncio.Semaphore,
     snapshot_id: str,
     job: _ExportJob,
 ) -> tuple[str, int]:
+    is_readonly = job.alias_prefilter is None
     async with semaphore:
         async with database.acquire_driver() as worker_conn:
-            async with worker_conn.transaction(isolation="repeatable_read", readonly=True):
+            async with worker_conn.transaction(isolation="repeatable_read", readonly=is_readonly):
                 await worker_conn.execute(f"SET TRANSACTION SNAPSHOT '{snapshot_id}'")
                 await worker_conn.execute(f"SET LOCAL lock_timeout = '{_WORKER_LOCK_TIMEOUT}'")
                 await worker_conn.execute("SET LOCAL TIME ZONE 'UTC'")
+                if job.alias_prefilter is not None:
+                    return await _run_prefiltered_alias_export(worker_conn, job)
                 parallel_workers = max(0, min(8, int(job.parallel_workers)))
                 work_mem = "256MB" if parallel_workers > 0 else "512MB"
                 await worker_conn.execute(f"SET LOCAL work_mem = '{work_mem}'")
@@ -1095,13 +1190,14 @@ async def _copy_stage_into_compact(
     *,
     worker_budget: int,
     is_large_load: bool,
+    enforce_virtual_only: bool = False,
 ) -> int:
     await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 8")
     await coord_conn.execute("SET LOCAL jit = off")
     stage_rows = int(await coord_conn.fetchval(f"SELECT COUNT(*) FROM {tables.db_schema}.{tables.stage_table}") or 0)
     stage_pages = await _heap_page_count(coord_conn, tables.db_schema, tables.stage_table)
     ranges = ctid_page_ranges(stage_pages, worker_budget)
-    select_sql = compact_score_select_sql(tables.stage_columns)
+    select_sql = compact_score_select_sql(tables.stage_columns, enforce_virtual_only=enforce_virtual_only)
     insert_sem = asyncio.Semaphore(worker_budget)
     async with asyncio.TaskGroup() as insert_group:
         insert_tasks = []
@@ -1133,7 +1229,10 @@ async def _finalize_and_swap_compact_score_stage(coord_conn: Any, tables: _Score
     await coord_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
     await coord_conn.execute(f"ALTER TABLE {tables.db_schema}.{tables.compact_table} ADD PRIMARY KEY (location_key)")
     await coord_conn.execute(f"ANALYZE {tables.db_schema}.{tables.compact_table}")
-    await coord_conn.execute("SET LOCAL work_mem = '512MB'")
+    await coord_conn.execute("SET LOCAL max_parallel_workers_per_gather = 8")
+    await coord_conn.execute("SET LOCAL work_mem = '2GB'")
+    await coord_conn.execute("SET LOCAL hash_mem_multiplier = 4.0")
+    await coord_conn.execute("SET LOCAL enable_mergejoin = off")
     await coord_conn.execute("SET LOCAL enable_nestloop = off")
     has_orphan_score = bool(
         await coord_conn.fetchval(
@@ -1158,6 +1257,7 @@ async def _rewrite_fresh_stage_with_scores(
     *,
     expected_rows: int,
     worker_budget: int,
+    enforce_virtual_only: bool = False,
 ) -> None:
     """Replace an expendable unlogged stage with a zero-bloat copy merged with Rust scores."""
     suffix = uuid4().hex[:12]
@@ -1192,6 +1292,7 @@ async def _rewrite_fresh_stage_with_scores(
                     tables,
                     worker_budget=worker_budget,
                     is_large_load=load_pages >= _LARGE_SCORE_LOAD_MIN_PAGES,
+                    enforce_virtual_only=enforce_virtual_only,
                 )
                 await _finalize_and_swap_compact_score_stage(coord_conn, tables)
             is_swapped = True
@@ -1346,6 +1447,13 @@ async def _apply_scores_via_temp_update(
             )
 
 
+@dataclass(frozen=True)
+class ScoreApplyOutcome:
+    """Result metadata from applying Rust corroboration score files."""
+
+    virtual_only_scores_enforced: bool = False
+
+
 async def apply_scores_to_stage_fast(
     database: Any,
     db_schema: str,
@@ -1355,7 +1463,8 @@ async def apply_scores_to_stage_fast(
     expected_rows: int,
     is_fresh_stage: bool = False,
     affected_group_table: str | None = None,
-) -> None:
+    enforce_virtual_only: bool = False,
+) -> ScoreApplyOutcome:
     """Apply Rust corroboration score files via zero-bloat fresh-stage rewrite or tuned UPDATE."""
     requested_workers = max(1, min(16, _DEFAULT_MAX_APPLY_WORKERS))
     worker_budget = min(
@@ -1373,8 +1482,11 @@ async def apply_scores_to_stage_fast(
                 stage_columns,
                 expected_rows=expected_rows,
                 worker_budget=worker_budget,
+                enforce_virtual_only=enforce_virtual_only,
             )
-            return
+            return ScoreApplyOutcome(
+                virtual_only_scores_enforced=enforce_virtual_only and "is_telehealth_only" in stage_columns
+            )
     await _apply_scores_via_temp_update(
         database,
         db_schema,
@@ -1383,3 +1495,4 @@ async def apply_scores_to_stage_fast(
         expected_rows=expected_rows,
         affected_group_table=affected_group_table,
     )
+    return ScoreApplyOutcome(virtual_only_scores_enforced=False)

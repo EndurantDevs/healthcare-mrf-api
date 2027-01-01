@@ -57,13 +57,14 @@ def post_publish_index_plan(
             continue
         using = f"USING {index.get('using')} " if index.get("using") else ""
         include = f" INCLUDE ({', '.join(index.get('include') or ())})" if index.get("include") else ""
+        with_clause = f" WITH ({', '.join(index.get('with') or ())})" if index.get("with") else ""
         where = f" WHERE {index.get('where')}" if index.get("where") else ""
         live_index_name = f"{table_name}_idx_{index_name}"
         concurrently = "CONCURRENTLY " if build_concurrently else ""
         stmt = (
             f"CREATE INDEX {concurrently}IF NOT EXISTS {live_index_name} "
             f"ON {db_schema}.{table_name} {using}"
-            f"({', '.join(raw_elements)}){include}{where};"
+            f"({', '.join(raw_elements)}){include}{with_clause}{where};"
         )
         statements.append((index_name, stmt))
     return statements, skipped_indexes

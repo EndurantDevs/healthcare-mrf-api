@@ -372,6 +372,8 @@ def plan_bridge_sql(
       FROM {db_schema}.{stage_table} AS t
       JOIN LATERAL unnest(COALESCE(t.aca_plan_array, ARRAY[]::varchar[])) AS plan_id(value) ON TRUE
      WHERE t.location_key IS NOT NULL
+       AND t.aca_plan_array <> ARRAY[]::varchar[]
+       AND COALESCE(CARDINALITY(t.aca_plan_array), 0) > 0
        {affected_filter}
        AND NULLIF(plan_id.value, '') IS NOT NULL;
     """
@@ -398,6 +400,8 @@ def network_bridge_sql(
           FROM {db_schema}.{stage_table} AS t
           JOIN LATERAL unnest(COALESCE(t.plans_network_array, ARRAY[]::int[])) AS legacy_network(value) ON TRUE
          WHERE t.location_key IS NOT NULL
+           AND t.plans_network_array <> ARRAY[0]::int[]
+           AND COALESCE(CARDINALITY(t.plans_network_array), 0) > 0
            {affected_filter}
            AND legacy_network.value <> 0
         UNION ALL
@@ -409,6 +413,8 @@ def network_bridge_sql(
           FROM {db_schema}.{stage_table} AS t
           JOIN LATERAL unnest(COALESCE(t.aca_network_array, ARRAY[]::varchar[])) AS aca_network(value) ON TRUE
          WHERE t.location_key IS NOT NULL
+           AND t.aca_network_array <> ARRAY[]::varchar[]
+           AND COALESCE(CARDINALITY(t.aca_network_array), 0) > 0
            {affected_filter}
            AND NULLIF(aca_network.value, '') IS NOT NULL
       ) AS bridge_rows;
@@ -442,6 +448,8 @@ def procedure_bridge_sql(
       JOIN LATERAL unnest(COALESCE(t.procedures_array, ARRAY[]::int[])) AS procedure_code(value) ON TRUE
      WHERE t.location_key IS NOT NULL
        AND t.npi IS NOT NULL
+       AND t.procedures_array <> ARRAY[0]::int[]
+       AND COALESCE(CARDINALITY(t.procedures_array), 0) > 0
        {affected_filter}
        {shard_filter}
        AND procedure_code.value <> 0;
@@ -475,6 +483,8 @@ def medication_bridge_sql(
       JOIN LATERAL unnest(COALESCE(t.medications_array, ARRAY[]::int[])) AS medication_code(value) ON TRUE
      WHERE t.location_key IS NOT NULL
        AND t.npi IS NOT NULL
+       AND t.medications_array <> ARRAY[0]::int[]
+       AND COALESCE(CARDINALITY(t.medications_array), 0) > 0
        {affected_filter}
        {shard_filter}
        AND medication_code.value <> 0;

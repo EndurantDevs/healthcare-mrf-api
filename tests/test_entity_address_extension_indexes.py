@@ -31,7 +31,7 @@ address = importlib.import_module("process.entity_address_unified")
             "geo_taxonomy",
             (
                 "public.Geography(public.ST_MakePoint((long)::double precision, (lat)::double precision))",
-                "taxonomy_array public.gist__intbig_ops",
+                "taxonomy_array public.gist__intbig_ops(siglen=56)",
             ),
         ),
     ),
@@ -51,6 +51,8 @@ def test_stage_and_live_index_plans_resolve_exact_public_extensions(name, elemen
     live_by_name = dict(live_statements)
     for statement in (staged_by_name[name], live_by_name[name]):
         assert f"USING {index['using']} ({', '.join(elements)})" in statement
+        if index.get("with"):
+            assert f" WITH ({', '.join(index['with'])})" in statement
         if index.get("where"):
             assert statement.endswith(f" WHERE {index['where']};")
 

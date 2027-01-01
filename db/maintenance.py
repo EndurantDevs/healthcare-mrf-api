@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, Iterable, List, Tuple
+from collections.abc import Iterable
+from typing import Any
 
 import click
 from sqlalchemy import inspect, text
@@ -41,12 +42,12 @@ class _BoundMigrationOperations:
         return self._database_connection
 
 
-async def sync_structure(add_columns: bool = True, add_indexes: bool = True) -> Dict[str, List[str]]:
+async def sync_structure(add_columns: bool = True, add_indexes: bool = True) -> dict[str, list[str]]:
     """
     Ensure tables, columns, and indexes defined in SQLAlchemy metadata exist in the database.
     """
     await db.connect()
-    sync_summary_by_kind: Dict[str, List[str]] = {
+    sync_summary_by_kind: dict[str, list[str]] = {
         "tables": [],
         "columns": [],
         "indexes": [],
@@ -68,7 +69,7 @@ async def sync_structure(add_columns: bool = True, add_indexes: bool = True) -> 
 
 def _sync_structure(
     sync_conn,
-    sync_summary_by_kind: Dict[str, List[str]],
+    sync_summary_by_kind: dict[str, list[str]],
     add_columns: bool,
     add_indexes: bool,
 ) -> None:
@@ -122,8 +123,8 @@ def _sync_structure(
         )
 
 
-def _model_by_table_fullname() -> Dict[str, Any]:
-    model_by_table: Dict[str, Any] = {}
+def _model_by_table_fullname() -> dict[str, Any]:
+    model_by_table: dict[str, Any] = {}
     for mapper in Base.registry.mappers:
         cls = mapper.class_
         table = getattr(cls, "__table__", None)
@@ -132,7 +133,7 @@ def _model_by_table_fullname() -> Dict[str, Any]:
     return model_by_table
 
 
-def _ensure_columns(sync_conn, inspector, table, results: Dict[str, List[str]]) -> None:
+def _ensure_columns(sync_conn, inspector, table, results: dict[str, list[str]]) -> None:
     schema = table.schema
     table_name = table.name
     fullname = table.fullname
@@ -179,7 +180,7 @@ def _compile_column_definition(column, dialect) -> str | None:
     return " ".join(pieces)
 
 
-def _ensure_indexes(sync_conn, inspector, table, model, results: Dict[str, List[str]]) -> None:
+def _ensure_indexes(sync_conn, inspector, table, model, results: dict[str, list[str]]) -> None:
     schema = table.schema
     table_name = table.name
     fullname = table.fullname
@@ -207,8 +208,8 @@ def _ensure_indexes(sync_conn, inspector, table, model, results: Dict[str, List[
         results["indexes"].append(f"{fullname}.{name}")
 
 
-def _iter_index_specs(model) -> Iterable[Dict[str, Any]]:
-    specs: List[Dict[str, Any]] = []
+def _iter_index_specs(model) -> Iterable[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
     primary_elements = _normalize_index_columns(getattr(model, "__my_index_elements__", None))
     if primary_elements and not has_matching_primary_key(model, primary_elements):
         specs.append(
@@ -232,6 +233,7 @@ def _iter_index_specs(model) -> Iterable[Dict[str, Any]]:
                 "columns": columns,
                 "unique": extra.get("unique", False),
                 "using": extra.get("using"),
+                "with": _normalize_index_columns(extra.get("with", ())),
                 "where": extra.get("where"),
                 "include": _normalize_index_columns(extra.get("include", ())),
             }
@@ -239,7 +241,7 @@ def _iter_index_specs(model) -> Iterable[Dict[str, Any]]:
     return specs
 
 
-def _primary_key_columns(model, *, table: Any = None) -> Tuple[str, ...]:
+def _primary_key_columns(model, *, table: Any = None) -> tuple[str, ...]:
     target_table = table if table is not None else getattr(model, "__table__", None)
     if target_table is None:
         return ()
@@ -268,7 +270,7 @@ def has_matching_primary_key(
     return bool(pk_columns) and resolved == pk_columns
 
 
-def _build_index_sql(name: str, schema_prefix: str, table_name: str, spec: Dict[str, Any]) -> str:
+def _build_index_sql(name: str, schema_prefix: str, table_name: str, spec: dict[str, Any]) -> str:
     columns = _normalize_index_columns(spec.get("columns") or ())
     column_clause = ", ".join(columns)
     using_clause = f" USING {spec['using']}" if spec.get("using") else ""
@@ -276,15 +278,17 @@ def _build_index_sql(name: str, schema_prefix: str, table_name: str, spec: Dict[
     where_clause = f" WHERE {spec['where']}" if spec.get("where") else ""
     include_columns = _normalize_index_columns(spec.get("include") or ())
     include_clause = f" INCLUDE ({', '.join(include_columns)})" if include_columns else ""
+    with_options = _normalize_index_columns(spec.get("with") or ())
+    with_clause = f" WITH ({', '.join(with_options)})" if with_options else ""
     qualified_table = f'{schema_prefix}"{table_name}"'
     return (
         f"CREATE {unique_clause}INDEX IF NOT EXISTS {name} "
         f"ON {qualified_table}{using_clause} ({column_clause})"
-        f"{include_clause}{where_clause};"
+        f"{include_clause}{with_clause}{where_clause};"
     )
 
 
-def _normalize_index_columns(columns: Any) -> Tuple[str, ...]:
+def _normalize_index_columns(columns: Any) -> tuple[str, ...]:
     if columns is None:
         return ()
     if isinstance(columns, str):
@@ -299,7 +303,7 @@ def _normalize_index_columns(columns: Any) -> Tuple[str, ...]:
         return (text_value,) if text_value else ()
 
 
-def _managed_schemas() -> Tuple[str, ...]:
+def _managed_schemas() -> tuple[str, ...]:
     configured = str(os.getenv("HLTHPRT_MANAGED_SCHEMAS") or "").strip()
     if configured:
         schemas = tuple(part.strip() for part in configured.split(",") if part.strip())
@@ -315,7 +319,7 @@ def _should_manage_table_schema(schema: str | None, managed_schemas: set[str]) -
     return schema in managed_schemas
 
 
-def render_sync_summary(results: Dict[str, List[str]]) -> None:
+def render_sync_summary(results: dict[str, list[str]]) -> None:
     """Render a concise summary of database synchronization results."""
     if results.get("retired"):
         click.echo(f"Retired objects: {', '.join(results['retired'])}")

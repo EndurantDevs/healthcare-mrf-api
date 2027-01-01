@@ -277,7 +277,7 @@ def _is_index_expression_equal(actual, expected):
 
 
 def _is_index_key_equal(actual, opclass, expected):
-    explicit_class = re.fullmatch(r"(.+) (public\.[A-Za-z0-9_]+_ops)", expected)
+    explicit_class = re.fullmatch(r"(.+) (public\.[A-Za-z0-9_]+_ops)(?:\([A-Za-z0-9_,\s=]+\))?", expected)
     expression = explicit_class[1] if explicit_class else expected
     return _is_index_expression_equal(actual, expression) and (
         opclass["name"] == explicit_class[2] if explicit_class else opclass["default"] is True

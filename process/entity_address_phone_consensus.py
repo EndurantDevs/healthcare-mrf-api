@@ -313,7 +313,9 @@ def _cross_role_shape_predicates_sql() -> tuple[str, str]:
     return invalid_target_sql, consensus_overwrite_sql
 
 
-def _cross_role_raw_votes_cte_sql(schema_id: str, raw_id: str) -> str:
+def _cross_role_raw_votes_cte_sql(
+    schema_id: str, raw_id: str, *, candidates_relation: str = "candidate_replacements"
+) -> str:
     voter_expr = phone_voter_key_expr("r.address_source", "r.source_record_id")
     return f"""    donor_phone_votes AS MATERIALIZED (
         SELECT donor_location_key,
@@ -326,7 +328,7 @@ def _cross_role_raw_votes_cte_sql(schema_id: str, raw_id: str) -> str:
                      {voter_expr} AS voter_key
                 FROM (
                     SELECT DISTINCT donor_location_key, phone_number
-                      FROM candidate_replacements
+                      FROM {candidates_relation}
                      WHERE is_invalid_target OR is_consensus_overwrite
                 ) AS c
                 JOIN {schema_id}.{raw_id} AS r
@@ -338,6 +340,79 @@ def _cross_role_raw_votes_cte_sql(schema_id: str, raw_id: str) -> str:
           ) AS agreed_voters
          GROUP BY donor_location_key, donor_phone
     )"""
+
+
+def _cross_role_candidates_temp_sql(db_schema: str, stage_table: str, cand_table: str) -> str:
+    """Materialize stage-only cross-role phone candidates before looking up raw voter evidence."""
+    schema_id = _checked_identifier(db_schema, "schema")
+    table_id = _checked_identifier(stage_table, "stage_table")
+    cand_id = _checked_identifier(cand_table, "cand_table")
+    invalid_target_sql, consensus_overwrite_sql = _cross_role_shape_predicates_sql()
+    join_predicate = (
+        "t.type IN ('primary', 'secondary')"
+        " AND COALESCE(t.row_origin, 'base') = 'base'"
+        " AND t.address_key IS NOT NULL"
+        " AND t.entity_type = d.entity_type"
+        " AND t.entity_id = d.entity_id"
+        " AND t.address_key = d.address_key"
+    )
+    return f"""
+    CREATE TEMP TABLE {cand_id} ON COMMIT DROP AS
+    WITH {_cross_role_donors_cte_sql(schema_id, table_id)}
+    SELECT t.ctid AS target_ctid,
+           t.location_key,
+           d.donor_location_key,
+           d.telephone_number,
+           d.phone_number,
+           d.phone_extension,
+           (t.phone_number IS NULL) AS is_null_target,
+           ({invalid_target_sql}) AS is_invalid_target,
+           ({consensus_overwrite_sql}) AS is_consensus_overwrite
+      FROM {schema_id}.{table_id} AS t
+      JOIN practice_donors AS d
+        ON {join_predicate}
+       AND t.phone_number IS DISTINCT FROM d.phone_number
+     WHERE t.phone_number IS NULL OR ({invalid_target_sql}) OR ({consensus_overwrite_sql});
+    """
+
+
+def _cross_role_delta_from_candidates_sql(
+    db_schema: str,
+    cand_table: str,
+    delta_table: str,
+    *,
+    raw_table: str | None = None,
+) -> str:
+    """Build ordered phone reconciliation delta from pre-materialized candidates."""
+    schema_id = _checked_identifier(db_schema, "schema")
+    cand_id = _checked_identifier(cand_table, "cand_table")
+    delta_id = _checked_identifier(delta_table, "delta_table")
+    if raw_table is None:
+        return f"""
+        CREATE TEMP TABLE {delta_id} ON COMMIT DROP AS
+        SELECT c.target_ctid, c.location_key, c.telephone_number, c.phone_number, c.phone_extension
+          FROM pg_temp.{cand_id} AS c
+         WHERE c.is_null_target
+         ORDER BY c.target_ctid;
+        """
+    raw_id = _checked_identifier(raw_table, "raw_table")
+    votes_cte = _cross_role_raw_votes_cte_sql(schema_id, raw_id, candidates_relation=f"pg_temp.{cand_id}")
+    return f"""
+    CREATE TEMP TABLE {delta_id} ON COMMIT DROP AS
+    WITH {votes_cte}
+    SELECT c.target_ctid, c.location_key, c.telephone_number, c.phone_number, c.phone_extension
+      FROM pg_temp.{cand_id} AS c
+      LEFT JOIN donor_phone_votes AS v
+        ON v.donor_location_key = c.donor_location_key AND v.donor_phone = c.phone_number
+     WHERE c.is_null_target
+        OR (c.is_invalid_target AND COALESCE(v.has_directory_phone_voter, false))
+        OR (
+            c.is_consensus_overwrite
+            AND COALESCE(v.consistent_phone_voters, 0) >= 2
+            AND COALESCE(v.has_directory_phone_voter, false)
+        )
+     ORDER BY c.target_ctid;
+    """
 
 
 def _cross_role_verified_replacements_cte_sql(
@@ -441,6 +516,42 @@ def cross_role_phone_delta_sql(
     """
 
 
+async def _build_fast_cross_role_delta(
+    raw_conn: Any,
+    schema_id: str,
+    table_id: str,
+    delta_table: str,
+    *,
+    raw_table: str | None,
+) -> int:
+    """Materialize cross-role delta using an indexed raw lookup for narrow candidate sets."""
+    if raw_table is None:
+        await raw_conn.execute(cross_role_phone_delta_sql(schema_id, table_id, delta_table, raw_table=None))
+        return int(await raw_conn.fetchval(f"SELECT COUNT(*) FROM pg_temp.{delta_table}") or 0)
+    cand_table = f"phone_reconcile_cand_{uuid4().hex[:12]}"
+    await raw_conn.execute(_cross_role_candidates_temp_sql(schema_id, table_id, cand_table))
+    cand_counts = await raw_conn.fetchrow(
+        f"""
+        SELECT COUNT(*)::bigint AS total_rows,
+               COUNT(*) FILTER (WHERE is_invalid_target OR is_consensus_overwrite)::bigint AS needs_raw_rows
+          FROM pg_temp.{cand_table}
+        """
+    )
+    if int(cand_counts["total_rows"] or 0) == 0:
+        return 0
+    await raw_conn.execute(f"ANALYZE pg_temp.{cand_table}")
+    needs_raw = int(cand_counts["needs_raw_rows"] or 0) > 0
+    if needs_raw:
+        # Allow PostgreSQL to use the raw location_key B-tree index for only the distinct candidate donor keys.
+        await raw_conn.execute("SET LOCAL enable_nestloop = on")
+    await raw_conn.execute(
+        _cross_role_delta_from_candidates_sql(
+            schema_id, cand_table, delta_table, raw_table=raw_table if needs_raw else None
+        )
+    )
+    return int(await raw_conn.fetchval(f"SELECT COUNT(*) FROM pg_temp.{delta_table}") or 0)
+
+
 async def reconcile_stage_cross_role_phones(
     native: Any,
     db_schema: str,
@@ -475,8 +586,9 @@ async def reconcile_stage_cross_role_phones(
     async with native.db.acquire_driver() as raw_conn:
         async with raw_conn.transaction():
             await post_stage_fast._prepare_parallel_ctas_tx(raw_conn, schema_id, table_id)
-            await raw_conn.execute(cross_role_phone_delta_sql(schema_id, table_id, delta_table, raw_table=raw_table))
-            delta_rows = int(await raw_conn.fetchval(f"SELECT COUNT(*) FROM pg_temp.{delta_table}") or 0)
+            delta_rows = await _build_fast_cross_role_delta(
+                raw_conn, schema_id, table_id, delta_table, raw_table=raw_table
+            )
             if delta_rows == 0:
                 native._record_phase_timing(
                     context, "entity-address-unified reconciling cross-role phones", time.monotonic() - started, 0

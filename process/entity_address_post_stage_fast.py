@@ -425,7 +425,7 @@ async def _run_alias_ctid_shard(
             async with raw_conn.transaction(isolation="repeatable_read", readonly=True):
                 await raw_conn.execute(f"SET TRANSACTION SNAPSHOT '{spec.snapshot_id}'")
                 await raw_conn.execute(f"SET LOCAL lock_timeout = '{_POST_STAGE_LOCK_TIMEOUT}'")
-                await raw_conn.execute("SET LOCAL work_mem = '256MB'")
+                await raw_conn.execute("SET LOCAL work_mem = '512MB'")
                 await raw_conn.execute("SET LOCAL jit = off")
                 await raw_conn.execute("SET LOCAL max_parallel_workers_per_gather = 0")
                 violation_row = await raw_conn.fetchrow(sql)

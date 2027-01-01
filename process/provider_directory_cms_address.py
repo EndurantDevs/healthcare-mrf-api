@@ -257,6 +257,7 @@ _MODULES = (
     "process.addresses.pipeline.post_materialize_phase",
     "process.addresses.pipeline.provider_directory_partial",
     "process.addresses.pipeline.provider_directory_scope",
+    "process.addresses.pipeline.raw_enrich_fast",
     "process.addresses.pipeline.source_prep_phase",
     "process.addresses.pipeline.state",
     "process.addresses.pipeline.support_sql",

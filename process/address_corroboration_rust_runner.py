@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from db.connection import db
+from process import address_corroboration_aliases as office_aliases
 from process import address_corroboration_parallel_io as parallel_io
 from process import address_corroboration_scoring as scoring
 from process import entity_address_candidate_preparation as candidate_preparation
@@ -113,6 +114,8 @@ class RustCorroborationConfig:
     is_fresh_stage: bool = False
     source_stats_snapshot_json: str | None = None
     captive_buildings_snapshot_json: str | None = None
+    alias_config: office_aliases.AliasSqlConfig | None = None
+    enforce_virtual_only_scores: bool = False
 
 
 def _coerce_semantic_date(raw_as_of: Any) -> date | None:
@@ -785,7 +788,7 @@ async def run_rust_payer_corroboration(
         else:
             assert scores_out is not None
             score_files = (scores_out,)
-        await parallel_io.apply_scores_to_stage_fast(
+        apply_outcome = await parallel_io.apply_scores_to_stage_fast(
             database,
             db_schema,
             stage_table,
@@ -793,5 +796,8 @@ async def run_rust_payer_corroboration(
             expected_rows=int(report["total_stage_rows"]),
             is_fresh_stage=config.is_fresh_stage,
             affected_group_table=config.affected_group_table,
+            enforce_virtual_only=config.enforce_virtual_only_scores,
         )
+        if apply_outcome.virtual_only_scores_enforced:
+            report["virtual_only_scores_enforced"] = True
         return report

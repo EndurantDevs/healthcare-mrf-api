@@ -30,7 +30,14 @@ def _spelling_keys(source: str) -> str:
     return f"SELECT npi, address_key, premise_key, {key} AS legacy_key FROM {source} " + " ".join(joins)
 
 
-def _stage_candidates(schema: str, stage: str, scope: str, config: AliasSqlConfig) -> str:
+def _stage_candidates(
+    schema: str,
+    stage: str,
+    scope: str,
+    config: AliasSqlConfig,
+    *,
+    stage_relation: str | None = None,
+) -> str:
     npi = "COALESCE(t.npi, t.inferred_npi)"
     second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
     not_mailbox = v9.payer_not_mailbox_sql(schema, "t.first_line", second_line)
@@ -38,12 +45,13 @@ def _stage_candidates(schema: str, stage: str, scope: str, config: AliasSqlConfi
     eligible = f"""t.entity_type = 'npi' AND {npi} IS NOT NULL AND t.address_key IS NOT NULL
               AND t.address_precision = 'street' AND LOWER(COALESCE(t.type, '')) <> 'mail'
               AND {not_mailbox}{not_telehealth}"""
+    source_relation = stage_relation or f"{schema}.{stage}"
     return f"""
     variant_offices AS MATERIALIZED (
         SELECT {npi} AS npi, t.address_key,
                ARRAY_AGG(ROW(t.premise_key, t.first_line::text, {second_line},
                              COALESCE(NULLIF(t.zip5, ''), t.postal_code)::text)) AS spellings
-        FROM {schema}.{stage} AS t {scope}
+        FROM {source_relation} AS t {scope}
         WHERE {eligible}
         GROUP BY {npi}, t.address_key
         HAVING MIN(COALESCE(t.first_line, '') || E'\\x1f' || COALESCE({second_line}, '') COLLATE "C")
@@ -68,12 +76,20 @@ def _stage_candidates(schema: str, stage: str, scope: str, config: AliasSqlConfi
     )"""
 
 
-def _clinician_inputs(schema: str, stage: str, scope: str, config: AliasSqlConfig) -> str:
+def _clinician_inputs(
+    schema: str,
+    stage: str,
+    scope: str,
+    config: AliasSqlConfig,
+    *,
+    stage_relation: str | None = None,
+) -> str:
     # Group stage witnesses before the per-clinician proof so an unindexed candidate is scanned once.
     # IS TRUE keeps membership as a hashed subquery even when the planner estimates only one office.
     second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
     not_mailbox = v9.payer_not_mailbox_sql(schema, "t.first_line", second_line)
     not_telehealth = " AND NOT COALESCE(t.is_telehealth_only, false)" if config.has_stage_telehealth_only else ""
+    source_relation = stage_relation or f"{schema}.{stage}"
     return f"""
     grouped_offices AS MATERIALIZED (
         SELECT npi, ARRAY_AGG(ROW(address_key, premise_key, members)) AS offices
@@ -83,7 +99,7 @@ def _clinician_inputs(schema: str, stage: str, scope: str, config: AliasSqlConfi
         SELECT COALESCE(t.npi, t.inferred_npi) AS npi,
                ARRAY_AGG(ROW(t.address_key, t.premise_key, t.first_line::text, {second_line},
                              COALESCE(NULLIF(t.zip5, ''), t.postal_code)::text)) AS spellings
-        FROM {schema}.{stage} AS t {scope}
+        FROM {source_relation} AS t {scope}
         WHERE t.entity_type = 'npi' AND LOWER(COALESCE(t.type, '')) <> 'mail'
           AND {not_mailbox}{not_telehealth}
           AND (COALESCE(t.npi, t.inferred_npi) IN (SELECT npi FROM grouped_offices)) IS TRUE
@@ -187,10 +203,74 @@ def _clinician_proof(schema: str, config: AliasSqlConfig) -> str:
     """
 
 
-def select_aliases(schema: str, stage: str, config: AliasSqlConfig, scope: str) -> str:
-    """Compare every witness and conflicting claim for one clinician at a time."""
+def prefilter_candidate_npis_sql(
+    schema: str,
+    stage: str,
+    config: AliasSqlConfig,
+    scope: str,
+    target_table: str,
+) -> str:
+    """Build a parallel-safe superset of clinician NPIs with multi-spelling offices."""
+    npi = "COALESCE(t.npi, t.inferred_npi)"
+    second_line = "t.second_line::text" if config.has_stage_second_line else "NULL::text"
+    not_telehealth = " AND NOT COALESCE(t.is_telehealth_only, false)" if config.has_stage_telehealth_only else ""
+    spelling_expr = f"COALESCE(t.first_line, '') || E'\\x1f' || COALESCE({second_line}, '') COLLATE \"C\""
     return f"""
-    WITH {_stage_candidates(schema, stage, scope, config)}, {_clinician_inputs(schema, stage, scope, config)}
+    CREATE TEMP TABLE {target_table} ON COMMIT DROP AS
+    SELECT DISTINCT npi
+      FROM (
+          SELECT {npi} AS npi, t.address_key
+            FROM {schema}.{stage} AS t {scope}
+           WHERE t.entity_type = 'npi'
+             AND {npi} IS NOT NULL
+             AND t.address_key IS NOT NULL
+             AND t.address_precision = 'street'
+             AND LOWER(COALESCE(t.type, '')) <> 'mail'{not_telehealth}
+           GROUP BY {npi}, t.address_key
+          HAVING MIN({spelling_expr}) <> MAX({spelling_expr})
+      ) AS multi_spelling_offices
+    """
+
+
+def prefilter_stage_slice_sql(
+    schema: str,
+    stage: str,
+    config: AliasSqlConfig,
+    candidates_table: str,
+    target_table: str,
+) -> str:
+    """Materialize only stage rows for candidate NPIs so recursive proof scans a tiny slice."""
+    npi = "COALESCE(t.npi, t.inferred_npi)"
+    extra_cols = ""
+    if config.has_stage_second_line:
+        extra_cols += ", t.second_line"
+    if config.has_stage_telehealth_only:
+        extra_cols += ", t.is_telehealth_only"
+    return f"""
+    CREATE TEMP TABLE {target_table} ON COMMIT DROP AS
+    SELECT t.entity_type, t.npi, t.inferred_npi, t.address_key, t.premise_key,
+           t.address_precision, t.type, t.first_line, t.zip5, t.postal_code{extra_cols}
+      FROM {schema}.{stage} AS t
+      JOIN pg_temp.{candidates_table} AS c
+        ON c.npi = {npi}
+     WHERE t.entity_type = 'npi'
+       AND LOWER(COALESCE(t.type, '')) <> 'mail'
+    """
+
+
+def select_aliases(
+    schema: str,
+    stage: str,
+    config: AliasSqlConfig,
+    scope: str,
+    *,
+    stage_relation: str | None = None,
+) -> str:
+    """Compare every witness and conflicting claim for one clinician at a time."""
+    candidates = _stage_candidates(schema, stage, scope, config, stage_relation=stage_relation)
+    inputs = _clinician_inputs(schema, stage, scope, config, stage_relation=stage_relation)
+    return f"""
+    WITH {candidates}, {inputs}
     SELECT resolved.npi, resolved.legacy_key, resolved.building_key
     FROM (
         SELECT g.npi, g.offices, s.spellings FROM grouped_offices AS g JOIN stage_spelling_groups AS s USING (npi)

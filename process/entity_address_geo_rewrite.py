@@ -328,6 +328,8 @@ class _ParallelGeoPlan:
     compact_table: str
     ev_table: str
     anchor_table: str
+    distinct_points_table: str
+    point_table: str
     snap_id: str
     dependency_bindings: Any
 
@@ -393,13 +395,54 @@ def _parallel_anchors_table_sql(plan: _ParallelGeoPlan) -> str:
     )
 
 
+def _parallel_distinct_points_table_sql(plan: _ParallelGeoPlan) -> str:
+    return (
+        f"CREATE UNLOGGED TABLE {plan.db_schema}.{plan.distinct_points_table} "
+        "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false) AS "
+        "SELECT DISTINCT BTRIM(zip5)::varchar AS zip5, lat, long "
+        f"FROM {plan.db_schema}.{plan.stage_table} "
+        "WHERE zip5 IS NOT NULL "
+        "AND lat IS NOT NULL "
+        "AND long IS NOT NULL "
+        "AND lat::double precision BETWEEN -90.0 AND 90.0 "
+        "AND long::double precision BETWEEN -180.0 AND 180.0"
+    )
+
+
+def _parallel_point_coherence_table_sql(plan: _ParallelGeoPlan) -> str:
+    from api.ptg2_geo_policy import (
+        provider_address_point_coherence_sql,
+        provider_address_point_reference_join_sql,
+    )
+
+    point_join_sql = provider_address_point_reference_join_sql(
+        "pts",
+        zcta_alias="projection_zcta",
+        schema_name=plan.db_schema,
+        dependency_bindings=plan.dependency_bindings,
+    )
+    point_predicate_sql = provider_address_point_coherence_sql(
+        "pts",
+        use_projection=False,
+        zcta_alias="projection_zcta",
+    )
+    return (
+        f"CREATE UNLOGGED TABLE {plan.db_schema}.{plan.point_table} "
+        "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false) AS "
+        "SELECT DISTINCT pts.zip5, pts.lat, pts.long "
+        f"FROM {plan.db_schema}.{plan.distinct_points_table} AS pts "
+        f"{point_join_sql} "
+        f"WHERE {point_predicate_sql}"
+    )
+
+
 def _direct_geo_insert_sql(
     plan: _ParallelGeoPlan,
     columns: list[str],
     *,
     ctid_predicate: str | None,
 ) -> str:
-    identity_joins_sql, identity_predicate_sql, point_join_sql = _geo_projection_reference_sql(
+    identity_joins_sql, identity_predicate_sql, _point_join_sql = _geo_projection_reference_sql(
         plan.db_schema, dependency_bindings=plan.dependency_bindings
     )
     evidence_source_id_sql = geo_projection.evidence_source_id_case_sql(
@@ -413,7 +456,7 @@ def _direct_geo_insert_sql(
         "geo_assurance_version": str(geo_projection.GEO_ASSURANCE_VERSION),
         "geo_evidence_source_id": evidence_source_id_sql,
         "geo_identity_coherent": f"COALESCE({identity_predicate_sql}, FALSE)",
-        "geo_point_coherent": "(projection_zcta.zcta5ce IS NOT NULL)",
+        "geo_point_coherent": "(point_ok.ok IS NOT NULL)",
     }
     select_sql = ", ".join(replacement_by_column.get(name, f'target."{name}"') for name in columns)
     where_sql = f"WHERE {ctid_predicate}" if ctid_predicate else ""
@@ -422,7 +465,14 @@ def _direct_geo_insert_sql(
     SELECT {select_sql}
       FROM {plan.db_schema}.{plan.stage_table} AS target
       {identity_joins_sql}
-      {point_join_sql}
+      LEFT JOIN LATERAL (
+          SELECT 1 AS ok
+            FROM {plan.db_schema}.{plan.point_table} AS pt
+           WHERE pt.zip5 = BTRIM(target.zip5)
+             AND pt.lat = target.lat
+             AND pt.long = target.long
+           LIMIT 1
+      ) AS point_ok ON (target.zip5 IS NOT NULL AND target.lat IS NOT NULL AND target.long IS NOT NULL)
       LEFT JOIN LATERAL (
           SELECT ev.source_bits
             FROM {plan.db_schema}.{plan.ev_table} AS ev
@@ -446,7 +496,7 @@ async def _build_indexed_geo_helper(
     db_schema: str,
     table_name: str,
     create_sql: str,
-    index_sql: str,
+    index_sql: str | None,
     *,
     snap_id: str | None,
     cleanup: ParallelGeoRewriteCleanup,
@@ -463,13 +513,16 @@ async def _build_indexed_geo_helper(
             await raw_conn.execute("SET LOCAL jit = off")
             await raw_conn.execute(create_sql)
         cleanup.temp_tables.append(table_name)
-        async with raw_conn.transaction():
-            await raw_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
-            await raw_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
-            await raw_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
-            await raw_conn.execute("SET LOCAL synchronous_commit = off")
-            await raw_conn.execute(index_sql)
-        await raw_conn.execute(f"VACUUM ANALYZE {db_schema}.{table_name}")
+        if index_sql is not None:
+            async with raw_conn.transaction():
+                await raw_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
+                await raw_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
+                await raw_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
+                await raw_conn.execute("SET LOCAL synchronous_commit = off")
+                await raw_conn.execute(index_sql)
+            await raw_conn.execute(f"VACUUM ANALYZE {db_schema}.{table_name}")
+        else:
+            await raw_conn.execute(f"ANALYZE {db_schema}.{table_name}")
 
 
 async def _prepare_parallel_geo_helpers(
@@ -505,6 +558,26 @@ async def _prepare_parallel_geo_helpers(
         snap_id=None,
         cleanup=cleanup,
     )
+    await _build_indexed_geo_helper(
+        database,
+        plan.db_schema,
+        plan.distinct_points_table,
+        _parallel_distinct_points_table_sql(plan),
+        None,
+        snap_id=plan.snap_id,
+        cleanup=cleanup,
+    )
+    await _build_indexed_geo_helper(
+        database,
+        plan.db_schema,
+        plan.point_table,
+        _parallel_point_coherence_table_sql(plan),
+        f"CREATE UNIQUE INDEX ON {plan.db_schema}.{plan.point_table} (zip5, lat, long)",
+        snap_id=None,
+        cleanup=cleanup,
+    )
+    async with database.acquire_driver() as drop_conn:
+        await drop_conn.execute(f"DROP TABLE IF EXISTS {plan.db_schema}.{plan.distinct_points_table}")
 
 
 async def _run_parallel_geo_copy_worker(
@@ -685,6 +758,8 @@ async def project_geo_assurance_parallel(
         f"geo_cmp_{suffix}",
         f"geo_ev_{suffix}",
         f"geo_anc_{suffix}",
+        f"geo_dpt_{suffix}",
+        f"geo_pt_{suffix}",
         snap_id,
         dependency_bindings,
     )
