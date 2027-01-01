@@ -11,6 +11,7 @@ from process.custom_import.read_contracts import (
     DEFAULT_READ_TIMEOUT_MS,
     MAX_FULL_FAMILY_PAGE_SIZE,
     MAX_GROUPED_DETAIL_RESPONSE_BYTES,
+    MAX_GROUPED_PAGE_RESPONSE_BYTES,
     CustomImportReadUnavailableError,
     ExtensionReadAuthorization,
 )
@@ -123,10 +124,12 @@ async def _read_batch_payload(session, parsed, npi_values, verified):
     encoded = transport._canonical_json_bytes(
         {"target": transport._target_document(parsed.target), "items": provider_items}
     )
-    maximum = min(
-        (len(npi_values) + 1) * family_response_bytes,
-        (MAX_FULL_FAMILY_PAGE_SIZE + 1) * transport._MAX_RESPONSE_BYTES,
+    batch_ceiling = (
+        MAX_GROUPED_PAGE_RESPONSE_BYTES
+        if is_grouped
+        else (MAX_FULL_FAMILY_PAGE_SIZE + 1) * transport._MAX_RESPONSE_BYTES
     )
+    maximum = min((len(npi_values) + 1) * family_response_bytes, batch_ceiling)
     if len(encoded) > maximum:
         raise CustomImportReadUnavailableError("detail batch response exceeds its bound")
     await verify_published_generation(session, pinned)

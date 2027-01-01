@@ -110,6 +110,14 @@ def _parse_batch_request(body):
     return _ParsedBatchRequest(parsed, normalized, managed)
 
 
+def _batch_response_limit(parsed: _ParsedBatchRequest) -> int:
+    """Apply the shared provider page wire bound across the requested batch size."""
+
+    return provider_http._provider_response_limit(
+        parsed.provider, len(parsed.native_batch["npis"]), maximum_rows=npi.NPI_BATCH_MAX_SIZE
+    )
+
+
 async def serve_custom_import_provider_batch(request, session):
     """Authorize before opening one bounded read-only batch snapshot."""
 
@@ -156,7 +164,7 @@ async def serve_custom_import_provider_batch(request, session):
             ):
                 batch_payload = await _read_batch_payload(request, session, parsed, verified)
                 encoded = transport._canonical_json_bytes(json.loads(response.json(batch_payload, default=str).body))
-                bound = (len(parsed.native_batch["npis"]) + 1) * transport._MAX_RESPONSE_BYTES
+                bound = _batch_response_limit(parsed)
                 if len(encoded) > bound:
                     raise CustomImportReadUnavailableError("provider response is unavailable")
                 return provider_http.provider_network_response(encoded, manifest)
@@ -184,7 +192,7 @@ async def _serve_managed_batch(request, parsed, verified):
                     batch_payload,
                     parsed.managed_collection,
                     manifest,
-                    maximum_bytes=(len(parsed.native_batch["npis"]) + 1) * transport._MAX_RESPONSE_BYTES,
+                    maximum_bytes=_batch_response_limit(parsed),
                 )
     if parsed.managed_detail is not None:
         async with asyncio.timeout(DEFAULT_READ_TIMEOUT_MS / 1000):

@@ -712,11 +712,16 @@ class CustomImportReadService:
             if context.definition.query.entity_selection is not None or query.grouped_entity_selection is not None:
                 from process.custom_import.grouped_read import hydrate_page
 
-                limit = MAX_GROUPED_DETAIL_RESPONSE_BYTES if self._grouped_detail_batch else None
+                limit = MAX_GROUPED_DETAIL_RESPONSE_BYTES if self._uses_grouped_page_budget(query) else None
                 return await hydrate_page(session, context, query, prepared, entity_values, authorization_scope, limit)
             return await self._hydrate_single_family_page(
                 session, context, query, prepared, entity_values, authorization_scope, full_family=full_family
             )
+
+    def _uses_grouped_page_budget(self, query: NpiEntityRelationQuery) -> bool:
+        """Return whether grouped page hydration allows the full-family wire cap."""
+
+        return self._grouped_detail_batch or query.family_entitlement == "full_family"
 
     def _verify_single_family_page_prepared(
         self,

@@ -31,6 +31,8 @@ from process.custom_import.read_contracts import (
     MAX_FILTER_TERMS,
     MAX_FULL_FAMILY_PAGE_SIZE,
     MAX_GROUPED_CHILD_PREDICATE_TERMS,
+    MAX_GROUPED_DETAIL_RESPONSE_BYTES,
+    MAX_GROUPED_PAGE_RESPONSE_BYTES,
     MAX_GROUPED_PREDICATE_TERMS,
     MAX_NPI_PAGE_SIZE,
     MAX_PROVIDER_FILTER_TERMS,
@@ -478,12 +480,15 @@ async def _hydrate_provider_rows(
                 query=query,
             )
         )
+    family_response_bytes = (
+        MAX_GROUPED_DETAIL_RESPONSE_BYTES if _is_grouped_full_family_response(parsed) else transport._MAX_RESPONSE_BYTES
+    )
     payload_by_entity = {}
     for entity, imported_item in imported_items_by_entity.items():
         family_payload = transport._provider_import_payload(imported_item, parsed.target)
         if (parsed.grouped_entity_selection is None or parsed.family_entitlement == "full_family") and len(
             transport._canonical_json_bytes(family_payload)
-        ) > transport._MAX_RESPONSE_BYTES:
+        ) > family_response_bytes:
             raise CustomImportReadUnavailableError("provider import response is unavailable")
         payload_by_entity[entity] = family_payload
     for provider in provider_rows:
@@ -493,8 +498,18 @@ async def _hydrate_provider_rows(
         provider["custom_import"] = imported_item
 
 
+def _is_grouped_full_family_response(parsed) -> bool:
+    """Return whether a provider page hydrates grouped full-family payloads inline."""
+
+    return (
+        parsed.include_filter
+        and parsed.grouped_entity_selection is not None
+        and parsed.family_entitlement == "full_family"
+    )
+
+
 def _provider_response_limit(parsed, row_count, *, maximum_rows=MAX_FULL_FAMILY_PAGE_SIZE):
-    """One bounded native envelope plus one unchanged bound per row."""
+    """One bounded native envelope plus one bounded allowance per row."""
 
     if not 0 <= row_count <= MAX_NPI_PAGE_SIZE:
         raise CustomImportReadUnavailableError("provider page exceeds its bound")
@@ -503,7 +518,13 @@ def _provider_response_limit(parsed, row_count, *, maximum_rows=MAX_FULL_FAMILY_
     )
     if has_full_families and row_count > maximum_rows:
         raise CustomImportReadUnavailableError("full-family provider page exceeds its bound")
-    return (row_count + 1) * transport._MAX_RESPONSE_BYTES
+    ordinary_limit = (row_count + 1) * transport._MAX_RESPONSE_BYTES
+    if _is_grouped_full_family_response(parsed) and row_count > 0:
+        return max(
+            ordinary_limit,
+            min((row_count + 1) * MAX_GROUPED_DETAIL_RESPONSE_BYTES, MAX_GROUPED_PAGE_RESPONSE_BYTES),
+        )
+    return ordinary_limit
 
 
 def _provider_payload(body: bytes) -> dict[str, Any]:

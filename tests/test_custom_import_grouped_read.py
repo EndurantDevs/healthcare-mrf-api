@@ -745,7 +745,9 @@ async def test_full_family_page_rejects_large_entity_before_retaining_next_batch
         return_value=(
             SimpleNamespace(
                 root_fields=(
-                    read_core.ReadFieldValue("text", "string", "value", "x" * grouped_read.MAX_FAMILY_RESPONSE_BYTES),
+                    read_core.ReadFieldValue(
+                        "text", "string", "value", "x" * grouped_read.MAX_GROUPED_DETAIL_RESPONSE_BYTES
+                    ),
                 ),
                 children=(),
             ),
@@ -759,7 +761,7 @@ async def test_full_family_page_rejects_large_entity_before_retaining_next_batch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("children_per_group", [40, 80])
+@pytest.mark.parametrize("children_per_group", [120, 240])
 async def test_unicode_detail_and_page_keep_their_wire_bounds(monkeypatch, children_per_group):
     context = fixture.context()
     entity_npi = "1234567893"
@@ -781,7 +783,7 @@ async def test_unicode_detail_and_page_keep_their_wire_bounds(monkeypatch, child
                     SimpleNamespace(
                         collection="rates",
                         fields=(
-                            read_core.ReadFieldValue("service_code", "string", "value", "界" * 300 + str(ordinal)),
+                            read_core.ReadFieldValue("service_code", "string", "value", "界" * 2000 + str(ordinal)),
                         ),
                     )
                     for ordinal in range(children_per_group)
@@ -801,18 +803,21 @@ async def test_unicode_detail_and_page_keep_their_wire_bounds(monkeypatch, child
     detail = await grouped_read.hydrate_detail(session, context, detail_request, _SCOPE)
     external_target = transport._TransportTarget(**http_fixture._TARGET)
     detail_payload = transport._detail_payload(detail, external_target)
-    assert len(orjson.dumps(detail_payload)) < transport._MAX_RESPONSE_BYTES
+    assert len(orjson.dumps(detail_payload)) < transport.MAX_GROUPED_DETAIL_RESPONSE_BYTES
     assert sum(len(family.children) for _, family in detail.families) == children_per_group * 2
 
     page_query = fixture.query(family_entitlement="full_family")
-    page_plan = grouped_read.normalize_plan(context, page_query, _SCOPE)
     prepared = grouped_read.prepare_relation(context, page_query, _SCOPE)
-    if children_per_group == 80:
-        assert len(transport._canonical_json_bytes(detail_payload)) > transport._MAX_RESPONSE_BYTES
+    if children_per_group == 240:
+        assert len(transport._canonical_json_bytes(detail_payload)) > transport.MAX_GROUPED_DETAIL_RESPONSE_BYTES
         with pytest.raises(read_core.CustomImportReadUnavailableError, match="family response exceeds"):
             await grouped_read.hydrate_page(session, context, page_query, prepared, (entity_npi,), _SCOPE)
     else:
-        assert len(transport._canonical_json_bytes(detail_payload)) < transport._MAX_RESPONSE_BYTES
+        assert (
+            1024 * 1024
+            < len(transport._canonical_json_bytes(detail_payload))
+            < transport.MAX_GROUPED_DETAIL_RESPONSE_BYTES
+        )
         imported = await grouped_read.hydrate_page(session, context, page_query, prepared, (entity_npi,), _SCOPE)
         assert transport._provider_import_payload(imported[entity_npi], external_target) == detail_payload
 
@@ -824,7 +829,7 @@ async def test_grouped_detail_enforces_final_utf8_envelope(monkeypatch, children
     session = provider_fixture._Session()
     http_fixture._install_keyring(monkeypatch, session)
     child = SimpleNamespace(
-        collection="rates", fields=(read_core.ReadFieldValue("service_code", "string", "value", "界" * 400),)
+        collection="rates", fields=(read_core.ReadFieldValue("service_code", "string", "value", "界" * 1600),)
     )
     families = tuple(
         (
@@ -858,7 +863,7 @@ async def test_grouped_detail_enforces_final_utf8_envelope(monkeypatch, children
     )
     encoded = orjson.dumps(transport._detail_payload(detail, transport._TransportTarget(**http_fixture._TARGET)))
     assert children_per_group * 2 <= read_core.MAX_DETAIL_CHILDREN
-    assert len(encoded) > 512 * 1024
+    assert len(encoded) > 1024 * 1024
     assert (len(encoded) <= transport.MAX_GROUPED_DETAIL_RESPONSE_BYTES) is (status == 200)
 
     reply = await transport.serve_custom_import_detail(request, http_fixture.cold_caller())

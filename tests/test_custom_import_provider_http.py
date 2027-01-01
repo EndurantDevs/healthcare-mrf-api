@@ -885,3 +885,46 @@ async def test_managed_provider_native_failure_keeps_status_without_hydrating(mo
     with pytest.raises(SanicException) as caught:
         await provider_http._read_provider_payload(_request(), session, parsed, verified)
     assert caught.value.status_code == 404
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("grouped_full_family", "row_count", "size", "status"),
+    [
+        (False, 1, 300 * 1024, 503),
+        (True, 1, 2 * 1024 * 1024, 200),
+        (True, 1, 4 * 1024 * 1024, 503),
+        (True, 9, 3_800_000, 503),
+    ],
+)
+async def test_grouped_full_family_provider_page_wire_bounds(monkeypatch, grouped_full_family, row_count, size, status):
+    from process.custom_import.read_core import EntityFamilySet
+
+    session = _Session()
+    provider_rows = [{"npi": str(1104212877 + index)} for index in range(row_count)]
+    family = SimpleNamespace(
+        root_fields=(ReadFieldValue("payload", "string", "value", "a" * size),),
+        context_fields=(),
+        children=(),
+    )
+    if grouped_full_family:
+        family = EntityFamilySet(
+            None, "full_family", "period", 2024, (("segment_a", family),), ("segment_b",), "b" * 64, "c" * 64
+        )
+        body = _body(
+            native_query={"name_like": ["Synthetic", "Example"], "limit": str(row_count)},
+            family_entitlement="full_family",
+            grouped_entity_selection=grouped_fixture.selection_document(),
+        )
+    else:
+        body = _body(native_query={"name_like": ["Synthetic", "Example"], "limit": str(row_count)})
+    imported_items = {provider["npi"]: family for provider in provider_rows}
+    _install(monkeypatch, session, page_rows=provider_rows, imported_items=imported_items)
+    reply = await provider_http.serve_custom_import_providers(_request(body), session)
+    assert reply.status == status
+    if status == 200:
+        provider_payload = json.loads(reply.body)
+        assert len(provider_payload["rows"]) == row_count
+        assert provider_payload["rows"][0]["custom_import"]["families"][0]["root_fields"][0]["value"] == "a" * size
+    else:
+        assert session.rolled_back and b'"rows"' not in reply.body
