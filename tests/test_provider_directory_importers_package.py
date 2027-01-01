@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import ast
 import datetime
 import hashlib
 import importlib
@@ -11,8 +12,10 @@ import subprocess
 import sys
 import types
 import typing
+import unittest.mock
 import urllib.parse
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 
@@ -419,3 +422,103 @@ def test_humana_override_matches_exact_hostname_without_substring_spoofing() -> 
         )
         is None
     )
+
+
+def test_provider_directory_fhir_facade_compaction_and_compat_reexports() -> None:
+    """Facade stays compact and binds every extracted subpackage export with exact identity."""
+    from tests.test_provider_directory_importers_acquisition import INTERNAL_ACQUISITION_EXPORTS
+    from tests.test_provider_directory_importers_ingestion import INTERNAL_INGESTION_EXPORTS
+    from tests.test_provider_directory_importers_orchestration import INTERNAL_ORCHESTRATION_EXPORTS
+
+    facade_path = Path(importer.__file__)
+    facade_lines = facade_path.read_text(encoding="utf-8").splitlines()
+    assert len(facade_lines) < 3000, f"process/provider_directory_fhir.py regrew to {len(facade_lines)} lines"
+
+    package_root = importlib.import_module("process.importers.provider_directory")
+    expected_packages = {
+        getattr(package_root, name)
+        for name in package_root.__all__
+        if name != "compat" and isinstance(getattr(package_root, name), types.ModuleType)
+    }
+    assert set(importer._COMPAT_REEXPORT_PACKAGES) == expected_packages
+
+    expected_excluded = INTERNAL_ACQUISITION_EXPORTS | INTERNAL_INGESTION_EXPORTS | INTERNAL_ORCHESTRATION_EXPORTS
+    assert importer._EXCLUDED_PACKAGE_REEXPORTS == expected_excluded
+
+    exposed_names = set(dir(importer))
+    seen_symbols: set[str] = set()
+    for package in importer._COMPAT_REEXPORT_PACKAGES:
+        for symbol_name in getattr(package, "__all__", ()):
+            if symbol_name in expected_excluded:
+                assert not hasattr(importer, symbol_name), f"Excluded symbol leaked onto facade: {symbol_name}"
+                assert symbol_name not in exposed_names
+                continue
+            assert symbol_name not in seen_symbols, f"Duplicate export across packages: {symbol_name}"
+            seen_symbols.add(symbol_name)
+            assert getattr(importer, symbol_name) is getattr(package, symbol_name)
+            assert symbol_name in exposed_names
+    assert len(seen_symbols) >= 2700
+
+    with pytest.raises(AttributeError, match="has no attribute '_nonexistent_facade_symbol'"):
+        _ = importer._nonexistent_facade_symbol
+
+
+def test_build_compat_reexports_and_pep562_monkeypatch_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Compat lookup rejects duplicates and supports both monkeypatch and mock.patch cleanly."""
+    pkg_one = types.SimpleNamespace(__all__=("exported_a", "excluded_x"), exported_a=object(), excluded_x=object())
+    pkg_two = types.SimpleNamespace(__all__=("exported_b",), exported_b=object())
+    monkeypatch.setattr(importer, "_COMPAT_REEXPORT_PACKAGES", (pkg_one, pkg_two))
+    monkeypatch.setattr(importer, "_EXCLUDED_PACKAGE_REEXPORTS", frozenset({"excluded_x"}))
+
+    built = importer._build_compat_reexports()
+    assert built == {"exported_a": pkg_one.exported_a, "exported_b": pkg_two.exported_b}
+
+    duplicate_pkg = types.SimpleNamespace(__all__=("exported_a",), exported_a=object())
+    monkeypatch.setattr(importer, "_COMPAT_REEXPORT_PACKAGES", (pkg_one, duplicate_pkg))
+    with pytest.raises(RuntimeError, match="Duplicate provider_directory_fhir compat export: exported_a"):
+        importer._build_compat_reexports()
+
+    compat_module = importlib.import_module("process.importers.provider_directory.compat")
+    target_symbol = "_pagination_host_key"
+    assert target_symbol in importer._COMPAT_REEXPORTS
+    original_value = getattr(importer, target_symbol)
+    local_marker = object()
+
+    with unittest.mock.patch.object(importer, target_symbol, local_marker):
+        assert getattr(importer, target_symbol) is local_marker
+        assert compat_module.monolith_override(target_symbol, None) is local_marker
+    assert getattr(importer, target_symbol) is original_value
+    assert target_symbol not in importer.__dict__
+
+    with monkeypatch.context() as scoped_patch:
+        scoped_patch.setattr(importer, target_symbol, local_marker)
+        assert getattr(importer, target_symbol) is local_marker
+        assert compat_module.monolith_override(target_symbol, None) is local_marker
+    assert getattr(importer, target_symbol) is original_value
+
+
+def test_provider_directory_fhir_exposes_every_literal_monolith_compat_seam() -> None:
+    """Every literal monolith_attr / monolith_override target in extracted modules exists on the facade."""
+    package_dir = Path(importer.__file__).parent / "importers" / "provider_directory"
+    builtin_seams = frozenset({"int", "print"})
+    seam_targets: set[str] = set()
+    for py_path in sorted(package_dir.rglob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            func_name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else ""
+            if (
+                func_name in {"monolith_attr", "monolith_override"}
+                and node.args
+                and isinstance(node.args[0], ast.Constant)
+                and isinstance(node.args[0].value, str)
+            ):
+                seam_targets.add(node.args[0].value)
+
+    missing_seams = sorted(name for name in seam_targets - builtin_seams if not hasattr(importer, name))
+    assert not missing_seams, f"Missing monolith compat seams on facade: {missing_seams[:20]}"
+    assert len(seam_targets) >= 2000
