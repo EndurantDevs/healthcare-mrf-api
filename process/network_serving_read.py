@@ -138,11 +138,15 @@ def _pinned_address_columns_sql() -> str:
     uses_artifact_base = (
         f"({base_schema} IS NOT DISTINCT FROM {artifact_schema} AND {base_table} IS NOT DISTINCT FROM {artifact_table})"
     )
-    retained_ref = (
-        "format('%I.%I',"
-        "candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,schema_name}',"
-        "candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,table_name}')"
+    retained_schema = "candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,schema_name}'"
+    retained_table = "candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,table_name}'"
+    retained_ref = f"format('%I.%I',{retained_schema},{retained_table})"
+    uses_artifact_retained = (
+        f"({retained_table} IS NOT NULL "
+        f"AND {base_schema} IS NOT DISTINCT FROM coalesce({retained_schema},{artifact_schema}) "
+        f"AND {base_table} IS NOT DISTINCT FROM {retained_table})"
     )
+    artifact_live_ref = f"format('%I.%I',{artifact_schema},{artifact_table})"
     oid_retained_ref = (
         f"format('%I.%I',{artifact_schema},"
         "coalesce(candidate.validation_json#>>'{serving_readiness,address_artifact,table,name}',"
@@ -159,8 +163,14 @@ def _pinned_address_columns_sql() -> str:
         "AND candidate.validation_json#>>'{serving_readiness,address_artifact,contract}'="
         "'network_address_artifact.postgres.v1' "
         "AND candidate.validation_json#>>'{serving_readiness,address_artifact,revision}'='2' "
-        "AND candidate.validation_json#>>'{serving_readiness,address_artifact,retained_table,table_name}' IS NOT NULL "
+        f"AND {retained_table} IS NOT NULL "
         f"THEN CASE WHEN to_regclass({retained_ref}) IS NOT NULL THEN {retained_ref} END END,"
+        f"CASE WHEN {uses_artifact_retained} "
+        "AND candidate.validation_json#>>'{serving_readiness,address_artifact,contract}'="
+        "'network_address_artifact.postgres.v1' "
+        "AND candidate.validation_json#>>'{serving_readiness,address_artifact,revision}'='2' "
+        f"THEN CASE WHEN to_regclass({retained_ref}) IS NULL AND to_regclass({artifact_live_ref}) IS NOT NULL "
+        f"THEN {artifact_live_ref} END END,"
         f"CASE WHEN {uses_artifact_base} "
         "AND coalesce(candidate.validation_json#>>'{serving_readiness,address_artifact,table,oid}','') ~ '^[0-9]+$' "
         f"THEN CASE WHEN to_regclass({oid_retained_ref}) IS NOT NULL THEN {oid_retained_ref} END END,"
@@ -176,7 +186,7 @@ async def _read_manifest(connection, namespace, generation_id, *, include_inelig
     )
     try:
         return await connection.fetchrow(
-            """SELECT jsonb_build_object(
+            f"""SELECT jsonb_build_object(
  'candidate_id',candidate.candidate_id,'dataset_id',candidate.dataset_id,
  'schema_id',candidate.schema_id,'producer_id',candidate.producer_id,
  'schema_name',candidate.schema_name,'schema_revision',candidate.schema_revision,
@@ -190,7 +200,7 @@ async def _read_manifest(connection, namespace, generation_id, *, include_inelig
  'schema_revision',manifest.schema_revision,'source_generations',manifest.source_generations,
  'approved_custom_revision',manifest.approved_custom_revision,
  'manifest_sha256',manifest.manifest_sha256,'eligible',manifest.eligible)::text AS manifest_json,
- {address_columns} AS address_columns
+ {_pinned_address_columns_sql()} AS address_columns
  FROM (
   SELECT manifest.* FROM {namespace}.network_serving_manifest manifest
   WHERE manifest.generation_id=coalesce($1::bigint,
@@ -205,9 +215,7 @@ async def _read_manifest(connection, namespace, generation_id, *, include_inelig
  AND coalesce(octet_length(candidate.validation_json::text),0)<=1048576
  AND octet_length(candidate.source_generations::text)<=1048576
  AND coalesce(octet_length(candidate.source_recipes_json::text),0)<=1048576
- AND octet_length(manifest.source_generations::text)<=1048576""".format(
-                namespace=namespace, pin_table=pin_table, address_columns=_pinned_address_columns_sql()
-            ),
+ AND octet_length(manifest.source_generations::text)<=1048576""",
             generation_id,
             include_ineligible,
         )
@@ -381,6 +389,8 @@ async def _published_manifest(connection, entry):
     from process.network_published_api_pin import _rotated_base_name, published_network_layout
 
     layout = published_network_layout(
-        _object(entry["candidate_json"]), retained_base_name=await _rotated_base_name(connection, entry)
+        _object(entry["candidate_json"]),
+        retained_base_name=await _rotated_base_name(connection, entry),
+        is_base_resolved=True,
     )
     return _pinned_manifest(entry, layout=layout)

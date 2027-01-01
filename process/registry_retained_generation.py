@@ -37,7 +37,10 @@ async def resolve_registry_retained_generation(connection, candidate, *, control
     published_candidate_by_field = _json_object(entry["candidate_json"])
     retained_base_name = await _rotated_base_name(connection, entry)
     manifest = _pinned_manifest(
-        entry, layout=published_network_layout(published_candidate_by_field, retained_base_name=retained_base_name)
+        entry,
+        layout=published_network_layout(
+            published_candidate_by_field, retained_base_name=retained_base_name, is_base_resolved=True
+        ),
     )
     if (
         manifest.manifest_sha256 != locator
