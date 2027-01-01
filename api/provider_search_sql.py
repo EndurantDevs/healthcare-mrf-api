@@ -66,6 +66,56 @@ def broad_name_page_sql(
     """
 
 
+def can_use_name_driven_npi_page(
+    filters_by_name: Mapping[str, Any],
+    *,
+    is_eligible_mode: bool,
+    has_selective_name: bool,
+    address_site_key: Any = None,
+    has_dynamic_code_filters: bool = False,
+) -> bool:
+    """Drive NPI-ordered broad name+location pages from sorted name matches via correlated EXISTS."""
+
+    if not is_eligible_mode or not has_selective_name or has_dynamic_code_filters:
+        return False
+    selective_address_filters = (
+        filters_by_name.get("zip_code"),
+        filters_by_name.get("phone_digits"),
+        filters_by_name.get("address_key"),
+        address_site_key,
+        filters_by_name.get("npi"),
+        filters_by_name.get("plan_network"),
+    )
+    return not any(value not in (None, "", (), [], {}) for value in selective_address_filters)
+
+
+def name_driven_npi_page_sql(
+    cte_name: str,
+    address_table_sql: str,
+    provider_npi_sql: str,
+    address_clauses: Sequence[str],
+) -> str:
+    """Build an NPI-ordered page from sorted name-matched NPIs using correlated address EXISTS."""
+
+    address_filter = " AND ".join(address_clauses)
+    return f"""
+    SELECT fn.npi
+      FROM (
+          SELECT ranked.npi
+            FROM {cte_name} AS ranked
+           ORDER BY ranked.npi ASC
+          OFFSET 0
+      ) AS fn
+     WHERE EXISTS (
+         SELECT 1
+           FROM {address_table_sql} AS c
+          WHERE {provider_npi_sql} = fn.npi
+            AND {address_filter}
+         OFFSET 0
+     )
+    """
+
+
 def relevance_page_sql(
     address_source: str,
     provider_npi_sql: str,

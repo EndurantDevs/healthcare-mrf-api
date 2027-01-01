@@ -472,6 +472,12 @@ def _resolve_hydration_from_network_page(
             name_page_spec,
             is_name_filtered=bool(state.npi_where),
         )
+    elif state.npi_where:
+        hydration_source = (
+            f"{state.address_table_sql} as c\n    {state.phone_candidates_join}"
+            if state.phone_candidates_join
+            else f"{state.address_table_sql} as c"
+        )
     return selected_keys, wrap_page, hydration_source
 
 
@@ -629,6 +635,41 @@ def build_page_access_bundle(
     )
 
 
+def _name_driven_eligible_npis_sql(
+    ctx: ListProvidersContext,
+    filters_by_name: Mapping[str, Any],
+    state: PageQueryState,
+    hydration_source: str,
+) -> tuple[str, str, str] | None:
+    """Return sorted name-CTE EXISTS paging SQL for broad ordinary name+location queries."""
+    ep = npi_endpoint()
+    is_name_driven_mode = bool(
+        ctx.is_ordinary_provider_query
+        and state.npi_where
+        and ctx.order_by == "npi"
+        and not ctx.inline_name_taxonomy_total
+    )
+    if not ep.provider_search_sql.can_use_name_driven_npi_page(
+        filters_by_name,
+        is_eligible_mode=is_name_driven_mode,
+        has_selective_name=ep.po_npi.has_selective_name_filter(filters_by_name),
+        address_site_key=filters_by_name.get(ep.PUBLIC_ADDRESS_SITE_KEY),
+        has_dynamic_code_filters=bool(state.dynamic_code_parameters),
+    ):
+        return None
+    cte_name = "taxonomy_matched_npi" if state.use_taxonomy_filter else "filtered_npi"
+    return (
+        ep.provider_search_sql.name_driven_npi_page_sql(
+            cte_name,
+            state.address_table_sql,
+            state.provider_npi_sql,
+            state.eligible_address_clauses,
+        ),
+        "ORDER BY fn.npi ASC",
+        hydration_source,
+    )
+
+
 def _build_standard_eligible_npis_sql(
     ctx: ListProvidersContext,
     filters_by_name: Mapping[str, Any],
@@ -645,6 +686,9 @@ def _build_standard_eligible_npis_sql(
             "ORDER BY b.npi",
             hydration_source,
         )
+    name_driven_page = _name_driven_eligible_npis_sql(ctx, filters_by_name, state, hydration_source)
+    if name_driven_page is not None:
+        return name_driven_page
     if (state.use_plan_first_page or state.use_taxonomy_first_page) and access.network_page is None:
         tax_spec = (
             (state.taxonomy_filter, access.taxonomy_code_placeholders, bool(filters_by_name.get("primary_only")))

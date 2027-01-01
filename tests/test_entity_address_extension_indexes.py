@@ -78,3 +78,24 @@ def test_spatial_stage_indexes_start_first():
         {"complete_stage_indexes": True},
     )
     assert {name for name, _statement in statements[:2]} == {"geo_idx", "geo_taxonomy"}
+
+
+def test_service_scored_npi_index_includes_state_name():
+    """Keep state_name in the covering INCLUDE list of service_scored_npi across all builders."""
+    indexes = address.EntityAddressUnified.__my_additional_indexes__
+    scored_index = next(entry for entry in indexes if entry["name"] == "service_scored_npi")
+    assert scored_index["include"] == ("npi", "inferred_npi", "entity_type", "address_key", "state_name")
+
+    staged_by_name = dict(
+        address._stage_index_statements(
+            address.EntityAddressUnified, "index_schema", indexes, {"complete_stage_indexes": True}
+        )
+    )
+    serving_statements, skipped_indexes = address._post_publish_index_plan(
+        "index_schema", "serving", build_concurrently=False
+    )
+    assert "entity_address_unified.service_scored_npi" not in skipped_indexes
+    serving_by_name = dict(serving_statements)
+    expected_include = "INCLUDE (npi, inferred_npi, entity_type, address_key, state_name)"
+    assert expected_include in staged_by_name["service_scored_npi"]
+    assert expected_include in serving_by_name["service_scored_npi"]
