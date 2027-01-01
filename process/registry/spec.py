@@ -125,6 +125,16 @@ class ControlImporterDef:
     expose_function_in_registry: bool = False
 
 
+@dataclass(frozen=True)
+class WorkerSpec:
+    """Control-plane worker specification keyed by queue, class, and importers."""
+
+    queue: str
+    worker_class: str
+    importers: tuple[str, ...]
+    role: str = "start"
+
+
 @dataclass(frozen=True, slots=True)
 class StopCommandDef:
     """Declarative definition for a CLI queue-drain and finalize stop command."""

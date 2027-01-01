@@ -4,15 +4,18 @@
 
 from __future__ import annotations
 
+import importlib
+from collections.abc import Callable
 from typing import Any, Literal
 
 from .catalog import (
     STATE_PROFILE_CANCELABLE_IMPORTERS,
     STATE_PROFILE_JOB_ADAPTERS,
     STATE_PROFILE_PROVIDER_IMPORTERS,
+    WORKER_DEFS,
     WORKER_DEFS_BY_NAME,
 )
-from .spec import ControlImporterDef
+from .spec import ControlImporterDef, WorkerSpec
 
 ImporterFamily = Literal["mrf", "claims", "provider", "pharmacy", "geo", "reference", "other"]
 
@@ -436,3 +439,50 @@ IMPORTER_FAMILY_BY_SLUG: dict[str, str] = {
 def importer_family(importer: str) -> str:
     """Return the logical control-plane family for an importer slug."""
     return IMPORTER_FAMILY_BY_SLUG.get(importer, "other")
+
+
+START_WORKERS: tuple[WorkerSpec, ...] = tuple(
+    WorkerSpec(worker.queue_name, f"process.{worker.class_name}", worker.importers, role=worker.role)
+    for worker in WORKER_DEFS
+    if worker.include_in_control and worker.role == "start"
+)
+
+FINISH_WORKERS: tuple[WorkerSpec, ...] = tuple(
+    WorkerSpec(worker.queue_name, f"process.{worker.class_name}", worker.importers, role=worker.role)
+    for worker in WORKER_DEFS
+    if worker.include_in_control and worker.role == "finish"
+)
+
+CONTROL_WORKERS: tuple[WorkerSpec, ...] = (*START_WORKERS, *FINISH_WORKERS)
+WORKERS_BY_QUEUE: dict[str, WorkerSpec] = {spec.queue: spec for spec in CONTROL_WORKERS}
+WORKERS_BY_CLASS: dict[str, WorkerSpec] = {spec.worker_class: spec for spec in CONTROL_WORKERS}
+
+
+def _build_workers_by_importer_role(workers: tuple[WorkerSpec, ...]) -> dict[tuple[str, str], WorkerSpec]:
+    by_importer_role: dict[tuple[str, str], WorkerSpec] = {}
+    for spec in workers:
+        for importer in spec.importers:
+            by_importer_role.setdefault((importer, spec.role), spec)
+    return by_importer_role
+
+
+WORKERS_BY_IMPORTER_ROLE: dict[tuple[str, str], WorkerSpec] = _build_workers_by_importer_role(CONTROL_WORKERS)
+
+FINISH_FUNCTION_REFS: dict[str, tuple[str, str]] = {
+    "claims-pricing": ("process.claims_pricing", "finish_main"),
+    "claims-procedures": ("process.claims_pricing", "finish_main"),
+    "drug-claims": ("process.drug_claims", "finish_main"),
+    "provider-quality": ("process.provider_quality", "finish_main"),
+    "partd-formulary-network": ("process.partd_formulary_network", "finish_main"),
+    "pharmacy-license": ("process.pharmacy_license", "finish_main"),
+    "mrf": ("process.initial", "finish_main"),
+}
+
+
+def resolve_finish_function(importer: str) -> Callable[..., Any]:
+    """Lazily import and return the control-plane finalize entrypoint for an importer."""
+    ref = FINISH_FUNCTION_REFS.get(importer)
+    if ref is None:
+        raise ValueError(f"importer does not support finalize: {importer}")
+    module_name, attr_name = ref
+    return getattr(importlib.import_module(module_name), attr_name)

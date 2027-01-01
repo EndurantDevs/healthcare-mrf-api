@@ -48,6 +48,7 @@ def test_operator_is_packaged_and_absent_from_ordinary_runtime_paths():
         ROOT / "process" / "__init__.py",
         ROOT / "api" / "control_imports.py",
         ROOT / "api" / "control_workers.py",
+        *sorted((ROOT / "api" / "control").rglob("*.py")),
     ]
     runtime_paths.extend((ROOT / "api" / "endpoint").glob("*.py"))
     forbidden_runtime_names = (

@@ -34,17 +34,26 @@ from process.registry import (
     ALL_STATUS_IDEMPOTENCY_IMPORTERS,
     CANCELABLE_IMPORTERS,
     CONTROL_IMPORTER_DEFS,
+    CONTROL_WORKERS,
     FINISH_CLI_COMMANDS,
+    FINISH_FUNCTION_REFS,
     FINISH_IMPORTERS,
+    FINISH_WORKERS,
     IMPORTER_FAMILY_BY_SLUG,
     PROFILE_IMPORTERS,
     PROFILE_JOB_RESOURCES_BY_WORKER_CLASS,
     PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS,
     START_CLI_COMMANDS,
+    START_WORKERS,
     STOP_COMMAND_DEFS,
     WORKER_DEFS,
     WORKER_DEFS_BY_NAME,
+    WORKERS_BY_CLASS,
+    WORKERS_BY_IMPORTER_ROLE,
+    WORKERS_BY_QUEUE,
+    WorkerSpec,
     lazy_module_proxy,
+    resolve_finish_function,
     state_profile_spec,
 )
 
@@ -294,6 +303,16 @@ def test_control_plane_metadata_derives_from_process_registry(monkeypatch):
     assert control_start_importers == set(control_imports._SINGLE_JOB_ADAPTERS)
     assert set(control_imports._CANCELABLE_IMPORTERS) == set(CANCELABLE_IMPORTERS)
     assert set(control_imports._FINISH_IMPORTERS) == set(FINISH_IMPORTERS)
+    assert set(FINISH_FUNCTION_REFS) == set(FINISH_IMPORTERS)
+    assert control_workers.WorkerSpec is WorkerSpec
+    assert control_workers._START_WORKERS == START_WORKERS
+    assert control_workers._FINISH_WORKERS == FINISH_WORKERS
+    assert control_workers._WORKERS == CONTROL_WORKERS
+    assert control_workers._BY_QUEUE == WORKERS_BY_QUEUE
+    assert control_workers._BY_WORKER_CLASS == WORKERS_BY_CLASS
+    assert control_workers._BY_IMPORTER_ROLE == WORKERS_BY_IMPORTER_ROLE
+    assert WORKERS_BY_IMPORTER_ROLE[("ptg", "start")].worker_class == "process.PTG"
+    assert resolve_finish_function("claims-pricing") is resolve_finish_function("claims-procedures")
     assert control_imports.ALL_STATUS_IDEMPOTENCY_IMPORTERS == ALL_STATUS_IDEMPOTENCY_IMPORTERS
     assert control_imports._PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS == PTG_CONTROL_QUEUE_BY_RESOURCE_CLASS
 

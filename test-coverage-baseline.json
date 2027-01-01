@@ -5,7 +5,7 @@
       "files": [
         "api/__init__.py",
         "api/code_systems.py",
-        "api/control.py",
+        "api/control/__init__.py",
         "api/control_auth.py",
         "api/control_frozen_rate_files.py",
         "api/control_imports.py",
