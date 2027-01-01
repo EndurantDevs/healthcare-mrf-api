@@ -202,8 +202,7 @@ async def _prepare_bytes(payload):
     )
 
 
-async def _copy_batch(driver, schema, names, first_id, last_id, include_base_address_version):
-    candidate = storage_relation(schema, names[0])
+async def _export_batch_bytes(driver, candidate, first_id, last_id, include_base_address_version):
     input_bytes = _BoundedCopyBuffer()
     await driver.copy_from_query(
         f"SELECT {rows.input_projection_sql(include_base_address_version=include_base_address_version)} "
@@ -213,26 +212,107 @@ async def _copy_batch(driver, schema, names, first_id, last_id, include_base_add
         output=input_bytes,
         format="binary",
     )
-    prepared, count = await _prepare_bytes(input_bytes.getvalue())
-    copied = await driver.copy_to_table(names[1], schema_name=schema, source=io.BytesIO(prepared), format="binary")
-    if count != last_id - first_id + 1 or copied != f"COPY {count}":
+    return input_bytes.getvalue()
+
+
+async def _write_prepared_batch(driver, schema, prepared_name, prepared_bytes, count, expected_rows):
+    copied = await driver.copy_to_table(
+        prepared_name, schema_name=schema, source=io.BytesIO(prepared_bytes), format="binary"
+    )
+    if count != expected_rows or copied != f"COPY {count}":
         raise RuntimeError("address row native COPY accounting differs")
+
+
+async def _copy_batch(driver, schema, names, first_id, last_id, include_base_address_version):
+    candidate = storage_relation(schema, names[0])
+    payload = await _export_batch_bytes(driver, candidate, first_id, last_id, include_base_address_version)
+    prepared, count = await _prepare_bytes(payload)
+    await _write_prepared_batch(driver, schema, names[1], prepared, count, last_id - first_id + 1)
+
+
+_DEFAULT_BATCH_END = _batch_end
+_DEFAULT_COPY_BATCH = _copy_batch
+
+
+async def _uniform_batch_ranges(driver, candidate, include_base_address_version):
+    """Return fixed MAX_ROWS ranges when one scan proves every row fits the byte budget."""
+    lengths = _input_lengths(include_base_address_version)
+    probe = await driver.fetchrow(
+        "SELECT COALESCE(max(row_id), 0) AS last_id, "
+        "COALESCE(max(66::bigint + " + "+".join(lengths) + "), 0) AS max_row_bytes, "
+        f"COALESCE(max(GREATEST({','.join(lengths)})), 0) AS max_field_bytes "
+        f"FROM {candidate} b"
+    )
+    if probe is None:
+        return None
+    last_id = int(probe["last_id"] or 0)
+    if last_id <= 0:
+        return 0, []
+    max_row_bytes = int(probe["max_row_bytes"] or 0)
+    max_field_bytes = int(probe["max_field_bytes"] or 0)
+    if max_field_bytes > rows.MAX_FIELD_BYTES:
+        return None
+    budget_bytes = rows.MAX_INPUT_BYTES - 21
+    max_safe_rows = min(rows.MAX_ROWS, budget_bytes // max(66, max_row_bytes))
+    if max_safe_rows < 1 or max_safe_rows * 2 < rows.MAX_ROWS:
+        return None
+    ranges = [(start, min(last_id, start + max_safe_rows - 1)) for start in range(1, last_id + 1, max_safe_rows)]
+    return last_id, ranges
+
+
+async def _fill_uniform_batches_pipelined(driver, schema, names, batch_ranges, include_base_address_version):
+    """Overlap Rust row preparation of batch N with PostgreSQL COPY OUT of batch N+1."""
+    from process.uhc_flex_practitioner_async_safety import drain_operation
+
+    candidate = storage_relation(schema, names[0])
+    pending: tuple[asyncio.Task, int] | None = None
+    try:
+        for first_id, last_id in batch_ranges:
+            await admission.check_owned_storage()
+            payload = await _export_batch_bytes(driver, candidate, first_id, last_id, include_base_address_version)
+            next_task = asyncio.create_task(_prepare_bytes(payload))
+            if pending is not None:
+                prev_task, prev_expected = pending
+                prepared, count = await prev_task
+                await _write_prepared_batch(driver, schema, names[1], prepared, count, prev_expected)
+            pending = (next_task, last_id - first_id + 1)
+        if pending is not None:
+            prev_task, prev_expected = pending
+            prepared, count = await prev_task
+            await _write_prepared_batch(driver, schema, names[1], prepared, count, prev_expected)
+            pending = None
+    finally:
+        if pending is not None and not pending[0].done():
+            pending[0].cancel()
+            await drain_operation(asyncio.gather(pending[0], return_exceptions=True), preserve_cancellation=True)
 
 
 async def _fill_prepared_rows(driver, schema, names, schema_select, include_base_address_version, *, index_sql=None):
     candidate = storage_relation(schema, names[0])
     prepared = storage_relation(schema, names[1])
-    last_id = await driver.fetchval(f"SELECT COALESCE(max(row_id),0) FROM {candidate}")
-    first_id = 1
-    while first_id <= last_id:
-        await admission.check_owned_storage()
-        batch_end = await _batch_end(driver, candidate, first_id, include_base_address_version)
-        if batch_end is None:
-            await driver.execute(f"INSERT INTO {prepared} {schema_select} WHERE s.row_id=$1", first_id)
-            batch_end = first_id
-        else:
-            await _copy_batch(driver, schema, names, first_id, batch_end, include_base_address_version)
-        first_id = batch_end + 1
+    can_pipeline = (
+        _batch_end is _DEFAULT_BATCH_END
+        and _copy_batch is _DEFAULT_COPY_BATCH
+        and callable(getattr(driver, "fetchrow", None))
+        and callable(getattr(driver, "copy_from_query", None))
+        and callable(getattr(driver, "copy_to_table", None))
+    )
+    planned = await _uniform_batch_ranges(driver, candidate, include_base_address_version) if can_pipeline else None
+    if planned is not None:
+        last_id, batch_ranges = planned
+        await _fill_uniform_batches_pipelined(driver, schema, names, batch_ranges, include_base_address_version)
+    else:
+        last_id = await driver.fetchval(f"SELECT COALESCE(max(row_id),0) FROM {candidate}")
+        first_id = 1
+        while first_id <= last_id:
+            await admission.check_owned_storage()
+            batch_end = await _batch_end(driver, candidate, first_id, include_base_address_version)
+            if batch_end is None:
+                await driver.execute(f"INSERT INTO {prepared} {schema_select} WHERE s.row_id=$1", first_id)
+                batch_end = first_id
+            else:
+                await _copy_batch(driver, schema, names, first_id, batch_end, include_base_address_version)
+            first_id = batch_end + 1
     if index_sql is not None:
         await index_sql(f"CREATE UNIQUE INDEX ON {prepared}(row_id)")
     await driver.execute(f"LOCK TABLE {prepared} IN SHARE MODE NOWAIT")

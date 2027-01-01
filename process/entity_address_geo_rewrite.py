@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from db.models.entity_address_unified import EntityAddressUnified, has_supported_address_storage_columns
+from process import address_corroboration_deferred_apply as deferred_apply
 from process import address_corroboration_parallel_io as parallel_io
 from process import address_corroboration_scoring as scoring
 from process import entity_address_post_stage_fast as post_stage_fast
@@ -332,6 +333,8 @@ class _ParallelGeoPlan:
     point_table: str
     snap_id: str
     dependency_bindings: Any
+    deferred_score_table: str | None = None
+    enforce_virtual_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -347,6 +350,8 @@ class GeoProjectionRequest:
     dependency_bindings: Any
     use_ordered_tid: bool = False
     allow_tid_lock: bool = True
+    deferred_score_table: str | None = None
+    enforce_virtual_only: bool = False
 
 
 async def cleanup_parallel_geo_rewrite(
@@ -436,11 +441,48 @@ def _parallel_point_coherence_table_sql(plan: _ParallelGeoPlan) -> str:
     )
 
 
-def _direct_geo_insert_sql(
+def _direct_geo_select_columns_sql(
+    plan: _ParallelGeoPlan,
+    columns: list[str],
+    identity_predicate_sql: str,
+    evidence_source_id_sql: str,
+    *,
+    column_types: dict[str, str] | None = None,
+) -> str:
+    replacement_by_column = {
+        "geo_assurance_version": f"({geo_projection.GEO_ASSURANCE_VERSION})::smallint",
+        "geo_evidence_source_id": f"({evidence_source_id_sql})::smallint",
+        "geo_identity_coherent": f"COALESCE({identity_predicate_sql}, FALSE)::boolean",
+        "geo_point_coherent": "(point_ok.ok IS NOT NULL)::boolean",
+    }
+    apply_virtual = plan.enforce_virtual_only and "is_telehealth_only" in columns
+    projections: list[str] = []
+    for name in columns:
+        col_type = column_types.get(name) if column_types else None
+        if name in replacement_by_column:
+            expr = replacement_by_column[name]
+            projections.append(f'({expr})::{col_type} AS "{name}"' if col_type else f'{expr} AS "{name}"')
+        elif plan.deferred_score_table and name in parallel_io._SCORED_UPDATE_COLUMN_SET:
+            if apply_virtual and name in parallel_io._VIRTUAL_ONLY_SCORE_DEFAULTS:
+                expr = (
+                    f"CASE WHEN COALESCE(target.is_telehealth_only, false) "
+                    f"THEN {parallel_io._VIRTUAL_ONLY_SCORE_DEFAULTS[name]} "
+                    f'WHEN cs.location_key IS NOT NULL THEN cs."{name}" ELSE target."{name}" END'
+                )
+            else:
+                expr = f'CASE WHEN cs.location_key IS NOT NULL THEN cs."{name}" ELSE target."{name}" END'
+            projections.append(f'({expr})::{col_type} AS "{name}"' if col_type else f'{expr} AS "{name}"')
+        else:
+            projections.append(f'target."{name}"')
+    return ", ".join(projections)
+
+
+def _direct_geo_select_sql(
     plan: _ParallelGeoPlan,
     columns: list[str],
     *,
-    ctid_predicate: str | None,
+    ctid_predicate: str | None = None,
+    column_types: dict[str, str] | None = None,
 ) -> str:
     identity_joins_sql, identity_predicate_sql, _point_join_sql = _geo_projection_reference_sql(
         plan.db_schema, dependency_bindings=plan.dependency_bindings
@@ -452,18 +494,19 @@ def _direct_geo_insert_sql(
             "(target.address_source_mask & 4) <> 0 AND (evidence.source_bits & 4) <> 0 AND anchor.npi IS NOT NULL"
         ),
     )
-    replacement_by_column = {
-        "geo_assurance_version": str(geo_projection.GEO_ASSURANCE_VERSION),
-        "geo_evidence_source_id": evidence_source_id_sql,
-        "geo_identity_coherent": f"COALESCE({identity_predicate_sql}, FALSE)",
-        "geo_point_coherent": "(point_ok.ok IS NOT NULL)",
-    }
-    select_sql = ", ".join(replacement_by_column.get(name, f'target."{name}"') for name in columns)
+    select_sql = _direct_geo_select_columns_sql(
+        plan, columns, identity_predicate_sql, evidence_source_id_sql, column_types=column_types
+    )
+    score_join_sql = (
+        f"LEFT JOIN {plan.db_schema}.{plan.deferred_score_table} AS cs ON cs.location_key = target.location_key"
+        if plan.deferred_score_table
+        else ""
+    )
     where_sql = f"WHERE {ctid_predicate}" if ctid_predicate else ""
     return f"""
-    INSERT INTO {plan.db_schema}.{plan.compact_table}
     SELECT {select_sql}
       FROM {plan.db_schema}.{plan.stage_table} AS target
+      {score_join_sql}
       {identity_joins_sql}
       LEFT JOIN LATERAL (
           SELECT 1 AS ok
@@ -489,6 +532,16 @@ def _direct_geo_insert_sql(
       ) AS anchor ON TRUE
       {where_sql}
     """
+
+
+def _direct_geo_insert_sql(
+    plan: _ParallelGeoPlan,
+    columns: list[str],
+    *,
+    ctid_predicate: str | None,
+) -> str:
+    select_stmt = _direct_geo_select_sql(plan, columns, ctid_predicate=ctid_predicate)
+    return f"INSERT INTO {plan.db_schema}.{plan.compact_table}\n{select_stmt}"
 
 
 async def _build_indexed_geo_helper(
@@ -529,17 +582,20 @@ async def _prepare_parallel_geo_helpers(
     database: Any,
     plan: _ParallelGeoPlan,
     cleanup: ParallelGeoRewriteCleanup,
+    *,
+    create_compact: bool = True,
 ) -> None:
-    async with database.acquire_driver() as raw_conn:
-        async with raw_conn.transaction():
-            await raw_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
-            await raw_conn.execute(
-                f"CREATE TABLE {plan.db_schema}.{plan.compact_table} (LIKE {plan.db_schema}.{plan.stage_table} "
-                "INCLUDING ALL EXCLUDING INDEXES) "
-                "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)"
-            )
-        cleanup.compact_table = plan.compact_table
-        cleanup.is_compact_created = True
+    if create_compact:
+        async with database.acquire_driver() as raw_conn:
+            async with raw_conn.transaction():
+                await raw_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
+                await raw_conn.execute(
+                    f"CREATE TABLE {plan.db_schema}.{plan.compact_table} (LIKE {plan.db_schema}.{plan.stage_table} "
+                    "INCLUDING ALL EXCLUDING INDEXES) "
+                    "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)"
+                )
+            cleanup.compact_table = plan.compact_table
+            cleanup.is_compact_created = True
     await _build_indexed_geo_helper(
         database,
         plan.db_schema,
@@ -600,6 +656,97 @@ async def _run_parallel_geo_copy_worker(
                 return parallel_io.parse_insert_count(status)
 
 
+async def _fetch_stage_column_types(database: Any, db_schema: str, stage_table: str) -> dict[str, str]:
+    rows = await database.all(
+        """
+        SELECT a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)
+          FROM pg_catalog.pg_attribute AS a
+          JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+          JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace
+         WHERE n.nspname = :schema AND c.relname = :stage
+           AND a.attnum > 0 AND NOT a.attisdropped
+        """,
+        schema=db_schema,
+        stage=stage_table,
+    )
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+async def _produce_geo_copy_stream(
+    database: Any,
+    select_sql: str,
+    worker_snap_id: str,
+    queue: asyncio.Queue[bytes | BaseException | None],
+) -> None:
+    try:
+        async with database.acquire_driver() as reader_conn:
+            async with reader_conn.transaction(isolation="repeatable_read", readonly=True):
+                await reader_conn.execute(f"SET TRANSACTION SNAPSHOT '{worker_snap_id}'")
+                await reader_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
+                await reader_conn.execute("SET LOCAL max_parallel_workers_per_gather = 8")
+                await reader_conn.execute("SET LOCAL work_mem = '512MB'")
+                await reader_conn.execute("SET LOCAL enable_mergejoin = off")
+                await reader_conn.execute("SET LOCAL jit = off")
+                await reader_conn.copy_from_query(select_sql, output=queue.put, format="binary")
+    except Exception as exc:
+        await queue.put(exc)
+        raise
+    await queue.put(None)
+
+
+async def _iter_geo_copy_chunks(queue: asyncio.Queue[bytes | BaseException | None]):
+    while True:
+        item = await queue.get()
+        if item is None:
+            return
+        if isinstance(item, BaseException):
+            raise item
+        yield item
+
+
+async def _copy_geo_stage_frozen(
+    database: Any,
+    plan: _ParallelGeoPlan,
+    columns: list[str],
+    worker_snap_id: str,
+    cleanup: ParallelGeoRewriteCleanup,
+) -> int:
+    """Stream parallel-projected rows into a fresh LOGGED heap via binary COPY FREEZE (0 hint-bit WAL)."""
+    column_types = await _fetch_stage_column_types(database, plan.db_schema, plan.stage_table)
+    select_sql = _direct_geo_select_sql(plan, columns, column_types=column_types)
+    queue: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue(maxsize=16)
+    producer_task = asyncio.create_task(_produce_geo_copy_stream(database, select_sql, worker_snap_id, queue))
+    try:
+        async with database.acquire_driver() as writer_conn:
+            async with writer_conn.transaction():
+                await writer_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
+                await writer_conn.execute("SET LOCAL synchronous_commit = off")
+                await writer_conn.execute(
+                    f"CREATE TABLE {plan.db_schema}.{plan.compact_table} (LIKE {plan.db_schema}.{plan.stage_table} "
+                    "INCLUDING ALL EXCLUDING INDEXES) "
+                    "WITH (autovacuum_enabled = false, toast.autovacuum_enabled = false)"
+                )
+                status = await writer_conn.copy_to_table(
+                    plan.compact_table,
+                    schema_name=plan.db_schema,
+                    columns=columns,
+                    source=_iter_geo_copy_chunks(queue),
+                    format="binary",
+                    freeze=True,
+                )
+        await producer_task
+        cleanup.compact_table = plan.compact_table
+        cleanup.is_compact_created = True
+        return parallel_io.parse_copy_count(status)
+    except BaseException:
+        if not producer_task.done():
+            producer_task.cancel()
+        while not queue.empty():
+            queue.get_nowait()
+        await drain_operation(asyncio.gather(producer_task, return_exceptions=True), preserve_cancellation=True)
+        raise
+
+
 async def _finalize_and_validate_compact_geo(
     database: Any,
     db_schema: str,
@@ -610,7 +757,7 @@ async def _finalize_and_validate_compact_geo(
     async with database.acquire_driver() as raw_conn:
         async with raw_conn.transaction():
             await raw_conn.execute(f"SET LOCAL lock_timeout = '{_GEO_WORKER_LOCK_TIMEOUT}'")
-            await raw_conn.execute("SET LOCAL maintenance_work_mem = '4GB'")
+            await raw_conn.execute("SET LOCAL maintenance_work_mem = '6GB'")
             await raw_conn.execute("SET LOCAL max_parallel_maintenance_workers = 4")
             await raw_conn.execute("SET LOCAL synchronous_commit = on")
             await raw_conn.execute(f"ALTER TABLE {db_schema}.{compact_table} ADD PRIMARY KEY (location_key)")
@@ -727,6 +874,36 @@ async def _probe_parallel_geo_eligibility(
     return list(columns), total_pages, snap_id, stage_rows
 
 
+async def _execute_parallel_geo_copy(
+    database: Any,
+    plan: _ParallelGeoPlan,
+    columns: list[str],
+    *,
+    total_pages: int,
+    available_workers: int,
+    cleanup: ParallelGeoRewriteCleanup,
+) -> int:
+    use_frozen_copy = available_workers >= 2
+    await _prepare_parallel_geo_helpers(database, plan, cleanup, create_compact=not use_frozen_copy)
+    worker_snap_id = await _export_validated_snapshot(database)
+    if use_frozen_copy:
+        return await _copy_geo_stage_frozen(database, plan, columns, worker_snap_id, cleanup)
+    worker_count = max(1, min(available_workers, total_pages))
+    semaphore = asyncio.Semaphore(worker_count)
+    worker_counts = await _gather_and_drain(
+        [
+            _run_parallel_geo_copy_worker(
+                database,
+                _direct_geo_insert_sql(plan, columns, ctid_predicate=parallel_io.ctid_predicate_sql("target", sp, ep)),
+                worker_snap_id,
+                semaphore,
+            )
+            for sp, ep in parallel_io.ctid_page_ranges(total_pages, worker_count)
+        ]
+    )
+    return sum(worker_counts)
+
+
 async def project_geo_assurance_parallel(
     database: Any,
     db_schema: str,
@@ -734,19 +911,22 @@ async def project_geo_assurance_parallel(
     *,
     dependency_bindings,
     cleanup: ParallelGeoRewriteCleanup,
+    deferred_score_table: str | None = None,
+    enforce_virtual_only: bool = False,
 ) -> tuple[int, int, int, str] | None:
-    """Classify and copy a fresh unprojected stage in parallel directly into durable compact storage."""
+    """Classify and copy a fresh unprojected stage directly into frozen durable compact storage."""
     if getattr(database, "engine", None) is None or not callable(getattr(database, "acquire_driver", None)):
         return None
-    requested_workers = max(1, min(16, _DEFAULT_PARALLEL_GEO_WORKERS))
     available_workers = min(
-        parallel_io._pool_worker_budget(database, requested_workers),
+        parallel_io._pool_worker_budget(database, max(1, min(16, _DEFAULT_PARALLEL_GEO_WORKERS))),
         parallel_io._available_pool_connections(database),
     )
     if available_workers < 1:
         return None
     scoring._validate_identifier(db_schema, "schema")
     scoring._validate_identifier(stage_table, "stage_table")
+    if deferred_score_table:
+        scoring._validate_identifier(deferred_score_table, "deferred_score_table")
     probed = await _probe_parallel_geo_eligibility(database, db_schema, stage_table)
     if probed is None:
         return None
@@ -762,23 +942,15 @@ async def project_geo_assurance_parallel(
         f"geo_pt_{suffix}",
         snap_id,
         dependency_bindings,
+        deferred_score_table=deferred_score_table,
+        enforce_virtual_only=enforce_virtual_only,
     )
-    await _prepare_parallel_geo_helpers(database, plan, cleanup)
-    worker_snap_id = await _export_validated_snapshot(database)
-    worker_count = max(1, min(available_workers, total_pages))
-    semaphore = asyncio.Semaphore(worker_count)
-    worker_counts = await _gather_and_drain(
-        [
-            _run_parallel_geo_copy_worker(
-                database,
-                _direct_geo_insert_sql(plan, columns, ctid_predicate=parallel_io.ctid_predicate_sql("target", sp, ep)),
-                worker_snap_id,
-                semaphore,
-            )
-            for sp, ep in parallel_io.ctid_page_ranges(total_pages, worker_count)
-        ]
+    if deferred_score_table:
+        cleanup.temp_tables.append(deferred_score_table)
+    copied_rows = await _execute_parallel_geo_copy(
+        database, plan, columns, total_pages=total_pages, available_workers=available_workers, cleanup=cleanup
     )
-    if sum(worker_counts) != stage_rows:
+    if copied_rows != stage_rows:
         raise RuntimeError("Geo assurance copy did not cover the full stage")
     projected_rows, invalid_rows = await _finalize_and_validate_compact_geo(
         database, db_schema, plan.compact_table, stage_rows
@@ -1069,12 +1241,23 @@ async def execute_geo_projection_or_parallel(
             request.stage_table,
             dependency_bindings=request.dependency_bindings,
             cleanup=cleanup,
+            deferred_score_table=request.deferred_score_table,
+            enforce_virtual_only=request.enforce_virtual_only,
         )
         if request.is_rewrite and request.can_parallel_geo
         else None
     )
     if parallel_result is not None:
         return (*parallel_result, True)
+    if request.deferred_score_table:
+        await deferred_apply.apply_deferred_score_table(
+            native.db,
+            request.db_schema,
+            request.stage_table,
+            request.deferred_score_table,
+            enforce_virtual_only=request.enforce_virtual_only,
+            cleanup_temp_tables=cleanup.temp_tables,
+        )
     use_ordered_tid = request.use_ordered_tid or (
         request.allow_tid_lock
         and not request.is_rewrite

@@ -411,3 +411,48 @@ fn rejects_bad_framing_limits_and_duplicate_ordinals_atomically() {
     invalid_utf8.splice(33..37, [0, 0, 0, 1, 0xff]);
     assert!(prepare_entity_address_rows(&invalid_utf8).is_err());
 }
+
+#[test]
+fn parallel_rayon_encoding_matches_sequential_bytes_identically() {
+    let sample_fields = [
+        Some("Dr. Jane Doe"),
+        Some("individual"),
+        Some("primary"),
+        Some("v2"),
+        Some("100 Main St."),
+        Some("Ste 200"),
+        Some("Austin"),
+        Some("tx"),
+        Some("78701-1234"),
+        Some("US"),
+        Some("(512) 555-0102 x42"),
+        Some("512-555-0199"),
+        Some("ChIJ123"),
+    ];
+    let rows: Vec<(i64, [Option<&str>; 13])> = (1..=2_500i64)
+        .map(|id| {
+            (
+                id,
+                if id % 17 == 0 {
+                    [None; 13]
+                } else {
+                    sample_fields
+                },
+            )
+        })
+        .collect();
+    let encoded_input = input(&rows);
+    let parallel = prepare_entity_address_rows(&encoded_input).unwrap();
+    assert_eq!(parallel.row_count, 2_500);
+    let parsed = parse_copy_rows(&encoded_input).unwrap();
+    let mut sequential = Vec::with_capacity(parallel.copy_bytes.len());
+    sequential.extend_from_slice(COPY_HEADER);
+    let mut scratch = String::with_capacity(256);
+    for (ordinal, fields) in parsed {
+        sequential.extend_from_slice(&OUTPUT_WIDTH.to_be_bytes());
+        append_field(&mut sequential, Some(ordinal)).unwrap();
+        encode_prepared_fields(&mut sequential, &mut scratch, fields).unwrap();
+    }
+    sequential.extend_from_slice(&(-1i16).to_be_bytes());
+    assert_eq!(parallel.copy_bytes, sequential);
+}

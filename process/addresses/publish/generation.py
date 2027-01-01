@@ -263,18 +263,55 @@ async def _resolve_stage_and_live_counts(plan: _PublishGenerationPlan) -> tuple[
     return stage_rows, previous_rows
 
 
+def _skipped_publish_metrics(plan: _PublishGenerationPlan, stage_rows: int) -> dict[str, Any]:
+    context = plan.context
+    return {
+        "rows": stage_rows,
+        "publish_skipped": True,
+        "refresh_mode": context.get("refresh_mode") or ENTITY_ADDRESS_REFRESH_MODE_FULL,
+        "partial_provider_directory_affected_groups": int(
+            context.get("partial_provider_directory_affected_groups") or 0
+        ),
+        "partial_provider_directory_patched_rows": int(context.get("partial_provider_directory_patched_rows") or 0),
+        "partial_provider_directory_replacement_publish": bool(
+            context.get("partial_provider_directory_replacement_publish")
+        ),
+        "partial_provider_directory_unaffected_live_rows_copied": int(
+            context.get("partial_provider_directory_unaffected_live_rows_copied") or 0
+        ),
+        "partial_provider_directory_affected_stage_rows_copied": int(
+            context.get("partial_provider_directory_affected_stage_rows_copied") or 0
+        ),
+        "partial_provider_directory_affected_live_locations": int(
+            context.get("partial_provider_directory_affected_live_locations") or 0
+        ),
+        "npi_rows": int(context.get("npi_rows") or 0),
+        "inferred_rows": int(context.get("inferred_rows") or 0),
+        "multi_source_rows": int(context.get("multi_source_rows") or 0),
+        "support_counts": context.get("support_counts") or {},
+        "serving_only_refresh": plan.serving_only_refresh,
+        "support_stage_skipped": bool(context.get("support_stage_skipped")),
+        **unified_override("_runtime_config_metrics", runtime_config_metrics)(context),
+        "publish_validation": {},
+        "phase_timings": context.get("phase_timings") or {},
+        "skipped_stage_indexes": context.get("skipped_stage_indexes") or [],
+    }
+
+
 async def _handle_skipped_publish(plan: _PublishGenerationPlan, stage_rows: int) -> None:
+    """Drop staged artifacts including deferred score tables and record a skipped publish run."""
     drop_artifacts_fn = unified_override("_drop_stage_artifacts", drop_stage_artifacts)
     mark_run = unified_override("mark_control_run", mark_control_run)
     print_time = unified_override("print_time_info", print_time_info)
     context = plan.context
     context["publish_validation"] = {}
     unified_logger().info("EntityAddressUnified publish skipped: staged rows=%d", stage_rows)
+    deferred_scores = str(context.pop("deferred_corroboration_score_table", "") or "").strip()
     await drop_artifacts_fn(
         plan.db_schema,
         plan.stage_cls,
         plan.support_stage_class_map,
-        extra_tables=[plan.affected_group_table, plan.affected_live_location_table],
+        extra_tables=[plan.affected_group_table, plan.affected_live_location_table, deferred_scores],
     )
     await mark_run(
         plan.run_id,
@@ -289,37 +326,7 @@ async def _handle_skipped_publish(plan: _PublishGenerationPlan, stage_rows: int)
             "message": "staged; publish skipped",
             "phase": "entity-address-unified staged",
         },
-        metrics={
-            "rows": stage_rows,
-            "publish_skipped": True,
-            "refresh_mode": context.get("refresh_mode") or ENTITY_ADDRESS_REFRESH_MODE_FULL,
-            "partial_provider_directory_affected_groups": int(
-                context.get("partial_provider_directory_affected_groups") or 0
-            ),
-            "partial_provider_directory_patched_rows": int(context.get("partial_provider_directory_patched_rows") or 0),
-            "partial_provider_directory_replacement_publish": bool(
-                context.get("partial_provider_directory_replacement_publish")
-            ),
-            "partial_provider_directory_unaffected_live_rows_copied": int(
-                context.get("partial_provider_directory_unaffected_live_rows_copied") or 0
-            ),
-            "partial_provider_directory_affected_stage_rows_copied": int(
-                context.get("partial_provider_directory_affected_stage_rows_copied") or 0
-            ),
-            "partial_provider_directory_affected_live_locations": int(
-                context.get("partial_provider_directory_affected_live_locations") or 0
-            ),
-            "npi_rows": int(context.get("npi_rows") or 0),
-            "inferred_rows": int(context.get("inferred_rows") or 0),
-            "multi_source_rows": int(context.get("multi_source_rows") or 0),
-            "support_counts": context.get("support_counts") or {},
-            "serving_only_refresh": plan.serving_only_refresh,
-            "support_stage_skipped": bool(context.get("support_stage_skipped")),
-            **unified_override("_runtime_config_metrics", runtime_config_metrics)(context),
-            "publish_validation": {},
-            "phase_timings": context.get("phase_timings") or {},
-            "skipped_stage_indexes": context.get("skipped_stage_indexes") or [],
-        },
+        metrics=_skipped_publish_metrics(plan, stage_rows),
     )
     print_time(context.get("start"))
 

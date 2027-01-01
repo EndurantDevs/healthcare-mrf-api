@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from db.models import db as default_db
+from process import address_corroboration_deferred_apply as deferred_apply
 from process import entity_address_candidate_preparation as candidate_preparation
 from process import entity_address_geo_rewrite as geo_rewrite
 from process import entity_address_post_stage_fast as post_stage_fast
@@ -343,6 +344,10 @@ async def _execute_locked_geo_projection(
         and not projection_input.force
         and await can_rewrite_fn(projection_input.db_schema, projection_input.stage_table, context)
     )
+    deferred_score_table = (
+        str(context.get("deferred_corroboration_score_table") or "").strip() or None if context else None
+    )
+    enforce_virtual_only = bool(context.get("deferred_corroboration_enforce_virtual_only")) if context else False
     req = geo_rewrite.GeoProjectionRequest(
         projection_input.db_schema,
         projection_input.stage_table,
@@ -352,6 +357,8 @@ async def _execute_locked_geo_projection(
         projection_input.binding_options,
         projection_input.dependency_bindings,
         allow_tid_lock=not projection_input.has_outer_transaction,
+        deferred_score_table=deferred_score_table,
+        enforce_virtual_only=enforce_virtual_only,
     )
     projection_outcome = await geo_rewrite.execute_geo_projection_or_parallel(native_mod, req, geo_cleanup)
     candidate_geo_version = await geo_rewrite.record_geo_projection_receipt(
@@ -412,6 +419,8 @@ async def project_geo_assurance_transaction(
         geo_cleanup.is_committed = True
     finally:
         await geo_rewrite.cleanup_parallel_geo_rewrite(database, db_schema, geo_cleanup)
+        for dropped_table in geo_cleanup.temp_tables:
+            deferred_apply.retire_deferred_score_owner(db_schema, dropped_table, context)
     record_geo_projection_context(context, changed_rows=changed_rows, is_direct_logged=projected_table != stage_table)
     return projected_rows, invalid_rows, candidate_geo_version, True
 

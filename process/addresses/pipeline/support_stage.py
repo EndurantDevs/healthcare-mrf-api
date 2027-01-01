@@ -19,7 +19,7 @@ from db.models import (
 from db.models import db as default_db
 from process import entity_address_batch as address_batches
 from process import entity_address_preparation_admission as preparation_admission
-from process.addresses.compat import unified_override
+from process.addresses.compat import unified_module, unified_override
 from process.addresses.constants import (
     DEFAULT_BUILD_CODE_BRIDGES,
     DEFAULT_BUILD_FACILITY_CANDIDATES,
@@ -34,6 +34,7 @@ from process.addresses.constants import (
     _SupportStagePlan,
     _SupportStageStatement,
 )
+from process.addresses.pipeline import evidence_fast
 from process.addresses.pipeline.support_sql import (
     copy_unaffected_bridge_rows_sql,
     evidence_from_raw_sql,
@@ -272,11 +273,13 @@ def support_stage_statements(
             truncate_support_stage_sql(db_schema, context.stage_table_map),
             parallel=False,
         ),
-        _SupportStageStatement("evidence", support_stage_evidence_sql(context)),
     ]
+    if EntityAddressEvidence in context.stage_table_map:
+        statements.append(_SupportStageStatement("evidence", support_stage_evidence_sql(context)))
     statements.extend(facility_candidate_stage_statements(context))
     for spec in support_bridge_specs(context):
-        statements.extend(support_bridge_stage_statements(context, spec))
+        if spec.model in context.stage_table_map:
+            statements.extend(support_bridge_stage_statements(context, spec))
     return statements
 
 
@@ -384,6 +387,123 @@ async def run_support_stage_batch(
             raise outcome
 
 
+def _filter_prepopulated_evidence_statements(
+    statements: list[_SupportStageStatement],
+    db_schema: str,
+    stage_classes: dict[Any, Any],
+    *,
+    skip_evidence: bool,
+) -> list[_SupportStageStatement]:
+    if not skip_evidence:
+        return statements
+    remaining_table_by_model = {
+        model: stage_cls.__tablename__
+        for model, stage_cls in stage_classes.items()
+        if model is not EntityAddressEvidence
+    }
+    filtered_statements: list[_SupportStageStatement] = []
+    for stmt in statements:
+        if stmt.label == "evidence":
+            continue
+        if stmt.label == "support tables":
+            if remaining_table_by_model:
+                filtered_statements.append(
+                    _SupportStageStatement(
+                        "support tables",
+                        truncate_support_stage_sql(db_schema, remaining_table_by_model),
+                        parallel=False,
+                    )
+                )
+            continue
+        filtered_statements.append(stmt)
+    return filtered_statements
+
+
+_BRIDGE_LABEL_MODEL_MAP: dict[str, Any] = {
+    "plan bridge": EntityAddressPlanBridge,
+    "network bridge": EntityAddressNetworkBridge,
+    "procedure bridge": EntityAddressProcedureBridge,
+    "medication bridge": EntityAddressMedicationBridge,
+}
+
+
+async def _filter_empty_bridge_statements(
+    database: Any,
+    db_schema: str,
+    stage_table: str,
+    statements: list[_SupportStageStatement],
+    *,
+    is_partial: bool,
+) -> list[_SupportStageStatement]:
+    """Skip non-partial bridge INSERT scans when a cheap EXISTS probe proves the array is empty."""
+    if is_partial or getattr(database, "engine", None) is None:
+        return statements
+    empty_models: set[Any] = set()
+    probed_models: set[Any] = set()
+    for stmt in statements:
+        base_label = stmt.label.split(" shard ")[0]
+        model = _BRIDGE_LABEL_MODEL_MAP.get(base_label)
+        if model is None or model in probed_models:
+            continue
+        probed_models.add(model)
+        probe_sql = evidence_fast.bridge_non_empty_probe_sql(db_schema, stage_table, model)
+        if probe_sql is None:
+            continue
+        has_rows = bool(await preparation_admission.read_scalar(database, probe_sql))
+        if not has_rows:
+            empty_models.add(model)
+    if not empty_models:
+        return statements
+    return [
+        stmt for stmt in statements if _BRIDGE_LABEL_MODEL_MAP.get(stmt.label.split(" shard ")[0]) not in empty_models
+    ]
+
+
+async def _prepare_support_statements(
+    db_schema: str,
+    stage_table: str,
+    stage_classes: dict[Any, Any],
+    plan: _SupportStagePlan,
+    phase_context: dict[str, Any],
+    database: Any,
+) -> list[_SupportStageStatement]:
+    """Filter pre-populated evidence, run parallel evidence when eligible, and prune empty bridges."""
+    statements_fn = unified_override("_support_stage_statements", support_stage_statements)
+    is_evidence_prepopulated = bool(phase_context.get("evidence_stage_prepopulated"))
+    statements = _filter_prepopulated_evidence_statements(
+        statements_fn(db_schema, stage_table, stage_classes, plan=plan),
+        db_schema,
+        stage_classes,
+        skip_evidence=is_evidence_prepopulated,
+    )
+    if not is_evidence_prepopulated and plan.raw_table and EntityAddressEvidence in stage_classes:
+        parallel_evidence_rows = await evidence_fast.populate_evidence_parallel(
+            unified_module(),
+            evidence_fast.ParallelEvidencePlan(
+                db_schema=db_schema,
+                evidence_stage_table=stage_classes[EntityAddressEvidence].__tablename__,
+                raw_table=plan.raw_table,
+                source_run_id=plan.source_run_id,
+                node_id=plan.node_id,
+            ),
+            context=phase_context,
+        )
+        if parallel_evidence_rows is not None:
+            statements = _filter_prepopulated_evidence_statements(
+                statements,
+                db_schema,
+                stage_classes,
+                skip_evidence=True,
+            )
+    return await _filter_empty_bridge_statements(
+        database,
+        db_schema,
+        stage_table,
+        statements,
+        is_partial=bool(plan.affected_group_table),
+    )
+
+
 async def populate_support_stage_tables(
     db_schema: str,
     stage_table: str,
@@ -395,11 +515,10 @@ async def populate_support_stage_tables(
 ) -> dict[str, int]:
     """Populate support stages with bounded parallel execution."""
     phase_context = context if context is not None else {}
-    statements_fn = unified_override("_support_stage_statements", support_stage_statements)
     env_int_fn = unified_override("_env_int", env_int)
     default_concurrency = unified_override("DEFAULT_SUPPORT_STAGE_CONCURRENCY", DEFAULT_SUPPORT_STAGE_CONCURRENCY)
     database = unified_override("db", default_db)
-    statements = statements_fn(db_schema, stage_table, stage_classes, plan=plan)
+    statements = await _prepare_support_statements(db_schema, stage_table, stage_classes, plan, phase_context, database)
     support_concurrency = min(
         env_int_fn(
             "HLTHPRT_ENTITY_ADDRESS_UNIFIED_SUPPORT_CONCURRENCY",
@@ -427,6 +546,8 @@ async def populate_support_stage_tables(
     await run_support_stage_batch(progress, parallel_items)
     row_count_map: dict[str, int] = {}
     for model, stage_cls in stage_classes.items():
+        if model is EntityAddressEvidence and phase_context.get("evidence_stage_prepopulated"):
+            continue
         row_count_map[model.__tablename__] = int(
             await preparation_admission.read_scalar(
                 database, f"SELECT COUNT(*) FROM {db_schema}.{stage_cls.__tablename__};"

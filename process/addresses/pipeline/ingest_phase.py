@@ -11,6 +11,7 @@ from db.models import db as default_db
 from process import entity_address_aggregation_batch as aggregate_batches
 from process import entity_address_archive_fill as archive_fill
 from process import entity_address_batch as address_batches
+from process import entity_address_post_stage_fast as post_stage_fast
 from process import entity_address_preparation_admission as preparation_admission
 from process import entity_address_publish_validation as _publish_guard
 from process.addresses.compat import unified_module, unified_override
@@ -373,6 +374,56 @@ async def _run_enrich_shard_wave(
     await address_batches.gather(*(_enrich_shard(low, high) for low, high in checksum_ranges))
 
 
+async def _has_built_raw_indexes_parallel(
+    state: PipelineRunState,
+    raw_table: str,
+    group_index_sql: str,
+) -> bool:
+    """Build raw group and location_key indexes concurrently on ordinary live runs."""
+    native_mod = unified_module()
+    if state.serving_only_refresh or not post_stage_fast._can_use_fast_post_stage(native_mod):
+        return False
+    location_index_sql = (
+        f"CREATE INDEX IF NOT EXISTS {stage_index_name(raw_table, 'location_key')} "
+        f"ON {state.db_schema}.{raw_table} (location_key);"
+    )
+    index_settings = (("maintenance_work_mem", "4GB"), ("max_parallel_maintenance_workers", "4"))
+
+    async def _run_raw_index(statement: str, phase: str, message: str, done: int) -> None:
+        await invoke_sql_phase(
+            statement,
+            context=state.context,
+            phase=phase,
+            progress=SqlPhaseProgress(
+                run_id=state.run_id,
+                unit="indexes",
+                done=done,
+                total=2,
+                message=message,
+                emit_start=True,
+                emit_done=True,
+            ),
+            execute=lambda stmt: preparation_admission.tuned_status(stmt, statement_settings=index_settings),
+        )
+
+    state.context["raw_location_key_index_skipped"] = False
+    await address_batches.gather(
+        _run_raw_index(
+            group_index_sql,
+            "entity-address-unified indexing raw groups",
+            "indexing raw entity/location groups",
+            0,
+        ),
+        _run_raw_index(
+            location_index_sql,
+            "entity-address-unified indexing raw location keys",
+            "indexing raw location keys",
+            1,
+        ),
+    )
+    return True
+
+
 async def _index_and_materialize_raw_stage(
     state: PipelineRunState,
     raw_table: str,
@@ -407,22 +458,31 @@ async def _index_and_materialize_raw_stage(
             phase="entity-address-unified preparing raw group index",
         )
     group_index_fn = unified_override("_raw_aggregate_group_index_sql", raw_aggregate_group_index_sql)
-    await _run_sql_step(
-        state,
-        group_index_fn(
-            state.db_schema,
-            raw_table,
-            aggregate_shards=aggregate_shards,
-            is_address_canon_available=state.is_address_canon_available,
-            inline_source_evidence=state.include_inline_source_evidence,
-        ),
-        "entity-address-unified indexing raw groups",
-        "indexes",
-        "indexing raw entity/location groups",
-        done=0,
-        total=2,
+    group_index_sql = group_index_fn(
+        state.db_schema,
+        raw_table,
+        aggregate_shards=aggregate_shards,
+        is_address_canon_available=state.is_address_canon_available,
+        inline_source_evidence=state.include_inline_source_evidence,
     )
-    await _finish_raw_stage_aggregation(state, raw_table, aggregate_shards, aggregate_concurrency)
+    has_built_parallel = await _has_built_raw_indexes_parallel(state, raw_table, group_index_sql)
+    if not has_built_parallel:
+        await _run_sql_step(
+            state,
+            group_index_sql,
+            "entity-address-unified indexing raw groups",
+            "indexes",
+            "indexing raw entity/location groups",
+            done=0,
+            total=2,
+        )
+    await _finish_raw_stage_aggregation(
+        state,
+        raw_table,
+        aggregate_shards,
+        aggregate_concurrency,
+        has_location_key_index=has_built_parallel,
+    )
 
 
 async def _finish_raw_stage_aggregation(
@@ -430,10 +490,12 @@ async def _finish_raw_stage_aggregation(
     raw_table: str,
     aggregate_shards: int,
     aggregate_concurrency: int,
+    *,
+    has_location_key_index: bool = False,
 ) -> None:
     if state.serving_only_refresh:
         state.context["raw_location_key_index_skipped"] = True
-    else:
+    elif not has_location_key_index:
         state.context["raw_location_key_index_skipped"] = False
         await _run_sql_step(
             state,
