@@ -235,10 +235,16 @@ def test_candidate_and_zcta_sql_deduplicate_taxonomy_and_use_matched_zips():
     assert _can_use_zcta_reverse_npi_scan(query_ctx) is True
     zcta_sql = _membership_zcta_npi_sql(query_ctx)
     assert "ST_XMin" in zcta_sql and "ST_Centroid" not in zcta_sql
-    assert "zip_rank <= 12" in zcta_sql
+    assert "zip_candidates AS MATERIALIZED" in zcta_sql
     assert "ARRAY_AGG(DISTINCT zin.zip5) AS matched_zips" in zcta_sql
     assert "addr.zip5 = ANY(c.matched_zips)" in zcta_sql
-    assert zcta_sql.count("mrf.npi_taxonomy") == 2  # once in ring1_candidates, once in ring2_candidates, 0 in LATERAL
+    assert zcta_sql.count("mrf.npi_taxonomy") == 1  # single-ring filtered ZCTA scans taxonomy once
+
+    unfiltered_ctx = replace(query_ctx, provider_filter_sql="TRUE")
+    unfiltered_zcta_sql = _membership_zcta_npi_sql(unfiltered_ctx)
+    assert "zip_rank <= 12" in unfiltered_zcta_sql
+    assert "ring1_distinct AS MATERIALIZED" in unfiltered_zcta_sql
+    assert "ring2_distinct AS MATERIALIZED" in unfiltered_zcta_sql
 
     cand_ctx = replace(query_ctx, parameter_map={"candidate_npis": [1001], "geo_min_lat": 41.5})
     cand_sql = _membership_candidate_npi_sql(cand_ctx)
@@ -677,10 +683,11 @@ async def test_direct_tier3_uses_meet_in_the_middle_for_dense_groups(monkeypatch
     monkeypatch.setattr(serving, "load_v4_relation_manifest", _load_dense_manifest)
     monkeypatch.setattr(tier3, "lookup_v4_relation_members", _fake_lookup_mitm)
     monkeypatch.setattr(tier3, "v4_npi_keys_for_values", AsyncMock(return_value={1000000999: 7}))
-    state_dense = _tier3_test_state({sid_a: 6000, sid_b: 5000}, max_members=100_000)
+    state_dense = _tier3_test_state({sid_a: 15_000, sid_b: 12_000}, max_members=100_000)
+    state_dense.tier3_forward_probed_members = tier3._DENSE_FORWARD_TIER3_MEMBER_CAP
     rate_rows = [
-        {"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 6000},
-        {"provider_set_global_id_128": sid_b, "_ptg_provider_set_key": 2, "provider_count": 5000},
+        {"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 15_000},
+        {"provider_set_global_id_128": sid_b, "_ptg_provider_set_key": 2, "provider_count": 12_000},
     ]
     callbacks = tier3._Tier3PageCallbacks(
         bounded_reverse_fn=AsyncMock(return_value=((1000000999,), True)),
@@ -715,8 +722,8 @@ def test_oversized_code_filter_skip_bounds_and_zcta_sql_rewrites(monkeypatch):
         maximum_graph_batches=32,
         scan_budget=ForwardReadBudget(maximum_fragments=256, maximum_raw_payload_bytes=4 * 1024 * 1024),
     )
-    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), tuple(range(1, 192)), budget, fwd_limits) is True
-    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), tuple(range(1, 300)), budget, fwd_limits) is False
+    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), tuple(range(1, 300)), budget, fwd_limits) is True
+    assert geo_rates._can_skip_oversized_code_filter(tables, (10,), tuple(range(1, 6_602)), budget, fwd_limits) is False
     scattered_sets = tuple(i * 1024 for i in range(1, 80))
     assert geo_rates._can_skip_oversized_code_filter(tables, (10,), scattered_sets, budget, fwd_limits) is False
 
@@ -930,3 +937,239 @@ async def test_tier3_respects_candidate_budget_for_batch_and_reverse_probe(monke
     assert scope is not None and scope[1] is False
     assert reverse_limits == [2000]
     assert ctx_state.budget.maximum_candidate_members - ctx_state.budget.candidate_members == 799
+
+
+def test_fenced_bbox_prepends_subplan_free_conjunct_and_filtered_zcta_splits_nppes():
+    """Fenced address filter prepends a top-level bbox conjunct and filtered ZCTA splits NPPES assurance."""
+    from api.ptg_serving.address import provenance as prov
+    from api.ptg_serving.address.models import _ptg2_geo_dwithin_sql
+
+    dwithin_sql = _ptg2_geo_dwithin_sql("addr.lat", "addr.long")
+    location_sql = geo_policy.provider_address_location_filter_sql(
+        "addr",
+        schema_name="mrf",
+        exact_zip_predicate="addr.zip5 = :zip5",
+        radius_predicates=["addr.lat IS NOT NULL", "addr.long IS NOT NULL", dwithin_sql],
+    )
+    assert location_sql is not None
+    validity = geo_projection.GeoProjectionValidity("mrf", state_valid=True, point_valid=True, npi_valid=True)
+    token = geo_projection.set_geo_projection_validity(validity)
+    try:
+        assured_sql = geo_projection.projected_assured_address_sql("addr", schema_name="mrf")
+        assert assured_sql is not None
+        qc = _MembershipLocationQuery(
+            address_table="mrf.entity_address_unified",
+            npi_scope_table="mrf.ptg2_v4_npi_scope",
+            filter_sql=location_sql,
+            parameter_map={"zip5": "60601", "geo_min_lat": 41.5, "geo_radius_miles": 25.0},
+            distance_sql="0.0",
+            knn_order_sql=None,
+            address_assurance_sql=assured_sql,
+            address_filter_sql=f"addr.type IN ('primary', 'secondary', 'practice', 'site') AND {location_sql}",
+            provider_filter_sql="addr.npi IN (SELECT npi FROM mrf.npi_taxonomy)",
+            zcta_relation_sql="tiger.zcta5",
+            address_only_filter_sql=f"addr.type IN ('primary', 'secondary', 'practice', 'site') AND {location_sql}",
+            has_spatial_identity_coherence=True,
+        )
+        fenced = prov._fenced_bbox_address_filter_sql(qc)
+        assert fenced.startswith("(((addr.zip5 = :zip5 AND addr.lat IS NULL AND addr.long IS NULL) OR ")
+        assert f"(SELECT {dwithin_sql} OFFSET 0)" in fenced
+        zcta_sql = prov._membership_zcta_npi_sql(qc)
+        assert "filtered_addrs AS MATERIALIZED" in zcta_sql
+        assert "nppes_assured AS MATERIALIZED" in zcta_sql
+        assert "fallback_candidates AS MATERIALIZED" in zcta_sql
+        assert "fallback_assured AS MATERIALIZED" in zcta_sql
+        assert zcta_sql.count("mrf.npi_taxonomy") == 1
+    finally:
+        geo_projection.reset_geo_projection_validity(token)
+
+
+def _install_dense_tier3_mocks(monkeypatch):
+    """Install synthetic dense direct_v1 V4 graph mocks for Tier-3 tests."""
+    from api.ptg2_v4_graph import V4GraphRoot
+    from api.ptg_serving.expansion import geo_rates_tier3 as tier3
+
+    tables = _v4_tables("snap_t3_v2", 95)
+    session = SimpleNamespace(execute=AsyncMock(), get_bind=lambda: object())
+    root = V4GraphRoot(snapshot_key=95, representation="direct_v1", map_digest=b"\x00" * 32)
+    dense_group = _fake_v4_manifest("group_npis_exact", 800_000, 120_000_000)
+    dense_npi = _fake_v4_manifest("npi_groups_exact", 160_000, 120_000_000)
+    monkeypatch.setattr(serving, "load_v4_graph_root", AsyncMock(return_value=root))
+    monkeypatch.setattr(
+        serving,
+        "load_v4_relation_manifest",
+        AsyncMock(
+            side_effect=lambda _s, *, relation, **_kw: dense_group if relation == "group_npis_exact" else dense_npi
+        ),
+    )
+
+    async def _lookup_dense(_session, *, relation, owner_keys, **_kwargs):
+        if relation == "set_groups_direct":
+            return {1: tuple(range(100, 300)), 2: tuple(range(400, 600))}
+        if relation == "group_npis_exact":
+            return {gk: (1000 + gk,) for gk in owner_keys}
+        raise AssertionError(f"unexpected relation: {relation}")
+
+    monkeypatch.setattr(tier3, "lookup_v4_relation_members", _lookup_dense)
+    monkeypatch.setattr(
+        tier3,
+        "v4_npi_values_for_keys",
+        AsyncMock(side_effect=lambda _s, *, npi_keys, **_kw: {k: 10**9 + k for k in npi_keys}),
+    )
+    return tier3, session, tables
+
+
+@pytest.mark.asyncio
+async def test_direct_tier3_dense_medium_set_resolves_forward(monkeypatch):
+    """Dense Tier-3 probes medium sets forward in cost order without calling reverse-geo."""
+    tier3, session, tables = _install_dense_tier3_mocks(monkeypatch)
+    sid_a, sid_b = "a" * 32, "b" * 32
+
+    async def _has_chunk_match(_session, _tables, _args, probe_npis, match_map):
+        for npi in probe_npis:
+            match_map[int(npi)] = int(npi) == 10**9 + 1105
+        return (10**9 + 1105) in probe_npis
+
+    state_dense = _tier3_test_state({sid_a: 6_000, sid_b: 5_000}, max_members=100_000)
+    rate_rows = [
+        {"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 6_000},
+        {"provider_set_global_id_128": sid_b, "_ptg_provider_set_key": 2, "provider_count": 5_000},
+    ]
+    callbacks = tier3._Tier3PageCallbacks(
+        bounded_reverse_fn=AsyncMock(side_effect=AssertionError("dense medium set should resolve forward")),
+        probe_npis_fn=AsyncMock(),
+        probe_chunks_fn=_has_chunk_match,
+    )
+    assert (
+        await tier3.resolve_direct_tier3_page(
+            session, tables, {"zip5": "60601"}, rate_rows, state_dense, normalized_target=1, callbacks=callbacks
+        )
+        is True
+    )
+    assert state_dense.eligibility_by_set == {sid_a: True}
+
+
+@pytest.mark.asyncio
+async def test_direct_tier3_chunked_mitm_falls_back_to_intersections(monkeypatch):
+    """Oversized MITM member estimates fall back cleanly to group_npis_exact intersections."""
+    tier3, session, tables = _install_dense_tier3_mocks(monkeypatch)
+    sid_a = "a" * 32
+    intersections = AsyncMock(return_value={100: (50,)})
+    monkeypatch.setattr(tier3, "lookup_v4_relation_intersections", intersections)
+    monkeypatch.setattr(
+        tier3,
+        "v4_npi_keys_for_values",
+        AsyncMock(return_value={2_000_000_000 + idx: idx for idx in range(1, 2_001)}),
+    )
+    state_huge = _tier3_test_state({sid_a: 20_000}, max_members=100_000)
+    state_huge.tier3_forward_probed_members = tier3._DENSE_FORWARD_TIER3_MEMBER_CAP
+    rate_rows = [{"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 20_000}]
+    callbacks = tier3._Tier3PageCallbacks(
+        bounded_reverse_fn=AsyncMock(return_value=(tuple(range(2_000_000_001, 2_000_002_001)), True)),
+        probe_npis_fn=AsyncMock(),
+        probe_chunks_fn=AsyncMock(),
+    )
+    assert (
+        await tier3.resolve_direct_tier3_page(
+            session, tables, {"zip5": "60601"}, rate_rows, state_huge, normalized_target=1, callbacks=callbacks
+        )
+        is True
+    )
+    assert state_huge.eligibility_by_set == {sid_a: True}
+    intersections.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_tier3_mitm_preserves_fallback_batch_and_deducts_speculative_charge(monkeypatch):
+    """Chunked MITM reserves a fallback batch and speculative misses are deducted from remaining charges."""
+    tier3, session, tables = _install_dense_tier3_mocks(monkeypatch)
+    sid_a = "a" * 32
+    intersections = AsyncMock(return_value={100: (50,)})
+    monkeypatch.setattr(tier3, "lookup_v4_relation_intersections", intersections)
+    monkeypatch.setattr(tier3, "v4_npi_keys_for_values", AsyncMock(return_value={2_000_000_001: 1}))
+
+    # Only 1 batch remains: MITM skips so sequential intersection fallback still has a batch.
+    state_tight = _tier3_test_state({sid_a: 20_000}, max_members=100_000)
+    state_tight.effective_max_batches = 1
+    state_tight.tier3_forward_probed_members = tier3._DENSE_FORWARD_TIER3_MEMBER_CAP
+    rate_rows = [{"provider_set_global_id_128": sid_a, "_ptg_provider_set_key": 1, "provider_count": 20_000}]
+    callbacks = tier3._Tier3PageCallbacks(
+        bounded_reverse_fn=AsyncMock(return_value=((2_000_000_001,), True)),
+        probe_npis_fn=AsyncMock(),
+        probe_chunks_fn=AsyncMock(),
+    )
+    assert (
+        await tier3.resolve_direct_tier3_page(
+            session, tables, {"zip5": "60601"}, rate_rows, state_tight, normalized_target=1, callbacks=callbacks
+        )
+        is True
+    )
+    assert state_tight.eligibility_by_set == {sid_a: True}
+    intersections.assert_awaited_once()
+
+    # Speculative misses deduct from _remaining_tier3_members so later full-set charges do not double-count.
+    state_spec = _tier3_test_state({sid_a: 10_000}, max_members=10_000)
+    ctx = tier3._Tier3GraphContext(session, tables, {"zip5": "60601"}, 95, "mrf", state_spec)
+    assert (
+        await tier3._probe_set_speculative_chunks(
+            ctx, sid_a, tuple(range(100, 110)), AsyncMock(return_value=False), remaining_probe_cap=5_000
+        )
+        is False
+    )
+    assert state_spec.speculative_charged_by_set[sid_a] == 10
+    assert tier3._remaining_tier3_members((sid_a,), state_spec) == 9_990
+    assert state_spec.budget.candidate_members + tier3._remaining_tier3_members((sid_a,), state_spec) == 10_000
+
+
+@pytest.mark.asyncio
+async def test_oversized_unfiltered_probe_hands_off_on_exhausted_reverse_scope(monkeypatch):
+    """Unfiltered oversized probe hands off to oversized scope on exhausted reverse-geo without duplicate SQL."""
+    from api.ptg_serving.expansion.geo_rates_forward import _carry_reverse_geo_scope_to_budget
+
+    tables = _v4_tables("snap_handover", 96)
+    caps = _V4ProviderExpansionRequestCaps(64, 256, 64, 64)
+    budget = _GeoRateSelectionBudget(caps=caps, maximum_candidate_members=10_000)
+    monkeypatch.setattr(serving, "_geo_rate_selection_budget", lambda _t: _GeoRateSelectionBudget(caps, 10_000))
+    monkeypatch.setattr(serving, "_v4_hot_prefix_limits", lambda _t: SimpleNamespace(target=201))
+    monkeypatch.setattr(serving, "_ptg2_manifest_location_match_limit", lambda: 5_000)
+    monkeypatch.setattr(serving, "_is_ptg2_provider_filter_requested", lambda _args: False)
+
+    async def _fake_forward(_session, _tables, _req, _budget, _declared, *, maximum_rate_rows, resume=None):
+        assert resume is not None and resume.state.stop_on_exhausted_reverse_scope is True
+        resume.state.reverse_geo_scope = ((111, 222), True)
+        resume.state.reverse_geo_limit = 5_000
+        resume.state.handover_to_oversized = True
+        resume.state.resume_rate_offset = 0
+        return geo_rates._GeoRateSelection((), exhausted=False)
+
+    monkeypatch.setattr(geo_rates, "_select_forward_first_geo_rate_prefix", _fake_forward)
+    req = geo_rates._GeoRateSelectionRequest(
+        code_rows=({"code_key": 1, "rate_count": 300},),
+        args={"zip5": "62701"},
+        network_names=[],
+        target_count=10,
+        descending=False,
+    )
+    is_decided, selection, page0_state, _rows = await geo_rates._try_oversized_page0_probe(
+        SimpleNamespace(execute=AsyncMock(), get_bind=lambda: object()),
+        tables,
+        req,
+        declared_rate_count=300,
+        fallback_max_rows=1024,
+        normalized_target=10,
+    )
+    assert is_decided is False and selection is None and page0_state is not None
+    assert page0_state.handover_to_oversized is True
+
+    _carry_reverse_geo_scope_to_budget(page0_state, budget)
+    assert budget.reverse_geo_scope == ((111, 222), True, 5_000)
+
+    # Non-exhausted scope loaded with a shrunk limit must NOT be carried over to a full-limit budget.
+    shrunk_state = geo_rates._ForwardSelectionState(
+        budget=budget, hot_target=201, effective_max_sets=64, effective_max_batches=64
+    )
+    shrunk_state.reverse_geo_scope = ((111,), False)
+    shrunk_state.reverse_geo_limit = 500
+    fresh_budget = _GeoRateSelectionBudget(caps=caps, maximum_candidate_members=10_000)
+    _carry_reverse_geo_scope_to_budget(shrunk_state, fresh_budget)
+    assert fresh_budget.reverse_geo_scope is None

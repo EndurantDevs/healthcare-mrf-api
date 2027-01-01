@@ -59,6 +59,9 @@ from api.ptg_serving.hydration.membership_templates import (
     _MEMBERSHIP_LOCATION_SQL,
     _MEMBERSHIP_NPI_SQL,
     _MEMBERSHIP_UNIFIED_ASSURED_LOCATION_SQL,
+    _MEMBERSHIP_ZCTA_FILTERED_DEFAULT_ASSURANCE_CTES_SQL,
+    _MEMBERSHIP_ZCTA_FILTERED_NPI_SQL,
+    _MEMBERSHIP_ZCTA_FILTERED_PROJECTED_ASSURANCE_CTES_SQL,
     _MEMBERSHIP_ZCTA_NPI_SQL,
     _enable_serial_knn_planning,
     _MembershipLocationQuery,
@@ -874,22 +877,31 @@ def _unpaged_membership_location_sql(query_context: _MembershipLocationQuery) ->
 
 
 def _fenced_bbox_address_filter_sql(query_context: _MembershipLocationQuery) -> str:
-    """Fence PostGIS ST_DWithin and prepend a cheap degree envelope on selective NPI scans."""
+    """Fence PostGIS ST_DWithin and prepend a SubPlan-free top-level bbox conjunct."""
     filter_sql = query_context.address_only_filter_sql or query_context.address_filter_sql or "TRUE"
     filter_sql = filter_sql.replace("addr.npi = ANY(CAST(:candidate_npis AS bigint[]))", "TRUE")
     dwithin_sql = _ptg2_geo_dwithin_sql("addr.lat", "addr.long")
     if dwithin_sql in filter_sql:
+        top_prefilter: str | None = None
         if "geo_min_lat" in query_context.parameter_map:
-            replacement = (
-                "(addr.lat::double precision BETWEEN CAST(:geo_min_lat AS double precision) "
+            bbox_sql = (
+                "addr.lat::double precision BETWEEN CAST(:geo_min_lat AS double precision) "
                 "AND CAST(:geo_max_lat AS double precision) "
                 "AND addr.long::double precision BETWEEN CAST(:geo_min_long AS double precision) "
-                "AND CAST(:geo_max_long AS double precision) "
-                f"AND (SELECT {dwithin_sql} OFFSET 0))"
+                "AND CAST(:geo_max_long AS double precision)"
             )
+            replacement = f"({bbox_sql} AND (SELECT {dwithin_sql} OFFSET 0))"
+            bbox_branch = f"(addr.lat IS NOT NULL AND addr.long IS NOT NULL AND {bbox_sql})"
+            if "zip5" in query_context.parameter_map and _is_unified_address_table(query_context.address_table):
+                zip5_sql = _ptg2_address_zip5_sql("addr", unified=True)
+                top_prefilter = f"(({zip5_sql} = :zip5 AND addr.lat IS NULL AND addr.long IS NULL) OR {bbox_branch})"
+            else:
+                top_prefilter = bbox_branch
         else:
             replacement = f"(SELECT {dwithin_sql} OFFSET 0)"
         filter_sql = filter_sql.replace(dwithin_sql, replacement, 1)
+        if top_prefilter is not None:
+            filter_sql = f"({top_prefilter} AND ({filter_sql}))"
     return filter_sql
 
 
@@ -967,8 +979,35 @@ def _zcta_zip_state_map_sql(fenced_filter_sql: str) -> tuple[str, str]:
     return cte_sql, fenced_filter_sql.replace(canonical_zip_sql, lookup_sql)
 
 
+def _zcta_filtered_assurance_ctes_sql(
+    query_context: _MembershipLocationQuery,
+    fenced_filter_sql: str,
+) -> str:
+    """Split NPPES-projected assurance before deduplicated live MRF/CMS checks."""
+    schema = serving_override("PTG2_SCHEMA", PTG2_SCHEMA)
+    expected_projected = geo_projection.projected_assured_address_sql("addr", schema_name=schema)
+    fallback_assurance_sql = geo_projection.projected_non_nppes_assurance_sql("addr", schema_name=schema)
+    if (
+        expected_projected is not None
+        and fallback_assurance_sql is not None
+        and query_context.address_assurance_sql == expected_projected
+    ):
+        return _MEMBERSHIP_ZCTA_FILTERED_PROJECTED_ASSURANCE_CTES_SQL.format(
+            address_table=query_context.address_table,
+            fenced_address_filter_sql=fenced_filter_sql,
+            fallback_assurance_sql=fallback_assurance_sql,
+            geo_assurance_version=geo_projection.GEO_ASSURANCE_VERSION,
+            geo_evidence_nppes=geo_projection.GEO_EVIDENCE_NPPES,
+        )
+    return _MEMBERSHIP_ZCTA_FILTERED_DEFAULT_ASSURANCE_CTES_SQL.format(
+        address_table=query_context.address_table,
+        fenced_address_filter_sql=fenced_filter_sql,
+        address_assurance_sql=query_context.address_assurance_sql,
+    )
+
+
 def _membership_zcta_npi_sql(query_context: _MembershipLocationQuery) -> str:
-    """Render a 2-ring ZCTA-driven distinct-NPI reverse-geo scan without KNN or JSONB."""
+    """Render a ZCTA-driven distinct-NPI reverse-geo scan without KNN or JSONB."""
     exact_zip_union_sql = (
         "\n        UNION ALL\n        SELECT CAST(:zip5 AS varchar) AS zip5, 0.0::double precision AS zip_dist_sq"
         if "zip5" in query_context.parameter_map
@@ -976,13 +1015,24 @@ def _membership_zcta_npi_sql(query_context: _MembershipLocationQuery) -> str:
     )
     fenced_filter_sql = _fenced_bbox_address_filter_sql(query_context)
     eligible_zip_state_map_cte_sql, fenced_filter_sql = _zcta_zip_state_map_sql(fenced_filter_sql)
+    sc_provider_filter_sql = _sc_provider_filter_sql(query_context)
+    if sc_provider_filter_sql != "TRUE":
+        return _MEMBERSHIP_ZCTA_FILTERED_NPI_SQL.format(
+            zcta_relation_sql=query_context.zcta_relation_sql,
+            exact_zip_union_sql=exact_zip_union_sql,
+            eligible_zip_state_map_cte_sql=eligible_zip_state_map_cte_sql,
+            address_table=query_context.address_table,
+            npi_scope_table=query_context.npi_scope_table,
+            sc_provider_filter_sql=sc_provider_filter_sql,
+            filtered_assurance_ctes_sql=_zcta_filtered_assurance_ctes_sql(query_context, fenced_filter_sql),
+        )
     return _MEMBERSHIP_ZCTA_NPI_SQL.format(
         zcta_relation_sql=query_context.zcta_relation_sql,
         exact_zip_union_sql=exact_zip_union_sql,
         eligible_zip_state_map_cte_sql=eligible_zip_state_map_cte_sql,
         address_table=query_context.address_table,
         npi_scope_table=query_context.npi_scope_table,
-        sc_provider_filter_sql=_sc_provider_filter_sql(query_context),
+        sc_provider_filter_sql=sc_provider_filter_sql,
         fenced_address_filter_sql=fenced_filter_sql,
         address_assurance_sql=query_context.address_assurance_sql,
     )
