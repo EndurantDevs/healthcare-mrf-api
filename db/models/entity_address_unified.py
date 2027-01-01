@@ -101,10 +101,11 @@ class EntityAddressUnified(Base, JSONOutputMixin):
                 "type IN ('primary', 'secondary', 'practice', 'site') AND COALESCE(npi, inferred_npi) IS NOT NULL"
             ),
         },
-        # Counts of large specialties check every matched provider; this answers without reading the wide heap.
+        # Counts of large specialties and state-filtered name lookups check every matched provider;
+        # including state_name lets those probes finish via Index-Only Scan without reading the wide heap.
         {
             "index_elements": ("coalesce(npi, inferred_npi)",),
-            "include": ("npi", "inferred_npi", "entity_type", "address_key"),
+            "include": ("npi", "inferred_npi", "entity_type", "address_key", "state_name"),
             "name": "service_scored_npi",
             "where": (
                 "type IN ('primary', 'secondary', 'practice', 'site') "
