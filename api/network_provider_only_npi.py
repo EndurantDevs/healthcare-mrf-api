@@ -789,6 +789,7 @@ _COMBINED_LIST_PREFIX_BLOCKING_FILTERS = (
     "display_name",
     "has_insurance",
     "provider_sex_code",
+    "entity_type_code",
     "min_address_sources",
     "procedure_codes_input",
     "medication_codes_input",
@@ -912,11 +913,28 @@ def _combined_po_list_arms(
     return po_arms
 
 
-def _network_search_pushdown_predicates(filters: Mapping[str, Any], clauses: Sequence[str]) -> list[str]:
-    """Extract sargable state/type predicates safe to push into layout.network_search before key lookup."""
+def _network_search_pushdown_predicates(
+    filters: Mapping[str, Any],
+    clauses: Sequence[str],
+    *,
+    layout: Any = None,
+) -> list[str]:
+    """Extract sargable location/taxonomy/type predicates safe to push into layout.network_search."""
     predicates: list[str] = []
     if filters.get("state"):
         predicates.append("g.state_name = :state")
+    if filters.get("city"):
+        predicates.append("g.city_name = :city")
+    has_provider_facts = bool(getattr(layout, "has_geo_search_provider_facts", False))
+    if filters.get("entity_type_code") is not None and has_provider_facts:
+        predicates.append("g.entity_type_code = :entity_type_code")
+    if filters.get("codes") and not any(
+        filters.get(name) for name in ("classification", "specialization", "section", "display_name")
+    ):
+        tax_col = (
+            "g.primary_taxonomy_array" if filters.get("primary_only") and has_provider_facts else "g.taxonomy_array"
+        )
+        predicates.append(f"{tax_col} && (SELECT ARRAY_AGG(int_code) FROM mrf.nucc_taxonomy WHERE code = ANY(:codes))")
     for clause in clauses:
         stripped = clause.strip()
         if stripped.startswith("c.type ") and "(" not in stripped.split("IN", 1)[0]:
@@ -924,55 +942,123 @@ def _network_search_pushdown_predicates(filters: Mapping[str, Any], clauses: Seq
     return predicates
 
 
+def _v2_ordered_office_bound_ctes(
+    layout: Any,
+    filters: Mapping[str, Any],
+    clauses: Sequence[str],
+    *,
+    small_gate: str,
+    has_inferred_npi: bool,
+) -> str:
+    """Build v2 NPI-ordered location_key CTEs for early-stop compact office paging."""
+    from api.network_compact_address import _relation
+
+    pushdowns = _network_search_pushdown_predicates(filters, clauses, layout=layout)
+    artifact_binds = " AND ".join(
+        f"CAST(:_compact_artifact_{idx} AS uuid) IS NOT NULL" for idx, _artifact in enumerate(layout.artifacts)
+    )
+    extra_filter = (" AND " + " AND ".join(f"({pred})" for pred in pushdowns)) if pushdowns else ""
+    geo_npi_expr = "COALESCE(g.npi, g.inferred_npi)" if has_inferred_npi else "g.npi"
+    selected_source = (
+        f"SELECT g.location_key, {geo_npi_expr} AS effective_npi FROM ONLY {_relation(layout.network_search)} g "
+        "WHERE g.canonical_network_ids OPERATOR(public.&&) CAST(:_po_office_network_ids AS integer[]) "
+        f"AND {artifact_binds}{extra_filter} AND {geo_npi_expr} IS NOT NULL"
+    )
+    return (
+        "_po_off_bound AS MATERIALIZED ("
+        f"SELECT COALESCE(SUM(ref.row_count), 0) AS total FROM ONLY {_relation(layout.ref_map)} ref "
+        "WHERE ref.network_id = ANY(CAST(:_po_office_network_ids AS integer[]))"
+        "), _po_off_keys AS MATERIALIZED ("
+        f"SELECT location_key, effective_npi FROM ({selected_source}) _po_sel "
+        f"WHERE {small_gate} ORDER BY effective_npi ASC"
+        ")"
+    )
+
+
 def _combined_compact_office_selection(
-    layout: Any, filters: Mapping[str, Any], clauses: Sequence[str]
-) -> tuple[str, str, int]:
-    """Build bounded CTEs and full-row LATERAL office source for small-to-medium combined selections."""
+    layout: Any,
+    filters: Mapping[str, Any],
+    clauses: Sequence[str],
+    *,
+    has_inferred_npi: bool = True,
+) -> tuple[str, str, int, str | None]:
+    """Build bounded CTEs and full-row office sources for small-to-medium combined selections."""
     from api.network_compact_address import _membership_arms, _office_rows, _relation
     from process.network_compact_layout import compact_identifier, with_optional_address_columns
 
-    ref_map = _relation(layout.ref_map)
     has_v2_search = bool(layout.slice_contract_version == 2 and layout.artifacts and layout.network_search is not None)
-    pushdowns = _network_search_pushdown_predicates(filters, clauses) if has_v2_search else []
+    has_expanded_bound_filter = bool(
+        filters.get("state") or filters.get("codes") or filters.get("entity_type_code") is not None
+    )
     office_bound = (
         _COMBINED_COMPACT_STATE_OFFICE_BOUND
-        if has_v2_search and filters.get("state")
+        if has_v2_search and has_expanded_bound_filter
         else _COMBINED_COMPACT_OFFICE_BOUND
     )
     small_gate = f"(SELECT total <= {office_bound} FROM _po_off_bound)"
-    if has_v2_search:
-        network_search = _relation(layout.network_search)
-        artifact_binds = " AND ".join(
-            f"CAST(:_compact_artifact_{idx} AS uuid) IS NOT NULL" for idx, _artifact in enumerate(layout.artifacts)
-        )
-        extra_filter = (" AND " + " AND ".join(f"({pred})" for pred in pushdowns)) if pushdowns else ""
-        selected_source = (
-            f"SELECT g.location_key FROM ONLY {network_search} g "
-            "WHERE g.canonical_network_ids OPERATOR(public.&&) CAST(:_po_office_network_ids AS integer[]) "
-            f"AND {artifact_binds}{extra_filter}"
-        )
-    else:
-        raw_arms = _membership_arms(layout, selected=True) or "SELECT NULL::text AS location_key WHERE FALSE"
-        selected_source = raw_arms.replace(":_canonical_network_ids", ":_po_office_network_ids")
-    bound_ctes = (
-        "_po_off_bound AS MATERIALIZED ("
-        f"SELECT COALESCE(SUM(ref.row_count), 0) AS total FROM ONLY {ref_map} ref "
-        "WHERE ref.network_id = ANY(CAST(:_po_office_network_ids AS integer[]))"
-        "), _po_off_keys AS MATERIALIZED ("
-        f"SELECT DISTINCT location_key FROM ({selected_source}) _po_sel WHERE {small_gate}"
-        ")"
-    )
     columns = ",".join(
         compact_identifier(col.name)
         for col in EntityAddressUnified.__table__.columns
         if col.name != "canonical_network_ids"
     )
     base_rows = with_optional_address_columns(_office_rows(layout, columns))
+    if has_v2_search:
+        bound_ctes = _v2_ordered_office_bound_ctes(
+            layout, filters, clauses, small_gate=small_gate, has_inferred_npi=has_inferred_npi
+        )
+        return bound_ctes, base_rows, office_bound, "ordered_exists"
+    raw_arms = _membership_arms(layout, selected=True) or "SELECT NULL::text AS location_key WHERE FALSE"
+    selected_source = raw_arms.replace(":_canonical_network_ids", ":_po_office_network_ids")
+    bound_ctes = (
+        "_po_off_bound AS MATERIALIZED ("
+        f"SELECT COALESCE(SUM(ref.row_count), 0) AS total FROM ONLY {_relation(layout.ref_map)} ref "
+        "WHERE ref.network_id = ANY(CAST(:_po_office_network_ids AS integer[]))"
+        "), _po_off_keys AS MATERIALIZED ("
+        f"SELECT DISTINCT location_key FROM ({selected_source}) _po_sel WHERE {small_gate}"
+        ")"
+    )
     offices_relation = (
         "(SELECT office.* FROM _po_off_keys _ok CROSS JOIN LATERAL "
         f"(SELECT native.* FROM ({base_rows}) native WHERE native.location_key = _ok.location_key OFFSET 0) office)"
     )
-    return bound_ctes, offices_relation, office_bound
+    return bound_ctes, offices_relation, office_bound, None
+
+
+def _combined_compact_office_arm_sql(
+    compact_office_relation_sql: str,
+    full_office_arm: str,
+    clauses_sql: str,
+    join_sql: str,
+    *,
+    npi_expr: str,
+    compact_office_bound: int,
+    compact_mode: str | None,
+) -> str:
+    """Wrap a bounded compact office arm with its full-office fallback gate."""
+    small_gate = f"(SELECT total <= {compact_office_bound} FROM _po_off_bound)"
+    if compact_mode == "ordered_exists":
+        compact_arm = (
+            "SELECT DISTINCT _ok.effective_npi AS npi "
+            "FROM _po_off_keys _ok "
+            "WHERE EXISTS ("
+            f"SELECT 1 FROM ({compact_office_relation_sql}) AS c{join_sql} "
+            f"WHERE c.location_key = _ok.location_key AND {clauses_sql} "
+            f"AND {npi_expr} = _ok.effective_npi OFFSET 0"
+            ") "
+            f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+        )
+    else:
+        compact_arm = (
+            f"SELECT DISTINCT {npi_expr} AS npi "
+            f"FROM {compact_office_relation_sql} AS c{join_sql} "
+            f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
+            f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
+        )
+    return (
+        f"SELECT npi FROM ({compact_arm}) AS _po_off_compact WHERE {small_gate} "
+        "UNION ALL "
+        f"SELECT npi FROM ({full_office_arm}) AS _po_off_large WHERE NOT {small_gate}"
+    )
 
 
 def combined_ordered_list_page_sql(
@@ -983,10 +1069,11 @@ def combined_ordered_list_page_sql(
     has_inferred_npi: bool = True,
     taxonomy_join: str = "",
     office_prefix_membership_sql: str | None = None,
-    po_page_options: tuple[str | None, int, bool] = (None, _COMBINED_COMPACT_OFFICE_BOUND, True),
+    po_page_options: tuple[Any, ...] = (None, _COMBINED_COMPACT_OFFICE_BOUND, True),
 ) -> str:
     """Return an exact top-(limit+start) UNION page splitting explicit-office and PO list arms."""
-    compact_office_relation_sql, compact_office_bound, apply_po_service_area = po_page_options
+    compact_office_relation_sql, compact_office_bound, apply_po_service_area = po_page_options[:3]
+    compact_mode = po_page_options[3] if len(po_page_options) > 3 else None
     npi_expr = "COALESCE(c.npi, c.inferred_npi)" if has_inferred_npi else "c.npi"
     clauses_sql = " AND ".join(f"({clause})" for clause in clauses) if clauses else "TRUE"
     po_clauses = list(clauses)
@@ -1005,17 +1092,14 @@ def combined_ordered_list_page_sql(
             po_scope, clauses_sql, full_office_arm, office_prefix_membership_sql, has_inferred_npi=has_inferred_npi
         )
     elif compact_office_relation_sql:
-        small_gate = f"(SELECT total <= {compact_office_bound} FROM _po_off_bound)"
-        compact_arm = (
-            f"SELECT DISTINCT {npi_expr} AS npi "
-            f"FROM {compact_office_relation_sql} AS c{join_sql} "
-            f"WHERE {clauses_sql} AND {npi_expr} IS NOT NULL "
-            f"ORDER BY npi LIMIT {_COMBINED_LIST_TOP_LIMIT_SQL}"
-        )
-        office_arm = (
-            f"SELECT npi FROM ({compact_arm}) AS _po_off_compact WHERE {small_gate} "
-            "UNION ALL "
-            f"SELECT npi FROM ({full_office_arm}) AS _po_off_large WHERE NOT {small_gate}"
+        office_arm = _combined_compact_office_arm_sql(
+            compact_office_relation_sql,
+            full_office_arm,
+            clauses_sql,
+            join_sql,
+            npi_expr=npi_expr,
+            compact_office_bound=compact_office_bound,
+            compact_mode=compact_mode,
         )
     else:
         office_arm = full_office_arm
@@ -1075,10 +1159,15 @@ def build_combined_list_plain_page(
     address_table_sql = address_source.split(" as c", 1)[0].strip()
     layout = scope.manifest.compact_layout
     office_prefix_membership_sql = _combined_office_prefix_membership(layout, page_end, taxonomy_join, filters)
-    compact_office_relation_sql, compact_office_bound, combined_keys = None, _COMBINED_COMPACT_OFFICE_BOUND, prior_keys
+    compact_office_relation_sql, compact_office_bound, compact_mode, combined_keys = (
+        None,
+        _COMBINED_COMPACT_OFFICE_BOUND,
+        None,
+        prior_keys,
+    )
     if office_prefix_membership_sql is None and layout is not None:
-        bound_ctes, compact_office_relation_sql, compact_office_bound = _combined_compact_office_selection(
-            layout, filters, clauses
+        bound_ctes, compact_office_relation_sql, compact_office_bound, compact_mode = (
+            _combined_compact_office_selection(layout, filters, clauses, has_inferred_npi=has_inferred_npi)
         )
         combined_keys = ",\n".join(part for part in (prior_keys, bound_ctes) if part)
     is_service_area_applied = filters.get("min_address_score") != 0
@@ -1093,7 +1182,7 @@ def build_combined_list_plain_page(
         has_inferred_npi=has_inferred_npi,
         taxonomy_join=taxonomy_join,
         office_prefix_membership_sql=office_prefix_membership_sql,
-        po_page_options=(compact_office_relation_sql, compact_office_bound, is_service_area_applied),
+        po_page_options=(compact_office_relation_sql, compact_office_bound, is_service_area_applied, compact_mode),
     )
     hydration_source = combined_list_hydration_source(
         scope,

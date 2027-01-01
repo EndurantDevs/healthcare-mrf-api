@@ -287,6 +287,7 @@ async def build_page_query_state(
         filters_by_name,
         address_spec["provider_npi_sql"],
         has_taxonomy_filter=bool(ep.provider_search_sql.provider_taxonomy_clauses(filters_by_name)),
+        has_network_scope=ctx.network_scope is not None,
     )
     tax_spec = _resolve_page_taxonomy_spec(
         ctx, filters_by_name, is_unified_search=address_spec["is_unified_search"], npi_where=npi_where
@@ -715,21 +716,58 @@ def _build_standard_eligible_npis_sql(
     return eligible_sql, page_order_sql, hydration_source
 
 
-def _build_eligible_npis_draft(
+def _network_name_eligible_npis_sql(
+    ctx: ListProvidersContext,
+    filters_by_name: Mapping[str, Any],
+    state: PageQueryState,
+    access: PageAccessBundle,
+    hydration_source: str,
+) -> tuple[str, str, str] | None:
+    """Return bounded network-scoped name-filtered eligible-NPI SQL for NPI or relevance ordering."""
+    from api.network_list_name_sql import (
+        NetworkNamePageSpec,
+        build_network_name_page_sql,
+        can_use_network_name_page,
+    )
+
+    ep = npi_endpoint()
+    if not can_use_network_name_page(
+        ctx,
+        filters_by_name,
+        state,
+        access,
+        has_selective_name=ep.po_npi.has_selective_name_filter(filters_by_name),
+        site_key_name=ep.PUBLIC_ADDRESS_SITE_KEY,
+    ):
+        return None
+    cte_name = "taxonomy_matched_npi" if state.use_taxonomy_filter else "filtered_npi"
+    plan_predicate = f"{state.provider_npi_sql} IN ({ctx.plan_member_sql})" if ctx.plan_member_sql is not None else None
+    spec = NetworkNamePageSpec(
+        cte_name=cte_name,
+        provider_npi_sql=state.provider_npi_sql,
+        has_inferred_npi=state.has_page_inferred,
+        order_by=ctx.order_by,
+        filters_by_name=filters_by_name,
+        clauses=state.eligible_address_clauses,
+        schema_name=ep._runtime_db_schema(),
+        plan_predicate=plan_predicate,
+    )
+    eligible_sql, page_order_sql, hydration_override = build_network_name_page_sql(ctx.network_scope, spec)
+    return eligible_sql, page_order_sql, hydration_override or hydration_source
+
+
+def _resolve_relevance_or_tiered_page(
     ctx: ListProvidersContext,
     filters_by_name: Mapping[str, Any],
     state: PageQueryState,
     access: PageAccessBundle,
     page_window: tuple[int, int],
-) -> _PageSqlDraft:
+) -> tuple[str, str, dict[str, Any]]:
+    """Build tiered-autocomplete or relevance-ordered eligible-NPI SQL."""
     ep = npi_endpoint()
     start, limit = page_window
-    hydration_source = access.hydration_source
-    sub_s_relevance_projection = ""
-    result_order_sql = "ORDER BY sub_s.npi_code ASC"
-    tiered_params: dict[str, Any] = {}
     if access.use_tiered_relevance:
-        eligible_npis_sql, tiered_params = ep.provider_autocomplete_sql.build_tiered_relevance_page_sql(
+        eligible_sql, tiered_params = ep.provider_autocomplete_sql.build_tiered_relevance_page_sql(
             ep.provider_autocomplete_sql.TieredRelevanceContext(
                 parsed_query=filters_by_name.get("parsed_q"),
                 address_table_sql=state.address_table_sql,
@@ -742,17 +780,39 @@ def _build_eligible_npis_draft(
                 limit=limit,
             )
         )
-        page_order_sql = "ORDER BY relevance_score DESC, npi ASC"
-        sub_s_relevance_projection = ", pn.relevance_score AS _search_relevance"
-        result_order_sql = "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC"
-    elif ctx.order_by == "relevance":
-        eligible_npis_sql = ep.provider_search_sql.relevance_page_sql(
-            access.address_source,
-            state.provider_npi_sql,
-            state.eligible_address_clauses,
-            name_only=access.use_name_relevance_exists or access.use_combined_point_relevance,
+        return eligible_sql, "ORDER BY relevance_score DESC, npi ASC", tiered_params
+    eligible_sql = ep.provider_search_sql.relevance_page_sql(
+        access.address_source,
+        state.provider_npi_sql,
+        state.eligible_address_clauses,
+        name_only=access.use_name_relevance_exists or access.use_combined_point_relevance,
+    )
+    return eligible_sql, "ORDER BY relevance_score DESC, npi ASC", {}
+
+
+def _build_eligible_npis_draft(
+    ctx: ListProvidersContext,
+    filters_by_name: Mapping[str, Any],
+    state: PageQueryState,
+    access: PageAccessBundle,
+    page_window: tuple[int, int],
+) -> _PageSqlDraft:
+    """Select eligible-NPI discovery SQL, ordering, and hydration clauses for one page."""
+    ep = npi_endpoint()
+    hydration_source = access.hydration_source
+    sub_s_relevance_projection = ""
+    result_order_sql = "ORDER BY sub_s.npi_code ASC"
+    tiered_params: dict[str, Any] = {}
+    network_name_page = _network_name_eligible_npis_sql(ctx, filters_by_name, state, access, hydration_source)
+    if network_name_page is not None:
+        eligible_npis_sql, page_order_sql, hydration_source = network_name_page
+        if ctx.order_by == "relevance":
+            sub_s_relevance_projection = ", pn.relevance_score AS _search_relevance"
+            result_order_sql = "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC"
+    elif access.use_tiered_relevance or ctx.order_by == "relevance":
+        eligible_npis_sql, page_order_sql, tiered_params = _resolve_relevance_or_tiered_page(
+            ctx, filters_by_name, state, access, page_window
         )
-        page_order_sql = "ORDER BY relevance_score DESC, npi ASC"
         sub_s_relevance_projection = ", pn.relevance_score AS _search_relevance"
         result_order_sql = "ORDER BY sub_s._search_relevance DESC, sub_s.npi_code ASC"
     else:
