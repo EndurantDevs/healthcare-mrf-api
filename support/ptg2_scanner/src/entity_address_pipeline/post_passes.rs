@@ -6,7 +6,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use crate::entity_address_pipeline::aggregate::UnifiedStageEntry;
-use crate::entity_address_pipeline::archive_index::ArchiveIndex;
+use crate::entity_address_pipeline::archive_index::ReduceCoordIndex;
 use crate::entity_address_pipeline::geohash::{
     geohash_12, hamming_distance_10, has_del1_overlap, is_coord_invalid,
     is_coord_missing_or_invalid, is_us_toll_free, is_valid_us_nanpa_phone, phone_voter_key,
@@ -178,7 +178,7 @@ fn compute_donor_votes(
     counts
 }
 
-fn reconcile_cross_role_phones(
+pub fn reconcile_cross_role_phones(
     unified: &mut [UnifiedStageEntry],
     raw_entries: &[RawBucketEntry],
 ) -> usize {
@@ -411,15 +411,15 @@ fn backfill_same_provider_fields(unified: &mut [UnifiedStageEntry]) -> usize {
     updated
 }
 
-/// Apply all post-aggregation passes (cross-role phones, archive coords, exact legacy coords,
-/// same-provider backfill, clear invalid coords) and sort spatially by ST_GeoHash(12).
-pub fn apply_post_passes_and_cluster_sort(
+/// Apply coordinate backfill, same-provider contact/coord backfill, invalid coordinate
+/// clearing, and ST_GeoHash(12) spatial clustering sort after raw entries have been released.
+pub fn apply_coord_backfill_and_cluster_sort(
     unified: &mut [UnifiedStageEntry],
-    raw_entries: &[RawBucketEntry],
-    archive: &ArchiveIndex,
+    cross_role_phone_rows: usize,
+    coords: &ReduceCoordIndex,
 ) -> BucketPassMetrics {
     let mut metrics = BucketPassMetrics {
-        cross_role_phone_rows: reconcile_cross_role_phones(unified, raw_entries),
+        cross_role_phone_rows,
         ..BucketPassMetrics::default()
     };
 
@@ -429,7 +429,7 @@ pub fn apply_post_passes_and_cluster_sort(
         {
             metrics.has_non_npi_provider_npi = true;
         }
-        if !archive.is_available {
+        if !coords.is_available {
             continue;
         }
         let Some(ak) = entry.address_key.as_deref() else {
@@ -446,20 +446,18 @@ pub fn apply_post_passes_and_cluster_sort(
         if !is_coord_missing_or_invalid(lat_f, lon_f) {
             continue;
         }
-        if let Some(arch) = archive.by_key.get(ak)
-            && !is_coord_missing_or_invalid(arch.lat_f64, arch.lon_f64)
-        {
-            entry.lat_text = arch.lat_text.clone();
-            entry.lon_text = arch.lon_text.clone();
+        if let Some((lat_s, lon_s)) = coords.same_key_coord(ak) {
+            entry.lat_text = Some(lat_s.to_owned());
+            entry.lon_text = Some(lon_s.to_owned());
             metrics.archive_same_key_coord_rows += 1;
             continue;
         }
-        let (inherited, is_ambig) = archive.inherit_legacy_coords(ak, &entry.address_precision);
+        let (inherited, is_ambig) = coords.inherit_legacy_coords(ak, &entry.address_precision);
         if is_ambig {
             metrics.archive_ambiguous_coord_rows += 1;
-        } else if let Some((lat_s, lon_s, _, _)) = inherited {
-            entry.lat_text = Some(lat_s);
-            entry.lon_text = Some(lon_s);
+        } else if let Some((lat_s, lon_s)) = inherited {
+            entry.lat_text = Some(lat_s.to_owned());
+            entry.lon_text = Some(lon_s.to_owned());
             metrics.archive_inherited_coord_rows += 1;
         }
     }

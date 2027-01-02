@@ -615,4 +615,202 @@ impl ArchiveIndex {
         }
         (None, false)
     }
+
+    /// Project only coordinate lookup state needed during bucket reduction and drop
+    /// all ingest-only archive and alias metadata before parallel bucket loading.
+    pub fn into_reduce_coord_index(self) -> ReduceCoordIndex {
+        if !self.is_available {
+            return ReduceCoordIndex::default();
+        }
+        let valid_coord_count = self
+            .by_key
+            .values()
+            .filter(|entry| {
+                !is_coord_missing_or_invalid(entry.lat_f64, entry.lon_f64)
+                    && entry.lat_text.is_some()
+                    && entry.lon_text.is_some()
+            })
+            .count();
+        let mut same_key_coords: HashMap<String, (String, String)> =
+            HashMap::with_capacity(valid_coord_count);
+        let mut legacy_street_coords: HashMap<String, LegacyCoordResolution> = HashMap::new();
+        for (address_key, entry) in &self.by_key {
+            if !is_coord_missing_or_invalid(entry.lat_f64, entry.lon_f64)
+                && let (Some(lat_s), Some(lon_s)) = (&entry.lat_text, &entry.lon_text)
+            {
+                same_key_coords.insert(address_key.clone(), (lat_s.clone(), lon_s.clone()));
+                continue;
+            }
+            let (inherited, is_ambig) = self.inherit_legacy_coords(address_key, "street");
+            if is_ambig {
+                legacy_street_coords.insert(address_key.clone(), LegacyCoordResolution::Ambiguous);
+            } else if let Some((lat_s, lon_s, _, _)) = inherited {
+                legacy_street_coords.insert(
+                    address_key.clone(),
+                    LegacyCoordResolution::Unique(lat_s, lon_s),
+                );
+            }
+        }
+        ReduceCoordIndex {
+            is_available: true,
+            same_key_coords,
+            legacy_street_coords,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LegacyCoordResolution {
+    Unique(String, String),
+    Ambiguous,
+}
+
+/// Compact coordinate-only index retained during bucket reduction so the full
+/// `ArchiveIndex` (aliases, merged keys, normalized street text, legacy index)
+/// can be released before parallel bucket loading.
+#[derive(Debug, Default)]
+pub struct ReduceCoordIndex {
+    pub is_available: bool,
+    same_key_coords: HashMap<String, (String, String)>,
+    legacy_street_coords: HashMap<String, LegacyCoordResolution>,
+}
+
+impl ReduceCoordIndex {
+    pub fn same_key_coord(&self, address_key: &str) -> Option<(&str, &str)> {
+        self.same_key_coords
+            .get(address_key)
+            .map(|(lat, lon)| (lat.as_str(), lon.as_str()))
+    }
+
+    pub fn inherit_legacy_coords(
+        &self,
+        address_key: &str,
+        address_precision: &str,
+    ) -> (Option<(&str, &str)>, bool) {
+        if address_precision != "street" {
+            return (None, false);
+        }
+        match self.legacy_street_coords.get(address_key) {
+            Some(LegacyCoordResolution::Unique(lat, lon)) => {
+                (Some((lat.as_str(), lon.as_str())), false)
+            }
+            Some(LegacyCoordResolution::Ambiguous) => (None, true),
+            None => (None, false),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn street_entry(
+        address_key: &str,
+        identity_version: i32,
+        line1_norm: &str,
+        lat: Option<&str>,
+        lon: Option<&str>,
+    ) -> ArchiveEntry {
+        let lat_f64 = lat.and_then(|s| s.parse::<f64>().ok());
+        let lon_f64 = lon.and_then(|s| s.parse::<f64>().ok());
+        ArchiveEntry {
+            address_key: address_key.to_owned(),
+            identity_key: Some(format!("v2|{line1_norm}|||NY|10001|US|street")),
+            premise_key: None,
+            identity_version,
+            precision: "street".to_owned(),
+            line1_norm: Some(line1_norm.to_owned()),
+            city_norm: Some("NEW YORK".to_owned()),
+            state_code: Some("NY".to_owned()),
+            zip5: Some("10001".to_owned()),
+            country_code: Some("US".to_owned()),
+            lat_text: lat.map(str::to_owned),
+            lon_text: lon.map(str::to_owned),
+            lat_f64,
+            lon_f64,
+            place_id: None,
+        }
+    }
+
+    #[test]
+    fn reduce_coord_index_matches_archive_same_key_and_legacy_rules() {
+        let mut archive = ArchiveIndex::empty(true);
+        let legacy_unique = street_entry(
+            "k-old-1",
+            1,
+            "100 MAIN ST",
+            Some("40.7501"),
+            Some("-73.9901"),
+        );
+        let current_unique = street_entry("k-new-1", 2, "100 MAIN ST", None, None);
+        let legacy_ambig_a = street_entry(
+            "k-old-2a",
+            1,
+            "200 BROADWAY",
+            Some("40.7502"),
+            Some("-73.9902"),
+        );
+        let legacy_ambig_b = street_entry(
+            "k-old-2b",
+            1,
+            "200 BROADWAY",
+            Some("40.7503"),
+            Some("-73.9903"),
+        );
+        let current_ambig = street_entry("k-new-2", 2, "200 BROADWAY", None, None);
+
+        for entry in [&legacy_unique, &legacy_ambig_a, &legacy_ambig_b] {
+            archive
+                .legacy_coords
+                .entry((
+                    entry.line1_norm.clone().unwrap(),
+                    entry.city_norm.clone().unwrap(),
+                    entry.state_code.clone().unwrap(),
+                    entry.zip5.clone().unwrap(),
+                    "US".to_owned(),
+                ))
+                .or_default()
+                .push(LegacyCoordCandidate {
+                    address_key: entry.address_key.clone(),
+                    identity_version: entry.identity_version,
+                    lat_text: entry.lat_text.clone().unwrap(),
+                    lon_text: entry.lon_text.clone().unwrap(),
+                    lat_f64: entry.lat_f64.unwrap(),
+                    lon_f64: entry.lon_f64.unwrap(),
+                });
+        }
+        for entry in [
+            legacy_unique,
+            current_unique,
+            legacy_ambig_a,
+            legacy_ambig_b,
+            current_ambig,
+        ] {
+            archive.by_key.insert(entry.address_key.clone(), entry);
+        }
+
+        let reduce = archive.into_reduce_coord_index();
+        assert!(reduce.is_available);
+        assert_eq!(
+            reduce.same_key_coord("k-old-1"),
+            Some(("40.7501", "-73.9901"))
+        );
+        assert_eq!(reduce.same_key_coord("k-new-1"), None);
+        assert_eq!(
+            reduce.inherit_legacy_coords("k-new-1", "street"),
+            (Some(("40.7501", "-73.9901")), false)
+        );
+        assert_eq!(
+            reduce.inherit_legacy_coords("k-new-1", "city_zip"),
+            (None, false)
+        );
+        assert_eq!(
+            reduce.inherit_legacy_coords("k-new-2", "street"),
+            (None, true)
+        );
+        assert_eq!(
+            reduce.inherit_legacy_coords("k-missing", "street"),
+            (None, false)
+        );
+    }
 }
