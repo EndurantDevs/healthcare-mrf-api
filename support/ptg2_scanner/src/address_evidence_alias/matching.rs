@@ -1,4 +1,12 @@
-fn street_has_house_number(
+use super::types::{ArchiveRow, PairMatch, StreetRelation};
+use crate::address_canon::{
+    address_evidence_features, address_evidence_is_pmb, address_evidence_route_marker,
+    address_evidence_token_is_directional, address_evidence_token_is_suffix,
+    address_evidence_unit_parts, address_evidence_unit_prefix, canonicalize_address,
+    is_guarded_route_matcher_prefix, AddressEvidenceFeatures, CanonicalAddress,
+};
+
+pub(super) fn street_has_house_number(
     features: &AddressEvidenceFeatures,
     source_first_line: Option<&str>,
 ) -> bool {
@@ -221,13 +229,13 @@ fn is_valid_folded_unit_slice(value: &str) -> bool {
         .all(|ch| ch.is_ascii() || is_dash_char(ch) || is_matcher_space_char(ch))
 }
 
-struct BareUnitCandidate {
+pub(super) struct BareUnitCandidate {
     base: String,
     bare_value: String,
     base_features: AddressEvidenceFeatures,
 }
 
-fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate> {
+pub(super) fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate> {
     if !source
         .raw
         .second
@@ -289,7 +297,7 @@ fn extract_bare_unit_candidates(source: &ArchiveRow) -> Vec<BareUnitCandidate> {
     candidates
 }
 
-fn bare_unit_match_with_candidates(
+pub(super) fn bare_unit_match_with_candidates(
     source: &ArchiveRow,
     target: &ArchiveRow,
     candidates: &[BareUnitCandidate],
@@ -485,11 +493,11 @@ fn spaced_unit_match(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMat
     })
 }
 
-fn match_pair(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
+pub(super) fn match_pair(source: &ArchiveRow, target: &ArchiveRow) -> Option<PairMatch> {
     match_pair_with_bare(source, target, None)
 }
 
-fn match_pair_with_bare(
+pub(super) fn match_pair_with_bare(
     source: &ArchiveRow,
     target: &ArchiveRow,
     bare_candidates: Option<&[BareUnitCandidate]>,

@@ -3,10 +3,15 @@ use crate::hospital_price_selector_block::{
     decode_selector_page, selector_key_sha256, HospitalPriceSelectorKey,
 };
 use crate::hospital_price_service_block::decode_service_block;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::BoundObject;
+use std::convert::Infallible;
 
 const HOSPITAL_PRICE_PUBLIC_SELECTOR_MAX_REFS: usize = 10_001;
 
-fn hospital_price_py_value<'py, T>(py: Python<'py>, value: T) -> Bound<'py, PyAny>
+pub(crate) fn hospital_price_py_value<'py, T>(py: Python<'py>, value: T) -> Bound<'py, PyAny>
 where
     T: IntoPyObject<'py, Error = Infallible>,
 {
@@ -16,7 +21,7 @@ where
     }
 }
 
-fn hospital_price_dict<'py>(
+pub(crate) fn hospital_price_dict<'py>(
     py: Python<'py>,
     fields: &[(&str, Bound<'py, PyAny>)],
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -27,7 +32,7 @@ fn hospital_price_dict<'py>(
     Ok(payload)
 }
 
-fn hospital_price_dict_list<'py>(
+pub(crate) fn hospital_price_dict_list<'py>(
     py: Python<'py>,
     payloads: &mut dyn Iterator<Item = PyResult<Bound<'py, PyDict>>>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -59,7 +64,7 @@ fn hospital_price_selector_key(
 
 #[pyfunction]
 #[pyo3(signature = (kind, first, second))]
-fn hospital_price_selector_sha256<'py>(
+pub(crate) fn hospital_price_selector_sha256<'py>(
     py: Python<'py>,
     kind: &str,
     first: &str,
@@ -71,7 +76,7 @@ fn hospital_price_selector_sha256<'py>(
 
 #[pyfunction]
 #[pyo3(signature = (payload, kind, first, second, ranges, max_refs))]
-fn hospital_price_decode_selector_page<'py>(
+pub(crate) fn hospital_price_decode_selector_page<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
     kind: &str,
@@ -159,7 +164,7 @@ fn hospital_price_decode_selector_page<'py>(
 }
 
 #[pyfunction]
-fn hospital_price_decode_payer_plan_keys<'py>(
+pub(crate) fn hospital_price_decode_payer_plan_keys<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
 ) -> PyResult<Bound<'py, PyDict>> {
@@ -322,7 +327,7 @@ fn hospital_price_service_payload<'py>(
 }
 
 #[pyfunction]
-fn hospital_price_decode_service_block<'py>(
+pub(crate) fn hospital_price_decode_service_block<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -364,7 +369,7 @@ fn validate_decoded_service_block_bounds(
 }
 
 #[pyfunction]
-fn hospital_price_decode_selected_service_block<'py>(
+pub(crate) fn hospital_price_decode_selected_service_block<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
     bounds: (u64, usize, u32, usize),
@@ -466,7 +471,7 @@ fn hospital_price_fact_payload<'py>(
 }
 
 #[pyfunction]
-fn hospital_price_decode_fact_block<'py>(
+pub(crate) fn hospital_price_decode_fact_block<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
 ) -> PyResult<Bound<'py, PyList>> {
@@ -489,7 +494,7 @@ fn hospital_price_decode_fact_block<'py>(
 }
 
 #[pyfunction]
-fn hospital_price_decode_selected_fact_block<'py>(
+pub(crate) fn hospital_price_decode_selected_fact_block<'py>(
     py: Python<'py>,
     payload: &Bound<'py, PyBytes>,
     expected_count: usize,
@@ -524,7 +529,7 @@ fn hospital_price_decode_selected_fact_block<'py>(
     hospital_price_dict_list(py, &mut output)
 }
 
-fn register_hospital_price(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register_hospital_price(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hospital_price_selector_sha256, m)?)?;
     m.add_function(wrap_pyfunction!(hospital_price_decode_selector_page, m)?)?;
     m.add_function(wrap_pyfunction!(hospital_price_decode_payer_plan_keys, m)?)?;

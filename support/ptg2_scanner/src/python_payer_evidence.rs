@@ -1,5 +1,8 @@
-type PayerDescription = (Option<String>, Option<String>, Option<String>);
-type PayerObservation = (
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+pub(crate) type PayerDescription = (Option<String>, Option<String>, Option<String>);
+pub(crate) type PayerObservation = (
     i64,
     Option<String>,
     Option<String>,
@@ -8,14 +11,14 @@ type PayerObservation = (
     Option<String>,
     Option<String>,
 );
-type PayerPage = (
+pub(crate) type PayerPage = (
     Vec<(i64, String, usize)>,
     Vec<PayerDescription>,
     usize,
     usize,
 );
 
-type PayerObservationV2 = (
+pub(crate) type PayerObservationV2 = (
     i64,
     Option<String>,
     Option<String>,
@@ -25,14 +28,14 @@ type PayerObservationV2 = (
     Option<String>,
     Option<String>,
 );
-type PayerPageV2 = (
+pub(crate) type PayerPageV2 = (
     Vec<(i64, String, usize, Option<String>)>,
     Vec<PayerDescription>,
     usize,
     usize,
 );
 
-type PayerObservationV3 = (
+pub(crate) type PayerObservationV3 = (
     i64,
     Option<String>,
     Option<String>,
@@ -43,7 +46,7 @@ type PayerObservationV3 = (
     Option<String>,
     Option<String>,
 );
-type PayerPageV3 = (
+pub(crate) type PayerPageV3 = (
     Vec<(i64, String, String, usize, Option<String>)>,
     Vec<PayerDescription>,
     usize,
@@ -53,7 +56,10 @@ type PayerPageV3 = (
 /// Normalize a bounded page, keeping the original payer fields for SQL collation
 /// and exact parent resolution. The caller retains the published calibration.
 #[pyfunction]
-fn prepare_payer_evidence_v1(py: Python<'_>, rows: Vec<PayerObservation>) -> PyResult<PayerPage> {
+pub(crate) fn prepare_payer_evidence_v1(
+    py: Python<'_>,
+    rows: Vec<PayerObservation>,
+) -> PyResult<PayerPage> {
     use crate::address_corroboration::normalize_building_key;
     use std::collections::{HashMap, HashSet};
 
@@ -94,7 +100,7 @@ fn prepare_payer_evidence_v1(py: Python<'_>, rows: Vec<PayerObservation>) -> PyR
 
 /// Normalize a bounded page carrying optional exact ``address_key`` for V8 exact-office support.
 #[pyfunction]
-fn prepare_payer_evidence_v2(
+pub(crate) fn prepare_payer_evidence_v2(
     py: Python<'_>,
     rows: Vec<PayerObservationV2>,
 ) -> PyResult<PayerPageV2> {
@@ -141,7 +147,7 @@ fn prepare_payer_evidence_v2(
 
 /// Normalize a bounded page for V9 carrying `compat_sig`, exact `address_key`, and filtering mailboxes.
 #[pyfunction]
-fn prepare_payer_evidence_v3(
+pub(crate) fn prepare_payer_evidence_v3(
     py: Python<'_>,
     rows: Vec<PayerObservationV3>,
 ) -> PyResult<PayerPageV3> {

@@ -1,54 +1,65 @@
+use crate::address_canon::{
+    address_evidence_features, address_evidence_is_pmb, canonicalize_address, decode_copy_field,
+    AddressEvidenceFeatures,
+};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufRead, BufReader};
+use std::path::Path;
+
 #[derive(Debug, Deserialize)]
-struct RunConfig {
-    run_id: String,
-    state_code: Option<String>,
-    zip_prefix: Option<String>,
-    retry_shadow_run_id: Option<String>,
+pub(super) struct RunConfig {
+    pub(super) run_id: String,
+    pub(super) state_code: Option<String>,
+    pub(super) zip_prefix: Option<String>,
+    pub(super) retry_shadow_run_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct RawAddress {
-    first: Option<String>,
-    second: Option<String>,
-    city: Option<String>,
-    state: Option<String>,
-    postal: Option<String>,
-    country: Option<String>,
+pub(super) struct RawAddress {
+    pub(super) first: Option<String>,
+    pub(super) second: Option<String>,
+    pub(super) city: Option<String>,
+    pub(super) state: Option<String>,
+    pub(super) postal: Option<String>,
+    pub(super) country: Option<String>,
 }
 
 #[derive(Debug)]
-struct ArchiveInput {
-    key: Option<String>,
-    identity: Option<String>,
-    precision: Option<String>,
-    raw: RawAddress,
-    strict_bits: i32,
-    merged: bool,
-    stored_state: Option<String>,
-    stored_zip: Option<String>,
+pub(super) struct ArchiveInput {
+    pub(super) key: Option<String>,
+    pub(super) identity: Option<String>,
+    pub(super) precision: Option<String>,
+    pub(super) raw: RawAddress,
+    pub(super) strict_bits: i32,
+    pub(super) merged: bool,
+    pub(super) stored_state: Option<String>,
+    pub(super) stored_zip: Option<String>,
 }
 
 #[derive(Debug, Clone)]
-struct ArchiveRow {
-    key: Option<String>,
-    identity: Option<String>,
-    precision: Option<String>,
-    raw: RawAddress,
-    strict_bits: i32,
-    merged: bool,
-    stored_state: Option<String>,
-    stored_zip: Option<String>,
-    features: AddressEvidenceFeatures,
-    marker_features: AddressEvidenceFeatures,
-    raw_geo: Option<String>,
-    stored_geo: Option<String>,
-    has_colon: bool,
-    global_valid: bool,
-    visible_valid: bool,
+pub(super) struct ArchiveRow {
+    pub(super) key: Option<String>,
+    pub(super) identity: Option<String>,
+    pub(super) precision: Option<String>,
+    pub(super) raw: RawAddress,
+    pub(super) strict_bits: i32,
+    pub(super) merged: bool,
+    pub(super) stored_state: Option<String>,
+    pub(super) stored_zip: Option<String>,
+    pub(super) features: AddressEvidenceFeatures,
+    pub(super) marker_features: AddressEvidenceFeatures,
+    pub(super) raw_geo: Option<String>,
+    pub(super) stored_geo: Option<String>,
+    pub(super) has_colon: bool,
+    pub(super) global_valid: bool,
+    pub(super) visible_valid: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum StreetRelation {
+pub(super) enum StreetRelation {
     Same,
     Direction,
     MissingDirection,
@@ -56,78 +67,82 @@ enum StreetRelation {
 }
 
 #[derive(Debug)]
-struct PairMatch {
-    npi: u64,
-    source: u32,
-    target: u32,
-    rule: &'static str,
-    effective_first: String,
-    relation: StreetRelation,
-    priority: u16,
+pub(super) struct PairMatch {
+    pub(super) npi: u64,
+    pub(super) source: u32,
+    pub(super) target: u32,
+    pub(super) rule: &'static str,
+    pub(super) effective_first: String,
+    pub(super) relation: StreetRelation,
+    pub(super) priority: u16,
 }
 
 #[derive(Debug)]
-struct PreferredPair {
-    source: u32,
-    target: u32,
-    rule: &'static str,
-    evidence_npi: u64,
-    evidence_npi_count: u32,
-    marker_conflict: bool,
+pub(super) struct PreferredPair {
+    pub(super) source: u32,
+    pub(super) target: u32,
+    pub(super) rule: &'static str,
+    pub(super) evidence_npi: u64,
+    pub(super) evidence_npi_count: u32,
+    pub(super) marker_conflict: bool,
 }
 
 #[derive(Debug, Default, Clone)]
-struct MarkerSet {
-    direction_count: u8,
-    suffix_count: u8,
-    direction: Option<String>,
-    suffix: Option<String>,
+pub(super) struct MarkerSet {
+    pub(super) direction_count: u8,
+    pub(super) suffix_count: u8,
+    pub(super) direction: Option<String>,
+    pub(super) suffix: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
-struct RunSummary {
-    contract: &'static str,
-    archive_rows: u64,
-    membership_rows: u64,
-    visible_memberships: u64,
-    source_count: u64,
-    active_skipped: u64,
-    pair_count: u64,
-    pair_match_count: u64,
-    global_pair_count: u64,
-    candidate_rows: u64,
-    output_sha256: String,
-    elapsed_ms: u128,
+pub(super) struct RunSummary {
+    pub(super) contract: &'static str,
+    pub(super) archive_rows: u64,
+    pub(super) membership_rows: u64,
+    pub(super) visible_memberships: u64,
+    pub(super) source_count: u64,
+    pub(super) active_skipped: u64,
+    pub(super) pair_count: u64,
+    pub(super) pair_match_count: u64,
+    pub(super) global_pair_count: u64,
+    pub(super) candidate_rows: u64,
+    pub(super) output_sha256: String,
+    pub(super) elapsed_ms: u128,
 }
 
-type ActiveAliases = (HashMap<String, Option<String>>, HashSet<String>);
+pub(super) type ActiveAliases = (HashMap<String, Option<String>>, HashSet<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct MembershipRow {
-    npi: u64,
-    index: u32,
-    raw_override: Option<RawAddress>,
+pub(super) struct MembershipRow {
+    pub(super) npi: u64,
+    pub(super) index: u32,
+    pub(super) raw_override: Option<RawAddress>,
 }
 
-struct MembershipInput {
-    rows: Vec<MembershipRow>,
-    input_rows: u64,
-    source_count: u64,
-    active_skipped: u64,
+pub(super) struct MembershipInput {
+    pub(super) rows: Vec<MembershipRow>,
+    pub(super) input_rows: u64,
+    pub(super) source_count: u64,
+    pub(super) active_skipped: u64,
 }
 
-struct SourceAssessment {
-    source: (u32, String),
-    markers: MarkerSet,
-    related: Vec<u32>,
-    examined: u64,
+pub(super) struct SourceAssessment {
+    pub(super) source: (u32, String),
+    pub(super) markers: MarkerSet,
+    pub(super) related: Vec<u32>,
+    pub(super) examined: u64,
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
+pub(super) fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
-fn copy_fields(line: &str, expected: usize, kind: &str) -> io::Result<Vec<Option<String>>> {
+pub(super) fn copy_fields(
+    line: &str,
+    expected: usize,
+    kind: &str,
+) -> io::Result<Vec<Option<String>>> {
     let fields: Vec<Option<String>> = line
         .trim_end_matches(['\r', '\n'])
         .split('\t')
@@ -142,7 +157,7 @@ fn copy_fields(line: &str, expected: usize, kind: &str) -> io::Result<Vec<Option
     Ok(fields)
 }
 
-fn parse_archive(path: &Path) -> io::Result<Vec<ArchiveRow>> {
+pub(super) fn parse_archive(path: &Path) -> io::Result<Vec<ArchiveRow>> {
     let mut inputs = Vec::new();
     let mut reader = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut line = String::new();
@@ -182,11 +197,11 @@ fn geo(state: Option<&str>, zip: Option<&str>, country: &str) -> Option<String> 
     Some(format!("{}|{}|{country}", state?, zip?))
 }
 
-fn identity_precision(identity: Option<&str>) -> Option<&str> {
+pub(super) fn identity_precision(identity: Option<&str>) -> Option<&str> {
     identity.and_then(|value| value.split('|').nth(7))
 }
 
-fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
+pub(super) fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
     let raw = &input.raw;
     let canonical = canonicalize_address(
         raw.first.as_deref(),
@@ -245,7 +260,7 @@ fn build_archive_row(input: ArchiveInput) -> ArchiveRow {
     }
 }
 
-fn build_override_archive_row(base: &ArchiveRow, raw: &RawAddress) -> ArchiveRow {
+pub(super) fn build_override_archive_row(base: &ArchiveRow, raw: &RawAddress) -> ArchiveRow {
     let effective_raw = raw.clone();
     let canonical = canonicalize_address(
         effective_raw.first.as_deref(),
@@ -292,7 +307,7 @@ fn build_override_archive_row(base: &ArchiveRow, raw: &RawAddress) -> ArchiveRow
     }
 }
 
-fn in_scope(row: &ArchiveRow, config: &RunConfig) -> bool {
+pub(super) fn in_scope(row: &ArchiveRow, config: &RunConfig) -> bool {
     config
         .state_code
         .as_deref()

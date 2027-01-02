@@ -1,5 +1,12 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
+use crate::python_api::ptg2_address_canon;
+use crate::python_retained_fhir_capture::RetainedCaptureOutput;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+use serde_json::Value;
+
 fn assert_naic_copy_conflict_records(bytes: &[u8]) {
     let header = crate::network_membership_codec::COPY_HEADER;
     assert!(bytes.starts_with(header));
@@ -702,5 +709,484 @@ fn python_plan_tier_binding_refuses_nonprintable_text_after_native_validation() 
                 "Source binding plan identity is not printable"
             );
         }
+    });
+}
+
+#[test]
+fn python_registry_and_network_bridges_roundtrip_and_reject_invalid_inputs() {
+    Python::initialize();
+    Python::attach(|py| {
+        let module = PyModule::new(py, "ptg2_address_canon").unwrap();
+        ptg2_address_canon(&module).unwrap();
+
+        let membership_rows = serde_json::to_vec(&serde_json::json!([{
+            "network_id": 42,
+            "provider_system": "npi",
+            "provider_id": "1000000491",
+            "location_id": "01234567-89ab-cdef-8123-456789abcdef",
+            "evidence_id": "observation-1"
+        }]))
+        .unwrap();
+        let (copy, count): (Py<PyBytes>, usize) = module
+            .getattr("encode_network_membership_batch")
+            .unwrap()
+            .call1((PyBytes::new(py, &membership_rows),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(copy
+            .bind(py)
+            .as_bytes()
+            .starts_with(crate::network_membership_codec::COPY_HEADER));
+        assert!(module
+            .getattr("encode_network_membership_batch")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let commands = serde_json::to_vec(&serde_json::json!([
+            {
+                "operation": "add",
+                "network_id": 42,
+                "provider_system": "npi",
+                "provider_id": "1000000491",
+                "location_id": "01234567-89ab-cdef-8123-456789abcdef",
+                "evidence_id": "observation-1"
+            },
+            {
+                "operation": "remove",
+                "network_id": 42,
+                "provider_system": "npi",
+                "provider_id": "1000000491",
+                "location_id": "01234567-89ab-cdef-8123-456789abcde0",
+                "evidence_id": "observation-1"
+            }
+        ]))
+        .unwrap();
+        let (add_copy, add_count, rem_copy, rem_count): (Py<PyBytes>, usize, Py<PyBytes>, usize) =
+            module
+                .getattr("partition_network_membership_commands")
+                .unwrap()
+                .call1((PyBytes::new(py, &commands),))
+                .unwrap()
+                .extract()
+                .unwrap();
+        assert_eq!((add_count, rem_count), (1, 1));
+        assert!(!add_copy.bind(py).as_bytes().is_empty());
+        assert!(!rem_copy.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("partition_network_membership_commands")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let mut mlr_writer = csv::Writer::from_writer(Vec::new());
+        mlr_writer
+            .write_record(crate::cms_mlr_registry::HEADERS)
+            .unwrap();
+        let mut mlr_row = vec![String::new(); crate::cms_mlr_registry::HEADERS.len()];
+        for (field, value) in [
+            ("mr_submission_template_id", "1"),
+            ("business_state", "CA"),
+            ("group_affiliation", "Synthetic Group"),
+            ("hios_issuer_id", "00123"),
+            ("company_name", "Synthetic Company"),
+            ("naic_group_code", "00707"),
+            ("naic_company_code", "00456"),
+            ("federal_ein", "01-2345678"),
+            ("created_date", "2025-09-12"),
+            ("dba_marketing_name", "Synthetic Brand"),
+        ] {
+            let pos = crate::cms_mlr_registry::HEADERS
+                .iter()
+                .position(|h| *h == field)
+                .unwrap();
+            mlr_row[pos] = value.to_owned();
+        }
+        mlr_writer.write_record(&mlr_row).unwrap();
+        let mlr_csv = mlr_writer.into_inner().unwrap();
+        let mlr_edition = serde_json::to_vec(&crate::cms_mlr_registry::MlrEdition {
+            snapshot_id: "01234567-89AB-CDEF-8123-456789ABCDEF".to_owned(),
+            reporting_year: 2024,
+            input_sha256: registry_bytes_digest(&mlr_csv),
+        })
+        .unwrap();
+        let mlr_fn = module.getattr("encode_cms_mlr_observations").unwrap();
+        let (_, mlr_rows, mlr_meta): (Py<PyBytes>, usize, Py<PyBytes>) = mlr_fn
+            .call1((PyBytes::new(py, &mlr_csv), PyBytes::new(py, &mlr_edition)))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(mlr_rows, 1);
+        assert!(!mlr_meta.bind(py).as_bytes().is_empty());
+        assert!(mlr_fn
+            .call1((
+                PyBytes::new(py, &mlr_csv),
+                PyBytes::new(py, &vec![b' '; 65_537]),
+            ))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        assert!(mlr_fn
+            .call1((PyBytes::new(py, &mlr_csv), PyBytes::new(py, b"{")))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        assert!(mlr_fn
+            .call1((PyBytes::new(py, b"bad"), PyBytes::new(py, &mlr_edition)))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let mut pf_values = vec![Value::Null; crate::cms_planfinder_registry::HEADERS.len()];
+        let mut pf_raw = pf_values.clone();
+        let mut pf_types = pf_values.clone();
+        let mut pf_styles = pf_values.clone();
+        for (index, raw, normalized, kind, style) in [
+            (0, "1234", "01234", "n", 0),
+            (1, "Example Legal Company", "Example Legal Company", "s", 0),
+            (2, "Example Brand", "Example Brand", "s", 0),
+            (3, "CA", "CA", "s", 0),
+            (4, "YES", "YES", "s", 0),
+            (8, "12345678", "012345678", "n", 0),
+            (9, "NO", "NO", "s", 0),
+            (10, "46000.5", "46000.5", "n", 1),
+            (12, "37.0", "37", "n", 0),
+            (17, "1234", "01234", "n", 0),
+        ] {
+            pf_raw[index] = serde_json::json!(raw);
+            pf_values[index] = serde_json::json!(normalized);
+            pf_types[index] = serde_json::json!(kind);
+            pf_styles[index] = serde_json::json!(style);
+        }
+        let pf_input = serde_json::to_vec(&serde_json::json!({
+            "component": "cms_planfinder_workbook_input",
+            "revision": 1,
+            "layout": crate::cms_planfinder_registry::LAYOUT,
+            "artifact_sha256": "a".repeat(64),
+            "workbook_sha256": "b".repeat(64),
+            "sheet": "ISSUER_1",
+            "headers": crate::cms_planfinder_registry::HEADERS,
+            "rows": [{
+                "source_row": 2,
+                "values": pf_values,
+                "raw_values": pf_raw,
+                "cell_types": pf_types,
+                "style_ids": pf_styles
+            }]
+        }))
+        .unwrap();
+        let pf_edition = serde_json::to_vec(&crate::cms_planfinder_registry::PlanFinderEdition {
+            snapshot_id: "01234567-89ab-cdef-8123-456789abcdef".to_owned(),
+            reporting_year: 2026,
+            input_sha256: "b".repeat(64),
+        })
+        .unwrap();
+        let pf_fn = module
+            .getattr("encode_cms_planfinder_observations")
+            .unwrap();
+        let (_, pf_rows, pf_meta): (Py<PyBytes>, usize, Py<PyBytes>) = pf_fn
+            .call1((PyBytes::new(py, &pf_input), PyBytes::new(py, &pf_edition)))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!(pf_rows, 1);
+        assert!(!pf_meta.bind(py).as_bytes().is_empty());
+        assert!(pf_fn
+            .call1((
+                PyBytes::new(py, &pf_input),
+                PyBytes::new(py, &vec![b' '; 65_537]),
+            ))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        assert!(pf_fn
+            .call1((PyBytes::new(py, &pf_input), PyBytes::new(py, b"{")))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        assert!(pf_fn
+            .call1((PyBytes::new(py, b"{}"), PyBytes::new(py, &pf_edition)))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let group_fn = module.getattr("validate_company_group_assertions").unwrap();
+        let group_valid = serde_json::to_vec(&serde_json::json!([{
+            "assertion_id": "00000001-0000-4000-8000-000000000001",
+            "company_id": "000186a0-0000-4000-8000-000000000001",
+            "group_id": "0000000a-0000-4000-8000-000000000001",
+            "group_kind": "corporate_parent",
+            "relationship_kind": "reported_affiliation",
+            "valid_from": "2024-01-01",
+            "valid_to": null,
+            "provenance": {
+                "kind": "manual_reference",
+                "evidence_ref": "Reviewed reference",
+                "snapshot_id": null,
+                "source_record_key": null
+            }
+        }]))
+        .unwrap();
+        let reduced: Py<PyBytes> = group_fn
+            .call1((PyBytes::new(py, &group_valid),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!reduced.bind(py).as_bytes().is_empty());
+        let group_unprintable = serde_json::to_vec(&serde_json::json!([{
+            "assertion_id": "00000001-0000-4000-8000-000000000001",
+            "company_id": "000186a0-0000-4000-8000-000000000001",
+            "group_id": "0000000a-0000-4000-8000-000000000001",
+            "group_kind": "corporate_parent",
+            "relationship_kind": "reported_affiliation",
+            "valid_from": "2024-01-01",
+            "valid_to": null,
+            "provenance": {
+                "kind": "manual_reference",
+                "evidence_ref": "Reviewed\u{200b}ref",
+                "snapshot_id": null,
+                "source_record_key": null
+            }
+        }]))
+        .unwrap();
+        assert!(group_fn
+            .call1((PyBytes::new(py, &group_unprintable),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+        assert!(group_fn
+            .call1((PyBytes::new(py, b"{"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let net_fn = module
+            .getattr("validate_company_network_assertions")
+            .unwrap();
+        let net_valid = serde_json::to_vec(&serde_json::json!([{
+            "company_id": "01234567-89ab-cdef-8123-456789abcdef",
+            "network_id": 42,
+            "relationship_role": "uses",
+            "benefit_domain": null,
+            "applicability": "national",
+            "states": [],
+            "valid_from": null,
+            "valid_to": null,
+            "evidence_text": "Reviewed explicit company-network relationship"
+        }]))
+        .unwrap();
+        let net_out: Py<PyBytes> = net_fn
+            .call1((PyBytes::new(py, &net_valid),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!net_out.bind(py).as_bytes().is_empty());
+        assert!(net_fn
+            .call1((PyBytes::new(py, b"{"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let mut ledger_writer = csv::Writer::from_writer(Vec::new());
+        ledger_writer
+            .write_record(crate::registry_target_ledger::HEADERS)
+            .unwrap();
+        ledger_writer
+            .write_record([
+                "Example", "Company", "Plan", "PPO", "Carrier", "Network", "123",
+            ])
+            .unwrap();
+        let ledger_csv = ledger_writer.into_inner().unwrap();
+        let parsed_ledger: Py<PyBytes> = module
+            .getattr("parse_registry_target_ledger")
+            .unwrap()
+            .call1((PyBytes::new(py, &ledger_csv),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!parsed_ledger.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("parse_registry_target_ledger")
+            .unwrap()
+            .call1((PyBytes::new(py, b""),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let ev_input = serde_json::to_vec(&serde_json::json!({
+            "network_id": 42,
+            "expected_record_revision": 1,
+            "pricing_refs": [],
+            "benefit_refs": null
+        }))
+        .unwrap();
+        let ev_out: Py<PyBytes> = module
+            .getattr("parse_registry_network_evidence")
+            .unwrap()
+            .call1((PyBytes::new(py, &ev_input),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!ev_out.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("parse_registry_network_evidence")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{}"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let ledger_snapshot = "34567890-3456-7890-8345-34567890abcd";
+        let (ledger_copy, ledger_desc): (Py<PyBytes>, Py<PyBytes>) = module
+            .getattr("encode_registry_target_ledger_artifact")
+            .unwrap()
+            .call1((PyBytes::new(py, &ledger_csv), ledger_snapshot))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!ledger_desc.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("encode_registry_target_ledger_artifact")
+            .unwrap()
+            .call1((PyBytes::new(py, b""), ledger_snapshot))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let copy_slice = ledger_copy.bind(py).as_bytes();
+        let mut offset = 21;
+        let mut fields = Vec::new();
+        for _ in 0..6 {
+            let length =
+                i32::from_be_bytes(copy_slice[offset..offset + 4].try_into().unwrap()) as usize;
+            offset += 4;
+            fields.push(&copy_slice[offset..offset + length]);
+            offset += length;
+        }
+        let ledger_doc_bytes = &fields[4][1..];
+        let ledger_doc: Value = serde_json::from_slice(ledger_doc_bytes).unwrap();
+        let review_snapshot = "45678901-4567-8901-8456-45678901abcd";
+        let review_input = serde_json::to_vec(&serde_json::json!({
+            "ledger_snapshot_id": ledger_snapshot,
+            "ledger_artifact_sha256": registry_bytes_digest(ledger_doc_bytes),
+            "decisions": [{
+                "target_key": ledger_doc["ledger"]["targets"][0]["target_key"],
+                "resolution_status": "resolved",
+                "network_id": 42,
+                "source_binding": {
+                    "binding_id": "01234567-89ab-cdef-8123-456789abcdef",
+                    "source_system": "ptg",
+                    "source_id": "source-one",
+                    "dataset_schema": "source_snapshot",
+                    "dataset_id": "dataset-one",
+                    "producer_id": "producer-one",
+                    "edition_id": "edition-one",
+                    "source_key": "opaque-source-key",
+                    "source_scope_json": {
+                        "cohort_id": "cohort-one",
+                        "snapshot_id": "snapshot-one",
+                        "company_key": "company-one"
+                    }
+                },
+                "evidence_reference": "reviewer evidence",
+                "evidence_sha256": "a".repeat(64),
+                "reason": "Explicit source evidence"
+            }]
+        }))
+        .unwrap();
+        let (review_copy, review_desc): (Py<PyBytes>, Py<PyBytes>) = module
+            .getattr("encode_registry_required_target_review_artifact")
+            .unwrap()
+            .call1((
+                PyBytes::new(py, &review_input),
+                PyBytes::new(py, ledger_doc_bytes),
+                review_snapshot,
+            ))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!review_copy.bind(py).as_bytes().is_empty());
+        assert!(!review_desc.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("encode_registry_required_target_review_artifact")
+            .unwrap()
+            .call1((
+                PyBytes::new(py, b"{}"),
+                PyBytes::new(py, ledger_doc_bytes),
+                review_snapshot,
+            ))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        assert!(module
+            .getattr("validate_registry_required_target_review_artifacts")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{}"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let fhir_input = serde_json::to_vec(&serde_json::json!({
+            "source_id": "source-a",
+            "release_id": "release-1",
+            "resource_type": "InsurancePlan",
+            "resources": [{
+                "resourceType": "InsurancePlan",
+                "id": "plan-1",
+                "name": "A plan",
+                "network": [{"reference": "Organization/network-1"}],
+                "ownedBy": {"reference": "Organization/insurer-1"},
+                "administeredBy": {"reference": "Organization/administrator-1"}
+            }]
+        }))
+        .unwrap();
+        let fhir_extracted: Py<PyBytes> = module
+            .getattr("extract_fhir_network_identity_batch")
+            .unwrap()
+            .call1((PyBytes::new(py, &fhir_input),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!fhir_extracted.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("extract_fhir_network_identity_batch")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{}"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let (_, fhir_rows, fhir_inputs, fhir_dups): (Py<PyBytes>, usize, usize, usize) = module
+            .getattr("encode_fhir_network_identity_batch")
+            .unwrap()
+            .call1((PyBytes::new(py, &fhir_input),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert_eq!((fhir_rows, fhir_inputs, fhir_dups), (1, 1, 0));
+        assert!(module
+            .getattr("encode_fhir_network_identity_batch")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{}"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
+
+        let cov_input = serde_json::to_vec(&serde_json::json!({
+            "targets": [{"target_key": "required:one"}],
+            "bindings": [{"target_key": "required:one", "network_id": 1, "resolution_status": "resolved"}],
+            "evidence": [{
+                "network_id": 1,
+                "company_link_verified": true,
+                "exact_membership_count": 3,
+                "pricing_evidence_count": 0,
+                "source_status": "current",
+                "unresolved_location_count": 0
+            }]
+        }))
+        .unwrap();
+        let cov_out: Py<PyBytes> = module
+            .getattr("build_registry_network_coverage")
+            .unwrap()
+            .call1((PyBytes::new(py, &cov_input),))
+            .unwrap()
+            .extract()
+            .unwrap();
+        assert!(!cov_out.bind(py).as_bytes().is_empty());
+        assert!(module
+            .getattr("build_registry_network_coverage")
+            .unwrap()
+            .call1((PyBytes::new(py, b"{}"),))
+            .unwrap_err()
+            .is_instance_of::<PyValueError>(py));
     });
 }

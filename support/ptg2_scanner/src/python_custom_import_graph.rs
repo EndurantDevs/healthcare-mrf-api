@@ -1,6 +1,15 @@
 use crate::custom_import_graph::{graph_children, graph_layout_bound, GraphBinding, GraphLayout};
+use crate::custom_import_source::{SourceValue, MAX_SOURCE_INPUT_BYTES, MAX_SOURCE_ROWS};
+use crate::python_custom_import::{
+    source_encoding_slot, source_layout_input, verification_integer, verification_tuple,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyList, PyString, PyTuple};
+use pyo3::BoundObject;
+use std::convert::Infallible;
 
-fn graph_layout_input(layout: &Bound<'_, PyTuple>) -> PyResult<GraphLayout> {
+pub(crate) fn graph_layout_input(layout: &Bound<'_, PyTuple>) -> PyResult<GraphLayout> {
     let layout = verification_tuple(layout.as_any(), 2)?;
     let source = layout.get_item(0)?;
     let source = source_layout_input(source.cast::<PyTuple>()?)?;
@@ -78,7 +87,7 @@ fn graph_payload_text<'a>(py: Python<'_>, text: PyResult<&'a str>) -> PyResult<O
     }
 }
 
-fn graph_py_value<'py, T>(py: Python<'py>, value: T) -> Bound<'py, PyAny>
+pub(crate) fn graph_py_value<'py, T>(py: Python<'py>, value: T) -> Bound<'py, PyAny>
 where
     T: IntoPyObject<'py, Error = Infallible>,
 {
@@ -89,7 +98,7 @@ where
 }
 
 #[pyfunction]
-fn custom_import_graph_children_v1<'py>(
+pub(crate) fn custom_import_graph_children_v1<'py>(
     py: Python<'py>,
     layout: &Bound<'py, PyTuple>,
     payloads: &Bound<'py, PyList>,
@@ -184,7 +193,9 @@ fn custom_import_graph_children_v1<'py>(
 #[cfg(test)]
 mod graph_python_tests {
     use super::*;
+    use pyo3::exceptions::PyRuntimeError;
     use pyo3::ffi::c_str;
+    use pyo3::types::PyDict;
 
     fn layout<'py>(py: Python<'py>) -> Bound<'py, PyTuple> {
         py.eval(c_str!("((True, (('key', 'string'), ('amount', 'decimal'), ('active', 'boolean')), (('parent', 0),), (0,)), ((False, 9, 3), (True, 2, 1), (True, 8, 2)))"), None, None)

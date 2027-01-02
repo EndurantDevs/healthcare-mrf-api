@@ -1,3 +1,7 @@
+use crate::python_canonicalization::location_canon_pool;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
 const MAX_PROOF_PY_DEPTH: usize = 64;
 
 fn py_to_proof_json_value(obj: &Bound<'_, PyAny>, depth: usize) -> Option<serde_json::Value> {
@@ -137,14 +141,14 @@ fn proof_batch_result_to_py<'py>(
 }
 
 #[pyfunction]
-fn provider_directory_proof_version() -> &'static str {
+pub(crate) fn provider_directory_proof_version() -> &'static str {
     crate::provider_directory_proof::CONTRACT
 }
 
-type ContentPageFamilyRun = (String, Py<PyBytes>, usize);
+pub(crate) type ContentPageFamilyRun = (String, Py<PyBytes>, usize);
 
 #[pyfunction]
-fn verify_provider_directory_content_page_v1(
+pub(crate) fn verify_provider_directory_content_page_v1(
     py: Python<'_>,
     rows: Vec<(String, String, String, String, bool)>,
     resource_hash_contract: Option<&str>,
@@ -187,7 +191,7 @@ fn verify_provider_directory_content_page_v1(
 }
 
 #[pyfunction]
-fn build_provider_directory_proof_records_from_text_v1<'py>(
+pub(crate) fn build_provider_directory_proof_records_from_text_v1<'py>(
     py: Python<'py>,
     rows: Vec<(String, String, String, String)>,
     resource_hash_contract: &str,
@@ -224,7 +228,7 @@ fn build_provider_directory_proof_records_from_text_v1<'py>(
 }
 
 #[pyfunction]
-fn build_provider_directory_proof_records_v1<'py>(
+pub(crate) fn build_provider_directory_proof_records_v1<'py>(
     py: Python<'py>,
     rows: &Bound<'py, PyList>,
     resource_hash_contract: &str,
@@ -268,7 +272,7 @@ type CompactV1PyRow = (
 );
 
 #[pyclass(name = "CompactContentVerifier")]
-struct PyCompactContentVerifier {
+pub(crate) struct PyCompactContentVerifier {
     inner: crate::provider_directory_compact_proof::CompactContentVerifier,
 }
 
@@ -391,7 +395,7 @@ impl PyCompactContentVerifier {
     }
 }
 
-fn register_provider_directory_proof(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register_provider_directory_proof(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(provider_directory_proof_version, m)?)?;
     m.add_function(wrap_pyfunction!(
         verify_provider_directory_content_page_v1,

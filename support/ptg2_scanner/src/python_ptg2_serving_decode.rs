@@ -3,10 +3,12 @@ use crate::ptg2_serving_decode::{
     decode_forward_occurrences, read_strict_uvarint, DecodedOccurrences, ForwardFragmentSpec,
     ForwardOccurrencesSpec, OccurrencePair,
 };
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
 
-type ForwardFragmentBounds = (Option<i64>, Option<u64>, Option<i64>, Option<i64>);
-type ForwardFragmentCursorState = (Option<i64>, Option<OccurrencePair>);
-type ForwardFragmentPyResult = (
+pub(crate) type ForwardFragmentBounds = (Option<i64>, Option<u64>, Option<i64>, Option<i64>);
+pub(crate) type ForwardFragmentCursorState = (Option<i64>, Option<OccurrencePair>);
+pub(crate) type ForwardFragmentPyResult = (
     Vec<(u32, u32, u32)>,
     (u32, u32, u32),
     u32,
@@ -23,13 +25,16 @@ fn prepare_optional_sorted_u32_filter(raw_filter: Option<Vec<u32>>) -> Option<Ve
 }
 
 #[pyfunction]
-fn ptg2_read_strict_uvarint(encoded_bytes: &[u8], offset: usize) -> PyResult<(u64, usize)> {
+pub(crate) fn ptg2_read_strict_uvarint(
+    encoded_bytes: &[u8],
+    offset: usize,
+) -> PyResult<(u64, usize)> {
     read_strict_uvarint(encoded_bytes, offset).map_err(PyValueError::new_err)
 }
 
 #[pyfunction]
 #[pyo3(signature = (encoded_bytes, offset, format_version, expected_source_count=None))]
-fn ptg2_decode_dense_source_header(
+pub(crate) fn ptg2_decode_dense_source_header(
     encoded_bytes: &[u8],
     offset: usize,
     format_version: u8,
@@ -40,7 +45,7 @@ fn ptg2_decode_dense_source_header(
 }
 
 #[pyfunction]
-fn ptg2_decode_dense_source_vector(
+pub(crate) fn ptg2_decode_dense_source_vector(
     py: Python<'_>,
     encoded_bytes: &[u8],
     offset: usize,
@@ -62,7 +67,7 @@ fn ptg2_decode_dense_source_vector(
 
 #[pyfunction]
 #[pyo3(signature = (fragment_bytes, offset, source_shape, bounds=(None, None), collect_pairs=true))]
-fn ptg2_decode_forward_occurrences(
+pub(crate) fn ptg2_decode_forward_occurrences(
     py: Python<'_>,
     fragment_bytes: &[u8],
     offset: usize,
@@ -80,11 +85,11 @@ fn ptg2_decode_forward_occurrences(
         .map_err(|error| PyValueError::new_err(error.tagged_message()))
 }
 
-type ForwardFragmentFilters = (Option<Vec<u32>>, Option<Vec<u32>>);
+pub(crate) type ForwardFragmentFilters = (Option<Vec<u32>>, Option<Vec<u32>>);
 
 #[pyfunction]
 #[pyo3(signature = (fragment_bytes, entry_count, bounds, cursor_state, filters=(None, None), prefix_bound=None))]
-fn ptg2_decode_forward_fragment(
+pub(crate) fn ptg2_decode_forward_fragment(
     py: Python<'_>,
     fragment_bytes: &[u8],
     entry_count: i64,
@@ -121,7 +126,7 @@ fn ptg2_decode_forward_fragment(
     ))
 }
 
-fn register_ptg2_serving_decode(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register_ptg2_serving_decode(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ptg2_read_strict_uvarint, m)?)?;
     m.add_function(wrap_pyfunction!(ptg2_decode_dense_source_header, m)?)?;
     m.add_function(wrap_pyfunction!(ptg2_decode_dense_source_vector, m)?)?;

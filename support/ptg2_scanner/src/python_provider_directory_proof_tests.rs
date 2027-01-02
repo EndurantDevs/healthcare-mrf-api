@@ -1,3 +1,11 @@
+use crate::python_api::ptg2_address_canon;
+use crate::python_provider_directory_proof::{
+    build_provider_directory_proof_records_from_text_v1, build_provider_directory_proof_records_v1,
+    provider_directory_proof_version, verify_provider_directory_content_page_v1,
+};
+use pyo3::prelude::*;
+use pyo3::types::{PyDict, PyList};
+
 #[test]
 fn python_provider_directory_proof_exports_and_fallbacks() {
     Python::initialize();

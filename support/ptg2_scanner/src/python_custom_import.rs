@@ -9,7 +9,11 @@ use crate::custom_import_source::{
     MAX_SOURCE_TEXT_BYTES,
 };
 use crate::custom_import_source_payload::{validate_payload, PayloadField};
-use pyo3::types::{PyBool, PyInt, PyString, PyTuple};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
+use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
+use std::sync::OnceLock;
 
 type ScalarDigestBinding = (i16, i16, i16, Option<i16>, String, String);
 type ScalarDigestValues = (
@@ -27,7 +31,7 @@ type ScalarDigestInput = (
     ScalarDigestValues,
 );
 
-fn bounded_scalar_text(value: &Bound<'_, PyAny>, limit: usize) -> PyResult<()> {
+pub(crate) fn bounded_scalar_text(value: &Bound<'_, PyAny>, limit: usize) -> PyResult<()> {
     if value.is_none() {
         return Ok(());
     }
@@ -79,7 +83,7 @@ fn validate_scalar_input(row: &Bound<'_, PyAny>) -> PyResult<()> {
 }
 
 #[pyfunction]
-fn custom_import_scalar_frames_v1<'py>(
+pub(crate) fn custom_import_scalar_frames_v1<'py>(
     py: Python<'py>,
     child: bool,
     rows: &Bound<'py, PyList>,
@@ -128,7 +132,7 @@ struct VerificationPythonTypes<'py> {
     utc: Bound<'py, PyAny>,
 }
 
-fn verification_tuple<'py>(
+pub(crate) fn verification_tuple<'py>(
     value: &Bound<'py, PyAny>,
     size: usize,
 ) -> PyResult<Bound<'py, PyTuple>> {
@@ -141,7 +145,7 @@ fn verification_tuple<'py>(
     Ok(tuple.clone())
 }
 
-fn verification_integer(value: &Bound<'_, PyAny>) -> PyResult<i64> {
+pub(crate) fn verification_integer(value: &Bound<'_, PyAny>) -> PyResult<i64> {
     if !value.is_exact_instance_of::<PyInt>() {
         return Err(PyValueError::new_err(
             "scalar verification identity requires an integer",
@@ -369,7 +373,7 @@ fn verification_revision_input(
 }
 
 #[pyfunction]
-fn custom_import_verified_scalar_frames_v1<'py>(
+pub(crate) fn custom_import_verified_scalar_frames_v1<'py>(
     py: Python<'py>,
     child: bool,
     owner: &Bound<'py, PyTuple>,
@@ -421,9 +425,9 @@ static SOURCE_DOCUMENT_POOL: OnceLock<Result<ThreadPool, String>> = OnceLock::ne
 static SOURCE_ENCODING_SLOT: (std::sync::Mutex<bool>, std::sync::Condvar) =
     (std::sync::Mutex::new(false), std::sync::Condvar::new());
 
-struct SourceEncodingSlot;
+pub(crate) struct SourceEncodingSlot;
 
-fn source_encoding_slot() -> Result<SourceEncodingSlot, String> {
+pub(crate) fn source_encoding_slot() -> Result<SourceEncodingSlot, String> {
     let (active, ready) = &SOURCE_ENCODING_SLOT;
     let mut occupied = active
         .lock()
@@ -447,7 +451,7 @@ impl Drop for SourceEncodingSlot {
     }
 }
 
-fn source_document_pool() -> Result<&'static ThreadPool, String> {
+pub(crate) fn source_document_pool() -> Result<&'static ThreadPool, String> {
     SOURCE_DOCUMENT_POOL
         .get_or_init(|| {
             ThreadPoolBuilder::new()
@@ -460,7 +464,7 @@ fn source_document_pool() -> Result<&'static ThreadPool, String> {
         .map_err(Clone::clone)
 }
 
-fn source_identifier(value: &Bound<'_, PyAny>) -> PyResult<String> {
+pub(crate) fn source_identifier(value: &Bound<'_, PyAny>) -> PyResult<String> {
     bounded_scalar_text(value, 63)?;
     let name: String = value.extract()?;
     if name.is_empty()
@@ -474,7 +478,7 @@ fn source_identifier(value: &Bound<'_, PyAny>) -> PyResult<String> {
     Ok(name)
 }
 
-fn source_index(value: &Bound<'_, PyAny>, fields: usize) -> PyResult<usize> {
+pub(crate) fn source_index(value: &Bound<'_, PyAny>, fields: usize) -> PyResult<usize> {
     let index = verification_integer(value)?;
     if index < 0 || index as usize >= fields {
         return Err(PyValueError::new_err("source key index differs"));
@@ -482,7 +486,7 @@ fn source_index(value: &Bound<'_, PyAny>, fields: usize) -> PyResult<usize> {
     Ok(index as usize)
 }
 
-fn source_layout_input(value: &Bound<'_, PyTuple>) -> PyResult<SourceLayout> {
+pub(crate) fn source_layout_input(value: &Bound<'_, PyTuple>) -> PyResult<SourceLayout> {
     let value = verification_tuple(value.as_any(), 4)?;
     if !value.get_item(0)?.is_exact_instance_of::<PyBool>() {
         return Err(PyValueError::new_err("source record kind differs"));
@@ -541,7 +545,7 @@ fn source_layout_input(value: &Bound<'_, PyTuple>) -> PyResult<SourceLayout> {
     })
 }
 
-fn source_cell_input(value: &Bound<'_, PyAny>, kind: &str) -> PyResult<SourceValue> {
+pub(crate) fn source_cell_input(value: &Bound<'_, PyAny>, kind: &str) -> PyResult<SourceValue> {
     let value = verification_tuple(value, 2)?;
     bounded_scalar_text(&value.get_item(0)?, 8)?;
     let state: String = value.get_item(0)?.extract()?;
@@ -618,7 +622,7 @@ fn source_rows_input(
 }
 
 #[pyfunction]
-fn custom_import_source_documents_v1<'py>(
+pub(crate) fn custom_import_source_documents_v1<'py>(
     py: Python<'py>,
     layout: &Bound<'py, PyTuple>,
     rows: &Bound<'py, PyList>,
@@ -669,7 +673,7 @@ fn custom_import_source_documents_v1<'py>(
 }
 
 #[pyfunction]
-fn custom_import_validate_source_payloads_v1(
+pub(crate) fn custom_import_validate_source_payloads_v1(
     py: Python<'_>,
     layout: &Bound<'_, PyTuple>,
     payloads: &Bound<'_, PyList>,

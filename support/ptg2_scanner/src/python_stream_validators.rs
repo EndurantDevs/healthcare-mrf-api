@@ -1,7 +1,10 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 // PyO3 bindings for streaming JSON, PGCOPY, and CSV validators.
 
-type PyAdmissionCopyResult = (
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+
+pub(crate) type PyAdmissionCopyResult = (
     Vec<String>,
     Vec<(String, String)>,
     String,
@@ -90,7 +93,7 @@ impl std::io::Read for PyBinaryChunkReader {
 }
 
 #[pyfunction]
-fn uhc_chunk_has_surrogate_escape<'py>(
+pub(crate) fn uhc_chunk_has_surrogate_escape<'py>(
     py: Python<'py>,
     overlap: &[u8],
     chunk: &[u8],
@@ -101,7 +104,7 @@ fn uhc_chunk_has_surrogate_escape<'py>(
 }
 
 #[pyfunction]
-fn uhc_count_drug_stream_items(
+pub(crate) fn uhc_count_drug_stream_items(
     py: Python<'_>,
     input_file: Py<PyAny>,
     max_nesting_depth: usize,
@@ -159,7 +162,7 @@ fn uhc_count_drug_stream_items(
 }
 
 #[pyfunction]
-fn uhc_count_drug_path_items(
+pub(crate) fn uhc_count_drug_path_items(
     py: Python<'_>,
     source_path: &str,
     max_nesting_depth: usize,
@@ -181,7 +184,7 @@ fn uhc_count_drug_path_items(
 }
 
 #[pyclass]
-struct CsvCancelFlag {
+pub(crate) struct CsvCancelFlag {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -218,7 +221,7 @@ fn csv_staging_err_to_py(py: Python<'_>, err: crate::csv_staging::CsvStagingErro
 
 #[pyfunction]
 #[pyo3(signature = (copy_path, dataset_id, endpoint_id, evidence_run_id, scratch_directory=None, skip_root_keys=None))]
-fn parse_provider_directory_admission_copy(
+pub(crate) fn parse_provider_directory_admission_copy(
     py: Python<'_>,
     copy_path: std::path::PathBuf,
     dataset_id: &str,
@@ -259,11 +262,11 @@ fn parse_provider_directory_admission_copy(
     ))
 }
 
-type PyCsvPartitionResult = (Vec<(usize, usize)>, usize, usize);
+pub(crate) type PyCsvPartitionResult = (Vec<(usize, usize)>, usize, usize);
 
 #[pyfunction]
 #[pyo3(signature = (source_path, chunks_dir, bucket_count, npi_columns, row_limit=None, cancel_flag=None))]
-fn csv_partition_by_npi(
+pub(crate) fn csv_partition_by_npi(
     py: Python<'_>,
     source_path: std::path::PathBuf,
     chunks_dir: std::path::PathBuf,
@@ -293,7 +296,7 @@ fn csv_partition_by_npi(
 }
 
 #[pyfunction]
-fn csv_scan_int_column(
+pub(crate) fn csv_scan_int_column(
     py: Python<'_>,
     source_path: std::path::PathBuf,
     column_name: &str,
@@ -302,7 +305,7 @@ fn csv_scan_int_column(
         .map_err(|err| csv_staging_err_to_py(py, err))
 }
 
-fn register_stream_validators(m: &Bound<'_, PyModule>) -> PyResult<()> {
+pub(crate) fn register_stream_validators(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<CsvCancelFlag>()?;
     m.add_function(wrap_pyfunction!(uhc_chunk_has_surrogate_escape, m)?)?;
     m.add_function(wrap_pyfunction!(uhc_count_drug_stream_items, m)?)?;

@@ -2,10 +2,18 @@ use crate::custom_import_v2_family::{
     encode_v2_family_batch, V2ChildInput, V2CollectionSpec, V2FamilyInput, V2FamilyOutput,
     V2FamilyPlan, V2FieldSpec, MAX_NATIVE_V2_BATCH_FAMILIES,
 };
+use crate::python_custom_import::{
+    source_document_pool, source_encoding_slot, source_identifier, verification_integer,
+};
+use crate::python_custom_import_direct_stage::direct_stage_usize;
+use crate::python_custom_import_source_columns::{column_bool, column_exact_tuple};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyList, PyTuple};
 
 /// Compiled immutable plan for parallel compact v2 family hashing and framing.
 #[pyclass(frozen, module = "ptg2_address_canon", name = "_V2FamilyEncoderPlan")]
-struct V2FamilyEncoderPlan {
+pub(crate) struct V2FamilyEncoderPlan {
     plan: V2FamilyPlan,
 }
 
@@ -175,7 +183,9 @@ impl V2FamilyEncoderPlan {
 }
 
 #[pyfunction]
-fn custom_import_v2_family_plan_v1(spec: &Bound<'_, PyTuple>) -> PyResult<V2FamilyEncoderPlan> {
+pub(crate) fn custom_import_v2_family_plan_v1(
+    spec: &Bound<'_, PyTuple>,
+) -> PyResult<V2FamilyEncoderPlan> {
     let spec = column_exact_tuple(spec.as_any(), Some(7))?;
     let definition_digest: String = spec.get_item(0)?.extract()?;
     if definition_digest.len() != 64 || !definition_digest.bytes().all(|b| b.is_ascii_hexdigit()) {

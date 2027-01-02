@@ -1,7 +1,13 @@
 // Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-type RetainedCopyBuffers = Vec<(Py<PyBytes>, usize)>;
-type RetainedCaptureOutput = (
+use crate::python_canonicalization::location_canon_pool;
+use crate::python_fhir_witness_page::{extract_witness_rows, ExtractWitnessRows};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
+
+pub(crate) type RetainedCopyBuffers = Vec<(Py<PyBytes>, usize)>;
+pub(crate) type RetainedCaptureOutput = (
     RetainedCopyBuffers,
     RetainedCopyBuffers,
     RetainedCopyBuffers,
@@ -49,7 +55,7 @@ fn finish_retained_output(
 }
 
 #[pyfunction]
-fn encode_retained_fhir_capture_batch(
+pub(crate) fn encode_retained_fhir_capture_batch(
     py: Python<'_>,
     input: &[u8],
 ) -> PyResult<RetainedCaptureOutput> {
@@ -63,7 +69,7 @@ fn encode_retained_fhir_capture_batch(
     Ok(finish_retained_output(py, batch))
 }
 
-type RetainedNativeInputRow = (
+pub(crate) type RetainedNativeInputRow = (
     pyo3::pybacked::PyBackedStr,
     pyo3::pybacked::PyBackedStr,
     pyo3::pybacked::PyBackedStr,
@@ -72,7 +78,7 @@ type RetainedNativeInputRow = (
     Option<pyo3::pybacked::PyBackedStr>,
 );
 
-type RetainedNativeContext<'a> = (
+pub(crate) type RetainedNativeContext<'a> = (
     &'a str,
     &'a str,
     i64,
@@ -83,7 +89,7 @@ type RetainedNativeContext<'a> = (
 );
 
 #[pyfunction]
-fn encode_retained_fhir_capture_rows(
+pub(crate) fn encode_retained_fhir_capture_rows(
     py: Python<'_>,
     context: RetainedNativeContext<'_>,
     rows: Vec<RetainedNativeInputRow>,
@@ -135,10 +141,10 @@ fn encode_retained_fhir_capture_rows(
     Ok(finish_retained_output(py, batch))
 }
 
-type FusedWitnessCaptureOutput = (String, String, RetainedCaptureOutput);
+pub(crate) type FusedWitnessCaptureOutput = (String, String, RetainedCaptureOutput);
 
 #[pyfunction]
-fn validate_and_encode_retained_fhir_witness_page(
+pub(crate) fn validate_and_encode_retained_fhir_witness_page(
     py: Python<'_>,
     rows: &Bound<'_, PyAny>,
     context: RetainedNativeContext<'_>,
