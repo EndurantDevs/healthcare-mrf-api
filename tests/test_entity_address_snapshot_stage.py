@@ -342,12 +342,15 @@ async def test_stage_receipt_pins_the_closed_family_and_rejects_unsafe_relations
             return _Rows(self._row)
 
     for catalog_row in (
-        {"oid": 1, "relkind": b"v", "relpersistence": b"p", "relrowsecurity": False, "relforcerowsecurity": False},
-        {"oid": 1, "relkind": b"r", "relpersistence": b"p", "relrowsecurity": True, "relforcerowsecurity": False},
+        None,
+        {"oid": 1, "relkind": b"v", "relpersistence": b"p"},
+        {"oid": 1, "relkind": b"r", "relpersistence": b"u"},
     ):
         catalog_session = SimpleNamespace(execute=AsyncMock(return_value=_Result(catalog_row)))
         with pytest.raises(receipt.EntityAddressArchiveReceiptError, match="relation is unavailable"):
             await receipt._relation_oid(catalog_session, "address_stage", "entity_address_unified")
+        sql = str(catalog_session.execute.await_args.args[0])
+        assert "relrowsecurity" not in sql and "relforcerowsecurity" not in sql
 
 
 @pytest.mark.parametrize("tamper", ["content", "schema", "row_count", "table_order", "extra_table"])

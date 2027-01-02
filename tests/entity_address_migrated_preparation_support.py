@@ -367,10 +367,7 @@ async def _guard_refusals(resources, proof):
 async def _receipt_index_refusals(resources, proof):
     """Reject actual unsupported mutable-state topology rather than retired catalog seals."""
     for table, alteration in (
-        ("entity_address_geo_assurance_state", "ENABLE ROW LEVEL SECURITY"),
-        ("entity_address_geo_assurance_state", "FORCE ROW LEVEL SECURITY"),
         ("entity_address_geo_assurance_state", "SET UNLOGGED"),
-        ("entity_address_result_generation", "ENABLE ROW LEVEL SECURITY"),
         ("entity_address_result_generation", "SET UNLOGGED"),
     ):
         with pytest.raises(preparation.EntityAddressSnapshotDestinationError, match="publication state layout differs"):

@@ -5,8 +5,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any, Mapping
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
@@ -21,7 +22,6 @@ entity_address_unified = lazy_module_proxy("process.entity_address_unified")
 CONTRACT = "entity_address_observed_serving.postgres.v1"
 NAMED_CONTRACT = "entity_address_observed_serving.postgres.v2"
 _IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_POSTGRES_OID_MAX = (1 << 32) - 1
 _RELATIONS = tuple((model.__name__, model.__tablename__) for model in result_generation.ENTITY_ADDRESS_RESULT_MODELS)
 _LOCAL_GEO_DEPENDENCIES = (
     "npi_address",
@@ -196,12 +196,6 @@ def _quoted(value: str) -> str:
     return f'"{value}"'
 
 
-def _positive_oid(value: object, *, field_name: str) -> int:
-    if type(value) is not int or not 0 < value <= _POSTGRES_OID_MAX:
-        raise ValueError(f"entity-address observed serving {field_name} is invalid")
-    return value
-
-
 def _signature_tuple(value: object, *, schema_name: str) -> geo_projection.ProjectionRelationSignature:
     """Decode either saved signature edition without interpreting numeric compatibility tokens."""
     try:
@@ -335,34 +329,6 @@ def _validated_observed_alias_state(alias_state: Mapping[str, Any]) -> tuple[int
     ):
         raise RuntimeError("entity-address observed serving alias state is unsupported")
     return alias_state["schema_version"], alias_state["active_ruleset_version"], alias_state["generation"]
-
-
-async def _relation_oid(session, schema_name: str, table_name: str) -> int:
-    row = (
-        (
-            await session.execute(
-                text(
-                    "SELECT relation.oid::bigint AS relation_oid, relation.relkind::text AS relkind, "
-                    "relation.relpersistence::text AS relpersistence, relation.relrowsecurity, "
-                    "relation.relforcerowsecurity FROM pg_catalog.pg_class AS relation "
-                    "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid = relation.relnamespace "
-                    "WHERE namespace.nspname = :schema_name AND relation.relname = :table_name"
-                ),
-                {"schema_name": schema_name, "table_name": table_name},
-            )
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if (
-        row is None
-        or row["relkind"] != "r"
-        or row["relpersistence"] != "p"
-        or row["relrowsecurity"]
-        or row["relforcerowsecurity"]
-    ):
-        raise RuntimeError("entity-address observed serving relation is unavailable")
-    return _positive_oid(row["relation_oid"], field_name="relation OID")
 
 
 async def _alias_state(session, schema_name: str) -> tuple[int, int, int]:
@@ -516,8 +482,7 @@ async def _require_declared_family(session, schema):
         (
             await session.execute(
                 text(
-                    "SELECT requested.name, relation.relkind='r' AND relation.relpersistence='p' "
-                    "AND NOT relation.relrowsecurity AND NOT relation.relforcerowsecurity AS accepted "
+                    "SELECT requested.name, relation.relkind='r' AND relation.relpersistence='p' AS accepted "
                     "FROM unnest(CAST(:names AS text[])) WITH ORDINALITY requested(name,position) "
                     "LEFT JOIN pg_namespace namespace ON namespace.nspname=:schema "
                     "LEFT JOIN pg_class relation ON relation.relnamespace=namespace.oid AND relation.relname=requested.name "

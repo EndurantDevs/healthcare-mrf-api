@@ -170,7 +170,8 @@ def test_managed_and_allowed_geo_emitters_use_six_verified_heaps():
     assert predicate.count("held.oid=to_regclass(") == len(bindings)
     for binding in bindings.values():
         assert f'\'"{binding["schema_name"]}"."{binding["table_name"]}"\'' in predicate
-    assert "NOT held.relrowsecurity AND NOT held.relforcerowsecurity" in predicate
+    assert predicate.count("held.relkind='r' AND held.relpersistence='p' AND NOT held.relispartition") == len(bindings)
+    assert "relrowsecurity" not in predicate and "relforcerowsecurity" not in predicate
     completion = managed._completion_sql(held, '"held_rates"."rates"')
     for role in ("npi", "npi_taxonomy", "nucc_taxonomy"):
         assert "ONLY " + held.relation(role) in completion

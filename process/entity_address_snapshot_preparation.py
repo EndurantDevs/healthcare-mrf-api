@@ -321,7 +321,7 @@ async def _lock_publication_state(session, schema):
             await session.execute(
                 text(
                     "SELECT c.relname AS name,c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition "
-                    "AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AS supported FROM pg_class c "
+                    "AS supported FROM pg_class c "
                     "JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=:schema AND c.relname=ANY(:names)"
                 ),
                 {"schema": schema, "names": list(names)},

@@ -475,10 +475,7 @@ async def _stage_inventory(session, schema, names):
                 text(
                     "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
                     "WHERE n.nspname=:schema AND c.relname=ANY(:names) AND c.relkind='r' AND c.relpersistence='p' "
-                    "AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relispartition "
-                    "AND NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid) "
-                    "AND NOT EXISTS(SELECT 1 FROM pg_rewrite r WHERE r.ev_class=c.oid) "
-                    "AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) "
+                    "AND NOT c.relispartition AND NOT c.relhassubclass "
                     "AND NOT EXISTS(SELECT 1 FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype='f') "
                     "AND NOT EXISTS(SELECT 1 FROM pg_depend d JOIN pg_class seq ON seq.oid=d.objid AND seq.relkind='S' "
                     "WHERE d.refobjid=c.oid AND d.classid='pg_class'::regclass AND d.deptype IN ('a','i'))"

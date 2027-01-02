@@ -227,7 +227,6 @@ def projection_named_dependency_match_sql(schema_name: str, dependency_bindings)
         checks.append(
             f"EXISTS (SELECT 1 FROM pg_catalog.pg_class held WHERE held.oid=to_regclass('{relation}') "
             "AND held.relkind='r' AND held.relpersistence='p' AND NOT held.relispartition "
-            "AND NOT held.relrowsecurity AND NOT held.relforcerowsecurity "
             f"AND {(_canonical_tiger_inheritance_sql() if name in {'tiger.zip_state', 'tiger.zcta5'} and name == binding['schema_name'] + '.' + binding['table_name'] else _held_inheritance_sql(name))})"
         )
     return " AND ".join(checks)
@@ -356,7 +355,6 @@ def _stored_named_bindings_sql(schema_name, column, *, legacy=False):
             f"{legacy_shape.format(entry=entry)} "
             f"AND EXISTS (SELECT 1 FROM pg_catalog.pg_class held WHERE held.oid=({relation}) "
             "AND held.relkind='r' AND held.relpersistence='p' AND NOT held.relispartition "
-            "AND NOT held.relrowsecurity AND NOT held.relforcerowsecurity "
             f"AND (CASE WHEN {entry}->>'schema_name'||'.'||({entry}->>'table_name')='{name}' "
             f"AND '{name}' IN ('tiger.zip_state','tiger.zcta5') THEN {_canonical_tiger_inheritance_sql()} "
             f"ELSE {_held_inheritance_sql(name)} END)))"
@@ -403,7 +401,7 @@ def projection_state_available_sql(schema_name: str, *, dependency_bindings=None
         AND {binding_matches} AND active_relation_signature - '{schema_name}.npi_result_generation' = ({signature})
         AND {generation_matches}
         AND EXISTS(SELECT 1 FROM pg_class live WHERE live.oid=to_regclass('{schema_name}.entity_address_unified')
-          AND live.relkind='r' AND live.relpersistence='p' AND NOT live.relrowsecurity AND NOT live.relforcerowsecurity))"""
+          AND live.relkind='r' AND live.relpersistence='p'))"""
 
 
 def projection_evidence_select_sql(schema_name: str, *, dependency_bindings=None) -> str:

@@ -540,3 +540,21 @@ async def test_export_marks_clone_committed_only_after_transaction_exit(monkeypa
             await operation
     assert bool(hooks._clone_outcome_by_field.get("committed")) == (failure in {None, "dump"})
     hooks.stage_created.assert_awaited_once()
+
+
+def test_legacy_source_catalog_sql_keeps_layout_checks_without_custody_hooks():
+    """Keep permanent non-partitioned layout and schema checks while retiring RLS/hook custody."""
+    sql = str(source._LEGACY_SOURCE_CATALOG_SQL)
+    assert sql.count("(") == sql.count(")")
+    for required in (
+        "c.relkind='r'",
+        "c.relpersistence='p'",
+        "NOT c.relispartition",
+        "NOT c.relhassubclass",
+        "pg_catalog.pg_constraint",
+        "pg_catalog.pg_attribute",
+        "pg_catalog.pg_attrdef",
+    ):
+        assert required in sql
+    for removed in ("relrowsecurity", "relforcerowsecurity", "pg_inherits", "pg_trigger", "pg_rewrite"):
+        assert removed not in sql

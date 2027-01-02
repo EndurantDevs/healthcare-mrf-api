@@ -8,8 +8,9 @@ import hashlib
 import json
 import re
 import struct
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 from sqlalchemy import text
 
@@ -188,7 +189,7 @@ async def _relation_oid(session, schema_name: str, table_name: str) -> int:
         (
             await session.execute(
                 text(
-                    "SELECT relation.oid, relation.relkind, relation.relpersistence, relation.relrowsecurity, relation.relforcerowsecurity FROM pg_catalog.pg_class AS relation "
+                    "SELECT relation.oid, relation.relkind, relation.relpersistence FROM pg_catalog.pg_class AS relation "
                     "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid=relation.relnamespace "
                     "WHERE namespace.nspname=:schema_name AND relation.relname=:table_name"
                 ),
@@ -204,8 +205,6 @@ async def _relation_oid(session, schema_name: str, table_name: str) -> int:
         or row["oid"] <= 0
         or row["relkind"] not in {"r", b"r"}
         or row["relpersistence"] not in {"p", b"p"}
-        or row["relrowsecurity"]
-        or row["relforcerowsecurity"]
     ):
         raise EntityAddressArchiveReceiptError("entity-address archive relation is unavailable")
     return row["oid"]

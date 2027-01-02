@@ -59,8 +59,6 @@ def _gate(monkeypatch, actual):
         "oid": 101,
         "relkind": "r",
         "relpersistence": "p",
-        "relrowsecurity": False,
-        "relforcerowsecurity": False,
     }
     session.execute = AsyncMock(return_value=relation)
     session.scalar = AsyncMock(side_effect=["pg_catalog", 201])
@@ -223,3 +221,29 @@ async def test_metadata_failure_keeps_original_error_and_restores_settings(monke
         await publication._require_model_catalog(session, "example", relations)
     assert caught.value is failure
     assert session.execute.await_args_list[-1].args[1] == {"path": "pg_catalog"}
+
+
+async def test_stage_inventory_validates_plain_stage_layout_without_custody_hooks():
+    """Require plain logged non-partitioned heaps without FK or owned sequence hooks."""
+    names = {"entity_address_unified": "entity_address_unified_stage"}
+    result = MagicMock()
+    result.mappings.return_value.all.return_value = [{"relname": "entity_address_unified_stage"}]
+    session = SimpleNamespace(execute=AsyncMock(return_value=result))
+    assert await publication._stage_inventory(session, "example", names) == [
+        {"table_name": "entity_address_unified", "stage_name": "entity_address_unified_stage"}
+    ]
+    sql = str(session.execute.await_args.args[0])
+    for required in (
+        "c.relkind='r'",
+        "c.relpersistence='p'",
+        "NOT c.relispartition",
+        "NOT c.relhassubclass",
+        "k.contype='f'",
+        "seq.relkind='S'",
+    ):
+        assert required in sql
+    for removed in ("relrowsecurity", "relforcerowsecurity", "pg_trigger", "pg_rewrite", "pg_inherits"):
+        assert removed not in sql
+    result.mappings.return_value.all.return_value = []
+    with pytest.raises(RuntimeError, match="stage catalog differs"):
+        await publication._stage_inventory(session, "example", names)
