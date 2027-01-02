@@ -7,14 +7,8 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
-MIGRATION_PATH = (
-    ROOT
-    / "alembic"
-    / "versions"
-    / "20260804100000_ptg2_raw_tin_vault_foundation.py"
-)
+MIGRATION_PATH = ROOT / "alembic" / "versions" / "20260804100000_ptg2_raw_tin_vault_foundation.py"
 
 
 def _load_migration():
@@ -72,19 +66,11 @@ def test_raw_tin_vault_downgrade_refuses_data_before_drop(monkeypatch):
 
     migration.downgrade()
 
-    assert statements[0] == (
-        'LOCK TABLE "tin_vault_test"."ptg2_raw_tin_vault_entry" '
-        "IN ACCESS EXCLUSIVE MODE;"
-    )
+    assert statements[0] == ('LOCK TABLE "tin_vault_test"."ptg2_raw_tin_vault_entry" IN ACCESS EXCLUSIVE MODE;')
     assert "downgrade_requires_empty_foundation" in statements[1]
     assert "SELECT 1" in statements[1]
-    assert statements[-2] == (
-        'DROP TABLE IF EXISTS "tin_vault_test"."ptg2_raw_tin_vault_entry";'
-    )
-    assert statements[-1] == (
-        'DROP FUNCTION IF EXISTS "tin_vault_test".'
-        '"guard_ptg2_raw_tin_vault_entry"();'
-    )
+    assert statements[-2] == ('DROP TABLE IF EXISTS "tin_vault_test"."ptg2_raw_tin_vault_entry";')
+    assert statements[-1] == ('DROP FUNCTION IF EXISTS "tin_vault_test"."guard_ptg2_raw_tin_vault_entry"();')
 
 
 def test_raw_tin_vault_schema_alias_conflict_fails_closed(monkeypatch):
@@ -101,6 +87,7 @@ def test_raw_tin_vault_has_no_runtime_or_api_wiring():
         ROOT / "main.py",
         ROOT / "process" / "ptg.py",
         ROOT / "process" / "ptg_parts" / "ptg2_v4_graph_compiler.py",
+        *(ROOT / "process" / "ptg_pipeline").rglob("*.py"),
         *(ROOT / "api").glob("*.py"),
     ]
     module_name = "ptg2_raw_tin_vault_crypto"

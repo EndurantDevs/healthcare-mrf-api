@@ -1,11 +1,11 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 
-import asyncio
+import asyncio as asyncio
 import datetime
 import hashlib
-import json
+import json as json
 import logging
-import os
+import os as os
 import re
 import shutil as shutil
 import stat as stat
@@ -14,32 +14,32 @@ import subprocess as subprocess
 import tempfile
 import threading as threading
 import time
-import uuid
+import uuid as uuid
 from collections import OrderedDict as OrderedDict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager as asynccontextmanager
 from dataclasses import asdict as asdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import ijson as ijson
-from sqlalchemy import cast, func, literal
-from sqlalchemy.dialects.postgresql import JSONB
 
-from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES
-from db.connection import db
+from api.ptg2_code_filters import INFERRED_PROVIDER_TAXONOMY_RULES as INFERRED_PROVIDER_TAXONOMY_RULES
+from db.connection import db as db
 from db.models import ImportLog as ImportLog
 from db.models import PTG2CurrentPlanSource as PTG2CurrentPlanSource
 from db.models import PTG2CurrentSourceSnapshot as PTG2CurrentSourceSnapshot
 from db.models import PTG2FactChunk as PTG2FactChunk
 from db.models import PTG2GCCandidate as PTG2GCCandidate
 from db.models import PTG2ImportJob as PTG2ImportJob
-from db.models import PTG2ImportRun, PTG2PlanMonth, PTG2PriceSet, PTG2ServingRate, PTG2Snapshot, PTG2SourceTraceSet
+from db.models import PTG2ImportRun as PTG2ImportRun
 from db.models import PTG2LocationSet as PTG2LocationSet
 from db.models import PTG2LocationSetMember as PTG2LocationSetMember
+from db.models import PTG2PlanMonth as PTG2PlanMonth
 from db.models import PTG2PlanRateSet as PTG2PlanRateSet
 from db.models import PTG2PriceCodeSet as PTG2PriceCodeSet
+from db.models import PTG2PriceSet as PTG2PriceSet
 from db.models import PTG2PriceSetEntry as PTG2PriceSetEntry
 from db.models import PTG2ProviderEntryComponent as PTG2ProviderEntryComponent
 from db.models import PTG2ProviderSetEntry as PTG2ProviderSetEntry
@@ -47,9 +47,12 @@ from db.models import PTG2ProviderSetMember as PTG2ProviderSetMember
 from db.models import PTG2RateSet as PTG2RateSet
 from db.models import PTG2RateSetContext as PTG2RateSetContext
 from db.models import PTG2RelatedCodeSet as PTG2RelatedCodeSet
+from db.models import PTG2ServingRate as PTG2ServingRate
 from db.models import PTG2ServingRateCompact as PTG2ServingRateCompact
+from db.models import PTG2Snapshot as PTG2Snapshot
 from db.models import PTG2SourceCatalog as PTG2SourceCatalog
 from db.models import PTG2SourceTrace as PTG2SourceTrace
+from db.models import PTG2SourceTraceSet as PTG2SourceTraceSet
 from db.models import PTGAllowedItem as PTGAllowedItem
 from db.models import PTGAllowedPayment as PTGAllowedPayment
 from db.models import PTGAllowedProviderPayment as PTGAllowedProviderPayment
@@ -64,10 +67,11 @@ from process.ext.utils import flush_error_log as flush_error_log
 from process.ext.utils import get_import_schema as get_import_schema
 from process.ext.utils import log_error as log_error
 from process.ext.utils import make_class as make_class
-from process.ext.utils import push_objects
+from process.ext.utils import push_objects as push_objects
 from process.ext.utils import return_checksum as return_checksum
 from process.ptg_parts import ptg2_layout_self_heal as ptg2_layout_self_heal
-from process.ptg_parts.allowed_amounts import PTG2_ALLOWED_AMOUNT_CONTRACT, PTG2_ALLOWED_AMOUNT_TABLE_NAMES
+from process.ptg_parts.allowed_amounts import PTG2_ALLOWED_AMOUNT_CONTRACT as PTG2_ALLOWED_AMOUNT_CONTRACT
+from process.ptg_parts.allowed_amounts import PTG2_ALLOWED_AMOUNT_TABLE_NAMES as PTG2_ALLOWED_AMOUNT_TABLE_NAMES
 from process.ptg_parts.allowed_amounts import _process_allowed_amounts_file as _process_allowed_amounts_file
 from process.ptg_parts.artifact_streams import load_json_artifact as load_json_artifact
 from process.ptg_parts.artifact_streams import logical_artifact_identity as logical_artifact_identity
@@ -86,40 +90,32 @@ from process.ptg_parts.artifacts import resolve_ptg2_artifact_dir as resolve_ptg
 from process.ptg_parts.canonical import _canonical_key as _canonical_key
 from process.ptg_parts.canonical import _canonical_sort_key as _canonical_sort_key
 from process.ptg_parts.canonical import _canonicalize_for_json as _canonicalize_for_json
-from process.ptg_parts.canonical import (
-    canonical_json_dumps,
-    default_ptg2_import_id,
-    hash_prefix,
-    normalize_import_month,
-    semantic_hash,
-    sha256_bytes,
-)
+from process.ptg_parts.canonical import canonical_json_dumps as canonical_json_dumps
 from process.ptg_parts.canonical import canonicalize_url as canonicalize_url
+from process.ptg_parts.canonical import default_ptg2_import_id as default_ptg2_import_id
+from process.ptg_parts.canonical import hash_prefix as hash_prefix
 from process.ptg_parts.canonical import normalize_date as normalize_date
+from process.ptg_parts.canonical import normalize_import_month
 from process.ptg_parts.canonical import normalize_money as normalize_money
 from process.ptg_parts.canonical import normalize_tic_source_url as normalize_tic_source_url
+from process.ptg_parts.canonical import semantic_hash as semantic_hash
+from process.ptg_parts.canonical import sha256_bytes as sha256_bytes
 from process.ptg_parts.cigna_toc_collection import validate_collection_proof as validate_collection_proof
-from process.ptg_parts.cigna_toc_dispatch import (
-    COLLECTION_RUN_PROOF_FIELD,
-    check_collection_run_identity,
-    collection_run_source,
-    require_collection_run_identity,
-    validate_collection_main_inputs,
-)
-from process.ptg_parts.config import (
-    PTG2_DEFAULT_COPY_UPSERT_ROWS,
-    PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE,
-    PTG2_DEFAULT_STREAMING_DEDUPE,
-    PTG2_PROVIDER_GRAPH_V4_ENV,
-    is_provider_graph_v4_enabled,
-    scoped_ptg_lane_overrides,
-)
+from process.ptg_parts.cigna_toc_dispatch import COLLECTION_RUN_PROOF_FIELD as COLLECTION_RUN_PROOF_FIELD
+from process.ptg_parts.cigna_toc_dispatch import check_collection_run_identity as check_collection_run_identity
+from process.ptg_parts.cigna_toc_dispatch import collection_run_source as collection_run_source
+from process.ptg_parts.cigna_toc_dispatch import require_collection_run_identity as require_collection_run_identity
+from process.ptg_parts.cigna_toc_dispatch import validate_collection_main_inputs as validate_collection_main_inputs
+from process.ptg_parts.config import PTG2_DEFAULT_COPY_UPSERT_ROWS as PTG2_DEFAULT_COPY_UPSERT_ROWS
+from process.ptg_parts.config import PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE as PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE
 from process.ptg_parts.config import PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS as PTG2_DEFAULT_KEEP_PARTIAL_ARTIFACTS
 from process.ptg_parts.config import PTG2_DEFAULT_MANIFEST_DIRECT_COPY_TASKS as PTG2_DEFAULT_MANIFEST_DIRECT_COPY_TASKS
 from process.ptg_parts.config import PTG2_DEFAULT_RUST_EVENT_QUEUE as PTG2_DEFAULT_RUST_EVENT_QUEUE
 from process.ptg_parts.config import PTG2_DEFAULT_RUST_WORKERS as PTG2_DEFAULT_RUST_WORKERS
+from process.ptg_parts.config import PTG2_DEFAULT_STREAMING_DEDUPE as PTG2_DEFAULT_STREAMING_DEDUPE
 from process.ptg_parts.config import PTG2_FILE_PROCESS_CONCURRENCY_ENV as PTG2_FILE_PROCESS_CONCURRENCY_ENV
 from process.ptg_parts.config import PTG2_MANIFEST_DIRECT_COPY_TASKS_ENV as PTG2_MANIFEST_DIRECT_COPY_TASKS_ENV
+from process.ptg_parts.config import PTG2_PROVIDER_GRAPH_V4_ENV as PTG2_PROVIDER_GRAPH_V4_ENV
 from process.ptg_parts.config import PTG2_RUST_EVENT_QUEUE_ENV as PTG2_RUST_EVENT_QUEUE_ENV
 from process.ptg_parts.config import PTG2_RUST_SCANNER_BIN_ENV as PTG2_RUST_SCANNER_BIN_ENV
 from process.ptg_parts.config import PTG2_RUST_WORKERS_ENV as PTG2_RUST_WORKERS_ENV
@@ -131,57 +127,62 @@ from process.ptg_parts.config import _env_int as _env_int
 from process.ptg_parts.config import _is_postgres_binary_v3_arch as _is_postgres_binary_v3_arch
 from process.ptg_parts.config import _ptg2_snapshot_arch_from_env as _ptg2_snapshot_arch_from_env
 from process.ptg_parts.config import _should_auto_activate_ptg2_candidates as _should_auto_activate_ptg2_candidates
+from process.ptg_parts.config import is_provider_graph_v4_enabled
+from process.ptg_parts.config import scoped_ptg_lane_overrides as scoped_ptg_lane_overrides
 from process.ptg_parts.copy_load import _cancel_and_wait_tasks as _cancel_and_wait_tasks
 from process.ptg_parts.copy_load import _collect_manifest_copy_entries as _collect_manifest_copy_entries
-from process.ptg_parts.copy_load import _copy_ignore_ptg2_objects, _copy_insert_ptg2_objects, _copy_upsert_ptg2_objects
+from process.ptg_parts.copy_load import _copy_ignore_ptg2_objects as _copy_ignore_ptg2_objects
+from process.ptg_parts.copy_load import _copy_insert_ptg2_objects as _copy_insert_ptg2_objects
 from process.ptg_parts.copy_load import _copy_manifest_paths as _copy_manifest_paths
 from process.ptg_parts.copy_load import _copy_one_manifest_path as _copy_one_manifest_path
+from process.ptg_parts.copy_load import _copy_upsert_ptg2_objects as _copy_upsert_ptg2_objects
 from process.ptg_parts.db_tables import _estimated_table_rows as _estimated_table_rows
 from process.ptg_parts.db_tables import _exact_table_rows as _exact_table_rows
 from process.ptg_parts.db_tables import _has_rows_in_table as _has_rows_in_table
 from process.ptg_parts.db_tables import _is_table_available as _is_table_available
-from process.ptg_parts.db_tables import _quote_ident
+from process.ptg_parts.db_tables import _quote_ident as _quote_ident
 from process.ptg_parts.domain import PTG2_ARTIFACT_RAW as PTG2_ARTIFACT_RAW
-from process.ptg_parts.domain import (
-    PTG2_CANDIDATE_ACTIVATION_CONTRACT,
-    PTG2_DOMAIN_ALLOWED_AMOUNT,
-    PTG2_STATUS_BUILDING,
-    PTG2_STATUS_FAILED,
-    PTG2_STATUS_PUBLISHED,
-    PTG2_STATUS_VALIDATED,
-    PTG2DownloadedJob,
-    PTG2FileProcessResult,
-    PTG2LogicalArtifact,
-    PTG2RawArtifact,
-    PTG2SourceVersion,
-)
+from process.ptg_parts.domain import PTG2_CANDIDATE_ACTIVATION_CONTRACT as PTG2_CANDIDATE_ACTIVATION_CONTRACT
 from process.ptg_parts.domain import PTG2_CONFIDENCE_NPPES_MAILING_LOCATION as PTG2_CONFIDENCE_NPPES_MAILING_LOCATION
 from process.ptg_parts.domain import PTG2_CONFIDENCE_NPPES_PRACTICE_LOCATION as PTG2_CONFIDENCE_NPPES_PRACTICE_LOCATION
 from process.ptg_parts.domain import PTG2_CONFIDENCE_PAYER_DIRECTORY as PTG2_CONFIDENCE_PAYER_DIRECTORY
 from process.ptg_parts.domain import PTG2_CONFIDENCE_TIC_RATE_NPI_TIN as PTG2_CONFIDENCE_TIC_RATE_NPI_TIN
+from process.ptg_parts.domain import PTG2_DOMAIN_ALLOWED_AMOUNT as PTG2_DOMAIN_ALLOWED_AMOUNT
 from process.ptg_parts.domain import PTG2_DOMAIN_DRUG as PTG2_DOMAIN_DRUG
 from process.ptg_parts.domain import PTG2_DOMAIN_IN_NETWORK as PTG2_DOMAIN_IN_NETWORK
 from process.ptg_parts.domain import PTG2_MODE_EXACT_SOURCE as PTG2_MODE_EXACT_SOURCE
 from process.ptg_parts.domain import PTG2_MODE_PRODUCT_SEARCH as PTG2_MODE_PRODUCT_SEARCH
+from process.ptg_parts.domain import PTG2_STATUS_BUILDING as PTG2_STATUS_BUILDING
 from process.ptg_parts.domain import PTG2_STATUS_DEAD_LETTER as PTG2_STATUS_DEAD_LETTER
+from process.ptg_parts.domain import PTG2_STATUS_FAILED as PTG2_STATUS_FAILED
 from process.ptg_parts.domain import PTG2_STATUS_PENDING as PTG2_STATUS_PENDING
+from process.ptg_parts.domain import PTG2_STATUS_PUBLISHED as PTG2_STATUS_PUBLISHED
 from process.ptg_parts.domain import PTG2_STATUS_RUNNING as PTG2_STATUS_RUNNING
+from process.ptg_parts.domain import PTG2_STATUS_VALIDATED as PTG2_STATUS_VALIDATED
 from process.ptg_parts.domain import PTG2ConfidenceEnum as PTG2ConfidenceEnum
 from process.ptg_parts.domain import PTG2ContentIdentityValue as PTG2ContentIdentityValue
 from process.ptg_parts.domain import PTG2ContractEvent as PTG2ContractEvent
+from process.ptg_parts.domain import PTG2DownloadedJob as PTG2DownloadedJob
+from process.ptg_parts.domain import PTG2FileProcessResult as PTG2FileProcessResult
 from process.ptg_parts.domain import PTG2HeadMetadata as PTG2HeadMetadata
+from process.ptg_parts.domain import PTG2LogicalArtifact as PTG2LogicalArtifact
 from process.ptg_parts.domain import PTG2PriceAtomEvent as PTG2PriceAtomEvent
 from process.ptg_parts.domain import PTG2PriceSetValue as PTG2PriceSetValue
 from process.ptg_parts.domain import PTG2ProcedureEvent as PTG2ProcedureEvent
 from process.ptg_parts.domain import PTG2ProviderGroupEvent as PTG2ProviderGroupEvent
 from process.ptg_parts.domain import PTG2ProviderSetValue as PTG2ProviderSetValue
 from process.ptg_parts.domain import PTG2RatePackValue as PTG2RatePackValue
+from process.ptg_parts.domain import PTG2RawArtifact as PTG2RawArtifact
 from process.ptg_parts.domain import PTG2SourceCatalogEntry as PTG2SourceCatalogEntry
 from process.ptg_parts.domain import PTG2SourceTraceSetValue as PTG2SourceTraceSetValue
+from process.ptg_parts.domain import PTG2SourceVersion as PTG2SourceVersion
 from process.ptg_parts.domain import normalize_ptg2_search_mode as normalize_ptg2_search_mode
 from process.ptg_parts.domain import ptg2_confidence_statement as ptg2_confidence_statement
-from process.ptg_parts.frozen_rate_binding import FROZEN_RATE_FILE_BINDING_OPTION, INVALID_PRICE_EXCLUSION_POLICY_FIELD
+from process.ptg_parts.frozen_rate_binding import FROZEN_RATE_FILE_BINDING_OPTION as FROZEN_RATE_FILE_BINDING_OPTION
 from process.ptg_parts.frozen_rate_binding import FROZEN_RATE_FILE_REQUIRED_FIELDS as FROZEN_RATE_FILE_REQUIRED_FIELDS
+from process.ptg_parts.frozen_rate_binding import (
+    INVALID_PRICE_EXCLUSION_POLICY_FIELD as INVALID_PRICE_EXCLUSION_POLICY_FIELD,
+)
 from process.ptg_parts.frozen_rate_binding import binding_option as binding_option
 from process.ptg_parts.frozen_rate_binding import frozen_internal_run_id as frozen_internal_run_id
 from process.ptg_parts.frozen_rate_binding import frozen_rate_binding_from_params as frozen_rate_binding_from_params
@@ -192,15 +193,13 @@ from process.ptg_parts.frozen_rate_binding import protected_frozen_tuple_presenc
 from process.ptg_parts.frozen_rate_binding_store import (
     insert_or_compare_frozen_binding_transaction as insert_or_compare_frozen_binding_transaction,
 )
-from process.ptg_parts.frozen_rate_files import (
-    FROZEN_RATE_FILE_SET_CONTRACT,
-    frozen_rate_file_proof_sha256,
-    validate_frozen_processed_results,
-)
+from process.ptg_parts.frozen_rate_files import FROZEN_RATE_FILE_SET_CONTRACT as FROZEN_RATE_FILE_SET_CONTRACT
 from process.ptg_parts.frozen_rate_files import assert_frozen_input_compatibility as assert_frozen_input_compatibility
 from process.ptg_parts.frozen_rate_files import bind_frozen_rate_set_to_scope as bind_frozen_rate_set_to_scope
 from process.ptg_parts.frozen_rate_files import build_frozen_rate_jobs as build_frozen_rate_jobs
+from process.ptg_parts.frozen_rate_files import frozen_rate_file_proof_sha256 as frozen_rate_file_proof_sha256
 from process.ptg_parts.frozen_rate_files import normalize_frozen_rate_file_set as normalize_frozen_rate_file_set
+from process.ptg_parts.frozen_rate_files import validate_frozen_processed_results as validate_frozen_processed_results
 from process.ptg_parts.import_rows import _build_provider_set_entry as _build_provider_set_entry
 from process.ptg_parts.import_rows import _combine_provider_set_entries as _combine_provider_set_entries
 from process.ptg_parts.import_rows import _fast_provider_entry_from_parts as _fast_provider_entry_from_parts
@@ -209,13 +208,14 @@ from process.ptg_parts.import_rows import (
 )
 from process.ptg_parts.import_rows import _normalize_import_id as _normalize_import_id
 from process.ptg_parts.import_rows import _ptg2_context_row as _ptg2_context_row
-from process.ptg_parts.import_rows import _ptg2_plan_rows
+from process.ptg_parts.import_rows import _ptg2_plan_rows as _ptg2_plan_rows
 from process.ptg_parts.import_rows import _ptg2_price_atom_row as _ptg2_price_atom_row
 from process.ptg_parts.import_rows import _ptg2_procedure_row as _ptg2_procedure_row
 from process.ptg_parts.import_rows import _ptg2_provider_group_rows as _ptg2_provider_group_rows
 from process.ptg_parts.import_rows import _ptg2_provider_set_row as _ptg2_provider_set_row
 from process.ptg_parts.import_rows import _ptg2_source_trace_rows as _ptg2_source_trace_rows
-from process.ptg_parts.input_artifact_retention import artifact_lease_context, guard_artifact_lease
+from process.ptg_parts.input_artifact_retention import artifact_lease_context as artifact_lease_context
+from process.ptg_parts.input_artifact_retention import guard_artifact_lease as guard_artifact_lease
 from process.ptg_parts.input_artifact_retention import release_current_artifact_lease as release_current_artifact_lease
 from process.ptg_parts.json_streams import _iter_top_level_object_bytes as _iter_top_level_object_bytes
 from process.ptg_parts.json_streams import _iter_top_level_objects as _iter_top_level_objects
@@ -225,13 +225,13 @@ from process.ptg_parts.json_streams import _json_loads as _json_loads
 from process.ptg_parts.live_progress import current_live_progress_context as current_live_progress_context
 from process.ptg_parts.live_progress import reset_live_progress_context as reset_live_progress_context
 from process.ptg_parts.live_progress import set_live_progress_context as set_live_progress_context
-from process.ptg_parts.live_progress import write_live_progress
+from process.ptg_parts.live_progress import write_live_progress as write_live_progress
 from process.ptg_parts.progress import PTGFileProgressCoordinator as PTGFileProgressCoordinator
 from process.ptg_parts.progress import _artifact_progress_position as _artifact_progress_position
 from process.ptg_parts.progress import _format_duration as _format_duration
 from process.ptg_parts.progress import _maybe_log_artifact_progress as _maybe_log_artifact_progress
 from process.ptg_parts.progress import _scale_stage_progress_pct as _scale_stage_progress_pct
-from process.ptg_parts.progress import _utcnow
+from process.ptg_parts.progress import _utcnow as _utcnow
 from process.ptg_parts.provider_cache import PTG2InMemoryProviderReferenceCache as PTG2InMemoryProviderReferenceCache
 from process.ptg_parts.provider_cache import PTG2ProviderReferenceCache as PTG2ProviderReferenceCache
 from process.ptg_parts.provider_cache import _normalize_provider_ref as _normalize_provider_ref
@@ -245,21 +245,35 @@ from process.ptg_parts.provider_references import (
     _load_provider_references_from_file as _load_provider_references_from_file,
 )
 from process.ptg_parts.provider_references import _process_provider_reference_file as _process_provider_reference_file
-from process.ptg_parts.ptg2_artifact_blobs import delete_ptg2_artifacts_for_snapshot
+from process.ptg_parts.ptg2_artifact_blobs import (
+    delete_ptg2_artifacts_for_snapshot as delete_ptg2_artifacts_for_snapshot,
+)
 from process.ptg_parts.ptg2_invalid_price_exclusion import (
-    invalid_price_exclusion_evidence,
-    invalid_price_exclusion_source_evidence,
-    invalid_price_exclusion_source_expectation,
-    validate_invalid_price_exclusion_evidence,
-    validate_invalid_price_exclusion_policy,
-    validate_invalid_price_exclusion_source_evidence,
+    invalid_price_exclusion_evidence as invalid_price_exclusion_evidence,
+)
+from process.ptg_parts.ptg2_invalid_price_exclusion import (
+    invalid_price_exclusion_source_evidence as invalid_price_exclusion_source_evidence,
+)
+from process.ptg_parts.ptg2_invalid_price_exclusion import (
+    invalid_price_exclusion_source_expectation as invalid_price_exclusion_source_expectation,
+)
+from process.ptg_parts.ptg2_invalid_price_exclusion import (
+    validate_invalid_price_exclusion_evidence as validate_invalid_price_exclusion_evidence,
+)
+from process.ptg_parts.ptg2_invalid_price_exclusion import (
+    validate_invalid_price_exclusion_policy as validate_invalid_price_exclusion_policy,
+)
+from process.ptg_parts.ptg2_invalid_price_exclusion import (
+    validate_invalid_price_exclusion_source_evidence as validate_invalid_price_exclusion_source_evidence,
 )
 from process.ptg_parts.ptg2_layout_self_heal import (
     normalized_direct_frozen_params as normalized_direct_frozen_params,
 )
 from process.ptg_parts.ptg2_legacy_global_projection_queue import (
-    drain_legacy_global_projection_queue,
-    mark_legacy_global_projection_dirty,
+    drain_legacy_global_projection_queue as drain_legacy_global_projection_queue,
+)
+from process.ptg_parts.ptg2_legacy_global_projection_queue import (
+    mark_legacy_global_projection_dirty as mark_legacy_global_projection_dirty,
 )
 from process.ptg_parts.ptg2_manifest_artifacts import (
     PTG2_MANIFEST_DENSE_MEMBERSHIP_FORMAT as PTG2_MANIFEST_DENSE_MEMBERSHIP_FORMAT,
@@ -274,43 +288,61 @@ from process.ptg_parts.ptg2_manifest_publish import _copy_price_atom_member_file
 from process.ptg_parts.ptg2_manifest_publish import _copy_price_set_summary_file as _copy_price_set_summary_file
 from process.ptg_parts.ptg2_manifest_publish import _create_serving_stage_table as _create_serving_stage_table
 from process.ptg_parts.ptg2_manifest_publish import _ptg2_manifest_stage_table_name as _ptg2_manifest_stage_table_name
-from process.ptg_parts.ptg2_manifest_publish import _ptg2_manifest_support_stage_table
+from process.ptg_parts.ptg2_manifest_publish import (
+    _ptg2_manifest_support_stage_table as _ptg2_manifest_support_stage_table,
+)
 from process.ptg_parts.ptg2_plan_catalog_outbox import (
-    drain_immutable_plan_catalog_outbox,
-    enqueue_immutable_plan_catalog,
+    drain_immutable_plan_catalog_outbox as drain_immutable_plan_catalog_outbox,
 )
-from process.ptg_parts.ptg2_plan_months import upsert_plan_month_batches
+from process.ptg_parts.ptg2_plan_catalog_outbox import (
+    enqueue_immutable_plan_catalog as enqueue_immutable_plan_catalog,
+)
+from process.ptg_parts.ptg2_plan_months import upsert_plan_month_batches as upsert_plan_month_batches
 from process.ptg_parts.ptg2_provider_quarantine import (
-    combine_provider_identifier_quarantines,
-    validate_provider_identifier_quarantine,
+    combine_provider_identifier_quarantines as combine_provider_identifier_quarantines,
 )
-from process.ptg_parts.ptg2_schema import resolve_ptg2_schema
+from process.ptg_parts.ptg2_provider_quarantine import (
+    validate_provider_identifier_quarantine as validate_provider_identifier_quarantine,
+)
+from process.ptg_parts.ptg2_schema import resolve_ptg2_schema as resolve_ptg2_schema
+from process.ptg_parts.ptg2_shared_blocks import PTG2_V3_COLD_LOOKUP_CONTRACT as PTG2_V3_COLD_LOOKUP_CONTRACT
 from process.ptg_parts.ptg2_shared_blocks import (
-    PTG2_V3_COLD_LOOKUP_CONTRACT,
-    PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS,
-    PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS,
-    PTG2_V3_SHARED_GENERATION,
-    is_shared_layout_build_abandoned,
+    PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS as PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS,
 )
+from process.ptg_parts.ptg2_shared_blocks import (
+    PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS as PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS,
+)
+from process.ptg_parts.ptg2_shared_blocks import PTG2_V3_SHARED_GENERATION as PTG2_V3_SHARED_GENERATION
+from process.ptg_parts.ptg2_shared_blocks import is_shared_layout_build_abandoned as is_shared_layout_build_abandoned
 from process.ptg_parts.ptg2_shared_blocks import reserve_shared_layout as reserve_shared_layout
-from process.ptg_parts.ptg2_shared_finalize import attach_v3_dictionary_contract, attach_v3_source_run_contract
+from process.ptg_parts.ptg2_shared_finalize import attach_v3_dictionary_contract as attach_v3_dictionary_contract
+from process.ptg_parts.ptg2_shared_finalize import attach_v3_source_run_contract as attach_v3_source_run_contract
 from process.ptg_parts.ptg2_shared_finalize import validate_owned_serving_inputs as validate_owned_serving_inputs
-from process.ptg_parts.ptg2_shared_gc import PTG2SharedLayoutAbandonmentDeferred, abandon_owned_v4_layout
-from process.ptg_parts.ptg2_shared_reuse import (
-    SharedPhysicalArtifactIdentity,
-    logical_plan_fields_for_job,
-    normalized_full_rebuild_scope_digest,
-    normalized_physical_artifact_identity,
-    shared_snapshot_source_assignments,
-    shared_source_set_metadata,
+from process.ptg_parts.ptg2_shared_gc import (
+    PTG2SharedLayoutAbandonmentDeferred as PTG2SharedLayoutAbandonmentDeferred,
 )
+from process.ptg_parts.ptg2_shared_gc import abandon_owned_v4_layout as abandon_owned_v4_layout
+from process.ptg_parts.ptg2_shared_reuse import SharedPhysicalArtifactIdentity as SharedPhysicalArtifactIdentity
 from process.ptg_parts.ptg2_shared_reuse import is_same_downloaded_physical_input as is_same_downloaded_physical_input
+from process.ptg_parts.ptg2_shared_reuse import logical_plan_fields_for_job as logical_plan_fields_for_job
+from process.ptg_parts.ptg2_shared_reuse import (
+    normalized_full_rebuild_scope_digest as normalized_full_rebuild_scope_digest,
+)
+from process.ptg_parts.ptg2_shared_reuse import (
+    normalized_physical_artifact_identity as normalized_physical_artifact_identity,
+)
 from process.ptg_parts.ptg2_shared_reuse import shared_logical_artifact_metadata as shared_logical_artifact_metadata
 from process.ptg_parts.ptg2_shared_reuse import shared_physical_artifact_identity as shared_physical_artifact_identity
 from process.ptg_parts.ptg2_shared_reuse import shared_physical_input_identity as shared_physical_input_identity
+from process.ptg_parts.ptg2_shared_reuse import (
+    shared_snapshot_source_assignments as shared_snapshot_source_assignments,
+)
+from process.ptg_parts.ptg2_shared_reuse import shared_source_set_metadata as shared_source_set_metadata
 from process.ptg_parts.ptg2_shared_snapshot_publish import (
-    delete_unpublished_snapshot_sources,
-    publish_shared_v3_snapshot_sources,
+    delete_unpublished_snapshot_sources as delete_unpublished_snapshot_sources,
+)
+from process.ptg_parts.ptg2_shared_snapshot_publish import (
+    publish_shared_v3_snapshot_sources as publish_shared_v3_snapshot_sources,
 )
 from process.ptg_parts.ptg2_shared_snapshot_publish import (
     publish_strict_shared_v3_layout as publish_strict_shared_v3_layout,
@@ -318,36 +350,43 @@ from process.ptg_parts.ptg2_shared_snapshot_publish import (
 from process.ptg_parts.ptg2_shared_snapshot_publish import (
     validate_reused_snapshot_sources as validate_reused_snapshot_sources,
 )
-from process.ptg_parts.ptg2_source_witness_contract import validate_source_witness_manifest
+from process.ptg_parts.ptg2_source_witness_contract import (
+    validate_source_witness_manifest as validate_source_witness_manifest,
+)
 from process.ptg_parts.ptg2_tax_identity_source_binding import bind_tax_source_sidecars as bind_tax_source_sidecars
 from process.ptg_parts.ptg2_tax_identity_source_binding import build_tax_source_bindings as build_tax_source_bindings
 from process.ptg_parts.ptg2_tax_identity_source_validation import (
     validate_reused_tax_identity_source_projection as validate_reused_tax_identity_source_projection,
 )
+from process.ptg_parts.ptg2_v4_finalizer_maps import PTG2_V4_FINALIZER_MAP_CONTRACT as PTG2_V4_FINALIZER_MAP_CONTRACT
 from process.ptg_parts.ptg2_v4_finalizer_maps import (
-    PTG2_V4_FINALIZER_MAP_CONTRACT,
-    PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
+    PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS as PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS,
 )
 from process.ptg_parts.ptg2_v4_graph_compiler import _resolve_v4_graph_compiler_binary, v4_graph_encoding_policy
 from process.ptg_parts.ptg2_v4_preflight import build_manifest_sidecar_paths as build_manifest_sidecar_paths
 from process.ptg_parts.ptg2_v4_preflight import check_v4_preflight_stage as check_v4_preflight_stage
 from process.ptg_parts.ptg2_v4_preflight import configured_tin_token_policy_id
 from process.ptg_parts.ptg2_v4_preflight import v4_compressed_acquisition_entries as v4_compressed_acquisition_entries
-from process.ptg_parts.ptg2_v4_snapshot_maps import PTG2_V4_MAP_FORMAT, PTG2_V4_SHARED_GENERATION
+from process.ptg_parts.ptg2_v4_snapshot_maps import PTG2_V4_MAP_FORMAT as PTG2_V4_MAP_FORMAT
+from process.ptg_parts.ptg2_v4_snapshot_maps import PTG2_V4_SHARED_GENERATION
 from process.ptg_parts.ptg2_v4_snapshot_maps import reserve_v4_shared_layout as reserve_v4_shared_layout
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import StaleMetadataFenceError as StaleMetadataFenceError
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import guard_attempt_rows as guard_attempt_rows
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import has_stale_metadata_marker as has_stale_metadata_marker
 from process.ptg_parts.ptg2_v4_stale_metadata_fence import (
-    StaleMetadataFenceError,
-    guard_attempt_rows,
-    has_stale_metadata_marker,
-    is_stale_metadata_fence_error,
-    lock_writable_snapshot,
-    raise_stale_metadata_fence,
+    is_stale_metadata_fence_error as is_stale_metadata_fence_error,
 )
-from process.ptg_parts.ptg2_v4_stale_metadata_types import PTG2_V4_STALE_METADATA_MARKER
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import lock_writable_snapshot as lock_writable_snapshot
+from process.ptg_parts.ptg2_v4_stale_metadata_fence import raise_stale_metadata_fence as raise_stale_metadata_fence
+from process.ptg_parts.ptg2_v4_stale_metadata_types import (
+    PTG2_V4_STALE_METADATA_MARKER as PTG2_V4_STALE_METADATA_MARKER,
+)
 from process.ptg_parts.ptg2_v4_taxonomy_candidates import inferred_provider_taxonomy_rule_set_digest
-from process.ptg_parts.ptg_wave_terminal_snapshot_pin import insert_ordinary_terminal_snapshot_pin
+from process.ptg_parts.ptg_wave_terminal_snapshot_pin import (
+    insert_ordinary_terminal_snapshot_pin as insert_ordinary_terminal_snapshot_pin,
+)
 from process.ptg_parts.row_helpers import _as_int_list as _as_int_list
-from process.ptg_parts.row_helpers import _as_list
+from process.ptg_parts.row_helpers import _as_list as _as_list
 from process.ptg_parts.row_helpers import _coerce_date as _coerce_date
 from process.ptg_parts.row_helpers import _make_checksum as _make_checksum
 from process.ptg_parts.row_helpers import _normalize_code_component as _normalize_code_component
@@ -363,13 +402,16 @@ from process.ptg_parts.rust_scanner import (
 from process.ptg_parts.rust_scanner import _aiter_compact_serving_records_rust as _aiter_compact_serving_records_rust
 from process.ptg_parts.rust_scanner import _iter_compact_serving_records_rust as _iter_compact_serving_records_rust
 from process.ptg_parts.rust_scanner import _iter_top_level_object_bytes_rust as _iter_top_level_object_bytes_rust
-from process.ptg_parts.rust_scanner import _ptg2_rust_scanner_binary, _verify_v4_tin_only_audit
-from process.ptg_parts.screen import _emit_screen_line
+from process.ptg_parts.rust_scanner import _ptg2_rust_scanner_binary
+from process.ptg_parts.rust_scanner import _verify_v4_tin_only_audit as _verify_v4_tin_only_audit
+from process.ptg_parts.screen import _emit_screen_line as _emit_screen_line
+from process.ptg_parts.snapshot_cleanup import _cleanup_old_ptg2_source_tables as _cleanup_old_ptg2_source_tables
+from process.ptg_parts.snapshot_cleanup import _drop_ptg2_snapshot_table_names as _drop_ptg2_snapshot_table_names
 from process.ptg_parts.snapshot_cleanup import (
-    _cleanup_old_ptg2_source_tables,
-    _drop_ptg2_snapshot_table_names,
-    _drop_ptg2_snapshot_tables_for_manifest,
-    _missing_snapshot_serving_resources,
+    _drop_ptg2_snapshot_tables_for_manifest as _drop_ptg2_snapshot_tables_for_manifest,
+)
+from process.ptg_parts.snapshot_cleanup import (
+    _missing_snapshot_serving_resources as _missing_snapshot_serving_resources,
 )
 from process.ptg_parts.snapshot_cleanup import _snapshot_manifest_table_names as _snapshot_manifest_table_names
 from process.ptg_parts.snapshot_tables import _normalize_source_key as _normalize_source_key
@@ -377,12 +419,9 @@ from process.ptg_parts.snapshot_tables import _ptg2_snapshot_index_name as _ptg2
 from process.ptg_parts.snapshot_tables import _ptg2_snapshot_table_name as _ptg2_snapshot_table_name
 from process.ptg_parts.snapshot_tables import _ptg2_snapshot_table_token as _ptg2_snapshot_table_token
 from process.ptg_parts.source_download import PTG2_DEFAULT_MAX_BYTES as PTG2_DEFAULT_MAX_BYTES
-from process.ptg_parts.source_download import (
-    PTG2ArtifactStageCounts,
-    PTG2ArtifactStageObserver,
-    materialize_json_source,
-)
+from process.ptg_parts.source_download import PTG2ArtifactStageCounts as PTG2ArtifactStageCounts
 from process.ptg_parts.source_download import PTG2ArtifactStageFreshnessError as PTG2ArtifactStageFreshnessError
+from process.ptg_parts.source_download import PTG2ArtifactStageObserver, materialize_json_source
 from process.ptg_parts.source_download import PTG2FreshArtifactStageTracker as PTG2FreshArtifactStageTracker
 from process.ptg_parts.source_download import _download_ptg_job_artifact as _download_ptg_job_artifact
 from process.ptg_parts.source_download import _download_ptg_job_artifact_sync as _download_ptg_job_artifact_sync
@@ -398,7 +437,7 @@ from process.ptg_parts.source_files import _build_file_row as _build_file_row
 from process.ptg_parts.source_files import _derive_plan_fields as _derive_plan_fields
 from process.ptg_parts.source_files import _extract_metadata_fields as _extract_metadata_fields
 from process.ptg_parts.source_files import _maybe_unzip as _maybe_unzip
-from process.ptg_parts.source_jobs import _dedupe_preserve, _normalize_filter_values
+from process.ptg_parts.source_jobs import _dedupe_preserve as _dedupe_preserve
 from process.ptg_parts.source_jobs import _dedupe_ptg_jobs as _dedupe_ptg_jobs
 from process.ptg_parts.source_jobs import _dedupe_rows_by as _dedupe_rows_by
 from process.ptg_parts.source_jobs import _filter_jobs_by_url_contains as _filter_jobs_by_url_contains
@@ -406,24 +445,25 @@ from process.ptg_parts.source_jobs import _filter_reporting_plans as _filter_rep
 from process.ptg_parts.source_jobs import _is_toc_body_file_location as _is_toc_body_file_location
 from process.ptg_parts.source_jobs import _load_toc_urls_from_file as _load_toc_urls_from_file
 from process.ptg_parts.source_jobs import _merge_ptg_job as _merge_ptg_job
+from process.ptg_parts.source_jobs import _normalize_filter_values as _normalize_filter_values
 from process.ptg_parts.source_jobs import _normalize_plan_payload as _normalize_plan_payload
 from process.ptg_parts.source_jobs import _plan_identity as _plan_identity
 from process.ptg_parts.source_jobs import _plan_matches_filters as _plan_matches_filters
 from process.ptg_parts.source_jobs import _ptg_job_identity as _ptg_job_identity
 from process.ptg_parts.source_jobs import parse_toc_catalog_entries as parse_toc_catalog_entries
 from process.ptg_parts.source_jobs import validated_in_network_urls as validated_in_network_urls
+from process.ptg_parts.source_pointers import _acquire_source_pointer_gc_lock as _acquire_source_pointer_gc_lock
 from process.ptg_parts.source_pointers import (
-    _acquire_source_pointer_gc_lock,
-    _activate_ptg2_source_candidate_in_transaction,
-    _allowed_source_pointer_key,
-    _compare_and_swap_source_pointer,
-    _current_source_snapshot_id,
-    _publish_ptg2_source_pointers,
-    activated_snapshot_attributes,
+    _activate_ptg2_source_candidate_in_transaction as _activate_ptg2_source_candidate_in_transaction,
 )
+from process.ptg_parts.source_pointers import _allowed_source_pointer_key as _allowed_source_pointer_key
+from process.ptg_parts.source_pointers import _compare_and_swap_source_pointer as _compare_and_swap_source_pointer
+from process.ptg_parts.source_pointers import _current_source_snapshot_id as _current_source_snapshot_id
 from process.ptg_parts.source_pointers import _ptg2_plan_source_key as _ptg2_plan_source_key
+from process.ptg_parts.source_pointers import _publish_ptg2_source_pointers as _publish_ptg2_source_pointers
 from process.ptg_parts.source_pointers import _source_plan_rows as _source_plan_rows
 from process.ptg_parts.source_pointers import _stage_ptg2_source_candidate as _stage_ptg2_source_candidate
+from process.ptg_parts.source_pointers import activated_snapshot_attributes as activated_snapshot_attributes
 from process.ptg_parts.source_versions import _record_source_version as _record_source_version
 from process.ptg_parts.table_setup import PTG2_MODEL_CLASSES as PTG2_MODEL_CLASSES
 from process.ptg_parts.table_setup import PTG_CONTROL_TABLE_CLASS_NAMES as PTG_CONTROL_TABLE_CLASS_NAMES
@@ -538,6 +578,89 @@ from process.ptg_pipeline.artifact_handoff import (
 from process.ptg_pipeline.artifact_handoff import (
     _validated_provider_npi_scope_artifact as _validated_provider_npi_scope_artifact,
 )
+from process.ptg_pipeline.candidate_reuse import _activate_reused_candidate as _activate_reused_candidate
+from process.ptg_pipeline.candidate_reuse import _CandidateReuseState as _CandidateReuseState
+from process.ptg_pipeline.candidate_reuse import _resume_validated_candidate as _resume_validated_candidate
+from process.ptg_pipeline.candidate_reuse import _reused_candidate_result as _reused_candidate_result
+from process.ptg_pipeline.candidate_reuse import _validated_candidate_reuse_state as _validated_candidate_reuse_state
+from process.ptg_pipeline.cli_entrypoint import _forwarded_main_arguments as _forwarded_main_arguments
+from process.ptg_pipeline.cli_entrypoint import _guard_ptg_main_artifact_lease as _guard_ptg_main_artifact_lease
+from process.ptg_pipeline.fenced_persistence import (
+    _BOOLEAN_FULL_REBUILD_METRIC_KEYS as _BOOLEAN_FULL_REBUILD_METRIC_KEYS,
+)
+from process.ptg_pipeline.fenced_persistence import _COUNT_FULL_REBUILD_METRIC_KEYS as _COUNT_FULL_REBUILD_METRIC_KEYS
+from process.ptg_pipeline.fenced_persistence import _SAFE_FULL_REBUILD_METRIC_KEYS as _SAFE_FULL_REBUILD_METRIC_KEYS
+from process.ptg_pipeline.fenced_persistence import PTG2FullRebuildFreshnessError as PTG2FullRebuildFreshnessError
+from process.ptg_pipeline.fenced_persistence import PTG2SnapshotInProgressConflict as PTG2SnapshotInProgressConflict
+from process.ptg_pipeline.fenced_persistence import (
+    _attach_full_rebuild_failure_metrics as _attach_full_rebuild_failure_metrics,
+)
+from process.ptg_pipeline.fenced_persistence import (
+    _enqueue_address_refresh_after_import as _enqueue_address_refresh_after_import,
+)
+from process.ptg_pipeline.fenced_persistence import (
+    _has_completed_specialized_ptg2_write as _has_completed_specialized_ptg2_write,
+)
+from process.ptg_pipeline.fenced_persistence import _has_stale_metadata_marker as _has_stale_metadata_marker
+from process.ptg_pipeline.fenced_persistence import _is_exact_building_attempt_retry as _is_exact_building_attempt_retry
+from process.ptg_pipeline.fenced_persistence import (
+    _persist_plan_months_and_catalog_request as _persist_plan_months_and_catalog_request,
+)
+from process.ptg_pipeline.fenced_persistence import (
+    _ptg2_auto_address_refresh_enabled as _ptg2_auto_address_refresh_enabled,
+)
+from process.ptg_pipeline.fenced_persistence import (
+    _ptg2_auto_address_refresh_payload as _ptg2_auto_address_refresh_payload,
+)
+from process.ptg_pipeline.fenced_persistence import _ptg2_model_schema_name as _ptg2_model_schema_name
+from process.ptg_pipeline.fenced_persistence import (
+    _ptg2_snapshot_conflict_update_values as _ptg2_snapshot_conflict_update_values,
+)
+from process.ptg_pipeline.fenced_persistence import _push_fenced_import_run as _push_fenced_import_run
+from process.ptg_pipeline.fenced_persistence import _push_fenced_ptg2_objects_direct as _push_fenced_ptg2_objects_direct
+from process.ptg_pipeline.fenced_persistence import _push_fenced_ptg2_plan_months as _push_fenced_ptg2_plan_months
+from process.ptg_pipeline.fenced_persistence import _push_ptg2_objects as _push_ptg2_objects
+from process.ptg_pipeline.fenced_persistence import (
+    _push_ptg2_snapshot_preserving_publication as _push_ptg2_snapshot_preserving_publication,
+)
+from process.ptg_pipeline.fenced_persistence import _row_mapping as _row_mapping
+from process.ptg_pipeline.fenced_persistence import _safe_full_rebuild_metrics as _safe_full_rebuild_metrics
+from process.ptg_pipeline.fenced_persistence import _store_fenced_snapshot_state as _store_fenced_snapshot_state
+from process.ptg_pipeline.fenced_persistence import _write_fenced_ptg2_plan_months as _write_fenced_ptg2_plan_months
+from process.ptg_pipeline.fenced_persistence import full_rebuild_failure_metrics as full_rebuild_failure_metrics
+from process.ptg_pipeline.job_identity import _ALLOWED_AMOUNT_METRIC_KEYS as _ALLOWED_AMOUNT_METRIC_KEYS
+from process.ptg_pipeline.job_identity import (
+    _PTG2_FROZEN_SNAPSHOT_CONTENT_OPTION_KEYS as _PTG2_FROZEN_SNAPSHOT_CONTENT_OPTION_KEYS,
+)
+from process.ptg_pipeline.job_identity import _PTG2_SNAPSHOT_CONTENT_OPTION_KEYS as _PTG2_SNAPSHOT_CONTENT_OPTION_KEYS
+from process.ptg_pipeline.job_identity import _PTG2_SNAPSHOT_SET_OPTION_KEYS as _PTG2_SNAPSHOT_SET_OPTION_KEYS
+from process.ptg_pipeline.job_identity import _allowed_amount_index_manifest as _allowed_amount_index_manifest
+from process.ptg_pipeline.job_identity import (
+    _allowed_amount_metrics_from_results as _allowed_amount_metrics_from_results,
+)
+from process.ptg_pipeline.job_identity import _assert_full_rebuild_is_fresh as _assert_full_rebuild_is_fresh
+from process.ptg_pipeline.job_identity import _current_allowed_snapshot_id as _current_allowed_snapshot_id
+from process.ptg_pipeline.job_identity import _default_ptg2_import_id as _default_ptg2_import_id
+from process.ptg_pipeline.job_identity import _delete_allowed_snapshot_rows as _delete_allowed_snapshot_rows
+from process.ptg_pipeline.job_identity import _direct_allowed_amounts_job as _direct_allowed_amounts_job
+from process.ptg_pipeline.job_identity import _direct_in_network_job as _direct_in_network_job
+from process.ptg_pipeline.job_identity import (
+    _finalizer_block_copy_terminal_metrics as _finalizer_block_copy_terminal_metrics,
+)
+from process.ptg_pipeline.job_identity import _frozen_manifest_result_fields as _frozen_manifest_result_fields
+from process.ptg_pipeline.job_identity import _frozen_ptg2_import_id as _frozen_ptg2_import_id
+from process.ptg_pipeline.job_identity import _frozen_publication_fields as _frozen_publication_fields
+from process.ptg_pipeline.job_identity import _frozen_rate_file_proof as _frozen_rate_file_proof
+from process.ptg_pipeline.job_identity import _full_rebuild_proof_metrics as _full_rebuild_proof_metrics
+from process.ptg_pipeline.job_identity import _normalize_source_network_names as _normalize_source_network_names
+from process.ptg_pipeline.job_identity import _ptg2_deterministic_snapshot_id as _ptg2_deterministic_snapshot_id
+from process.ptg_pipeline.job_identity import _ptg2_import_run_id as _ptg2_import_run_id
+from process.ptg_pipeline.job_identity import _ptg2_snapshot_content_options as _ptg2_snapshot_content_options
+from process.ptg_pipeline.job_identity import _ptg_job_display_label as _ptg_job_display_label
+from process.ptg_pipeline.job_identity import _published_allowed_metrics as _published_allowed_metrics
+from process.ptg_pipeline.job_identity import _raw_job_dedupe_screen_line as _raw_job_dedupe_screen_line
+from process.ptg_pipeline.job_identity import _source_file_versions_from_results as _source_file_versions_from_results
+from process.ptg_pipeline.job_identity import _source_version_summary as _source_version_summary
 from process.ptg_pipeline.lease_models import LeaseRunRequest as LeaseRunRequest
 from process.ptg_pipeline.lease_models import LeaseRunState as LeaseRunState
 from process.ptg_pipeline.lease_models import build_initial_lease_state as build_initial_lease_state
@@ -569,6 +692,26 @@ from process.ptg_pipeline.manifest_copy import _merge_ptg2_manifest_files as _me
 from process.ptg_pipeline.manifest_copy import _pending_strict_v3_copy_entries as _pending_strict_v3_copy_entries
 from process.ptg_pipeline.manifest_copy import _ptg2_source_import_lock as _ptg2_source_import_lock
 from process.ptg_pipeline.manifest_copy import _PTG2V4PublicationProgress as _PTG2V4PublicationProgress
+from process.ptg_pipeline.pointer_reconciliation import _already_published_result as _already_published_result
+from process.ptg_pipeline.pointer_reconciliation import (
+    _publish_allowed_current_pointer as _publish_allowed_current_pointer,
+)
+from process.ptg_pipeline.pointer_reconciliation import (
+    _publish_mixed_candidate_current_pointers as _publish_mixed_candidate_current_pointers,
+)
+from process.ptg_pipeline.pointer_reconciliation import _published_snapshot_manifest as _published_snapshot_manifest
+from process.ptg_pipeline.pointer_reconciliation import (
+    _published_snapshot_serving_index as _published_snapshot_serving_index,
+)
+from process.ptg_pipeline.pointer_reconciliation import (
+    _reconcile_allowed_snapshot_pointer as _reconcile_allowed_snapshot_pointer,
+)
+from process.ptg_pipeline.pointer_reconciliation import (
+    _reconcile_already_published_snapshot as _reconcile_already_published_snapshot,
+)
+from process.ptg_pipeline.pointer_reconciliation import (
+    _reconcile_serving_snapshot_pointer as _reconcile_serving_snapshot_pointer,
+)
 from process.ptg_pipeline.reused_publish import (
     _activate_reused_shared_v3_candidate as _activate_reused_shared_v3_candidate,
 )
@@ -591,6 +734,64 @@ from process.ptg_pipeline.reused_publish import (
     _validate_reused_tax_identity_source_metadata as _validate_reused_tax_identity_source_metadata,
 )
 from process.ptg_pipeline.reused_publish import _validated_allowed_reuse_evidence as _validated_allowed_reuse_evidence
+from process.ptg_pipeline.shared_v3_metadata import (
+    _SHARED_V3_PHYSICAL_SERVING_INDEX_KEYS as _SHARED_V3_PHYSICAL_SERVING_INDEX_KEYS,
+)
+from process.ptg_pipeline.shared_v3_metadata import _V4_FINALIZER_MANIFEST_FIELDS as _V4_FINALIZER_MANIFEST_FIELDS
+from process.ptg_pipeline.shared_v3_metadata import (
+    _annotate_v3_file_result_source_identity as _annotate_v3_file_result_source_identity,
+)
+from process.ptg_pipeline.shared_v3_metadata import _annotate_v3_result_identity as _annotate_v3_result_identity
+from process.ptg_pipeline.shared_v3_metadata import _bind_provider_metadata_contract as _bind_provider_metadata_contract
+from process.ptg_pipeline.shared_v3_metadata import (
+    _bind_reused_invalid_price_exclusion as _bind_reused_invalid_price_exclusion,
+)
+from process.ptg_pipeline.shared_v3_metadata import _bind_v3_entry_identity as _bind_v3_entry_identity
+from process.ptg_pipeline.shared_v3_metadata import (
+    _invalid_price_exclusion_observation as _invalid_price_exclusion_observation,
+)
+from process.ptg_pipeline.shared_v3_metadata import (
+    _invalid_price_exclusion_publication_evidence as _invalid_price_exclusion_publication_evidence,
+)
+from process.ptg_pipeline.shared_v3_metadata import _is_lower_sha256_text as _is_lower_sha256_text
+from process.ptg_pipeline.shared_v3_metadata import _is_shared_v3_preflight_eligible as _is_shared_v3_preflight_eligible
+from process.ptg_pipeline.shared_v3_metadata import _publish_shared_v3_plan_rows as _publish_shared_v3_plan_rows
+from process.ptg_pipeline.shared_v3_metadata import (
+    _publish_shared_v3_source_dictionary as _publish_shared_v3_source_dictionary,
+)
+from process.ptg_pipeline.shared_v3_metadata import _reused_shared_v3_serving_index as _reused_shared_v3_serving_index
+from process.ptg_pipeline.shared_v3_metadata import _shared_reuse_generation as _shared_reuse_generation
+from process.ptg_pipeline.shared_v3_metadata import (
+    _shared_v3_identity_trace_pairs_from_results as _shared_v3_identity_trace_pairs_from_results,
+)
+from process.ptg_pipeline.shared_v3_metadata import _shared_v3_identity_traces as _shared_v3_identity_traces
+from process.ptg_pipeline.shared_v3_metadata import _shared_v3_preflight_eligible as _shared_v3_preflight_eligible
+from process.ptg_pipeline.shared_v3_metadata import (
+    _shared_v3_provider_identifier_quarantine as _shared_v3_provider_identifier_quarantine,
+)
+from process.ptg_pipeline.shared_v3_metadata import _shared_v3_source_set_metadata as _shared_v3_source_set_metadata
+from process.ptg_pipeline.shared_v3_metadata import (
+    _source_invalid_price_exclusion_expectation as _source_invalid_price_exclusion_expectation,
+)
+from process.ptg_pipeline.shared_v3_metadata import _sum_v4_tin_only_audits as _sum_v4_tin_only_audits
+from process.ptg_pipeline.shared_v3_metadata import _validate_reused_code_count as _validate_reused_code_count
+from process.ptg_pipeline.shared_v3_metadata import _validate_reused_shared_contract as _validate_reused_shared_contract
+from process.ptg_pipeline.shared_v3_metadata import _validate_reused_v4_contract as _validate_reused_v4_contract
+from process.ptg_pipeline.shared_v3_metadata import (
+    _validate_reused_v4_finalizer_manifest as _validate_reused_v4_finalizer_manifest,
+)
+from process.ptg_pipeline.shared_v3_metadata import (
+    _validate_v4_finalizer_manifest_identity as _validate_v4_finalizer_manifest_identity,
+)
+from process.ptg_pipeline.shared_v3_metadata import (
+    _validated_reused_source_evidence as _validated_reused_source_evidence,
+)
+from process.ptg_pipeline.shared_v3_metadata import (
+    _validated_v4_finalizer_manifest_counts as _validated_v4_finalizer_manifest_counts,
+)
+from process.ptg_pipeline.shared_v3_metadata import (
+    _validated_v4_finalizer_manifest_fields as _validated_v4_finalizer_manifest_fields,
+)
 from process.ptg_pipeline.strict_v3_parse import StrictV3ParseRequest as StrictV3ParseRequest
 from process.ptg_pipeline.strict_v3_parse import _claim_strict_v3_file_result as _claim_strict_v3_file_result
 from process.ptg_pipeline.strict_v3_parse import _claim_strict_v3_file_scratch as _claim_strict_v3_file_scratch
@@ -601,6 +802,48 @@ from process.ptg_pipeline.strict_v3_parse import _record_v3_scanner_summary as _
 from process.ptg_pipeline.strict_v3_parse import _register_strict_v3_pending_file as _register_strict_v3_pending_file
 from process.ptg_pipeline.strict_v3_parse import _StageTimer as _StageTimer
 from process.ptg_pipeline.strict_v3_parse import parse_strict_v3_file as parse_strict_v3_file
+from process.ptg_pipeline.terminal_lifecycle import (
+    _PTG2_MANIFEST_STAGE_SUPPORT_KINDS as _PTG2_MANIFEST_STAGE_SUPPORT_KINDS,
+)
+from process.ptg_pipeline.terminal_lifecycle import _abandon_failed_shared_layout as _abandon_failed_shared_layout
+from process.ptg_pipeline.terminal_lifecycle import _AbandonmentProgress as _AbandonmentProgress
+from process.ptg_pipeline.terminal_lifecycle import (
+    _cleanup_failed_ptg2_source_state as _cleanup_failed_ptg2_source_state,
+)
+from process.ptg_pipeline.terminal_lifecycle import _completed_import_run_row as _completed_import_run_row
+from process.ptg_pipeline.terminal_lifecycle import _CompletedImportPersistence as _CompletedImportPersistence
+from process.ptg_pipeline.terminal_lifecycle import _failed_import_run_row as _failed_import_run_row
+from process.ptg_pipeline.terminal_lifecycle import _failed_snapshot_row as _failed_snapshot_row
+from process.ptg_pipeline.terminal_lifecycle import _FailedImportCleanupContext as _FailedImportCleanupContext
+from process.ptg_pipeline.terminal_lifecycle import _FailedImportPersistence as _FailedImportPersistence
+from process.ptg_pipeline.terminal_lifecycle import _finalize_completion_report as _finalize_completion_report
+from process.ptg_pipeline.terminal_lifecycle import _finalize_failure_report as _finalize_failure_report
+from process.ptg_pipeline.terminal_lifecycle import (
+    _finalize_resumed_terminal_attempt as _finalize_resumed_terminal_attempt,
+)
+from process.ptg_pipeline.terminal_lifecycle import _has_cleaned_old_source_state as _has_cleaned_old_source_state
+from process.ptg_pipeline.terminal_lifecycle import _has_cleaned_terminal_stages as _has_cleaned_terminal_stages
+from process.ptg_pipeline.terminal_lifecycle import _heartbeat_ptg2_import_run as _heartbeat_ptg2_import_run
+from process.ptg_pipeline.terminal_lifecycle import (
+    _is_failed_shared_layout_abandoned as _is_failed_shared_layout_abandoned,
+)
+from process.ptg_pipeline.terminal_lifecycle import _mark_ptg2_import_failed as _mark_ptg2_import_failed
+from process.ptg_pipeline.terminal_lifecycle import (
+    _persist_completed_ptg2_import_run as _persist_completed_ptg2_import_run,
+)
+from process.ptg_pipeline.terminal_lifecycle import _persist_final_failure as _persist_final_failure
+from process.ptg_pipeline.terminal_lifecycle import _persist_provisional_failure as _persist_provisional_failure
+from process.ptg_pipeline.terminal_lifecycle import _ptg2_manifest_stage_table_names as _ptg2_manifest_stage_table_names
+from process.ptg_pipeline.terminal_lifecycle import _registered_terminal_stage_names as _registered_terminal_stage_names
+from process.ptg_pipeline.terminal_lifecycle import (
+    _should_preserve_after_failed_import_cleanup as _should_preserve_after_failed_import_cleanup,
+)
+from process.ptg_pipeline.terminal_lifecycle import (
+    _should_preserve_failed_candidate_tables as _should_preserve_failed_candidate_tables,
+)
+from process.ptg_pipeline.terminal_lifecycle import _stop_ptg2_import_heartbeat as _stop_ptg2_import_heartbeat
+from process.ptg_pipeline.terminal_lifecycle import _terminal_retry_options as _terminal_retry_options
+from process.ptg_pipeline.terminal_lifecycle import _terminal_retry_update_statement as _terminal_retry_update_statement
 from process.ptg_pipeline.toc_processing import TocProcessRequest as TocProcessRequest
 from process.ptg_pipeline.toc_processing import _include_toc_job_with_limit as _include_toc_job_with_limit
 from process.ptg_pipeline.toc_processing import _is_requested_toc_body_file_url as _is_requested_toc_body_file_url
@@ -630,564 +873,13 @@ PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE = 0
 PTG2_AUTO_ADDRESS_REFRESH_PUBLISH = True
 
 
-def _row_mapping(row: Any) -> dict[str, Any]:
-    mapping = getattr(row, "_mapping", None)
-    if mapping is not None:
-        return dict(mapping)
-    if isinstance(row, dict):
-        return dict(row)
-    return dict(row)
-
-
-def _ptg2_auto_address_refresh_enabled(*, test_mode: bool) -> tuple[bool, str | None]:
-    # PTG/TiC files do not carry authoritative provider locations. Address
-    # refreshes are now owned by address-bearing sources and the unified address
-    # importer, so PTG imports should not rebuild a synthetic pricing address layer by
-    # default.
-    if not PTG2_AUTO_ADDRESS_REFRESH_ENABLED:
-        return False, "disabled"
-    if test_mode and not PTG2_AUTO_ADDRESS_REFRESH_TEST_ENABLED:
-        return False, "test-mode-disabled"
-    return True, None
-
-
-def _ptg2_auto_address_refresh_payload(
-    *,
-    source_key: str,
-    snapshot_id: str,
-    import_run_id: str,
-    test_mode: bool,
-) -> dict[str, Any]:
-    params_by_name: dict[str, Any] = {
-        "refresh_mode": "full",
-        "trigger_source_key": source_key,
-        "trigger_snapshot_id": snapshot_id,
-        "publish": PTG2_AUTO_ADDRESS_REFRESH_PUBLISH,
-    }
-    if test_mode:
-        params_by_name["test_mode"] = True
-    limit_per_source = max(PTG2_AUTO_ADDRESS_REFRESH_LIMIT_PER_SOURCE, 0)
-    if limit_per_source:
-        params_by_name["limit_per_source"] = limit_per_source
-    return {
-        "run_id": None,
-        "importer": "entity-address-unified",
-        "params": params_by_name,
-        "idempotency_key": f"entity-address-unified:{source_key}:{snapshot_id}",
-        "triggered_by": "ptg_import",
-        "schedule_id": None,
-        "subscription_id": None,
-        "import_id": f"entity-address-unified:{import_run_id}",
-    }
-
-
-async def _enqueue_address_refresh_after_import(
-    *,
-    source_key: str | None,
-    snapshot_id: str,
-    import_run_id: str,
-    has_serving_files: bool,
-    source_scoped_compact: bool,
-    test_mode: bool,
-) -> dict[str, Any]:
-    if not has_serving_files:
-        return {"status": "skipped", "reason": "no-serving-files"}
-    if not source_scoped_compact:
-        return {"status": "skipped", "reason": "not-source-scoped"}
-    if not source_key:
-        return {"status": "skipped", "reason": "missing-source-key"}
-    enabled, reason = _ptg2_auto_address_refresh_enabled(test_mode=test_mode)
-    if not enabled:
-        return {"status": "skipped", "reason": reason}
-    refresh_request = _ptg2_auto_address_refresh_payload(
-        source_key=source_key,
-        snapshot_id=snapshot_id,
-        import_run_id=import_run_id,
-        test_mode=test_mode,
-    )
-    try:
-        from api.control_imports import create_import_run
-
-        run, created = await create_import_run(refresh_request)
-        return {
-            "status": "queued" if created else "existing",
-            "created": bool(created),
-            "run_id": run.get("run_id"),
-            "importer": run.get("importer") or refresh_request["importer"],
-            "idempotency_key": refresh_request["idempotency_key"],
-            "params": refresh_request["params"],
-        }
-    except Exception as exc:
-        logger.exception(
-            "Failed to enqueue pricing address refresh after PTG import %s",
-            import_run_id,
-        )
-        return {
-            "status": "enqueue_failed",
-            "error": str(exc),
-            "idempotency_key": refresh_request["idempotency_key"],
-            "params": refresh_request["params"],
-        }
-
-
-class PTG2SnapshotInProgressConflict(RuntimeError):
-    """Raised when another delivery owns a deterministic snapshot build."""
-
-
-_SAFE_FULL_REBUILD_METRIC_KEYS = frozenset(
-    {
-        "full_rebuild",
-        "artifacts_observed",
-        "raw_artifacts_total",
-        "raw_artifacts_reused",
-        "raw_artifacts_unique",
-        "raw_artifacts_duplicate_identities",
-        "logical_artifacts_total",
-        "logical_artifacts_reused",
-        "logical_artifacts_unique",
-        "logical_artifacts_duplicate_identities",
-        "logical_artifacts_deferred_hashes",
-        "shared_layout_reused",
-        "shared_layout_reused_at_seal",
-        "existing_snapshot_reused",
-        "finalizer_block_source_copy_bytes",
-        "finalizer_block_staged_copy_bytes",
-        "finalizer_block_source_payload_bytes",
-        "finalizer_block_staged_payload_bytes",
-        "finalizer_block_reused_payload_bytes",
-        "finalizer_block_durable_reused_payload_bytes",
-        "finalizer_block_same_copy_reused_payload_bytes",
-        "finalizer_block_row_count",
-        "finalizer_block_staged_payload_row_count",
-        "finalizer_block_reused_payload_row_count",
-        "finalizer_block_durable_reused_row_count",
-        "finalizer_block_same_copy_reused_row_count",
-        "finalizer_block_unique_block_count",
-        "finalizer_block_existing_block_count",
-        "finalizer_block_new_block_count",
-        "finalizer_block_duplicate_block_row_count",
-    }
-)
-_BOOLEAN_FULL_REBUILD_METRIC_KEYS = frozenset(
-    {
-        "full_rebuild",
-        "shared_layout_reused",
-        "shared_layout_reused_at_seal",
-        "existing_snapshot_reused",
-    }
-)
-_COUNT_FULL_REBUILD_METRIC_KEYS = _SAFE_FULL_REBUILD_METRIC_KEYS - _BOOLEAN_FULL_REBUILD_METRIC_KEYS
-
-
-class PTG2FullRebuildFreshnessError(RuntimeError):
-    """Raised when a controlled rebuild encounters previously completed work."""
-
-    def __init__(self, message: str, metrics_by_name: Mapping[str, Any]):
-        super().__init__(message)
-        self.metrics_by_name = _safe_full_rebuild_metrics(metrics_by_name)
-
-
-def _safe_full_rebuild_metrics(
-    metrics_by_name: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Allowlist and type-check proof before it crosses the PTG boundary."""
-
-    safe_metrics_by_name: dict[str, Any] = {}
-    for metric_name, metric_value in metrics_by_name.items():
-        if metric_name in _BOOLEAN_FULL_REBUILD_METRIC_KEYS and type(metric_value) is bool:
-            safe_metrics_by_name[metric_name] = metric_value
-        elif metric_name in _COUNT_FULL_REBUILD_METRIC_KEYS and type(metric_value) is int and metric_value >= 0:
-            safe_metrics_by_name[metric_name] = metric_value
-    return safe_metrics_by_name
-
-
-def _attach_full_rebuild_failure_metrics(
-    error: BaseException,
-    metrics_by_name: Mapping[str, Any],
-) -> None:
-    """Attach safe runtime proof to an exception crossing the control boundary."""
-
-    safe_metrics_by_name = _safe_full_rebuild_metrics(metrics_by_name)
-    if safe_metrics_by_name:
-        setattr(
-            error,
-            "ptg_full_rebuild_metrics_by_name",
-            safe_metrics_by_name,
-        )
-
-
-def full_rebuild_failure_metrics(error: BaseException) -> dict[str, Any]:
-    """Read safe runtime proof from a failed or canceled controlled rebuild."""
-
-    metrics_by_name = getattr(
-        error,
-        "ptg_full_rebuild_metrics_by_name",
-        {},
-    )
-    if not isinstance(metrics_by_name, Mapping):
-        return {}
-    return _safe_full_rebuild_metrics(metrics_by_name)
-
-
-def _ptg2_snapshot_conflict_update_values(
-    statement: Any,
-    table: Any,
-    *,
-    incoming_status: str | None,
-) -> dict[str, Any]:
-    """Build snapshot upsert values while preserving a failed candidate manifest."""
-
-    update_values_by_column = {
-        column.name: getattr(statement.excluded, column.name) for column in table.c if column.name != "snapshot_id"
-    }
-    if incoming_status != PTG2_STATUS_FAILED:
-        return update_values_by_column
-    empty_jsonb = cast(literal("{}"), JSONB)
-    existing_manifest = func.coalesce(cast(table.c.manifest, JSONB), empty_jsonb)
-    failure_manifest = func.coalesce(
-        cast(statement.excluded.manifest, JSONB),
-        empty_jsonb,
-    )
-    update_values_by_column["manifest"] = cast(
-        existing_manifest.op("||")(failure_manifest),
-        table.c.manifest.type,
-    )
-    return update_values_by_column
-
-
-def _has_stale_metadata_marker(json_column: Any) -> Any:
-    """Build the SQL predicate protecting a reconciled metadata row."""
-
-    empty_jsonb = cast(literal("{}"), JSONB)
-    envelope = func.coalesce(cast(json_column, JSONB), empty_jsonb)
-    return envelope.op("?")(PTG2_V4_STALE_METADATA_MARKER)
-
-
-async def _store_fenced_snapshot_state(
-    session: Any,
-    statement: Any,
-    table: Any,
-    snapshot_attributes: dict[str, Any],
-    *,
-    is_snapshot_claim: bool,
-) -> dict[str, Any]:
-    """Store one snapshot state while its exact attempt remains writable."""
-
-    schema_name = resolve_ptg2_schema()
-    await guard_attempt_rows(
-        session,
-        db,
-        schema_name=schema_name,
-        table_name=PTG2Snapshot.__tablename__,
-        attempt_rows=[snapshot_attributes],
-    )
-    stored_row = await statement.first()
-    await guard_attempt_rows(
-        session,
-        db,
-        schema_name=schema_name,
-        table_name=PTG2Snapshot.__tablename__,
-        attempt_rows=[snapshot_attributes],
-    )
-    has_snapshot_claim = stored_row is not None
-    if stored_row is None:
-        stored_row = await db.select(*table.c).where(table.c.snapshot_id == snapshot_attributes["snapshot_id"]).first()
-    snapshot_state = _row_mapping(stored_row)
-    if is_snapshot_claim:
-        snapshot_state["snapshot_claim_status"] = "acquired" if has_snapshot_claim else "existing"
-    return snapshot_state
-
-
-async def _push_ptg2_snapshot_preserving_publication(
-    snapshot_attributes: dict[str, Any],
-    *,
-    initial_import_run_by_field: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    table = PTG2Snapshot.__table__
-    statement = db.insert(table).values(snapshot_attributes)
-    update_values_by_column = _ptg2_snapshot_conflict_update_values(
-        statement,
-        table,
-        incoming_status=snapshot_attributes.get("status"),
-    )
-    is_snapshot_claim = snapshot_attributes.get("status") == PTG2_STATUS_BUILDING
-    conflict_where = (
-        table.c.status == PTG2_STATUS_FAILED
-        if is_snapshot_claim
-        else table.c.status.is_distinct_from(PTG2_STATUS_PUBLISHED)
-    )
-    conflict_where = conflict_where & ~_has_stale_metadata_marker(table.c.manifest)
-    statement = statement.on_conflict_do_update(
-        index_elements=["snapshot_id"],
-        set_=update_values_by_column,
-        where=conflict_where,
-    ).returning(*table.c)
-
-    async with db.transaction() as session:
-        if is_snapshot_claim:
-            initial_options = (
-                initial_import_run_by_field.get("options") if isinstance(initial_import_run_by_field, dict) else {}
-            )
-            claim_source_key = str(
-                (initial_options or {}).get("source_key") or f"snapshot_{snapshot_attributes['snapshot_id']}"
-            )
-            await _acquire_source_pointer_gc_lock(
-                session,
-                source_key=claim_source_key,
-            )
-        if initial_import_run_by_field is not None:
-            await check_collection_run_identity(db, PTG2ImportRun.__table__, initial_import_run_by_field)
-        snapshot_state = await _store_fenced_snapshot_state(
-            session,
-            statement,
-            table,
-            snapshot_attributes,
-            is_snapshot_claim=is_snapshot_claim,
-        )
-        should_initialize_attempt = initial_import_run_by_field is not None and (
-            snapshot_state.get("snapshot_claim_status") == "acquired"
-            or _is_exact_building_attempt_retry(
-                snapshot_state,
-                initial_import_run_by_field,
-            )
-        )
-        if should_initialize_attempt:
-            await _push_fenced_import_run(initial_import_run_by_field)
-        return snapshot_state
-
-
-def _is_exact_building_attempt_retry(
-    snapshot_state: Mapping[str, Any],
-    import_run_attributes: Mapping[str, Any],
-) -> bool:
-    """Recognize the deterministic attempt while its source lock is held."""
-
-    return (
-        snapshot_state.get("snapshot_claim_status") == "existing"
-        and snapshot_state.get("status") == PTG2_STATUS_BUILDING
-        and snapshot_state.get("import_run_id") == import_run_attributes.get("import_run_id")
-    )
-
-
-async def _push_fenced_import_run(
-    import_run_attributes: dict[str, Any],
-) -> dict[str, Any]:
-    """Upsert one run unless metadata reconciliation fenced the attempt."""
-
-    table = PTG2ImportRun.__table__
-    statement = db.insert(table).values(import_run_attributes)
-    update_values_by_column = {
-        column.name: getattr(statement.excluded, column.name) for column in table.c if column.name != "import_run_id"
-    }
-    stored_options = func.coalesce(cast(table.c.options, JSONB), cast(literal("{}"), JSONB))
-    stored_collection = stored_options.op("?")(COLLECTION_RUN_PROOF_FIELD)
-    incoming_source = collection_run_source(import_run_attributes.get("options"))
-    same_collection = (
-        stored_collection & (stored_options["source_file_import_id"] == literal(incoming_source, type_=JSONB))
-        if incoming_source is not None
-        else ~stored_collection
-    )
-    statement = statement.on_conflict_do_update(
-        index_elements=["import_run_id"],
-        set_=update_values_by_column,
-        where=~_has_stale_metadata_marker(table.c.report) & same_collection,
-    ).returning(*table.c)
-    async with db.transaction() as session:
-        await guard_attempt_rows(
-            session,
-            db,
-            schema_name=resolve_ptg2_schema(),
-            table_name=PTG2ImportRun.__tablename__,
-            attempt_rows=[import_run_attributes],
-        )
-        stored_row = await statement.first()
-        if stored_row is not None:
-            return _row_mapping(stored_row)
-        existing_row = await (
-            db.select(*table.c).where(table.c.import_run_id == import_run_attributes["import_run_id"]).first()
-        )
-        existing_state = _row_mapping(existing_row)
-        if has_stale_metadata_marker(existing_state.get("report")):
-            raise StaleMetadataFenceError("PTG import run was metadata-reconciled")
-        require_collection_run_identity(existing_state.get("options"), import_run_attributes.get("options"))
-        return existing_state
-
-
-async def _push_fenced_ptg2_plan_months(
-    plan_month_entries: list[dict[str, Any]],
-) -> None:
-    """Upsert plan-month rows while holding every snapshot fence row."""
-
-    async with db.transaction() as session:
-        await _write_fenced_ptg2_plan_months(
-            session,
-            plan_month_entries=plan_month_entries,
-        )
-
-
-async def _write_fenced_ptg2_plan_months(
-    session: Any,
-    *,
-    plan_month_entries: list[dict[str, Any]],
-) -> None:
-    """Write source-local plan months in an existing bounded unit of work."""
-
-    if not plan_month_entries:
-        return
-    schema_name = resolve_ptg2_schema()
-    snapshot_ids = sorted(
-        {str(entry.get("snapshot_id") or "") for entry in plan_month_entries if entry.get("snapshot_id")}
-    )
-    for snapshot_id in snapshot_ids:
-        await lock_writable_snapshot(
-            session,
-            db,
-            schema_name=schema_name,
-            snapshot_id=snapshot_id,
-        )
-    await upsert_plan_month_batches(plan_month_entries)
-
-
-async def _persist_plan_months_and_catalog_request(
-    *,
-    snapshot_id: str,
-    plan_month_rows: list[dict[str, Any]],
-    plan_rows: list[dict[str, Any]],
-    alias_rows: list[dict[str, Any]],
-) -> str:
-    """Commit local plan scope and its replayable compatibility work together."""
-
-    async with db.transaction() as session:
-        await _write_fenced_ptg2_plan_months(
-            session,
-            plan_month_entries=plan_month_rows,
-        )
-        request = await enqueue_immutable_plan_catalog(
-            session,
-            snapshot_id=snapshot_id,
-            plan_rows=plan_rows,
-            alias_rows=alias_rows,
-        )
-    drain = await drain_immutable_plan_catalog_outbox(
-        max_requests=1,
-        request_id=request.request_id,
-    )
-    if drain.persisted:
-        return "persisted"
-    return "deferred"
-
-
-def _ptg2_model_schema_name(cls: Any) -> str:
-    return getattr(getattr(cls, "__table__", None), "schema", None) or resolve_ptg2_schema()
-
-
-async def _push_fenced_ptg2_objects_direct(
-    object_entries: list[dict[str, Any]],
-    cls: Any,
-    *,
-    rewrite: bool,
-) -> None:
-    """Use the ordinary writer only while the exact attempt is writable."""
-
-    async with db.transaction() as session:
-        await guard_attempt_rows(
-            session,
-            db,
-            schema_name=_ptg2_model_schema_name(cls),
-            table_name=cls.__tablename__,
-            attempt_rows=object_entries,
-        )
-        try:
-            await push_objects(
-                object_entries,
-                cls,
-                rewrite=rewrite,
-                use_copy=False,
-            )
-        except TypeError as exc:
-            if "use_copy" not in str(exc):
-                raise
-            await push_objects(object_entries, cls, rewrite=rewrite)
-
-
-async def _has_completed_specialized_ptg2_write(
-    object_entries: list[dict[str, Any]],
-    cls: Any,
-    *,
-    rewrite: bool,
-) -> bool:
-    """Try enabled PTG COPY paths before the ordinary fenced writer."""
-
-    if cls is PTG2PriceSet and PTG2_DEFAULT_STREAMING_DEDUPE:
-        try:
-            await _copy_ignore_ptg2_objects(object_entries, cls)
-            return True
-        except Exception as exc:
-            if is_stale_metadata_fence_error(exc):
-                raise_stale_metadata_fence(exc)
-            logger.warning("PTG2 copy/ignore fallback for %s: %s", cls.__tablename__, exc)
-    if cls is PTG2ServingRate and PTG2_DEFAULT_DIRECT_COPY_SERVING_RATE:
-        try:
-            await _copy_insert_ptg2_objects(object_entries, cls)
-            return True
-        except Exception as exc:
-            if is_stale_metadata_fence_error(exc):
-                raise_stale_metadata_fence(exc)
-            logger.warning("PTG2 direct COPY fallback for %s: %s", cls.__tablename__, exc)
-    if rewrite and len(object_entries) >= max(PTG2_DEFAULT_COPY_UPSERT_ROWS, 1):
-        try:
-            await _copy_upsert_ptg2_objects(object_entries, cls)
-            return True
-        except Exception as exc:
-            if is_stale_metadata_fence_error(exc):
-                raise_stale_metadata_fence(exc)
-            logger.warning("PTG2 copy/upsert fallback for %s: %s", cls.__tablename__, exc)
-    return False
-
-
-async def _push_ptg2_objects(
-    object_entries: list[dict[str, Any]],
-    cls,
-    rewrite: bool = True,
-    initial_import_run_by_field: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    """Route PTG writes through their lifecycle-fenced storage path."""
-
-    if object_entries and cls is PTG2Snapshot and rewrite:
-        if len(object_entries) != 1:
-            raise ValueError("PTG snapshot state writes must contain exactly one row")
-        initial_run_kwargs = (
-            {"initial_import_run_by_field": (initial_import_run_by_field)}
-            if initial_import_run_by_field is not None
-            else {}
-        )
-        return await _push_ptg2_snapshot_preserving_publication(
-            object_entries[0],
-            **initial_run_kwargs,
-        )
-    if object_entries and cls is PTG2ImportRun and rewrite:
-        if len(object_entries) != 1:
-            raise ValueError("PTG import-run writes must contain exactly one row")
-        return await _push_fenced_import_run(object_entries[0])
-    if object_entries and cls is PTG2PlanMonth and rewrite:
-        await _push_fenced_ptg2_plan_months(object_entries)
-        return None
-    if object_entries and await _has_completed_specialized_ptg2_write(
-        object_entries,
-        cls,
-        rewrite=rewrite,
-    ):
-        return None
-    await _push_fenced_ptg2_objects_direct(object_entries, cls, rewrite=rewrite)
-
-
 async def _parse_strict_v3_file(
     file_path: str,
     file_id: int,
     meta: dict[str, Any],
     plan_info: list[dict[str, Any]] | None,
     test_mode: bool,
-    import_log_cls,
+    import_log_cls: Any,
     source_url: str,
     source_version: PTG2SourceVersion | None,
     snapshot_id: str,
@@ -1436,2244 +1128,6 @@ async def _process_in_network_file(
     return _in_network_file_result(context, parsed)
 
 
-@dataclass
-class _CompletedImportPersistence:
-    import_run_id: str
-    import_month: datetime.date
-    started_at: datetime.datetime
-    options: Mapping[str, Any]
-    report_payload: dict[str, Any]
-    timing_payload: dict[str, Any]
-    import_started_monotonic: float
-    post_publish_started_monotonic: float
-    post_publish_stage_timer: _StageTimer
-    snapshot_id: str | None = None
-    manifest_stage_table: str | None = None
-
-
-def _completed_import_run_row(
-    state: _CompletedImportPersistence,
-    *,
-    finished_at: datetime.datetime,
-    report: Mapping[str, Any],
-) -> dict[str, Any]:
-    return {
-        "import_run_id": state.import_run_id,
-        "import_month": state.import_month,
-        "status": PTG2_STATUS_VALIDATED,
-        "started_at": state.started_at,
-        "finished_at": finished_at,
-        "heartbeat_at": finished_at,
-        "options": dict(state.options),
-        "report": dict(report),
-        "error": None,
-    }
-
-
-def _finalize_completion_report(
-    state: _CompletedImportPersistence,
-) -> None:
-    completed_monotonic = _ptg2_monotonic()
-    for key, stage_seconds in state.post_publish_stage_timer.durations_by_stage.items():
-        state.timing_payload[f"post_publish_{key}_seconds"] = stage_seconds
-    state.timing_payload["post_publish_seconds"] = completed_monotonic - state.post_publish_started_monotonic
-    state.timing_payload["total_seconds"] = completed_monotonic - state.import_started_monotonic
-    state.report_payload["timings"] = state.timing_payload
-    state.report_payload["timing_contract"] = {
-        "version": 2,
-        "total_boundary": "after_required_run_state_persistence",
-        "completion_metrics_write_excluded": True,
-    }
-
-
-async def _persist_completed_ptg2_import_run(
-    state: _CompletedImportPersistence,
-) -> datetime.datetime:
-    """Atomically persist completion and any required receipt retention pin."""
-
-    if bool(state.snapshot_id) != bool(state.manifest_stage_table):
-        raise ValueError("completion stage release requires both snapshot and stage identifiers")
-
-    provisional_finished_at = _utcnow()
-    provisional_report_by_field = {
-        **state.report_payload,
-        "timings": dict(state.timing_payload),
-        "timing_contract": {
-            "version": 2,
-            "completion_metrics_pending": True,
-        },
-    }
-    async with db.transaction() as session:
-        await _push_ptg2_objects(
-            [
-                _completed_import_run_row(
-                    state,
-                    finished_at=provisional_finished_at,
-                    report=provisional_report_by_field,
-                )
-            ],
-            PTG2ImportRun,
-            rewrite=True,
-        )
-        state.post_publish_stage_timer.mark("run_state_persistence")
-        _finalize_completion_report(state)
-        completed_at = _utcnow()
-        await _push_ptg2_objects(
-            [
-                _completed_import_run_row(
-                    state,
-                    finished_at=completed_at,
-                    report=state.report_payload,
-                )
-            ],
-            PTG2ImportRun,
-            rewrite=True,
-        )
-        if state.snapshot_id is not None:
-            await insert_ordinary_terminal_snapshot_pin(
-                session,
-                schema_name=resolve_ptg2_schema(),
-                snapshot_id=state.snapshot_id,
-                internal_run_id=state.import_run_id,
-                options=state.options,
-            )
-    return completed_at
-
-
-async def _has_cleaned_terminal_stages(
-    *,
-    stage_table_names: list[str],
-    snapshot_id: str,
-    internal_run_id: str,
-) -> bool:
-    """Best-effort cleanup; durable stage registration remains on interruption."""
-
-    if not stage_table_names:
-        return True
-    try:
-        await _drop_ptg2_snapshot_table_names(
-            stage_table_names,
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-    except asyncio.CancelledError:
-        logger.warning("PTG terminal stage cleanup was cancelled after success; retry deferred")
-        return False
-    except Exception:
-        logger.warning(
-            "PTG terminal stage cleanup deferred after successful completion",
-            exc_info=True,
-        )
-        return False
-    return True
-
-
-async def _has_cleaned_old_source_state(
-    *,
-    source_key: str,
-    snapshot_id: str,
-) -> bool:
-    """Attempt lineage cleanup without making terminal success depend on GC."""
-
-    try:
-        await _cleanup_old_ptg2_source_tables(
-            source_key,
-            {snapshot_id},
-            lock_pointer_state=True,
-        )
-    except asyncio.CancelledError:
-        logger.warning("PTG old-source cleanup was cancelled after success; retry deferred")
-        return False
-    except Exception:
-        logger.warning(
-            "PTG old-source cleanup deferred after successful completion",
-            exc_info=True,
-        )
-        return False
-    return True
-
-
-def _terminal_retry_update_statement(schema: str) -> Any:
-    return db.text(
-        f"""
-        UPDATE {schema}.ptg2_import_run AS internal_run
-           SET status = CAST(:terminal_run_status AS varchar(32)),
-               finished_at = CASE
-                   WHEN internal_run.status = CAST(
-                       :terminal_run_status AS varchar(32)
-                   )
-                    AND internal_run.finished_at IS NOT NULL
-                   THEN internal_run.finished_at
-                   ELSE statement_timestamp()
-               END,
-               heartbeat_at = CASE
-                   WHEN internal_run.status = CAST(
-                       :terminal_run_status AS varchar(32)
-                   )
-                   THEN COALESCE(
-                       internal_run.heartbeat_at,
-                       internal_run.finished_at,
-                       statement_timestamp()
-                   )
-                   ELSE statement_timestamp()
-               END,
-               report = CASE
-                   WHEN internal_run.status = CAST(
-                       :terminal_run_status AS varchar(32)
-                   )
-                    AND COALESCE(
-                       internal_run.report::jsonb,
-                       '{{}}'::jsonb
-                   ) <> '{{}}'::jsonb
-                   THEN internal_run.report
-                   ELSE snapshot.manifest
-               END,
-               error = NULL
-          FROM {schema}.ptg2_snapshot AS snapshot
-         WHERE internal_run.import_run_id = :internal_run_id
-           AND snapshot.snapshot_id = :snapshot_id
-           AND snapshot.import_run_id = internal_run.import_run_id
-           AND snapshot.status IN (:validated_status, :published_status)
-        RETURNING internal_run.import_run_id, internal_run.options
-        """
-    )
-
-
-def _terminal_retry_options(terminal_row: Mapping[str, Any]) -> dict[str, Any]:
-    options = terminal_row.get("options")
-    if isinstance(options, str):
-        options = json.loads(options)
-    if not isinstance(options, Mapping):
-        raise RuntimeError("terminal snapshot retry has invalid run options")
-    return dict(options)
-
-
-async def _registered_terminal_stage_names(
-    session: Any,
-    *,
-    schema: str,
-    snapshot_id: str,
-    internal_run_id: str,
-) -> list[str]:
-    stage_result = await session.execute(
-        db.text(
-            f"""
-            SELECT table_name
-              FROM {schema}.ptg2_v4_attempt_stage
-             WHERE snapshot_id = :snapshot_id
-               AND internal_run_id = :internal_run_id
-             ORDER BY table_name
-            """
-        ),
-        {
-            "snapshot_id": snapshot_id,
-            "internal_run_id": internal_run_id,
-        },
-    )
-    return [str(stage_record[0]) for stage_record in stage_result.all()]
-
-
-async def _finalize_resumed_terminal_attempt(
-    snapshot_attributes: Mapping[str, Any],
-    *,
-    internal_run_id: str,
-) -> None:
-    """Finish an exact terminal retry and remove any retained V4 stages."""
-
-    snapshot_id = str(snapshot_attributes.get("snapshot_id") or "")
-    snapshot_run_id = str(snapshot_attributes.get("import_run_id") or "")
-    if not snapshot_id or snapshot_run_id != internal_run_id:
-        raise RuntimeError("terminal snapshot retry changed its attempt pair")
-    schema_name = resolve_ptg2_schema()
-    schema = _quote_ident(schema_name)
-    async with db.transaction() as session:
-        await lock_writable_snapshot(
-            session,
-            db,
-            schema_name=schema_name,
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-        terminal_result = await session.execute(
-            _terminal_retry_update_statement(schema),
-            {
-                "terminal_run_status": PTG2_STATUS_VALIDATED,
-                "internal_run_id": internal_run_id,
-                "snapshot_id": snapshot_id,
-                "validated_status": PTG2_STATUS_VALIDATED,
-                "published_status": PTG2_STATUS_PUBLISHED,
-            },
-        )
-        terminal_record = terminal_result.first()
-        if terminal_record is None:
-            raise RuntimeError("terminal snapshot retry is not finalizable")
-        terminal_row = _row_mapping(terminal_record)
-        await insert_ordinary_terminal_snapshot_pin(
-            session,
-            schema_name=schema_name,
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-            options=_terminal_retry_options(terminal_row),
-        )
-        registered_stage_names = await _registered_terminal_stage_names(
-            session,
-            schema=schema,
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-    await _has_cleaned_terminal_stages(
-        stage_table_names=registered_stage_names,
-        snapshot_id=snapshot_id,
-        internal_run_id=internal_run_id,
-    )
-
-
-async def _heartbeat_ptg2_import_run(import_run_id: str) -> None:
-    """Keep the internal PTG run lease current while a long import is active."""
-
-    interval = max(
-        float(os.getenv("HLTHPRT_IMPORT_LIVE_PROGRESS_HEARTBEAT_SECONDS", "15")),
-        1.0,
-    )
-    schema_name = resolve_ptg2_schema()
-    schema = _quote_ident(schema_name)
-    while True:
-        await asyncio.sleep(interval)
-        try:
-            async with db.transaction() as session:
-                await lock_writable_snapshot(
-                    session,
-                    db,
-                    schema_name=schema_name,
-                    snapshot_id="",
-                    internal_run_id=import_run_id,
-                )
-                await session.execute(
-                    db.text(
-                        f"""
-                        UPDATE {schema}.ptg2_import_run
-                           SET heartbeat_at = timezone(
-                               'UTC',
-                               statement_timestamp()
-                           )
-                         WHERE import_run_id = :import_run_id
-                           AND status IN ('pending', 'running', 'building')
-                        """
-                    ),
-                    {"import_run_id": import_run_id},
-                )
-        except Exception as exc:
-            if is_stale_metadata_fence_error(exc):
-                raise_stale_metadata_fence(exc)
-            logger.warning(
-                "Failed to persist PTG2 import heartbeat for %s",
-                import_run_id,
-                exc_info=True,
-            )
-
-
-async def _stop_ptg2_import_heartbeat(task: asyncio.Task[Any] | None) -> None:
-    if task is None:
-        return
-    if task.done():
-        if task.cancelled():
-            return
-        task.result()
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        return
-
-
-@dataclass
-class _FailedImportPersistence:
-    import_run_id: str
-    snapshot_id: str
-    import_month: datetime.date
-    started_at: datetime.datetime
-    error: BaseException | str
-    report: dict[str, Any] | None = None
-    options: dict[str, Any] | None = None
-    manifest_stage_table: str | None = None
-    should_preserve_published_snapshot: bool = False
-    import_started_monotonic: float | None = None
-    failure_handling_started_monotonic: float | None = None
-
-
-def _failed_snapshot_row(
-    state: _FailedImportPersistence,
-    report_by_field: Mapping[str, Any],
-    error_text: str,
-) -> dict[str, Any]:
-    return {
-        "snapshot_id": state.snapshot_id,
-        "import_run_id": state.import_run_id,
-        "import_month": state.import_month,
-        "status": PTG2_STATUS_FAILED,
-        "created_at": state.started_at,
-        "validated_at": None,
-        "published_at": None,
-        "previous_snapshot_id": None,
-        "manifest": {
-            **report_by_field,
-            "error": error_text,
-        },
-    }
-
-
-def _failed_import_run_row(
-    state: _FailedImportPersistence,
-    *,
-    finished_at: datetime.datetime,
-    report: Mapping[str, Any],
-    error_text: str,
-) -> dict[str, Any]:
-    return {
-        "import_run_id": state.import_run_id,
-        "import_month": state.import_month,
-        "status": PTG2_STATUS_FAILED,
-        "started_at": state.started_at,
-        "finished_at": finished_at,
-        "heartbeat_at": finished_at,
-        "options": dict(state.options or {}),
-        "report": dict(report),
-        "error": error_text,
-    }
-
-
-def _finalize_failure_report(
-    state: _FailedImportPersistence,
-    report_by_field: dict[str, Any],
-    timing_by_metric: dict[str, Any],
-    *,
-    persistence_started_monotonic: float,
-) -> None:
-    persisted_monotonic = _ptg2_monotonic()
-    timing_by_metric["failure_state_persistence_seconds"] = persisted_monotonic - persistence_started_monotonic
-    if state.failure_handling_started_monotonic is not None:
-        timing_by_metric["failure_handling_seconds"] = persisted_monotonic - state.failure_handling_started_monotonic
-    assert state.import_started_monotonic is not None
-    timing_by_metric["total_seconds"] = persisted_monotonic - state.import_started_monotonic
-    report_by_field["timings"] = timing_by_metric
-    report_by_field["timing_contract"] = {
-        "version": 2,
-        "total_boundary": "after_required_failure_state_persistence",
-        "completion_metrics_write_excluded": True,
-    }
-
-
-async def _persist_provisional_failure(
-    state: _FailedImportPersistence,
-    report_by_field: dict[str, Any],
-    *,
-    error_text: str,
-) -> None:
-    provisional_finished_at = _utcnow()
-    if not state.should_preserve_published_snapshot:
-        await _push_ptg2_objects(
-            [_failed_snapshot_row(state, report_by_field, error_text)],
-            PTG2Snapshot,
-            rewrite=True,
-        )
-    provisional_report_by_field = {
-        **report_by_field,
-        "timing_contract": {
-            "version": 2,
-            "completion_metrics_pending": True,
-        },
-    }
-    await _push_ptg2_objects(
-        [
-            _failed_import_run_row(
-                state,
-                finished_at=provisional_finished_at,
-                report=provisional_report_by_field,
-                error_text=error_text,
-            )
-        ],
-        PTG2ImportRun,
-        rewrite=True,
-    )
-    if state.manifest_stage_table is not None:
-        await _drop_ptg2_snapshot_table_names(
-            _ptg2_manifest_stage_table_names(state.manifest_stage_table),
-            snapshot_id=state.snapshot_id,
-            internal_run_id=state.import_run_id,
-        )
-
-
-async def _persist_final_failure(
-    state: _FailedImportPersistence,
-    report_by_field: dict[str, Any],
-    timing_by_metric: dict[str, Any],
-    *,
-    error_text: str,
-    persistence_started_monotonic: float,
-) -> None:
-    if state.import_started_monotonic is None:
-        return
-    _finalize_failure_report(
-        state,
-        report_by_field,
-        timing_by_metric,
-        persistence_started_monotonic=persistence_started_monotonic,
-    )
-    final_finished_at = _utcnow()
-    await _push_ptg2_objects(
-        [
-            _failed_import_run_row(
-                state,
-                finished_at=final_finished_at,
-                report=report_by_field,
-                error_text=error_text,
-            )
-        ],
-        PTG2ImportRun,
-        rewrite=True,
-    )
-
-
-async def _mark_ptg2_import_failed(
-    state: _FailedImportPersistence,
-) -> dict[str, Any] | None:
-    """Persist failed import state and return its report, or None on failure."""
-
-    error_text = str(state.error)
-    report_by_field = dict(state.report or {})
-    report_by_field.setdefault("snapshot_id", state.snapshot_id)
-    timing_by_metric = dict(report_by_field.get("timings") or {})
-    timing_by_metric.pop("total_seconds", None)
-    report_by_field["timings"] = timing_by_metric
-    persistence_started_monotonic = _ptg2_monotonic()
-    try:
-        async with db.transaction():
-            await _persist_provisional_failure(
-                state,
-                report_by_field,
-                error_text=error_text,
-            )
-            await _persist_final_failure(
-                state,
-                report_by_field,
-                timing_by_metric,
-                error_text=error_text,
-                persistence_started_monotonic=(persistence_started_monotonic),
-            )
-        return report_by_field
-    except Exception as mark_exc:
-        if is_stale_metadata_fence_error(mark_exc):
-            raise_stale_metadata_fence(mark_exc)
-        logger.error(
-            "Failed to mark PTG2 import %s as failed: %s",
-            state.import_run_id,
-            mark_exc,
-        )
-        return None
-
-
-async def _is_failed_shared_layout_abandoned(
-    shared_layout_reservation: Any,
-    *,
-    build_token: str,
-    expected_generation: str = PTG2_V3_SHARED_GENERATION,
-    progress_callback: Callable[[str, int], None] | None = None,
-) -> bool | None:
-    """Abandon an owned unpublished layout, or defer interrupted cleanup to GC."""
-    if shared_layout_reservation is None or shared_layout_reservation.reused:
-        return None
-    for attempt in range(3):
-        try:
-            if expected_generation == PTG2_V4_SHARED_GENERATION:
-                abandonment = await abandon_owned_v4_layout(
-                    snapshot_key=shared_layout_reservation.snapshot_key,
-                    build_token=build_token,
-                    progress_callback=progress_callback,
-                )
-                return abandonment.logical_layout_count == 1
-            async with db.transaction() as session:
-                return await is_shared_layout_build_abandoned(
-                    session,
-                    schema_name=resolve_ptg2_schema(),
-                    snapshot_key=shared_layout_reservation.snapshot_key,
-                    build_token=build_token,
-                )
-        except PTG2SharedLayoutAbandonmentDeferred:
-            logger.warning(
-                "Bounded PTG V4 failed-layout cleanup deferred to recurring GC",
-                exc_info=True,
-            )
-            return None
-        except Exception:
-            if attempt == 2:
-                logger.warning(
-                    "Failed to abandon unpublished shared PTG layout after retries; recurring GC will retry",
-                    exc_info=True,
-                )
-                return None
-            await asyncio.sleep(0.1 * (2**attempt))
-    return None
-
-
-async def _cleanup_failed_ptg2_source_state(
-    *,
-    serving_index: dict[str, Any] | None,
-    snapshot_id: str,
-    internal_run_id: str,
-) -> None:
-    """Remove unpublished relational, artifact, and source-dictionary state."""
-    try:
-        await _drop_ptg2_snapshot_tables_for_manifest(serving_index)
-    except Exception as exc:
-        if is_stale_metadata_fence_error(exc):
-            raise_stale_metadata_fence(exc)
-        logger.debug(
-            "Failed to clean PTG2 source-scoped tables for failed import",
-            exc_info=True,
-        )
-    try:
-        await delete_ptg2_artifacts_for_snapshot(
-            snapshot_id,
-            import_run_id=internal_run_id,
-        )
-    except Exception as exc:
-        if is_stale_metadata_fence_error(exc):
-            raise_stale_metadata_fence(exc)
-        logger.debug("Failed to clean PTG2 artifacts for failed import", exc_info=True)
-    try:
-        await delete_unpublished_snapshot_sources(
-            schema_name=resolve_ptg2_schema(),
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-    except Exception as exc:
-        if is_stale_metadata_fence_error(exc):
-            raise_stale_metadata_fence(exc)
-        logger.debug(
-            "Failed to clean PTG2 shared source metadata for failed import",
-            exc_info=True,
-        )
-    try:
-        await _delete_allowed_snapshot_rows(
-            snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-    except Exception as exc:
-        if is_stale_metadata_fence_error(exc):
-            raise_stale_metadata_fence(exc)
-        logger.debug(
-            "Failed to clean PTG2 allowed-amount rows for failed import",
-            exc_info=True,
-        )
-
-
-def _source_version_summary(source_version: PTG2SourceVersion | None) -> dict[str, Any]:
-    if source_version is None:
-        return {}
-    return {
-        "engine_source_identity_hash": source_version.source_identity_hash,
-        "engine_source_file_version_id": source_version.source_file_version_id,
-        "canonical_url": source_version.canonical_url,
-        "raw_sha256": source_version.raw_sha256,
-        "logical_sha256": source_version.logical_sha256,
-        "logical_hash_deferred": source_version.logical_hash_deferred,
-        "content_length": source_version.content_length,
-        "raw_byte_count": source_version.raw_byte_count,
-        "etag": source_version.etag,
-        "last_modified": source_version.last_modified,
-        "verification_mode": getattr(
-            source_version,
-            "verification_mode",
-            None,
-        ),
-    }
-
-
-def _raw_job_dedupe_screen_line(
-    job: Mapping[str, Any],
-    downloaded: PTG2DownloadedJob,
-) -> str:
-    """Render duplicate evidence without exposing protected source identities."""
-
-    display_label = _ptg_job_display_label(job)
-    line = f"PTG2_RAW_JOB_DEDUPE\ttype={job.get('type')}\ttarget={display_label}"
-    if not job.get("_ptg_progress_private"):
-        line += (
-            f"\traw_sha256={downloaded.raw_artifact.raw_sha256}"
-            f"\tlogical_sha256={downloaded.logical_artifact.logical_sha256}"
-        )
-    return line + "\treason=duplicate_logical_artifact"
-
-
-def _ptg_job_display_label(job: Mapping[str, Any]) -> str:
-    return str(job.get("_ptg_progress_label") or job.get("url") or "PTG file")
-
-
-def _direct_in_network_job(
-    url: str,
-    *,
-    plan_info: list[dict[str, Any]],
-    source_network_names: list[str],
-    private_intent_sha256: str | None = None,
-) -> dict[str, Any]:
-    """Build one scalar in-network job with optional private progress."""
-
-    job_map: dict[str, Any] = {"type": "in_network", "url": url}
-    if private_intent_sha256 is not None:
-        job_map.update(
-            {
-                "_ptg_progress_label": ("direct-singleton-" + private_intent_sha256[:12]),
-                "_ptg_progress_private": True,
-            }
-        )
-    if plan_info:
-        job_map["plan_info"] = plan_info
-    if source_network_names:
-        job_map["source_network_names"] = source_network_names
-    return job_map
-
-
-def _direct_allowed_amounts_job(
-    url: str,
-    *,
-    plan_info: list[dict[str, Any]],
-    private_intent_sha256: str | None = None,
-) -> dict[str, Any]:
-    """Build one scalar allowed-amounts job with optional private progress."""
-
-    job_map: dict[str, Any] = {"type": "allowed_amounts", "url": url}
-    if private_intent_sha256 is not None:
-        job_map.update(
-            {
-                "_ptg_progress_label": ("direct-singleton-" + private_intent_sha256[:12]),
-                "_ptg_progress_private": True,
-            }
-        )
-    if plan_info:
-        job_map["plan_info"] = plan_info
-    return job_map
-
-
-def _source_file_versions_from_results(
-    files: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    versions: list[dict[str, Any]] = []
-    seen_version_keys: set[tuple[str | None, str | None]] = set()
-    for file_result in files:
-        summary = file_result.get("summary") if isinstance(file_result.get("summary"), dict) else {}
-        version_id = summary.get("engine_source_file_version_id") or summary.get("source_file_version_id")
-        identity_hash = summary.get("engine_source_identity_hash") or summary.get("source_identity_hash")
-        if not version_id and not identity_hash:
-            continue
-        key = (
-            str(version_id) if version_id else None,
-            str(identity_hash) if identity_hash else None,
-        )
-        if key in seen_version_keys:
-            continue
-        seen_version_keys.add(key)
-        versions.append(
-            {
-                "source_type": file_result.get("source_type"),
-                "url": file_result.get("url"),
-                "file_id": file_result.get("file_id"),
-                "engine_source_identity_hash": identity_hash,
-                "engine_source_file_version_id": version_id,
-                "canonical_url": summary.get("canonical_url") or file_result.get("url"),
-                "raw_sha256": summary.get("raw_sha256"),
-                "logical_sha256": summary.get("logical_sha256"),
-                "logical_hash_deferred": bool(summary.get("logical_hash_deferred")),
-                "content_length": summary.get("content_length"),
-                "raw_byte_count": summary.get("raw_byte_count"),
-                "etag": summary.get("etag"),
-                "last_modified": summary.get("last_modified"),
-                "verification_mode": summary.get("verification_mode"),
-            }
-        )
-    return versions
-
-
-def _frozen_rate_file_proof(
-    options_by_name: Mapping[str, Any],
-    file_results: Sequence[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    """Return exact per-part proof when this import used a frozen file set."""
-
-    frozen_rate_files = options_by_name.get("frozen_rate_files")
-    if not isinstance(frozen_rate_files, list) or not frozen_rate_files:
-        return []
-    return validate_frozen_processed_results(
-        frozen_rate_files,
-        file_results,
-    )
-
-
-def _frozen_publication_fields(
-    options_by_name: Mapping[str, Any],
-    proof_rows: Sequence[Mapping[str, Any]],
-) -> dict[str, Any]:
-    """Carry the complete protected tuple and binding into durable evidence."""
-
-    frozen_binding_by_name = options_by_name.get(FROZEN_RATE_FILE_BINDING_OPTION)
-    frozen_rate_files = options_by_name.get("frozen_rate_files")
-    if not isinstance(frozen_binding_by_name, Mapping) or not isinstance(frozen_rate_files, list) or not proof_rows:
-        return {}
-    return {
-        "source_file_import_id": frozen_binding_by_name.get("source_file_import_id"),
-        "frozen_rate_file_set_contract": FROZEN_RATE_FILE_SET_CONTRACT,
-        "frozen_rate_files": [dict(frozen_descriptor) for frozen_descriptor in frozen_rate_files],
-        "frozen_rate_file_set_sha256": options_by_name.get("frozen_rate_file_set_sha256"),
-        "frozen_rate_file_count": options_by_name.get("frozen_rate_file_count"),
-        "frozen_rate_file_proof": [dict(proof_row) for proof_row in proof_rows],
-        "frozen_rate_file_proof_sha256": (frozen_rate_file_proof_sha256([dict(proof_row) for proof_row in proof_rows])),
-        FROZEN_RATE_FILE_BINDING_OPTION: dict(frozen_binding_by_name),
-    }
-
-
-_ALLOWED_AMOUNT_METRIC_KEYS = (
-    "allowed_amount_plans",
-    "allowed_amount_items",
-    "allowed_amount_blocks",
-    "allowed_amount_payments",
-    "allowed_amount_provider_payments",
-    "allowed_amount_npi_references",
-    "allowed_amount_unique_tins",
-)
-
-
-async def _current_allowed_snapshot_id(source_key: str) -> str | None:
-    """Resolve the current allowed-evidence snapshot for one logical source."""
-
-    return await _current_source_snapshot_id(_allowed_source_pointer_key(source_key))
-
-
-def _allowed_amount_metrics_from_results(
-    file_results: Iterable[Mapping[str, Any]],
-) -> dict[str, int | bool]:
-    metrics_by_name: dict[str, int | bool] = {metric_name: 0 for metric_name in _ALLOWED_AMOUNT_METRIC_KEYS}
-    for file_result in file_results:
-        if str(file_result.get("source_type") or "") != "allowed_amounts":
-            continue
-        summary = file_result.get("summary")
-        if not isinstance(summary, Mapping):
-            continue
-        for metric_name in _ALLOWED_AMOUNT_METRIC_KEYS:
-            try:
-                metric_value = max(0, int(summary.get(metric_name) or 0))
-            except TypeError, ValueError:
-                continue
-            metrics_by_name[metric_name] = int(metrics_by_name.get(metric_name) or 0) + metric_value
-    metrics_by_name["allowed_amount_evidence"] = bool(
-        int(metrics_by_name.get("allowed_amount_provider_payments") or 0) > 0
-    )
-    return metrics_by_name
-
-
-async def _delete_allowed_snapshot_rows(
-    snapshot_id: str,
-    *,
-    internal_run_id: str | None = None,
-) -> None:
-    """Delete all unpublished allowed-amount rows owned by one snapshot."""
-
-    resolved_schema_name = resolve_ptg2_schema()
-    schema_name = _quote_ident(resolved_schema_name)
-    async with db.transaction() as session:
-        await lock_writable_snapshot(
-            session,
-            db,
-            schema_name=resolved_schema_name,
-            snapshot_id=snapshot_id,
-            internal_run_id=internal_run_id,
-        )
-        for table_name in PTG2_ALLOWED_AMOUNT_TABLE_NAMES:
-            await session.execute(
-                db.text(
-                    f"""
-                    DELETE FROM {schema_name}.{_quote_ident(table_name)}
-                     WHERE snapshot_id = :snapshot_id
-                    """
-                ),
-                {"snapshot_id": snapshot_id},
-            )
-
-
-def _allowed_amount_index_manifest(
-    allowed_metrics: Mapping[str, Any],
-    *,
-    source_key: str,
-    previous_snapshot_id: str | None,
-) -> dict[str, Any]:
-    schema_name = resolve_ptg2_schema()
-    return {
-        "contract": PTG2_ALLOWED_AMOUNT_CONTRACT,
-        "arch_version": "postgres_binary_v3",
-        "storage": "postgresql",
-        "snapshot_scoped": True,
-        "data_domain": PTG2_DOMAIN_ALLOWED_AMOUNT,
-        "source_key": source_key,
-        "current_source_key": _allowed_source_pointer_key(source_key),
-        "previous_snapshot_id": previous_snapshot_id,
-        "tables": {
-            "plans": f"{schema_name}.ptg2_allowed_amount_plan",
-            "items": f"{schema_name}.ptg2_allowed_amount_item",
-            "payments": f"{schema_name}.ptg2_allowed_amount_payment",
-            "provider_payments": (f"{schema_name}.ptg2_allowed_amount_provider_payment"),
-        },
-        **{metric_name: int(allowed_metrics.get(metric_name) or 0) for metric_name in _ALLOWED_AMOUNT_METRIC_KEYS},
-        "allowed_amount_evidence": bool(allowed_metrics.get("allowed_amount_evidence")),
-    }
-
-
-def _normalize_source_network_names(value: Any) -> list[str]:
-    names: list[str] = []
-    seen_names: set[str] = set()
-    for raw_value in _as_list(value):
-        name = str(raw_value or "").strip()
-        if not name or name in seen_names:
-            continue
-        seen_names.add(name)
-        names.append(name)
-    return names
-
-
-_PTG2_SNAPSHOT_SET_OPTION_KEYS = (
-    "plan_ids",
-    "plan_name_contains",
-    "plan_market_types",
-    "file_url_contains",
-)
-
-_PTG2_SNAPSHOT_CONTENT_OPTION_KEYS = (
-    "toc_urls",
-    "toc_list",
-    "in_network_url",
-    "allowed_url",
-    "source_key",
-    *_PTG2_SNAPSHOT_SET_OPTION_KEYS,
-    "source_network_names",
-    "max_files",
-    "snapshot_arch",
-    "storage_generation",
-    "test_mode",
-)
-
-_PTG2_FROZEN_SNAPSHOT_CONTENT_OPTION_KEYS = (
-    "source_file_import_id",
-    "frozen_rate_file_set_contract",
-    "frozen_rate_file_set_sha256",
-    "frozen_rate_file_count",
-    FROZEN_RATE_FILE_BINDING_OPTION,
-)
-
-
-def _ptg2_snapshot_content_options(option_by_name: dict[str, Any]) -> dict[str, Any]:
-    content_option_by_name = {key: option_by_name.get(key) for key in _PTG2_SNAPSHOT_CONTENT_OPTION_KEYS}
-    if option_by_name.get("cigna_toc_collection_proof_sha256") is not None:
-        content_option_by_name["cigna_toc_collection_proof_sha256"] = option_by_name[
-            "cigna_toc_collection_proof_sha256"
-        ]
-    if option_by_name.get("in_network_urls"):
-        content_option_by_name["in_network_urls"] = option_by_name["in_network_urls"]
-    if isinstance(
-        option_by_name.get(FROZEN_RATE_FILE_BINDING_OPTION),
-        Mapping,
-    ):
-        content_option_by_name.update(
-            {key: option_by_name.get(key) for key in _PTG2_FROZEN_SNAPSHOT_CONTENT_OPTION_KEYS}
-        )
-    invalid_price_policy = option_by_name.get(INVALID_PRICE_EXCLUSION_POLICY_FIELD)
-    if invalid_price_policy is not None:
-        content_option_by_name[INVALID_PRICE_EXCLUSION_POLICY_FIELD] = validate_invalid_price_exclusion_policy(
-            invalid_price_policy
-        )["sha256"]
-    rebuild_scope_digest = normalized_full_rebuild_scope_digest(option_by_name.get("full_rebuild_scope_digest"))
-    if rebuild_scope_digest is not None:
-        content_option_by_name["full_rebuild_scope_digest"] = rebuild_scope_digest
-    content_option_by_name["toc_urls"] = _dedupe_preserve(
-        [
-            str(toc_url_value).strip()
-            for toc_url_value in _as_list(option_by_name.get("toc_urls"))
-            if str(toc_url_value).strip()
-        ]
-    )
-    for key in _PTG2_SNAPSHOT_SET_OPTION_KEYS:
-        content_option_by_name[key] = sorted(set(_normalize_filter_values(option_by_name.get(key))))
-    content_option_by_name["source_network_names"] = sorted(
-        set(_normalize_source_network_names(option_by_name.get("source_network_names"))),
-        key=str.casefold,
-    )
-    return content_option_by_name
-
-
-def _ptg2_deterministic_snapshot_id(
-    *,
-    import_month: datetime.date,
-    import_id: str,
-    option_by_name: dict[str, Any],
-) -> str:
-    identity_by_field = {
-        "identity_version": 2,
-        "import_id": import_id,
-        "import_month": import_month.isoformat(),
-        "content_options": _ptg2_snapshot_content_options(option_by_name),
-    }
-    identity_bytes = canonical_json_dumps({"domain": "ptg2_snapshot_identity_v2", "payload": identity_by_field}).encode(
-        "utf-8"
-    )
-    identity_hash = hash_prefix(sha256_bytes(identity_bytes), 12)
-    return f"ptg2:{import_month.strftime('%Y%m')}:{identity_hash}"
-
-
-def _ptg2_import_run_id(
-    import_id: str,
-    *,
-    full_rebuild_scope_digest: str | None = None,
-) -> str:
-    """Keep legacy run identity unless one controlled rebuild needs isolation."""
-
-    legacy_run_id = f"ptg2:{import_id}"
-    rebuild_scope_digest = normalized_full_rebuild_scope_digest(full_rebuild_scope_digest)
-    if rebuild_scope_digest is None:
-        return legacy_run_id
-    rebuild_suffix = f":rebuild-{rebuild_scope_digest[:24]}"
-    prefix_length = 96 - len(rebuild_suffix)
-    return f"{legacy_run_id[:prefix_length]}{rebuild_suffix}"
-
-
-def _published_snapshot_manifest(snapshot_attributes: dict[str, Any]) -> dict[str, Any]:
-    manifest = snapshot_attributes.get("manifest")
-    if isinstance(manifest, dict):
-        return manifest
-    if isinstance(manifest, str):
-        try:
-            parsed = json.loads(manifest)
-        except json.JSONDecodeError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
-
-
-def _published_snapshot_serving_index(
-    snapshot_attributes: dict[str, Any],
-) -> dict[str, Any]:
-    serving_index = _published_snapshot_manifest(snapshot_attributes).get("serving_index")
-    return dict(serving_index) if isinstance(serving_index, dict) else {}
-
-
-async def _reconcile_already_published_snapshot(
-    *,
-    snapshot_attributes: dict[str, Any],
-    snapshot_id: str,
-    source_key: str,
-    import_month: datetime.date,
-) -> dict[str, Any]:
-    """Repair every current pointer represented by a published manifest."""
-
-    manifest = _published_snapshot_manifest(snapshot_attributes)
-    serving_index = _published_snapshot_serving_index(snapshot_attributes)
-    pointer_reconciliation_by_field = await _reconcile_serving_snapshot_pointer(
-        snapshot_attributes=snapshot_attributes,
-        snapshot_id=snapshot_id,
-        source_key=source_key,
-        import_month=import_month,
-        serving_index=serving_index,
-    )
-
-    allowed_amount_index = manifest.get("allowed_amount_index")
-    if (
-        isinstance(allowed_amount_index, Mapping)
-        and allowed_amount_index.get("contract") == PTG2_ALLOWED_AMOUNT_CONTRACT
-    ):
-        allowed_previous_snapshot_id = allowed_amount_index.get("previous_snapshot_id")
-        allowed_pointer_result = await _reconcile_allowed_snapshot_pointer(
-            source_key=source_key,
-            snapshot_id=snapshot_id,
-            previous_snapshot_id=(str(allowed_previous_snapshot_id) if allowed_previous_snapshot_id else None),
-            import_month=import_month,
-        )
-        if pointer_reconciliation_by_field is None:
-            return allowed_pointer_result
-        pointer_reconciliation_by_field["allowed_amount_pointer"] = allowed_pointer_result
-    if pointer_reconciliation_by_field is None:
-        return {
-            "status": "not_applicable",
-            "reason": "snapshot has no current-source lifecycle",
-        }
-    return pointer_reconciliation_by_field
-
-
-async def _reconcile_serving_snapshot_pointer(
-    *,
-    snapshot_attributes: dict[str, Any],
-    snapshot_id: str,
-    source_key: str,
-    import_month: datetime.date,
-    serving_index: Mapping[str, Any],
-) -> dict[str, Any] | None:
-    """Repair the negotiated serving pointer when the snapshot owns one."""
-
-    if serving_index.get("storage") != "manifest_snapshot":
-        return None
-    previous_snapshot_id = snapshot_attributes.get("previous_snapshot_id")
-    current_snapshot_id = await _current_source_snapshot_id(source_key)
-    allowed_current_ids = {
-        snapshot_id,
-        str(previous_snapshot_id) if previous_snapshot_id else None,
-        None,
-    }
-    if current_snapshot_id not in allowed_current_ids:
-        return {
-            "status": "superseded",
-            "source_key": source_key,
-            "snapshot_id": snapshot_id,
-            "current_snapshot_id": current_snapshot_id,
-        }
-    schema_name = resolve_ptg2_schema()
-
-    async def validate_serving_resources(_session: Any) -> None:
-        """Reject published snapshots whose serving resources were cleaned."""
-        missing_tables, missing_artifacts = await _missing_snapshot_serving_resources(
-            schema_name,
-            snapshot_id,
-            dict(serving_index),
-        )
-        if missing_tables or missing_artifacts:
-            missing_resources = [*missing_tables, *missing_artifacts]
-            raise RuntimeError("Published PTG snapshot serving resources are missing: " + ", ".join(missing_resources))
-
-    return await _publish_ptg2_source_pointers(
-        source_key=source_key,
-        snapshot_id=snapshot_id,
-        previous_snapshot_id=(str(previous_snapshot_id) if previous_snapshot_id else None),
-        import_month=import_month,
-        updated_at=_utcnow(),
-        snapshot_attributes=snapshot_attributes,
-        locked_validator=validate_serving_resources,
-    )
-
-
-async def _publish_allowed_current_pointer(
-    *,
-    source_key: str,
-    snapshot_id: str,
-    previous_snapshot_id: str | None,
-    import_month: datetime.date,
-    updated_at: datetime.datetime,
-) -> dict[str, Any]:
-    """Advance the isolated allowed-evidence current pointer."""
-
-    pointer_source_key = _allowed_source_pointer_key(source_key)
-    schema_name = resolve_ptg2_schema()
-    async with db.transaction() as session:
-        await _acquire_source_pointer_gc_lock(
-            session,
-            source_key=source_key,
-        )
-        await _compare_and_swap_source_pointer(
-            session,
-            schema_name=schema_name,
-            source_key=pointer_source_key,
-            snapshot_id=snapshot_id,
-            previous_snapshot_id=previous_snapshot_id,
-            import_month=import_month,
-            updated_at=updated_at,
-        )
-    return {
-        "status": "promoted",
-        "source_key": pointer_source_key,
-        "snapshot_id": snapshot_id,
-        "previous_snapshot_id": previous_snapshot_id,
-    }
-
-
-async def _publish_mixed_candidate_current_pointers(
-    *,
-    source_key: str,
-    snapshot_id: str,
-    previous_snapshot_id: str | None,
-    previous_allowed_snapshot_id: str | None,
-    import_month: datetime.date,
-    updated_at: datetime.datetime,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Atomically activate negotiated and allowed pointers for one candidate."""
-
-    schema_name = resolve_ptg2_schema()
-    async with db.transaction() as session:
-        await _acquire_source_pointer_gc_lock(
-            session,
-            source_key=source_key,
-        )
-        negotiated_pointer_result = await _activate_ptg2_source_candidate_in_transaction(
-            session,
-            schema_name=schema_name,
-            source_key=source_key,
-            snapshot_id=snapshot_id,
-            expected_current_snapshot_id=previous_snapshot_id,
-        )
-        await mark_legacy_global_projection_dirty(
-            session,
-            schema_name=schema_name,
-            source_key=source_key,
-        )
-    projection_drain = await drain_legacy_global_projection_queue(
-        max_requests=1,
-        source_key=source_key,
-    )
-    global_pointer_status = "reconciled" if projection_drain.reconciled == 1 else "deferred"
-    if "global_pointer" in negotiated_pointer_result:
-        negotiated_pointer_result["global_pointer"] = global_pointer_status
-    allowed_pointer_result = negotiated_pointer_result.get("allowed_amount_pointer")
-    if not isinstance(allowed_pointer_result, dict):
-        raise RuntimeError("mixed candidate activation did not publish its allowed pointer")
-    expected_allowed_source_key = _allowed_source_pointer_key(source_key)
-    if (
-        allowed_pointer_result.get("source_key") != expected_allowed_source_key
-        or allowed_pointer_result.get("snapshot_id") != snapshot_id
-        or allowed_pointer_result.get("previous_snapshot_id") != previous_allowed_snapshot_id
-    ):
-        raise RuntimeError("mixed candidate activation returned an inconsistent allowed pointer")
-    return negotiated_pointer_result, allowed_pointer_result
-
-
-async def _reconcile_allowed_snapshot_pointer(
-    *,
-    source_key: str,
-    snapshot_id: str,
-    previous_snapshot_id: str | None,
-    import_month: datetime.date,
-) -> dict[str, Any]:
-    """Repair an allowed current pointer for an idempotent published rerun."""
-
-    current_snapshot_id = await _current_allowed_snapshot_id(source_key)
-    allowed_current_ids = {
-        snapshot_id,
-        previous_snapshot_id,
-        None,
-    }
-    if current_snapshot_id not in allowed_current_ids:
-        return {
-            "status": "superseded",
-            "source_key": _allowed_source_pointer_key(source_key),
-            "snapshot_id": snapshot_id,
-            "current_snapshot_id": current_snapshot_id,
-        }
-    return await _publish_allowed_current_pointer(
-        source_key=source_key,
-        snapshot_id=snapshot_id,
-        previous_snapshot_id=previous_snapshot_id,
-        import_month=import_month,
-        updated_at=_utcnow(),
-    )
-
-
-@dataclass(frozen=True)
-class _CandidateReuseState:
-    manifest: dict[str, Any]
-    activation: dict[str, Any]
-    serving_index: dict[str, Any]
-    allowed_amount_index: Mapping[str, Any] | None
-
-
-async def _validated_candidate_reuse_state(
-    snapshot_attributes: dict[str, Any],
-    *,
-    snapshot_id: str,
-    source_key: str,
-) -> _CandidateReuseState:
-    manifest = _published_snapshot_manifest(snapshot_attributes)
-    activation = manifest.get("activation")
-    if (
-        not isinstance(activation, dict)
-        or activation.get("contract") != PTG2_CANDIDATE_ACTIVATION_CONTRACT
-        or activation.get("state") != "validated"
-    ):
-        raise RuntimeError(f"PTG snapshot {snapshot_id} is validated without the strict V3 candidate contract")
-    if str(activation.get("source_key") or "") != source_key:
-        raise RuntimeError(f"PTG snapshot {snapshot_id} candidate source does not match {source_key}")
-    serving_index = manifest.get("serving_index")
-    if not isinstance(serving_index, dict):
-        raise RuntimeError(f"PTG snapshot {snapshot_id} candidate has no serving index")
-    missing_tables, missing_artifacts = await _missing_snapshot_serving_resources(
-        resolve_ptg2_schema(),
-        snapshot_id,
-        serving_index,
-    )
-    if missing_tables or missing_artifacts:
-        raise RuntimeError(
-            f"PTG snapshot {snapshot_id} candidate resources are missing: "
-            + ", ".join([*missing_tables, *missing_artifacts])
-        )
-    raw_allowed_index = manifest.get("allowed_amount_index")
-    allowed_amount_index = (
-        raw_allowed_index
-        if isinstance(raw_allowed_index, Mapping) and raw_allowed_index.get("contract") == PTG2_ALLOWED_AMOUNT_CONTRACT
-        else None
-    )
-    return _CandidateReuseState(
-        manifest=manifest,
-        activation=activation,
-        serving_index=serving_index,
-        allowed_amount_index=allowed_amount_index,
-    )
-
-
-async def _activate_reused_candidate(
-    state: _CandidateReuseState,
-    snapshot_attributes: dict[str, Any],
-    *,
-    snapshot_id: str,
-    source_key: str,
-    import_month: datetime.date,
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    previous_snapshot_id = state.activation.get("expected_previous_snapshot_id")
-    normalized_previous_id = str(previous_snapshot_id) if previous_snapshot_id else None
-    activated_at = _utcnow()
-    if state.allowed_amount_index is not None:
-        allowed_previous_id = state.allowed_amount_index.get("previous_snapshot_id")
-        return await _publish_mixed_candidate_current_pointers(
-            source_key=source_key,
-            snapshot_id=snapshot_id,
-            previous_snapshot_id=normalized_previous_id,
-            previous_allowed_snapshot_id=(str(allowed_previous_id) if allowed_previous_id else None),
-            import_month=import_month,
-            updated_at=activated_at,
-        )
-    pointer_result = await _publish_ptg2_source_pointers(
-        source_key=source_key,
-        snapshot_id=snapshot_id,
-        previous_snapshot_id=normalized_previous_id,
-        import_month=import_month,
-        updated_at=activated_at,
-        snapshot_attributes=activated_snapshot_attributes(
-            snapshot_attributes,
-            activated_at=activated_at,
-            activation_mode="automatic_redelivery",
-        ),
-    )
-    return pointer_result, None
-
-
-def _reused_candidate_result(
-    state: _CandidateReuseState,
-    snapshot_attributes: Mapping[str, Any],
-    *,
-    snapshot_id: str,
-    source_key: str,
-    import_month: datetime.date,
-    auto_activate: bool,
-    pointer_result: Mapping[str, Any] | None,
-    allowed_pointer_result: Mapping[str, Any] | None,
-) -> dict[str, Any]:
-    rate_count = state.manifest.get(
-        "serving_rates",
-        state.manifest.get(
-            "rate_count",
-            state.serving_index.get(
-                "serving_rates",
-                state.serving_index.get("rate_count"),
-            ),
-        ),
-    )
-    source_file_versions = state.manifest.get("source_file_versions")
-    result_by_field = {
-        "status": "succeeded",
-        "arch_version": "postgres_binary_v3",
-        "publish_status": ("candidate_activated" if auto_activate else "candidate_validated"),
-        "activation_status": "activated" if auto_activate else "deferred",
-        "snapshot_status": (PTG2_STATUS_PUBLISHED if auto_activate else PTG2_STATUS_VALIDATED),
-        "already_published": False,
-        "candidate_reused": True,
-        "import_run_id": str(snapshot_attributes.get("import_run_id") or ""),
-        "snapshot_id": snapshot_id,
-        "source_key": source_key,
-        "import_month": import_month.isoformat(),
-        "serving_rates": rate_count,
-        "rate_count": rate_count,
-        "pointer_reconciliation": pointer_result,
-        "allowed_amount_pointer": allowed_pointer_result,
-        "source_file_versions": (list(source_file_versions) if isinstance(source_file_versions, list) else []),
-        **_frozen_manifest_result_fields(state.manifest),
-    }
-    if state.allowed_amount_index is not None:
-        result_by_field["allowed_amount_index"] = dict(state.allowed_amount_index)
-        result_by_field.update(
-            _published_allowed_metrics(
-                state.manifest,
-                state.allowed_amount_index,
-            )
-        )
-    return result_by_field
-
-
-async def _resume_validated_candidate(
-    *,
-    snapshot_attributes: dict[str, Any],
-    snapshot_id: str,
-    source_key: str,
-    import_month: datetime.date,
-    auto_activate: bool,
-) -> dict[str, Any]:
-    """Return or atomically activate an idempotently redelivered candidate."""
-
-    state = await _validated_candidate_reuse_state(
-        snapshot_attributes,
-        snapshot_id=snapshot_id,
-        source_key=source_key,
-    )
-    pointer_result: dict[str, Any] | None = None
-    allowed_pointer_result: dict[str, Any] | None = None
-    if auto_activate:
-        pointer_result, allowed_pointer_result = await _activate_reused_candidate(
-            state,
-            snapshot_attributes,
-            snapshot_id=snapshot_id,
-            source_key=source_key,
-            import_month=import_month,
-        )
-    return _reused_candidate_result(
-        state,
-        snapshot_attributes,
-        snapshot_id=snapshot_id,
-        source_key=source_key,
-        import_month=import_month,
-        auto_activate=auto_activate,
-        pointer_result=pointer_result,
-        allowed_pointer_result=allowed_pointer_result,
-    )
-
-
-_PTG2_MANIFEST_STAGE_SUPPORT_KINDS = (
-    "price_atom",
-    "price_set_atom",
-    "price_set_summary",
-)
-
-
-def _ptg2_manifest_stage_table_names(serving_stage_table: str) -> list[str]:
-    return [
-        serving_stage_table,
-        *(_ptg2_manifest_support_stage_table(serving_stage_table, kind) for kind in _PTG2_MANIFEST_STAGE_SUPPORT_KINDS),
-    ]
-
-
-def _already_published_result(
-    *,
-    snapshot_attributes: dict[str, Any],
-    snapshot_id: str,
-    import_run_id: str,
-    source_key: str,
-    import_month: datetime.date,
-    pointer_reconciliation: dict[str, Any],
-) -> dict[str, Any]:
-    """Build an idempotent success result from one published snapshot."""
-
-    manifest = _published_snapshot_manifest(snapshot_attributes)
-    serving_index = manifest.get("serving_index")
-    serving_index = serving_index if isinstance(serving_index, dict) else {}
-    rate_count = manifest.get(
-        "serving_rates",
-        manifest.get(
-            "rate_count",
-            serving_index.get("serving_rates", serving_index.get("rate_count")),
-        ),
-    )
-    allowed_amount_index = manifest.get("allowed_amount_index")
-    allowed_amount_index = allowed_amount_index if isinstance(allowed_amount_index, dict) else {}
-    allowed_metrics_by_name = _published_allowed_metrics(
-        manifest,
-        allowed_amount_index,
-    )
-    has_allowed_amount_snapshot = allowed_amount_index.get("contract") == PTG2_ALLOWED_AMOUNT_CONTRACT
-    return {
-        "status": "succeeded",
-        "publish_status": "already_published",
-        "already_published": True,
-        "message": (
-            "PTG allowed-amount snapshot is already published"
-            if has_allowed_amount_snapshot
-            else "PTG snapshot is already published; serving pointers were reconciled"
-        ),
-        "import_run_id": str(snapshot_attributes.get("import_run_id") or import_run_id),
-        "snapshot_id": snapshot_id,
-        "source_key": source_key,
-        "import_month": import_month.isoformat(),
-        "serving_rates": rate_count,
-        "rate_count": rate_count,
-        "arch_version": manifest.get("arch_version"),
-        "activation_status": manifest.get("activation_status"),
-        "snapshot_status": PTG2_STATUS_PUBLISHED,
-        "source_file_versions": manifest.get("source_file_versions") or [],
-        **_frozen_manifest_result_fields(manifest),
-        **allowed_metrics_by_name,
-        "address_refresh": manifest.get("address_refresh"),
-        "pointer_reconciliation": pointer_reconciliation,
-    }
-
-
-def _published_allowed_metrics(
-    manifest: Mapping[str, Any],
-    allowed_amount_index: Mapping[str, Any],
-) -> dict[str, int | bool]:
-    allowed_metrics_by_name: dict[str, int | bool] = {
-        metric_name: int(
-            manifest.get(
-                metric_name,
-                allowed_amount_index.get(metric_name, 0),
-            )
-            or 0
-        )
-        for metric_name in _ALLOWED_AMOUNT_METRIC_KEYS
-    }
-    allowed_metrics_by_name["allowed_amount_evidence"] = bool(
-        manifest.get(
-            "allowed_amount_evidence",
-            allowed_amount_index.get("allowed_amount_evidence", False),
-        )
-    )
-    return allowed_metrics_by_name
-
-
-_SHARED_V3_PHYSICAL_SERVING_INDEX_KEYS = frozenset(
-    {
-        "storage",
-        "type",
-        "snapshot_scoped",
-        "arch_version",
-        "storage_generation",
-        "cold_lookup_contract",
-        "price_membership_semantics",
-        "serving_multiplicity_semantics",
-        "shared_snapshot_key",
-        "provider_scope_strategy",
-        "id_storage",
-        "serving_table_layout",
-        "shared_block_layout",
-        "source_count",
-        "code_count",
-        "serving_rates",
-        "rate_count",
-        "atom_key_bits",
-        "price_atom_constant_keys",
-        "price_atom_constant_values",
-        "price_stage",
-        "serving_binary",
-        "provider_graph",
-        "provider_identifier_quarantine",
-        "finalizer_block_copy",
-        "storage_bytes",
-        "timings",
-        "audit_sample",
-        "source_witness",
-        "snapshot_map",
-        "finalizer_mapping",
-        "invalid_price_exclusion",
-    }
-)
-
-
-def _shared_reuse_generation(expected_generation: str) -> tuple[str, str]:
-    generation = str(expected_generation or "").strip().lower()
-    if generation not in {
-        PTG2_V3_SHARED_GENERATION,
-        PTG2_V4_SHARED_GENERATION,
-    }:
-        raise RuntimeError("reusable shared layout requested an unsupported generation")
-    expected_layout = "packed_snapshot_maps_v4" if generation == PTG2_V4_SHARED_GENERATION else "dense_shared_blocks_v3"
-    return generation, expected_layout
-
-
-def _validate_reused_shared_contract(
-    serving_index: Mapping[str, Any],
-    *,
-    generation: str,
-    expected_layout: str,
-) -> None:
-    if str(serving_index.get("arch_version") or "").strip().lower() != "postgres_binary_v3":
-        raise RuntimeError("reusable strict V3 layout has an incompatible architecture")
-    if (
-        str(serving_index.get("storage_generation") or "").strip().lower() != generation
-        or str(serving_index.get("cold_lookup_contract") or "").strip().lower() != PTG2_V3_COLD_LOOKUP_CONTRACT
-        or str(serving_index.get("price_membership_semantics") or "").strip().lower()
-        != PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS
-        or str(serving_index.get("serving_multiplicity_semantics") or "").strip().lower()
-        != PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS
-        or str(serving_index.get("shared_block_layout") or "").strip().lower() != expected_layout
-    ):
-        raise RuntimeError("reusable strict V3 layout is missing the shared cold-read contract")
-
-
-def _validate_reused_v4_contract(serving_index: Mapping[str, Any]) -> None:
-    snapshot_map = serving_index.get("snapshot_map")
-    serving_binary = serving_index.get("serving_binary")
-    provider_graph = serving_binary.get("provider_graph_v4") if isinstance(serving_binary, Mapping) else None
-    if (
-        serving_index.get("type") != "ptg2_shared_blocks_v4"
-        or serving_index.get("provider_scope_strategy") != "postgres_packed_graph_v4"
-        or not isinstance(snapshot_map, Mapping)
-        or not isinstance(provider_graph, Mapping)
-        or provider_graph.get("contract") != "ptg2_provider_graph_v4"
-    ):
-        raise RuntimeError("reusable PTG V4 layout is missing its packed graph contract")
-    _validate_reused_v4_finalizer_manifest(serving_index)
-
-
-_V4_FINALIZER_MANIFEST_FIELDS = {
-    "contract",
-    "map_format",
-    "map_digest",
-    "object_kinds",
-    "object_kind_count",
-    "map_pack_count",
-    "coordinate_count",
-    "entry_count",
-    "logical_byte_count",
-    "stored_map_byte_count",
-    "target_block_count",
-    "canonical_mapping_digest",
-    "canonical_byte_count",
-    "target_identity_digest",
-}
-
-
-def _validated_v4_finalizer_manifest_fields(
-    raw_manifest: Any,
-) -> Mapping[str, Any]:
-    """Require one exact versioned finalizer-manifest field set."""
-
-    if not isinstance(raw_manifest, Mapping) or set(raw_manifest) != _V4_FINALIZER_MANIFEST_FIELDS:
-        raise RuntimeError("reusable PTG V4 finalizer mapping contract is incompatible")
-    return raw_manifest
-
-
-def _is_lower_sha256_text(digest_value: Any) -> bool:
-    return (
-        isinstance(digest_value, str)
-        and len(digest_value) == 64
-        and not any(character not in "0123456789abcdef" for character in digest_value)
-    )
-
-
-def _validate_v4_finalizer_manifest_identity(
-    finalizer_manifest: Mapping[str, Any],
-) -> None:
-    """Validate the packed kind set and every reader-facing digest."""
-
-    digest = finalizer_manifest.get("map_digest")
-    object_kinds = finalizer_manifest.get("object_kinds")
-    if (
-        finalizer_manifest.get("contract") != PTG2_V4_FINALIZER_MAP_CONTRACT
-        or finalizer_manifest.get("map_format") != PTG2_V4_MAP_FORMAT
-        or tuple(object_kinds or ()) != PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS
-        or not _is_lower_sha256_text(digest)
-    ):
-        raise RuntimeError("reusable PTG V4 finalizer mapping contract is incompatible")
-    for field_name in ("canonical_mapping_digest", "target_identity_digest"):
-        if not _is_lower_sha256_text(finalizer_manifest.get(field_name)):
-            raise RuntimeError("reusable PTG V4 finalizer native receipt is incompatible")
-
-
-def _validate_reused_v4_finalizer_manifest(
-    serving_index: Mapping[str, Any],
-) -> None:
-    """Accept legacy absence or validate one explicit packed finalizer manifest."""
-
-    if "finalizer_mapping" not in serving_index:
-        return
-    finalizer_manifest = _validated_v4_finalizer_manifest_fields(serving_index.get("finalizer_mapping"))
-    _validate_v4_finalizer_manifest_identity(finalizer_manifest)
-    count_by_name = _validated_v4_finalizer_manifest_counts(
-        finalizer_manifest,
-        _V4_FINALIZER_MANIFEST_FIELDS
-        - {
-            "contract",
-            "map_format",
-            "map_digest",
-            "object_kinds",
-            "canonical_mapping_digest",
-            "target_identity_digest",
-        },
-    )
-    if (
-        count_by_name["object_kind_count"] != len(PTG2_V4_FINALIZER_PACKED_OBJECT_KINDS)
-        or count_by_name["map_pack_count"] < count_by_name["object_kind_count"]
-        or count_by_name["coordinate_count"] < count_by_name["map_pack_count"]
-        or not 0 < count_by_name["target_block_count"] <= count_by_name["coordinate_count"]
-        or count_by_name["stored_map_byte_count"] <= 0
-        or count_by_name["canonical_byte_count"] <= 0
-    ):
-        raise RuntimeError("reusable PTG V4 finalizer mapping counts are invalid")
-
-
-def _validated_v4_finalizer_manifest_counts(
-    finalizer_manifest: Mapping[str, Any],
-    summary_field_names: set[str],
-) -> dict[str, int]:
-    """Require exact non-negative integer summaries without bool coercion."""
-
-    count_by_name = {}
-    for field_name in summary_field_names:
-        count_value = finalizer_manifest.get(field_name)
-        if isinstance(count_value, bool) or not isinstance(count_value, int) or count_value < 0:
-            raise RuntimeError("reusable PTG V4 finalizer mapping counts are invalid")
-        count_by_name[field_name] = count_value
-    return count_by_name
-
-
-def _validated_reused_source_evidence(
-    serving_index: dict[str, Any],
-) -> None:
-    try:
-        source_count = int(serving_index.get("source_count"))
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("reusable strict V3 layout is missing source_count") from exc
-    if source_count <= 0:
-        raise RuntimeError("reusable strict V3 layout has an invalid source_count")
-    serving_index["source_count"] = source_count
-    try:
-        serving_index["source_witness"] = validate_source_witness_manifest(
-            serving_index.get("source_witness"),
-            expected_source_count=source_count,
-        )
-    except ValueError as exc:
-        raise RuntimeError("reusable strict V3 layout has incompatible source witness evidence") from exc
-    try:
-        serving_index["provider_identifier_quarantine"] = validate_provider_identifier_quarantine(
-            serving_index.get("provider_identifier_quarantine")
-        )
-    except ValueError as exc:
-        raise RuntimeError("reusable strict V3 layout has invalid provider identifier quarantine evidence") from exc
-
-
-def _validate_reused_code_count(serving_index: Mapping[str, Any]) -> None:
-    try:
-        code_count = int(serving_index.get("code_count"))
-    except (TypeError, ValueError) as exc:
-        raise RuntimeError("reusable strict V3 layout is missing code_count") from exc
-    if code_count < 0:
-        raise RuntimeError("reusable strict V3 layout has an invalid code_count")
-
-
-def _reused_shared_v3_serving_index(
-    layout_manifest: Mapping[str, Any] | None,
-    *,
-    source_key: str,
-    shared_snapshot_key: int,
-    expected_generation: str = PTG2_V3_SHARED_GENERATION,
-    expected_invalid_price_exclusion_sha256: str | None = None,
-) -> dict[str, Any]:
-    """Bind source-scoped metadata to one already sealed physical layout."""
-
-    layout_manifest_map = dict(layout_manifest or {})
-    raw_serving_index = layout_manifest_map.get("serving_index", layout_manifest_map)
-    if not isinstance(raw_serving_index, Mapping):
-        raise RuntimeError("reusable strict V3 layout is missing its serving manifest")
-    serving_index = {
-        key: raw_serving_index[key] for key in _SHARED_V3_PHYSICAL_SERVING_INDEX_KEYS if key in raw_serving_index
-    }
-    generation, expected_layout = _shared_reuse_generation(expected_generation)
-    _validate_reused_shared_contract(
-        serving_index,
-        generation=generation,
-        expected_layout=expected_layout,
-    )
-    if generation == PTG2_V4_SHARED_GENERATION:
-        _validate_reused_v4_contract(serving_index)
-    _validated_reused_source_evidence(serving_index)
-    _validate_reused_code_count(serving_index)
-    _bind_reused_invalid_price_exclusion(
-        serving_index,
-        expected_invalid_price_exclusion_sha256,
-    )
-    serving_index.update(
-        {
-            "source_key": source_key,
-            "shared_snapshot_key": int(shared_snapshot_key),
-            "storage_generation": generation,
-            "cold_lookup_contract": PTG2_V3_COLD_LOOKUP_CONTRACT,
-            "price_membership_semantics": PTG2_V3_PRICE_MEMBERSHIP_SEMANTICS,
-            "serving_multiplicity_semantics": PTG2_V3_SERVING_MULTIPLICITY_SEMANTICS,
-            "serving_binary_table": None,
-            "table": None,
-            "materialized_tables": {},
-        }
-    )
-    return serving_index
-
-
-def _bind_reused_invalid_price_exclusion(
-    serving_index_by_name: dict[str, Any],
-    expected_sha256: str | None,
-) -> None:
-    """Retain exclusion evidence only for the exact physical input policy."""
-
-    raw_evidence = serving_index_by_name.get("invalid_price_exclusion")
-    if expected_sha256 is None:
-        if raw_evidence is not None:
-            raise RuntimeError("reusable strict V3 layout has unauthorized invalid-price evidence")
-        return
-    try:
-        evidence_by_name = validate_invalid_price_exclusion_evidence(raw_evidence)
-    except ValueError as exc:
-        raise RuntimeError("reusable strict V3 layout has invalid invalid-price evidence") from exc
-    if evidence_by_name["sha256"] != expected_sha256:
-        raise RuntimeError("reusable strict V3 layout invalid-price evidence changed")
-    serving_index_by_name["invalid_price_exclusion"] = evidence_by_name
-
-
-def _bind_v3_entry_identity(
-    entries: Any,
-    *,
-    identity_payload: Mapping[str, str],
-    label: str,
-) -> list[dict[str, Any]]:
-    """Bind one homogeneous V3 metadata list to a physical source identity."""
-
-    if not isinstance(entries, list):
-        raise RuntimeError(f"strict V3 {label} metadata must be a list")
-    for entry in entries:
-        if not isinstance(entry, dict):
-            raise RuntimeError(f"strict V3 {label} metadata must contain objects")
-        for field_name, identity_value in identity_payload.items():
-            previous = entry.setdefault(field_name, identity_value)
-            if previous != identity_value:
-                raise RuntimeError(f"strict V3 {label} entry has conflicting physical identity")
-    return entries
-
-
-def _bind_provider_metadata_contract(
-    copy_files_by_kind: dict[str, Any],
-    *,
-    identity_payload: Mapping[str, str],
-    source_run_contract_sha256: str,
-) -> None:
-    provider_metadata_entries = _bind_v3_entry_identity(
-        copy_files_by_kind.get("provider_set_metadata") or [],
-        identity_payload=identity_payload,
-        label="provider-set metadata",
-    )
-    for provider_metadata_entry in provider_metadata_entries:
-        existing_digest = provider_metadata_entry.setdefault(
-            "source_run_contract_sha256",
-            source_run_contract_sha256,
-        )
-        if existing_digest != source_run_contract_sha256:
-            raise RuntimeError("strict V3 provider-set metadata has a conflicting source-run contract")
-    copy_files_by_kind["provider_set_metadata"] = provider_metadata_entries
-
-
-def _annotate_v3_result_identity(
-    file_result: PTG2FileProcessResult,
-    identity: SharedPhysicalArtifactIdentity,
-    artifact_metadata: Mapping[str, Any],
-) -> PTG2FileProcessResult:
-    """Attach post-scan physical identity without changing scanner scheduling."""
-
-    if not file_result.success or not isinstance(file_result.summary, dict):
-        return file_result
-    manifest = file_result.summary.get("manifest")
-    if not isinstance(manifest, dict):
-        raise RuntimeError("strict V3 successful file result is missing its manifest")
-    identity_payload = identity.as_dict()
-    manifest["physical_artifact_identity"] = identity_payload
-    manifest["logical_artifact_provenance"] = dict(artifact_metadata)
-    copy_files = manifest.get("copy_files")
-    if not isinstance(copy_files, dict):
-        if file_result.skipped:
-            return file_result
-        raise RuntimeError("strict V3 successful scan is missing deferred COPY files")
-    serving_entries = _bind_v3_entry_identity(
-        copy_files.get("serving_run") or [],
-        identity_payload=identity_payload,
-        label="serving-run",
-    )
-    scanner = file_result.summary.get("scanner")
-    scanner_summary = scanner.get("summary") if isinstance(scanner, Mapping) else None
-    scanner_config = scanner.get("config") if isinstance(scanner, Mapping) else None
-    if not isinstance(scanner_summary, Mapping) or not isinstance(scanner_config, Mapping):
-        # Synthetic callers may annotate before scanner metadata is assembled. The
-        # strict finalizer still rejects these entries because they lack a contract.
-        return file_result
-    contracted_serving_entries = attach_v3_source_run_contract(
-        serving_entries,
-        source_identity=identity,
-        scanner_summary=scanner_summary,
-        scanner_config=scanner_config,
-    )
-    copy_files["serving_run"] = contracted_serving_entries
-    source_run_contract_sha256 = str(contracted_serving_entries[0].get("source_run_contract_sha256") or "")
-    copy_files["serving_code_dictionary"] = attach_v3_dictionary_contract(
-        copy_files.get("serving_code_dictionary") or [],
-        source_identity=identity,
-        source_run_contract_sha256=source_run_contract_sha256,
-        scanner_summary=scanner_summary,
-    )
-    _bind_provider_metadata_contract(
-        copy_files,
-        identity_payload=identity_payload,
-        source_run_contract_sha256=source_run_contract_sha256,
-    )
-    return file_result
-
-
-_annotate_v3_file_result_source_identity = _annotate_v3_result_identity
-
-
-def _shared_v3_identity_traces(
-    file_results: Iterable[Mapping[str, Any]],
-) -> list[dict[str, Any]]:
-    pairs: list[dict[str, Any]] = []
-    for file_result in file_results:
-        summary = file_result.get("summary")
-        manifest = summary.get("manifest") if isinstance(summary, Mapping) else None
-        if not isinstance(manifest, Mapping):
-            continue
-        identity_payload = manifest.get("physical_artifact_identity")
-        artifact_metadata = manifest.get("logical_artifact_provenance")
-        source_trace_hash = str(manifest.get("source_trace_hash") or "").strip()
-        if (
-            not isinstance(identity_payload, Mapping)
-            or not isinstance(artifact_metadata, Mapping)
-            or not source_trace_hash
-        ):
-            raise RuntimeError("strict V3 logical source result is missing identity/trace metadata")
-        pairs.append(
-            {
-                **normalized_physical_artifact_identity(identity_payload).as_dict(),
-                **dict(artifact_metadata),
-                "source_trace_hash": source_trace_hash,
-            }
-        )
-    return pairs
-
-
-_shared_v3_identity_trace_pairs_from_results = _shared_v3_identity_traces
-
-
-def _shared_v3_provider_identifier_quarantine(
-    file_results: Iterable[Mapping[str, Any]],
-) -> dict[str, Any]:
-    payloads: list[Mapping[str, Any]] = []
-    for file_result in file_results:
-        if file_result.get("skipped"):
-            continue
-        summary = file_result.get("summary")
-        scanner = summary.get("scanner") if isinstance(summary, Mapping) else None
-        scanner_summary = scanner.get("summary") if isinstance(scanner, Mapping) else None
-        payload = (
-            scanner_summary.get("provider_identifier_quarantine") if isinstance(scanner_summary, Mapping) else None
-        )
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("strict V3 scanner omitted provider identifier quarantine evidence")
-        payloads.append(payload)
-    if not payloads:
-        raise RuntimeError("strict V3 publication has no provider identifier quarantine evidence")
-    return combine_provider_identifier_quarantines(payloads)
-
-
-def _sum_v4_tin_only_audits(
-    source_file_results: Iterable[Mapping[str, Any]],
-) -> int:
-    """Combine exact V4 normalization counts across scanned source files."""
-
-    normalization_total = 0
-    observed_source_count = 0
-    for source_file_result in source_file_results:
-        if source_file_result.get("skipped"):
-            continue
-        file_summary = source_file_result.get("summary")
-        scanner_record = file_summary.get("scanner") if isinstance(file_summary, Mapping) else None
-        scanner_summary = scanner_record.get("summary") if isinstance(scanner_record, Mapping) else None
-        normalization_audit = (
-            scanner_summary.get("empty_npi_tin_only_normalization") if isinstance(scanner_summary, Mapping) else None
-        )
-        source_normalization_count = _verify_v4_tin_only_audit(normalization_audit)
-        normalization_total += source_normalization_count
-        observed_source_count += 1
-        if normalization_total > 2**63 - 1:
-            raise RuntimeError("PTG V4 empty-NPI normalization count overflow")
-    if observed_source_count == 0:
-        raise RuntimeError("PTG V4 publication has no empty-NPI normalization evidence")
-    return normalization_total
-
-
-def _invalid_price_exclusion_publication_evidence(
-    policy: Mapping[str, Any] | None,
-    source_file_results: Iterable[Mapping[str, Any]],
-) -> dict[str, Any] | None:
-    """Verify every exact source observation before sealing public evidence."""
-
-    if policy is None:
-        return None
-    canonical_policy = validate_invalid_price_exclusion_policy(policy)
-    expected_by_source = {
-        source_by_field["raw_source_sha256"]: invalid_price_exclusion_source_evidence(
-            invalid_price_exclusion_source_expectation(
-                canonical_policy,
-                source_by_field["raw_source_sha256"],
-            )
-        )
-        for source_by_field in canonical_policy["sources"]
-    }
-    observed_sources: set[str] = set()
-    for source_file_result in source_file_results:
-        observation = _invalid_price_exclusion_observation(source_file_result)
-        if observation is None:
-            continue
-        raw_source_sha256, observed = observation
-        expected = expected_by_source.get(raw_source_sha256)
-        if expected is None:
-            if observed is not None:
-                raise RuntimeError("strict V3 publication has unauthorized invalid-price exclusion evidence")
-            continue
-        try:
-            observed = validate_invalid_price_exclusion_source_evidence(observed)
-        except ValueError as exc:
-            raise RuntimeError("strict V3 publication has invalid invalid-price exclusion evidence") from exc
-        if observed != expected:
-            raise RuntimeError("strict V3 publication invalid-price exclusion evidence changed")
-        observed_sources.add(raw_source_sha256)
-    if observed_sources != set(expected_by_source):
-        raise RuntimeError("strict V3 publication did not observe every invalid-price exclusion source")
-    return invalid_price_exclusion_evidence(canonical_policy)
-
-
-def _invalid_price_exclusion_observation(
-    source_file_result: Mapping[str, Any],
-) -> tuple[str, Any] | None:
-    """Return one scanner's raw-source binding and exclusion evidence."""
-
-    if source_file_result.get("skipped"):
-        return None
-    file_summary = source_file_result.get("summary")
-    if not isinstance(file_summary, Mapping):
-        return "", None
-    scanner_record = file_summary.get("scanner")
-    scanner_summary = scanner_record.get("summary") if isinstance(scanner_record, Mapping) else None
-    observed = scanner_summary.get("invalid_price_exclusion") if isinstance(scanner_summary, Mapping) else None
-    return str(file_summary.get("raw_sha256") or ""), observed
-
-
-def _source_invalid_price_exclusion_expectation(
-    options_by_name: Mapping[str, Any],
-    downloaded: PTG2DownloadedJob,
-) -> dict[str, Any] | None:
-    """Return the exact policy slice for one authenticated raw artifact."""
-
-    policy = options_by_name.get(INVALID_PRICE_EXCLUSION_POLICY_FIELD)
-    if policy is None:
-        return None
-    return invalid_price_exclusion_source_expectation(
-        policy,
-        downloaded.raw_artifact.raw_sha256,
-    )
-
-
-def _shared_v3_source_set_metadata(
-    identity_trace_pairs: Iterable[Mapping[str, Any]],
-    *,
-    expected_source_count: int,
-) -> dict[str, Any]:
-    """Seal the distinct raw containers from the complete publication input."""
-
-    raw_hashes = {str(pair.get("raw_container_sha256") or "").strip().lower() for pair in identity_trace_pairs}
-    metadata = shared_source_set_metadata(raw_hashes)
-    if int(metadata["source_count"]) != int(expected_source_count):
-        raise RuntimeError("strict V3 source-set seal does not match the complete physical input")
-    return metadata
-
-
-async def _publish_shared_v3_source_dictionary(
-    *,
-    shared_input_identity: Any,
-    identity_trace_pairs: Iterable[Mapping[str, Any]],
-    snapshot_id: str,
-    expected_source_set: Mapping[str, Any],
-) -> tuple[Any, ...]:
-    assignments, trace_set_rows = shared_snapshot_source_assignments(
-        identity_trace_pairs,
-        expected_identities=shared_input_identity.source_identities,
-    )
-    now = _utcnow()
-    await _push_ptg2_objects(
-        [{**trace_set_row, "created_at": now} for trace_set_row in trace_set_rows],
-        PTG2SourceTraceSet,
-        rewrite=True,
-    )
-    published_source_records = await publish_shared_v3_snapshot_sources(
-        schema_name=resolve_ptg2_schema(),
-        snapshot_id=snapshot_id,
-        plan_scopes=shared_input_identity.logical_plans,
-        coverage_scope_id=shared_input_identity.coverage_scope_id,
-        assignments=assignments,
-    )
-    published_source_set = shared_source_set_metadata(
-        source_record["raw_container_sha256"] for source_record in published_source_records
-    )
-    if published_source_set != dict(expected_source_set):
-        raise RuntimeError("strict V3 logical snapshot source-set seal changed during publication")
-    return assignments
-
-
-async def _publish_shared_v3_plan_rows(
-    *,
-    shared_input_identity: Any,
-    snapshot_id: str,
-    import_month: datetime.date,
-) -> None:
-    """Persist source-local plan months before bounded catalog compatibility."""
-
-    plan_rows: list[dict[str, Any]] = []
-    plan_month_rows: list[dict[str, Any]] = []
-    all_alias_rows: list[dict[str, Any]] = []
-    for plan_fields in shared_input_identity.logical_plan_fields_by_scope:
-        plan_row, alias_rows, plan_month_row = _ptg2_plan_rows(
-            dict(plan_fields),
-            snapshot_id,
-            import_month,
-        )
-        plan_month_rows.append(plan_month_row)
-        plan_rows.append(plan_row)
-        all_alias_rows.extend(alias_rows)
-    catalog_status = await _persist_plan_months_and_catalog_request(
-        snapshot_id=snapshot_id,
-        plan_month_rows=plan_month_rows,
-        plan_rows=plan_rows,
-        alias_rows=all_alias_rows,
-    )
-    _emit_screen_line(f"PTG2_PLAN_CATALOG\tstatus={catalog_status}")
-
-
-def _is_shared_v3_preflight_eligible(
-    downloaded_jobs: Sequence[PTG2DownloadedJob],
-) -> bool:
-    """Return whether downloads carry enough metadata for a scan-free rebind."""
-
-    if not downloaded_jobs:
-        return False
-    for downloaded in downloaded_jobs:
-        if (
-            downloaded.error
-            or downloaded.raw_artifact is None
-            or downloaded.logical_artifact is None
-            or str(downloaded.job.get("type") or "").strip().lower() != "in_network"
-        ):
-            return False
-        job = downloaded.job
-        if not logical_plan_fields_for_job(job):
-            return False
-    return True
-
-
-_shared_v3_preflight_eligible = _is_shared_v3_preflight_eligible
-
-
-def _finalizer_block_copy_terminal_metrics(
-    finalizer_block_copy: Mapping[str, Any] | None,
-) -> dict[str, int]:
-    """Flatten allowlisted integer COPY totals for controlled-run proof."""
-
-    terminal_name_by_copy_metric = {
-        "source_copy_bytes": "finalizer_block_source_copy_bytes",
-        "staged_copy_bytes": "finalizer_block_staged_copy_bytes",
-        "source_payload_bytes": "finalizer_block_source_payload_bytes",
-        "staged_payload_bytes": "finalizer_block_staged_payload_bytes",
-        "reused_payload_bytes": "finalizer_block_reused_payload_bytes",
-        "durable_reused_payload_bytes": ("finalizer_block_durable_reused_payload_bytes"),
-        "same_copy_reused_payload_bytes": ("finalizer_block_same_copy_reused_payload_bytes"),
-        "row_count": "finalizer_block_row_count",
-        "staged_payload_row_count": "finalizer_block_staged_payload_row_count",
-        "reused_payload_row_count": "finalizer_block_reused_payload_row_count",
-        "durable_reused_row_count": "finalizer_block_durable_reused_row_count",
-        "same_copy_reused_row_count": "finalizer_block_same_copy_reused_row_count",
-        "unique_block_count": "finalizer_block_unique_block_count",
-        "existing_block_count": "finalizer_block_existing_block_count",
-        "new_block_count": "finalizer_block_new_block_count",
-        "duplicate_block_row_count": "finalizer_block_duplicate_block_row_count",
-    }
-    total_copy_metrics = finalizer_block_copy.get("total") if isinstance(finalizer_block_copy, Mapping) else None
-    if not isinstance(total_copy_metrics, Mapping):
-        return {}
-    return {
-        terminal_metric_name: metric_value
-        for copy_metric_name, terminal_metric_name in (terminal_name_by_copy_metric.items())
-        if type(metric_value := total_copy_metrics.get(copy_metric_name)) is int and metric_value >= 0
-    }
-
-
-def _frozen_manifest_result_fields(
-    manifest: Mapping[str, Any],
-) -> dict[str, Any]:
-    """Return frozen multipart proof only when the manifest carries its digest."""
-
-    if not manifest.get("frozen_rate_file_set_sha256"):
-        return {}
-    return {
-        "source_file_import_id": manifest.get("source_file_import_id"),
-        "frozen_rate_file_set_contract": manifest.get("frozen_rate_file_set_contract"),
-        "frozen_rate_files": manifest.get("frozen_rate_files"),
-        "frozen_rate_file_set_sha256": manifest.get("frozen_rate_file_set_sha256"),
-        "frozen_rate_file_count": manifest.get("frozen_rate_file_count"),
-        "frozen_rate_file_proof": manifest.get("frozen_rate_file_proof"),
-        "frozen_rate_file_proof_sha256": manifest.get("frozen_rate_file_proof_sha256"),
-        FROZEN_RATE_FILE_BINDING_OPTION: manifest.get(FROZEN_RATE_FILE_BINDING_OPTION),
-    }
-
-
-def _full_rebuild_proof_metrics(
-    stage_counts: PTG2ArtifactStageCounts,
-    *,
-    full_rebuild_scope_digest: str | None,
-    shared_layout_reused: bool,
-    shared_layout_reused_at_seal: bool,
-    finalizer_block_copy: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Describe whether a controlled rebuild reused physical input work."""
-
-    if full_rebuild_scope_digest is None:
-        return {}
-    metrics_by_name = {
-        "full_rebuild": True,
-        "artifacts_observed": stage_counts.artifacts_observed,
-        "raw_artifacts_total": stage_counts.raw_artifacts_total,
-        "raw_artifacts_reused": stage_counts.raw_artifacts_reused,
-        "raw_artifacts_unique": stage_counts.raw_artifacts_unique,
-        "raw_artifacts_duplicate_identities": (stage_counts.raw_artifacts_duplicate_identities),
-        "logical_artifacts_total": stage_counts.logical_artifacts_total,
-        "logical_artifacts_reused": stage_counts.logical_artifacts_reused,
-        "logical_artifacts_unique": stage_counts.logical_artifacts_unique,
-        "logical_artifacts_duplicate_identities": (stage_counts.logical_artifacts_duplicate_identities),
-        "logical_artifacts_deferred_hashes": (stage_counts.logical_artifacts_deferred_hashes),
-        "shared_layout_reused": bool(shared_layout_reused),
-        "shared_layout_reused_at_seal": bool(shared_layout_reused_at_seal),
-    }
-    metrics_by_name.update(_finalizer_block_copy_terminal_metrics(finalizer_block_copy))
-    return metrics_by_name
-
-
-def _assert_full_rebuild_is_fresh(
-    metrics_by_name: Mapping[str, Any],
-) -> None:
-    """Fail a controlled rebuild if any physical input work was reused."""
-
-    if not metrics_by_name:
-        return
-    if (
-        int(metrics_by_name.get("raw_artifacts_reused") or 0) > 0
-        or int(metrics_by_name.get("logical_artifacts_reused") or 0) > 0
-        or int(metrics_by_name.get("raw_artifacts_duplicate_identities") or 0) > 0
-        or int(metrics_by_name.get("logical_artifacts_duplicate_identities") or 0) > 0
-        or bool(metrics_by_name.get("shared_layout_reused"))
-        or bool(metrics_by_name.get("shared_layout_reused_at_seal"))
-    ):
-        raise PTG2FullRebuildFreshnessError(
-            "controlled full rebuild selected retained or duplicate work; "
-            "create a new attempt after clearing the reuse path",
-            metrics_by_name,
-        )
-
-
 def _shared_v3_publisher_sources(source_root: Path, *, include_provider_graph_v4: bool) -> tuple[Path, ...]:
     """Return sources whose bytes define the shared publisher identity."""
     from process.ptg_pipeline.publish import shared_v3_publisher_sources
@@ -3739,92 +1193,6 @@ def _shared_v3_scanner_identity() -> dict[str, Any]:
             }
         )
     return scanner_identity_by_field
-
-
-@dataclass
-class _FailedImportCleanupContext:
-    serving_index: dict[str, Any] | None
-    snapshot_id: str
-    import_run_id: str
-    source_key: str
-    is_known_published: bool
-    candidate_staged: bool
-    shared_layout_reservation: Any
-    shared_layout_build_token: str
-    shared_storage_generation: str
-    failure_report_by_field: dict[str, Any]
-    pending_strict_v3: _PendingStrictV3State
-
-
-@dataclass
-class _AbandonmentProgress:
-    failure_report_by_field: dict[str, Any]
-    amount_by_metric: dict[str, int] = field(default_factory=dict)
-
-    def report(self, metric: str, amount: int) -> None:
-        """Project committed bounded cleanup work into live progress."""
-
-        self.amount_by_metric[metric] = self.amount_by_metric.get(metric, 0) + int(amount)
-        self.failure_report_by_field["shared_layout_abandonment_progress"] = dict(sorted(self.amount_by_metric.items()))
-        write_live_progress(
-            phase="failure_cleanup",
-            pct=99,
-            message=(f"bounded PTG shared-layout cleanup {metric}={self.amount_by_metric[metric]}"),
-        )
-
-
-async def _should_preserve_failed_candidate_tables(
-    context: _FailedImportCleanupContext,
-) -> bool:
-    should_preserve = context.is_known_published or context.candidate_staged
-    if should_preserve or context.serving_index is None:
-        return should_preserve
-    try:
-        return await _current_source_snapshot_id(context.source_key) == context.snapshot_id
-    except Exception:
-        logger.warning(
-            "Could not recheck the PTG source pointer during failure handling; "
-            "preserving candidate tables to avoid deleting live data",
-            exc_info=True,
-        )
-        return True
-
-
-async def _abandon_failed_shared_layout(
-    context: _FailedImportCleanupContext,
-) -> None:
-    abandonment_progress = _AbandonmentProgress(context.failure_report_by_field)
-    abandoned_layout = await _is_failed_shared_layout_abandoned(
-        context.shared_layout_reservation,
-        build_token=context.shared_layout_build_token,
-        expected_generation=context.shared_storage_generation,
-        progress_callback=abandonment_progress.report,
-    )
-    if abandoned_layout is not None:
-        context.failure_report_by_field["shared_layout_abandoned"] = abandoned_layout
-    elif context.shared_layout_reservation is not None and not context.shared_layout_reservation.reused:
-        context.failure_report_by_field["shared_layout_abandoned"] = False
-        context.failure_report_by_field["shared_layout_abandonment_deferred"] = True
-
-
-async def _should_preserve_after_failed_import_cleanup(
-    context: _FailedImportCleanupContext,
-) -> bool:
-    """Clean unpublished artifacts and report whether candidate tables remain."""
-
-    should_preserve = await _should_preserve_failed_candidate_tables(context)
-    if not should_preserve:
-        await _cleanup_failed_ptg2_source_state(
-            serving_index=context.serving_index,
-            snapshot_id=context.snapshot_id,
-            internal_run_id=context.import_run_id,
-        )
-        await _abandon_failed_shared_layout(context)
-    _cleanup_manifest_copy_entries(context.pending_strict_v3.copy_entries_by_kind)
-    _cleanup_strict_v3_graph_artifacts(context.pending_strict_v3.graph_artifacts_map)
-    context.pending_strict_v3.copy_entries_by_kind = {}
-    context.pending_strict_v3.graph_artifacts_map = {}
-    return should_preserve
 
 
 async def _main_with_artifact_lease(
@@ -3900,28 +1268,6 @@ async def _main_with_artifact_lease(
     )
 
 
-def _forwarded_main_arguments(
-    explicit_arguments_by_name: dict[str, Any],
-) -> dict[str, Any]:
-    runtime_options_by_name = dict(explicit_arguments_by_name.pop("runtime_options_by_name", {}))
-    allowed_runtime_options = {
-        "control_run_id",
-        "control_attempt_id",
-        "control_attempt_started_at",
-        "full_rebuild_scope_digest",
-        "cigna_toc_collection_proof",
-        "provider_graph_v4",
-    }
-    unsupported_options = sorted(set(runtime_options_by_name) - allowed_runtime_options)
-    if unsupported_options:
-        unsupported = ", ".join(unsupported_options)
-        raise TypeError(f"main() got unexpected keyword argument(s): {unsupported}")
-    return {
-        **explicit_arguments_by_name,
-        **runtime_options_by_name,
-    }
-
-
 async def run_ptg_command(
     test_mode: bool = False,
     toc_urls: list[str] | None = None,
@@ -3960,75 +1306,8 @@ async def run_ptg_command(
     return await _guard_ptg_main_artifact_lease(_forwarded_main_arguments(locals()))
 
 
-async def _guard_ptg_main_artifact_lease(
-    forwarded_arguments: dict[str, Any],
-) -> dict[str, Any]:
-    """Run the forwarded import arguments under one retained-artifact lease."""
-
-    if forwarded_arguments.get("full_rebuild_scope_digest") is None:
-        forwarded_arguments.pop("full_rebuild_scope_digest", None)
-    if forwarded_arguments.get("cigna_toc_collection_proof") is None:
-        forwarded_arguments.pop("cigna_toc_collection_proof", None)
-    is_provider_graph_v4 = is_provider_graph_v4_enabled(forwarded_arguments.pop("provider_graph_v4", None))
-    validate_collection_main_inputs(forwarded_arguments)
-    lease_owner = str(
-        forwarded_arguments.get("control_run_id")
-        or forwarded_arguments.get("import_id")
-        or forwarded_arguments.get("source_key")
-        or f"standalone-{uuid.uuid4().hex}"
-    )
-    with scoped_ptg_lane_overrides({PTG2_PROVIDER_GRAPH_V4_ENV: "true" if is_provider_graph_v4 else "false"}):
-        with artifact_lease_context(owner=f"ptg:{lease_owner}") as lease:
-            return await guard_artifact_lease(lease, _main_with_artifact_lease(**forwarded_arguments))
-
-
 main = run_ptg_command
 main.__name__ = "main"
-
-
-def _default_ptg2_import_id(
-    import_month_value: datetime.date,
-    source_key_val: str | None,
-    *,
-    toc_urls: list[str] | None = None,
-    toc_list: str | None = None,
-    in_network_url: str | None = None,
-    allowed_url: str | None = None,
-    provider_ref_url: str | None = None,
-    arch_variant: str | None = None,
-) -> str:
-    """Preserve the legacy scalar selector import identity interface."""
-
-    return default_ptg2_import_id(import_month_value, source_key_val, locals())
-
-
-def _frozen_ptg2_import_id(
-    import_month_value: datetime.date,
-    source_key_val: str | None,
-    *,
-    frozen_rate_file_set_sha256: str,
-    frozen_rate_file_count: int,
-    arch_variant: str,
-) -> str:
-    """Bind the default import identity to the complete frozen multipart set."""
-
-    month_id = import_month_value.strftime("%Y%m%d")
-    if not source_key_val:
-        return month_id
-    fingerprint = hash_prefix(
-        semantic_hash(
-            {
-                "import_month": month_id,
-                "source_key": source_key_val,
-                "frozen_rate_file_set_sha256": (frozen_rate_file_set_sha256),
-                "frozen_rate_file_count": frozen_rate_file_count,
-                "arch_variant": arch_variant,
-            },
-            domain="ptg2_import_identity",
-        ),
-        16,
-    )
-    return f"{month_id}_{fingerprint}"
 
 
 __all__ = [
