@@ -18,7 +18,10 @@ from process.importers.provider_directory.orchestration.run_models import _Orche
 from process.importers.provider_directory.orchestration.run_modes import _ResolvedSeedCatalog
 from process.importers.provider_directory.orchestration.worker_lifecycle import _scope_source_rows
 from process.provider_directory_fhir_census_binding import bind_current_version_census_contract
-from process.provider_directory_generic_source_policy import require_source_selection
+from process.provider_directory_generic_source_policy import (
+    is_isolated_source_acquisition,
+    require_source_selection,
+)
 
 __all__ = (
     "_prepare_and_seed_run_sources",
@@ -344,6 +347,9 @@ async def _run_post_import_followups(
         await baseline_mod.record_source_update_check_timestamp(
             monolith_override("db", db), monolith_attr("_schema")(), unstamped_ids, run_id=config.run_id
         )
+    # Detached candidates resolve followups only after protected publication.
+    if is_isolated_source_acquisition():
+        return
     if not metrics_by_key.get("source_candidate_handoffs"):
         profile_followup = await monolith_attr("_source_local_profile_followup_if_current")(
             source_ids=source_local_ids,

@@ -117,6 +117,11 @@ def current_source_storage_binding():
     return None
 
 
+def is_isolated_source_acquisition() -> bool:
+    """Return whether the active acquisition factory carries an isolated storage binding."""
+    return getattr(_FACTORY.get(), "storage_binding", None) is not None
+
+
 def source_payload_format():
     """Read the issued intake format without granting access to its relations."""
     factory = _FACTORY.get()
