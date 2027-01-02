@@ -574,8 +574,12 @@ async def test_rust_streaming_unified_materializer_exact_postgres_parity(monkeyp
         await _assert_evidence_exact_parity(database, schema)
         assert state.context["archive_coordinate_inherited_rows"] == 1
 
-        non_portable = _make_unify_state(schema, [selects[0].replace("'1001'::varchar", "'1001\u00e9'::varchar")])
-        assert await rust_unified_pipeline.has_materialized_via_rust_streaming(non_portable) is False
+        unicode_entity = _make_unify_state(schema, [selects[0].replace("'1001'::varchar", "'1001\u00e9'::varchar")])
+        assert await rust_unified_pipeline.has_materialized_via_rust_streaming(unicode_entity) is True
+        ev_unicode = unicode_entity.context.pop("rust_unified_evidence_handle", None)
+        if ev_unicode is not None:
+            await ev_unicode.task
+        rust_unified_pipeline.cleanup_rust_unified_artifacts(unicode_entity.context)
     finally:
         await database.status(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
         await database.disconnect()

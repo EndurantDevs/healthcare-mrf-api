@@ -12,7 +12,7 @@ import os
 import shutil
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +25,7 @@ from process import address_corroboration_scoring as scoring
 from process import entity_address_archive_fill as archive_fill
 from process import entity_address_batch as address_batches
 from process import entity_address_candidate_preparation as candidate_preparation
+from process import entity_address_overlay_scope_fast as overlay_scope_fast
 from process import entity_address_post_stage_fast as post_stage_fast
 from process.addresses.compat import unified_module, unified_override
 from process.addresses.constants import DEFAULT_COMPACT_SOURCE_RECORD_IDS
@@ -42,23 +43,11 @@ logger = logging.getLogger(__name__)
 _NON_PORTABLE_EXIT_CODE = 42
 _ARCHIVE_GAPS_EXIT_CODE = 43
 _DEFAULT_RUST_UNIFY_BUCKETS = 32
-_DEFAULT_EXPORT_CONCURRENCY = 16
+_DEFAULT_EXPORT_CONCURRENCY = 24
 _DEFAULT_COPY_LOAD_WORKERS = 8
 _DEFAULT_EVIDENCE_COPY_WORKERS = 6
 _MIN_TMPDIR_FREE_BYTES = 100 * 1024 * 1024 * 1024
 _LOCK_TIMEOUT = "30s"
-
-_SOURCE_EXPORT_COLUMNS = tuple(
-    (
-        "entity_type entity_id npi inferred_npi inference_confidence inference_method "
-        "entity_name entity_subtype type taxonomy_array plans_network_array "
-        "procedures_array medications_array aca_plan_array aca_network_array "
-        "ptg_plan_array ptg_source_array group_plan_array base_address_version "
-        "first_line second_line city_name state_name postal_code country_code "
-        "telephone_number fax_number lat long date_added place_id "
-        "address_source source_record_id updated_at address_key is_telehealth_only"
-    ).split()
-)
 
 STAGE_COPY_COLUMNS = tuple(
     (
@@ -101,9 +90,13 @@ class _SnapshotExportResult:
     aliases_path: Path | None
     npi_dates_path: Path | None
     source_paths: tuple[Path, ...]
+    overlay_source_paths: tuple[Path, ...]
+    npi_context_paths: tuple[Path, ...]
     freshness_cutoff: str
     alias_generation: int
     has_evidence_alias_match: bool
+    has_pg_unicode_space: bool
+    has_pg_unicode_case: bool
 
 
 def is_rust_unified_pipeline_eligible(state: PipelineRunState) -> bool:
@@ -126,47 +119,6 @@ def is_rust_unified_pipeline_eligible(state: PipelineRunState) -> bool:
     return scoring.resolve_rust_scorer_binary() is not None
 
 
-async def _has_npi_date_columns(coord_conn: Any, db_schema: str) -> bool:
-    count = await coord_conn.fetchval(
-        "SELECT COUNT(*) FROM information_schema.columns "
-        "WHERE table_schema = $1 AND table_name = 'npi' "
-        "AND column_name IN ('last_update_date', 'certification_date')",
-        db_schema,
-    )
-    return int(count or 0) == 2
-
-
-async def _has_archive_raw_text_columns(coord_conn: Any, db_schema: str, archive_rel: str) -> bool:
-    count = await coord_conn.fetchval(
-        "SELECT COUNT(*) FROM information_schema.columns "
-        "WHERE table_schema = $1 AND table_name = $2 "
-        "AND column_name IN ('first_line', 'second_line', 'city_name', 'state_name', 'postal_code')",
-        db_schema,
-        archive_rel,
-    )
-    return int(count or 0) == 5
-
-
-def _archive_export_sql(db_schema: str, archive_rel: str) -> str:
-    return (
-        "SELECT address_key, "
-        "CASE WHEN merged_into IS NULL THEN identity_key END, "
-        "CASE WHEN merged_into IS NULL THEN premise_key END, "
-        "CASE WHEN merged_into IS NULL THEN identity_version END, "
-        "CASE WHEN merged_into IS NULL THEN precision END, "
-        "CASE WHEN merged_into IS NULL THEN line1_norm END, "
-        "CASE WHEN merged_into IS NULL THEN city_norm END, "
-        "CASE WHEN merged_into IS NULL THEN state_code END, "
-        "CASE WHEN merged_into IS NULL THEN zip5 END, "
-        "CASE WHEN merged_into IS NULL THEN country_code END, "
-        "CASE WHEN merged_into IS NULL THEN lat END, "
-        "CASE WHEN merged_into IS NULL THEN long END, "
-        "CASE WHEN merged_into IS NULL THEN place_id END, "
-        "(merged_into IS NOT NULL) "
-        f"FROM {db_schema}.{archive_rel}"
-    )
-
-
 async def _copy_snapshot_query(
     database: Any,
     semaphore: asyncio.Semaphore,
@@ -184,71 +136,6 @@ async def _copy_snapshot_query(
                 await conn.execute("SET LOCAL jit = off")
                 status = await conn.copy_from_query(query, output=str(out_path), format="text")
                 return parallel_io.parse_copy_count(status)
-
-
-def _wrapped_source_query(select_sql: str) -> str:
-    cols_sql = ", ".join(f"_src.{col}" for col in _SOURCE_EXPORT_COLUMNS)
-    return f"SELECT {cols_sql} FROM ({select_sql.strip().rstrip(';')}) AS _src"
-
-
-async def _plan_snapshot_export_jobs(
-    coord_conn: Any,
-    state: PipelineRunState,
-    export_dir: Path,
-) -> tuple[list[tuple[str, Path]], Path | None, Path | None, Path | None, tuple[Path, ...]]:
-    db_schema = state.db_schema
-    jobs: list[tuple[str, Path]] = []
-    archive_path: Path | None = None
-    archive_rel: str | None = None
-    has_archive_raw_cols = False
-    if state.available_relation_map.get("address_archive_v2", False):
-        archive_rel = candidate_preparation.table_name("address_archive_v2")
-        archive_path = export_dir / "archive.tsv"
-        has_archive_raw_cols = await _has_archive_raw_text_columns(coord_conn, db_schema, archive_rel)
-        jobs.append((_archive_export_sql(db_schema, archive_rel), archive_path))
-    aliases_path: Path | None = None
-    has_alias_table = bool(
-        await coord_conn.fetchval(
-            "SELECT to_regclass($1) IS NOT NULL",
-            f"{db_schema}.{address_alias_sql.ADDRESS_ALIAS_TABLE}",
-        )
-    )
-    if has_alias_table:
-        aliases_path = export_dir / "aliases.tsv"
-        alias_rel = f"{db_schema}.{address_alias_sql.ADDRESS_ALIAS_TABLE}"
-        if archive_rel is not None and has_archive_raw_cols:
-            alias_sql = (
-                "SELECT active.source_address_key, active.source_identity_key, "
-                "active.target_address_key, active.target_identity_key, COALESCE(active.alias_kind, ''), "
-                "target.first_line, target.second_line, target.city_name, "
-                "target.state_name, target.postal_code, COALESCE(target.country_code, 'US') "
-                f"FROM {alias_rel} AS active "
-                f"LEFT JOIN {db_schema}.{archive_rel} AS target "
-                "ON target.address_key = active.target_address_key AND target.merged_into IS NULL "
-                "WHERE active.revoked_at IS NULL"
-            )
-        else:
-            alias_sql = (
-                "SELECT source_address_key, source_identity_key, target_address_key, "
-                f"target_identity_key, COALESCE(alias_kind, '') FROM {alias_rel} WHERE revoked_at IS NULL"
-            )
-        jobs.append((alias_sql, aliases_path))
-    npi_dates_path: Path | None = None
-    if state.available_relation_map.get("npi", False) and await _has_npi_date_columns(coord_conn, db_schema):
-        npi_dates_path = export_dir / "npi_dates.tsv"
-        jobs.append(
-            (
-                f"SELECT npi, to_char(GREATEST(last_update_date, certification_date)::date, 'YYYY-MM-DD') "
-                f"FROM {db_schema}.npi WHERE last_update_date IS NOT NULL OR certification_date IS NOT NULL",
-                npi_dates_path,
-            )
-        )
-    source_paths: list[Path] = []
-    for idx, select_sql in enumerate(state.source_selects):
-        src_path = export_dir / f"source_{idx:02d}.tsv"
-        source_paths.append(src_path)
-        jobs.append((_wrapped_source_query(select_sql), src_path))
-    return jobs, archive_path, aliases_path, npi_dates_path, tuple(source_paths)
 
 
 async def _read_snapshot_alias_generation(coord_conn: Any, state: PipelineRunState) -> int:
@@ -287,8 +174,10 @@ async def _export_unify_snapshot_inputs(
     database: Any,
     state: PipelineRunState,
     export_dir: Path,
+    *,
+    has_unify_v3: bool = False,
 ) -> _SnapshotExportResult | None:
-    """Export archive, aliases, NPI dates, and source SELECTs under one repeatable-read snapshot."""
+    """Export archive, aliases, NPI dates, NPI context, and source SELECTs under one snapshot."""
     worker_budget = min(
         parallel_io._pool_worker_budget(database, _DEFAULT_EXPORT_CONCURRENCY),
         max(0, parallel_io._available_pool_connections(database) - 1),
@@ -302,6 +191,12 @@ async def _export_unify_snapshot_inputs(
             await coord_conn.execute("SET LOCAL TIME ZONE 'UTC'")
             fn_sig = f'"{state.db_schema}".{address_alias_sql.EVIDENCE_MATCH_FN_SIGNATURE}'
             has_ev_match = bool(await coord_conn.fetchval("SELECT to_regprocedure($1) IS NOT NULL", fn_sig))
+            locale_row = await coord_conn.fetchrow(
+                "SELECT (('a' || chr(8195)) ~ '[[:space:]]$') AS has_unicode_space, "
+                "(LOWER(chr(201)) <> chr(201)) AS has_unicode_case"
+            )
+            has_pg_unicode_space = bool(locale_row["has_unicode_space"]) if locale_row else False
+            has_pg_unicode_case = bool(locale_row["has_unicode_case"]) if locale_row else False
             cutoff_val = await coord_conn.fetchval(
                 f"SELECT to_char(({candidate_preparation.semantic_now_sql()} - INTERVAL '12 months')::timestamp, "
                 "'YYYY-MM-DD HH24:MI:SS.US')"
@@ -311,21 +206,25 @@ async def _export_unify_snapshot_inputs(
             snap_id = str(await coord_conn.fetchval("SELECT pg_export_snapshot()") or "")
             if not parallel_io._SNAPSHOT_ID_RE.fullmatch(snap_id):
                 return None
-            jobs, archive_path, aliases_path, npi_dates_path, source_paths = await _plan_snapshot_export_jobs(
-                coord_conn, state, export_dir
+            planned = await overlay_scope_fast.plan_snapshot_export_jobs(
+                coord_conn, unified_module(), state, export_dir, can_strip_overlay_npi_context=has_unify_v3
             )
-            semaphore = asyncio.Semaphore(min(worker_budget, len(jobs)))
+            semaphore = asyncio.Semaphore(min(worker_budget, len(planned.export_jobs)))
             await _gather_or_drain(
-                [_copy_snapshot_query(database, semaphore, snap_id, query, path) for query, path in jobs]
+                [_copy_snapshot_query(database, semaphore, snap_id, query, path) for query, path in planned.export_jobs]
             )
             return _SnapshotExportResult(
-                archive_path=archive_path,
-                aliases_path=aliases_path,
-                npi_dates_path=npi_dates_path,
-                source_paths=source_paths,
+                archive_path=planned.archive_path,
+                aliases_path=planned.aliases_path,
+                npi_dates_path=planned.npi_dates_path,
+                source_paths=planned.source_paths,
+                overlay_source_paths=planned.overlay_source_paths,
+                npi_context_paths=planned.npi_context_paths,
                 freshness_cutoff=freshness_cutoff,
                 alias_generation=alias_generation,
                 has_evidence_alias_match=has_ev_match,
+                has_pg_unicode_space=has_pg_unicode_space,
+                has_pg_unicode_case=has_pg_unicode_case,
             )
 
 
@@ -359,6 +258,7 @@ class _UnifyRunOptions:
     node_id: str | None
     archive_gaps_out: Path | None
     delete_inputs: bool
+    has_unify_v3: bool = False
 
 
 def _build_unify_command(
@@ -368,6 +268,7 @@ def _build_unify_command(
     workspace: _RustUnifyWorkspace,
     options: _UnifyRunOptions,
 ) -> list[str]:
+    """Assemble CLI arguments for the Rust streaming unify engine."""
     command_args = [
         str(binary),
         "unify",
@@ -388,30 +289,34 @@ def _build_unify_command(
         "--threads",
         str(_effective_cpu_threads()),
     ]
-    if exports.archive_path is not None:
-        command_args.extend(("--archive", str(exports.archive_path)))
-    if exports.aliases_path is not None:
-        command_args.extend(("--aliases", str(exports.aliases_path)))
-    if exports.npi_dates_path is not None:
-        command_args.extend(("--npi-dates", str(exports.npi_dates_path)))
-    if workspace.evidence_dir is not None:
-        command_args.extend(("--evidence-out-dir", str(workspace.evidence_dir)))
-    if workspace.corrob_dir is not None:
-        command_args.extend(("--corrob-stage-out-dir", str(workspace.corrob_dir)))
-    if options.node_id:
-        command_args.extend(("--node-id", options.node_id))
-    if options.compact_record_ids:
-        command_args.append("--compact-record-ids")
-    if options.prefer_computed_key:
-        command_args.append("--prefer-computed-key")
-    if exports.has_evidence_alias_match:
-        command_args.append("--enable-evidence-alias-match")
-    if options.archive_gaps_out is not None:
-        command_args.extend(("--archive-gaps-out", str(options.archive_gaps_out)))
-    if options.delete_inputs:
-        command_args.append("--delete-inputs")
-    for src_path in exports.source_paths:
-        command_args.extend(("--source", str(src_path)))
+    optional_values = (
+        ("--archive", exports.archive_path),
+        ("--aliases", exports.aliases_path),
+        ("--npi-dates", exports.npi_dates_path),
+        ("--evidence-out-dir", workspace.evidence_dir),
+        ("--corrob-stage-out-dir", workspace.corrob_dir),
+        ("--node-id", options.node_id),
+        ("--archive-gaps-out", options.archive_gaps_out),
+    )
+    for flag, val in optional_values:
+        if val:
+            command_args.extend((flag, str(val)))
+    optional_flags = (
+        ("--compact-record-ids", options.compact_record_ids),
+        ("--prefer-computed-key", options.prefer_computed_key),
+        ("--enable-evidence-alias-match", exports.has_evidence_alias_match),
+        ("--pg-unicode-space", options.has_unify_v3 and exports.has_pg_unicode_space),
+        ("--pg-unicode-case", options.has_unify_v3 and exports.has_pg_unicode_case),
+        ("--delete-inputs", options.delete_inputs),
+    )
+    command_args.extend(flag for flag, enabled in optional_flags if enabled)
+    for flag, paths in (
+        ("--npi-context", exports.npi_context_paths),
+        ("--overlay-source", exports.overlay_source_paths),
+        ("--source", exports.source_paths),
+    ):
+        for path in paths:
+            command_args.extend((flag, str(path)))
     return command_args
 
 
@@ -639,7 +544,7 @@ async def _fill_detected_archive_gaps(
                 await conn.execute(f"SET LOCAL lock_timeout = '{_LOCK_TIMEOUT}'")
                 await conn.execute("SET LOCAL jit = off")
                 await conn.copy_from_query(
-                    _archive_export_sql(state.db_schema, archive_rel),
+                    overlay_scope_fast.archive_export_sql(state.db_schema, archive_rel),
                     output=str(archive_path),
                     format="text",
                 )
@@ -776,39 +681,24 @@ async def _execute_rust_unify_with_gap_fill(
     *,
     fhir_only_ids: bool,
     node_id: str | None,
+    has_unify_v3: bool = False,
 ) -> int:
+    """Run Rust unify and perform one archive-gap fill + retry when computed keys find missing archive rows."""
     should_prefer_computed = not archive_fill.is_stored_key_preferred()
     should_check_gaps = _can_fill_archive_gaps(state, exports)
-    cmd = _build_unify_command(
-        binary,
-        exports,
-        state,
-        workspace,
-        _UnifyRunOptions(
-            compact_record_ids=fhir_only_ids,
-            prefer_computed_key=should_prefer_computed,
-            node_id=node_id,
-            archive_gaps_out=workspace.gaps_path if should_check_gaps else None,
-            delete_inputs=True,
-        ),
+    run_opts = _UnifyRunOptions(
+        compact_record_ids=fhir_only_ids,
+        prefer_computed_key=should_prefer_computed,
+        node_id=node_id,
+        archive_gaps_out=workspace.gaps_path if should_check_gaps else None,
+        delete_inputs=True,
+        has_unify_v3=has_unify_v3,
     )
-    exit_code = await _run_rust_unify_subprocess(cmd)
+    exit_code = await _run_rust_unify_subprocess(_build_unify_command(binary, exports, state, workspace, run_opts))
     if exit_code == _ARCHIVE_GAPS_EXIT_CODE and should_check_gaps and exports.archive_path is not None:
         shutil.rmtree(workspace.work_dir, ignore_errors=True)
         await _fill_detected_archive_gaps(database, state, workspace.gaps_path, exports.archive_path)
-        retry_cmd = _build_unify_command(
-            binary,
-            exports,
-            state,
-            workspace,
-            _UnifyRunOptions(
-                compact_record_ids=fhir_only_ids,
-                prefer_computed_key=should_prefer_computed,
-                node_id=node_id,
-                archive_gaps_out=None,
-                delete_inputs=True,
-            ),
-        )
+        retry_cmd = _build_unify_command(binary, exports, state, workspace, replace(run_opts, archive_gaps_out=None))
         return await _run_rust_unify_subprocess(retry_cmd)
     if exit_code == 0 and should_prefer_computed:
         state.context.setdefault(
@@ -826,12 +716,61 @@ async def _execute_rust_unify_with_gap_fill(
     return exit_code
 
 
+async def _run_rust_streaming_phases(
+    database: Any,
+    binary: Path,
+    state: PipelineRunState,
+    workspace: _RustUnifyWorkspace,
+    *,
+    has_unify_v3: bool,
+    fhir_only_ids: bool,
+    node_id: str | None,
+) -> tuple[_SnapshotExportResult, dict[str, Any], int] | None:
+    """Execute snapshot export, Rust unification, and stage COPY with per-phase timing."""
+    export_started = time.monotonic()
+    exports = await _export_unify_snapshot_inputs(database, state, workspace.export_dir, has_unify_v3=has_unify_v3)
+    if exports is None:
+        return None
+    record_phase_timing(
+        state.context,
+        "entity-address-unified rust snapshot export",
+        time.monotonic() - export_started,
+        len(exports.source_paths) + len(exports.overlay_source_paths),
+    )
+    unify_started = time.monotonic()
+    exit_code = await _execute_rust_unify_with_gap_fill(
+        database,
+        binary,
+        exports,
+        state,
+        workspace,
+        fhir_only_ids=fhir_only_ids,
+        node_id=node_id,
+        has_unify_v3=has_unify_v3,
+    )
+    shutil.rmtree(workspace.export_dir, ignore_errors=True)
+    shutil.rmtree(workspace.work_dir, ignore_errors=True)
+    if exit_code == _NON_PORTABLE_EXIT_CODE:
+        logger.info("Rust streaming unified materializer detected non-portable rows; falling back to SQL.")
+        return None
+    record_phase_timing(state.context, "entity-address-unified rust unify engine", time.monotonic() - unify_started, 0)
+    copy_started = time.monotonic()
+    stats, loaded_rows = await _load_rust_stage_output(database, state, workspace.stage_dir, workspace.stats_out)
+    record_phase_timing(
+        state.context, "entity-address-unified rust stage copy", time.monotonic() - copy_started, loaded_rows
+    )
+    return exports, stats, loaded_rows
+
+
 async def has_materialized_via_rust_streaming(state: PipelineRunState) -> bool:
     """Stream all sources through Rust unify directly into stage and evidence tables when eligible."""
     if not is_rust_unified_pipeline_eligible(state):
         return False
     binary = scoring.resolve_rust_scorer_binary()
-    if binary is None or "unify-v2" not in await rust_runner.probe_rust_scorer_capabilities(binary):
+    if binary is None:
+        return False
+    capabilities = await rust_runner.probe_rust_scorer_capabilities(binary)
+    if "unify-v2" not in capabilities:
         return False
     database = unified_override("db", default_db)
     started = time.monotonic()
@@ -842,26 +781,24 @@ async def has_materialized_via_rust_streaming(state: PipelineRunState) -> bool:
         )
     )
     mark_compacted = compact_env and state.should_aggregate_source_record_ids
-    fhir_only_ids = (not state.should_aggregate_source_record_ids) or mark_compacted
-    node_id = str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None
     evidence_stage_cls = (
         None if state.serving_only_refresh else state.support_stage_class_map.get(EntityAddressEvidence)
     )
     workspace = _create_rust_unify_workspace(include_evidence=evidence_stage_cls is not None)
     should_keep_base_dir = False
     try:
-        exports = await _export_unify_snapshot_inputs(database, state, workspace.export_dir)
-        if exports is None:
-            return False
-        exit_code = await _execute_rust_unify_with_gap_fill(
-            database, binary, exports, state, workspace, fhir_only_ids=fhir_only_ids, node_id=node_id
+        outcome = await _run_rust_streaming_phases(
+            database,
+            binary,
+            state,
+            workspace,
+            has_unify_v3="unify-v3" in capabilities,
+            fhir_only_ids=(not state.should_aggregate_source_record_ids) or mark_compacted,
+            node_id=str(os.getenv("HLTHPRT_IMPORT_NODE_ID") or "").strip() or None,
         )
-        shutil.rmtree(workspace.export_dir, ignore_errors=True)
-        shutil.rmtree(workspace.work_dir, ignore_errors=True)
-        if exit_code == _NON_PORTABLE_EXIT_CODE:
-            logger.info("Rust streaming unified materializer detected non-portable rows; falling back to SQL.")
+        if outcome is None:
             return False
-        stats, loaded_rows = await _load_rust_stage_output(database, state, workspace.stage_dir, workspace.stats_out)
+        exports, stats, loaded_rows = outcome
         should_keep_base_dir = _has_retained_rust_unify_artifacts(
             database,
             state,

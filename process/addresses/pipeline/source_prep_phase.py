@@ -295,16 +295,19 @@ async def prepare_pipeline_sources(state: PipelineRunState) -> None:
         minimum=1,
     )
     state.context["source_table_shards"] = source_table_shards
-    sharded_queries = await source_sharding.maybe_shard_source_selects(
-        unified_module(),
-        state.db_schema,
-        selected_queries,
-        state.available_relation_map,
-        source_table_shards=source_table_shards,
-        test_limit_per_source=state.test_limit_per_source,
-        partial_source_refresh=state.partial_source_refresh,
-        affected_group_table=state.affected_group_table,
-    )
+    raw_overlay_scope = state.context.get("provider_directory_overlay_scope")
+    active_scope = candidate_preparation._deserialize_overlay_scope(raw_overlay_scope) if raw_overlay_scope else None
+    with candidate_preparation.bind_active_overlay_scope(active_scope):
+        sharded_queries = await source_sharding.maybe_shard_source_selects(
+            unified_module(),
+            state.db_schema,
+            selected_queries,
+            state.available_relation_map,
+            source_table_shards=source_table_shards,
+            test_limit_per_source=state.test_limit_per_source,
+            partial_source_refresh=state.partial_source_refresh,
+            affected_group_table=state.affected_group_table,
+        )
     state.source_selects = sharded_queries
     state.context["source_select_count"] = len(sharded_queries)
     _warn_if_canon_unavailable(state)

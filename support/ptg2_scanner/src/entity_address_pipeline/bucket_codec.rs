@@ -43,6 +43,45 @@ fn write_vec_str<W: Write>(w: &mut W, texts: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct NpiContextRecord {
+    pub npi: i64,
+    pub entity_name: Option<String>,
+    pub entity_subtype: Option<String>,
+    pub taxonomy_array: Vec<i32>,
+    pub plans_network_array: Vec<i32>,
+    pub procedures_array: Vec<i32>,
+    pub medications_array: Vec<i32>,
+}
+
+pub fn write_npi_context_record<W: Write>(w: &mut W, rec: &NpiContextRecord) -> io::Result<()> {
+    w.write_all(&rec.npi.to_le_bytes())?;
+    write_opt_str(w, rec.entity_name.as_deref())?;
+    write_opt_str(w, rec.entity_subtype.as_deref())?;
+    write_vec_i32(w, &rec.taxonomy_array)?;
+    write_vec_i32(w, &rec.plans_network_array)?;
+    write_vec_i32(w, &rec.procedures_array)?;
+    write_vec_i32(w, &rec.medications_array)
+}
+
+pub fn read_npi_context_record<R: Read>(r: &mut R) -> io::Result<Option<NpiContextRecord>> {
+    let mut b8 = [0u8; 8];
+    match r.read_exact(&mut b8) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    Ok(Some(NpiContextRecord {
+        npi: i64::from_le_bytes(b8),
+        entity_name: read_opt_str(r)?,
+        entity_subtype: read_opt_str(r)?,
+        taxonomy_array: read_vec_i32(r)?,
+        plans_network_array: read_vec_i32(r)?,
+        procedures_array: read_vec_i32(r)?,
+        medications_array: read_vec_i32(r)?,
+    }))
+}
+
 pub fn write_bucket_entry<W: Write>(w: &mut W, entry: &RawBucketEntry) -> io::Result<()> {
     write_str(w, &entry.entity_type)?;
     write_str(w, &entry.entity_id)?;
@@ -89,7 +128,8 @@ pub fn write_bucket_entry<W: Write>(w: &mut W, entry: &RawBucketEntry) -> io::Re
             None => 0,
             Some(false) => 2,
             Some(true) => 4,
-        };
+        }
+        | if entry.needs_npi_context { 8 } else { 0 };
     w.write_all(&[flags])?;
     write_opt_str(w, entry.premise_key.as_deref())?;
     write_str(w, &entry.archive_identity_version)?;
@@ -225,6 +265,7 @@ pub fn read_bucket_entry<R: Read>(r: &mut R) -> io::Result<Option<RawBucketEntry
         4 => Some(true),
         _ => None,
     };
+    let needs_npi_context = (flag_buf[0] & 8) != 0;
     let premise_key = read_opt_str(r)?;
     let archive_identity_version = read_str(r)?;
     let address_precision = read_str(r)?;
@@ -290,6 +331,7 @@ pub fn read_bucket_entry<R: Read>(r: &mut R) -> io::Result<Option<RawBucketEntry
         source_record_id,
         address_key,
         address_is_aliased,
+        needs_npi_context,
         is_telehealth_only,
         premise_key,
         archive_identity_version,

@@ -456,3 +456,34 @@ fn parallel_rayon_encoding_matches_sequential_bytes_identically() {
     sequential.extend_from_slice(&(-1i16).to_be_bytes());
     assert_eq!(parallel.copy_bytes, sequential);
 }
+
+#[test]
+fn prepare_contact_with_locale_handles_non_ascii_letters_and_pg_spaces() {
+    // Non-ASCII trailing letters and BOM must never panic or drop digits.
+    assert_eq!(
+        prepare_contact_with_locale(Some("(520) 309-3210\u{00ff}"), Some("US"), true, true),
+        (Some("5203093210".to_owned()), None)
+    );
+    assert_eq!(
+        prepare_contact_with_locale(Some("385327\u{2013}3936\u{feff}"), Some("US"), true, true),
+        (Some("3853273936".to_owned()), None)
+    );
+    // In PG en_US.UTF-8, EM SPACE and IDEOGRAPHIC SPACE match [[:space:]], while NBSP does not.
+    assert_eq!(
+        prepare_contact_with_locale(Some("512-555-0199 ext\u{2003}42"), Some("US"), true, true),
+        (Some("5125550199".to_owned()), Some("42".to_owned()))
+    );
+    assert_eq!(
+        prepare_contact_with_locale(Some("512-555-0199 x\u{3000}7"), Some("US"), true, true),
+        (Some("5125550199".to_owned()), Some("7".to_owned()))
+    );
+    assert_eq!(
+        prepare_contact_with_locale(Some("512-555-0188 ext\u{00a0}99"), Some("US"), true, true),
+        (None, None)
+    );
+    // In C locale, non-ASCII spaces do not match [[:space:]].
+    assert_eq!(
+        prepare_contact_with_locale(Some("512-555-0199 ext\u{2003}42"), Some("US"), false, false),
+        (None, None)
+    );
+}

@@ -19,6 +19,7 @@ from db.models.entity_address_unified import (
     ENTITY_ADDRESS_PRIMARY_GEO_BBOX_INDEX,
     ENTITY_ADDRESS_SERVING_ZIP5_NPI_INDEX,
 )
+from process import entity_address_overlay_scope_fast as overlay_scope_fast
 from process import entity_address_preparation_admission as admitted
 from process import entity_address_prepared_doctors as prepared_doctors
 from process import entity_address_source_preparation as source_preparation
@@ -548,14 +549,14 @@ WITH overlay_scope(source_id, dataset_id, run_id) AS (
                 overlay.published_at,
                 overlay.source_record_id{member_col}{telehealth_inner_col}
               FROM {overlay_ref} AS overlay
-             WHERE overlay.npi BETWEEN 1000000000 AND 9999999999{ctid_line}            OFFSET 0
+             WHERE overlay.npi BETWEEN 1000000000 AND 9999999999{ctid_line}            {inner_fence_sql}
       ) AS overlay
       JOIN overlay_scope AS scope
         ON scope.source_id = overlay.source_id
        AND scope.run_id = overlay.last_seen_run_id
      WHERE {address_predicate}
        AND {membership_exists}
-), shard_npis AS MATERIALIZED (
+){npi_ctx_start}, shard_npis AS MATERIALIZED (
     SELECT DISTINCT npi
       FROM member_overlay
      ORDER BY npi
@@ -571,7 +572,7 @@ WITH overlay_scope(source_id, dataset_id, run_id) AS (
       FROM shard_npis AS sn
       {npi_join}
       {lateral_join}
-)
+){npi_ctx_end}
 {projection_sql}"""
 
 
@@ -743,11 +744,11 @@ async def select_and_fence_provider_directory_sources(
     return source_selects
 
 
-def _quoted_resource_relation(schema_name: str) -> str:
+def _quoted_resource_relation(schema_name: str, table_name: str = "provider_directory_dataset_resource") -> str:
     """Quote a resource relation schema and table for mixed-case or reserved edition schemas."""
     from db.plan_release_storage import storage_relation
 
-    return storage_relation(schema_name, "provider_directory_dataset_resource")
+    return storage_relation(schema_name, table_name)
 
 
 def _scoped_membership_exists_sql(
@@ -755,6 +756,7 @@ def _scoped_membership_exists_sql(
     active_scope: tuple[ActiveOverlayScopeRow, ...],
     *,
     has_member_record_ids: bool,
+    compact_by_schema: dict[str, overlay_scope_fast.CompactEditionMembership] | None = None,
 ) -> str:
     """Emit a lazy CASE dispatching non-base edition datasets to their schema, else the base schema."""
     datasets_by_schema: dict[str, list[str]] = {}
@@ -765,23 +767,29 @@ def _scoped_membership_exists_sql(
         seen_datasets.add(scope_entry.dataset_id)
         datasets_by_schema.setdefault(scope_entry.resource_schema, []).append(scope_entry.dataset_id)
     non_base_schemas = sorted(name for name in datasets_by_schema if name != db_schema)
-    if not non_base_schemas:
-        only_schema = next(iter(datasets_by_schema), db_schema)
+    if not non_base_schemas or len(datasets_by_schema) == 1:
+        only_schema = non_base_schemas[0] if non_base_schemas else next(iter(datasets_by_schema), db_schema)
+        ds_ids = sorted(datasets_by_schema.get(only_schema, ()))
+        ds_expr = _safe_sql_literal(ds_ids[0]) if len(ds_ids) == 1 and only_schema != db_schema else "scope.dataset_id"
+        table_name, use_c_collation = overlay_scope_fast.schema_membership_spec(only_schema, compact_by_schema)
         return member_dataset_exists_sql(
             "overlay",
-            _quoted_resource_relation(only_schema),
-            "scope.dataset_id",
+            _quoted_resource_relation(only_schema, table_name),
+            ds_expr,
             has_member_record_ids=has_member_record_ids,
+            use_c_collation=use_c_collation,
         )
     branches: list[str] = []
     for schema_name in non_base_schemas:
         dataset_ids = sorted(datasets_by_schema[schema_name])
         dataset_expr = _safe_sql_literal(dataset_ids[0]) if len(dataset_ids) == 1 else "scope.dataset_id"
+        table_name, use_c_collation = overlay_scope_fast.schema_membership_spec(schema_name, compact_by_schema)
         predicate = member_dataset_exists_sql(
             "overlay",
-            _quoted_resource_relation(schema_name),
+            _quoted_resource_relation(schema_name, table_name),
             dataset_expr,
             has_member_record_ids=has_member_record_ids,
+            use_c_collation=use_c_collation,
         )
         if len(dataset_ids) == 1:
             branches.append(f"WHEN scope.dataset_id = {_safe_sql_literal(dataset_ids[0])} THEN {predicate}")
@@ -797,6 +805,14 @@ def _scoped_membership_exists_sql(
     return f"(CASE {' '.join(branches)} ELSE {base_predicate} END)"
 
 
+_EMPTY_INT_ARRAY_EXPRS: tuple[str, str, str, str] = (
+    "ARRAY[0]::int[]",
+    "ARRAY[0]::int[]",
+    "ARRAY[0]::int[]",
+    "ARRAY[0]::int[]",
+)
+
+
 def _scoped_npi_context_sql(
     db_schema: str,
     available_relation_map: dict[str, bool],
@@ -807,7 +823,7 @@ def _scoped_npi_context_sql(
     entity_name = native._npi_entity_name_expr("n") if npi_join else "NULL::varchar"
     entity_subtype = native._npi_entity_subtype_expr("n") if npi_join else "NULL::varchar"
     if not available_relation_map.get("npi_address", False):
-        return npi_join, "", entity_name, entity_subtype, ("ARRAY[0]::int[]",) * 4
+        return npi_join, "", entity_name, entity_subtype, _EMPTY_INT_ARRAY_EXPRS
     lateral_join = f"""
         LEFT JOIN LATERAL (
             SELECT
@@ -958,7 +974,7 @@ def _empty_scoped_overlay_source_sql(native: Any, overlay_ref: str, *, has_teleh
         f"FROM {overlay_ref} AS overlay",
         entity_name_expr="NULL::varchar",
         entity_subtype_expr="NULL::varchar",
-        array_exprs=("ARRAY[0]::int[]",) * 4,
+        array_exprs=_EMPTY_INT_ARRAY_EXPRS,
         where_sql="\n WHERE FALSE",
         has_telehealth_only=has_telehealth_only,
     )
@@ -973,13 +989,14 @@ def scoped_full_overlay_source_sql(
     *,
     has_member_record_ids: bool = True,
     has_telehealth_only: bool = True,
+    compact_by_schema: dict[str, overlay_scope_fast.CompactEditionMembership] | None = None,
 ) -> str:
     """Build a full-refresh overlay query with inline scope, fenced ctid scan, and per-shard NPI context."""
     overlay_ref = f"{db_schema}.provider_directory_address_overlay"
     if not active_scope:
         return _empty_scoped_overlay_source_sql(native, overlay_ref, has_telehealth_only=has_telehealth_only)
     membership_exists = _scoped_membership_exists_sql(
-        db_schema, active_scope, has_member_record_ids=has_member_record_ids
+        db_schema, active_scope, has_member_record_ids=has_member_record_ids, compact_by_schema=compact_by_schema
     )
     address_predicate = native._address_source_keyable_predicate(
         first_line="overlay.first_line",
@@ -988,7 +1005,7 @@ def scoped_full_overlay_source_sql(
         zip_code="overlay.postal_code",
         country="COALESCE(NULLIF(overlay.country_code, ''), 'US')",
     )
-    npi_join, lateral_join, entity_name, entity_subtype, array_exprs = _scoped_npi_context_sql(
+    npi_join, lateral_join, entity_name, entity_subtype, arrays = _scoped_npi_context_sql(
         db_schema, available_relation_map, native
     )
     projection_sql = _scoped_overlay_projection_sql(
@@ -1008,14 +1025,17 @@ def scoped_full_overlay_source_sql(
         telehealth_inner_col=telehealth_inner,
         overlay_ref=overlay_ref,
         ctid_line=_FULL_OVERLAY_CTID_LINE,
+        inner_fence_sql=overlay_scope_fast.overlay_inner_fence_sql(active_scope, compact_by_schema),
         address_predicate=address_predicate,
         membership_exists=membership_exists,
+        npi_ctx_start=overlay_scope_fast.OVERLAY_NPI_CTX_START,
+        npi_ctx_end=overlay_scope_fast.OVERLAY_NPI_CTX_END,
         entity_name=entity_name,
         entity_subtype=entity_subtype,
-        taxonomy_expr=array_exprs[0],
-        plans_expr=array_exprs[1],
-        procedures_expr=array_exprs[2],
-        medications_expr=array_exprs[3],
+        taxonomy_expr=arrays[0],
+        plans_expr=arrays[1],
+        procedures_expr=arrays[2],
+        medications_expr=arrays[3],
         npi_join=npi_join,
         lateral_join=lateral_join,
         projection_sql=projection_sql,
