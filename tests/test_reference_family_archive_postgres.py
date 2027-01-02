@@ -2054,8 +2054,8 @@ async def test_address_owner_running_named_catalog_upgrade_keeps_ordinary_rotati
 
 
 @pytest.mark.asyncio
-async def test_catalog_foreign_key_triggers_pass_tiger_preflight_user_triggers_refuse():
-    """Internal triggers from the catalog's existing foreign keys are expected; a user trigger is not."""
+async def test_catalog_persistent_tables_pass_tiger_preflight_unlogged_tables_refuse():
+    """Persistent ordinary catalog tables pass preflight; non-persistent tables refuse."""
     from process import tiger_held_inputs as held
 
     engine = create_async_engine(_database_url())
@@ -2073,20 +2073,16 @@ async def test_catalog_foreign_key_triggers_pass_tiger_preflight_user_triggers_r
                     "generation_id uuid NOT NULL REFERENCES hp_snapshot_retention.generation(generation_id))"
                 )
             )
+            await connection.execute(
+                text("CREATE UNLOGGED TABLE hp_snapshot_retention.tiger_captured_epoch (epoch_id uuid PRIMARY KEY)")
+            )
         async with AsyncSession(engine) as session, session.begin():
             for relation in (held._GENERATION, held._CURRENT):
                 selected = await held._protected_relation(session, relation, catalog=True)
                 assert (selected["schema_name"], selected["relation_name"]) == tuple(relation.split("."))
-        async with engine.begin() as connection:
-            await connection.execute(
-                text(
-                    "CREATE TRIGGER user_guard AFTER INSERT ON hp_snapshot_retention.generation "
-                    "FOR EACH STATEMENT EXECUTE FUNCTION suppress_redundant_updates_trigger()"
-                )
-            )
         with pytest.raises(RuntimeError, match="protected TIGER input changed"):
             async with AsyncSession(engine) as session, session.begin():
-                await held._protected_relation(session, held._GENERATION, catalog=True)
+                await held._protected_relation(session, held._CAPTURE, catalog=True)
     finally:
         async with engine.begin() as connection:
             await connection.execute(text("DROP SCHEMA IF EXISTS hp_snapshot_retention CASCADE"))

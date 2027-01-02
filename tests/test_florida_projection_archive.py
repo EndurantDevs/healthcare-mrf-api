@@ -3,7 +3,7 @@
 
 import importlib
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -23,8 +23,8 @@ def _run(publication="atomic_table_swap"):
         "jurisdiction": "FL",
         "schema_version": "provider-profile/v1",
         "status": "completed",
-        "started_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
-        "finished_at": datetime(2026, 1, 2, tzinfo=timezone.utc),
+        "started_at": datetime(2026, 1, 1, tzinfo=UTC),
+        "finished_at": datetime(2026, 1, 2, tzinfo=UTC),
         "error": None,
         "source_manifest": {"sources": ["profile_master"]},
         "metrics": {
@@ -313,3 +313,40 @@ async def test_cutover_stage_drops_role_grants_and_replays_only_non_owner_grants
     assert 'REVOKE ALL ON TABLE "mrf"."projection_stage" FROM "reader"' in statements
     assert 'GRANT SELECT ON TABLE "mrf"."projection_stage" TO "reader" WITH GRANT OPTION' in statements
     assert not any('"owner"' in statement for statement in statements)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape_valid", [True, False, None])
+async def test_named_projection_seal_checks_persistent_heap_shape(shape_valid):
+    from process import florida_projection_named_source as named
+
+    session = SimpleNamespace(scalar=AsyncMock(return_value=shape_valid), execute=AsyncMock())
+    if shape_valid:
+        assert await named.named_projection_seal(session, "mrf", "provider_profile_projection") == {
+            "schema": "mrf",
+            "table_name": "provider_profile_projection",
+        }
+        assert str(session.execute.await_args.args[0]) == 'SELECT * FROM "mrf"."provider_profile_projection" LIMIT 0'
+    else:
+        with pytest.raises(archive.FloridaProjectionArchiveError, match="shape differs"):
+            await named.named_projection_seal(session, "mrf", "provider_profile_projection")
+        session.execute.assert_not_awaited()
+    shape_sql = str(session.scalar.await_args.args[0])
+    assert "c.relkind='r'" in shape_sql and "c.relpersistence='p'" in shape_sql and "NOT c.relispartition" in shape_sql
+    assert not any(token in shape_sql for token in ("relrowsecurity", "relforcerowsecurity", "pg_inherits"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column_grants", [0, 1])
+async def test_live_projection_security_checks_owner_and_column_grants(column_grants):
+    row = {"relowner": 42, "column_grants": column_grants}
+    result = SimpleNamespace(mappings=lambda: SimpleNamespace(one=lambda: row))
+    session = SimpleNamespace(execute=AsyncMock(return_value=result))
+    if column_grants == 0:
+        assert await archive._live_projection_security(session, 99) == row
+    else:
+        with pytest.raises(archive.FloridaProjectionArchiveError, match="security cannot be copied"):
+            await archive._live_projection_security(session, 99)
+    security_sql = str(session.execute.await_args.args[0])
+    assert "c.relowner" in security_sql and "a.attacl IS NOT NULL" in security_sql
+    assert not any(token in security_sql for token in ("relrowsecurity", "relforcerowsecurity", "pg_trigger"))

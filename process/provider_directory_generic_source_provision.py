@@ -159,9 +159,7 @@ async def verify_generic_source_family(connection, policy, *, require_inert=True
         _require(
             relation_by_field["nspname"] == policy.schema
             and relation_by_field["relpersistence"] == "p"
-            and relation_by_field["relkind"] in {"r", "p"}
-            and not relation_by_field["relrowsecurity"]
-            and not relation_by_field["relforcerowsecurity"],
+            and relation_by_field["relkind"] in {"r", "p"},
             "family_custody_changed",
         )
         if require_inert:
@@ -499,8 +497,6 @@ def _require_reader_family(relation_rows, schema, native_control_oids=()):
         _require(
             relation_by_field["nspname"] == schema
             and relation_by_field["relpersistence"] == "p"
-            and not relation_by_field["relrowsecurity"]
-            and not relation_by_field["relforcerowsecurity"]
             and (relation_by_field["inert"] or relation_by_field["oid"] in native_control_oids)
             and relation_by_field["native_checks"]
             and all(

@@ -110,8 +110,7 @@ async def named_projection_seal(session, schema, name):
     require(
         await session.scalar(
             text(
-                "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relrowsecurity "
-                "AND NOT c.relforcerowsecurity AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) "
+                "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition "
                 "FROM pg_class c WHERE c.oid=to_regclass(:relation)"
             ),
             {"relation": _table(schema, name)},

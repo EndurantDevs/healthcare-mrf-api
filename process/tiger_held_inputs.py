@@ -160,22 +160,18 @@ async def _scope(session, value):
 
 
 async def _protected_relation(session, qualified, *, catalog=False):
-    """Read and lock the configured relation; PostgreSQL enforces access.
-
-    Retention catalog tables carry the internal triggers of their existing foreign keys; user triggers still refuse.
-    """
+    """Read and lock the configured persistent standalone table; PostgreSQL enforces access."""
+    del catalog
     await session.execute(text(f"LOCK TABLE ONLY {qualified} IN ACCESS SHARE MODE NOWAIT"))
     relation = (
         (
             await session.execute(
-                text("""SELECT n.nspname AS schema_name,c.relname AS relation_name,
-        c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition
-          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
-          AND NOT EXISTS(SELECT 1 FROM pg_rewrite WHERE ev_class=c.oid)
-          AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=c.oid AND NOT (:catalog AND tgisinternal))
-          AND (NOT :catalog OR NOT EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid)) AS valid
-        FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass(:name)"""),
-                {"name": qualified, "catalog": catalog},
+                text(
+                    "SELECT n.nspname AS schema_name,c.relname AS relation_name,"
+                    "c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AS valid "
+                    "FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=to_regclass(:name)"
+                ),
+                {"name": qualified},
             )
         )
         .mappings()

@@ -87,9 +87,11 @@ def _shape_rows():
 
 
 @pytest.mark.asyncio
-async def test_family_check_runs_no_role_owner_or_acl_proof(monkeypatch):
+async def test_family_check_runs_no_role_owner_acl_or_rls_proof(monkeypatch):
     """Only table shape is checked; PostgreSQL enforces who may read or write the family."""
     rows = _shape_rows()
+    rows[0]["relrowsecurity"] = True
+    rows[0]["relforcerowsecurity"] = True
     for name in ("verify_proof_control", "capture_source_coverage_control", "capture_checkpoint_controls"):
         monkeypatch.setattr(provision, name, AsyncMock())
     connection = SimpleNamespace(fetch=AsyncMock(return_value=rows))
@@ -100,11 +102,16 @@ async def test_family_check_runs_no_role_owner_or_acl_proof(monkeypatch):
         0,
         [],
     )
+    rows[0]["relpersistence"] = "u"
+    with pytest.raises(GenericCandidateError, match="family_custody_changed"):
+        await provision.verify_generic_source_family(connection, _policy())
 
 
 @pytest.mark.asyncio
-async def test_read_family_check_runs_no_role_owner_or_acl_proof():
+async def test_read_family_check_runs_no_role_owner_acl_or_rls_proof():
     rows = _shape_rows()
+    rows[0]["relrowsecurity"] = True
+    rows[0]["relforcerowsecurity"] = True
     connection = SimpleNamespace(fetch=AsyncMock(return_value=rows))
     assert (
         await provision.verify_generic_source_read_family(connection, "source_schema", "source_owner", ("reader",))
@@ -116,7 +123,7 @@ async def test_read_family_check_runs_no_role_owner_or_acl_proof():
         0,
         [],
     )
-    rows[0]["relrowsecurity"] = True
+    rows[0]["relpersistence"] = "u"
     with pytest.raises(GenericCandidateError, match="reader_family_changed"):
         await provision.verify_generic_source_read_family(connection, "source_schema", "source_owner", ("reader",))
 

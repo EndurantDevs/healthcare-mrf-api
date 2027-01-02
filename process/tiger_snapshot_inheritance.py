@@ -15,10 +15,7 @@ _CHILD_SCHEMA = re.compile(r"reference_family_archive_[0-9a-f]{32}\Z")
 
 PARENT_SHAPE_SQL = """
         SELECT count(*)=2 AND bool_and(c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition
-          AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
           AND NOT EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid)
-          AND NOT EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid)
-          AND NOT EXISTS(SELECT 1 FROM pg_rewrite r WHERE r.ev_class=c.oid)
           AND NOT EXISTS(SELECT 1 FROM pg_constraint k WHERE k.conrelid=c.oid AND k.contype NOT IN ('p','n')))
         FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
         JOIN pg_depend d ON d.classid='pg_class'::regclass AND d.objid=c.oid AND d.objsubid=0
@@ -216,8 +213,10 @@ async def _require_exchange_leaf_layout(session, incoming, predecessors):
         await session.execute(text(f"LOCK TABLE ONLY {relation} IN ACCESS SHARE MODE NOWAIT"))
         _require(
             await session.scalar(
-                text("""SELECT relkind='r' AND relpersistence='p' AND NOT relispartition
-            AND NOT relrowsecurity AND NOT relforcerowsecurity FROM pg_class WHERE oid=to_regclass(:name)"""),
+                text(
+                    "SELECT relkind='r' AND relpersistence='p' AND NOT relispartition "
+                    "FROM pg_class WHERE oid=to_regclass(:name)"
+                ),
                 {"name": relation},
             ),
             "child catalog differs",

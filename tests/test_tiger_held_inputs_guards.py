@@ -51,7 +51,7 @@ def _inventory():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ("missing", "shape", None))
-async def test_named_catalog_requires_native_inert_shape_and_read_permission(change):
+async def test_named_catalog_requires_persistent_standalone_shape_and_read_permission(change):
     row_by_field = {
         "schema_name": "hp_snapshot_retention",
         "relation_name": "tiger_captured_epoch",
@@ -67,8 +67,27 @@ async def test_named_catalog_requires_native_inert_shape_and_read_permission(cha
             await held._protected_relation(session, held._CAPTURE, catalog=True)
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     assert statements[0] == f"LOCK TABLE ONLY {held._CAPTURE} IN ACCESS SHARE MODE NOWAIT"
-    assert "pg_rewrite" in statements[1] and "pg_trigger" in statements[1]
-    assert not any(word in statements[1] for word in ("owner", "aclexplode", "pg_roles", "filenode"))
+    assert (
+        "c.relkind='r'" in statements[1]
+        and "c.relpersistence='p'" in statements[1]
+        and "NOT c.relispartition" in statements[1]
+    )
+    assert not any(
+        word in statements[1]
+        for word in (
+            "owner",
+            "aclexplode",
+            "pg_roles",
+            "filenode",
+            "relrowsecurity",
+            "relforcerowsecurity",
+            "pg_rewrite",
+            "pg_trigger",
+            "pg_inherits",
+        )
+    )
+    if change is None:
+        assert statements[2] == f"SELECT * FROM ONLY {held._CAPTURE} LIMIT 0"
 
 
 @pytest.mark.asyncio
