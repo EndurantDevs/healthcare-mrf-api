@@ -2313,7 +2313,7 @@ async def _aiter_compact_serving_records_rust(
     event_queue: queue.Queue[Any] = queue.Queue(
         maxsize=max(_env_int(PTG2_RUST_EVENT_QUEUE_ENV, PTG2_DEFAULT_RUST_EVENT_QUEUE), 1)
     )
-    sentinel = object()
+    sentinel_marker = object()
     reader_stop = threading.Event()
     event_ready = asyncio.Event()
     event_loop = asyncio.get_running_loop()
@@ -2350,7 +2350,7 @@ async def _aiter_compact_serving_records_rust(
         except BaseException as exc:
             has_enqueued_reader_event(exc)
         finally:
-            has_enqueued_reader_event(sentinel)
+            has_enqueued_reader_event(sentinel_marker)
             notify_event_ready()
 
     caller_context = contextvars.copy_context()
@@ -2398,7 +2398,7 @@ async def _aiter_compact_serving_records_rust(
             except queue.Empty:
                 await event_ready.wait()
                 continue
-            if scanner_event is sentinel:
+            if scanner_event is sentinel_marker:
                 is_reader_complete = True
                 break
             if isinstance(scanner_event, BaseException):

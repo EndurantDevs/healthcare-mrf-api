@@ -366,14 +366,14 @@ async def test_snapshot_publish_passes_bundles_and_key_map_to_native_bridge(
                 "source_shard_id": bundle.shard_id,
             }
         )
-    sentinel = object()
+    sentinel_marker = object()
     observed_call_map: dict[str, Any] = {}
 
     async def native_bridge(*, shards, provider_set_key_map_path, output_directory):
         observed_call_map["shards"] = shards
         observed_call_map["provider_set_key_map_path"] = provider_set_key_map_path
         observed_call_map["output_directory"] = output_directory
-        return sentinel
+        return sentinel_marker
 
     monkeypatch.setattr(
         ptg2_shared_snapshot_publish,
@@ -387,7 +387,7 @@ async def test_snapshot_publish_passes_bundles_and_key_map_to_native_bridge(
         work_directory=tmp_path,
     )
 
-    assert native_conversion_result is sentinel
+    assert native_conversion_result is sentinel_marker
     assert isinstance(observed_call_map["shards"], tuple)
     assert len(observed_call_map["shards"]) == 1
     assert observed_call_map["shards"][0].shard_id == bundle.shard_id

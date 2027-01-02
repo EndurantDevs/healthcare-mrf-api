@@ -163,8 +163,8 @@ def test_declarative_classify_hosting_platform_rules(url: str | None, expected: 
 def test_discovery_override_and_logger_route_through_facade(monkeypatch: pytest.MonkeyPatch) -> None:
     assert discovery_logger() is logging.getLogger("process.mrf_source_discovery")
 
-    sentinel = object()
-    assert discovery_override("_nonexistent_override_for_test", sentinel) is sentinel
+    sentinel_marker = object()
+    assert discovery_override("_nonexistent_override_for_test", sentinel_marker) is sentinel_marker
 
     custom_now = dt.datetime(2026, 5, 1, 12, 0, 0)
     monkeypatch.setattr(facade, "_utc_now", lambda: custom_now)

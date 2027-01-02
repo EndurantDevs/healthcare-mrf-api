@@ -43,8 +43,8 @@ def _logged(failure, caplog):
     record = caplog.records[-1]
     rendered = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s").format(record)
     assert not record.exc_info and not record.stack_info
-    for sentinel in ("credential-sentinel", "sql-sentinel", "parameter-sentinel"):
-        assert sentinel not in rendered
+    for sentinel_marker in ("credential-sentinel", "sql-sentinel", "parameter-sentinel"):
+        assert sentinel_marker not in rendered
     return json.loads(record.getMessage().partition(" failed ")[2]), rendered
 
 

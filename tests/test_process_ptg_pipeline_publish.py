@@ -91,11 +91,11 @@ def test_facade_reexports_match_extracted_symbol_identity() -> None:
 
 def test_publish_override_forwards_facade_constants_and_helpers(monkeypatch) -> None:
     """Monkeypatching constants and internal helpers on the facade propagates into extracted modules."""
-    sentinel = object()
+    sentinel_marker = object()
     monkeypatch.setattr(facade, "_V4_DICTIONARY_MAX_ESTIMATED_ROW_WORK_BYTES", 64 * 1024)
     with pytest.raises(RuntimeError, match="row-work budget is invalid"):
         models._V4DictionaryBatchSizer(estimated_row_bytes=1)
-    assert compat.publish_override("nonexistent_override_probe", sentinel) is sentinel
+    assert compat.publish_override("nonexistent_override_probe", sentinel_marker) is sentinel_marker
 
     header_calls: list[dict[str, Any]] = []
 

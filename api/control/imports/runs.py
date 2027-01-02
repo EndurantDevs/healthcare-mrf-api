@@ -354,7 +354,7 @@ def _encode_import_run_cursor(created_at: dt.datetime | None, run_id: str) -> st
 def _decode_import_run_cursor(cursor: str) -> tuple[dt.datetime, str]:
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
-        cursor_fields = json.loads(base64.urlsafe_b64decode(padded.encode()).decode())
+        cursor_fields = json.loads(base64.b64decode(padded.encode(), altchars=b"-_", validate=True).decode())
         created_at = dt.datetime.fromisoformat(str(cursor_fields["created_at"]).replace("Z", "+00:00"))
         run_id = str(cursor_fields["run_id"]).strip()
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:

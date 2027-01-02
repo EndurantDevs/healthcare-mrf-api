@@ -5,6 +5,7 @@ import base64
 import json
 
 import pytest
+from sanic.exceptions import InvalidUsage
 
 from api.provider_geo_cursor import carried_cursor_total, decode_nearby_cursor, encode_nearby_cursor
 
@@ -30,8 +31,11 @@ def test_cursor_carries_counted_total():
 
 
 def test_cursor_without_total_recounts():
-    assert carried_cursor_total(encode_nearby_cursor("scope", 12.5, 1112223334, ADDRESS_KEY), PINNED) is None
+    cursor = encode_nearby_cursor("scope", 12.5, 1112223334, ADDRESS_KEY)
+    assert carried_cursor_total(cursor, PINNED) is None
     assert carried_cursor_total("not a cursor", PINNED) is None
+    with pytest.raises(InvalidUsage):
+        decode_nearby_cursor(cursor + "!", "scope")
 
 
 @pytest.mark.parametrize("carried", [["7", "x"], [-1, "x"], [True, "x"], [2**53, "x"], [7], 7, None])

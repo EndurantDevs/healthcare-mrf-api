@@ -41,7 +41,7 @@ forbidden.
 
 Python is measured with Coverage.py 7.16.0 across `main.py`, `api/`, `db/`,
 `process/`, `public_evidence/`, and `service/`. The PTG2 scanner is measured
-with cargo-llvm-cov 0.8.7 across all targets with its Python bridge enabled.
+with cargo-llvm-cov 0.9.4 across all targets with its Python bridge enabled.
 LLVM reports no instrumented branch metric for the scanner, so Rust retains
 line, function, and region ratio floors.
 

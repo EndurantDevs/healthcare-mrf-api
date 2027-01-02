@@ -86,18 +86,18 @@ async def test_facade_resolves_default_database(monkeypatch):
         "process.provider_directory_fhir_manual_catalog.reviewed_manual_census_source_id",
         lambda: "source-a",
     )
-    sentinel = object()
+    sentinel_marker = object()
     observed_calls = []
 
     async def sync(database, expected_source_id):
         observed_calls.append((database, expected_source_id))
         return ReviewedSubsetTerminalDispositionResult(disposed=False)
 
-    monkeypatch.setattr("db.connection.db", sentinel)
+    monkeypatch.setattr("db.connection.db", sentinel_marker)
     monkeypatch.setattr(facade, "sync_reviewed_subset_terminal_disposition_transaction", sync)
     result = await facade.dispose_reviewed_subset_census_drift_root()
     assert result.is_already_applied is True
-    assert observed_calls == [(sentinel, "source-a")]
+    assert observed_calls == [(sentinel_marker, "source-a")]
 
 
 @pytest.mark.parametrize(

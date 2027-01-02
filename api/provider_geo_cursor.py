@@ -26,7 +26,8 @@ def _cursor_payload(raw: str) -> dict[str, Any]:
     value = str(raw or "").strip()
     if not value or len(value) > 2048:
         raise ValueError("invalid cursor length")
-    return json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+    padded = value + "=" * (-len(value) % 4)
+    return json.loads(base64.b64decode(padded, altchars=b"-_", validate=True))
 
 
 def encode_nearby_cursor(

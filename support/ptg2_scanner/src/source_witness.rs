@@ -338,7 +338,7 @@ impl SourceWitnessSampler {
 
     fn add_population(&self, count: u64) -> io::Result<()> {
         io_result(
-            self.population.fetch_update(
+            self.population.try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
                 |current| current.checked_add(count),
@@ -429,7 +429,7 @@ impl ProviderWitnessSampler {
 
     fn add_population(&self, count: u64) -> io::Result<()> {
         io_result(
-            self.population.fetch_update(
+            self.population.try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
                 |current| current.checked_add(count),
@@ -1270,7 +1270,7 @@ impl SourceWitnessCollector {
         occurrence_count: u64,
     ) -> io::Result<()> {
         io_result(
-            self.rate_rows.fetch_update(
+            self.rate_rows.try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
                 |current| current.checked_add(rate_rows),
@@ -1279,7 +1279,7 @@ impl SourceWitnessCollector {
             "source witness rate-row population overflow",
         )?;
         io_result(
-            self.unqueryable_rate_rows.fetch_update(
+            self.unqueryable_rate_rows.try_update(
                 AtomicOrdering::Relaxed,
                 AtomicOrdering::Relaxed,
                 |current| current.checked_add(unqueryable_rate_rows),

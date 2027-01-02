@@ -86,13 +86,13 @@ def _generic_copy_state(campaign_item, campaign_plan):
     }
 
 
-def _assert_inert_locator(inert_locator, live_locator, sentinel: str) -> None:
+def _assert_inert_locator(inert_locator, live_locator, sentinel_marker: str) -> None:
     assert inert_locator is not live_locator
     assert not hasattr(inert_locator, "reveal")
     assert not hasattr(inert_locator, "open")
     assert not hasattr(inert_locator, "_open_for_owner")
-    assert sentinel not in repr(inert_locator)
-    assert sentinel not in str(inert_locator)
+    assert sentinel_marker not in repr(inert_locator)
+    assert sentinel_marker not in str(inert_locator)
 
 
 @pytest.mark.parametrize(
@@ -117,8 +117,8 @@ def test_private_locator_rejects_unbounded_or_invalid_values(
 
 
 def test_generic_copies_and_serialization_hold_only_inert_snapshots() -> None:
-    sentinel = "never-copy-cursor-token-9d6d"
-    raw_locator = f"https://example.invalid/fhir?_cursor={sentinel}"
+    sentinel_marker = "never-copy-cursor-token-9d6d"
+    raw_locator = f"https://example.invalid/fhir?_cursor={sentinel_marker}"
     campaign_item = _campaign_item("private-copy", source_locator=raw_locator)
     campaign_plan = _campaign_plan(campaign_item)
     live_locator = campaign_item.source_locator
@@ -136,11 +136,11 @@ def test_generic_copies_and_serialization_hold_only_inert_snapshots() -> None:
         copy_state["restored_plan"].items[0].source_locator,
     )
     for inert_locator in inert_locators:
-        _assert_inert_locator(inert_locator, live_locator, sentinel)
+        _assert_inert_locator(inert_locator, live_locator, sentinel_marker)
     first_inert_locator = inert_locators[0]
     assert copy.copy(first_inert_locator) is first_inert_locator
     assert copy.deepcopy(first_inert_locator) is first_inert_locator
-    assert sentinel.encode("utf-8") not in copy_state["serialized_plan"]
+    assert sentinel_marker.encode("utf-8") not in copy_state["serialized_plan"]
     for copied_item in (
         copy_state["copied_item"],
         copy_state["deep_copied_item"],
@@ -154,8 +154,8 @@ def test_generic_copies_and_serialization_hold_only_inert_snapshots() -> None:
 
 
 def test_live_locator_is_private_owner_bound_and_log_safe(caplog) -> None:
-    sentinel = "never-log-cursor-token-713f"
-    raw_locator = f"https://example.invalid/fhir?_cursor={sentinel}"
+    sentinel_marker = "never-log-cursor-token-713f"
+    raw_locator = f"https://example.invalid/fhir?_cursor={sentinel_marker}"
     campaign_item = _campaign_item("private-log", source_locator=raw_locator)
     campaign_plan = _campaign_plan(campaign_item)
     live_locator = campaign_item.source_locator
@@ -164,9 +164,7 @@ def test_live_locator_is_private_owner_bound_and_log_safe(caplog) -> None:
         live_locator.changed = True
     logger = logging.getLogger("retained-private-locator-test")
     with caplog.at_level(logging.WARNING, logger=logger.name):
-        logger.warning(
-            "item=%r plan=%r locator=%s", campaign_item, campaign_plan, live_locator
-        )
+        logger.warning("item=%r plan=%r locator=%s", campaign_item, campaign_plan, live_locator)
     safe_rendering = "".join(
         (
             repr(campaign_item),
@@ -177,8 +175,8 @@ def test_live_locator_is_private_owner_bound_and_log_safe(caplog) -> None:
             str(live_locator),
         )
     )
-    assert sentinel not in safe_rendering
-    assert sentinel not in caplog.text
+    assert sentinel_marker not in safe_rendering
+    assert sentinel_marker not in caplog.text
     forged_item = _campaign_item(
         "private-forged",
         source_locator="https://example.invalid/fhir?page=forged",

@@ -529,7 +529,7 @@ def test_installed_printable_unicode_matches_current_python_provenance(native_va
 @pytest.mark.parametrize("field", ["evidence_ref", "source_record_key"])
 @pytest.mark.parametrize(
     "scalar",
-    ["\u200d", "\u2028", "\ue000", "\u0380", "\u00a0", "\u088f"],
+    ["\u200d", "\u2028", "\ue000", "\u0380", "\u00a0", "\u0558"],
     ids=["format", "line-separator", "private-use", "unassigned", "nonbreaking-space", "unicode-version-gap"],
 )
 def test_installed_python_printability_gate_covers_even_review_rows(native_validate, field, scalar):

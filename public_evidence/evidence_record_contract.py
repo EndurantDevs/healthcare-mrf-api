@@ -4,13 +4,12 @@
 from __future__ import annotations
 
 import hmac
+import unicodedata
 from types import MappingProxyType
 from typing import Any, Mapping, NamedTuple, TypeAlias
-import unicodedata
 
 from public_evidence.evidence_record_policies import (
     ENTITY_ADDRESS_POLICIES,
-    EvidenceRecordAuthorityState,
     NPI_ENTITY_TYPES,
     NPI_ENUMERATION_RELATIONSHIP,
     NPI_ENUMERATION_SOURCE_KIND,
@@ -20,6 +19,7 @@ from public_evidence.evidence_record_policies import (
     RECORD_VARIANT_FIELDS,
     TAX_IDENTITY_NAME_POLICIES,
     TAX_IDENTITY_RELATIONSHIP_POLICIES,
+    EvidenceRecordAuthorityState,
     _fixed_authority_state,
     _normalized_record_input,
     _required_optional_reference,
@@ -43,8 +43,8 @@ from public_evidence.evidence_record_primitives import (
     _canonical_sha256,
     _derived_ref,
     _fail,
-    _strict_sha256,
     _strict_npi,
+    _strict_sha256,
     _validate_derived_ref,
     validate_canonical_address_evidence,
 )
@@ -55,13 +55,13 @@ from public_evidence.source_release_contract import (
 )
 from public_evidence.source_release_primitives import CanonicalUtcInterval
 
-_NAME_NORMALIZATION_CONTRACT = "unicode_16_0_0_nfkc_whitespace_casefold_sha256_v1"
+_NAME_NORMALIZATION_CONTRACT = "unicode_17_0_0_nfkc_whitespace_casefold_sha256_v1"
 
 
 def _strict_name(value: object) -> tuple[str, str]:
     if type(value) is not str or not 1 <= len(value) <= 256:
         raise _fail()
-    if unicodedata.unidata_version != "16.0.0":
+    if unicodedata.unidata_version != "17.0.0":
         raise _fail()
     normalized = " ".join(unicodedata.normalize("NFKC", value).split())
     if not normalized or len(normalized.encode("utf-8")) > 512:
@@ -168,9 +168,7 @@ def _relationship_evidence(
     record_fields: Mapping[str, object],
 ) -> TaxIdentityRelationshipEvidence:
     relationship = record_fields["relationship_class"]
-    if type(relationship) is not str or relationship not in (
-        TAX_IDENTITY_RELATIONSHIP_POLICIES
-    ):
+    if type(relationship) is not str or relationship not in (TAX_IDENTITY_RELATIONSHIP_POLICIES):
         raise _fail()
     policy = TAX_IDENTITY_RELATIONSHIP_POLICIES[relationship]
     identity = validate_opaque_tax_identity(record_fields["tax_identity"])
@@ -220,9 +218,7 @@ def _name_evidence(
         raise _fail()
     policy = TAX_IDENTITY_NAME_POLICIES[relationship]
     identity = validate_opaque_tax_identity(record_fields["tax_identity"])
-    if release.source_kind != policy.source_kind or identity.tin_type not in (
-        policy.tin_types
-    ):
+    if release.source_kind != policy.source_kind or identity.tin_type not in (policy.tin_types):
         raise _fail()
     group = _required_optional_reference(
         release,
@@ -266,9 +262,7 @@ def _enumeration_evidence(
         or state not in NPI_ENUMERATION_STATES
     ):
         raise _fail()
-    return NpiEnumerationEvidence(
-        relationship, _strict_npi(values["npi"]), entity_type, state
-    )
+    return NpiEnumerationEvidence(relationship, _strict_npi(values["npi"]), entity_type, state)
 
 
 def _address_evidence(
@@ -279,10 +273,7 @@ def _address_evidence(
         raise _fail()
     policy = ENTITY_ADDRESS_POLICIES[relationship]
     address = validate_canonical_address_evidence(values["address"])
-    if (
-        release.source_kind != policy.source_kind
-        or address.purpose not in policy.purposes
-    ):
+    if release.source_kind != policy.source_kind or address.purpose not in policy.purposes:
         raise _fail()
     subject_npi = values["subject_npi"]
     source_entity = values["source_entity"]
@@ -294,12 +285,8 @@ def _address_evidence(
     else:
         if subject_npi is not None:
             raise _fail()
-        source_entity = _required_optional_reference(
-            release, source_entity, required=True, entity=True
-        )
-    return EntityAddressEvidence(
-        relationship, subject_npi, source_entity, address, policy.candidate_only
-    )
+        source_entity = _required_optional_reference(release, source_entity, required=True, entity=True)
+    return EntityAddressEvidence(relationship, subject_npi, source_entity, address, policy.candidate_only)
 
 
 def _network_evidence(

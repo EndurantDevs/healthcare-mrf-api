@@ -1238,10 +1238,7 @@ fn has_floor_suffix_blocking_lookahead(text: &str, after_floor_word: usize) -> b
     } else {
         (num_end, ws2)
     };
-    if ws3 > after_opt_ord && match_any_word_ci(text, ws3, FLOOR_WORDS).is_some() {
-        return false;
-    }
-    true
+    !(ws3 > after_opt_ord && match_any_word_ci(text, ws3, FLOOR_WORDS).is_some())
 }
 
 fn match_floor_suffix_at(text: &str, start: usize) -> Option<(usize, usize)> {

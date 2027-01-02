@@ -430,11 +430,11 @@ async def test_overflow_retains_only_bounded_prefix_without_reading_more(source_
 async def test_preexisting_destination_is_never_modified(source_session):
     session = source_session()
     session.destination.mkdir()
-    sentinel = session.destination / "manifest.json"
-    sentinel.write_bytes(b"owned by another attempt")
+    sentinel_marker = session.destination / "manifest.json"
+    sentinel_marker.write_bytes(b"owned by another attempt")
     with pytest.raises(FileExistsError):
         await _acquire(session)
-    assert sentinel.read_bytes() == b"owned by another attempt" and session.requests == []
+    assert sentinel_marker.read_bytes() == b"owned by another attempt" and session.requests == []
 
 
 async def test_symlink_destination_is_rejected_before_transport(source_session, tmp_path):

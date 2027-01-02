@@ -52,22 +52,22 @@ async def collection_transport(profile_transport, monkeypatch):
         return await original_pin(*args, **kwargs)
 
     monkeypatch.setattr(serving_read, "read_published_api_pin", observe_pin)
-    sentinel = object()
+    sentinel_marker = object()
 
     @context.app.middleware("request")
     async def remember_request(request):
-        request.ctx.sa_session = sentinel
+        request.ctx.sa_session = sentinel_marker
         requests.append(request)
 
     @context.app.middleware("response")
     async def verify_restored_request(request, reply):
-        assert request.ctx.sa_session is sentinel
+        assert request.ctx.sa_session is sentinel_marker
 
     context.writer_statements.clear()
     context.statements.clear()
     context.transactions.clear()
     async with fixture_zcta5(context.fixture.connection):
-        yield SimpleNamespace(context=context, requests=requests, pins=pins, sentinel=sentinel)
+        yield SimpleNamespace(context=context, requests=requests, pins=pins, sentinel=sentinel_marker)
 
 
 def _query(kind):

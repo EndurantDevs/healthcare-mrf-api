@@ -183,8 +183,10 @@ async def require_direct_stage_intact(session, family_id: int) -> None:
     """Fail closed if unlogged direct staging tables were truncated by crash recovery."""
     schema_sql = _DIALECT.identifier_preparer.quote_schema(snapshot_schema(family_id))
     await staging._prepare_statement(session)
-    sentinel = await session.scalar(text(f"SELECT id FROM {schema_sql}.{DIRECT_VOLATILE_GUARD_TABLE} WHERE id = 1"))
-    if sentinel != 1:
+    sentinel_marker = await session.scalar(
+        text(f"SELECT id FROM {schema_sql}.{DIRECT_VOLATILE_GUARD_TABLE} WHERE id = 1")
+    )
+    if sentinel_marker != 1:
         raise CandidateRunnerError("direct staging unlogged state was lost after crash recovery")
 
 

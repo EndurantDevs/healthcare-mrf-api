@@ -612,19 +612,19 @@ async def _ordinary_initial_target_rows(database):
 
 async def _ordinary_initial_rollback(monkeypatch, ordinary, task_by_field, run_id):
     original = fhir._apply_locked_provider_directory_artifact_bundle
-    sentinel = RuntimeError("synthetic initial cutover rollback")
+    sentinel_marker = RuntimeError("synthetic initial cutover rollback")
 
     async def fail_after_cutover(*args, **kwargs):
         await original(*args, **kwargs)
         assert await ordinary.scalar("SELECT count(*) FROM mrf.provider_directory_profile_initial_receipt") == 1
         assert await ordinary.scalar("SELECT count(*) FROM mrf.provider_directory_profile_serving_generation") == 1
-        raise sentinel
+        raise sentinel_marker
 
     with monkeypatch.context() as failure:
         failure.setattr(fhir, "_apply_locked_provider_directory_artifact_bundle", fail_after_cutover)
         with pytest.raises(RuntimeError, match="synthetic initial cutover rollback") as raised:
             await fhir.process_data({"context": {}, "control_run_id": run_id}, task_by_field)
-        assert raised.value is sentinel
+        assert raised.value is sentinel_marker
 
 
 async def _ordinary_initial_reader_fence(monkeypatch, ordinary, task_by_field, run_id, record_property):

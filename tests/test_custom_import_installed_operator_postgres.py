@@ -131,7 +131,7 @@ def _compile_installed_process(installed: Path) -> None:
 def installed_application(tmp_path_factory):
     if not os.getenv(POSTGRES_DSN_ENV):
         pytest.skip(f"set {POSTGRES_DSN_ENV} for the PostgreSQL proof")
-    assert sys.version_info[:2] == (3, 14)
+    assert sys.version_info[:2] == (3, 15)
     assert make_url(os.environ[POSTGRES_DSN_ENV]).host in {"127.0.0.1", "localhost", "::1"}
     temporary = tmp_path_factory.mktemp("installed-custom-import")
     try:

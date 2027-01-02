@@ -88,10 +88,10 @@ def test_generic_successor_and_mixed_or_nested_custody_do_not_gain_authority():
 )
 def test_permanent_generic_sentinel_requires_every_edge_field_null(field):
     source = pin(retained())
-    sentinel = _sentinel(source)
-    facts._validate_fhir_fact(sentinel, source)
+    sentinel_marker = _sentinel(source)
+    facts._validate_fhir_fact(sentinel_marker, source)
     with pytest.raises(ValueError):
-        facts._validate_fhir_fact({**sentinel, field: "forbidden-edge"}, source)
+        facts._validate_fhir_fact({**sentinel_marker, field: "forbidden-edge"}, source)
 
 
 def test_permanent_generic_omissions_never_map_or_enter_cms():
