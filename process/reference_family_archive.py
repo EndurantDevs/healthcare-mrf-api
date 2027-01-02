@@ -1037,8 +1037,7 @@ async def _relation_oid(session: Any, schema_name: str, table_name: str) -> int 
             "SELECT relation.oid FROM pg_catalog.pg_class AS relation "
             "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid=relation.relnamespace "
             "WHERE namespace.nspname=:schema_name AND relation.relname=:table_name "
-            "AND relation.relkind='r' AND relation.relpersistence='p' "
-            "AND NOT relation.relrowsecurity AND NOT relation.relforcerowsecurity"
+            "AND relation.relkind='r' AND relation.relpersistence='p'"
         ),
         {"schema_name": schema_name, "table_name": table_name},
     )
@@ -1080,9 +1079,7 @@ async def prepare_nucc_native_publication_stage(
     )
     accepted = await session.scalar(
         text(
-            "SELECT relkind='r' AND relpersistence='p' AND NOT relispartition AND NOT relrowsecurity AND NOT relforcerowsecurity "
-            "AND NOT EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=relation.oid OR inhparent=relation.oid) "
-            "AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=relation.oid AND NOT tgisinternal) "
+            "SELECT relkind='r' AND relpersistence='p' AND NOT relispartition AND NOT relhassubclass "
             "AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=relation.oid AND contype NOT IN ('p','n')) AND "
             + predicate
             + "FROM pg_class relation WHERE relation.oid=:oid"
@@ -1171,8 +1168,7 @@ async def _observe_nucc_native_stage(
     oid = await session.scalar(
         text(
             "SELECT oid::bigint FROM pg_catalog.pg_class candidate WHERE oid=to_regclass(:relation) "
-            "AND relkind='r' AND relpersistence='p' AND NOT relispartition AND NOT relrowsecurity AND NOT relforcerowsecurity "
-            "AND NOT EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=candidate.oid OR inhparent=candidate.oid) "
+            "AND relkind='r' AND relpersistence='p' AND NOT relispartition AND NOT relhassubclass "
             "AND NOT EXISTS(SELECT 1 FROM pg_trigger WHERE tgrelid=candidate.oid AND NOT tgisinternal AND tgname IS DISTINCT FROM :hook) "
             "AND NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=candidate.oid AND contype NOT IN ('p','n')) "
             "AND NOT EXISTS(SELECT 1 FROM pg_index WHERE indrelid=candidate.oid AND (NOT indisvalid OR NOT indisready OR NOT indislive))"
@@ -1234,8 +1230,7 @@ async def _require_nucc_retained_physical(
     schema, table = relation["schema_name"], relation["relation_name"]
     safe = await session.scalar(
         text(
-            "SELECT relkind='r' AND relpersistence='p' AND NOT relispartition AND NOT relrowsecurity AND NOT relforcerowsecurity "
-            "AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) "
+            "SELECT relkind='r' AND relpersistence='p' AND NOT relispartition AND NOT relhassubclass "
             "AND NOT EXISTS(SELECT FROM mrf.reference_family_result_generation WHERE serving_schema=:schema AND :name=ANY(serving_relation_names)) "
             "AND (SELECT count(*) FROM pg_index WHERE indrelid=c.oid) BETWEEN 1 AND 16 "
             "AND NOT EXISTS(SELECT FROM pg_index i WHERE i.indrelid=c.oid AND (NOT i.indisvalid OR NOT i.indisready OR NOT i.indislive)) "
@@ -1257,8 +1252,7 @@ async def _require_selected_mrf_catalog(session: Any, relations: AbstractSequenc
         accepted = await session.scalar(
             text("""
             SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition
-              AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
-              AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid)
+              AND NOT c.relhassubclass
               AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_index WHERE indrelid=c.oid AND (NOT indisvalid OR NOT indisready OR NOT indislive))
               AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_constraint WHERE conrelid=c.oid AND contype NOT IN ('p','u','n','c'))
             FROM pg_catalog.pg_class c WHERE c.oid=pg_catalog.to_regclass(:relation)

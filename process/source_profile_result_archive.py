@@ -1291,7 +1291,7 @@ async def capture_ownership(session, importer_id, dataset_id):
         (
             await session.execute(
                 text(
-                    "SELECT c.relname,c.relkind::text,c.relpersistence::text,c.relispartition,c.relrowsecurity,c.relforcerowsecurity, "
+                    "SELECT c.relname,c.relkind::text,c.relpersistence::text,c.relispartition, "
                     "i.relname AS index_table FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
                     "LEFT JOIN pg_index x ON x.indexrelid=c.oid LEFT JOIN pg_class i ON i.oid=x.indrelid WHERE n.nspname=:schema"
                 ),
@@ -1312,8 +1312,6 @@ async def capture_ownership(session, importer_id, dataset_id):
             relation_row["relkind"] == "r"
             and relation_row["relpersistence"] == "p"
             and not relation_row["relispartition"]
-            and not relation_row["relrowsecurity"]
-            and not relation_row["relforcerowsecurity"]
             and relation_row["relname"] in table_names
             or relation_row["relkind"] == "i"
             and relation_row["index_table"] in table_names

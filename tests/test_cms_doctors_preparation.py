@@ -140,3 +140,20 @@ async def test_cutover_wait_spends_one_shared_budget_across_live_tables(monkeypa
     values = [call.args[1]["value"] for call in session.execute.await_args_list]
     # Later live tables wait only for what remains of the 100 ms budget, never less than 1 ms.
     assert int(values[0].removesuffix("ms")) <= 60 and values[1] == "1ms"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_assert_stage_checks_standalone_heap_without_rls_or_pg_inherits(accepted):
+    session = SimpleNamespace(scalar=AsyncMock(return_value=accepted), execute=AsyncMock())
+    if accepted:
+        await preparation._assert_stage(session, "mrf", "doctor_clinician_address_20270102", logged=True)
+        session.execute.assert_awaited_once()
+    else:
+        with pytest.raises(RuntimeError, match="cms_doctors_prepared_stage_changed"):
+            await preparation._assert_stage(session, "mrf", "doctor_clinician_address_20270102", logged=True)
+        session.execute.assert_not_awaited()
+    query = str(session.scalar.await_args.args[0])
+    assert "NOT relispartition" in query and "NOT relhassubclass" in query
+    for forbidden in ("relrowsecurity", "relforcerowsecurity", "pg_inherits"):
+        assert forbidden not in query

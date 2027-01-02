@@ -548,7 +548,7 @@ async def test_native_acquired_backend_guard_and_applied_owner_are_exact(monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_supported", [True, False, None])
 async def test_native_archive_shape_is_checked_by_declared_name(is_supported):
-    """A partitioned, inherited, row-filtered, triggered or rewritten table cannot serve as the archive."""
+    """A partitioned, subclassed, or non-permanent table cannot serve as the archive."""
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
@@ -561,9 +561,18 @@ async def test_native_archive_shape_is_checked_by_declared_name(is_supported):
     query = database.scalar.await_args
     assert database.scalar.await_count == 1
     assert query.kwargs == {"relation": archive._qtable("synthetic_schema", "cms_archive_example")}
-    for shape in ("relispartition", "relrowsecurity", "relforcerowsecurity", "pg_inherits", "pg_trigger", "pg_rewrite"):
+    for shape in ("relkind='r'", "relpersistence='p'", "relispartition", "relhassubclass"):
         assert shape in query.args[0]
-    assert "relowner" not in query.args[0] and "privilege" not in query.args[0]
+    for forbidden in (
+        "relowner",
+        "privilege",
+        "relrowsecurity",
+        "relforcerowsecurity",
+        "pg_inherits",
+        "pg_trigger",
+        "pg_rewrite",
+    ):
+        assert forbidden not in query.args[0]
 
 
 def test_source_header_metadata_preserves_complete_fk_dependency_order():

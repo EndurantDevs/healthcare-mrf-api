@@ -145,9 +145,10 @@ async def test_named_nucc_storage_keeps_read_locks_and_model_validation(monkeypa
     catalog.assert_awaited_once_with(session, (99,))
     statement, parameters = session.scalar.await_args.args
     assert parameters == {"relation": '"mrf"."nucc_taxonomy"'}
-    assert "NOT relrowsecurity" in str(statement) and "NOT indisvalid" in str(statement)
+    assert "NOT relispartition" in str(statement) and "NOT indisvalid" in str(statement)
     assert "contype NOT IN ('p','n')" in str(statement)
-    assert "relowner" not in str(statement) and "pg_has_role" not in str(statement)
+    for forbidden in ("relowner", "pg_has_role", "relrowsecurity", "relforcerowsecurity"):
+        assert forbidden not in str(statement)
 
 
 @pytest.mark.asyncio

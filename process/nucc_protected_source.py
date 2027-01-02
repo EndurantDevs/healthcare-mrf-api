@@ -237,7 +237,7 @@ async def _native_stage_marker(session, ownership):
             await session.execute(
                 text("""SELECT
  CASE WHEN octet_length(obj_description(c.oid,'pg_class'))<=131072 THEN obj_description(c.oid,'pg_class') ELSE NULL END AS marker,
- c.relispartition AS attached,c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AS ordinary
+ c.relispartition AS attached,c.relkind='r' AND c.relpersistence='p' AS ordinary
  FROM pg_class c WHERE c.oid=to_regclass(:relation)"""),
                 {"relation": partition.relation_sql((ownership.schema_name, "nucc_taxonomy"))},
             )

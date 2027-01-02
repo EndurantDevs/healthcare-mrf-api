@@ -462,15 +462,13 @@ async def _heap_custody(session, model, schema, name, *, is_legacy_group=False, 
     safe = await session.scalar(
         text(
             "SELECT relkind='r' AND relpersistence='p' "
-            "AND NOT relispartition AND NOT relrowsecurity AND NOT relforcerowsecurity "
-            "AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) "
+            "AND NOT relispartition AND NOT relhassubclass "
             "AND NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid=c.oid AND "
             "(contype NOT IN ('p','n') OR NOT convalidated OR condeferrable)) "
             "AND NOT EXISTS(SELECT FROM pg_attrdef WHERE adrelid=c.oid) "
             "AND NOT EXISTS(SELECT FROM pg_attribute a JOIN pg_type t ON t.oid=a.atttypid "
             "WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped "
             "AND (a.attgenerated<>'' OR a.attidentity<>'' OR a.attcollation<>t.typcollation)) "
-            "AND NOT EXISTS(SELECT FROM pg_rewrite WHERE ev_class=c.oid) "
             "AND NOT EXISTS(SELECT FROM pg_index i JOIN pg_class idx ON idx.oid=i.indexrelid "
             "JOIN pg_am am ON am.oid=idx.relam WHERE i.indrelid=c.oid AND "
             "(NOT indisvalid OR NOT indisready OR NOT indislive OR indexprs IS NOT NULL "

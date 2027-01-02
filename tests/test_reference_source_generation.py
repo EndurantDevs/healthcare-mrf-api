@@ -104,3 +104,23 @@ async def test_guard_installation_requires_a_matching_post_install_catalog(monke
     assert statements[-1] == (
         'ALTER TABLE "mrf"."geo_zip_census_profile" ENABLE ALWAYS TRIGGER "reference_source_generation_revision_guard"'
     )
+
+
+async def test_guarded_oids_checks_revision_trigger_without_row_security(monkeypatch):
+    captured_queries = []
+
+    async def fake_all(_database, statement, **_params):
+        captured_queries.append(str(statement))
+        return [(41,)]
+
+    monkeypatch.setattr(source_generation.generation, "_all", fake_all)
+    oids = await source_generation._guarded_oids(
+        object(),
+        schema_name="mrf",
+        authority_schema="mrf",
+        relation_names=("geo_zip_census_profile",),
+    )
+    assert oids == (41,)
+    query = captured_queries[0]
+    assert "pg_catalog.pg_trigger" in query and "pg_catalog.pg_inherits" in query
+    assert "relrowsecurity" not in query and "relforcerowsecurity" not in query

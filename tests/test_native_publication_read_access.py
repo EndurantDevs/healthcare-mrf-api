@@ -15,12 +15,8 @@ def _relations():
         dict(
             name=name,
             oid=oid,
-            relowner=19,
-            owned=True,
             relkind="r",
             relpersistence="p",
-            relrowsecurity=False,
-            relforcerowsecurity=False,
         )
         for name, oid in (("current", 41), ("stage", 42))
     ]
@@ -76,15 +72,13 @@ async def test_absent_incumbent_locks_only_successor_and_cannot_invent_grants():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["rls", "kind", "locked_shape", "stage_missing", "transaction"])
+@pytest.mark.parametrize("change", ["unlogged", "kind", "locked_shape", "stage_missing", "transaction"])
 async def test_changed_custody_or_identity_refuses_before_any_grant(change):
     before = _relations()
     after = deepcopy(before)
     match change:
-        case "owner":
-            before[0]["owned"] = False
-        case "rls":
-            before[0]["relrowsecurity"] = True
+        case "unlogged":
+            before[0]["relpersistence"] = "u"
         case "kind":
             before[0]["relkind"] = "v"
         case "locked_shape":
@@ -99,6 +93,10 @@ async def test_changed_custody_or_identity_refuses_before_any_grant(change):
     with pytest.raises(RuntimeError, match="publication_read_access"):
         await access.preserve_publication_reads(native, schema="sample", live_table="current", stage_table="stage")
     assert not any(call.args[0].startswith("GRANT") for call in native.execute.await_args_list)
+    for forbidden in ("relowner", "relrowsecurity", "relforcerowsecurity", "pg_inherits"):
+        assert forbidden not in access._RELATIONS_SQL
+        assert forbidden not in access._CROSS_RELATIONS_SQL
+    assert "c.relhassubclass" in access._CROSS_RELATIONS_SQL
 
 
 @pytest.mark.asyncio
@@ -113,7 +111,7 @@ async def test_changed_custody_or_identity_refuses_before_any_grant(change):
 async def test_foreign_grantors_or_writer_grants_cannot_be_replayed(changes):
     native = SimpleNamespace(execute=AsyncMock())
     with pytest.raises(RuntimeError, match="grant_changed"):
-        await access._replay_reads(native, '"sample"."stage"', 19, [dict(_grant(), **changes)])
+        await access._replay_reads(native, '"sample"."stage"', [dict(_grant(), **changes)])
     native.execute.assert_not_awaited()
 
 
@@ -306,7 +304,7 @@ async def test_postgresql_authorization_failure_aborts_before_read_grants():
 @pytest.mark.asyncio
 async def test_native_read_replay_trusts_its_own_grants():
     native = SimpleNamespace(execute=AsyncMock(), fetch=AsyncMock(return_value=[]))
-    await access._replay_reads(native, '"sample"."stage"', 19, [_grant()])
+    await access._replay_reads(native, '"sample"."stage"', [_grant()])
     assert native.fetch.await_count == 1  # clears candidate reads; no re-read after granting
     assert native.execute.await_args_list[-1].args[0].startswith("GRANT SELECT")
 

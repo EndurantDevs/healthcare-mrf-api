@@ -742,3 +742,21 @@ async def test_geo_predecessor_uses_declared_owner_without_live_role_mapping(pro
     observed.session.scalar.assert_not_awaited()
     writer.assert_not_awaited()
     publisher.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_heap_custody_validates_standalone_permanent_heap_without_rls_or_rewrite(monkeypatch):
+    session = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock(return_value=True))
+    shape_check = AsyncMock()
+    monkeypatch.setattr(archive, "_relation_oid", AsyncMock(return_value=81))
+    monkeypatch.setattr(immutable, "_shape", shape_check)
+    model = immutable._models()[0]
+    await immutable._heap_custody(session, model, "mrf", model.__tablename__)
+    shape_check.assert_awaited_once_with(
+        session, model, 81, indexed=True, is_legacy_group=False, is_geo_incumbent=False
+    )
+    query = str(session.scalar.await_args.args[0])
+    for required in ("relkind='r'", "relpersistence='p'", "NOT relispartition", "NOT relhassubclass"):
+        assert required in query
+    for forbidden in ("relrowsecurity", "relforcerowsecurity", "pg_inherits", "pg_rewrite"):
+        assert forbidden not in query

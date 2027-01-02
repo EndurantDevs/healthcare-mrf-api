@@ -737,11 +737,11 @@ def _assert_npi_generation_published(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("corruption", ("transaction", "rls", "stage_missing"))
+@pytest.mark.parametrize("corruption", ("transaction", "unlogged", "stage_missing"))
 async def test_npi_rotation_refuses_unproven_reader_preservation(npi_module, corruption):
     connection = _ShutdownRawConnection({"npi_20251108": 1})
-    if corruption == "rls":
-        connection.read_relation_overrides["npi"] = {"relrowsecurity": True}
+    if corruption == "unlogged":
+        connection.read_relation_overrides["npi"] = {"relpersistence": "u"}
     elif corruption == "stage_missing":
         connection.read_relation_overrides["npi_20251108"] = {"oid": None}
 
