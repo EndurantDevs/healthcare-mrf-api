@@ -1369,6 +1369,36 @@ async def _lock_address_publications(directory, database, expected):
 
 
 @asynccontextmanager
+async def active_dataset_fence(directory, fence, database):
+    """Fence additive archive mutations without requiring publisher UPDATE rights on ordinary workers."""
+    if not fence.datasets or is_fence_held(directory, fence, database):
+        yield
+        return
+    admission = current(directory)
+    require_output(
+        admission is not None and desired_fence_hash(fence) == admission.fence_hash,
+        "rest_artifact_scope_changed",
+    )
+    if admission.factory is None and any(
+        directory.is_uhc_flex_profile_source(dataset.source_id) for dataset in fence.datasets
+    ):
+        await directory.lock_uhc_flex_profile_publication(database)
+    await _lock_ordinary_controls(directory, fence, database)
+    if admission.factory is None:
+        await _verify_header(directory, fence, database, for_update=False)
+        await replacement.verify_locked(directory, fence, database)
+        yield
+        current(directory)
+        await _verify_header(directory, fence, database, for_update=False)
+        return
+    async with admission.factory.artifact_fence(database) as executor:
+        await _verify_header(directory, fence, executor, for_update=True)
+        await replacement.verify_locked(directory, fence, database)
+        yield
+        current(directory)
+
+
+@asynccontextmanager
 async def terminal_fence(directory):
     """Authenticate Source before commit; keep ordinary-owned locks until settlement."""
     admission = current(directory)

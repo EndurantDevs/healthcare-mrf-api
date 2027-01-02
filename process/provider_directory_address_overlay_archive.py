@@ -68,9 +68,29 @@ async def _stage_missing_addresses(fhir, stage_ref, archive_ref, missing_ref):
     return fhir._coerce_rowcount(await fhir.db.status(statement))
 
 
+async def _has_archive_write_privileges(fhir, schema):
+    """Require effective INSERT and UPDATE privileges on the archive before staging."""
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+
+    if not overlay_alias_fast._uses_real_database(fhir):
+        return True
+    archive_ref = fhir._qt(schema, ARCHIVE_TABLE)
+    return bool(
+        await fhir.db.scalar(
+            "SELECT COALESCE(has_table_privilege(current_user, to_regclass(:archive_ref), 'INSERT'), false) "
+            "AND COALESCE(has_table_privilege(current_user, to_regclass(:archive_ref), 'UPDATE'), false);",
+            archive_ref=archive_ref,
+        )
+    )
+
+
 async def archive_missing(fhir, schema, stage_ref):
     """Add the stage's keyed addresses the archive lacks, for every source in the stage."""
-    if not _is_archive_writable(fhir) or not await fhir._is_table_present(schema, ARCHIVE_TABLE):
+    if (
+        not _is_archive_writable(fhir)
+        or not await fhir._is_table_present(schema, ARCHIVE_TABLE)
+        or not await _has_archive_write_privileges(fhir, schema)
+    ):
         return {"skipped": True, "reason": "archive_not_writable"}
     await fhir.overlay_keys.report_step("adding missing addresses to the archive")
     missing_table = fhir._address_overlay_stage_table_name(fhir.overlay_keys._BUILD_SCOPE.get()[0])

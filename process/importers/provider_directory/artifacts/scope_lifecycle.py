@@ -103,12 +103,20 @@ def _observe_profile_capacity_wave(*args: Any, **kwargs: Any) -> Any:
 @contextlib.asynccontextmanager
 async def _provider_directory_active_artifact_dataset_transaction() -> AsyncGenerator[None]:
     """Keep endpoint dataset identity stable during additive archive mutation."""
+    from process import provider_directory_generic_source_artifacts as generic_artifacts
+
     fence = monolith_attr("_PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE").get()
     if fence is None:
         yield
         return
-    async with monolith_override("db", db).transaction():
-        await _override(_lock_and_verify_artifact_dataset_fence)(fence, monolith_override("db", db))
+    directory = monolith_module()
+    database = monolith_override("db", db)
+    if generic_artifacts.current(directory) is not None:
+        async with database.transaction(), generic_artifacts.active_dataset_fence(directory, fence, database):
+            yield
+        return
+    async with database.transaction():
+        await _override(_lock_and_verify_artifact_dataset_fence)(fence, database)
         yield
 
 
