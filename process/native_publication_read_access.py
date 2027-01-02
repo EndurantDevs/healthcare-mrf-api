@@ -3,16 +3,13 @@
 
 from db.plan_release_storage import storage_identifier, storage_relation
 
-_RELATIONS_SQL = """SELECT requested.name,c.oid::bigint,c.relowner::bigint,
- c.relkind::text,c.relpersistence::text,
- c.relrowsecurity,c.relforcerowsecurity
+_RELATIONS_SQL = """SELECT requested.name,c.oid::bigint,
+ c.relkind::text,c.relpersistence::text
  FROM unnest($2::text[]) requested(name) LEFT JOIN pg_class c
  ON c.oid=to_regclass(format('%I.%I',$1::text,requested.name)) ORDER BY requested.name"""
-_CROSS_RELATIONS_SQL = """SELECT requested.namespace,requested.name,c.oid::bigint,c.relowner::bigint,
+_CROSS_RELATIONS_SQL = """SELECT requested.namespace,requested.name,c.oid::bigint,
  c.relkind::text,c.relpersistence::text,
-
- c.relrowsecurity,c.relforcerowsecurity,c.relispartition,
- EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) AS inherited
+ c.relispartition,c.relhassubclass AS inherited
  FROM unnest($1::text[],$2::text[]) requested(namespace,name) LEFT JOIN pg_class c
  ON c.oid=to_regclass(format('%I.%I',requested.namespace,requested.name))
  ORDER BY requested.namespace,requested.name"""
@@ -74,12 +71,7 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
     if len(before_relations) != 2 or set(by_name) != set(names) or by_name[stage_table]["oid"] is None:
         raise RuntimeError("publication_read_access_relations_changed")
     for entry in before_relations:
-        if entry["oid"] is not None and (
-            entry["relkind"] not in allowed_kinds
-            or entry["relpersistence"] != "p"
-            or entry["relrowsecurity"]
-            or entry["relforcerowsecurity"]
-        ):
+        if entry["oid"] is not None and (entry["relkind"] not in allowed_kinds or entry["relpersistence"] != "p"):
             raise RuntimeError("publication_read_access_custody_changed")
     relations = ", ".join(storage_relation(schema, entry["name"]) for entry in before_relations if entry["oid"])
     await connection.execute(f"LOCK TABLE {relations} IN ACCESS SHARE MODE NOWAIT")
@@ -88,13 +80,7 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
         set(locked_by_name) != set(names)
         or locked_by_name[stage_table]["oid"] is None
         or any(
-            entry["oid"] is not None
-            and (
-                entry["relkind"] not in allowed_kinds
-                or entry["relpersistence"] != "p"
-                or entry["relrowsecurity"]
-                or entry["relforcerowsecurity"]
-            )
+            entry["oid"] is not None and (entry["relkind"] not in allowed_kinds or entry["relpersistence"] != "p")
             for entry in locked_by_name.values()
         )
     ):
@@ -104,7 +90,7 @@ async def preserve_publication_reads(connection, *, schema, live_table, stage_ta
     stage_ref = storage_relation(schema, stage_table)
     if locked_by_name[stage_table]["relkind"] == "p":
         await _clear_partition_leaf_reads(connection, stage_ref)
-    await _replay_reads(connection, stage_ref, prior["relowner"], grants)
+    await _replay_reads(connection, stage_ref, grants)
 
 
 async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_schema, stage_table):
@@ -125,8 +111,6 @@ async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_
         if entry["oid"] is not None and (
             entry["relkind"] not in allowed_kinds
             or entry["relpersistence"] != "p"
-            or entry["relrowsecurity"]
-            or entry["relforcerowsecurity"]
             or entry["relispartition"]
             or (entry["inherited"] and not (is_partition_allowed and entry["relkind"] == "p"))
         ):
@@ -146,8 +130,6 @@ async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_
             and (
                 entry["relkind"] not in allowed_kinds
                 or entry["relpersistence"] != "p"
-                or entry["relrowsecurity"]
-                or entry["relforcerowsecurity"]
                 or entry["relispartition"]
                 or (entry["inherited"] and not (is_partition_allowed and entry["relkind"] == "p"))
             )
@@ -160,7 +142,7 @@ async def _preserve_cross_schema_reads(connection, *, schema, live_table, stage_
     stage_ref = storage_relation(stage_schema, stage_table)
     if locked_by_identity[stage_schema, stage_table]["relkind"] == "p":
         await _clear_partition_leaf_reads(connection, stage_ref)
-    await _replay_reads(connection, stage_ref, prior["relowner"], grants)
+    await _replay_reads(connection, stage_ref, grants)
 
 
 async def _clear_read_grants(connection, target):
@@ -178,7 +160,7 @@ async def _clear_read_grants(connection, target):
         )
 
 
-async def _replay_reads(connection, target, owner, grants):
+async def _replay_reads(connection, target, grants):
     statements = []
     for grant in grants:
         column = grant["column_name"]

@@ -111,7 +111,16 @@ def test_catalog_returns_named_pointer_and_member_with_permanent_model_semantics
         parent_index=("mrf", "index_parent_pk"),
         child=("reference_family_archive_" + "a" * 32, "nucc_taxonomy"),
     )
-    for forbidden in ("relowner", "relfilenode", "aclexplode", "pg_has_role", "current_database", "obj_description"):
+    for forbidden in (
+        "relowner",
+        "relfilenode",
+        "aclexplode",
+        "pg_has_role",
+        "current_database",
+        "obj_description",
+        "relrowsecurity",
+        "relforcerowsecurity",
+    ):
         assert forbidden not in native.CATALOG_SQL
 
 

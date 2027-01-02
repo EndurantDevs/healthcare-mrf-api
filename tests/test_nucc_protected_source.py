@@ -1012,3 +1012,24 @@ async def test_legacy_ready_replay_returns_exact_old_body_and_token_without_rewr
     assert stage.marker == before_marker == marker
     assert stage.ownership.relation_names == ("nucc_taxonomy",)
     session.scalar.assert_not_awaited()
+
+
+async def test_native_stage_marker_reads_permanent_heap_without_row_security(monkeypatch):
+    import json
+
+    marker = copying_marker()
+    stage = source.NuccSourceStage.from_wire(marker)
+    row = {
+        "marker": json.dumps(marker, sort_keys=True, separators=(",", ":")),
+        "attached": False,
+        "ordinary": True,
+    }
+    session = SimpleNamespace(
+        execute=AsyncMock(return_value=SimpleNamespace(mappings=lambda: SimpleNamespace(one_or_none=lambda: row)))
+    )
+    monkeypatch.setattr(source.native, "verify_reference_family_stage_ownership", AsyncMock())
+    observed_marker, attached = await source._native_stage_marker(session, stage.ownership)
+    assert observed_marker == marker and attached is False
+    query = str(session.execute.await_args.args[0])
+    assert "c.relkind='r' AND c.relpersistence='p'" in query
+    assert "relrowsecurity" not in query and "relforcerowsecurity" not in query

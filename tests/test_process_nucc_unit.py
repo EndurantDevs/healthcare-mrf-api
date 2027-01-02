@@ -894,3 +894,18 @@ async def test_plain_publication_validates_after_counter_and_freeze_before_termi
             "commit",
         ]
         cleanup.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_require_plain_stage_checks_standalone_heap_and_trigger_without_rls(monkeypatch, nucc_module):
+    session = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock(side_effect=[55, False]))
+    monkeypatch.setattr(nucc_module.native, "_require_nucc_native_columns", AsyncMock())
+    monkeypatch.setattr(nucc_module.native, "require_native_read_catalog", AsyncMock())
+    monkeypatch.setattr(nucc_module.native, "_native_model_copy_driver", AsyncMock(return_value=object()))
+    await nucc_module._require_plain_stage(session, {"schema": "mrf", "name": "nucc_taxonomy_s_abc123"})
+    heap_sql = str(session.scalar.await_args_list[0].args[0])
+    trigger_sql = str(session.scalar.await_args_list[1].args[0])
+    assert "NOT c.relispartition" in heap_sql and "NOT c.relhassubclass" in heap_sql
+    for forbidden in ("relrowsecurity", "relforcerowsecurity", "pg_inherits"):
+        assert forbidden not in heap_sql
+    assert "pg_trigger" in trigger_sql

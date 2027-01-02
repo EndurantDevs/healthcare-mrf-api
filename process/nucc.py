@@ -513,8 +513,7 @@ async def _require_plain_stage(session, stage):
     await session.execute(text(f"LOCK TABLE ONLY {_plain_relation(stage)} IN ACCESS SHARE MODE NOWAIT"))
     address = await session.scalar(
         text("""SELECT c.oid::bigint FROM pg_class c WHERE c.oid=to_regclass(:relation)
- AND c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
- AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid)"""),
+ AND c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relhassubclass"""),
         {"relation": _plain_relation(stage)},
     )
     if type(address) is not int or address <= 0:

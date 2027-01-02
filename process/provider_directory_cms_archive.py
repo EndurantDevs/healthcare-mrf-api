@@ -456,12 +456,10 @@ def is_archive_relation(name):
 
 
 async def _assert_backend_seal(database, schema, name):
-    """Validate native heap shape and inert code by its declared name."""
+    """Validate permanent standalone heap shape by its declared name."""
     safe = await database.scalar(
-        "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity "
-        "AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) "
-        "AND NOT EXISTS(SELECT FROM pg_trigger WHERE tgrelid=c.oid AND NOT tgisinternal) "
-        "AND NOT EXISTS(SELECT FROM pg_rewrite WHERE ev_class=c.oid) FROM pg_class c WHERE c.oid=to_regclass(:relation)",
+        "SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relhassubclass "
+        "FROM pg_class c WHERE c.oid=to_regclass(:relation)",
         relation=_qtable(schema, name),
     )
     if safe is not True:

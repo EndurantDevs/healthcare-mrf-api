@@ -109,8 +109,7 @@ async def _assert_stage(session, schema, stage, *, logged):
     observed = await session.scalar(
         text(
             "SELECT relkind='r' AND relpersistence IN ('p','u') AND NOT relispartition "
-            "AND NOT relrowsecurity AND NOT relforcerowsecurity "
-            "AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) "
+            "AND NOT relhassubclass "
             "AND (:logged IS FALSE OR relpersistence='p') FROM pg_class c WHERE oid=to_regclass(:relation)"
         ),
         {"relation": relation, "logged": logged},

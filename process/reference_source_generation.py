@@ -33,7 +33,6 @@ async def _guarded_oids(database, *, schema_name, authority_schema, relation_nam
                 "AND tgnargs=0 AND tgattr::text='' AND tgqual IS NULL "
                 "AND tgoldtable IS NULL AND tgnewtable IS NULL "
                 "AND relation.relkind='r' AND relation.relpersistence='p' "
-                "AND NOT relation.relrowsecurity AND NOT relation.relforcerowsecurity "
                 "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_inherits "
                 "WHERE inhrelid=relation.oid OR inhparent=relation.oid)"
             ),

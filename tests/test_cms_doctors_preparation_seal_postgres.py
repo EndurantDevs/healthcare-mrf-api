@@ -45,7 +45,7 @@ async def test_each_finalized_table_denies_unprivileged_data_writes(monkeypatch,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["owner", "index", "column_shape", "rls", "rule"])
+@pytest.mark.parametrize("change", ["owner", "index", "column_shape", "unlogged", "subclass", "check_constraint"])
 async def test_changed_named_layout_or_denied_native_ddl_rejects_apply(monkeypatch, change):
     """Require the full model layout and let PostgreSQL authorize actual publication DDL."""
     async with doctors_database(monkeypatch, cms_active=False) as fixture:
@@ -64,7 +64,7 @@ async def test_changed_named_layout_or_denied_native_ddl_rejects_apply(monkeypat
 @asynccontextmanager
 async def _changed_named_storage(fixture, prepared, change):
     relation = f'"{fixture.schema}"."{prepared.stage_relations[0][1]}"'
-    reader, owner = fixture.component.reader, fixture.component.owner
+    _reader, owner = fixture.component.reader, fixture.component.owner
     async with fixture.engine.connect() as admin:
         actor = await admin.scalar(text("SELECT session_user"))
         await admin.rollback()
@@ -78,13 +78,17 @@ async def _changed_named_storage(fixture, prepared, change):
                 f"ALTER TABLE {relation} ADD COLUMN extra text",
                 f"ALTER TABLE {relation} DROP COLUMN extra",
             ),
-            "rls": (
-                f"ALTER TABLE {relation} ENABLE ROW LEVEL SECURITY",
-                f"ALTER TABLE {relation} DISABLE ROW LEVEL SECURITY",
+            "unlogged": (
+                f"ALTER TABLE {relation} SET UNLOGGED",
+                f"ALTER TABLE {relation} SET LOGGED",
             ),
-            "rule": (
-                f"CREATE RULE changed_custody AS ON DELETE TO {relation} DO INSTEAD NOTHING",
-                f"DROP RULE changed_custody ON {relation}",
+            "subclass": (
+                f'CREATE TABLE "{fixture.schema}".extra_custody_child () INHERITS ({relation})',
+                f'DROP TABLE "{fixture.schema}".extra_custody_child',
+            ),
+            "check_constraint": (
+                f"ALTER TABLE {relation} ADD CONSTRAINT extra_custody_check CHECK (npi > 0)",
+                f"ALTER TABLE {relation} DROP CONSTRAINT extra_custody_check",
             ),
         }[change]
         await admin.execute(text(alter))
@@ -93,6 +97,8 @@ async def _changed_named_storage(fixture, prepared, change):
             yield
         finally:
             await admin.execute(text(restore))
+            if change == "subclass":
+                await admin.execute(text(f"ANALYZE {relation}"))
             await admin.commit()
 
 
@@ -103,7 +109,9 @@ async def _assert_storage_rejected(fixture, prepared, change):
                 await preparation.apply_prepared_cms_doctors_generation(prepared)
         assert denied.value.orig.sqlstate == "42501"
     else:
-        reason = "cms_doctors_prepared_stage_changed" if change == "rls" else "cms_doctors_immutable_"
+        reason = (
+            "cms_doctors_prepared_stage_changed" if change in {"unlogged", "subclass"} else "cms_doctors_immutable_"
+        )
         with pytest.raises(RuntimeError, match=reason):
             async with fixture.database.transaction():
                 await preparation.apply_prepared_cms_doctors_generation(prepared)

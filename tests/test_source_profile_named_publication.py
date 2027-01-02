@@ -283,7 +283,7 @@ async def test_named_preparation_propagates_failure_before_freeze(monkeypatch, f
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", [None, "unlogged", "partition", "rls", "force_rls", "extra"])
+@pytest.mark.parametrize("fault", [None, "unlogged", "partition", "extra"])
 async def test_named_stage_still_requires_the_closed_native_model_layout(fault):
     prepared = prepared_result()
     relation_rows = [
@@ -292,8 +292,6 @@ async def test_named_stage_still_requires_the_closed_native_model_layout(fault):
             "relkind": "r",
             "relpersistence": "p",
             "relispartition": False,
-            "relrowsecurity": False,
-            "relforcerowsecurity": False,
             "index_table": None,
         }
         for name in prepared.ownership.relation_names
@@ -301,8 +299,6 @@ async def test_named_stage_still_requires_the_closed_native_model_layout(fault):
     field_by_fault = {
         "unlogged": ("relpersistence", "u"),
         "partition": ("relispartition", True),
-        "rls": ("relrowsecurity", True),
-        "force_rls": ("relforcerowsecurity", True),
     }
     if fault in field_by_fault:
         field, replacement = field_by_fault[fault]
@@ -319,3 +315,5 @@ async def test_named_stage_still_requires_the_closed_native_model_layout(fault):
             await archive.capture_ownership(session, prepared.ownership.importer_id, prepared.ownership.dataset_id)
             == prepared.ownership
         )
+    query = str(session.execute.await_args.args[0])
+    assert "relrowsecurity" not in query and "relforcerowsecurity" not in query

@@ -532,7 +532,7 @@ async def _require_sealed_nucc_storage(session, schema_name, expected_relation_o
     address = await session.scalar(
         text(
             "SELECT oid::bigint FROM pg_class c WHERE oid=to_regclass(:relation) AND relkind IN ('r','p') "
-            "AND relpersistence='p' AND NOT relispartition AND NOT relrowsecurity AND NOT relforcerowsecurity "
+            "AND relpersistence='p' AND NOT relispartition "
             "AND NOT EXISTS(SELECT FROM pg_constraint WHERE conrelid=c.oid AND contype NOT IN ('p','n')) "
             "AND NOT EXISTS(SELECT FROM pg_index WHERE indrelid=c.oid AND (NOT indisvalid OR NOT indisready OR NOT indislive))"
         ),

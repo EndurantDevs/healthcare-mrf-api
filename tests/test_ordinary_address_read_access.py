@@ -107,24 +107,21 @@ def _relations():
         dict(
             name=name,
             oid=oid,
-            relowner=1,
             relkind="r",
             relpersistence="p",
-            relrowsecurity=False,
-            relforcerowsecurity=False,
         )
         for name, oid in (("live", 11), ("stage", 12))
     ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", [None, "rls", "kind", "stage_missing", "missing_lock"])
+@pytest.mark.parametrize("damage", [None, "unlogged", "kind", "stage_missing", "missing_lock"])
 async def test_ordinary_capture_requires_owner_plain_heaps_and_native_locks(monkeypatch, damage):
     from process import reference_family_archive as native
 
     relations = deepcopy(_relations())
-    if damage == "rls":
-        relations[1]["relrowsecurity"] = True
+    if damage == "unlogged":
+        relations[1]["relpersistence"] = "u"
     elif damage == "kind":
         relations[1]["relkind"] = "v"
     elif damage == "stage_missing":
@@ -134,7 +131,7 @@ async def test_ordinary_capture_requires_owner_plain_heaps_and_native_locks(monk
     database = SimpleNamespace(
         _transaction_binding=lambda: SimpleNamespace(session=SimpleNamespace(in_transaction=lambda: True))
     )
-    if damage in {"rls", "kind", "stage_missing"}:
+    if damage in {"unlogged", "kind", "stage_missing"}:
         with pytest.raises(RuntimeError, match="publication_read_access_"):
             await access.prepare_ordinary_read_access(database, "sample", (_swap(),))
     else:

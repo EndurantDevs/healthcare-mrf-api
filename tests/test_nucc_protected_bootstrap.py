@@ -336,3 +336,20 @@ async def test_empty_parent_freeze_precedes_attach_and_propagates_native_denial(
         assert not any(
             statement.startswith(("GRANT INSERT", "GRANT UPDATE", "GRANT DELETE")) for statement in case.statements
         )
+
+
+@pytest.mark.asyncio
+async def test_old_heap_keeps_dependency_checks_without_row_security(monkeypatch):
+    child = deepcopy(parent_catalog()["children"][0]["relation"])
+    child.update(schema="mrf", is_partition=False, bound=None)
+    child["indexes"][0]["parents"] = []
+    session = SimpleNamespace(
+        execute=AsyncMock(),
+        scalar=AsyncMock(side_effect=[404, child, False]),
+    )
+    monkeypatch.setattr(bootstrap, "_legacy_hook", AsyncMock(return_value=None))
+    observed_child, hook = await bootstrap._old_heap(session)
+    assert observed_child == child and hook is None
+    dependency_sql = str(session.scalar.await_args_list[2].args[0])
+    assert "pg_rewrite" in dependency_sql and "pg_inherits" in dependency_sql
+    assert "relrowsecurity" not in dependency_sql and "relforcerowsecurity" not in dependency_sql

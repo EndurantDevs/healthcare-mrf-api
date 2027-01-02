@@ -29,8 +29,7 @@ _RELATION_CATALOG_SQL = """descriptions AS (
  SELECT c.oid,jsonb_build_object('kind',c.relkind::text,'schema',n.nspname,'name',c.relname,
  'persistence',c.relpersistence::text,'is_partition',c.relispartition,
  'bound',pg_get_expr(c.relpartbound,c.oid,false),'options',c.reloptions,
- 'safe',NOT c.relrowsecurity AND NOT c.relforcerowsecurity
- AND NOT EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid=c.oid)
+ 'safe',NOT EXISTS(SELECT FROM pg_trigger t WHERE t.tgrelid=c.oid)
  AND NOT EXISTS(SELECT FROM pg_rewrite r WHERE r.ev_class=c.oid)
  AND NOT EXISTS(SELECT FROM pg_policy p WHERE p.polrelid=c.oid)
  AND NOT EXISTS(SELECT FROM pg_attrdef d WHERE d.adrelid=c.oid)

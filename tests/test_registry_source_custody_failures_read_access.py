@@ -127,7 +127,7 @@ async def test_artifact_read_access_never_grants_on_missing_replaced_or_aliased_
 async def test_reader_replay_requires_plain_heaps_and_both_exclusive_locks(catalog_results, error):
     capability, stage = _publication(incumbent_grants=[_grant("reader")])
     if catalog_results[2] is not True:
-        capability.connection.selected_relations[1]["relrowsecurity"] = True
+        capability.connection.selected_relations[1]["relpersistence"] = "u"
         with pytest.raises(RuntimeError, match="publication_read_access_"):
             await access.preserve_artifact_read_access(capability, (stage,))
     else:

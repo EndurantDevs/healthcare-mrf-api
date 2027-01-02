@@ -215,8 +215,7 @@ async def _old_heap(session):
  OR EXISTS(SELECT FROM pg_constraint WHERE conrelid=:oid AND (contype NOT IN ('p','n') OR NOT convalidated OR condeferrable OR condeferred))
  OR EXISTS(SELECT FROM pg_depend WHERE classid='pg_class'::regclass AND objid=:oid AND refclassid='pg_extension'::regclass)
  OR EXISTS(SELECT FROM pg_policy WHERE polrelid=:oid)
- OR EXISTS(SELECT FROM pg_attrdef WHERE adrelid=:oid)
- OR EXISTS(SELECT FROM pg_class WHERE oid=:oid AND (relrowsecurity OR relforcerowsecurity))"""),
+ OR EXISTS(SELECT FROM pg_attrdef WHERE adrelid=:oid)"""),
             {"oid": oid},
         ),
         "legacy dependencies differ",

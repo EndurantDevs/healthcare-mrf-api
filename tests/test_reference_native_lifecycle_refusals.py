@@ -1157,8 +1157,10 @@ async def test_missing_native_heap_refuses_before_index_catalog_or_mutation():
         await archive._observe_nucc_native_stage(session, "mrf", "nucc_taxonomy_candidate")
     session.execute.assert_not_awaited()
     query, params = session.scalar.await_args.args
-    assert "NOT relrowsecurity" in str(query) and "NOT indisvalid OR NOT indisready OR NOT indislive" in str(query)
-    assert "relfilenode" not in str(query) and "relowner" not in str(query)
+    assert "NOT relispartition" in str(query) and "NOT relhassubclass" in str(query)
+    assert "NOT indisvalid OR NOT indisready OR NOT indislive" in str(query)
+    for forbidden in ("relfilenode", "relowner", "relrowsecurity", "relforcerowsecurity", "pg_inherits"):
+        assert forbidden not in str(query)
     assert params == {"relation": '"mrf"."nucc_taxonomy_candidate"', "hook": None}
 
 

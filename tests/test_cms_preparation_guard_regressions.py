@@ -966,8 +966,23 @@ async def test_archive_named_read_validates_shape_and_code_without_physical_iden
     await archive._assert_backend_seal(backend, "test_schema", "cms_archive_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_delta")
     call = backend.scalar.await_args
     assert call.kwargs == {"relation": '"test_schema"."cms_archive_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_delta"'}
-    assert all(token in call.args[0] for token in ("pg_trigger", "pg_rewrite", "pg_inherits", "relrowsecurity"))
-    assert not any(token in call.args[0] for token in ("relowner", "pg_roles", "has_table_privilege", "relfilenode"))
+    assert all(
+        token in call.args[0] for token in ("relkind='r'", "relpersistence='p'", "relispartition", "relhassubclass")
+    )
+    assert not any(
+        token in call.args[0]
+        for token in (
+            "relowner",
+            "pg_roles",
+            "has_table_privilege",
+            "relfilenode",
+            "pg_trigger",
+            "pg_rewrite",
+            "pg_inherits",
+            "relrowsecurity",
+            "relforcerowsecurity",
+        )
+    )
 
 
 @pytest.mark.parametrize("failure", ["name", "input-trigger", "identity", "constraint"])

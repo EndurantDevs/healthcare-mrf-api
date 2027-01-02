@@ -333,9 +333,10 @@ async def test_locked_catalog_checks_named_shape_and_native_read_permissions(cha
         assert session.scalar.await_count == 2
     query, parameters = session.scalar.await_args_list[0].args
     assert parameters == {"relation": f'"{relations[0]["schema_name"]}"."{relations[0]["relation_name"]}"'}
-    for predicate in ("NOT indisvalid", "NOT indislive", "NOT c.relispartition", "pg_inherits", "NOT c.relrowsecurity"):
+    for predicate in ("NOT indisvalid", "NOT indislive", "NOT c.relispartition", "NOT c.relhassubclass"):
         assert predicate in str(query)
-    assert "relowner" not in str(query) and "has_table_privilege" not in str(query)
+    for forbidden in ("relowner", "has_table_privilege", "relrowsecurity", "relforcerowsecurity", "pg_inherits"):
+        assert forbidden not in str(query)
     session.execute.assert_not_awaited()
 
 
@@ -711,3 +712,37 @@ async def test_model_sealing_validates_named_inventory_before_configured_dcl(mon
             relation_names=None,
             freeze_schema=True,
         )
+
+
+@pytest.mark.asyncio
+async def test_nucc_native_stage_and_retained_queries_omit_rls_and_pg_inherits(monkeypatch):
+    oid_session = _session(scalar=77)
+    assert await archive._relation_oid(oid_session, "mrf", "nucc_taxonomy") == 77
+    oid_sql = str(oid_session.scalar.await_args.args[0])
+    assert "relrowsecurity" not in oid_sql and "relforcerowsecurity" not in oid_sql
+
+    retained_session = _session(scalar=True)
+    monkeypatch.setattr(archive, "_nucc_native_stage", AsyncMock())
+    inventory = {
+        "relations": [{"schema_name": "reference_family_previous_" + "a" * 32, "relation_name": "nucc_taxonomy"}]
+    }
+    await archive._require_nucc_retained_physical(retained_session, inventory)
+    retained_sql = str(retained_session.scalar.await_args.args[0])
+    assert "NOT relispartition" in retained_sql and "NOT relhassubclass" in retained_sql
+    for forbidden in ("relrowsecurity", "relforcerowsecurity", "pg_inherits"):
+        assert forbidden not in retained_sql
+
+    stage_session = _session(scalar=True)
+    monkeypatch.setattr(archive, "_relation_oid", AsyncMock(return_value=77))
+    monkeypatch.setattr(archive, "_require_nucc_native_columns", AsyncMock())
+    monkeypatch.setattr(archive, "_create_model_indexes", AsyncMock())
+    monkeypatch.setattr(archive, "_validate_nucc_table_set", AsyncMock(return_value={"row_count": 2}))
+    model = SimpleNamespace(__tablename__="nucc_taxonomy_20270102")
+    assert await archive.prepare_nucc_native_publication_stage(stage_session, stage_model=model, schema_name="mrf") == {
+        "relation": ("mrf", "nucc_taxonomy_20270102"),
+        "row_count": 2,
+    }
+    stage_sql = str(stage_session.scalar.await_args_list[0].args[0])
+    assert "NOT relispartition" in stage_sql and "NOT relhassubclass" in stage_sql
+    for forbidden in ("relrowsecurity", "relforcerowsecurity", "pg_inherits", "pg_trigger"):
+        assert forbidden not in stage_sql
