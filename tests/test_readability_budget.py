@@ -963,3 +963,43 @@ def test_readability_budget_ergonomic_naming_and_short_docstring_rules(tmp_path)
     assert snapshot["issue_counts"]["boolean_name_mismatch"] == 0
     assert snapshot["issue_counts"]["missing_contract_docstrings"] == 0
     assert snapshot["issue_counts"]["ambiguous_variable_names"] == 0
+
+
+def test_rust_brace_deltas_handle_strings_comments_chars_and_lifetimes(tmp_path):
+    from scripts.readability import source_files
+
+    rust_lines = [
+        "fn parse<'a>(input: &'a str) -> &'a str {",
+        '    let quoted = "{ \\" }";',
+        '    let bytes = b"{"; let cstr = c"}";',
+        '    let multiline = "start \\',
+        '" still string }";',
+        '    let raw = r#" { " } "#;',
+        '    let raw_multi = br##"{',
+        "        }# still raw",
+        '    } "##;',
+        '    let c_raw = cr#"{}"#;',
+        "    let chars = ('{', '}', '\\'', b'{');",
+        "    /* outer { /* nested { */ } */",
+        "    /* multi-line {",
+        "       /* nested { */",
+        "       still comment } */",
+        '    // line comment { } " /*',
+        "    input",
+        "}",
+        "#[cfg(test)]",
+        "mod tests {",
+        '    const TRICKY: &str = r#"}}"#;',
+        "    fn ok() { let _ = '}'; }",
+        "}",
+    ]
+    deltas = source_files._rust_brace_deltas(rust_lines)
+    assert deltas[0] == 1
+    assert deltas[1:17] == [0] * 16
+    assert deltas[17] == -1
+    assert deltas[18:] == [0, 1, 0, 0, -1]
+    assert source_files._rust_test_module_ranges(rust_lines) == [(18, 22)]
+
+    rust_file = tmp_path / "sample.rs"
+    rust_file.write_text("\n".join(rust_lines) + "\n", encoding="utf-8")
+    assert source_files._rust_non_test_line_count(rust_file) == 18
