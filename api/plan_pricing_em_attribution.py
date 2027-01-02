@@ -330,7 +330,7 @@ async def _catalog(connection, schema_name):
     if await _namespace(connection, schema_name) is None:
         raise ValueError("attribution namespace is absent")
     relations = await connection.fetch(
-        """SELECT c.relname,c.relkind,c.relpersistence,c.relrowsecurity,c.relforcerowsecurity,
+        """SELECT c.relname,c.relkind,c.relpersistence,c.relispartition,c.relhassubclass,
       c.relhastriggers,c.relhasrules,parent.relname AS table_name,i.indisvalid,i.indisready,i.indislive,
       i.indisprimary,i.indisunique,i.indnatts,i.indnkeyatts,i.indkey::text,
       i.indpred IS NULL AS no_predicate,i.indexprs IS NULL AS no_expression,am.amname
@@ -342,10 +342,8 @@ async def _catalog(connection, schema_name):
     _validate_relations(relations)
     relation = f'{_identifier(schema_name)}."rates"'
     if await connection.fetchval(
-        """SELECT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace=to_regnamespace($1))
-      OR EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=to_regclass($2) OR inhparent=to_regclass($2))""",
+        "SELECT EXISTS(SELECT 1 FROM pg_proc WHERE pronamespace=to_regnamespace($1))",
         schema_name,
-        relation,
     ):
         raise ValueError("attribution contains routines or inherited relations")
     return {"relations": [dict(row) for row in relations], "shape": await _table_shape(connection, relation)}
@@ -360,7 +358,7 @@ def _validate_relations(relations):
         raise ValueError("attribution object inventory differs")
     for relation in relations:
         if relation["relpersistence"] != b"p" or any(
-            relation[field] for field in ("relrowsecurity", "relforcerowsecurity", "relhastriggers", "relhasrules")
+            relation[field] for field in ("relispartition", "relhassubclass", "relhastriggers", "relhasrules")
         ):
             raise ValueError("attribution native storage differs")
         if relation["relname"] == "rates":

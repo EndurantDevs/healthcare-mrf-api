@@ -2,8 +2,6 @@
 """Source-local MRF address coverage and immutable content receipt."""
 
 import asyncio
-import math
-from dataclasses import field
 from uuid import UUID
 
 from sqlalchemy import MetaData, Table, text
@@ -267,8 +265,7 @@ async def _require_native_read_structure(session, oids, allowed_type_oids):
             await session.execute(
                 text(
                     "SELECT n.nspname AS schema_name,c.relname AS relation_name,c.relkind='r' AND c.relpersistence='p' "
-                    "AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT EXISTS(SELECT 1 FROM pg_catalog.pg_inherits i "
-                    "WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) AS supported FROM pg_catalog.pg_class c "
+                    "AND NOT c.relispartition AND NOT c.relhassubclass AS supported FROM pg_catalog.pg_class c "
                     "JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE c.oid=ANY(CAST(:oids AS oid[]))"
                 ),
                 {"oids": list(oids)},

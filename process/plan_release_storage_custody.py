@@ -199,7 +199,6 @@ async def verify_storage_family(
     pin_oid = roots_by_name[PIN_TABLE]["oid"]
     for relation in family:
         _require(relation["relpersistence"] == "p", "persistence_changed")
-        _require(not relation["relrowsecurity"] and not relation["relforcerowsecurity"], "row_security_changed")
         _require(relation["inert"] is True and relation["native_checks"] is True, "custody_open")
         if relation["oid"] == roots_by_name[REVISION_TABLE]["oid"]:
             _verify_header(relation)

@@ -41,7 +41,7 @@ _GRAPH_SQL = """
           SELECT unnest(ARRAY['tiger.zip_state'::regclass::oid,'tiger.zcta5'::regclass::oid])
           UNION SELECT inheritance.inhrelid FROM pg_catalog.pg_inherits inheritance JOIN graph ON graph.oid=inheritance.inhparent
         ) SELECT n.nspname AS schema_name,c.relname AS table_name,
-          c.relkind::text,c.relpersistence::text,c.relispartition,c.relrowsecurity,c.relforcerowsecurity,
+          c.relkind::text,c.relpersistence::text,c.relispartition,
           (SELECT jsonb_agg(jsonb_build_array(a.attnum,a.attname,format_type(a.atttypid,a.atttypmod),a.attnotnull,
             cn.nspname,co.collname,a.attisdropped,a.attgenerated,a.attidentity) ORDER BY a.attnum)
             FROM pg_catalog.pg_attribute a LEFT JOIN pg_collation co ON co.oid=a.attcollation
@@ -205,8 +205,6 @@ def _snapshot_graph(catalog_rows, *, pinned):
             relation_record["relkind"] != "r"
             or relation_record["relpersistence"] != "p"
             or relation_record["relispartition"]
-            or relation_record["relrowsecurity"]
-            or relation_record["relforcerowsecurity"]
             or not parents <= by_name.keys()
         ):
             raise archive.ReferenceFamilyArchiveError("TIGER source graph is not a closed persistent heap family")

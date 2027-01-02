@@ -24,28 +24,20 @@ def catalog(monkeypatch):
         oid=42,
         nspname=policy.schema,
         relname=control.COVERAGE_ROOT,
-        relowner=17,
         relkind="r",
         relpersistence="p",
         relispartition=False,
         parents=[],
-        relrowsecurity=False,
-        relforcerowsecurity=False,
         native_checks=True,
         columns=[list(column) for column in control.COVERAGE_COLUMNS],
         constraints=constraints,
-        direct_acl_closed=True,
-        readers_closed=True,
         indexes=[_index(("dataset_id", "release_id", "proof_version"), True), _index(("release_id",), False)],
     )
-    guards = [
-        dict(tgname=name, function_owner="legacy_builder", proowner=19, provolatile="v") for name in control._GUARDS
-    ]
+    guards = [dict(tgname=name, provolatile="v") for name in control._GUARDS]
     native = SimpleNamespace(
         fetch=AsyncMock(side_effect=lambda sql, *args: [relation_by_field] if sql == control.CATALOG_SQL else guards)
     )
     native.fetchval = AsyncMock(return_value=True)
-    monkeypatch.setattr(control, "storage_roles", AsyncMock(return_value=(17, [18, 19])))
     from process import network_fhir_source_custody as custody
 
     guard_check = Mock()
@@ -64,26 +56,26 @@ def _index(keys, primary):
 @pytest.mark.asyncio
 async def test_fixed_control_retains_native_fk_and_both_original_guard_contracts(catalog):
     receipt = await control.capture_source_coverage_control(catalog.native, catalog.policy)
-    assert receipt["oid"] == 42 and receipt["owner"] == 17
-    assert len(receipt["layout"]) == len(receipt["guards"]) == len(receipt["acl"]) == 64
+    assert set(receipt) == {"schema", "name", "layout", "guards"}
+    assert (receipt["schema"], receipt["name"]) == (catalog.policy.schema, control.COVERAGE_ROOT)
+    assert len(receipt["layout"]) == len(receipt["guards"]) == 64
     assert catalog.guard_check.call_count == 2
     assert {call.args[2] for call in catalog.guard_check.call_args_list} == set(control._GUARDS)
     assert any(call.args[0] == control._NATIVE_SQL for call in catalog.native.fetchval.await_args_list)
+    assert await control.capture_source_coverage_control(catalog.native, catalog.policy, legacy=True) == receipt
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "field", ["relowner", "direct_acl_closed", "readers_closed", "native_checks", "relrowsecurity"]
-)
-async def test_wrong_owner_or_direct_inherited_column_writes_refuse(catalog, field):
-    catalog.relation[field] = 999 if field == "relowner" else field == "relrowsecurity"
-    with pytest.raises(GenericCandidateError, match="coverage_.*changed"):
+@pytest.mark.parametrize("field", ["relpersistence", "relispartition", "native_checks"])
+async def test_non_plain_or_non_native_layout_refuses_before_guard_checks(catalog, field):
+    catalog.relation[field] = "u" if field == "relpersistence" else field == "relispartition"
+    with pytest.raises(GenericCandidateError, match="coverage_layout_changed"):
         await control.capture_source_coverage_control(catalog.native, catalog.policy)
     catalog.guard_check.assert_not_called()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["column", "check", "key", "index", "native_fk", "hook", "function_owner"])
+@pytest.mark.parametrize("change", ["column", "check", "key", "index", "native_fk", "hook", "volatility"])
 async def test_unknown_layout_fk_or_hook_cannot_reach_control_rows(catalog, change):
     match change:
         case "column":
@@ -98,22 +90,10 @@ async def test_unknown_layout_fk_or_hook_cannot_reach_control_rows(catalog, chan
             catalog.native.fetchval.return_value = False
         case "hook":
             catalog.guards[0]["tgname"] = "unknown"
-        case "function_owner":
-            catalog.guards[0]["function_owner"] = "untrusted"
+        case "volatility":
+            catalog.guards[0]["provolatile"] = "i"
     with pytest.raises(GenericCandidateError, match="coverage_.*changed"):
         await control.capture_source_coverage_control(catalog.native, catalog.policy)
-
-
-@pytest.mark.asyncio
-async def test_legacy_adoption_accepts_only_the_attested_declared_control_owner(catalog):
-    catalog.relation["relowner"] = 19
-    catalog.relation["direct_acl_closed"] = catalog.relation["readers_closed"] = False
-    assert (await control.capture_source_coverage_control(catalog.native, catalog.policy, legacy=True))["owner"] == 19
-    catalog.native.fetch.reset_mock()
-    catalog.native.fetchval.return_value = False
-    with pytest.raises(GenericCandidateError, match="coverage_legacy_owner_changed"):
-        await control.capture_source_coverage_control(catalog.native, catalog.policy, legacy=True)
-    assert catalog.native.fetch.await_count == 1
 
 
 @pytest.mark.asyncio

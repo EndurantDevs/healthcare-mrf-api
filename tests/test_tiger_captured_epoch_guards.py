@@ -22,8 +22,6 @@ def _graph_rows():
             "relkind": "r",
             "relpersistence": "p",
             "relispartition": False,
-            "relrowsecurity": False,
-            "relforcerowsecurity": False,
             "attributes": [[1, "value", 25, -1, False, 100, False, "", ""]],
             "parents": [] if parent is None else [["tiger", "zip_state" if parent == 101 else "zcta5"]],
             "extensions": ["postgis_tiger_geocoder"] if parent is None else [],
@@ -97,8 +95,6 @@ def test_captured_origin_normalizes_uuid_without_inventing_generation():
         ("relkind", "v"),
         ("relpersistence", "u"),
         ("relispartition", True),
-        ("relrowsecurity", True),
-        ("relforcerowsecurity", True),
         ("parents", [["elsewhere", "missing"]]),
     ),
 )
@@ -249,7 +245,6 @@ def _snapshot_rows(*, pinned=True):
         ("relkind", "p"),
         ("relpersistence", "u"),
         ("relispartition", True),
-        ("relrowsecurity", True),
     ],
 )
 def test_readonly_snapshot_graph_refuses_missing_pins_or_identity(field, value):

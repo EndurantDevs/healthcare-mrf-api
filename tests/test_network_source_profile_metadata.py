@@ -31,7 +31,9 @@ class Connection:
 
     async def fetch(self, query, *arguments):
         self.calls.append((query, arguments))
-        assert all(check in query for check in ("relrowsecurity", "relispartition", "pg_inherits", "pg_rewrite"))
+        assert all(
+            check in query for check in ("relrowsecurity", "relispartition", "relhassubclass", "row_security_active")
+        )
         assert "SELECT c.relname::text FROM" in query
         return [{"relname": name} for name in sorted(self.tables) if name in arguments[1]]
 

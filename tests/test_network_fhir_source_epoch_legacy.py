@@ -221,8 +221,6 @@ def _relations():
                 relkind=b"r",
                 relpersistence=b"p",
                 relhastriggers=False,
-                relrowsecurity=False,
-                relforcerowsecurity=False,
                 inherited=False,
                 defaults=False,
                 columns=json.dumps([[key, 1043, -1, True, "", ""] for key in sorted(keys)]),
@@ -258,8 +256,8 @@ def _mutate_epoch_relations(relation_rows, damage):
     if damage == "missing_table":
         relation_rows.pop()
         return
-    if damage == "row_security":
-        relation_rows[0]["relrowsecurity"] = True
+    if damage == "inherited":
+        relation_rows[0]["inherited"] = True
         return
     if damage == "index":
         relation_rows[0]["indexes"] = "[]"
@@ -282,7 +280,7 @@ def _mutate_epoch_relations(relation_rows, damage):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "damage",
-    [None, "missing_table", "row_security", "index", "column", "string_type", "nullable_key", "opclass", "deferred"],
+    [None, "missing_table", "inherited", "index", "column", "string_type", "nullable_key", "opclass", "deferred"],
 )
 async def test_functional_catalog_uses_only_named_layout_keys_and_indexes(monkeypatch, damage):
     _, edition = _edition()
@@ -332,7 +330,21 @@ async def test_epoch_catalog_query_collects_functional_metadata_without_physical
     assert schema == "synthetic"
     assert "jsonb_build_array(a.attname,a.atttypid::bigint,a.atttypmod" in query
     assert all(word in query for word in ("columns", "indexes", "constraints", "standard_keys", "opcdefault"))
-    assert not any(word in query for word in ("filenode", "relowner", "nspowner", "pg_roles", "acl", "obj_description"))
+    assert "relispartition" in query and "relhassubclass" in query
+    assert not any(
+        word in query
+        for word in (
+            "filenode",
+            "relowner",
+            "nspowner",
+            "pg_roles",
+            "acl",
+            "obj_description",
+            "relrowsecurity",
+            "relforcerowsecurity",
+            "pg_inherits",
+        )
+    )
 
 
 @pytest.mark.asyncio

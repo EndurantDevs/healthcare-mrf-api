@@ -7,11 +7,12 @@ import hashlib
 import json
 import os
 import re
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from string import Template
-from typing import Any, Mapping
+from typing import Any
 from uuid import UUID
 
 from sqlalchemy import text
@@ -453,7 +454,6 @@ async def _lock_candidate_provider_inputs(session, inputs):
           AND relation.relpersistence='p'
           AND (NOT relation.relispartition OR
                namespace.nspname||'.'||relation.relname=ANY(CAST(:tiger_names AS text[])))
-          AND NOT relation.relrowsecurity AND NOT relation.relforcerowsecurity
     """),
         {
             "names": [f"{schema}.{relation}" for _role, schema, relation in inputs.relations],

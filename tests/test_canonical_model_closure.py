@@ -1,7 +1,6 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
 """Full native canonical model and indexed contribution policy regressions."""
 
-from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -93,7 +92,7 @@ async def test_publication_attribution_is_direct_only_and_noop_rows_are_not_upda
     monkeypatch.setattr(canonical, "require_canonical_publication_catalog", AsyncMock())
     session = SimpleNamespace(execute=AsyncMock(), scalar=AsyncMock(side_effect=[False, False, 10, 20]))
     stage = f'"stage"."{canonical.CANONICAL_POLICIES[importer][0]}"'
-    receipt = await canonical.merge_canonical_contribution(session, importer, stage, '"mrf"."address_archive_v2"')
+    await canonical.merge_canonical_contribution(session, importer, stage, '"mrf"."address_archive_v2"')
     statements = [str(call.args[0]) for call in session.execute.await_args_list]
     assert statements[0].endswith("IN SHARE ROW EXCLUSIVE MODE NOWAIT")
     insert, update = statements[1:]
@@ -119,7 +118,8 @@ async def test_source_topology_refusal_precedes_executable_or_payload_use(monkey
         await canonical.require_native_read_catalog(session, (10, 11))
     checker.assert_not_awaited()
     statement = str(session.execute.await_args.args[0])
-    assert "relrowsecurity" in statement and "pg_inherits" in statement and "relkind='r'" in statement
+    assert "relispartition" in statement and "relhassubclass" in statement and "relkind='r'" in statement
+    assert "relrowsecurity" not in statement and "pg_inherits" not in statement
 
 
 @pytest.mark.asyncio

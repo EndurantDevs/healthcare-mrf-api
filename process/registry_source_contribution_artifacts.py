@@ -299,10 +299,8 @@ def _resolved_owned_source(candidate, generation, descriptor, reference, *, sour
 
 _UNFILTERED_FACT_HEAP_SQL = """SELECT c.relkind='r' AND c.relpersistence='p'
  AND c.relam=(SELECT oid FROM pg_catalog.pg_am WHERE amname='heap')
- AND NOT (c.relrowsecurity OR c.relforcerowsecurity OR c.relispartition)
+ AND NOT (c.relrowsecurity OR c.relforcerowsecurity OR c.relispartition OR c.relhassubclass)
  AND NOT pg_catalog.row_security_active(c.oid)
- AND NOT EXISTS(SELECT FROM pg_catalog.pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid)
- AND NOT EXISTS(SELECT FROM pg_catalog.pg_rewrite WHERE ev_class=c.oid)
  FROM pg_catalog.pg_class c WHERE c.oid=pg_catalog.to_regclass($1)"""
 
 

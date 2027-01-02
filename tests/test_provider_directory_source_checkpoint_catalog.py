@@ -80,8 +80,6 @@ def _relation(root):
         relispartition=False,
         parents=[],
         children=[],
-        relrowsecurity=False,
-        relforcerowsecurity=False,
         native_checks=True,
         columns=layout["columns"],
         constraints=[dict(type=kind, definition=definition, valid=True) for kind, definition in layout["constraints"]],
@@ -311,6 +309,8 @@ def test_capture_queries_return_no_custody_metadata():
             "proowner",
             "'oid'",
             " AS oid",
+            "relrowsecurity",
+            "relforcerowsecurity",
         ):
             assert forbidden not in query
     assert "to_regclass(requested.name)" in catalog._LAYOUT_SQL

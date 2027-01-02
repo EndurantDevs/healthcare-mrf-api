@@ -16,11 +16,9 @@ import hashlib
 import json
 import math
 import re
-from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass, field, replace
-from types import SimpleNamespace
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
@@ -404,8 +402,7 @@ async def _relation_oid(session: Any, schema_name: str, table_name: str) -> int 
             "SELECT relation.oid FROM pg_catalog.pg_class AS relation "
             "JOIN pg_catalog.pg_namespace AS namespace ON namespace.oid=relation.relnamespace "
             "WHERE namespace.nspname=:schema_name AND relation.relname=:table_name "
-            "AND relation.relkind='r' AND relation.relpersistence='p' "
-            "AND NOT relation.relrowsecurity AND NOT relation.relforcerowsecurity"
+            "AND relation.relkind='r' AND relation.relpersistence='p'"
         ),
         {"schema_name": schema_name, "table_name": table_name},
     )

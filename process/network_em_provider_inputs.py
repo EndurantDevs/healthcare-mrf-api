@@ -221,7 +221,6 @@ _API_HEAPS_SQL_TEMPLATE = """SELECT requested.role
  AND held.relam=(SELECT oid FROM pg_catalog.pg_am WHERE amname='heap')
  AND NOT (held.relrowsecurity OR held.relforcerowsecurity OR held.relispartition)
  AND NOT pg_catalog.row_security_active(held.oid)
- AND NOT EXISTS(SELECT FROM pg_catalog.pg_rewrite WHERE ev_class=held.oid)
  AND NOT EXISTS(SELECT FROM jsonb_each_text(requested.columns) required WHERE NOT EXISTS(
   SELECT FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_type t ON t.oid=a.atttypid WHERE a.attrelid=held.oid
   AND a.attname=required.key AND a.attnum>0 AND NOT a.attisdropped AND t.typname=required.value

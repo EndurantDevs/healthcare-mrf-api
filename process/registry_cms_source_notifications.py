@@ -126,7 +126,7 @@ def decode_registry_cms_source_notification(encoded, digest):
 # Shape refusal for an inbox table this code reads and writes; PostgreSQL grants enforce access.
 _INBOX_SHAPE_SQL = """SELECT EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
  WHERE n.nspname=$1 AND c.relname=$2 AND c.relkind='r' AND c.relpersistence='p'
- AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND NOT c.relhastriggers AND NOT c.relhasrules)"""
+ AND NOT c.relispartition AND NOT c.relhassubclass AND NOT c.relhastriggers AND NOT c.relhasrules)"""
 
 
 @dataclass(frozen=True)

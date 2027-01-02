@@ -53,9 +53,8 @@ async def _lock_archive(session, schema, mode):
         (
             await session.execute(
                 text("""
-        SELECT c.oid,c.relkind,c.relpersistence,c.relrowsecurity,c.relforcerowsecurity,
+        SELECT c.oid,c.relkind,c.relpersistence,c.relispartition,c.relhassubclass,
           EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=c.oid AND NOT t.tgisinternal) hooks,
-          EXISTS(SELECT 1 FROM pg_rewrite r WHERE r.ev_class=c.oid) rules,
           EXISTS(SELECT 1 FROM pg_inherits i WHERE i.inhrelid=c.oid OR i.inhparent=c.oid) inheritance,
           EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0
                  AND NOT a.attisdropped AND (a.attgenerated<>'' OR a.attidentity<>'')) generated
@@ -71,10 +70,9 @@ async def _lock_archive(session, schema, mode):
         relation_record["relkind"] in ("r", b"r")
         and relation_record["relpersistence"] in ("p", b"p")
         and not any(
-            relation_record[key]
-            for key in ("relrowsecurity", "relforcerowsecurity", "hooks", "rules", "inheritance", "generated")
+            relation_record[key] for key in ("relispartition", "relhassubclass", "hooks", "inheritance", "generated")
         ),
-        "archive security hooks are unsupported",
+        "archive layout or hooks are unsupported",
     )
     return archive, relation_record["oid"]
 

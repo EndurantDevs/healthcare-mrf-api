@@ -1,5 +1,5 @@
 # Licensed under the HealthPorta Non-Commercial License (see LICENSE).
-"""Native custody for one immutable, low-volume candidate coverage receipt."""
+"""Native layout, FK contract, and mutation-guard checks for the candidate coverage control."""
 
 import hashlib
 import json
@@ -7,7 +7,6 @@ import json
 from db.migration_expression_adoption import _normalized_expression
 from db.plan_release_storage import storage_relation
 from process.plan_release_storage_catalog import CATALOG_SQL
-from process.plan_release_storage_custody import storage_roles
 from process.provider_directory_generic_source_policy import GenericSourcePolicy
 from process.provider_directory_generic_source_storage import HEADER, _require
 
@@ -36,9 +35,9 @@ SELECT t.tgname,t.tgtype,t.tgenabled::text,t.tgnargs,t.tgqual IS NULL AS uncondi
  ARRAY(SELECT a.attname::text FROM unnest(t.tgattr::smallint[]) WITH ORDINALITY watched(attnum,ordinal)
  JOIN pg_attribute a ON a.attrelid=t.tgrelid AND a.attnum=watched.attnum
  WHERE NOT a.attisdropped ORDER BY watched.ordinal) AS update_columns,
- t.tgfoid::bigint,p.proname,p.proowner::bigint,r.rolname AS function_owner,p.prosecdef,p.proconfig,p.prosrc,
+ p.proname,p.prosecdef,p.proconfig,
  p.pronargs,p.provolatile::text,n.nspname,l.lanname,p.prorettype='trigger'::regtype AS returns_trigger
-FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid JOIN pg_roles r ON r.oid=p.proowner
+FROM pg_trigger t JOIN pg_proc p ON p.oid=t.tgfoid
 JOIN pg_namespace n ON n.oid=p.pronamespace JOIN pg_language l ON l.oid=p.prolang
 WHERE t.tgrelid=$1::oid AND NOT t.tgisinternal ORDER BY t.tgname
 """
@@ -81,8 +80,6 @@ def _require_layout(relation):
         and relation["relpersistence"] == "p"
         and not relation["relispartition"]
         and not relation["parents"]
-        and not relation["relrowsecurity"]
-        and not relation["relforcerowsecurity"]
         and relation["native_checks"]
         and _decoded(relation["columns"]) == [list(column) for column in COVERAGE_COLUMNS],
         "coverage_layout_changed",
@@ -112,11 +109,12 @@ def _require_layout(relation):
 
 
 async def capture_source_coverage_control(connection, policy, *, legacy=False):
-    """Attest the fixed receipt before any row read, lock, insert or admin adoption."""
+    """Validate the fixed coverage control's native layout, FK contract, and mutation guards."""
+    del legacy
     _require(type(policy) is GenericSourcePolicy, "coverage_policy_required")
-    owner, readers = await storage_roles(connection, policy.schema, **policy.role_arguments())
     qualified = storage_relation(policy.schema, COVERAGE_ROOT)
-    relation_rows = await connection.fetch(CATALOG_SQL, [qualified], owner, readers)
+    # The owner and reader arguments only feed CATALOG_SQL's ACL columns, which are not read here.
+    relation_rows = await connection.fetch(CATALOG_SQL, [qualified], 0, [])
     _require(
         len(relation_rows) == 1
         and relation_rows[0]["nspname"] == policy.schema
@@ -125,35 +123,16 @@ async def capture_source_coverage_control(connection, policy, *, legacy=False):
     )
     relation = relation_rows[0]
     _require_layout(relation)
-    if legacy:
-        permitted = await connection.fetchval(
-            "SELECT $1::oid=ANY(ARRAY(SELECT oid FROM pg_roles WHERE rolname=ANY($2::text[])))",
-            relation["relowner"],
-            [policy.owner_role, *policy.control_runtime_roles],
-        )
-        _require(permitted is True, "coverage_legacy_owner_changed")
-    else:
-        _require(
-            relation["relowner"] == owner and relation["direct_acl_closed"] and relation["readers_closed"],
-            "coverage_custody_changed",
-        )
     _require(
         await connection.fetchval(_NATIVE_SQL, relation["oid"], storage_relation(policy.schema, HEADER)) is True,
         "coverage_native_contract_changed",
     )
     guards = await _guards(connection, policy, relation["oid"])
-    acl = await connection.fetchval(
-        "SELECT jsonb_build_object('table',c.relacl::text,'columns',"
-        "(SELECT jsonb_agg(jsonb_build_array(a.attnum,a.attacl::text) ORDER BY a.attnum) FROM pg_attribute a "
-        "WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)) FROM pg_class c WHERE c.oid=$1::oid",
-        relation["oid"],
-    )
     return {
-        "oid": relation["oid"],
-        "owner": relation["relowner"],
+        "schema": policy.schema,
+        "name": COVERAGE_ROOT,
         "layout": _digest(_layout(relation)),
         "guards": _digest(guards),
-        "acl": _digest(_decoded(acl)),
     }
 
 
@@ -167,10 +146,6 @@ async def _guards(connection, policy, oid):
     guards = await connection.fetch(_GUARD_SQL, oid)
     _require(len(guards) == 2 and {guard["tgname"] for guard in guards} == set(_GUARDS), "coverage_hooks_changed")
     for guard in guards:
-        _require(
-            guard["function_owner"] in (policy.owner_role, *policy.control_runtime_roles)
-            and guard["provolatile"] == "v",
-            "coverage_function_owner_changed",
-        )
+        _require(guard["provolatile"] == "v", "coverage_hooks_changed")
         _require_guard(guard, policy.schema, guard["tgname"], _GUARDS[guard["tgname"]])
     return [dict(guard) for guard in guards]

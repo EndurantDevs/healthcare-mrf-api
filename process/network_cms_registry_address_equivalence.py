@@ -212,9 +212,7 @@ async def _require_native_layout(session, schema_name, table_name):
     relation = receipt._quoted(schema_name) + "." + receipt._quoted(table_name)
     valid = await session.scalar(
         text("""SELECT c.relkind='r' AND c.relpersistence='p'
-        AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity AND am.amname='heap'
-        AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid)
-        AND NOT EXISTS(SELECT FROM pg_rewrite WHERE ev_class=c.oid)
+        AND NOT c.relispartition AND NOT c.relhassubclass AND am.amname='heap'
         AND NOT EXISTS(SELECT FROM pg_index WHERE indrelid=c.oid AND NOT(indisvalid AND indisready AND indislive))
         FROM pg_class c JOIN pg_am am ON am.oid=c.relam WHERE c.oid=to_regclass(:relation)"""),
         {"relation": relation},

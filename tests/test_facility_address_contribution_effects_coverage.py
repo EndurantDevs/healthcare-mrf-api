@@ -42,10 +42,9 @@ def _relation_record(**overrides):
         "oid": 7,
         "relkind": "r",
         "relpersistence": "p",
-        "relrowsecurity": False,
-        "relforcerowsecurity": False,
+        "relispartition": False,
+        "relhassubclass": False,
         "hooks": False,
-        "rules": False,
         "inheritance": False,
         "generated": False,
     } | overrides
@@ -88,15 +87,28 @@ async def test_lock_archive_binds_expected_relation_and_timeout_mode(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_lock_archive_rejects_security_hooks(monkeypatch):
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"hooks": True},
+        {"inheritance": True},
+        {"relispartition": True},
+        {"relhassubclass": True},
+        {"generated": True},
+        {"relpersistence": "u"},
+    ],
+)
+async def test_lock_archive_rejects_unsupported_layout_or_hooks(monkeypatch, override):
     monkeypatch.setattr(effects, "archive_table_name", lambda: "address_archive_v2")
     monkeypatch.setattr(effects, "_archive_lock_key", lambda *_args: "synthetic-lock")
     monkeypatch.setattr(effects, "alias_advisory_xact_lock_sql", lambda: "SELECT 1")
     monkeypatch.setattr(effects, "_qtable", lambda schema, table: f'"{schema}"."{table}"')
-    session = _session(execute_values=[None] * 6 + [_Result(mapping=_relation_record(hooks=True))])
+    session = _session(execute_values=[None] * 6 + [_Result(mapping=_relation_record(**override))])
 
-    with pytest.raises(RuntimeError, match="security hooks"):
+    with pytest.raises(RuntimeError, match="archive layout or hooks are unsupported"):
         await effects._lock_archive(session, "mrf", "SHARE")
+    statement = session.execute.await_args_list[6].args[0].text
+    assert "pg_trigger" in statement and "relrowsecurity" not in statement and "relforcerowsecurity" not in statement
 
 
 @pytest.mark.asyncio

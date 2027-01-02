@@ -184,3 +184,19 @@ async def test_failed_capture_preserves_original_error_when_restoring_search_pat
         )
     assert caught.value is original
     assert session.execute.await_args.args[1] == {"path": "original_path"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_valid", [True, False])
+async def test_require_native_layout_checks_standalone_heap_without_rls_or_catalog_hooks(is_valid):
+    session = SimpleNamespace(scalar=AsyncMock(return_value=is_valid))
+    if is_valid:
+        await equivalence._require_native_layout(session, "synthetic", "entity_address_unified")
+    else:
+        with pytest.raises(equivalence.RegistryCMSAddressEquivalenceError, match="native heap or index"):
+            await equivalence._require_native_layout(session, "synthetic", "entity_address_unified")
+    statement = str(session.scalar.await_args.args[0])
+    assert "NOT c.relispartition AND NOT c.relhassubclass" in statement
+    assert not any(
+        token in statement for token in ("relrowsecurity", "relforcerowsecurity", "pg_inherits", "pg_rewrite")
+    )
