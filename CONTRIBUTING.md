@@ -92,8 +92,11 @@ CI also runs pinned `ty 1.5.0` with its default diagnostics against:
 - eleven selected security, source, and publication contract modules (which also
   require complete return annotations via Ruff `ANN201`, `ANN202`, `ANN204`,
   `ANN205`, and `ANN206`, including `-> None`, with `--ignore-noqa`),
-- tracked clean package roots (`db/models`, `process/registry`,
-  `scripts/readability`, `scripts/ci`, and `support/custom_import_preflight`), and
+- tracked clean package roots (`api/control`, `api/http`, `api/npi`,
+  `api/plan_pricing`, `api/pricing`, `api/ptg_serving`, `db/models`,
+  `process/discovery`, `process/importers`, `process/profiles`,
+  `process/ptg_pipeline`, `process/reference_archive`, `process/registry`,
+  `scripts/ci`, `scripts/readability`, and `support/custom_import_preflight`), and
 - every newly added (or type-changed to a regular file) product Python module
   under `main.py`, `api/`, `db/`, `process/`, `public_evidence/`, `service/`,
   `scripts/`, or `support/`.
@@ -106,7 +109,10 @@ dependency-member canary checks that inference remains active before each pass.
 uvx ty==1.5.0 check --config-file /dev/null --python "$(command -v python)" \
   --extra-search-path support/custom_import_preflight \
   --output-format concise --no-progress \
-  db/models process/registry scripts/readability scripts/ci support/custom_import_preflight
+  api/control api/http api/npi api/plan_pricing api/pricing api/ptg_serving \
+  db/models process/discovery process/importers process/profiles \
+  process/ptg_pipeline process/reference_archive process/registry \
+  scripts/ci scripts/readability support/custom_import_preflight
 ```
 
 `ty` permits assigning a `None` result to an inferred variable, including
