@@ -187,22 +187,64 @@ pub(crate) fn nullish_slice(value: Option<&str>) -> Option<&str> {
     })
 }
 
-fn is_default_us_country(country: Option<&str>) -> bool {
+/// Match PostgreSQL libc `towlower`: non-contextual 1-to-1 per-character lowercasing.
+#[inline]
+pub(crate) fn pg_lower_char(ch: char) -> char {
+    if ch == '\u{0130}' {
+        return 'i';
+    }
+    let mut lower = ch.to_lowercase();
+    if lower.len() == 1 {
+        lower.next().unwrap_or(ch)
+    } else {
+        ch
+    }
+}
+
+/// Match PostgreSQL libc `towupper`: 1-to-1 simple uppercase (multi-char expansions stay unchanged).
+#[inline]
+pub(crate) fn pg_upper_char(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    if upper.len() == 1 {
+        upper.next().unwrap_or(ch)
+    } else {
+        ch
+    }
+}
+
+fn is_default_us_country_with_locale(country: Option<&str>, unicode_case: bool) -> bool {
     let mut country_letters = [0u8; 24];
     let mut len = 0usize;
-    for byte in country.unwrap_or_default().bytes() {
-        if byte.is_ascii_alphabetic() {
-            if len == country_letters.len() {
-                return false;
+    let raw = country.unwrap_or_default();
+    if unicode_case {
+        for ch in raw.chars().map(pg_upper_char) {
+            if ch.is_ascii_uppercase() {
+                if len == country_letters.len() {
+                    return false;
+                }
+                country_letters[len] = ch as u8;
+                len += 1;
             }
-            country_letters[len] = byte.to_ascii_uppercase();
-            len += 1;
+        }
+    } else {
+        for byte in raw.bytes() {
+            if byte.is_ascii_alphabetic() {
+                if len == country_letters.len() {
+                    return false;
+                }
+                country_letters[len] = byte.to_ascii_uppercase();
+                len += 1;
+            }
         }
     }
     matches!(
         &country_letters[..len],
         b"" | b"US" | b"USA" | b"UNITEDSTATES" | b"UNITEDSTATESOFAMERICA"
     )
+}
+
+fn is_default_us_country(country: Option<&str>) -> bool {
+    is_default_us_country_with_locale(country, false)
 }
 
 fn append_contact_fields(
@@ -359,51 +401,69 @@ pub struct AddressGroupFields {
 }
 
 pub(crate) fn prepare_address_group_fields(fields: [Option<&str>; 6]) -> AddressGroupFields {
+    prepare_address_group_fields_with_locale(fields, true)
+}
+
+pub(crate) fn prepare_address_group_fields_with_locale(
+    fields: [Option<&str>; 6],
+    unicode_locale: bool,
+) -> AddressGroupFields {
     let [first, second, city, state, postal, country] = fields;
     let zip5 = digits(postal, 5);
     AddressGroupFields {
         street_key: street_soft_norm(first),
-        line1_norm: alnum_norm(first),
-        line2_norm: alnum_norm(second),
-        city_norm: alnum_norm(city),
-        state_code: upper_norm(state),
-        keyable: source_keyable(fields, zip5.as_deref()),
+        line1_norm: alnum_norm_with_locale(first, unicode_locale),
+        line2_norm: alnum_norm_with_locale(second, unicode_locale),
+        city_norm: alnum_norm_with_locale(city, unicode_locale),
+        state_code: upper_norm_with_locale(state, unicode_locale),
+        keyable: source_keyable_with_locale(fields, zip5.as_deref(), unicode_locale),
         zip5,
-        country_norm: upper_norm(country),
+        country_norm: upper_norm_with_locale(country, unicode_locale),
     }
 }
 
-fn source_keyable(fields: [Option<&str>; 6], zip5: Option<&str>) -> bool {
+fn source_keyable_with_locale(
+    fields: [Option<&str>; 6],
+    zip5: Option<&str>,
+    unicode_locale: bool,
+) -> bool {
     let state = fields[3];
     trim_text(state).is_some()
         && !matches!(
-            letters_upper(state).as_str(),
+            letters_upper_with_locale(state, unicode_locale).as_str(),
             "NULL" | "NONE" | "NA" | "NAN" | "UN" | "UNKNOWN" | "UNSPECIFIED" | "XX" | "ZZ"
         )
         && zip5.is_some_and(|zip| !matches!(zip, "00000" | "99999"))
         && matches!(
-            letters_upper(fields[5]).as_str(),
+            letters_upper_with_locale(fields[5], unicode_locale).as_str(),
             "" | "US" | "USA" | "UNITEDSTATES" | "UNITEDSTATESOFAMERICA"
         )
-        && (source_text_present(fields[0]) || source_text_present(fields[2]))
+        && (source_text_present_with_locale(fields[0], unicode_locale)
+            || source_text_present_with_locale(fields[2], unicode_locale))
 }
 
-fn source_text_present(value: Option<&str>) -> bool {
+fn source_text_present_with_locale(value: Option<&str>, unicode_locale: bool) -> bool {
     // SQL permits a nonempty raw value even when punctuation leaves its token empty.
     trim_text(value).is_some()
         && !matches!(
-            alnum_norm(value).as_deref(),
+            alnum_norm_with_locale(value, unicode_locale).as_deref(),
             Some("null" | "none" | "na" | "nan" | "unknown" | "unspecified")
         )
 }
 
-fn letters_upper(value: Option<&str>) -> String {
-    value
-        .unwrap_or_default()
-        .chars()
-        .filter(char::is_ascii_alphabetic)
-        .map(|ch| ch.to_ascii_uppercase())
-        .collect()
+fn letters_upper_with_locale(value: Option<&str>, unicode_case: bool) -> String {
+    let raw = value.unwrap_or_default();
+    if unicode_case {
+        raw.chars()
+            .map(pg_upper_char)
+            .filter(char::is_ascii_uppercase)
+            .collect()
+    } else {
+        raw.chars()
+            .filter(char::is_ascii_alphabetic)
+            .map(|ch| ch.to_ascii_uppercase())
+            .collect()
+    }
 }
 
 fn street_soft_norm(value: Option<&str>) -> String {
@@ -477,25 +537,39 @@ fn nullish_text(value: Option<&str>) -> Option<String> {
     nullish_slice(value).map(str::to_owned)
 }
 
+#[cfg(test)]
 fn alnum_norm(value: Option<&str>) -> Option<String> {
-    let normalized: String = value
-        .unwrap_or_default()
-        .chars()
-        .flat_map(char::to_lowercase)
-        .filter(char::is_ascii_alphanumeric)
-        .collect();
+    alnum_norm_with_locale(value, true)
+}
+
+fn alnum_norm_with_locale(value: Option<&str>, unicode_case: bool) -> Option<String> {
+    let raw = value.unwrap_or_default();
+    let normalized: String = if unicode_case {
+        raw.chars()
+            .map(pg_lower_char)
+            .filter(char::is_ascii_alphanumeric)
+            .collect()
+    } else {
+        raw.bytes()
+            .filter(u8::is_ascii_alphanumeric)
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect()
+    };
     (!normalized.is_empty()).then_some(normalized)
 }
 
+#[cfg(test)]
 fn upper_norm(value: Option<&str>) -> Option<String> {
-    trim_slice(value).map(str::to_uppercase)
+    upper_norm_with_locale(value, true)
 }
 
-pub(crate) fn contact_is_portable(value: Option<&str>) -> bool {
-    value.is_none_or(|text| {
-        !text
-            .chars()
-            .any(|ch| !ch.is_ascii() && (ch.is_whitespace() || ch.is_alphabetic()))
+fn upper_norm_with_locale(value: Option<&str>, unicode_case: bool) -> Option<String> {
+    trim_slice(value).map(|s| {
+        if unicode_case {
+            s.chars().map(pg_upper_char).collect()
+        } else {
+            s.to_ascii_uppercase()
+        }
     })
 }
 
@@ -509,13 +583,23 @@ fn digits(value: Option<&str>, limit: usize) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_contact(
     raw: Option<&str>,
     country: Option<&str>,
 ) -> (Option<String>, Option<String>) {
+    prepare_contact_with_locale(raw, country, false, false)
+}
+
+pub(crate) fn prepare_contact_with_locale(
+    raw: Option<&str>,
+    country: Option<&str>,
+    unicode_space: bool,
+    unicode_case: bool,
+) -> (Option<String>, Option<String>) {
     let raw = raw.unwrap_or_default();
-    let (main, extension) = split_sql_extension(raw);
-    let default_us = is_default_us_country(country);
+    let (main, extension) = split_sql_extension_with_locale(raw, unicode_space);
+    let default_us = is_default_us_country_with_locale(country, unicode_case);
     let mut number = String::new();
     if main.trim_matches(' ').starts_with('+') {
         number.push('+');
@@ -528,27 +612,44 @@ pub(crate) fn prepare_contact(
 }
 
 fn split_sql_extension(value: &str) -> (&str, Option<&str>) {
-    let end = value.trim_end_matches(sql_ascii_space).len();
+    split_sql_extension_with_locale(value, false)
+}
+
+fn split_sql_extension_with_locale(value: &str, unicode_locale: bool) -> (&str, Option<&str>) {
+    let is_space = |ch: char| sql_pg_space(ch, unicode_locale);
+    let end = value.trim_end_matches(is_space).len();
     let digits_start = value[..end]
         .trim_end_matches(|ch: char| ch.is_ascii_digit())
         .len();
     if !(1..=16).contains(&(end - digits_start)) {
         return (value, None);
     }
-    let prefix = value[..digits_start].trim_end_matches(sql_ascii_space);
+    let prefix = value[..digits_start].trim_end_matches(is_space);
     for marker in ["extension", "ext.", "ext", ";ext=", "#", "x"] {
-        if prefix.len() >= marker.len()
-            && prefix[prefix.len() - marker.len()..].eq_ignore_ascii_case(marker)
-        {
-            let main = prefix[..prefix.len() - marker.len()].trim_end_matches(sql_ascii_space);
-            return (main, Some(&value[digits_start..end]));
+        if prefix.len() >= marker.len() {
+            let start = prefix.len() - marker.len();
+            if prefix.is_char_boundary(start) && prefix[start..].eq_ignore_ascii_case(marker) {
+                let main = prefix[..start].trim_end_matches(is_space);
+                return (main, Some(&value[digits_start..end]));
+            }
         }
     }
     (value, None)
 }
 
-fn sql_ascii_space(ch: char) -> bool {
+fn sql_pg_space(ch: char, unicode_locale: bool) -> bool {
     matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+        || (unicode_locale
+            && matches!(
+                ch,
+                '\u{1680}'
+                    | '\u{2000}'..='\u{2006}'
+                    | '\u{2008}'..='\u{200a}'
+                    | '\u{2028}'
+                    | '\u{2029}'
+                    | '\u{205f}'
+                    | '\u{3000}'
+            ))
 }
 
 #[cfg(test)]

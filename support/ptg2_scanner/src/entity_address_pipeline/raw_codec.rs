@@ -14,8 +14,8 @@ use crate::entity_address_pipeline::geohash::{
     md5_prefix_i32, parse_pg_int_array, parse_pg_text_array, parse_pg_timestamp_micros,
 };
 use crate::entity_address_rows::{
-    contact_is_portable, nullish_slice, prepare_address_group_fields, prepare_contact, trim_slice,
-    AddressGroupFields,
+    nullish_slice, pg_lower_char, pg_upper_char, prepare_address_group_fields_with_locale,
+    prepare_contact_with_locale, trim_slice, AddressGroupFields,
 };
 
 pub const ALIAS_BASE_ADDRESS_VERSION_PREFIX: &str =
@@ -65,6 +65,7 @@ pub struct RawBucketEntry {
     pub source_record_id: String,
     pub address_key: Option<String>,
     pub address_is_aliased: bool,
+    pub needs_npi_context: bool,
     pub is_telehealth_only: Option<bool>,
     pub premise_key: Option<String>,
     pub archive_identity_version: String,
@@ -83,9 +84,16 @@ pub struct RawBucketEntry {
     pub checksum: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ParseSourceOptions {
+    pub archive_resolve: ArchiveResolveOptions,
+    pub pg_unicode_space: bool,
+    pub pg_unicode_case: bool,
+    pub needs_npi_context: bool,
+}
+
 pub enum ParseLineOutcome {
     Enriched(Box<RawBucketEntry>, Option<AliasViolation>),
-    NonPortable,
     Skipped,
 }
 
@@ -227,12 +235,21 @@ fn sha256_hex(input: &str) -> String {
     hex
 }
 
+fn pg_lower(text: &str, unicode_case: bool) -> String {
+    if unicode_case {
+        text.chars().map(pg_lower_char).collect()
+    } else {
+        text.to_ascii_lowercase()
+    }
+}
+
 fn compute_checksum(
     entity_type: &str,
     entity_id: &str,
     row_type: &str,
     canon: &CachedCanonFields,
     telephone_number: Option<&str>,
+    unicode_locale: bool,
 ) -> i64 {
     let phone_digits: String = telephone_number
         .unwrap_or("")
@@ -242,23 +259,21 @@ fn compute_checksum(
         .collect();
     let joined = format!(
         "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
-        entity_type.to_ascii_lowercase(),
-        entity_id.to_ascii_lowercase(),
-        row_type.to_ascii_lowercase(),
+        pg_lower(entity_type, unicode_locale),
+        pg_lower(entity_id, unicode_locale),
+        pg_lower(row_type, unicode_locale),
         canon.entity_line1_norm.as_deref().unwrap_or(""),
         canon.entity_line2_norm.as_deref().unwrap_or(""),
         canon.entity_city_norm.as_deref().unwrap_or(""),
-        canon
-            .entity_state_code
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase(),
+        pg_lower(
+            canon.entity_state_code.as_deref().unwrap_or(""),
+            unicode_locale,
+        ),
         canon.entity_zip5.as_deref().unwrap_or(""),
-        canon
-            .entity_country_norm
-            .as_deref()
-            .unwrap_or("")
-            .to_ascii_lowercase(),
+        pg_lower(
+            canon.entity_country_norm.as_deref().unwrap_or(""),
+            unicode_locale,
+        ),
         phone_digits,
     );
     i64::from(md5_prefix_i32(joined.as_bytes()))
@@ -315,18 +330,26 @@ fn compute_location_key(parts: &LocationKeyParts<'_>) -> String {
     sha256_hex(&identity)
 }
 
-fn first_two_upper(text: Option<&str>) -> Option<String> {
-    let upper: String = text?.chars().take(2).flat_map(char::to_uppercase).collect();
+fn first_two_upper(text: Option<&str>, unicode_case: bool) -> Option<String> {
+    let raw = text?;
+    let upper: String = if unicode_case {
+        raw.chars().take(2).map(pg_upper_char).collect()
+    } else {
+        raw.chars()
+            .take(2)
+            .map(|ch| ch.to_ascii_uppercase())
+            .collect()
+    };
     (!upper.is_empty()).then_some(upper)
 }
 
 /// Parse one 36-column source TSV line, sanitize, enrich from archive+aliases,
-/// and return an enriched `RawBucketEntry` or `NonPortable` for safe SQL fallback.
+/// and return an enriched `RawBucketEntry` for all valid UTF-8 rows.
 pub fn parse_and_enrich_source_line(
     line: &str,
     archive: &ArchiveIndex,
     base_address_version: &str,
-    options: ArchiveResolveOptions,
+    options: ParseSourceOptions,
     caches: &mut ParseLineCaches<'_>,
 ) -> ParseLineOutcome {
     let cols: Vec<&str> = line.split('\t').collect();
@@ -339,6 +362,8 @@ pub fn parse_and_enrich_source_line(
     let Some(entity_id) = decode_field(cols[1]) else {
         return ParseLineOutcome::Skipped;
     };
+    let unicode_space = options.pg_unicode_space;
+    let unicode_case = options.pg_unicode_case;
     let raw_type = decode_field(cols[8]);
     let raw_first = decode_field(cols[19]);
     let raw_second = decode_field(cols[20]);
@@ -348,16 +373,6 @@ pub fn parse_and_enrich_source_line(
     let raw_country = decode_field(cols[24]);
     let raw_tel = decode_field(cols[25]);
     let raw_fax = decode_field(cols[26]);
-
-    let is_portable = entity_type.is_ascii()
-        && entity_id.is_ascii()
-        && raw_type.as_deref().is_none_or(str::is_ascii)
-        && raw_country.as_deref().is_none_or(str::is_ascii)
-        && contact_is_portable(raw_tel.as_deref())
-        && contact_is_portable(raw_fax.as_deref());
-    if !is_portable {
-        return ParseLineOutcome::NonPortable;
-    }
 
     let row_type = trim_slice(raw_type.as_deref())
         .unwrap_or("primary")
@@ -372,10 +387,18 @@ pub fn parse_and_enrich_source_line(
         .to_owned();
     let telephone_number = nullish_slice(raw_tel.as_deref()).map(str::to_owned);
     let fax_number = nullish_slice(raw_fax.as_deref()).map(str::to_owned);
-    let (phone_number, phone_extension) =
-        prepare_contact(raw_tel.as_deref(), raw_country.as_deref());
-    let (fax_number_digits, fax_extension) =
-        prepare_contact(raw_fax.as_deref(), raw_country.as_deref());
+    let (phone_number, phone_extension) = prepare_contact_with_locale(
+        raw_tel.as_deref(),
+        raw_country.as_deref(),
+        unicode_space,
+        unicode_case,
+    );
+    let (fax_number_digits, fax_extension) = prepare_contact_with_locale(
+        raw_fax.as_deref(),
+        raw_country.as_deref(),
+        unicode_space,
+        unicode_case,
+    );
 
     let tuple_key: CanonTupleKey = (
         first_line.clone(),
@@ -407,7 +430,7 @@ pub fn parse_and_enrich_source_line(
             raw_fields[4],
             raw_fields[5],
         );
-        let entity = prepare_address_group_fields(raw_fields);
+        let entity = prepare_address_group_fields_with_locale(raw_fields, unicode_case);
         caches
             .canon_cache
             .entry(tuple_key)
@@ -452,7 +475,7 @@ pub fn parse_and_enrich_source_line(
         computed_key.as_deref(),
         canon.identity_key.as_deref(),
         source_raw,
-        options,
+        options.archive_resolve,
         caches.evidence_cache,
     );
 
@@ -476,7 +499,7 @@ pub fn parse_and_enrich_source_line(
             format!("v{}", arch.identity_version),
             arch.precision.clone(),
             arch.zip5.clone(),
-            first_two_upper(arch.state_code.as_deref()),
+            first_two_upper(arch.state_code.as_deref(), unicode_case),
             arch.city_norm.clone(),
             arch.lat_text.clone(),
             arch.lon_text.clone(),
@@ -518,7 +541,8 @@ pub fn parse_and_enrich_source_line(
     };
 
     let zip5 = arch_zip5.or_else(|| canon.entity_zip5.clone());
-    let state_code = arch_state.or_else(|| first_two_upper(canon.entity_state_code.as_deref()));
+    let state_code =
+        arch_state.or_else(|| first_two_upper(canon.entity_state_code.as_deref(), unicode_case));
     let city_norm = arch_city.or_else(|| canon.entity_city_norm.clone());
     let src_id = source_id(&address_source);
     let src_mask = source_mask(&address_source);
@@ -552,6 +576,7 @@ pub fn parse_and_enrich_source_line(
         &row_type,
         canon,
         telephone_number.as_deref(),
+        unicode_case,
     );
 
     let mut ptg_source_array = decode_field(cols[16])
@@ -565,6 +590,37 @@ pub fn parse_and_enrich_source_line(
     let raw_lat = decode_field(cols[27]);
     let raw_lon = decode_field(cols[28]);
     let raw_place = decode_field(cols[30]).and_then(|s| trim_slice(Some(&s)).map(str::to_owned));
+    let (
+        entity_name,
+        entity_subtype,
+        taxonomy_array,
+        plans_network_array,
+        procedures_array,
+        medications_array,
+    ) = if options.needs_npi_context {
+        (None, None, Vec::new(), Vec::new(), Vec::new(), Vec::new())
+    } else {
+        (
+            decode_field(cols[6]).and_then(|s| trim_slice(Some(&s)).map(str::to_owned)),
+            decode_field(cols[7]).and_then(|s| trim_slice(Some(&s)).map(str::to_owned)),
+            decode_field(cols[9])
+                .map(|s| parse_pg_int_array(&s))
+                .filter(|arr| !arr.is_empty())
+                .unwrap_or_else(|| vec![0]),
+            decode_field(cols[10])
+                .map(|s| parse_pg_int_array(&s))
+                .filter(|arr| !arr.is_empty())
+                .unwrap_or_else(|| vec![0]),
+            decode_field(cols[11])
+                .map(|s| parse_pg_int_array(&s))
+                .filter(|arr| !arr.is_empty())
+                .unwrap_or_else(|| vec![0]),
+            decode_field(cols[12])
+                .map(|s| parse_pg_int_array(&s))
+                .filter(|arr| !arr.is_empty())
+                .unwrap_or_else(|| vec![0]),
+        )
+    };
 
     let entry = RawBucketEntry {
         entity_type,
@@ -573,25 +629,13 @@ pub fn parse_and_enrich_source_line(
         inferred_npi,
         inference_confidence: decode_field(cols[4]),
         inference_method: decode_field(cols[5]),
-        entity_name: decode_field(cols[6]).and_then(|s| trim_slice(Some(&s)).map(str::to_owned)),
-        entity_subtype: decode_field(cols[7]).and_then(|s| trim_slice(Some(&s)).map(str::to_owned)),
+        entity_name,
+        entity_subtype,
         row_type,
-        taxonomy_array: decode_field(cols[9])
-            .map(|s| parse_pg_int_array(&s))
-            .filter(|arr| !arr.is_empty())
-            .unwrap_or_else(|| vec![0]),
-        plans_network_array: decode_field(cols[10])
-            .map(|s| parse_pg_int_array(&s))
-            .filter(|arr| !arr.is_empty())
-            .unwrap_or_else(|| vec![0]),
-        procedures_array: decode_field(cols[11])
-            .map(|s| parse_pg_int_array(&s))
-            .filter(|arr| !arr.is_empty())
-            .unwrap_or_else(|| vec![0]),
-        medications_array: decode_field(cols[12])
-            .map(|s| parse_pg_int_array(&s))
-            .filter(|arr| !arr.is_empty())
-            .unwrap_or_else(|| vec![0]),
+        taxonomy_array,
+        plans_network_array,
+        procedures_array,
+        medications_array,
         aca_plan_array: decode_field(cols[13])
             .map(|s| parse_pg_text_array(&s))
             .unwrap_or_default(),
@@ -628,6 +672,7 @@ pub fn parse_and_enrich_source_line(
         source_record_id,
         address_key: eff_address_key,
         address_is_aliased,
+        needs_npi_context: options.needs_npi_context,
         is_telehealth_only: parse_opt_bool(cols[35]),
         premise_key,
         archive_identity_version,

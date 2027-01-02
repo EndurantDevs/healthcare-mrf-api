@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from process import entity_address_overlay_scope_fast as overlay_scope_fast
 from process import entity_address_partial_projection as partial_projection
 
 # shortcut: every NPI issued so far starts with 1; once 2-prefixed NPIs exist they share one shard, so widen this.
@@ -292,13 +293,13 @@ def _ctid_block_ranges(pages: int, shards: int) -> list[tuple[int, int | None]]:
     return ranges
 
 
-async def _overlay_leaf_ctid_plans(
+async def _overlay_leaf_ctid_plans_with_bounds(
     native,
     db_schema: str,
     table_name: str,
     shards: int,
-) -> list[tuple[int | None, str | None, list[tuple[int, int | None]]]]:
-    """Return disjoint (leaf_oid, partition_constraint, block_ranges) plans for heap or partitioned overlays."""
+) -> list[tuple[int | None, str | None, str | None, list[tuple[int, int | None]]]]:
+    """Return disjoint (leaf_oid, partition_constraint, bound_expr, block_ranges) plans largest-first."""
     from db.plan_release_storage import storage_relation
 
     if shards <= 1:
@@ -320,28 +321,43 @@ async def _overlay_leaf_ctid_plans(
             native.db,
             "SELECT pt.relid::bigint AS leaf_oid, "
             "(pg_relation_size(pt.relid) / current_setting('block_size')::bigint)::bigint AS pages, "
-            "pg_catalog.pg_get_partition_constraintdef(pt.relid) AS partition_constraint "
+            "pg_catalog.pg_get_partition_constraintdef(pt.relid) AS partition_constraint, "
+            "pg_catalog.pg_get_expr(lc.relpartbound, lc.oid) AS bound_expr "
             "FROM pg_catalog.pg_partition_tree(to_regclass(:rel)) AS pt "
             "JOIN pg_catalog.pg_class AS lc ON lc.oid = pt.relid "
-            "WHERE pt.isleaf AND lc.relkind = 'r' ORDER BY pt.relid",
+            "WHERE pt.isleaf AND lc.relkind = 'r' ORDER BY pages DESC, pt.relid",
             rel=rel_ref,
         )
         total_pages = sum(int(rec[1] or 0) for rec in leaf_records)
         if total_pages <= 0:
             return []
-        plans: list[tuple[int | None, str | None, list[tuple[int, int | None]]]] = []
+        plans: list[tuple[int | None, str | None, str | None, list[tuple[int, int | None]]]] = []
         for rec in leaf_records:
             leaf_oid = int(rec[0])
             leaf_pages = int(rec[1] or 0)
             if leaf_pages <= 0:
                 continue
             leaf_constraint = str(rec[2]).strip() if len(rec) > 2 and rec[2] else None
-            leaf_shards = max(1, round(shards * leaf_pages / total_pages))
-            plans.append((leaf_oid, leaf_constraint, _ctid_block_ranges(leaf_pages, leaf_shards)))
+            bound_expr = str(rec[3]).strip() if len(rec) > 3 and rec[3] else None
+            proportional = max(1, round(shards * leaf_pages / total_pages))
+            leaf_shards = overlay_scope_fast.bounded_overlay_leaf_shards(leaf_pages, proportional)
+            plans.append((leaf_oid, leaf_constraint, bound_expr, _ctid_block_ranges(leaf_pages, leaf_shards)))
         return plans
     pages = int(size_record._mapping.get("pages") or 0)
-    ranges = _ctid_block_ranges(pages, shards)
-    return [(None, None, ranges)] if ranges else []
+    effective_shards = overlay_scope_fast.bounded_overlay_leaf_shards(pages, shards)
+    ranges = _ctid_block_ranges(pages, effective_shards)
+    return [(None, None, None, ranges)] if ranges else []
+
+
+async def _overlay_leaf_ctid_plans(
+    native,
+    db_schema: str,
+    table_name: str,
+    shards: int,
+) -> list[tuple[int | None, str | None, list[tuple[int, int | None]]]]:
+    """Return disjoint (leaf_oid, partition_constraint, block_ranges) plans for heap or partitioned overlays."""
+    plans = await _overlay_leaf_ctid_plans_with_bounds(native, db_schema, table_name, shards)
+    return [(leaf_oid, leaf_constraint, ranges) for leaf_oid, leaf_constraint, _bound, ranges in plans]
 
 
 async def _overlay_ctid_ranges(
@@ -357,6 +373,39 @@ async def _overlay_ctid_ranges(
     return []
 
 
+def _leaf_overlay_select_sql(
+    native,
+    db_schema: str,
+    select_sql: str,
+    available_relation_map: dict[str, bool],
+    *,
+    active_scope: tuple | None,
+    bound_expr: str | None,
+    compact_by_schema: dict[str, overlay_scope_fast.CompactEditionMembership],
+) -> str | None:
+    """Return a leaf-pruned compact overlay query, or None when the partition has no active sources."""
+    if not active_scope:
+        return select_sql
+    pruned_scope = overlay_scope_fast.filter_scope_for_partition_bound(active_scope, bound_expr)
+    if pruned_scope is not None and not pruned_scope:
+        return None
+    if pruned_scope is None and not compact_by_schema:
+        return select_sql
+    return native.candidate_preparation.scoped_full_overlay_source_sql(
+        native,
+        db_schema,
+        available_relation_map,
+        pruned_scope if pruned_scope is not None else active_scope,
+        has_member_record_ids=bool(
+            available_relation_map.get("provider_directory_address_overlay.member_record_ids", True)
+        ),
+        has_telehealth_only=bool(
+            available_relation_map.get("provider_directory_address_overlay.is_telehealth_only", True)
+        ),
+        compact_by_schema=compact_by_schema or None,
+    )
+
+
 async def _expand_ctid_overlay_selects(
     native,
     db_schema: str,
@@ -364,30 +413,51 @@ async def _expand_ctid_overlay_selects(
     available_relation_map: dict[str, bool],
     source_table_shards: int,
 ) -> tuple[list[str], bool]:
-    """Expand scoped full-refresh overlay queries into disjoint Tid Range Scan shards."""
+    """Expand scoped full-refresh overlay queries into pruned, compact-edition Tid Range Scan shards."""
     ctid_marker = native.candidate_preparation.FULL_OVERLAY_CTID_MARKER
-    uses_ctid_overlay = any(ctid_marker in select_sql for select_sql in source_selects)
-    if not uses_ctid_overlay:
+    if not any(ctid_marker in select_sql for select_sql in source_selects):
         return source_selects, False
-    leaf_plans = (
-        await _overlay_leaf_ctid_plans(native, db_schema, "provider_directory_address_overlay", source_table_shards)
-        if available_relation_map.get("provider_directory_address_overlay", False)
-        else []
-    )
+    if not available_relation_map.get("provider_directory_address_overlay", False):
+        return source_selects, True
+    active_scope = native.candidate_preparation.active_overlay_scope()
+    if active_scope:
+        leaf_plans = await _overlay_leaf_ctid_plans_with_bounds(
+            native, db_schema, "provider_directory_address_overlay", source_table_shards
+        )
+    else:
+        leaf_plans = [
+            (leaf_oid, leaf_constraint, None, ctid_ranges)
+            for leaf_oid, leaf_constraint, ctid_ranges in await _overlay_leaf_ctid_plans(
+                native, db_schema, "provider_directory_address_overlay", source_table_shards
+            )
+        ]
     if not leaf_plans:
         return source_selects, True
+    compact_by_schema = (
+        await overlay_scope_fast.resolve_compact_membership_by_schema(native.db, db_schema, active_scope)
+        if active_scope
+        else {}
+    )
     expanded_selects: list[str] = []
     for select_sql in source_selects:
         if ctid_marker not in select_sql or select_sql.count(ctid_marker) != 1:
             expanded_selects.append(select_sql)
             continue
-        for leaf_oid, leaf_constraint, ctid_ranges in leaf_plans:
+        for leaf_oid, leaf_constraint, bound_expr, ctid_ranges in leaf_plans:
+            leaf_sql = _leaf_overlay_select_sql(
+                native,
+                db_schema,
+                select_sql,
+                available_relation_map,
+                active_scope=active_scope,
+                bound_expr=bound_expr,
+                compact_by_schema=compact_by_schema,
+            )
+            if leaf_sql is None:
+                continue
             expanded_selects.extend(
                 partial_projection.expand_overlay_ctid_shards(
-                    select_sql,
-                    ctid_ranges,
-                    leaf_oid=leaf_oid,
-                    partition_constraint=leaf_constraint,
+                    leaf_sql, ctid_ranges, leaf_oid=leaf_oid, partition_constraint=leaf_constraint
                 )
             )
     return expanded_selects, True
@@ -410,47 +480,27 @@ async def _full_source_shards(
         and available_relation_map.get("provider_directory_address_overlay", False)
         and await partial_projection._has_npi_index(native, db_schema)
     )
+    range_tables = (
+        ("npi_address", available_relation_map.get("npi_address", False)),
+        ("mrf_address", available_relation_map.get("mrf_address", False)),
+        ("doctor_clinician_address", available_relation_map.get("doctor_clinician_address", False)),
+        ("provider_enrollment_ffs", available_relation_map.get("provider_enrollment_ffs", False)),
+        ("cms_npd_address", available_relation_map.get("cms_npd_address", False)),
+        ("provider_directory_address_overlay", has_overlay_index),
+    )
+    ranges_by_table = {
+        table_name: await _optional_npi_ranges(native, db_schema, table_name, source_table_shards, is_enabled=enabled)
+        for table_name, enabled in range_tables
+    }
     return native._shard_source_selects(
         db_schema,
         expanded_selects,
-        npi_address_ranges=await _optional_npi_ranges(
-            native,
-            db_schema,
-            "npi_address",
-            source_table_shards,
-            is_enabled=available_relation_map.get("npi_address", False),
-        ),
-        mrf_address_ranges=await _optional_npi_ranges(
-            native,
-            db_schema,
-            "mrf_address",
-            source_table_shards,
-            is_enabled=available_relation_map.get("mrf_address", False),
-        ),
-        doctor_clinician_address_ranges=await _optional_npi_ranges(
-            native,
-            db_schema,
-            "doctor_clinician_address",
-            source_table_shards,
-            is_enabled=available_relation_map.get("doctor_clinician_address", False),
-        ),
-        provider_enrollment_ffs_ranges=await _optional_npi_ranges(
-            native,
-            db_schema,
-            "provider_enrollment_ffs",
-            source_table_shards,
-            is_enabled=available_relation_map.get("provider_enrollment_ffs", False),
-        ),
-        cms_npd_address_ranges=await _optional_npi_ranges(
-            native,
-            db_schema,
-            "cms_npd_address",
-            source_table_shards,
-            is_enabled=available_relation_map.get("cms_npd_address", False),
-        ),
-        provider_directory_overlay_ranges=await _optional_npi_ranges(
-            native, db_schema, "provider_directory_address_overlay", source_table_shards, is_enabled=has_overlay_index
-        ),
+        npi_address_ranges=ranges_by_table["npi_address"],
+        mrf_address_ranges=ranges_by_table["mrf_address"],
+        doctor_clinician_address_ranges=ranges_by_table["doctor_clinician_address"],
+        provider_enrollment_ffs_ranges=ranges_by_table["provider_enrollment_ffs"],
+        cms_npd_address_ranges=ranges_by_table["cms_npd_address"],
+        provider_directory_overlay_ranges=ranges_by_table["provider_directory_address_overlay"],
     )
 
 

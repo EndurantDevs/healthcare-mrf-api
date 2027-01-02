@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::Mutex;
 
 use rayon::prelude::*;
@@ -30,19 +30,23 @@ use crate::entity_address_pipeline::aggregate::aggregate_bucket_entries;
 use crate::entity_address_pipeline::archive_index::{
     AliasViolation, ArchiveGapRecord, ArchiveIndex, ArchiveResolveOptions, EvidenceMatchKey,
 };
-use crate::entity_address_pipeline::bucket_codec::{read_bucket_entry, write_bucket_entry};
+use crate::entity_address_pipeline::bucket_codec::{
+    read_bucket_entry, read_npi_context_record, write_bucket_entry, write_npi_context_record,
+    NpiContextRecord,
+};
 use crate::entity_address_pipeline::emitters::{
     write_archive_gaps_tsv, write_corrob_stage_shard_tsv, write_evidence_shard_tsv,
     write_stage_shard_tsv,
 };
-use crate::entity_address_pipeline::geohash::parse_pg_timestamp_micros;
+use crate::entity_address_pipeline::geohash::{parse_pg_int_array, parse_pg_timestamp_micros};
 use crate::entity_address_pipeline::post_passes::{
     apply_post_passes_and_cluster_sort, BucketPassMetrics,
 };
 use crate::entity_address_pipeline::raw_codec::{
     parse_and_enrich_source_line, CachedCanonFields, CanonTupleKey, ParseLineCaches,
-    ParseLineOutcome, RawBucketEntry, ALIAS_BASE_ADDRESS_VERSION_PREFIX,
+    ParseLineOutcome, ParseSourceOptions, RawBucketEntry, ALIAS_BASE_ADDRESS_VERSION_PREFIX,
 };
+use crate::entity_address_rows::trim_slice;
 
 pub const NON_PORTABLE_EXIT_CODE: i32 = 42;
 pub const ARCHIVE_GAPS_EXIT_CODE: i32 = 43;
@@ -54,6 +58,8 @@ struct UnifyCliArgs {
     aliases: Option<PathBuf>,
     alias_generation: i64,
     sources: Vec<PathBuf>,
+    overlay_sources: Vec<PathBuf>,
+    npi_context: Vec<PathBuf>,
     npi_dates: Option<PathBuf>,
     work_dir: PathBuf,
     stage_out_dir: PathBuf,
@@ -67,6 +73,8 @@ struct UnifyCliArgs {
     compact_record_ids: bool,
     prefer_computed_key: bool,
     enable_evidence_alias_match: bool,
+    pg_unicode_space: bool,
+    pg_unicode_case: bool,
     delete_inputs: bool,
     buckets: usize,
     threads: usize,
@@ -95,6 +103,8 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
     let mut aliases = None;
     let mut alias_generation = 0i64;
     let mut sources = Vec::new();
+    let mut overlay_sources = Vec::new();
+    let mut npi_context = Vec::new();
     let mut npi_dates = None;
     let mut work_dir = None;
     let mut stage_out_dir = None;
@@ -108,6 +118,8 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
     let mut compact_record_ids = false;
     let mut prefer_computed_key = false;
     let mut enable_evidence_alias_match = false;
+    let mut pg_unicode_space = false;
+    let mut pg_unicode_case = false;
     let mut delete_inputs = false;
     let mut buckets = 32usize;
     let mut threads = 8usize;
@@ -136,6 +148,14 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
             }
             "--source" => {
                 sources.push(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--overlay-source" => {
+                overlay_sources.push(PathBuf::from(next_str(idx)?));
+                idx += 2;
+            }
+            "--npi-context" => {
+                npi_context.push(PathBuf::from(next_str(idx)?));
                 idx += 2;
             }
             "--npi-dates" => {
@@ -190,6 +210,19 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
                 enable_evidence_alias_match = true;
                 idx += 1;
             }
+            "--pg-unicode-locale" => {
+                pg_unicode_space = true;
+                pg_unicode_case = true;
+                idx += 1;
+            }
+            "--pg-unicode-space" => {
+                pg_unicode_space = true;
+                idx += 1;
+            }
+            "--pg-unicode-case" => {
+                pg_unicode_case = true;
+                idx += 1;
+            }
             "--delete-inputs" => {
                 delete_inputs = true;
                 idx += 1;
@@ -216,6 +249,8 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
         aliases,
         alias_generation,
         sources,
+        overlay_sources,
+        npi_context,
         npi_dates,
         work_dir: work_dir.ok_or("--work-dir is required")?,
         stage_out_dir: stage_out_dir.ok_or("--stage-out-dir is required")?,
@@ -229,6 +264,8 @@ fn parse_unify_args(args: &[String]) -> Result<UnifyCliArgs, String> {
         compact_record_ids,
         prefer_computed_key,
         enable_evidence_alias_match,
+        pg_unicode_space,
+        pg_unicode_case,
         delete_inputs,
         buckets,
         threads,
@@ -278,10 +315,123 @@ fn load_bucket_entries(path: &Path) -> io::Result<Vec<RawBucketEntry>> {
     Ok(entries)
 }
 
+fn decode_opt_field(raw: &str) -> Option<String> {
+    if raw == r"\N" {
+        return None;
+    }
+    decode_copy_field(raw)
+}
+
+fn bucket_npi_context_files(
+    paths: &[PathBuf],
+    bucket_paths: &[PathBuf],
+    buckets: usize,
+    threads: usize,
+) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let pool =
+        ShardFilePool::create(bucket_paths).map_err(|e| format!("create npi_ctx buckets: {e}"))?;
+    let chunks = plan_tsv_chunks(paths, threads, MIN_CHUNK_BYTES)
+        .map_err(|e| format!("plan npi_ctx chunks: {e}"))?;
+    let res: Result<(), String> = chunks.par_iter().try_for_each(|chunk| {
+        let mut local_bufs = LocalShardBuffers::new(buckets, LOCAL_FLUSH_BYTES);
+        for_each_tsv_line(chunk, |line| {
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 7 {
+                return Ok(());
+            }
+            let Ok(npi) = cols[0].parse::<i64>() else {
+                return Ok(());
+            };
+            let rec = NpiContextRecord {
+                npi,
+                entity_name: decode_opt_field(cols[1])
+                    .and_then(|s| trim_slice(Some(&s)).map(str::to_owned)),
+                entity_subtype: decode_opt_field(cols[2])
+                    .and_then(|s| trim_slice(Some(&s)).map(str::to_owned)),
+                taxonomy_array: decode_opt_field(cols[3])
+                    .map(|s| parse_pg_int_array(&s))
+                    .filter(|arr| !arr.is_empty())
+                    .unwrap_or_else(|| vec![0]),
+                plans_network_array: decode_opt_field(cols[4])
+                    .map(|s| parse_pg_int_array(&s))
+                    .filter(|arr| !arr.is_empty())
+                    .unwrap_or_else(|| vec![0]),
+                procedures_array: decode_opt_field(cols[5])
+                    .map(|s| parse_pg_int_array(&s))
+                    .filter(|arr| !arr.is_empty())
+                    .unwrap_or_else(|| vec![0]),
+                medications_array: decode_opt_field(cols[6])
+                    .map(|s| parse_pg_int_array(&s))
+                    .filter(|arr| !arr.is_empty())
+                    .unwrap_or_else(|| vec![0]),
+            };
+            let bucket = bucket_for_entity("npi", cols[0], buckets);
+            let buf = local_bufs.buffer_mut(bucket);
+            write_npi_context_record(buf, &rec)?;
+            local_bufs.maybe_flush(bucket, &pool)?;
+            Ok(())
+        })
+        .map_err(|e| format!("read npi_ctx chunk: {e}"))?;
+        local_bufs
+            .flush_all(&pool)
+            .map_err(|e| format!("flush npi_ctx buffers: {e}"))
+    });
+    res?;
+    pool.flush_all()
+        .map_err(|e| format!("flush npi_ctx pool: {e}"))
+}
+
+fn load_npi_context_bucket(path: &Path) -> io::Result<HashMap<i64, NpiContextRecord>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(err) => return Err(err),
+    };
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut map = HashMap::new();
+    while let Some(rec) = read_npi_context_record(&mut reader)? {
+        map.insert(rec.npi, rec);
+    }
+    Ok(map)
+}
+
+fn hydrate_overlay_npi_context(entries: &mut [RawBucketEntry], ctx_path: &Path) -> io::Result<()> {
+    if !entries.iter().any(|entry| entry.needs_npi_context) {
+        let _ = fs::remove_file(ctx_path);
+        return Ok(());
+    }
+    let ctx_map = load_npi_context_bucket(ctx_path)?;
+    let _ = fs::remove_file(ctx_path);
+    for entry in entries.iter_mut() {
+        if !entry.needs_npi_context {
+            continue;
+        }
+        if let Some(ctx) = entry.npi.and_then(|npi| ctx_map.get(&npi)) {
+            entry.entity_name = ctx.entity_name.clone();
+            entry.entity_subtype = ctx.entity_subtype.clone();
+            entry.taxonomy_array = ctx.taxonomy_array.clone();
+            entry.plans_network_array = ctx.plans_network_array.clone();
+            entry.procedures_array = ctx.procedures_array.clone();
+            entry.medications_array = ctx.medications_array.clone();
+        } else {
+            entry.entity_name = None;
+            entry.entity_subtype = None;
+            entry.taxonomy_array = vec![0];
+            entry.plans_network_array = vec![0];
+            entry.procedures_array = vec![0];
+            entry.medications_array = vec![0];
+        }
+        entry.needs_npi_context = false;
+    }
+    Ok(())
+}
+
 struct IngestOutcome {
     bucket_counts: Vec<usize>,
     alias_violation: Option<AliasViolation>,
-    is_non_portable: bool,
     archive_gaps: Vec<ArchiveGapRecord>,
 }
 
@@ -300,79 +450,93 @@ fn ingest_sources_into_buckets(
         enable_evidence_alias_match: cli.enable_evidence_alias_match,
     };
     let track_gaps = cli.archive_gaps_out.is_some();
-    let chunks = plan_tsv_chunks(&cli.sources, cli.threads, MIN_CHUNK_BYTES)
-        .map_err(|e| format!("plan source chunks: {e}"))?;
+    let mut tagged_chunks = Vec::new();
+    for chunk in plan_tsv_chunks(&cli.sources, cli.threads, MIN_CHUNK_BYTES)
+        .map_err(|e| format!("plan source chunks: {e}"))?
+    {
+        tagged_chunks.push((chunk, false));
+    }
+    for chunk in plan_tsv_chunks(&cli.overlay_sources, cli.threads, MIN_CHUNK_BYTES)
+        .map_err(|e| format!("plan overlay source chunks: {e}"))?
+    {
+        tagged_chunks.push((chunk, true));
+    }
     let bucket_counts: Vec<AtomicUsize> = (0..cli.buckets).map(|_| AtomicUsize::new(0)).collect();
-    let non_portable = AtomicBool::new(false);
     let best_violation: Mutex<Option<AliasViolation>> = Mutex::new(None);
     let merged_gaps: Mutex<HashSet<ArchiveGapRecord>> = Mutex::new(HashSet::new());
 
-    let chunk_res: Result<(), String> = chunks.par_iter().try_for_each(|chunk| {
-        let mut local_bufs = LocalShardBuffers::new(cli.buckets, LOCAL_FLUSH_BYTES);
-        let mut canon_cache: HashMap<CanonTupleKey, CachedCanonFields> = HashMap::new();
-        let mut evidence_cache: HashMap<EvidenceMatchKey, bool> = HashMap::new();
-        let mut local_gaps: HashSet<ArchiveGapRecord> = HashSet::new();
-        let mut local_counts = vec![0usize; cli.buckets];
-        let mut local_violation: Option<AliasViolation> = None;
+    let chunk_res: Result<(), String> =
+        tagged_chunks
+            .par_iter()
+            .try_for_each(|(chunk, needs_npi_context)| {
+                let mut local_bufs = LocalShardBuffers::new(cli.buckets, LOCAL_FLUSH_BYTES);
+                let mut canon_cache: HashMap<CanonTupleKey, CachedCanonFields> = HashMap::new();
+                let mut evidence_cache: HashMap<EvidenceMatchKey, bool> = HashMap::new();
+                let mut local_gaps: HashSet<ArchiveGapRecord> = HashSet::new();
+                let mut local_counts = vec![0usize; cli.buckets];
+                let mut local_violation: Option<AliasViolation> = None;
+                let parse_opts = ParseSourceOptions {
+                    archive_resolve: resolve_options,
+                    pg_unicode_space: cli.pg_unicode_space,
+                    pg_unicode_case: cli.pg_unicode_case,
+                    needs_npi_context: *needs_npi_context,
+                };
 
-        for_each_tsv_line(chunk, |line| {
-            if non_portable.load(AtomicOrdering::Relaxed) {
-                return Ok(());
-            }
-            let mut caches = ParseLineCaches {
-                canon_cache: &mut canon_cache,
-                evidence_cache: &mut evidence_cache,
-                archive_gaps: track_gaps.then_some(&mut local_gaps),
-            };
-            match parse_and_enrich_source_line(
-                line,
-                archive,
-                &base_ver,
-                resolve_options,
-                &mut caches,
-            ) {
-                ParseLineOutcome::NonPortable => {
-                    non_portable.store(true, AtomicOrdering::Relaxed);
-                }
-                ParseLineOutcome::Skipped => {}
-                ParseLineOutcome::Enriched(entry, violation) => {
-                    if let Some(v) = violation
-                        && local_violation.as_ref().is_none_or(|cur| &v < cur)
-                    {
-                        local_violation = Some(v);
+                for_each_tsv_line(chunk, |line| {
+                    let mut caches = ParseLineCaches {
+                        canon_cache: &mut canon_cache,
+                        evidence_cache: &mut evidence_cache,
+                        archive_gaps: track_gaps.then_some(&mut local_gaps),
+                    };
+                    match parse_and_enrich_source_line(
+                        line,
+                        archive,
+                        &base_ver,
+                        parse_opts,
+                        &mut caches,
+                    ) {
+                        ParseLineOutcome::Skipped => {}
+                        ParseLineOutcome::Enriched(entry, violation) => {
+                            if let Some(v) = violation
+                                && local_violation.as_ref().is_none_or(|cur| &v < cur)
+                            {
+                                local_violation = Some(v);
+                            }
+                            let bucket = bucket_for_entity(
+                                &entry.entity_type,
+                                &entry.entity_id,
+                                cli.buckets,
+                            );
+                            let buf = local_bufs.buffer_mut(bucket);
+                            write_bucket_entry(buf, &entry)?;
+                            local_bufs.maybe_flush(bucket, &pool)?;
+                            local_counts[bucket] += 1;
+                        }
                     }
-                    let bucket =
-                        bucket_for_entity(&entry.entity_type, &entry.entity_id, cli.buckets);
-                    let buf = local_bufs.buffer_mut(bucket);
-                    write_bucket_entry(buf, &entry)?;
-                    local_bufs.maybe_flush(bucket, &pool)?;
-                    local_counts[bucket] += 1;
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| format!("read source chunk: {e}"))?;
+                    Ok(())
+                })
+                .map_err(|e| format!("read source chunk: {e}"))?;
 
-        local_bufs
-            .flush_all(&pool)
-            .map_err(|e| format!("flush bucket buffers: {e}"))?;
-        for (bucket_idx, cnt) in local_counts.into_iter().enumerate() {
-            if cnt > 0 {
-                bucket_counts[bucket_idx].fetch_add(cnt, AtomicOrdering::Relaxed);
-            }
-        }
-        if let Some(v) = local_violation {
-            let mut guard = best_violation.lock().unwrap();
-            if guard.as_ref().is_none_or(|cur| &v < cur) {
-                *guard = Some(v);
-            }
-        }
-        if !local_gaps.is_empty() {
-            let mut guard = merged_gaps.lock().unwrap();
-            guard.extend(local_gaps);
-        }
-        Ok(())
-    });
+                local_bufs
+                    .flush_all(&pool)
+                    .map_err(|e| format!("flush bucket buffers: {e}"))?;
+                for (bucket_idx, cnt) in local_counts.into_iter().enumerate() {
+                    if cnt > 0 {
+                        bucket_counts[bucket_idx].fetch_add(cnt, AtomicOrdering::Relaxed);
+                    }
+                }
+                if let Some(v) = local_violation {
+                    let mut guard = best_violation.lock().unwrap();
+                    if guard.as_ref().is_none_or(|cur| &v < cur) {
+                        *guard = Some(v);
+                    }
+                }
+                if !local_gaps.is_empty() {
+                    let mut guard = merged_gaps.lock().unwrap();
+                    guard.extend(local_gaps);
+                }
+                Ok(())
+            });
     chunk_res?;
     pool.flush_all()
         .map_err(|e| format!("flush bucket pool: {e}"))?;
@@ -387,7 +551,6 @@ fn ingest_sources_into_buckets(
     Ok(IngestOutcome {
         bucket_counts: counts,
         alias_violation: violation,
-        is_non_portable: non_portable.load(AtomicOrdering::Relaxed),
         archive_gaps,
     })
 }
@@ -404,6 +567,7 @@ struct ReduceBucketCtx<'a> {
     cli: &'a UnifyCliArgs,
     archive: &'a ArchiveIndex,
     npi_dates: &'a HashMap<i64, String>,
+    npi_ctx_paths: &'a [PathBuf],
     freshness_cutoff_micros: i64,
 }
 
@@ -413,9 +577,10 @@ fn reduce_one_bucket(
     ev_offset: i64,
     ctx: &ReduceBucketCtx<'_>,
 ) -> Result<BucketReduceOutcome, String> {
-    let raw_entries =
+    let mut raw_entries =
         load_bucket_entries(bucket_path).map_err(|e| format!("read bucket {bucket_idx}: {e}"))?;
     if raw_entries.is_empty() {
+        let _ = fs::remove_file(&ctx.npi_ctx_paths[bucket_idx]);
         return Ok(BucketReduceOutcome {
             stage_rows: 0,
             evidence_rows: 0,
@@ -424,6 +589,8 @@ fn reduce_one_bucket(
             metrics: BucketPassMetrics::default(),
         });
     }
+    hydrate_overlay_npi_context(&mut raw_entries, &ctx.npi_ctx_paths[bucket_idx])
+        .map_err(|e| format!("hydrate npi_ctx bucket {bucket_idx}: {e}"))?;
     let (mut unified, unformatted_rows) = aggregate_bucket_entries(
         &raw_entries,
         ctx.freshness_cutoff_micros,
@@ -492,10 +659,10 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
     let bucket_paths: Vec<PathBuf> = (0..cli.buckets)
         .map(|idx| cli.work_dir.join(format!("bucket_{idx:03}.bin")))
         .collect();
+    let npi_ctx_paths: Vec<PathBuf> = (0..cli.buckets)
+        .map(|idx| cli.work_dir.join(format!("npi_ctx_{idx:03}.bin")))
+        .collect();
     let ingest = ingest_sources_into_buckets(&cli, &archive, &bucket_paths)?;
-    if ingest.is_non_portable {
-        return Ok(NON_PORTABLE_EXIT_CODE);
-    }
     if !ingest.archive_gaps.is_empty()
         && let Some(ref gaps_path) = cli.archive_gaps_out
     {
@@ -511,7 +678,7 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
         return Ok(ARCHIVE_GAPS_EXIT_CODE);
     }
     if cli.delete_inputs {
-        for src_path in &cli.sources {
+        for src_path in cli.sources.iter().chain(cli.overlay_sources.iter()) {
             let _ = fs::remove_file(src_path);
         }
     }
@@ -525,6 +692,14 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
         fs::write(&cli.stats_out, body).map_err(|e| format!("write stats: {e}"))?;
         return Ok(0);
     }
+    if !cli.overlay_sources.is_empty() && !cli.npi_context.is_empty() {
+        bucket_npi_context_files(&cli.npi_context, &npi_ctx_paths, cli.buckets, cli.threads)?;
+        if cli.delete_inputs {
+            for ctx_path in &cli.npi_context {
+                let _ = fs::remove_file(ctx_path);
+            }
+        }
+    }
 
     let mut ev_offsets: Vec<i64> = Vec::with_capacity(cli.buckets);
     let mut running = 0i64;
@@ -536,6 +711,7 @@ pub fn run_unify_cli(args: &[String]) -> Result<i32, String> {
         cli: &cli,
         archive: &archive,
         npi_dates: &npi_dates,
+        npi_ctx_paths: &npi_ctx_paths,
         freshness_cutoff_micros,
     };
     let outcomes: Vec<BucketReduceOutcome> = (0..cli.buckets)

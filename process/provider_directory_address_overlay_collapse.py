@@ -123,22 +123,24 @@ def member_dataset_exists_sql(
     dataset_id_expr: str,
     *,
     has_member_record_ids: bool = True,
+    use_c_collation: bool = False,
 ) -> str:
     """Return an index-pushable EXISTS predicate verifying at least one member exists in dataset_resource."""
+    coll = ' COLLATE "C"' if use_c_collation else ""
     representative_exists = (
         f"EXISTS (SELECT 1 FROM {dataset_resource_ref} AS dataset_resource "
         f"WHERE dataset_resource.dataset_id = {dataset_id_expr} "
-        f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
-        f"AND dataset_resource.resource_id = {overlay_alias}.resource_id OFFSET 0)"
+        f"AND dataset_resource.resource_type{coll} = {overlay_alias}.resource_type{coll} "
+        f"AND dataset_resource.resource_id{coll} = {overlay_alias}.resource_id{coll} OFFSET 0)"
     )
     if not has_member_record_ids:
         return representative_exists
     fallback_exists = (
         f"EXISTS (SELECT 1 FROM {dataset_resource_ref} AS dataset_resource "
         f"WHERE dataset_resource.dataset_id = {dataset_id_expr} "
-        f"AND dataset_resource.resource_type = {overlay_alias}.resource_type "
-        "AND dataset_resource.resource_id = ANY(ARRAY("
-        f"SELECT COALESCE(NULLIF(split_part(member.source_record_id, ':', 4), ''), {overlay_alias}.resource_id) "
+        f"AND dataset_resource.resource_type{coll} = {overlay_alias}.resource_type{coll} "
+        f"AND dataset_resource.resource_id{coll} = ANY(ARRAY("
+        f"SELECT COALESCE(NULLIF(split_part(member.source_record_id, ':', 4), ''), {overlay_alias}.resource_id){coll} "
         f"FROM unnest({overlay_alias}.{OVERLAY_MEMBER_COLUMN}) AS member(source_record_id) "
         f"WHERE member.source_record_id IS DISTINCT FROM {overlay_alias}.source_record_id"
         ")) OFFSET 0)"
