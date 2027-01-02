@@ -336,3 +336,92 @@ async def test_pruned_compact_overlay_and_stripped_rust_npi_context_parity(monke
         for drop_schema in (compact_schema, legacy_schema, schema):
             await database.status(f"DROP SCHEMA IF EXISTS {drop_schema} CASCADE")
         await database.disconnect()
+
+
+async def _seed_stale_stored_key_alias_fixture(database, schema: str) -> tuple[str, str, str]:
+    """Insert a legacy-canon alias target plus a distinct current-canon archive row."""
+    stale_key = "11111111-1111-5111-8111-111111111111"
+    target_key = "22222222-2222-5222-8222-222222222222"
+    current_row = await database.first(
+        f"SELECT {schema}.addr_key_v1('500 OAK AVE', '11', 'AUSTIN', 'TX', '78701', 'US')::text AS addr_key, "
+        f"{schema}.addr_identity_key_v1('500 OAK AVE', '11', 'AUSTIN', 'TX', '78701', 'US') AS id_key"
+    )
+    current_key, current_id = str(current_row[0]), str(current_row[1])
+    await database.status(
+        f"""
+        INSERT INTO {schema}.address_archive_v2 (
+            address_key, identity_key, identity_version, precision,
+            first_line, second_line, city_name, state_code, zip5, country_code,
+            line1_norm, city_norm, lat, long, place_id
+        ) VALUES
+            ('{stale_key}'::uuid, 'v2|legacy500oakave11|||TX|78701|US|street', 2, 'street',
+             '500 OAK AVE', '11', 'AUSTIN', 'TX', '78701', 'US',
+             'legacy500oakave11', 'austin', 30.2672, -97.7431, 'place_stale'),
+            ('{target_key}'::uuid, 'v2|500oakave|ste11||TX|78701|US|street', 2, 'street',
+             '500 OAK AVE STE 11', NULL, 'AUSTIN', 'TX', '78701', 'US',
+             '500oakave', 'austin', 30.2672, -97.7431, 'place_target'),
+            ('{current_key}'::uuid, '{current_id}', 2, 'street',
+             '500 OAK AVE', '11', 'AUSTIN', 'TX', '78701', 'US',
+             '500oakave11', 'austin', 30.2672, -97.7431, 'place_current');
+        """
+    )
+    await database.status(
+        f"""
+        INSERT INTO {schema}.address_alias_v1 (
+            source_address_key, source_identity_key, target_address_key, target_identity_key, alias_kind
+        ) VALUES (
+            '{stale_key}'::uuid, 'v2|legacy500oakave11|||TX|78701|US|street',
+            '{target_key}'::uuid, 'v2|500oakave|ste11||TX|78701|US|street', 'street_synonym'
+        );
+        """
+    )
+    return stale_key, target_key, current_key
+
+
+@pytest.mark.asyncio
+async def test_rust_alias_integrity_ignores_stale_pre_enrichment_stored_key(monkeypatch):
+    """A stale pre-enrichment stored_key pointing to a legacy alias does not fail Rust unify."""
+    rust_binary = _resolve_wave3_rust_binary()
+    database, schema = await _connect_isolated_schema(monkeypatch)
+    try:
+        await _install_unify_canon_and_format_functions(database, schema)
+        await _create_unify_parity_tables(database, schema)
+        stale_key, target_key, current_key = await _seed_stale_stored_key_alias_fixture(database, schema)
+        monkeypatch.setattr(scoring, "resolve_rust_scorer_binary", lambda: rust_binary)
+        monkeypatch.setenv("HLTHPRT_IMPORT_NODE_ID", "node-w3")
+        monkeypatch.setenv("HLTHPRT_ENTITY_ADDRESS_UNIFIED_COMPACT_SOURCE_RECORD_IDS", "false")
+        base_select = _source_row_sql(
+            _SourceRowSpec(
+                npi=3001,
+                name="DR LEGACY KEY",
+                row_type="primary",
+                first_line="500 OAK AVE",
+                second_line="11",
+                city="AUSTIN",
+                state="TX",
+                postal="78701",
+                date_added="2026-01-01",
+                source_name="nppes",
+                record_id="nppes:3001:stale",
+                updated_at="2026-10-01 00:00:00",
+            )
+        ).replace("NULL::uuid AS address_key", f"'{stale_key}'::uuid AS address_key")
+        await _run_and_assert_rust_matches_sql(database, schema, [base_select], [base_select], expected_stage_count=1)
+        await native._validate_raw_alias_integrity(schema, "raw_sql", is_address_canon_available=True)
+        stage_rows = await _fetch_stage_json_rows(database, schema, "stage_rust")
+        assert stage_rows[0]["address_key"] == current_key
+        await database.status(
+            f"""
+            INSERT INTO {schema}.address_alias_v1 (
+                source_address_key, source_identity_key, target_address_key, target_identity_key, alias_kind
+            ) VALUES (
+                '{current_key}'::uuid, 'v2|corrupted_computed_identity',
+                '{target_key}'::uuid, 'v2|500oakave|ste11||TX|78701|US|street', 'street_synonym'
+            );
+            """
+        )
+        with pytest.raises(RuntimeError, match=r"Address alias integrity violation \(source_identity_mismatch\)"):
+            await rust_unified_pipeline.has_materialized_via_rust_streaming(_make_unify_state(schema, [base_select]))
+    finally:
+        await database.status(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        await database.disconnect()

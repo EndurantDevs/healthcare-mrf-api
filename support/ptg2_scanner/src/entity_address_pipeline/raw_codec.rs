@@ -465,11 +465,6 @@ pub fn parse_and_enrich_source_line(
     {
         gaps_set.insert(gap);
     }
-    let violation = archive.check_alias_integrity(
-        stored_key.as_deref(),
-        computed_key.as_deref(),
-        canon.identity_key.as_deref(),
-    );
     let matched_archive = archive.resolve_archive_match(
         stored_key.as_deref(),
         computed_key.as_deref(),
@@ -539,6 +534,11 @@ pub fn parse_and_enrich_source_line(
             None,
         )
     };
+    let violation = archive.check_alias_integrity(
+        eff_address_key.as_deref(),
+        computed_key.as_deref(),
+        canon.identity_key.as_deref(),
+    );
 
     let zip5 = arch_zip5.or_else(|| canon.entity_zip5.clone());
     let state_code =

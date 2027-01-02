@@ -352,20 +352,21 @@ impl ArchiveIndex {
         Ok(())
     }
 
-    /// Check active alias integrity matching `ALIAS_INTEGRITY_SQL` across both candidate keys.
+    /// Check active alias integrity matching post-enrichment `ALIAS_INTEGRITY_SQL`
+    /// across the enriched effective key (`raw.address_key`) and canonical `computed_key`.
     pub fn check_alias_integrity(
         &self,
-        stored_key: Option<&str>,
+        enriched_key: Option<&str>,
         computed_key: Option<&str>,
         source_identity_key: Option<&str>,
     ) -> Option<AliasViolation> {
         let mut best: Option<AliasViolation> = None;
-        let candidates = [stored_key, computed_key];
+        let candidates = [enriched_key, computed_key];
         for (idx, cand_opt) in candidates.into_iter().enumerate() {
             let Some(cand_key) = cand_opt else {
                 continue;
             };
-            if idx == 1 && stored_key == Some(cand_key) {
+            if idx == 1 && enriched_key == Some(cand_key) {
                 continue;
             }
             let Some(active) = self.active_aliases.get(cand_key) else {
