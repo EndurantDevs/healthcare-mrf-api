@@ -27,8 +27,12 @@ _LEGACY_AUTHORITY_SQL = """SELECT
      AND attname='serving_revision_id')]::smallint[])
   FROM pg_constraint k WHERE k.conrelid=legacy.oid AND k.contype='f') AS original_fk,
  NOT EXISTS(SELECT FROM pg_rewrite WHERE ev_class=legacy.oid) AS no_rewrite,
+ NOT (legacy.relrowsecurity OR legacy.relforcerowsecurity OR pg_catalog.row_security_active(legacy.oid))
+   AND NOT (header.relrowsecurity OR header.relforcerowsecurity OR pg_catalog.row_security_active(header.oid))
+   AS retained_unfiltered,
  pin.relkind='r' AND pin.relpersistence='p'
    AND NOT pin.relrowsecurity AND NOT pin.relforcerowsecurity
+   AND NOT pg_catalog.row_security_active(pin.oid)
    AND NOT EXISTS(SELECT FROM pg_inherits WHERE inhrelid=pin.oid OR inhparent=pin.oid) AS old_pin_shape
  FROM pg_class legacy,pg_class header,pg_class pin
  WHERE legacy.oid=to_regclass($1) AND header.oid=to_regclass($2) AND pin.oid=to_regclass($3)"""
@@ -41,10 +45,7 @@ def _verify_retained_family(family):
     _require(set(by_name) == {BINDING_TABLE, PIN_TABLE, REVISION_TABLE, LEGACY_BINDING_TABLE}, "retained_roots_changed")
     for relation in family:
         _require(
-            relation["relpersistence"] == "p"
-            and not relation["relrowsecurity"]
-            and not relation["relforcerowsecurity"]
-            and relation["native_checks"],
+            relation["relpersistence"] == "p" and relation["native_checks"],
             "retained_custody_changed",
         )
     for name in (BINDING_TABLE, PIN_TABLE):

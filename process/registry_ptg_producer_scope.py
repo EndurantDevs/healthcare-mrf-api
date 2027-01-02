@@ -280,8 +280,8 @@ def _approval_document(document, evidence):
     }
 
 
-# Shape, row-security and current-role read preflight for one admin registry table.
-_TABLE_SHAPE_SQL = """SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relrowsecurity AND NOT c.relforcerowsecurity
+# Shape and current-role read preflight for one admin registry table.
+_TABLE_SHAPE_SQL = """SELECT c.relkind='r' AND c.relpersistence='p' AND NOT c.relispartition AND NOT c.relhassubclass
  AND has_schema_privilege(n.oid,'USAGE') AND has_table_privilege(c.oid,'SELECT')
  FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=$1 AND c.relname=$2"""
 

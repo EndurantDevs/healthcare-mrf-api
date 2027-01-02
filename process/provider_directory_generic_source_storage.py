@@ -2811,26 +2811,3 @@ async def generic_source_relation_scope(database, directory, candidate):
                 directory._provider_directory_artifact_relation_scope(relations_by_root),
             ):
                 yield publisher, binding_by_field
-
-
-def _table_proof(row, *, private):
-    columns, constraints, indexes = (_json(row[key]) for key in ("columns", "constraints", "indexes"))
-    is_parent_ok = (
-        not row["parents"] and not row["relispartition"]
-        if private
-        else len(row["parents"]) == 1 and row["relispartition"]
-    )
-    _require(
-        row["relkind"] == "r"
-        and row["relpersistence"] == "p"
-        and not row["relrowsecurity"]
-        and not row["relforcerowsecurity"]
-        and row["inert"]
-        and row["native_checks"]
-        and row["direct_acl_closed"]
-        and (private or row["readers_closed"])
-        and is_parent_ok
-        and all(constraint["type"] in {"c", "p", "u"} and constraint["valid"] for constraint in constraints)
-        and all(index["valid"] for index in indexes),
-        "storage_custody_changed",
-    )

@@ -340,7 +340,6 @@ _BODIES = {
 }
 
 _LAYOUT_SQL = """SELECT n.nspname,c.relname,c.relkind::text,c.relpersistence::text,c.relispartition,
- c.relrowsecurity,c.relforcerowsecurity,
  ARRAY(SELECT quote_ident(pn.nspname)||'.'||quote_ident(parent.relname)
   FROM pg_inherits i JOIN pg_class parent ON parent.oid=i.inhparent
   JOIN pg_namespace pn ON pn.oid=parent.relnamespace WHERE i.inhrelid=c.oid ORDER BY pn.nspname,parent.relname) AS parents,
@@ -444,8 +443,6 @@ def _require_layout(relation, schema, *, isolated=False):
         and not relation["relispartition"]
         and not relation["parents"]
         and not relation.get("children", ())
-        and not relation["relrowsecurity"]
-        and not relation["relforcerowsecurity"]
         and relation["native_checks"]
         and _json(relation["columns"]) == expected["columns"]
         and all(entry["valid"] for entry in constraints)

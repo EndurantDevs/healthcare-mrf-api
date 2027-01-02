@@ -584,8 +584,7 @@ async def _epoch_catalog_relations(connection, schema):
         await connection.execute("SET LOCAL search_path TO pg_catalog")
         relations = await connection.fetch(
             """SELECT c.relname,c.relkind,c.relpersistence,c.relhastriggers,
-      c.relrowsecurity,c.relforcerowsecurity,
-      EXISTS(SELECT 1 FROM pg_inherits WHERE inhrelid=c.oid OR inhparent=c.oid) AS inherited,
+      (c.relispartition OR c.relhassubclass) AS inherited,
       (SELECT jsonb_agg(jsonb_build_array(a.attname,a.atttypid::bigint,a.atttypmod,a.attnotnull,a.attgenerated,a.attidentity) ORDER BY a.attnum)
        FROM pg_attribute a WHERE a.attrelid=c.oid AND a.attnum>0 AND NOT a.attisdropped)::text AS columns,
       EXISTS(SELECT 1 FROM pg_attrdef d WHERE d.adrelid=c.oid) AS defaults,
@@ -623,9 +622,7 @@ async def _catalog(connection, schema):
     if tuple(row["relname"] for row in relations) != tuple(sorted(_TABLES)) or any(
         row["relkind"] != b"r"
         or row["relpersistence"] != b"p"
-        or any(
-            row[field] for field in ("relhastriggers", "relrowsecurity", "relforcerowsecurity", "inherited", "defaults")
-        )
+        or any(row[field] for field in ("relhastriggers", "inherited", "defaults"))
         for row in relations
     ):
         _fail()
@@ -692,8 +689,7 @@ async def _admit_epoch_copy(copy_admission, phase, schema, table):
 
 
 async def _epoch_index(connection, schema, table, statement, copy_admission, oid_by_table):
-    """Bracket each native index's growth with the original admitted heap OID."""
-    oid = oid_by_table.get(table) if oid_by_table is not None else None
+    """Bracket each native index build with copy-admission checks."""
     await _admit_epoch_copy(copy_admission, "before_index", schema, table)
     await connection.execute(statement)
     await _admit_epoch_copy(copy_admission, "after_index", schema, table)

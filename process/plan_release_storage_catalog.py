@@ -60,7 +60,7 @@ CATALOG_SQL = """WITH RECURSIVE family(oid) AS (
    OR (t.tgtype=17 AND t.tgfoid='pg_catalog."RI_FKey_noaction_upd"()'::regprocedure))
 )
 SELECT c.oid::bigint,n.nspname,c.relname,c.relkind::text,c.relpersistence::text,c.relispartition,
- c.relowner::bigint,c.relrowsecurity,c.relforcerowsecurity,
+ c.relowner::bigint,
  pg_get_expr(c.relpartbound,c.oid) AS bound,
  pg_get_partkeydef(c.oid) AS partition_key,
  ARRAY(SELECT inhparent::bigint FROM pg_inherits WHERE inhrelid=c.oid ORDER BY inhparent) AS parents,

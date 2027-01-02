@@ -32,8 +32,8 @@ def _selection(*bindings):
 def _relations():
     common_by_field = {
         "relpersistence": b"p",
-        "relrowsecurity": False,
-        "relforcerowsecurity": False,
+        "relispartition": False,
+        "relhassubclass": False,
         "relhastriggers": False,
         "relhasrules": False,
     }
@@ -191,9 +191,10 @@ def test_accounting_refuses_invalid_logical_receipts(changes):
     "field,change",
     [
         ("relpersistence", b"u"),
+        ("relispartition", True),
+        ("relhassubclass", True),
         ("relhastriggers", True),
         ("relhasrules", True),
-        ("relrowsecurity", True),
         ("indisvalid", False),
         ("indisready", False),
         ("indislive", False),

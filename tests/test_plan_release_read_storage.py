@@ -96,3 +96,28 @@ async def test_retained_leaf_requires_its_root_and_read_columns_by_type():
         "name": '"copy"."plan_release_serving_revision"',
         "columns": {column[0]: column[1] for column in storage.HEADER_COLUMNS},
     }
+
+
+def test_catalog_sql_retires_rls_columns_and_preserves_control_relations_delimiter():
+    assert "relrowsecurity" not in storage.CATALOG_SQL and "relforcerowsecurity" not in storage.CATALOG_SQL
+    assert "), control_relations AS (" in storage.CATALOG_SQL
+    assert all(
+        guard in storage._LEGACY_AUTHORITY_SQL
+        for guard in (
+            "row_security_active(legacy.oid)",
+            "row_security_active(header.oid)",
+            "row_security_active(pin.oid)",
+        )
+    )
+    with pytest.raises(ValueError, match="retained_custody_changed"):
+        storage._verify_retained_family(
+            [
+                {"relname": name, "relpersistence": "u", "native_checks": True}
+                for name in (
+                    storage.BINDING_TABLE,
+                    storage.PIN_TABLE,
+                    storage.REVISION_TABLE,
+                    storage.LEGACY_BINDING_TABLE,
+                )
+            ]
+        )
