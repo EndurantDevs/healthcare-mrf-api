@@ -147,3 +147,138 @@ def test_null_key_metrics_count_dropped_directory_keys():
         "dropped_directory_address_key_rows": 7,
     }
     assert entity_address_batch.null_key_metrics([])["dropped_directory_address_key_rows"] == 0
+
+
+@pytest.mark.asyncio
+async def test_archive_step_skips_when_role_lacks_archive_write_privileges(monkeypatch):
+    from process import provider_directory_address_overlay_alias_fast as overlay_alias_fast
+
+    mocks_by_name = _stub_archive_step(monkeypatch, staged=3, resolve=AsyncMock())
+    monkeypatch.setattr(overlay_alias_fast, "_uses_real_database", lambda _fhir: True)
+    scalar = AsyncMock(return_value=False)
+    monkeypatch.setattr(directory.db, "scalar", scalar)
+
+    skipped = await overlay_archive.archive_missing(directory, "mrf", '"mrf"."overlay_stage"')
+
+    assert skipped == {"skipped": True, "reason": "archive_not_writable"}
+    scalar.assert_awaited_once()
+    assert "has_table_privilege" in scalar.await_args.args[0]
+    mocks_by_name["status"].assert_not_awaited()
+    mocks_by_name["drop"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_active_artifact_transaction_uses_ordinary_fence_without_dataset_update(monkeypatch):
+    from process import provider_directory_generic_source_artifacts as generic_artifacts
+
+    fence = SimpleNamespace(datasets=(SimpleNamespace(source_id="src-1"),))
+    admission = SimpleNamespace(factory=None, replacement_scope=None, fence_hash="fence-hash")
+    events = []
+
+    @asynccontextmanager
+    async def fake_transaction():
+        events.append("tx_enter")
+        yield
+        events.append("tx_exit")
+
+    async def fake_lock_controls(_dir, _fence, _db):
+        events.append("lock_controls")
+
+    async def fake_verify_header(_dir, _fence, _exec, *, for_update):
+        events.append(("verify_header", for_update))
+
+    async def fake_verify_locked(_dir, _fence, _db):
+        events.append("verify_locked")
+
+    monkeypatch.setattr(directory.db, "transaction", fake_transaction)
+    monkeypatch.setattr(generic_artifacts, "current", lambda _dir: admission)
+    monkeypatch.setattr(generic_artifacts, "is_fence_held", lambda _dir, _f, _db: False)
+    monkeypatch.setattr(generic_artifacts, "desired_fence_hash", lambda _f: "fence-hash")
+    monkeypatch.setattr(generic_artifacts, "_lock_ordinary_controls", fake_lock_controls)
+    monkeypatch.setattr(generic_artifacts, "_verify_header", fake_verify_header)
+    monkeypatch.setattr(generic_artifacts.replacement, "verify_locked", fake_verify_locked)
+    monkeypatch.setattr(directory, "is_uhc_flex_profile_source", lambda _src: False)
+    monkeypatch.setattr(
+        directory,
+        "_lock_and_verify_artifact_dataset_fence",
+        AsyncMock(side_effect=AssertionError("must not take FOR UPDATE on ordinary worker")),
+    )
+
+    fence_token = directory._PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.set(fence)
+    try:
+        async with directory._provider_directory_active_artifact_dataset_transaction():
+            events.append("body")
+    finally:
+        directory._PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.reset(fence_token)
+
+    assert events == [
+        "tx_enter",
+        "lock_controls",
+        ("verify_header", False),
+        "verify_locked",
+        "body",
+        ("verify_header", False),
+        "tx_exit",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_active_artifact_transaction_uses_factory_fence_when_factory_present(monkeypatch):
+    from process import provider_directory_generic_source_artifacts as generic_artifacts
+
+    fence = SimpleNamespace(datasets=(SimpleNamespace(source_id="src-1"),))
+    executor_sentinel = object()
+    events = []
+
+    @asynccontextmanager
+    async def fake_transaction():
+        events.append("tx_enter")
+        yield
+        events.append("tx_exit")
+
+    @asynccontextmanager
+    async def fake_factory_fence(_db):
+        events.append("factory_enter")
+        yield executor_sentinel
+        events.append("factory_exit")
+
+    admission = SimpleNamespace(
+        factory=SimpleNamespace(artifact_fence=fake_factory_fence),
+        replacement_scope=None,
+        fence_hash="fence-hash",
+    )
+
+    async def fake_lock_controls(_dir, _fence, _db):
+        events.append("lock_controls")
+
+    async def fake_verify_header(_dir, _fence, executor, *, for_update):
+        events.append(("verify_header", executor is executor_sentinel, for_update))
+
+    async def fake_verify_locked(_dir, _fence, _db):
+        events.append("verify_locked")
+
+    monkeypatch.setattr(directory.db, "transaction", fake_transaction)
+    monkeypatch.setattr(generic_artifacts, "current", lambda _dir: admission)
+    monkeypatch.setattr(generic_artifacts, "is_fence_held", lambda _dir, _f, _db: False)
+    monkeypatch.setattr(generic_artifacts, "desired_fence_hash", lambda _f: "fence-hash")
+    monkeypatch.setattr(generic_artifacts, "_lock_ordinary_controls", fake_lock_controls)
+    monkeypatch.setattr(generic_artifacts, "_verify_header", fake_verify_header)
+    monkeypatch.setattr(generic_artifacts.replacement, "verify_locked", fake_verify_locked)
+
+    fence_token = directory._PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.set(fence)
+    try:
+        async with directory._provider_directory_active_artifact_dataset_transaction():
+            events.append("body")
+    finally:
+        directory._PROVIDER_DIRECTORY_ARTIFACT_DATASET_FENCE.reset(fence_token)
+
+    assert events == [
+        "tx_enter",
+        "lock_controls",
+        "factory_enter",
+        ("verify_header", True, True),
+        "verify_locked",
+        "body",
+        "factory_exit",
+        "tx_exit",
+    ]
