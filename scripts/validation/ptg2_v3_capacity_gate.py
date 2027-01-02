@@ -22,12 +22,13 @@ import re
 import secrets
 import stat
 import sys
+from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
@@ -43,9 +44,7 @@ else:
 RawResourceSummaries = _capacity_resources.ResourceSummaries
 RawResourceTelemetry = _capacity_resources.ResourceTelemetry
 ResourceTelemetryError = _capacity_resources.ResourceTelemetryError
-parse_and_derive_resource_telemetry = (
-    _capacity_resources.parse_and_derive_resource_telemetry
-)
+parse_and_derive_resource_telemetry = _capacity_resources.parse_and_derive_resource_telemetry
 
 
 SCRIPT_VERSION = "7.0.0"
@@ -159,14 +158,10 @@ _API_MAX_DURATION_NS = 300_000_000_000
 _API_CONTRACT_DIGEST_DOMAIN = "healthporta.ptg2.capacity-contract.v1"
 _API_SIGNATURE_ENVELOPE = b"HealthPorta PTG2 capacity evidence signature\x00v1\x00"
 EXAMPLE_API_EVIDENCE_KEY_ID = "capacity-api-example-key"
-EXAMPLE_API_EVIDENCE_PUBLIC_KEY = bytes.fromhex(
-    "adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7"
-)
+EXAMPLE_API_EVIDENCE_PUBLIC_KEY = bytes.fromhex("adc14011f82d1c56d956aa4f9d73d8858361a606048525e0d08c638dc75dd8c7")
 EXAMPLE_RELEASE_DIGEST = hashlib.sha256(b"synthetic-release").hexdigest()
 EXAMPLE_ENVIRONMENT_ID = hashlib.sha256(b"synthetic-environment").hexdigest()
-_EXAMPLE_API_EVIDENCE_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(
-    bytes(range(65, 97))
-)
+_EXAMPLE_API_EVIDENCE_PRIVATE_KEY = Ed25519PrivateKey.from_private_bytes(bytes(range(65, 97)))
 _API_QUERY_CONTRACT = {
     "contract_id": _API_QUERY_CONTRACT_ID,
     "fixed_parameters": {
@@ -406,7 +401,7 @@ def _decimal(
     try:
         value = raw if isinstance(raw, Decimal) else Decimal(str(raw))
     except Exception:
-        raise EvidenceError("invalid_value", field)
+        raise EvidenceError("invalid_value", field) from None
     if not value.is_finite():
         raise EvidenceError("invalid_value", field)
     if minimum is not None:
@@ -1001,10 +996,7 @@ def _canonical_json_text(value: Any) -> str:
     if isinstance(value, Mapping):
         if any(not isinstance(key, str) for key in value):
             raise EvidenceError("invalid_type", "canonical_object")
-        fields = (
-            f"{_canonical_json_text(key)}:{_canonical_json_text(value[key])}"
-            for key in sorted(value)
-        )
+        fields = (f"{_canonical_json_text(key)}:{_canonical_json_text(value[key])}" for key in sorted(value))
         return "{" + ",".join(fields) + "}"
     if isinstance(value, (list, tuple)):
         return "[" + ",".join(_canonical_json_text(item) for item in value) + "]"
@@ -1040,8 +1032,8 @@ def _base64url_decode_signature(value: Any, field: str) -> bytes:
             altchars=b"-_",
             validate=True,
         )
-    except (TypeError, ValueError):
-        raise EvidenceError("invalid_api_evidence_signature", field)
+    except TypeError, ValueError:
+        raise EvidenceError("invalid_api_evidence_signature", field) from None
     if len(decoded) != ED25519_SIGNATURE_BYTES or _base64url_encode(decoded) != value:
         raise EvidenceError("invalid_api_evidence_signature", field)
     return decoded
@@ -1058,18 +1050,12 @@ def measurement_sha256(record: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical_json_bytes(measurement_dict)).hexdigest()
 
 
-def receipt_signing_payload(
-    record: Mapping[str, Any], receipt: Mapping[str, Any]
-) -> bytes:
+def receipt_signing_payload(record: Mapping[str, Any], receipt: Mapping[str, Any]) -> bytes:
     """Return the exact bytes an authenticated collector must sign."""
 
-    unsigned_receipt_dict = {
-        key: value for key, value in receipt.items() if key != "signature"
-    }
+    unsigned_receipt_dict = {key: value for key, value in receipt.items() if key != "signature"}
     measurement_dict = {key: value for key, value in record.items() if key != "receipt"}
-    return canonical_json_bytes(
-        {"measurement": measurement_dict, "receipt": unsigned_receipt_dict}
-    )
+    return canonical_json_bytes({"measurement": measurement_dict, "receipt": unsigned_receipt_dict})
 
 
 def sample_set_sha256(value: Any) -> str:
@@ -1084,7 +1070,7 @@ def _timestamp_value(value: Any, field: str) -> datetime:
     try:
         parsed = datetime.strptime(value, _UTC_TIMESTAMP_FORMAT).replace(tzinfo=UTC)
     except ValueError:
-        raise EvidenceError("invalid_timestamp", field)
+        raise EvidenceError("invalid_timestamp", field) from None
     return parsed
 
 
@@ -1173,7 +1159,7 @@ def _validate_trust(trust: ReceiptTrust | None) -> ReceiptTrust:
     try:
         Ed25519PublicKey.from_public_bytes(trust.public_key)
     except ValueError:
-        raise EvidenceError("invalid_trust_configuration", "receipt.public_key")
+        raise EvidenceError("invalid_trust_configuration", "receipt.public_key") from None
     if (
         not isinstance(trust.api_evidence_public_key, bytes)
         or len(trust.api_evidence_public_key) != ED25519_PUBLIC_KEY_BYTES
@@ -1183,13 +1169,11 @@ def _validate_trust(trust: ReceiptTrust | None) -> ReceiptTrust:
     try:
         Ed25519PublicKey.from_public_bytes(trust.api_evidence_public_key)
     except ValueError:
-        raise EvidenceError("invalid_trust_configuration", "api_evidence.public_key")
-    if secrets.compare_digest(
-        trust.key_id, trust.api_evidence_key_id
-    ) or secrets.compare_digest(trust.public_key, trust.api_evidence_public_key):
-        raise EvidenceError(
-            "invalid_trust_configuration", "api_evidence.trust_separation"
-        )
+        raise EvidenceError("invalid_trust_configuration", "api_evidence.public_key") from None
+    if secrets.compare_digest(trust.key_id, trust.api_evidence_key_id) or secrets.compare_digest(
+        trust.public_key, trust.api_evidence_public_key
+    ):
+        raise EvidenceError("invalid_trust_configuration", "api_evidence.trust_separation")
     return trust
 
 
@@ -1207,14 +1191,8 @@ def _validate_commitment(
     return CommitmentEvidence(
         sha256=_digest(obj, "sha256", path),
         sample_count=_integer(obj, "sample_count", path, minimum=1),
-        distinct_query_keys=(
-            _integer(obj, "distinct_query_keys", path, minimum=1)
-            if cold_class
-            else None
-        ),
-        contention_samples=(
-            _integer(obj, "contention_samples", path, minimum=1) if cold_class else None
-        ),
+        distinct_query_keys=(_integer(obj, "distinct_query_keys", path, minimum=1) if cold_class else None),
+        contention_samples=(_integer(obj, "contention_samples", path, minimum=1) if cold_class else None),
     )
 
 
@@ -1270,9 +1248,7 @@ def _validate_receipt_window(
     return issued_at, expires_at, observed_from, observed_to
 
 
-def _receipt_commitment_map(
-    receipt: Mapping[str, Any], path: str
-) -> dict[str, CommitmentEvidence]:
+def _receipt_commitment_map(receipt: Mapping[str, Any], path: str) -> dict[str, CommitmentEvidence]:
     commitment_dict = _object(
         receipt["commitments"],
         f"{path}.commitments",
@@ -1310,9 +1286,7 @@ def verify_receipt(
     _fixed_string(receipt, "purpose", path, RECEIPT_PURPOSE)
     _fixed_string(receipt, "algorithm", path, RECEIPT_ALGORITHM)
     _validate_receipt_identity(receipt, trusted, path)
-    issued_at, expires_at, observed_from, observed_to = _validate_receipt_window(
-        receipt, path, now
-    )
+    issued_at, expires_at, observed_from, observed_to = _validate_receipt_window(receipt, path, now)
     claimed_measurement_hash = _digest(receipt, "measurement_sha256", path)
     actual_measurement_hash = measurement_sha256(root)
     if not secrets.compare_digest(claimed_measurement_hash, actual_measurement_hash):
@@ -1326,7 +1300,7 @@ def verify_receipt(
             receipt_signing_payload(root, receipt),
         )
     except InvalidSignature:
-        raise EvidenceError("invalid_receipt_signature", f"{path}.signature")
+        raise EvidenceError("invalid_receipt_signature", f"{path}.signature") from None
     return VerifiedReceipt(
         issued_at=issued_at,
         expires_at=expires_at,
@@ -1414,9 +1388,7 @@ def _validate_unique_build(root: Mapping[str, Any]) -> UniqueBuildEvidence:
     )
     if p95_minutes > max_minutes:
         raise EvidenceError("inconsistent_evidence", f"{path}.p95_minutes")
-    count_by_field = {
-        name: _integer(build_dict, name, path, minimum=0) for name in fields[3:]
-    }
+    count_by_field = {name: _integer(build_dict, name, path, minimum=0) for name in fields[3:]}
     for name, build_count in count_by_field.items():
         _at_most(build_count, sample_count, f"{path}.{name}")
     return UniqueBuildEvidence(
@@ -1442,12 +1414,8 @@ _REUSE_FIELDS = (
 )
 
 
-def _reuse_verification_counts(
-    reuse_dict: Mapping[str, Any], path: str, reuse_hits: int
-) -> dict[str, int]:
-    verified_by_field = {
-        name: _integer(reuse_dict, name, path, minimum=0) for name in _REUSE_FIELDS[4:8]
-    }
+def _reuse_verification_counts(reuse_dict: Mapping[str, Any], path: str, reuse_hits: int) -> dict[str, int]:
+    verified_by_field = {name: _integer(reuse_dict, name, path, minimum=0) for name in _REUSE_FIELDS[4:8]}
     for name, verified_count in verified_by_field.items():
         _at_most(verified_count, reuse_hits, f"{path}.{name}")
     return verified_by_field
@@ -1542,9 +1510,7 @@ def _validate_lanes(root: Mapping[str, Any]) -> LaneEvidence:
     )
 
 
-def _candidate_audit_durations(
-    audit_dict: Mapping[str, Any], path: str
-) -> dict[str, Decimal]:
+def _candidate_audit_durations(audit_dict: Mapping[str, Any], path: str) -> dict[str, Decimal]:
     duration_by_name: dict[str, Decimal] = {}
     for prefix in ("duration", "queue_age", "activation"):
         p95_name = f"{prefix}_p95_minutes"
@@ -1572,12 +1538,8 @@ def _candidate_audit_durations(
     return duration_by_name
 
 
-def _candidate_audit_workload(
-    audit_dict: Mapping[str, Any], path: str, successful: int
-) -> tuple[int, Decimal, int]:
-    observed_http_requests = _integer(
-        audit_dict, "observed_http_requests", path, minimum=1
-    )
+def _candidate_audit_workload(audit_dict: Mapping[str, Any], path: str, successful: int) -> tuple[int, Decimal, int]:
+    observed_http_requests = _integer(audit_dict, "observed_http_requests", path, minimum=1)
     observed_request_seconds = _decimal(
         audit_dict,
         "observed_request_seconds",
@@ -1585,9 +1547,7 @@ def _candidate_audit_workload(
         minimum=Decimal(0),
         minimum_inclusive=False,
     )
-    activations_with_http_floor = _integer(
-        audit_dict, "activations_with_http_floor", path, minimum=0
-    )
+    activations_with_http_floor = _integer(audit_dict, "activations_with_http_floor", path, minimum=0)
     _at_most(
         activations_with_http_floor,
         successful,
@@ -1682,9 +1642,7 @@ def _peak_window_evidence(window_value: Any, window_path: str) -> PeakWindowEvid
         logical_imports=logical_imports,
         unique_builds=unique_builds,
         candidate_audits=candidate_audits,
-        max_queue_delay_minutes=_decimal(
-            window_dict, "max_queue_delay_minutes", window_path, minimum=Decimal(0)
-        ),
+        max_queue_delay_minutes=_decimal(window_dict, "max_queue_delay_minutes", window_path, minimum=Decimal(0)),
         max_audit_queue_age_minutes=_decimal(
             window_dict,
             "max_audit_queue_age_minutes",
@@ -1694,9 +1652,7 @@ def _peak_window_evidence(window_value: Any, window_path: str) -> PeakWindowEvid
     )
 
 
-def _peak_windows(
-    peak_dict: Mapping[str, Any], path: str
-) -> tuple[PeakWindowEvidence, ...]:
+def _peak_windows(peak_dict: Mapping[str, Any], path: str) -> tuple[PeakWindowEvidence, ...]:
     window_values = peak_dict["windows"]
     if not isinstance(window_values, list) or not window_values:
         raise EvidenceError("invalid_type", f"{path}.windows")
@@ -1718,15 +1674,11 @@ def _peak_coverage(
         if previous_end is not None:
             gap_minutes = _duration_minutes(previous_end, window.started_at)
             if gap_minutes < 0:
-                raise EvidenceError(
-                    "overlapping_windows", f"{path}.windows.{index}.started_at"
-                )
+                raise EvidenceError("overlapping_windows", f"{path}.windows.{index}.started_at")
             maximum_gap = max(maximum_gap, gap_minutes)
         duration_minutes = _duration_minutes(window.started_at, window.ended_at)
         if duration_minutes != window_minutes:
-            raise EvidenceError(
-                "inconsistent_evidence", f"{path}.windows.{index}.ended_at"
-            )
+            raise EvidenceError("inconsistent_evidence", f"{path}.windows.{index}.ended_at")
         covered_minutes += duration_minutes
         previous_end = window.ended_at
     return covered_minutes, maximum_gap
@@ -1752,22 +1704,14 @@ def _peak_counts(
         raise EvidenceError("inconsistent_evidence", f"{path}.observation_minutes")
     logical = _integer(peak_dict, "observed_peak_logical_imports", path, minimum=1)
     unique = _integer(peak_dict, "observed_peak_unique_builds", path, minimum=0)
-    candidate_audits = _integer(
-        peak_dict, "observed_peak_candidate_audits", path, minimum=0
-    )
+    candidate_audits = _integer(peak_dict, "observed_peak_candidate_audits", path, minimum=0)
     _at_most(unique, logical, f"{path}.observed_peak_unique_builds")
     if logical != max(window.logical_imports for window in windows):
-        raise EvidenceError(
-            "inconsistent_evidence", f"{path}.observed_peak_logical_imports"
-        )
+        raise EvidenceError("inconsistent_evidence", f"{path}.observed_peak_logical_imports")
     if unique != max(window.unique_builds for window in windows):
-        raise EvidenceError(
-            "inconsistent_evidence", f"{path}.observed_peak_unique_builds"
-        )
+        raise EvidenceError("inconsistent_evidence", f"{path}.observed_peak_unique_builds")
     if candidate_audits != max(window.candidate_audits for window in windows):
-        raise EvidenceError(
-            "inconsistent_evidence", f"{path}.observed_peak_candidate_audits"
-        )
+        raise EvidenceError("inconsistent_evidence", f"{path}.observed_peak_candidate_audits")
     return sample_windows, observation_minutes, logical, unique, candidate_audits
 
 
@@ -1780,30 +1724,18 @@ def _peak_queue_metrics(
     max_queue = _decimal(peak_dict, "max_queue_delay_minutes", path, minimum=Decimal(0))
     if p95_queue > max_queue:
         raise EvidenceError("inconsistent_evidence", f"{path}.queue_delay_p95_minutes")
-    expected_p95 = _nearest_rank_p95(
-        [window.max_queue_delay_minutes for window in windows]
-    )
+    expected_p95 = _nearest_rank_p95([window.max_queue_delay_minutes for window in windows])
     if p95_queue != expected_p95:
         raise EvidenceError("raw_aggregate_mismatch", f"{path}.queue_delay_p95_minutes")
     if max_queue != max(window.max_queue_delay_minutes for window in windows):
         raise EvidenceError("inconsistent_evidence", f"{path}.max_queue_delay_minutes")
-    audit_p95 = _decimal(
-        peak_dict, "audit_queue_age_p95_minutes", path, minimum=Decimal(0)
-    )
-    audit_max = _decimal(
-        peak_dict, "max_audit_queue_age_minutes", path, minimum=Decimal(0)
-    )
-    expected_audit_p95 = _nearest_rank_p95(
-        [window.max_audit_queue_age_minutes for window in windows]
-    )
+    audit_p95 = _decimal(peak_dict, "audit_queue_age_p95_minutes", path, minimum=Decimal(0))
+    audit_max = _decimal(peak_dict, "max_audit_queue_age_minutes", path, minimum=Decimal(0))
+    expected_audit_p95 = _nearest_rank_p95([window.max_audit_queue_age_minutes for window in windows])
     if audit_p95 != expected_audit_p95:
-        raise EvidenceError(
-            "raw_aggregate_mismatch", f"{path}.audit_queue_age_p95_minutes"
-        )
+        raise EvidenceError("raw_aggregate_mismatch", f"{path}.audit_queue_age_p95_minutes")
     if audit_max != max(window.max_audit_queue_age_minutes for window in windows):
-        raise EvidenceError(
-            "inconsistent_evidence", f"{path}.max_audit_queue_age_minutes"
-        )
+        raise EvidenceError("inconsistent_evidence", f"{path}.max_audit_queue_age_minutes")
     return p95_queue, max_queue, audit_p95, audit_max
 
 
@@ -1821,12 +1753,8 @@ def _validate_peak(root: Mapping[str, Any]) -> PeakArrivalEvidence:
         minimum_inclusive=False,
     )
     covered_minutes, maximum_gap = _peak_coverage(windows, window_minutes, path)
-    sample_windows, observation_minutes, logical, unique, candidate_audits = (
-        _peak_counts(peak_dict, windows, path)
-    )
-    p95_queue, max_queue, audit_p95, audit_max = _peak_queue_metrics(
-        peak_dict, windows, path
-    )
+    sample_windows, observation_minutes, logical, unique, candidate_audits = _peak_counts(peak_dict, windows, path)
+    p95_queue, max_queue, audit_p95, audit_max = _peak_queue_metrics(peak_dict, windows, path)
     return PeakArrivalEvidence(
         sample_windows=sample_windows,
         observation_minutes=observation_minutes,
@@ -1874,9 +1802,7 @@ def _validate_scratch(root: Mapping[str, Any]) -> ScratchEvidence:
             minimum=1,
         ),
         capacity_bytes=_integer(scratch_dict, "capacity_bytes", path, minimum=1),
-        baseline_used_bytes=_integer(
-            scratch_dict, "baseline_used_bytes", path, minimum=0
-        ),
+        baseline_used_bytes=_integer(scratch_dict, "baseline_used_bytes", path, minimum=0),
         reserve_bytes=_integer(scratch_dict, "reserve_bytes", path, minimum=0),
         measured_peak_incremental_bytes=_integer(
             scratch_dict,
@@ -1927,9 +1853,7 @@ def _validate_rate(rate_value: Mapping[str, Any], path: str) -> PostgresRateEvid
     )
 
 
-def _validate_postgres_pool_wait(
-    postgres_dict: Mapping[str, Any], path: str
-) -> PostgresPoolWaitEvidence:
+def _validate_postgres_pool_wait(postgres_dict: Mapping[str, Any], path: str) -> PostgresPoolWaitEvidence:
     pool_path = f"{path}.pool_wait"
     pool_dict = _object(
         postgres_dict["pool_wait"],
@@ -1954,9 +1878,7 @@ def _validate_postgres_pool_wait(
     )
 
 
-def _validate_postgres_checkpoint(
-    postgres_dict: Mapping[str, Any], path: str
-) -> PostgresCheckpointEvidence:
+def _validate_postgres_checkpoint(postgres_dict: Mapping[str, Any], path: str) -> PostgresCheckpointEvidence:
     checkpoint_path = f"{path}.checkpoint"
     checkpoint_dict = _object(
         postgres_dict["checkpoint"],
@@ -1970,12 +1892,8 @@ def _validate_postgres_checkpoint(
         minimum=Decimal(0),
         minimum_inclusive=False,
     )
-    write_seconds = _decimal(
-        checkpoint_dict, "write_seconds", checkpoint_path, minimum=Decimal(0)
-    )
-    sync_seconds = _decimal(
-        checkpoint_dict, "sync_seconds", checkpoint_path, minimum=Decimal(0)
-    )
+    write_seconds = _decimal(checkpoint_dict, "write_seconds", checkpoint_path, minimum=Decimal(0))
+    sync_seconds = _decimal(checkpoint_dict, "sync_seconds", checkpoint_path, minimum=Decimal(0))
     if write_seconds + sync_seconds > sample_seconds:
         raise EvidenceError("inconsistent_evidence", f"{checkpoint_path}.write_seconds")
     return PostgresCheckpointEvidence(
@@ -1987,83 +1905,74 @@ def _validate_postgres_checkpoint(
     )
 
 
-def _validate_postgresql(root: Mapping[str, Any]) -> PostgresEvidence:
-    """Validate and materialize the PostgreSQL load evidence section."""
+_POSTGRES_ROOT_FIELDS = (
+    "load",
+    "connections",
+    "write",
+    "wal",
+    "pool_wait",
+    "checkpoint",
+    "temp",
+    "autovacuum",
+)
+_POSTGRES_LOAD_FIELDS = (
+    "contention_run_id",
+    "started_at",
+    "ended_at",
+    "concurrent_unique_builds",
+    "concurrent_candidate_audits",
+    "api_requests_per_second",
+    "candidate_audit_requests_per_second",
+    "sample_seconds",
+)
+_POSTGRES_CONNECTION_FIELDS = (
+    "max_connections",
+    "reserved_connections",
+    "peak_api_connections",
+    "peak_import_connections",
+    "peak_other_connections",
+    "required_headroom_connections",
+)
+_POSTGRES_TEMP_FIELDS = (
+    "capacity_bytes",
+    "baseline_used_bytes",
+    "reserve_bytes",
+    "measured_peak_incremental_bytes",
+)
+_POSTGRES_AUTOVACUUM_FIELDS = (
+    "sample_seconds",
+    "max_workers",
+    "peak_workers",
+    "required_headroom_workers",
+    "completed_cycles",
+    "cancelled_cycles",
+    "oldest_pending_minutes",
+)
 
-    path = "postgresql"
-    postgres_dict = _object(
-        root[path],
-        path,
-        (
-            "load",
-            "connections",
-            "write",
-            "wal",
-            "pool_wait",
-            "checkpoint",
-            "temp",
-            "autovacuum",
-        ),
-    )
-    load_path = f"{path}.load"
-    load_obj = _object(
-        postgres_dict["load"],
-        load_path,
-        (
-            "contention_run_id",
-            "started_at",
-            "ended_at",
-            "concurrent_unique_builds",
-            "concurrent_candidate_audits",
-            "api_requests_per_second",
-            "candidate_audit_requests_per_second",
-            "sample_seconds",
-        ),
-    )
-    connection_path = f"{path}.connections"
-    connection_fields = (
-        "max_connections",
-        "reserved_connections",
-        "peak_api_connections",
-        "peak_import_connections",
-        "peak_other_connections",
-        "required_headroom_connections",
-    )
-    connection_obj = _object(
-        postgres_dict["connections"], connection_path, connection_fields
-    )
+
+def _validate_postgres_load(load_dict: Mapping[str, Any], load_path: str) -> PostgresLoadEvidence:
     load = PostgresLoadEvidence(
-        contention_run_id=_digest(load_obj, "contention_run_id", load_path),
-        started_at=_timestamp(load_obj, "started_at", load_path),
-        ended_at=_timestamp(load_obj, "ended_at", load_path),
-        concurrent_unique_builds=_integer(
-            load_obj,
-            "concurrent_unique_builds",
-            load_path,
-            minimum=1,
-        ),
-        concurrent_candidate_audits=_integer(
-            load_obj,
-            "concurrent_candidate_audits",
-            load_path,
-            minimum=1,
-        ),
+        contention_run_id=_digest(load_dict, "contention_run_id", load_path),
+        started_at=_timestamp(load_dict, "started_at", load_path),
+        ended_at=_timestamp(load_dict, "ended_at", load_path),
+        concurrent_unique_builds=_integer(load_dict, "concurrent_unique_builds", load_path, minimum=1),
+        concurrent_candidate_audits=_integer(load_dict, "concurrent_candidate_audits", load_path, minimum=1),
         api_requests_per_second=_decimal(
-            load_obj,
+            load_dict,
             "api_requests_per_second",
             load_path,
             minimum=Decimal(0),
             minimum_inclusive=False,
         ),
         candidate_audit_requests_per_second=_decimal(
-            load_obj,
+            load_dict,
             "candidate_audit_requests_per_second",
             load_path,
             minimum=Decimal(0),
             minimum_inclusive=False,
         ),
         sample_seconds=_decimal(
-            load_obj,
+            load_dict,
             "sample_seconds",
             load_path,
             minimum=Decimal(0),
@@ -2074,107 +1983,49 @@ def _validate_postgresql(root: Mapping[str, Any]) -> PostgresEvidence:
         raise EvidenceError("invalid_window", f"{load_path}.ended_at")
     if _duration_seconds(load.started_at, load.ended_at) != load.sample_seconds:
         raise EvidenceError("inconsistent_evidence", f"{load_path}.sample_seconds")
-    connections = PostgresConnectionEvidence(
-        max_connections=_integer(
-            connection_obj,
-            "max_connections",
-            connection_path,
-            minimum=1,
-        ),
-        reserved_connections=_integer(
-            connection_obj,
-            "reserved_connections",
-            connection_path,
-            minimum=0,
-        ),
-        peak_api_connections=_integer(
-            connection_obj,
-            "peak_api_connections",
-            connection_path,
-            minimum=1,
-        ),
-        peak_import_connections=_integer(
-            connection_obj,
-            "peak_import_connections",
-            connection_path,
-            minimum=1,
-        ),
-        peak_other_connections=_integer(
-            connection_obj,
-            "peak_other_connections",
-            connection_path,
-            minimum=0,
-        ),
+    return load
+
+
+def _validate_postgres_connections(
+    connection_dict: Mapping[str, Any], connection_path: str
+) -> PostgresConnectionEvidence:
+    return PostgresConnectionEvidence(
+        max_connections=_integer(connection_dict, "max_connections", connection_path, minimum=1),
+        reserved_connections=_integer(connection_dict, "reserved_connections", connection_path, minimum=0),
+        peak_api_connections=_integer(connection_dict, "peak_api_connections", connection_path, minimum=1),
+        peak_import_connections=_integer(connection_dict, "peak_import_connections", connection_path, minimum=1),
+        peak_other_connections=_integer(connection_dict, "peak_other_connections", connection_path, minimum=0),
         required_headroom_connections=_integer(
-            connection_obj,
+            connection_dict,
             "required_headroom_connections",
             connection_path,
             minimum=1,
         ),
     )
 
-    pool_wait = _validate_postgres_pool_wait(postgres_dict, path)
-    checkpoint = _validate_postgres_checkpoint(postgres_dict, path)
 
+def _validate_postgres_temp(postgres_dict: Mapping[str, Any], path: str) -> PostgresTempEvidence:
     temp_path = f"{path}.temp"
-    temp_obj = _object(
-        postgres_dict["temp"],
-        temp_path,
-        (
-            "capacity_bytes",
-            "baseline_used_bytes",
-            "reserve_bytes",
-            "measured_peak_incremental_bytes",
-        ),
-    )
-    temp = PostgresTempEvidence(
-        capacity_bytes=_integer(temp_obj, "capacity_bytes", temp_path, minimum=1),
-        baseline_used_bytes=_integer(
-            temp_obj,
-            "baseline_used_bytes",
-            temp_path,
-            minimum=0,
-        ),
-        reserve_bytes=_integer(temp_obj, "reserve_bytes", temp_path, minimum=0),
-        measured_peak_incremental_bytes=_integer(
-            temp_obj,
-            "measured_peak_incremental_bytes",
-            temp_path,
-            minimum=1,
-        ),
+    temp_dict = _object(postgres_dict["temp"], temp_path, _POSTGRES_TEMP_FIELDS)
+    return PostgresTempEvidence(
+        capacity_bytes=_integer(temp_dict, "capacity_bytes", temp_path, minimum=1),
+        baseline_used_bytes=_integer(temp_dict, "baseline_used_bytes", temp_path, minimum=0),
+        reserve_bytes=_integer(temp_dict, "reserve_bytes", temp_path, minimum=0),
+        measured_peak_incremental_bytes=_integer(temp_dict, "measured_peak_incremental_bytes", temp_path, minimum=1),
     )
 
+
+def _validate_postgres_autovacuum(postgres_dict: Mapping[str, Any], path: str) -> PostgresAutovacuumEvidence:
     vacuum_path = f"{path}.autovacuum"
-    vacuum_obj = _object(
-        postgres_dict["autovacuum"],
-        vacuum_path,
-        (
-            "sample_seconds",
-            "max_workers",
-            "peak_workers",
-            "required_headroom_workers",
-            "completed_cycles",
-            "cancelled_cycles",
-            "oldest_pending_minutes",
-        ),
-    )
-    max_workers = _integer(vacuum_obj, "max_workers", vacuum_path, minimum=1)
-    peak_workers = _integer(vacuum_obj, "peak_workers", vacuum_path, minimum=0)
-    required_workers = _integer(
-        vacuum_obj,
-        "required_headroom_workers",
-        vacuum_path,
-        minimum=1,
-    )
+    vacuum_dict = _object(postgres_dict["autovacuum"], vacuum_path, _POSTGRES_AUTOVACUUM_FIELDS)
+    max_workers = _integer(vacuum_dict, "max_workers", vacuum_path, minimum=1)
+    peak_workers = _integer(vacuum_dict, "peak_workers", vacuum_path, minimum=0)
+    required_workers = _integer(vacuum_dict, "required_headroom_workers", vacuum_path, minimum=1)
     _at_most(peak_workers, max_workers, f"{vacuum_path}.peak_workers")
-    _at_most(
-        required_workers,
-        max_workers,
-        f"{vacuum_path}.required_headroom_workers",
-    )
-    autovacuum = PostgresAutovacuumEvidence(
+    _at_most(required_workers, max_workers, f"{vacuum_path}.required_headroom_workers")
+    return PostgresAutovacuumEvidence(
         sample_seconds=_decimal(
-            vacuum_obj,
+            vacuum_dict,
             "sample_seconds",
             vacuum_path,
             minimum=Decimal(0),
@@ -2183,25 +2034,27 @@ def _validate_postgresql(root: Mapping[str, Any]) -> PostgresEvidence:
         max_workers=max_workers,
         peak_workers=peak_workers,
         required_headroom_workers=required_workers,
-        completed_cycles=_integer(
-            vacuum_obj,
-            "completed_cycles",
-            vacuum_path,
-            minimum=0,
-        ),
-        cancelled_cycles=_integer(
-            vacuum_obj,
-            "cancelled_cycles",
-            vacuum_path,
-            minimum=0,
-        ),
-        oldest_pending_minutes=_decimal(
-            vacuum_obj,
-            "oldest_pending_minutes",
-            vacuum_path,
-            minimum=Decimal(0),
-        ),
+        completed_cycles=_integer(vacuum_dict, "completed_cycles", vacuum_path, minimum=0),
+        cancelled_cycles=_integer(vacuum_dict, "cancelled_cycles", vacuum_path, minimum=0),
+        oldest_pending_minutes=_decimal(vacuum_dict, "oldest_pending_minutes", vacuum_path, minimum=Decimal(0)),
     )
+
+
+def _validate_postgresql(root: Mapping[str, Any]) -> PostgresEvidence:
+    """Validate and materialize the PostgreSQL load evidence section."""
+
+    path = "postgresql"
+    postgres_dict = _object(root[path], path, _POSTGRES_ROOT_FIELDS)
+    load_path = f"{path}.load"
+    load_dict = _object(postgres_dict["load"], load_path, _POSTGRES_LOAD_FIELDS)
+    connection_path = f"{path}.connections"
+    connection_dict = _object(postgres_dict["connections"], connection_path, _POSTGRES_CONNECTION_FIELDS)
+    load = _validate_postgres_load(load_dict, load_path)
+    connections = _validate_postgres_connections(connection_dict, connection_path)
+    pool_wait = _validate_postgres_pool_wait(postgres_dict, path)
+    checkpoint = _validate_postgres_checkpoint(postgres_dict, path)
+    temp = _validate_postgres_temp(postgres_dict, path)
+    autovacuum = _validate_postgres_autovacuum(postgres_dict, path)
     return PostgresEvidence(
         load=load,
         connections=connections,
@@ -2261,9 +2114,7 @@ def _storage_evidence(
         logical_imports_observed=logical_count,
         logical_net_new_bytes_observed=logical_total,
         logical_max_bytes_per_import=logical_max,
-        current_used_bytes=_integer(
-            storage_dict, "current_used_bytes", path, minimum=0
-        ),
+        current_used_bytes=_integer(storage_dict, "current_used_bytes", path, minimum=0),
         capacity_bytes=_integer(storage_dict, "capacity_bytes", path, minimum=1),
         reserve_bytes=_integer(storage_dict, "reserve_bytes", path, minimum=0),
         physical_retention_months=_decimal(
@@ -2345,9 +2196,7 @@ _GC_FIELDS = (
 )
 
 
-def _gc_backlog_counts(
-    gc_dict: Mapping[str, Any], path: str
-) -> tuple[int, int, int, int]:
+def _gc_backlog_counts(gc_dict: Mapping[str, Any], path: str) -> tuple[int, int, int, int]:
     starting_bytes = _integer(gc_dict, "starting_backlog_bytes", path, minimum=0)
     eligible_bytes = _integer(gc_dict, "newly_eligible_bytes", path, minimum=0)
     deleted_bytes = _integer(gc_dict, "deleted_bytes", path, minimum=0)
@@ -2360,9 +2209,7 @@ def _gc_backlog_counts(
     return starting_bytes, eligible_bytes, deleted_bytes, ending_bytes
 
 
-def _gc_backlog_layout_counts(
-    gc_dict: Mapping[str, Any], path: str
-) -> tuple[int, int, int, int]:
+def _gc_backlog_layout_counts(gc_dict: Mapping[str, Any], path: str) -> tuple[int, int, int, int]:
     starting_layouts = _integer(gc_dict, "starting_backlog_layouts", path, minimum=0)
     eligible_layouts = _integer(gc_dict, "eligible_layouts", path, minimum=1)
     deleted_layouts = _integer(gc_dict, "deleted_layouts", path, minimum=0)
@@ -2384,9 +2231,7 @@ def _validate_gc(root: Mapping[str, Any]) -> GcEvidence:
     executed = _integer(gc_dict, "executed_cycles", path, minimum=0)
     _at_most(executed, cycles, f"{path}.executed_cycles")
     start, eligible, deleted, end = _gc_backlog_counts(gc_dict, path)
-    starting_layouts, eligible_layouts, deleted_layouts, ending_layouts = (
-        _gc_backlog_layout_counts(gc_dict, path)
-    )
+    starting_layouts, eligible_layouts, deleted_layouts, ending_layouts = _gc_backlog_layout_counts(gc_dict, path)
     return GcEvidence(
         window_hours=_decimal(
             gc_dict,
@@ -2511,12 +2356,8 @@ def _api_request_counts(api_dict: Mapping[str, Any], path: str) -> Mapping[str, 
         "failed_requests": _integer(api_dict, "failed_requests", path, minimum=0),
         "retried_requests": _integer(api_dict, "retried_requests", path, minimum=0),
         "requests": _integer(api_dict, "requests", path, minimum=1),
-        "requests_while_imports_running": _integer(
-            api_dict, "requests_while_imports_running", path, minimum=0
-        ),
-        "candidate_audit_requests": _integer(
-            api_dict, "candidate_audit_requests", path, minimum=1
-        ),
+        "requests_while_imports_running": _integer(api_dict, "requests_while_imports_running", path, minimum=0),
+        "candidate_audit_requests": _integer(api_dict, "candidate_audit_requests", path, minimum=1),
         "candidate_audit_requests_while_imports_running": _integer(
             api_dict,
             "candidate_audit_requests_while_imports_running",
@@ -2525,15 +2366,9 @@ def _api_request_counts(api_dict: Mapping[str, Any], path: str) -> Mapping[str, 
         ),
         "errors": _integer(api_dict, "errors", path, minimum=0),
     }
-    if (
-        count_map["succeeded_requests"] + count_map["failed_requests"]
-        != count_map["attempted_requests"]
-    ):
+    if count_map["succeeded_requests"] + count_map["failed_requests"] != count_map["attempted_requests"]:
         raise EvidenceError("inconsistent_evidence", f"{path}.attempted_requests")
-    if (
-        count_map["planned_requests"] + count_map["retried_requests"]
-        != count_map["attempted_requests"]
-    ):
+    if count_map["planned_requests"] + count_map["retried_requests"] != count_map["attempted_requests"]:
         raise EvidenceError("inconsistent_evidence", f"{path}.retried_requests")
     if count_map["requests"] > count_map["attempted_requests"]:
         raise EvidenceError("inconsistent_evidence", f"{path}.requests")
@@ -2585,9 +2420,7 @@ def _api_contention_window(
         minimum=Decimal(0),
         minimum_inclusive=False,
     )
-    timestamp_seconds = Decimal(
-        str((contention_ended_at - contention_started_at).total_seconds())
-    )
+    timestamp_seconds = Decimal(str((contention_ended_at - contention_started_at).total_seconds()))
     if contention_seconds != timestamp_seconds:
         raise EvidenceError("inconsistent_evidence", f"{path}.contention_seconds")
     for class_name, class_evidence in zip(
@@ -2613,9 +2446,7 @@ def _validate_api(root: Mapping[str, Any]) -> ApiEvidence:
     api_dict = _object(root[path], path, _API_FIELDS)
     counts = _api_request_counts(api_dict, path)
     classes = _api_class_evidence(api_dict, path, counts["requests"], counts["errors"])
-    contention_started_at, contention_ended_at, contention_seconds = (
-        _api_contention_window(api_dict, path, classes)
-    )
+    contention_started_at, contention_ended_at, contention_seconds = _api_contention_window(api_dict, path, classes)
     return ApiEvidence(
         contention_run_id=_digest(api_dict, "contention_run_id", path),
         concurrent_unique_builds=_integer(
@@ -2642,9 +2473,7 @@ def _validate_api(root: Mapping[str, Any]) -> ApiEvidence:
         requests=counts["requests"],
         requests_while_imports_running=counts["requests_while_imports_running"],
         candidate_audit_requests=counts["candidate_audit_requests"],
-        candidate_audit_requests_while_imports_running=counts[
-            "candidate_audit_requests_while_imports_running"
-        ],
+        candidate_audit_requests_while_imports_running=counts["candidate_audit_requests_while_imports_running"],
         errors=counts["errors"],
         matched_positive=classes[0],
         negative=classes[1],
@@ -2652,9 +2481,7 @@ def _validate_api(root: Mapping[str, Any]) -> ApiEvidence:
     )
 
 
-def _import_timestamp_fields(
-    sample_object: Mapping[str, Any], path: str
-) -> dict[str, datetime]:
+def _import_timestamp_fields(sample_object: Mapping[str, Any], path: str) -> dict[str, datetime]:
     names = (
         "enqueued_at",
         "build_started_at",
@@ -2665,17 +2492,12 @@ def _import_timestamp_fields(
         "activated_at",
     )
     timestamp_by_stage = {name: _timestamp(sample_object, name, path) for name in names}
-    if any(
-        timestamp_by_stage[left] > timestamp_by_stage[right]
-        for left, right in zip(names, names[1:])
-    ):
+    if any(timestamp_by_stage[left] > timestamp_by_stage[right] for left, right in zip(names, names[1:])):
         raise EvidenceError("invalid_stage_order", f"{path}.activated_at")
     return timestamp_by_stage
 
 
-def _import_boolean_fields(
-    sample_object: Mapping[str, Any], path: str
-) -> dict[str, bool]:
+def _import_boolean_fields(sample_object: Mapping[str, Any], path: str) -> dict[str, bool]:
     names = _IMPORT_SAMPLE_FIELDS[11:21]
     return {name: _is_boolean_value(sample_object, name, path) for name in names}
 
@@ -2691,9 +2513,7 @@ def _validate_import_sample(value: Any, path: str) -> ImportLifecycleSample:
         minimum=Decimal(0),
     )
     if (failed_attempts == 0) != (failed_attempt_worker_seconds == 0):
-        raise EvidenceError(
-            "inconsistent_evidence", f"{path}.failed_attempt_worker_seconds"
-        )
+        raise EvidenceError("inconsistent_evidence", f"{path}.failed_attempt_worker_seconds")
     return ImportLifecycleSample(
         import_id_sha256=_digest(sample_object, "import_id_sha256", path),
         contention_run_id=_digest(sample_object, "contention_run_id", path),
@@ -2706,14 +2526,10 @@ def _validate_import_sample(value: Any, path: str) -> ImportLifecycleSample:
     )
 
 
-def _validate_import_sample_collection(
-    values: Any, contention_run_id: str
-) -> tuple[ImportLifecycleSample, ...]:
+def _validate_import_sample_collection(values: Any, contention_run_id: str) -> tuple[ImportLifecycleSample, ...]:
     samples = tuple(
         _validate_import_sample(value, f"raw_samples.import_lifecycle.{index}")
-        for index, value in enumerate(
-            _sample_list(values, "raw_samples.import_lifecycle")
-        )
+        for index, value in enumerate(_sample_list(values, "raw_samples.import_lifecycle"))
     )
     identifiers = [sample.import_id_sha256 for sample in samples]
     if len(set(identifiers)) != len(identifiers):
@@ -2723,9 +2539,7 @@ def _validate_import_sample_collection(
     return samples
 
 
-def _audit_timestamp_fields(
-    sample_object: Mapping[str, Any], path: str
-) -> dict[str, datetime]:
+def _audit_timestamp_fields(sample_object: Mapping[str, Any], path: str) -> dict[str, datetime]:
     names = (
         "queued_at",
         "started_at",
@@ -2735,10 +2549,7 @@ def _audit_timestamp_fields(
         "candidate_attested_at",
     )
     timestamp_by_stage = {name: _timestamp(sample_object, name, path) for name in names}
-    if any(
-        timestamp_by_stage[left] > timestamp_by_stage[right]
-        for left, right in zip(names, names[1:])
-    ):
+    if any(timestamp_by_stage[left] > timestamp_by_stage[right] for left, right in zip(names, names[1:])):
         raise EvidenceError("invalid_stage_order", f"{path}.candidate_attested_at")
     return timestamp_by_stage
 
@@ -2792,17 +2603,14 @@ def _validate_audit_sample_collection(
 ) -> tuple[AuditResultSample, ...]:
     audit_values = _sample_list(values, "raw_samples.audit_results")
     audits = tuple(
-        _validate_audit_sample(value, f"raw_samples.audit_results.{index}")
-        for index, value in enumerate(audit_values)
+        _validate_audit_sample(value, f"raw_samples.audit_results.{index}") for index, value in enumerate(audit_values)
     )
     import_by_id = {sample.import_id_sha256: sample for sample in imports}
     audit_ids = [sample.audit_id_sha256 for sample in audits]
     joined_import_ids = [sample.import_id_sha256 for sample in audits]
     if len(set(audit_ids)) != len(audit_ids):
         raise EvidenceError("duplicate_sample_id", "raw_samples.audit_results")
-    if set(joined_import_ids) != set(import_by_id) or len(joined_import_ids) != len(
-        imports
-    ):
+    if set(joined_import_ids) != set(import_by_id) or len(joined_import_ids) != len(imports):
         raise EvidenceError("import_audit_join_mismatch", "raw_samples.audit_results")
     for index, audit_sample in enumerate(audits):
         if audit_sample.contention_run_id != contention_run_id:
@@ -2832,8 +2640,7 @@ def _validate_peak_import_event(value: Any, path: str) -> PeakImportEvent:
 def _validate_peak_import_event_collection(values: Any) -> tuple[PeakImportEvent, ...]:
     path = "raw_samples.peak_import_events"
     events = tuple(
-        _validate_peak_import_event(value, f"{path}.{index}")
-        for index, value in enumerate(_sample_list(values, path))
+        _validate_peak_import_event(value, f"{path}.{index}") for index, value in enumerate(_sample_list(values, path))
     )
     identifiers = [event.import_id_sha256 for event in events]
     if len(set(identifiers)) != len(identifiers):
@@ -2858,8 +2665,7 @@ def _validate_peak_audit_event(value: Any, path: str) -> PeakAuditEvent:
 def _validate_peak_audit_event_collection(values: Any) -> tuple[PeakAuditEvent, ...]:
     path = "raw_samples.peak_audit_events"
     events = tuple(
-        _validate_peak_audit_event(value, f"{path}.{index}")
-        for index, value in enumerate(_sample_list(values, path))
+        _validate_peak_audit_event(value, f"{path}.{index}") for index, value in enumerate(_sample_list(values, path))
     )
     audit_ids = [event.audit_id_sha256 for event in events]
     import_ids = [event.import_id_sha256 for event in events]
@@ -2908,9 +2714,7 @@ def _verify_api_protocol_contract(signed_payload: Mapping[str, Any], path: str) 
         "observation_ordinal": _API_OBSERVATION_ORDINAL,
     }
     for name, expected in protocol_fields_by_name.items():
-        _require_api_payload_value(
-            signed_payload, name, expected, path, "api_evidence_protocol_mismatch"
-        )
+        _require_api_payload_value(signed_payload, name, expected, path, "api_evidence_protocol_mismatch")
 
 
 def _verify_api_identity_bindings(
@@ -2930,9 +2734,7 @@ def _verify_api_identity_bindings(
         ("release_digest", trust.release_digest, receipt.release_digest),
         ("environment_id", trust.environment_id, receipt.environment_id),
     ):
-        _require_api_payload_value(
-            signed_payload, name, trusted_value, path, f"api_evidence_{name}_mismatch"
-        )
+        _require_api_payload_value(signed_payload, name, trusted_value, path, f"api_evidence_{name}_mismatch")
         if not secrets.compare_digest(trusted_value, receipt_value):
             raise EvidenceError(f"api_evidence_{name}_mismatch", f"{path}.{name}")
 
@@ -2945,20 +2747,16 @@ def _verify_api_signed_payload(
 ) -> Mapping[str, Any]:
     """Verify one signed API evidence payload and its release bindings."""
 
-    signed_payload_by_field = {
-        name: sample_object[name] for name in _API_SIGNED_PAYLOAD_FIELDS
-    }
+    signed_payload_by_field = {name: sample_object[name] for name in _API_SIGNED_PAYLOAD_FIELDS}
     signature_field = f"{path}.api_evidence_signature"
-    signature = _base64url_decode_signature(
-        sample_object["api_evidence_signature"], signature_field
-    )
+    signature = _base64url_decode_signature(sample_object["api_evidence_signature"], signature_field)
     try:
         Ed25519PublicKey.from_public_bytes(trust.api_evidence_public_key).verify(
             signature,
             _api_signature_message(signed_payload_by_field),
         )
-    except (InvalidSignature, ValueError):
-        raise EvidenceError("invalid_api_evidence_signature", signature_field)
+    except InvalidSignature, ValueError:
+        raise EvidenceError("invalid_api_evidence_signature", signature_field) from None
 
     _verify_api_protocol_contract(signed_payload_by_field, path)
     _verify_api_identity_bindings(signed_payload_by_field, path, trust, receipt)
@@ -3004,9 +2802,7 @@ def _validated_server_duration_ns(
     return duration_ns
 
 
-def _validate_http_sample_context(
-    sample: HttpSample, expected_class: str, api: ApiEvidence, path: str
-) -> None:
+def _validate_http_sample_context(sample: HttpSample, expected_class: str, api: ApiEvidence, path: str) -> None:
     if sample.semantic_class != expected_class:
         raise EvidenceError("semantic_class_mismatch", f"{path}.semantic_class")
     if sample.selection_method != _HTTP_SELECTION_METHODS[expected_class]:
@@ -3018,10 +2814,7 @@ def _validate_http_sample_context(
     if sample.contention_run_id != api.contention_run_id:
         raise EvidenceError("contention_run_mismatch", f"{path}.contention_run_id")
     if not (
-        api.contention_started_at
-        <= sample.server_received_at
-        <= sample.server_observed_at
-        < api.contention_ended_at
+        api.contention_started_at <= sample.server_received_at <= sample.server_observed_at < api.contention_ended_at
     ):
         raise EvidenceError("sample_outside_contention", f"{path}.server_observed_at")
     _validate_http_semantics(sample, path)
@@ -3072,9 +2865,7 @@ def _validate_http_sample(
         collector_received_at=collector_received_at,
         page_limit=_integer(sample_object, "page_limit", path, minimum=1),
         contention_run_id=_digest(sample_object, "contention_run_id", path),
-        semantic_class=_enum_string(
-            sample_object, "semantic_class", path, tuple(_HTTP_SELECTION_METHODS)
-        ),
+        semantic_class=_enum_string(sample_object, "semantic_class", path, tuple(_HTTP_SELECTION_METHODS)),
         selection_method=_enum_string(
             sample_object,
             "selection_method",
@@ -3153,18 +2944,11 @@ def _observation_coverage_metrics(
 ) -> tuple[Decimal, Decimal]:
     """Measure signed point-observation span and maximum boundary gap."""
 
-    observed = sorted(
-        timestamp
-        for timestamp in observed_at_values
-        if started_at <= timestamp < ended_at
-    )
+    observed = sorted(timestamp for timestamp in observed_at_values if started_at <= timestamp < ended_at)
     if not observed:
         return Decimal(0), _duration_seconds(started_at, ended_at)
     boundaries = (started_at, *observed, ended_at)
-    maximum_gap = max(
-        _duration_seconds(left, right)
-        for left, right in zip(boundaries, boundaries[1:])
-    )
+    maximum_gap = max(_duration_seconds(left, right) for left, right in zip(boundaries, boundaries[1:]))
     covered_seconds = _duration_seconds(observed[0], observed[-1])
     total_seconds = _duration_seconds(started_at, ended_at)
     return covered_seconds / total_seconds, maximum_gap
@@ -3203,9 +2987,7 @@ def _threshold_concurrency_intervals(
         clipped_end = min(interval_end, ended_at)
         if clipped_start >= clipped_end:
             continue
-        event_delta_by_time[clipped_start] = (
-            event_delta_by_time.get(clipped_start, 0) + 1
-        )
+        event_delta_by_time[clipped_start] = event_delta_by_time.get(clipped_start, 0) + 1
         event_delta_by_time[clipped_end] = event_delta_by_time.get(clipped_end, 0) - 1
 
     active = 0
@@ -3233,12 +3015,8 @@ def _threshold_coverage_evidence(
     ended_at: datetime,
     threshold: int,
 ) -> ThresholdCoverageEvidence:
-    threshold_intervals = _threshold_concurrency_intervals(
-        intervals, started_at, ended_at, threshold
-    )
-    coverage_ratio, max_gap_seconds = _interval_coverage_metrics(
-        threshold_intervals, started_at, ended_at
-    )
+    threshold_intervals = _threshold_concurrency_intervals(intervals, started_at, ended_at, threshold)
+    coverage_ratio, max_gap_seconds = _interval_coverage_metrics(threshold_intervals, started_at, ended_at)
     return ThresholdCoverageEvidence(
         intervals=threshold_intervals,
         coverage_ratio=coverage_ratio,
@@ -3273,19 +3051,12 @@ def _http_rate_bucket_evidence(
     ended_at: datetime,
 ) -> HttpRateBucketEvidence:
     total_seconds = _duration_seconds(started_at, ended_at)
-    bucket_count = int(
-        (total_seconds / API_REQUEST_RATE_BUCKET_SECONDS).to_integral_value(
-            rounding=ROUND_CEILING
-        )
-    )
+    bucket_count = int((total_seconds / API_REQUEST_RATE_BUCKET_SECONDS).to_integral_value(rounding=ROUND_CEILING))
     observations_by_bucket = [0] * bucket_count
     for observed_at in observed_at_values:
         if not started_at <= observed_at < ended_at:
             continue
-        bucket_index = int(
-            _duration_seconds(started_at, observed_at)
-            // API_REQUEST_RATE_BUCKET_SECONDS
-        )
+        bucket_index = int(_duration_seconds(started_at, observed_at) // API_REQUEST_RATE_BUCKET_SECONDS)
         observations_by_bucket[bucket_index] += 1
 
     bucket_rates: list[Decimal] = []
@@ -3297,9 +3068,7 @@ def _http_rate_bucket_evidence(
             total_seconds - bucket_start_offset,
         )
         required_observations = int(
-            (MIN_API_REQUESTS_PER_SECOND * bucket_duration).to_integral_value(
-                rounding=ROUND_CEILING
-            )
+            (MIN_API_REQUESTS_PER_SECOND * bucket_duration).to_integral_value(rounding=ROUND_CEILING)
         )
         bucket_rates.append(Decimal(observations) / bucket_duration)
         underfilled_buckets += observations < required_observations
@@ -3321,8 +3090,7 @@ def _http_samples_within_intervals(
         sample
         for sample in samples
         if any(
-            interval_start <= sample.server_received_at
-            and sample.server_observed_at <= interval_end
+            interval_start <= sample.server_received_at and sample.server_observed_at <= interval_end
             for interval_start, interval_end in intervals
         )
     )
@@ -3345,17 +3113,11 @@ def _fully_contended_class_metrics(
     contended_samples = _fully_contended_http_samples(evidence, samples)
     return {
         "samples": len(contended_samples),
-        "distinct_query_keys": len(
-            {sample.semantic_query_digest for sample in contended_samples}
-        ),
-        "distinct_processes": len(
-            {sample.process_instance_digest for sample in contended_samples}
-        ),
+        "distinct_query_keys": len({sample.semantic_query_digest for sample in contended_samples}),
+        "distinct_processes": len({sample.process_instance_digest for sample in contended_samples}),
         "errors": sum(sample.response_status != 200 for sample in contended_samples),
         "cold_first_page_p95_ms": (
-            _nearest_rank_p95([sample.first_page_ms for sample in contended_samples])
-            if contended_samples
-            else None
+            _nearest_rank_p95([sample.first_page_ms for sample in contended_samples]) if contended_samples else None
         ),
     }
 
@@ -3372,18 +3134,13 @@ def _validate_http_sample_identity(
     class_pairs = ((0, 1), (0, 2), (1, 2))
     if any(query_sets[left] & query_sets[right] for left, right in class_pairs):
         raise EvidenceError("cross_class_query_overlap", "raw_samples")
-    request_ids = [
-        sample.challenge_digest for sample in (*matched, *negative, *random_samples)
-    ]
+    request_ids = [sample.challenge_digest for sample in (*matched, *negative, *random_samples)]
     if len(set(request_ids)) != len(request_ids):
         raise EvidenceError("duplicate_sample_id", "raw_samples")
     all_samples = (*matched, *negative, *random_samples)
     if len({sample.run_digest for sample in all_samples}) != 1:
         raise EvidenceError("run_digest_mismatch", "raw_samples")
-    process_identities = [
-        (sample.process_instance_digest, sample.process_started_at)
-        for sample in all_samples
-    ]
+    process_identities = [(sample.process_instance_digest, sample.process_started_at) for sample in all_samples]
     if len(set(process_identities)) != len(process_identities):
         raise EvidenceError("reused_api_process", "raw_samples")
 
@@ -3394,15 +3151,9 @@ def _validate_raw_http_samples(
     trust: ReceiptTrust,
     receipt: VerifiedReceipt,
 ) -> tuple[tuple[HttpSample, ...], tuple[HttpSample, ...], tuple[HttpSample, ...]]:
-    matched = _validate_http_class_samples(
-        raw_object["http_matched_positive"], "matched_positive", api, trust, receipt
-    )
-    negative = _validate_http_class_samples(
-        raw_object["http_negative"], "negative", api, trust, receipt
-    )
-    random_samples = _validate_http_class_samples(
-        raw_object["http_random"], "random", api, trust, receipt
-    )
+    matched = _validate_http_class_samples(raw_object["http_matched_positive"], "matched_positive", api, trust, receipt)
+    negative = _validate_http_class_samples(raw_object["http_negative"], "negative", api, trust, receipt)
+    random_samples = _validate_http_class_samples(raw_object["http_random"], "random", api, trust, receipt)
     _validate_http_sample_identity(matched, negative, random_samples)
     return matched, negative, random_samples
 
@@ -3413,21 +3164,11 @@ def _validate_raw_sample_groups(
     trust: ReceiptTrust,
     receipt: VerifiedReceipt,
 ) -> _ValidatedRawSampleGroups:
-    imports = _validate_import_sample_collection(
-        raw_object["import_lifecycle"], api.contention_run_id
-    )
-    audits = _validate_audit_sample_collection(
-        raw_object["audit_results"], imports, api.contention_run_id
-    )
-    peak_import_events = _validate_peak_import_event_collection(
-        raw_object["peak_import_events"]
-    )
-    peak_audit_events = _validate_peak_audit_event_collection(
-        raw_object["peak_audit_events"]
-    )
-    matched, negative, random_samples = _validate_raw_http_samples(
-        raw_object, api, trust, receipt
-    )
+    imports = _validate_import_sample_collection(raw_object["import_lifecycle"], api.contention_run_id)
+    audits = _validate_audit_sample_collection(raw_object["audit_results"], imports, api.contention_run_id)
+    peak_import_events = _validate_peak_import_event_collection(raw_object["peak_import_events"])
+    peak_audit_events = _validate_peak_audit_event_collection(raw_object["peak_audit_events"])
+    matched, negative, random_samples = _validate_raw_http_samples(raw_object, api, trust, receipt)
     return _ValidatedRawSampleGroups(
         imports=imports,
         audits=audits,
@@ -3444,9 +3185,7 @@ def _full_lane_threshold_evidence(
     audit_threshold: ThresholdCoverageEvidence,
     api: ApiEvidence,
 ) -> ThresholdCoverageEvidence:
-    full_lane_intervals = _intersect_intervals(
-        build_threshold.intervals, audit_threshold.intervals
-    )
+    full_lane_intervals = _intersect_intervals(build_threshold.intervals, audit_threshold.intervals)
     coverage_ratio, max_gap_seconds = _interval_coverage_metrics(
         full_lane_intervals, api.contention_started_at, api.contention_ended_at
     )
@@ -3468,9 +3207,7 @@ def _derive_raw_sample_coverage(
         for sample in sample_groups.imports
         if sample.kind == "unique_build"
     )
-    audit_intervals = tuple(
-        (sample.started_at, sample.completed_at) for sample in sample_groups.audits
-    )
+    audit_intervals = tuple((sample.started_at, sample.completed_at) for sample in sample_groups.audits)
     build_threshold = _threshold_coverage_evidence(
         unique_intervals,
         api.contention_started_at,
@@ -3483,20 +3220,14 @@ def _derive_raw_sample_coverage(
         api.contention_ended_at,
         required_candidate_audits,
     )
-    full_lane_threshold = _full_lane_threshold_evidence(
-        build_threshold, audit_threshold, api
-    )
+    full_lane_threshold = _full_lane_threshold_evidence(build_threshold, audit_threshold, api)
     all_http_samples = (
         *sample_groups.matched_positive,
         *sample_groups.negative,
         *sample_groups.random_samples,
     )
-    fully_contended_http = _http_samples_within_intervals(
-        all_http_samples, full_lane_threshold.intervals
-    )
-    observation_times = tuple(
-        sample.server_received_at for sample in fully_contended_http
-    )
+    fully_contended_http = _http_samples_within_intervals(all_http_samples, full_lane_threshold.intervals)
+    observation_times = tuple(sample.server_received_at for sample in fully_contended_http)
     observation_coverage, observation_max_gap = _observation_coverage_metrics(
         observation_times, api.contention_started_at, api.contention_ended_at
     )
@@ -3572,9 +3303,7 @@ def _validate_resource_observation(
 ) -> ResourceObservationEvidence:
     path = "resource_observation"
     observation_object = _object(root[path], path, _RESOURCE_OBSERVATION_FIELDS)
-    contention_started_at = _timestamp(
-        observation_object, "contention_started_at", path
-    )
+    contention_started_at = _timestamp(observation_object, "contention_started_at", path)
     contention_ended_at = _timestamp(observation_object, "contention_ended_at", path)
     storage_measured_at = _timestamp(observation_object, "storage_measured_at", path)
     gc_started_at = _timestamp(observation_object, "gc_started_at", path)
@@ -3606,7 +3335,7 @@ def _validate_resource_telemetry(
         field = "resource_telemetry"
         if exc.field not in ("", "root"):
             field = f"{field}.{exc.field}"
-        raise EvidenceError(exc.code, field)
+        raise EvidenceError(exc.code, field) from None
     return telemetry, summaries
 
 
@@ -3674,36 +3403,39 @@ def _reconcile_postgresql_telemetry(
         evidence.postgresql.connections,
         derived.postgresql.connections,
         "postgresql.connections",
-        (
-            "max_connections", "reserved_connections", "peak_api_connections",
-            "peak_import_connections", "peak_other_connections",
-            "required_headroom_connections",
-        ),
+        _POSTGRES_CONNECTION_FIELDS,
     )
     rate_fields = (
-        "import_bytes_per_second", "api_bytes_per_second", "other_bytes_per_second",
+        "import_bytes_per_second",
+        "api_bytes_per_second",
+        "other_bytes_per_second",
         "sustainable_bytes_per_second",
     )
     _reconcile_attributes(evidence.postgresql.write, derived.postgresql.write, "postgresql.write", rate_fields)
     _reconcile_attributes(evidence.postgresql.wal, derived.postgresql.wal, "postgresql.wal", rate_fields)
     _reconcile_attributes(
-        evidence.postgresql.pool_wait, derived.postgresql.pool_wait, "postgresql.pool_wait",
+        evidence.postgresql.pool_wait,
+        derived.postgresql.pool_wait,
+        "postgresql.pool_wait",
         ("observations", "waited_acquisitions", "p95_ms", "max_ms", "timeout_errors"),
     )
     _reconcile_attributes(
-        evidence.postgresql.checkpoint, derived.postgresql.checkpoint, "postgresql.checkpoint",
+        evidence.postgresql.checkpoint,
+        derived.postgresql.checkpoint,
+        "postgresql.checkpoint",
         ("sample_seconds", "completed", "requested", "write_seconds", "sync_seconds"),
     )
     _reconcile_attributes(
-        evidence.postgresql.temp, derived.postgresql.temp, "postgresql.temp",
-        ("capacity_bytes", "baseline_used_bytes", "reserve_bytes", "measured_peak_incremental_bytes"),
+        evidence.postgresql.temp,
+        derived.postgresql.temp,
+        "postgresql.temp",
+        _POSTGRES_TEMP_FIELDS,
     )
     _reconcile_attributes(
-        evidence.postgresql.autovacuum, derived.postgresql.autovacuum, "postgresql.autovacuum",
-        (
-            "sample_seconds", "max_workers", "peak_workers", "required_headroom_workers",
-            "completed_cycles", "cancelled_cycles", "oldest_pending_minutes",
-        ),
+        evidence.postgresql.autovacuum,
+        derived.postgresql.autovacuum,
+        "postgresql.autovacuum",
+        _POSTGRES_AUTOVACUUM_FIELDS,
     )
 
 
@@ -3760,12 +3492,10 @@ def _reconcile_resource_telemetry(evidence: CapacityEvidence) -> None:
     derived = evidence.resource_summaries
     _reconcile_resource_observation(evidence, telemetry)
     observed_kind_by_import_id = {
-        storage_delta.import_id_sha256: storage_delta.kind
-        for storage_delta in telemetry.storage_deltas
+        storage_delta.import_id_sha256: storage_delta.kind for storage_delta in telemetry.storage_deltas
     }
     expected_kind_by_import_id = {
-        import_sample.import_id_sha256: import_sample.kind
-        for import_sample in evidence.raw_samples.imports
+        import_sample.import_id_sha256: import_sample.kind for import_sample in evidence.raw_samples.imports
     }
     _require_equal(
         observed_kind_by_import_id,
@@ -3792,19 +3522,13 @@ def _reconcile_resource_telemetry(evidence: CapacityEvidence) -> None:
 
 def _reconcile_end_to_end(evidence: CapacityEvidence) -> None:
     imports = evidence.raw_samples.imports
-    durations = [
-        _duration_minutes(sample.enqueued_at, sample.activated_at) for sample in imports
-    ]
+    durations = [_duration_minutes(sample.enqueued_at, sample.activated_at) for sample in imports]
     expected_by_field = {
         "sample_count": len(imports),
-        "unique_build_samples": sum(
-            sample.kind == "unique_build" for sample in imports
-        ),
+        "unique_build_samples": sum(sample.kind == "unique_build" for sample in imports),
         "reuse_samples": sum(sample.kind == "reuse" for sample in imports),
         "complete_stage_samples": len(imports),
-        "within_15_minutes": sum(
-            duration <= MAX_UNIQUE_BUILD_MINUTES for duration in durations
-        ),
+        "within_15_minutes": sum(duration <= MAX_UNIQUE_BUILD_MINUTES for duration in durations),
         "p95_minutes": _nearest_rank_p95(durations),
         "max_minutes": max(durations),
         "errors": sum(sample.status != "succeeded" for sample in imports),
@@ -3818,31 +3542,18 @@ def _reconcile_end_to_end(evidence: CapacityEvidence) -> None:
 
 
 def _reconcile_unique_builds(evidence: CapacityEvidence) -> None:
-    samples = tuple(
-        sample
-        for sample in evidence.raw_samples.imports
-        if sample.kind == "unique_build"
-    )
-    durations = [
-        _duration_minutes(sample.build_started_at, sample.build_completed_at)
-        for sample in samples
-    ]
+    samples = tuple(sample for sample in evidence.raw_samples.imports if sample.kind == "unique_build")
+    durations = [_duration_minutes(sample.build_started_at, sample.build_completed_at) for sample in samples]
     expected_by_field = {
         "sample_count": len(samples),
         "p95_minutes": _nearest_rank_p95(durations),
         "max_minutes": max(durations),
         "fresh_fingerprint_builds": sum(sample.fresh_fingerprint for sample in samples),
-        "complete_source_coverage_builds": sum(
-            sample.complete_source_coverage for sample in samples
-        ),
-        "durable_publication_builds": sum(
-            sample.durable_publication for sample in samples
-        ),
+        "complete_source_coverage_builds": sum(sample.complete_source_coverage for sample in samples),
+        "durable_publication_builds": sum(sample.durable_publication for sample in samples),
         "persisted_audit_builds": sum(sample.persisted_audit for sample in samples),
         "release_scanner_builds": sum(sample.release_scanner for sample in samples),
-        "representative_large_builds": sum(
-            sample.representative_large_build for sample in samples
-        ),
+        "representative_large_builds": sum(sample.representative_large_build for sample in samples),
     }
     for field_name, expected_value in expected_by_field.items():
         _require_equal(
@@ -3855,26 +3566,15 @@ def _reconcile_unique_builds(evidence: CapacityEvidence) -> None:
 def _reconcile_reuse(evidence: CapacityEvidence) -> None:
     imports = evidence.raw_samples.imports
     reuse_samples = tuple(sample for sample in imports if sample.kind == "reuse")
-    durations = [
-        _duration_minutes(sample.enqueued_at, sample.activated_at)
-        for sample in reuse_samples
-    ]
+    durations = [_duration_minutes(sample.enqueued_at, sample.activated_at) for sample in reuse_samples]
     expected_by_field = {
         "observed_logical_imports": len(imports),
         "observed_unique_builds": len(imports) - len(reuse_samples),
         "observed_reuse_hits": len(reuse_samples),
-        "complete_fingerprint_verified_hits": sum(
-            sample.complete_fingerprint_verified for sample in reuse_samples
-        ),
-        "logical_publication_verified_hits": sum(
-            sample.logical_publication_verified for sample in reuse_samples
-        ),
-        "production_like_observed_hits": sum(
-            sample.production_like_observed for sample in reuse_samples
-        ),
-        "audited_activation_verified_hits": sum(
-            sample.audited_activation_verified for sample in reuse_samples
-        ),
+        "complete_fingerprint_verified_hits": sum(sample.complete_fingerprint_verified for sample in reuse_samples),
+        "logical_publication_verified_hits": sum(sample.logical_publication_verified for sample in reuse_samples),
+        "production_like_observed_hits": sum(sample.production_like_observed for sample in reuse_samples),
+        "audited_activation_verified_hits": sum(sample.audited_activation_verified for sample in reuse_samples),
         "reuse_only_sample_count": len(reuse_samples),
         "reuse_only_p95_minutes": _nearest_rank_p95(durations),
         "reuse_only_max_minutes": max(durations),
@@ -3889,13 +3589,9 @@ def _reconcile_reuse(evidence: CapacityEvidence) -> None:
 
 def _reconcile_retry(evidence: CapacityEvidence) -> None:
     imports = evidence.raw_samples.imports
-    unique_samples = tuple(
-        sample for sample in imports if sample.kind == "unique_build"
-    )
+    unique_samples = tuple(sample for sample in imports if sample.kind == "unique_build")
     expected_by_field = {
-        "successful_unique_builds": sum(
-            sample.status == "succeeded" for sample in unique_samples
-        ),
+        "successful_unique_builds": sum(sample.status == "succeeded" for sample in unique_samples),
         "failed_attempts": sum(sample.failed_attempts for sample in imports),
         "failed_attempt_worker_minutes": sum(
             (sample.failed_attempt_worker_seconds for sample in imports),
@@ -3914,17 +3610,11 @@ def _reconcile_retry(evidence: CapacityEvidence) -> None:
 def _audit_duration_sets(
     evidence: CapacityEvidence,
 ) -> tuple[list[Decimal], list[Decimal], list[Decimal]]:
-    import_by_id = {
-        sample.import_id_sha256: sample for sample in evidence.raw_samples.imports
-    }
+    import_by_id = {sample.import_id_sha256: sample for sample in evidence.raw_samples.imports}
     audit_durations = [
-        _duration_minutes(sample.started_at, sample.completed_at)
-        for sample in evidence.raw_samples.audits
+        _duration_minutes(sample.started_at, sample.completed_at) for sample in evidence.raw_samples.audits
     ]
-    queue_durations = [
-        _duration_minutes(sample.queued_at, sample.started_at)
-        for sample in evidence.raw_samples.audits
-    ]
+    queue_durations = [_duration_minutes(sample.queued_at, sample.started_at) for sample in evidence.raw_samples.audits]
     activation_durations = [
         _duration_minutes(
             sample.candidate_attested_at,
@@ -3950,14 +3640,11 @@ def _reconcile_candidate_audits(evidence: CapacityEvidence) -> None:
         "activation_max_minutes": max(duration_sets[2]),
         "http_requests_per_activation": min(sample.http_requests for sample in audits),
         "activations_with_http_floor": sum(
-            sample.http_requests >= MIN_HTTP_REQUESTS_PER_ACTIVATION
-            for sample in audits
+            sample.http_requests >= MIN_HTTP_REQUESTS_PER_ACTIVATION for sample in audits
         ),
         "observed_http_requests": sum(sample.http_requests for sample in audits),
         "observed_request_seconds": contention_seconds,
-        "errors": sum(
-            sample.status != "passed" or sample.http_errors > 0 for sample in audits
-        ),
+        "errors": sum(sample.status != "passed" or sample.http_errors > 0 for sample in audits),
     }
     for field_name, expected_value in expected_by_field.items():
         _require_equal(
@@ -3973,9 +3660,7 @@ def _peak_event_window_index(
     field: str,
 ) -> int:
     matching_indexes = [
-        index
-        for index, window in enumerate(windows)
-        if window.started_at <= observed_at < window.ended_at
+        index for index, window in enumerate(windows) if window.started_at <= observed_at < window.ended_at
     ]
     if len(matching_indexes) != 1:
         raise EvidenceError("peak_event_window_mismatch", field)
@@ -3989,46 +3674,26 @@ def _reconcile_peak_events(evidence: CapacityEvidence) -> None:
     import_buckets: list[list[PeakImportEvent]] = [[] for _window in windows]
     audit_buckets: list[list[PeakAuditEvent]] = [[] for _window in windows]
     for event in import_events:
-        window_index = _peak_event_window_index(
-            windows, event.enqueued_at, "raw_samples.peak_import_events"
-        )
+        window_index = _peak_event_window_index(windows, event.enqueued_at, "raw_samples.peak_import_events")
         import_buckets[window_index].append(event)
     for event in audit_events:
-        window_index = _peak_event_window_index(
-            windows, event.queued_at, "raw_samples.peak_audit_events"
-        )
+        window_index = _peak_event_window_index(windows, event.queued_at, "raw_samples.peak_audit_events")
         audit_buckets[window_index].append(event)
 
     import_ids = {event.import_id_sha256 for event in import_events}
     audited_import_ids = {event.import_id_sha256 for event in audit_events}
     if import_ids != audited_import_ids:
-        raise EvidenceError(
-            "import_audit_join_mismatch", "raw_samples.peak_audit_events"
-        )
+        raise EvidenceError("import_audit_join_mismatch", "raw_samples.peak_audit_events")
     if len(import_events) != sum(window.logical_imports for window in windows):
-        raise EvidenceError(
-            "raw_aggregate_mismatch", "peak_arrival.windows.logical_imports"
-        )
+        raise EvidenceError("raw_aggregate_mismatch", "peak_arrival.windows.logical_imports")
     if len(audit_events) != sum(window.candidate_audits for window in windows):
-        raise EvidenceError(
-            "raw_aggregate_mismatch", "peak_arrival.windows.candidate_audits"
-        )
-    for index, (window, import_bucket, audit_bucket) in enumerate(
-        zip(windows, import_buckets, audit_buckets)
-    ):
-        import_queue_delays = [
-            _duration_minutes(event.enqueued_at, event.build_started_at)
-            for event in import_bucket
-        ]
-        audit_queue_delays = [
-            _duration_minutes(event.queued_at, event.started_at)
-            for event in audit_bucket
-        ]
+        raise EvidenceError("raw_aggregate_mismatch", "peak_arrival.windows.candidate_audits")
+    for index, (window, import_bucket, audit_bucket) in enumerate(zip(windows, import_buckets, audit_buckets)):
+        import_queue_delays = [_duration_minutes(event.enqueued_at, event.build_started_at) for event in import_bucket]
+        audit_queue_delays = [_duration_minutes(event.queued_at, event.started_at) for event in audit_bucket]
         expected_by_field = {
             "logical_imports": len(import_bucket),
-            "unique_builds": sum(
-                event.kind == "unique_build" for event in import_bucket
-            ),
+            "unique_builds": sum(event.kind == "unique_build" for event in import_bucket),
             "candidate_audits": len(audit_bucket),
             "max_queue_delay_minutes": max(import_queue_delays, default=Decimal(0)),
             "max_audit_queue_age_minutes": max(audit_queue_delays, default=Decimal(0)),
@@ -4050,24 +3715,16 @@ def _reconcile_api_class(
     completed_times = [sample.server_observed_at for sample in samples]
     expected_by_field = {
         "samples": len(samples),
-        "distinct_query_keys": len(
-            {sample.semantic_query_digest for sample in samples}
-        ),
+        "distinct_query_keys": len({sample.semantic_query_digest for sample in samples}),
         "contention_samples": len(samples),
-        "contention_distinct_query_keys": len(
-            {sample.semantic_query_digest for sample in samples}
-        ),
+        "contention_distinct_query_keys": len({sample.semantic_query_digest for sample in samples}),
         "errors": sum(sample.response_status != 200 for sample in samples),
-        "cold_first_page_p95_ms": _nearest_rank_p95(
-            [sample.first_page_ms for sample in samples]
-        ),
+        "cold_first_page_p95_ms": _nearest_rank_p95([sample.first_page_ms for sample in samples]),
         "sample_started_at": min(received_times),
         "sample_ended_at": max(completed_times),
     }
     for field_name, expected_value in expected_by_field.items():
-        _require_equal(
-            getattr(summary, field_name), expected_value, f"{path}.{field_name}"
-        )
+        _require_equal(getattr(summary, field_name), expected_value, f"{path}.{field_name}")
 
 
 def _reconcile_api(evidence: CapacityEvidence) -> None:
@@ -4084,9 +3741,7 @@ def _reconcile_api(evidence: CapacityEvidence) -> None:
         "requests_while_imports_running": len(http_samples),
         "candidate_audit_requests": audit_requests,
         "candidate_audit_requests_while_imports_running": audit_requests,
-        "fresh_processes": all(
-            sample.cold and sample.first_observation for sample in http_samples
-        ),
+        "fresh_processes": all(sample.cold and sample.first_observation for sample in http_samples),
     }
     for field_name, expected_value in expected_by_field.items():
         _require_equal(getattr(api, field_name), expected_value, f"api.{field_name}")
@@ -4095,20 +3750,13 @@ def _reconcile_api(evidence: CapacityEvidence) -> None:
     if observed_failures > api.failed_requests:
         raise EvidenceError("raw_aggregate_mismatch", "api.failed_requests")
     omitted_requests = api.attempted_requests - len(http_samples)
-    omitted_from_outcomes = (
-        api.succeeded_requests
-        - observed_successes
-        + api.failed_requests
-        - observed_failures
-    )
+    omitted_from_outcomes = api.succeeded_requests - observed_successes + api.failed_requests - observed_failures
     _require_equal(
         omitted_requests,
         omitted_from_outcomes,
         "api.attempted_requests",
     )
-    _reconcile_api_class(
-        api.matched_positive, raw.matched_positive, "api.matched_positive"
-    )
+    _reconcile_api_class(api.matched_positive, raw.matched_positive, "api.matched_positive")
     _reconcile_api_class(api.negative, raw.negative, "api.negative")
     _reconcile_api_class(api.random, raw.random, "api.random")
 
@@ -4116,17 +3764,13 @@ def _reconcile_api(evidence: CapacityEvidence) -> None:
 def _reconcile_contention(evidence: CapacityEvidence) -> None:
     api = evidence.api
     postgres_load = evidence.postgresql.load
-    _require_equal(
-        postgres_load.contention_run_id, api.contention_run_id, "postgresql.load"
-    )
+    _require_equal(postgres_load.contention_run_id, api.contention_run_id, "postgresql.load")
     _require_equal(
         postgres_load.started_at,
         api.contention_started_at,
         "postgresql.load.started_at",
     )
-    _require_equal(
-        postgres_load.ended_at, api.contention_ended_at, "postgresql.load.ended_at"
-    )
+    _require_equal(postgres_load.ended_at, api.contention_ended_at, "postgresql.load.ended_at")
     _require_equal(
         postgres_load.concurrent_unique_builds,
         evidence.raw_samples.concurrent_unique_builds,
@@ -4197,13 +3841,8 @@ def _validate_cross_section_consistency(evidence: CapacityEvidence) -> None:
     if evidence.candidate_audit.sample_count != evidence.end_to_end.sample_count:
         raise EvidenceError("inconsistent_evidence", "candidate_audit.sample_count")
     if evidence.scratch.configured_concurrent_unique_builds > evidence.lanes.count:
-        raise EvidenceError(
-            "inconsistent_evidence", "scratch.configured_concurrent_unique_builds"
-        )
-    observed_window_minutes = (
-        Decimal(evidence.peak_arrival.sample_windows)
-        * evidence.peak_arrival.window_minutes
-    )
+        raise EvidenceError("inconsistent_evidence", "scratch.configured_concurrent_unique_builds")
+    observed_window_minutes = Decimal(evidence.peak_arrival.sample_windows) * evidence.peak_arrival.window_minutes
     if observed_window_minutes > evidence.peak_arrival.observation_minutes:
         raise EvidenceError("inconsistent_evidence", "peak_arrival.observation_minutes")
 
@@ -4370,13 +4009,9 @@ def _validate_observation_bindings(
         receipt.observation_started_at <= min(peak_first, raw_first)
         and max(raw_last, api.contention_ended_at) <= receipt.observation_ended_at
     ):
-        raise EvidenceError(
-            "sample_outside_observation", "receipt.observation_started_at"
-        )
+        raise EvidenceError("sample_outside_observation", "receipt.observation_started_at")
     contention_age = _duration_seconds(api.contention_ended_at, receipt.issued_at)
-    if contention_age < 0 or contention_age > Decimal(
-        MAX_CONTENTION_RESULT_AGE.total_seconds()
-    ):
+    if contention_age < 0 or contention_age > Decimal(MAX_CONTENTION_RESULT_AGE.total_seconds()):
         raise EvidenceError("stale_contention", "api.contention_ended_at")
 
 
@@ -4465,9 +4100,7 @@ def _validate_commitment_bindings(
         _validate_one_commitment(commitment, name, raw_values, sample_count)
         if api_class is not None:
             _validate_http_commitment_metadata(commitment, api_class, name)
-    commitment_hashes = [
-        bound_commitment.sha256 for bound_commitment in commitment_by_name.values()
-    ]
+    commitment_hashes = [bound_commitment.sha256 for bound_commitment in commitment_by_name.values()]
     if len(set(commitment_hashes)) != len(commitment_hashes):
         raise EvidenceError("duplicate_commitment", "receipt.commitments")
     _validate_observation_bindings(evidence, receipt)
@@ -4495,9 +4128,7 @@ def _ceil_ratio(numerator: int, denominator: int) -> int:
     return (numerator + denominator - 1) // denominator
 
 
-def _safe_fraction(
-    numerator: Decimal | int, denominator: Decimal | int
-) -> Decimal | None:
+def _safe_fraction(numerator: Decimal | int, denominator: Decimal | int) -> Decimal | None:
     denominator = Decimal(denominator)
     if denominator <= 0:
         return None
@@ -4505,11 +4136,7 @@ def _safe_fraction(
 
 
 def _rate_metrics(rate: PostgresRateEvidence) -> dict[str, Any]:
-    total = (
-        rate.import_bytes_per_second
-        + rate.api_bytes_per_second
-        + rate.other_bytes_per_second
-    )
+    total = rate.import_bytes_per_second + rate.api_bytes_per_second + rate.other_bytes_per_second
     headroom = rate.sustainable_bytes_per_second - total
     return {
         "combined_bytes_per_second": _json_number(total),
@@ -4525,9 +4152,7 @@ def _cohort_retry_overhead_minutes(
 ) -> Decimal:
     if not samples:
         return Decimal(0)
-    failed_seconds = sum(
-        (sample.failed_attempt_worker_seconds for sample in samples), Decimal(0)
-    )
+    failed_seconds = sum((sample.failed_attempt_worker_seconds for sample in samples), Decimal(0))
     return failed_seconds / Decimal(60 * len(samples))
 
 
@@ -4535,256 +4160,121 @@ def _gate(gate_id: str, passed: bool) -> dict[str, Any]:
     return {"id": gate_id, "passed": bool(passed)}
 
 
-def evaluate_evidence(
-    evidence: CapacityEvidence,
-    *,
-    receipt: VerifiedReceipt,
-) -> dict[str, Any]:
-    """Calculate all aggregate metrics and return a deterministic gate report."""
+@dataclass(frozen=True)
+class _MonthlyCapacityMetrics:
+    active_lane_count: int
+    qualified_reuse_hits: int
+    reuse_adjusted_unique_builds: int
+    reuse_adjusted_reuse_hits: int
+    unique_retry_overhead_minutes: Decimal
+    reuse_retry_overhead_minutes: Decimal
+    logical_retry_overhead_minutes: Decimal
+    retry_adjusted_unique_minutes: Decimal
+    retry_adjusted_reuse_minutes: Decimal
+    worst_worker_hours: Decimal
+    reuse_worker_hours: Decimal
+    available_lane_hours: Decimal
+    worst_lane_utilization: Decimal
+    reuse_lane_utilization: Decimal
+    qualifying_unique_builds: int
 
-    logical_import_target = evidence.target_logical_imports_per_month
-    end_to_end = evidence.end_to_end
-    unique = evidence.unique_build
-    reuse = evidence.reuse
-    retry = evidence.retry
-    lanes = evidence.lanes
-    audit = evidence.candidate_audit
-    scratch = evidence.scratch
-    active_lane_count = min(
-        lanes.count,
-        scratch.configured_concurrent_unique_builds,
-    )
 
-    qualified_reuse_hits = reuse.qualified_hits
-    reuse_adjusted_unique_builds = _ceil_ratio(
-        logical_import_target * (reuse.observed_logical_imports - qualified_reuse_hits),
-        reuse.observed_logical_imports,
-    )
-    reuse_adjusted_reuse_hits = logical_import_target - reuse_adjusted_unique_builds
-    unique_import_samples = tuple(
-        sample
-        for sample in evidence.raw_samples.imports
-        if sample.kind == "unique_build"
-    )
-    reuse_import_samples = tuple(
-        sample for sample in evidence.raw_samples.imports if sample.kind == "reuse"
-    )
-    unique_retry_overhead_minutes = _cohort_retry_overhead_minutes(
-        unique_import_samples
-    )
-    reuse_retry_overhead_minutes = _cohort_retry_overhead_minutes(reuse_import_samples)
-    logical_retry_overhead_minutes = retry.failed_attempt_worker_minutes / Decimal(
-        end_to_end.sample_count
-    )
-    retry_adjusted_unique_minutes = unique.max_minutes + unique_retry_overhead_minutes
-    retry_adjusted_reuse_minutes = (
-        reuse.reuse_only_max_minutes + reuse_retry_overhead_minutes
-    )
-    worst_worker_hours = (
-        Decimal(logical_import_target) * retry_adjusted_unique_minutes / Decimal(60)
-    )
-    reuse_worker_hours = (
-        Decimal(reuse_adjusted_unique_builds) * retry_adjusted_unique_minutes
-        + Decimal(reuse_adjusted_reuse_hits) * retry_adjusted_reuse_minutes
-    ) / Decimal(60)
-    available_lane_hours = (
-        Decimal(active_lane_count) * MONTH_HOURS * lanes.availability_factor
-    )
-    worst_lane_utilization = worst_worker_hours / available_lane_hours
-    reuse_lane_utilization = reuse_worker_hours / available_lane_hours
+@dataclass(frozen=True)
+class _AuditCapacityMetrics:
+    service_minutes: Decimal
+    worker_hours: Decimal
+    available_lane_hours: Decimal
+    lane_utilization: Decimal
+    monthly_http_requests: int
+    observed_http_requests_per_second: Decimal
+    required_http_requests_per_second: Decimal
 
-    audit_service_minutes = audit.duration_max_minutes + audit.activation_max_minutes
-    audit_worker_hours = (
-        Decimal(logical_import_target) * audit_service_minutes / Decimal(60)
-    )
-    available_audit_lane_hours = (
-        Decimal(audit.lane_count) * MONTH_HOURS * audit.availability_factor
-    )
-    audit_lane_utilization = audit_worker_hours / available_audit_lane_hours
-    monthly_audit_http_requests = (
-        logical_import_target * audit.http_requests_per_activation
-    )
-    observed_audit_http_requests_per_second = (
-        Decimal(audit.observed_http_requests) / audit.observed_request_seconds
-    )
-    peak = evidence.peak_arrival
-    peak_import_service_minutes = (
-        Decimal(active_lane_count)
-        * lanes.availability_factor
-        * (peak.window_minutes + MAX_IMPORT_QUEUE_DELAY_MINUTES)
-    )
-    peak_import_demand_minutes = max(
-        Decimal(window.unique_builds) * retry_adjusted_unique_minutes
-        + Decimal(window.logical_imports - window.unique_builds)
-        * retry_adjusted_reuse_minutes
-        for window in peak.windows
-    )
-    peak_audit_service_minutes = (
-        Decimal(audit.lane_count)
-        * audit.availability_factor
-        * (peak.window_minutes + MAX_CANDIDATE_AUDIT_QUEUE_AGE_MINUTES)
-    )
-    peak_audit_demand_minutes = max(
-        Decimal(window.candidate_audits) * audit_service_minutes
-        for window in peak.windows
-    )
-    minimum_representative_peak_arrivals = max(
-        2,
-        _ceil_decimal(
-            Decimal(logical_import_target) * peak.window_minutes / MONTH_MINUTES
-        ),
-    )
 
-    scratch_usable = (
-        scratch.capacity_bytes - scratch.baseline_used_bytes - scratch.reserve_bytes
-    )
-    scratch_headroom = scratch_usable - scratch.measured_peak_incremental_bytes
-    scratch_headroom_fraction = _safe_fraction(
-        scratch_headroom,
-        scratch_usable,
-    )
-    scratch_capacity_per_build = (
-        _floor_decimal(
-            Decimal(scratch_usable) / scratch.configured_concurrent_unique_builds
-        )
-        if scratch_usable > 0
-        else 0
-    )
+@dataclass(frozen=True)
+class _PeakCapacityMetrics:
+    import_service_minutes: Decimal
+    import_demand_minutes: Decimal
+    audit_service_minutes: Decimal
+    audit_demand_minutes: Decimal
+    minimum_representative_arrivals: int
 
-    postgres = evidence.postgresql
-    connections = postgres.connections
-    usable_connections = connections.max_connections - connections.reserved_connections
-    peak_connections = (
-        connections.peak_api_connections
-        + connections.peak_import_connections
-        + connections.peak_other_connections
-    )
-    connection_headroom = usable_connections - peak_connections
-    connection_headroom_fraction = _safe_fraction(
-        connection_headroom,
-        usable_connections,
-    )
-    write_metrics = _rate_metrics(postgres.write)
-    wal_metrics = _rate_metrics(postgres.wal)
-    write_total = (
-        postgres.write.import_bytes_per_second
-        + postgres.write.api_bytes_per_second
-        + postgres.write.other_bytes_per_second
-    )
-    wal_total = (
-        postgres.wal.import_bytes_per_second
-        + postgres.wal.api_bytes_per_second
-        + postgres.wal.other_bytes_per_second
-    )
-    write_headroom_fraction = (
-        postgres.write.sustainable_bytes_per_second - write_total
-    ) / postgres.write.sustainable_bytes_per_second
-    wal_headroom_fraction = (
-        postgres.wal.sustainable_bytes_per_second - wal_total
-    ) / postgres.wal.sustainable_bytes_per_second
-    pool_wait = postgres.pool_wait
-    checkpoint = postgres.checkpoint
-    checkpoint_busy_seconds = checkpoint.write_seconds + checkpoint.sync_seconds
-    checkpoint_headroom_fraction = (
-        checkpoint.sample_seconds - checkpoint_busy_seconds
-    ) / checkpoint.sample_seconds
-    temp = postgres.temp
-    temp_usable = temp.capacity_bytes - temp.baseline_used_bytes - temp.reserve_bytes
-    temp_headroom = temp_usable - temp.measured_peak_incremental_bytes
-    temp_headroom_fraction = _safe_fraction(temp_headroom, temp_usable)
-    autovacuum = postgres.autovacuum
-    autovacuum_headroom_workers = autovacuum.max_workers - autovacuum.peak_workers
-    autovacuum_headroom_fraction = _safe_fraction(
-        autovacuum_headroom_workers,
-        autovacuum.max_workers,
-    )
-    api = evidence.api
-    fully_contended_matched = _fully_contended_class_metrics(
-        evidence, evidence.raw_samples.matched_positive
-    )
-    fully_contended_negative = _fully_contended_class_metrics(
-        evidence, evidence.raw_samples.negative
-    )
-    fully_contended_random = _fully_contended_class_metrics(
-        evidence, evidence.raw_samples.random
-    )
-    observed_api_requests_per_second = Decimal(api.requests) / api.contention_seconds
-    observed_candidate_audit_requests_per_second = (
-        Decimal(api.candidate_audit_requests) / api.contention_seconds
-    )
-    required_candidate_audit_requests_per_second = Decimal(
-        audit.lane_count * audit.http_requests_per_activation
-    ) / (audit.duration_max_minutes * Decimal(60))
-    required_pool_wait_observations = _ceil_decimal(
-        (
-            postgres.load.api_requests_per_second
-            + postgres.load.candidate_audit_requests_per_second
-        )
-        * api.contention_seconds
-    )
 
-    storage = evidence.storage
-    monthly_physical_worst = (
-        logical_import_target * storage.physical_max_bytes_per_unique_build
-    )
-    monthly_physical_reuse = (
-        reuse_adjusted_unique_builds * storage.physical_max_bytes_per_unique_build
-    )
-    monthly_logical = logical_import_target * storage.logical_max_bytes_per_import
-    retained_physical_worst = _ceil_decimal(
-        Decimal(monthly_physical_worst) * storage.physical_retention_months
-    )
-    retained_physical_reuse = _ceil_decimal(
-        Decimal(monthly_physical_reuse) * storage.physical_retention_months
-    )
-    retained_logical = _ceil_decimal(
-        Decimal(monthly_logical) * storage.logical_retention_months
-    )
-    projected_storage_worst = (
-        storage.current_used_bytes + retained_physical_worst + retained_logical
-    )
-    projected_storage_reuse = (
-        storage.current_used_bytes + retained_physical_reuse + retained_logical
-    )
-    storage_headroom_worst = (
-        storage.capacity_bytes - storage.reserve_bytes - projected_storage_worst
-    )
-    storage_headroom_reuse = (
-        storage.capacity_bytes - storage.reserve_bytes - projected_storage_reuse
-    )
+@dataclass(frozen=True)
+class _ScratchCapacityMetrics:
+    usable_bytes: int
+    headroom_bytes: int
+    headroom_fraction: Decimal | None
+    capacity_per_build_bytes: int
 
-    gc = evidence.gc
-    gc_delete_rate = Decimal(gc.deleted_bytes) / gc.window_hours
-    gc_eligible_rate = Decimal(gc.newly_eligible_bytes) / gc.window_hours
-    gc_net_drain_rate = gc_delete_rate - gc_eligible_rate
-    gc_headroom_fraction = _safe_fraction(
-        gc.deleted_bytes - gc.newly_eligible_bytes,
-        gc.deleted_bytes,
-    )
-    if gc.ending_backlog_bytes == 0:
-        gc_clearance_hours: Decimal | None = Decimal(0)
-    elif gc_net_drain_rate > 0:
-        gc_clearance_hours = Decimal(gc.ending_backlog_bytes) / gc_net_drain_rate
-    else:
-        gc_clearance_hours = None
-    monthly_gc_growth = _ceil_decimal(
-        max(Decimal(0), gc_eligible_rate - gc_delete_rate) * MONTH_HOURS
-    )
-    projected_gc_backlog = gc.ending_backlog_bytes + monthly_gc_growth
 
-    omitted_api_requests = api.attempted_requests - api.requests
-    observed_api_successes = sum(
-        sample.response_status == 200
-        for sample in (
-            *evidence.raw_samples.matched_positive,
-            *evidence.raw_samples.negative,
-            *evidence.raw_samples.random,
-        )
-    )
-    observed_api_failures = api.requests - observed_api_successes
-    api_error_rate = Decimal(api.failed_requests) / api.attempted_requests
+@dataclass(frozen=True)
+class _PostgresCapacityMetrics:
+    usable_connections: int
+    peak_connections: int
+    connection_headroom: int
+    connection_headroom_fraction: Decimal | None
+    write_metrics: dict[str, Any]
+    wal_metrics: dict[str, Any]
+    write_headroom_fraction: Decimal
+    wal_headroom_fraction: Decimal
+    checkpoint_busy_seconds: Decimal
+    checkpoint_headroom_fraction: Decimal
+    temp_usable: int
+    temp_headroom: int
+    temp_headroom_fraction: Decimal | None
+    autovacuum_headroom_workers: int
+    autovacuum_headroom_fraction: Decimal | None
+    required_pool_wait_observations: int
 
-    qualifying_unique_builds = min(
+
+@dataclass(frozen=True)
+class _StorageCapacityMetrics:
+    monthly_physical_worst: int
+    monthly_physical_reuse: int
+    monthly_logical: int
+    projected_worst: int
+    projected_reuse: int
+    headroom_worst: int
+    headroom_reuse: int
+
+
+@dataclass(frozen=True)
+class _GcCapacityMetrics:
+    delete_rate: Decimal
+    eligible_rate: Decimal
+    net_drain_rate: Decimal
+    headroom_fraction: Decimal | None
+    clearance_hours: Decimal | None
+    projected_backlog: int
+
+
+@dataclass(frozen=True)
+class _ApiCapacityMetrics:
+    fully_contended_matched: dict[str, Any]
+    fully_contended_negative: dict[str, Any]
+    fully_contended_random: dict[str, Any]
+    observed_requests_per_second: Decimal
+    observed_audit_requests_per_second: Decimal
+    omitted_requests: int
+    observed_successes: int
+    observed_failures: int
+    error_rate: Decimal
+
+
+@dataclass(frozen=True)
+class _CapacityEvaluation:
+    monthly: _MonthlyCapacityMetrics
+    audit: _AuditCapacityMetrics
+    peak: _PeakCapacityMetrics
+    scratch: _ScratchCapacityMetrics
+    postgres: _PostgresCapacityMetrics
+    storage: _StorageCapacityMetrics
+    gc: _GcCapacityMetrics
+    api: _ApiCapacityMetrics
+
+
+def _qualifying_unique_build_count(unique: UniqueBuildEvidence) -> int:
+    return min(
         unique.fresh_fingerprint_builds,
         unique.complete_source_coverage_builds,
         unique.durable_publication_builds,
@@ -4792,10 +4282,261 @@ def evaluate_evidence(
         unique.release_scanner_builds,
         unique.representative_large_builds,
     )
-    gates = [
+
+
+def _compute_monthly_capacity(evidence: CapacityEvidence) -> _MonthlyCapacityMetrics:
+    logical_import_target = evidence.target_logical_imports_per_month
+    reuse = evidence.reuse
+    active_lane_count = min(evidence.lanes.count, evidence.scratch.configured_concurrent_unique_builds)
+    qualified_reuse_hits = reuse.qualified_hits
+    reuse_adjusted_unique_builds = _ceil_ratio(
+        logical_import_target * (reuse.observed_logical_imports - qualified_reuse_hits),
+        reuse.observed_logical_imports,
+    )
+    reuse_adjusted_reuse_hits = logical_import_target - reuse_adjusted_unique_builds
+    unique_samples = tuple(sample for sample in evidence.raw_samples.imports if sample.kind == "unique_build")
+    reuse_samples = tuple(sample for sample in evidence.raw_samples.imports if sample.kind == "reuse")
+    unique_retry_overhead = _cohort_retry_overhead_minutes(unique_samples)
+    reuse_retry_overhead = _cohort_retry_overhead_minutes(reuse_samples)
+    logical_retry_overhead = evidence.retry.failed_attempt_worker_minutes / Decimal(evidence.end_to_end.sample_count)
+    retry_adjusted_unique = evidence.unique_build.max_minutes + unique_retry_overhead
+    retry_adjusted_reuse = reuse.reuse_only_max_minutes + reuse_retry_overhead
+    worst_worker_hours = Decimal(logical_import_target) * retry_adjusted_unique / Decimal(60)
+    reuse_worker_hours = (
+        Decimal(reuse_adjusted_unique_builds) * retry_adjusted_unique
+        + Decimal(reuse_adjusted_reuse_hits) * retry_adjusted_reuse
+    ) / Decimal(60)
+    available_lane_hours = Decimal(active_lane_count) * MONTH_HOURS * evidence.lanes.availability_factor
+    return _MonthlyCapacityMetrics(
+        active_lane_count=active_lane_count,
+        qualified_reuse_hits=qualified_reuse_hits,
+        reuse_adjusted_unique_builds=reuse_adjusted_unique_builds,
+        reuse_adjusted_reuse_hits=reuse_adjusted_reuse_hits,
+        unique_retry_overhead_minutes=unique_retry_overhead,
+        reuse_retry_overhead_minutes=reuse_retry_overhead,
+        logical_retry_overhead_minutes=logical_retry_overhead,
+        retry_adjusted_unique_minutes=retry_adjusted_unique,
+        retry_adjusted_reuse_minutes=retry_adjusted_reuse,
+        worst_worker_hours=worst_worker_hours,
+        reuse_worker_hours=reuse_worker_hours,
+        available_lane_hours=available_lane_hours,
+        worst_lane_utilization=worst_worker_hours / available_lane_hours,
+        reuse_lane_utilization=reuse_worker_hours / available_lane_hours,
+        qualifying_unique_builds=_qualifying_unique_build_count(evidence.unique_build),
+    )
+
+
+def _compute_audit_capacity(evidence: CapacityEvidence) -> _AuditCapacityMetrics:
+    logical_import_target = evidence.target_logical_imports_per_month
+    audit = evidence.candidate_audit
+    service_minutes = audit.duration_max_minutes + audit.activation_max_minutes
+    worker_hours = Decimal(logical_import_target) * service_minutes / Decimal(60)
+    available_lane_hours = Decimal(audit.lane_count) * MONTH_HOURS * audit.availability_factor
+    observed_rps = Decimal(audit.observed_http_requests) / audit.observed_request_seconds
+    required_rps = Decimal(audit.lane_count * audit.http_requests_per_activation) / (
+        audit.duration_max_minutes * Decimal(60)
+    )
+    return _AuditCapacityMetrics(
+        service_minutes=service_minutes,
+        worker_hours=worker_hours,
+        available_lane_hours=available_lane_hours,
+        lane_utilization=worker_hours / available_lane_hours,
+        monthly_http_requests=logical_import_target * audit.http_requests_per_activation,
+        observed_http_requests_per_second=observed_rps,
+        required_http_requests_per_second=required_rps,
+    )
+
+
+def _compute_peak_capacity(
+    evidence: CapacityEvidence,
+    monthly: _MonthlyCapacityMetrics,
+    audit_metrics: _AuditCapacityMetrics,
+) -> _PeakCapacityMetrics:
+    peak = evidence.peak_arrival
+    audit = evidence.candidate_audit
+    import_service_minutes = (
+        Decimal(monthly.active_lane_count)
+        * evidence.lanes.availability_factor
+        * (peak.window_minutes + MAX_IMPORT_QUEUE_DELAY_MINUTES)
+    )
+    import_demand_minutes = max(
+        Decimal(window.unique_builds) * monthly.retry_adjusted_unique_minutes
+        + Decimal(window.logical_imports - window.unique_builds) * monthly.retry_adjusted_reuse_minutes
+        for window in peak.windows
+    )
+    audit_service_minutes = (
+        Decimal(audit.lane_count)
+        * audit.availability_factor
+        * (peak.window_minutes + MAX_CANDIDATE_AUDIT_QUEUE_AGE_MINUTES)
+    )
+    audit_demand_minutes = max(
+        Decimal(window.candidate_audits) * audit_metrics.service_minutes for window in peak.windows
+    )
+    minimum_arrivals = max(
+        2,
+        _ceil_decimal(Decimal(evidence.target_logical_imports_per_month) * peak.window_minutes / MONTH_MINUTES),
+    )
+    return _PeakCapacityMetrics(
+        import_service_minutes=import_service_minutes,
+        import_demand_minutes=import_demand_minutes,
+        audit_service_minutes=audit_service_minutes,
+        audit_demand_minutes=audit_demand_minutes,
+        minimum_representative_arrivals=minimum_arrivals,
+    )
+
+
+def _compute_scratch_capacity(evidence: CapacityEvidence) -> _ScratchCapacityMetrics:
+    scratch = evidence.scratch
+    usable = scratch.capacity_bytes - scratch.baseline_used_bytes - scratch.reserve_bytes
+    headroom = usable - scratch.measured_peak_incremental_bytes
+    capacity_per_build = (
+        _floor_decimal(Decimal(usable) / scratch.configured_concurrent_unique_builds) if usable > 0 else 0
+    )
+    return _ScratchCapacityMetrics(
+        usable_bytes=usable,
+        headroom_bytes=headroom,
+        headroom_fraction=_safe_fraction(headroom, usable),
+        capacity_per_build_bytes=capacity_per_build,
+    )
+
+
+def _rate_headroom_fraction(rate: PostgresRateEvidence) -> Decimal:
+    total = rate.import_bytes_per_second + rate.api_bytes_per_second + rate.other_bytes_per_second
+    return (rate.sustainable_bytes_per_second - total) / rate.sustainable_bytes_per_second
+
+
+def _compute_postgres_capacity(
+    evidence: CapacityEvidence,
+) -> _PostgresCapacityMetrics:
+    postgres = evidence.postgresql
+    connections = postgres.connections
+    usable_connections = connections.max_connections - connections.reserved_connections
+    peak_connections = (
+        connections.peak_api_connections + connections.peak_import_connections + connections.peak_other_connections
+    )
+    connection_headroom = usable_connections - peak_connections
+    checkpoint = postgres.checkpoint
+    checkpoint_busy_seconds = checkpoint.write_seconds + checkpoint.sync_seconds
+    temp = postgres.temp
+    temp_usable = temp.capacity_bytes - temp.baseline_used_bytes - temp.reserve_bytes
+    temp_headroom = temp_usable - temp.measured_peak_incremental_bytes
+    autovacuum = postgres.autovacuum
+    autovacuum_headroom_workers = autovacuum.max_workers - autovacuum.peak_workers
+    required_pool_wait = _ceil_decimal(
+        (postgres.load.api_requests_per_second + postgres.load.candidate_audit_requests_per_second)
+        * evidence.api.contention_seconds
+    )
+    return _PostgresCapacityMetrics(
+        usable_connections=usable_connections,
+        peak_connections=peak_connections,
+        connection_headroom=connection_headroom,
+        connection_headroom_fraction=_safe_fraction(connection_headroom, usable_connections),
+        write_metrics=_rate_metrics(postgres.write),
+        wal_metrics=_rate_metrics(postgres.wal),
+        write_headroom_fraction=_rate_headroom_fraction(postgres.write),
+        wal_headroom_fraction=_rate_headroom_fraction(postgres.wal),
+        checkpoint_busy_seconds=checkpoint_busy_seconds,
+        checkpoint_headroom_fraction=(checkpoint.sample_seconds - checkpoint_busy_seconds) / checkpoint.sample_seconds,
+        temp_usable=temp_usable,
+        temp_headroom=temp_headroom,
+        temp_headroom_fraction=_safe_fraction(temp_headroom, temp_usable),
+        autovacuum_headroom_workers=autovacuum_headroom_workers,
+        autovacuum_headroom_fraction=_safe_fraction(autovacuum_headroom_workers, autovacuum.max_workers),
+        required_pool_wait_observations=required_pool_wait,
+    )
+
+
+def _compute_storage_capacity(evidence: CapacityEvidence, monthly: _MonthlyCapacityMetrics) -> _StorageCapacityMetrics:
+    storage = evidence.storage
+    logical_import_target = evidence.target_logical_imports_per_month
+    monthly_physical_worst = logical_import_target * storage.physical_max_bytes_per_unique_build
+    monthly_physical_reuse = monthly.reuse_adjusted_unique_builds * storage.physical_max_bytes_per_unique_build
+    monthly_logical = logical_import_target * storage.logical_max_bytes_per_import
+    retained_physical_worst = _ceil_decimal(Decimal(monthly_physical_worst) * storage.physical_retention_months)
+    retained_physical_reuse = _ceil_decimal(Decimal(monthly_physical_reuse) * storage.physical_retention_months)
+    retained_logical = _ceil_decimal(Decimal(monthly_logical) * storage.logical_retention_months)
+    projected_worst = storage.current_used_bytes + retained_physical_worst + retained_logical
+    projected_reuse = storage.current_used_bytes + retained_physical_reuse + retained_logical
+    return _StorageCapacityMetrics(
+        monthly_physical_worst=monthly_physical_worst,
+        monthly_physical_reuse=monthly_physical_reuse,
+        monthly_logical=monthly_logical,
+        projected_worst=projected_worst,
+        projected_reuse=projected_reuse,
+        headroom_worst=storage.capacity_bytes - storage.reserve_bytes - projected_worst,
+        headroom_reuse=storage.capacity_bytes - storage.reserve_bytes - projected_reuse,
+    )
+
+
+def _compute_gc_capacity(evidence: CapacityEvidence) -> _GcCapacityMetrics:
+    gc = evidence.gc
+    delete_rate = Decimal(gc.deleted_bytes) / gc.window_hours
+    eligible_rate = Decimal(gc.newly_eligible_bytes) / gc.window_hours
+    net_drain_rate = delete_rate - eligible_rate
+    if gc.ending_backlog_bytes == 0:
+        clearance_hours: Decimal | None = Decimal(0)
+    elif net_drain_rate > 0:
+        clearance_hours = Decimal(gc.ending_backlog_bytes) / net_drain_rate
+    else:
+        clearance_hours = None
+    monthly_growth = _ceil_decimal(max(Decimal(0), eligible_rate - delete_rate) * MONTH_HOURS)
+    return _GcCapacityMetrics(
+        delete_rate=delete_rate,
+        eligible_rate=eligible_rate,
+        net_drain_rate=net_drain_rate,
+        headroom_fraction=_safe_fraction(gc.deleted_bytes - gc.newly_eligible_bytes, gc.deleted_bytes),
+        clearance_hours=clearance_hours,
+        projected_backlog=gc.ending_backlog_bytes + monthly_growth,
+    )
+
+
+def _compute_api_capacity(evidence: CapacityEvidence) -> _ApiCapacityMetrics:
+    api = evidence.api
+    raw_samples = evidence.raw_samples
+    observed_successes = sum(
+        sample.response_status == 200
+        for sample in (
+            *raw_samples.matched_positive,
+            *raw_samples.negative,
+            *raw_samples.random,
+        )
+    )
+    return _ApiCapacityMetrics(
+        fully_contended_matched=_fully_contended_class_metrics(evidence, raw_samples.matched_positive),
+        fully_contended_negative=_fully_contended_class_metrics(evidence, raw_samples.negative),
+        fully_contended_random=_fully_contended_class_metrics(evidence, raw_samples.random),
+        observed_requests_per_second=Decimal(api.requests) / api.contention_seconds,
+        observed_audit_requests_per_second=Decimal(api.candidate_audit_requests) / api.contention_seconds,
+        omitted_requests=api.attempted_requests - api.requests,
+        observed_successes=observed_successes,
+        observed_failures=api.requests - observed_successes,
+        error_rate=Decimal(api.failed_requests) / api.attempted_requests,
+    )
+
+
+def _build_capacity_evaluation(evidence: CapacityEvidence) -> _CapacityEvaluation:
+    monthly = _compute_monthly_capacity(evidence)
+    audit_metrics = _compute_audit_capacity(evidence)
+    return _CapacityEvaluation(
+        monthly=monthly,
+        audit=audit_metrics,
+        peak=_compute_peak_capacity(evidence, monthly, audit_metrics),
+        scratch=_compute_scratch_capacity(evidence),
+        postgres=_compute_postgres_capacity(evidence),
+        storage=_compute_storage_capacity(evidence, monthly),
+        gc=_compute_gc_capacity(evidence),
+        api=_compute_api_capacity(evidence),
+    )
+
+
+def _import_capacity_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    end_to_end = evidence.end_to_end
+    unique = evidence.unique_build
+    reuse = evidence.reuse
+    return [
         _gate(
             "logical_import_target",
-            logical_import_target >= MIN_RELEASE_TARGET_LOGICAL_IMPORTS_PER_MONTH,
+            evidence.target_logical_imports_per_month >= MIN_RELEASE_TARGET_LOGICAL_IMPORTS_PER_MONTH,
         ),
         _gate(
             "unique_build_sample_floor",
@@ -4803,12 +4544,11 @@ def evaluate_evidence(
         ),
         _gate(
             "unique_build_qualifying_evidence",
-            qualifying_unique_builds == unique.sample_count,
+            evaluation.monthly.qualifying_unique_builds == unique.sample_count,
         ),
         _gate(
             "logical_import_end_to_end_sample_floor",
-            end_to_end.sample_count
-            >= MIN_QUALIFYING_UNIQUE_BUILDS + MIN_REUSE_ONLY_SAMPLES,
+            end_to_end.sample_count >= MIN_QUALIFYING_UNIQUE_BUILDS + MIN_REUSE_ONLY_SAMPLES,
         ),
         _gate(
             "logical_import_end_to_end_duration",
@@ -4823,12 +4563,19 @@ def evaluate_evidence(
         ),
         _gate(
             "reuse_complete_fingerprint_evidence",
-            qualified_reuse_hits == reuse.observed_reuse_hits,
+            evaluation.monthly.qualified_reuse_hits == reuse.observed_reuse_hits,
         ),
+    ]
+
+
+def _audit_and_lane_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    audit = evidence.candidate_audit
+    audit_metrics = evaluation.audit
+    monthly = evaluation.monthly
+    return [
         _gate(
             "candidate_audit_sample_floor",
-            audit.sample_count >= MIN_CANDIDATE_AUDIT_SAMPLES
-            and audit.successful_audits == audit.sample_count,
+            audit.sample_count >= MIN_CANDIDATE_AUDIT_SAMPLES and audit.successful_audits == audit.sample_count,
         ),
         _gate(
             "candidate_audit_queue_slo",
@@ -4841,31 +4588,37 @@ def evaluate_evidence(
         _gate(
             "candidate_audit_http_observation",
             audit.activations_with_http_floor == audit.successful_audits
-            and audit.observed_http_requests
-            >= audit.successful_audits * audit.http_requests_per_activation
-            and audit.successful_audits == end_to_end.sample_count
-            and observed_audit_http_requests_per_second
-            >= required_candidate_audit_requests_per_second,
+            and audit.observed_http_requests >= audit.successful_audits * audit.http_requests_per_activation
+            and audit.successful_audits == evidence.end_to_end.sample_count
+            and audit_metrics.observed_http_requests_per_second >= audit_metrics.required_http_requests_per_second,
         ),
         _gate(
             "candidate_audit_monthly_workload",
-            monthly_audit_http_requests
-            >= MIN_RELEASE_TARGET_LOGICAL_IMPORTS_PER_MONTH
-            * MIN_HTTP_REQUESTS_PER_ACTIVATION,
+            audit_metrics.monthly_http_requests
+            >= MIN_RELEASE_TARGET_LOGICAL_IMPORTS_PER_MONTH * MIN_HTTP_REQUESTS_PER_ACTIVATION,
         ),
         _gate("candidate_audit_errors", audit.errors == 0),
         _gate(
             "candidate_audit_lane_utilization",
-            audit_lane_utilization <= MAX_LANE_UTILIZATION,
+            audit_metrics.lane_utilization <= MAX_LANE_UTILIZATION,
         ),
         _gate(
             "worst_case_lane_utilization",
-            worst_lane_utilization <= MAX_LANE_UTILIZATION,
+            monthly.worst_lane_utilization <= MAX_LANE_UTILIZATION,
         ),
         _gate(
             "reuse_adjusted_lane_utilization",
-            reuse_lane_utilization <= MAX_LANE_UTILIZATION,
+            monthly.reuse_lane_utilization <= MAX_LANE_UTILIZATION,
         ),
+    ]
+
+
+def _peak_and_scratch_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    peak = evidence.peak_arrival
+    peak_metrics = evaluation.peak
+    scratch = evidence.scratch
+    scratch_metrics = evaluation.scratch
+    return [
         _gate(
             "peak_arrival_evidence",
             peak.sample_windows >= MIN_PEAK_SAMPLE_WINDOWS
@@ -4873,8 +4626,7 @@ def evaluate_evidence(
             and peak.observation_minutes >= MIN_PEAK_OBSERVATION_MINUTES
             and peak.max_gap_minutes <= MAX_PEAK_GAP_MINUTES
             and peak.coverage_ratio >= MIN_PEAK_COVERAGE_RATIO
-            and peak.observed_peak_logical_imports
-            >= minimum_representative_peak_arrivals
+            and peak.observed_peak_logical_imports >= peak_metrics.minimum_representative_arrivals
             and peak.observed_peak_unique_builds >= 1
             and peak.observed_peak_candidate_audits >= 1,
         ),
@@ -4884,64 +4636,76 @@ def evaluate_evidence(
         ),
         _gate(
             "worst_case_peak_arrival",
-            peak_import_demand_minutes <= peak_import_service_minutes,
+            peak_metrics.import_demand_minutes <= peak_metrics.import_service_minutes,
         ),
         _gate(
             "candidate_audit_peak_arrival",
-            peak_audit_demand_minutes <= peak_audit_service_minutes
-            and peak.max_audit_queue_age_minutes
-            <= MAX_CANDIDATE_AUDIT_QUEUE_AGE_MINUTES,
+            peak_metrics.audit_demand_minutes <= peak_metrics.audit_service_minutes
+            and peak.max_audit_queue_age_minutes <= MAX_CANDIDATE_AUDIT_QUEUE_AGE_MINUTES,
         ),
         _gate(
             "scratch_concurrency_coverage",
-            scratch.measured_concurrent_unique_builds
-            >= scratch.configured_concurrent_unique_builds,
+            scratch.measured_concurrent_unique_builds >= scratch.configured_concurrent_unique_builds,
         ),
         _gate(
             "scratch_capacity",
-            scratch_headroom >= 0
-            and scratch_headroom_fraction is not None
-            and scratch_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            scratch_metrics.headroom_bytes >= 0
+            and scratch_metrics.headroom_fraction is not None
+            and scratch_metrics.headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "scratch_cleanup",
-            scratch.cleanup_failures == 0
-            and scratch.cleanup_cycles >= unique.sample_count,
+            scratch.cleanup_failures == 0 and scratch.cleanup_cycles >= evidence.unique_build.sample_count,
         ),
+    ]
+
+
+def _postgres_load_io_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    postgres = evidence.postgresql
+    pg_metrics = evaluation.postgres
+    api = evidence.api
+    return [
         _gate(
             "postgres_load_coverage",
-            postgres.load.concurrent_unique_builds
-            >= scratch.configured_concurrent_unique_builds
-            and postgres.load.concurrent_candidate_audits >= audit.lane_count
+            postgres.load.concurrent_unique_builds >= evidence.scratch.configured_concurrent_unique_builds
+            and postgres.load.concurrent_candidate_audits >= evidence.candidate_audit.lane_count
             and postgres.load.sample_seconds >= MIN_CONTENTION_SECONDS
             and postgres.load.sample_seconds == api.contention_seconds
-            and postgres.load.api_requests_per_second
-            == observed_api_requests_per_second
+            and postgres.load.api_requests_per_second == evaluation.api.observed_requests_per_second
             and postgres.load.api_requests_per_second >= MIN_API_REQUESTS_PER_SECOND
-            and postgres.load.candidate_audit_requests_per_second
-            == observed_candidate_audit_requests_per_second
-            and observed_candidate_audit_requests_per_second
-            >= required_candidate_audit_requests_per_second,
+            and postgres.load.candidate_audit_requests_per_second == evaluation.api.observed_audit_requests_per_second
+            and evaluation.api.observed_audit_requests_per_second >= evaluation.audit.required_http_requests_per_second,
         ),
         _gate(
             "postgres_connection_headroom",
-            connection_headroom >= connections.required_headroom_connections
-            and connection_headroom_fraction is not None
-            and connection_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            pg_metrics.connection_headroom >= postgres.connections.required_headroom_connections
+            and pg_metrics.connection_headroom_fraction is not None
+            and pg_metrics.connection_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "postgres_write_headroom",
-            write_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            pg_metrics.write_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "postgres_wal_headroom",
-            wal_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            pg_metrics.wal_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "postgres_pool_wait_coverage",
-            pool_wait.observations >= MIN_POOL_WAIT_OBSERVATIONS
-            and pool_wait.observations >= required_pool_wait_observations,
+            postgres.pool_wait.observations >= MIN_POOL_WAIT_OBSERVATIONS
+            and postgres.pool_wait.observations >= pg_metrics.required_pool_wait_observations,
         ),
+    ]
+
+
+def _postgres_maintenance_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    postgres = evidence.postgresql
+    pg_metrics = evaluation.postgres
+    pool_wait = postgres.pool_wait
+    checkpoint = postgres.checkpoint
+    autovacuum = postgres.autovacuum
+    contention_seconds = evidence.api.contention_seconds
+    return [
         _gate(
             "postgres_pool_wait_slo",
             pool_wait.p95_ms <= MAX_POOL_WAIT_P95_MS
@@ -4951,40 +4715,48 @@ def evaluate_evidence(
         _gate(
             "postgres_checkpoint_coverage",
             checkpoint.sample_seconds >= MIN_CONTENTION_SECONDS
-            and checkpoint.sample_seconds >= api.contention_seconds
+            and checkpoint.sample_seconds >= contention_seconds
             and checkpoint.completed >= MIN_CHECKPOINTS
             and checkpoint.requested == 0,
         ),
         _gate(
             "postgres_checkpoint_headroom",
-            checkpoint_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            pg_metrics.checkpoint_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "postgres_temp_headroom",
-            temp_headroom >= 0
-            and temp_headroom_fraction is not None
-            and temp_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            pg_metrics.temp_headroom >= 0
+            and pg_metrics.temp_headroom_fraction is not None
+            and pg_metrics.temp_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "postgres_autovacuum_coverage",
             autovacuum.sample_seconds >= MIN_CONTENTION_SECONDS
-            and autovacuum.sample_seconds >= api.contention_seconds
+            and autovacuum.sample_seconds >= contention_seconds
             and autovacuum.completed_cycles >= 1
             and autovacuum.cancelled_cycles == 0
             and autovacuum.oldest_pending_minutes <= MAX_AUTOVACUUM_PENDING_MINUTES,
         ),
         _gate(
             "postgres_autovacuum_headroom",
-            autovacuum_headroom_workers >= autovacuum.required_headroom_workers
-            and autovacuum_headroom_fraction is not None
-            and autovacuum_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            pg_metrics.autovacuum_headroom_workers >= autovacuum.required_headroom_workers
+            and pg_metrics.autovacuum_headroom_fraction is not None
+            and pg_metrics.autovacuum_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
+    ]
+
+
+def _storage_and_gc_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    storage = evidence.storage
+    gc = evidence.gc
+    gc_metrics = evaluation.gc
+    return [
         _gate(
             "storage_measurement_volume",
             storage.physical_unique_builds_observed >= MIN_QUALIFYING_UNIQUE_BUILDS
-            and storage.logical_imports_observed >= reuse.observed_logical_imports,
+            and storage.logical_imports_observed >= evidence.reuse.observed_logical_imports,
         ),
-        _gate("storage_retention_capacity", storage_headroom_worst >= 0),
+        _gate("storage_retention_capacity", evaluation.storage.headroom_worst >= 0),
         _gate(
             "gc_measurement_volume",
             gc.window_hours >= MIN_GC_WINDOW_HOURS
@@ -4996,30 +4768,32 @@ def evaluate_evidence(
         ),
         _gate(
             "gc_execution",
-            gc.executed_cycles == gc.cycles_observed
-            and gc.overlap_count == 0
-            and gc.reference_recheck_failures == 0,
+            gc.executed_cycles == gc.cycles_observed and gc.overlap_count == 0 and gc.reference_recheck_failures == 0,
         ),
         _gate(
             "gc_throughput",
-            gc_headroom_fraction is not None
-            and gc_headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
+            gc_metrics.headroom_fraction is not None and gc_metrics.headroom_fraction >= MIN_RESOURCE_HEADROOM_FRACTION,
         ),
         _gate(
             "gc_backlog",
             gc.ending_backlog_bytes <= gc.max_backlog_bytes
-            and projected_gc_backlog <= gc.max_backlog_bytes
-            and gc_clearance_hours is not None
-            and gc_clearance_hours <= gc.max_clearance_hours,
+            and gc_metrics.projected_backlog <= gc.max_backlog_bytes
+            and gc_metrics.clearance_hours is not None
+            and gc_metrics.clearance_hours <= gc.max_clearance_hours,
         ),
+    ]
+
+
+def _api_contention_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    api = evidence.api
+    raw_samples = evidence.raw_samples
+    return [
         _gate(
             "api_import_overlap",
             api.requests_while_imports_running == api.requests
-            and api.candidate_audit_requests_while_imports_running
-            == api.candidate_audit_requests
-            and api.concurrent_unique_builds
-            >= scratch.configured_concurrent_unique_builds
-            and api.concurrent_candidate_audits >= audit.lane_count
+            and api.candidate_audit_requests_while_imports_running == api.candidate_audit_requests
+            and api.concurrent_unique_builds >= evidence.scratch.configured_concurrent_unique_builds
+            and api.concurrent_candidate_audits >= evidence.candidate_audit.lane_count
             and api.contention_seconds >= MIN_CONTENTION_SECONDS,
         ),
         _gate(
@@ -5029,584 +4803,525 @@ def evaluate_evidence(
             and api.succeeded_requests == api.requests
             and api.failed_requests == 0
             and api.retried_requests == 0
-            and omitted_api_requests == 0,
+            and evaluation.api.omitted_requests == 0,
         ),
         _gate(
             "api_continuous_contention_coverage",
-            evidence.raw_samples.build_threshold.max_gap_seconds
-            <= MAX_CONTENTION_GAP_SECONDS
-            and evidence.raw_samples.build_threshold.coverage_ratio
-            >= MIN_CONTENTION_COVERAGE_RATIO
-            and evidence.raw_samples.audit_threshold.max_gap_seconds
-            <= MAX_CONTENTION_GAP_SECONDS
-            and evidence.raw_samples.audit_threshold.coverage_ratio
-            >= MIN_CONTENTION_COVERAGE_RATIO
-            and evidence.raw_samples.full_lane_threshold.max_gap_seconds
-            <= MAX_CONTENTION_GAP_SECONDS
-            and evidence.raw_samples.full_lane_threshold.coverage_ratio
-            >= MIN_CONTENTION_COVERAGE_RATIO
-            and evidence.raw_samples.http_observation_max_gap_seconds
-            <= MAX_CONTENTION_GAP_SECONDS
-            and evidence.raw_samples.http_observation_coverage_ratio
-            >= MIN_CONTENTION_COVERAGE_RATIO,
+            raw_samples.build_threshold.max_gap_seconds <= MAX_CONTENTION_GAP_SECONDS
+            and raw_samples.build_threshold.coverage_ratio >= MIN_CONTENTION_COVERAGE_RATIO
+            and raw_samples.audit_threshold.max_gap_seconds <= MAX_CONTENTION_GAP_SECONDS
+            and raw_samples.audit_threshold.coverage_ratio >= MIN_CONTENTION_COVERAGE_RATIO
+            and raw_samples.full_lane_threshold.max_gap_seconds <= MAX_CONTENTION_GAP_SECONDS
+            and raw_samples.full_lane_threshold.coverage_ratio >= MIN_CONTENTION_COVERAGE_RATIO
+            and raw_samples.http_observation_max_gap_seconds <= MAX_CONTENTION_GAP_SECONDS
+            and raw_samples.http_observation_coverage_ratio >= MIN_CONTENTION_COVERAGE_RATIO,
         ),
         _gate(
             "api_measurement_volume",
             api.requests >= MIN_API_REQUESTS
-            and observed_api_requests_per_second >= MIN_API_REQUESTS_PER_SECOND,
+            and evaluation.api.observed_requests_per_second >= MIN_API_REQUESTS_PER_SECOND,
         ),
         _gate(
             "api_sustained_request_rate",
-            evidence.raw_samples.http_rate_buckets.underfilled_buckets == 0
-            and evidence.raw_samples.http_rate_buckets.minimum_requests_per_second
-            >= MIN_API_REQUESTS_PER_SECOND,
+            raw_samples.http_rate_buckets.underfilled_buckets == 0
+            and raw_samples.http_rate_buckets.minimum_requests_per_second >= MIN_API_REQUESTS_PER_SECOND,
         ),
+    ]
+
+
+def _api_sample_slo_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    api = evidence.api
+    matched = evaluation.api.fully_contended_matched
+    negative = evaluation.api.fully_contended_negative
+    random_class = evaluation.api.fully_contended_random
+    return [
         _gate(
             "api_cold_sample_coverage",
-            fully_contended_matched["samples"] >= MIN_MATCHED_POSITIVE_COLD_SAMPLES
-            and fully_contended_negative["samples"] >= MIN_NEGATIVE_COLD_SAMPLES
-            and fully_contended_random["samples"] >= MIN_RANDOM_COLD_SAMPLES
+            matched["samples"] >= MIN_MATCHED_POSITIVE_COLD_SAMPLES
+            and negative["samples"] >= MIN_NEGATIVE_COLD_SAMPLES
+            and random_class["samples"] >= MIN_RANDOM_COLD_SAMPLES
             and api.matched_positive.contention_samples == api.matched_positive.samples
             and api.negative.contention_samples == api.negative.samples
             and api.random.contention_samples == api.random.samples,
         ),
         _gate(
             "api_distinct_matched_keys",
-            fully_contended_matched["distinct_query_keys"] >= MIN_DISTINCT_MATCHED_KEYS,
+            matched["distinct_query_keys"] >= MIN_DISTINCT_MATCHED_KEYS,
         ),
         _gate(
             "api_distinct_negative_keys",
-            fully_contended_negative["distinct_query_keys"]
-            >= MIN_DISTINCT_NEGATIVE_KEYS,
+            negative["distinct_query_keys"] >= MIN_DISTINCT_NEGATIVE_KEYS,
         ),
         _gate(
             "api_distinct_random_keys",
-            fully_contended_random["distinct_query_keys"] >= MIN_DISTINCT_RANDOM_KEYS,
+            random_class["distinct_query_keys"] >= MIN_DISTINCT_RANDOM_KEYS,
         ),
         _gate("api_fresh_processes", api.fresh_processes),
         _gate(
             "api_matched_positive_cold_p95",
-            fully_contended_matched["cold_first_page_p95_ms"] is not None
-            and fully_contended_matched["cold_first_page_p95_ms"]
-            <= MAX_COLD_FIRST_PAGE_P95_MS,
+            matched["cold_first_page_p95_ms"] is not None
+            and matched["cold_first_page_p95_ms"] <= MAX_COLD_FIRST_PAGE_P95_MS,
         ),
         _gate(
             "api_negative_cold_p95",
-            fully_contended_negative["cold_first_page_p95_ms"] is not None
-            and fully_contended_negative["cold_first_page_p95_ms"]
-            <= MAX_COLD_FIRST_PAGE_P95_MS,
+            negative["cold_first_page_p95_ms"] is not None
+            and negative["cold_first_page_p95_ms"] <= MAX_COLD_FIRST_PAGE_P95_MS,
         ),
         _gate(
             "api_random_cold_p95",
-            fully_contended_random["cold_first_page_p95_ms"] is not None
-            and fully_contended_random["cold_first_page_p95_ms"]
-            <= MAX_COLD_FIRST_PAGE_P95_MS,
+            random_class["cold_first_page_p95_ms"] is not None
+            and random_class["cold_first_page_p95_ms"] <= MAX_COLD_FIRST_PAGE_P95_MS,
         ),
         _gate(
             "api_error_rate",
-            api_error_rate <= MAX_API_ERROR_RATE
+            evaluation.api.error_rate <= MAX_API_ERROR_RATE
             and api.matched_positive.errors == 0
             and api.negative.errors == 0
             and api.random.errors == 0,
         ),
     ]
+
+
+def _evaluate_capacity_gates(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> list[dict[str, Any]]:
+    return [
+        *_import_capacity_gates(evidence, evaluation),
+        *_audit_and_lane_gates(evidence, evaluation),
+        *_peak_and_scratch_gates(evidence, evaluation),
+        *_postgres_load_io_gates(evidence, evaluation),
+        *_postgres_maintenance_gates(evidence, evaluation),
+        *_storage_and_gc_gates(evidence, evaluation),
+        *_api_contention_gates(evidence, evaluation),
+        *_api_sample_slo_gates(evidence, evaluation),
+    ]
+
+
+def _receipt_report_section(receipt: VerifiedReceipt) -> dict[str, Any]:
+    return {
+        "authenticated": True,
+        "contention_run_id": receipt.contention_run_id,
+        "measurement_sha256": receipt.measurement_sha256,
+        "issued_at": receipt.issued_at.strftime(_UTC_TIMESTAMP_FORMAT),
+        "expires_at": receipt.expires_at.strftime(_UTC_TIMESTAMP_FORMAT),
+        "observation_started_at": receipt.observation_started_at.strftime(_UTC_TIMESTAMP_FORMAT),
+        "observation_ended_at": receipt.observation_ended_at.strftime(_UTC_TIMESTAMP_FORMAT),
+        "commitments": {
+            name: {
+                "sha256": commitment.sha256,
+                "sample_count": commitment.sample_count,
+            }
+            for name, commitment in receipt.commitments.items()
+        },
+    }
+
+
+def _core_limits_report() -> dict[str, Any]:
+    return {
+        "minimum_target_logical_imports_per_month": (MIN_RELEASE_TARGET_LOGICAL_IMPORTS_PER_MONTH),
+        "unique_build_max_minutes": _json_number(MAX_UNIQUE_BUILD_MINUTES),
+        "minimum_qualifying_unique_builds": MIN_QUALIFYING_UNIQUE_BUILDS,
+        "minimum_reuse_only_samples": MIN_REUSE_ONLY_SAMPLES,
+        "minimum_candidate_audit_samples": MIN_CANDIDATE_AUDIT_SAMPLES,
+        "lane_utilization_max_fraction": _json_number(MAX_LANE_UTILIZATION),
+        "minimum_resource_headroom_fraction": _json_number(MIN_RESOURCE_HEADROOM_FRACTION),
+        "minimum_peak_sample_windows": MIN_PEAK_SAMPLE_WINDOWS,
+        "minimum_peak_window_minutes": _json_number(MIN_PEAK_WINDOW_MINUTES),
+        "minimum_peak_observation_minutes": _json_number(MIN_PEAK_OBSERVATION_MINUTES),
+        "maximum_peak_gap_minutes": _json_number(MAX_PEAK_GAP_MINUTES),
+        "minimum_peak_coverage_ratio": _json_number(MIN_PEAK_COVERAGE_RATIO),
+        "import_queue_delay_max_minutes": _json_number(MAX_IMPORT_QUEUE_DELAY_MINUTES),
+        "candidate_audit_queue_age_max_minutes": _json_number(MAX_CANDIDATE_AUDIT_QUEUE_AGE_MINUTES),
+        "minimum_contention_seconds": _json_number(MIN_CONTENTION_SECONDS),
+        "maximum_contention_gap_seconds": _json_number(MAX_CONTENTION_GAP_SECONDS),
+        "minimum_contention_coverage_ratio": _json_number(MIN_CONTENTION_COVERAGE_RATIO),
+        "maximum_evidence_age_hours": int(MAX_EVIDENCE_AGE.total_seconds() // 3600),
+    }
+
+
+def _service_limits_report() -> dict[str, Any]:
+    return {
+        "minimum_api_requests_per_second": _json_number(MIN_API_REQUESTS_PER_SECOND),
+        "api_request_rate_bucket_seconds": _json_number(API_REQUEST_RATE_BUCKET_SECONDS),
+        "minimum_http_requests_per_activation": MIN_HTTP_REQUESTS_PER_ACTIVATION,
+        "minimum_pool_wait_observations": MIN_POOL_WAIT_OBSERVATIONS,
+        "pool_wait_p95_max_ms": _json_number(MAX_POOL_WAIT_P95_MS),
+        "pool_wait_max_ms": _json_number(MAX_POOL_WAIT_MS),
+        "minimum_checkpoints": MIN_CHECKPOINTS,
+        "autovacuum_pending_max_minutes": _json_number(MAX_AUTOVACUUM_PENDING_MINUTES),
+        "minimum_gc_window_hours": _json_number(MIN_GC_WINDOW_HOURS),
+        "minimum_gc_cycles": MIN_GC_CYCLES,
+        "minimum_gc_layouts": MIN_GC_LAYOUTS,
+        "api_cold_first_page_p95_max_ms": _json_number(MAX_COLD_FIRST_PAGE_P95_MS),
+        "api_error_rate_max_fraction": _json_number(MAX_API_ERROR_RATE),
+        "api_minimum_requests": MIN_API_REQUESTS,
+        "api_minimum_matched_positive_samples": MIN_MATCHED_POSITIVE_COLD_SAMPLES,
+        "api_minimum_negative_samples": MIN_NEGATIVE_COLD_SAMPLES,
+        "api_minimum_random_samples": MIN_RANDOM_COLD_SAMPLES,
+        "api_minimum_distinct_matched_keys": MIN_DISTINCT_MATCHED_KEYS,
+        "api_minimum_distinct_negative_keys": MIN_DISTINCT_NEGATIVE_KEYS,
+        "api_minimum_distinct_random_keys": MIN_DISTINCT_RANDOM_KEYS,
+    }
+
+
+def _import_metrics_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    end_to_end = evidence.end_to_end
+    unique = evidence.unique_build
+    reuse = evidence.reuse
+    return {
+        "end_to_end": {
+            "sample_count": end_to_end.sample_count,
+            "unique_build_samples": end_to_end.unique_build_samples,
+            "reuse_samples": end_to_end.reuse_samples,
+            "complete_stage_samples": end_to_end.complete_stage_samples,
+            "within_15_minutes": end_to_end.within_15_minutes,
+            "p95_minutes": _json_number(end_to_end.p95_minutes),
+            "max_minutes": _json_number(end_to_end.max_minutes),
+            "errors": end_to_end.errors,
+        },
+        "unique_build": {
+            "sample_count": unique.sample_count,
+            "qualifying_builds": evaluation.monthly.qualifying_unique_builds,
+            "p95_minutes": _json_number(unique.p95_minutes),
+            "worst_case_minutes": _json_number(unique.max_minutes),
+        },
+        "reuse": {
+            "sample_count": reuse.reuse_only_sample_count,
+            "p95_minutes": _json_number(reuse.reuse_only_p95_minutes),
+            "worst_case_minutes": _json_number(reuse.reuse_only_max_minutes),
+        },
+    }
+
+
+def _candidate_audit_metrics_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    audit = evidence.candidate_audit
+    audit_metrics = evaluation.audit
+    return {
+        "sample_count": audit.sample_count,
+        "successful_audits": audit.successful_audits,
+        "duration_p95_minutes": _json_number(audit.duration_p95_minutes),
+        "duration_max_minutes": _json_number(audit.duration_max_minutes),
+        "queue_age_p95_minutes": _json_number(audit.queue_age_p95_minutes),
+        "queue_age_max_minutes": _json_number(audit.queue_age_max_minutes),
+        "activation_p95_minutes": _json_number(audit.activation_p95_minutes),
+        "activation_max_minutes": _json_number(audit.activation_max_minutes),
+        "lane_count": audit.lane_count,
+        "availability_factor": _json_number(audit.availability_factor),
+        "worker_hours_per_month": _json_number(audit_metrics.worker_hours),
+        "available_lane_hours": _json_number(audit_metrics.available_lane_hours),
+        "lane_utilization_fraction": _json_number(audit_metrics.lane_utilization),
+        "http_requests_per_activation": audit.http_requests_per_activation,
+        "http_requests_per_month": audit_metrics.monthly_http_requests,
+        "observed_http_requests": audit.observed_http_requests,
+        "observed_request_seconds": _json_number(audit.observed_request_seconds),
+        "observed_requests_per_second": _json_number(audit_metrics.observed_http_requests_per_second),
+        "errors": audit.errors,
+    }
+
+
+def _monthly_capacity_metrics_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    monthly = evaluation.monthly
+    reuse = evidence.reuse
+    retry = evidence.retry
+    lanes = evidence.lanes
+    return {
+        "worst_case_unique_builds": evidence.target_logical_imports_per_month,
+        "reuse_adjusted_unique_builds": monthly.reuse_adjusted_unique_builds,
+        "reuse_adjusted_reuse_hits": monthly.reuse_adjusted_reuse_hits,
+        "observed_reuse_hits": reuse.observed_reuse_hits,
+        "qualified_reuse_hits": monthly.qualified_reuse_hits,
+        "qualified_reuse_fraction": _json_number(
+            Decimal(monthly.qualified_reuse_hits) / reuse.observed_logical_imports
+        ),
+        "retry_attempt_rate": _json_number(
+            Decimal(retry.failed_attempts) / (evidence.end_to_end.sample_count + retry.failed_attempts)
+        ),
+        "retry_overhead_minutes_per_unique_build": _json_number(monthly.unique_retry_overhead_minutes),
+        "retry_overhead_minutes_per_reuse": _json_number(monthly.reuse_retry_overhead_minutes),
+        "retry_overhead_minutes_per_logical_import": _json_number(monthly.logical_retry_overhead_minutes),
+        "retry_adjusted_minutes_per_unique_build": _json_number(monthly.retry_adjusted_unique_minutes),
+        "retry_adjusted_minutes_per_reuse": _json_number(monthly.retry_adjusted_reuse_minutes),
+        "reuse_only_minutes_per_hit": _json_number(reuse.reuse_only_max_minutes),
+        "worst_case_worker_hours": _json_number(monthly.worst_worker_hours),
+        "reuse_adjusted_worker_hours": _json_number(monthly.reuse_worker_hours),
+        "available_lane_count": lanes.count,
+        "configured_unique_build_lane_count": monthly.active_lane_count,
+        "availability_factor": _json_number(lanes.availability_factor),
+        "available_lane_hours": _json_number(monthly.available_lane_hours),
+        "worst_case_lane_utilization_fraction": _json_number(monthly.worst_lane_utilization),
+        "reuse_adjusted_lane_utilization_fraction": _json_number(monthly.reuse_lane_utilization),
+    }
+
+
+def _peak_and_scratch_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    peak = evidence.peak_arrival
+    peak_metrics = evaluation.peak
+    scratch = evidence.scratch
+    scratch_metrics = evaluation.scratch
+    return {
+        "peak_arrival": {
+            "sample_windows": peak.sample_windows,
+            "observation_minutes": _json_number(peak.observation_minutes),
+            "window_minutes": _json_number(peak.window_minutes),
+            "coverage_ratio": _json_number(peak.coverage_ratio),
+            "max_gap_minutes": _json_number(peak.max_gap_minutes),
+            "queue_delay_p95_minutes": _json_number(peak.queue_delay_p95_minutes),
+            "max_queue_delay_minutes": _json_number(peak.max_queue_delay_minutes),
+            "audit_queue_age_p95_minutes": _json_number(peak.audit_queue_age_p95_minutes),
+            "max_audit_queue_age_minutes": _json_number(peak.max_audit_queue_age_minutes),
+            "observed_peak_logical_imports": peak.observed_peak_logical_imports,
+            "observed_peak_unique_builds": peak.observed_peak_unique_builds,
+            "observed_peak_candidate_audits": peak.observed_peak_candidate_audits,
+            "minimum_representative_peak_logical_imports": (peak_metrics.minimum_representative_arrivals),
+            "import_service_capacity_minutes": _json_number(peak_metrics.import_service_minutes),
+            "import_service_demand_minutes": _json_number(peak_metrics.import_demand_minutes),
+            "candidate_audit_service_capacity_minutes": _json_number(peak_metrics.audit_service_minutes),
+            "candidate_audit_service_demand_minutes": _json_number(peak_metrics.audit_demand_minutes),
+        },
+        "scratch": {
+            "configured_concurrent_unique_builds": (scratch.configured_concurrent_unique_builds),
+            "measured_concurrent_unique_builds": (scratch.measured_concurrent_unique_builds),
+            "usable_bytes": scratch_metrics.usable_bytes,
+            "capacity_per_configured_build_bytes": (scratch_metrics.capacity_per_build_bytes),
+            "measured_peak_incremental_bytes": scratch.measured_peak_incremental_bytes,
+            "headroom_bytes": scratch_metrics.headroom_bytes,
+            "headroom_fraction": _json_number(scratch_metrics.headroom_fraction),
+            "cleanup_cycles": scratch.cleanup_cycles,
+            "cleanup_failures": scratch.cleanup_failures,
+        },
+    }
+
+
+def _postgres_load_io_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    postgres = evidence.postgresql
+    pg_metrics = evaluation.postgres
+    return {
+        "load": {
+            "concurrent_unique_builds": postgres.load.concurrent_unique_builds,
+            "concurrent_candidate_audits": postgres.load.concurrent_candidate_audits,
+            "api_requests_per_second": _json_number(postgres.load.api_requests_per_second),
+            "observed_api_requests_per_second": _json_number(evaluation.api.observed_requests_per_second),
+            "candidate_audit_requests_per_second": _json_number(postgres.load.candidate_audit_requests_per_second),
+            "required_candidate_audit_requests_per_second": _json_number(
+                evaluation.audit.required_http_requests_per_second
+            ),
+            "sample_seconds": _json_number(postgres.load.sample_seconds),
+        },
+        "connections": {
+            "usable_connections": pg_metrics.usable_connections,
+            "peak_connections": pg_metrics.peak_connections,
+            "headroom_connections": pg_metrics.connection_headroom,
+            "required_headroom_connections": (postgres.connections.required_headroom_connections),
+            "headroom_fraction": _json_number(pg_metrics.connection_headroom_fraction),
+        },
+        "write": pg_metrics.write_metrics,
+        "wal": pg_metrics.wal_metrics,
+    }
+
+
+def _postgres_maintenance_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    postgres = evidence.postgresql
+    pg_metrics = evaluation.postgres
+    pool_wait = postgres.pool_wait
+    checkpoint = postgres.checkpoint
+    temp = postgres.temp
+    autovacuum = postgres.autovacuum
+    return {
+        "pool_wait": {
+            "observations": pool_wait.observations,
+            "required_observations": pg_metrics.required_pool_wait_observations,
+            "waited_acquisitions": pool_wait.waited_acquisitions,
+            "p95_ms": _json_number(pool_wait.p95_ms),
+            "max_ms": _json_number(pool_wait.max_ms),
+            "timeout_errors": pool_wait.timeout_errors,
+        },
+        "checkpoint": {
+            "sample_seconds": _json_number(checkpoint.sample_seconds),
+            "completed": checkpoint.completed,
+            "requested": checkpoint.requested,
+            "busy_seconds": _json_number(pg_metrics.checkpoint_busy_seconds),
+            "headroom_fraction": _json_number(pg_metrics.checkpoint_headroom_fraction),
+        },
+        "temp": {
+            "usable_bytes": pg_metrics.temp_usable,
+            "measured_peak_incremental_bytes": temp.measured_peak_incremental_bytes,
+            "headroom_bytes": pg_metrics.temp_headroom,
+            "headroom_fraction": _json_number(pg_metrics.temp_headroom_fraction),
+        },
+        "autovacuum": {
+            "sample_seconds": _json_number(autovacuum.sample_seconds),
+            "max_workers": autovacuum.max_workers,
+            "peak_workers": autovacuum.peak_workers,
+            "headroom_workers": pg_metrics.autovacuum_headroom_workers,
+            "required_headroom_workers": autovacuum.required_headroom_workers,
+            "headroom_fraction": _json_number(pg_metrics.autovacuum_headroom_fraction),
+            "completed_cycles": autovacuum.completed_cycles,
+            "cancelled_cycles": autovacuum.cancelled_cycles,
+            "oldest_pending_minutes": _json_number(autovacuum.oldest_pending_minutes),
+        },
+    }
+
+
+def _storage_and_gc_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    storage = evidence.storage
+    storage_metrics = evaluation.storage
+    gc = evidence.gc
+    gc_metrics = evaluation.gc
+    return {
+        "storage": {
+            "monthly_physical_bytes_worst_case": storage_metrics.monthly_physical_worst,
+            "monthly_physical_bytes_reuse_adjusted": (storage_metrics.monthly_physical_reuse),
+            "monthly_logical_bytes": storage_metrics.monthly_logical,
+            "physical_retention_months": _json_number(storage.physical_retention_months),
+            "logical_retention_months": _json_number(storage.logical_retention_months),
+            "projected_retained_bytes_worst_case": storage_metrics.projected_worst,
+            "projected_retained_bytes_reuse_adjusted": storage_metrics.projected_reuse,
+            "headroom_bytes_worst_case": storage_metrics.headroom_worst,
+            "headroom_bytes_reuse_adjusted": storage_metrics.headroom_reuse,
+        },
+        "gc": {
+            "window_hours": _json_number(gc.window_hours),
+            "cycles_observed": gc.cycles_observed,
+            "executed_cycles": gc.executed_cycles,
+            "eligible_layouts": gc.eligible_layouts,
+            "deleted_layouts": gc.deleted_layouts,
+            "eligible_bytes_per_hour": _json_number(gc_metrics.eligible_rate),
+            "deleted_bytes_per_hour": _json_number(gc_metrics.delete_rate),
+            "net_drain_bytes_per_hour": _json_number(gc_metrics.net_drain_rate),
+            "headroom_fraction": _json_number(gc_metrics.headroom_fraction),
+            "ending_backlog_bytes": gc.ending_backlog_bytes,
+            "projected_30_day_backlog_bytes": gc_metrics.projected_backlog,
+            "max_backlog_bytes": gc.max_backlog_bytes,
+            "clearance_hours": _json_number(gc_metrics.clearance_hours),
+            "max_clearance_hours": _json_number(gc.max_clearance_hours),
+        },
+    }
+
+
+def _api_class_metrics_report(class_evidence: ApiClassEvidence, contended_metrics: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "samples": class_evidence.samples,
+        "fully_contended_samples": contended_metrics["samples"],
+        "distinct_query_keys": class_evidence.distinct_query_keys,
+        "fully_contended_distinct_query_keys": contended_metrics["distinct_query_keys"],
+        "fully_contended_distinct_processes": contended_metrics["distinct_processes"],
+        "contention_samples": class_evidence.contention_samples,
+        "contention_distinct_query_keys": (class_evidence.contention_distinct_query_keys),
+        "all_sample_cold_first_page_p95_ms": _json_number(class_evidence.cold_first_page_p95_ms),
+        "cold_first_page_p95_ms": _json_number(contended_metrics["cold_first_page_p95_ms"]),
+        "errors": class_evidence.errors,
+    }
+
+
+def _api_threshold_metrics_report(evidence: CapacityEvidence) -> dict[str, Any]:
+    raw_samples = evidence.raw_samples
+    api = evidence.api
+    return {
+        "threshold_concurrency": {
+            "build": {
+                "required": evidence.scratch.configured_concurrent_unique_builds,
+                "observed_peak": api.concurrent_unique_builds,
+                "interval_count": len(raw_samples.build_threshold.intervals),
+                "coverage_ratio": _json_number(raw_samples.build_threshold.coverage_ratio),
+                "max_gap_seconds": _json_number(raw_samples.build_threshold.max_gap_seconds),
+            },
+            "audit": {
+                "required": evidence.candidate_audit.lane_count,
+                "observed_peak": api.concurrent_candidate_audits,
+                "interval_count": len(raw_samples.audit_threshold.intervals),
+                "coverage_ratio": _json_number(raw_samples.audit_threshold.coverage_ratio),
+                "max_gap_seconds": _json_number(raw_samples.audit_threshold.max_gap_seconds),
+            },
+            "full_lane": {
+                "interval_count": len(raw_samples.full_lane_threshold.intervals),
+                "coverage_ratio": _json_number(raw_samples.full_lane_threshold.coverage_ratio),
+                "max_gap_seconds": _json_number(raw_samples.full_lane_threshold.max_gap_seconds),
+            },
+        },
+        "http_observation_span": {
+            "scope": "signed_requests_fully_inside_full_lane_intervals",
+            "coverage_ratio": _json_number(raw_samples.http_observation_coverage_ratio),
+            "max_gap_seconds": _json_number(raw_samples.http_observation_max_gap_seconds),
+        },
+        "request_rate_buckets": {
+            "scope": "signed_requests_fully_inside_full_lane_intervals",
+            "bucket_seconds": _json_number(raw_samples.http_rate_buckets.bucket_seconds),
+            "bucket_count": raw_samples.http_rate_buckets.bucket_count,
+            "minimum_observations": raw_samples.http_rate_buckets.minimum_observations,
+            "minimum_requests_per_second": _json_number(raw_samples.http_rate_buckets.minimum_requests_per_second),
+            "underfilled_buckets": raw_samples.http_rate_buckets.underfilled_buckets,
+        },
+    }
+
+
+def _api_metrics_report(evidence: CapacityEvidence, evaluation: _CapacityEvaluation) -> dict[str, Any]:
+    api = evidence.api
+    api_metrics = evaluation.api
+    raw_samples = evidence.raw_samples
+    return {
+        "concurrent_unique_builds": api.concurrent_unique_builds,
+        "concurrent_candidate_audits": api.concurrent_candidate_audits,
+        "contention_seconds": _json_number(api.contention_seconds),
+        **_api_threshold_metrics_report(evidence),
+        "contention_coverage_ratio": _json_number(raw_samples.contention_coverage_ratio),
+        "contention_max_gap_seconds": _json_number(raw_samples.contention_max_gap_seconds),
+        "requests": api.requests,
+        "planned_requests": api.planned_requests,
+        "attempted_requests": api.attempted_requests,
+        "succeeded_requests": api.succeeded_requests,
+        "failed_requests": api.failed_requests,
+        "retried_requests": api.retried_requests,
+        "omitted_requests": api_metrics.omitted_requests,
+        "observed_successful_requests": api_metrics.observed_successes,
+        "observed_failed_requests": api_metrics.observed_failures,
+        "requests_while_imports_running": api.requests_while_imports_running,
+        "requests_per_second": _json_number(api_metrics.observed_requests_per_second),
+        "candidate_audit_requests": api.candidate_audit_requests,
+        "candidate_audit_requests_while_imports_running": (api.candidate_audit_requests_while_imports_running),
+        "candidate_audit_requests_per_second": _json_number(api_metrics.observed_audit_requests_per_second),
+        "errors": api.errors,
+        "error_rate_fraction": _json_number(api_metrics.error_rate),
+        "fresh_processes": api.fresh_processes,
+        "matched_positive": _api_class_metrics_report(api.matched_positive, api_metrics.fully_contended_matched),
+        "negative": _api_class_metrics_report(api.negative, api_metrics.fully_contended_negative),
+        "random": _api_class_metrics_report(api.random, api_metrics.fully_contended_random),
+    }
+
+
+def evaluate_evidence(
+    evidence: CapacityEvidence,
+    *,
+    receipt: VerifiedReceipt,
+) -> dict[str, Any]:
+    """Calculate all aggregate metrics and return a deterministic gate report."""
+
+    evaluation = _build_capacity_evaluation(evidence)
+    gates = _evaluate_capacity_gates(evidence, evaluation)
     failed_gate_ids = [gate["id"] for gate in gates if not gate["passed"]]
     status = "pass" if not failed_gate_ids else "fail"
     exit_code = EXIT_PASS if status == "pass" else EXIT_GATE_FAILURE
-
     return {
         "schema_version": SCHEMA_VERSION,
         "gate": {"name": "ptg2_v3_capacity", "version": SCRIPT_VERSION},
         "status": status,
         "release": status == "pass",
         "exit_code": exit_code,
-        "evidence_receipt": {
-            "authenticated": True,
-            "contention_run_id": receipt.contention_run_id,
-            "measurement_sha256": receipt.measurement_sha256,
-            "issued_at": receipt.issued_at.strftime(_UTC_TIMESTAMP_FORMAT),
-            "expires_at": receipt.expires_at.strftime(_UTC_TIMESTAMP_FORMAT),
-            "observation_started_at": receipt.observation_started_at.strftime(
-                _UTC_TIMESTAMP_FORMAT
-            ),
-            "observation_ended_at": receipt.observation_ended_at.strftime(
-                _UTC_TIMESTAMP_FORMAT
-            ),
-            "commitments": {
-                name: {
-                    "sha256": commitment.sha256,
-                    "sample_count": commitment.sample_count,
-                }
-                for name, commitment in receipt.commitments.items()
-            },
-        },
+        "evidence_receipt": _receipt_report_section(receipt),
         "objective": {
-            "target_logical_imports_per_month": logical_import_target,
+            "target_logical_imports_per_month": (evidence.target_logical_imports_per_month),
             "month_days": MONTH_DAYS,
             "month_hours": _json_number(MONTH_HOURS),
         },
-        "limits": {
-            "minimum_target_logical_imports_per_month": (
-                MIN_RELEASE_TARGET_LOGICAL_IMPORTS_PER_MONTH
-            ),
-            "unique_build_max_minutes": _json_number(MAX_UNIQUE_BUILD_MINUTES),
-            "minimum_qualifying_unique_builds": MIN_QUALIFYING_UNIQUE_BUILDS,
-            "minimum_reuse_only_samples": MIN_REUSE_ONLY_SAMPLES,
-            "minimum_candidate_audit_samples": MIN_CANDIDATE_AUDIT_SAMPLES,
-            "lane_utilization_max_fraction": _json_number(MAX_LANE_UTILIZATION),
-            "minimum_resource_headroom_fraction": _json_number(
-                MIN_RESOURCE_HEADROOM_FRACTION
-            ),
-            "minimum_peak_sample_windows": MIN_PEAK_SAMPLE_WINDOWS,
-            "minimum_peak_window_minutes": _json_number(MIN_PEAK_WINDOW_MINUTES),
-            "minimum_peak_observation_minutes": _json_number(
-                MIN_PEAK_OBSERVATION_MINUTES
-            ),
-            "maximum_peak_gap_minutes": _json_number(MAX_PEAK_GAP_MINUTES),
-            "minimum_peak_coverage_ratio": _json_number(MIN_PEAK_COVERAGE_RATIO),
-            "import_queue_delay_max_minutes": _json_number(
-                MAX_IMPORT_QUEUE_DELAY_MINUTES
-            ),
-            "candidate_audit_queue_age_max_minutes": _json_number(
-                MAX_CANDIDATE_AUDIT_QUEUE_AGE_MINUTES
-            ),
-            "minimum_contention_seconds": _json_number(MIN_CONTENTION_SECONDS),
-            "maximum_contention_gap_seconds": _json_number(MAX_CONTENTION_GAP_SECONDS),
-            "minimum_contention_coverage_ratio": _json_number(
-                MIN_CONTENTION_COVERAGE_RATIO
-            ),
-            "maximum_evidence_age_hours": int(MAX_EVIDENCE_AGE.total_seconds() // 3600),
-            "minimum_api_requests_per_second": _json_number(
-                MIN_API_REQUESTS_PER_SECOND
-            ),
-            "api_request_rate_bucket_seconds": _json_number(
-                API_REQUEST_RATE_BUCKET_SECONDS
-            ),
-            "minimum_http_requests_per_activation": (MIN_HTTP_REQUESTS_PER_ACTIVATION),
-            "minimum_pool_wait_observations": MIN_POOL_WAIT_OBSERVATIONS,
-            "pool_wait_p95_max_ms": _json_number(MAX_POOL_WAIT_P95_MS),
-            "pool_wait_max_ms": _json_number(MAX_POOL_WAIT_MS),
-            "minimum_checkpoints": MIN_CHECKPOINTS,
-            "autovacuum_pending_max_minutes": _json_number(
-                MAX_AUTOVACUUM_PENDING_MINUTES
-            ),
-            "minimum_gc_window_hours": _json_number(MIN_GC_WINDOW_HOURS),
-            "minimum_gc_cycles": MIN_GC_CYCLES,
-            "minimum_gc_layouts": MIN_GC_LAYOUTS,
-            "api_cold_first_page_p95_max_ms": _json_number(MAX_COLD_FIRST_PAGE_P95_MS),
-            "api_error_rate_max_fraction": _json_number(MAX_API_ERROR_RATE),
-            "api_minimum_requests": MIN_API_REQUESTS,
-            "api_minimum_matched_positive_samples": (MIN_MATCHED_POSITIVE_COLD_SAMPLES),
-            "api_minimum_negative_samples": MIN_NEGATIVE_COLD_SAMPLES,
-            "api_minimum_random_samples": MIN_RANDOM_COLD_SAMPLES,
-            "api_minimum_distinct_matched_keys": MIN_DISTINCT_MATCHED_KEYS,
-            "api_minimum_distinct_negative_keys": MIN_DISTINCT_NEGATIVE_KEYS,
-            "api_minimum_distinct_random_keys": MIN_DISTINCT_RANDOM_KEYS,
-        },
+        "limits": {**_core_limits_report(), **_service_limits_report()},
         "metrics": {
-            "end_to_end": {
-                "sample_count": end_to_end.sample_count,
-                "unique_build_samples": end_to_end.unique_build_samples,
-                "reuse_samples": end_to_end.reuse_samples,
-                "complete_stage_samples": end_to_end.complete_stage_samples,
-                "within_15_minutes": end_to_end.within_15_minutes,
-                "p95_minutes": _json_number(end_to_end.p95_minutes),
-                "max_minutes": _json_number(end_to_end.max_minutes),
-                "errors": end_to_end.errors,
-            },
-            "unique_build": {
-                "sample_count": unique.sample_count,
-                "qualifying_builds": qualifying_unique_builds,
-                "p95_minutes": _json_number(unique.p95_minutes),
-                "worst_case_minutes": _json_number(unique.max_minutes),
-            },
-            "reuse": {
-                "sample_count": reuse.reuse_only_sample_count,
-                "p95_minutes": _json_number(reuse.reuse_only_p95_minutes),
-                "worst_case_minutes": _json_number(reuse.reuse_only_max_minutes),
-            },
-            "candidate_audit": {
-                "sample_count": audit.sample_count,
-                "successful_audits": audit.successful_audits,
-                "duration_p95_minutes": _json_number(audit.duration_p95_minutes),
-                "duration_max_minutes": _json_number(audit.duration_max_minutes),
-                "queue_age_p95_minutes": _json_number(audit.queue_age_p95_minutes),
-                "queue_age_max_minutes": _json_number(audit.queue_age_max_minutes),
-                "activation_p95_minutes": _json_number(audit.activation_p95_minutes),
-                "activation_max_minutes": _json_number(audit.activation_max_minutes),
-                "lane_count": audit.lane_count,
-                "availability_factor": _json_number(audit.availability_factor),
-                "worker_hours_per_month": _json_number(audit_worker_hours),
-                "available_lane_hours": _json_number(available_audit_lane_hours),
-                "lane_utilization_fraction": _json_number(audit_lane_utilization),
-                "http_requests_per_activation": (audit.http_requests_per_activation),
-                "http_requests_per_month": monthly_audit_http_requests,
-                "observed_http_requests": audit.observed_http_requests,
-                "observed_request_seconds": _json_number(
-                    audit.observed_request_seconds
-                ),
-                "observed_requests_per_second": _json_number(
-                    observed_audit_http_requests_per_second
-                ),
-                "errors": audit.errors,
-            },
-            "monthly_capacity": {
-                "worst_case_unique_builds": logical_import_target,
-                "reuse_adjusted_unique_builds": reuse_adjusted_unique_builds,
-                "reuse_adjusted_reuse_hits": reuse_adjusted_reuse_hits,
-                "observed_reuse_hits": reuse.observed_reuse_hits,
-                "qualified_reuse_hits": qualified_reuse_hits,
-                "qualified_reuse_fraction": _json_number(
-                    Decimal(qualified_reuse_hits) / reuse.observed_logical_imports
-                ),
-                "retry_attempt_rate": _json_number(
-                    Decimal(retry.failed_attempts)
-                    / (end_to_end.sample_count + retry.failed_attempts)
-                ),
-                "retry_overhead_minutes_per_unique_build": _json_number(
-                    unique_retry_overhead_minutes
-                ),
-                "retry_overhead_minutes_per_reuse": _json_number(
-                    reuse_retry_overhead_minutes
-                ),
-                "retry_overhead_minutes_per_logical_import": _json_number(
-                    logical_retry_overhead_minutes
-                ),
-                "retry_adjusted_minutes_per_unique_build": _json_number(
-                    retry_adjusted_unique_minutes
-                ),
-                "retry_adjusted_minutes_per_reuse": _json_number(
-                    retry_adjusted_reuse_minutes
-                ),
-                "reuse_only_minutes_per_hit": _json_number(
-                    reuse.reuse_only_max_minutes
-                ),
-                "worst_case_worker_hours": _json_number(worst_worker_hours),
-                "reuse_adjusted_worker_hours": _json_number(reuse_worker_hours),
-                "available_lane_count": lanes.count,
-                "configured_unique_build_lane_count": active_lane_count,
-                "availability_factor": _json_number(lanes.availability_factor),
-                "available_lane_hours": _json_number(available_lane_hours),
-                "worst_case_lane_utilization_fraction": _json_number(
-                    worst_lane_utilization
-                ),
-                "reuse_adjusted_lane_utilization_fraction": _json_number(
-                    reuse_lane_utilization
-                ),
-            },
-            "peak_arrival": {
-                "sample_windows": peak.sample_windows,
-                "observation_minutes": _json_number(peak.observation_minutes),
-                "window_minutes": _json_number(peak.window_minutes),
-                "coverage_ratio": _json_number(peak.coverage_ratio),
-                "max_gap_minutes": _json_number(peak.max_gap_minutes),
-                "queue_delay_p95_minutes": _json_number(peak.queue_delay_p95_minutes),
-                "max_queue_delay_minutes": _json_number(peak.max_queue_delay_minutes),
-                "audit_queue_age_p95_minutes": _json_number(
-                    peak.audit_queue_age_p95_minutes
-                ),
-                "max_audit_queue_age_minutes": _json_number(
-                    peak.max_audit_queue_age_minutes
-                ),
-                "observed_peak_logical_imports": peak.observed_peak_logical_imports,
-                "observed_peak_unique_builds": peak.observed_peak_unique_builds,
-                "observed_peak_candidate_audits": (peak.observed_peak_candidate_audits),
-                "minimum_representative_peak_logical_imports": (
-                    minimum_representative_peak_arrivals
-                ),
-                "import_service_capacity_minutes": _json_number(
-                    peak_import_service_minutes
-                ),
-                "import_service_demand_minutes": _json_number(
-                    peak_import_demand_minutes
-                ),
-                "candidate_audit_service_capacity_minutes": _json_number(
-                    peak_audit_service_minutes
-                ),
-                "candidate_audit_service_demand_minutes": _json_number(
-                    peak_audit_demand_minutes
-                ),
-            },
-            "scratch": {
-                "configured_concurrent_unique_builds": (
-                    scratch.configured_concurrent_unique_builds
-                ),
-                "measured_concurrent_unique_builds": (
-                    scratch.measured_concurrent_unique_builds
-                ),
-                "usable_bytes": scratch_usable,
-                "capacity_per_configured_build_bytes": scratch_capacity_per_build,
-                "measured_peak_incremental_bytes": (
-                    scratch.measured_peak_incremental_bytes
-                ),
-                "headroom_bytes": scratch_headroom,
-                "headroom_fraction": _json_number(scratch_headroom_fraction),
-                "cleanup_cycles": scratch.cleanup_cycles,
-                "cleanup_failures": scratch.cleanup_failures,
-            },
+            **_import_metrics_report(evidence, evaluation),
+            "candidate_audit": _candidate_audit_metrics_report(evidence, evaluation),
+            "monthly_capacity": _monthly_capacity_metrics_report(evidence, evaluation),
+            **_peak_and_scratch_report(evidence, evaluation),
             "postgresql": {
-                "load": {
-                    "concurrent_unique_builds": postgres.load.concurrent_unique_builds,
-                    "concurrent_candidate_audits": (
-                        postgres.load.concurrent_candidate_audits
-                    ),
-                    "api_requests_per_second": _json_number(
-                        postgres.load.api_requests_per_second
-                    ),
-                    "observed_api_requests_per_second": _json_number(
-                        observed_api_requests_per_second
-                    ),
-                    "candidate_audit_requests_per_second": _json_number(
-                        postgres.load.candidate_audit_requests_per_second
-                    ),
-                    "required_candidate_audit_requests_per_second": _json_number(
-                        required_candidate_audit_requests_per_second
-                    ),
-                    "sample_seconds": _json_number(postgres.load.sample_seconds),
-                },
-                "connections": {
-                    "usable_connections": usable_connections,
-                    "peak_connections": peak_connections,
-                    "headroom_connections": connection_headroom,
-                    "required_headroom_connections": (
-                        connections.required_headroom_connections
-                    ),
-                    "headroom_fraction": _json_number(connection_headroom_fraction),
-                },
-                "write": write_metrics,
-                "wal": wal_metrics,
-                "pool_wait": {
-                    "observations": pool_wait.observations,
-                    "required_observations": required_pool_wait_observations,
-                    "waited_acquisitions": pool_wait.waited_acquisitions,
-                    "p95_ms": _json_number(pool_wait.p95_ms),
-                    "max_ms": _json_number(pool_wait.max_ms),
-                    "timeout_errors": pool_wait.timeout_errors,
-                },
-                "checkpoint": {
-                    "sample_seconds": _json_number(checkpoint.sample_seconds),
-                    "completed": checkpoint.completed,
-                    "requested": checkpoint.requested,
-                    "busy_seconds": _json_number(checkpoint_busy_seconds),
-                    "headroom_fraction": _json_number(checkpoint_headroom_fraction),
-                },
-                "temp": {
-                    "usable_bytes": temp_usable,
-                    "measured_peak_incremental_bytes": (
-                        temp.measured_peak_incremental_bytes
-                    ),
-                    "headroom_bytes": temp_headroom,
-                    "headroom_fraction": _json_number(temp_headroom_fraction),
-                },
-                "autovacuum": {
-                    "sample_seconds": _json_number(autovacuum.sample_seconds),
-                    "max_workers": autovacuum.max_workers,
-                    "peak_workers": autovacuum.peak_workers,
-                    "headroom_workers": autovacuum_headroom_workers,
-                    "required_headroom_workers": (autovacuum.required_headroom_workers),
-                    "headroom_fraction": _json_number(autovacuum_headroom_fraction),
-                    "completed_cycles": autovacuum.completed_cycles,
-                    "cancelled_cycles": autovacuum.cancelled_cycles,
-                    "oldest_pending_minutes": _json_number(
-                        autovacuum.oldest_pending_minutes
-                    ),
-                },
+                **_postgres_load_io_report(evidence, evaluation),
+                **_postgres_maintenance_report(evidence, evaluation),
             },
-            "storage": {
-                "monthly_physical_bytes_worst_case": monthly_physical_worst,
-                "monthly_physical_bytes_reuse_adjusted": monthly_physical_reuse,
-                "monthly_logical_bytes": monthly_logical,
-                "physical_retention_months": _json_number(
-                    storage.physical_retention_months
-                ),
-                "logical_retention_months": _json_number(
-                    storage.logical_retention_months
-                ),
-                "projected_retained_bytes_worst_case": projected_storage_worst,
-                "projected_retained_bytes_reuse_adjusted": projected_storage_reuse,
-                "headroom_bytes_worst_case": storage_headroom_worst,
-                "headroom_bytes_reuse_adjusted": storage_headroom_reuse,
-            },
-            "gc": {
-                "window_hours": _json_number(gc.window_hours),
-                "cycles_observed": gc.cycles_observed,
-                "executed_cycles": gc.executed_cycles,
-                "eligible_layouts": gc.eligible_layouts,
-                "deleted_layouts": gc.deleted_layouts,
-                "eligible_bytes_per_hour": _json_number(gc_eligible_rate),
-                "deleted_bytes_per_hour": _json_number(gc_delete_rate),
-                "net_drain_bytes_per_hour": _json_number(gc_net_drain_rate),
-                "headroom_fraction": _json_number(gc_headroom_fraction),
-                "ending_backlog_bytes": gc.ending_backlog_bytes,
-                "projected_30_day_backlog_bytes": projected_gc_backlog,
-                "max_backlog_bytes": gc.max_backlog_bytes,
-                "clearance_hours": _json_number(gc_clearance_hours),
-                "max_clearance_hours": _json_number(gc.max_clearance_hours),
-            },
-            "api": {
-                "concurrent_unique_builds": api.concurrent_unique_builds,
-                "concurrent_candidate_audits": (api.concurrent_candidate_audits),
-                "contention_seconds": _json_number(api.contention_seconds),
-                "threshold_concurrency": {
-                    "build": {
-                        "required": scratch.configured_concurrent_unique_builds,
-                        "observed_peak": api.concurrent_unique_builds,
-                        "interval_count": len(
-                            evidence.raw_samples.build_threshold.intervals
-                        ),
-                        "coverage_ratio": _json_number(
-                            evidence.raw_samples.build_threshold.coverage_ratio
-                        ),
-                        "max_gap_seconds": _json_number(
-                            evidence.raw_samples.build_threshold.max_gap_seconds
-                        ),
-                    },
-                    "audit": {
-                        "required": audit.lane_count,
-                        "observed_peak": api.concurrent_candidate_audits,
-                        "interval_count": len(
-                            evidence.raw_samples.audit_threshold.intervals
-                        ),
-                        "coverage_ratio": _json_number(
-                            evidence.raw_samples.audit_threshold.coverage_ratio
-                        ),
-                        "max_gap_seconds": _json_number(
-                            evidence.raw_samples.audit_threshold.max_gap_seconds
-                        ),
-                    },
-                    "full_lane": {
-                        "interval_count": len(
-                            evidence.raw_samples.full_lane_threshold.intervals
-                        ),
-                        "coverage_ratio": _json_number(
-                            evidence.raw_samples.full_lane_threshold.coverage_ratio
-                        ),
-                        "max_gap_seconds": _json_number(
-                            evidence.raw_samples.full_lane_threshold.max_gap_seconds
-                        ),
-                    },
-                },
-                "http_observation_span": {
-                    "scope": "signed_requests_fully_inside_full_lane_intervals",
-                    "coverage_ratio": _json_number(
-                        evidence.raw_samples.http_observation_coverage_ratio
-                    ),
-                    "max_gap_seconds": _json_number(
-                        evidence.raw_samples.http_observation_max_gap_seconds
-                    ),
-                },
-                "request_rate_buckets": {
-                    "scope": "signed_requests_fully_inside_full_lane_intervals",
-                    "bucket_seconds": _json_number(
-                        evidence.raw_samples.http_rate_buckets.bucket_seconds
-                    ),
-                    "bucket_count": (
-                        evidence.raw_samples.http_rate_buckets.bucket_count
-                    ),
-                    "minimum_observations": (
-                        evidence.raw_samples.http_rate_buckets.minimum_observations
-                    ),
-                    "minimum_requests_per_second": _json_number(
-                        evidence.raw_samples.http_rate_buckets.minimum_requests_per_second
-                    ),
-                    "underfilled_buckets": (
-                        evidence.raw_samples.http_rate_buckets.underfilled_buckets
-                    ),
-                },
-                "contention_coverage_ratio": _json_number(
-                    evidence.raw_samples.contention_coverage_ratio
-                ),
-                "contention_max_gap_seconds": _json_number(
-                    evidence.raw_samples.contention_max_gap_seconds
-                ),
-                "requests": api.requests,
-                "planned_requests": api.planned_requests,
-                "attempted_requests": api.attempted_requests,
-                "succeeded_requests": api.succeeded_requests,
-                "failed_requests": api.failed_requests,
-                "retried_requests": api.retried_requests,
-                "omitted_requests": omitted_api_requests,
-                "observed_successful_requests": observed_api_successes,
-                "observed_failed_requests": observed_api_failures,
-                "requests_while_imports_running": (api.requests_while_imports_running),
-                "requests_per_second": _json_number(observed_api_requests_per_second),
-                "candidate_audit_requests": api.candidate_audit_requests,
-                "candidate_audit_requests_while_imports_running": (
-                    api.candidate_audit_requests_while_imports_running
-                ),
-                "candidate_audit_requests_per_second": _json_number(
-                    observed_candidate_audit_requests_per_second
-                ),
-                "errors": api.errors,
-                "error_rate_fraction": _json_number(api_error_rate),
-                "fresh_processes": api.fresh_processes,
-                "matched_positive": {
-                    "samples": api.matched_positive.samples,
-                    "fully_contended_samples": fully_contended_matched["samples"],
-                    "distinct_query_keys": (api.matched_positive.distinct_query_keys),
-                    "fully_contended_distinct_query_keys": fully_contended_matched[
-                        "distinct_query_keys"
-                    ],
-                    "fully_contended_distinct_processes": fully_contended_matched[
-                        "distinct_processes"
-                    ],
-                    "contention_samples": api.matched_positive.contention_samples,
-                    "contention_distinct_query_keys": (
-                        api.matched_positive.contention_distinct_query_keys
-                    ),
-                    "all_sample_cold_first_page_p95_ms": _json_number(
-                        api.matched_positive.cold_first_page_p95_ms
-                    ),
-                    "cold_first_page_p95_ms": _json_number(
-                        fully_contended_matched["cold_first_page_p95_ms"]
-                    ),
-                    "errors": api.matched_positive.errors,
-                },
-                "negative": {
-                    "samples": api.negative.samples,
-                    "fully_contended_samples": fully_contended_negative["samples"],
-                    "distinct_query_keys": api.negative.distinct_query_keys,
-                    "fully_contended_distinct_query_keys": fully_contended_negative[
-                        "distinct_query_keys"
-                    ],
-                    "fully_contended_distinct_processes": fully_contended_negative[
-                        "distinct_processes"
-                    ],
-                    "contention_samples": api.negative.contention_samples,
-                    "contention_distinct_query_keys": (
-                        api.negative.contention_distinct_query_keys
-                    ),
-                    "all_sample_cold_first_page_p95_ms": _json_number(
-                        api.negative.cold_first_page_p95_ms
-                    ),
-                    "cold_first_page_p95_ms": _json_number(
-                        fully_contended_negative["cold_first_page_p95_ms"]
-                    ),
-                    "errors": api.negative.errors,
-                },
-                "random": {
-                    "samples": api.random.samples,
-                    "fully_contended_samples": fully_contended_random["samples"],
-                    "distinct_query_keys": api.random.distinct_query_keys,
-                    "fully_contended_distinct_query_keys": fully_contended_random[
-                        "distinct_query_keys"
-                    ],
-                    "fully_contended_distinct_processes": fully_contended_random[
-                        "distinct_processes"
-                    ],
-                    "contention_samples": api.random.contention_samples,
-                    "contention_distinct_query_keys": (
-                        api.random.contention_distinct_query_keys
-                    ),
-                    "all_sample_cold_first_page_p95_ms": _json_number(
-                        api.random.cold_first_page_p95_ms
-                    ),
-                    "cold_first_page_p95_ms": _json_number(
-                        fully_contended_random["cold_first_page_p95_ms"]
-                    ),
-                    "errors": api.random.errors,
-                },
-            },
+            **_storage_and_gc_report(evidence, evaluation),
+            "api": _api_metrics_report(evidence, evaluation),
         },
         "gates": gates,
         "failures": failed_gate_ids,
@@ -5714,14 +5429,10 @@ def _example_peak_import_events(
             queue_minutes = 10 if event_index == 0 else 5
             events.append(
                 {
-                    "import_id_sha256": _synthetic_digest(
-                        f"synthetic-peak-import-{window_index}-{event_index}"
-                    ),
+                    "import_id_sha256": _synthetic_digest(f"synthetic-peak-import-{window_index}-{event_index}"),
                     "kind": "unique_build" if event_index < 7 else "reuse",
                     "enqueued_at": _timestamp_text(enqueued_at),
-                    "build_started_at": _timestamp_text(
-                        enqueued_at + timedelta(minutes=queue_minutes)
-                    ),
+                    "build_started_at": _timestamp_text(enqueued_at + timedelta(minutes=queue_minutes)),
                 }
             )
     return events
@@ -5738,12 +5449,8 @@ def _example_peak_audit_events(
             queued_at = window_started_at + timedelta(minutes=event_index * 5)
             events.append(
                 {
-                    "audit_id_sha256": _synthetic_digest(
-                        f"synthetic-peak-audit-{window_index}-{event_index}"
-                    ),
-                    "import_id_sha256": _synthetic_digest(
-                        f"synthetic-peak-import-{window_index}-{event_index}"
-                    ),
+                    "audit_id_sha256": _synthetic_digest(f"synthetic-peak-audit-{window_index}-{event_index}"),
+                    "import_id_sha256": _synthetic_digest(f"synthetic-peak-import-{window_index}-{event_index}"),
                     "queued_at": _timestamp_text(queued_at),
                     "started_at": _timestamp_text(queued_at + timedelta(minutes=5)),
                 }
@@ -5829,11 +5536,7 @@ def _example_lifecycle_rows(
         lane_index = index % 4
         kind = "unique_build" if lane_index < 2 else "reuse"
         enqueued_at = contention_started_at + timedelta(minutes=wave_index * 4)
-        audit_started_at = (
-            enqueued_at + timedelta(minutes=4)
-            if kind == "unique_build"
-            else enqueued_at
-        )
+        audit_started_at = enqueued_at + timedelta(minutes=4) if kind == "unique_build" else enqueued_at
         audit_completed_at = audit_started_at + timedelta(minutes=4)
         attested_at = audit_completed_at + timedelta(minutes=1)
         activated_at = attested_at + timedelta(minutes=1)
@@ -5867,12 +5570,8 @@ def _example_lifecycle_rows(
     return (
         imports,
         audits,
-        _maximum_concurrency(
-            import_intervals, contention_started_at, contention_ended_at
-        ),
-        _maximum_concurrency(
-            audit_intervals, contention_started_at, contention_ended_at
-        ),
+        _maximum_concurrency(import_intervals, contention_started_at, contention_ended_at),
+        _maximum_concurrency(audit_intervals, contention_started_at, contention_ended_at),
     )
 
 
@@ -5894,9 +5593,7 @@ def _example_signed_api_evidence_payload(
 ) -> dict[str, Any]:
     return {
         "api_evidence_key_id": EXAMPLE_API_EVIDENCE_KEY_ID,
-        "challenge_digest": _synthetic_digest(
-            f"synthetic-{class_name}-challenge-{ordinal}"
-        ),
+        "challenge_digest": _synthetic_digest(f"synthetic-{class_name}-challenge-{ordinal}"),
         "environment_id": EXAMPLE_ENVIRONMENT_ID,
         "evidence_version": _API_EVIDENCE_VERSION,
         "isolated": True,
@@ -5909,15 +5606,11 @@ def _example_signed_api_evidence_payload(
         "query_contract": _API_QUERY_CONTRACT_ID,
         "query_contract_digest": _API_QUERY_CONTRACT_DIGEST,
         "release_digest": EXAMPLE_RELEASE_DIGEST,
-        "response_body_sha256": _synthetic_digest(
-            f"synthetic-{class_name}-response-{ordinal}"
-        ),
+        "response_body_sha256": _synthetic_digest(f"synthetic-{class_name}-response-{ordinal}"),
         "response_status": 200,
         "run_digest": identity.run_digest,
         "scope_digest": identity.scope_digest,
-        "semantic_query_digest": _synthetic_digest(
-            f"synthetic-{class_name}-query-{ordinal}"
-        ),
+        "semantic_query_digest": _synthetic_digest(f"synthetic-{class_name}-query-{ordinal}"),
         "server_received_at": _timestamp_text(server_observed_at),
         "server_observed_at": _timestamp_text(server_observed_at),
         "server_duration_ns": latency_ms * 1_000_000,
@@ -5947,19 +5640,13 @@ def _example_http_class_rows(
     sample_rows = []
     run_digest = _synthetic_digest("synthetic-api-evidence-run")
     scope_digest = _synthetic_digest("synthetic-api-scope")
-    contention_seconds = int(
-        (contention_ended_at - contention_started_at).total_seconds()
-    )
+    contention_seconds = int((contention_ended_at - contention_started_at).total_seconds())
     for ordinal, observation_offset in enumerate(observation_offsets):
         if not 0 <= observation_offset < contention_seconds:
             raise ValueError("example_observation_outside_contention")
-        server_observed_at = contention_started_at + timedelta(
-            seconds=observation_offset
-        )
+        server_observed_at = contention_started_at + timedelta(seconds=observation_offset)
         process_started_at = server_observed_at
-        process_instance_digest = _synthetic_digest(
-            f"synthetic-{class_name}-process-{ordinal}"
-        )
+        process_instance_digest = _synthetic_digest(f"synthetic-{class_name}-process-{ordinal}")
         identity = _ExampleApiEvidenceIdentity(
             process_instance_digest=process_instance_digest,
             run_digest=run_digest,
@@ -5974,9 +5661,7 @@ def _example_http_class_rows(
             identity,
             latency_ms,
         )
-        signature = _EXAMPLE_API_EVIDENCE_PRIVATE_KEY.sign(
-            _api_signature_message(signed_payload)
-        )
+        signature = _EXAMPLE_API_EVIDENCE_PRIVATE_KEY.sign(_api_signature_message(signed_payload))
         sample_rows.append(
             {
                 **signed_payload,
@@ -6201,30 +5886,20 @@ def _example_resource_events(
     contention_started_at: datetime,
     imports: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    unique_imports = [
-        import_row for import_row in imports if import_row["kind"] == "unique_build"
-    ]
+    unique_imports = [import_row for import_row in imports if import_row["kind"] == "unique_build"]
     cleanup_events = [
         {
             "import_id_sha256": import_row["import_id_sha256"],
-            "started_at": _timestamp_text(
-                contention_started_at + timedelta(minutes=index + 1)
-            ),
-            "ended_at": _timestamp_text(
-                contention_started_at + timedelta(minutes=index + 1, seconds=10)
-            ),
+            "started_at": _timestamp_text(contention_started_at + timedelta(minutes=index + 1)),
+            "ended_at": _timestamp_text(contention_started_at + timedelta(minutes=index + 1, seconds=10)),
             "outcome": "completed",
         }
         for index, import_row in enumerate(unique_imports)
     ]
     checkpoint_events = [
         {
-            "started_at": _timestamp_text(
-                contention_started_at + timedelta(minutes=minute)
-            ),
-            "ended_at": _timestamp_text(
-                contention_started_at + timedelta(minutes=minute, seconds=60)
-            ),
+            "started_at": _timestamp_text(contention_started_at + timedelta(minutes=minute)),
+            "ended_at": _timestamp_text(contention_started_at + timedelta(minutes=minute, seconds=60)),
             "trigger": "scheduled",
             "write_seconds": 50,
             "sync_seconds": 5,
@@ -6233,15 +5908,9 @@ def _example_resource_events(
     ]
     autovacuum_events = [
         {
-            "relation_id_sha256": _synthetic_digest(
-                f"synthetic-autovacuum-relation-{index}"
-            ),
-            "started_at": _timestamp_text(
-                contention_started_at + timedelta(minutes=2 + index * 7)
-            ),
-            "ended_at": _timestamp_text(
-                contention_started_at + timedelta(minutes=3 + index * 7)
-            ),
+            "relation_id_sha256": _synthetic_digest(f"synthetic-autovacuum-relation-{index}"),
+            "started_at": _timestamp_text(contention_started_at + timedelta(minutes=2 + index * 7)),
+            "ended_at": _timestamp_text(contention_started_at + timedelta(minutes=3 + index * 7)),
             "outcome": "completed",
         }
         for index in range(8)
@@ -6249,9 +5918,7 @@ def _example_resource_events(
     return cleanup_events, checkpoint_events, autovacuum_events
 
 
-def _example_storage_deltas(
-    imports: Sequence[Mapping[str, Any]], gigabyte: int
-) -> list[dict[str, Any]]:
+def _example_storage_deltas(imports: Sequence[Mapping[str, Any]], gigabyte: int) -> list[dict[str, Any]]:
     return [
         {
             "import_id_sha256": import_row["import_id_sha256"],
@@ -6261,9 +5928,7 @@ def _example_storage_deltas(
                 if import_row["kind"] == "unique_build"
                 else _synthetic_digest("synthetic-preexisting-layout")
             ),
-            "physical_net_new_bytes": (
-                20 * gigabyte if import_row["kind"] == "unique_build" else 0
-            ),
+            "physical_net_new_bytes": (20 * gigabyte if import_row["kind"] == "unique_build" else 0),
             "logical_net_new_bytes": 10_000_000,
         }
         for import_row in imports
@@ -6344,29 +6009,29 @@ def _example_resource_telemetry(
         "contention_ended_at": _timestamp_text(contention_ended_at),
         "config_start": _example_resource_config(contention_started_at, gigabyte, config_revision_sha256),
         "config_end": _example_resource_config(contention_ended_at, gigabyte, config_revision_sha256),
-        "baseline": _example_resource_baseline(
-            contention_started_at, gigabyte, write_epoch_sha256, wal_epoch_sha256
+        "baseline": _example_resource_baseline(contention_started_at, gigabyte, write_epoch_sha256, wal_epoch_sha256),
+        "intervals": _example_resource_intervals(
+            contention_started_at, gigabyte, config_revision_sha256, write_epoch_sha256, wal_epoch_sha256
         ),
-        "intervals": _example_resource_intervals(contention_started_at, gigabyte, config_revision_sha256, write_epoch_sha256, wal_epoch_sha256),
         "scratch_cleanup_events": cleanup_events,
         "checkpoint_events": checkpoint_events,
         "autovacuum_events": autovacuum_events,
         "event_counters_start": _example_event_counters(
-            contention_started_at, checkpoint_epoch_sha256, 100,
-            autovacuum_epoch_sha256, 200,
+            contention_started_at,
+            checkpoint_epoch_sha256,
+            100,
+            autovacuum_epoch_sha256,
+            200,
         ),
         "event_counters_end": _example_event_counters(
-            contention_ended_at, checkpoint_epoch_sha256, 106,
-            autovacuum_epoch_sha256, 208,
+            contention_ended_at,
+            checkpoint_epoch_sha256,
+            106,
+            autovacuum_epoch_sha256,
+            208,
         ),
         "storage_endpoint": _example_storage_endpoint(contention_ended_at, gigabyte),
-        "preexisting_layouts": [
-            {
-                "physical_layout_id_sha256": _synthetic_digest(
-                    "synthetic-preexisting-layout"
-                )
-            }
-        ],
+        "preexisting_layouts": [{"physical_layout_id_sha256": _synthetic_digest("synthetic-preexisting-layout")}],
         "storage_deltas": _example_storage_deltas(imports, gigabyte),
         "gc_cycles": _example_gc_cycles(
             contention_started_at,
@@ -6465,9 +6130,7 @@ def _example_resource_observation(
         "contention_started_at": _timestamp_text(contention_started_at),
         "contention_ended_at": _timestamp_text(contention_ended_at),
         "storage_measured_at": _timestamp_text(contention_ended_at),
-        "gc_started_at": _timestamp_text(
-            contention_started_at - timedelta(hours=24)
-        ),
+        "gc_started_at": _timestamp_text(contention_started_at - timedelta(hours=24)),
         "gc_ended_at": _timestamp_text(contention_started_at),
     }
 
@@ -6659,16 +6322,10 @@ def example_measurement() -> dict[str, Any]:
             "peak_audit_events": peak_audit_events,
             **http_rows,
         },
-        "resource_telemetry": _example_resource_telemetry(
-            contention_started_at, contention_run_id, imports, gigabyte
-        ),
-        "resource_observation": _example_resource_observation(
-            contention_started_at, contention_run_id
-        ),
+        "resource_telemetry": _example_resource_telemetry(contention_started_at, contention_run_id, imports, gigabyte),
+        "resource_observation": _example_resource_observation(contention_started_at, contention_run_id),
         **_example_import_capacity_sections(),
-        **_example_contention_capacity_sections(
-            peak_windows, concurrent_builds, gigabyte
-        ),
+        **_example_contention_capacity_sections(peak_windows, concurrent_builds, gigabyte),
         "postgresql": _example_postgresql(
             gigabyte,
             contention_run_id,
@@ -6709,7 +6366,7 @@ def parse_measurement_bytes(payload: bytes) -> Any:
     try:
         text = payload.decode("utf-8")
     except UnicodeDecodeError:
-        raise EvidenceError("invalid_encoding")
+        raise EvidenceError("invalid_encoding") from None
     try:
         return json.loads(
             text,
@@ -6719,9 +6376,9 @@ def parse_measurement_bytes(payload: bytes) -> Any:
             object_pairs_hook=_strict_object,
         )
     except _DuplicateFieldError:
-        raise EvidenceError("duplicate_field")
-    except (ValueError, RecursionError):
-        raise EvidenceError("invalid_json")
+        raise EvidenceError("duplicate_field") from None
+    except ValueError, RecursionError:
+        raise EvidenceError("invalid_json") from None
 
 
 def load_measurement(path: str) -> Any:
@@ -6734,7 +6391,7 @@ def load_measurement(path: str) -> Any:
             with Path(path).open("rb") as input_file:
                 payload = input_file.read(MAX_INPUT_BYTES + 1)
     except OSError:
-        raise EvidenceError("input_unreadable")
+        raise EvidenceError("input_unreadable") from None
     return parse_measurement_bytes(payload)
 
 
@@ -6765,7 +6422,7 @@ def _write_json(value: Mapping[str, Any], destination: str, *, pretty: bool) -> 
     except OSError:
         with suppress(OSError):
             temporary.unlink()
-        raise EvidenceError("output_unwritable")
+        raise EvidenceError("output_unwritable") from None
 
 
 class RedactedArgumentParser(argparse.ArgumentParser):
@@ -6782,7 +6439,7 @@ def _positive_target(value: str) -> int:
     try:
         target = int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError("invalid")
+        raise argparse.ArgumentTypeError("invalid") from None
     if target < 1:
         raise argparse.ArgumentTypeError("invalid")
     return target
@@ -6813,7 +6470,7 @@ def _read_trust_config_bytes(path: Path, expected_owner_uid: int) -> bytes:
     except EvidenceError:
         raise
     except OSError:
-        raise EvidenceError("receipt_trust_unavailable")
+        raise EvidenceError("receipt_trust_unavailable") from None
     finally:
         if descriptor is not None:
             with suppress(OSError):
@@ -6859,12 +6516,8 @@ def _trust_from_config_object(config_value: Any) -> ReceiptTrust:
             f"{path}.api_evidence_public_key_hex",
         )
     api_evidence_key_id = config["api_evidence_key_id"]
-    if not isinstance(api_evidence_key_id, str) or not _API_KEY_ID_RE.fullmatch(
-        api_evidence_key_id
-    ):
-        raise EvidenceError(
-            "invalid_trust_configuration", f"{path}.api_evidence_key_id"
-        )
+    if not isinstance(api_evidence_key_id, str) or not _API_KEY_ID_RE.fullmatch(api_evidence_key_id):
+        raise EvidenceError("invalid_trust_configuration", f"{path}.api_evidence_key_id")
     return _validate_trust(
         ReceiptTrust(
             key_id=_identifier(config, "key_id", path),
@@ -6884,7 +6537,7 @@ def _load_trust_config(path: Path, expected_owner_uid: int) -> ReceiptTrust:
     try:
         parsed = parse_measurement_bytes(payload)
     except EvidenceError as exc:
-        raise EvidenceError("invalid_trust_configuration", exc.field)
+        raise EvidenceError("invalid_trust_configuration", exc.field) from None
     return _trust_from_config_object(parsed)
 
 
@@ -6900,12 +6553,8 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser = RedactedArgumentParser(
         description="Evaluate independently verifiable PTG2 V3 capacity evidence.",
     )
-    parser.add_argument(
-        "measurement", nargs="?", help="JSON record path, or - for stdin"
-    )
-    parser.add_argument(
-        "--input", dest="input_path", help="JSON record path, or - for stdin"
-    )
+    parser.add_argument("measurement", nargs="?", help="JSON record path, or - for stdin")
+    parser.add_argument("--input", dest="input_path", help="JSON record path, or - for stdin")
     parser.add_argument("--output", default="-", help="Report path, or - for stdout")
     parser.add_argument(
         "--target-logical-imports-per-month",

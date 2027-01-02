@@ -7,6 +7,7 @@ import hashlib
 import re
 import subprocess
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -541,84 +542,101 @@ def _huge_file_growth_issues(
 _RUST_CFG_TEST = re.compile(r"^\s*#\[\s*cfg\s*\(\s*(?:test|all\s*\(\s*test\s*,[^)]*\))\s*\)\s*\]\s*(.*)$")
 _RUST_ATTRIBUTE = re.compile(r"^\s*#\[.*\]\s*$")
 _RUST_MODULE = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+[A-Za-z_]\w*\b")
+_RUST_RAW_STRING_START = re.compile(r'(?:br|cr|r)(#*)"')
+_RUST_CHAR_LITERAL = re.compile(r"(?:b)?'(?:\\.|[^'\\])+'")
+
+
+@dataclass
+class _RustBraceState:
+    block_comment_depth: int = 0
+    string_terminator: str | None = None
+    is_escaped: bool = False
+    is_raw_string: bool = False
+
+
+def _step_raw_string(line: str, index: int, terminator: str, state: _RustBraceState) -> int:
+    end_index = line.find(terminator, index)
+    if end_index < 0:
+        return len(line)
+    state.string_terminator = None
+    state.is_raw_string = False
+    return end_index + len(terminator)
+
+
+def _step_quoted_string(line: str, index: int, state: _RustBraceState) -> int:
+    character = line[index]
+    if state.is_escaped:
+        state.is_escaped = False
+    elif character == "\\":
+        state.is_escaped = True
+    elif character == state.string_terminator:
+        state.string_terminator = None
+    return index + 1
+
+
+def _step_block_comment(line: str, index: int, state: _RustBraceState) -> int:
+    if line.startswith("/*", index):
+        state.block_comment_depth += 1
+        return index + 2
+    if line.startswith("*/", index):
+        state.block_comment_depth -= 1
+        return index + 2
+    return index + 1
+
+
+def _step_normal_code(line: str, index: int, state: _RustBraceState) -> tuple[int, int]:
+    if line.startswith("//", index):
+        return len(line), 0
+    if line.startswith("/*", index):
+        state.block_comment_depth = 1
+        return index + 2, 0
+    raw_match = _RUST_RAW_STRING_START.match(line, index)
+    if raw_match:
+        state.string_terminator = f'"{raw_match.group(1)}'
+        state.is_raw_string = True
+        return raw_match.end(), 0
+    if line.startswith(('b"', 'c"'), index):
+        state.string_terminator = '"'
+        state.is_raw_string = False
+        state.is_escaped = False
+        return index + 2, 0
+    if line[index] == '"':
+        state.string_terminator = '"'
+        state.is_raw_string = False
+        state.is_escaped = False
+        return index + 1, 0
+    character_match = _RUST_CHAR_LITERAL.match(line, index)
+    if character_match:
+        return character_match.end(), 0
+    if line[index] == "{":
+        return index + 1, 1
+    if line[index] == "}":
+        return index + 1, -1
+    return index + 1, 0
+
+
+def _rust_line_brace_delta(line: str, state: _RustBraceState) -> int:
+    delta = 0
+    index = 0
+    while index < len(line):
+        if state.string_terminator is not None:
+            if state.is_raw_string:
+                index = _step_raw_string(line, index, state.string_terminator, state)
+            else:
+                index = _step_quoted_string(line, index, state)
+            continue
+        if state.block_comment_depth:
+            index = _step_block_comment(line, index, state)
+            continue
+        index, brace_delta = _step_normal_code(line, index, state)
+        delta += brace_delta
+    return delta
 
 
 def _rust_brace_deltas(lines: list[str]) -> list[int]:
     """Count structural braces while ignoring Rust comments and literals."""
-    deltas: list[int] = []
-    block_comment_depth = 0
-    string_terminator: str | None = None
-    escaped = False
-    raw_string = False
-    for line in lines:
-        delta = 0
-        index = 0
-        while index < len(line):
-            if string_terminator is not None:
-                if raw_string:
-                    end_index = line.find(string_terminator, index)
-                    if end_index < 0:
-                        index = len(line)
-                        continue
-                    index = end_index + len(string_terminator)
-                    string_terminator = None
-                    raw_string = False
-                    continue
-                character = line[index]
-                index += 1
-                if escaped:
-                    escaped = False
-                elif character == "\\":
-                    escaped = True
-                elif character == string_terminator:
-                    string_terminator = None
-                continue
-            if block_comment_depth:
-                if line.startswith("/*", index):
-                    block_comment_depth += 1
-                    index += 2
-                elif line.startswith("*/", index):
-                    block_comment_depth -= 1
-                    index += 2
-                else:
-                    index += 1
-                continue
-            if line.startswith("//", index):
-                break
-            if line.startswith("/*", index):
-                block_comment_depth = 1
-                index += 2
-                continue
-            raw_match = re.match(r"(?:br|cr|r)(#*)\"", line[index:])
-            if raw_match:
-                hashes = raw_match.group(1)
-                string_terminator = f'"{hashes}'
-                raw_string = True
-                index += raw_match.end()
-                continue
-            if line.startswith(('b"', 'c"'), index):
-                string_terminator = '"'
-                raw_string = False
-                escaped = False
-                index += 2
-                continue
-            if line[index] == '"':
-                string_terminator = '"'
-                raw_string = False
-                escaped = False
-                index += 1
-                continue
-            character_match = re.match(r"(?:b)?'(?:\\.|[^'\\])+'", line[index:])
-            if character_match:
-                index += character_match.end()
-                continue
-            if line[index] == "{":
-                delta += 1
-            elif line[index] == "}":
-                delta -= 1
-            index += 1
-        deltas.append(delta)
-    return deltas
+    state = _RustBraceState()
+    return [_rust_line_brace_delta(line, state) for line in lines]
 
 
 def _rust_test_module_ranges(lines: list[str]) -> list[tuple[int, int]]:

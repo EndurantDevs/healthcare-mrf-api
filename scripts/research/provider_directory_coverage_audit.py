@@ -26,6 +26,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -37,7 +38,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from process import provider_directory_profile as profile_artifact
-
 
 IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 PROVIDER_DIRECTORY_RESOURCE_TABLES = (
@@ -210,15 +210,10 @@ def _markdown_cell(value: Any) -> str:
 
 
 def _credential_market_counts(item: dict[str, Any]) -> dict[str, int]:
-    return {
-        field: _int(item.get(field))
-        for field in PROVIDER_DIRECTORY_MARKET_COUNT_FIELDS
-    }
+    return {field: _int(item.get(field)) for field in PROVIDER_DIRECTORY_MARKET_COUNT_FIELDS}
 
 
-def _credential_source_sample(
-    item: dict[str, Any], *, payer_label: str, api_base: str | None
-) -> dict[str, Any]:
+def _credential_source_sample(item: dict[str, Any], *, payer_label: str, api_base: str | None) -> dict[str, Any]:
     sample_record_dict = {
         "source_id": item.get("source_id"),
         "org_name": item.get("org_name"),
@@ -289,21 +284,14 @@ def _provider_directory_projection_gap_reason(resource_record: dict[str, Any]) -
         resource_record.get("affiliation_projectable_location_refs")
     ):
         return "linked_location_projection_pending"
-    if (
-        _int(resource_record.get("role_healthcare_service_projectable_location_refs"))
-        or _int(
-            resource_record.get(
-                "affiliation_healthcare_service_projectable_location_refs"
-            )
-        )
+    if _int(resource_record.get("role_healthcare_service_projectable_location_refs")) or _int(
+        resource_record.get("affiliation_healthcare_service_projectable_location_refs")
     ):
         return "linked_healthcare_service_location_projection_pending"
     direct_location_refs = _int(resource_record.get("role_location_refs")) + _int(
         resource_record.get("affiliation_location_refs")
     )
-    service_location_refs = _int(
-        resource_record.get("role_healthcare_service_location_refs")
-    ) + _int(
+    service_location_refs = _int(resource_record.get("role_healthcare_service_location_refs")) + _int(
         resource_record.get("affiliation_healthcare_service_location_refs")
     )
     if not direct_location_refs and not service_location_refs:
@@ -311,9 +299,7 @@ def _provider_directory_projection_gap_reason(resource_record: dict[str, Any]) -
     direct_matching_refs = _int(resource_record.get("role_matching_location_refs")) + _int(
         resource_record.get("affiliation_matching_location_refs")
     )
-    service_matching_refs = _int(
-        resource_record.get("role_healthcare_service_matching_location_refs")
-    ) + _int(
+    service_matching_refs = _int(resource_record.get("role_healthcare_service_matching_location_refs")) + _int(
         resource_record.get("affiliation_healthcare_service_matching_location_refs")
     )
     if not direct_matching_refs and not service_matching_refs:
@@ -346,9 +332,7 @@ def _canonical_base(api_base: Any) -> str | None:
     parsed = urllib.parse.urlsplit(text)
     if not parsed.scheme or not parsed.netloc:
         return text.rstrip("/")
-    return urllib.parse.urlunsplit(
-        (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", "")
-    )
+    return urllib.parse.urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", ""))
 
 
 def _host_from_base(api_base: Any) -> str:
@@ -365,19 +349,19 @@ def _source_row_metadata(row: dict[str, Any]) -> dict[str, Any]:
     return _json_object(row.get("metadata_json"))
 
 
-RETEST_RECOVERABLE_SOURCE_STATUSES = frozenset({
-    "",
-    "auth_required",
-    "catalog_in_development",
-    "catalog_public",
-    "valid",
-    "valid_non_fhir",
-})
+RETEST_RECOVERABLE_SOURCE_STATUSES = frozenset(
+    {
+        "",
+        "auth_required",
+        "catalog_in_development",
+        "catalog_public",
+        "valid",
+        "valid_non_fhir",
+    }
+)
 RETEST_IMPORTABLE_CLASSIFICATIONS = frozenset({"valid", "valid_non_fhir"})
 RETEST_CREDENTIAL_CLASSIFICATIONS = frozenset({"auth_required"})
-RETEST_CHECKED_CLASSIFICATIONS = (
-    RETEST_IMPORTABLE_CLASSIFICATIONS | RETEST_CREDENTIAL_CLASSIFICATIONS
-)
+RETEST_CHECKED_CLASSIFICATIONS = RETEST_IMPORTABLE_CLASSIFICATIONS | RETEST_CREDENTIAL_CLASSIFICATIONS
 
 
 def _empty_retest_source_indexes() -> dict[str, dict[Any, list[dict[str, Any]]]]:
@@ -405,12 +389,8 @@ def _index_retest_source(
     source_record_dict: dict[str, Any],
 ) -> None:
     metadata = _source_row_metadata(source_record_dict)
-    source_base = _canonical_base(
-        source_record_dict.get("canonical_api_base") or source_record_dict.get("api_base")
-    )
-    validation_status = (
-        _clean_text(source_record_dict.get("last_validated_status")) or ""
-    ).lower()
+    source_base = _canonical_base(source_record_dict.get("canonical_api_base") or source_record_dict.get("api_base"))
+    validation_status = (_clean_text(source_record_dict.get("last_validated_status")) or "").lower()
     org_key = _name_key(source_record_dict.get("org_name"))
     if org_key and metadata.get("provider_directory_blocked"):
         indexes["blocked_by_org"].setdefault(org_key, []).append(source_record_dict)
@@ -424,19 +404,14 @@ def _index_retest_source(
         base = _canonical_base(raw_base)
         if base:
             indexes["current_by_base"].setdefault(base, []).append(source_record_dict)
-    confirmed_base = _canonical_base(
-        metadata.get("provider_directory_confirmed_base") or source_base
-    )
+    confirmed_base = _canonical_base(metadata.get("provider_directory_confirmed_base") or source_base)
     redirect_candidates = [
-        metadata.get("provider_directory_previous_api_base")
-        or metadata.get("resolved_api_base_from"),
+        metadata.get("provider_directory_previous_api_base") or metadata.get("resolved_api_base_from"),
         *_list(metadata.get("provider_directory_equivalent_api_bases")),
         *_list(metadata.get("provider_directory_replaces_stale_generic_api_bases")),
     ]
     for raw_base in redirect_candidates:
-        _append_retest_redirected_base(
-            indexes["redirected_by_base"], source_record_dict, raw_base, confirmed_base
-        )
+        _append_retest_redirected_base(indexes["redirected_by_base"], source_record_dict, raw_base, confirmed_base)
 
 
 def _retest_source_indexes(
@@ -481,18 +456,12 @@ def _is_recovered_unchecked_retest(
     base: str | None,
     indexes: dict[str, dict[Any, list[dict[str, Any]]]],
 ) -> bool:
-    if base and (
-        base in indexes["current_by_base"] or base in indexes["redirected_by_base"]
-    ):
+    if base and (base in indexes["current_by_base"] or base in indexes["redirected_by_base"]):
         return True
     org_key = _name_key(retest_result.get("org_name"))
     if org_key in indexes["current_by_org"]:
         return True
-    return bool(
-        not base
-        and classification == "no_api"
-        and org_key in indexes["blocked_by_org"]
-    )
+    return bool(not base and classification == "no_api" and org_key in indexes["blocked_by_org"])
 
 
 def _append_unique_retest_sample(samples: list[Any], sample: Any, sample_limit: int) -> None:
@@ -539,12 +508,8 @@ def _record_unchecked_retest_result(
         cluster["sample_payers"].append(payer_label)
     sample_api_base = base or retest_result.get("api_base")
     if sample_api_base:
-        _append_unique_retest_sample(
-            cluster["sample_api_bases"], sample_api_base, sample_limit
-        )
-    _append_unique_retest_sample(
-        cluster["sample_status_codes"], retest_result.get("status_code"), sample_limit
-    )
+        _append_unique_retest_sample(cluster["sample_api_bases"], sample_api_base, sample_limit)
+    _append_unique_retest_sample(cluster["sample_status_codes"], retest_result.get("status_code"), sample_limit)
 
 
 def _record_checked_retest_result(
@@ -558,11 +523,7 @@ def _record_checked_retest_result(
     state["checked_count"] += 1
     classification_counts = state["classification_counts"]
     classification_counts[classification] = classification_counts.get(classification, 0) + 1
-    category = (
-        "credential_gated"
-        if classification in RETEST_CREDENTIAL_CLASSIFICATIONS
-        else "importable"
-    )
+    category = "credential_gated" if classification in RETEST_CREDENTIAL_CLASSIFICATIONS else "importable"
     state["coverage_by_category"][f"{category}_checked_result_count"] += 1
     if base and base in indexes["current_by_base"]:
         state["coverage_by_status"]["covered_current_base"] += 1
@@ -580,8 +541,7 @@ def _record_checked_retest_result(
                     "api_base": base,
                     "covered_by_source_id": redirected_source.get("source_id"),
                     "covered_by_api_base": _canonical_base(
-                        redirected_source.get("canonical_api_base")
-                        or redirected_source.get("api_base")
+                        redirected_source.get("canonical_api_base") or redirected_source.get("api_base")
                     ),
                 }
             )
@@ -616,8 +576,7 @@ def _retest_coverage_report(
         "classification_counts": state["classification_counts"],
         **coverage_by_status,
         **state["coverage_by_category"],
-        "covered_count": coverage_by_status["covered_current_base"]
-        + coverage_by_status["covered_by_redirect"],
+        "covered_count": coverage_by_status["covered_current_base"] + coverage_by_status["covered_by_redirect"],
         "missing_result_count": coverage_by_status["missing"],
         "missing_samples": state["missing_samples"],
         "redirected_samples": state["redirected_samples"],
@@ -642,11 +601,7 @@ def _source_catalog_retest_coverage(
     sample_limit: int,
 ) -> dict[str, Any]:
     """Compare retest outcomes with current catalog source identities."""
-    retest_results = (
-        retest_payload.get("results")
-        if isinstance(retest_payload, dict)
-        else retest_payload
-    )
+    retest_results = retest_payload.get("results") if isinstance(retest_payload, dict) else retest_payload
     if not isinstance(retest_results, list):
         return {"available": False, "reason": "invalid retest results payload", "missing_result_count": 0}
     indexes = _retest_source_indexes(source_rows)
@@ -659,14 +614,11 @@ def _source_catalog_retest_coverage(
         if base:
             state["unique_bases"].add(base)
         if classification not in RETEST_CHECKED_CLASSIFICATIONS:
-            _record_unchecked_retest_result(
-                retest_result, classification, base, indexes, state, sample_limit
-            )
+            _record_unchecked_retest_result(retest_result, classification, base, indexes, state, sample_limit)
         else:
-            _record_checked_retest_result(
-                retest_result, classification, base, indexes, state, sample_limit
-            )
+            _record_checked_retest_result(retest_result, classification, base, indexes, state, sample_limit)
     return _retest_coverage_report(retest_payload, state, sample_limit)
+
 
 async def _source_catalog_retest_coverage_from_path(
     conn: asyncpg.Connection,
@@ -710,7 +662,7 @@ def _load_credentials_config(*, credential_config_file: str | None = None) -> tu
             decoded_config = json.loads(Path(override_path).read_text(encoding="utf-8"))
             if isinstance(decoded_config, dict):
                 return decoded_config, "argument_file"
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except OSError, UnicodeDecodeError, json.JSONDecodeError:
             return {}, "argument_file_invalid"
         return {}, "argument_file_invalid"
     path = _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_FILE_ENV))
@@ -723,7 +675,7 @@ def _load_credentials_config(*, credential_config_file: str | None = None) -> tu
                 is_path_invalid = not credential_config_by_scope
             else:
                 is_path_invalid = True
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except OSError, UnicodeDecodeError, json.JSONDecodeError:
             is_path_invalid = True
     raw = _clean_text(os.getenv(PROVIDER_DIRECTORY_CREDENTIALS_JSON_ENV))
     is_raw_invalid = False
@@ -794,9 +746,7 @@ def _merge_matching_credential_section(
     match_value: str | None,
     key_normalizer: Any,
 ) -> dict[str, Any]:
-    overlay, matched_value = _credential_section_match(
-        source_configs, section_names, match_value, key_normalizer
-    )
+    overlay, matched_value = _credential_section_match(source_configs, section_names, match_value, key_normalizer)
     if not overlay or matched_value is None:
         return credential_spec
     return _merge_credential_spec(
@@ -814,9 +764,7 @@ def _credential_spec_for_source(
     if not source_configs:
         return {}
     credential_spec_dict: dict[str, Any] = {}
-    defaults = _mapping(
-        source_configs.get("defaults") or source_configs.get("default")
-    )
+    defaults = _mapping(source_configs.get("defaults") or source_configs.get("default"))
     if defaults:
         credential_spec_dict = _merge_credential_spec(
             credential_spec_dict,
@@ -1066,21 +1014,11 @@ async def _source_summary(conn: asyncpg.Connection, schema: str) -> dict[str, An
     source_summary = await _fetch_mapping(conn, _source_summary_sql(schema))
     source_count = _int(source_summary.get("source_count"))
     source_summary["available"] = True
-    source_summary["api_base_pct"] = _pct(
-        _int(source_summary.get("api_base_count")), source_count
-    )
-    source_summary["live_valid_pct"] = _pct(
-        _int(source_summary.get("live_valid_count")), source_count
-    )
-    source_summary["auth_required_pct"] = _pct(
-        _int(source_summary.get("live_auth_required_count")), source_count
-    )
-    source_summary["timeout_pct"] = _pct(
-        _int(source_summary.get("live_timeout_count")), source_count
-    )
-    source_summary["valid_non_fhir_pct"] = _pct(
-        _int(source_summary.get("live_valid_non_fhir_count")), source_count
-    )
+    source_summary["api_base_pct"] = _pct(_int(source_summary.get("api_base_count")), source_count)
+    source_summary["live_valid_pct"] = _pct(_int(source_summary.get("live_valid_count")), source_count)
+    source_summary["auth_required_pct"] = _pct(_int(source_summary.get("live_auth_required_count")), source_count)
+    source_summary["timeout_pct"] = _pct(_int(source_summary.get("live_timeout_count")), source_count)
+    source_summary["valid_non_fhir_pct"] = _pct(_int(source_summary.get("live_valid_non_fhir_count")), source_count)
     return source_summary
 
 
@@ -1170,12 +1108,9 @@ async def _probe_timeout_summary(
     return {
         "available": True,
         "timeout_source_count": sum(
-            _int(timeout_group_dict.get("source_count"))
-            for timeout_group_dict in timeout_groups
+            _int(timeout_group_dict.get("source_count")) for timeout_group_dict in timeout_groups
         ),
-        "host_count": len(
-            {timeout_group_dict.get("source_host") for timeout_group_dict in timeout_groups}
-        ),
+        "host_count": len({timeout_group_dict.get("source_host") for timeout_group_dict in timeout_groups}),
         "group_count": len(timeout_groups),
         "groups": timeout_groups,
     }
@@ -1325,9 +1260,7 @@ def _credential_api_base_target_record(api_base: str) -> dict[str, Any]:
     }
 
 
-def _increment_credential_market_counts(
-    bucket: dict[str, Any], source_record_dict: dict[str, Any]
-) -> None:
+def _increment_credential_market_counts(bucket: dict[str, Any], source_record_dict: dict[str, Any]) -> None:
     market_fields = (
         "is_medicare_advantage",
         "is_medicaid_mco",
@@ -1394,9 +1327,7 @@ def _credential_group_and_target(
     api_base_target = None
     if api_base:
         group["_api_bases_seen"].add(api_base)
-        api_base_target = group["_api_base_targets"].setdefault(
-            api_base, _credential_api_base_target_record(api_base)
-        )
+        api_base_target = group["_api_base_targets"].setdefault(api_base, _credential_api_base_target_record(api_base))
         _record_credential_bucket_source(
             api_base_target,
             source_record_dict,
@@ -1419,14 +1350,10 @@ def _record_credential_source_samples(
 ) -> None:
     _append_unique_source_sample(group["sample_sources"], source_sample, limit=sample_limit)
     if api_base_target is not None:
-        _append_unique_source_sample(
-            api_base_target["sample_sources"], source_sample, limit=sample_limit
-        )
+        _append_unique_source_sample(api_base_target["sample_sources"], source_sample, limit=sample_limit)
     if not is_endpoint_discovery_needed:
         return
-    _append_unique_source_sample(
-        group["sample_endpoint_discovery_sources"], source_sample, limit=sample_limit
-    )
+    _append_unique_source_sample(group["sample_endpoint_discovery_sources"], source_sample, limit=sample_limit)
     if api_base_target is not None:
         _append_unique_source_sample(
             api_base_target["sample_endpoint_discovery_sources"],
@@ -1447,9 +1374,7 @@ def _append_missing_credential_samples(
         return
     if len(bucket["sample_missing_credential_payers"]) < sample_limit:
         bucket["sample_missing_credential_payers"].append(payer_label or source_id)
-    _append_unique_source_sample(
-        bucket["sample_missing_credential_sources"], source_sample, limit=sample_limit
-    )
+    _append_unique_source_sample(bucket["sample_missing_credential_sources"], source_sample, limit=sample_limit)
 
 
 def _record_missing_credential_config(
@@ -1488,13 +1413,14 @@ def _append_missing_secret_samples(
     if bucket is None:
         return
     for env_name in missing_env_refs:
-        if len(bucket["sample_missing_secret_env_vars"]) < sample_limit and env_name not in bucket["sample_missing_secret_env_vars"]:
+        if (
+            len(bucket["sample_missing_secret_env_vars"]) < sample_limit
+            and env_name not in bucket["sample_missing_secret_env_vars"]
+        ):
             bucket["sample_missing_secret_env_vars"].append(env_name)
     if len(bucket["sample_missing_secret_payers"]) < sample_limit:
         bucket["sample_missing_secret_payers"].append(payer_label or source_id)
-    _append_unique_source_sample(
-        bucket["sample_missing_secret_sources"], source_sample, limit=sample_limit
-    )
+    _append_unique_source_sample(bucket["sample_missing_secret_sources"], source_sample, limit=sample_limit)
 
 
 def _record_configured_credential(
@@ -1550,9 +1476,7 @@ def _record_credential_backlog_source(
         )
         if part
     )
-    api_base = _canonical_base(
-        source_record_dict.get("canonical_api_base") or source_record_dict.get("api_base")
-    )
+    api_base = _canonical_base(source_record_dict.get("canonical_api_base") or source_record_dict.get("api_base"))
     is_endpoint_discovery_needed = _is_credential_backlog_endpoint_discovery_needed(
         source_record_dict, api_base=api_base
     )
@@ -1665,9 +1589,7 @@ async def _credential_onboarding_backlog(
     if not await _has_relation(conn, schema, "provider_directory_source"):
         return {"available": False, "blocked_source_count": 0, "groups": []}
     backlog_rows = await conn.fetch(_credential_backlog_sql(schema))
-    credentials_config, config_source = _load_credentials_config(
-        credential_config_file=credential_config_file
-    )
+    credentials_config, config_source = _load_credentials_config(credential_config_file=credential_config_file)
     state_dict = {
         "groups_by_key": {},
         "configured_source_count": 0,
@@ -1677,71 +1599,65 @@ async def _credential_onboarding_backlog(
         "missing_secret_env_vars": set(),
     }
     for backlog_row in backlog_rows:
-        _record_credential_backlog_source(
-            state_dict, dict(backlog_row), credentials_config, sample_limit=sample_limit
-        )
-    return _credential_backlog_report(
-        backlog_rows, credentials_config, config_source, state_dict
-    )
+        _record_credential_backlog_source(state_dict, dict(backlog_row), credentials_config, sample_limit=sample_limit)
+    return _credential_backlog_report(backlog_rows, credentials_config, config_source, state_dict)
+
 
 def _suggested_credential_rule(source_host: str | None) -> dict[str, Any] | None:
     if source_host and source_host != "(missing host)":
         return {
-                "section": "hosts",
-                "key": source_host,
-                "template": {
-                    "oauth2": {
-                        "token_url": "env:PROVIDER_DIRECTORY_TOKEN_URL",
-                        "client_id": "env:PROVIDER_DIRECTORY_CLIENT_ID",
-                        "client_secret": "env:PROVIDER_DIRECTORY_CLIENT_SECRET",
-                        "scope": "system/*.read",
-                        "auth": "basic",
-                    }
-                },
-            }
+            "section": "hosts",
+            "key": source_host,
+            "template": {
+                "oauth2": {
+                    "token_url": "env:PROVIDER_DIRECTORY_TOKEN_URL",
+                    "client_id": "env:PROVIDER_DIRECTORY_CLIENT_ID",
+                    "client_secret": "env:PROVIDER_DIRECTORY_CLIENT_SECRET",
+                    "scope": "system/*.read",
+                    "auth": "basic",
+                }
+            },
+        }
     return None
 
 
 def _credential_backlog_group_export(group: dict[str, Any]) -> dict[str, Any]:
     source_host = _clean_text(group.get("source_host"))
     return {
-                "host": source_host,
-                "source_host": source_host,
-                "probe_status": group.get("probe_status"),
-                "auth_type": group.get("auth_type"),
-                "reason": group.get("reason"),
-                "source_count": group.get("source_count"),
-                "credential_configured_source_count": group.get("credential_configured_source_count"),
-                "credential_config_missing_source_count": group.get("credential_config_missing_source_count"),
-                "credential_secret_ready_source_count": group.get("credential_secret_ready_source_count"),
-                "credential_secret_missing_source_count": group.get("credential_secret_missing_source_count"),
-                "credential_rule_candidate_source_count": group.get("credential_rule_candidate_source_count"),
-                "endpoint_discovery_needed_source_count": group.get("endpoint_discovery_needed_source_count"),
-                **_credential_market_counts(group),
-                "sample_payers": _list(group.get("sample_payers")),
-                "sample_missing_credential_payers": _list(group.get("sample_missing_credential_payers")),
-                "sample_missing_secret_payers": _list(group.get("sample_missing_secret_payers")),
-                "sample_missing_secret_env_vars": _list(group.get("sample_missing_secret_env_vars")),
-                "sample_source_ids": _list(group.get("sample_source_ids")),
-                "sample_api_bases": _list(group.get("sample_api_bases")),
-                "sample_sources": _list(group.get("sample_sources")),
-                "sample_missing_credential_sources": _list(group.get("sample_missing_credential_sources")),
-                "sample_missing_secret_sources": _list(group.get("sample_missing_secret_sources")),
-                "sample_endpoint_discovery_sources": _list(group.get("sample_endpoint_discovery_sources")),
-                "api_base_count": group.get("api_base_count"),
-                "sample_api_base_count": group.get("sample_api_base_count"),
-                "api_base_sample_complete": group.get("api_base_sample_complete"),
-                "suggested_credential_rule": _suggested_credential_rule(source_host),
-            }
+        "host": source_host,
+        "source_host": source_host,
+        "probe_status": group.get("probe_status"),
+        "auth_type": group.get("auth_type"),
+        "reason": group.get("reason"),
+        "source_count": group.get("source_count"),
+        "credential_configured_source_count": group.get("credential_configured_source_count"),
+        "credential_config_missing_source_count": group.get("credential_config_missing_source_count"),
+        "credential_secret_ready_source_count": group.get("credential_secret_ready_source_count"),
+        "credential_secret_missing_source_count": group.get("credential_secret_missing_source_count"),
+        "credential_rule_candidate_source_count": group.get("credential_rule_candidate_source_count"),
+        "endpoint_discovery_needed_source_count": group.get("endpoint_discovery_needed_source_count"),
+        **_credential_market_counts(group),
+        "sample_payers": _list(group.get("sample_payers")),
+        "sample_missing_credential_payers": _list(group.get("sample_missing_credential_payers")),
+        "sample_missing_secret_payers": _list(group.get("sample_missing_secret_payers")),
+        "sample_missing_secret_env_vars": _list(group.get("sample_missing_secret_env_vars")),
+        "sample_source_ids": _list(group.get("sample_source_ids")),
+        "sample_api_bases": _list(group.get("sample_api_bases")),
+        "sample_sources": _list(group.get("sample_sources")),
+        "sample_missing_credential_sources": _list(group.get("sample_missing_credential_sources")),
+        "sample_missing_secret_sources": _list(group.get("sample_missing_secret_sources")),
+        "sample_endpoint_discovery_sources": _list(group.get("sample_endpoint_discovery_sources")),
+        "api_base_count": group.get("api_base_count"),
+        "sample_api_base_count": group.get("sample_api_base_count"),
+        "api_base_sample_complete": group.get("api_base_sample_complete"),
+        "suggested_credential_rule": _suggested_credential_rule(source_host),
+    }
 
 
 def _credential_backlog_export(report: dict[str, Any]) -> dict[str, Any]:
     """Normalize credential backlog groups for JSON export."""
     backlog = report.get("credential_onboarding_backlog") or {}
-    groups = [
-        _credential_backlog_group_export(group)
-        for group in backlog.get("groups") or []
-    ]
+    groups = [_credential_backlog_group_export(group) for group in backlog.get("groups") or []]
     return {
         "generated_at": report.get("generated_at"),
         "schema": report.get("schema"),
@@ -1807,7 +1723,10 @@ def _credential_template_review_reasons(group: dict[str, Any]) -> list[str]:
         reasons.append(
             "Sample API bases or source hosts look like portal/documentation URLs; confirm the real FHIR base before enabling a host-level rule."
         )
-    if api_base_count > 1 or len({urllib.parse.urlsplit(api_base).path.rstrip("/") for api_base in api_bases if api_base}) > 3:
+    if (
+        api_base_count > 1
+        or len({urllib.parse.urlsplit(api_base).path.rstrip("/") for api_base in api_bases if api_base}) > 3
+    ):
         reasons.append(
             "This host has several known or sampled FHIR path variants; verify one host-level credential is valid for every path before enabling."
         )
@@ -1839,9 +1758,7 @@ def _credential_template_api_base_candidates(group: dict[str, Any]) -> list[str]
     return candidates
 
 
-def _credential_template_rule_for_group(
-    group: dict[str, Any], env_prefix: str
-) -> dict[str, Any]:
+def _credential_template_rule_for_group(group: dict[str, Any], env_prefix: str) -> dict[str, Any]:
     credential_rule_dict: dict[str, Any] = {}
     if _needs_credential_template_oauth2(group):
         credential_rule_dict["oauth2"] = {
@@ -2020,31 +1937,31 @@ def _build_credential_api_base_row(
 ) -> dict[str, Any]:
     env_prefix = _credential_api_base_env_prefix(api_base)
     return {
-                    "host": group.get("source_host"),
-                    "source_host": group.get("source_host"),
-                    "probe_status": group.get("probe_status"),
-                    "auth_type": group.get("auth_type"),
-                    "reason": group.get("reason"),
-                    "api_base": api_base,
-                    "source_count": api_base_target.get("source_count"),
-                    "credential_configured_source_count": api_base_target.get("credential_configured_source_count"),
-                    "credential_config_missing_source_count": api_base_target.get("credential_config_missing_source_count"),
-                    "credential_secret_ready_source_count": api_base_target.get("credential_secret_ready_source_count"),
-                    "credential_secret_missing_source_count": api_base_target.get("credential_secret_missing_source_count"),
-                    "credential_rule_candidate_source_count": api_base_target.get("credential_rule_candidate_source_count"),
-                    "endpoint_discovery_needed_source_count": api_base_target.get("endpoint_discovery_needed_source_count"),
-                    **_credential_market_counts(api_base_target),
-                    "sample_payers": _list(api_base_target.get("sample_payers")),
-                    "sample_source_ids": _list(api_base_target.get("sample_source_ids")),
-                    "sample_missing_credential_payers": _list(api_base_target.get("sample_missing_credential_payers")),
-                    "sample_missing_secret_payers": _list(api_base_target.get("sample_missing_secret_payers")),
-                    "sample_missing_secret_env_vars": _list(api_base_target.get("sample_missing_secret_env_vars")),
-                    "sample_sources": _list(api_base_target.get("sample_sources")),
-                    "sample_missing_credential_sources": _list(api_base_target.get("sample_missing_credential_sources")),
-                    "sample_missing_secret_sources": _list(api_base_target.get("sample_missing_secret_sources")),
-                    "sample_endpoint_discovery_sources": _list(api_base_target.get("sample_endpoint_discovery_sources")),
-                    "credential_rule_template": _credential_template_rule_for_group(group, env_prefix),
-                }
+        "host": group.get("source_host"),
+        "source_host": group.get("source_host"),
+        "probe_status": group.get("probe_status"),
+        "auth_type": group.get("auth_type"),
+        "reason": group.get("reason"),
+        "api_base": api_base,
+        "source_count": api_base_target.get("source_count"),
+        "credential_configured_source_count": api_base_target.get("credential_configured_source_count"),
+        "credential_config_missing_source_count": api_base_target.get("credential_config_missing_source_count"),
+        "credential_secret_ready_source_count": api_base_target.get("credential_secret_ready_source_count"),
+        "credential_secret_missing_source_count": api_base_target.get("credential_secret_missing_source_count"),
+        "credential_rule_candidate_source_count": api_base_target.get("credential_rule_candidate_source_count"),
+        "endpoint_discovery_needed_source_count": api_base_target.get("endpoint_discovery_needed_source_count"),
+        **_credential_market_counts(api_base_target),
+        "sample_payers": _list(api_base_target.get("sample_payers")),
+        "sample_source_ids": _list(api_base_target.get("sample_source_ids")),
+        "sample_missing_credential_payers": _list(api_base_target.get("sample_missing_credential_payers")),
+        "sample_missing_secret_payers": _list(api_base_target.get("sample_missing_secret_payers")),
+        "sample_missing_secret_env_vars": _list(api_base_target.get("sample_missing_secret_env_vars")),
+        "sample_sources": _list(api_base_target.get("sample_sources")),
+        "sample_missing_credential_sources": _list(api_base_target.get("sample_missing_credential_sources")),
+        "sample_missing_secret_sources": _list(api_base_target.get("sample_missing_secret_sources")),
+        "sample_endpoint_discovery_sources": _list(api_base_target.get("sample_endpoint_discovery_sources")),
+        "credential_rule_template": _credential_template_rule_for_group(group, env_prefix),
+    }
 
 
 def _credential_api_base_targets_export(report: dict[str, Any]) -> dict[str, Any]:
@@ -2055,9 +1972,7 @@ def _credential_api_base_targets_export(report: dict[str, Any]) -> dict[str, Any
         for api_base_target in group.get("api_base_targets") or []:
             api_base = _clean_text(api_base_target.get("api_base"))
             if api_base:
-                api_base_targets.append(
-                    _build_credential_api_base_row(group, api_base_target, api_base)
-                )
+                api_base_targets.append(_build_credential_api_base_row(group, api_base_target, api_base))
     api_base_targets.sort(
         key=lambda target_record: (
             str(target_record.get("source_host")),
@@ -2158,9 +2073,7 @@ def _credential_priority_group_summary(group: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _accumulate_credential_priority_group(
-    host: dict[str, Any], group: dict[str, Any]
-) -> None:
+def _accumulate_credential_priority_group(host: dict[str, Any], group: dict[str, Any]) -> None:
     for field in _CREDENTIAL_PRIORITY_COUNT_FIELDS:
         host[field] += _int(group.get(field))
     host["api_base_group_count"] += _int(group.get("api_base_count"))
@@ -2177,9 +2090,7 @@ def _accumulate_credential_priority_group(
     host["groups"].append(_credential_priority_group_summary(group))
 
 
-def _finalize_credential_priority_host(
-    host: dict[str, Any], templates_by_host: dict[str, dict[str, Any]]
-) -> None:
+def _finalize_credential_priority_host(host: dict[str, Any], templates_by_host: dict[str, dict[str, Any]]) -> None:
     for field in ("probe_statuses", "auth_types", "reasons"):
         host[field] = sorted(host[field])
     host["market_flag_source_mentions"] = sum(
@@ -2221,9 +2132,7 @@ def _credential_priority_hosts(
     return hosts
 
 
-def _rank_credential_priority_hosts(
-    hosts: list[dict[str, Any]], backlog: dict[str, Any]
-) -> None:
+def _rank_credential_priority_hosts(hosts: list[dict[str, Any]], backlog: dict[str, Any]) -> None:
     total_missing_sources = _int(backlog.get("credential_config_missing_source_count"))
     total_candidate_sources = _int(backlog.get("credential_rule_candidate_source_count"))
     total_endpoint_sources = _int(backlog.get("endpoint_discovery_needed_source_count"))
@@ -2249,9 +2158,7 @@ def _rank_credential_priority_hosts(
         )
 
 
-def _sum_credential_host_field(
-    hosts: list[dict[str, Any]], field: str
-) -> int:
+def _sum_credential_host_field(hosts: list[dict[str, Any]], field: str) -> int:
     return sum(_int(host.get(field)) for host in hosts)
 
 
@@ -2262,24 +2169,16 @@ def _credential_top_host_coverage_row(
     total_candidate_sources: int,
     total_endpoint_sources: int,
 ) -> dict[str, Any]:
-    missing_sources = _sum_credential_host_field(
-        selected, "credential_config_missing_source_count"
-    )
-    candidate_sources = _sum_credential_host_field(
-        selected, "credential_rule_candidate_source_count"
-    )
-    endpoint_sources = _sum_credential_host_field(
-        selected, "endpoint_discovery_needed_source_count"
-    )
+    missing_sources = _sum_credential_host_field(selected, "credential_config_missing_source_count")
+    candidate_sources = _sum_credential_host_field(selected, "credential_rule_candidate_source_count")
+    endpoint_sources = _sum_credential_host_field(selected, "endpoint_discovery_needed_source_count")
     return {
         "top_n": top_n,
         "host_count": len(selected),
         "credential_config_missing_source_count": missing_sources,
         "credential_rule_candidate_source_count": candidate_sources,
         "endpoint_discovery_needed_source_count": endpoint_sources,
-        "regulated_market_source_count": _sum_credential_host_field(
-            selected, "regulated_market_source_count"
-        ),
+        "regulated_market_source_count": _sum_credential_host_field(selected, "regulated_market_source_count"),
         "missing_source_pct": _pct(missing_sources, total_missing_sources),
         "candidate_source_pct": _pct(candidate_sources, total_candidate_sources),
         "endpoint_discovery_source_pct": _pct(endpoint_sources, total_endpoint_sources),
@@ -2287,15 +2186,11 @@ def _credential_top_host_coverage_row(
     }
 
 
-def _credential_top_host_coverage(
-    hosts: list[dict[str, Any]], backlog: dict[str, Any]
-) -> list[dict[str, Any]]:
+def _credential_top_host_coverage(hosts: list[dict[str, Any]], backlog: dict[str, Any]) -> list[dict[str, Any]]:
     total_missing_sources = _int(backlog.get("credential_config_missing_source_count"))
     total_candidate_sources = _int(backlog.get("credential_rule_candidate_source_count"))
     total_endpoint_sources = _int(backlog.get("endpoint_discovery_needed_source_count"))
-    top_n_values = sorted(
-        {host_limit for host_limit in (1, 3, 5, 10, 25, len(hosts)) if 0 < host_limit <= len(hosts)}
-    )
+    top_n_values = sorted({host_limit for host_limit in (1, 3, 5, 10, 25, len(hosts)) if 0 < host_limit <= len(hosts)})
     return [
         _credential_top_host_coverage_row(
             hosts[:top_n],
@@ -2415,9 +2310,7 @@ async def _resource_import_metadata_summary(conn: asyncpg.Connection, schema: st
     }
 
 
-async def _resource_column_availability(
-    conn: asyncpg.Connection, schema: str, table: str
-) -> dict[str, bool]:
+async def _resource_column_availability(conn: asyncpg.Connection, schema: str, table: str) -> dict[str, bool]:
     return {
         "npi": await _has_column(conn, schema, table, "npi"),
         "address_key": await _has_column(conn, schema, table, "address_key"),
@@ -2446,15 +2339,11 @@ async def _exact_resource_summary_row(
     )
 
 
-def _finish_resource_summary_row(
-    summary: dict[str, Any], columns: dict[str, bool]
-) -> dict[str, Any]:
+def _finish_resource_summary_row(summary: dict[str, Any], columns: dict[str, bool]) -> dict[str, Any]:
     summary["available"] = True
     summary["columns"] = columns
     if columns["address_key"]:
-        summary["address_key_pct"] = _pct(
-            _int(summary.get("address_key_count")), _int(summary.get("row_count"))
-        )
+        summary["address_key_pct"] = _pct(_int(summary.get("address_key_count")), _int(summary.get("row_count")))
     return summary
 
 
@@ -2513,35 +2402,21 @@ async def _resource_summary(
                 columns=availability_by_column,
             )
             resource_summary_record_dict["exact_error"] = str(exc)
-        summary_by_table[table] = _finish_resource_summary_row(
-            resource_summary_record_dict, availability_by_column
-        )
+        summary_by_table[table] = _finish_resource_summary_row(resource_summary_record_dict, availability_by_column)
     return summary_by_table
 
 
 FAST_UNIFIED_SAMPLE_LIMIT = 10_000
 
-
-async def _unified_summary(
-    conn: asyncpg.Connection,
-    schema: str,
-    *,
-    fast_probe: bool = False,
-) -> dict[str, Any]:
-    """Measure provider-directory projection into unified address serving."""
-    if await _has_relation(conn, schema, "provider_directory_address_overlay"):
-        if fast_probe:
-            overlay_probe = await _fetch_mapping(
-                conn,
-                f"""
+_OVERLAY_FAST_PROBE_SQL_TEMPLATE = """
                 WITH sampled_rows AS MATERIALIZED (
                     SELECT
                         address_key,
                         NULLIF(BTRIM(COALESCE(phone_number, telephone_number)), '') AS phone_number,
                         NULLIF(BTRIM(source_record_id), '') AS source_record_id,
                         country_code
-                      FROM {_qt(schema, "provider_directory_address_overlay")}
-                     LIMIT {FAST_UNIFIED_SAMPLE_LIMIT}
+                      FROM __RELATION__
+                     LIMIT __SAMPLE_LIMIT__
                 )
                 SELECT
                     EXISTS (
@@ -2585,40 +2460,9 @@ async def _unified_summary(
                          WHERE country_code = 'US'
                          LIMIT 1
                     ) AS has_provider_directory_country_us_rows
-                """,
-            )
-            has_rows = bool(overlay_probe.get("has_provider_directory_rows"))
-            has_keyed_rows = bool(overlay_probe.get("has_provider_directory_keyed_rows"))
-            has_source_record_ids = bool(
-                overlay_probe.get("has_provider_directory_source_record_id_rows")
-            )
-            return {
-                "available": True,
-                "summary_source": "provider_directory_address_overlay_fast_probe",
-                "fast_probe": True,
-                "counts_are_lower_bounds": True,
-                "provider_directory_rows": 1 if has_rows else 0,
-                "provider_directory_keyed_rows": 1 if has_keyed_rows else 0,
-                "provider_directory_phone_rows": 1
-                if overlay_probe.get("has_provider_directory_phone_rows")
-                else 0,
-                "provider_directory_null_key_rows": 1
-                if overlay_probe.get("has_provider_directory_null_key_rows")
-                else 0,
-                "provider_directory_source_record_id_rows": 1 if has_source_record_ids else 0,
-                "provider_directory_country_001_rows": 1
-                if overlay_probe.get("has_provider_directory_country_001_rows")
-                else 0,
-                "provider_directory_country_us_rows": 1
-                if overlay_probe.get("has_provider_directory_country_us_rows")
-                else 0,
-                "provider_directory_keyed_pct": None,
-                "provider_directory_phone_pct": None,
-                "provider_directory_source_record_id_pct": 100.0 if has_rows and has_source_record_ids else None,
-            }
-        overlay_summary = await _fetch_mapping(
-            conn,
-            f"""
+                """
+
+_OVERLAY_EXACT_SUMMARY_SQL_TEMPLATE = """
             SELECT
                 count(*)::bigint AS provider_directory_rows,
                 count(*) FILTER (WHERE address_key IS NOT NULL)::bigint AS provider_directory_keyed_rows,
@@ -2630,31 +2474,10 @@ async def _unified_summary(
                     AS provider_directory_source_record_id_rows,
                 count(*) FILTER (WHERE country_code = '001')::bigint AS provider_directory_country_001_rows,
                 count(*) FILTER (WHERE country_code = 'US')::bigint AS provider_directory_country_us_rows
-              FROM {_qt(schema, "provider_directory_address_overlay")}
-            """,
-        )
-        total = _int(overlay_summary.get("provider_directory_rows"))
-        overlay_summary["available"] = True
-        overlay_summary["summary_source"] = "provider_directory_address_overlay"
-        overlay_summary["provider_directory_keyed_pct"] = _pct(
-            _int(overlay_summary.get("provider_directory_keyed_rows")),
-            total,
-        )
-        overlay_summary["provider_directory_phone_pct"] = _pct(
-            _int(overlay_summary.get("provider_directory_phone_rows")),
-            total,
-        )
-        overlay_summary["provider_directory_source_record_id_pct"] = _pct(
-            _int(overlay_summary.get("provider_directory_source_record_id_rows")),
-            total,
-        )
-        return overlay_summary
-    if not await _has_relation(conn, schema, "entity_address_unified"):
-        return {"available": False}
-    if fast_probe:
-        unified_probe = await _fetch_mapping(
-            conn,
-            f"""
+              FROM __RELATION__
+            """
+
+_UNIFIED_FAST_PROBE_SQL_TEMPLATE = """
             WITH sampled_rows AS MATERIALIZED (
                 SELECT
                     address_sources,
@@ -2662,8 +2485,8 @@ async def _unified_summary(
                     telephone_number,
                     source_record_ids,
                     country_code
-                  FROM {_qt(schema, "entity_address_unified")}
-                 LIMIT {FAST_UNIFIED_SAMPLE_LIMIT}
+                  FROM __RELATION__
+                 LIMIT __SAMPLE_LIMIT__
             ),
             provider_directory_rows AS MATERIALIZED (
                 SELECT address_key, telephone_number, source_record_ids, country_code
@@ -2712,40 +2535,9 @@ async def _unified_summary(
                      WHERE country_code = 'US'
                      LIMIT 1
                 ) AS has_provider_directory_country_us_rows
-            """,
-        )
-        has_rows = bool(unified_probe.get("has_provider_directory_rows"))
-        has_keyed_rows = bool(unified_probe.get("has_provider_directory_keyed_rows"))
-        has_source_record_ids = bool(
-            unified_probe.get("has_provider_directory_source_record_id_rows")
-        )
-        return {
-            "available": True,
-            "summary_source": "entity_address_unified_fast_probe",
-            "fast_probe": True,
-            "counts_are_lower_bounds": True,
-            "provider_directory_rows": 1 if has_rows else 0,
-            "provider_directory_keyed_rows": 1 if has_keyed_rows else 0,
-            "provider_directory_phone_rows": 1
-            if unified_probe.get("has_provider_directory_phone_rows")
-            else 0,
-            "provider_directory_null_key_rows": 1
-            if unified_probe.get("has_provider_directory_null_key_rows")
-            else 0,
-            "provider_directory_source_record_id_rows": 1 if has_source_record_ids else 0,
-            "provider_directory_country_001_rows": 1
-            if unified_probe.get("has_provider_directory_country_001_rows")
-            else 0,
-            "provider_directory_country_us_rows": 1
-            if unified_probe.get("has_provider_directory_country_us_rows")
-            else 0,
-            "provider_directory_keyed_pct": None,
-            "provider_directory_phone_pct": None,
-            "provider_directory_source_record_id_pct": 100.0 if has_rows and has_source_record_ids else None,
-        }
-    unified_summary = await _fetch_mapping(
-        conn,
-        f"""
+            """
+
+_UNIFIED_EXACT_SUMMARY_SQL_TEMPLATE = """
         SELECT
             count(*) FILTER (
                 WHERE address_sources @> ARRAY['provider_directory_fhir']::varchar[]
@@ -2774,24 +2566,121 @@ async def _unified_summary(
                 WHERE address_sources @> ARRAY['provider_directory_fhir']::varchar[]
                   AND country_code = 'US'
             )::bigint AS provider_directory_country_us_rows
-          FROM {_qt(schema, "entity_address_unified")}
-        """,
-    )
-    total = _int(unified_summary.get("provider_directory_rows"))
-    unified_summary["available"] = True
-    unified_summary["provider_directory_keyed_pct"] = _pct(
-        _int(unified_summary.get("provider_directory_keyed_rows")),
+          FROM __RELATION__
+        """
+
+
+def _format_unified_fast_probe(
+    probe_by_metric: dict[str, Any],
+    *,
+    summary_source: str,
+) -> dict[str, Any]:
+    has_rows = bool(probe_by_metric.get("has_provider_directory_rows"))
+    has_keyed_rows = bool(probe_by_metric.get("has_provider_directory_keyed_rows"))
+    has_source_record_ids = bool(probe_by_metric.get("has_provider_directory_source_record_id_rows"))
+    return {
+        "available": True,
+        "summary_source": summary_source,
+        "fast_probe": True,
+        "counts_are_lower_bounds": True,
+        "provider_directory_rows": 1 if has_rows else 0,
+        "provider_directory_keyed_rows": 1 if has_keyed_rows else 0,
+        "provider_directory_phone_rows": 1 if probe_by_metric.get("has_provider_directory_phone_rows") else 0,
+        "provider_directory_null_key_rows": 1 if probe_by_metric.get("has_provider_directory_null_key_rows") else 0,
+        "provider_directory_source_record_id_rows": 1 if has_source_record_ids else 0,
+        "provider_directory_country_001_rows": 1
+        if probe_by_metric.get("has_provider_directory_country_001_rows")
+        else 0,
+        "provider_directory_country_us_rows": 1 if probe_by_metric.get("has_provider_directory_country_us_rows") else 0,
+        "provider_directory_keyed_pct": None,
+        "provider_directory_phone_pct": None,
+        "provider_directory_source_record_id_pct": 100.0 if has_rows and has_source_record_ids else None,
+    }
+
+
+def _finalize_unified_counts(
+    summary_by_metric: dict[str, Any],
+    *,
+    summary_source: str | None = None,
+) -> dict[str, Any]:
+    total = _int(summary_by_metric.get("provider_directory_rows"))
+    summary_by_metric["available"] = True
+    if summary_source is not None:
+        summary_by_metric["summary_source"] = summary_source
+    summary_by_metric["provider_directory_keyed_pct"] = _pct(
+        _int(summary_by_metric.get("provider_directory_keyed_rows")),
         total,
     )
-    unified_summary["provider_directory_phone_pct"] = _pct(
-        _int(unified_summary.get("provider_directory_phone_rows")),
+    summary_by_metric["provider_directory_phone_pct"] = _pct(
+        _int(summary_by_metric.get("provider_directory_phone_rows")),
         total,
     )
-    unified_summary["provider_directory_source_record_id_pct"] = _pct(
-        _int(unified_summary.get("provider_directory_source_record_id_rows")),
+    summary_by_metric["provider_directory_source_record_id_pct"] = _pct(
+        _int(summary_by_metric.get("provider_directory_source_record_id_rows")),
         total,
     )
-    return unified_summary
+    return summary_by_metric
+
+
+async def _overlay_unified_summary(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    fast_probe: bool,
+) -> dict[str, Any]:
+    relation = _qt(schema, "provider_directory_address_overlay")
+    if fast_probe:
+        probe_sql = _render_sql_template(
+            _OVERLAY_FAST_PROBE_SQL_TEMPLATE,
+            {"__RELATION__": relation, "__SAMPLE_LIMIT__": str(FAST_UNIFIED_SAMPLE_LIMIT)},
+        )
+        overlay_probe = await _fetch_mapping(conn, probe_sql)
+        return _format_unified_fast_probe(
+            overlay_probe,
+            summary_source="provider_directory_address_overlay_fast_probe",
+        )
+    summary_sql = _render_sql_template(_OVERLAY_EXACT_SUMMARY_SQL_TEMPLATE, {"__RELATION__": relation})
+    overlay_summary = await _fetch_mapping(conn, summary_sql)
+    return _finalize_unified_counts(
+        overlay_summary,
+        summary_source="provider_directory_address_overlay",
+    )
+
+
+async def _entity_unified_summary(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    fast_probe: bool,
+) -> dict[str, Any]:
+    relation = _qt(schema, "entity_address_unified")
+    if fast_probe:
+        probe_sql = _render_sql_template(
+            _UNIFIED_FAST_PROBE_SQL_TEMPLATE,
+            {"__RELATION__": relation, "__SAMPLE_LIMIT__": str(FAST_UNIFIED_SAMPLE_LIMIT)},
+        )
+        unified_probe = await _fetch_mapping(conn, probe_sql)
+        return _format_unified_fast_probe(
+            unified_probe,
+            summary_source="entity_address_unified_fast_probe",
+        )
+    summary_sql = _render_sql_template(_UNIFIED_EXACT_SUMMARY_SQL_TEMPLATE, {"__RELATION__": relation})
+    unified_summary = await _fetch_mapping(conn, summary_sql)
+    return _finalize_unified_counts(unified_summary)
+
+
+async def _unified_summary(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    fast_probe: bool = False,
+) -> dict[str, Any]:
+    """Measure provider-directory projection into unified address serving."""
+    if await _has_relation(conn, schema, "provider_directory_address_overlay"):
+        return await _overlay_unified_summary(conn, schema, fast_probe=fast_probe)
+    if not await _has_relation(conn, schema, "entity_address_unified"):
+        return {"available": False}
+    return await _entity_unified_summary(conn, schema, fast_probe=fast_probe)
 
 
 _METADATA_RESOURCE_COVERAGE_SQL_TEMPLATE = """
@@ -3139,9 +3028,7 @@ _ORGANIZATION_ADDRESS_WITHOUT_UNIFIED_SQL_TEMPLATE = """
             """
 
 
-def _resource_source_union_sql(
-    schema: str, resource_tables: list[str], *, has_metadata_summary: bool
-) -> str:
+def _resource_source_union_sql(schema: str, resource_tables: list[str], *, has_metadata_summary: bool) -> str:
     if has_metadata_summary:
         return f"""
             SELECT DISTINCT src.source_id::varchar AS source_id
@@ -3157,8 +3044,7 @@ def _resource_source_union_sql(
     if not resource_tables:
         return "SELECT NULL::varchar AS source_id WHERE false"
     return " UNION ".join(
-        f"SELECT DISTINCT source_id::varchar AS source_id FROM {_qt(schema, table)}"
-        for table in resource_tables
+        f"SELECT DISTINCT source_id::varchar AS source_id FROM {_qt(schema, table)}" for table in resource_tables
     )
 
 
@@ -3166,18 +3052,14 @@ async def _resource_projection_capabilities(
     conn: asyncpg.Connection, schema: str, *, include_unified: bool
 ) -> dict[str, bool]:
     capabilities_by_name: dict[str, bool] = {}
-    capabilities_by_name["has_location"] = await _has_relation(
-        conn, schema, "provider_directory_location"
-    )
+    capabilities_by_name["has_location"] = await _has_relation(conn, schema, "provider_directory_location")
     capabilities_by_name["has_location_address_key"] = capabilities_by_name["has_location"] and await _has_column(
         conn, schema, "provider_directory_location", "address_key"
     )
-    capabilities_by_name["has_organization"] = await _has_relation(
-        conn, schema, "provider_directory_organization"
-    )
-    capabilities_by_name["has_organization_address_json"] = capabilities_by_name["has_organization"] and await _has_column(
-        conn, schema, "provider_directory_organization", "address_json"
-    )
+    capabilities_by_name["has_organization"] = await _has_relation(conn, schema, "provider_directory_organization")
+    capabilities_by_name["has_organization_address_json"] = capabilities_by_name[
+        "has_organization"
+    ] and await _has_column(conn, schema, "provider_directory_organization", "address_json")
     capabilities_by_name["has_healthcare_service"] = await _has_relation(
         conn, schema, "provider_directory_healthcare_service"
     )
@@ -3244,9 +3126,7 @@ async def _metadata_resource_coverage_summary(
     )
     for projection_key in unavailable_projection_keys:
         coverage_summary[projection_key] = None
-    coverage_summary["catalog_only_samples"] = [
-        dict(catalog_source) for catalog_source in sample_catalog_only
-    ]
+    coverage_summary["catalog_only_samples"] = [dict(catalog_source) for catalog_source in sample_catalog_only]
     coverage_summary["location_without_unified_samples"] = []
     coverage_summary["organization_address_without_unified_samples"] = []
     return coverage_summary
@@ -3255,9 +3135,7 @@ async def _metadata_resource_coverage_summary(
 def _location_source_rows_sql(schema: str, capabilities: dict[str, bool]) -> str:
     if not capabilities["has_location"]:
         return "SELECT NULL::varchar AS source_id, 0::bigint AS location_rows, 0::bigint AS keyed_location_rows WHERE false"
-    address_key_condition = (
-        "address_key IS NOT NULL" if capabilities["has_location_address_key"] else "false"
-    )
+    address_key_condition = "address_key IS NOT NULL" if capabilities["has_location_address_key"] else "false"
     return f"""
         SELECT source_id::varchar AS source_id,
                count(*)::bigint AS location_rows,
@@ -3269,9 +3147,7 @@ def _location_source_rows_sql(schema: str, capabilities: dict[str, bool]) -> str
         """
 
 
-def _organization_address_source_rows_sql(
-    schema: str, capabilities: dict[str, bool]
-) -> str:
+def _organization_address_source_rows_sql(schema: str, capabilities: dict[str, bool]) -> str:
     if not capabilities["has_organization_address_json"]:
         return "SELECT NULL::varchar AS source_id, 0::bigint AS organization_address_rows, 0::bigint AS valid_npi_organization_address_rows WHERE false"
     return f"""
@@ -3291,9 +3167,7 @@ def _organization_address_source_rows_sql(
 def _unified_source_rows_sql(schema: str, capabilities: dict[str, bool]) -> str:
     if not capabilities["has_unified"]:
         return "SELECT NULL::varchar AS source_id, 0::bigint AS unified_rows, 0::bigint AS keyed_unified_rows, 0::bigint AS phone_unified_rows WHERE false"
-    address_key_condition = (
-        "unified.address_key IS NOT NULL" if capabilities["has_unified_address_key"] else "false"
-    )
+    address_key_condition = "unified.address_key IS NOT NULL" if capabilities["has_unified_address_key"] else "false"
     phone_condition = (
         "unified.telephone_number IS NOT NULL AND BTRIM(unified.telephone_number) <> ''"
         if capabilities["has_unified_phone"]
@@ -3323,9 +3197,7 @@ def _resource_coverage_cte_sql(
     capabilities: dict[str, bool],
 ) -> str:
     location_source_rows = _location_source_rows_sql(schema, capabilities)
-    organization_address_source_rows = _organization_address_source_rows_sql(
-        schema, capabilities
-    )
+    organization_address_source_rows = _organization_address_source_rows_sql(schema, capabilities)
     unified_source_rows = _unified_source_rows_sql(schema, capabilities)
     return f"""
         WITH resource_sources AS ({resource_source_union}),
@@ -3392,11 +3264,7 @@ def _location_without_unified_sql(
         if capabilities["has_healthcare_service"]
         else _NO_HEALTHCARE_SERVICE_PROJECTION_COLUMNS
     )
-    healthcare_joins = (
-        _healthcare_service_projection_joins(schema)
-        if capabilities["has_healthcare_service"]
-        else ""
-    )
+    healthcare_joins = _healthcare_service_projection_joins(schema) if capabilities["has_healthcare_service"] else ""
     replacements_by_placeholder = {
         "__CTE_SQL__": cte_sql,
         "__HEALTHCARE_COLUMNS__": healthcare_columns,
@@ -3420,12 +3288,8 @@ async def _resource_coverage_query_results(
     capabilities: dict[str, bool],
     sample_limit: int,
 ) -> tuple[dict[str, Any], list[Any], list[Any], list[Any]]:
-    coverage_summary = await _fetch_mapping(
-        conn, _sql_with_cte(_RESOURCE_COVERAGE_SUMMARY_SQL_TEMPLATE, cte_sql)
-    )
-    sample_catalog_only = await conn.fetch(
-        _sql_with_cte(_RESOURCE_CATALOG_ONLY_SQL_TEMPLATE, cte_sql), sample_limit
-    )
+    coverage_summary = await _fetch_mapping(conn, _sql_with_cte(_RESOURCE_COVERAGE_SUMMARY_SQL_TEMPLATE, cte_sql))
+    sample_catalog_only = await conn.fetch(_sql_with_cte(_RESOURCE_CATALOG_ONLY_SQL_TEMPLATE, cte_sql), sample_limit)
     location_without_unified_samples = []
     if capabilities["has_unified"]:
         location_without_unified_samples = await conn.fetch(
@@ -3479,9 +3343,7 @@ def _finalize_resource_coverage_summary(
         dict(source_row) for source_row in sample_location_without_unified
     ]
     for location_source in coverage_summary["location_without_unified_samples"]:
-        location_source["projection_gap_reason"] = _provider_directory_projection_gap_reason(
-            location_source
-        )
+        location_source["projection_gap_reason"] = _provider_directory_projection_gap_reason(location_source)
     coverage_summary["organization_address_without_unified_samples"] = [
         dict(source_row) for source_row in sample_organization_address_without_unified
     ]
@@ -3499,32 +3361,26 @@ async def _source_resource_coverage_summary(
     if not await _has_relation(conn, schema, "provider_directory_source"):
         return {"available": False, "samples": []}
     resource_tables = [
-        table
-        for table in PROVIDER_DIRECTORY_RESOURCE_TABLES
-        if await _has_relation(conn, schema, table)
+        table for table in PROVIDER_DIRECTORY_RESOURCE_TABLES if await _has_relation(conn, schema, table)
     ]
     metadata_summary = await _resource_import_metadata_summary(conn, schema)
     resource_source_union = _resource_source_union_sql(
         schema, resource_tables, has_metadata_summary=bool(metadata_summary)
     )
-    capabilities = await _resource_projection_capabilities(
-        conn, schema, include_unified=include_unified
-    )
+    capabilities = await _resource_projection_capabilities(conn, schema, include_unified=include_unified)
     if metadata_summary:
         return await _metadata_resource_coverage_summary(
             conn, schema, sample_limit, has_unified=capabilities["has_unified"]
         )
     cte_sql = _resource_coverage_cte_sql(schema, resource_source_union, capabilities)
-    query_results = await _resource_coverage_query_results(
-        conn, schema, cte_sql, capabilities, sample_limit
-    )
+    query_results = await _resource_coverage_query_results(conn, schema, cte_sql, capabilities, sample_limit)
     return _finalize_resource_coverage_summary(
         query_results[0], capabilities, query_results[1], query_results[2], query_results[3]
     )
 
+
 DEFAULT_SEMANTIC_SOURCE_MANIFEST = (
-    Path(__file__).resolve().parents[2]
-    / "specs/provider_directory_endpoint_acquisition_manifest.json"
+    Path(__file__).resolve().parents[2] / "specs/provider_directory_endpoint_acquisition_manifest.json"
 )
 PROVIDER_DIRECTORY_SOURCE_ID_RE = re.compile(r"^pdfhir_[0-9a-f]{24}$")
 PROVIDER_DIRECTORY_SEMANTIC_PROBE_TABLES = frozenset(
@@ -3605,13 +3461,10 @@ def _semantic_source_selection_from_manifest(
     entries = manifest["entries"]
     entries_by_id = {str(entry["entry_id"]): entry for entry in entries}
     source_ids_by_entry_id = {
-        entry_id: _validated_maintained_source_ids(entry["source_ids"])
-        for entry_id, entry in entries_by_id.items()
+        entry_id: _validated_maintained_source_ids(entry["source_ids"]) for entry_id, entry in entries_by_id.items()
     }
     entry_id_by_source_id = {
-        source_id: entry_id
-        for entry_id, source_ids in source_ids_by_entry_id.items()
-        for source_id in source_ids
+        source_id: entry_id for entry_id, source_ids in source_ids_by_entry_id.items() for source_id in source_ids
     }
     requested_entries = _normalized_semantic_request_ids(requested_entry_ids)
     requested_sources = _normalized_semantic_request_ids(requested_source_ids)
@@ -3696,12 +3549,8 @@ def _source_base_probe_sql_by_name(db_schema: str, available_table_names: set[st
     """Return raw-resource and provider identity probe expressions."""
     exists_sql = _bounded_source_exists_sql
     return {
-        "practitioner": exists_sql(
-            db_schema, available_table_names, "provider_directory_practitioner", "practitioner"
-        ),
-        "organization": exists_sql(
-            db_schema, available_table_names, "provider_directory_organization", "organization"
-        ),
+        "practitioner": exists_sql(db_schema, available_table_names, "provider_directory_practitioner", "practitioner"),
+        "organization": exists_sql(db_schema, available_table_names, "provider_directory_organization", "organization"),
         "practitioner_npi": exists_sql(
             db_schema,
             available_table_names,
@@ -3716,16 +3565,10 @@ def _source_base_probe_sql_by_name(db_schema: str, available_table_names: set[st
             "organization",
             "organization.npi BETWEEN 1000000000::bigint AND 9999999999::bigint",
         ),
-        "location": exists_sql(
-            db_schema, available_table_names, "provider_directory_location", "location"
-        ),
+        "location": exists_sql(db_schema, available_table_names, "provider_directory_location", "location"),
         "raw_phone": _source_raw_phone_sql(db_schema, available_table_names),
-        "role": exists_sql(
-            db_schema, available_table_names, "provider_directory_practitioner_role", "role"
-        ),
-        "plan": exists_sql(
-            db_schema, available_table_names, "provider_directory_insurance_plan", "insurance_plan"
-        ),
+        "role": exists_sql(db_schema, available_table_names, "provider_directory_practitioner_role", "role"),
+        "plan": exists_sql(db_schema, available_table_names, "provider_directory_insurance_plan", "insurance_plan"),
     }
 
 
@@ -3846,11 +3689,7 @@ def _role_healthcare_service_location_sql(
                AND location.resource_id = {location_resource_id}
         """
     else:
-        location_join = (
-            "AND jsonb_array_length("
-            "COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)"
-            ") > 0"
-        )
+        location_join = "AND jsonb_array_length(COALESCE(healthcare_service.location_refs::jsonb, '[]'::jsonb)) > 0"
     service_resource_id = _sql_fhir_reference_resource_id(
         "service_ref.value",
         "HealthcareService",
@@ -3909,9 +3748,7 @@ def _role_location_probe_sql_by_name(
     )
     return {
         "role_location_refs": f"({role_location_refs_sql} OR {service_location_refs_sql})::boolean",
-        "resolved_role_location": (
-            f"({direct_resolved_location_sql} OR {service_resolved_location_sql})::boolean"
-        ),
+        "resolved_role_location": (f"({direct_resolved_location_sql} OR {service_resolved_location_sql})::boolean"),
     }
 
 
@@ -3940,23 +3777,23 @@ def _source_link_probe_sql_by_name(db_schema: str, available_table_names: set[st
         if table_name in available_table_names
     ]
     network_refs_sql = (
-        "(" + " OR ".join(network_ref_sql_list) + ")::boolean"
-        if network_ref_sql_list
-        else "false::boolean"
+        "(" + " OR ".join(network_ref_sql_list) + ")::boolean" if network_ref_sql_list else "false::boolean"
     )
     probe_sql_by_name = _role_location_probe_sql_by_name(db_schema, available_table_names)
-    probe_sql_by_name.update({
-        "role_plan_refs": role_plan_refs_sql,
-        "resolved_role_plan": _resolved_role_reference_sql(
-            db_schema,
-            available_table_names,
-            reference_column="insurance_plan_refs",
-            resource_type="InsurancePlan",
-            target_table_name="provider_directory_insurance_plan",
-            target_alias="insurance_plan",
-        ),
-        "network_refs": network_refs_sql,
-    })
+    probe_sql_by_name.update(
+        {
+            "role_plan_refs": role_plan_refs_sql,
+            "resolved_role_plan": _resolved_role_reference_sql(
+                db_schema,
+                available_table_names,
+                reference_column="insurance_plan_refs",
+                resource_type="InsurancePlan",
+                target_table_name="provider_directory_insurance_plan",
+                target_alias="insurance_plan",
+            ),
+            "network_refs": network_refs_sql,
+        }
+    )
     return probe_sql_by_name
 
 
@@ -4041,9 +3878,7 @@ def _source_downstream_probe_sql_by_name(
         "usable_phone": usable_phone_sql,
         "usable_coordinates": usable_coordinates_sql,
     }
-    downstream_probe_sql_by_name.update(
-        _source_network_probe_sql_by_name(db_schema, available_table_names)
-    )
+    downstream_probe_sql_by_name.update(_source_network_probe_sql_by_name(db_schema, available_table_names))
     return downstream_probe_sql_by_name
 
 
@@ -4083,27 +3918,27 @@ def _semantic_source_probe_select_sql(probe_sql_by_name: dict[str, str]) -> str:
     """Select each bounded source readiness signal exactly once."""
     return f"""
         SELECT src.*,
-               ({probe_sql_by_name['practitioner']} OR {probe_sql_by_name['organization']})::boolean
+               ({probe_sql_by_name["practitioner"]} OR {probe_sql_by_name["organization"]})::boolean
                    AS has_provider_rows,
-               ({probe_sql_by_name['practitioner_npi']} OR {probe_sql_by_name['organization_npi']})::boolean
+               ({probe_sql_by_name["practitioner_npi"]} OR {probe_sql_by_name["organization_npi"]})::boolean
                    AS has_valid_npi,
-               ({probe_sql_by_name['location']})::boolean AS has_location_rows,
-               ({probe_sql_by_name['raw_phone']})::boolean AS has_raw_phone,
-               ({probe_sql_by_name['role']})::boolean AS has_role_rows,
-               ({probe_sql_by_name['plan']})::boolean AS has_insurance_plan_rows,
-               ({probe_sql_by_name['role_location_refs']})::boolean AS has_role_location_refs,
-               ({probe_sql_by_name['resolved_role_location']})::boolean AS has_resolved_role_location,
-               ({probe_sql_by_name['role_plan_refs']})::boolean AS has_role_plan_refs,
-               ({probe_sql_by_name['resolved_role_plan']})::boolean AS has_resolved_role_plan,
-               ({probe_sql_by_name['role_network_plan_bridge']})::boolean
+               ({probe_sql_by_name["location"]})::boolean AS has_location_rows,
+               ({probe_sql_by_name["raw_phone"]})::boolean AS has_raw_phone,
+               ({probe_sql_by_name["role"]})::boolean AS has_role_rows,
+               ({probe_sql_by_name["plan"]})::boolean AS has_insurance_plan_rows,
+               ({probe_sql_by_name["role_location_refs"]})::boolean AS has_role_location_refs,
+               ({probe_sql_by_name["resolved_role_location"]})::boolean AS has_resolved_role_location,
+               ({probe_sql_by_name["role_plan_refs"]})::boolean AS has_role_plan_refs,
+               ({probe_sql_by_name["resolved_role_plan"]})::boolean AS has_resolved_role_plan,
+               ({probe_sql_by_name["role_network_plan_bridge"]})::boolean
                    AS has_resolved_role_network_plan,
-               ({probe_sql_by_name['affiliation_network_plan_bridge']})::boolean
+               ({probe_sql_by_name["affiliation_network_plan_bridge"]})::boolean
                    AS has_resolved_affiliation_network_plan,
-               ({probe_sql_by_name['network_refs']})::boolean AS has_network_refs,
-               ({probe_sql_by_name['canonical_address']})::boolean AS has_canonical_address,
-               ({probe_sql_by_name['usable_phone']})::boolean AS has_usable_phone,
-               ({probe_sql_by_name['usable_coordinates']})::boolean AS has_usable_coordinates,
-               ({probe_sql_by_name['resolved_network']})::boolean AS has_resolved_network_evidence
+               ({probe_sql_by_name["network_refs"]})::boolean AS has_network_refs,
+               ({probe_sql_by_name["canonical_address"]})::boolean AS has_canonical_address,
+               ({probe_sql_by_name["usable_phone"]})::boolean AS has_usable_phone,
+               ({probe_sql_by_name["usable_coordinates"]})::boolean AS has_usable_coordinates,
+               ({probe_sql_by_name["resolved_network"]})::boolean AS has_resolved_network_evidence
           FROM selected_sources AS src
     """
 
@@ -4177,9 +4012,7 @@ def _annotate_semantic_source_samples(source_samples: list[dict[str, Any]]) -> N
             bool(source_sample.get(field_name)) for field_name in raw_field_names
         )
         source_sample["semantic_readiness_gaps"] = [
-            gap_label
-            for field_name, gap_label in gap_label_by_field.items()
-            if not source_sample.get(field_name)
+            gap_label for field_name, gap_label in gap_label_by_field.items() if not source_sample.get(field_name)
         ]
         source_sample["semantic_ready"] = not source_sample["semantic_readiness_gaps"]
 
@@ -4201,13 +4034,9 @@ def _semantic_source_counts_by_metric(source_samples: list[dict[str, Any]]) -> d
         "sources_with_role_plan_refs": "has_role_plan_refs",
         "sources_with_resolved_role_plans": "has_resolved_role_plan",
         "sources_with_resolved_role_network_plans": "has_resolved_role_network_plan",
-        "sources_with_resolved_affiliation_network_plans": (
-            "has_resolved_affiliation_network_plan"
-        ),
+        "sources_with_resolved_affiliation_network_plans": ("has_resolved_affiliation_network_plan"),
         "sources_with_resolved_provider_network_plans": "has_resolved_provider_network_plan",
-        "sources_with_resolved_provider_plan_associations": (
-            "has_resolved_provider_plan_association"
-        ),
+        "sources_with_resolved_provider_plan_associations": ("has_resolved_provider_plan_association"),
         "sources_with_network_refs": "has_network_refs",
         "sources_with_resolved_network_evidence": "has_resolved_network_evidence",
         "semantic_ready_source_count": "semantic_ready",
@@ -4255,12 +4084,8 @@ def _semantic_summary_by_metric(
         "canonical_address_source_pct": _pct(canonical_source_count, sampled_source_count),
         "usable_phone_source_pct": _pct(phone_source_count, sampled_source_count),
         "usable_coordinate_source_pct": _pct(coordinate_source_count, sampled_source_count),
-        "semantic_ready_source_pct": _pct(
-            source_counts_by_metric["semantic_ready_source_count"], sampled_source_count
-        ),
-        "unified_available": (
-            include_unified and "provider_directory_address_overlay" in available_table_names
-        ),
+        "semantic_ready_source_pct": _pct(source_counts_by_metric["semantic_ready_source_count"], sampled_source_count),
+        "unified_available": (include_unified and "provider_directory_address_overlay" in available_table_names),
         "samples": source_samples,
     }
     summary_by_metric.update(source_counts_by_metric)
@@ -4298,14 +4123,10 @@ def _semantic_query_scope(
 ) -> tuple[tuple[str, ...] | None, int, int | list[str]]:
     """Return validated explicit IDs, result limit, and typed SQL argument."""
     explicit_source_ids = (
-        _validated_maintained_source_ids(maintained_source_ids)
-        if maintained_source_ids is not None
-        else None
+        _validated_maintained_source_ids(maintained_source_ids) if maintained_source_ids is not None else None
     )
     source_limit = len(explicit_source_ids) if explicit_source_ids else max(1, int(sample_limit))
-    query_argument: int | list[str] = (
-        list(explicit_source_ids) if explicit_source_ids else source_limit
-    )
+    query_argument: int | list[str] = list(explicit_source_ids) if explicit_source_ids else source_limit
     return explicit_source_ids, source_limit, query_argument
 
 
@@ -4318,9 +4139,7 @@ def _apply_semantic_scope_metadata(
 ) -> None:
     """Attach scope and missing-catalog metadata to a semantic summary."""
     summary_by_metric["coordinate_check_available"] = include_coordinates
-    summary_by_metric["scope"] = (
-        "maintained_manifest_source_ids" if explicit_source_ids else "bounded_catalog_sample"
-    )
+    summary_by_metric["scope"] = "maintained_manifest_source_ids" if explicit_source_ids else "bounded_catalog_sample"
     if not explicit_source_ids:
         return
     missing_source_ids = [
@@ -4370,9 +4189,7 @@ async def _bounded_source_semantic_readiness_summary(
         query_argument,
     )
     is_truncated = explicit_source_ids is None and len(source_probe_rows) > source_limit
-    source_samples = [
-        dict(source_probe_row) for source_probe_row in source_probe_rows[:source_limit]
-    ]
+    source_samples = [dict(source_probe_row) for source_probe_row in source_probe_rows[:source_limit]]
     _annotate_semantic_source_samples(source_samples)
     summary_by_metric = _semantic_summary_by_metric(
         source_samples,
@@ -4518,9 +4335,7 @@ async def _practitioner_role_reimport_gap_cte_sql(
         {
             "__PRACTITIONER_TABLE__": _qt(schema, "provider_directory_practitioner"),
             "__LOCATION_TABLE__": _qt(schema, "provider_directory_location"),
-            "__PRACTITIONER_ROLE_TABLE__": _qt(
-                schema, "provider_directory_practitioner_role"
-            ),
+            "__PRACTITIONER_ROLE_TABLE__": _qt(schema, "provider_directory_practitioner_role"),
             "__OVERLAY_SOURCE_ROWS__": overlay_source_rows,
             "__SOURCE_TABLE__": _qt(schema, "provider_directory_source"),
         },
@@ -4567,16 +4382,11 @@ async def _fast_ptg_summary(
     skip_corroboration: bool,
 ) -> dict[str, Any]:
     if view_kind == "view":
-        reason = (
-            "corroboration relation is a live view; use "
-            "--force-ptg-live-view-scans for exact aggregate"
-        )
+        reason = "corroboration relation is a live view; use --force-ptg-live-view-scans for exact aggregate"
         return {
             "ptg_unified_address": _skipped_summary(reason, relation_kind=view_kind),
             "ptg_corroboration": _skipped_summary(reason, relation_kind=view_kind),
-            "ptg_network_name_overlap": _skipped_summary(
-                "disabled by --fast-serving-readiness", samples=[]
-            ),
+            "ptg_network_name_overlap": _skipped_summary("disabled by --fast-serving-readiness", samples=[]),
         }
     estimate = await _table_row_estimate(conn, schema, view) if view_kind else {}
     estimated_rows = _int(estimate.get("row_count"))
@@ -4593,9 +4403,7 @@ async def _fast_ptg_summary(
         }
     }
     if skip_corroboration:
-        summary_by_section["ptg_corroboration"] = _skipped_summary(
-            "disabled by --skip-ptg-corroboration"
-        )
+        summary_by_section["ptg_corroboration"] = _skipped_summary("disabled by --skip-ptg-corroboration")
     elif not view_kind:
         summary_by_section["ptg_corroboration"] = {"available": False}
     else:
@@ -4728,9 +4536,7 @@ async def _ptg_summary(
             skip_corroboration=skip_corroboration,
         )
     ptg_summary_by_section = {
-        "ptg_unified_address": await _ptg_unified_address_summary(
-            conn, schema, ptg_plan_id
-        ),
+        "ptg_unified_address": await _ptg_unified_address_summary(conn, schema, ptg_plan_id),
         "ptg_corroboration": await _ptg_corroboration_summary(
             conn,
             schema,
@@ -4939,11 +4745,7 @@ async def _ptg_network_name_overlap_summary(
     )
     if not required:
         return {"available": False, "samples": []}
-    ptg_plan_filter = (
-        "AND ($1::varchar IS NULL OR plan_ids.plan_id = $1)"
-        if ptg_plan_id is not None
-        else ""
-    )
+    ptg_plan_filter = "AND ($1::varchar IS NULL OR plan_ids.plan_id = $1)" if ptg_plan_id is not None else ""
     cte_sql = _ptg_network_name_overlap_cte_sql(schema, ptg_plan_filter=ptg_plan_filter)
     query_args = [ptg_plan_id] if ptg_plan_id is not None else []
     network_overlap_metrics, sample_rows = await _ptg_network_overlap_rows(
@@ -5005,34 +4807,21 @@ async def _unresolved_network_references(
     )
 
 
-async def _network_resolution_summary(conn: asyncpg.Connection, schema: str, *, sample_limit: int) -> dict[str, Any]:
-    """Measure resolution of network references to organization records."""
-    required = (
-        "provider_directory_practitioner_role",
-        "provider_directory_organization_affiliation",
-        "provider_directory_insurance_plan",
-        "provider_directory_organization",
-    )
-    if not all([await _has_relation(conn, schema, table) for table in required]):
-        return {"available": False, "top_unresolved_refs": []}
-    ref_resource_id = _sql_fhir_reference_resource_id("refs_raw.ref", "Organization")
-    resolution_summary_metrics = await _fetch_mapping(
-        conn,
-        f"""
+_NETWORK_RESOLUTION_SUMMARY_SQL_TEMPLATE = """
         WITH refs_raw AS (
             SELECT source_id, jsonb_array_elements_text(COALESCE(network_refs::jsonb, '[]'::jsonb)) AS ref
-              FROM {_qt(schema, "provider_directory_practitioner_role")}
+              FROM __ROLE_TABLE__
             UNION ALL
             SELECT source_id, jsonb_array_elements_text(COALESCE(network_refs::jsonb, '[]'::jsonb)) AS ref
-              FROM {_qt(schema, "provider_directory_organization_affiliation")}
+              FROM __AFFILIATION_TABLE__
             UNION ALL
             SELECT source_id, jsonb_array_elements_text(COALESCE(network_refs::jsonb, '[]'::jsonb)) AS ref
-              FROM {_qt(schema, "provider_directory_insurance_plan")}
+              FROM __PLAN_TABLE__
         ),
         refs AS MATERIALIZED (
             SELECT source_id,
                    ref,
-                   {ref_resource_id} AS ref_resource_id
+                   __REF_RESOURCE_ID__ AS ref_resource_id
               FROM refs_raw
              WHERE NULLIF(BTRIM(ref), '') IS NOT NULL
         ),
@@ -5043,7 +4832,7 @@ async def _network_resolution_summary(conn: asyncpg.Connection, schema: str, *, 
         resolved AS (
             SELECT distinct_refs.source_id, distinct_refs.ref, org.resource_id, org.name
               FROM distinct_refs
-              LEFT JOIN {_qt(schema, "provider_directory_organization")} org
+              LEFT JOIN __ORG_TABLE__ org
                 ON org.source_id = distinct_refs.source_id
                AND org.resource_id = distinct_refs.ref_resource_id
         )
@@ -5055,15 +4844,40 @@ async def _network_resolution_summary(conn: asyncpg.Connection, schema: str, *, 
             count(*) FILTER (WHERE resource_id IS NULL)::bigint
                 AS unresolved_network_refs
           FROM resolved
-        """,
+        """
+
+
+async def _network_resolution_summary(conn: asyncpg.Connection, schema: str, *, sample_limit: int) -> dict[str, Any]:
+    """Measure resolution of network references to organization records."""
+    required = (
+        "provider_directory_practitioner_role",
+        "provider_directory_organization_affiliation",
+        "provider_directory_insurance_plan",
+        "provider_directory_organization",
     )
-    unresolved = await _unresolved_network_references(
-        conn, schema, ref_resource_id, sample_limit
+    if not all([await _has_relation(conn, schema, table) for table in required]):
+        return {"available": False, "top_unresolved_refs": []}
+    ref_resource_id = _sql_fhir_reference_resource_id("refs_raw.ref", "Organization")
+    summary_sql = _render_sql_template(
+        _NETWORK_RESOLUTION_SUMMARY_SQL_TEMPLATE,
+        {
+            "__ROLE_TABLE__": _qt(schema, "provider_directory_practitioner_role"),
+            "__AFFILIATION_TABLE__": _qt(schema, "provider_directory_organization_affiliation"),
+            "__PLAN_TABLE__": _qt(schema, "provider_directory_insurance_plan"),
+            "__ORG_TABLE__": _qt(schema, "provider_directory_organization"),
+            "__REF_RESOURCE_ID__": ref_resource_id,
+        },
     )
+    resolution_summary_metrics = await _fetch_mapping(conn, summary_sql)
+    unresolved = await _unresolved_network_references(conn, schema, ref_resource_id, sample_limit)
     total_distinct = _int(resolution_summary_metrics.get("distinct_network_refs"))
     resolution_summary_metrics["available"] = True
-    resolution_summary_metrics["resolved_network_ref_pct"] = _pct(_int(resolution_summary_metrics.get("resolved_network_refs")), total_distinct)
-    resolution_summary_metrics["top_unresolved_refs"] = [dict(unresolved_reference_record) for unresolved_reference_record in unresolved]
+    resolution_summary_metrics["resolved_network_ref_pct"] = _pct(
+        _int(resolution_summary_metrics.get("resolved_network_refs")), total_distinct
+    )
+    resolution_summary_metrics["top_unresolved_refs"] = [
+        dict(unresolved_reference_record) for unresolved_reference_record in unresolved
+    ]
     return resolution_summary_metrics
 
 
@@ -5185,9 +4999,7 @@ def _plan_network_context_tail_cte_sql(schema: str) -> str:
     """
 
 
-async def _plan_network_context_samples(
-    conn: asyncpg.Connection, cte_sql: str, sample_limit: int
-) -> list[Any]:
+async def _plan_network_context_samples(conn: asyncpg.Connection, cte_sql: str, sample_limit: int) -> list[Any]:
     return await conn.fetch(
         f"""
         {cte_sql}
@@ -5322,9 +5134,7 @@ async def _network_catalog_summary(
     )
     network_catalog_record["samples"] = [dict(network_sample) for network_sample in sample_rows]
     for network_sample_record in network_catalog_record["samples"]:
-        network_sample_record["sample_network_names"] = _list(
-            network_sample_record.get("sample_network_names")
-        )
+        network_sample_record["sample_network_names"] = _list(network_sample_record.get("sample_network_names"))
     return network_catalog_record
 
 
@@ -5378,24 +5188,15 @@ async def _top_source_yield(conn: asyncpg.Connection, schema: str, *, sample_lim
     )[:sample_limit]
 
 
-async def _alias_fanout_summary(conn: asyncpg.Connection, schema: str, *, sample_limit: int) -> dict[str, Any]:
-    if not await _has_relation(conn, schema, "provider_directory_source"):
-        return {"available": False, "reason": "provider_directory_source unavailable", "resources": []}
-    resources: list[dict[str, Any]] = []
-    total_excess = 0
-    for resource_type, table in PROVIDER_DIRECTORY_RESOURCE_TABLE_BY_TYPE.items():
-        if not await _has_relation(conn, schema, table):
-            continue
-        alias_rows = await conn.fetch(
-            f"""
+_ALIAS_FANOUT_SQL_TEMPLATE = """
             SELECT COALESCE(NULLIF(src.canonical_api_base, ''), NULLIF(src.api_base, '')) AS api_base,
                    min(src.org_name) AS sample_org_name,
                    min(src.plan_name) AS sample_plan_name,
                    count(DISTINCT rows.source_id)::bigint AS source_count,
                    count(*)::bigint AS source_resource_rows,
                    count(DISTINCT rows.resource_id)::bigint AS distinct_resource_ids
-              FROM {_qt(schema, table)} AS rows
-              JOIN {_qt(schema, "provider_directory_source")} AS src
+              FROM __RESOURCE_TABLE__ AS rows
+              JOIN __SOURCE_TABLE__ AS src
                 ON src.source_id = rows.source_id
              WHERE COALESCE(NULLIF(src.canonical_api_base, ''), NULLIF(src.api_base, '')) IS NOT NULL
              GROUP BY 1
@@ -5403,23 +5204,33 @@ async def _alias_fanout_summary(conn: asyncpg.Connection, schema: str, *, sample
                AND count(*) > count(DISTINCT rows.resource_id)
              ORDER BY (count(*) - count(DISTINCT rows.resource_id)) DESC, count(*) DESC
              LIMIT $1
-            """,
-            sample_limit,
+            """
+
+
+async def _alias_fanout_summary(conn: asyncpg.Connection, schema: str, *, sample_limit: int) -> dict[str, Any]:
+    if not await _has_relation(conn, schema, "provider_directory_source"):
+        return {"available": False, "reason": "provider_directory_source unavailable", "resources": []}
+    source_table = _qt(schema, "provider_directory_source")
+    resources: list[dict[str, Any]] = []
+    total_excess = 0
+    for resource_type, table in PROVIDER_DIRECTORY_RESOURCE_TABLE_BY_TYPE.items():
+        if not await _has_relation(conn, schema, table):
+            continue
+        fanout_sql = _render_sql_template(
+            _ALIAS_FANOUT_SQL_TEMPLATE,
+            {"__RESOURCE_TABLE__": _qt(schema, table), "__SOURCE_TABLE__": source_table},
         )
+        alias_rows = await conn.fetch(fanout_sql, sample_limit)
         samples = []
         resource_excess = 0
         for alias_row in alias_rows:
             alias_sample_record_dict = dict(alias_row)
-            alias_sample_record_dict["excess_source_resource_rows"] = _int(
-                alias_sample_record_dict["source_resource_rows"]
-            ) - _int(
-                alias_sample_record_dict["distinct_resource_ids"]
+            source_resource_rows = _int(alias_sample_record_dict["source_resource_rows"])
+            distinct_resource_ids = _int(alias_sample_record_dict["distinct_resource_ids"])
+            alias_sample_record_dict["excess_source_resource_rows"] = source_resource_rows - distinct_resource_ids
+            alias_sample_record_dict["fanout_ratio"] = (
+                round(float(source_resource_rows) / float(distinct_resource_ids), 2) if distinct_resource_ids else 0.0
             )
-            alias_sample_record_dict["fanout_ratio"] = round(
-                float(_int(alias_sample_record_dict["source_resource_rows"]))
-                / float(_int(alias_sample_record_dict["distinct_resource_ids"])),
-                2,
-            ) if _int(alias_sample_record_dict["distinct_resource_ids"]) else 0.0
             resource_excess += alias_sample_record_dict["excess_source_resource_rows"]
             samples.append(alias_sample_record_dict)
         if samples:
@@ -5497,9 +5308,7 @@ async def _canonical_resource_summary(conn: asyncpg.Connection, schema: str) -> 
         """
     )
     canonical_rows = _int(canonical_totals["canonical_rows"] if canonical_totals else 0)
-    source_edge_rows = _int(
-        canonical_totals["source_edge_rows"] if canonical_totals else 0
-    )
+    source_edge_rows = _int(canonical_totals["source_edge_rows"] if canonical_totals else 0)
     resource_summaries = _build_canonical_resource_rows(resources)
     return {
         "available": True,
@@ -5507,35 +5316,13 @@ async def _canonical_resource_summary(conn: asyncpg.Connection, schema: str) -> 
         "source_edge_rows": source_edge_rows,
         "edge_surplus_rows": max(0, source_edge_rows - canonical_rows),
         "source_count": _int(canonical_totals["source_count"] if canonical_totals else 0),
-        "canonical_api_base_count": _int(
-            canonical_totals["canonical_api_base_count"] if canonical_totals else 0
-        ),
+        "canonical_api_base_count": _int(canonical_totals["canonical_api_base_count"] if canonical_totals else 0),
         "resources": resource_summaries,
     }
 
 
-async def _advertised_resource_gap_summary(
-    conn: asyncpg.Connection,
-    schema: str,
-    *,
-    sample_limit: int,
-) -> dict[str, Any]:
-    """Compare advertised FHIR resources with imported resource coverage."""
-    if not await _has_relation(conn, schema, "provider_directory_capability"):
-        return {"available": False, "resources": []}
-    if not await _has_column(conn, schema, "provider_directory_capability", "supported_resources"):
-        return {"available": False, "resources": []}
-    has_source_table = await _has_relation(conn, schema, "provider_directory_source")
-    resources: list[dict[str, Any]] = []
-    for resource_type, table in PROVIDER_DIRECTORY_RESOURCE_TABLE_BY_TYPE.items():
-        row_source_sql = (
-            f"SELECT DISTINCT source_id FROM {_qt(schema, table)}"
-            if await _has_relation(conn, schema, table)
-            else "SELECT NULL::varchar AS source_id WHERE false"
-        )
-        resource_counts = await _fetch_mapping(
-            conn,
-            f"""
+def _advertised_sources_cte(schema: str, row_source_sql: str) -> str:
+    return f"""
             WITH advertised AS (
                 SELECT DISTINCT source_id
                   FROM {_qt(schema, "provider_directory_capability")} capability
@@ -5548,7 +5335,10 @@ async def _advertised_resource_gap_summary(
                          WHERE supported.resource_type = $1
                    )
             ),
-            row_sources AS ({row_source_sql})
+            row_sources AS ({row_source_sql})"""
+
+
+_ADVERTISED_GAP_COUNTS_SQL_TEMPLATE = """__CTE_SQL__
             SELECT
                 count(*)::bigint AS advertised_source_count,
                 count(*) FILTER (
@@ -5566,36 +5356,9 @@ async def _advertised_resource_gap_summary(
                     )
                 )::bigint AS advertised_without_rows_count
               FROM advertised
-            """,
-            resource_type,
-        )
-        resource_gap_record_dict: dict[str, Any] = {
-            "resource_type": resource_type,
-            "table": table,
-            "available": await _has_relation(conn, schema, table),
-            **resource_counts,
-        }
-        advertised_count = _int(resource_gap_record_dict.get("advertised_source_count"))
-        resource_gap_record_dict["source_with_rows_pct"] = _pct(
-            _int(resource_gap_record_dict.get("source_with_rows_count")),
-            advertised_count,
-        )
-        if _int(resource_gap_record_dict.get("advertised_without_rows_count")) and has_source_table:
-            samples = await conn.fetch(
-                f"""
-                WITH advertised AS (
-                    SELECT DISTINCT source_id
-                      FROM {_qt(schema, "provider_directory_capability")} capability
-                     WHERE capability.probe_status = 'valid'
-                       AND EXISTS (
-                            SELECT 1
-                              FROM jsonb_array_elements_text(
-                                  COALESCE(capability.supported_resources::jsonb, '[]'::jsonb)
-                              ) AS supported(resource_type)
-                             WHERE supported.resource_type = $1
-                       )
-                ),
-                row_sources AS ({row_source_sql})
+            """
+
+_ADVERTISED_GAP_SAMPLES_SQL_TEMPLATE = """__CTE_SQL__
                 SELECT src.source_id,
                        src.org_name,
                        src.plan_name,
@@ -5603,7 +5366,7 @@ async def _advertised_resource_gap_summary(
                        src.auth_type,
                        src.metadata_json->'last_resource_import' AS last_resource_import
                   FROM advertised
-                  JOIN {_qt(schema, "provider_directory_source")} src
+                  JOIN __SOURCE_TABLE__ src
                     ON src.source_id = advertised.source_id
                  WHERE NOT EXISTS (
                         SELECT 1
@@ -5612,75 +5375,135 @@ async def _advertised_resource_gap_summary(
                    )
                  ORDER BY lower(src.org_name), lower(coalesce(src.plan_name, '')), src.source_id
                  LIMIT $2
-                """,
-                resource_type,
-                sample_limit,
-            )
-            missing_rows = await conn.fetch(
-                f"""
-                WITH advertised AS (
-                    SELECT DISTINCT source_id
-                      FROM {_qt(schema, "provider_directory_capability")} capability
-                     WHERE capability.probe_status = 'valid'
-                       AND EXISTS (
-                            SELECT 1
-                              FROM jsonb_array_elements_text(
-                                  COALESCE(capability.supported_resources::jsonb, '[]'::jsonb)
-                              ) AS supported(resource_type)
-                             WHERE supported.resource_type = $1
-                       )
-                ),
-                row_sources AS ({row_source_sql})
+                """
+
+_ADVERTISED_GAP_MISSING_SQL_TEMPLATE = """__CTE_SQL__
                 SELECT src.source_id,
                        src.metadata_json->'last_resource_import' AS last_resource_import
                   FROM advertised
-                  JOIN {_qt(schema, "provider_directory_source")} src
+                  JOIN __SOURCE_TABLE__ src
                     ON src.source_id = advertised.source_id
                  WHERE NOT EXISTS (
                         SELECT 1
                           FROM row_sources rows
                          WHERE rows.source_id = advertised.source_id
                    )
-                """,
-                resource_type,
-            )
-            auth_blocked_without_rows = 0
-            error_count_by_message: dict[str, int] = {}
-            for missing in missing_rows:
-                diagnostics = _resource_import_diagnostics(missing["last_resource_import"])
-                error = _resource_diagnostic_error(diagnostics, resource_type)
-                if not error:
-                    continue
-                error_count_by_message[error] = error_count_by_message.get(error, 0) + 1
-                if _is_resource_auth_error(error):
-                    auth_blocked_without_rows += 1
-            resource_gap_record_dict["resource_error_counts"] = error_count_by_message
-            resource_gap_record_dict["auth_blocked_without_rows_count"] = auth_blocked_without_rows
-            resource_gap_record_dict["samples"] = [dict(sample) for sample in samples]
-            for sample in resource_gap_record_dict["samples"]:
-                sample["last_resource_import"] = _json_object(sample.get("last_resource_import"))
-        else:
-            resource_gap_record_dict["resource_error_counts"] = {}
-            resource_gap_record_dict["auth_blocked_without_rows_count"] = 0
-            resource_gap_record_dict["samples"] = []
-        resources.append(resource_gap_record_dict)
-    metrics_by_name = {
-        "advertised_source_resources": sum(
-            _int(resource_gap_record_dict.get("advertised_source_count"))
-            for resource_gap_record_dict in resources
-        ),
-        "advertised_without_rows": sum(
-            _int(resource_gap_record_dict.get("advertised_without_rows_count"))
-            for resource_gap_record_dict in resources
-        ),
+                """
+
+
+async def _advertised_gap_missing_details(
+    conn: asyncpg.Connection,
+    schema: str,
+    resource_type: str,
+    cte_sql: str,
+    *,
+    sample_limit: int,
+) -> tuple[dict[str, int], int, list[dict[str, Any]]]:
+    source_table = _qt(schema, "provider_directory_source")
+    replacements = {
+        "__CTE_SQL__": textwrap.indent(cte_sql, "    "),
+        "__SOURCE_TABLE__": source_table,
+    }
+    samples = await conn.fetch(
+        _render_sql_template(_ADVERTISED_GAP_SAMPLES_SQL_TEMPLATE, replacements),
+        resource_type,
+        sample_limit,
+    )
+    missing_rows = await conn.fetch(
+        _render_sql_template(_ADVERTISED_GAP_MISSING_SQL_TEMPLATE, replacements),
+        resource_type,
+    )
+    auth_blocked_without_rows = 0
+    error_count_by_message: dict[str, int] = {}
+    for missing in missing_rows:
+        diagnostics = _resource_import_diagnostics(missing["last_resource_import"])
+        error = _resource_diagnostic_error(diagnostics, resource_type)
+        if not error:
+            continue
+        error_count_by_message[error] = error_count_by_message.get(error, 0) + 1
+        if _is_resource_auth_error(error):
+            auth_blocked_without_rows += 1
+    normalized_samples = [dict(sample) for sample in samples]
+    for sample in normalized_samples:
+        sample["last_resource_import"] = _json_object(sample.get("last_resource_import"))
+    return error_count_by_message, auth_blocked_without_rows, normalized_samples
+
+
+async def _advertised_resource_gap_entry(
+    conn: asyncpg.Connection,
+    schema: str,
+    resource_type: str,
+    table: str,
+    *,
+    has_source_table: bool,
+    sample_limit: int,
+) -> dict[str, Any]:
+    row_source_sql = (
+        f"SELECT DISTINCT source_id FROM {_qt(schema, table)}"
+        if await _has_relation(conn, schema, table)
+        else "SELECT NULL::varchar AS source_id WHERE false"
+    )
+    cte_sql = _advertised_sources_cte(schema, row_source_sql)
+    counts_sql = _render_sql_template(_ADVERTISED_GAP_COUNTS_SQL_TEMPLATE, {"__CTE_SQL__": cte_sql})
+    resource_counts = await _fetch_mapping(conn, counts_sql, resource_type)
+    gap_entry: dict[str, Any] = {
+        "resource_type": resource_type,
+        "table": table,
+        "available": await _has_relation(conn, schema, table),
+        **resource_counts,
+    }
+    advertised_count = _int(gap_entry.get("advertised_source_count"))
+    gap_entry["source_with_rows_pct"] = _pct(_int(gap_entry.get("source_with_rows_count")), advertised_count)
+    if _int(gap_entry.get("advertised_without_rows_count")) and has_source_table:
+        error_counts, auth_blocked, sample_rows = await _advertised_gap_missing_details(
+            conn,
+            schema,
+            resource_type,
+            cte_sql,
+            sample_limit=sample_limit,
+        )
+        gap_entry["resource_error_counts"] = error_counts
+        gap_entry["auth_blocked_without_rows_count"] = auth_blocked
+        gap_entry["samples"] = sample_rows
+    else:
+        gap_entry["resource_error_counts"] = {}
+        gap_entry["auth_blocked_without_rows_count"] = 0
+        gap_entry["samples"] = []
+    return gap_entry
+
+
+async def _advertised_resource_gap_summary(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    sample_limit: int,
+) -> dict[str, Any]:
+    """Compare advertised FHIR resources with imported resource coverage."""
+    if not await _has_relation(conn, schema, "provider_directory_capability"):
+        return {"available": False, "resources": []}
+    if not await _has_column(conn, schema, "provider_directory_capability", "supported_resources"):
+        return {"available": False, "resources": []}
+    has_source_table = await _has_relation(conn, schema, "provider_directory_source")
+    resources = [
+        await _advertised_resource_gap_entry(
+            conn,
+            schema,
+            resource_type,
+            table,
+            has_source_table=has_source_table,
+            sample_limit=sample_limit,
+        )
+        for resource_type, table in PROVIDER_DIRECTORY_RESOURCE_TABLE_BY_TYPE.items()
+    ]
+    metrics_by_name: dict[str, Any] = {
+        "advertised_source_resources": sum(_int(entry.get("advertised_source_count")) for entry in resources),
+        "advertised_without_rows": sum(_int(entry.get("advertised_without_rows_count")) for entry in resources),
         "advertised_auth_blocked_without_rows": sum(
-            _int(resource_gap_record_dict.get("auth_blocked_without_rows_count"))
-            for resource_gap_record_dict in resources
+            _int(entry.get("auth_blocked_without_rows_count")) for entry in resources
         ),
     }
     metrics_by_name["advertised_with_rows_pct"] = _pct(
-        metrics_by_name["advertised_source_resources"]
-        - metrics_by_name["advertised_without_rows"],
+        metrics_by_name["advertised_source_resources"] - metrics_by_name["advertised_without_rows"],
         metrics_by_name["advertised_source_resources"],
     )
     return {"available": True, **metrics_by_name, "resources": resources}
@@ -5706,17 +5529,13 @@ async def _resource_gap_diagnostics(
         diagnostics = _resource_import_diagnostics(row["last_resource_import"])
         is_source_auth_blocked = False
         for error, error_count in _resource_error_counts(diagnostics).items():
-            error_count_by_message[error] = (
-                error_count_by_message.get(error, 0) + error_count
-            )
+            error_count_by_message[error] = error_count_by_message.get(error, 0) + error_count
             is_source_auth_blocked |= _is_resource_auth_error(error)
         auth_blocked_count += int(is_source_auth_blocked)
     return auth_blocked_count, error_count_by_message
 
 
-async def _count_valid_sources_without_rows(
-    conn: asyncpg.Connection, schema: str, resource_source_union: str
-) -> int:
+async def _count_valid_sources_without_rows(conn: asyncpg.Connection, schema: str, resource_source_union: str) -> int:
     return _int(
         await conn.fetchval(
             f"""
@@ -5732,14 +5551,8 @@ async def _count_valid_sources_without_rows(
     )
 
 
-async def _available_provider_directory_resource_tables(
-    conn: asyncpg.Connection, schema: str
-) -> list[str]:
-    return [
-        table
-        for table in PROVIDER_DIRECTORY_RESOURCE_TABLES
-        if await _has_relation(conn, schema, table)
-    ]
+async def _available_provider_directory_resource_tables(conn: asyncpg.Connection, schema: str) -> list[str]:
+    return [table for table in PROVIDER_DIRECTORY_RESOURCE_TABLES if await _has_relation(conn, schema, table)]
 
 
 async def _valid_sources_without_resource_rows(
@@ -5754,13 +5567,8 @@ async def _valid_sources_without_resource_rows(
     existing_tables = await _available_provider_directory_resource_tables(conn, schema)
     if not existing_tables:
         return {"available": True, "source_count": 0, "samples": []}
-    resource_source_union = " UNION ".join(
-        f"SELECT source_id FROM {_qt(schema, table)}"
-        for table in existing_tables
-    )
-    count = await _count_valid_sources_without_rows(
-        conn, schema, resource_source_union
-    )
+    resource_source_union = " UNION ".join(f"SELECT source_id FROM {_qt(schema, table)}" for table in existing_tables)
+    count = await _count_valid_sources_without_rows(conn, schema, resource_source_union)
     source_rows = await conn.fetch(
         f"""
         WITH resource_sources AS ({resource_source_union})
@@ -5787,9 +5595,7 @@ async def _valid_sources_without_resource_rows(
         sample_limit,
     )
     samples = [dict(source_row) for source_row in source_rows]
-    auth_blocked_count, error_count_by_message = await _resource_gap_diagnostics(
-        conn, schema, resource_source_union
-    )
+    auth_blocked_count, error_count_by_message = await _resource_gap_diagnostics(conn, schema, resource_source_union)
     for sample in samples:
         sample["last_resource_import"] = _json_object(sample.get("last_resource_import"))
     return {
@@ -5839,18 +5645,14 @@ def _append_unified_projection_gaps(report: dict[str, Any], gaps: list[str]) -> 
     if provider_directory_rows and source_record_id_rows < provider_directory_rows:
         missing_source_record_id_count = provider_directory_rows - source_record_id_rows
         if unified.get("counts_are_lower_bounds"):
-            gaps.append(
-                "At least one Provider Directory unified-address row lacks retained FHIR source record IDs."
-            )
+            gaps.append("At least one Provider Directory unified-address row lacks retained FHIR source record IDs.")
         else:
             gaps.append(
                 f"{missing_source_record_id_count} Provider Directory unified-address rows lack retained FHIR source record IDs."
             )
     if _int(unified.get("provider_directory_country_001_rows")):
         if unified.get("counts_are_lower_bounds"):
-            gaps.append(
-                "At least one Provider Directory unified-address row still exposes country_code `001`."
-            )
+            gaps.append("At least one Provider Directory unified-address row still exposes country_code `001`.")
         else:
             gaps.append(
                 f"{unified['provider_directory_country_001_rows']} Provider Directory unified-address rows still expose country_code `001`."
@@ -5882,19 +5684,13 @@ def _append_source_resource_gaps(report: dict[str, Any], gaps: list[str]) -> Non
                     f"{source_coverage['sources_with_valid_npi_organization_address_rows_without_unified_rows']} Provider Directory source(s) have valid-NPI Organization address rows but no unified-address projection rows."
                 )
     semantic_readiness = report.get("source_semantic_readiness_summary") or {}
-    if semantic_readiness.get("available") and _int(
-        semantic_readiness.get("missing_maintained_source_count")
-    ):
+    if semantic_readiness.get("available") and _int(semantic_readiness.get("missing_maintained_source_count")):
         gaps.append(
             f"{semantic_readiness['missing_maintained_source_count']} maintained Provider Directory "
             "source(s) are absent from the source catalog."
         )
     if semantic_readiness.get("available") and _int(semantic_readiness.get("raw_only_source_count")):
-        scope_label = (
-            "maintained"
-            if semantic_readiness.get("scope") == "maintained_manifest_source_ids"
-            else "bounded"
-        )
+        scope_label = "maintained" if semantic_readiness.get("scope") == "maintained_manifest_source_ids" else "bounded"
         gaps.append(
             f"{semantic_readiness['raw_only_source_count']} of "
             f"{semantic_readiness.get('sampled_source_count', 0)} {scope_label} Provider Directory "
@@ -6030,28 +5826,32 @@ def _append_advertised_resource_gaps(report: dict[str, Any], gaps: list[str]) ->
 
 def _append_ptg_gaps(report: dict[str, Any], gaps: list[str]) -> None:
     ptg = (report.get("ptg_summary") or {}).get("ptg_corroboration") or {}
-    if ptg.get("available") and _int(ptg.get("network_context_rows")) and not _int(ptg.get("resolved_network_match_rows")):
-        gaps.append("PTG-overlap Provider Directory rows carry network refs, but none currently resolve to network-name matches.")
+    if (
+        ptg.get("available")
+        and _int(ptg.get("network_context_rows"))
+        and not _int(ptg.get("resolved_network_match_rows"))
+    ):
+        gaps.append(
+            "PTG-overlap Provider Directory rows carry network refs, but none currently resolve to network-name matches."
+        )
     ptg_network = (report.get("ptg_summary") or {}).get("ptg_network_name_overlap") or {}
     if (
         ptg_network.get("available")
         and _int(ptg_network.get("provider_directory_plan_network_names"))
         and not _int(ptg_network.get("matched_plan_network_names"))
     ):
-        gaps.append("Provider Directory network names are present for PTG plan pairs, but none match PTG serving network_names.")
+        gaps.append(
+            "Provider Directory network names are present for PTG plan pairs, but none match PTG serving network_names."
+        )
     ptg_plan_filter = report.get("ptg_plan_filter")
     if not ptg_plan_filter:
         return
     ptg_unified_address = (report.get("ptg_summary") or {}).get("ptg_unified_address") or {}
     ptg_corroboration = (report.get("ptg_summary") or {}).get("ptg_corroboration") or {}
     if ptg_unified_address.get("available") and not _int(ptg_unified_address.get("ptg_unified_address_rows")):
-        gaps.append(
-            f"Requested PTG plan `{ptg_plan_filter}` has no PTG-associated unified address rows."
-        )
+        gaps.append(f"Requested PTG plan `{ptg_plan_filter}` has no PTG-associated unified address rows.")
     elif ptg_corroboration.get("available") and not _int(ptg_corroboration.get("corroboration_rows")):
-        gaps.append(
-            f"Requested PTG plan `{ptg_plan_filter}` has no Provider Directory address corroboration rows."
-        )
+        gaps.append(f"Requested PTG plan `{ptg_plan_filter}` has no Provider Directory address corroboration rows.")
 
 
 def _derive_gaps(report: dict[str, Any]) -> list[str]:
@@ -6096,9 +5896,7 @@ def _source_catalog_readiness_check(report: dict[str, Any]) -> dict[str, Any]:
         metrics={
             "source_count": source_count,
             "live_valid_count": _int(source_metrics_by_name.get("live_valid_count")),
-            "auth_required_count": _int(
-                source_metrics_by_name.get("live_auth_required_count")
-            ),
+            "auth_required_count": _int(source_metrics_by_name.get("live_auth_required_count")),
         },
     )
 
@@ -6112,9 +5910,9 @@ def _resource_rows_readiness_check(report: dict[str, Any]) -> dict[str, Any]:
         for summary in resource_summary.values()
         if isinstance(summary, dict) and summary.get("available") is not False
     )
-    resource_rows_available = bool(
-        source_coverage.get("available") and resource_sources > 0
-    ) or bool(resource_table_rows > 0)
+    resource_rows_available = bool(source_coverage.get("available") and resource_sources > 0) or bool(
+        resource_table_rows > 0
+    )
     return _readiness_check(
         "resource_rows_imported",
         passed=resource_rows_available,
@@ -6219,9 +6017,7 @@ def _network_catalog_readiness_check(report: dict[str, Any]) -> dict[str, Any]:
             "network_ref_rows": network_ref_rows,
             "resolved_network_names": resolved_network_names,
             "network_catalog_rows": network_catalog_rows,
-            "rows_with_issuer_network_match_key": _int(
-                network_catalog.get("rows_with_issuer_network_match_key")
-            ),
+            "rows_with_issuer_network_match_key": _int(network_catalog.get("rows_with_issuer_network_match_key")),
         },
     )
 
@@ -6290,6 +6086,135 @@ def _serving_readiness_summary(report: dict[str, Any]) -> dict[str, Any]:
         "checks": checks,
     }
 
+
+def _skipped_report_section(reason: str, **extra: Any) -> dict[str, Any]:
+    return {"available": False, "skipped": True, "reason": reason, **extra}
+
+
+async def _collect_core_audit_sections(
+    conn: asyncpg.Connection,
+    schema: str,
+    args: argparse.Namespace,
+    maintained_source_ids: tuple[str, ...] | None,
+) -> dict[str, Any]:
+    return {
+        "source_summary": await _source_summary(conn, schema),
+        "credential_onboarding_backlog": await _credential_onboarding_backlog(
+            conn,
+            schema,
+            sample_limit=args.sample_limit,
+            credential_config_file=args.credential_config_file,
+        ),
+        "probe_timeout_summary": await _probe_timeout_summary(conn, schema, sample_limit=args.sample_limit),
+        "capability_status_counts": await _capability_status_counts(conn, schema),
+        "resource_summary": await _resource_summary(conn, schema, use_estimates=args.pod_safe),
+        "source_resource_coverage_summary": (
+            _skipped_report_section("disabled by --pod-safe", samples=[])
+            if args.pod_safe
+            else await _source_resource_coverage_summary(
+                conn,
+                schema,
+                sample_limit=args.sample_limit,
+                include_unified=not args.skip_unified and not args.fast_serving_readiness,
+            )
+        ),
+        "source_semantic_readiness_summary": (
+            _skipped_report_section("disabled by --skip-unified", samples=[])
+            if args.skip_unified
+            else await _bounded_source_semantic_readiness_summary(
+                conn,
+                schema,
+                sample_limit=args.sample_limit,
+                include_unified=True,
+                maintained_source_ids=maintained_source_ids,
+            )
+        ),
+        "practitioner_role_reimport_gap_summary": (
+            _skipped_report_section("disabled by --skip-practitioner-role-reimport-gap-summary", samples=[])
+            if args.skip_practitioner_role_reimport_gap_summary
+            else await _practitioner_role_reimport_gap_summary(conn, schema, sample_limit=args.sample_limit)
+        ),
+        "canonical_resource_summary": (
+            _skipped_report_section("disabled by --skip-canonical-resource-summary", resources=[])
+            if args.skip_canonical_resource_summary
+            else await _canonical_resource_summary(conn, schema)
+        ),
+    }
+
+
+async def _collect_serving_audit_sections(
+    conn: asyncpg.Connection,
+    schema: str,
+    args: argparse.Namespace,
+    network_resolution_summary: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "unified_summary": (
+            _skipped_report_section("disabled by --skip-unified")
+            if args.skip_unified
+            else await _unified_summary(conn, schema, fast_probe=bool(args.fast_serving_readiness))
+        ),
+        "ptg_summary": (
+            _skipped_ptg_summary()
+            if args.skip_ptg
+            else await _ptg_summary(
+                conn,
+                schema,
+                ptg_plan_id=args.ptg_plan_id or None,
+                sample_limit=args.sample_limit,
+                skip_corroboration=args.skip_ptg_corroboration,
+                skip_network_name_overlap=args.skip_ptg_network_overlap,
+                force_live_view_scans=args.force_ptg_live_view_scans,
+                fast_probe=bool(args.fast_serving_readiness),
+            )
+        ),
+        "network_resolution_summary": network_resolution_summary,
+        "plan_network_context_summary": (
+            _skipped_report_section("disabled by --skip-network-resolution", samples=[])
+            if args.skip_network_resolution
+            else await _plan_network_context_summary(conn, schema, sample_limit=args.sample_limit)
+        ),
+        "network_catalog_summary": (
+            _skipped_report_section("disabled by --skip-network-resolution", samples=[])
+            if args.skip_network_resolution
+            else await _network_catalog_summary(conn, schema, sample_limit=args.sample_limit)
+        ),
+    }
+
+
+async def _collect_gap_audit_sections(
+    conn: asyncpg.Connection,
+    schema: str,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    return {
+        "top_source_yield": (
+            [] if args.skip_top_source_yield else await _top_source_yield(conn, schema, sample_limit=args.sample_limit)
+        ),
+        "alias_fanout_summary": (
+            _skipped_report_section("disabled by --skip-top-source-yield", resources=[])
+            if args.skip_top_source_yield
+            else await _alias_fanout_summary(conn, schema, sample_limit=args.sample_limit)
+        ),
+        "advertised_resource_gap_summary": (
+            _skipped_report_section("disabled by --skip-advertised-resource-gaps")
+            if args.skip_advertised_resource_gaps
+            else await _advertised_resource_gap_summary(conn, schema, sample_limit=args.sample_limit)
+        ),
+        "valid_sources_without_resource_rows": (
+            _skipped_report_section("disabled by --skip-valid-zero-row-sources", source_count=0, samples=[])
+            if args.skip_valid_zero_row_sources
+            else await _valid_sources_without_resource_rows(conn, schema, sample_limit=args.sample_limit)
+        ),
+        "source_catalog_retest_coverage": await _source_catalog_retest_coverage_from_path(
+            conn,
+            schema,
+            retest_results_path=args.retest_results_path,
+            sample_limit=args.sample_limit,
+        ),
+    }
+
+
 async def build_report(args: argparse.Namespace) -> dict[str, Any]:
     """Collect database, catalog, and serving evidence into one audit report."""
     schema = _validate_identifier(args.schema, label="schema")
@@ -6303,187 +6228,24 @@ async def build_report(args: argparse.Namespace) -> dict[str, Any]:
     conn = await _connect(args)
     try:
         if semantic_source_selection:
-            return await _selected_semantic_audit_report(
-                conn,
-                schema,
-                args,
-                semantic_source_selection,
-            )
+            return await _selected_semantic_audit_report(conn, schema, args, semantic_source_selection)
         network_resolution_summary = (
-            {"available": False, "skipped": True, "reason": "disabled by --skip-network-resolution"}
+            _skipped_report_section("disabled by --skip-network-resolution")
             if args.skip_network_resolution
-            else await _network_resolution_summary(
-                conn,
-                schema,
-                sample_limit=args.sample_limit,
-            )
+            else await _network_resolution_summary(conn, schema, sample_limit=args.sample_limit)
         )
         maintained_source_ids = (
-            None
-            if args.skip_unified
-            else _maintained_source_ids_from_manifest(args.semantic_source_manifest)
+            None if args.skip_unified else _maintained_source_ids_from_manifest(args.semantic_source_manifest)
         )
-        coverage_report_dict = {
+        coverage_report_dict: dict[str, Any] = {
             "generated_at": dt.datetime.now(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "schema": schema,
             "ptg_plan_filter": args.ptg_plan_id or None,
-            "source_summary": await _source_summary(conn, schema),
-            "credential_onboarding_backlog": await _credential_onboarding_backlog(
-                conn,
-                schema,
-                sample_limit=args.sample_limit,
-                credential_config_file=args.credential_config_file,
-            ),
-            "probe_timeout_summary": await _probe_timeout_summary(
-                conn,
-                schema,
-                sample_limit=args.sample_limit,
-            ),
-            "capability_status_counts": await _capability_status_counts(conn, schema),
-            "resource_summary": await _resource_summary(
-                conn,
-                schema,
-                use_estimates=args.pod_safe,
-            ),
-            "source_resource_coverage_summary": (
-                {
-                    "available": False,
-                    "skipped": True,
-                    "reason": "disabled by --pod-safe",
-                    "samples": [],
-                }
-                if args.pod_safe
-                else await _source_resource_coverage_summary(
-                    conn,
-                    schema,
-                    sample_limit=args.sample_limit,
-                    include_unified=not args.skip_unified and not args.fast_serving_readiness,
-                )
-            ),
-            "source_semantic_readiness_summary": (
-                {
-                    "available": False,
-                    "skipped": True,
-                    "reason": "disabled by --skip-unified",
-                    "samples": [],
-                }
-                if args.skip_unified
-                else await _bounded_source_semantic_readiness_summary(
-                    conn,
-                    schema,
-                    sample_limit=args.sample_limit,
-                    include_unified=True,
-                    maintained_source_ids=maintained_source_ids,
-                )
-            ),
-            "practitioner_role_reimport_gap_summary": await _practitioner_role_reimport_gap_summary(
-                conn,
-                schema,
-                sample_limit=args.sample_limit,
-            )
-            if not args.skip_practitioner_role_reimport_gap_summary
-            else {
-                "available": False,
-                "skipped": True,
-                "reason": "disabled by --skip-practitioner-role-reimport-gap-summary",
-                "samples": [],
-            },
-            "canonical_resource_summary": (
-                {
-                    "available": False,
-                    "skipped": True,
-                    "reason": "disabled by --skip-canonical-resource-summary",
-                    "resources": [],
-                }
-                if args.skip_canonical_resource_summary
-                else await _canonical_resource_summary(conn, schema)
-            ),
-            "unified_summary": (
-                {"available": False, "skipped": True, "reason": "disabled by --skip-unified"}
-                if args.skip_unified
-                else await _unified_summary(
-                    conn,
-                    schema,
-                    fast_probe=bool(args.fast_serving_readiness),
-                )
-            ),
-            "ptg_summary": (
-                _skipped_ptg_summary()
-                if args.skip_ptg
-                else await _ptg_summary(
-                    conn,
-                    schema,
-                    ptg_plan_id=args.ptg_plan_id or None,
-                    sample_limit=args.sample_limit,
-                    skip_corroboration=args.skip_ptg_corroboration,
-                    skip_network_name_overlap=args.skip_ptg_network_overlap,
-                    force_live_view_scans=args.force_ptg_live_view_scans,
-                    fast_probe=bool(args.fast_serving_readiness),
-                )
-            ),
-            "network_resolution_summary": network_resolution_summary,
-            "plan_network_context_summary": (
-                {"available": False, "skipped": True, "reason": "disabled by --skip-network-resolution", "samples": []}
-                if args.skip_network_resolution
-                else await _plan_network_context_summary(
-                    conn,
-                    schema,
-                    sample_limit=args.sample_limit,
-                )
-            ),
-            "network_catalog_summary": (
-                {"available": False, "skipped": True, "reason": "disabled by --skip-network-resolution", "samples": []}
-                if args.skip_network_resolution
-                else await _network_catalog_summary(
-                    conn,
-                    schema,
-                    sample_limit=args.sample_limit,
-                )
-            ),
-            "top_source_yield": (
-                []
-                if args.skip_top_source_yield
-                else await _top_source_yield(conn, schema, sample_limit=args.sample_limit)
-            ),
-            "alias_fanout_summary": (
-                {"available": False, "skipped": True, "reason": "disabled by --skip-top-source-yield", "resources": []}
-                if args.skip_top_source_yield
-                else await _alias_fanout_summary(conn, schema, sample_limit=args.sample_limit)
-            ),
-            "advertised_resource_gap_summary": (
-                {"available": False, "skipped": True, "reason": "disabled by --skip-advertised-resource-gaps"}
-                if args.skip_advertised_resource_gaps
-                else await _advertised_resource_gap_summary(
-                    conn,
-                    schema,
-                    sample_limit=args.sample_limit,
-                )
-            ),
-            "valid_sources_without_resource_rows": (
-                {
-                    "available": False,
-                    "source_count": 0,
-                    "samples": [],
-                    "skipped": True,
-                    "reason": "disabled by --skip-valid-zero-row-sources",
-                }
-                if args.skip_valid_zero_row_sources
-                else await _valid_sources_without_resource_rows(
-                    conn,
-                    schema,
-                    sample_limit=args.sample_limit,
-                )
-            ),
-            "source_catalog_retest_coverage": await _source_catalog_retest_coverage_from_path(
-                conn,
-                schema,
-                retest_results_path=args.retest_results_path,
-                sample_limit=args.sample_limit,
-            ),
+            **(await _collect_core_audit_sections(conn, schema, args, maintained_source_ids)),
+            **(await _collect_serving_audit_sections(conn, schema, args, network_resolution_summary)),
+            **(await _collect_gap_audit_sections(conn, schema, args)),
         }
-        coverage_report_dict["serving_readiness"] = _serving_readiness_summary(
-            coverage_report_dict
-        )
+        coverage_report_dict["serving_readiness"] = _serving_readiness_summary(coverage_report_dict)
         coverage_report_dict["gaps"] = _derive_gaps(coverage_report_dict)
         return coverage_report_dict
     finally:
@@ -6551,23 +6313,11 @@ async def _selected_semantic_audit_report(
     return report_by_section
 
 
-def render_markdown(report: dict[str, Any]) -> str:
-    """Render the structured audit report as an operator-facing document."""
-    source_summary = report.get("source_summary") or {}
-    unified = report.get("unified_summary") or {}
-    network = report.get("network_resolution_summary") or {}
-    plan_network = report.get("plan_network_context_summary") or {}
-    network_catalog = report.get("network_catalog_summary") or {}
-    ptg = report.get("ptg_summary") or {}
-    readiness = report.get("serving_readiness") or {}
-    credential_backlog = report.get("credential_onboarding_backlog") or {}
-    timeout_summary = report.get("probe_timeout_summary") or {}
-    alias_fanout = report.get("alias_fanout_summary") or {}
-    canonical_resources = report.get("canonical_resource_summary") or {}
-    source_coverage = report.get("source_resource_coverage_summary") or {}
-    semantic_readiness = report.get("source_semantic_readiness_summary") or {}
+def _markdown_header_and_source_lines(report: dict[str, Any]) -> list[str]:
     semantic_source_selection = report.get("semantic_source_selection") or {}
-    retest = report.get("source_catalog_retest_coverage") or {}
+    source_summary = report.get("source_summary") or {}
+    readiness = report.get("serving_readiness") or {}
+    timeout_summary = report.get("probe_timeout_summary") or {}
     lines = [
         "# Provider Directory Coverage Audit",
         "",
@@ -6603,16 +6353,22 @@ def render_markdown(report: dict[str, Any]) -> str:
             ]
         )
     if readiness:
+        total_required = _int(readiness.get("required_pass_count")) + _int(readiness.get("required_fail_count"))
         lines.append(
             f"- serving readiness: `{readiness.get('status')}` "
-            f"(`{readiness.get('required_pass_count')}`/`"
-            f"{_int(readiness.get('required_pass_count')) + _int(readiness.get('required_fail_count'))}` "
-            "required checks passing)"
+            f"(`{readiness.get('required_pass_count')}`/`{total_required}` required checks passing)"
         )
     if timeout_summary.get("available"):
         lines.append(
             f"- probe timeout backlog: `{timeout_summary.get('timeout_source_count')}` source(s) across `{timeout_summary.get('host_count')}` host(s)"
         )
+    return lines
+
+
+def _markdown_credential_and_retest_lines(report: dict[str, Any]) -> list[str]:
+    credential_backlog = report.get("credential_onboarding_backlog") or {}
+    retest = report.get("source_catalog_retest_coverage") or {}
+    lines: list[str] = []
     if credential_backlog.get("available"):
         lines.append(
             f"- credential/onboarding backlog: `{credential_backlog.get('blocked_source_count')}` source(s) across `{credential_backlog.get('group_count')}` group(s)"
@@ -6651,6 +6407,35 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"`{retest.get('unchecked_result_count')}` non-importable retest result(s); "
                 f"uncovered `{retest.get('uncovered_unchecked_result_count')}`"
             )
+    return lines
+
+
+def _markdown_semantic_summary_line(semantic_readiness: dict[str, Any]) -> list[str]:
+    if semantic_readiness.get("summary_source") != "bounded_per_source_exists_probes":
+        return []
+    semantic_scope = "maintained" if semantic_readiness.get("scope") == "maintained_manifest_source_ids" else "checked"
+    return [
+        f"- semantic readiness: `{semantic_readiness.get('semantic_ready_source_count')}` / "
+        f"`{semantic_readiness.get('sampled_source_count')}` {semantic_scope} source(s) ready; "
+        f"valid NPI `{semantic_readiness.get('sources_with_valid_npis')}`, "
+        f"canonical address `{semantic_readiness.get('sources_with_canonical_addresses')}`, "
+        f"usable phone `{semantic_readiness.get('sources_with_usable_phones')}`, "
+        f"resolved role/location `{semantic_readiness.get('sources_with_resolved_role_locations')}`, "
+        f"provider/plan association "
+        f"`{semantic_readiness.get('sources_with_resolved_provider_plan_associations')}` "
+        f"(direct `{semantic_readiness.get('sources_with_resolved_role_plans')}`, "
+        f"network-derived `{semantic_readiness.get('sources_with_resolved_provider_network_plans')}`: "
+        f"role `{semantic_readiness.get('sources_with_resolved_role_network_plans')}`, "
+        f"affiliation `{semantic_readiness.get('sources_with_resolved_affiliation_network_plans')}`), "
+        f"resolved network `{semantic_readiness.get('sources_with_resolved_network_evidence')}`"
+    ]
+
+
+def _markdown_coverage_summary_lines(report: dict[str, Any]) -> list[str]:
+    source_coverage = report.get("source_resource_coverage_summary") or {}
+    semantic_readiness = report.get("source_semantic_readiness_summary") or {}
+    canonical_resources = report.get("canonical_resource_summary") or {}
+    lines: list[str] = []
     if source_coverage.get("available"):
         coverage_scope = "sampled " if source_coverage.get("counts_are_sampled") else ""
         lines.append(
@@ -6660,27 +6445,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             f"`{source_coverage.get('sources_with_location_rows')}` "
             f"({source_coverage.get('location_source_pct')}%)"
         )
-        if semantic_readiness.get("summary_source") == "bounded_per_source_exists_probes":
-            semantic_scope = (
-                "maintained"
-                if semantic_readiness.get("scope") == "maintained_manifest_source_ids"
-                else "checked"
-            )
-            lines.append(
-                f"- semantic readiness: `{semantic_readiness.get('semantic_ready_source_count')}` / "
-                f"`{semantic_readiness.get('sampled_source_count')}` {semantic_scope} source(s) ready; "
-                f"valid NPI `{semantic_readiness.get('sources_with_valid_npis')}`, "
-                f"canonical address `{semantic_readiness.get('sources_with_canonical_addresses')}`, "
-                f"usable phone `{semantic_readiness.get('sources_with_usable_phones')}`, "
-                f"resolved role/location `{semantic_readiness.get('sources_with_resolved_role_locations')}`, "
-                f"provider/plan association "
-                f"`{semantic_readiness.get('sources_with_resolved_provider_plan_associations')}` "
-                f"(direct `{semantic_readiness.get('sources_with_resolved_role_plans')}`, "
-                f"network-derived `{semantic_readiness.get('sources_with_resolved_provider_network_plans')}`: "
-                f"role `{semantic_readiness.get('sources_with_resolved_role_network_plans')}`, "
-                f"affiliation `{semantic_readiness.get('sources_with_resolved_affiliation_network_plans')}`), "
-                f"resolved network `{semantic_readiness.get('sources_with_resolved_network_evidence')}`"
-            )
+        lines.extend(_markdown_semantic_summary_line(semantic_readiness))
         if source_coverage.get("sources_with_valid_npi_organization_address_rows") is not None:
             lines.append(
                 f"- organization-address coverage: "
@@ -6711,6 +6476,15 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"- canonical resource storage: skipped ({canonical_resources.get('reason')})")
     elif canonical_resources.get("reason"):
         lines.append(f"- canonical resource storage: unavailable ({canonical_resources.get('reason')})")
+    return lines
+
+
+def _markdown_serving_summary_lines(report: dict[str, Any]) -> list[str]:
+    unified = report.get("unified_summary") or {}
+    ptg = report.get("ptg_summary") or {}
+    ptg_corr = ptg.get("ptg_corroboration") or {}
+    ptg_network = ptg.get("ptg_network_name_overlap") or {}
+    lines: list[str] = []
     if unified.get("available"):
         if unified.get("counts_are_lower_bounds"):
             lines.append(
@@ -6728,8 +6502,6 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     elif unified.get("skipped"):
         lines.append(f"- unified Provider Directory rows: skipped ({unified.get('reason')})")
-    ptg_corr = ptg.get("ptg_corroboration") or {}
-    ptg_network = ptg.get("ptg_network_name_overlap") or {}
     if ptg_corr.get("available"):
         lines.extend(
             [
@@ -6749,6 +6521,16 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     elif ptg_network.get("skipped"):
         lines.append(f"- PTG/FHIR network-name overlap: skipped ({ptg_network.get('reason')})")
+    return lines
+
+
+def _markdown_network_summary_lines(report: dict[str, Any]) -> list[str]:
+    network = report.get("network_resolution_summary") or {}
+    plan_network = report.get("plan_network_context_summary") or {}
+    network_catalog = report.get("network_catalog_summary") or {}
+    advertised_gaps = report.get("advertised_resource_gap_summary") or {}
+    alias_fanout = report.get("alias_fanout_summary") or {}
+    lines: list[str] = []
     if network.get("available"):
         lines.append(
             f"- resolved network refs: `{network.get('resolved_network_refs')}` / `{network.get('distinct_network_refs')}` ({network.get('resolved_network_ref_pct')}%)"
@@ -6775,7 +6557,6 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     elif network_catalog.get("skipped"):
         lines.append(f"- network catalog: skipped ({network_catalog.get('reason')})")
-    advertised_gaps = report.get("advertised_resource_gap_summary") or {}
     if advertised_gaps.get("available"):
         lines.append(
             f"- advertised resource/source gaps: `{advertised_gaps.get('advertised_without_rows')}` / `{advertised_gaps.get('advertised_source_resources')}` "
@@ -6790,6 +6571,12 @@ def render_markdown(report: dict[str, Any]) -> str:
         )
     elif alias_fanout.get("skipped"):
         lines.append(f"- alias fan-out: skipped ({alias_fanout.get('reason')})")
+    return lines
+
+
+def _markdown_readiness_and_capability_tables(report: dict[str, Any]) -> list[str]:
+    readiness = report.get("serving_readiness") or {}
+    lines: list[str] = []
     if report.get("gaps"):
         lines.extend(["", "## Gaps", ""])
         lines.extend(f"- {gap}" for gap in report["gaps"])
@@ -6814,37 +6601,47 @@ def render_markdown(report: dict[str, Any]) -> str:
         lines.extend(["", "## Capability Status", "", "| Status | Count |", "| --- | ---: |"])
         for audit_record in report["capability_status_counts"]:
             lines.append(f"| `{audit_record.get('probe_status')}` | {audit_record.get('count')} |")
-    if credential_backlog.get("groups"):
-        lines.extend(
-            [
-                "",
-                "## Credential/Onboarding Backlog",
-                "",
-                "| Host | Status | Auth | Reason | Sources | Credential Candidates | Endpoint Discovery | API Bases | Markets | Configured | Secret Ready | Missing Config | Missing Env | Sample payers | Sample missing credentials | Missing env names |",
-                "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
-            ]
+    return lines
+
+
+def _markdown_credential_backlog_table(credential_backlog: dict[str, Any]) -> list[str]:
+    if not credential_backlog.get("groups"):
+        return []
+    lines = [
+        "",
+        "## Credential/Onboarding Backlog",
+        "",
+        "| Host | Status | Auth | Reason | Sources | Credential Candidates | Endpoint Discovery | API Bases | Markets | Configured | Secret Ready | Missing Config | Missing Env | Sample payers | Sample missing credentials | Missing env names |",
+        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: | --- | --- | --- |",
+    ]
+    credential_groups = credential_backlog.get("groups") or []
+    displayed_credential_groups = credential_groups[:CREDENTIAL_BACKLOG_MARKDOWN_GROUP_LIMIT]
+    for audit_record in displayed_credential_groups:
+        samples = ", ".join(_markdown_cell(payer) for payer in audit_record.get("sample_payers") or [])
+        missing_samples = ", ".join(
+            _markdown_cell(payer) for payer in audit_record.get("sample_missing_credential_payers") or []
         )
-        credential_groups = credential_backlog.get("groups") or []
-        displayed_credential_groups = credential_groups[:CREDENTIAL_BACKLOG_MARKDOWN_GROUP_LIMIT]
-        for audit_record in displayed_credential_groups:
-            samples = ", ".join(_markdown_cell(payer) for payer in audit_record.get("sample_payers") or [])
-            missing_samples = ", ".join(
-                _markdown_cell(payer) for payer in audit_record.get("sample_missing_credential_payers") or []
-            )
-            missing_env = ", ".join(_markdown_cell(name) for name in audit_record.get("sample_missing_secret_env_vars") or [])
-            api_base_cell = (
-                f"{audit_record.get('sample_api_base_count')}/{audit_record.get('api_base_count')}"
-                if audit_record.get("api_base_count") is not None
-                else ""
-            )
-            lines.append(
-                f"| `{_markdown_cell(audit_record.get('source_host'))}` | `{_markdown_cell(audit_record.get('probe_status'))}` | `{_markdown_cell(audit_record.get('auth_type'))}` | `{_markdown_cell(audit_record.get('reason'))}` | {audit_record.get('source_count')} | {_int(audit_record.get('credential_rule_candidate_source_count'))} | {_int(audit_record.get('endpoint_discovery_needed_source_count'))} | {api_base_cell} | {_markdown_cell(_credential_market_cell(audit_record))} | {audit_record.get('credential_configured_source_count')} | {audit_record.get('credential_secret_ready_source_count')} | {audit_record.get('credential_config_missing_source_count')} | {audit_record.get('credential_secret_missing_source_count')} | {samples} | {missing_samples} | {missing_env} |"
-            )
-        omitted_group_count = len(credential_groups) - len(displayed_credential_groups)
-        if omitted_group_count > 0:
-            lines.append(
-                f"\n_{omitted_group_count} additional credential/onboarding group(s) omitted from markdown; use `--format credential-backlog-json` or `--format credential-api-bases-json` for the complete machine-readable export._"
-            )
+        missing_env = ", ".join(
+            _markdown_cell(name) for name in audit_record.get("sample_missing_secret_env_vars") or []
+        )
+        api_base_cell = (
+            f"{audit_record.get('sample_api_base_count')}/{audit_record.get('api_base_count')}"
+            if audit_record.get("api_base_count") is not None
+            else ""
+        )
+        lines.append(
+            f"| `{_markdown_cell(audit_record.get('source_host'))}` | `{_markdown_cell(audit_record.get('probe_status'))}` | `{_markdown_cell(audit_record.get('auth_type'))}` | `{_markdown_cell(audit_record.get('reason'))}` | {audit_record.get('source_count')} | {_int(audit_record.get('credential_rule_candidate_source_count'))} | {_int(audit_record.get('endpoint_discovery_needed_source_count'))} | {api_base_cell} | {_markdown_cell(_credential_market_cell(audit_record))} | {audit_record.get('credential_configured_source_count')} | {audit_record.get('credential_secret_ready_source_count')} | {audit_record.get('credential_config_missing_source_count')} | {audit_record.get('credential_secret_missing_source_count')} | {samples} | {missing_samples} | {missing_env} |"
+        )
+    omitted_group_count = len(credential_groups) - len(displayed_credential_groups)
+    if omitted_group_count > 0:
+        lines.append(
+            f"\n_{omitted_group_count} additional credential/onboarding group(s) omitted from markdown; use `--format credential-backlog-json` or `--format credential-api-bases-json` for the complete machine-readable export._"
+        )
+    return lines
+
+
+def _markdown_retest_and_timeout_tables(retest: dict[str, Any], timeout_summary: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
     if retest.get("uncovered_unchecked_clusters"):
         lines.extend(
             [
@@ -6856,9 +6653,15 @@ def render_markdown(report: dict[str, Any]) -> str:
             ]
         )
         for audit_record in retest.get("uncovered_unchecked_clusters") or []:
-            api_bases = ", ".join(_markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_api_bases") or [])
-            payers = ", ".join(_markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_payers") or [])
-            status_codes = ", ".join(str(rendered_value) for rendered_value in audit_record.get("sample_status_codes") or [])
+            api_bases = ", ".join(
+                _markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_api_bases") or []
+            )
+            payers = ", ".join(
+                _markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_payers") or []
+            )
+            status_codes = ", ".join(
+                str(rendered_value) for rendered_value in audit_record.get("sample_status_codes") or []
+            )
             lines.append(
                 f"| `{_markdown_cell(audit_record.get('source_host'))}` | `{_markdown_cell(audit_record.get('classification'))}` | {audit_record.get('result_count')} | {status_codes} | {api_bases} | {payers} |"
             )
@@ -6873,12 +6676,23 @@ def render_markdown(report: dict[str, Any]) -> str:
             ]
         )
         for audit_record in (timeout_summary.get("groups") or [])[:CREDENTIAL_BACKLOG_MARKDOWN_GROUP_LIMIT]:
-            api_bases = ", ".join(_markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_api_bases") or [])
-            payers = ", ".join(_markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_payers") or [])
-            errors = ", ".join(_markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_errors") or [])
+            api_bases = ", ".join(
+                _markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_api_bases") or []
+            )
+            payers = ", ".join(
+                _markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_payers") or []
+            )
+            errors = ", ".join(
+                _markdown_cell(rendered_value) for rendered_value in audit_record.get("sample_errors") or []
+            )
             lines.append(
                 f"| `{_markdown_cell(audit_record.get('source_host'))}` | `{_markdown_cell(audit_record.get('auth_type'))}` | {audit_record.get('source_count')} | {_markdown_cell(_credential_market_cell(audit_record))} | {api_bases} | {payers} | {errors} |"
             )
+    return lines
+
+
+def _markdown_network_gap_tables(ptg_network: dict[str, Any], network: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
     if ptg_network.get("samples"):
         lines.extend(
             [
@@ -6900,6 +6714,11 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| {audit_record.get('org_name') or audit_record.get('source_id')} | `{audit_record.get('ref')}` | {audit_record.get('reference_count')} |"
             )
+    return lines
+
+
+def _markdown_plan_and_catalog_tables(plan_network: dict[str, Any], network_catalog: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
     if plan_network.get("samples"):
         lines.extend(
             [
@@ -6911,9 +6730,7 @@ def render_markdown(report: dict[str, Any]) -> str:
             ]
         )
         for audit_record in plan_network["samples"]:
-            names = ", ".join(
-                _markdown_cell(name) for name in audit_record.get("sample_resolved_network_names") or []
-            )
+            names = ", ".join(_markdown_cell(name) for name in audit_record.get("sample_resolved_network_names") or [])
             lines.append(
                 f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
                 f"{audit_record.get('insurance_plan_rows')} | {audit_record.get('network_ref_rows')} | "
@@ -6937,184 +6754,219 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"{audit_record.get('insurance_plan_ref_count')} | {audit_record.get('practitioner_role_ref_count')} | "
                 f"{audit_record.get('organization_affiliation_ref_count')} | {names} |"
             )
-    if advertised_gaps.get("resources"):
-        advertised_resource_rows = [
-            audit_record
-            for audit_record in advertised_gaps["resources"]
-            if _int(audit_record.get("advertised_source_count"))
-        ]
-        if advertised_resource_rows:
-            lines.extend(
-                [
-                    "",
-                    "## Advertised Resource Import Gaps",
-                    "",
-                    "| Resource | Advertised Sources | Sources With Rows | Advertised Without Rows | Auth-Blocked Without Rows | Resource Errors |",
-                    "| --- | ---: | ---: | ---: | ---: | --- |",
-                ]
-            )
-            for audit_record in advertised_resource_rows:
-                errors = ", ".join(
-                    f"{error}={count}"
-                    for error, count in sorted((audit_record.get("resource_error_counts") or {}).items())
-                )
-                lines.append(
-                    f"| `{audit_record.get('resource_type')}` | {audit_record.get('advertised_source_count')} | {audit_record.get('source_with_rows_count')} | {audit_record.get('advertised_without_rows_count')} | {audit_record.get('auth_blocked_without_rows_count')} | `{errors}` |"
-                )
-    valid_zero_rows = report.get("valid_sources_without_resource_rows") or {}
-    if valid_zero_rows.get("samples"):
-        error_counts = ", ".join(
-            f"{error}={count}" for error, count in sorted((valid_zero_rows.get("resource_error_counts") or {}).items())
+    return lines
+
+
+def _markdown_advertised_gaps_table(advertised_gaps: dict[str, Any]) -> list[str]:
+    if not advertised_gaps.get("resources"):
+        return []
+    advertised_resource_rows = [
+        audit_record
+        for audit_record in advertised_gaps["resources"]
+        if _int(audit_record.get("advertised_source_count"))
+    ]
+    if not advertised_resource_rows:
+        return []
+    lines = [
+        "",
+        "## Advertised Resource Import Gaps",
+        "",
+        "| Resource | Advertised Sources | Sources With Rows | Advertised Without Rows | Auth-Blocked Without Rows | Resource Errors |",
+        "| --- | ---: | ---: | ---: | ---: | --- |",
+    ]
+    for audit_record in advertised_resource_rows:
+        errors = ", ".join(
+            f"{error}={count}" for error, count in sorted((audit_record.get("resource_error_counts") or {}).items())
         )
+        lines.append(
+            f"| `{audit_record.get('resource_type')}` | {audit_record.get('advertised_source_count')} | {audit_record.get('source_with_rows_count')} | {audit_record.get('advertised_without_rows_count')} | {audit_record.get('auth_blocked_without_rows_count')} | `{errors}` |"
+        )
+    return lines
+
+
+def _markdown_valid_zero_rows_table(valid_zero_rows: dict[str, Any]) -> list[str]:
+    if not valid_zero_rows.get("samples"):
+        return []
+    error_counts = ", ".join(
+        f"{error}={count}" for error, count in sorted((valid_zero_rows.get("resource_error_counts") or {}).items())
+    )
+    lines = [
+        "",
+        "## Valid Metadata With No Imported Rows",
+        "",
+        f"- resource-auth-required sources: `{valid_zero_rows.get('resource_auth_required_source_count')}` / `{valid_zero_rows.get('source_count')}`",
+        f"- resource error counts: `{error_counts}`",
+        "",
+        "| Source | Plan | Auth | API Base | Resource Errors |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    for audit_record in valid_zero_rows["samples"]:
+        diagnostic = audit_record.get("last_resource_import") or {}
+        resources = diagnostic.get("resources") if isinstance(diagnostic, dict) else {}
+        errors: list[str] = []
+        if isinstance(resources, dict):
+            errors = sorted(
+                {
+                    str(entry.get("error"))
+                    for entry in resources.values()
+                    if isinstance(entry, dict) and entry.get("error")
+                }
+            )
+        error_text = ", ".join(errors) if errors else ""
+        lines.append(
+            f"| {audit_record.get('org_name') or audit_record.get('source_id')} | {audit_record.get('plan_name') or ''} | `{audit_record.get('auth_type') or ''}` | `{audit_record.get('canonical_api_base') or ''}` | `{error_text}` |"
+        )
+    return lines
+
+
+def _markdown_semantic_readiness_table(
+    semantic_readiness: dict[str, Any],
+    semantic_source_selection: dict[str, Any],
+) -> list[str]:
+    if semantic_readiness.get("summary_source") != "bounded_per_source_exists_probes" or not semantic_readiness.get(
+        "samples"
+    ):
+        return []
+    lines = [
+        "",
+        "## Per-Source Semantic Readiness",
+        "",
+        "| Source | Raw | NPI | Canonical address | Phone | Coordinates | Role/location | Role/plan direct | Role-network plan | Affiliation-network plan | Provider-network plan | Provider/plan | Network | Gaps |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for audit_record in semantic_readiness["samples"]:
+        gaps = ", ".join(audit_record.get("semantic_readiness_gaps") or [])
+        role_location = (
+            f"{bool(audit_record.get('has_role_location_refs'))}/{bool(audit_record.get('has_resolved_role_location'))}"
+        )
+        role_plan = f"{bool(audit_record.get('has_role_plan_refs'))}/{bool(audit_record.get('has_resolved_role_plan'))}"
+        network_evidence = (
+            f"{bool(audit_record.get('has_network_refs'))}/{bool(audit_record.get('has_resolved_network_evidence'))}"
+        )
+        lines.append(
+            f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
+            f"`{bool(audit_record.get('has_raw_resource_rows'))}` | "
+            f"`{bool(audit_record.get('has_valid_npi'))}` | "
+            f"`{bool(audit_record.get('has_canonical_address'))}` | "
+            f"`{bool(audit_record.get('has_usable_phone'))}` | "
+            f"`{bool(audit_record.get('has_usable_coordinates'))}` | "
+            f"`{role_location}` | `{role_plan}` | `{bool(audit_record.get('has_resolved_role_network_plan'))}` | "
+            f"`{bool(audit_record.get('has_resolved_affiliation_network_plan'))}` | "
+            f"`{bool(audit_record.get('has_resolved_provider_network_plan'))}` | "
+            f"`{bool(audit_record.get('has_resolved_provider_plan_association'))}` | "
+            f"`{network_evidence}` | "
+            f"`{_markdown_cell(gaps)}` |"
+        )
+    if semantic_readiness.get("truncated"):
+        lines.append(
+            f"\n_Per-source checks are bounded to `{semantic_readiness.get('source_limit')}` source(s); "
+            "increase `--sample-limit` for a larger sample._"
+        )
+    elif semantic_source_selection.get("selection_active"):
+        lines.append(
+            f"\n_Per-source checks cover the selected `{semantic_source_selection.get('source_count')}` "
+            "validated manifest source ID(s); broad source/resource aggregates were skipped._"
+        )
+    elif semantic_readiness.get("scope") == "maintained_manifest_source_ids":
+        lines.append(
+            f"\n_Per-source checks cover all `{semantic_readiness.get('maintained_source_id_count')}` "
+            "source IDs in the validated acquisition manifest; "
+            f"`{semantic_readiness.get('missing_maintained_source_count')}` are absent from the catalog._"
+        )
+    lines.append(
+        f"\n_Each semantic probe inspects at most `{semantic_readiness.get('source_row_limit')}` "
+        "rows per source and resource table._"
+    )
+    return lines
+
+
+def _markdown_location_coverage_tables(source_coverage: dict[str, Any]) -> list[str]:
+    lines: list[str] = []
+    if source_coverage.get("catalog_only_samples"):
         lines.extend(
             [
+                f"- catalog-only sources: `{source_coverage.get('catalog_only_source_count')}` / `{source_coverage.get('source_count')}`",
                 "",
-                "## Valid Metadata With No Imported Rows",
-                "",
-                f"- resource-auth-required sources: `{valid_zero_rows.get('resource_auth_required_source_count')}` / `{valid_zero_rows.get('source_count')}`",
-                f"- resource error counts: `{error_counts}`",
-                "",
-                "| Source | Plan | Auth | API Base | Resource Errors |",
+                "| Source | Probe | Validation | Auth | API Base |",
                 "| --- | --- | --- | --- | --- |",
             ]
         )
-        for audit_record in valid_zero_rows["samples"]:
-            diagnostic = audit_record.get("last_resource_import") or {}
-            resources = diagnostic.get("resources") if isinstance(diagnostic, dict) else {}
-            errors = []
-            if isinstance(resources, dict):
-                errors = sorted(
-                    {
-                        str(entry.get("error"))
-                        for entry in resources.values()
-                        if isinstance(entry, dict) and entry.get("error")
-                    }
-                )
-            error_text = ", ".join(errors) if errors else ""
+        for audit_record in source_coverage["catalog_only_samples"]:
             lines.append(
-                f"| {audit_record.get('org_name') or audit_record.get('source_id')} | {audit_record.get('plan_name') or ''} | `{audit_record.get('auth_type') or ''}` | `{audit_record.get('canonical_api_base') or ''}` | `{error_text}` |"
+                f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
+                f"`{_markdown_cell(audit_record.get('last_probe_status'))}` | "
+                f"`{_markdown_cell(audit_record.get('last_validated_status'))}` | "
+                f"`{_markdown_cell(audit_record.get('auth_type'))}` | "
+                f"`{_markdown_cell(audit_record.get('canonical_api_base'))}` |"
             )
-    if (
-        semantic_readiness.get("summary_source") == "bounded_per_source_exists_probes"
-        and semantic_readiness.get("samples")
-    ):
+    if source_coverage.get("location_without_unified_samples"):
         lines.extend(
             [
                 "",
-                "## Per-Source Semantic Readiness",
+                f"- Location sources without unified projection: `{source_coverage.get('sources_with_location_rows_without_unified_rows')}`",
                 "",
-                "| Source | Raw | NPI | Canonical address | Phone | Coordinates | Role/location | Role/plan direct | Role-network plan | Affiliation-network plan | Provider-network plan | Provider/plan | Network | Gaps |",
-                "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+                "| Source | Probe | Auth | Reason | Location Rows | Keyed Location Rows | API Base |",
+                "| --- | --- | --- | --- | ---: | ---: | --- |",
             ]
         )
-        for audit_record in semantic_readiness["samples"]:
-            gaps = ", ".join(audit_record.get("semantic_readiness_gaps") or [])
-            role_location = (
-                f"{bool(audit_record.get('has_role_location_refs'))}/{bool(audit_record.get('has_resolved_role_location'))}"
-            )
-            role_plan = f"{bool(audit_record.get('has_role_plan_refs'))}/{bool(audit_record.get('has_resolved_role_plan'))}"
-            role_network_plan = bool(audit_record.get("has_resolved_role_network_plan"))
-            affiliation_network_plan = bool(audit_record.get("has_resolved_affiliation_network_plan"))
-            provider_network_plan = bool(audit_record.get("has_resolved_provider_network_plan"))
-            provider_plan = bool(audit_record.get("has_resolved_provider_plan_association"))
-            network_evidence = (
-                f"{bool(audit_record.get('has_network_refs'))}/{bool(audit_record.get('has_resolved_network_evidence'))}"
-            )
+        for audit_record in source_coverage["location_without_unified_samples"]:
             lines.append(
                 f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
-                f"`{bool(audit_record.get('has_raw_resource_rows'))}` | "
-                f"`{bool(audit_record.get('has_valid_npi'))}` | "
-                f"`{bool(audit_record.get('has_canonical_address'))}` | "
-                f"`{bool(audit_record.get('has_usable_phone'))}` | "
-                f"`{bool(audit_record.get('has_usable_coordinates'))}` | "
-                f"`{role_location}` | `{role_plan}` | `{role_network_plan}` | "
-                f"`{affiliation_network_plan}` | `{provider_network_plan}` | `{provider_plan}` | "
-                f"`{network_evidence}` | "
-                f"`{_markdown_cell(gaps)}` |"
+                f"`{_markdown_cell(audit_record.get('last_probe_status'))}` | "
+                f"`{_markdown_cell(audit_record.get('auth_type'))}` | "
+                f"`{_markdown_cell(audit_record.get('projection_gap_reason'))}` | "
+                f"{audit_record.get('location_rows')} | {audit_record.get('keyed_location_rows')} | "
+                f"`{_markdown_cell(audit_record.get('canonical_api_base'))}` |"
             )
-        if semantic_readiness.get("truncated"):
-            lines.append(
-                f"\n_Per-source checks are bounded to `{semantic_readiness.get('source_limit')}` source(s); "
-                "increase `--sample-limit` for a larger sample._"
-            )
-        elif semantic_source_selection.get("selection_active"):
-            lines.append(
-                f"\n_Per-source checks cover the selected `{semantic_source_selection.get('source_count')}` "
-                "validated manifest source ID(s); broad source/resource aggregates were skipped._"
-            )
-        elif semantic_readiness.get("scope") == "maintained_manifest_source_ids":
-            lines.append(
-                f"\n_Per-source checks cover all `{semantic_readiness.get('maintained_source_id_count')}` "
-                "source IDs in the validated acquisition manifest; "
-                f"`{semantic_readiness.get('missing_maintained_source_count')}` are absent from the catalog._"
-            )
+    return lines
+
+
+def _markdown_org_address_gap_table(source_coverage: dict[str, Any]) -> list[str]:
+    if not source_coverage.get("organization_address_without_unified_samples"):
+        return []
+    lines = [
+        "",
+        f"- valid-NPI Organization address sources without unified projection: `{source_coverage.get('sources_with_valid_npi_organization_address_rows_without_unified_rows')}`",
+        "",
+        "| Source | Probe | Auth | Organization Address Rows | Valid-NPI Address Rows | API Base |",
+        "| --- | --- | --- | ---: | ---: | --- |",
+    ]
+    for audit_record in source_coverage["organization_address_without_unified_samples"]:
         lines.append(
-            f"\n_Each semantic probe inspects at most `{semantic_readiness.get('source_row_limit')}` "
-            "rows per source and resource table._"
+            f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
+            f"`{_markdown_cell(audit_record.get('last_probe_status'))}` | "
+            f"`{_markdown_cell(audit_record.get('auth_type'))}` | "
+            f"{audit_record.get('organization_address_rows')} | "
+            f"{audit_record.get('valid_npi_organization_address_rows')} | "
+            f"`{_markdown_cell(audit_record.get('canonical_api_base'))}` |"
         )
-    if (
+    return lines
+
+
+def _markdown_source_coverage_tables(source_coverage: dict[str, Any]) -> list[str]:
+    if not (
         source_coverage.get("catalog_only_samples")
         or source_coverage.get("location_without_unified_samples")
         or source_coverage.get("organization_address_without_unified_samples")
     ):
-        lines.extend(["", "## Source Resource/Search Coverage", ""])
-        if source_coverage.get("catalog_only_samples"):
-            lines.extend(
-                [
-                    f"- catalog-only sources: `{source_coverage.get('catalog_only_source_count')}` / `{source_coverage.get('source_count')}`",
-                    "",
-                    "| Source | Probe | Validation | Auth | API Base |",
-                    "| --- | --- | --- | --- | --- |",
-                ]
-            )
-            for audit_record in source_coverage["catalog_only_samples"]:
-                lines.append(
-                    f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
-                    f"`{_markdown_cell(audit_record.get('last_probe_status'))}` | "
-                    f"`{_markdown_cell(audit_record.get('last_validated_status'))}` | "
-                    f"`{_markdown_cell(audit_record.get('auth_type'))}` | "
-                    f"`{_markdown_cell(audit_record.get('canonical_api_base'))}` |"
-                )
-        if source_coverage.get("location_without_unified_samples"):
-            lines.extend(
-                [
-                    "",
-                    f"- Location sources without unified projection: `{source_coverage.get('sources_with_location_rows_without_unified_rows')}`",
-                    "",
-                    "| Source | Probe | Auth | Reason | Location Rows | Keyed Location Rows | API Base |",
-                    "| --- | --- | --- | --- | ---: | ---: | --- |",
-                ]
-            )
-            for audit_record in source_coverage["location_without_unified_samples"]:
-                lines.append(
-                    f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
-                    f"`{_markdown_cell(audit_record.get('last_probe_status'))}` | "
-                    f"`{_markdown_cell(audit_record.get('auth_type'))}` | "
-                    f"`{_markdown_cell(audit_record.get('projection_gap_reason'))}` | "
-                    f"{audit_record.get('location_rows')} | {audit_record.get('keyed_location_rows')} | "
-                    f"`{_markdown_cell(audit_record.get('canonical_api_base'))}` |"
-                )
-        if source_coverage.get("organization_address_without_unified_samples"):
-            lines.extend(
-                [
-                    "",
-                    f"- valid-NPI Organization address sources without unified projection: `{source_coverage.get('sources_with_valid_npi_organization_address_rows_without_unified_rows')}`",
-                    "",
-                    "| Source | Probe | Auth | Organization Address Rows | Valid-NPI Address Rows | API Base |",
-                    "| --- | --- | --- | ---: | ---: | --- |",
-                ]
-            )
-            for audit_record in source_coverage["organization_address_without_unified_samples"]:
-                lines.append(
-                    f"| {_markdown_cell(audit_record.get('org_name') or audit_record.get('source_id'))} | "
-                    f"`{_markdown_cell(audit_record.get('last_probe_status'))}` | "
-                    f"`{_markdown_cell(audit_record.get('auth_type'))}` | "
-                    f"{audit_record.get('organization_address_rows')} | "
-                    f"{audit_record.get('valid_npi_organization_address_rows')} | "
-                    f"`{_markdown_cell(audit_record.get('canonical_api_base'))}` |"
-                )
+        return []
+    return [
+        "",
+        "## Source Resource/Search Coverage",
+        "",
+        *_markdown_location_coverage_tables(source_coverage),
+        *_markdown_org_address_gap_table(source_coverage),
+    ]
+
+
+def _markdown_yield_and_storage_tables(report: dict[str, Any]) -> list[str]:
+    alias_fanout = report.get("alias_fanout_summary") or {}
+    canonical_resources = report.get("canonical_resource_summary") or {}
+    lines: list[str] = []
     if report.get("top_source_yield"):
-        lines.extend(["", "## Top Source Yield", "", "| Source | Probe | Rows | Counts |", "| --- | --- | ---: | --- |"])
+        lines.extend(
+            ["", "## Top Source Yield", "", "| Source | Probe | Rows | Counts |", "| --- | --- | ---: | --- |"]
+        )
         for audit_record in report["top_source_yield"]:
             lines.append(
                 f"| {audit_record.get('org_name') or audit_record.get('source_id')} | `{audit_record.get('last_probe_status')}` | {audit_record.get('resource_rows')} | `{json.dumps(audit_record.get('resource_counts'), sort_keys=True)}` |"
@@ -7149,7 +7001,42 @@ def render_markdown(report: dict[str, Any]) -> str:
             lines.append(
                 f"| `{audit_record.get('resource_type')}` | {audit_record.get('canonical_rows')} | {audit_record.get('source_edge_rows')} | {audit_record.get('edge_surplus_rows')} | {audit_record.get('source_count')} | {audit_record.get('canonical_api_base_count')} |"
             )
-    lines.append("")
+    return lines
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    """Render the structured audit report as an operator-facing document."""
+    ptg = report.get("ptg_summary") or {}
+    lines = [
+        *_markdown_header_and_source_lines(report),
+        *_markdown_credential_and_retest_lines(report),
+        *_markdown_coverage_summary_lines(report),
+        *_markdown_serving_summary_lines(report),
+        *_markdown_network_summary_lines(report),
+        *_markdown_readiness_and_capability_tables(report),
+        *_markdown_credential_backlog_table(report.get("credential_onboarding_backlog") or {}),
+        *_markdown_retest_and_timeout_tables(
+            report.get("source_catalog_retest_coverage") or {},
+            report.get("probe_timeout_summary") or {},
+        ),
+        *_markdown_network_gap_tables(
+            ptg.get("ptg_network_name_overlap") or {},
+            report.get("network_resolution_summary") or {},
+        ),
+        *_markdown_plan_and_catalog_tables(
+            report.get("plan_network_context_summary") or {},
+            report.get("network_catalog_summary") or {},
+        ),
+        *_markdown_advertised_gaps_table(report.get("advertised_resource_gap_summary") or {}),
+        *_markdown_valid_zero_rows_table(report.get("valid_sources_without_resource_rows") or {}),
+        *_markdown_semantic_readiness_table(
+            report.get("source_semantic_readiness_summary") or {},
+            report.get("semantic_source_selection") or {},
+        ),
+        *_markdown_source_coverage_tables(report.get("source_resource_coverage_summary") or {}),
+        *_markdown_yield_and_storage_tables(report),
+        "",
+    ]
     return "\n".join(lines)
 
 
@@ -7198,19 +7085,13 @@ def _add_semantic_scope_args(parser: argparse.ArgumentParser) -> None:
         "--semantic-source-entry-id",
         action="append",
         default=[],
-        help=(
-            "Repeatable exact acquisition-manifest entry_id selector for a bounded "
-            "per-source semantic audit."
-        ),
+        help=("Repeatable exact acquisition-manifest entry_id selector for a bounded per-source semantic audit."),
     )
     parser.add_argument(
         "--semantic-source-id",
         action="append",
         default=[],
-        help=(
-            "Repeatable exact acquisition-manifest source_id selector for a bounded "
-            "per-source semantic audit."
-        ),
+        help=("Repeatable exact acquisition-manifest source_id selector for a bounded per-source semantic audit."),
     )
     parser.add_argument(
         "--statement-timeout-ms",
