@@ -174,3 +174,68 @@ def test_private_verification_treats_disposed_candidate_as_non_blocking(disposed
     assert "AS disposed_candidate" in sql
     state_by_field = {**candidate(), "disposed_candidate": disposed}
     assert directory._is_private_candidate_blocking(state_by_field) is expected_blocking
+
+
+@pytest.mark.parametrize(
+    ("factory", "expected"),
+    [
+        (None, False),
+        (SimpleNamespace(storage_binding=None), False),
+        (SimpleNamespace(storage_binding=object()), True),
+    ],
+)
+def test_is_isolated_source_acquisition_checks_storage_binding(monkeypatch, factory, expected):
+    from process import provider_directory_generic_source_policy as source_policy
+
+    monkeypatch.setattr(source_policy, "_FACTORY", SimpleNamespace(get=lambda: factory))
+    assert source_policy.is_isolated_source_acquisition() is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("has_isolated_binding", [True, False])
+async def test_post_import_followups_skip_only_isolated_source_acquisitions(monkeypatch, has_isolated_binding):
+    import importlib
+
+    from process import provider_directory_generic_source_policy as source_policy
+    from process.importers.provider_directory.orchestration import run_import_stage
+
+    directory = importlib.import_module("process.provider_directory_fhir")
+    factory = SimpleNamespace(storage_binding=object() if has_isolated_binding else None)
+    monkeypatch.setattr(source_policy, "_FACTORY", SimpleNamespace(get=lambda: factory))
+    profile_lookup = AsyncMock(return_value={"status": "required", "kind": "profile"})
+    dataset_lookup = AsyncMock(return_value={"status": "required", "kind": "dataset"})
+    record_timestamp = AsyncMock()
+    monkeypatch.setattr(directory, "_source_local_profile_followup_if_current", profile_lookup)
+    monkeypatch.setattr(directory, "_source_local_dataset_followup_if_current", dataset_lookup)
+    monkeypatch.setattr(directory, "_has_dataset_publication_followup_trigger", lambda *_args: True)
+    monkeypatch.setattr(
+        directory,
+        "incremental_baseline",
+        SimpleNamespace(
+            apply_run_update_check_metrics=lambda *_args, **_kwargs: None,
+            record_source_update_check_timestamp=record_timestamp,
+        ),
+    )
+    config = SimpleNamespace(
+        requested_source_ids=["src_a"],
+        is_force_reimport=False,
+        run_id="run_" + "a" * 32,
+        pagination_root_run_id="run_" + "b" * 32,
+        task={},
+    )
+    metrics_by_key = {"source_candidate_handoffs": {}}
+    await run_import_stage._run_post_import_followups(
+        {"context": {}},
+        config,
+        [{"source_id": "src_a"}],
+        metrics_by_key,
+    )
+    record_timestamp.assert_awaited_once()
+    if has_isolated_binding:
+        profile_lookup.assert_not_awaited()
+        dataset_lookup.assert_not_awaited()
+        assert "profile_followup" not in metrics_by_key
+    else:
+        profile_lookup.assert_awaited_once()
+        dataset_lookup.assert_awaited_once()
+        assert metrics_by_key["profile_followup"] == {"status": "required", "kind": "profile"}
